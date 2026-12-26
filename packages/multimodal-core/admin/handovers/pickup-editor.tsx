@@ -22,10 +22,17 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
   const previous = record.error ? undefined : record.data, orderId = Form.useWatch("orderId", form) as string | undefined,
     chosenCommission = Form.useWatch("commissionId", form) as string | undefined,
     commissionId = (previous ? handoverCommission(previous.receiverExecution)?.id : undefined) ?? sourceId ?? chosenCommission,
-    chosenFlow = Form.useWatch("flowId", form) as string | undefined, flowId = previous?.receiverExecution.flowId ?? chosenFlow;
+    chosenFlow = Form.useWatch("flowId", { form, preserve: true }) as string | undefined, flowId = previous?.receiverExecution.flowId ?? chosenFlow;
+  // 选择合同与委托会令表单变脏，仍须允许选批次。填写实物信息后才锁定来源。
+  const draft = Form.useWatch([], { form, preserve: true }) as Values | undefined;
+  const hasDetails = Boolean(Array.isArray(draft?.lines) && draft.lines.length || draft?.occurredAt || draft?.evidence);
   const source = useQuery({ queryKey: [...queryKey, "pickup-handover-preparation", enterpriseId, commissionId, flowId], enabled: Boolean(commissionId), meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-    const result = PickupHandoverPreparation.parse(await request("/enterprises/" + enterpriseId + "/pickup-handover-preparation/" + Id.parse(commissionId) + (flowId ? "?flowId=" + Id.parse(flowId) : ""), { signal }));
-    if (handoverCommission(result.receiverExecution)?.id !== commissionId) throw new Error("节点准备依据与原委托不符"); return result;
+    const result = PickupHandoverPreparation.parse(await request("/enterprises/" + enterpriseId + "/pickup-handover-preparation/" + Id.parse(commissionId), {
+      signal, params: flowId ? { flowId: Id.parse(flowId) } : undefined
+    }));
+    if (handoverCommission(result.receiverExecution)?.id !== commissionId || (flowId && result.receiverExecution.flowId !== flowId))
+      throw new Error("节点准备依据与原委托或批次不符");
+    return result;
   } });
   const { allowed } = useEnterpriseWorkAccess(enterpriseId, "dispatch");
   const basis = !allowed || source.error || source.isFetching ? undefined : source.data,
@@ -44,19 +51,21 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
   if (operation.unknown) actions.push({ id: "recover", kind: "command", label: "核对原办理", execute: async () => { const receipt = await operation.reconcile(); editor.markClean(); return receipt; } });
   else if (allowed && !operation.receipt) actions.push({ id: "save", kind: "command", label: "保存交出草稿", emphasis: "primary", permissions: permit("handovers:manage"), disabled,
     pending: editor.busy, confirmation: "保存本次节点交出草稿？", execute: async () => editor.submit(await form.validateFields()) });
+  const sourceLocked = !isNew || !allowed || hasDetails || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt);
   return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange} disabled={!allowed || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt)}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
     <CorePage title="接回节点交出" actions={actions}>
       <HandoverFeedback operation={operation} error={editor.error} />
       {isNew && !sourceId && <FormSection title="原接受委托"><Form.Item name="orderId" label="原运输合同" rules={[{ required: true }]}><PlanOrderChoice enterpriseId={enterpriseId}
-        disabled={Boolean(basis) && editor.dirty || operation.unknown || operation.busy} onChange={() => { form.setFieldsValue({ commissionId: undefined, flowId: undefined, lines: [] }); }} /></Form.Item>
+        disabled={sourceLocked} onChange={() => { form.setFieldsValue({ commissionId: undefined, flowId: undefined, lines: [] }); }} /></Form.Item>
         {orderId && <Form.Item name="commissionId" label="已接受首段委托" rules={[{ required: true }]}><PlanRecordChoice enterpriseId={enterpriseId} orderId={orderId} kind="commission" state="accepted"
-          disabled={Boolean(basis) && editor.dirty || operation.unknown || operation.busy} onChange={() => form.setFieldsValue({ lines: [] })} /></Form.Item>}</FormSection>}
-      <QueryState loading={!isNew && record.isPending || Boolean(commissionId) && source.isPending} error={record.error || source.error} onRetry={() => source.refetch({ throwOnError: true })}>
+          disabled={sourceLocked} onChange={() => form.setFieldsValue({ flowId: undefined, lines: [] })} /></Form.Item>}</FormSection>}
+      <QueryState loading={!isNew && record.isPending || Boolean(commissionId) && source.isPending} error={record.error || source.error}
+        onRetry={() => record.error ? record.refetch({ throwOnError: true }) : source.refetch({ throwOnError: true })}>
         {basis ? <><RecordFacts items={factItems({ "交接地点": refText(basis.node), "原接收企业": basis.receiverLegalName, "原合同": basis.orderId,
           "接受委托": handoverCommission(basis.receiverExecution)?.id, "原计划版本": basis.receiverExecution.planVersion })} />
-          {basis.flows && <FormSection title="原共同计划批次"><Select value={basis.receiverExecution.flowId} options={basis.flows.map(row => ({ value: row.id, label: row.title }))}
-            disabled={!isNew || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt) || editor.dirty}
+          {basis.flows && <FormSection title="原共同计划批次"><Select aria-label="原共同计划批次" value={basis.receiverExecution.flowId} options={basis.flows.map(row => ({ value: row.id, label: row.title }))}
+            disabled={sourceLocked}
             onChange={value => form.setFieldsValue({ flowId: value, lines: [] })} /></FormSection>}
           <CargoFields measured disabled={disabled || editor.busy} positions={basis.positions} positionLabel="本次节点当前可交位置"
             onPosition={(index, revision) => { form.setFieldValue(["lines", index, "expectedRevision"], revision); editor.formProps.onValuesChange?.({}, form.getFieldsValue()); }} />

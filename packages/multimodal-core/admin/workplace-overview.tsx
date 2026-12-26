@@ -1,4 +1,5 @@
 /** 登录首页只显示当前岗位原列表的可见总数。每个业务沿原权限、分页和登记导航，不将查询失败计作零。 */
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { Alert, Button, CorePage, DataTableText, QueryState, useCorePageHost, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
@@ -79,7 +80,25 @@ export function workplaceCount(kind: Kind, input: unknown, enterpriseId: string,
   return page.total;
 }
 
-function BusinessCount({kind, workplace}: {kind: Kind; workplace: Workplace}) {
+// 每张卡都要独立复权并读取原列表。按页面限制并发，给登录和用户主动办理留出连接。
+function createOverviewQueue() {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async (signal: AbortSignal, read: () => Promise<number>) => {
+    if (active < 2) active++;
+    else await new Promise<void>(resume => waiting.push(resume));
+    try {
+      signal.throwIfAborted();
+      return await read();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+function BusinessCount({kind, workplace, enqueue}: {kind: Kind; workplace: Workplace; enqueue: ReturnType<typeof createOverviewQueue>}) {
   const { enterpriseId, membershipRevision } = workplace;
   const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), session = useCoreSession();
   const [label, resource, path, pageId] = lists[kind];
@@ -87,13 +106,13 @@ function BusinessCount({kind, workplace}: {kind: Kind; workplace: Workplace}) {
   const canRead = !!page && host.canAccess("multimodal", page.definition.permissions)
     && session.canAccess("multimodal", [{resource,action:"read"}]);
   const query = useQuery({queryKey:[...queryKey,"workplace-overview",enterpriseId,membershipRevision,kind],
-    gcTime:0, refetchOnMount:"always", enabled:canRead, meta:{ liveRefresh:false }, queryFn: async ({signal}) => {
+    gcTime:0, refetchOnMount:"always", enabled:canRead, meta:{ liveRefresh:false }, queryFn: ({signal}) => enqueue(signal, async () => {
       const params = kind === "members" ? undefined : {offset:0,limit:1,
         ...(["inquiry","quote","order","waybill","customer","commission","handover"].includes(kind) ? {kind} : {})};
       const raw = await request("/enterprises/" + enterpriseId + "/" + path, {signal,params});
       if (!session.data || !session.isCurrent("multimodal")) throw mismatch();
       return workplaceCount(kind, raw, enterpriseId, session.data.tenantId);
-    }});
+    })});
   if (!canRead) return null;
   const open = () => {
     if (!page || !session.isCurrent("multimodal") || !host.canAccess("multimodal",page.definition.permissions)) return;
@@ -114,6 +133,7 @@ function BusinessCount({kind, workplace}: {kind: Kind; workplace: Workplace}) {
 }
 export function BusinessOverview({workplace}: {workplace: Workplace}) {
   const session = useCoreSession(),host=useCorePageHost();
+  const [enqueue] = useState(createOverviewQueue);
   const available=(pageId:string)=>{
     const page=host.pages.get(corePageKey("multimodal",pageId));
     return page && host.canAccess("multimodal",page.definition.permissions);
@@ -137,7 +157,7 @@ export function BusinessOverview({workplace}: {workplace: Workplace}) {
   if(areas.includes("messages"))enter("messages","本人消息",{});
   if(state==="active" && (role==="administrator" || role==="business"))enter("customer-create","新增客户或核对官网申请");
   return <CorePage title="本企业业务" actions={actions}><EnterpriseGuide workplace={workplace}/><ListSection title="当前可见记录">
-    {kinds.length ? <div className={styles.overviewGrid}>{kinds.map(kind => <BusinessCount key={kind} kind={kind} workplace={workplace} />)}</div>
+    {kinds.length ? <div className={styles.overviewGrid}>{kinds.map(kind => <BusinessCount key={kind} kind={kind} workplace={workplace} enqueue={enqueue} />)}</div>
       : <Alert type="info" title={actions.length ? "请从上方入口进入已授权业务" : "当前岗位暂无可读业务，请联系企业管理员核对岗位与权限"}/>}
   </ListSection></CorePage>;
 }

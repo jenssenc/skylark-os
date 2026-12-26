@@ -8,7 +8,9 @@ import { at } from "./shared";
 export function OrderAcceptanceFacts({ order, enterpriseId, canRead, disabled }: { order: Order; enterpriseId: string; canRead: boolean; disabled: boolean }) {
   const { request, queryKey } = useCoreRequest(), query = useQuery({ queryKey: [...queryKey, "order-acceptance", enterpriseId, order.id, order.revision],
     enabled: canRead && !disabled && order.kind === "transport", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      const result = OrderAcceptanceView.parse(await request(`/enterprises/${enterpriseId}/orders/order/${order.id}/acceptance?expectedOrderRevision=${order.revision}`, { signal }));
+      const result = OrderAcceptanceView.parse(await request(`/enterprises/${enterpriseId}/orders/order/${order.id}/acceptance`, {
+        signal, params: { expectedOrderRevision: order.revision }
+      }));
       if (result.orderId !== order.id || result.enterpriseId !== enterpriseId || result.orderRevision !== order.revision || result.state !== order.state
         || result.status === "recorded" && result.stage === "already_in_original_flow" && !result.confirmed) throw new Error("原受理凭据与当前合同版本不符");
       return result;
