@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ClientError, type ClientAccessPort, type ClientContribution, type ClientRoute, type ClientSessionPort } from "@rental-os/platform-client-contracts";
 import { CUSTOMER_COMMUNICATION_ROUTES as support } from "@rental-os/multimodal-core/client-communications";
 import { INBOX_BATCH_ROUTE, inboxFilters } from "./inbox-batch";
+import { selectedSubscription, subscriptionDetail } from "./inbox-settings";
 
 const responseActions = { [support.reply]: "reply", [support.close]: "close", [support.reopen]: "reopen" } as const;
 function responseAction(routeId: string) { return Object.hasOwn(responseActions, routeId) ? responseActions[routeId as keyof typeof responseActions] : undefined; }
@@ -22,6 +23,7 @@ export function createCustomerMessagesConsumer(routes: readonly ClientRoute[], s
   const detail = routes.find(route => route.id === support.detail);
   const singleSubscription = routes.find(route => route.id === support.subscription);
   const selected = routes.map(route => {
+    if (route.id === support.subscription) return subscriptionDetail(route);
     if (route.id === support.subscriptions && singleSubscription) {
       const enableAct = singleSubscription.actions?.find(a => a.id === "enable");
       const disableAct = singleSubscription.actions?.find(a => a.id === "disable");
@@ -37,16 +39,14 @@ export function createCustomerMessagesConsumer(routes: readonly ClientRoute[], s
                 { name: "topic", label: { "zh-CN": "事件类型", "en-US": "Topic" }, kind: "text", required: true, maxLength: 64 },
                 { name: "enabled", label: { "zh-CN": "开关状态", "en-US": "Enabled" }, kind: "text", required: true, maxLength: 8 },
               ],
-              async prepare(_request, values, scope, lifetime) {
+              async prepare(request, values, scope, lifetime) {
                 lifetime.assertCurrent();
-                const topic = z.string().min(1).max(64).parse(values.topic);
-                const wantEnabled = values.enabled === "1" || values.enabled === "true";
-                const subRequest = { params: { topic }, search: "" };
-                const subPage = await singleSubscription.load(subRequest, scope, lifetime);
+                const selection = selectedSubscription(request.actionBasis, values);
+                const delegate = selection.enabled ? enableAct : disableAct;
+                const prepared = await delegate.prepare(selection.request, {}, scope, lifetime);
                 lifetime.assertCurrent();
-                const delegate = wantEnabled ? enableAct : disableAct;
-                const prepared = await delegate.prepare({ ...subRequest, actionBasis: subPage.actionBasis }, {}, scope, lifetime);
-                lifetime.assertCurrent();
+                if (prepared.reference.targetId !== selection.request.params.topic || prepared.reference.actionId !== delegate.id
+                  || prepared.reference.routeId !== support.subscription || prepared.reference.coreId !== "multimodal") throw new ClientError("unavailable");
                 const outwardRef = Object.freeze({
                   ...prepared.reference,
                   routeId: support.subscriptions,
@@ -61,6 +61,9 @@ export function createCustomerMessagesConsumer(routes: readonly ClientRoute[], s
                 };
               },
               async readReceipt(reference, scope, lifetime) {
+                // 旧定位与新定位均沿原 subscribe 收据查询。收据只证明保存，当前开关方向须重新读取本人偏好。
+                if (reference.routeId !== support.subscriptions || reference.actionId !== "toggle-topic"
+                  || reference.coreId !== "multimodal") throw new ClientError("denied");
                 const innerRef = Object.freeze({
                   ...reference,
                   routeId: support.subscription,
@@ -78,10 +81,12 @@ export function createCustomerMessagesConsumer(routes: readonly ClientRoute[], s
       const page = await route.load(request, scope, lifetime); lifetime.assertCurrent();
       return { ...page, items: [{ id: "batch", title: "批量管理当前页消息", destination: { routeId: INBOX_BATCH_ROUTE, params: inboxFilters(request) } }, ...page.items] };
     } } satisfies ClientRoute;
-    if (route.id === support.message) return { ...route, async load(request, scope, lifetime) {
-      const page = await route.load(request, scope, lifetime); lifetime.assertCurrent();
-      return { ...page, description: "已读状态以服务端保存为准；个人清空不删除业务证据。" };
-    } } satisfies ClientRoute;
+    if (route.id === support.message) return { ...route,
+      actions: route.actions?.map(action => ({ ...action, pendingScope: "route-target" as const })),
+      async load(request, scope, lifetime) {
+        const page = await route.load(request, scope, lifetime); lifetime.assertCurrent();
+        return { ...page, description: "已读状态以服务端保存为准。个人清空不删除业务证据。" };
+      } } satisfies ClientRoute;
     const response = responseAction(route.id);
     if (!detail || !response) return route;
     return { ...route, async load(request, scope, lifetime) {
@@ -142,7 +147,15 @@ export function createCustomerMessagesConsumer(routes: readonly ClientRoute[], s
           // 派发前后复核同一人、同一工单；原动作准备和服务端写入仍检查当前状态和版本。
           await detail.load(page, request.scope, lifetime);
         } else await routes.find(original => original.id === route.id)!.load(page, request.scope, lifetime);
-      } else await route.load(request.request ?? { params: {}, search: "" }, request.scope, lifetime);
+      } else {
+        const page = request.request ?? { params: {}, search: "" };
+        const current = await route.load(page, request.scope, lifetime);
+        if (request.purpose === "action" && action && !request.reference) {
+          if (current.availableActionIds?.includes(action.id) === false) return { status: "unavailable" };
+          if ((route.id === support.subscription || route.id === support.message) && (!page.actionBasis || page.actionBasis !== current.actionBasis))
+            return { status: "unavailable" };
+        }
+      }
       lifetime.assertCurrent(); return { status: "allowed" };
     } catch (error) {
       lifetime.assertCurrent(); if (error instanceof ClientError && error.code === "stale") throw error;

@@ -27,7 +27,8 @@ import { ATTACHMENT_CLIENT_ROUTES, attachmentClientRoutes, cooperationFiles } fr
 import { createCustomerAttachmentSlots } from "./attachments/assembly";
 import type { CustomerAttachmentServices } from "./attachments/runtime";
 import { createPortalClientPort } from "@rental-os/multimodal-core/client-portal";
-import { createCustomerCommunicationClientRoutes, type CustomerSupportNavigation } from "@rental-os/multimodal-core/client-communications";
+import { websiteCommunicationRoutes } from "./messages/inbox-settings";
+import { type CustomerSupportNavigation } from "@rental-os/multimodal-core/client-communications";
 import { suggestionRewardDestination } from "@rental-os/multimodal-core/client-benefits";
 import { createCustomerMessagesConsumer } from "./messages/customer";
 import { createMessagesPublishingContribution } from "./messages";
@@ -60,7 +61,7 @@ export function createMultimodalCustomerContribution(http: OrdersClientRequest, 
   };
   return { coreId: "multimodal", version: "0.1.0", audience: "client", routes: [
     ...createCustomerProfileContribution(http, session, { verification: attachments?.verification }).routes,
-    ...createCustomerMessagesConsumer(createCustomerCommunicationClientRoutes(http, supportNavigation), session).contribution.routes,
+    ...createCustomerMessagesConsumer(websiteCommunicationRoutes(http, supportNavigation), session).contribution.routes,
     ...createMessagesPublishingContribution(http).routes,
     ...portalClientRoutes({ ...createPortalClientPort(http), ...(attachments ? { cooperation: cooperationFiles(http) } : {}) }),
     ...(attachments ? attachmentClientRoutes(attachments, attachments.bridge) : []),

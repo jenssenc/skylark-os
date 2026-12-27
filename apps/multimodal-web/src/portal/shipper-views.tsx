@@ -42,6 +42,7 @@ import { Switch } from "@/registry/components/switch/switch";
 import { Timeline, type TimelineEvent } from "@/registry/components/timeline/timeline";
 import type { ClientDestination, ClientItem, ClientPageRequest } from "@rental-os/platform-client-contracts";
 import { quoteBenefitsId } from "../finance/quote-benefits";
+import { INBOX_DATES_ROUTE } from "../messages/inbox-received-range";
 import { DiagonalArrowIcon, MoveRightIcon } from "./animated-icons";
 
 export interface ShipperViewRenderProps {
@@ -100,6 +101,8 @@ export function extractHeaderShortcutItems(shortRouteId: string, items: ClientIt
         item.id === "new-service" ||
         item.id === "create" ||
         item.id === "create-report" ||
+        item.id === "batch-received-date" ||
+        item.id === "clear-received-date" ||
         item.id === "controls" ||
         item.id === "edit" ||
         item.id === "edit-contact" ||
@@ -108,7 +111,7 @@ export function extractHeaderShortcutItems(shortRouteId: string, items: ClientIt
         item.id === "action-close" ||
         item.id === "action-reopen" ||
         (shortRouteId === "profile-account" && (item.id === "addresses" || item.id === "customer-links")) ||
-        (shortRouteId === "customer-communications-inbox" && (item.id === "subscriptions" || item.id === "batch")));
+        ((shortRouteId === "customer-communications-inbox" || shortRouteId === INBOX_DATES_ROUTE) && (item.id === "subscriptions" || item.id === "batch")));
     if (isShortcut) shortcuts.push(item);
     else remaining.push(item);
   }
@@ -152,6 +155,7 @@ const DEDICATED_NO_STATUS_ROUTES = new Set([
   "profile-addresses",
   "profile-address-select",
   "customer-communications-inbox",
+  INBOX_DATES_ROUTE,
   "customer-communications-message",
   "customer-communications-subscriptions",
   "customer-communications-support",
@@ -306,7 +310,9 @@ function SubscriptionsView({
   const [togglingTopic, setTogglingTopic] = useState<string | null>(null);
 
   const channels = items.filter(i => i.id.startsWith("channel-"));
-  const topics = items.filter(i => !i.id.startsWith("channel-"));
+  const first = ["arrival", "delay", "handover"];
+  const priority = (id: string) => first.includes(id) ? first.indexOf(id) : first.length;
+  const topics = items.filter(i => !i.id.startsWith("channel-")).sort((a, b) => priority(a.id) - priority(b.id));
 
   const channelIcon = (id: string) => {
     if (id === "channel-in_app") return <Inbox size={18} strokeWidth={1.65} />;
@@ -334,7 +340,7 @@ function SubscriptionsView({
         <section className="mm-ws-section-card">
           <div className="mm-ws-section-head">
             <h2>通知触达渠道</h2>
-            <p>站内收件箱已启用并跨设备同步；短信、邮件与移动端推送按平台渠道接入状态如实呈现。</p>
+            <p>开关只影响后续站内业务消息。渠道是否可用与某条消息是否送达需分别核对。</p>
           </div>
           <div className="mm-ws-channel-grid">
             {channels.map(ch => (
@@ -345,7 +351,7 @@ function SubscriptionsView({
                 </div>
                 {ch.status && (
                   <Badge tone={ch.status === "可用" ? "success" : "neutral"} size="sm">
-                    {ch.status === "可用" ? "已启用" : "未接入"}
+                    {ch.status}
                   </Badge>
                 )}
               </div>
@@ -377,8 +383,9 @@ function SubscriptionsView({
                       <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5, marginTop: 2 }}>
                         {meta?.desc ?? "开启后在业务状态更新时发送站内消息提醒"}
                       </div>
-                      {topic.destination && <Button type="button" variant="ghost" size="sm" disabled={Boolean(busy || !onExecuteAction)}
+                      {topic.destination && <Button type="button" variant="ghost" size="sm" disabled={Boolean(busy || togglingTopic)}
                         onClick={() => onNavigate(topic.destination!)}>{topic.status} · 查看设置</Button>}
+                      {topic.detail && <div className="mm-ws-section-note mm-tabular">{topic.detail}</div>}
                     </div>
                   </div>
                   <Switch
@@ -612,7 +619,7 @@ function MessageDetailView({
   const receivedItem = items.find(i => i.id === "received");
   const occurredItem = items.find(i => i.id === "occurred");
   const sourceLink = items.find(i => i.id === "source" && i.destination);
-  const notices = items.filter(i => i.id === "delivery" || i.id === "source-unavailable");
+  const notices = items.filter(i => i.id === "delivery" || i.id === "source-unavailable" || i.id === "source-reference");
 
   return (
     <article className="mm-ws-section-card" style={{ gap: 18 }}>
@@ -631,7 +638,7 @@ function MessageDetailView({
         {contentItem?.detail ?? "请进入关联业务对象核对最新状态。"}
       </div>
 
-      {notices.map(item => <p key={item.id} className="mm-ws-section-note">{item.title} · {item.detail}</p>)}
+      {notices.map(item => <p key={item.id} className="mm-ws-section-note" style={{ overflowWrap: "anywhere" }}>{item.title} · {item.detail}</p>)}
       {sourceLink?.destination && (
         <div style={{ paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}>
           <Button type="button" variant="primary" size="sm" onClick={() => onNavigate(sourceLink.destination!)}>
@@ -816,6 +823,7 @@ function InboxView({
   emptyText?: string;
   onNavigate: (dest: ClientDestination) => void;
 }) {
+  const [importance, setImportance] = useState("all");
   const stateItems = items.filter(i => i.id.startsWith("state-") && i.destination);
   const topicItems = items.filter(i => (i.id === "all-topics" || i.id.startsWith("topic-")) && i.destination);
   const messages = items.filter(
@@ -823,6 +831,7 @@ function InboxView({
       !i.id.startsWith("state-") &&
       i.id !== "all-topics" &&
       !i.id.startsWith("topic-") &&
+      (importance === "all" || i.status?.startsWith(importance + " · ")) &&
       i.id !== "empty",
   );
 
@@ -845,6 +854,8 @@ function InboxView({
               />
             </div>
           )}
+          <SegmentedControl value={importance} onValueChange={setImportance}
+            options={[{ value: "all", label: "本页全部" }, { value: "重要", label: "重要" }, { value: "普通", label: "普通" }]} />
           {topicItems.length > 0 && (
             <div className="mm-pill-row">
               {topicItems.map(t => {
@@ -869,7 +880,7 @@ function InboxView({
       {messages.length > 0 ? (
         <div className="mm-ws-table-card">
           {messages.map(msg => {
-            const unread = msg.status === "未读";
+            const unread = msg.status?.endsWith("未读");
             return msg.destination ? (
               <button
                 key={msg.id}
@@ -889,7 +900,7 @@ function InboxView({
                       </Badge>
                     )}
                   </div>
-                  {msg.detail && <div className="mm-ws-record-detail mm-tabular">{msg.detail}</div>}
+                  {msg.detail && <div className="mm-ws-record-detail mm-tabular" style={{ whiteSpace: "pre-line", overflowWrap: "anywhere" }}>{msg.detail}</div>}
                 </div>
                 <ChevronRight size={16} className="mm-ws-row-chevron" />
               </button>
@@ -906,8 +917,8 @@ function InboxView({
       ) : (
         <EmptyState
           icon={<Inbox size={22} />}
-          title="暂无符合条件的系统消息"
-          description={emptyText || "业务进度通知、账期提醒与公告发布后将在此展示。"}
+          title={importance === "all" ? "暂无符合条件的系统消息" : "本页没有标为“" + importance + "”的消息"}
+          description={importance === "all" ? emptyText || "业务进度通知、账期提醒与公告发布后将在此展示。" : "未标注重要度的消息可在本页全部中查看。"}
         />
       )}
     </div>
@@ -1234,8 +1245,8 @@ export function ShipperRouteBody({
     return <AddressDirectory key={JSON.stringify(request.params)}
       {...{ shortRouteId, request, items, emptyText, statusFilter, onNavigate, headerShortcuts, busy }} />;
   }
-  if (shortRouteId === "customer-communications-inbox") {
-    return <InboxView items={items} emptyText={emptyText} onNavigate={onNavigate} />;
+  if (shortRouteId === "customer-communications-inbox" || shortRouteId === INBOX_DATES_ROUTE) {
+    return <InboxView key={JSON.stringify([shortRouteId, request.params, request.search])} items={items} emptyText={emptyText} onNavigate={onNavigate} />;
   }
   if (shortRouteId === "customer-communications-support") {
     return (

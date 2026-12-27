@@ -6,6 +6,8 @@ import { aftercareGroup } from "./transport/aftercare-result";
 
 // 不同入口可处理同一原对象。只比较端口产生的定位，不解析定位授予任何业务权限。
 function originalGroup(value: ClientOperationReference) {
+  if (/^(?:multimodal[.])?customer-communications-subscriptions?$/.test(value.routeId)
+    && ["toggle-topic", "enable", "disable"].includes(value.actionId)) return "subscription";
   if (/^(?:multimodal\.)?customer-communications-support-(reply|close|reopen)$/u.test(value.routeId)
     && ["reply", "close", "reopen"].includes(value.actionId)) return "support";
   switch (value.actionId) {

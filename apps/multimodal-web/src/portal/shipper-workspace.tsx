@@ -184,7 +184,7 @@ const NAV_GROUPS: NavGroupSpec[] = [
         shortId: "customer-communications-inbox",
         label: "系统消息",
         icon: <Inbox size={16} />,
-        matchPrefixes: ["customer-communications-message", "inbox-", "message-announcement"],
+        matchPrefixes: ["customer-communications-message", "message-inbox-", "message-original-announcement"],
       },
       {
         shortId: "customer-communications-support",
@@ -1462,7 +1462,12 @@ export function MultimodalShipperWorkspace({
                     onNavigate={go}
                     onNavigateShort={goShort}
                     onExecuteAction={view.writable && !state.receiptError && !pendingTopic
-                      ? (actionId, values) => view.execute(actionId, values) : undefined}
+                      ? async (actionId, values) => {
+                        const live = view.getSnapshot();
+                        if (live.generation !== state.generation || live.page.status !== "ready" || live.page.data !== state.page.data
+                          || live.busy || live.receiptError || live.pending.some(ref => ref.actionId === actionId)) return;
+                        await view.execute(actionId, values);
+                      } : undefined}
                     headerShortcuts={headerShortcuts}
                     onOpenPublicSchedules={onOpenPublicSchedules}
                     onOpenPublicOpportunities={onOpenPublicOpportunities}

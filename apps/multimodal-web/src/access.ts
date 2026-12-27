@@ -18,7 +18,7 @@ import { financialAction } from "./finance/results";
 import { aftercareAction } from "./transport/aftercare-result";
 import { coordinationAction } from "./transport/project-coordination-result";
 import { createCustomerBusinessRoutes, type InvoiceClientFiles } from "./client-business";
-import { createCustomerCommunicationClientRoutes } from "@rental-os/multimodal-core/client-communications";
+import { websiteCommunicationRoutes } from "./messages/inbox-settings";
 import { suggestionRewardDestination } from "@rental-os/multimodal-core/client-benefits";
 import { createCustomerMessagesConsumer } from "./messages/customer";
 import { createMessagesPublishingAccess, createMessagesPublishingContribution } from "./messages";
@@ -30,7 +30,7 @@ import type { CustomerAttachmentServices } from "./attachments/runtime";
 
 export function createMultimodalClientAccess(http: OrdersClientRequest, session: ClientSessionPort, files?: InvoiceClientFiles,
   attachments?: CustomerAttachmentServices): ClientAccessPort {
-  const customerMessages = createCustomerMessagesConsumer(createCustomerCommunicationClientRoutes(http, { suggestionRewardDestination }), session),
+  const customerMessages = createCustomerMessagesConsumer(websiteCommunicationRoutes(http, { suggestionRewardDestination }), session),
     customerMessageRoutes = new Set(customerMessages.contribution.routes.map(route => route.id));
   const profileOptions = { verification: attachments?.verification };
   const profile = createCustomerProfileAccess(http, session, profileOptions);
