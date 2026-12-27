@@ -52,9 +52,37 @@ export interface AgentMandateWakeupLogItem {
 export type MandateLocator = {
   mandateId: string;
   revision: number;
+  round?: Pick<AgentMandateRoundOutcomeView, 'taskId' | 'runId'>;
   /** 仅在本次访问中使用。轮次和等待原因可以在控制修订不变时更新。 */
   notice?: { reason: NonNullable<ReturnType<typeof mandateNotice>>; status: AiDelegationMandateStatus; until: number };
 };
+
+const validId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(id);
+
+/** 任务、运行共同定位一轮，不能把委托号或可复用的批次派发键当成运行号。 */
+export function mandateRoundMatches(round: AgentMandateRoundOutcomeView | null, expected?: MandateLocator['round']) {
+  return !!round && validId(round.taskId) && validId(round.runId)
+    && (!expected || round.taskId === expected.taskId && round.runId === expected.runId)
+    && ['succeeded', 'partial', 'waiting_human', 'failed', 'unknown'].includes(round.roundStatus)
+    && (round.finishedAt === null || typeof round.finishedAt === 'string' && Number.isFinite(Date.parse(round.finishedAt)))
+    && typeof round.receiptSummary === 'string' && !!round.receiptSummary.trim();
+}
+
+/** 合并事件共享派发键，但每个事件及其唤醒编号都须唯一。 */
+export function validMandateWakeups(items: readonly AgentMandateWakeupLogItem[], hasMore?: boolean, anchors: readonly string[] = []) {
+  if (!Array.isArray(items) || hasMore !== undefined && typeof hasMore !== 'boolean' || hasMore && !items.length) return false;
+  const events = new Set(anchors), wakeups = new Set<string>();
+  for (const item of items) {
+    if (!item || !validId(item.eventKey) || !validId(item.wakeupId)
+      || item.dispatchKey !== undefined && !validId(item.dispatchKey)
+      || events.has(item.eventKey) || wakeups.has(item.wakeupId)
+      || typeof item.occurredAt !== 'string' || !Number.isFinite(Date.parse(item.occurredAt))
+      || typeof item.summary !== 'string' || !item.summary.trim()) return false;
+    events.add(item.eventKey);
+    wakeups.add(item.wakeupId);
+  }
+  return true;
+}
 
 export interface AgentContinuousMandateItem {
   /** Current authorized name, independent of the stored title and target revision. */

@@ -35,7 +35,7 @@ import type {
   MandateLocator
 } from './mandate-types';
 import { validateAiDelegationMandateDraft } from '@rental-os/platform-contracts';
-import { mandateNotice, mandateStatusBucket } from './mandate-types';
+import { mandateNotice, mandateRoundMatches, mandateStatusBucket, validMandateWakeups } from './mandate-types';
 import { AgentMandateDetailDrawer } from './AgentMandateDetailDrawer';
 import styles from './AgentContinuousMandates.module.css';
 
@@ -99,6 +99,11 @@ type Pending = NonNullable<AgentContinuousMandateItem['pendingUnknownOperation']
 type ListedMandate = AgentContinuousMandateItem & { controlBlocked?: boolean };
 type Page = { filter: StatusFilter; cursors: readonly string[]; originalId?: string };
 
+function locateMandate({ mandate, lastRound }: AgentContinuousMandateItem): MandateLocator {
+  return { mandateId: mandate.mandateId, revision: mandate.revision,
+    ...(lastRound && { round: { taskId: lastRound.taskId, runId: lastRound.runId } }) };
+}
+
 // 只持久化本人原操作的定位。刷新、跨页及重新登录后仍须经服务端读权核对。
 function storage() {
   try { return window.localStorage; } catch { return undefined; }
@@ -156,7 +161,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
   const [page, setPage] = useState<Page>(() => ({ filter: 'all', cursors: [], originalId: source.readMandate ? initial?.mandateId : undefined }));
   const { filter, cursors, originalId } = page;
   const openAfterRead = useRef<MandateLocator | undefined>(initial);
-  const reminderPage = useRef<Page | undefined>(undefined);
+  const returnPage = useRef<Page | undefined>(undefined);
   const [next, setNext] = useState<string | null>(null);
   const [items, setItems] = useState<readonly ListedMandate[]>([]);
   const [visibleUntil, setVisibleUntil] = useState(Infinity);
@@ -294,6 +299,11 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
             const ends = [mandate.expiresAt, item.coverage?.firstDeadline, item.budgetUsage.period?.end];
             for (const end of ends) if (end) until = Math.min(until, started + (Date.parse(end) - Date.now()));
           }
+          // 一笔回执或历史分页不完整时，仅撤下这份委托的对应读数，其他委托仍可核对。
+          const badRound = item.lastRound !== null && !mandateRoundMatches(item.lastRound);
+          const badHistory = !validMandateWakeups(item.recentWakeups, item.hasMoreWakeups);
+          if (badRound || badHistory) item = { ...item, waitState: 'unknown_reconcile_required', canResume: false,
+            ...(badRound && { lastRound: null }) };
           // A damaged local reference blocks only this mandate's controls. The
           // server still owns the read permission and the original receipts.
           const local = controlReference(keyFor(mandate.mandateId));
@@ -317,6 +327,9 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
           const expected = target.notice;
           if (target.revision !== rows[0].mandate.revision) {
             setNotice(label('委托版本已变化，请核对当前状态。', 'The mandate changed. Review the current status.'));
+          } else if (target.round && !mandateRoundMatches(rows[0].lastRound, target.round)) {
+            setNotice(label('上轮运行已变化或暂时无法核实，请在唤醒记录中按原事件核对。',
+              'The previous run changed or could not be verified. Check the original event in wakeup history.'));
           } else if (expected && (performance.now() >= expected.until || expected.status !== rows[0].mandate.status
             || expected.reason !== mandateNotice(rows[0]))) {
             setNotice(label('原提醒已过期或状态已变化，请查看当前委托。', 'The alert expired or changed. Review the current mandate.'));
@@ -469,13 +482,12 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
       if (!item) return onOpenUpdates ? onOpenUpdates() : onViewAll?.();
       const reason = mandateNotice(item);
       if (!source.readMandate || !reason || !live.current.includes(item) || performance.now() >= visibleUntil) return;
-      const { mandateId, revision, status } = item.mandate;
-      const target: MandateLocator = { mandateId, revision, notice: { reason, status, until: visibleUntil } };
+      const target: MandateLocator = { ...locateMandate(item), notice: { reason, status: item.mandate.status, until: visibleUntil } };
       if (onOpenUpdates) return onOpenUpdates(target);
-      reminderPage.current = page;
+      returnPage.current = page;
       openAfterRead.current = target;
       setNotice(null);
-      setPage({ filter: 'all', cursors: [], originalId: mandateId });
+      setPage({ filter: 'all', cursors: [], originalId: target.mandateId });
     };
     const showAll = <Button onClick={() => open()}>{label('查看委托动态', 'View mandate updates')}</Button>;
     if (error || !hostReady) return <Alert type="warning" title={label('暂时无法核对持续委托', 'Mandates could not be verified')} action={showAll} />;
@@ -552,7 +564,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
             if (onClearTarget) return onClearTarget();
             openAfterRead.current = undefined;
             setNotice(null);
-            setPage(reminderPage.current ?? { filter: 'all', cursors: [] });
+            setPage(returnPage.current ?? { filter: 'all', cursors: [] });
+            returnPage.current = undefined;
           }}>
             {onViewAll ? label('返回委托提醒', 'Back to alerts') : label('返回全部委托', 'All mandates')}
           </Button> : <Segmented
@@ -782,6 +795,20 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
           }} />}
         readWakeup={source.readWakeup}
         listWakeups={source.listWakeups}
+        onRecheckLast={source.readMandate && selectedItem?.lastRound ? () => {
+          if (!current() || !live.current.includes(selectedItem) || performance.now() >= visibleUntil || flight.current) return;
+          if (!originalId) returnPage.current = page;
+          openAfterRead.current = locateMandate(selectedItem);
+          setNotice(null);
+          setPage({ filter: 'all', cursors: [], originalId: selectedItem.mandate.mandateId });
+        } : undefined}
+        onReadLost={() => {
+          if (!selectedItem || !live.current.includes(selectedItem) || !current() || flight.current) return;
+          if (!originalId && source.readMandate) returnPage.current = page;
+          setSelectedId(null);
+          setNotice(label('暂时无法核实原记录或读取权限，请核对当前委托。', 'The record or access could not be verified. Check the current mandate.'));
+          showOriginal(selectedItem.mandate.mandateId);
+        }}
         sessionSignal={sessionSignal}
         current={() => !!selectedItem && current() && live.current.includes(selectedItem) && performance.now() < visibleUntil}
         item={selectedItem}
