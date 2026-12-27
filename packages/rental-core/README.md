@@ -33,6 +33,8 @@
 
 该工厂可显式注入原租户 `tenantPrincipals`，供返回的只读 `memberObject` 核普通成员当前会话；缺失时拒绝读取，不使用工厂的自动化管理 `principals` 替代。`RENTAL_MEMBER_ORDER_PROJECTION_V1` 提供状态、完成时间、原起止时间、实际租赁起点、当前生效结束时间和承运归还时点，沿原空间成员、订单权限、地点/dataScope读取，空值原样保留，不推导费用或续租资格。成员当前引用使用订单 `updatedAt`，原完成事件仍使用 `completedAt`。CRM续租消费者只读取显式映射中的订单，每次送模或交接前重核双方读权与原来源摘要；该服务接点本身不授予后台执行权。
 
+同一出口的 `rentalMemberOrderReturn` 从已核权的 V1 投影读取当前约定归还时间，沿用生效续租时间和承运签收后的归还规则。草稿、已进入还租检查或结算、已完成、已取消和爽约的订单不计入待归还提醒。状态或时间依据缺失时返回待核对。
+
 该实例的 `services` 提供 `CoreServiceIdentityAuthority`、有限 `ServiceHttpOperation[]` 与出站 `WebhookConnector`，消费固定 Zelo `59c911cc9ec7adcfd8c06cb673cb3361b116c672` 后的正式合同。仅登记 `rental / order.settled / v1`，范围必须显式选订单，字段仅 `orderId/completedAt`；管理者与负责人均须当前受权，实际读取重核原经营空间、地点、数据范围、Core及原成功收据。`POST /api/integrations/services/rental/order.settled/v1` 的同源输入见 `RentalServiceCompletionReadSchema`（eventId、objectId、fields、purpose）。服务主体不转换为人类或自动化委托，原报价/资金入口明确拒绝它。`rental.completion@1` 只提供出站事实，不接收入站租赁写操作；凭据、期限、占用、签名、派发与原运输结果仍归宿主唯一服务身份/Webhook运行器。默认宿主未选装这些模块，不因返回参加者就开放路由或外发。
 
 Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离业务数据，通过正式品类能力体系天然支持 **摄影器材、露营装备、车辆载具、工程设备** 等多品类租赁场景，并支持**无 AI 常规模式**与**选装受控 AI Native / MCP 模式**两种装配形态：

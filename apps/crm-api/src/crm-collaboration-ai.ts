@@ -47,6 +47,7 @@ export const prepareCrmAiHost: PrepareCrmHost = (lock, handoff) => prepareCrmHos
         agent.CRM_FOLLOWUP_CREATE, agent.CRM_FOLLOWUP_RECEIPT, agent.CRM_RENEWAL_READ),
       watch: watchConfiguration && typeof source.memberReader === "function" ? {
         enabled: process.env.CRM_RENEWAL_WATCH_ENABLED === "1",
+        orderReturn: rental.rentalMemberOrderReturn,
         lock: (tx, actor) => lockDelegatedOperatorRead(tx, context.users, actor),
         configuration: (tx, lease) => watchConfiguration(tx, agent.CRM_RENEWAL_PRESET, agent.CRM_RENEWAL_READ, lease),
         mapping(principals) {

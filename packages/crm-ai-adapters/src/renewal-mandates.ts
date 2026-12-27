@@ -138,7 +138,7 @@ async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDeleg
   const head = recovered && (!dispatched || recovered.createdAt > dispatched.createdAt
     || recovered.createdAt.getTime() === dispatched.createdAt.getTime() && recovered.id > dispatched.id) ? recovered : dispatched;
   const latest = head && readDelegationWakeupRecord(head, mandate.tenantId, mandate.mandateId);
-  const lastRound = head && latest ? (await watchReceipt(tx, mandate, latest.eventKey, observation, head))?.round ?? null : null;
+  const lastRound = head && latest ? (await watchReceipt(tx, mandate, latest.eventKey, observation, head, host?.orderReturn))?.round ?? null : null;
   const pending = usage.pendingUnknown || coverage === null || rows.length !== recentWakeups.length
     || recentWakeups.some(item => item.disposition === 'reconcile_required') || !!head && !lastRound;
   const effectivePeriodCalls = policy ? watchCallLimit(policy, mandate) : 0;
@@ -218,7 +218,7 @@ export function createRenewalMandates(input: {
   const { db, clock, crm, watch } = input;
   const members = createCrmAgentGoalAuthority(crm);
   const reader = watch?.mapping(crm.principals);
-  const enabled = watch?.enabled === true;
+  const enabled = watch?.enabled === true && typeof watch.orderReturn === 'function';
 
   // 读取原委托只要求原读权。另核对新巡检的业务准入、岗位和权益，失败时仍交付获权的原记录。
   async function watchAccess(tx: Tx, principal: Principal, signed: Awaited<ReturnType<typeof crm.principals.lock>>): Promise<WatchAccess> {
@@ -529,7 +529,7 @@ export function createRenewalMandates(input: {
         const unknown = { status: 'unknown' as const, retryable: false as const };
         if (!access.allowed || !watchable(access.mandate)) return unknown;
         const observation = await readableObservation(tx, principal, access.mandate, reader);
-        const receipt = await watchReceipt(tx, access.mandate, eventKey, observation);
+        const receipt = await watchReceipt(tx, access.mandate, eventKey, observation, undefined, watch?.orderReturn);
         await lease.revalidate();
         if (!receipt) return unknown;
         return { status: 'observed' as const, mandateId, eventKey, ...receipt };

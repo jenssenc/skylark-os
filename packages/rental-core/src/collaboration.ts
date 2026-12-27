@@ -20,6 +20,7 @@ import { RENTAL_DATA_READABLE } from "./data";
 import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { memberProjectionKey } from "./application-member-authority";
+import { rentalOrderDueAt } from "./carrier-shipment";
 import type { RentalReceiptCommitted } from "./postgres-idempotency";
 import { createRentalCompletionServices, lockRentalServiceMember } from "./collaboration-services";
 export { RentalServiceCompletionReadSchema } from "./collaboration-services";
@@ -38,6 +39,26 @@ const allowed = (user: SystemUserRow, permission: string) => user.permissions.in
 export const RENTAL_MEMBER_ORDER_PROJECTION_V1 = Object.freeze({ coreId: RENTAL_CORE_ID,
   implementationVersion: RENTAL_CORE_VERSION, objectType: "order", containerType: RENTAL_WORKSPACE_CONTAINER_TYPE,
   fields: Object.freeze(["status", "completedAt", "startAt", "actualRentalStartAt", "endAt", "effectiveEndAt", "carrierRentalDueAt"]) });
+
+/** 仅消费已获权的成员投影。已结束履约与时间依据不足分别处理，归还时间沿原订单规则。 */
+export function rentalMemberOrderReturn(fields: Readonly<Record<string, unknown>>) {
+  const { status, completedAt, startAt, endAt, effectiveEndAt, actualRentalStartAt, carrierRentalDueAt } = fields;
+  const unknown = { state: "unverified" } as const;
+  if (typeof status !== "string") return unknown;
+  if (["return_inspection", "settling", "completed", "cancelled", "no_show", "draft"].includes(status))
+    return { state: "not_pending" } as const;
+  const valid = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
+  if (!["reserved", "pickup_overdue", "ready_for_pickup", "renting"].includes(status) || completedAt !== null
+    || !valid(startAt) || !valid(endAt) || effectiveEndAt !== null && !valid(effectiveEndAt)
+    || actualRentalStartAt !== null && !valid(actualRentalStartAt) || carrierRentalDueAt !== null && !valid(carrierRentalDueAt)) return unknown;
+  // V1 的实际起租和承运归还字段只由承运签收产生，未签收时与普通预约均使用当前约定结束时间。
+  const carrier = actualRentalStartAt !== null || carrierRentalDueAt !== null;
+  if (Date.parse(effectiveEndAt ?? endAt) <= Date.parse(startAt)) return unknown;
+  const at = carrier ? rentalOrderDueAt({ fulfillmentMode: "carrier_shipping", startAt, endAt,
+    effectiveEndAt, actualRentalStartAt, carrierRentalDueAt }) : effectiveEndAt ?? endAt;
+  return { state: "pending", at } as const;
+}
+
 export interface RentalCompletionSource {
   reference: CoreObjectReference; eventId: string; receipt: { type: string; id: string }; occurredAt: string; factsHash: string;
 }

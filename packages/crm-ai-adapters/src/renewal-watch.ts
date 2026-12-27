@@ -22,6 +22,8 @@ type Observation = Awaited<ReturnType<Reader['readOn']>>;
 type Event = Pick<Prisma.AutomationEventGetPayload<{}>, 'id' | 'tenantId' | 'envelope' | 'occurredAt' | 'receiptReference'>;
 export type RenewalWatchHost = {
   enabled: boolean;
+  orderReturn(fields: Observation['sources'][number]['source']['fields']):
+    { state: 'pending'; at: string } | { state: 'not_pending' | 'unverified' };
   lock(tx: Tx, principal: Actor): Promise<PlatformPrincipalLease>;
   configuration(tx: Tx, lease?: PlatformPrincipalLease): Promise<{ templateVersion: string; templateDigest: string; configurationRevision: number }>;
   mapping(principals: Pick<PlatformPrincipalAuthority<Tx>, 'lock'>): Reader;
@@ -380,7 +382,8 @@ export async function readWatchCoverage(tx: Tx, m: Mandate, now: Date, observati
   return coverage;
 }
 
-function summary(observation: Observation, at: Date) {
+/** 旧巡检按最初约定的结束时间统计。回查时复算原摘要，保留当时的统计口径。 */
+function originalSummary(observation: Observation, at: Date) {
   const until = at.getTime() + 7 * day;
   const due = observation.sources.filter(({ source }) => {
     const end = source.fields.endAt;
@@ -390,18 +393,44 @@ function summary(observation: Observation, at: Date) {
     partial: observation.mappingCoverage === 'partial' };
 }
 
-export async function watchReceipt(tx: Tx, m: Mandate, eventKey: string, observation?: Observation, known?: WatchRow) {
+export function watchSummary(observation: Observation, at: Date, orderReturn: RenewalWatchHost['orderReturn']) {
+  const start = at.getTime(), until = start + 7 * day;
+  let due = 0, unverified = 0;
+  for (const { source } of observation.sources) {
+    const result = orderReturn(source.fields);
+    if (result.state === 'not_pending') continue;
+    const time = result.state === 'pending' ? Date.parse(result.at) : NaN;
+    if (!Number.isFinite(time)) unverified++;
+    else if (time >= start && time < until) due++;
+  }
+  return { basis: 'current_return_v2', observationHash: observation.hash, count: observation.sources.length,
+    due, unverified, partial: observation.mappingCoverage === 'partial' };
+}
+
+export async function watchReceipt(tx: Tx, m: Mandate, eventKey: string, observation?: Observation, known?: WatchRow,
+  orderReturn?: RenewalWatchHost['orderReturn']) {
   const rows = known ? [known] : await watchRows(tx, m, [eventKey]);
   if (rows.length !== 1) return null;
   const [{ record, round }] = await originalRounds(tx, m, rows);
   if (!round || record.eventKey !== eventKey) return null;
   const { task, proof } = round;
-  const result = observation && summary(observation, task.createdAt);
-  const verified = result && hash(result) === proof.resultHash;
-  const receiptSummary = verified ? '核对 ' + result.count + ' 条已关联订单，检查时起 7 天内约定到期的有 '
-    + result.due + ' 条' + (result.partial ? '（仅部分可见）' : '') : '原核对已结束，当前客户或关联订单依据需重新核实';
+  const current = observation && orderReturn && watchSummary(observation, task.createdAt, orderReturn);
   // 消息中心只消费类别。原依据已变化时不再传递上轮是否有临期订单。
-  const review = !verified ? 'sources_changed' as const : result.due > 0 ? 'result' as const : undefined;
+  let receiptSummary = '原核对已结束，当前客户或关联订单依据需重新核实';
+  let review: 'result' | 'sources_changed' | undefined = 'sources_changed';
+  if (current && hash(current) === proof.resultHash) {
+    receiptSummary = '核对 ' + current.count + ' 条已关联订单，检查时起 7 天内待归还的有 ' + current.due + ' 条'
+      + (current.unverified ? '，另有 ' + current.unverified + ' 条归还时间待核对' : '')
+      + (current.partial ? '（仅部分可见）' : '');
+    if (!current.unverified) review = current.due ? 'result' : undefined;
+  } else if (observation) {
+    const legacy = originalSummary(observation, task.createdAt);
+    if (hash(legacy) === proof.resultHash) {
+      receiptSummary = '核对 ' + legacy.count + ' 条已关联订单，检查时起 7 天内按最初约定到期的有 ' + legacy.due
+        + ' 条（旧版统计，请核对当前归还时间）' + (legacy.partial ? '（仅部分可见）' : '');
+      if (current && !current.unverified && current.due === legacy.due) review = current.due ? 'result' : undefined;
+    }
+  }
   return { wakeupId: record.wakeupId, dispatchKey: record.dispatchKey,
     round: { taskId: task.id, runId: proof.runId, finishedAt: proof.finishedAt, roundStatus: 'succeeded' as const,
       receiptSummary, ...(review && { review }) } };
@@ -503,7 +532,7 @@ export function createRenewalWatch(input: {
               // 两张原表均以 PostgreSQL 的事务开始时间入账。锁等待跨期时回滚，留待下次按原事件核对。
               if (periodStart(mandate.budget.periodWindow, task.createdAt).getTime()
                 !== periodStart(mandate.budget.periodWindow, now).getTime()) throw denied();
-              return { resultHash: hash(summary(current, task.createdAt)) };
+              return { resultHash: hash(watchSummary(current, task.createdAt, host.orderReturn)) };
             }
           });
           await verify(mandate);
@@ -512,7 +541,7 @@ export function createRenewalWatch(input: {
       } });
       const [outcome] = await bridge.handleTrigger(first, related);
       if (outcome?.disposition === 'dispatched') {
-        const receipt = await watchReceipt(tx, mandate, first.eventKey, original);
+        const receipt = await watchReceipt(tx, mandate, first.eventKey, original, undefined, host.orderReturn);
         const finished = clock();
         if (!receipt || receipt.dispatchKey !== outcome.dispatchKey || receipt.wakeupId !== outcome.wakeupId
           || receipt.round.taskId !== outcome.taskId || receipt.round.runId !== outcome.runId
