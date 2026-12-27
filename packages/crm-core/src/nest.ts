@@ -82,6 +82,8 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
     verification(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalVerification.response>>;
     control(request: IncomingMessage, principal: CorePrincipal, taskId: string,
       command: z.infer<typeof CRM_HTTP.renewalControl.body>): Promise<z.infer<typeof CRM_HTTP.renewalControl.response>>;
+    manualDraft(request: IncomingMessage, principal: CorePrincipal, taskId: string,
+      query: z.infer<typeof CRM_HTTP.renewalManualDraft.body>): Promise<z.infer<typeof CRM_HTTP.renewalManualDraft.response>>;
     manual(request: IncomingMessage, principal: CorePrincipal, taskId: string,
       input: z.infer<typeof CRM_HTTP.renewalManual.body>): Promise<z.infer<typeof CRM_HTTP.renewalManual.response>>;
     basis(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalBasis.response>>;
@@ -386,6 +388,18 @@ export class CrmController {
       const result = route.response.safeParse(await this.renewalRuntime().control(request, who, taskId, command));
       if (!result.success || result.data.taskId !== taskId || result.data.revision !== command.expectedControlRevision + 1)
         throw new ServiceUnavailableException("请核对原任务控制状态");
+      return result.data;
+    });
+  }
+  @Post(CRM_HTTP.renewalManualDraft.path) @HttpCode(200)
+  renewalManualDraft(@Req() request: IncomingMessage, @Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(async who => {
+      const route = CRM_HTTP.renewalManualDraft, { taskId } = route.params.parse(params), input = route.body.parse(body);
+      const result = route.response.safeParse(await this.renewalRuntime().manualDraft(request, who, taskId, input));
+      if (!result.success || result.data.taskId !== taskId || result.data.customerId !== input.customerId
+        || result.data.reviewedHash !== input.reviewedHash || result.data.operationId !== input.operationId
+        || result.data.expectedRevision !== input.expectedRevision || result.data.expectedControlRevision !== input.expectedControlRevision
+        || result.data.checkedAt >= result.data.visibleUntil) throw new ServiceUnavailableException("请重新核对接管草稿");
       return result.data;
     });
   }

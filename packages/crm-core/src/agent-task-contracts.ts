@@ -174,9 +174,6 @@ const controlVersion = z.object({ expectedRevision: CrmRevisionSchema,
 export const CrmRenewalControlSchema = controlVersion.extend({ action: z.enum(["pause", "human_takeover", "resume"]) });
 export const CrmRenewalControlReceiptSchema = z.object({ taskId: CrmIdSchema, revision: CrmRevisionSchema,
   state: z.enum(["active", "paused", "taken_over_by_human"]) }).strict();
-export const CrmRenewalManualSchema = controlVersion.extend({ customerId: CrmIdSchema, reviewedHash: payloadHash,
-  command: CreateCrmCustomerTaskSchema });
-export const CrmRenewalManualReceiptSchema = CrmCustomerTaskReceiptSchema.extend({ action: z.literal("created") });
 export const CrmRenewalAssignmentReceiptSchema = z.object({ operationId: CrmIdSchema, taskId: CrmIdSchema,
   mode: CrmRenewalAssignmentSchema.shape.mode, expiresAt: timestamp }).strict();
 export const CrmRenewalAssignmentLookupSchema = z.discriminatedUnion("state", [
@@ -188,7 +185,17 @@ const taskVersion = z.object({ expectedRevision: CrmRevisionSchema, taskRevision
 const followup = CreateCrmCustomerTaskSchema.omit({ operationId: true });
 export const CrmRenewalDraftVersionSchema = z.object({ revision: CrmRevisionSchema.max(2147483647), fingerprint: payloadHash }).strict();
 // 个人修订仅保存在原成果草稿。CRM 写入合同仍只接受标题、截止与提醒。
-const draftFields = followup.partial({ dueAt: true }).extend({ planText: CrmRenewalPreparationSchema.shape.goal.optional() });
+const scheduleFields = followup.partial({ dueAt: true });
+const draftFields = scheduleFields.extend({ planText: CrmRenewalPreparationSchema.shape.goal.optional() });
+const takeover = controlVersion.extend({ customerId: CrmIdSchema, reviewedHash: payloadHash });
+// 接管只交接 CRM 可编辑字段。保存绑定原版本，手工改过的内容仍由待办服务核验。
+export const CrmRenewalManualDraftQuerySchema = takeover.extend({ operationId: CrmIdSchema });
+export const CrmRenewalManualDraftSchema = CrmRenewalManualDraftQuerySchema.extend({
+  taskId: CrmIdSchema, checkedAt: timestamp, visibleUntil: timestamp,
+  saved: CrmRenewalDraftVersionSchema.extend({ fields: scheduleFields }).nullable(),
+});
+export const CrmRenewalManualSchema = takeover.extend({ command: CreateCrmCustomerTaskSchema, draft: CrmRenewalDraftVersionSchema.optional() });
+export const CrmRenewalManualReceiptSchema = CrmCustomerTaskReceiptSchema.extend({ action: z.literal("created") });
 export const CrmRenewalFollowupDraftSchema = CrmRenewalDraftVersionSchema.extend({ fields: draftFields, savedAt: timestamp });
 export type CrmRenewalFollowupDraft = z.infer<typeof CrmRenewalFollowupDraftSchema>;
 const drafts = z.array(CrmRenewalFollowupDraftSchema).max(2);

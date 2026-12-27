@@ -16,7 +16,7 @@ import { bindAiBodyStorageTransaction, createAiBodyStorageDatabase } from '@rent
 import { authorizePublicKnowledgeReadOn, createPublicAiKnowledgeSourceReader, KnowledgeError } from '@rental-os/ai-native-server/knowledge-persistence';
 import { createAiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
 import { createPrismaGuiFenceStore } from '@rental-os/ai-native-server/runtime/gui-takeover-fence';
-import { createPublicAiCollaborationPersistence, observeAiCollaborationSessionOn } from '@rental-os/ai-native-server/collaboration-persistence';
+import { AiCollaborationCommitUnknown, createPublicAiCollaborationPersistence, observeAiCollaborationSessionOn } from '@rental-os/ai-native-server/collaboration-persistence';
 import { collaborationQueueDeadline } from '@rental-os/ai-native-server/collaboration-policy';
 import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
 import { CRM_RENEWAL_SCENE as scene, CRM_RENEWAL_PROPOSAL_TARGET, CrmError,
@@ -29,7 +29,7 @@ import { CRM_RENEWAL_AI_TOOL as tool, CRM_RENEWAL_AI_ACTION_ID, renewalActionId,
 import { createCrmRenewalInputParticipant, renewalFollowupSourcesHash } from './renewal-inputs';
 import { createCrmRenewalFollowup, readFrozenRenewalProposalOn } from './renewal-followup';
 import { readRenewalDraftChangesOn, readRenewalDraftsOn, verifyRenewalDraft } from './renewal-drafts';
-import { createRenewalAssignments, renewalInputRef, type RenewalSubscriptions } from './renewal-assignment';
+import { createRenewalAssignments, isRenewalPreflightConflict, renewalInputRef, type RenewalSubscriptions } from './renewal-assignment';
 import { advanceRenewal, childReference } from './renewal-progress';
 import { checkRenewalPlan, renewalGoalEvidence } from './renewal-goal';
 import { readRenewalStagesOn } from './renewal-stages';
@@ -287,6 +287,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
     work: (bound: Bound) => Promise<T>, permission?: Permission) {
     if (principal.audience !== 'operator') throw denied();
     let bound: Bound | undefined;
+    let manualCommitted = false;
     try {
       bound = await taskAuthority(permission).bind(request);
       const member = async () => {
@@ -299,10 +300,13 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       };
       await member();
       const result = await work(bound);
+      manualCommitted = permission?.kind === 'manual';
       await member();
       bound.assertCurrent();
       return result;
     } catch (error) {
+      // 此时待办已提交。交付前失权只能让客户端保留原操作号，不能按写前拒绝清掉定位。
+      if (manualCommitted) throw new AiCollaborationCommitUnknown();
       if (error instanceof AiTaskRepositoryError) {
         if (error.code === 'AI_ACCESS_DENIED') throw denied();
         if (error.code === 'AI_INVALID_INPUT' || error.code === 'AI_REVISION_CONFLICT') throw conflict();
@@ -408,6 +412,21 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
     };
     const readChanges = () => withDraftAccess(native => readRenewalDraftChangesOn(native, draftBasis));
     return { basis, result, readDrafts, readChanges, validity };
+  }
+  async function takeoverOn(tx: Tx, bound: Bound, principal: Principal, taskId: string,
+    query: Parameters<Reader['manualDraft']>[3], readSaved: boolean) {
+    const checked = await assignments.originalOn(tx, bound, taskId, 'current');
+    const { basis, root } = checked;
+    if (root.revision !== query.expectedRevision || basis.orders.customerId !== query.customerId
+      || basis.limits.reviewedHash !== query.reviewedHash || basis.operationId !== query.operationId) throw conflict();
+    const customerRevision = basis.orders.revision;
+    if (!readSaved) return { customerRevision, saved: null, visibleUntil: basis.visibleUntil };
+    const { readDrafts, validity } = await analysisOn(tx, bound, principal, taskId, checked);
+    const { drafts: [latest] } = await readDrafts();
+    const { visibleUntil } = await validity();
+    if (!latest) return { customerRevision, saved: null, visibleUntil };
+    const { title, dueAt, remindAt } = latest.fields;
+    return { customerRevision, saved: { revision: latest.revision, fingerprint: latest.fingerprint, fields: { title, dueAt, remindAt } }, visibleUntil };
   }
   const mandates = createRenewalMandates({ db, clock, crm, transactions, watch: input.watch, assertDataAvailable: input.assertDataAvailable,
     entitlementOn: assignments.entitlementOn, withMember });
@@ -641,23 +660,47 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         return { taskId, revision: result.controlRevision, state: result.controlState };
       }, { kind: 'control', taskId });
     },
+    manualDraft(request, principal, taskId, query) {
+      return withMember(request, principal, bound => db.$transaction(async tx => {
+        const task = await recordReader(bound, principal, taskId)(tx);
+        if (!canPrepareCrmRenewalTakeover(task) || task.control.revision !== query.expectedControlRevision
+          || task.collaborationRevision !== query.expectedRevision) throw conflict();
+        const snapshot = await takeoverOn(tx, bound, principal, taskId, query, !!task.hasAnalysis);
+        await tasks.verifyAssignmentOn(tx, principal, query.customerId);
+        const checkedAt = clock().toISOString();
+        const visibleUntil = [task.visibleUntil, task.expiresAt, snapshot.visibleUntil].sort()[0];
+        if (visibleUntil <= checkedAt) throw denied();
+        return { ...query, taskId, checkedAt, visibleUntil, saved: snapshot.saved };
+      }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 }));
+    },
     manual(request, principal, taskId, submitted) {
       return withMember(request, principal, async bound => {
-        const { customerId, command, reviewedHash, ...revision } = submitted;
+        const { customerId, command, reviewedHash, draft, ...revision } = submitted;
         const { collaboration } = coordinator(bound, principal, taskId);
         return collaboration.commitManual({ collaborationId: taskId, ...revision }, async (tx, root) => {
-          const basis = await assignments.basisOn(tx, bound, taskId, 'current');
-          if (basis.orders.customerId !== customerId || basis.limits.reviewedHash !== reviewedHash
-            || basis.operationId !== command.operationId) throw conflict();
-          const effect = await readEffect(tx, principal, taskId, root.scopeId, tasks, clock());
-          if (effect.business.state !== 'unconfirmed' || effect.approval?.state === 'approved') throw conflict();
+          const { operationId } = command;
+          let snapshot: Awaited<ReturnType<typeof takeoverOn>>;
+          try {
+            snapshot = await takeoverOn(tx, bound, principal, taskId,
+              { ...revision, customerId, reviewedHash, operationId }, !!draft);
+            const { saved } = snapshot;
+            if (draft && (!saved || draft.revision !== saved.revision || draft.fingerprint !== saved.fingerprint)) throw conflict();
+            const effect = await readEffect(tx, principal, taskId, root.scopeId, tasks, clock());
+            if (effect.business.state !== 'unconfirmed' || effect.approval?.state === 'approved') throw conflict();
+            await tasks.verifyCreationOn(tx, principal, customerId, command);
+            if (snapshot.visibleUntil <= clock().toISOString()) throw denied();
+          } catch (error) {
+            if (isRenewalPreflightConflict(error)) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+            if (error instanceof CrmError && (error.code === 'denied' || error.code === 'not_found'))
+              throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+            throw error;
+          }
           // 只有持有服务端接管修订的人，才能沿原动作键走人工表单。旧审批不参与这笔保存。
-          await tasks.verifyCreationOn(tx, principal, customerId, command);
           const receipt = await tasks.createManualOn(tx, principal, customerId, command);
-          if (receipt.action !== 'created' || receipt.revision !== 1 || receipt.operationId !== basis.operationId
+          if (receipt.action !== 'created' || receipt.revision !== 1 || receipt.operationId !== operationId
             || receipt.customerId !== customerId) throw conflict();
           return { result: { ...receipt, action: 'created' as const }, object: { coreId: 'crm', resourceType: 'customer-followup',
-            resourceId: customerId, revision: basis.orders.revision, stateHash: hash(receipt),
+            resourceId: customerId, revision: snapshot.customerRevision, stateHash: hash(receipt),
             updatedAt: clock().toISOString(), updatedBySubjectId: principal.subjectId } };
         });
       }, { kind: 'manual', taskId });
