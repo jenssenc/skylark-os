@@ -1,5 +1,7 @@
 # AI Native 服务端
 
+请成套构建本包和同版本公共 AI 服务。[租户配置仓储](src/runtime/tenant-model-profile.repository.ts)沿用 Rental 空间和原事务，校验与错误类从公共 `model-configuration` 引用。原生协议、流式解析和工具结果编码由公共 `model-adapters` 提供。业务工具解析和流式输入计数仍按本宿主规则办理。任务转换与检查点共用公共校验，断线只停止等待，恢复时须核对原操作。
+
 请求绑定、平台管理事务、租户配置事务与会话原结果关联已沿公共包的 `request-binding`、`platform-transactions`、`tenant-configuration-transactions` 和 `runtime/original-result-reads` 单源提供。原路径保持兼容。任务恢复的主体类型仍由[原读取器](src/runtime/task-owner-access.ts)裁定，不能从通用服务支持的调用方推断本宿主也已开放。
 
 本包维护既有 Rental 请求、历史订单与原收据的兼容性，后续只修缺陷。新增通用能力沿[公共 AI 服务](../ai-native-server/README.md)演进。切换执行路径前须核对同一主体、业务范围、批准、预算和原操作的恢复结果。一次动作只允许一个执行者，结果未知时沿原键核对。

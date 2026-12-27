@@ -11,7 +11,9 @@ import { createAiTaskRunnerRepositoryPorts, type AiTaskRunnerRepositoryAdapters 
 import type { AiTaskRepositoryAuthority } from './task-persistence';
 
 /** Use the same normalized scope as Step registration when preparing a proposal. */
-export { aiPersistenceScopeColumns } from './runtime/persistence-scope';
+export { aiPersistenceScopeColumns, aiPersistenceEventCursor, type AiPersistenceScopeColumns }
+  from './runtime/persistence-scope';
+export { isPublicAiStepState } from './runtime/task-step-state-validation';
 export { aiStepActionId, AiStepOriginalRegistrationUnavailableError, AiStepRegistrationCommitUnknownError,
   type AiStepRegistrationCommand, type AiStepRegistrationAuthority, type AiStepOriginalRegistrationGrant,
   type AiStepReplayCommand, type AiStepReplayAuthority } from './runtime/task-step-registration.repository';

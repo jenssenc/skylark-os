@@ -3,6 +3,8 @@
   "include": [],
   "files": [
     "src/host.tsx",
+    "src/settings-core.ts",
+    "src/settings-forms.ts",
     "src/public-platform-application.tsx",
     "src/public-tenant-application.tsx",
     "src/public-work-center.tsx",

@@ -4,7 +4,7 @@
 
 ## 接入边界
 
-- 平台模型设置、预算设置与额度请求复用[公共后台请求工厂](../ai-native-admin/src/platform-model-settings)。宿主继续提供原会话、权限、取消信号和 Rental 的 React Context，写入失应答按原操作核实。
+- 原设置入口经 `@rental-os/ai-native-admin` 的 [settings-core](../ai-native-admin/src/settings-core.ts) 复用请求、草稿和预算会话，经 [settings-forms](../ai-native-admin/src/settings-forms.ts) 复用模型编辑、费率审核与额度核对。Rental 继续提供自己的 React Context、权限、取消信号和经营空间存储键，写入失应答按原操作核实。
 - `@rental-os/rental-legacy-ai-admin/workbench` 对应 [工作台出口](src/workbench.ts)，复用原任务列表、详情、表单、知识来源、记忆、取消和动态展示。
 - `@rental-os/rental-legacy-ai-admin/host` 对应 [宿主端口](src/host.tsx)，使用既有 `AdminRuntime`、当前主体和明确任务/模型控制端口；不创建会话、查询缓存、模型或第二条业务执行链。
 - `@rental-os/rental-legacy-ai-admin/source/api/aiTaskCenter`、`/source/api/aiModelControl`、`/source/api/aiRequestTiming` 分别对应同名 `src/api/*.ts`，原 API 兼容入口消费同一实现。

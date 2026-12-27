@@ -9,6 +9,8 @@
     "./host": "./src/host.tsx",
     "./work-center": "./src/public-work-center.tsx",
     "./model-change": "./src/tenant-model-settings/model-change.ts",
+    "./settings-core": "./src/settings-core.ts",
+    "./settings-forms": "./src/settings-forms.ts",
     "./platform-model-settings/public-application": "./src/public-platform-application.tsx",
     "./tenant-model-settings/public-application": "./src/public-tenant-application.tsx",
     "./source/platform-model-settings/platformAiSettings": "./src/platform-model-settings/platformAiSettings.ts",
@@ -18,6 +20,7 @@
   "files": [
     "README.md", "LICENSE",
     "src/host.tsx", "src/public-platform-application.tsx",
+    "src/settings-core.ts", "src/settings-forms.ts",
     "src/public-work-center.tsx", "src/work-center/client.ts", "src/work-center/session.ts", "src/work-center/WorkCenter.module.css",
     "src/public-tenant-application.tsx", "src/tenant-model-settings/TenantSettingsEditor.tsx",
     "src/tenant-model-settings/AiServiceSettingsCard.tsx", "src/tenant-model-settings/ai-service-settings-model.ts",

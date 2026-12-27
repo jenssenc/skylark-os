@@ -3,6 +3,10 @@
 import { getRequestIdentity } from '@rental-os/platform-server/request-identity';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 
+/** Client disconnection ends the wait without deciding the outcome of the original action. */
+export { AiRequestWaitError, withRequestAbort, type AiRequestAbortSource, type AiResponseAbortSource,
+  type AiRequestWaitOptions } from './runtime/scenes/request-abort';
+
 export function captureAiRequestBinding(denied: () => Error) {
   const identity = getRequestIdentity();
   if (!identity) throw denied();

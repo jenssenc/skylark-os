@@ -19,7 +19,14 @@ import { beginTenantConfigurationTransaction, type TenantConfigurationContext,
 import { beginPlatformAiManagementTransaction, type PlatformAiManagementTransactionParticipant } from './platform-transactions';
 
 export type { TenantConfigurationContext, TenantConfigurationTransactionParticipant } from './tenant-configuration-transactions';
-export type { TenantModelConfigPorts } from './runtime/tenant-model-config.service';
+/** The host still supplies current authorization and joins the original profile transaction. */
+export { TenantModelConfigService, tenantModelProtocols, tenantModelSettingsSchema,
+  tenantModelCredentialReference, normalizeTenantModelBaseUrl, type TenantModelRecord,
+  type TenantModelConfigPorts } from './runtime/tenant-model-config.service';
+export { AiModelConfigurationResultUnknownError, AiModelConfigurationRevisionConflictError, tenantModelMode,
+  tenantModelServiceEnabled } from './runtime/model-config-compatibility';
+export { TenantModelConnectionResolver, createPublicTenantModelConnection } from './configuration/tenant-model-connection';
+export { PrismaTenantModelProfileRepository } from './configuration/tenant-model-profile.repository';
 export type { PlatformConnectionAuthority } from './configuration/platform-model-connection';
 export { PrismaPlatformModelConnection } from './configuration/platform-model-connection';
 

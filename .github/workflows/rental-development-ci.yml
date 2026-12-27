@@ -277,6 +277,8 @@ jobs:
             tests/ai-native-b07-w13-polling.test.cjs \
             tests/ai-native-b09-calendar-format.test.cjs \
             tests/ai-native-b09-format.test.cjs \
+            tests/ai-native-b10-workbench-contract.test.cjs \
+            tests/ai-native-b15-presentation.test.cjs \
             tests/ai-native-b16-proposal.test.cjs \
             tests/ai-native-history-context-baseline.test.cjs \
             tests/ai-native-model-egress.test.cjs \

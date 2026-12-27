@@ -8,7 +8,14 @@ import { ChatCompletionsProtocolAdapter, type ModelProtocolMedia } from './runti
 import { AnthropicMessagesProtocolAdapter, ResponsesProtocolAdapter } from './runtime/native-messages.protocol';
 import { EmbeddingProbeAdapter } from './runtime/embedding-probe.adapter';
 
-export { NATIVE_MODEL_PROTOCOLS, type NativeModelProtocol };
+/** Shared wire codecs. The host supplies the tool contract, dispatch authority and accounting. */
+export { NATIVE_MODEL_PROTOCOLS, isNativeModelProtocol, type NativeModelProtocol } from './runtime/native-model-protocols';
+export { ModelProtocolPolicy, type StructuredProtocolOptions, type ProtocolToolContract }
+  from './runtime/model-protocol-policy';
+export { ChatCompletionsStream, chatCompletionsUsage, chatCompletionsUsageSchema } from './runtime/chat-completions-stream';
+export { encodeNativeToolResultBody, nativeMessagesCountBody, nativeToolResultInputHash }
+  from './runtime/native-tool-result.encoding';
+export { EmbeddingProbeAdapter } from './runtime/embedding-probe.adapter';
 export type PublicModelAdapter = ModelAdapter<never> & { readonly evidenceMode: 'live' | 'mock' };
 export type PublicModelAdapterOptions = StructuredProtocolOptions & ModelProtocolMedia & { embeddingProbe?: boolean };
 
