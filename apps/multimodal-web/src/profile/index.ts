@@ -2,6 +2,7 @@
 import { ClientError, clientScopeKey, type ClientAccessPort, type ClientContribution, type ClientRoute, type ClientSessionPort } from "@rental-os/platform-client-contracts";
 import { createProfileClientPort, customerProfileRoutes, PROFILE_ROUTES, verificationForm, type ProfileClientRequest } from "@rental-os/multimodal-core/client-profile";
 import { websiteProfileRoute, withBookName } from "./pages";
+import { membershipAction, organizationResult, organizationRoutes } from "./organization";
 import type { CustomerAttachmentServices } from "../attachments/runtime";
 
 export const SHIPPER_OVERVIEW = "shipper-overview";
@@ -23,7 +24,8 @@ function overview(session: ClientSessionPort): ClientRoute {
 type ProfileOptions = { accountEditing?: boolean; verification?: CustomerAttachmentServices["verification"] };
 function profileRoutes(http: ProfileClientRequest, session: ClientSessionPort, options: ProfileOptions) {
   const port = createProfileClientPort(http, session);
-  return [overview(session), ...customerProfileRoutes({ ...port, verification: options.verification ?? port.verification }, options)
+  return [overview(session), ...customerProfileRoutes({ ...port, links: organizationRoutes(port.links, http, session),
+    verification: options.verification ?? port.verification }, options)
     .map(route => websiteProfileRoute(route, http, session, options.accountEditing === true))];
 }
 
@@ -59,6 +61,21 @@ export function createCustomerProfileAccess(http: ProfileClientRequest, session:
           if (result.status === "recorded") return { status: "allowed" };
         }
         const current = await route.load(page, request.scope, lifetime);
+        if (action && membershipAction(action.id) && action.id !== "request-link") {
+          if (ref && (ref.coreId !== request.coreId || ref.routeId !== route.id || ref.actionId !== action.id
+            || ref.targetId !== page.actionBasis)) return { status: "denied" };
+          if (!page.actionBasis || current.actionBasis !== page.actionBasis || current.availableActionIds?.includes(action.id) === false) {
+            // 加入、移除、撤回后原预览会失效，仍须按同一人的原操作核实结果，不用名单变化证明成功。
+            if (!ref) return { status: "unavailable" };
+            const outcome = await action.readReceipt(ref, request.scope, lifetime); lifetime.assertCurrent();
+            if (outcome.status !== "recorded") return { status: "unavailable" };
+            const original = organizationResult(outcome);
+            if (action.id === "withdraw-link" ? ref.targetId !== page.params.number
+              : !original || original.enterpriseId !== page.params.enterpriseId || original.partyId !== page.params.partyId)
+              return { status: "denied" };
+            return { status: "allowed" };
+          }
+        }
         if (action && current.availableActionIds?.includes(action.id) === false) {
           // 提交进入待审后，原动作仅凭同一主体、同号的已记录收据通过派发后复核。
           const reference = request.reference;

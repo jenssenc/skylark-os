@@ -151,6 +151,8 @@ export function isInlineFormRoute(shortRouteId: string, actionCount: number, ite
 const DEDICATED_NO_STATUS_ROUTES = new Set([
   "profile-account",
   "profile-account-edit",
+  "profile-customer-relationships",
+  "profile-customer-roster",
   "profile-address-books",
   "profile-addresses",
   "profile-address-select",

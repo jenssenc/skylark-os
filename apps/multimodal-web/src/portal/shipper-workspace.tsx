@@ -1,6 +1,7 @@
 import { SHIPPER_OVERVIEW } from "../profile";
 import { AddressReview, profileChanges } from "../profile/fields";
 import { bookParams } from "../profile/pages";
+import { membershipAction, membershipReview, organizationResult, roster } from "../profile/organization";
 import { PendingOperations } from "./pending-operations";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
 import { financialAction, financialResult, pendingInvoice } from "../finance/results";
@@ -391,6 +392,7 @@ function ActionFormSurface({
   const { view, locale, disabled, generation, routeId } = context;
   const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
   const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
+    : membershipAction(action.id) ? membershipReview(action.id, context.page, context.request, draft)
     : coordinationAction(action.id) ? coordinationReview(action.id, context.page, context.request, draft)
     : aftercareAction(action.id) ? aftercareReview(action.id, context.page, context.request, draft)
     : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
@@ -567,7 +569,7 @@ function ActionFormSurface({
       {(action.id === "delete-address" || action.id === "default-address") && (
         <AddressReview page={context.page} deleting={action.id === "delete-address"} disabled={disabled || activity.busy} />
       )}
-      {(!action.fields || action.fields.length === 0) && !["delete-address", "default-address", "claim-coupon", "exchange-points"].includes(action.id) && (
+      {(!action.fields || action.fields.length === 0) && !review && !["delete-address", "default-address"].includes(action.id) && (
         <Alert tone="info" title="确认执行本次操作">
           请核对当前对象及操作内容，确认后再办理。
         </Alert>
@@ -952,12 +954,13 @@ export function MultimodalShipperWorkspace({
   const activeAction = pageActions.find(a => a.id === activeActionId);
   const pendingTopic = state.pending.some(ref => ref.actionId === "toggle-topic");
   const receipt = state.feedback && state.feedback.status !== "error" &&
-    (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId)
+    (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId) || membershipAction(state.feedback.reference.actionId)
       || aftercareAction(state.feedback.reference.actionId) || coordinationAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
   const saved = receipt && resultTarget(receipt);
   const financial = receipt && financialResult(receipt);
   const aftercare = receipt && aftercareResult(receipt);
   const coordination = receipt && coordinationResult(receipt);
+  const organization = receipt && organizationResult(receipt);
 
   return (
     <ShippingPrompt.Provider value={currentShortId==="transport-draft" && prompt?.generation===state.generation?prompt.text:""}>
@@ -1065,11 +1068,16 @@ export function MultimodalShipperWorkspace({
                 {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
                   {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
                   {financial && <div>{financial.summary}</div>}
+                  {organization && <div>成员关系第 {organization.revision} 版 · 办理时间 {organization.updatedAt}</div>}
                   {aftercare && <div>{aftercare.label} {aftercare.id} · 原修订 {aftercare.revision}</div>}
                   {coordination && <div>项目 {coordination.projectId} · 原修订 {coordination.revision}</div>}
                   {!saved && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
+                    {organization && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => goShort(roster, { enterpriseId: organization.enterpriseId, partyId: organization.partyId })}>查看原单位当前名单</Button>}
+                    {receipt.status === "recorded" && ["request-link", "withdraw-link"].includes(receipt.reference.actionId) &&
+                      <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("profile-customer-links")}>查看本人关联申请</Button>}
                     {coordination && <Button type="button" size="sm" disabled={activity().busy}
                       onClick={() => goShort("transport-project", { id: coordination.shareId })}>核对本项目当前授权与答复</Button>}
                     {financial && <Button type="button" size="sm" disabled={activity().busy}
@@ -1396,7 +1404,8 @@ export function MultimodalShipperWorkspace({
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <SearchField
                           label="关键词筛选"
-                          placeholder="输入编号、标题或关键词"
+                          placeholder={currentShortId === roster ? "完整 KH 申请号、姓名、尾号或岗位"
+                            : ["profile-customer-organizations", "profile-customer-relationships"].includes(currentShortId) ? "按单位、服务企业或岗位筛选本页" : "输入编号、标题或关键词"}
                           value={searchDraft}
                           onValueChange={setSearchDraft}
                         />
