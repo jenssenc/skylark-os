@@ -1,6 +1,6 @@
 /** 只随原客户端已确认的当次结果携带回链。纸签两种决定共用同一服务动作，必须再核原批次的结果方向。 */
 import { z } from "zod";
-import { ClientError, type ClientAction, type ClientOperationResult } from "@rental-os/platform-client-contracts";
+import { ClientError, type ClientAction, type ClientOperationReference, type ClientOperationResult } from "@rental-os/platform-client-contracts";
 import { createExceptionsClientPort, type ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 
@@ -12,7 +12,13 @@ const decisions = new Map([
   ["dispute-transport-delivery-proxy", "proxy_disputed"], ["grant-receipt-authority", "active"], ["revoke-receipt-authority", "revoked"]
 ]);
 export const receiptAction = (id: string) => decisions.has(id);
-interface Target { kind: "authority" | "delivery"; id: string; orderId: string; revision: number }
+interface Target { kind: "authority" | "delivery"; id: string; orderId: string; revision: number; fromDeliveryId?: string }
+export function pendingReceiptLabel(reference: ClientOperationReference): string | undefined {
+  if (reference.coreId !== "multimodal" || !receiptAction(reference.actionId) || !Id.safeParse(reference.targetId).success) return;
+  const object = reference.actionId === "grant-receipt-authority" ? "运输合同"
+    : reference.actionId === "revoke-receipt-authority" ? "收货授权" : "交付批次";
+  return object + " " + reference.targetId;
+}
 export function resultTarget(result: ClientOperationResult): Target | undefined {
   if (result.status !== "recorded" || result.reference.coreId !== "multimodal" || !receiptAction(result.reference.actionId)) return;
   return (result as ClientOperationResult & { [target]?: Target })[target];
@@ -27,7 +33,7 @@ function observe(http: OrdersClientRequest) {
     source = input.method === "post" ? value : (value as { receipt?: unknown } | null)?.receipt;
     return value;
   } });
-  function checked(result: ClientOperationResult, orderId?: string): ClientOperationResult {
+  function checked(result: ClientOperationResult, orderId?: string, fromDeliveryId?: string): ClientOperationResult {
     if (result.status !== "recorded") return result;
     const { actionId, targetId } = result.reference, state = decisions.get(actionId);
     const granting = actionId === "grant-receipt-authority";
@@ -38,11 +44,13 @@ function observe(http: OrdersClientRequest) {
     if (matches.length !== 1 || matches[0].state !== state || (granting ? saved.data.orderId : matches[0].id) !== targetId)
       throw new ClientError("unavailable");
     const { id, revision } = matches[0];
-    const message = granting ? "收货授权已记录。请回到原批次核对放行条件，再办理签收。"
+    const message = granting ? "收货授权已记录。请在对应交付批次核对授权范围与放行条件，再办理签收。"
       : kind === "authority" ? "原收货授权已撤销，已发生的签收仍保留。"
       : state === "proxy_disputed" ? "纸签争议已记录，待原录入方补证。"
       : "本批签收结果已记录。请核对逐行实收与差异，整单履约进度以原合同为准。";
-    const verified = { ...result, message, [target]: { kind, id, revision, orderId: saved.data.orderId } satisfies Target };
+    // 授权收据只定位合同和授权。仅同次提交可沿已核对的入口返回，跨页回查不能套用当前批次。
+    const verified = { ...result, message, [target]: { kind, id, revision, orderId: saved.data.orderId,
+      ...(granting && fromDeliveryId ? { fromDeliveryId } : {}) } satisfies Target };
     return verified;
   }
   return { port, checked };
@@ -55,10 +63,11 @@ export function withDeliveryResults(http: OrdersClientRequest, port: ExceptionsC
       const prepared = await original.port[key](request, values, scope, life);
       life.assertCurrent();
       const { orderId } = z.object({ orderId: Id }).parse(JSON.parse(request.actionBasis ?? "null"));
+      const fromDeliveryId = key === "prepareAuthority" ? Id.optional().parse(request.params.deliveryId) : undefined;
       return { reference: prepared.reference, async execute(active) {
         const result = await prepared.execute(active);
         active.assertCurrent();
-        return original.checked(result, orderId);
+        return original.checked(result, orderId, fromDeliveryId);
       } };
     };
   return { ...port, prepareConfirm: prepare("prepareConfirm"), prepareProxyVerify: prepare("prepareProxyVerify"),

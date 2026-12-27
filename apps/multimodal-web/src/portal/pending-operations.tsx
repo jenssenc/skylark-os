@@ -2,6 +2,7 @@
 import { createContext, useContext, useEffect, useId, useState } from "react";
 import { clientScopeKey, type ClientOperationReference, type ClientOperationStore, type ClientView } from "@rental-os/platform-client-contracts";
 import { Button } from "@/registry/components/button/button";
+import { pendingReceiptLabel } from "../transport/delivery-result";
 
 export const PendingSource = createContext<Pick<ClientOperationStore, "read"> | null>(null);
 type Entry = { reference: ClientOperationReference; page: string; action: string };
@@ -68,6 +69,7 @@ export function PendingOperations({ view }: { view: ClientView }) {
     {result?.allowed.map(({ reference, page, action }) => <div key={reference.operationKey} className="mm-ws-pending-row">
       <div style={{ minWidth:0, overflowWrap:"anywhere" }}>
         <strong>{page} · {action}</strong>
+        {pendingReceiptLabel(reference) && <div className="mm-tabular">{pendingReceiptLabel(reference)}</div>}
         <div className="mm-tabular">操作号 {reference.operationKey}</div>
       </div>
       <Button type="button" size="sm" variant="secondary" disabled={busy} onClick={async () => {

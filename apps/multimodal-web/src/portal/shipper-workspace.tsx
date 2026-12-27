@@ -2,7 +2,7 @@ import { SHIPPER_OVERVIEW } from "../profile";
 import { AddressReview, profileChanges } from "../profile/fields";
 import { bookParams } from "../profile/pages";
 import { PendingOperations } from "./pending-operations";
-import { receiptAction, resultTarget } from "../transport/delivery-result";
+import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
 import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
@@ -1053,6 +1053,7 @@ export function MultimodalShipperWorkspace({
                 </div>}
                 {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
                   {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
+                  {!saved && <div>{pendingReceiptLabel(receipt.reference)}</div>}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
                     {receipt.status === "unknown" && <Button type="button" size="sm" disabled={activity().busy}
@@ -1060,11 +1061,12 @@ export function MultimodalShipperWorkspace({
                     {saved && <>
                       <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("transport-exception",
                         { kind: saved.kind, id: saved.id, ...(saved.kind === "delivery" ? { orderId: saved.orderId } : {}) })}>
-                        {saved.kind === "delivery" ? "核对本批实收与差异" : "查看本次授权"}</Button>
-                      {saved.kind === "authority" && currentShortId === "transport-receipt-authority" && state.request.params.id === saved.orderId
-                        && state.request.params.deliveryId && state.page.data?.items.some(item => item.id === "delivery-current-record") &&
-                        <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("transport-exception",
-                          { id: state.request.params.deliveryId, kind: "delivery", orderId: saved.orderId })}>返回本批办理签收</Button>}
+                        {saved.kind === "authority" ? "查看本次授权" : receipt.reference.actionId === "dispute-transport-delivery-proxy"
+                          ? "查看本批纸签与争议" : "核对本批实收与差异"}</Button>
+                      {saved.kind === "authority" && <Button type="button" size="sm" disabled={activity().busy}
+                        onClick={() => saved.fromDeliveryId ? goShort("transport-exception", { id: saved.fromDeliveryId, kind: "delivery", orderId: saved.orderId })
+                          : goShort("transport-exceptions", { id: saved.orderId, kind: "delivery" })}>
+                        {saved.fromDeliveryId ? "返回原批次核对授权" : "查看原合同交付批次"}</Button>}
                       <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
                         onClick={() => goShort("transport-fulfillment", { id: saved.orderId })}>核对净交付与未决事项</Button>
                       <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
@@ -1100,6 +1102,7 @@ export function MultimodalShipperWorkspace({
                         {currentRoute?.actions?.find(a => a.id === reference.actionId)?.label[locale] ?? reference.actionId}
                       </div>
                       <div className="mm-tabular" style={{ fontSize: 12, color: "var(--text-muted)", overflowWrap: "anywhere" }}>
+                        {pendingReceiptLabel(reference) && <div>{pendingReceiptLabel(reference)}</div>}
                         {reference.targetId === state.request.params.id && "当前对象 · "}操作号 {reference.operationKey}
                       </div>
                     </div>
