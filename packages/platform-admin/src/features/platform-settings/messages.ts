@@ -1,5 +1,6 @@
 /** 原组织与安全设置双语词条，界面语言由公共宿主提供。 */
 export const platformSettingsMessages = {
+  "启用清单": "Setup checklist",
   "组织名称或编码": "Organization name or code",
   "平台参数": "Platform settings",
   "门店": "Stores",

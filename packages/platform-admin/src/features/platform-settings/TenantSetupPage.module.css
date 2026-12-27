@@ -1,0 +1,38 @@
+.page {
+  container: tenant-setup / inline-size;
+  min-width: 0;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.header, .row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--space-3);
+  padding-block: var(--space-4);
+}
+.header { padding-block-start: var(--space-2); }
+.page h2, .page h3, .requirements h3 { margin: 0; font-size: 16px; font-weight: 600; }
+.header div > span, .row p { margin: var(--space-1) 0 0; font-size: 13px; color: var(--text-secondary); }
+.filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 22rem));
+  gap: var(--space-4);
+  margin-block: var(--space-5);
+  padding-block-start: var(--space-4);
+  border-block-start: 1px solid var(--border);
+}
+.filters > div { display: grid; gap: var(--space-2); min-width: 0; }
+.row {
+  grid-template-columns: auto minmax(0, 1fr) auto minmax(9rem, auto);
+  border-block-end: 1px solid var(--border-subtle);
+}
+.row a, .requirements a { color: var(--accent); font-weight: 500; justify-self: end; }
+.row > button { justify-self: end; }
+.requirements { display: grid; gap: var(--space-4); min-width: 0; overflow-wrap: anywhere; }
+.links { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-3); }
+@container tenant-setup (max-width: 640px) {
+  .filters { grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+  .row { grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--space-2); }
+  .row > a, .row > button, .row > .links { grid-column: 2 / -1; }
+}

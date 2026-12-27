@@ -593,6 +593,8 @@ export class RentalWorkspaceManagementRepository extends PlatformAuthenticationR
       await lockRentalBusinessTenant(tx, tenantId);
       await this.assertFixedAllWorkspaceAccessesAllowed(tx, tenantId, workspaceAccesses, actorUserId);
       const user = await this.saveUserInTransaction(tx, userInput, tenantId, actorUserId);
+      // 组合编辑停用和平台账号状态入口一致，撤销会话也随空间授权事务一起回滚。
+      if (userInput.id && !userInput.isActive) await this.revokeUserSessions(user.userId, tx);
       await this.saveWorkspaceAccessesInTransaction(tx, tenantId, user.userId, workspaceAccesses);
       return user;
     }, { isolationLevel: prismaRuntime.TransactionIsolationLevel.Serializable });

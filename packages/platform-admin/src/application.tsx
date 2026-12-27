@@ -68,6 +68,7 @@ const PasswordChangeGate = lazyAdminPage(() => import("./features/auth/PasswordC
 const AccountAppearancePage = lazyAdminPage(() => import("./SettingsPage").then(m => m.AccountAppearancePage));
 const SelfProfilePage = lazyAdminPage(() => import("./SettingsPage").then(m => m.SelfProfilePage));
 const TenantProfilePage = lazyAdminPage(() => import("./SettingsPage").then(m => m.TenantProfilePage));
+const TenantSetupPage = lazyAdminPage(() => import("./features/platform-settings/TenantSetupPage").then(m => m.TenantSetupPage));
 const CoreAccessPage = lazyAdminPage(() => import("./CoreAccessPage").then(m => m.CoreAccessPage));
 const AgentCapabilitiesPage = lazyAdminPage(() => import("./features/agent-capabilities/AgentCapabilitiesPage").then(m => m.AgentCapabilitiesPage));
 const CorePackagesPage = lazyAdminPage(() => import("./features/core-packages/CorePackagesPage").then(m => m.CorePackagesPage));
@@ -541,6 +542,7 @@ export function createPlatformAdminApplication(input: ApplicationOptions) {
     ...(options.clientAuthorizationPage ? [{ path: clientAuthorizationPath, element: <ClientAuthorization /> }] : []),
     { path: "/settings/appearance", element: <AccountAppearancePage /> },
     { path: "/settings/tenant", element: <TenantSetting federationAvailable={Boolean(FederationSettingsPage)} /> }, { path: "/settings/tenant-appearance", element: <AccountAppearancePage /> },
+    { path: "/settings/tenant-setup", element: <TenantSetupPage /> },
     { path: TENANT_INTEGRATIONS_ROUTE.path, element: <TenantIntegrationsPage /> },
     ...(TenantAiPage ? [{ path: TENANT_AI_SETTINGS_PATH, element: <TenantAiSettings><TenantAiPage /></TenantAiSettings> }] : []),
     { path: "/settings/dispatch", element: <TenantDispatchPage {...options.publicPageContent?.dispatch} /> },
