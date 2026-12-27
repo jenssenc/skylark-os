@@ -1,5 +1,6 @@
 /** 自营成本守恒分摊及财务结单版本；原账、付款分配及回退变化使旧结清失效，履约仍来自运输事实。 */
 import { createHash } from "node:crypto";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../contracts";
 import { ProjectCloseoutScope, ProjectCloseoutRow, ProjectCloseoutView, SettlementId } from "./contracts";
@@ -48,7 +49,7 @@ function lineSummary(charges: readonly Charge[], balances: Closeout["balances"],
       else if (invoice.state === "red_required") count.redRequired++;
       else if (invoice.state === "outstanding") count.outstanding++;
       else if (invoice.state === "balanced" && invoice.remainingGross === "0.00") count.balanced++;
-      else if (["request_pending", "difference_pending", "dispute_pending"].includes(invoice.state)) count.pending++;
+      else if (["request_pending", "delivery_pending", "difference_pending", "dispute_pending"].includes(invoice.state)) count.pending++;
       else count.unknown++;
     }
     const amount = (value: bigint) => confirmed ? signedMoney(value) : null;
@@ -57,9 +58,15 @@ function lineSummary(charges: readonly Charge[], balances: Closeout["balances"],
   });
 }
 
+function sameFinancialBasis(saved: Closeout | undefined, current: Pick<Closeout, "sourceFingerprint" | "financialFingerprint">) {
+  if (!saved) return false;
+  return saved.financialFingerprint ? saved.financialFingerprint === current.financialFingerprint : saved.sourceFingerprint === current.sourceFingerprint;
+}
+
 export class SettlementCloseoutService {
   constructor(private readonly runner: SettlementContextRunner) {}
   private async finish(context: SettlementContext, write = false) {
+    await context.access.revalidate?.();
     const current = await this.runner.context(context.store, context.access, context.enterprise.id);
     await this.runner.authorize(current, write ? "settlements:close" : "settlements:read", write);
   }
@@ -124,6 +131,7 @@ export class SettlementCloseoutService {
       || !original!.financialSourceComplete && source.financialSourceComplete || source.fulfillmentComplete !== original!.fulfillmentComplete
       || source.documentsComplete !== original!.documentsComplete || source.invoicesComplete !== original!.invoicesComplete
       || JSON.stringify(source.contractFees) !== JSON.stringify(original!.contractFees)
+      || source.financialSourceVersion !== original!.financialSourceVersion || source.additionalFeeVersion !== original!.additionalFeeVersion
       || JSON.stringify(source.additionalFees) !== JSON.stringify(original!.additionalFees))
       settlementConflict("票据结单参加者不能改写原业务范围或补造完整性");
     reasons.push(...source!.reasons);
@@ -135,6 +143,12 @@ export class SettlementCloseoutService {
     if (!details) reasons.push("原数量、单证、异常、票据义务及附件明细尚未接入，结单资料不完整");
     if (details && details.sourceVersion !== source!.sourceVersion) settlementConflict("结单明细与原来源版本不一致");
     if (!original!.financialSourceComplete) block("原合同全部费用、变更及迟来费用的适用范围尚待核实");
+    if (business.kind === "service") {
+      if (!contractFees || contractFees.procurementRead !== "not_applicable" || !contractFees.rows.some(row => row.direction === "receivable" && row.state === "confirmed"))
+        block("独立服务须按原合同核实收费行与委托范围", null, "sales");
+      if (!source.additionalFeeVersion) block("本合同附加及迟来费用的核准范围待核", null, "additional");
+      if (!this.runner.sources.invoiceCloseout || !source.financialSourceVersion) block("原票据及红冲核对来源待核", null, "invoice");
+    }
     for (const pending of original!.pendingReview ?? []) block(pending.reason, pending.source, pending.area);
     if (contractFees) {
       if (!contractFees.salesRead) block("未能核实原客户接受的报价版本", null, "sales");
@@ -158,14 +172,25 @@ export class SettlementCloseoutService {
     if (documentsComplete !== true) reasons.push(pendingDocuments.length ? `有 ${pendingDocuments.length} 份回单待签收、验收或补证`
       : documentsComplete === null ? "必需单证范围待核" : "履约单证待齐");
     // 明确未完成的票据不能被外层的汇总覆盖；票额依据不全时也不能由空余额反推完成。
-    const unpaidInvoice = details?.invoiceObligations.some(row => ["outstanding", "red_required", "request_pending", "dispute_pending", "difference_pending"].includes(row.state));
-    const invoicesComplete = unpaidInvoice ? false : details?.invoiceObligations.some(row => row.state !== "balanced") ? null : source!.invoicesComplete;
-    if (invoicesComplete !== true) reasons.push(invoicesComplete === null ? "全部票据义务范围待核" : "尚有待开、待收或应红冲的票据");
+    const charges = await repository.businessCharges(enterpriseId, business);
+    const obligations = details?.invoiceObligations ?? [];
+    const active = charges.filter(charge => charge.state !== "void");
+    const covered = active.length > 0 && active.length === obligations.length && active.every(charge => charge.state === "confirmed"
+      && obligations.some(row => row.chargeId === charge.id && row.direction === (charge.direction === "receivable" ? "outgoing" : "incoming")));
+    if (business.kind === "service" && !covered) block("独立服务的实际费用与票据义务未逐行核齐", null, "invoice");
+    const unpaidInvoice = obligations.some(row => ["outstanding", "red_required", "request_pending", "delivery_pending", "dispute_pending", "difference_pending"].includes(row.state));
+    const invoicesComplete = unpaidInvoice ? false : !covered || obligations.some(row => row.state !== "balanced" || row.remainingGross !== "0.00") ? null
+      : business.kind === "service" && source.financialSourceComplete ? true : source.invoicesComplete;
+    if (invoicesComplete === null) reasons.push("全部票据义务范围待核");
+    if (invoicesComplete === false) {
+      if (obligations.some(row => row.state === "delivery_pending")) reasons.push("销项票已匹配，尚须核对原票交付结果");
+      if (obligations.some(row => row.state !== "delivery_pending" && row.state !== "balanced")) reasons.push("尚有待开、待收、待红冲或存在差异的票据");
+    }
     for (const item of details?.invoiceObligations ?? []) if (item.state === "red_required")
       block(item.direction === "outgoing" ? "原销项已超出有效金额，须核对红冲" : "供应商来票超出有效金额，须核对红冲", { kind: "charges", id: item.chargeId }, "invoice");
     for (const fee of additionalFees ?? []) if (fee.charge?.state !== "confirmed")
       block(`附加费 ${fee.name} 已核准，原费用尚未确认入账`, fee.charge ? { kind: "charges", id: fee.charge.id } : null, "additional");
-    const charges = await repository.businessCharges(enterpriseId, business), movements = await repository.businessMovements(enterpriseId, business), costs = await readCloseoutCostsIn(context, this.runner, business);
+    const movements = await repository.businessMovements(enterpriseId, business), costs = await readCloseoutCostsIn(context, this.runner, business);
     if (new Set(charges.map(charge => charge.id)).size !== charges.length || new Set(movements.map(movement => movement.id)).size !== movements.length)
       settlementConflict("结单的原费用或收付款记录存在重复");
     const balances = [], movementBalances = [], movementUses = [], financialFacts: unknown[] = [costs.values];
@@ -250,13 +275,17 @@ export class SettlementCloseoutService {
     for (const reason of payment.financialBlockers) block(reason, null, "payment");
     if (payment.facts.length) financialFacts.push(payment.facts);
     // 同一附加费核准和入账版本已进入原 sourceVersion；增加可读明细不应重新打开未变化的旧报告。
-    const { additionalFees: _additionalFees, pendingReview: _pendingReview, ...fingerprintSource } = source;
+    const { additionalFees: _additionalFees, additionalFeeVersion: _checkedAdditional, financialSourceVersion, pendingReview: _pendingReview, ...fingerprintSource } = source;
     if (fingerprintSource.details) fingerprintSource.details = { ...fingerprintSource.details, ...closeoutReferenceRows(fingerprintSource.details) };
     const fingerprint = createHash("sha256").update(JSON.stringify({ source: fingerprintSource, financialFacts })).digest("hex");
+    // 保存时仍核对整份报告。比较已确认版本时，普通蓝票进度不撤销财务确认，当前超开和差异仍逐项拦截。
+    const financialFingerprint = business.kind === "service" && financialSourceVersion && source.additionalFeeVersion && contractFees && covered
+      ? requestFingerprint({ enterpriseId, business, financialSourceVersion, financialFacts }) : undefined;
     const blockers = [...financialBlockers.values()];
     return { business, fulfillmentComplete: source!.fulfillmentComplete, documentsComplete, invoicesComplete,
       lineSummary: lineSummary(charges, balances, details), movementUses,
       details, ...(contractFees ? { contractFees } : {}), ...(additionalFees ? { additionalFees } : {}),
+      ...(financialFingerprint ? { financialFingerprint } : {}),
       reasons: [...new Set([...reasons, ...blockers.map(item => item.reason)])], balances, movements: movementBalances, sourceFingerprint: fingerprint, financialBlockers: blockers };
   }
   get(principal: CorePrincipal, enterpriseId: string, input: unknown) {
@@ -288,7 +317,6 @@ export class SettlementCloseoutService {
           latest: latest ? { id: latest.id, version: latest.version } : null, originalReportChanged: view.originalReportChanged,
           financialReview: view.financialReview, lineSummary: view.lineSummary }));
       }
-      await context.access.revalidate?.();
       await this.finish(context);
       const current = ProjectCloseoutScope.parse(await scopeIn(context, projectId));
       if (JSON.stringify(scope) !== JSON.stringify(current)) throw new MultimodalError("revision_conflict", "项目合同范围已变化，请重新核对");
@@ -296,12 +324,11 @@ export class SettlementCloseoutService {
     });
   }
   private async viewIn(context: SettlementContext, business: BusinessReference, summaryOnly = false) {
-      const enterpriseId = context.enterprise.id;
-      const current = await this.current(context, business), history = await context.store.settlements.closeouts(enterpriseId, business), latest = history[0];
+      const current = await this.current(context, business), history = await this.runner.closeoutHistory(context, business), latest = history[0];
       const originalReportChanged = Boolean(latest && latest.sourceFingerprint !== current.sourceFingerprint);
       // 保存阶段报告不能撤销正式结清，也不能替代发生变化后的重新确认。
       const confirmed = history.find(value => value.financialState === "settled");
-      const financialState = confirmed?.sourceFingerprint === current.sourceFingerprint && !current.financialBlockers.length ? "settled" : "open";
+      const financialState = sameFinancialBasis(confirmed, current) && !current.financialBlockers.length ? "settled" : "open";
       const reopened = Boolean(confirmed && financialState === "open");
       const { financialBlockers: _blockers, lineSummary: summary, movementUses, ...facts } = current;
       const report = CloseoutSchema.parse({ ...this.runner.stamp(context), ...facts, id: latest?.id ?? business.id, revision: latest?.revision ?? 1,
@@ -309,11 +336,7 @@ export class SettlementCloseoutService {
         evidence: reopened ? "原财务结清依据已变化，须重新核对；原报告仍保留" : originalReportChanged ? "原报告依据已变化，须核对当前业务账"
           : "按当前原业务账读取，保存报告须另行确认" });
       const visible = summaryOnly ? history.filter(value => value === latest || value === confirmed) : history;
-      for (const value of [report, ...visible]) {
-        if (value.tenantId !== context.access.tenantId || value.enterpriseId !== enterpriseId || value.business.id !== business.id || value.business.kind !== business.kind)
-          throw new MultimodalError("denied", "结单历史与本企业原合同不一致");
-        await this.runner.assertCloseout(context, value);
-      }
+      for (const value of [report, ...visible]) await this.runner.assertCloseout(context, value);
       return CloseoutViewSchema.parse({ current: report, history: visible, originalReportChanged, lineSummary: summary, movementUses, financialReview: {
         state: reopened ? "reopened" : confirmed ? "settled" : "unconfirmed",
         lastConfirmed: confirmed ? { reportId: confirmed.id, version: confirmed.version } : null, blockers: current.financialBlockers
@@ -322,12 +345,15 @@ export class SettlementCloseoutService {
   create(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const parsed = CreateCloseout.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:close", "closeout-create", parsed, async context => {
-      const current = await this.current(context, parsed.business), latest = (await context.store.settlements.closeouts(enterpriseId, parsed.business))[0];
+      const current = await this.current(context, parsed.business), history = await this.runner.closeoutHistory(context, parsed.business);
+      const latest = history[0];
       if (parsed.confirmFinancialSettlement && !parsed.sourceFingerprint)
         throw new MultimodalError("revision_conflict", "确认财务结清须先读取并核对当前报告依据");
       if (parsed.sourceFingerprint !== undefined && parsed.sourceFingerprint !== current.sourceFingerprint)
         throw new MultimodalError("revision_conflict", "结单原账或履约票据依据已变化，请保留输入并重新核对当前报告");
       if (parsed.confirmFinancialSettlement && current.financialBlockers.length) settlementConflict([...new Set(current.financialBlockers.map(item => item.reason))].join("；"));
+      if (parsed.confirmFinancialSettlement && sameFinancialBasis(history.find(row => row.financialState === "settled"), current))
+        throw new MultimodalError("revision_conflict", "本合同当前依据已经正式结清，请读取原确认版本");
       if ((latest?.version ?? 0) >= Number.MAX_SAFE_INTEGER) settlementConflict("结单版本序号已达上限");
       const { financialBlockers: _blockers, lineSummary: _summary, movementUses: _movementUses, ...facts } = current;
       // 人工证据只补入本次报告；不补造缺失的原明细，也不改变原业务事实指纹或历史版本。
@@ -353,7 +379,7 @@ export class SettlementCloseoutService {
     const parsed = ExportCloseout.parse(input), business = { kind: parsed.kind, id: parsed.id };
     const view = parsed.reportId ? undefined : await this.get(principal, enterpriseId, business);
     const value = parsed.reportId ? await this.runner.read(principal, enterpriseId, async context => {
-      const original = (await context.store.settlements.closeouts(enterpriseId, business)).find(item => item.id === parsed.reportId);
+      const original = (await this.runner.closeoutHistory(context, business)).find(item => item.id === parsed.reportId);
       if (original) await this.runner.assertCloseout(context, original);
       await this.finish(context); return original;
     }) : view!.current;

@@ -1,4 +1,4 @@
-/** 结单沿原订单与同事务履约事实读取；组合退款、成本、理赔及争议检查，不推定完整采购或迟来费用齐备。 */
+/** 核原合同义务。独立服务验收后仍须核交易、附加费、成本、票据与资金。运输缺完整依据时保持待核。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "./contracts";
 import { financeContext, type createMultimodalFinanceSources } from "./finance-sources";
@@ -26,7 +26,7 @@ import { createServiceContractFulfillmentSource } from "./settlements/service-fu
 interface CloseoutSourceOptions {
   runner: SettlementContextRunner;
   readOrder: ReturnType<typeof createMultimodalFinanceSources>["readOrder"];
-  orders(): Pick<MultimodalOrdersService, "assertReadIn">;
+  orders(): Pick<MultimodalOrdersService, "assertReadIn" | "fulfillment">;
   exceptions(): Pick<MultimodalExceptionsService, "fulfillmentIn" | "claims" | "assertReadIn">;
   claimFinance: CloseoutClaimOptions<MultimodalSqlTransaction>["claimFinance"];
   failedRefundIn: NonNullable<CloseoutRefundOptions<MultimodalSqlTransaction>["failedRefundIn"]>;
@@ -77,8 +77,9 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
       if (serviceFulfillment && (serviceFulfillment.tenantId !== access.tenantId || serviceFulfillment.enterpriseId !== enterpriseId
         || serviceFulfillment.business.kind !== business.kind || serviceFulfillment.business.id !== order.id))
         throw new MultimodalError("state_conflict", "独立服务验收与原合同范围不一致");
-      // 完成时间和完整回执版本同入报告指纹；运输来源继续保留原事实形状。
-      return { order, fulfillment, ...(business.kind === "service" ? { serviceFulfillment: serviceFulfillment ?? null } : {}) };
+      // 只保留原合同的实际生效结论，不把读取时间写入报告指纹。
+      const gate = business.kind === "service" ? await options.orders().fulfillment.gatesIn(context, order) : undefined;
+      return { order, fulfillment, ...(gate ? { serviceFulfillment: serviceFulfillment ?? null, contract: gate.contract } : {}) };
     };
     const facts = await read(); if (!facts) return undefined;
     await context.access.revalidate?.();
@@ -88,13 +89,26 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
     if (financeContext(store, access).principal !== context.principal || multimodalNative(context.store) !== native)
       throw new MultimodalError("denied", "结单读取须保留原当前主体及Native");
     await options.runner.authorize(await options.runner.context(store, access, enterpriseId), "settlements:read");
-    // 履约完成与财务义务完整是不同事实。现有合同没有全部采购、变更和迟来费用的封口依据。
+    const { order, serviceFulfillment: service } = facts, quote = order.acceptedQuote;
+    // 独立服务按原报价收费行和交付单位确定范围。运输委托、变更和参考估价不能套用此结论。
+    const obligations = new Set(quote?.lines.flatMap(line => line.demandLineIds));
+    const directService = business.kind === "service" && order.payload.kind === "service" && facts.contract === "effective"
+      && !order.projectScope && !quote?.projectScope && !order.trunkFormation && !order.trunkFailureRelease
+      && !quote?.terms.trunkFormation && !quote?.terms.containerReturnTerms?.length && !quote?.terms.measurementTolerances?.length
+      && !order.contractAdjustments?.length && !order.returnedDeliveryTerminations?.length
+      && quote?.calculation?.status === "ready" && quote.calculation.direction === "sales"
+      && quote.lines.length === quote.calculation.lines.length && quote.lines.every(line => !line.routeReferences.length && line.contractPricing?.kind === "fixed_total")
+      && obligations.size === order.allocations.length && order.allocations.every(line => obligations.has(line.lineId));
+    const accepted = service?.fulfillmentComplete === true && Boolean(service.completedAt);
+    const reasons = business.kind === "transport" ? ["采购义务、合同变更及迟来费用的完整来源待核", "履约必需单证及全部票据义务的完整来源待核"]
+      : [...service?.reasons ?? ["独立服务逐项验收完成依据待核"],
+        ...(!directService ? ["须核实独立服务合同生效、固定收费范围及其变更"] : []),
+        ...(!accepted ? ["独立服务须逐行取得客户验收回执后核清费用范围"] : [])];
     return { tenantId: access.tenantId, enterpriseId, business,
-      fulfillmentComplete: facts.serviceFulfillment?.fulfillmentComplete ?? facts.fulfillment?.fulfillmentComplete ?? null,
-      documentsComplete: null, invoicesComplete: null, financialSourceComplete: false,
-      sourceVersion: requestFingerprint({ kind: "original-order-closeout-v1", ...facts }),
-      reasons: ["采购义务、合同变更及迟来费用的完整来源待核", "履约必需单证及全部票据义务的完整来源待核",
-        ...(business.kind === "service" ? facts.serviceFulfillment?.reasons ?? ["独立服务逐项验收完成依据待核"] : [])] };
+      fulfillmentComplete: service?.fulfillmentComplete ?? facts.fulfillment?.fulfillmentComplete ?? null,
+      // 验收回执只证明服务交付。合同应备单证没有完整目录，逐份列出且保留待核。
+      documentsComplete: null, invoicesComplete: null, financialSourceComplete: directService && accepted,
+      sourceVersion: requestFingerprint({ kind: "original-order-closeout-v1", ...facts }), reasons };
   };
   return claims.wrapCloseoutSource(costs.wrapCloseoutSource(refunds.wrapCloseoutSource(original)));
 }

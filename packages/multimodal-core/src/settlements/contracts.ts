@@ -232,6 +232,8 @@ export const CloseoutSchema = z.object({ ...stamp, business: BusinessReference, 
   fulfillmentComplete: z.boolean().nullable(), documentsComplete: z.boolean().nullable(), invoicesComplete: z.boolean().nullable(),
   reasons: z.array(z.string()).max(500), balances: z.array(ChargeBalanceSchema), movements: z.array(MovementBalanceSchema),
   details: CloseoutDetails.nullable(), contractFees: CloseoutContractFees.optional(), additionalFees: z.array(CloseoutAdditionalFee).nonempty().optional(),
+  /** 已核清的独立服务另存财务依据。旧版仍按整份报告核对，不从今天的账补算。 */
+  financialFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   sourceFingerprint: z.string().regex(/^[0-9a-f]{64}$/), evidence: BillingEvidence }).strict();
 export type Closeout = z.infer<typeof CloseoutSchema>;
 export const CloseoutFinancialBlocker = z.object({ reason: z.string(),

@@ -52,17 +52,21 @@ function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
       next: sales ? "逐行准备、核价或确认费用" : "核对委托接受、撤销和应付" });
   }
   const additional = report.additionalFees, open = additional?.filter(fee => fee.charge?.state !== "confirmed").length;
+  const verifiedService = service && fees?.procurementRead === "not_applicable" && !!review && !!report.financialFingerprint && !count("scope");
   rows.push({ name: "附加与迟来费用", desk: closeoutDesks.additional, expected: "本方核准版本与实际入账",
-    actual: additional ? `核准 ${additional.length} 行，${open} 行未确认` : "未列核准行", state: open ? "待处理" : additional ? "已核" : "待核",
+    actual: additional ? `核准 ${additional.length} 行，${open} 行未确认` : verifiedService ? "已核对，本合同当前无核准行" : "未列核准行",
+    state: open || count("additional") ? "待处理" : verifiedService || additional ? "已核" : "待核",
     next: "核对发生期间、承担方与核准记录" });
   const obligations = details?.invoiceObligations ?? [];
   for (const direction of ["outgoing", "incoming"] as const) {
     const outgoing = direction === "outgoing", lines = obligations.filter(row => row.direction === direction);
+    const noSupplier = !outgoing && !lines.length && verifiedService && !count("invoice")
+      && !additional?.some(row => row.direction === "payable");
     const pending = lines.filter(row => row.state !== "balanced"), red = pending.filter(row => row.state === "red_required").length;
-    const knownGap = pending.some(row => ["red_required", "outstanding", "request_pending", "dispute_pending", "difference_pending"].includes(row.state));
+    const knownGap = pending.some(row => ["red_required", "outstanding", "request_pending", "delivery_pending", "dispute_pending", "difference_pending"].includes(row.state));
     rows.push({ name: outgoing ? "销项开票" : "供应商来票", desk: closeoutDesks.invoice, expected: outgoing ? "销售方原票、红冲与交付" : "供应商原票及匹配结果",
-      actual: lines.length ? `${lines.length} 行，${pending.length} 行未齐，${red} 行待红冲` : "未列票据义务",
-      state: knownGap ? "待处理" : pending.length || !lines.length || report.invoicesComplete !== true ? "待核" : "已核",
+      actual: lines.length ? `${lines.length} 行，${pending.length} 行未齐，${red} 行待红冲` : noSupplier ? "本次核对无供应商应付费用" : "未列票据义务",
+      state: noSupplier ? "不适用" : knownGap ? "待处理" : pending.length || !lines.length || report.invoicesComplete !== true ? "待核" : "已核",
       next: red ? "优先核对超额原票与红冲" : outgoing ? "核对未开金额和交付结果" : "核对未收票及匹配差异" });
   }
   for (const [area, name, expected, next] of [

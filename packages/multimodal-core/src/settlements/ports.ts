@@ -127,9 +127,13 @@ export interface SettlementCloseoutFact {
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
   documentsComplete: boolean | null; invoicesComplete: boolean | null; financialSourceComplete: boolean;
   reasons: string[]; sourceVersion: string;
+  /** 独立服务在票据明细装配前固定原财务来源，后续逐层并入核准、对账和红冲依据。 */
+  financialSourceVersion?: string;
   details?: CloseoutDetails;
   contractFees?: import("./contracts").CloseoutContractFees;
   additionalFees?: Closeout["additionalFees"];
+  /** 同一事务重核的本合同全部附加费核准版本，仅供结单范围校验，不写入历史报告。 */
+  additionalFeeVersion?: string;
 }
 /** 同一原银行款项的用途投影；消费者保留银行余额，只按已执行结转限制本合同可用资金。 */
 export interface SettlementPrepaidSources {

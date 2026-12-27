@@ -261,6 +261,16 @@ export function createCloseoutContractFeesSource(options: Options) {
             && calculated.length === 1 && calculated[0].status === "ready" && calculated[0].ruleId === line.billingInput.ruleId;
           // 旧成交只认已保存且与原计算一致的账行，不补写历史价格性质。
           const legacyCharge = !pricing && established && charge?.state === "confirmed" && requestFingerprint(calculated[0]) === requestFingerprint(charge.billing);
+          // 独立服务没有运输委托。确认入账的固定收费仍须逐行对应原成交、折后价税及实际交易。
+          if (business.kind === "service" && pricing?.kind === "fixed_total" && charge?.state === "confirmed" && !missingTrades.has(charge.id)) {
+            try {
+              const fee = await options.runner.sources.fee?.(store, access, enterpriseId, source);
+              if (!fee?.contractEffective || !matchesFee(charge, fee)) missingTrades.add(charge.id);
+            } catch (error) {
+              if (!(error instanceof MultimodalError) || !["state_conflict", "not_found"].includes(error.code)) throw error;
+              missingTrades.add(charge.id);
+            }
+          }
           const missingBasis = !!charge && missingTrades.has(charge.id) || !legacyCharge && (!established || !pricing || pricing.kind === "reference_estimate"
             || charge && (!basis || basis.quoteId !== contract.id || basis.quoteVersion !== contract.version || basis.quoteRevision !== contract.revision
               || basis.lineId !== source.lineId || basis.kind !== pricing.kind));
@@ -439,7 +449,7 @@ export function createCloseoutContractFeesSource(options: Options) {
       seen.add(key);
     }
     if ([...ownCharges.entries()].some(([key,charge])=>charge.state!=="void"
-      && (["order","service"].includes(charge.source.kind) || charge.source.kind==="commission" && procurementRead==="read")
+      && (business.kind === "service" || ["order","service"].includes(charge.source.kind) || charge.source.kind==="commission" && procurementRead==="read")
       && !seen.has(key))) {
       pending++;
       reasons.push("存在无法对应原成交或采购约定的实际费用，须核实原收费依据");
@@ -462,6 +472,8 @@ export function createCloseoutContractFeesSource(options: Options) {
     if (!value) return { ...base, financialSourceComplete: false, reasons: [...base.reasons, "未取得当前原合同费用核对"] };
     const sourceVersion = requestFingerprint([base.sourceVersion, value.sourceVersion]);
     return { ...base, sourceVersion, contractFees: value.contractFees, financialSourceComplete: base.financialSourceComplete && value.covered,
+      ...(base.financialSourceVersion && base.additionalFeeVersion ? { financialSourceVersion:
+        requestFingerprint([base.financialSourceVersion, base.additionalFeeVersion, value.sourceVersion]) } : {}),
       pendingReview: [...base.pendingReview ?? [], ...value.pendingReview, ...[...value.procurementIssues].map(reason => ({ area: "procurement" as const, reason, source: null }))],
       reasons: [...base.reasons, ...value.reasons], ...(base.details ? { details: { ...base.details, sourceVersion } } : {}) };
   };

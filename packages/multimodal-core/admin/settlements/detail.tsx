@@ -49,8 +49,12 @@ function SettlementDetail() {
   const { params, navigate, can } = useSettlementNavigation(), { enterpriseId, sourceStatementId } = params, { request, queryKey } = useCoreRequest();
   const recordId = params.movementId ?? params.recordId;
   const kind = params.movementId ? "movements" : sourceStatementId || params.businessId ? "charges" : params.kind;
-  const session = useCoreSession();
-  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId], queryFn: async ({ signal }) => {
+  const session = useCoreSession(), tenantId = session.data?.tenantId;
+  const mayRead = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read");
+  const readable = mayRead();
+  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId],
+    enabled: readable, gcTime: 0, refetchOnMount: "always", retry: false, queryFn: async ({ signal }) => {
+    if (!mayRead()) throw new Error("请先取得当前原账的读取权限");
     if (!["charges", "movements", "refunds", "statements", "reconciliations"].includes(kind)) throw new Error("账务详情类型无效");
     const result = await request(settlementPath(enterpriseId, `${kind}/${recordId}`), { signal });
     const detail: Detail = kind === "charges" ? { kind, data: ChargeDetailSchema.parse(result) } : kind === "movements" ? { kind, data: MovementDetailSchema.parse(result) }
@@ -58,7 +62,16 @@ function SettlementDetail() {
         : { kind: "statements", data: StatementSchema.parse(result) };
     const original = detail.kind === "charges" ? detail.data.charge : detail.kind === "movements" ? detail.data.movement
       : detail.kind === "reconciliations" ? detail.data.draft : detail.data;
-    if (original.enterpriseId !== enterpriseId || original.id !== recordId) throw new Error("账务详情与原企业或记录不一致");
+    if (original.tenantId !== tenantId || original.enterpriseId !== enterpriseId || original.id !== recordId) throw new Error("账务详情与原企业或记录不一致");
+    if (sourceStatementId) {
+      const bill = StatementSchema.parse(await request(settlementPath(enterpriseId, `statements/${encodeURIComponent(sourceStatementId)}`), { signal }));
+      const snapshots = bill.chargeSnapshots.filter(row => row.chargeId === recordId);
+      if (detail.kind !== "charges" || bill.tenantId !== tenantId || bill.enterpriseId !== enterpriseId || bill.id !== sourceStatementId
+        || bill.direction !== detail.data.charge.direction || bill.counterpartyId !== detail.data.charge.counterpartyId
+        || bill.lines.filter(row => row.chargeId === recordId).length !== 1
+        || bill.chargeSnapshots.length && (snapshots.length !== 1 || snapshots[0].business.kind !== detail.data.charge.business.kind
+          || snapshots[0].business.id !== detail.data.charge.business.id)) throw new Error("当前账单无法核实这笔费用，请从原账单重新进入");
+    }
     if (params.businessId && detail.kind === "movements") {
       const business = BusinessReference.parse({ kind: params.businessKind, id: params.businessId });
       const report = CloseoutViewSchema.parse(await request(settlementPath(enterpriseId, "closeout"), { params: business, signal })).current;
@@ -68,9 +81,12 @@ function SettlementDetail() {
         throw new Error("当前结单无法核实这笔收付款，请回原报告重新读取");
     } else if (params.businessId && (detail.kind !== "charges" || detail.data.charge.business.id !== params.businessId
       || detail.data.charge.business.kind !== params.businessKind)) throw new Error("费用不属于当前结单业务");
+    signal.throwIfAborted();
+    if (!mayRead()) throw new Error("当前原账的读取权限已变化，请重新读取");
     return detail;
   } });
-  const value = query.error ? undefined : query.data, blocked = !value || query.isFetching;
+  const value = readable && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const blocked = !value;
   const collection = value?.kind === "charges" && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle"
     && session.isCurrent("multimodal") && can("settlements:read") && value.data.charge.tenantId === session.data?.tenantId
     ? value.data.collection : undefined;
@@ -96,7 +112,7 @@ function SettlementDetail() {
     : destination("settlements-enterprise", { enterpriseId });
   const observer = useFinanceObserver();
   const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: params.businessId ? "返回原结单" : sourceStatementId ? "返回原账单" : "返回财务", slot: "navigation", to: back },
-    { id: "refresh", kind: "command", label: "刷新原账", slot: "tools", intent: "refresh", execute: () => query.refetch({ throwOnError: true }) }];
+    { id: "refresh", kind: "command", label: "刷新原账", slot: "tools", intent: "refresh", disabled: !readable || query.isFetching, execute: () => query.refetch({ throwOnError: true }) }];
   const action = (id: SettlementFormKind, target = recordId) => actions.push({ id, kind: "navigate", label: settlementForms[id].title, permissions: permit(settlementForms[id].permission), disabled: blocked, to: actionDestination(enterpriseId, id, target) });
   const go = (id: SettlementFormKind, target: string) => navigate("settlement-form", { enterpriseId, action: id, recordId: target });
   const closeoutOrigin = value?.kind === "charges" ? value.data.charge : value?.kind === "movements" ? value.data.movement : undefined;
@@ -203,7 +219,8 @@ function SettlementDetail() {
     : value?.kind === "reconciliations" ? value.data.draft.state : value?.data.state;
   return <RecordDetailLayout title={({ charges: "费用详情", movements: "收付凭证", refunds: "退款详情", statements: "对账单详情", reconciliations: "对账建议" } as Record<string, string>)[kind] ?? "账务记录"} onBack={() => navigate(back.pageId, back.params)} header={<CorePage actions={observer ? actions.filter(item => ["back","refresh","source-funds","adjusted-receipt"].includes(item.id)) : actions}>{null}</CorePage>}
     status={state && <SettlementStatus state={state} />} facts={[{ key: "id", label: "原编号", value: recordId }]}>
-    <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {!readable && <Alert type="warning" title="当前无法读取本企业原账，请核对财务权限" />}
+    <QueryState loading={readable && (query.isPending || query.isFetching)} error={readable ? query.error : null} onRetry={() => query.refetch({ throwOnError: true })}>
       {value?.kind === "reconciliations" && <RecordDetailStack>
         <Alert type={value.data.sourceChanged ? "warning" : "info"} title={value.data.sourceChanged ? "原款项或费用已变化，请重新准备对账建议" : "此记录是对账准备稿"}
           description={value.data.sourceChanged ? "旧建议保留当时快照。重新准备将关联保存新稿；核销需到原财务页面重新核对当前余额。" : value.data.humanAction} />
@@ -380,12 +397,17 @@ function closeoutId(kind: unknown, raw: string) {
 
 const obligationStatus = new Map([
   ["basis_pending", "依据待核"], ["charge_pending", "费用待确认"], ["red_required", "需红冲"],
-  ["difference_pending", "票据差异待核"], ["request_pending", "申请处理中"], ["dispute_pending", "争议待处理"],
+  ["difference_pending", "票据差异待核"], ["request_pending", "申请处理中"], ["delivery_pending", "待交付"], ["dispute_pending", "争议待处理"],
   ["basis_partial", "部分已核准"], ["outstanding", "尚未齐备"], ["balanced", "已核平"]
 ]);
 const reportDocumentNames = new Map<string, string>(Object.entries({ ...documentTypes, waybill: "运单", delivery: "签收回单",
   transport_document_draft: "运输单证草稿", service_delivery: "服务回执" }));
 const serviceEvidenceStates = new Map([["submitted", "待验收"], ["accepted", "已验收"], ["disputed", "验收有异议"]]);
+
+function reportDocumentState(doc: NonNullable<Closeout["details"]>["documents"][number]) {
+  return (doc.kind === "delivery" ? exceptionStates[doc.state] : doc.kind === "service_delivery" ? serviceEvidenceStates.get(doc.state)
+    : doc.kind === "transport_document_draft" ? "草稿" : waybillStates[doc.state]) ?? "待核";
+}
 
 function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: boolean }) {
   const { navigate, can } = useSettlementNavigation(), { enterpriseId, details } = report;
@@ -417,8 +439,7 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
     <ListSection title={service ? "验收回执" : "单证与回单"}><Table rowKey={row => `${row.kind}:${row.id}`} dataSource={details.documents} pagination={{ pageSize: 10 }} columns={[
       { title: "单号 / 关联运单", key: "number", ...columnRole.primary(190), render: (_, doc) => doc.number ?? <ShortCode value={doc.id} /> },
       { title: "类型", key: "kind", render: (_, doc) => reportDocumentNames.get(doc.kind) ?? "其他单证" },
-      { title: "状态", key: "state", ...columnRole.status(142), render: (_, doc) => (doc.kind === "delivery" ? exceptionStates[doc.state]
-        : doc.kind === "service_delivery" ? serviceEvidenceStates.get(doc.state) : doc.kind === "transport_document_draft" ? "草稿" : waybillStates[doc.state]) ?? "待核" },
+      { title: "状态", key: "state", ...columnRole.status(142), render: (_, doc) => reportDocumentState(doc) },
       { title: "版本", dataIndex: "version", ...columnRole.compact(70) },
       { title: "操作", key: "open", render: (_, doc) => open(doc.kind, doc.id) }
     ]} /></ListSection>
@@ -438,10 +459,20 @@ function reportEntries(report: Closeout) {
     entries.set(JSON.stringify([group, key]), { group, id, name, value });
   const status = (value: boolean | null) => value === null ? "待核" : value ? "完成" : "未完成";
   put("业务", report.business.id, "履约、单证、票据", [report.fulfillmentComplete, report.documentsComplete, report.invoicesComplete].map(status).join(" / "));
+  const service = report.business.kind === "service";
   for (const row of report.details?.quantities ?? []) {
-    const qty = (n: string | null | undefined) => n == null ? "待核" : `${n} ${row.unit}`;
-    put("履约", row.cargoId, row.title ?? "合同数量", `约定 ${qty(row.contracted)}，交付 ${qty(row.delivered)}，剩余 ${qty(row.remaining)}`);
+    const unit = service ? row.unit : transportUnit(row.unit);
+    const qty = (n: string | null | undefined) => n == null ? "待核" : `${n} ${unit}`;
+    put("履约", row.cargoId, row.title ?? "合同数量", `约定 ${qty(row.contracted)}，${service ? "验收" : "净交付"} ${qty(row.delivered)}，剩余 ${qty(row.remaining)}`);
+    if (service) continue;
+    put("货量", row.cargoId, "首接及处置", `首接 ${qty(row.firstReceived)}，退回 ${qty(row.returned)}，损失 ${qty(row.lost)}`);
+    if (row.received !== undefined || row.handedOver !== undefined) put("交接", row.cargoId, "本段交接", `实收 ${qty(row.received)}，已交下段 ${qty(row.handedOver)}`);
+    if (row.terminatedDelivery !== undefined || row.requiredDelivery !== undefined) put("终止", row.cargoId, "交付义务", `终止 ${qty(row.terminatedDelivery)}，仍应交 ${qty(row.requiredDelivery)}`);
   }
+  for (const doc of report.details?.documents ?? []) put("单证", doc.id, reportDocumentNames.get(doc.kind) ?? "其他单证",
+    `版本 ${doc.version}，${reportDocumentState(doc)}`, JSON.stringify([doc.kind, doc.id]));
+  for (const row of report.details?.exceptions ?? []) put("异常", row.id, "异常事项",
+    `${row.summary}，${exceptionStates[row.state] ?? "待核"}，财务影响 ${row.financialImpact === null ? "待核" : row.financialImpact + " 元"}`);
   for (const row of report.contractFees?.rows ?? []) {
     const label = { not_posted: "未入账", draft: "待确认", confirmed: "已确认", void: "已作废", review: "待核", reference_only: "参考价", no_receivable: "核定无应收", commission_cancelled: "委托已取消" }[row.state];
     put(row.direction === "payable" ? "采购" : "销售", row.source.id, row.name,
@@ -449,10 +480,10 @@ function reportEntries(report: Closeout) {
       [row.source.kind, row.source.id, row.source.lineId].join("/"));
   }
   for (const row of report.additionalFees ?? []) put("附加费用", row.basisId, row.name,
-    `核准第 ${row.version} 版，含税 ${row.amounts.gross} 元，${row.charge?.state === "confirmed" ? "已确认" : "未确认"}`);
+    `核准于 ${at(row.approvedAt)}，第 ${row.version} 版，${row.direction === "receivable" ? "应收" : "应付"}含税 ${row.amounts.gross} 元，${row.charge?.state === "confirmed" ? "已确认" : row.charge?.state === "void" ? "已作废" : row.charge ? "待确认" : "未入账"}`);
   for (const row of report.balances) put("费用", row.chargeId, "费用余额（元）",
     `未税 ${row.amounts.net}，税额 ${row.amounts.tax}，含税 ${row.amounts.gross}，净收付 ${row.settledGross}，待收付或应退 ${row.outstandingGross}，确认收入 ${row.recognizedNet}`);
-  for (const row of report.movements) put("资金", row.movementId, "原收付款（元）",
+  for (const row of report.movements) put("资金", row.movementId, "整笔原收付款（元）",
     `核实 ${row.confirmedAmount}，核销 ${row.allocatedAmount}，已退 ${row.refundedAmount}，退款占用 ${row.reservedRefundAmount}，银行可用 ${row.availableAmount}`);
   for (const row of report.details?.invoiceObligations ?? []) put("票据", row.chargeId, row.direction === "outgoing" ? "销项" : "进项",
     `${obligationStatus.get(row.state) ?? "待核"}，剩余含税额 ${row.remainingGross === null ? "待核" : `${row.remainingGross} 元`}`);
@@ -463,9 +494,9 @@ function ReportChanges({ saved, current }: { saved: Closeout; current: Closeout 
   const original = reportEntries(saved), now = reportEntries(current);
   const changes = Array.from(new Set([...original.keys(), ...now.keys()])).flatMap(key => {
     const a = original.get(key), b = now.get(key);
-    if (a?.value === b?.value) return [];
+    if (a?.value === b?.value && a?.name === b?.name) return [];
     const entry = b ?? a!;
-    return [{ ...entry, key, old: a?.value ?? "该版未列", next: b?.value ?? "当前未列" }];
+    return [{ ...entry, key, old: a && b && a.name !== b.name ? `${a.name} · ${a.value}` : a?.value ?? "该版未列", next: b?.value ?? "当前未列" }];
   });
   return <ListSection title={`第 ${saved.version} 版与当前原账的差异`}>
     {changes.length ? <Table rowKey="key" dataSource={changes} pagination={{ pageSize: 10 }} columns={[
@@ -486,7 +517,7 @@ function SettlementCloseout() {
   const locator = BusinessReference.safeParse({ kind: params.projectId ? "transport" : params.businessKind, id: params.businessId });
   const initialBusiness = locator.success ? locator.data : undefined;
   const [scope, setScope] = useState<z.infer<typeof BusinessReference> | undefined>(initialBusiness);
-  const [comparedId, setComparedId] = useState<string>();
+  const [comparedId, setComparedId] = useState<string | null>();
   const selectedKind = Form.useWatch("kind", form), selectedId = Form.useWatch("id", form);
   const selectionChanged = Boolean(scope && (selectedKind !== scope.kind || selectedId !== scope.id));
   const currentDownload = useRef<AbortController | null>(null), [downloadError, setDownloadError] = useState<unknown>(), [downloading, setDownloading] = useState(false);
@@ -494,18 +525,28 @@ function SettlementCloseout() {
     if (!readable) { setDownloading(false); setDownloadError(undefined); }
     return () => { currentDownload.current?.abort(); currentDownload.current = null; };
   }, [readable]);
-  const query = useQuery({ retry: false, meta: { liveRefresh: false }, queryKey: [...queryKey, "settlement-closeout", enterpriseId, scope, params.projectId], enabled: readable && Boolean(scope), queryFn: async ({ signal }) => {
-    if (!scope || !readable) throw new Error("请先选定当前可读的结单业务");
+  const query = useQuery({ retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
+    queryKey: [...queryKey, "settlement-closeout", enterpriseId, scope, params.projectId, params.businessId], enabled: readable && Boolean(scope), queryFn: async ({ signal }) => {
+    if (!scope || !mayRead()) throw new Error("请先选定当前可读的结单业务");
+    let orderRevision: number | undefined;
     if (params.projectId) {
       if (scope.kind !== "transport" || scope.id !== params.businessId || !can("plans:read")) throw new Error("请返回原项目选择本企业的合同");
       const project = ProjectPlansOverview.parse(await request(`/enterprises/${encodeURIComponent(enterpriseId)}/transport-projects/${encodeURIComponent(params.projectId)}/plans`, { signal }));
-      if (project.projectId !== params.projectId || project.contracts.filter(row => row.orderId === scope.id && row.own).length !== 1)
+      const matches = project.contracts.filter(row => row.orderId === scope.id);
+      if (project.projectId !== params.projectId || matches.length !== 1 || !matches[0].own)
         throw new Error("这份合同不在当前项目的本企业范围内");
+      orderRevision = matches[0].orderRevision;
     }
     const value = CloseoutViewSchema.parse(await request(settlementPath(enterpriseId, "closeout"), { params: scope, signal }));
-    if (!session.isCurrent("multimodal") || !can("settlements:read") || params.projectId && !can("plans:read")) throw new Error("当前业务范围已变化，请重新读取");
+    signal.throwIfAborted();
+    if (!mayRead()) throw new Error("当前业务范围已变化，请重新读取");
+    if (orderRevision !== undefined && value.current.contractFees && orderRevision !== value.current.contractFees.orderRevision)
+      throw new Error("本企业合同已更新，请返回原项目重新核对");
     if ([value.current, ...value.history].some(report => report.tenantId !== tenantId || report.enterpriseId !== enterpriseId || report.business.kind !== scope.kind || report.business.id !== scope.id))
       throw new Error("结单报告与原企业或业务范围不一致");
+    const confirmed = value.financialReview?.lastConfirmed;
+    if (confirmed && !value.history.some(saved => saved.id === confirmed.reportId && saved.version === confirmed.version && saved.financialState === "settled"))
+      throw new Error("无法核对原结清报告，请重新读取本合同的保留版本");
     return value;
   } });
   const editor = useCoreForm({ form, permissions: permit("settlements:read"), disabled: downloading, onSave: async values => {
@@ -517,7 +558,10 @@ function SettlementCloseout() {
     if (scope?.id === business.id && scope.kind === business.kind) await query.refetch({ throwOnError: true });
     else setScope(business);
   } });
-  const value = readable && scope && !selectionChanged && query.isSuccess && !query.isPlaceholderData && !query.error ? query.data : undefined;
+  const value = readable && scope && !selectionChanged && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  // 重开后默认核最后一次正式结清，即使此后又保存了阶段报告。
+  const reopenedId = value?.financialReview?.state === "reopened" ? value.financialReview.lastConfirmed?.reportId : undefined;
+  const compared = value?.history.find(saved => saved.id === (comparedId === undefined ? reopenedId : comparedId));
   const uses = new Map(value?.movementUses?.map(row => [row.movementId, row] as const));
   const payments = value?.current.movements.map(row => ({ ...row, use: uses.get(row.movementId) })) ?? [];
   const conflict = (query.error as { response?: { status?: number } } | null)?.response?.status === 409;
@@ -539,7 +583,8 @@ function SettlementCloseout() {
       if (documentData.generatedBy !== enterpriseId || documentData.savedSnapshot !== (reportId !== null)
         || report.enterpriseId !== enterpriseId || report.tenantId !== tenantId || report.business.kind !== expected.business.kind
         || report.business.id !== expected.business.id || report.id !== expected.id || report.version !== expected.version
-        || report.sourceFingerprint !== expected.sourceFingerprint || report.financialState !== expected.financialState)
+        || report.sourceFingerprint !== expected.sourceFingerprint || report.financialState !== expected.financialState
+        || reportId !== null && JSON.stringify(report) !== JSON.stringify(expected))
         throw new Error("导出报告与已查看的原合同或版本不一致，请重新核对");
       const url = URL.createObjectURL(new Blob([output.content], { type: output.mediaType }));
       try { const link = document.createElement("a"); link.href = url; link.download = `multimodal-closeout-${BusinessReference.parse(scope).id}.json`; link.click(); } finally { URL.revokeObjectURL(url); }
@@ -580,9 +625,9 @@ function SettlementCloseout() {
         } })
       ]}><Input placeholder="运输合同号（可含 MM-）或独立服务编号" disabled={downloading || !!params.projectId} /></Form.Item></FormSection>
     {selectionChanged && <Alert type="info" title="结单业务已修改，请重新读取后再办理" />}
-    {scope && conflict &&
+    {readable && scope && conflict &&
       <Alert type="warning" title="当前业务暂不能生成结单报告" description={enterpriseOperationFailure(query.error)} />}
-    {scope && !conflict && <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{value && <RecordDetailStack>
+    {readable && scope && !conflict && <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{value && <RecordDetailStack>
       <ListSection title="当前业务与财务状态"><RecordFacts items={[
         { key: "financial", label: "财务", value: <SettlementStatus state={value.current.financialState} /> },
         { key: "fulfillment", label: "履约", value: value.current.fulfillmentComplete === null ? "待核" : value.current.fulfillmentComplete ? "已完成" : "尚未完成" },
@@ -593,6 +638,7 @@ function SettlementCloseout() {
       <CloseoutChecklist report={value.current} review={value.financialReview} />
       <CloseoutLines rows={value.lineSummary} />
       <CloseoutSettlementReview review={value.financialReview} enterpriseId={enterpriseId} business={value.current.business} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />
+      {compared && compared.id === reopenedId && <ReportChanges key={compared.id} saved={compared} current={value.current} />}
       {value.current.contractFees && <CloseoutContractFeeReview value={value.current.contractFees} fingerprint={value.current.sourceFingerprint} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />}
       {value.current.additionalFees && <CloseoutAdditionalFeeReview rows={value.current.additionalFees} enterpriseId={enterpriseId} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />}
       {value.current.business.kind === "transport" && can("exceptions:read") && <TransportCloseoutWork key={value.current.business.id}
@@ -625,11 +671,11 @@ function SettlementCloseout() {
         { title: "版本", dataIndex: "version" }, { title: "保存用途", dataIndex: "financialState", render: state => state === "settled" ? "正式结清确认" : "阶段报告" },
         { title: "保存时间", dataIndex: "createdAt", render: at }, { title: "原依据", dataIndex: "evidence" },
         { title: "操作", ...columnRole.actions(176), render: (_, row) => <RowActions>
-          <RowAction disabled={downloading || selectionChanged || query.fetchStatus !== "idle"} onClick={() => setComparedId(comparedId === row.id ? undefined : row.id)}>{comparedId === row.id ? "收起差异" : "对比当前"}</RowAction>
+          <RowAction disabled={downloading || selectionChanged || query.fetchStatus !== "idle"} onClick={() => setComparedId(compared?.id === row.id ? null : row.id)}>{compared?.id === row.id ? "收起差异" : "对比当前"}</RowAction>
           <ActionButton label="导出此版本" intent="review" variant="secondary" disabled={downloading || selectionChanged || query.fetchStatus !== "idle"} onAction={() => download(row.id)} />
         </RowActions> }
       ]} /></ListSection>
-      {value.history.filter(row => row.id === comparedId).map(saved => <ReportChanges key={saved.id} saved={saved} current={value.current} />)}
+      {compared && compared.id !== reopenedId && <ReportChanges key={compared.id} saved={compared} current={value.current} />}
     </RecordDetailStack>}</QueryState>}
   </CorePage></Form>;
 }

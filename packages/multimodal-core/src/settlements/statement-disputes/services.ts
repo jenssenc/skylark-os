@@ -108,9 +108,10 @@ export function createStatementDisputeServices(options: StatementDisputeModuleCo
     }
     if (source.tenantId !== access.tenantId || source.enterpriseId !== enterpriseId || source.business.kind !== business.kind || source.business.id !== business.id
       || source.details && source.details.sourceVersion !== source.sourceVersion) throw new MultimodalError("state_conflict", "原结单来源或明细版本不一致");
-    const pending = facts.filter(fact => fact.resolutionPending), sourceVersion = requestFingerprint({ original: source.sourceVersion,
-      disputes: [...facts].sort((a, b) => a.chargeId.localeCompare(b.chargeId)) });
+    const pending = facts.filter(fact => fact.resolutionPending), ordered = [...facts].sort((a, b) => a.chargeId.localeCompare(b.chargeId));
+    const sourceVersion = requestFingerprint({ original: source.sourceVersion, disputes: ordered });
     return { ...source, sourceVersion, financialSourceComplete: source.financialSourceComplete && pending.length === 0,
+      ...(source.financialSourceVersion ? { financialSourceVersion: requestFingerprint({ original: source.financialSourceVersion, disputes: ordered }) } : {}),
       pendingReview: [...source.pendingReview ?? [], ...pending.map(fact => ({ area: "statement" as const,
         reason: "逐行对账异议尚未关联实际处理结果", source: { kind: "charges" as const, id: fact.chargeId } }))],
       reasons: [...new Set([...source.reasons, ...pending.map(fact => `费用${fact.chargeId}逐行对账尚未关联原账实际处理结果`)])],

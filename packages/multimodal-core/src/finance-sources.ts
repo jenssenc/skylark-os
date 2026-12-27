@@ -29,7 +29,7 @@ export function createMultimodalFinanceSources(services: () => Pick<MultimodalSe
   readUnboundMoney: (store: SettlementStore, access: SettlementAccess, enterpriseId: string) => Promise<boolean>) {
   const readOrder = async (store: EnterpriseRepository, access: EnterpriseAccess, enterpriseId: string, business: BusinessReference, customer = false) => {
     const context = financeContext(store, access), order = await context.store.orders.get("order", business.id);
-    if (!order || order.kind !== business.kind || order.enterpriseId !== enterpriseId || order.tenantId !== access.tenantId) return undefined;
+    if (!order || order.id !== business.id || order.kind !== business.kind || order.enterpriseId !== enterpriseId || order.tenantId !== access.tenantId) return undefined;
     if (!customer && context.access.operationsRead) assertOperationsObject(context.access, enterpriseId, order);
     else await services().orders.assertReadIn(context, { kind: "order", value: order }, customer ? "customer" : "enterprise", enterpriseId);
     return order;

@@ -48,11 +48,15 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
       throw new MultimodalError("revision_conflict", "结单原数量、单证、异常或票据来源已变化，请重新读取");
     sameContext(); await runner.authorize(await runner.context(store, access, enterprise.id), "settlements:read");
     if (!observed) return undefined;
-    const sourceVersion = requestFingerprint({ kind: "original-closeout-details-v1", ...observed,
+    // 更正摘要来自已列原票事实，不重复计入原报告指纹，避免相同原件的旧版因新增摘要被误判变化。
+    const { correctionVersion, ...invoices } = observed.invoices;
+    const sourceVersion = requestFingerprint({ kind: "original-closeout-details-v1", ...observed, invoices,
       transport: { ...observed.transport, ...closeoutReferenceRows(observed.transport) } });
-    return { details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
+    return { ...(correctionVersion ? { correctionVersion } : {}),
+      details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
       exceptions: observed.transport.exceptions, invoiceObligations: observed.invoices.invoiceObligations, attachments: [] }),
-      reasons: [...observed.transport.reasons, ...observed.invoices.reasons, "票据明细仅覆盖本合同已入账费用及原核准开票依据，全部应收应付和迟来费用仍须原完整来源确认"] };
+      reasons: [...observed.transport.reasons, ...invoices.reasons, ...(business.kind === "transport"
+        ? ["票据明细仅覆盖本合同已入账费用及原核准开票依据，全部应收应付和迟来费用仍须原完整来源确认"] : [])] };
   };
   // 仅核当前原对象关系和岗位。旧报告不要求当前数量、票额或版本与保存时相同。
   const assertReadIn: CloseoutDetailsParticipant["assertReadIn"] = async (context, business, details) => {
@@ -123,6 +127,9 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     const current = await original?.(store, access, enterpriseId, business);
     if (requestFingerprint(current ?? null) !== requestFingerprint(source)) settlementConflict("结单原完整性来源在读取明细时变化");
     const sourceVersion = requestFingerprint({ original: source.sourceVersion, details: result.details.sourceVersion });
-    return { ...source, sourceVersion, details: { ...result.details, sourceVersion }, reasons: [...new Set([...source.reasons, ...result.reasons])] };
+    // 整份报告仍绑定每次开票与交付。独立服务的原合同、履约、理赔、退款和成本在本层之前已核定。
+    return { ...source, sourceVersion, ...(business.kind === "service" && result.correctionVersion
+        ? { financialSourceVersion: requestFingerprint([source.sourceVersion, result.correctionVersion]) } : {}),
+      details: { ...result.details, sourceVersion }, reasons: [...new Set([...source.reasons, ...result.reasons])] };
   } };
 }
