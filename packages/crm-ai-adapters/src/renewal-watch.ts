@@ -1,6 +1,7 @@
 /** 销售助手只读巡检。计划使用北京时间，事件只认原结算收据。
  * 每轮只执行一次登记的订单核对。分析和待办仍由成员在原工作台交办、审批。 */
 import type { Prisma, PrismaClient } from '@prisma/client';
+import { sqltag as sql } from '@prisma/client/runtime/library';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { AI_DELEGATION_MANDATE_VERSION, validateAiDelegationMandateDraft,
   type AiDelegationMandateDraft as Mandate, type AiWakeupTriggerEnvelopeDraft as Envelope } from '@rental-os/platform-contracts/ai-delegation-mandate';
@@ -412,7 +413,9 @@ export function createRenewalWatch(input: {
   service(tenantId: string, tx: Tx, verify: (m: Mandate) => Promise<void>, effectivePeriodCalls: number): DelegationMandateService<Tx>;
 }) {
   const { db, clock, host, transactions } = input;
-  let after = '', stopped = false, timer: ReturnType<typeof setInterval> | undefined, active: Promise<void> | undefined;
+  let stopped = false, timer: ReturnType<typeof setInterval> | undefined, active: Promise<void> | undefined;
+  let afterTenant = '';
+  let positions = new Map<string, string>(), previous = new Map<string, string>();
   let lastScanAt: string | null = null, sourceUnavailable = false;
   async function check(tenantId: string, mandateId: string, principal: Actor) {
     await db.$transaction(async tx => {
@@ -522,34 +525,58 @@ export function createRenewalWatch(input: {
   async function tick() {
     // 存量委托允许带时区偏移。分页前按实际时刻筛选，单条时间损坏也不能阻断其他租户的巡检。
     const at = clock().toISOString();
-    const rows = await db.$queryRaw<{ id: string; tenantId: string; content: Prisma.JsonValue }[]>
-      `SELECT "id", "tenantId", "content" FROM "SystemParameterSet"
-       WHERE "id" > ${after} AND "status" = 'effective' AND "module" LIKE 'ai-delegation-head:%'
-         AND "content"->>'schema' = 'delegation-head-1'
-         AND "content"#>>'{mandate,presetRef,coreId}' = 'crm'
-         AND "content"#>>'{mandate,presetRef,presetId}' = ${CRM_RENEWAL_PRESET.presetId}
-         AND "content"#>>'{mandate,status}' = 'active'
-         AND CASE WHEN pg_input_is_valid("content"#>>'{mandate,validFrom}', 'timestamptz')
-                   AND pg_input_is_valid("content"#>>'{mandate,expiresAt}', 'timestamptz')
-              THEN ("content"#>>'{mandate,validFrom}')::timestamptz <= ${at}::timestamptz
-               AND ("content"#>>'{mandate,expiresAt}')::timestamptz > ${at}::timestamptz ELSE false END
-       ORDER BY "id" LIMIT ${scanPageSize + 1}`;
+    const eligible = sql`s."status" = 'effective' AND s."module" LIKE 'ai-delegation-head:%'
+      AND s."content"->>'schema' = 'delegation-head-1'
+      AND s."content"#>>'{mandate,presetRef,coreId}' = 'crm'
+      AND s."content"#>>'{mandate,presetRef,presetId}' = ${CRM_RENEWAL_PRESET.presetId}
+      AND s."content"#>>'{mandate,status}' = 'active'
+      AND CASE WHEN pg_input_is_valid(s."content"#>>'{mandate,validFrom}', 'timestamptz')
+                AND pg_input_is_valid(s."content"#>>'{mandate,expiresAt}', 'timestamptz')
+           THEN (s."content"#>>'{mandate,validFrom}')::timestamptz <= ${at}::timestamptz
+            AND (s."content"#>>'{mandate,expiresAt}')::timestamptz > ${at}::timestamptz ELSE false END`;
+    // 先轮转有候选的租户，再从每个租户上次检查的位置续读。候选只用于定位，
+    // 进入原事务后仍须锁定成员、重读委托、核权和核账。
+    const tenants = await db.$queryRaw<{ tenantId: string; wrapped: boolean }[]>`
+      SELECT t."id" AS "tenantId", t."id" <= ${afterTenant} AS wrapped FROM "Tenant" t
+      WHERE t."status" = 'active' AND EXISTS (
+        SELECT 1 FROM "SystemParameterSet" s WHERE s."tenantId" = t."id" AND ${eligible})
+      ORDER BY wrapped, t."id" LIMIT ${scanPageSize}`;
+    if (stopped) return;
+    const cursors = tenants.map(({ tenantId }, turn) => ({ tenantId, turn,
+      anchor: positions.get(tenantId) ?? previous.get(tenantId) ?? '' }));
+    // 每个租户先取一份，再按同一顺序分配余量。只回传本轮要检查的委托。
+    const rows = !cursors.length ? [] : await db.$queryRaw<{ id: string; tenantId: string; content: Prisma.JsonValue }[]>`
+      SELECT h."id", c."tenantId", h."content"
+      FROM jsonb_to_recordset(${JSON.stringify(cursors)}::jsonb) AS c("tenantId" text, anchor text, turn int)
+      CROSS JOIN LATERAL (
+        SELECT s."id", s."content" FROM "SystemParameterSet" s
+        WHERE s."tenantId" = c."tenantId" AND ${eligible}
+        ORDER BY (s."id" <= c.anchor), s."id" LIMIT ${scanPageSize - cursors.length + 1}
+      ) h
+      ORDER BY ROW_NUMBER() OVER (PARTITION BY c.turn ORDER BY (h."id" <= c.anchor), h."id"), c.turn
+      LIMIT ${scanPageSize}`;
+    if (stopped) return;
+    // 两次读取都成功后才转动游标。只保留近两轮出现过的租户，不缓存委托内容或授权。
+    if (!tenants.length || tenants.some(t => t.wrapped)) {
+      previous = tenants.length ? positions : new Map();
+      positions = new Map();
+    }
+    afterTenant = rows.at(-1)?.tenantId ?? tenants.at(-1)?.tenantId ?? '';
     // 只记录本进程对委托源的观察，不用扫描成功推断某个租户或用户已办理。
     lastScanAt = clock().toISOString();
     sourceUnavailable = false;
-    for (const row of rows.slice(0, scanPageSize)) {
+    for (const row of rows) {
       if (stopped) return;
-      after = row.id;
-      const m = (row.content as Prisma.JsonObject)?.mandate;
-      if (!validateAiDelegationMandateDraft(m) || m.tenantId !== row.tenantId || !watchable(m)) continue;
+      // 坏记录和单次失败也须前移。下一圈仍按原事件键和收据核对，不能阻塞同页其他委托。
+      positions.set(row.tenantId, row.id);
       try {
+        const m = (row.content as Prisma.JsonObject)?.mandate;
+        if (!validateAiDelegationMandateDraft(m) || m.tenantId !== row.tenantId || !watchable(m)) continue;
         if (m.triggerAllowlist[0].kind === 'schedule' && !schedule(m, clock())) continue;
         await check(row.tenantId, m.mandateId, subject(m));
       }
       catch { console.warn('crm_renewal_watch_round_unavailable'); }
     }
-    // 多看一条判断是否还需续页，整页恰好是末页时下一轮直接从头扫描。
-    if (rows.length <= scanPageSize) after = '';
   }
   return {
     watchStatus() {
