@@ -221,8 +221,9 @@ jobs:
               crm_ai_started=$SECONDS
               trap 'printf "CRM AI 与 Rental 组合宿主编译耗时 %d 秒，退出码 %d\n" "$((SECONDS - crm_ai_started))" "$?"' EXIT
               export DATABASE_URL=postgresql://offline:offline@127.0.0.1:1/rental_os_offline?schema=public
+              export AI_OFFLINE_WRITE_ROOT="$task" AI_OFFLINE_AUDIT="$task/offline/audit.log"
               export TEMP="$task/offline" TMP="$task/offline" TMPDIR="$task/offline" XDG_CACHE_HOME="$task/offline"
-              export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=6144"
+              export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=6144 --require=./tests/fixtures/ai-native/prisma-offline-preload.cjs"
               crm_ai_client="$PWD/apps/rental-api/generated/client/index.d.ts"
               node scripts/build-selected-prisma.cjs --project packages/crm-ai-adapters/tsconfig.json --mode rental-ai --client "$crm_ai_client"
 
@@ -242,6 +243,7 @@ jobs:
               done
               node scripts/dev-workspace.cjs compile-collaboration --project apps/crm-api/tsconfig.rental-collaboration-ai.json \
                 --mode rental-ai --client "$crm_ai_client"
+              test ! -e "$AI_OFFLINE_AUDIT"
             )
             rm -rf -- apps/rental-api/prisma-ci-crm-ai
             node --test \
@@ -257,7 +259,7 @@ jobs:
             # 分库故障与恢复由 rental-development-ci 的同仓作业在独占 PG17 实例执行。
           fi
           tar -tzf "$task/platform.tgz" > "$task/archive.list"
-          if grep -Eq '^(\./)?(assets|\.impeccable)(/|$)|(^|/)(docs|node_modules|output|deepseek-harness-clone|deepseek-harness-original|primefold-clone)(/|$)|^(apps/(api|rental-api|rental-admin|crm-api|crm-admin|multimodal-api|multimodal-admin|multimodal-web|example-multi-core-api|example-multi-core-admin|tenant-website|enterprise-portal|miniprogram|staff-miniprogram|website|website-next)|packages/(rental-core|rental-mcp-host|rental-ai-adapters|rental-legacy-ai-admin|rental-legacy-ai-data|rental-legacy-ai-server|crm-core|multimodal-core|shared|web-client))(/|$)' "$task/archive.list"; then
+          if grep -Eq '^(\./)?(assets|\.impeccable)(/|$)|(^|/)(docs|node_modules|output|deepseek-harness-clone|deepseek-harness-original|primefold-clone)(/|$)|^(\./)?(apps/(api|rental-api|rental-admin|crm-api|crm-admin|multimodal-api|multimodal-admin|multimodal-web|example-multi-core-api|example-multi-core-admin|tenant-website|enterprise-portal|miniprogram|staff-miniprogram|website|website-next)|packages/(rental-core|rental-mcp-host|rental-ai-adapters|rental-legacy-ai-admin|rental-legacy-ai-data|rental-legacy-ai-server|crm-core|crm-ai-adapters|multimodal-core|shared|web-client))(/|$)' "$task/archive.list"; then
             echo '底座归档含私有资料或业务实现' >&2
             exit 1
           fi
