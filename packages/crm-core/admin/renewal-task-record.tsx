@@ -8,7 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskRecordSchema, CrmRenewalApprovalReviewSchema, CrmRenewalBasisSchema,
   CRM_RENEWAL_SCENE, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_ARTIFACTS, renewalScheduleTime, renewalCreationFields,
   renewalPlanDestination, matchesRenewalVerification, renewalCurrentFollowup,
-  CrmRenewalPlanSchema, CrmRenewalVerificationSchema, CrmRenewalApprovalSnapshotSchema,
+  CrmRenewalPlanSchema, CrmRenewalRolePlansSchema, CrmRenewalVerificationSchema, CrmRenewalApprovalSnapshotSchema,
   CrmRenewalStopReceiptSchema, CrmRenewalControlReceiptSchema, CrmRenewalParticipantResultSchema, canPrepareCrmRenewalTakeover,
   CrmRenewalApprovalSnapshotQuerySchema, CrmRenewalDecisionReceiptSchema, CrmRenewalDecisionSchema,
   crmRenewalAwaitingSummary, crmRenewalBudgetBlocker, crmRenewalProgressBlocker,
@@ -465,6 +465,55 @@ function ParticipantAnalysis({ task, row, progress, current, close }: { task: Cr
   </div>;
 }
 
+function RolePlanHistory({ task, current }: { task: CrmRenewalTaskRecord; current(): boolean }) {
+  const { request } = useCoreRequest(), { locale } = useLocale(), en = locale === "en-US";
+  type Versions = ReturnType<typeof CrmRenewalRolePlansSchema.parse>["versions"];
+  const [history, setHistory] = useState<{ versions: Versions; until: number }>();
+  const [failed, setFailed] = useState(false);
+  const reading = useRef<AbortController | undefined>(undefined);
+  useLayoutEffect(() => () => reading.current?.abort(), []);
+  useOriginalTaskReadExpiry(history?.until ?? Infinity, () => setHistory(undefined));
+  const inspect = async () => {
+    if (!current()) throw Error("AI_SCOPE_CHANGED");
+    reading.current?.abort();
+    const controller = new AbortController(), started = performance.now();
+    reading.current = controller;
+    setFailed(false);
+    try {
+      const data = CrmRenewalRolePlansSchema.parse(await request("/agent/renewals/" + encodeURIComponent(task.taskId) + "/role-plans",
+        { signal: controller.signal }));
+      const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, Date.parse(data.visibleUntil) - Date.parse(data.checkedAt));
+      if (controller.signal.aborted || !current() || performance.now() >= until || data.taskId !== task.taskId
+        || data.planRevision !== task.planRevision || data.versions.length !== task.planRevision
+        || data.versions.some((row, index) => row.revision !== index + 1)) throw Error("AI_REVISION_CONFLICT");
+      setHistory({ versions: data.versions, until });
+    } catch (error) {
+      if (!controller.signal.aborted) setFailed(true);
+      throw error;
+    }
+  };
+  const describe = (row: Versions[number]) => {
+    if (row.change === "initial") {
+      const names = row.specialists.map(role => roleNames[role][en ? 1 : 0]).join(en ? ", " : "、");
+      return en ? "Assigned the first review to " + names + "." : "首轮由" + names + "分别核对。";
+    }
+    if (row.change === "supplement") {
+      const name = roleNames[row.role][en ? 1 : 0];
+      return en ? "Requested a second check of the first analysis from " + name + "." : "请" + name + "依据本岗首轮成果补充核对。";
+    }
+    return en ? "Locked the verified analyses for the sales assistant to summarize." : "锁定已核实的专业分析，交销售助手汇总。";
+  };
+  if (history && current() && history.until > performance.now()) return <>
+    <Button type="text" onClick={() => setHistory(undefined)}>{en ? "Hide role plan history" : "收起分工历史"}</Button>
+    <RecordFacts items={history.versions.map(row => ({ key: String(row.revision),
+      label: "v" + row.revision + " · " + new Date(row.createdAt).toLocaleString(locale), value: describe(row) }))} />
+  </>;
+  return <>
+    {failed && <Alert type="warning" title={en ? "Refresh the task to verify the original plan versions." : "分工版本暂时无法核实，请刷新原任务。"} />}
+    <ActionButton variant="secondary" label={en ? "View role plan history" : "查看分工历史"} onAction={inspect} />
+  </>;
+}
+
 function OriginalPlan({ task, current, refresh, resultNavigation }: { task: CrmRenewalTaskRecord;
   current(): boolean; refresh(): Promise<unknown>; resultNavigation: AgentTaskPlanProps["resultNavigation"] }) {
   const { request, queryKey } = useCoreRequest();
@@ -879,6 +928,8 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
           </div>}
         </ListSection>}
         {task.participants.length > 0 && <ListSection title={text("分工进度", "Role progress") + " · v" + task.planRevision}>
+          {task.mode === "multi" && task.role === "coordinator" && task.planCursor !== undefined &&
+            <RolePlanHistory key={JSON.stringify([task.taskId, task.planRevision, task.participants.length])} task={task} current={available} />}
           <Table<Participant> rowKey={row => row.role + row.generation} pagination={false}
             dataSource={task.participants} scroll={{ x: "max-content" }} columns={[
               { title: text("岗位", "Role"), render: (_, row) => roleNames[row.role][index] + " v" + row.roleVersion

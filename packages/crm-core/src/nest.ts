@@ -78,6 +78,7 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
     participantResult(request: IncomingMessage, principal: CorePrincipal, taskId: string,
       participantTaskId: string): Promise<z.infer<typeof CRM_HTTP.renewalParticipantResult.response>>;
     plan(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalPlan.response>>;
+    rolePlans(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalRolePlans.response>>;
     verification(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalVerification.response>>;
     control(request: IncomingMessage, principal: CorePrincipal, taskId: string,
       command: z.infer<typeof CRM_HTTP.renewalControl.body>): Promise<z.infer<typeof CRM_HTTP.renewalControl.response>>;
@@ -462,6 +463,16 @@ export class CrmController {
       const route = CRM_HTTP.renewalPlan, { taskId } = route.params.parse(params);
       const result = route.response.safeParse(await this.renewalRuntime().plan(request, who, taskId));
       if (!result.success || result.data.task.taskId !== taskId) throw new ServiceUnavailableException("原任务计划暂时无法核实");
+      return result.data;
+    });
+  }
+  @Get(CRM_HTTP.renewalRolePlans.path)
+  renewalRolePlans(@Req() request: IncomingMessage, @Param() params: unknown) {
+    return this.invoke(async who => {
+      const route = CRM_HTTP.renewalRolePlans, { taskId } = route.params.parse(params);
+      const result = route.response.safeParse(await this.renewalRuntime().rolePlans(request, who, taskId));
+      if (!result.success || result.data.taskId !== taskId || result.data.planRevision !== result.data.versions.length)
+        throw new ServiceUnavailableException("原任务分工版本暂时无法核实");
       return result.data;
     });
   }

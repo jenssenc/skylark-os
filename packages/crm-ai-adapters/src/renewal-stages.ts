@@ -6,6 +6,7 @@ import type { AiCollaborationNodeId, AiCollaborationPlan, AiCollaborationPlanNod
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { prepareAiCollaborationPlan } from '@rental-os/ai-native-server/collaboration-plan';
 import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
+import type { CrmRenewalRolePlans } from '@rental-os/crm-core/contracts';
 import { initialProposal, type createRenewalAssignments } from './renewal-assignment';
 
 type Assignment = Awaited<ReturnType<ReturnType<typeof createRenewalAssignments>['originalOn']>>;
@@ -37,7 +38,7 @@ export async function readRenewalStagesOn(tx: Prisma.TransactionClient, { root, 
   assignment: Pick<Assignment['basis']['limits'], 'mode' | 'roles'>) {
   const { scopeId, id: collaborationId, planRevision } = root;
   const versions = await tx.aiCollaborationPlan.findMany({ where: { scopeId, collaborationId, revision: { lte: planRevision } },
-    orderBy: { revision: 'asc' }, take: 6, select: { revision: true, content: true, contentHash: true } });
+    orderBy: { revision: 'asc' }, take: 6, select: { revision: true, content: true, contentHash: true, createdAt: true } });
   // 首版、最多三个岗位各追加一次、最终汇总。
   if (!planRevision || planRevision > 5 || versions.length !== planRevision) throw conflict();
   let plan = prepareAiCollaborationPlan({ collaborationId, rootCreationKey: root.creationKey, mode: assignment.mode,
@@ -63,5 +64,18 @@ export async function readRenewalStagesOn(tx: Prisma.TransactionClient, { root, 
     if (!version || node.role === 'coordinator') throw conflict();
     return version;
   }
-  return { plan, inputPlan, ready };
+  // 仅从逐版验过的协作图解释修订。追加分析以该岗位首轮为依赖，汇总只锁定输入。
+  function history(): CrmRenewalRolePlans['versions'] {
+    if (plan.mode !== 'multi') throw conflict();
+    const specialists = assignment.roles.filter(role => role !== 'coordinator');
+    return versions.map(({ revision, createdAt }) => {
+      const version = { revision, createdAt: createdAt.toISOString() };
+      if (revision === 1) return { ...version, change: 'initial' as const, specialists };
+      if (ready && revision === plan.revision) return { ...version, change: 'summary' as const };
+      const role = specialists.find(name => inputs.get(`${name}:2`)?.revision === revision);
+      if (!role) throw conflict();
+      return { ...version, change: 'supplement' as const, role };
+    });
+  }
+  return { plan, inputPlan, ready, history };
 }

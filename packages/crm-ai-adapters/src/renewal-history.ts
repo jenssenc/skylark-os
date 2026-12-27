@@ -32,6 +32,7 @@ import { readRenewalDraftChangesOn, readRenewalDraftsOn } from './renewal-drafts
 import { createRenewalAssignments, renewalInputRef, type RenewalSubscriptions } from './renewal-assignment';
 import { advanceRenewal, childReference } from './renewal-progress';
 import { checkRenewalPlan, renewalGoalEvidence } from './renewal-goal';
+import { readRenewalStagesOn } from './renewal-stages';
 import { createRenewalPolicy, readRenewalPlanOn, readRenewalUsageOn, assertRenewalUsageOn } from './renewal-policy';
 import { createRenewalMandates } from './renewal-mandates';
 import { createRenewalSharing, type RenewalTaskMembers } from './renewal-sharing';
@@ -464,6 +465,24 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         const plans = await reader.plans({ taskId });
         await assertCurrent(plans);
         return plans;
+      });
+    },
+    rolePlans(request, principal, taskId) {
+      return withMember(request, principal, async bound => {
+        await bound.actions.resolve(taskId, 'read_events');
+        const history = await db.$transaction(async tx => {
+          const record = await recordReader(bound, principal, taskId)(tx);
+          if (record.role !== 'coordinator' || record.mode !== 'multi' || record.planCursor === undefined) throw denied();
+          const original = await assignments.originalOn(tx, bound, taskId, 'history');
+          const stages = await readRenewalStagesOn(tx, original, original.basis.limits);
+          if (stages.plan.revision !== record.planRevision || stages.plan.nodes.length !== record.participants.length) throw denied();
+          const visibleUntil = new Date(Math.min(Date.parse(record.visibleUntil), Date.parse(original.basis.visibleUntil)));
+          return { taskId, planRevision: record.planRevision, versions: stages.history(), visibleUntil: visibleUntil.toISOString() };
+        }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 });
+        await bound.actions.resolve(taskId, 'read_events');
+        const checkedAt = clock().toISOString();
+        if (history.visibleUntil <= checkedAt) throw denied();
+        return { ...history, checkedAt };
       });
     },
     verification(request, principal, taskId) {

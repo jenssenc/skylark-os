@@ -292,6 +292,18 @@ export const CrmRenewalTaskRecordSchema = z.object({
 }).strict();
 export type CrmRenewalTaskRecord = z.infer<typeof CrmRenewalTaskRecordSchema>;
 
+// 分工版本属于协作根任务，与某个岗位的 Run 计划、草稿和批准分别计版。
+const rolePlanVersion = z.object({ revision: CrmRevisionSchema.max(5), createdAt: timestamp }).strict();
+export const CrmRenewalRolePlansSchema = CrmRenewalTaskRecordSchema.pick({ taskId: true, planRevision: true,
+  checkedAt: true, visibleUntil: true }).extend({
+  versions: z.array(z.discriminatedUnion("change", [
+    rolePlanVersion.extend({ change: z.literal("initial"), specialists: CrmRenewalPreparationSchema.shape.specialists.unwrap() }),
+    rolePlanVersion.extend({ change: z.literal("supplement"), role: CrmRenewalPreparationSchema.shape.specialists.unwrap().element }),
+    rolePlanVersion.extend({ change: z.literal("summary") }),
+  ])).min(1).max(5),
+});
+export type CrmRenewalRolePlans = z.infer<typeof CrmRenewalRolePlansSchema>;
+
 /** 已提交版本的只读核对。审批有效期与当前正文可见期各自独立。 */
 export const CrmRenewalApprovalSnapshotQuerySchema = proposal;
 export const CrmRenewalApprovalSnapshotSchema = CrmRenewalApprovalReviewSchema.pick({
