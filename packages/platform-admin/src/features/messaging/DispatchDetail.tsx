@@ -8,6 +8,7 @@ import { Info, Mail, MessageSquare } from "lucide-react";
 import { QueryState } from "../../components/QueryState";
 import { RecordFacts } from "../../components/RecordFacts";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
+import { isTransientRefreshError } from "../../runtime/query-errors";
 import { useTenantMessagingApi } from "./client";
 import { hasTenantMessagingPermission } from "./messagingAccess";
 import styles from "./Dispatch.module.css";
@@ -42,15 +43,25 @@ export function DispatchDetail({ selected, onClose, businessScopeLabel = "业务
         throw Error("DISPATCH_UNAVAILABLE");
       return value;
     } });
-  const data = allowed && selected && detail.isSuccess && !detail.isFetching ? detail.data : undefined;
-  const uncertain = data?.status === 'delivery_uncertain' || data?.status === 'delivery_pending' || data?.status === 'queued';
+  // 永久拒绝后，即使下一次重读断网，也不能恢复此前的正文。
+  const hiddenSnapshot = useRef<number | undefined>(undefined);
+  const transient = isTransientRefreshError(detail.error);
+  useLayoutEffect(() => {
+    if (!allowed || (detail.error && !transient)) hiddenSnapshot.current = detail.dataUpdatedAt;
+    else if (detail.isSuccess) hiddenSnapshot.current = undefined;
+  }, [allowed, detail.error, transient, detail.isSuccess, detail.dataUpdatedAt]);
+  const data = allowed && selected && (detail.isSuccess || transient && hiddenSnapshot.current !== detail.dataUpdatedAt)
+    ? detail.data : undefined;
+  const uncertain = data?.status === "delivery_uncertain" || data?.status === "delivery_pending" || data?.status === "queued";
+  const failure = data?.status === "failed" ? (data.attempts === 0 ? "发送前失败" : "发送失败")
+    : data?.status === "delivery_failed" ? "送达失败" : data?.status === "simulation_failed" ? "模拟失败" : undefined;
   return <Drawer title={t("寄件详情")}
     headerDescription={t("寄件中心") + " / " + t(email ? "邮件" : "短信")}
     headerIcon={<span className="uxd-symbol" data-tone={email ? undefined : "violet"} aria-hidden="true">{email ? <Mail size={18} /> : <MessageSquare size={18} />}</span>}
     className={styles.drawer} open={allowed && Boolean(selected)} size={680} destroyOnHidden onClose={onClose}
     footer={<Button onClick={onClose}>{t("返回列表")}</Button>}>
-    <QueryState transitionKey={JSON.stringify(identity)} hasData={!!data || detail.isFetching && !!detail.data}
-      loading={detail.isPending || detail.isFetching} error={detail.error} onRetry={() => detail.refetch({ throwOnError: true })}>
+    <QueryState transitionKey={JSON.stringify(identity)} hasData={!!data}
+      loading={detail.isPending || detail.isFetching} error={data ? undefined : detail.error} onRetry={() => detail.refetch({ throwOnError: true })}>
       {detail.isFetching && !detail.isPending && <p role="status">{t('正在核对原投递记录')}</p>}
       {data && <div className={styles.detail}>
         <div className={styles.messageHeading}><h2>{data.subject}</h2><DispatchStatus value={data.status} /></div>
@@ -61,13 +72,15 @@ export function DispatchDetail({ selected, onClose, businessScopeLabel = "业务
           { key: "attempts", label: "发送次数", value: locale === "en-US" ? String(data.attempts) : `${data.attempts} 次` }, { key: "template", label: "模板版本", value: data.templateVersion ?? "—" },
           { key: "business", label: "关联对象", value: data.businessId ?? "—" }
         ]} />
-        {data.errorMessage && <Alert type="error" showIcon
-          title={t(email ? "邮箱服务未接受这次请求" : "短信服务未接受这次请求")}
-          description={data.errorMessage} />}
-        {uncertain && <div className={styles.pending} role="status">
-          <span>{t('尚未确认送达。核对原记录不会重新发送。')}</span>
-          <ActionButton variant="secondary" label={t('核对原投递')} onAction={() => detail.refetch({ throwOnError: true })} />
-        </div>}
+        {transient ? <Alert type="warning" showIcon title={t("投递信息刷新失败，当前显示上次读取的记录。")}
+          action={<ActionButton variant="secondary" label={t("核对原投递")} disabled={detail.isFetching}
+            onAction={() => detail.refetch({ throwOnError: true })} />} />
+          : failure ? <Alert type="error" showIcon title={t(failure)} description={data.errorMessage} />
+          : uncertain && <div className={styles.pending} role="status">
+            <span>{t("尚未确认送达。核对原记录不会重新发送。")}</span>
+            <ActionButton variant="secondary" label={t("核对原投递")} disabled={detail.isFetching}
+              onAction={() => detail.refetch({ throwOnError: true })} />
+          </div>}
         {data.status === "sent" && <p className={styles.note}><Info size={15} aria-hidden="true"/>{t("已受理表示邮箱或短信服务器接受请求，不代表收件人已收到或阅读。")}</p>}
         {data.channel === "email" && !data.renderedHtml && <p className={styles.note}>{t("此历史邮件仅保留正文，未保存邮件样式。")}</p>}
         <Tabs className="uxd-section-tabs" activeKey={tab === "delivery" || tab === "text" ? tab
@@ -79,7 +92,8 @@ export function DispatchDetail({ selected, onClose, businessScopeLabel = "业务
           { key: "text", label: t("正文"), children: <div className={styles.text}>{data.renderedText}</div> },
           { key: "delivery", label: t("投递信息"), children: <RecordFacts layout="rows" items={[
             { key: "id", label: "寄件编号", value: data.id }, { key: "providerMessageId", label: "服务商消息号", value: data.providerMessageId ?? "—" },
-            { key: "createdAt", label: "创建时间", value: new Date(data.createdAt).toLocaleString(locale) }
+            { key: "createdAt", label: "创建时间", value: new Date(data.createdAt).toLocaleString(locale) },
+            ...(uncertain && data.errorMessage ? [{ key: "note", label: t("核对说明"), value: data.errorMessage }] : [])
           ]} /> }
         ]} />
       </div>}
