@@ -11,8 +11,8 @@ const routes = { workspace: "transport-exceptions", record: "transport-exception
   authority: "transport-receipt-authority" } satisfies
   Pick<typeof EXCEPTIONS_CLIENT_ROUTES, "workspace" | "record" | "fulfillment" | "authority">;
 const Id = z.string().uuid();
-const pendingEntry = (id: string): ClientItem => ({ id: "delivery-pending-" + id, title: "核对待签批次与合同履约数量",
-  detail: "包括待放行、待本人签收与纸签待核，打开批次后核对当前可办事项。", destination: { routeId: routes.fulfillment, params: { id } } });
+const pendingEntry = (id: string): ClientItem => ({ id: "delivery-pending-" + id, title: "核对待签批次、履约数量与未决事项",
+  detail: "查放行、本人签收、纸签核验，以及待处理的异常、索赔和退回处置。", destination: { routeId: routes.fulfillment, params: { id } } });
 const deliveryEntry = (orderId: string): ClientItem => ({ id: "original-delivery-batches", title: "查看本合同分批交付与签收",
   destination: { routeId: routes.workspace, params: { id: orderId, kind: "delivery" } } });
 
@@ -98,7 +98,7 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
     const page = await port.home(request, scope, lifetime);
     lifetime.assertCurrent();
     return { ...page, items: page.items.flatMap(item => item.destination?.routeId === routes.workspace && item.destination.params?.id === item.id
-      ? [{ ...pendingEntry(Id.parse(item.id)), title: item.title + " · 待签与纸签核对", detail: item.detail },
+      ? [{ ...pendingEntry(Id.parse(item.id)), title: item.title + " · 待签、纸签与未决事项", detail: item.detail },
         { ...item, title: item.title + " · 全部签收与售后" }] : [item]) };
   }, async workspace(request, scope, lifetime) {
     if (request.params.kind !== "delivery") {

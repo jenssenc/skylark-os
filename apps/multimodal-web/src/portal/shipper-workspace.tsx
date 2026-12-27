@@ -4,6 +4,7 @@ import { bookParams } from "../profile/pages";
 import { benefitOwners } from "../profile/benefit-owners";
 import { membershipAction, membershipReview, organizationResult, roster } from "../profile/organization";
 import { PendingOperations } from "./pending-operations";
+import { aftercareRecovery } from "./aftercare-recovery";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
 import { financialAction, financialResult, pendingFinanceMessage, pendingInvoice } from "../finance/results";
 import { aftercareAction, aftercareResult } from "../transport/aftercare-result";
@@ -834,6 +835,8 @@ export function MultimodalShipperWorkspace({
   };
 
   const currentRoute = view.runtime.routes.find(item => item.id === state.destination?.routeId);
+  const recovery = state.page.status === "error" && state.page.error === "unavailable"
+    ? aftercareRecovery(state.destination, view.runtime.routes) : undefined;
   const addressStopped = currentShortId === "profile-address" && state.feedback?.status === "recorded"
     && state.feedback.reference.actionId === "delete-address" && state.feedback.reference.targetId === state.request.params.id;
 
@@ -1497,17 +1500,15 @@ export function MultimodalShipperWorkspace({
                   description={
                     state.page.error === "denied"
                       ? "请核对当前登录身份、所属组织和这份业务记录的访问权限。"
-                      : currentShortId === "transport-exception" && state.page.error === "unavailable"
-                      ? "暂时无法核对本记录。来源可能已更新，请从原合同重新打开当前记录。操作结果未知时只查原操作号。"
-                      : clientErrorText(state.page.error ?? "unavailable", locale)
+                      : recovery?.description ?? clientErrorText(state.page.error ?? "unavailable", locale)
                   }
                   action={
                     <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                      <Button type="button" variant="primary" size="sm" onClick={() => view.navigate(state.destination)}>
+                      <Button type="button" variant="primary" size="sm" disabled={activity().busy} onClick={() => { if (canLeave()) void view.reload(); }}>
                         重新读取
                       </Button>
-                      {currentShortId === "transport-exception" && <Button type="button" variant="secondary" size="sm"
-                        onClick={() => goShort("transport-exception-orders")}>从合同查签收与售后</Button>}
+                      {recovery?.links.map(({ title, destination }) => <Button type="button" variant="secondary" size="sm" key={title}
+                        onClick={() => go(destination)}>{title}</Button>)}
                       <Button type="button" variant="secondary" size="sm" onClick={() => go(undefined)}>
                         返回工作台
                       </Button>
@@ -1515,6 +1516,8 @@ export function MultimodalShipperWorkspace({
                   }
                 />
               )}
+
+              {recovery && !state.pending.length && <PendingOperations key={state.generation} view={view} buttonRef={pendingButton} aftercareOnly />}
 
               {(state.page.status === "ready" || retainingRejected) && (
                 <div style={{ display: retainingRejected ? "none" : "contents" }}>
