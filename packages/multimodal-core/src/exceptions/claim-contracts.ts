@@ -42,6 +42,16 @@ export const ClaimPreparationSchema = z.object({ incidentId: Id, incidentRevisio
   cargo: z.array(CargoLine.extend({ title })), policies: z.array(z.object({ id: Id, revision: Revision, policyNumber: title }).strict()),
   commissions: z.array(z.object({ id: Id, revision: Revision, title, supplier: title }).strict()),
   confirmedClaims: z.array(z.object({ id: Id, revision: Revision, amount: BillingMoney }).strict()) }).strict();
+/** 仅合同责任企业的申请页选读。原查询和本人入口沿用原始合同分配量及原响应结构。 */
+export const ClaimPreparationQuery = z.object({ view: z.literal("application").optional() }).strict();
+export const OperatorClaimPreparation = ClaimPreparationSchema.extend({
+  application: z.object({
+    affected: z.array(CargoLine),
+    existing: z.array(z.object({ id: Id, revision: Revision, direction: ClaimDirection, counterparty: title,
+      state: z.enum(["submitted", "offered", "confirmed"]) }).strict()),
+    recoveries: z.array(z.object({ claimId: Id, commissionId: Id, cargo: z.array(CargoLine).min(1) }).strict())
+  }).strict().optional()
+}).strict();
 export const ClaimFinanceStatusSchema = z.object({ claimId: Id, claimRevision: Revision, status: z.enum(["not_ready", "not_connected", "available"]),
   charges: z.array(z.object({ id: Id, revision: Revision, state: z.string().min(1).max(32), amount: BillingMoney, currency: z.literal("CNY") }).strict()), evidence: Evidence }).strict();
 export type ClaimFinanceStatus = z.infer<typeof ClaimFinanceStatusSchema>;

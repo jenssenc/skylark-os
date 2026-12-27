@@ -220,8 +220,8 @@ export class ExceptionsController {
     return invokeMultimodalHttp(this.principal, who => this.handlers.customerInsuranceWithdraw(who, params, body));
   }
   @Get(HTTP.exceptionsClaimPreparation.path) @Header("Cache-Control", "no-store")
-  exceptionsClaimPreparation(@Param() params: unknown) {
-    return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsClaimPreparation(who, params));
+  exceptionsClaimPreparation(@Param() params: unknown, @Query() query: unknown) {
+    return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsClaimPreparation(who, params, query));
   }
   @Get(HTTP.exceptionsClaimFinance.path) @Header("Cache-Control", "no-store")
   exceptionsClaimFinance(@Param() params: unknown) {
