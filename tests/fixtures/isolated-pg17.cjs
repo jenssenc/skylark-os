@@ -39,7 +39,8 @@ function startTestPostgres() {
     assert.ok(Buffer.byteLength(path.join(dir, '.s.PGSQL.' + port)) < 104, '请缩短工作树路径以容纳 PG 套接字');
     assert.doesNotMatch(dir, /[\r\n']/);
     run('initdb', ['-D', data, '--no-locale', '--encoding=UTF8', '--auth-host=reject', '--auth-local=trust', '--no-sync']);
-    fs.appendFileSync(path.join(data, 'postgresql.conf'), "\nlisten_addresses=''\nport=" + port + "\nunix_socket_directories='" + dir + "'\n");
+    // PGOPTIONS 只影响此处启动的命令行工具。Prisma 连接也须使用平台的 UTC 时间戳约定。
+    fs.appendFileSync(path.join(data, 'postgresql.conf'), "\nlisten_addresses=''\ntimezone='UTC'\nport=" + port + "\nunix_socket_directories='" + dir + "'\n");
     process.once('exit', close);
     for (const event of ['SIGTERM', 'SIGINT']) process.once(event, signal);
     run('pg_ctl', ['-D', data, '-l', path.join(dir, 'postgres.log'), '-w', 'start']);

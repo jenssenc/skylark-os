@@ -126,7 +126,23 @@ test('CRM、MM 与模板纯读共享主体和成员锁，撤权、部署及物�
       if (query.includes('pg_catalog.pg_class')) counts.structure++;
       if (/FOR UPDATE/i.test(query)) counts.exclusive++;
     });
+    assert.deepEqual(await db.$queryRawUnsafe('SHOW timezone'), [{ TimeZone: 'UTC' }]);
     const people = await seed(db, cores);
+    // 准入和复权间必须重读当前目录。相同材料只在传输层省去重复正文。
+    for (const plan of [platform, ...cores]) {
+      const replies = [];
+      const reader = { async $queryRaw(query) {
+        const rows = await db.$queryRaw(query);
+        replies.push(rows[0].snapshot);
+        return rows;
+      } };
+      const original = await plan.readPhysical(reader);
+      const current = await plan.readPhysical(reader);
+      assert.ok(original && current);
+      assert.equal(current.sha256, original.sha256);
+      assert.equal(replies.length, 2);
+      assert.equal(replies[1], hash(replies[0]), '复权须取得当前完整目录的传输摘要');
+    }
     let gate;
     function deploymentForTransaction(tx) {
       const source = createPostgresCoreDeploymentObservation({ database: tx, platform, cores });
@@ -205,6 +221,16 @@ test('CRM、MM 与模板纯读共享主体和成员锁，撤权、部署及物�
       await read();
     }
     const read = readers[2];
+    // 在首次部署观察之后改变不参与列表查询的原收据表，不能依赖业务查询报错才发现漂移。
+    const held = gate = barrier();
+    const pending = read();
+    try {
+      await Promise.race([held.entered, pending.then(() => assert.fail('未经过原部署观察'))]);
+      await db.$executeRawUnsafe('CREATE UNIQUE INDEX rcp_unplanned ON core_readsample_operations (actor_id)');
+    } finally { held.release(); }
+    await assert.rejects(pending, /结构不可用/);
+    await db.$executeRawUnsafe('DROP INDEX rcp_unplanned');
+    await read();
     await db.$executeRaw`UPDATE "_prisma_migrations" SET checksum=${'0'.repeat(64)} WHERE migration_name=${cores[2].migrationNames[0]}`;
     await assert.rejects(read(), /原账不符/);
     await db.$executeRaw`UPDATE "_prisma_migrations" SET checksum=${cores[2].data.migrations[0].sha256} WHERE migration_name=${cores[2].migrationNames[0]}`;

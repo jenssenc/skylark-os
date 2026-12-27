@@ -273,7 +273,10 @@ test("PostgreSQL 17 实库验证：单查询物理核验拦截额外约束，且
 
     const encodedUser = encodeURIComponent(pgUser);
     const authPart = pgEnv.PGPASSWORD ? `${encodedUser}:${encodeURIComponent(pgEnv.PGPASSWORD)}` : encodedUser;
-    const dbUrl = `postgresql://${authPart}@${pgHost}:${pgPort}/${dbName}?schema=public`;
+    // 使用独占 PG17 套接字时，Prisma 和 psql 必须连接到同一临时集群。
+    const dbUrl = pgHost.startsWith("/")
+      ? `postgresql://${authPart}@localhost:${pgPort}/${dbName}?schema=public&host=${encodeURIComponent(pgHost)}`
+      : `postgresql://${authPart}@${pgHost}:${pgPort}/${dbName}?schema=public`;
 
     let queryCount = 0;
     prisma = new PrismaClient({

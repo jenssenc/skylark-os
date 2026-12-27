@@ -8,11 +8,15 @@ import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import { DATA_VERSION } from "./contracts";
 import { MIGRATIONS } from "./manifest";
 
+// 每次仍核实原件。只有迁移摘要及顺序相同才共用结构预期，实际目录由原事务重新读取。
+let parsed: { key: string; tables: ReturnType<typeof postgresStructureFromMigrations> } | undefined;
 export function readPhysicalData(database: Pick<CoreHostSqlTransaction, "$queryRaw">) {
   const migrations = MIGRATIONS.map(migration => {
     const bytes = readFileSync(resolve(__dirname, "..", migration.file));
     if (createHash("sha256").update(bytes).digest("hex") !== migration.sha256) throw new Error("Core迁移与当前清单不同");
     return bytes.toString("utf8");
   });
-  return readPostgresPhysicalData(database, postgresStructureFromMigrations(migrations), DATA_VERSION);
+  const key = MIGRATIONS.map(migration => migration.sha256).join(":");
+  if (parsed?.key !== key) parsed = { key, tables: postgresStructureFromMigrations(migrations) };
+  return readPostgresPhysicalData(database, parsed.tables, DATA_VERSION);
 }
