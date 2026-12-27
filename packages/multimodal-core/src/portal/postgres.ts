@@ -184,13 +184,15 @@ export class PostgresPortalRepository implements PortalRepository {
   }
   async recordRead(contentId: string, readerKey: string, at: string) {
     this.write();
-    // 每日唯一行防重复计数，保留该日最近一次阅读，跨滚动窗口边界的再次阅读仍能计入。
-    const rows = await this.tx.$queryRaw<Array<{ present: number }>>(sql`SELECT 1 AS present FROM "multimodal_portal_reads" WHERE tenant_id=${this.tenantId} AND content_id=${contentId} AND reader_key=${readerKey} AND read_day=${at.slice(0, 10)}`);
-    if (rows.length) {
-      await this.tx.$executeRaw(sql`UPDATE "multimodal_portal_reads" SET read_at=GREATEST(read_at,${new Date(at)}) WHERE tenant_id=${this.tenantId} AND content_id=${contentId} AND reader_key=${readerKey} AND read_day=${at.slice(0, 10)}`);
-      return false;
-    }
-    await this.tx.$executeRaw(sql`INSERT INTO "multimodal_portal_reads" (tenant_id,content_id,reader_key,read_day,read_at) VALUES (${this.tenantId},${contentId},${readerKey},${at.slice(0, 10)},${new Date(at)})`); return true;
+    // 沿用服务端 UTC 日。由原主键裁定首次阅读，避免并发先查后插；晚到的重复请求不能缩短热门统计窗口。
+    const day = sql`CAST(${at.slice(0, 10)} AS DATE)`, readAt = new Date(at);
+    const inserted = await this.tx.$executeRaw(sql`INSERT INTO "multimodal_portal_reads" (tenant_id,content_id,reader_key,read_day,read_at)
+      VALUES (${this.tenantId},${contentId},${readerKey},${day},${readAt})
+      ON CONFLICT (tenant_id,content_id,reader_key,read_day) DO NOTHING`);
+    if (inserted === 1) return true;
+    await this.tx.$executeRaw(sql`UPDATE "multimodal_portal_reads" SET read_at=GREATEST(read_at,${readAt})
+      WHERE tenant_id=${this.tenantId} AND content_id=${contentId} AND reader_key=${readerKey} AND read_day=${day}`);
+    return false;
   }
   async schedules(query: TransportQuery) {
     const order = query.sort === "title_asc" ? sql`title ASC,id ASC` : sql`"startsAt" ASC,id ASC`;
