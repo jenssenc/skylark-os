@@ -8,10 +8,13 @@ const targets = {
   "confirm-statement": "statement", "dispute-statement": "statement", "decide-statement-lines": "review",
   "prepare-payment": "payment_order", "confirm-payment": "payment_order", "submit-transfer": "movement",
   "create-refund-draft": "refund", "submit-refund-application": "application", "withdraw-refund-application": "application",
+  "prepare-prepaid-refund": "refund", "prepare-prepaid-carryover": "carryover",
+  "confirm-prepaid-carryover": "carryover", "cancel-prepaid-carryover": "carryover",
   "submit-invoice": "request", "revise-invoice-request": "request", "submit-invoice-request": "request", "withdraw-invoice-request": "request"
 } as const;
 type Kind = typeof targets[keyof typeof targets];
 const destinations: Record<Kind, [string, string]> = {
+  carryover: ["finance-prepaid-carryover", "查看原结转方案、双方确认及执行记录"],
   coupon: ["finance-benefits", "核对本企业当前券与积分"],
   statement: ["finance-statement", "查看原账单"], review: ["finance-statement-line-review", "核对原账单逐行反馈"],
   payment_order: ["finance-payment-order", "核对原付款单与到账进度"], movement: ["finance-movement", "核对原款项与核销进度"],
@@ -40,6 +43,7 @@ export function pendingInvoice(request: ClientPageRequest, pending: readonly Cli
 const receipt = base.extend({ operationId: id, recordId: id, revision, kind: z.string() });
 const benefitReceipt = z.object({ operationId: id, coupon: base.extend({ id, name: z.string(), ruleVersion: z.number().int() }) });
 const application = z.object({ operationId: id, application: base.extend({ id, revision }) });
+const carryover = z.object({ operationId: id, prepaid: z.object({ record: base.extend({ id, revision }) }) });
 const review = z.object({ operationId: id, record: z.object({ id, revision, enterpriseId: id, counterpartyId: id }) });
 const link = Symbol("financial-result");
 interface ResultLink { label: string; route: string; params: Record<string, string>; summary: string }
@@ -49,6 +53,10 @@ export function financialResult(value: ClientOperationResult): ResultLink | unde
 }
 
 function source(raw: unknown, kind: Kind) {
+  if (kind === "carryover") {
+    const { operationId, prepaid: { record } } = carryover.parse(raw);
+    return { operationId, enterpriseId: record.enterpriseId, customerId: record.customerId, recordId: record.id, revision: record.revision };
+  }
   if (kind === "review") {
     const { operationId, record } = review.parse(raw);
     return { operationId, enterpriseId: record.enterpriseId, customerId: record.counterpartyId, recordId: record.id, revision: record.revision };
@@ -68,7 +76,9 @@ function observe(http: OrdersClientRequest, make: Factory, routeId: string, acti
   const selected = make({ async request(path, input, life) {
     const value = await http.request(path, input, life);
     life.assertCurrent();
-    raw = input.method === "post" ? value : (value as { receipt?: unknown } | null)?.receipt;
+    // 旧余款退款收据缺合同时原端口还会复查款项。复权读取不能覆盖原收据。
+    if (input.method === "post") raw = value;
+    else if (value && typeof value === "object" && "receipt" in value) raw = value.receipt;
     return value;
   } }).find(route => route.id === routeId)?.actions?.find(action => action.id === actionId);
   if (!selected) throw new ClientError("unavailable");

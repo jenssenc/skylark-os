@@ -15,6 +15,7 @@ import { receiptAction } from "./transport/delivery-result";
 import { exceptionsClientRoutes } from "./transport/exceptions";
 import { deliveryReceiptFileDestination } from "./transport/receipt-file";
 import { financialAction } from "./finance/results";
+import { matchesSurplus, surplusAction } from "./finance/surplus";
 import { aftercareAction } from "./transport/aftercare-result";
 import { coordinationAction } from "./transport/project-coordination-result";
 import { createCustomerBusinessRoutes, type InvoiceClientFiles } from "./client-business";
@@ -86,6 +87,22 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
         if (request.purpose !== "page" && !request.actionId) return { status: "denied" };
         const page = request.request ?? { params: {}, search: "" };
         if (drafts.has(request.routeId) && page.params.id) return { status: "denied" };
+        if (request.purpose === "action" && request.actionId && surplusAction(request.actionId) && request.reference) {
+          const ref = request.reference;
+          if (ref.coreId !== request.coreId || ref.routeId !== request.routeId || ref.actionId !== request.actionId
+            || !matchesSurplus(ref, page)) return { status: "denied" };
+          // 派发前和返回后共用此检查。保存草稿、确认或撤回后原页面可能已不再允许该动作。
+          // 当前依据已变时仅允许同一主体、同一原号、同一方向的已记录结果通过，不能从页面消失推断成功。
+          const current = await policy.read(page, request.scope, lifetime).catch(error => {
+            if (error instanceof ClientError && error.code === "unavailable") return undefined;
+            throw error;
+          });
+          lifetime.assertCurrent();
+          if (current?.actionBasis && current.actionBasis === page.actionBasis && current.availableActionIds?.includes(request.actionId) !== false)
+            return { status: "allowed" };
+          const result = await policy.receipt(ref, request.scope, lifetime); lifetime.assertCurrent();
+          return { status: result.status === "recorded" ? "allowed" : "unavailable" };
+        }
         const currentPage = await policy.read(page, request.scope, lifetime);
         if (request.purpose === "action" && !request.reference && request.actionId) {
           if (currentPage.availableActionIds?.includes(request.actionId) === false) return { status: "unavailable" };

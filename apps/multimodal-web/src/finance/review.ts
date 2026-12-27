@@ -4,6 +4,7 @@ import type { ClientItem, ClientPageData, ClientPageRequest } from "@rental-os/p
 import { selectedInvoiceLine } from "./decisions";
 import { financialAction } from "./results";
 import { offerReview } from "./benefits";
+import { surplusAction, surplusReview } from "./surplus";
 
 const id = z.string().uuid(), charge = z.object({ chargeId: id });
 const statement = z.object({ statement: z.object({ id, enterpriseId: id, counterpartyId: id, direction: z.literal("receivable"),
@@ -85,6 +86,7 @@ function lineReview(action: string, page: ClientPageData, request: ClientPageReq
 
 export function financeReview(action: string, page: ClientPageData, request: ClientPageRequest, values: Values): Review | undefined {
   if (!financialAction(action)) return;
+  if (surplusAction(action)) return surplusReview(action, request, page, values);
   if (action === "claim-coupon" || action === "exchange-points") return offerReview(action, page, request);
   if (action === "submit-invoice" || action === "decide-statement-lines") return lineReview(action, page, request, values);
   const only = (...keys: string[]) => page.items.filter(item => keys.includes(item.id)).map(describe);
@@ -107,19 +109,14 @@ export function financeReview(action: string, page: ClientPageData, request: Cli
     lines: page.items.filter(row => !row.destination).map(describe) };
   if (action === "confirm-payment") return { confirm: "已核对各收款企业和金额。本次只确认付款方案，实际付款和到账另行核实。",
     lines: page.items.filter(row => !row.destination || row.destination.routeId.endsWith("finance-business")).map(describe) };
-  const refund = action === "create-refund-draft", transfer = action === "submit-transfer";
+  const transfer = action === "submit-transfer";
   const lines = page.items.filter(row => !row.destination || row.id === "statement").map(describe);
   const input = values.amount ?? "";
-  const confirm = refund ? "核对后只保存退款草稿，仍须提交申请。" : transfer ? "已核对转账账户与凭证，到账情况由收款企业核实。" : "已核对费用、付款人及收款账户，保存后还需确认方案。";
-  if (!(refund ? amount : fixed).test(input) || /^0(\.0{1,2})?$/u.test(input))
-    return { confirm, lines, problem: refund ? "请填写大于零的退款金额，最多保留两位小数。" : "请填写大于零的金额，保留两位小数。" };
-  lines.push((refund ? "申请退款" : transfer ? "转账" : "拟付") + " " + input + " 元");
-  if (refund) lines.push("退款原因 · " + (values.reason ?? ""));
-  else {
-    lines.push("实际付款人 · " + (values.actualPayer ?? ""));
-    const time = Date.parse(transfer ? values.occurredAt : values.expiresAt);
-    if (Number.isFinite(time)) lines.push((transfer ? "转账时间" : "方案有效期至") + "（本机时间）" + new Date(time).toLocaleString("zh-CN"));
-    if (transfer && values.voucherEvidence) lines.push("转账凭证 · " + values.voucherEvidence);
-  }
+  const confirm = transfer ? "已核对转账账户与凭证，到账情况由收款企业核实。" : "已核对费用、付款人及收款账户，保存后还需确认方案。";
+  if (!fixed.test(input) || input === "0.00") return { confirm, lines, problem: "请填写大于零的金额，保留两位小数。" };
+  lines.push((transfer ? "转账" : "拟付") + " " + input + " 元", "实际付款人 · " + (values.actualPayer ?? ""));
+  const time = Date.parse(transfer ? values.occurredAt : values.expiresAt);
+  if (Number.isFinite(time)) lines.push((transfer ? "转账时间" : "方案有效期至") + "（本机时间）" + new Date(time).toLocaleString("zh-CN"));
+  if (transfer && values.voucherEvidence) lines.push("转账凭证 · " + values.voucherEvidence);
   return { confirm, lines };
 }

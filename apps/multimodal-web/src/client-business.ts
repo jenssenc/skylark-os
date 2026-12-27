@@ -14,6 +14,7 @@ import { TRANSPORT_CLIENT_ROUTES } from "./transport";
 import { createMultimodalFinanceRoutes } from "./finance/contribution";
 import { invoicePage, refundPage, statementPage } from "./finance/decisions";
 import { withFinanceResults } from "./finance/results";
+import { withPaymentSource } from "./finance/surplus";
 import { benefitSourcePage, couponPage } from "./finance/benefits";
 import { quoteBenefitRoute } from "./finance/quote-benefits";
 import { refundApplicationsClientRoutes } from "./finance/refund-applications";
@@ -57,11 +58,15 @@ export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: 
     const ports = transport === http ? business : createCustomerBusinessPorts(transport, files);
     const invoices = { ...ports.invoices, request: invoicePage(splits.withRequestSplitEntry(ports.invoices.request)) };
     const refunds = ports.refundApplications;
+    const prepaid = ports.prepaidBalances;
     return [
       ...createMultimodalFinanceRoutes({ ...ports.settlements, ...ports.benefits, statement: statementPage(transport),
+        refund: withPaymentSource(transport),
         benefitsWithLedger: couponPage(ports.benefits.benefitsWithLedger), pointsLedger: benefitSourcePage(transport, "pointsLedger"),
         suggestionRewards: benefitSourcePage(transport, "suggestionRewards") }, invoices),
       ...refundApplicationsClientRoutes({ ...refunds, load: refundPage(refunds.load, false), loadApplication: refundPage(refunds.loadApplication, true) }),
+      ...prepaidBalancesClientRoutes({ ...prepaid, loadProposal: withPaymentSource(transport, prepaid.loadProposal),
+        loadRefund: withPaymentSource(transport, prepaid.loadRefund) }),
       ...statementDisputeClientRoutes(createStatementDisputeClientPort(transport))
     ];
   });
@@ -73,7 +78,6 @@ export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: 
     business.financeHub,
     ...finance.map(route => files || route.id !== "finance-invoice" ? route : { ...route, actions: [] }),
     ...invoiceRequestSplitClientRoutes(splits.family),
-    ...prepaidBalancesClientRoutes(business.prepaidBalances),
     ...benefitReturnClientRoutes(business.benefitReturns.benefitReturns)
   ];
 }

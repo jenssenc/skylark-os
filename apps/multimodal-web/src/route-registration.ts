@@ -2,6 +2,7 @@
 import { ClientError, type ClientAccessPort, type ClientContribution, type ClientDestination, type ClientOperationReference,
   type ClientOperationResult, type ClientOperationStore } from "@rental-os/platform-client-contracts";
 import { invoiceRequestKey } from "./finance/results";
+import { surplusKey } from "./finance/surplus";
 import { aftercareGroup } from "./transport/aftercare-result";
 
 // 不同入口可处理同一原对象。只比较端口产生的定位，不解析定位授予任何业务权限。
@@ -74,10 +75,10 @@ export function namespaceMultimodalWebsite(contribution: ClientContribution, acc
         return names.has(value.routeId) ? reference(value, true) : value;
       }); },
       async save(scope, value) {
-        const original = reference(value, false), group = originalGroup(original), invoice = invoiceRequestKey(original);
+        const original = reference(value, false), group = originalGroup(original), invoice = invoiceRequestKey(original), surplus = surplusKey(original);
         // 公共 pending 已核当前路由。持久化前再查跨页的相反决定，原号读取和移除不受此限制。
-        if ((group || invoice) && (await operations.read(scope)).some(prior => prior.coreId === original.coreId
-          && prior.operationKey !== original.operationKey && (invoice ? invoiceRequestKey(prior) === invoice
+        if ((group || invoice || surplus) && (await operations.read(scope)).some(prior => prior.coreId === original.coreId
+          && prior.operationKey !== original.operationKey && (surplus ? surplusKey(prior) === surplus : invoice ? invoiceRequestKey(prior) === invoice
             : prior.targetId === original.targetId && originalGroup(prior) === group)))
           throw new ClientError("operation_pending");
         await operations.save(scope, original);
