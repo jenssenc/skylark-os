@@ -92,7 +92,8 @@ function Comparison({ data, status, decision }: Labels & { data: CrmRenewalCompa
   const text = (zh: string, english: string) => en ? english : zh;
   const unknown = text("待核实", "Unverified");
   const duration = (ms: number | null) => ms === null ? "—" : (ms / 1000).toLocaleString(locale) + text(" 秒", " s");
-  const fields = { title: text("内容", "Title"), dueAt: text("截止", "Deadline"), remindAt: text("提醒", "Reminder") };
+  const fields = { title: text("内容", "Title"), dueAt: text("截止", "Deadline"), remindAt: text("提醒", "Reminder"),
+    planText: text("本人方案", "My plan") };
   const samples = data.original.mode === "single" ? [data.original, data.other] : [data.other, data.original];
   const mode = (sample: Sample) => sample.mode === "single" ? text("单助手", "Single assistant") : text("多助手", "Multiple assistants");
   const delivery = (sample: Sample) => {

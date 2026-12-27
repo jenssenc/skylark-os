@@ -11,7 +11,8 @@ import { identifyAiCollaborationCustomerTaskIntent } from '@rental-os/ai-native-
 import { aiPersistenceScopeColumns, aiStepActionId } from '@rental-os/ai-native-server/task-steps';
 import { withRequiredHeldAiTaskTransaction } from '@rental-os/ai-native-server/task-transactions';
 import { createCrmRenewalTaskParticipant } from '@rental-os/crm-core/collaboration';
-import { CRM_RENEWAL_PROPOSAL_TARGET, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_STEPS, CreateCrmCustomerTaskSchema, CrmIdSchema, CrmMemberIdSchema } from '@rental-os/crm-core/contracts';
+import { CRM_RENEWAL_PROPOSAL_TARGET, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_STEPS, CrmRenewalDraftVersionSchema,
+  CreateCrmCustomerTaskSchema, CrmIdSchema, CrmMemberIdSchema } from '@rental-os/crm-core/contracts';
 
 type Tx = Prisma.TransactionClient;
 export const CRM_RENEWAL_AI_TOOL = CRM_FOLLOWUP_TOOL;
@@ -24,6 +25,7 @@ export const CrmRenewalAiActionSchema = z.object({
   contractVersion: z.literal('crm-renewal-task-action-v1'), tenantId: locator, ownerId: CrmMemberIdSchema,
   collaborationId: locator.max(36), planRevision: z.number().int().min(1).max(8),
   planHash: hash, goalHash: hash, sourcesHash: hash, customerId: CrmIdSchema,
+  draft: CrmRenewalDraftVersionSchema.optional(),
   customerRevision: z.string().min(1).max(191), resultId: locator.max(36).optional(), command: CreateCrmCustomerTaskSchema
 }).strict();
 export type CrmRenewalAiAction = z.infer<typeof CrmRenewalAiActionSchema>;

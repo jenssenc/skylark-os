@@ -43,7 +43,7 @@ export function readRenewalDraftsOn(tx: Tx, basis: Basis, revision?: number) {
 /** 对照只返回相邻保存版本的变更量。首版是人工录入基准，超出读取窗口时标出起始版。 */
 export async function readRenewalDraftChangesOn(tx: Tx, basis: Basis) {
   const drafts = await readWindow(tx, basis, 101);
-  const keys = ['title', 'dueAt', 'remindAt'] as const;
+  const keys = ['title', 'dueAt', 'remindAt', 'planText'] as const;
   const changes = drafts.slice(1).map((previous, index) =>
     keys.filter(key => drafts[index].fields[key] !== previous.fields[key]));
   const first = drafts.at(-1);
@@ -75,8 +75,12 @@ export async function appendRenewalDraftOn(tx: Tx, basis: Basis, input: Save, po
   return { ...draft, fingerprint };
 }
 
-/** 旧客户端只能在从未保存草稿时直接提审。已有草稿必须精确对应服务端最新版。 */
+/** 旧提案没有单独的草稿指纹，仅兼容当时支持的待办字段。新提审须绑定含本人方案的完整版本。 */
 export function verifyRenewalDraft(draft: CrmRenewalFollowupDraft | undefined,
-  input: Pick<Extract<CrmRenewalProgress, { action: 'propose' }>, 'draft' | 'command'>) {
-  if (hash(input.draft ?? null) !== hash(version(draft)) || draft && hash(draft.fields) !== hash(input.command)) throw conflict();
+  input: Pick<Extract<CrmRenewalProgress, { action: 'propose' }>, 'draft' | 'command'>, purpose: 'submit' | 'frozen' = 'submit') {
+  const legacy = purpose === 'frozen' && !input.draft && !draft?.fields.planText;
+  if (!legacy && hash(input.draft ?? null) !== hash(version(draft))) throw conflict();
+  if (!draft) return;
+  const { planText: _, ...fields } = draft.fields;
+  if (hash(fields) !== hash(input.command)) throw conflict();
 }

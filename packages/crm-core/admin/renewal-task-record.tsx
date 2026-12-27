@@ -90,6 +90,22 @@ function HandoffStatus({ task }: { task: CrmRenewalTaskRecord }) {
   ]} />;
 }
 
+/** 方案与待办字段共用保存版号。长文本按原文展示，避免混入 CRM 写入差异。 */
+function SubmittedPlan({ drafts }: Pick<Review, "drafts">) {
+  const en = useLocale().locale === "en-US";
+  const [saved, previous] = drafts ?? [];
+  const plan = saved?.fields.planText, prior = previous?.fields.planText;
+  if (!plan && !prior) return null;
+  return <ListSection title={(en ? "My plan at submission" : "提审时的本人方案") + " · v" + saved.revision}>
+    <p>{en ? "Only the follow-up fields are written to CRM." : "CRM 待办仅写入跟进内容和排期。"}</p>
+    <div className="crm-renewal-recommendation">{plan ?? (en ? "Cleared in this version" : "本版已清空本人方案")}</div>
+    {prior && prior !== plan && <details>
+      <summary>{(en ? "Previous plan" : "上版方案") + " · v" + previous.revision}</summary>
+      <div className="crm-renewal-recommendation">{prior}</div>
+    </details>}
+  </ListSection>;
+}
+
 /** 仅比较原审批读口返回的相邻版本。跟进时间按编辑时使用的 CRM 时区显示。 */
 function ApprovalFields({ review, target }: { review: Pick<Review, "customerName" | "command" | "drafts" | "proposalRevision">;
   target?: Pick<Review["orders"], "customerId" | "revision"> }) {
@@ -196,6 +212,7 @@ function ApprovalSnapshot({ task, approval, current }: { task: CrmRenewalTaskRec
       <Button onClick={() => setSnapshot(undefined)}>{en ? "Collapse" : "收起"}</Button>
     </div>
     <SubmittedFollowup data={snapshot.data} until={snapshot.until} current={current} />
+    <SubmittedPlan drafts={snapshot.data.drafts} />
   </div> : <>
     {failed && <Alert type="warning" title={en ? "Refresh the task and check your access to the original proposal." : "请刷新原任务，核对提审版本与当前读取权限。"} />}
     <ActionButton label={en ? "View submitted follow-up" : "查看提审时的安排"} onAction={inspect} />
@@ -298,6 +315,7 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
         <ListSection title={text("创建客户跟进待办", "Create a customer follow-up")}>
           <ApprovalFields review={review} target={review.orders} />
         </ListSection>
+        <SubmittedPlan drafts={review.drafts} />
         <ListSection title={text("销售助手建议", "Sales assistant recommendation")}>
           <RenewalModel observation={review.actualModel} />
           <div className="crm-renewal-recommendation">{review.recommendation}</div>

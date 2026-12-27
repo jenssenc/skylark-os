@@ -83,7 +83,7 @@ export function createCrmRenewalFollowup(input: Options) {
     return withRequiredHeldAiTaskTransaction(transactions, native, { kind: 'task', taskId }, async () => {
       const root = await collaboration.assertCoordinatorOn(native, taskId), { scopeId } = root;
       const tx = bindAiBodyStorageTransaction(bodyDatabase, native);
-      const prepared = await sources.prepareFollowupOn(native, { scopeId, taskId, resultId, command });
+      const prepared = await sources.prepareFollowupOn(native, { scopeId, taskId, resultId, command, draft });
       await assertRenewalUsageOn(native, scopeId, taskId, prepared.value.tenantId, false);
       const [latest] = await readRenewalDraftsOn(tx, { scopeId, taskId, runId, ownerId: root.ownerId, resultId, contentHash: prepared.contentHash });
       verifyRenewalDraft(latest, { draft, command });
@@ -149,13 +149,13 @@ export function createCrmRenewalFollowup(input: Options) {
     } else if (head.status !== 'PENDING_CONFIRMATION' || head.currentRevision !== null) throw conflict();
     const { operationId: _, ...fields } = record.value.command;
     const prepared = await sources.prepareFollowupOn(tx, { scopeId: record.scopeId, taskId,
-      resultId: id.parse(record.value.resultId), command: fields });
+      resultId: id.parse(record.value.resultId), command: fields, draft: record.value.draft });
     if (prepared.fingerprint !== record.step.requestFingerprint) throw conflict();
     await tasks.verifyCreationOn(tx, { tenantId: record.value.tenantId, subjectId: record.value.ownerId, audience: 'operator' },
       record.value.customerId, record.value.command);
     const drafts = await readRenewalDraftsOn(bindAiBodyStorageTransaction(bodyDatabase, tx), { scopeId: record.scopeId, taskId,
       runId: record.step.runId, ownerId: record.value.ownerId, resultId: id.parse(record.value.resultId), contentHash: prepared.contentHash });
-    if (drafts.length && hash(drafts[0].fields) !== hash(fields)) throw conflict();
+    verifyRenewalDraft(drafts[0], { draft: record.value.draft, command: fields }, 'frozen');
     return { record, review: { ...prepared.review, drafts }, approvalState: head.status === 'CONFIRMED' ? 'approved' as const : 'pending' as const };
   }
   const persistenceFor = (expectedRevision?: number) => createPublicAiApprovalPersistence({ ...approval, db,

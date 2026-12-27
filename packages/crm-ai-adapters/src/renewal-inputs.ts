@@ -19,6 +19,7 @@ import { projectCrmRenewalReview } from '@rental-os/crm-core/collaboration';
 import { CrmRevisionSchema, CrmRenewalQuerySchema, CRM_FOLLOWUP_PRESET, CRM_RENEWAL_SCENE, type CrmRenewalResultSchema } from '@rental-os/crm-core/contracts';
 import { prepareCrmRenewalAiAction, CrmRenewalAiActionSchema, CRM_RENEWAL_AI_TOOL, type CrmRenewalAiAction } from './renewal-task';
 import { createCrmRenewalSources, projectRenewalExcerpts } from './renewal-sources';
+import { readRenewalDraftsOn, verifyRenewalDraft } from './renewal-drafts';
 
 type Tx = Prisma.TransactionClient;
 type Principal = { tenantId: string; subjectId: string; audience: 'operator' };
@@ -213,8 +214,8 @@ export function createCrmRenewalInputParticipant(input: {
   }
   /** 审阅与执行共用同一份服务端依据。从表单仅接收 CRM 支持的待办字段。 */
   async function prepareFollowupOn(native: Tx, request: { scopeId: string; taskId: string; resultId: string;
-    command: Omit<CrmRenewalAiAction['command'], 'operationId'> }) {
-    const { scopeId, taskId, resultId, command } = structuredClone(request);
+    draft?: CrmRenewalAiAction['draft']; command: Omit<CrmRenewalAiAction['command'], 'operationId'> }) {
+    const { scopeId, taskId, resultId, draft, command } = structuredClone(request);
     if (![scopeId, taskId, resultId].every(key => id.max(36).safeParse(key).success)) throw denied();
     const context = await input.currentOn(native, taskId, 'work');
     const { manifest: basis, contentHash, text: recommendation, actualModel } = await modelResult(native, scopeId, taskId, resultId);
@@ -232,7 +233,7 @@ export function createCrmRenewalInputParticipant(input: {
     const prepared = prepareCrmRenewalAiAction({ contractVersion: 'crm-renewal-task-action-v1', tenantId: basis.tenantId,
       ownerId: basis.ownerId, collaborationId: taskId, planRevision: basis.planRevision, planHash: basis.planHash,
       goalHash: basis.goalHash, sourcesHash: renewalFollowupSourcesHash(resultId, contentHash, basis, assignment),
-      resultId, customerId, customerRevision: revision, command });
+      resultId, customerId, customerRevision: revision, ...(draft && { draft }), command });
     return { ...prepared, contentHash, review: { customerName: objects.target.fields.name, recommendation, analyses, actualModel,
       visibleUntil: new Date(readUntil).toISOString(),
       orders: projectCrmRenewalReview(objects, customerId, { expectedRevision }), selection: orderSelection,
@@ -252,8 +253,12 @@ export function createCrmRenewalInputParticipant(input: {
   async function revalidateSourcesOn(native: Tx, action: Readonly<CrmRenewalAiAction>, scopeId: string) {
     const { operationId: _, ...command } = action.command;
     if (!action.resultId) throw denied();
-    const latest = await prepareFollowupOn(native, { scopeId, taskId: action.collaborationId, resultId: action.resultId, command });
+    const { collaborationId: taskId, resultId, draft } = action;
+    const latest = await prepareFollowupOn(native, { scopeId, taskId, resultId, command, draft });
     if (latest.fingerprint !== hash(action)) throw conflict();
+    const [saved] = await readRenewalDraftsOn(reader(native), { scopeId, taskId, resultId, ownerId: action.ownerId,
+      runId: latest.review.actualModel.runId, contentHash: latest.contentHash });
+    verifyRenewalDraft(saved, { draft, command }, 'frozen');
   }
   const resultSources: AiTaskResultSourceAuthority = { async revalidateOn(native, request) {
     if (request.sceneCode !== 'crm-customer-renewal' || request.sceneVersion !== '1'

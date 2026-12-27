@@ -187,7 +187,8 @@ const proposal = z.object({ proposalId: CrmIdSchema, proposalRevision: CrmRevisi
 const taskVersion = z.object({ expectedRevision: CrmRevisionSchema, taskRevision: CrmRevisionSchema }).strict();
 const followup = CreateCrmCustomerTaskSchema.omit({ operationId: true });
 export const CrmRenewalDraftVersionSchema = z.object({ revision: CrmRevisionSchema.max(2147483647), fingerprint: payloadHash }).strict();
-const draftFields = followup.partial({ dueAt: true });
+// 个人修订仅保存在原成果草稿。CRM 写入合同仍只接受标题、截止与提醒。
+const draftFields = followup.partial({ dueAt: true }).extend({ planText: CrmRenewalPreparationSchema.shape.goal.optional() });
 export const CrmRenewalFollowupDraftSchema = CrmRenewalDraftVersionSchema.extend({ fields: draftFields, savedAt: timestamp });
 export type CrmRenewalFollowupDraft = z.infer<typeof CrmRenewalFollowupDraftSchema>;
 const drafts = z.array(CrmRenewalFollowupDraftSchema).max(2);
@@ -324,9 +325,9 @@ const comparisonItem = CrmRenewalTaskRecordSchema.pick({ taskId: true, revision:
   createdAt: timestamp, firstStartMs: elapsed, approvalWaitMs: elapsed, elapsedMs: elapsed, activeMs: elapsed,
   analysis: CrmRenewalResultSchema.pick({ resultId: true, recommendation: true, actualModel: true }).extend({
     savedVersions: z.number().int().safe().nonnegative().nullable(),
-    changedFields: z.array(z.enum(["title", "dueAt", "remindAt"])).max(3).nullable(),
+    changedFields: z.array(z.enum(["title", "dueAt", "remindAt", "planText"])).max(4).nullable(),
     editHistory: z.object({ fromRevision: CrmRevisionSchema, editedVersions: z.number().int().min(0).max(100),
-      fieldChanges: z.number().int().min(0).max(300) }).strict().nullable().optional(),
+      fieldChanges: z.number().int().min(0).max(400) }).strict().nullable().optional(),
   }).nullable(),
 });
 export const CrmRenewalComparisonQuerySchema = z.object({ revision: CrmRevisionSchema,

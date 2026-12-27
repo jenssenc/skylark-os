@@ -28,7 +28,7 @@ import type { CrmHttpApplication } from '@rental-os/crm-core/nest';
 import { CRM_RENEWAL_AI_TOOL as tool, CRM_RENEWAL_AI_ACTION_ID, renewalActionId, renewalOperationId } from './renewal-task';
 import { createCrmRenewalInputParticipant, renewalFollowupSourcesHash } from './renewal-inputs';
 import { createCrmRenewalFollowup, readFrozenRenewalProposalOn } from './renewal-followup';
-import { readRenewalDraftChangesOn, readRenewalDraftsOn } from './renewal-drafts';
+import { readRenewalDraftChangesOn, readRenewalDraftsOn, verifyRenewalDraft } from './renewal-drafts';
 import { createRenewalAssignments, renewalInputRef, type RenewalSubscriptions } from './renewal-assignment';
 import { advanceRenewal, childReference } from './renewal-progress';
 import { checkRenewalPlan, renewalGoalEvidence } from './renewal-goal';
@@ -552,8 +552,8 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           || value.customerId !== basis.orders.customerId || value.customerRevision !== String(basis.orders.revision)
           || value.planHash !== result.manifest.planHash || value.planRevision !== result.manifest.planRevision
           || value.goalHash !== result.manifest.goalHash || operationId !== basis.operationId
-          || value.sourcesHash !== renewalFollowupSourcesHash(result.resultId, result.contentHash, result.manifest, checked.configuration)
-          || drafts.length && hash(drafts[0].fields) !== hash(fields)) throw conflict();
+          || value.sourcesHash !== renewalFollowupSourcesHash(result.resultId, result.contentHash, result.manifest, checked.configuration)) throw conflict();
+        verifyRenewalDraft(drafts[0], { draft: value.draft, command: fields }, 'frozen');
         return { taskId, approval, ownerId: value.ownerId, planRevision: value.planRevision, resultId: result.resultId,
           target: { customerId: value.customerId, revision: basis.orders.revision },
           command: value.command, customerName: basis.customerName, drafts, ...await validity() };

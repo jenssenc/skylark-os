@@ -81,10 +81,11 @@ export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, curre
 }
 export type Progress = ReturnType<typeof useRenewalProgress>;
 
-const sameFields = (a: Draft, b: Draft) => a.title === b.title && a.dueAt === b.dueAt && a.remindAt === b.remindAt;
+const sameFields = (a: Draft, b: Draft) => a.title === b.title && a.dueAt === b.dueAt && a.remindAt === b.remindAt
+  && a.planText === b.planText;
 const version = ({ revision, fingerprint }: CrmRenewalFollowupDraft) => ({ revision, fingerprint });
 function localFields(fields: Draft, zone: string): Draft {
-  return { title: fields.title, dueAt: fields.dueAt ? taskWallTime(fields.dueAt, zone) : "",
+  return { title: fields.title, planText: fields.planText ?? "", dueAt: fields.dueAt ? taskWallTime(fields.dueAt, zone) : "",
     remindAt: fields.remindAt ? taskWallTime(fields.remindAt, zone) : "" };
 }
 
@@ -96,6 +97,7 @@ function sameLocalTime(value: string | undefined, saved: string | undefined, zon
 
 function matchesDraft(edit: RenewalDraft, saved: CrmRenewalFollowupDraft) {
   return edit.fields.title.trim() === saved.fields.title
+    && (edit.fields.planText?.trim() || undefined) === saved.fields.planText
     && sameLocalTime(edit.fields.dueAt, saved.fields.dueAt, edit.timeZone, edit.prior?.dueAt)
     && sameLocalTime(edit.fields.remindAt, saved.fields.remindAt, edit.timeZone, edit.prior?.remindAt);
 }
@@ -105,9 +107,14 @@ function DraftSummary({ taskId, resultId, saved, latestRevision, current, zone =
   taskId: string; resultId: string; saved: CrmRenewalFollowupDraft; latestRevision: number; current(): boolean; zone?: string;
 }) {
   const { locale } = useLocale(), registration = CRM_RENEWAL_ARTIFACTS.draft;
-  return <AgentRegisteredStructuredArtifactView key={[locale, zone, latestRevision, saved.fingerprint].join(":")}
-    registration={registration} binding={{ coreId: CRM_CORE_ID, taskId, artifactId: resultId, revision: saved.revision, current }}
-    artifact={{ kind: registration.kind, payload: { resultId, saved, latestRevision, display: { locale, timeZone: zone } } }} />;
+  return <div className="crm-uxd-stack">
+    <AgentRegisteredStructuredArtifactView key={[locale, zone, latestRevision, saved.fingerprint].join(":")}
+      registration={registration} binding={{ coreId: CRM_CORE_ID, taskId, artifactId: resultId, revision: saved.revision, current }}
+      artifact={{ kind: registration.kind, payload: { resultId, saved, latestRevision, display: { locale, timeZone: zone } } }} />
+    {saved.fields.planText && <RecordDisclosure title={(locale === "en-US" ? "My plan" : "本人方案") + " · v" + saved.revision}>
+      <div className="crm-renewal-recommendation">{saved.fields.planText}</div>
+    </RecordDisclosure>}
+  </div>;
 }
 
 /** 历史只读。翻页不替换编辑表单的基版，也不能把旧稿带进提审。 */
@@ -185,6 +192,7 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
   const fieldsFor = (fields: Draft): Draft => {
     const prior = draft.current ? draft.current.prior : latest?.fields;
     return { title: fields.title.trim(),
+      ...(fields.planText?.trim() && { planText: fields.planText.trim() }),
       ...(fields.dueAt && { dueAt: taskTimeFromZone(fields.dueAt, zone, prior?.dueAt) }),
       ...(fields.remindAt && { remindAt: taskTimeFromZone(fields.remindAt, zone, prior?.remindAt) }) };
   };
@@ -234,13 +242,26 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
   const submit = async () => {
     const fields = fieldsFor(await form.validateFields());
     if (!current() || blocked || !latest || !fields.dueAt || !sameFields(latest.fields, fields)) throw Error("AI_SCOPE_CHANGED");
-    await progress.submit({ action: "propose", resultId, contentHash, draft: version(latest), command: { ...fields, dueAt: fields.dueAt } });
+    const { title, dueAt, remindAt } = fields;
+    await progress.submit({ action: "propose", resultId, contentHash, draft: version(latest),
+      command: { title, dueAt, ...(remindAt && { remindAt }) } });
   };
   const validateTime = async (_: unknown, value?: string) => {
     if (!value || !zone) return;
     try { taskTimeFromZone(value, zone); }
     catch { throw Error(text("请填写有效的本地时间", "Enter a valid local time")); }
   };
+  const change = (delta: Partial<Draft>, fields: Draft) => {
+    editor.formProps.onValuesChange?.(delta, fields);
+    if (!current()) return;
+    const edit = draft.current ? { ...draft.current, fields } : editFor(fields, latest);
+    const dirty = !latest || !matchesDraft(edit, latest);
+    edits.update(dirty ? edit : undefined);
+    setChanged(dirty);
+    if (!dirty) setConflict(false);
+  };
+  const suggestion = result.recommendation.trim();
+  const planText = Form.useWatch("planText", form);
   return <ListSection title={text("安排本人跟进", "Plan my follow-up")}>
     {changed && <span role="status">{text("本页有未保存的修改", "Unsaved changes on this page")}</span>}
     {failed && <Alert type="warning" title={text("保存结果待核对，已保留本页输入。", "Save unverified. Your edits are retained.")}
@@ -255,16 +276,19 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
           edits.update({ ...draft.current, base: latest.fingerprint }); setConflict(false);
         }} />
       </div></>} />}
-    <Form form={form} layout="vertical" initialValues={initial} {...editor.formProps}
-      onValuesChange={(delta, fields) => {
-        editor.formProps.onValuesChange?.(delta, fields);
-        if (!current()) return;
-        const edit = draft.current ? { ...draft.current, fields } : editFor(fields, latest);
-        const dirty = !latest || !matchesDraft(edit, latest);
-        edits.update(dirty ? edit : undefined);
-        setChanged(dirty);
-        if (!dirty) setConflict(false);
-      }}>
+    <Form form={form} layout="vertical" initialValues={initial} {...editor.formProps} onValuesChange={change}>
+        <Form.Item name="planText" label={text("本人方案（选填）", "My plan (optional)")}
+          extra={text("随草稿保存并在审批时核对，仅供本人查阅。CRM 待办只写入下方跟进内容和排期。",
+            "Saved for your review at approval. Only the follow-up and schedule below go to CRM.")}
+          rules={[{ max: 4000 }]}>
+          <Input.TextArea rows={5} maxLength={4000} disabled={progress.busy}
+            placeholder={text("写下核实后的跟进方案、仍需确认的问题和下一步。", "Record the follow-up plan, open questions and next steps.")} />
+        </Form.Item>
+        {!planText && suggestion && suggestion.length <= 4000 && <Button disabled={progress.busy} onClick={() => {
+          if (!current() || form.getFieldValue("planText")) return;
+          form.setFieldsValue({ planText: suggestion });
+          change({ planText: suggestion }, form.getFieldsValue());
+        }}>{text("带入助手建议后修改", "Edit a copy of the recommendation")}</Button>}
         <Form.Item name="title" label={text("跟进内容", "Follow-up")} rules={[{ required: true, whitespace: true, max: 160 }]}>
           <Input maxLength={160} disabled={progress.busy} />
         </Form.Item>
