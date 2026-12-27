@@ -1,6 +1,6 @@
 import { useId } from "react";
 import { safeDisplayText } from "./safe-display";
-import { useAiManagementLocale } from "./management-locale";
+import { useTaskDisplayLocale } from "./task-display-locale";
 
 export interface ModelTextProps {
   text: string;
@@ -8,7 +8,7 @@ export interface ModelTextProps {
 }
 /** Untrusted text only: neither Markdown nor tool requests execute here. */
 export function ModelText({ text, kind = "text" }: ModelTextProps) {
-  const { t } = useAiManagementLocale();
+  const t = useTaskDisplayLocale();
   const id = useId();
   const bounded = safeDisplayText(text, 20_000);
   const preview = bounded.slice(0, 800);

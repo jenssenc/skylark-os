@@ -34,6 +34,7 @@
     "src/public-work-center.tsx",
     "src/settings-core.ts",
     "src/settings-forms.ts",
+    "src/settings-views.ts",
     "src/work-center/client.ts",
     "src/work-center/session.ts",
     "src/work-center/WorkCenter.module.css",

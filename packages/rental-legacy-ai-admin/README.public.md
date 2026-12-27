@@ -4,4 +4,4 @@
 
 公共宿主注册 `PublicTenantModelSettingsModule` 后，可将 `@rental-os/rental-legacy-ai-admin/tenant-model-settings/public-application` 的 `createPublicTenantModelSettingsPage(session.runtime)` 接入受 `system:params:manage` 保护的租户设置入口。同一个编辑器支持平台服务／BYOK、供应商目录和原保存收据；租户操作引用与原 Rental 空间引用分别保存。额度、调用记录和模型连接测试由各自的选装宿主提供。
 
-按 `package.public.json` 和服务包的 `assemblePublicAiPackage` 取公共页面源文件、原样式及直接依赖。浏览器宿主继续用公共后台的构建与主题。租户的申请、空间分配和调用记录仍按其业务宿主选择。
+本包按 `package.public.json` 选取源码，依赖同版 `@rental-os/ai-native-admin` 的设置视图、会话与管理词条。零 Core 的 `assemblePublicAiPackage` 使用公共包自己的清单，不装入本包。浏览器宿主继续用公共后台的构建与主题。租户的申请、空间分配和调用记录仍按其业务宿主选择。

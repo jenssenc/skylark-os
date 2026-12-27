@@ -5,7 +5,7 @@ import { useAiManagementLocale as useLocale } from '../ai-native/management-loca
 import { usePlatformModelRuntime } from '../platform-model-settings/model-runtime';
 import { useAiAdminHost } from '../host';
 import { createAiModelSettingsApi } from './aiModelSettings';
-import { AiServiceSettingsCard } from './AiServiceSettingsCard';
+import { AiServiceSettingsCard, type AiServiceSettingsCardProps } from './AiServiceSettingsCard';
 import { ModelSettingsSession, type SettingsFeedback } from './model-settings-session';
 import type { AiSettingsMode } from './ai-service-settings-model';
 import styles from '../ai-native/AiManagement.module.css';
@@ -21,17 +21,36 @@ const labels: Record<SettingsFeedback, string> = {
   invalid: "输入未通过服务端校验，请检查配置。",
   reference_unavailable: "原操作引用无法可靠保存或读取，已停止发送。请恢复浏览器存储并核对原保存结果。"
 };
-export function TenantSettingsEditor({ tenantId, identity, scope = 'workspace', onModeChange, renderConnection }: {
+export interface TenantSettingsProps {
   tenantId: string;
   identity: string;
   scope?: 'workspace' | 'tenant';
   onModeChange?: (mode: AiSettingsMode) => void;
   renderConnection?: (props: { identity: string; configurationRevision: number; disabled: boolean }) => ReactNode;
-}) {
+}
+
+export function TenantSettingsEditor({ scope = 'workspace', ...props }: TenantSettingsProps) {
   const { t } = useLocale();
   const host = useAiAdminHost();
-  const { getSession, tenantIdentity: contextKey, currentSessionEpoch } = usePlatformModelRuntime();
-  const aiModelSettingsApi = useMemo(() => createAiModelSettingsApi(host, scope), [host, scope]);
+  const ports = usePlatformModelRuntime();
+  const api = useMemo(() => createAiModelSettingsApi(host, scope), [host, scope]);
+  return <TenantSettingsView {...props} scope={scope} ports={ports} api={api} t={t} styles={styles}
+    renderCard={card => <AiServiceSettingsCard {...card} onCapabilities={api.capabilities} />} />;
+}
+
+// Only the host can select its configuration card and any capability reader.
+type TenantSettingsViewProps = TenantSettingsProps & {
+  scope: 'workspace' | 'tenant';
+  ports: Pick<ReturnType<typeof usePlatformModelRuntime>, 'getSession' | 'tenantIdentity' | 'currentSessionEpoch'>;
+  api: Omit<ReturnType<typeof createAiModelSettingsApi>, 'capabilities'>;
+  t: (text: string) => string;
+  styles: Readonly<Record<string, string>>;
+  renderCard: (card: Omit<AiServiceSettingsCardProps, 'onCapabilities' | 'onDirectoryRead' | 'preparationOnly'>) => ReactNode;
+};
+
+export function TenantSettingsView({ tenantId, identity, scope, onModeChange, renderConnection, ports, api: aiModelSettingsApi,
+  t, styles, renderCard }: TenantSettingsViewProps) {
+  const { getSession, tenantIdentity: contextKey, currentSessionEpoch } = ports;
   const [reviewLegacy, setReviewLegacy] = useState(false);
   const session = useMemo(() => {
     const epoch = currentSessionEpoch();
@@ -70,14 +89,12 @@ export function TenantSettingsEditor({ tenantId, identity, scope = 'workspace', 
         {legacy.supportedProtocol === null ? <p role="status">{t("旧协议无法受控转换，需由管理员处理；没有自动替换。")}</p>
           : !reviewLegacy && <ActionButton label={t("审阅并准备停用替换")} successLabel={t("待填写并保存")} disabled={state.busy || !!state.pending} onAction={async () => { setReviewLegacy(true); }} />}
       </>}
-      {showEditor && <AiServiceSettingsCard headerActions={refreshActions} summary={state.summary} configId={tenantId} expectedRevision={state.summary?.configRevision ?? 0}
-        contextIdentity={identity} pending={state.busy} readOnly={!!state.pending || state.feedback === 'reference_unavailable'}
-        legacySource={!state.summary && legacy && reviewLegacy ? legacy.source : undefined}
-        onModeChange={onModeChange}
-        onDiscover={aiModelSettingsApi.discover}
-        onCapabilities={aiModelSettingsApi.capabilities}
-        renderConnection={renderConnection}
-        onSave={input => session.save(input)} />}
+      {showEditor && renderCard({
+        headerActions: refreshActions, summary: state.summary, configId: tenantId, expectedRevision: state.summary?.configRevision ?? 0,
+        contextIdentity: identity, pending: state.busy, readOnly: !!state.pending || state.feedback === 'reference_unavailable',
+        legacySource: !state.summary && legacy && reviewLegacy ? legacy.source : undefined,
+        onModeChange, onDiscover: aiModelSettingsApi.discover, renderConnection, onSave: input => session.save(input),
+      })}
     </QueryState>
   </section>;
 }

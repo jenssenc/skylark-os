@@ -1,6 +1,8 @@
 # Zelo 公共 AI 后台
 
-设置逻辑使用两个正式出口。[@rental-os/ai-native-admin/settings-core](src/settings-core.ts) 提供请求工厂、租户草稿、保存控制和预算会话，可独立于 React 使用；[@rental-os/ai-native-admin/settings-forms](src/settings-forms.ts) 复用底座表单的原操作引用和快照，提供模型配置、费率审核与额度核对。由每个宿主按当前身份和范围创建实例，传入权限检查及原存储键；共用实现不共享登录态或待核操作。
+[@rental-os/ai-native-admin/settings-core](src/settings-core.ts) 提供请求工厂、租户草稿、保存控制和预算会话，可独立于 React 使用；[@rental-os/ai-native-admin/settings-forms](src/settings-forms.ts) 复用底座表单的原操作引用和快照，提供模型配置、费率审核与额度核对。由每个宿主按当前身份和范围创建实例，传入权限检查及原存储键；共用实现不共享登录态或待核操作。
+
+复用设置页面时，从 [settings-views](src/settings-views.ts) 取额度、预算、费率和租户编辑视图，传入当前宿主的会话、请求、翻译和样式。租户卡片及能力读取由宿主选装，展示插槽不授予写权限。[management-locale](src/ai-native/management-locale.ts) 提供共用词条和语言回退；宿主只补本端文案。
 
 公共 `0.3.0` 源码包提供公共 Agent 工作中心、原 SaaS 模型设置页、财务页、租户模型设置页和原请求会话。宿主使用自己的稳定 `AdminRuntime`，将 `createPublicPlatformModelSettingsPage(session.runtime)` 传入已有 `platformAiPage`。同一宿主已经登记 `PublicPlatformFinanceModule` 及其 Guard 政策时，传入 `{ finance: true }`，在原页显示费率、预算和额度申请。所有调用使用同一当前会话；保存和决定失应答后按原键读取。
 

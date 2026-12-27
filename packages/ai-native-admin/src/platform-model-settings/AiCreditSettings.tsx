@@ -6,14 +6,15 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { AiCreditRequest, AiCreditSummary } from '@rental-os/platform-contracts/ai-finance';
 import { useAiManagementLocale as useLocale } from '../ai-native/management-locale';
 import styles from '../ai-native/AiManagement.module.css';
+import type { FinanceViewProps } from '../settings-views';
 import { ActionButton, Alert, ConfirmAction, DataTableStatus, EmptyScene, FormSection, Input, Select } from '@rental-os/platform-admin/ui';
 import { readCreditOperationReference, retainCreditOperationReference, clearCreditOperationReference, emptyCreditReference,
   type CreditReferenceState, type CreditReferenceStorage } from './credit-operation-reference';
 
 const money = (value: string) => value.replace(/(\.\d*?[1-9])0+$|\.0+$/u, '$1');
 const statusText = { pending: '等待平台审批', approved: '已获批', rejected: '未获批' };
-function useCurrent(identity: string, platform = false) {
-  const { identityNow, currentSessionEpoch, getSession } = usePlatformModelSettingsRuntime();
+function useCurrent({ identity, ports }: FinanceViewProps, platform = false) {
+  const { identityNow, currentSessionEpoch, getSession } = ports;
   const alive = useRef(true), epoch = useRef(currentSessionEpoch());
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   return () => alive.current && getSession().sessionVerified && getSession().authenticated && identityNow(platform) === identity && currentSessionEpoch() === epoch.current;
@@ -57,8 +58,12 @@ function savedPending(key: string): CreditReferenceState<Pending> {
   });
 }
 export function TenantAiCreditSettings({ identity }: { identity: string }) {
-  const { getSession, aiCreditApi } = usePlatformModelSettingsRuntime();
-  const { t } = useLocale(), field = useId(), current = useCurrent(identity);
+  return <TenantAiCreditView identity={identity} ports={usePlatformModelSettingsRuntime()} language={useLocale()} styles={styles} history="status" />;
+}
+
+export function TenantAiCreditView(view: FinanceViewProps & { history: 'status' | 'text' }) {
+  const { identity, ports: { getSession, aiCreditApi }, language: { t }, styles, history } = view;
+  const field = useId(), current = useCurrent(view);
   const owner = getSession(), storageKey = `ai_credit_request:${owner.tenant?.tenantId}:${owner.user?.id}`;
   const [summary, setSummary] = useState<AiCreditSummary | null>(null), [busy, setBusy] = useState(false);
   const [currency, setCurrency] = useState(''), [amount, setAmount] = useState('');
@@ -162,7 +167,7 @@ export function TenantAiCreditSettings({ identity }: { identity: string }) {
       <Select id={`${field}-currency`} value={selectedCurrency || undefined} disabled={pageLocked}
         options={[...new Set([...summary.currencies, ...summary.balances.map(row => row.currency)])].map(value => ({ value, label: value }))}
         onChange={value => { setCurrency(String(value)); setLimits({}); }} /></div>}
-      {balance && <dl className={styles.creditFacts}>
+      {balance && <dl className={history === 'status' ? styles.creditFacts : styles.facts}>
         <div><dt>{t('平台已批准总额')}</dt><dd>{balance.currency} {money(balance.grantedAmount)}</dd></div>
         <div><dt>{t('已使用')}</dt><dd>{balance.currency} {money(balance.spentAmount)}</dd></div>
         <div><dt>{t('待结算占用')}</dt><dd>{balance.currency} {money(balance.heldAmount)}</dd></div>
@@ -185,13 +190,21 @@ export function TenantAiCreditSettings({ identity }: { identity: string }) {
         </li>)}</ul>
         <ActionButton label={t('保存空间上限')} successLabel={t('空间上限已保存')} disabled={busy || allocationUnknown} onAction={allocate} />
       </>}
-      {!!summary.requests.length && <><h4>{t('近期申请')}</h4><ul className={styles.creditRequestList}>{summary.requests.map(row => <li key={row.id}>
-        <div className={styles.capabilityCopy}>
-          <strong>{row.currency} {money(row.requestedAmount)}</strong>
-          {row.grantedAmount !== null && <span>{t('获批')} {money(row.grantedAmount)}</span>}
-        </div>
-        <DataTableStatus variant="soft" tone={row.state === 'approved' ? 'success' : row.state === 'rejected' ? 'error' : 'warning'}>{t(statusText[row.state])}</DataTableStatus>
-      </li>)}</ul>{!summary.requestHistoryComplete && <p className={styles.help}>{t('这里只显示最近 20 条申请。')}</p>}</>}
+      {!!summary.requests.length && <><h4>{t('近期申请')}</h4>
+        <ul className={history === 'status' ? styles.creditRequestList : undefined}>{summary.requests.map(row => <li key={row.id}>
+          {history === 'status' ? <>
+            <div className={styles.capabilityCopy}>
+              <strong>{row.currency} {money(row.requestedAmount)}</strong>
+              {row.grantedAmount !== null && <span>{t('获批')} {money(row.grantedAmount)}</span>}
+            </div>
+            <DataTableStatus variant="soft" tone={row.state === 'approved' ? 'success' : row.state === 'rejected' ? 'error' : 'warning'}>{t(statusText[row.state])}</DataTableStatus>
+          </> : <>
+            {row.currency} {money(row.requestedAmount)} · {t(statusText[row.state])}
+            {row.grantedAmount !== null && ` · ${t('获批')} ${money(row.grantedAmount)}`}
+          </>}
+        </li>)}</ul>
+        {!summary.requestHistoryComplete && <p className={history === 'status' ? styles.help : undefined}>{t('这里只显示最近 20 条申请。')}</p>}
+      </>}
     </>}
     {pending && <><p>{t('原申请编号')}：<code>{pending.operationKey}</code></p>
       <ActionButton label={t('核对原申请')} disabled={busy} onAction={observe} /></>}
@@ -201,8 +214,12 @@ export function TenantAiCreditSettings({ identity }: { identity: string }) {
 }
 
 export function PlatformAiCreditSettings({ identity }: { identity: string }) {
-  const { auth, aiCreditApi } = usePlatformModelSettingsRuntime();
-  const { t } = useLocale(), current = useCurrent(identity, true);
+  return <PlatformAiCreditView identity={identity} ports={usePlatformModelSettingsRuntime()} language={useLocale()} styles={styles} />;
+}
+
+export function PlatformAiCreditView(view: FinanceViewProps) {
+  const { identity, ports: { auth, aiCreditApi }, language: { t }, styles } = view;
+  const current = useCurrent(view, true);
   const userId = auth.user?.id;
   const [journals, setJournals] = useState<{ requestId: string; operationKey: string; reference: CreditReferenceState<DecisionPending> }[]>([]);
   const [rows, setRows] = useState<AiCreditRequest[]>([]), [cursor, setCursor] = useState<string | null>(null);
@@ -248,13 +265,13 @@ export function PlatformAiCreditSettings({ identity }: { identity: string }) {
       {journal.reference.blocked && <Alert type="warning" title={t('原操作引用无法可靠保存或读取，已停止发送。请恢复浏览器存储并核对原保存结果。')} />}
       <ActionButton label={t('核对原审批')} disabled={busy || !journal.reference.reference} onAction={() => observe(journal)} /></div>)}
     {!busy && !rows.length && !message && <EmptyScene compact title={t('暂无待审批申请。')} />}
-    {rows.map(row => <CreditDecision key={row.id} row={row} identity={identity} onSaved={() => load()} />)}
+    {rows.map(row => <CreditDecision key={row.id} row={row} view={view} onSaved={() => load()} />)}
     {cursor && <ActionButton label={t('下一页')} disabled={busy} onAction={() => load(cursor, true)} />}
   </section>;
 }
-function CreditDecision({ row, identity, onSaved }: { row: AiCreditRequest; identity: string; onSaved: () => Promise<void> }) {
-  const { auth, aiCreditApi } = usePlatformModelSettingsRuntime();
-  const { t } = useLocale(), field = useId(), current = useCurrent(identity, true);
+function CreditDecision({ row, view, onSaved }: { row: AiCreditRequest; view: FinanceViewProps; onSaved: () => Promise<void> }) {
+  const { ports: { auth, aiCreditApi }, language: { t }, styles } = view;
+  const field = useId(), current = useCurrent(view, true);
   const [amount, setAmount] = useState(row.requestedAmount), [busy, setBusy] = useState(false);
   const storageKey = `ai_credit_decision:${auth.user?.id}:${row.id}`;
   const [journal, setJournal] = useState(() => savedDecision(storageKey, row.id));

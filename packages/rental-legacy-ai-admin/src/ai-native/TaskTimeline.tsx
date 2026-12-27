@@ -1,5 +1,5 @@
 import { toDisplayStep, type DisplayStep } from "./display-models";
-import { useAiManagementLocale } from "./management-locale";
+import { useTaskDisplayLocale } from "./task-display-locale";
 import styles from './AiManagement.module.css';
 export interface TaskTimelineProps {
   taskId: string;
@@ -18,7 +18,7 @@ const labels: Record<DisplayStep["status"], string> = {
   unknown: "待核对",
 };
 export function TaskTimeline({ taskId, steps }: TaskTimelineProps) {
-  const { t } = useAiManagementLocale();
+  const t = useTaskDisplayLocale();
   if (!steps) return <p role="status">{t("步骤不可用")}</p>;
   const rows = steps
     .map(toDisplayStep)

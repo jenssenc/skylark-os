@@ -29,9 +29,11 @@
     "src/platform-model-settings/budget-settings-session.ts", "src/platform-model-settings/platform-budget-settings-session.ts",
     "src/platform-model-settings/platform-price-review-session.ts", "src/platform-model-settings/credit-operation-reference.ts",
     "src/ai-native/AiManagement.module.css", "src/ai-native/safe-display.ts", "src/ai-native/formatters.ts",
+    "src/ai-native/task-display-locale.ts",
     "src/ai-native/management-locale.ts", "src/ai-native/platform-management-locale.ts"
   ],
   "dependencies": {
+    "@rental-os/ai-native-admin": "0.3.0",
     "@rental-os/platform-admin": "0.1.0",
     "@rental-os/platform-contracts": "0.1.0"
   },
