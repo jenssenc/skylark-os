@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, Input, ListSection, QueryState, Select, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { compare, decimal, exact } from "../../src/billing/decimal";
 import { TransportQuantity } from "../../src/transport-resources/contracts";
-import { ClaimFinanceStatusSchema, OperatorClaimPreparation, SubmitSupplierRecovery, SubmitTransportClaim } from "../../src/exceptions/claim-contracts";
+import { OperatorClaimPreparation, SubmitSupplierRecovery, SubmitTransportClaim } from "../../src/exceptions/claim-contracts";
 import { columnRole, RowAction } from "../list-ui";
 import { transportUnit } from "../waybills/shared";
 import { dateField, exceptionMoney, exceptionMoneyField, ExceptionsFeedback, noteField, permit, useExceptionOperation, useExceptionsNavigation } from "./shared";
@@ -132,14 +132,4 @@ export function ClaimEditor({ incidentId, incidentRevision, orderId, recovery, o
       </>}
       </QueryState>
     </CorePage></Form>;
-}
-export function ClaimFinancePanel({ enterpriseId, claimId, revision }: { enterpriseId: string; claimId: string; revision: number }) {
-  const { request, queryKey } = useCoreRequest(), query = useQuery({ queryKey: [...queryKey, "exception-claim-finance", enterpriseId, claimId, revision], queryFn: async ({ signal }) => {
-    const data = ClaimFinanceStatusSchema.parse(await request(`/enterprises/${enterpriseId}/transport-claims/${claimId}/finance`, { signal }));
-    if (data.claimId !== claimId || data.claimRevision !== revision) throw new Error("索赔版本已变化，请重读原详情"); return data;
-  } });
-  return <ListSection title="原费用状态"><QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
-    {query.data && <><Alert type="info" title={query.data.status === "available" ? "原费用观察已取得" : query.data.status === "not_ready" ? "金额尚未双方确认" : "原赔付/追偿费用尚未接通"} description={query.data.evidence} />
-      {query.data.charges.map(value => <Alert key={value.id} type="info" title={`${value.amount} ${value.currency}`} description={`${value.state} · 原费用 ${value.id} · 修订 ${value.revision}`} />)}</>}
-  </QueryState></ListSection>;
 }

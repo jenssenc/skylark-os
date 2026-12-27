@@ -2,6 +2,8 @@
 
 本模块落实费用调减后已开蓝票超额的持久待办，关联原销售费用、蓝红票分配与差额，并为原结单增加阻断。它不执行红冲或退款、不生成新债权，也不改写原票、费用、依据、报告和操作收据。入口是唯一工厂 [createInvoiceRedCorrectionTasks](index.ts)，返回 [原事务参加者](service.ts)；[合同](contracts.ts)与 [绑定端口](ports.ts)同目录导出。
 
+[账务动作接点](services.ts)逐行核对理赔债务的原主体和当时确认版本，普通费用仍由票据服务逐笔复权。供应商追偿与客户赔付的应收应付方向只用于原理赔账务。结单中的运输销项红冲和采购来票更正沿相应销购费用核对，理赔另走[原理赔结单](../../settlements/closeout-claims/service.ts)。
+
 ## 原金额与历史
 
 [assessment.ts](assessment.ts)复用原 [chargeAmounts](../../settlements/ledger.ts) 和 [invoiceQuota](../ledger.ts)，逐费用复核当前销售业务权威。只计原仓储的有效蓝红分配；每笔成功红冲还须不超过其引用的原蓝票行，不能借其他蓝票行的余额抵减。红冲申请 approved／issuing／unknown 不作为成功红票恢复额度。

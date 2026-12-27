@@ -3,6 +3,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "../../contracts";
 import { BusinessReference } from "../../settlements/contracts";
+import { assertClaimChargeIdentity } from "../../settlements/claim-finance/authority";
 import type { SettlementAccess, SettlementSources, SettlementStore } from "../../settlements/ports";
 import { InvoiceId } from "../contracts";
 import { InvoiceContextRunner, type InvoiceContext } from "../context";
@@ -144,8 +145,11 @@ export class InvoiceRedCorrectionTaskService<Native extends object> {
     if (new Set(charges.map(value => value.id)).size !== charges.length || charges.some(value => value.tenantId !== context.access.tenantId
       || value.enterpriseId !== context.enterprise.id || value.business.kind !== business.kind || value.business.id !== business.id)) return conflict("结清原费用范围不一致");
     // 销项核超额，进项只跟踪本方实际更正；未记账义务是否齐备由原结单来源判断。
-    for (const charge of charges.filter(value => value.direction === "receivable" && value.state === "confirmed")) facts.push(await this.assessIn(context, charge.id));
-    const incoming = await readIncomingCloseoutCorrectionsIn(this.runner, context, charges);
+    const invoiceCharges = charges.filter(charge => !assertClaimChargeIdentity(charge));
+    for (const charge of invoiceCharges) {
+      if (charge.direction === "receivable" && charge.state === "confirmed") facts.push(await this.assessIn(context, charge.id));
+    }
+    const incoming = await readIncomingCloseoutCorrectionsIn(this.runner, context, invoiceCharges);
     const finalAuthority = await this.options.sources.business?.(context.store, context.access, context.enterprise.id, business);
     if (!finalAuthority) throw new MultimodalError("denied", "结清票据检查的当前原销售业务权威已失效");
     if (requestFingerprint(finalAuthority) !== requestFingerprint(authority)) return conflict("结清核对期间原销售业务来源已变化");

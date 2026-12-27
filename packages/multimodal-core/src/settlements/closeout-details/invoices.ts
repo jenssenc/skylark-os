@@ -7,6 +7,7 @@ import { readInvoiceChargeIn, readInvoiceChargesIn } from "../../invoices/read-a
 import { readInvoiceDisputeQuotaIn } from "../../invoices/quota-read";
 import type { BusinessReference, CloseoutDetails } from "../contracts";
 import { ChargeSchema } from "../contracts";
+import { assertClaimChargeIdentity } from "../claim-finance/authority";
 import { chargeAmounts, moneyCents, settlementConflict, signedMoney } from "../ledger";
 import type { CloseoutDetailsContext, CloseoutDetailsOptions } from "./ports";
 import { byId } from "./transport";
@@ -27,10 +28,16 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
   })();
   if (!current) return { invoiceObligations, facts, reasons: ["当前岗位无票据读取权限，结单未列票据明细，义务状态沿原财务来源"], correctionVersion: undefined };
   const charges = byId(ChargeSchema.array().parse(await context.store.settlements.businessCharges(enterpriseId, business)));
+  const reasons = new Set<string>();
   for (const charge of charges) {
     if (charge.tenantId !== context.access.tenantId || charge.enterpriseId !== enterpriseId
       || charge.business.kind !== business.kind || charge.business.id !== business.id) settlementConflict("票据结单范围混入其他原费用");
     if (charge.state === "void") continue;
+    // 理赔的复权与费用版本由原理赔结单参加者提供。缺独立票据依据时保留未知，不能推定运输票额。
+    if (assertClaimChargeIdentity(charge)) {
+      reasons.add("赔付与追偿的票据适用范围须按理赔依据另行核实");
+      continue;
+    }
     const read = await readInvoiceChargeIn(current, runner.sources, charge.id);
     if (requestFingerprint(read) !== requestFingerprint(charge)) settlementConflict("票据结单原费用在读取中变化");
     const original = await runner.facts(current, charge.id), allocations = byId(InvoiceAllocationSchema.array().parse(original.allocations)),
@@ -104,5 +111,5 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
     facts.push({ ...invoiceFacts, basis, adjustments, quota });
   }
   await runner.authorize(await runner.context(context.store, context.access, enterpriseId), "invoices:read");
-  return { invoiceObligations, facts, reasons: [], correctionVersion: business.kind === "service" ? requestFingerprint(corrections) : undefined };
+  return { invoiceObligations, facts, reasons: [...reasons], correctionVersion: business.kind === "service" ? requestFingerprint(corrections) : undefined };
 }

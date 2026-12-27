@@ -331,7 +331,9 @@
 
 `service.claims.feeBasisIn(context: ExceptionsContext, enterpriseId: string, id: string, revision: number): Promise<ClaimFeeBasis>`是供MM10原事务读取的权威，调用方先完成原财务对象授权；不新开transaction。只返回本企业当前准确已确认claim、原合同/project快照、实际debtor/creditor、金额/币种、期限、确认时间及责任凭据。客户赔付为`payable`给原customer，供应商追偿为`receivable`向原carrier；不把二者伪装成运输销售或采购角色。税额/税务配置/收费项仍由MM16/10核定，异常模块不造BillingCalculatedLine、费用或资金账。
 
-实际未接原因：[SettlementChargeService.source](../settlements/charges.ts)目前将receivable固定要求customer、payable固定要求carrier，并按该方向校验seller/buyer与sales/purchase规则。这不能原样承接向客户赔付及向供应商追偿；改目录角色或交换历史买卖方会破坏原合同事实。中心/原财务须提供按`source.kind='claim'`核真实债务主体的正式接法，并沿原实际费用、税务和收付服务处理；本模块不写这些活动文件。可选`dependencies.claimFinance.readIn(context, basis): Promise<ClaimFinanceStatus>`仅供原费用观察，缺供给返回`not_connected`；未双方确认返回`not_ready`。目前尚无实际费用/付款/追偿到账证据，不把业务确认当财务完成。
+[理赔费用参加者](../settlements/claim-finance/index.ts)按双方已确认的原债务和[财务核定的科目与价税](../settlements/claim-accounting/README.md)提供唯一费用行。缺少参加者返回 `not_connected`，双方未确认返回 `not_ready`。费用确认及实际收付分别查原账。
+
+[企业理赔详情](../../admin/exceptions/claim-finance.tsx)沿[原费用预检与准备](../settlements/charge-import/service.ts)核对本合同、往来方、应收应付和含税额。财务经办人确认预检后，按同一来源指纹和原确认凭据准备草稿。依据变化须重新预检，结果待核时仅查原号。已有费用可从详情回到[原账及核销](../../admin/settlements/detail.tsx)。
 
 ## 当前验证与后续
 

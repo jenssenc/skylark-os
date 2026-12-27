@@ -14,7 +14,8 @@ import { RespondTransportChange, SubmitTransportChange } from "../../src/excepti
 import { CancelInsurancePolicy, VerifyInsurancePolicy } from "../../src/exceptions/insurance-contracts";
 import { InsuranceEditor } from "./insurance";
 import { OfferTransportClaim, RegisterClaimDecision } from "../../src/exceptions/claim-contracts";
-import { ClaimEditor, ClaimFinancePanel } from "./claims";
+import { ClaimEditor } from "./claims";
+import { ClaimFinancePanel } from "./claim-finance";
 import { deliveredUnpackingAdminActions } from "../handovers/delivered-unpacking";
 import { claimAccountingAction } from "../settlements/claim-accounting";
 import { CloseEmergency, RegisterEmergencyDecision } from "../../src/exceptions/emergency-contracts";
@@ -30,6 +31,7 @@ function Detail() {
   const { params, can: permitted, navigate } = useExceptionsNavigation(), { enterpriseId, kind, recordId } = params, { request, queryKey } = useCoreRequest(), session = useCoreSession(), [form] = Form.useForm<Values>();
   const can = useExceptionAccess(enterpriseId, permitted);
   const [attachmentActivity, setAttachmentActivity] = useState<AttachmentActivity>({ dirty: false, busy: false });
+  const [feeActivity, setFeeActivity] = useState({ dirty: false, busy: false });
   const [action, setAction] = useState<string>(), operation = useExceptionOperation(recordId, enterpriseId), dispositionKind = Form.useWatch("dispositionKind", form) as string | undefined;
   const recorded = operation.receipt?.records.find(item => item.kind === kind && item.id === recordId);
   const query = useQuery({ queryKey: [...queryKey, "exception-detail", enterpriseId, kind, recordId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
@@ -269,8 +271,7 @@ function Detail() {
   if (owner && record?.kind === "claim" && record.value.state === "confirmed" && record.value.offer && record.value.decision?.decision === "accept"
     && !query.error && !query.isPlaceholderData && can("settlements:read")) {
     const accounting = claimAccountingAction(enterpriseId, record.value.id);
-    if (accounting.kind === "navigate") actions.push({ ...accounting,
-      disabled: query.isFetching || operation.unknown || operation.busy || editor.busy || editor.dirty });
+    if (accounting.kind === "navigate") actions.push({ ...accounting, disabled: linkBlocked || feeActivity.busy || feeActivity.dirty });
   }
   if (owner && record?.kind === "disposition") {
     if (can("exceptions:read")) actions.push({ id: "incident", kind: "navigate", label: "查看原异常", permissions: permit("exceptions:read"),
@@ -347,7 +348,9 @@ function Detail() {
   if (action === "policyEdit" && record?.kind === "policy" && available.policyEdit) return <InsuranceEditor policy={record.value} onBack={() => setAction(undefined)} />;
   if (action === "emergencyRecord" && record?.kind === "incident" && available.emergencyRecord) return <EmergencyEditor incidentId={recordId} onBack={() => setAction(undefined)} />;
   if (action === "emergencyPlanEdit" && record?.kind === "emergency_plan" && available.emergencyPlanEdit) return <EmergencyEditor plan={record.value} onBack={() => setAction(undefined)} />;
-  return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown || attachmentActivity.dirty} busy={editor.busy || operation.busy || attachmentActivity.busy} />
+  return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange}>
+    <UnsavedChangesGuard dirty={editor.dirty || operation.unknown || attachmentActivity.dirty || feeActivity.dirty}
+      busy={editor.busy || operation.busy || attachmentActivity.busy || feeActivity.busy} />
     <RecordDetailLayout title="签收与异常办理" status={record ? exceptionState(record) : undefined}
       onBack={() => value ? navigate("exceptions-order", { enterpriseId, orderId: value.orderId, side: owner ? "owner" : "supplier" }) : navigate("exceptions-enterprise", { enterpriseId })}
       header={<CorePage<Values> title="签收与异常办理" actions={actions}>{null}</CorePage>}>
@@ -360,7 +363,8 @@ function Detail() {
           ? `已核封志及外观：${box.received.evidence}` : "待获权收货人验封"}</p>)}
         <Alert type="info" title="按原清单签收" description="箱内未逐件实测；用箱归还按独立实物凭据办理。" />
       </ListSection>}
-      {record?.kind === "claim" && <ClaimFinancePanel enterpriseId={enterpriseId} claimId={recordId} revision={record.value.revision} />}
+      {owner && record?.kind === "claim" && <ClaimFinancePanel key={recordId + record.value.revision} claim={record.value}
+        blocked={linkBlocked} onActivity={setFeeActivity} />}
       {record?.kind === "delivery" && <QueryState loading={preparation.isPending} error={preparation.error} onRetry={() => preparation.refetch({ throwOnError: true })}>{null}</QueryState>}
       {record?.kind === "disposition" && <QueryState loading={disposition.isPending} error={disposition.error} onRetry={() => disposition.refetch({ throwOnError: true })}>{null}</QueryState>}
       {supervisionEnabled && !source && <QueryState loading={supervision.isPending} error={supervision.error} onRetry={() => supervision.refetch({ throwOnError: true })}>{null}</QueryState>}
