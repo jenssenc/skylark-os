@@ -17,7 +17,12 @@ export interface MultimodalInvoiceClientPort {
 }
 export function invoiceClientRoutes(port: MultimodalInvoiceClientPort): ClientContribution["routes"] {
   return [
-    route(INVOICE_CLIENT_ROUTES.business, text("我的发票", "My invoices"), port.business),
+    route(INVOICE_CLIENT_ROUTES.business, text("我的发票", "My invoices"), async (...args) => {
+      const page = await port.business(...args);
+      // 原列表即使没有申请和票据也包含申请入口。官网和助手都需要显示这次查询的结果。
+      const onlyEntry = page.items.length === 1 && page.items[0].destination?.routeId === INVOICE_CLIENT_ROUTES.submit;
+      return onlyEntry ? { ...page, description: [page.description, page.emptyText].filter(Boolean).join(" ") } : page;
+    }),
     route(INVOICE_CLIENT_ROUTES.book, text("真实发票与文件", "Invoice and original files"), async (...args) => {
       const page = await port.book(...args);
       return page.actionBasis && args[0].params.attachmentId ? page : { ...page, availableActionIds: [] };
@@ -36,7 +41,18 @@ export function invoiceClientRoutes(port: MultimodalInvoiceClientPort): ClientCo
       action(INVOICE_CLIENT_ROUTES.request, "withdraw-invoice-request", text("撤回未外发申请", "Withdraw unissued request"),
         [field("evidence", "撤回依据", "Withdrawal evidence", "textarea", 2000)], port.prepareWithdrawal, port.readRequestReceipt)
     ]),
-    route(INVOICE_CLIENT_ROUTES.submit, text("申请开票", "Request an invoice"), port.submit, [
+    route(INVOICE_CLIENT_ROUTES.submit, text("申请开票", "Request an invoice"), async (request, scope, life) => {
+      const page = await port.submit(request, scope, life);
+      life.assertCurrent();
+      if (page.items.length || page.actionBasis) return page;
+      // 原端口已逐一核对本合同及客户。返回账务时不带走选中行、合票游标和其他表单参数。
+      const { enterpriseId, customerId, businessKind, businessId } = request.params;
+      const params = { enterpriseId, customerId, businessKind, businessId };
+      return { ...page, description: page.emptyText, availableActionIds: [], items: [
+        { id: "source-charges", title: "核对本合同费用与账单", destination: { routeId: "finance-business", params } },
+        { id: "source-invoices", title: "查看本合同发票与申请进度", destination: { routeId: INVOICE_CLIENT_ROUTES.business, params } }
+      ] };
+    }, [
       action(INVOICE_CLIENT_ROUTES.submit, "submit-invoice", text("提交所选费用开票申请", "Submit invoice request for selected charges"),
         [{ ...field("net", "本次未税额（单笔）", "Net amount (single charge)"), required: false },
           { ...field("tax", "本次税额（单笔）", "Tax amount (single charge)"), required: false },
