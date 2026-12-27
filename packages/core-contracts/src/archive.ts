@@ -64,20 +64,28 @@ export function createCoreArchive(files: ReadonlyMap<string, Uint8Array>): { byt
   return { bytes, sha256: digest(bytes) };
 }
 
-/** 已展开的固定包按原 USTAR 重制。跨平台（Linux/Windows/macOS）只允许标准 gzip OS 字节不同，仍匹配原锁的完整 SHA-256。 */
-export function matchesInstalledCoreArchive(files: ReadonlyMap<string, Uint8Array>, expectedSha256: string): boolean {
+/** 只从固定文件集重制原包。返回值必须逐字节符合原锁摘要，不能用于改写收到的压缩包。 */
+export function rebuildPinnedCoreArchive(files: ReadonlyMap<string, Uint8Array>, expectedSha256: string): Uint8Array | undefined {
   CoreArtifactHashSchema.parse(expectedSha256);
   const { bytes, sha256 } = createCoreArchive(files);
-  if (sha256 === expectedSha256) return true;
+  if (sha256 === expectedSha256) return bytes;
   const level9Header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2];
   const supportedOsCodes = [3, 10, 19] as const;
   const osOffset = level9Header.length;
   const os = bytes[osOffset];
   if (!supportedOsCodes.includes(os as 3 | 10 | 19) || bytes.length < 18
-    || !level9Header.every((value, index) => bytes[index] === value)) return false;
-  return supportedOsCodes.some(candidate => candidate !== os
-    && createHash("sha256").update(bytes.subarray(0, osOffset)).update(Buffer.from([candidate]))
-      .update(bytes.subarray(osOffset + 1)).digest("hex") === expectedSha256);
+    || !level9Header.every((value, index) => bytes[index] === value)) return undefined;
+  // 只在本次新建的缓冲区复现 Linux、Windows、macOS 头。核验与恢复共用同一个匹配结果。
+  for (const candidate of supportedOsCodes) {
+    if (candidate === os) continue;
+    bytes[osOffset] = candidate;
+    if (digest(bytes) === expectedSha256) return bytes;
+  }
+  return undefined;
+}
+
+export function matchesInstalledCoreArchive(files: ReadonlyMap<string, Uint8Array>, expectedSha256: string): boolean {
+  return rebuildPinnedCoreArchive(files, expectedSha256) !== undefined;
 }
 
 export function readCoreArchive(bytes: Uint8Array, expectedSha256: string): CoreArchive {

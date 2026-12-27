@@ -642,7 +642,9 @@ AI 等公共数据能力通过可省略的 `lock.dataCapabilities` 选择，单�
 
 Node 出口 `@rental-os/core-contracts/platform-data-package` 提供 `readPlatformDataCapabilityPackage(directory, release)` 和 `requirePlatformDataCapabilityFiles(files, release)`，只读取明确文件、校验整个归档与逐文件摘要，不执行包代码或 SQL。宿主兼容检查使用 `coreDeploymentHostVersions(lock)`，数据前置使用 `checkPlatformDataCapabilities(lock)`；缺选装能力仍按原 `manifest.requires` 兼容规则拒绝。
 
-两个读取入口对已展开的固定包使用同一归档核验。跨 Windows/Linux 读取时，仅兼容原确定性 gzip 头的 OS 字节 `10`/`3` 差异，文件集合、逐文件摘要及其余归档字节仍须匹配原发行。下载的压缩包始终由 `readCoreArchive` 按原完整字节 SHA-256 严格核验。
+两个入口都核对已展开包的文件集合和逐文件摘要。提供原 `.tgz` 时，[`readCoreArchive`](src/archive.ts) 始终按原始压缩字节校验完整 SHA-256，失败即拒绝。未提供原包时，`@rental-os/core-contracts/archive` 的 `rebuildPinnedCoreArchive` 可从已展开的固定文件或原锁指定的来源重制归档，无法匹配时返回 `undefined`。重制时只允许还原历史 gzip 头的标准 OS 字节（Linux `3`、Windows `10`、macOS `19`），整包 SHA-256 仍须与原锁一致。
+
+含内层归档摘要的组合包须在同一固定环境中一次成套制备。跨系统读取不保证重新打包得到相同字节，不得用重制结果覆盖原发行或更换原摘要。
 
 `createCoreMigrationDeployment({ lock, platform, cores, dataCapabilities })` 中的能力字节 Map 必须与锁中所选集合完整一致，部署顺序为公共 → `core.*` → `platform-capability.*`。能力迁移用自身 ID 命名空间，保留原摘要与顺序；未选材料、缺包或摘要变化都会拒绝。只有所选数据所有者的真实物理观察和原执行账均就绪，才通过宿主数据门禁。[迁移组合](src/deployment.ts) · [原账观察](../core-host/README.md#读取原迁移账与实际结构)
 
