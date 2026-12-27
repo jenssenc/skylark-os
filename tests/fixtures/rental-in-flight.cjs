@@ -63,20 +63,31 @@ async function verify(db, isolated) {
   assert.equal(session.revokedAt !== null, isolated);
 }
 
-module.exports = async function inFlight(pg, database, attachmentRoot, seed = false) {
-  assert.match(database, /^rcp_(?:rental|l1)(?:_restore)?$/);
+module.exports = async function inFlight(pg, database, attachmentRoot, seed = false, observeAi) {
+  assert.match(database, observeAi ? /^rcp_rental_ai(?:_restore)?$/ : /^rcp_(?:rental|l1)(?:_restore)?$/);
+  assert.equal(seed, !database.endsWith('_restore'));
   const url = new URL(pg.url(database));
   assert.equal(url.searchParams.get('host'), pg.dir);
   assert.equal(url.pathname, '/' + database);
-  const db = new PrismaClient({ datasourceUrl: url.href, log: seed ? [] : [{ emit: 'event', level: 'query' }] });
+  const Client = observeAi ? require('../../apps/rental-api/generated/client-ai').PrismaClient : PrismaClient;
+  const db = new Client({ datasourceUrl: url.href, log: seed ? [] : [{ emit: 'event', level: 'query' }] });
   try {
     const attachment = require('./rental-attachment.cjs');
+    const ai = observeAi && require('./rental-ai-in-flight.cjs');
+    const original = { ...scope, orderId, key, requestHash, quoteId: request.quoteId };
+    if (ai) {
+      const inspection = await observeAi.inspect(db);
+      assert.equal(inspection.reason, 'verified');
+      assert.equal(inspection.postCapability[0].execution.state, 'ready');
+    }
     if (seed) await db.$transaction(async tx => {
       await sample(tx);
       await attachment.seed(tx, attachmentRoot, { ...scope, orderId });
+      if (ai) await ai.seed(tx, original);
     }, { timeout: 20000 });
     await verify(db, !seed);
     await attachment.verify(db, attachmentRoot, { ...scope, orderId });
+    if (ai) return await ai.verify(db, original);
     if (!seed) {
       const { inventory, refunds, callbacks, enterprisePolicy } = require('../helpers/rental-pg17-contention.cjs');
       await enterprisePolicy(db, { ...scope, orderId });

@@ -115,7 +115,9 @@ npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.
 
 `node --test tests/rental-coupling.test.cjs` 需要首父提交。[同仓检查](tests/rental-coupling.test.cjs)按文件与目标比较 Rental 公共表静态访问和旧 AI 兼容导入的增量，并核对公共平台与 AI Native 源码的反向导入、`tests/` 下的测试和夹具对退役宿主的直接依赖。模块导入检查只识别字面量路径。历史 Git 原件和独立组合夹具里的路径参数不代表当前宿主已通过回归。
 
-具备本机 PG17 工具时，`npm run test:saas-foundation` 运行[同仓恢复与租户回归](tests/pg17-workspace-restore.test.cjs)。它自行新建和清理独占集群，核对零 Core、Rental、三 Core 的迁移、恢复和合成在途样本。单 Rental 还原后通过[真实宿主](tests/fixtures/rental-access.cjs)检查开户、首次改密、撤销空间授权、重置管理员密码和冻结租户。Rental 与三 Core 副本还会检查[库存争抢、退款并发及迟到收款](tests/helpers/rental-pg17-contention.cjs)。报文、商户和订单是测试样本，不读取业务库，不验证真实支付和旧发行版迁入。
+完成同仓 `npm run dev:prepare` 并准备本机 PG17 工具后，`npm run test:saas-foundation` 运行[同仓恢复与租户回归](tests/pg17-workspace-restore.test.cjs)。它自行新建和清理独占集群，分别恢复零 Core、Rental、Rental 选装 AI 和三 Core。单 Rental 还原后通过[真实宿主](tests/fixtures/rental-access.cjs)检查开户、首次改密、撤销空间授权、重置管理员密码和冻结租户。普通 Rental 与三 Core 副本还会检查[库存争抢、退款并发及迟到收款](tests/helpers/rental-pg17-contention.cjs)。
+
+三个含 Rental 的组合都检查[订单附件和读取权限](tests/fixtures/rental-attachment.cjs)。[选装 AI 样本](tests/fixtures/rental-ai-in-flight.cjs)还按原键核对公共和兼容仓储返回的同一订单、批准消费、已结用量和未决预留。演练使用合成数据，不调用模型、访问业务库或办理真实收退款。增量只覆盖同仓 MM 迁移，旧发行升级需要单独验证。
 
 [退役宿主用例](tests/legacy-checkout)按原相对目录保留为只读文本。旧整库流程、内存租户、原宿主打包和旧本地 Prisma 生成器依赖各自版本的宿主与工具，不能在当前树执行。旧版断言可追溯到[归档前的文件](https://github.com/jenssenc/skylark-saas/tree/55b679071c8b4c4d813f681597071bac0af70377/tests)。恢复单项验证时应先核当前消费者与数据来源，历史结果不计入现行覆盖。AI 历史索引只读原提交的本地 Git 对象，浅检出缺少对象会报错。独立 Rental 的 MCP 身份检查仍需显式指定[配套源码](tests/fixtures/mcp/original-identity.cjs)。
 
@@ -123,7 +125,7 @@ npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.
 
 同仓准备完成后，`node --test tests/rental-workspace-clients.test.cjs` 构建 [独立 Rental 后台](apps/rental-admin)、[商户官网](apps/tenant-website)、[企业门户](apps/enterprise-portal)、[客户小程序](apps/miniprogram) 和 [员工小程序](apps/staff-miniprogram)。后台与 PG17 恢复演练复用[同一归档生成的单 Rental 部署锁](tests/helpers/rental-workspace-deployment.cjs)。两个小程序仅供本地预览。五端离线构建不覆盖实页、微信审核、真实交易或正式发布。
 
-[同仓 CI](.github/workflows/rental-development-ci.yml) 设置 `RENTAL_WORKSPACE_VERIFY_IMAGES=1`，用本次提交和同一部署锁构建临时 API、Web 镜像，核对镜像 ID、标签和文件摘要。它在[三组 PG17 恢复](tests/helpers/pg17-workspace-restore.cjs)中的单 Rental 副本上启动这对镜像，经 HTTPS 核对首页和平台首次登录，再用镜像内的 Rental 仓储[回读原收据](tests/fixtures/rental-image-readback.cjs)。订单读取不经过商户界面。测试使用隔离网络、一次性证书和本地套接字，结束后移除临时资源，不推送镜像。
+[同仓 CI](.github/workflows/rental-development-ci.yml) 设置 `RENTAL_WORKSPACE_VERIFY_IMAGES=1`，用本次提交和同一部署锁构建临时 API、Web 镜像，核对镜像 ID、标签和文件摘要。它在[四组 PG17 恢复](tests/helpers/pg17-workspace-restore.cjs)中的普通单 Rental 副本上启动这对镜像，经 HTTPS 核对首页和平台首次登录，再用镜像内的 Rental 仓储[回读原收据](tests/fixtures/rental-image-readback.cjs)。订单读取不经过商户界面。测试使用隔离网络、一次性证书和本地套接字，结束后移除临时资源，不推送镜像。
 
 ### macOS 启动
 

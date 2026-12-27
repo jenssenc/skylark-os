@@ -50,21 +50,32 @@ async function verifyRecoveredHost(database, password, temp, rentalDirectory) {
 }
 
 // 用实库 catalog 复核所有已经应用的增量。旧迁移原件仍由 pg-v14-cross-boundary-ledger 独立核对。
-function crossReferences(pg, db, platformTables) {
-  const rows = pg.sql(db, `SELECT format('%I', a.relname),format('%I', b.relname)
+function crossReferences(pg, db, platformTables, withAi) {
+  const rows = pg.sql(db, `SELECT format('%I', a.relname),format('%I', b.relname),fk.conname
     FROM pg_constraint fk JOIN pg_class a ON a.oid = fk.conrelid JOIN pg_class b ON b.oid = fk.confrelid
     WHERE fk.contype = 'f' AND a.relnamespace = 'public'::regnamespace ORDER BY fk.conname`);
   const counts = { toPlatform: 0, fromPlatform: 0 };
+  // 选装包现有四条租户引用和一条附件引用必须逐项命中，不能占用或扩大 Rental 的额度。
+  const expectedAi = withAi ? [
+    'ai_scopes|"Tenant"|ai_scopes_tenantId_fkey',
+    'ai_tenant_ai_allowances|"Tenant"|ai_tenant_ai_allowances_tenantId_fkey',
+    'ai_tenant_ai_credit_requests|"Tenant"|ai_tenant_ai_credit_requests_tenantId_fkey',
+    'ai_tenant_model_configurations|"Tenant"|ai_tenant_model_configurations_tenantId_fkey',
+    'ai_inspection_evidence_bindings|"FileAsset"|ai_inspection_evidence_attachment_fk'
+  ] : [];
+  const ai = [];
   for (const row of rows.split('\n').filter(Boolean)) {
     const [source, target] = row.split('|');
     if (platformTables.has(source) !== platformTables.has(target)) {
+      if (expectedAi.includes(row)) { ai.push(row); continue; }
       counts[platformTables.has(source) ? 'fromPlatform' : 'toPlatform']++;
     }
   }
-  return counts;
+  assert.deepEqual(ai.sort(), expectedAi.sort());
+  return { ...counts, aiToPlatform: ai.length };
 }
 
-async function exercise(pg, profile, directory, migrations, platformTables, { upgrade, images } = {}) {
+async function exercise(pg, profile, directory, migrations, platformTables, { upgrade, images, observeAi } = {}) {
   const db = 'rcp_' + profile, target = db + '_restore';
   const password = 'Rcp9-' + randomBytes(18).toString('hex');
   const env = database => ({ PATH: process.env.PATH, HOME: pg.dir, TMPDIR: pg.dir, DATABASE_URL: pg.url(database),
@@ -91,7 +102,7 @@ async function exercise(pg, profile, directory, migrations, platformTables, { up
   const sourceFiles = path.join(directory, 'source-files'), targetFiles = path.join(directory, 'restored-files');
   fs.mkdirSync(sourceFiles, { mode: 0o700 });
   fs.mkdirSync(targetFiles, { mode: 0o700 });
-  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, db, sourceFiles, true);
+  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, db, sourceFiles, true, observeAi);
   if (upgrade) {
     // 只证明现有增量在基线数据上可前进，不把它当作旧发行版应用的升级。
     const before = ledger(pg, db);
@@ -103,7 +114,7 @@ async function exercise(pg, profile, directory, migrations, platformTables, { up
     assert.equal(pg.sql(db, 'SELECT id FROM "User" ORDER BY id COLLATE "C"'), existingUsers);
   }
   const original = fingerprint(pg, db);
-  const links = platformTables && crossReferences(pg, db, platformTables);
+  const links = platformTables && crossReferences(pg, db, platformTables, !!observeAi);
   if (links) assert.ok(links.toPlatform <= 107 && links.fromPlatform <= 3, '新增平台跨域外键');
   // 复用数据库与文件备份层。组合宿主没有 platform-only 发行凭证，不替它生成凭证。
   const config = database => ({ host: pg.dir, port: pg.port, user: pg.user, database, schema: 'public', sslmode: 'disable' });
@@ -130,7 +141,7 @@ async function exercise(pg, profile, directory, migrations, platformTables, { up
   const restored = Date.now();
   assert.deepEqual(ledger(pg, target), expected());
   assert.deepEqual(fingerprint(pg, target), original);
-  if (links) assert.deepEqual(crossReferences(pg, target, platformTables), links);
+  if (links) assert.deepEqual(crossReferences(pg, target, platformTables, !!observeAi), links);
   assert.equal(await postgres.migrationFingerprint(destination), backup.migrations);
   await assert.rejects(postgres.requireEmpty(destination), /restore_target_not_empty/);
   const isolated = await postgres.isolateRestoredAccess(destination, tables);
@@ -148,7 +159,7 @@ async function exercise(pg, profile, directory, migrations, platformTables, { up
     await verifyRecoveredHost(pg.url(target), password, pg.dir, directory);
   }
   if (profile === 'l1') await verifyRecoveredHost(pg.url(target), password, pg.dir);
-  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, target, targetFiles);
+  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, target, targetFiles, false, observeAi);
   assert.deepEqual(fileInventory(sourceFiles), backup.files);
   assert.deepEqual(fingerprint(pg, db), original);
   console.log(JSON.stringify({ profile, pointInTime: backup.pointInTime, restoredAt: new Date(restored).toISOString(),
@@ -170,6 +181,8 @@ module.exports = async function verifyRestore(images) {
   const pg = startTestPostgres();
   try {
     const platformTables = await exercise(pg, 'platform', path.join(pg.dir, 'platform'), select(name => !name.startsWith('core.')));
+    const ai = require('./rental-workspace-deployment.cjs').freshAi(path.join(pg.dir, 'ai-build'));
+    await exercise(pg, 'rental_ai', path.join(pg.dir, 'rental-ai'), ai.migrations, platformTables, { observeAi: ai.observe });
     await exercise(pg, 'rental', path.join(pg.dir, 'rental'), select(name => !name.startsWith('core.') || name.startsWith('core.rental.')), platformTables, { images });
     await exercise(pg, 'l1', path.join(pg.dir, 'l1'), select(name => !increment.has(name)), platformTables, { upgrade: increment });
   } finally { pg.close(); }

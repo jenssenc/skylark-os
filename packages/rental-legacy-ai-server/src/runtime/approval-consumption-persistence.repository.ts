@@ -37,10 +37,16 @@ const select = {
   status: true, resultRef: true
 } satisfies Prisma.AiApprovalConsumptionSelect;
 
-const project = (row: { scopeId: string; taskId: string; actionId: string; approvalId: string; proposalId: string; proposalRevision: number; actionFingerprint: string; businessIdempotencyKey: string; status: string; resultRef: string | null }): AiApprovalConsumptionRecord => ({
+// Prisma 返回枚举成员名。只在投影时转换为业务状态，原子更新条件仍使用数据库 Client 的枚举。
+type ConsumptionRow = Prisma.AiApprovalConsumptionGetPayload<{ select: typeof select }>;
+const consumptionStatus = {
+  RESERVED: 'reserved', COMMITTED: 'committed', UNKNOWN: 'unknown', FAILED_NO_EFFECT: 'failed_no_effect'
+} as const satisfies { [K in ConsumptionRow['status']]: Lowercase<K> };
+
+const project = (row: ConsumptionRow): AiApprovalConsumptionRecord => ({
   scopeId: row.scopeId, taskId: row.taskId, actionId: row.actionId, approvalId: row.approvalId,
   proposalId: row.proposalId, proposalRevision: row.proposalRevision, actionFingerprint: row.actionFingerprint,
-  businessIdempotencyKey: row.businessIdempotencyKey, status: row.status as AiApprovalConsumptionRecord['status'], resultRef: row.resultRef
+  businessIdempotencyKey: row.businessIdempotencyKey, status: consumptionStatus[row.status], resultRef: row.resultRef
 });
 
 /**
