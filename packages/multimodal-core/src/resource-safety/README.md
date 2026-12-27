@@ -25,7 +25,8 @@
 - 缺陷不因另一份无关检查通过而消失。维修必须开始→登记完成→引用同对象、完成之后实际通过的检查→有权复核。计划结束、预计维修截止或客户端离线均不解除限制。原检查计划停用也不能清掉旧失败事实。
 - 司机规则没有内置监管数值；维护者提供有依据的原规则。滚动24小时工作／驾驶和任务前连续休息分别核对，原记录不完整或未经核实则needs_review，不能把缺失时段计为零工时。连续休息可由首尾相接的多条已核实际记录共同证明；工作、时间缺口或未核记录会中断连续区间，重叠记录仍须核清。
 - MM08：`validateInspectionStandard`及`evaluateInspection`按原货类标准、单位、数值阈值、必检项目和有效样本数给出判断。`requiresCargoIsolation`只说明须由MM08在原货物事务应用隔离，不能据此宣称已隔离或已机械剔除。
-- 原运输影响接口为可选同事务参加者`transportImpacts.forResource(resourceId,access)`。尚未装配时返回明确not_connected，不返回伪造空清单。接入方必须逐运单当前复权，不能泄漏其他企业任务。
+- [安全核对页](../../admin/resource-safety/index.tsx)按当前运输资源所属企业打开原运单。安全资料与运单各自核权，缺运单读权时仍可核对资源安全。查询列出当前占用关联的在办运单，与拟用时间窗的可调度判定分别读取。
+- [运输影响查询](../waybills/facts.ts)经同事务参加者 `transportImpacts.forResource(resourceId, access, assertRead)` 核对所占资源的原版本，再调用[原运单读取规则](../waybills/service.ts)逐趟、逐单检查。缺查询或读取参加者返回 `not_connected`，任一原关系不符时整次查询失败。
 
 ## 安全资料与在办作业
 

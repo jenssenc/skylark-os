@@ -789,7 +789,10 @@ export class MultimodalService {
     this.publishing = new MultimodalPublishingService(execution, createMultimodalPublishingSources(() => this, publishingHost.recipientContext),
       publishingReports, reportJobs, clock);
     this.transportResources = new MultimodalTransportResourcesService(execution, clock);
-    this.resourceSafety = new MultimodalResourceSafetyService(execution, clock);
+    this.resourceSafety = new MultimodalResourceSafetyService(execution, clock, context => {
+      const current = { ...context, store: context.store as MultimodalRepository, access: context.access as MultimodalAccess };
+      return (enterpriseId, record) => this.waybills.assertReadIn(current, enterpriseId, record);
+    });
     const orderCommunications = createOrderCommunicationSources(() => this.orders), planCommunications = createPlanCommunicationSource(() => this.transportPlans),
       waybillCommunications = createWaybillCommunicationSource(() => this.waybills, () => this.orders),
       waybillMessageSource = createWaybillMessageSource(() => this.orders), handoverCommunications = createHandoverCommunicationSource(() => this.handovers), containerCommunications = createContainerCommunicationSource(() => this.containers);

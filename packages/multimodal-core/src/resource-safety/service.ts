@@ -6,7 +6,7 @@ import { qualificationValidity } from "../directory";
 import { RESOURCE_MODES, TransportHistoryQuery, type TransportReference } from "../transport-resources/contracts";
 import { DecideSafetyRecord, SaveSafetyRecord, SafetyQuery, SafetyRecordSchema, SafetyReadinessQuery, SafetyImpactLookup, safetyTarget,
   type ResourceSafetyPermission, type SafetyAction, type SafetyData, type SafetyReceipt, type SafetyRecord, type SafetyTarget } from "./contracts";
-import type { ResourceSafetyAccess, ResourceSafetyExecution, ResourceSafetyStore, SafetyReference } from "./ports";
+import type { ResourceSafetyAccess, ResourceSafetyExecution, ResourceSafetyStore, SafetyReference, SafetyTransportRead } from "./ports";
 import { evaluateInspection, validateInspectionStandard } from "./rules";
 import { assessResourceSafetyIn } from "./readiness";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
@@ -36,7 +36,8 @@ export function safetyReferences(data: SafetyData): SafetyReference[] {
 }
 
 export class MultimodalResourceSafetyService {
-  constructor(private readonly execution: ResourceSafetyExecution, private readonly clock: () => Date = () => new Date()) {}
+  constructor(private readonly execution: ResourceSafetyExecution, private readonly clock: () => Date = () => new Date(),
+    private readonly transportReadIn?: (context: Context & { principal: CorePrincipal }) => SafetyTransportRead) {}
   private run<Result>(request: Parameters<ResourceSafetyExecution["run"]>[0], work: (store: ResourceSafetyStore, access: ResourceSafetyAccess) => Promise<Result>) {
     return this.execution.run(request, (store, access) => {
       if (request.principal.audience !== "operator" || request.principal.tenantId !== access.tenantId || request.principal.subjectId !== access.userId)
@@ -349,7 +350,9 @@ export class MultimodalResourceSafetyService {
       const resource = await store.transportResources.get(resourceId);
       if (!resource || resource.tenantId !== access.tenantId) throw new MultimodalError("not_found", "原资源不存在或不可见");
       await this.authorize({ store, access }, resource.enterpriseId, "resource-safety:read");
-      return SafetyImpactLookup.parse(store.transportImpacts ? await store.transportImpacts.forResource(resourceId, access) : { status: "not_connected" });
+      if (!store.transportImpacts) return SafetyImpactLookup.parse({ status: "not_connected" });
+      const assertRead = this.transportReadIn?.({ store, access, principal });
+      return SafetyImpactLookup.parse(await store.transportImpacts.forResource(resourceId, access, assertRead));
     });
   }
 }
