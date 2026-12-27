@@ -351,6 +351,10 @@ export class ExceptionsController {
   exceptionsCancelDelivery(@Param() params: unknown, @Body() body: unknown) {
     return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsCancelDelivery(who, params, body));
   }
+  @Get(HTTP.exceptionsPickupShortages.path) @Header("Cache-Control", "no-store")
+  exceptionsPickupShortages(@Param() params: unknown) {
+    return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsPickupShortages(who, params));
+  }
   @Post(HTTP.exceptionsReport.path) @HttpCode(200) @Header("Cache-Control", "no-store")
   exceptionsReport(@Param() params: unknown, @Body() body: unknown) {
     return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsReport(who, params, body));

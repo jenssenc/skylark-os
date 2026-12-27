@@ -30,10 +30,10 @@ import { ReverseReturnExecution } from "./reverse-return-execution";
 const operatorReadQuery = OperatorExceptionsQuery.refine(query => !query.waybillId || query.kind === "delivery",
   { path: ["waybillId"], message: "原运单筛选仅用于签收查询" });
 
-/** 主管的内部接续信息不随客户或其他企业的原异常详情外发。 */
+/** 主管接续和交出方内部冻结、操作号只供合同责任企业回查。 */
 function projectExceptionRecord(record: ExceptionRecord, enterpriseId: string | null, supervisionRead?: boolean): ExceptionRecord {
-  if (record.kind !== "incident" || !record.value.supervision || enterpriseId === record.value.enterpriseId && !supervisionRead) return record;
-  const { supervision: _internal, ...value } = record.value;
+  if (record.kind !== "incident" || enterpriseId === record.value.enterpriseId && !supervisionRead) return record;
+  const { supervision: _internal, pickupShortage: _source, ...value } = record.value;
   return { kind: "incident", value };
 }
 

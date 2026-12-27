@@ -36,6 +36,7 @@ export interface ExceptionEvent { tenantId: string; enterpriseId: string; actorE
   operationId: string; type: "delivery_offered" | "delivery_proxy_recorded" | "delivery_proxy_disputed" | "delivery_confirmed" | "delivery_cancelled" | "incident_reported" | "incident_resolved" | "disposition_proposed" | "disposition_withdrawn" | "disposition_decided" | "reverse_return_handed_over" | "disposition_executed" | "change_submitted" | "change_withdrawn" | "change_responded" | "change_agreement_offered" | "change_agreement_decided" | "change_contract_applied" | "change_commissions_applied" | "policy_documented" | "policy_cancelled" | "claim_submitted" | "claim_offered" | "claim_decided" | "claim_closed" | "emergency_recorded" | "emergency_decided" | "emergency_closed";
   record: ExceptionsReceipt["records"][number]; occurredAt: string; evidence: string }
 export interface ExceptionsDependencies {
+  handovers?: Pick<import("../handovers/context").HandoversWorkflow, "get" | "assertReadIn">;
   orders?: Pick<MultimodalOrdersService, "assertReadIn" | "workflow" | "projects" | "contractAdjustments">;
   /** 减量须先存原实施收据再返还权益，两者参加同一写事务。 */
   reductionBenefits?: Pick<ReturnType<typeof import("../benefits/contract-reduction").createContractReductionBenefitParticipant>, "preview" | "afterReceiptIn">;

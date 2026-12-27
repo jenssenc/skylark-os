@@ -1,5 +1,6 @@
 /** 原对象详情集中办理签收、撤回与处置；客户决定不在企业入口代办，实际处置另留时间及凭据。 */
 import { useState } from "react";
+import { transportUnit } from "../waybills/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { FormSection, RecordDetailLayout } from "@rental-os/platform-admin/ui";
@@ -55,6 +56,8 @@ function Detail() {
     const result = DispositionOptionsSchema.parse(await request(`/enterprises/${enterpriseId}/transport-incidents/${recordId}/disposition-options`, { signal }));
     if (result.orderId !== value!.orderId || result.incidentId !== recordId || result.incidentRevision !== value!.revision) throw new Error("原异常版本或合同数量范围已变化"); return result;
   } });
+  const shortage = record?.kind === "incident" ? record.value.pickupShortage : undefined;
+  const shortageHold = shortage && ledger.data?.holds.find(row => row.positionId === shortage.positionId && row.sourceId === recordId && row.state === "frozen");
   const available: Record<string, string> = {};
   const supervisionPath = "/enterprises/" + encodeURIComponent(enterpriseId) + "/transport-incidents/" + encodeURIComponent(recordId) + "/supervision",
     supervisionEnabled = owner && record?.kind === "incident" && record.value.state === "open" && Boolean(record.value.nonCollection);
@@ -126,6 +129,7 @@ function Detail() {
   const unavailable = !value || Boolean(query.error) || query.isFetching || query.isPlaceholderData || operation.unknown || !operation.ready || operation.busy || Boolean(operation.receipt)
     || Boolean(action && !can(permission))
     || Boolean(releasePayment && releasePayment !== "cleared")
+    || Boolean(action === "propose" && shortage && !shortageHold)
     || Boolean(source && (!source.data || source.error || source.isFetching));
   const editor = useCoreForm({ form, permissions: permit(permission), disabled: unavailable || !action || attachmentActivity.busy, onSave: async values => {
     if (unavailable || attachmentActivity.busy || !record || !value || !action || !available[action]) throw new Error("当前原对象不可办理");
@@ -189,7 +193,8 @@ function Detail() {
         authorityEvidence: values.authorityEvidence, reason: values.reason, lines: actualLines(preparation.data!, values.actual) }));
     }
     if (action === "propose") {
-      const rows = (values.lines ?? []) as Array<{ positionId: string; quantity: string; holdId?: string | null }>,
+      const rows = shortageHold ? [{ positionId: shortageHold.positionId, holdId: shortageHold.id, quantity: shortageHold.quantity }]
+        : (values.lines ?? []) as Array<{ positionId: string; quantity: string; holdId?: string | null }>,
         origin = ledger.data!.positions.find(item => item.id === rows[0]?.positionId);
       return operation.execute(`${prefix}/transport-dispositions`, ProposeDisposition.parse({ operationId: base.operationId, incidentId: value.id, expectedIncidentRevision: value.revision,
         kind: values.dispositionKind, lines: rows.map(line => ({ ...line, holdId: line.holdId ?? null, expectedRevision: ledger.data!.positions.find(item => item.id === line.positionId)?.revision })),
@@ -216,6 +221,9 @@ function Detail() {
     actions.push({ id: "return-closeout", kind: "navigate", label: "准备终止本批未履行交付", permissions: [...permit("exceptions:manage"), ...permit("orders:read")],
       disabled: operation.unknown || operation.busy || editor.busy || editor.dirty || query.isFetching || Boolean(query.error),
       to: destination("exceptions-uncollected-return-closeout", { enterpriseId, orderId: returnOrderId, side: "owner", recordId }) });
+  if (owner && shortage && value && can("handovers:read")) actions.push({ id: "pickup-shortage", kind: "navigate",
+    label: "原交出短少", permissions: permit("handovers:read"), disabled: editor.dirty || editor.busy || operation.busy || operation.unknown,
+    to: destination("exceptions-pickup-shortages", { enterpriseId, orderId: value.orderId, handoverId: shortage.handoverId }) });
   if (owner && record?.kind === "incident" && record.value.supervision) actions.push({ id: "supervision-proposal", kind: "navigate",
     label: "查看转办所涉原方案", permissions: permit("exceptions:read"),
     to: destination("exceptions-detail", { enterpriseId, recordId: record.value.supervision.request.proposalId, kind: "disposition" }) });
@@ -374,6 +382,14 @@ function Detail() {
           <ActualLineFields preparation={preparation.data} disabled={disabled} />
         </>}
         {action === "propose" && <>
+          {shortage ? <>
+            {shortageHold ? <Alert type="info" title={"交出短少 · " + shortageHold.quantity + " " + transportUnit(shortageHold.unit)}
+              description="按这笔完整冻结向货主提请确认。货主接受后，须另行登记实际处置。" />
+              : ledger.isSuccess && <Alert type="warning" title="该笔短少已无待处置冻结，请核对原方案" />}
+            <Form.Item name="dispositionKind" label="处置方案" rules={[{ required: true }]}><Select disabled={disabled} options={[
+              { value: "release", label: "已找回，解除冻结" }, { value: "confirmed_loss", label: "确认灭失" }
+            ]} /></Form.Item>
+          </> : <>
           <Form.Item name="dispositionKind" label="处置方案" rules={[{ required: true }]}><Select disabled={disabled} options={options(dispositionKinds).filter(item => item.value !== "confirmed_return" && (item.value !== "reverse_uncollected"
             || (record?.kind === "incident" && record.value.enterpriseId === record.value.operatorEnterpriseId && record.value.nonCollection?.reportOperationId)))} /></Form.Item>
           <Form.List name="lines">{(fields, controls) => <>{fields.map(field => <FormSection key={field.key} title={`处置货物 ${field.name + 1}`}>
@@ -383,6 +399,7 @@ function Detail() {
             <Form.Item name={[field.name, "holdId"]} label="本异常原冻结"><Select disabled={disabled} allowClear options={holds.map(hold => ({ value: hold.id, label: `${hold.lineId} · ${hold.quantity} ${hold.unit} · ${hold.reason}` }))} /></Form.Item>
             {quantityField([field.name, "quantity"], "本次处置量", disabled)}<Button disabled={disabled} onClick={() => controls.remove(field.name)}>移除本行</Button>
           </FormSection>)}<Button disabled={disabled || fields.length >= 100} onClick={() => controls.add({ holdId: null })}>添加原位置处置</Button></>}</Form.List>
+          </>}
           {dispositionKind === "reverse_delivery" && <Form.Item name="node" label="实际重收节点" rules={[{ required: true }]}><ReferenceSelect kind="node" label="重收节点" disabled={disabled} /></Form.Item>}
           {isReversePickupKind(dispositionKind) && <ReverseArrangementFields form={form} positions={positions} disabled={disabled} retained={dispositionKind === "reverse_uncollected"} />}
           {noteField(["reason"], "调查与处置理由", disabled)}

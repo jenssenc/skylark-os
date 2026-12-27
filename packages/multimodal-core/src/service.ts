@@ -903,7 +903,7 @@ export class MultimodalService {
     this.deliveredUnpacking = createDeliveredUnpackingServices({ deliveredUnpackingExecution: execution, clock,
       orders: this.orders, containerEvents: this.containers.workflow.dependencies.events! }).deliveredUnpacking;
     this.exceptions = createExceptionsServices({ execution, clock, dependencies: {
-      orders: this.orders, waybills: this.waybills.workflow, transportPlans: this.transportPlans,
+      orders: this.orders, waybills: this.waybills.workflow, transportPlans: this.transportPlans, handovers: this.handovers.workflow,
       reductionBenefits,
       originReturnCargo: createOriginReturnCargoParticipant(context => ({ ...context, store: context.store as MultimodalRepository, access: context.access as MultimodalAccess })),
       reverseTransport: createReverseTransportArrangementsSource(() => this.exceptions.reverseArrangements),

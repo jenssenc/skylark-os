@@ -5,6 +5,8 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { RecordDetailLayout, RecordDetailStack } from "@rental-os/platform-admin/ui";
 import { HandoverRecordKind, HandoverRecordSchema, HandoversPage } from "../../src/handovers/contracts";
+import { isReverseHandoverExecution } from "../../src/handovers/execution-contracts";
+import { compare, decimal } from "../../src/billing/decimal";
 import { MULTIMODAL_HANDOVERS_HTTP } from "../../src/handovers/http";
 import { sameSharedBoxArrival } from "../../src/handovers/whole-box-contracts";
 import { Id } from "../../src/enterprise-contracts";
@@ -104,6 +106,14 @@ function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
     && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") {
     const next = receivingWaybillAction(record, { tenantId: session.data.tenantId, enterpriseId });
     if (next) actions.push({ ...next, disabled: disabled || editor.busy || editor.dirty || attachments.busy || attachments.dirty });
+  }
+  if (record?.kind === "pickup_handover" && record.value.state === "confirmed" && record.value.operatorEnterpriseId === enterpriseId
+    && !isReverseHandoverExecution(record.value.receiverExecution) && can("exceptions:read") && can("handovers:read")
+    && record.value.lines.some(line => record.value.accepted.some(actual => actual.positionId === line.positionId
+      && compare(decimal(line.quantity), decimal(actual.acceptedQuantity)) > 0))) {
+    actions.push({ id: "pickup-shortages", kind: "navigate", label: "核对交出短少", disabled: reading || operation.unknown || editor.dirty || attachments.busy || attachments.dirty,
+      permissions: [...permit("exceptions:read"), ...permit("handovers:read")],
+      to: destination("exceptions-pickup-shortages", { enterpriseId, orderId: record.value.orderId, handoverId: id }) });
   }
   const receiving = record?.kind === "handover" && record.value.state === "confirmed" && record.value.receiverEnterpriseId === enterpriseId ? record.value
     : record?.kind === "stay" && record.value.state === "received" && record.value.operatorEnterpriseId === enterpriseId ? record.value : undefined;

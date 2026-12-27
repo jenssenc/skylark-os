@@ -109,6 +109,10 @@ export const DeliveryConfirmationPreview = z.object({ delivery: DeliverySchema, 
 export type DeliveryConfirmationPreview = z.infer<typeof DeliveryConfirmationPreview>;
 export const IncidentKind = z.enum(["refusal", "shortage", "damage", "delay", "loss", "return", "other"]);
 export const IncidentAffected = z.object({ positionId: Id, lineId: Id, unit: CargoLine.shape.unit, quantity: Quantity, holdId: Id.nullable() }).strict();
+const PickupShortageSource = z.object({ handoverId: Id, expectedRevision: Revision, positionId: Id, expectedPositionRevision: Revision }).strict();
+export const PickupShortages = z.object({ enterpriseId: Id, orderId: Id, handoverId: Id, revision: Revision, receivedAt: At,
+  rows: z.array(z.object({ positionId: Id, positionRevision: Revision, batchId: Id, title, unit: CargoLine.shape.unit,
+    sent: Quantity, received: Quantity, shortage: Quantity, incidentId: Id.nullable() }).strict()).max(100) }).strict();
 const nonCollectionFacts = { reason: z.enum(["recipient_absent", "uncollected"]), waitingSince: At,
   contactOutcome: z.enum(["reached", "unreachable"]), cargoCondition: z.enum(["intact", "damaged", "unknown"]) };
 export const DELIVERY_NON_COLLECTION_LABELS = {
@@ -129,12 +133,13 @@ export const RequestNonCollectionSupervision = TakeNonCollectionSupervision.exte
 export const IncidentSchema = z.object({ ...stamp, state: z.enum(["open", "resolved"]), category: IncidentKind,
   deliveryId: Id.nullable(), waybillId: Id.nullable(), occurredAt: At, description: Evidence, evidence: Evidence,
   nonCollection: DeliveryNonCollection.optional(), supervision: NonCollectionSupervisionRecord.optional(),
+  pickupShortage: PickupShortageSource.extend({ originalHoldId: Id, reportOperationId: Id }).strict().optional(),
   affected: z.array(IncidentAffected).max(100), resolutionIds: z.array(Id).max(1000),
   resolvedAt: At.nullable(), resolutionEvidence: Evidence.nullable(), liability: z.literal("undetermined") }).strict();
 export type Incident = z.infer<typeof IncidentSchema>;
 export const ReportIncident = z.object({ operationId: Id, orderId: Id, waybillId: Id.nullable(), category: IncidentKind,
   occurredAt: At, description: Evidence, evidence: Evidence }).strict();
-export const ReportOperatorIncident = ReportIncident.extend({ nonCollection: z.object({ ...nonCollectionFacts,
+export const ReportOperatorIncident = ReportIncident.extend({ pickupShortage: PickupShortageSource.optional(), nonCollection: z.object({ ...nonCollectionFacts,
   deliveryId: Id, expectedDeliveryRevision: Revision }).strict().optional() }).strict();
 export const IncidentDraftSource = z.object({ orderId: Id, orderRevision: Revision, waybillId: Id.nullable(), waybillRevision: Revision.nullable(),
   operatorEnterpriseId: Id, projectId: Id.nullable() }).strict();

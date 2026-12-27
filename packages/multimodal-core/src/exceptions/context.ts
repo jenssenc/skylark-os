@@ -16,6 +16,7 @@ import { assertContractAdjustmentResultIn, assertReturnedDeliveryTerminationRece
 import { assertChangeCommissionCancellationIn } from "./change-commission-results";
 import { assertReverseReturnReceiptIn } from "./reverse-return-receipts";
 import { assertOriginReturnReceiptIn } from "./origin-return-receipts";
+import { assertPickupShortageReceiptIn } from "./pickup-shortage";
 import { assertDispositionDecisionReceiptIn } from "./disposition-supersession";
 
 import { assertReverseCustodyReceiptIn } from "./reverse-custody-facts";
@@ -310,6 +311,8 @@ export class ExceptionsWorkflow {
       if (!saved || saved.state !== reference.state || saved.orderId !== order.id || saved.enterpriseId !== order.enterpriseId || saved.tenantId !== order.tenantId
         || saved.projectId !== order.projectScope?.projectId)
         exceptionDenied("原操作缺少相符的历史业务版本");
+      if (receipt.action === "report_incident" && "pickupShortage" in saved && saved.pickupShortage)
+        await assertPickupShortageReceiptIn(context, saved, receipt);
       if (["claim", "emergency"].includes(reference.kind) && (!receipt.incidentId || !("incidentId" in saved) || saved.incidentId !== receipt.incidentId)) exceptionDenied("原办理收据与异常来源不符");
       if ("resultWaybillRevision" in saved && saved.resultWaybillRevision !== undefined) {
         if (reference.kind !== "delivery" || !["confirm_delivery", "verify_delivery_proxy"].includes(receipt.action)

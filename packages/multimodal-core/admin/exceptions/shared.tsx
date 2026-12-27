@@ -226,6 +226,8 @@ export function ExceptionFacts({ record, lines }: { record: ExceptionRecord; lin
         render: (_: unknown, line: { positionId: string }) => (record.value.actual.length ? record.value.actual : record.value.proxy?.lines ?? []).find(actual => actual.positionId === line.positionId)?.[key] ?? "未确认" }))
     ]} /></ListSection></>}
     {record.kind === "incident" && <ListSection title="异常与调查"><RecordFacts items={[
+      ...(record.value.pickupShortage ? [{ key: "pickup-shortage", label: "节点交出短少", value: record.value.affected
+        .map(line => line.quantity + " " + transportUnit(line.unit)).join("、") + " · 原交接第 " + record.value.pickupShortage.expectedRevision + " 版" }] : []),
       { key: "category", label: "异常", value: record.value.nonCollection ? DELIVERY_NON_COLLECTION_LABELS.reason[record.value.nonCollection.reason] : incidentKinds[record.value.category] },
       { key: "at", label: "实际发生", value: at(record.value.occurredAt) },
       ...(record.value.nonCollection ? [
