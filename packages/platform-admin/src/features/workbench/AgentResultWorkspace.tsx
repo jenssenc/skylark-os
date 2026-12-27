@@ -1,5 +1,5 @@
 /** 共享成果区的呈现与收展控制；真实内容由执行页消费原任务，空态不推断任务成功或结果为空。 */
-import { createContext, useCallback, useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from 'react-dom';
 import { useLocale } from "../../app/locale";
 import { Tabs } from "../../components/ui";
@@ -20,6 +20,7 @@ export type MandateNote = {
 
 export interface AgentWorkspaceControlValue {
   open: boolean;
+  workspaceTaskId?: string;
   toggle: () => void;
   draft: string;
   setDraft: (value: string) => void;
@@ -87,6 +88,43 @@ export function AgentWorkspaceContentPortal({ children }: { children: ReactNode 
   useLayoutEffect(() => controls.registerContent?.(owner), [controls.registerContent, owner]);
   const target = controls.contentTarget;
   return target ? createPortal(typeof children === 'function' ? children(report) : children, target) : null;
+}
+
+const taskViews = ['results', 'plan', 'reviews', 'activity'] as const;
+const viewLabels = { results: ['成果', 'Results'], plan: ['计划', 'Plan'], reviews: ['审批', 'Reviews'], activity: ['记录', 'Activity'] };
+
+/** 原任务页提供材料和办理入口，外壳只控制展示。同一编辑器在收展或切换页签时保留。 */
+export function OriginalTaskWorkspace({ taskId, active, onChange, sections, update }: {
+  taskId: string;
+  active: AgentWorkspaceAttention;
+  onChange(view: AgentWorkspaceAttention): void;
+  sections: Partial<Record<AgentWorkspaceAttention, ReactNode>>;
+  update: { key: string; view: AgentWorkspaceAttention };
+}) {
+  const controls = useAgentWorkspaceControls(), en = useLocale().locale === 'en-US';
+  const keys = taskViews.filter(key => !!sections[key]);
+  const view = keys.includes(active) ? active : keys[0];
+  if (!view) return null;
+  const tabs = <Tabs className="uxd-section-tabs" aria-label={en ? 'Task materials' : '任务材料'}
+    activeKey={view} destroyOnHidden={false} onChange={value => {
+      const selected = keys.find(key => key === value);
+      if (selected) onChange(selected);
+    }} items={keys.map(key => ({ key, label: viewLabels[key][en ? 1 : 0], forceRender: key === 'results', children: sections[key] }))} />;
+  if (taskId !== controls.workspaceTaskId || !controls.registerContent) return tabs;
+  return <AgentWorkspaceContentPortal>{report => <TaskMaterials key={taskId} report={report} open={controls.open}
+    updateKey={update.key} attention={keys.includes(update.view) ? update.view : view}>{tabs}</TaskMaterials>}</AgentWorkspaceContentPortal>;
+}
+
+function TaskMaterials({ report, open, updateKey, attention, children }: {
+  report: ReportAttention; open: boolean; updateKey: string; attention: AgentWorkspaceAttention; children: ReactNode;
+}) {
+  const [seen, setSeen] = useState<string>();
+  useEffect(() => {
+    if (open) setSeen(updateKey);
+    report(!open && seen !== updateKey ? attention : null);
+  }, [attention, open, report, seen, updateKey]);
+  // 窄屏首次展开才启动材料读口。收起后由原页面按可见期限撤下正文。
+  return open || seen !== undefined ? children : null;
 }
 
 /** Only moves presentation into the shared Agent navigation; the conversation

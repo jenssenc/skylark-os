@@ -46,7 +46,7 @@ import { AUTOMATION_PAGE_PATH, canManageAutomation } from "./features/automation
 import { useAgentCapabilityDirectory } from "./features/workbench/useAgentCapabilities";
 import { AgentDemoResults, useAgentMultimodalDemo } from "./features/workbench/AgentDemo";
 import { AgentTaskNavigationProvider, AgentTaskReturn } from './core/AgentTaskNavigation';
-import { agentTaskContainerKeyForCore, type PlatformAgentTaskSource } from './features/workbench/agent-task-sources';
+import { agentTaskContainerKeyForCore, agentTaskWorkspaceId, type PlatformAgentTaskSource } from './features/workbench/agent-task-sources';
 import type { PlatformAgentDraftContext, PlatformAgentDraftFields, PlatformAgentDraftHandoff } from './application-context';
 import "./features/workbench/agent-workbench.css";
 
@@ -136,7 +136,7 @@ export function PlatformShell(props: PlatformShellProps) {
   </RestProvider>;
 }
 
-function ShellContents({ children, brandName, brand, publicSections, pages = noPages, onSignOut,
+function ShellContents({ children, brandName, brand, publicSections, pages = noPages, onSignOut, agentTaskSources,
   notifications = noMessages, notificationDetails, panel, contextSwitcher, coreWorkspaces, businessPresentation, assistantDefinitions, mapNavigation, layout, identity, agentAvailable, workbenchIntegrated, agentDemo }: PlatformShellProps & { identity: string }) {
   const { t: translate, locale } = useLocale(), session = useAdminSession(), cores = useCoreSession();
   const runtime = useAdminRuntime(), { toast } = useFeedback();
@@ -152,6 +152,14 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const inline = !agent && sideChat?.route === route && sideChat.current() ? sideChat : undefined;
   useEffect(() => { if (sideChat && !inline) setSideChat(undefined); }, [inline, sideChat]);
   const search = new URLSearchParams(location.search);
+  // Draft changes and unread counts do not change the Router's page match.
+  const coreRoutes = useMemo(() => [...pages.values()].map(page => ({ path: page.path, handle: page })), [pages]);
+  const matched = useMemo(() => matchRoutes(coreRoutes, location.pathname)?.at(-1), [coreRoutes, location.pathname]);
+  const registered = matched?.route.handle;
+  const workspaceTaskId = registered && !agent && workbenchIntegrated && !session.user?.isSaasAdmin && session.sessionVerified
+    && panel == null && !layout?.wrapContent && layout?.headerPanelControl == null
+    ? agentTaskWorkspaceId(agentTaskSources ?? [], pages, registered, search) : undefined;
+  const resultPanel = agent || !!workspaceTaskId;
   const capabilityId = agent ? search.get("capability") : inline?.id ?? null;
   const conversationId = agent ? search.get("conversation") : inline?.target?.conversationId ?? null;
   const inlineTask = inline?.target && "taskId" in inline.target ? inline.target : undefined;
@@ -224,7 +232,20 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const [agentContentTarget, setAgentContentTarget] = useState<HTMLDivElement | null>(null);
   const [agentContentOwner, setAgentContentOwner] = useState<string | null>(null);
   const [agentAttention, setAgentAttention] = useState<{ owner: string; scope: string; view: AgentWorkspaceAttention } | null>(null);
-  const attentionScope = agent && !demo ? JSON.stringify([identity, capabilityId, conversationId, admissionKey, taskId]) : null;
+  const attentionScope = workspaceTaskId ? JSON.stringify([identity, route, workspaceTaskId])
+    : agent && !demo ? JSON.stringify([identity, capabilityId, conversationId, admissionKey, taskId]) : null;
+  // 原任务首次有可用材料时才在桌面展开。刷新、窗口复权和用户主动收起均保留本次选择。
+  const [taskPanel, setTaskPanel] = useState<{ route: string; open: boolean }>();
+  const panelForTask = workspaceTaskId && taskPanel?.route === route ? taskPanel : undefined;
+  const resultOpen = workspaceTaskId ? !!panelForTask?.open && !!agentContentOwner : agentPanelOpen;
+  const changeResultPanel = useCallback((open: boolean) => {
+    if (workspaceTaskId) setTaskPanel({ route, open });
+    else setAgentPanelOpen(open);
+  }, [workspaceTaskId, route]);
+  useEffect(() => {
+    if (!workspaceTaskId || !agentContentOwner || panelForTask) return;
+    setTaskPanel({ route, open: window.matchMedia("(min-width: 960px)").matches });
+  }, [agentContentOwner, panelForTask, route, workspaceTaskId]);
   const currentAttentionScope = useRef<string | null>(attentionScope);
   currentAttentionScope.current = attentionScope;
   const [agentNavigation, setAgentNavigation] = useState<{ target: HTMLDivElement | null; query: string }>({ target: null, query: '' });
@@ -451,6 +472,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     }
   }, []);
   const closeAgentPanel = useCallback(() => setAgentPanelOpen(false), []);
+  const closeResultPanel = useCallback(() => changeResultPanel(false), [changeResultPanel]);
   const closePanel = useCallback(() => setPanelOpen(false), []);
   const demoController = useAgentMultimodalDemo({ active: demo, locale, onEnsurePanelOpen: ensureDemoPanelOpen, onResetPanelClose: closeAgentPanel });
   useEffect(() => {
@@ -537,10 +559,6 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   };
   const entries = useMemo(() => cores.data ? coreNavigationEntries(pages, cores.data, locale) : [], [cores.data, pages, locale]);
   const permittedCoreIds = useMemo(() => [...new Set(entries.map(entry => entry.coreId))], [entries]);
-  // Draft changes and unread counts do not change the Router's page match.
-  const coreRoutes = useMemo(() => [...pages.values()].map(page => ({ path: page.path, handle: page })), [pages]);
-  const matched = useMemo(() => matchRoutes(coreRoutes, location.pathname)?.at(-1), [coreRoutes, location.pathname]);
-  const registered = matched?.route.handle;
   const preferenceKey = JSON.stringify(["platform-core-navigation", session.tenant?.tenantId, session.user?.id]);
   const [preference, setPreference] = useState(() => {
     try { return readCoreNavigationPreference(window.sessionStorage, preferenceKey); }
@@ -956,7 +974,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const displayBrandName = localizeAdminBrandName(brandName, locale);
   const platformIdentity = !saas && brandIcon.isPlatformMark && session.tenant?.tenantName
     && session.tenant.tenantName !== brandName && session.tenant.tenantName !== displayBrandName;
-  const businessAgent = !saas && !agent && session.sessionVerified && !!workbenchIntegrated && panel == null
+  const businessAgent = !saas && !resultPanel && session.sessionVerified && !!workbenchIntegrated && panel == null
     && !layout?.wrapContent && layout?.headerPanelControl == null && registered?.definition.purpose !== "original_read";
   const companion = useBusinessAgent(businessAgent, registered?.coreId, setPanelOpen,
     JSON.stringify([identity, selectedWorkspace?.value]), !!inline);
@@ -987,7 +1005,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     }
     navigate(path);
   };
-  const workspacePanel = panel ?? (agent ? demo ? <AgentDemoResults controller={demoController} />
+  const workspacePanel = panel ?? (resultPanel ? demo ? <AgentDemoResults controller={demoController} />
     : <AgentResultWorkspace contentRef={setAgentContentTarget} hasContent={Boolean(agentContentOwner)} />
     : businessAgent && inline && Chat && preset && chatCurrent() ? <section className="business-inline">
       <header>
@@ -1051,9 +1069,9 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const [focusMode, setFocusMode] = useState(false);
   const workspaceHome = agent && workbenchIntegrated && !agentSubLabel && !preset && !demo;
   const versionInfo = <PlatformVersion core={selectedCore && { name: businessName ?? selectedCore.name, version: selectedCore.version }} />;
-  const showPanel = agent ? !workbenchIntegrated || Boolean(preset?.conversationScene || demo || agentContentOwner)
+  const showPanel = resultPanel ? !workbenchIntegrated || Boolean(preset?.conversationScene || demo || agentContentOwner)
     : businessAgent || panel != null || !workbenchIntegrated;
-  const activeAttention = !agentPanelOpen && agentAttention && agentAttention.owner === agentContentOwner && agentAttention.scope === attentionScope
+  const activeAttention = !resultOpen && agentAttention && agentAttention.owner === agentContentOwner && agentAttention.scope === attentionScope
     ? agentAttention.view : null;
   const layoutWidthScope = `${session.tenant?.tenantId ?? "platform"}:${session.user?.id ?? "anonymous"}`;
   if (spacePhase) return <div className="workspace-check">
@@ -1076,7 +1094,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   return <WorkspaceDocumentTitle scopeKey={JSON.stringify([identity, location.pathname, location.search, selectedWorkspace?.value])}
     title={documentTitle} brandName={displayBrandName} context={documentContext}>
     <BusinessAgentProvider value={companion.bridge}>
-    <AgentWorkspaceControls.Provider value={{ open: agentPanelOpen, toggle: () => setAgentPanelOpen(value => !value),
+    <AgentWorkspaceControls.Provider value={{ open: resultOpen, toggle: () => changeResultPanel(!resultOpen), workspaceTaskId,
     draft: agentDraft, setDraft: setAgentDraft, mandateNote, contextDraft, beginDraftHandoff, demoStage, demoController,
     composerScope: composerBusiness && (composerBusiness.tenantWide || composerWorkspace)
       ? [composerBusiness.name, composerWorkspace?.name ?? t("整个企业")].join(" · ") : undefined,
@@ -1274,19 +1292,19 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     headerTime={null}
     headerPanelControl={layout?.headerPanelControl ?? (agent && workbenchIntegrated && !showPanel && agentView !== "new" ? <button type="button"
       className="workspace-ask-assistant" aria-label={askLabel} title={askLabel}
-      onClick={() => void navigateAgent("/agent?view=new", navigate)}><AssistantSpark /><span className="companion-label">{askLabel}</span></button> : showPanel && <WorkspacePanelToggle open={agent ? agentPanelOpen : panelOpen}
-      onChange={agent ? setAgentPanelOpen : setPanelOpen} controls={agent ? "agent-result-workspace" : "platform-workspace-panel"}
-      attention={agent && activeAttention ? workspaceAttentionText[activeAttention][locale === "en-US" ? 1 : 0] : undefined}
+      onClick={() => void navigateAgent("/agent?view=new", navigate)}><AssistantSpark /><span className="companion-label">{askLabel}</span></button> : showPanel && <WorkspacePanelToggle open={resultPanel ? resultOpen : panelOpen}
+      onChange={resultPanel ? changeResultPanel : setPanelOpen} controls={resultPanel ? "agent-result-workspace" : "platform-workspace-panel"}
+      attention={resultPanel && activeAttention ? workspaceAttentionText[activeAttention][locale === "en-US" ? 1 : 0] : undefined}
       companion={businessAgent}
-      label={agent ? locale === "en-US" ? "Results workspace" : "成果工作区" : businessAgent ? askLabel : t(panelOpen ? "收起面板" : "展开面板")} />)}
-    wrapContent={layout?.wrapContent ?? ((column, { header, body }) => <WorkspacePanel id={agent ? "agent-result-workspace" : "platform-workspace-panel"}
-      label={agent ? locale === "en-US" ? "Results workspace" : "成果工作区" : businessAgent ? askLabel : t("业务 Core")} open={showPanel && (agent ? agentPanelOpen : panelOpen)}
+      label={resultPanel ? locale === "en-US" ? "Results workspace" : "成果工作区" : businessAgent ? askLabel : t(panelOpen ? "收起面板" : "展开面板")} />)}
+    wrapContent={layout?.wrapContent ?? ((column, { header, body }) => <WorkspacePanel id={resultPanel ? "agent-result-workspace" : "platform-workspace-panel"}
+      label={resultPanel ? locale === "en-US" ? "Results workspace" : "成果工作区" : businessAgent ? askLabel : t("业务 Core")} open={showPanel && (resultPanel ? resultOpen : panelOpen)}
       header={saas ? undefined : header}
-      defaultWidth={agent ? ADMIN_SHELL_METRICS.agentWorkspaceDefaultWidth : businessAgent ? 380 : ADMIN_SHELL_METRICS.workspacePanelDefaultWidth}
-      minWidth={agent || businessAgent ? 340 : ADMIN_SHELL_METRICS.workspacePanelMinWidth}
+      defaultWidth={resultPanel ? ADMIN_SHELL_METRICS.agentWorkspaceDefaultWidth : businessAgent ? 380 : ADMIN_SHELL_METRICS.workspacePanelDefaultWidth}
+      minWidth={resultPanel || businessAgent ? 340 : ADMIN_SHELL_METRICS.workspacePanelMinWidth}
       maxWidth={ADMIN_SHELL_METRICS.workspacePanelMaxWidth}
-      storageKey={`${agent ? "zelo:shell:agent-panel-width" : "zelo:shell:workspace-panel-width"}:${layoutWidthScope}`}
-      onClose={agent ? closeAgentPanel : closePanel} panel={workspacePanel}>{saas ? <div className="workspace-main-panel">{column}</div> : body}</WorkspacePanel>)}
+      storageKey={`${resultPanel ? "zelo:shell:agent-panel-width" : "zelo:shell:workspace-panel-width"}:${layoutWidthScope}`}
+      onClose={resultPanel ? closeResultPanel : closePanel} panel={workspacePanel}>{saas ? <div className="workspace-main-panel">{column}</div> : body}</WorkspacePanel>)}
     overlay={<SubscriptionExpiryFloatingCard />}>
     {children}
   </BusinessShell></AgentWorkspaceControls.Provider></BusinessAgentProvider></WorkspaceDocumentTitle>;

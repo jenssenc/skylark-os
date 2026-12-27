@@ -27,6 +27,7 @@ export { useAgentPreparationReturn } from './AgentPreparationNavigation';
 export { useOriginalTaskReadRecorder, useAgentConversationTaskReadRecorder } from './useOriginalTaskReadRecorder';
 export type { AgentTaskLocator, AgentTaskNavigationState } from './AgentTaskNavigation';
 export { AgentTaskPlan } from './AgentTaskPlan';
+export { OriginalTaskWorkspace, type AgentWorkspaceAttention } from '../features/workbench/AgentResultWorkspace';
 export type { AgentTaskPlanProps } from './AgentTaskPlan';
 export type { AgentTaskPlanSource } from './useAgentTaskPlan';
 export { AgentGoalVerificationSummary } from './AgentTaskPlanPresentation';

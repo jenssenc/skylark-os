@@ -386,7 +386,8 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, e
         || model.runId !== step.runId || model.stepId !== step.stepId || data.resultId !== step.resultId
         || step.contentHash && data.contentHash !== step.contentHash)) throw Error("AI_REVISION_CONFLICT");
       setVisible(previous => {
-        const same = background && previous?.data.resultId === data.resultId && previous.data.contentHash === data.contentHash;
+        // 从计划定位同一原成果时，保留编辑器和未保存字段，沿已有草稿版号检测并发修改。
+        const same = (background || !!step) && previous?.data.resultId === data.resultId && previous.data.contentHash === data.contentHash;
         return { data, until, editorKey: same ? previous.editorKey : data.checkedAt };
       });
     } catch (error) {
@@ -443,7 +444,7 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, e
       : text("查看原方案", "Open original analysis")} onAction={() => read()} />
   </div>;
   const { data: result, until } = visible;
-  return <div className="crm-uxd-detail-grid" ref={output} tabIndex={-1}>
+  return <div className="crm-uxd-stack" ref={output} tabIndex={-1}>
     <ListSection title={text("销售助手建议", "Sales assistant recommendation")}>
       <RecordFacts items={[
         { key: "customer", label: text("客户", "Customer"), value: result.customerName },

@@ -32,7 +32,7 @@ export function createCrmAgentTaskSources(runtime: AdminRuntime): readonly Platf
   };
   const owner = reader(false);
   const sceneLabels = { [scene.code]: { default: "客户续租跟进", translations: { "en-US": "Renewal follow-up" } } };
-  return [{ id: "renewals", coreId, pageId: "renewal-task", registeredSceneSearch: true, sceneLabels,
+  return [{ id: "renewals", coreId, pageId: "renewal-task", registeredSceneSearch: true, resultWorkspace: true, sceneLabels,
     ...owner, ...renewalWork(runtime, owner.list),
     mandates: createCrmRenewalMandatesSource(runtime),
     taskBinding: { presetId: CRM_FOLLOWUP_PRESET.presetId, templateVersion: CRM_FOLLOWUP_PRESET.templateVersion, scene },

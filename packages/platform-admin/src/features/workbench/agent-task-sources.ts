@@ -37,6 +37,8 @@ export interface PlatformAgentTaskSource {
    * Its new-business readiness is not a history-read permission. */
   pageId: string;
   label: CorePageText;
+  /** 由原办理页与原记录页共用外壳成果区。该登记只选择呈现位置。 */
+  resultWorkspace?: true;
   mandates?: AgentContinuousMandatesSource;
   sceneLabels?: Readonly<Record<string, CorePageText>>;
   /** 查询技能可以定位原任务；此绑定只用于岗位筛选，不启用会话或执行。 */
@@ -139,6 +141,7 @@ export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSour
     if (seen.has(key) || !page || page.path.includes(':') || page.definition.purpose === 'configuration'
       || !CorePageDescriptorSchema.shape.id.safeParse(source.id).success || !CorePageTextSchema.safeParse(source.label).success
       || typeof source.list !== 'function' || typeof source.workspace !== 'function'
+      || source.resultWorkspace !== undefined && (source.resultWorkspace !== true || !agentTaskSourceIsInitiatorOnly(source))
       || source.assignmentReceipt !== undefined && (!source.assignmentReceipt || !agentTaskSourceIsInitiatorOnly(source)
         || !source.taskBinding?.scene?.code || !source.taskBinding.scene.version || !coreOriginalReadPage(pages, page)
         || typeof source.assignmentReceipt.pending !== 'function' || typeof source.assignmentReceipt.subscribe !== 'function'
@@ -197,6 +200,19 @@ export function mandateTargetPage(source: AgentContinuousMandatesSource, mandate
     const path = resolveCorePageLocation(pages, { coreId, pageId, params: { [parameter]: target.objectId } });
     return { page, path };
   } catch { return; }
+}
+
+/** Match one registered task route for presentation only. Both pages reauthorize the original task. */
+export function agentTaskWorkspaceId(sources: readonly PlatformAgentTaskSource[], pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>,
+  registered: CoreRegisteredPage<unknown>, search: URLSearchParams) {
+  const ids = search.getAll('taskId');
+  if (ids.length !== 1 || !CoreAiTaskWorkspaceReferenceSchema.shape.taskId.safeParse(ids[0]).success) return;
+  const matches = sources.filter(source => {
+    if (!source.resultWorkspace || registered.coreId !== source.coreId) return false;
+    const page = pages.get(corePageKey(source.coreId, source.pageId));
+    return page && (registered === page || registered === coreOriginalReadPage(pages, page));
+  });
+  return matches.length === 1 ? ids[0] : undefined;
 }
 
 /** History admission uses only the explicit registered original reader. Ordinary

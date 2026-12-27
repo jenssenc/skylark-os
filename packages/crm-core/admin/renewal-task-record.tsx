@@ -15,6 +15,7 @@ import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskR
   crmRenewalAwaitingSummary, crmRenewalBudgetBlocker, crmRenewalProgressBlocker,
   type CrmRenewalProgressBlocker, type CrmRenewalTaskRecord } from "@rental-os/crm-core/contracts";
 import { AgentRegisteredStructuredArtifactView, AgentTaskPlan, type AgentTaskPlanProps, type AgentTaskPlanSource, CorePage,
+  OriginalTaskWorkspace, type AgentWorkspaceAttention,
   ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, UnsavedChangesGuard, useCorePageHost, useCoreRequest, useCoreSession, useLocale,
   useOriginalTaskReadExpiry, useOriginalTaskReadLifetime, useOriginalTaskReadRecorder, useOriginalTaskRoute } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession } from "@rental-os/platform-admin/runtime";
@@ -311,7 +312,7 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
   </div>;
   const { orders, selection, knowledge } = review;
   return <div className="crm-uxd-stack">
-    <div className="crm-uxd-detail-grid">
+    <div className="crm-uxd-stack">
       <div className="crm-uxd-main-col">
         <ListSection title={text("创建客户跟进待办", "Create a customer follow-up")}>
           <ApprovalFields review={review} target={review.orders} />
@@ -500,7 +501,7 @@ function activityLabel(entry: CrmRenewalActivity["entries"][number], index: numb
 }
 
 /** 每页只保留上一页定位。后退和重新打开均回到原任务读口核权。 */
-function RoleActivity({ task, row, current, close }: { task: CrmRenewalTaskRecord; row: Participant; current(): boolean; close(): void }) {
+function RoleActivity({ task, row, current }: { task: CrmRenewalTaskRecord; row: Participant; current(): boolean }) {
   const { request, queryKey } = useCoreRequest(), { locale } = useLocale(), index = locale === "en-US" ? 1 : 0;
   const [positions, setPositions] = useState([{ after: "0", revision: 0 }]);
   const position = positions[positions.length - 1];
@@ -523,11 +524,8 @@ function RoleActivity({ task, row, current, close }: { task: CrmRenewalTaskRecor
   const until = read.data?.until ?? Infinity;
   useOriginalTaskReadExpiry(until, () => { if (current() && !read.isFetching && !read.error) void read.refetch(); });
   const page = current() && !read.isFetching && !read.error && performance.now() < until ? read.data?.data : undefined;
-  const name = roleNames[row.role][index] + (row.generation === 2 ? ["（补充）", " (supplement)"][index] : "");
   const last = page?.entries.at(-1);
   return <RecordDetailStack>
-    <div><strong>{name} · {index ? "Run history" : "执行记录"}</strong>
-      <Button type="text" onClick={close}>{index ? "Hide history" : "收起记录"}</Button></div>
     <QueryState loading={read.isFetching} hasData={!!page} error={read.error} onRetry={() => read.refetch()}>
       {page?.reset ? <Alert type="warning" title={index ? "Refresh the task to check the available history." : "原记录位置已失效，请重新核对任务。"} />
         : page && (last ? <RecordFacts items={page.entries.map(entry => ({ key: entry.cursor,
@@ -539,6 +537,24 @@ function RoleActivity({ task, row, current, close }: { task: CrmRenewalTaskRecor
           {index ? "Next" : "下一页"}</Button>}
       </div>}
     </QueryState>
+  </RecordDetailStack>;
+}
+
+function RenewalActivity({ task, current }: { task: CrmRenewalTaskRecord; current(): boolean }) {
+  const index = useLocale().locale === "en-US" ? 1 : 0;
+  const [activityId, selectActivity] = useState<string>();
+  const roles = task.participants.filter(row => row.taskId && row.activity && row.runId);
+  const selected = roles.find(row => row.taskId === activityId) ?? roles[0];
+  return <RecordDetailStack>
+    {task.mode === "multi" && task.planCursor !== undefined &&
+      <RolePlanHistory key={JSON.stringify([task.taskId, task.planRevision, task.participants.length])} task={task} current={current} />}
+    {selected && <ListSection title={index ? "Run history" : "执行记录"}>
+      <Select aria-label={index ? "Select role" : "选择岗位"} value={selected.taskId} onChange={selectActivity}
+        options={roles.map(row => ({ value: row.taskId!, label: roleNames[row.role][index]
+          + (row.generation === 2 ? ["（补充）", " (supplement)"][index] : "") }))} />
+      <RoleActivity key={JSON.stringify([task.taskId, task.collaborationRevision, selected.taskId, selected.runId, selected.activity])}
+        task={task} row={selected} current={current} />
+    </ListSection>}
   </RecordDetailStack>;
 }
 
@@ -790,9 +806,7 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   const available = () => current() && host.canAccess(CRM_CORE_ID, host.page.definition.permissions) && performance.now() < until;
   const task = (!query.isFetching || backgroundRead.current === started) && !query.error && available() ? query.data?.data : undefined;
   const [participant, selectParticipant] = useState<Participant>();
-  const [activityId, selectActivity] = useState<string>();
-  const activity = task?.participants.find(row => row.taskId === activityId && row.activity && row.runId);
-  useLayoutEffect(() => { if (!activity) selectActivity(undefined); }, [activity]);
+  const [tab, selectTab] = useState<{ stage: string; view: AgentWorkspaceAttention }>();
   const [sharing, setSharing] = useState(false);
   useLayoutEffect(() => { if (!task) selectParticipant(undefined); }, [task]);
   useLayoutEffect(() => { if (task) record(task.taskId, available); }, [task, record, until]);
@@ -816,6 +830,15 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   const blocker = readOnly && task?.role === "coordinator" ? crmRenewalProgressBlocker(task) : progress.blocker;
   const receipt = task?.business.state === "recorded" ? task.business.receipt : undefined;
   const approval = task?.approval;
+  const reviewing = approval && !delivery && task.business.state === "unconfirmed" && !task.cancellationRequested
+    && task.control.state === "active" && task.expiresAt > task.checkedAt && approval.expiresAt > task.checkedAt
+    && (task.status === "waiting_confirmation" || task.status === "running")
+    && (approval.state === "pending" || approval.state === "approved");
+  const hasResults = !!(receipt || task?.hasAnalysis || delivery || approval || task?.status === "waiting_input");
+  const stage = receipt?.operationId ?? (reviewing ? approval.state + ":" + approval.payloadHash : hasResults ? "analysis" : "preparation");
+  const preferred: AgentWorkspaceAttention = reviewing ? "reviews" : hasResults ? "results" : "activity";
+  const view = tab && (tab.stage === stage || edits.draft.current) ? tab.view : preferred;
+  const choose = (view: AgentWorkspaceAttention) => selectTab({ stage, view });
   const canEnd = !readOnly && task?.role === "coordinator" && !task.cancellationRequested && !receipt && !task.control.manualSaved
     && ["queued", "running", "waiting_input", "waiting_confirmation", "waiting_external"].includes(task.status)
     && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "run" }]);
@@ -851,7 +874,9 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
       const focused = () => selected() && (document.activeElement === origin || document.activeElement === document.body);
       if (destination.kind === "analysis") {
         if (!openAnalysis.current) throw Error("AI_SCOPE_CHANGED");
-        return openAnalysis.current(destination, focused);
+        await openAnalysis.current(destination, focused);
+        if (focused() && available()) choose("results");
+        return;
       }
       const fresh = CrmRenewalTaskRecordSchema.parse(await request("/agent/renewals/" + encodeURIComponent(taskId)));
       if (!focused() || !available()) throw Error("AI_SCOPE_CHANGED");
@@ -862,8 +887,12 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
         await refresh();
         throw Error("AI_REVISION_CONFLICT");
       }
-      receiptPanel.current.focus({ preventScroll: true });
-      receiptPanel.current.scrollIntoView({ block: "nearest" });
+      choose("results");
+      requestAnimationFrame(() => {
+        if (!available() || !focused() || !receiptPanel.current) return;
+        receiptPanel.current.focus({ preventScroll: true });
+        receiptPanel.current.scrollIntoView({ block: "nearest" });
+      });
     },
   };
   const human = task?.control.state === "taken_over_by_human", paused = task?.control.state === "paused";
@@ -887,6 +916,9 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
     if (data.taskId !== taskId || !available() || !route.openTakeover("customer-tasks", { customerId: data.orders.customerId }))
       throw Error("AI_SCOPE_CHANGED");
   };
+  const recommendation = task?.role === "coordinator" && <RenewalPlan key={[task.revision, task.planRevision, task.control.revision].join(":")}
+    task={task} progress={progress} edits={edits} current={available} openAnalysis={openAnalysis}
+    showResult={delivery === "original_model_output"} showDrafts={draftRevision === undefined} />;
   return <CorePage summary={text("客户续租跟进", "Renewal follow-up")} actions={[
     ...(task?.shareUntil ? [{ id: "share", kind: "command" as const, intent: "review" as const,
       label: readOnly ? text("管理共享", "Manage sharing") : text("共享任务", "Share task"), execute: async () => setSharing(true) }] : []),
@@ -927,12 +959,8 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
         {progress.busy && <span role="status">{text("正在办理，请等待原任务更新…", "Processing the original task…")}</span>}
         {progress.failed && <Alert type="warning" title={text("本次办理尚未核实，请核对原任务、交办授权和模型预算。",
           "Check the original task, authorization and model budget.")} />}
-        {draftRevision !== undefined && <DraftHistory taskId={taskId} revision={draftRevision} current={available} />}
-        {task.role === "coordinator" && <RenewalPlan key={[task.revision, task.planRevision, task.control.revision].join(":")}
-          task={task} progress={progress} edits={edits} current={available} openAnalysis={openAnalysis}
-          showResult={delivery === "original_model_output"} showDrafts={draftRevision === undefined} />}
-        {!readOnly && approval && <ApprovalReview key={[approval.payloadHash, approval.state, task.collaborationRevision].join(":")}
-          task={task} approval={approval} current={available} refresh={refresh} progress={progress} />}
+        {!hasResults && recommendation}
+        {reviewing && approval.state === "pending" && <Alert type="info" title={text("跟进安排待本人审批", "Follow-up awaiting your review")} />}
         <RecordFacts items={[
           { key: "role", label: text("当前角色", "Role"), value: roleNames[task.role][index] },
           { key: "status", label: text("任务进度", "Task progress"), value: statuses[task.status][index] },
@@ -944,8 +972,34 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
           { key: "mode", label: text("办理方式", "Mode"), value: task.mode === "multi" ? text("多助手协作", "Multiple assistants") : text("单助手", "Single assistant") },
         ]} />
         {task.role === "coordinator" && <OriginalBasis task={task} current={available} progress={progress} />}
-        {task.role === "coordinator" && (!readOnly || route.openManagement) && <OriginalPlan task={task} current={available}
-          refresh={refresh} resultNavigation={resultNavigation} />}
+        {task.role === "coordinator" && <OriginalTaskWorkspace taskId={taskId} active={view} onChange={choose}
+          update={{ key: JSON.stringify([stage, task.revision, task.collaborationRevision, task.planRevision]), view: preferred }} sections={{
+          results: hasResults && <RecordDetailStack>
+            {receipt && <div ref={receiptPanel} tabIndex={-1}>
+              <AgentRegisteredStructuredArtifactView key={locale} registration={CRM_RENEWAL_ARTIFACTS.receipt}
+                binding={{ coreId: CRM_CORE_ID, taskId, artifactId: receipt.operationId, revision: receipt.revision, current: available, deadline: until }}
+                artifact={{ kind: CRM_RENEWAL_ARTIFACTS.receipt.kind, payload: { taskId, receipt, locale } }} />
+            </div>}
+            {draftRevision !== undefined && <DraftHistory taskId={taskId} revision={draftRevision} current={available} />}
+            {recommendation}
+          </RecordDetailStack>,
+          plan: task.planCursor !== undefined && (!readOnly || route.openManagement) && <OriginalPlan task={task} current={available}
+            refresh={refresh} resultNavigation={resultNavigation} />,
+          reviews: approval && <ListSection title={text("跟进审批", "Follow-up review")}>
+            <RecordFacts items={[
+              { key: "version", label: text("提案版本", "Proposal version"), value: approval.revision },
+              { key: "decision", label: text("审批状态", "Approval"), value: decisions[approval.state][index] },
+              { key: "time", label: approval.decidedAt ? text("决定时间", "Decision time") : text("审批期限", "Approval deadline"), value: at(approval.decidedAt ?? approval.expiresAt) },
+            ]} />
+            {!readOnly && <ApprovalReview key={[approval.payloadHash, approval.state, task.collaborationRevision].join(":")}
+              task={task} approval={approval} current={available} refresh={refresh} progress={progress} />}
+            {(readOnly || !progress.allowed || approval.state !== "pending") &&
+              <ApprovalSnapshot key={[approval.payloadHash, approval.state, approval.decidedAt].join(":")}
+                task={task} approval={approval} current={available} />}
+          </ListSection>,
+          activity: (task.participants.some(row => row.activity && row.runId) || task.mode === "multi" && task.planCursor !== undefined)
+            && <RenewalActivity task={task} current={available} />,
+        }} />}
         {task.role === "coordinator" && <ListSection title={text("协作模型预算", "Model budget")}>
           {task.modelUsage ? <RecordFacts items={[
             { key: "limit", label: text("上限", "Limit"), value: renewalQuantity(task.modelUsage.limit, locale) },
@@ -992,24 +1046,7 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
         {task.status === "cancelled" && !receipt && <Alert type="info" title={approval?.state === "rejected"
           ? text("已驳回这版安排，后续办理已停止。", "Proposal rejected. Further work has stopped.")
           : text("已停止后续办理。", "Further work has stopped.")} />}
-        {(approval || receipt) && <ListSection title={text("审批与原收据", "Approval and original receipt")}>
-          {approval && <RecordFacts items={[
-            { key: "version", label: text("提案版本", "Proposal version"), value: approval.revision },
-            { key: "decision", label: text("审批状态", "Approval"), value: decisions[approval.state][index] },
-            { key: "time", label: approval.decidedAt ? text("决定时间", "Decision time") : text("审批期限", "Approval deadline"), value: at(approval.decidedAt ?? approval.expiresAt) },
-          ]} />}
-          {approval && task.role === "coordinator" && (readOnly || !progress.allowed || approval.state !== "pending") &&
-            <ApprovalSnapshot key={[approval.payloadHash, approval.state, approval.decidedAt].join(":")}
-              task={task} approval={approval} current={available} />}
-          {receipt && <div ref={receiptPanel} tabIndex={-1}>
-            <AgentRegisteredStructuredArtifactView key={locale} registration={CRM_RENEWAL_ARTIFACTS.receipt}
-              binding={{ coreId: CRM_CORE_ID, taskId, artifactId: receipt.operationId, revision: receipt.revision, current: available, deadline: until }}
-              artifact={{ kind: CRM_RENEWAL_ARTIFACTS.receipt.kind, payload: { taskId, receipt, locale } }} />
-          </div>}
-        </ListSection>}
         {task.participants.length > 0 && <ListSection title={text("分工进度", "Role progress") + " · v" + task.planRevision}>
-          {task.mode === "multi" && task.role === "coordinator" && task.planCursor !== undefined &&
-            <RolePlanHistory key={JSON.stringify([task.taskId, task.planRevision, task.participants.length])} task={task} current={available} />}
           <Table<Participant> rowKey={row => row.role + row.generation} pagination={false}
             dataSource={task.participants} scroll={{ x: "max-content" }} columns={[
               { title: text("岗位", "Role"), render: (_, row) => roleNames[row.role][index] + " v" + row.roleVersion
@@ -1048,14 +1085,9 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
                   onConfirm={() => progress.submit({ action: "reconcile", participantTaskId: taskId,
                     participantRevision: reconcileRevision, runId, stepId })} />;
               } },
-              { title: text("执行记录", "Run history"), render: (_, row) => row.taskId && row.runId && row.activity
-                ? <Button type="text" onClick={() => selectActivity(activityId === row.taskId ? undefined : row.taskId)}>
-                  {activityId === row.taskId ? text("收起记录", "Hide history") : text("查看记录", "View history")}</Button> : "—" },
               { title: text("原任务 / 运行 / 最近步骤", "Task / run / latest step"), render: (_, row) => row.taskId
                 ? <div>{[row.taskId, row.runId, row.stepId].map((id, position) => id && <div key={position}>{id}</div>)}</div> : "—" },
             ]} />
-          {activity && <RoleActivity key={JSON.stringify([task.taskId, task.collaborationRevision, activity.taskId, activity.runId, activity.activity])}
-            task={task} row={activity} current={available} close={() => selectActivity(undefined)} />}
           {participant && task.participants.includes(participant) && <ParticipantAnalysis key={participant.taskId}
             task={task} row={participant} progress={progress} current={available} close={() => selectParticipant(undefined)} />}
         </ListSection>}
