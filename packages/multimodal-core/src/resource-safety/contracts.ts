@@ -89,6 +89,7 @@ export type SafetyAction = z.infer<typeof SafetyAction>;
 export const DecideSafetyRecord = z.object({ operationId: Id, expectedRevision: TransportRevision, action: SafetyAction, evidence: TransportEvidence,
   occurredAt: At.nullable(), reviewInspection: TransportReference.nullable() }).strict();
 export const SafetyQuery = z.object({ enterpriseId: Id.optional(), kind: SafetyKind, state: SafetyState.optional(), targetId: Id.optional(),
+  targetKind: z.enum(["transport", "equipment"]).optional(), inspectionOutcome: InspectionOutcome.optional(), performedFrom: At.optional(),
   search: z.string().trim().max(160).optional(), offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
 export type SafetyQuery = z.infer<typeof SafetyQuery>;
 export const SafetyPage = z.object({ rows: z.array(SafetyRecordSchema), total: z.number().int().min(0) }).strict();

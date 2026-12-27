@@ -39,6 +39,9 @@ export class PostgresResourceSafetyRepository implements ResourceSafetyRepositor
         JOIN "multimodal_safety_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision
         WHERE c.tenant_id=${this.tenantId} AND c.enterprise_id IS NOT DISTINCT FROM ${query.enterpriseId ?? null} AND c.kind=${query.kind} AND c.state<>'deleted'
           ${query.state ? sql`AND c.state=${query.state}` : empty} ${query.targetId ? sql`AND c.target_id=${query.targetId}` : empty}
+          ${query.targetKind ? sql`AND v.body #>> '{data,target,kind}' = ${query.targetKind}` : empty}
+          ${query.inspectionOutcome ? sql`AND v.body #>> '{data,evaluation,outcome}' = ${query.inspectionOutcome}` : empty}
+          ${query.performedFrom ? sql`AND CAST(v.body #>> '{data,performedAt}' AS TIMESTAMPTZ) >= CAST(${query.performedFrom} AS TIMESTAMPTZ)` : empty}
           ${query.search ? sql`AND strpos(v.title, ${query.search})>0` : empty})
       SELECT page.*,totals.total FROM (SELECT COUNT(*)::int AS total FROM visible) totals
       LEFT JOIN (SELECT * FROM visible ORDER BY "updatedAt" DESC NULLS LAST,id DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE ORDER BY page."updatedAt" DESC NULLS LAST,page.id DESC`);

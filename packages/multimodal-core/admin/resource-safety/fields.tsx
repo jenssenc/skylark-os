@@ -8,16 +8,22 @@ import { SafetyPage, type SafetyKind, type SafetyRecord, type SafetyTarget } fro
 import type { TransportReference } from "../../src/transport-resources/contracts";
 import { InlineControls, RepeaterAddButton, RepeaterFooter, RepeaterRemoveButton } from "../list-ui";
 import { ReferenceSelect, noteField, numericField, textField } from "../transport-resources/fields";
-import { options, useSafetyNavigation } from "./shared";
+import { at, options, useSafetyNavigation } from "./shared";
 
-export function SafetyReferenceSelect({ value, onChange, enterpriseId, kind, state = "active", disabled, onSelected }: {
+export function SafetyReferenceSelect({ value, onChange, enterpriseId, kind, state = "active", inspection, disabled, onSelected }: {
   value?: TransportReference | null; onChange?: (value: TransportReference | null) => void; enterpriseId: string | null;
   kind: SafetyKind; state?: "active" | "recorded"; disabled?: boolean; onSelected?: (record: SafetyRecord) => void;
+  inspection?: { target: SafetyTarget; outcome: "failed" | "passed"; performedFrom?: string };
 }) {
   const { request, queryKey } = useCoreRequest(), [search, setSearch] = useState(""), [offset, setOffset] = useState(0);
-  const query = useQuery({ meta: { liveRefresh: false }, queryKey: [...queryKey, "safety-reference", enterpriseId, kind, state, search, offset], queryFn: async ({ signal }) => SafetyPage.parse(await request("/resource-safety-pages",
-    { params: { enterpriseId: enterpriseId ?? undefined, kind, state, search, offset, limit: 20 }, signal })) });
-  const choices = (query.error ? [] : query.data?.rows ?? []).map(row => ({ value: `${row.id}:${row.revision}`, label: `${row.title} · 版本 ${row.revision}` })), selected = value ? `${value.id}:${value.version}` : undefined;
+  const params = { enterpriseId: enterpriseId ?? undefined, kind, state, search, offset, limit: 20,
+    targetId: inspection?.target.reference.id, targetKind: inspection?.target.kind,
+    inspectionOutcome: inspection?.outcome, performedFrom: inspection?.performedFrom };
+  const query = useQuery({ meta: { liveRefresh: false }, queryKey: [...queryKey, "safety-reference", params],
+    queryFn: async ({ signal }) => SafetyPage.parse(await request("/resource-safety-pages", { params, signal })) });
+  const choices = (query.error ? [] : query.data?.rows ?? []).map(row => ({ value: `${row.id}:${row.revision}`,
+    label: row.data.kind === "inspection" ? `${row.title} · ${at(row.data.performedAt)} · 版本 ${row.revision}` : `${row.title} · 版本 ${row.revision}` }));
+  const selected = value ? `${value.id}:${value.version}` : undefined;
   if (selected && !choices.some(choice => choice.value === selected)) choices.push({ value: selected, label: `已保存引用 · ${selected}` });
   return <><InlineControls><Input value={search} aria-label="搜索安全资料" placeholder="按名称搜索" disabled={disabled} onChange={event => { setSearch(event.target.value); setOffset(0); }} />
     <Select value={selected} disabled={disabled || Boolean(query.error)} options={choices} allowClear onChange={(next: string | undefined) => {

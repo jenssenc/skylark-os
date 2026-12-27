@@ -187,7 +187,11 @@ export function SafetyDetailPage() {
       {tab === "facts" ? <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{record && <RecordDetailStack>
         {!operation.receipt && permitted.length > 0 && <ActionPanel title="本次办理依据" description="启用、记录、维修进展与复核前须填写责任方凭证及实际发生时间。"><Form.Item name="evidence" label="责任方凭证与本次处理依据" rules={[{ required: true }, { max: 2000 }]}><Input.TextArea disabled={unavailable || editor.busy} maxLength={2000} /></Form.Item>
           {needsTime && dateField(["occurredAt"], "实际开始、完成或复核时间", unavailable || editor.busy)}
-          {permitted.includes("review") && <Form.Item name="reviewInspection" label="维修完成后的通过检查" rules={[{ required: true }]}><SafetyReferenceSelect enterpriseId={record.enterpriseId} kind="inspection" state="recorded" disabled={unavailable || editor.busy} /></Form.Item>}
+          {permitted.includes("review") && record.data.kind === "maintenance" && record.data.completedAt &&
+            <Form.Item name="reviewInspection" label="维修完成后的通过检查" rules={[{ required: true }]}>
+              <SafetyReferenceSelect key={record.id} enterpriseId={record.enterpriseId} kind="inspection" state="recorded" disabled={unavailable || editor.busy}
+                inspection={{ target: record.data.target, outcome: "passed", performedFrom: record.data.completedAt }} />
+            </Form.Item>}
         </ActionPanel>}<SafetyFacts record={record} />
         {record.id === recordId && record.enterpriseId && record.state !== "deleted" && stationSource && can("handovers:read") &&
           <StationSafetyTasks key={stationSource.id} enterpriseId={record.enterpriseId} sourceId={stationSource.id} kind={record.kind === "training" ? "training" : "equipment"} />}

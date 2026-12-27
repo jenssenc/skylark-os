@@ -19,6 +19,8 @@
 
 所有写入均CAS追加版本并在同一原事务保存原收据及审计。执行事实确认后不可覆盖编辑；配置后继草稿保留原生效指针。只有从未生效、未被引用的草稿可删除；已使用对象停用且保留历史。
 
+[维修草稿](../../admin/resource-safety/editor.tsx)选定对象后只列本对象已登记的不合格检查，切换对象时清除原选择。[复核页](../../admin/resource-safety/detail.tsx)只列同一对象在实际完修时刻及以后通过的检查。原安全分页以 `targetId`、`targetKind`、`inspectionOutcome` 和 `performedFrom` 在统计总数和取页前筛选，时间比较采用实际检查时刻。保存与复核仍由[业务服务](service.ts)核对原版本、对象、检查结论和办理时序。
+
 ## 直接消费者
 
 - MM07／17：`readiness`读取当前原资源、检查、维修和限制后返回eligible/blocked/needs_review及依据版本，现沿同一`readinessIn(store,access,resourceId,input)`当前授权方法。已核任务／资源关系的原调度参加者可调用[assessResourceSafetyIn](readiness.ts)，显式提供同事务仓储、可信tenant/enterprise及明确资源版本，复用同一检查与司机规则，不再开启嵌套执行。该评估只返回安全门槛、不授予资源使用权；资源已替换／撤回直接阻断，缺来源确认待核。此读结果不是可调度授权；正式占用仍须在同一个原调度事务核资格、容量和当前关系。当前安全状态不能追溯证明过去时段安全。

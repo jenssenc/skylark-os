@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, Input, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { FormSection } from "@rental-os/platform-admin/ui";
 import { EnterpriseSchema } from "@rental-os/multimodal-core/contracts";
-import { SaveSafetyRecord, SafetyKind, SafetyRecordSchema } from "../../src/resource-safety/contracts";
+import { SaveSafetyRecord, SafetyKind, SafetyRecordSchema, SafetyTarget } from "../../src/resource-safety/contracts";
 import { DirectorySelect, ReferenceSelect, dateField, linesField, noteField, numericField, textField } from "../transport-resources/fields";
 import { confirmationLabels, modeLabels, sourceLabels } from "../transport-resources/shared";
 import { AssigneeSelect, CriteriaFields, ObservationFields, SafetyReferenceSelect, SafetyTargetSelect } from "./fields";
@@ -62,7 +62,11 @@ function SafetyEditor({ kind }: { kind: SafetyKind }) {
   else actions.push({ id: "save", kind: "save", intent: "save", label: "保存安全资料草稿", permissions: permit("resource-safety:manage"), emphasis: "primary", form, onSave: editor.submit, disabled });
   const select = (name: string[], label: string, labels: Record<string, string>) => <Form.Item key={name.join(".")} name={name} label={label} rules={[{ required: true }]}><Select disabled={disabled} options={options(labels)} /></Form.Item>;
   const nullable = (name: string[], label: string, max: number) => <Form.Item key={name.join(".")} name={name} label={label} normalize={value => value ? String(value).trim() : null} rules={[{ max }]}><Input disabled={disabled} maxLength={max} /></Form.Item>;
-  const target = <Form.Item name={["data", "target"]} label="检查或维护对象" rules={[{ required: true }]}><SafetyTargetSelect enterpriseId={enterpriseId} disabled={disabled || kind === "inspection"} /></Form.Item>;
+  const selectedTarget = SafetyTarget.safeParse(Form.useWatch(["data", "target"], form));
+  const target = <Form.Item name={["data", "target"]} label="检查或维护对象" rules={[{ required: true }]}>
+    <SafetyTargetSelect enterpriseId={enterpriseId} disabled={disabled || kind === "inspection"}
+      onChange={() => { if (kind === "maintenance") form.setFieldValue(["data", "failedInspection"], null); }} />
+  </Form.Item>;
   const owner = <Form.Item name={["data", "ownerUserId"]} label="负责人" rules={[{ required: true }]}><AssigneeSelect enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>;
   return <Form form={form} layout="vertical" {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
     <CorePage<Values> title={`${isNew ? "新增" : "编辑"}${safetyKindLabels[kind]}`} summary={enterpriseId ? subject.data?.legalName : "公共场站与安全资料"} actions={actions}>
@@ -92,7 +96,11 @@ function SafetyEditor({ kind }: { kind: SafetyKind }) {
           {noteField(["data", "professionalEvidence"], "责任方资格与专业检查凭证", disabled)}
           <Alert type="info" title="按真实检验值判定" description="船舶、铁路、航空等专业结论由有资质责任方提供；软件只保留凭证和调度限制。" />
         </>}
-        {kind === "maintenance" && <>{target}<Form.Item name={["data", "failedInspection"]} label="原失败检查"><SafetyReferenceSelect kind="inspection" state="recorded" enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>
+        {kind === "maintenance" && <>{target}
+          {selectedTarget.success && <Form.Item name={["data", "failedInspection"]} label="原失败检查">
+            <SafetyReferenceSelect key={`${selectedTarget.data.kind}:${selectedTarget.data.reference.id}`} kind="inspection" state="recorded"
+              inspection={{ target: selectedTarget.data, outcome: "failed" }} enterpriseId={enterpriseId} disabled={disabled} />
+          </Form.Item>}
           {select(["data", "severity"], "严重程度", { low: "低", medium: "中", high: "高", critical: "严重" })}{noteField(["data", "defect"], "缺陷或维护事项", disabled)}{owner}
           {dateField(["data", "plannedFrom"], "计划停用开始", disabled)}{dateField(["data", "plannedUntil"], "计划维修截止", disabled)}{noteField(["data", "emergencyPlan"], "应急及影响处置计划", disabled)}
         </>}
