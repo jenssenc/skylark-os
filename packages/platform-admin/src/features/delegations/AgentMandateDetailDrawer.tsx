@@ -97,7 +97,9 @@ export function AgentMandateDetailDrawer({
               .map(date => new Date(date).toLocaleString(locale, { timeZoneName: 'short' })).join(' → '), wide: true },
             { key: 'single', label: label('每次执行上限', 'Per-run limits'), value: limits(mandate.budget.perWakeup), wide: true },
             { key: 'period', label: period[mandate.budget.periodWindow] + label('上限', ' limits'), value: limits(mandate.budget.period), wide: true },
-            { key: 'slots', label: label('执行中 / 全部未结束', 'Running / all open'), value: `${item.activeRunningCount}/${mandate.concurrency.maxActiveRuns} · ${item.activeRunningCount + item.waitingCount}/${mandate.concurrency.maxTotalPendingTasks}` },
+            { key: 'slots', label: label('执行中 / 全部未结束', 'Running / all open'), value: item.occupancyObserved === false
+              ? label('当前数量未核实', 'Live counts unavailable')
+              : `${item.activeRunningCount}/${mandate.concurrency.maxActiveRuns} · ${item.activeRunningCount + item.waitingCount}/${mandate.concurrency.maxTotalPendingTasks}` },
             { key: 'coalesce', label: label('合并限流窗口', 'Coalesce window'), value: `${mandate.concurrency.coalesceWindowMs} ms (${label('单批最多', 'max')} ${mandate.concurrency.maxCoalescedEventsPerBatch})` }
           ]} />
 

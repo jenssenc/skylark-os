@@ -12,7 +12,7 @@ import type { CrmHttpApplication } from '@rental-os/crm-core/nest';
 
 type Tx = Prisma.TransactionClient;
 type Reader = NonNullable<CrmHttpApplication['renewalTasks']>;
-type MandatesService = Pick<Reader, 'listMandates' | 'createMandate' | 'transitionMandate' | 'mandateOperation'>;
+type MandatesService = Pick<Reader, 'listMandates' | 'createMandate' | 'mandateCreation' | 'transitionMandate' | 'mandateOperation'>;
 type Principal = Parameters<Reader['listMandates']>[1];
 type Configuration = { templateVersion: string; templateDigest: string; configurationRevision: number };
 
@@ -42,6 +42,8 @@ type ProjectedWakeup = {
 const allowedCapabilities = [CRM_RENEWAL_READ, CRM_FOLLOWUP_RECEIPT] as const;
 const allowedKeys = new Set(allowedCapabilities.map(item => `${item.id}@${item.version}`));
 const conflict = () => new CrmError('state_conflict', '持续委托分页锚点或状态已变化，请刷新后重试');
+const creationId = (principal: Principal, operationId: string) =>
+  'crm-mnd-' + hash([principal.tenantId, principal.subjectId, operationId]).slice(0, 28);
 
 function decodeCursor(raw?: string | null) {
   if (!raw) return undefined;
@@ -208,6 +210,8 @@ export function createRenewalMandates(input: {
         async verifyOriginalReceiptReadIn(tx, request) {
           const { actor, mandate } = request;
           if (actor.audience !== 'operator' || actor.tenantId !== tenantId || mandate.tenantId !== tenantId
+            || mandate.scope.kind !== 'tenant' || mandate.scope.tenantId !== tenantId
+            || mandate.presetRef.coreId !== CRM_CORE_ID || mandate.presetRef.presetId !== CRM_FOLLOWUP_PRESET.presetId
             || actor.subjectId !== mandate.principal.userId || mandate.principal.audience !== actor.audience) {
             return { allowed: false, reason: 'unauthorized' };
           }
@@ -277,7 +281,7 @@ export function createRenewalMandates(input: {
       return input.withMember(request, principal, async bound => {
         const current = await bound.identities.resolve();
         const config = await db.$transaction(tx => input.configurationOn(tx), { isolationLevel: 'ReadCommitted', maxWait: 2500, timeout: 5000 });
-        const mandateId = 'crm-mnd-' + hash([principal.tenantId, principal.subjectId, command.operationId]).slice(0, 28);
+        const mandateId = creationId(principal, command.operationId);
         const rolePolicyDigest = hash({ tenantId: current.scope.tenantId, userId: current.actor.userId,
           permissions: [...current.access.permissions].sort(), dataScope: current.access.dataScope });
         const result = await delegationFor(principal.tenantId).createMandate(managementActor(principal), {
@@ -327,6 +331,17 @@ export function createRenewalMandates(input: {
         if (result.status !== 'ok') return { status: 'rejected' as const, reason: result.reason };
         return { status: 'ok' as const, mandateId: result.mandate.mandateId, operationId: command.operationId,
           revision: result.mandate.revision, replayed: result.replayed };
+      });
+    },
+    mandateCreation(request, principal, operationId) {
+      return input.withMember(request, principal, async () => {
+        // 只认原创建收据；后续暂停或撤销不改变原修订，未观测也不证明可以重发。
+        const mandateId = creationId(principal, operationId);
+        const result = await delegationFor(principal.tenantId).readOriginalOperation(managementActor(principal), mandateId, operationId);
+        if (result.status !== 'observed' || result.action !== 'create' || result.revision !== 1
+          || result.tenantId !== principal.tenantId || result.mandateId !== mandateId || result.operationId !== operationId)
+          return { status: 'unknown' as const, operationId, retryable: false as const };
+        return { status: 'ok' as const, mandateId, operationId, revision: 1 as const, replayed: true };
       });
     },
     transitionMandate(request, principal, mandateId, command) {

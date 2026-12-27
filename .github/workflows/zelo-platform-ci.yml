@@ -216,6 +216,33 @@ jobs:
             npm --ignore-scripts run build -w @rental-os/crm-api -w @rental-os/multimodal-core -w @rental-os/example-records-core
             node scripts/build-selected-prisma.cjs --project apps/multimodal-api/tsconfig.json --mode rental-ai \
               --client "$PWD/apps/rental-api/generated/client/index.d.ts"
+            # 仅在 public-ai 的独立检出中复用同版 AI Client。普通开发宿主的同名目录是非 AI Client。
+            (
+              crm_ai_started=$SECONDS
+              trap 'printf "CRM AI 与 Rental 组合宿主编译耗时 %d 秒，退出码 %d\n" "$((SECONDS - crm_ai_started))" "$?"' EXIT
+              export DATABASE_URL=postgresql://offline:offline@127.0.0.1:1/rental_os_offline?schema=public
+              export TEMP="$task/offline" TMP="$task/offline" TMPDIR="$task/offline" XDG_CACHE_HOME="$task/offline"
+              export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=6144"
+              crm_ai_client="$PWD/apps/rental-api/generated/client/index.d.ts"
+              node scripts/build-selected-prisma.cjs --project packages/crm-ai-adapters/tsconfig.json --mode rental-ai --client "$crm_ai_client"
+
+              # shared 先消费 Rental 合同；组合宿主同时依赖 Rental 的 dist 和 dist-ai 声明。
+              node node_modules/typescript/bin/tsc -p packages/rental-core/tsconfig.contracts.json
+              node node_modules/typescript/bin/tsc -p packages/shared/tsconfig.json
+              node node_modules/typescript/bin/tsc -p packages/shared/tsconfig.agent-desktop.json
+              node node_modules/typescript/bin/tsc -p packages/rental-legacy-ai-data/tsconfig.json
+              for project in \
+                packages/rental-core/tsconfig.json \
+                packages/rental-ai-adapters/tsconfig.json \
+                packages/rental-legacy-ai-server/tsconfig.json \
+                apps/rental-api/tsconfig.json \
+                apps/rental-api/tsconfig.ai.json
+              do
+                node scripts/build-selected-prisma.cjs --project "$project" --mode rental-ai --client "$crm_ai_client"
+              done
+              node scripts/dev-workspace.cjs compile-collaboration --project apps/crm-api/tsconfig.rental-collaboration-ai.json \
+                --mode rental-ai --client "$crm_ai_client"
+            )
             rm -rf -- apps/rental-api/prisma-ci-crm-ai
             node --test \
               packages/core-contracts/test/deployment-targets.test.cjs \

@@ -298,10 +298,15 @@ export const CrmCreateRenewalMandateSchema = z.object({
   expiresAt: timestamp,
 }).strict();
 export type CrmCreateRenewalMandate = z.infer<typeof CrmCreateRenewalMandateSchema>;
+const mandateCreated = z.object({ status: z.literal("ok"), mandateId: mandateIdSchema, operationId: mandateIdSchema,
+  revision: CrmRevisionSchema, replayed: z.boolean() }).strict();
 export const CrmCreateRenewalMandateReceiptSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("ok"), mandateId: mandateIdSchema, operationId: mandateIdSchema,
-    revision: CrmRevisionSchema, replayed: z.boolean() }).strict(),
+  mandateCreated,
   z.object({ status: z.literal("rejected"), reason: z.string().min(1).max(128) }).strict(),
+]);
+export const CrmRenewalMandateCreationLookupSchema = z.discriminatedUnion("status", [
+  mandateCreated.extend({ revision: z.literal(1) }),
+  z.object({ status: z.literal("unknown"), operationId: mandateIdSchema, retryable: z.literal(false) }).strict(),
 ]);
 export const CrmRenewalMandateTransitionSchema = z.object({
   expectedRevision: CrmRevisionSchema,

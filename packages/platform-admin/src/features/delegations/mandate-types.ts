@@ -47,6 +47,8 @@ export interface AgentContinuousMandateItem {
   mandate: AiDelegationMandateDraft;
   waitState: AgentMandateWaitState;
   nextWakeupSummary: string;
+  /** Some installed hosts return numeric placeholders without observing any slots. */
+  occupancyObserved?: boolean;
   activeRunningCount: number;
   waitingCount: number;
   lastRound: AgentMandateRoundOutcomeView | null;
@@ -93,6 +95,14 @@ export type AgentMandateCreateOutcome =
   | { status: 'rejected'; reason: string };
 
 export interface AgentContinuousMandatesSource {
+  /** Core-owned defaults describe registration only. They attest neither a publisher nor execution. */
+  creationForm?: {
+    preset: { coreId: string; presetId: string; templateVersion: string };
+    title: readonly [string, string];
+    purpose: readonly [string, string];
+    boundary: readonly [string, string];
+    eventCoreIds: readonly string[];
+  };
   list(input: {
     statusFilter: 'all' | 'active_waiting' | 'paused' | 'ended';
     cursor?: string | null;
@@ -103,6 +113,9 @@ export interface AgentContinuousMandatesSource {
     hostReady: boolean;
   }>;
   create?(input: AgentMandateCreateInput & { signal: AbortSignal }): Promise<AgentMandateCreateOutcome>;
+  reconcileCreation?(input: { operationId: string; signal: AbortSignal }): Promise<
+    Extract<AgentMandateCreateOutcome, { status: 'ok' }> | { status: 'unknown'; operationId: string; retryable: false }
+  >;
   transition(input: {
     mandateId: string;
     expectedRevision: number;

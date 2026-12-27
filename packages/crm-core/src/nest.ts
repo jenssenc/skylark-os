@@ -78,6 +78,8 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
       query: z.infer<typeof CRM_HTTP.renewalMandateList.body>): Promise<z.infer<typeof CRM_HTTP.renewalMandateList.response>>;
     createMandate(request: IncomingMessage, principal: CorePrincipal,
       command: z.infer<typeof CRM_HTTP.renewalMandateCreate.body>): Promise<z.infer<typeof CRM_HTTP.renewalMandateCreate.response>>;
+    mandateCreation(request: IncomingMessage, principal: CorePrincipal,
+      operationId: string): Promise<z.infer<typeof CRM_HTTP.renewalMandateCreation.response>>;
     transitionMandate(request: IncomingMessage, principal: CorePrincipal, mandateId: string,
       command: z.infer<typeof CRM_HTTP.renewalMandateTransition.body>): Promise<z.infer<typeof CRM_HTTP.renewalMandateTransition.response>>;
     mandateOperation(request: IncomingMessage, principal: CorePrincipal, mandateId: string,
@@ -370,6 +372,17 @@ export class CrmController {
       const route = CRM_HTTP.renewalMandateCreate, command = route.body.parse(body);
       const result = route.response.safeParse(await this.renewalRuntime().createMandate(request, who, command));
       if (!result.success) throw new ServiceUnavailableException("持续委托创建结果待核对");
+      return result.data;
+    });
+  }
+  @Get(CRM_HTTP.renewalMandateCreation.path)
+  renewalMandateCreation(@Req() request: IncomingMessage, @Param() params: unknown) {
+    return this.invoke(async who => {
+      const route = CRM_HTTP.renewalMandateCreation, { operationId } = route.params.parse(params);
+      const runtime = this.renewalRuntime();
+      if (typeof runtime.mandateCreation !== "function") throw new ServiceUnavailableException("当前宿主未装配持续委托创建核对");
+      const result = route.response.safeParse(await runtime.mandateCreation(request, who, operationId));
+      if (!result.success || result.data.operationId !== operationId) throw new ServiceUnavailableException("原委托创建结果暂不可核对");
       return result.data;
     });
   }

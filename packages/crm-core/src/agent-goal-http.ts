@@ -9,7 +9,7 @@ import { CrmRenewalPreparationSchema, CrmRenewalPreparationReviewSchema, CrmRene
   CrmRenewalTaskRecordSchema, CrmRenewalBasisSchema, CrmRenewalStopReceiptSchema, CrmRenewalApprovalReviewSchema, CrmRenewalDecisionSchema,
   CrmRenewalDecisionReceiptSchema, CrmRenewalKnowledgeQuerySchema, CrmRenewalKnowledgeCatalogSchema,
   CrmRenewalMandateQuerySchema, CrmRenewalMandatePageSchema, CrmCreateRenewalMandateSchema, CrmCreateRenewalMandateReceiptSchema,
-  CrmRenewalMandateTransitionSchema, CrmRenewalMandateOutcomeSchema } from "./agent-task-contracts";
+  CrmRenewalMandateCreationLookupSchema, CrmRenewalMandateTransitionSchema, CrmRenewalMandateOutcomeSchema } from "./agent-task-contracts";
 import { CrmIdSchema, CrmRevisionSchema } from "./contract-values";
 import { CreateCrmAgentGoalSchema, SaveCrmAgentGoalSchema, SaveCrmAgentPlanSchema, ArchiveCrmAgentGoalSchema, CrmAgentGoalReadSchema,
   CrmAgentGoalReceiptSchema, CrmAgentGoalReceiptLookupSchema, CrmAgentGoalQuerySchema, CrmAgentGoalPageSchema,
@@ -64,6 +64,9 @@ export const CRM_AGENT_GOAL_HTTP = {
     body: CrmRenewalMandateQuerySchema, response: CrmRenewalMandatePageSchema, summary: "分页读取本人销售助手持续委托与当前状态" },
   renewalMandateCreate: { ...read, permission: "run", method: "POST", path: "agent/mandates", startsNewBusiness: true,
     body: CrmCreateRenewalMandateSchema, response: CrmCreateRenewalMandateReceiptSchema, summary: "按有界触发与预算上限创建本人持续委托" },
+  renewalMandateCreation: { ...read, method: "GET", path: "agent/mandates/creation/:operationId", purpose: "original_receipt",
+    params: z.object({ operationId: mandateId }).strict(), response: CrmRenewalMandateCreationLookupSchema,
+    summary: "按本人原创建键核对持续委托收据" },
   renewalMandateTransition: { ...read, permission: "run", method: "POST", path: "agent/mandates/:mandateId/transition", params: mandate,
     body: CrmRenewalMandateTransitionSchema, response: CrmRenewalMandateOutcomeSchema, summary: "按原版本暂停、恢复或永久撤销本人持续委托" },
   renewalMandateOperation: { ...read, method: "GET", path: "agent/mandates/:mandateId/operations/:operationId", purpose: "original_receipt",

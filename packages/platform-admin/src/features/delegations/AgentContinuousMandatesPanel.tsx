@@ -1,7 +1,7 @@
 /** Continuous delegated goals & event-wakeup workbench panel (AGW-07.3).
  * Enforces identity/scope cancellation fences, keeps single-round status distinct
  * from long-lived mandate status, never coerces missing budget ledgers to zero,
- * and locks unknown control operations to their original operationId for reconciliation. */
+ * and reconciles creation and control operations only by the original operationId. */
 import { useLayoutEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   ActionButton,
@@ -18,6 +18,7 @@ import {
   Select,
   type DataTableStatusTone
 } from '../../components/ui';
+import { clearSettingsReference, readSettingsReference, retainSettingsReference } from '../../operation-reference';
 import { useLocale } from '../../app/locale';
 import type {
   AgentContinuousMandateItem,
@@ -87,18 +88,28 @@ function formatBudgetSummary(item: AgentContinuousMandateItem, label: (zh: strin
 
 type Pending = NonNullable<AgentContinuousMandateItem['pendingUnknownOperation']>;
 type Page = { filter: StatusFilter; cursors: readonly string[] };
+type MandateRow = AgentContinuousMandateItem & { controlReferenceBlocked?: boolean };
 
-// Only locators survive navigation. Never cache the mandate, its authority, or the list.
-const sessions = new WeakMap<AbortSignal, Map<string, Pending>>();
-function operations(signal: AbortSignal) {
-  const existing = sessions.get(signal);
-  if (existing) return existing;
-  const entries = new Map<string, Pending>();
-  if (!signal.aborted) {
-    sessions.set(signal, entries);
-    signal.addEventListener('abort', () => { entries.clear(); sessions.delete(signal); }, { once: true });
-  }
-  return entries;
+// A browser may keep the original locator across a reload. Neither the request body
+// nor permissions or results belong here. The server reauthorizes every lookup.
+function storage() {
+  try { return window.localStorage; } catch { return undefined; }
+}
+const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/.test(value);
+function creationReference(key: string) {
+  return readSettingsReference(storage(), key, value => value && typeof value === 'object' && Object.keys(value).length === 1
+    && 'operationId' in value && validId(value.operationId) ? { operationId: value.operationId } : null);
+}
+function controlReference(key: string) {
+  return readSettingsReference<Pending>(storage(), key, value => {
+    if (!value || typeof value !== 'object' || Object.keys(value).length !== 4
+      || !('operationId' in value) || !validId(value.operationId)
+      || !('expectedRevision' in value) || typeof value.expectedRevision !== 'number'
+      || !Number.isSafeInteger(value.expectedRevision) || value.expectedRevision < 1
+      || !('action' in value) || !['pause', 'resume', 'revoke'].some(action => value.action === action)
+      || !('submittedAt' in value) || typeof value.submittedAt !== 'string' || !Number.isFinite(Date.parse(value.submittedAt))) return null;
+    return value as Pending;
+  });
 }
 
 export interface AgentContinuousMandatesPanelProps {
@@ -128,8 +139,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
   const [page, setPage] = useState<Page>({ filter: 'all', cursors: [] });
   const { filter, cursors } = page;
   const [next, setNext] = useState<string | null>(null);
-  const [items, setItems] = useState<readonly AgentContinuousMandateItem[]>([]);
-  const [hostReady, setHostReady] = useState(true);
+  const [items, setItems] = useState<readonly MandateRow[]>([]);
+  const [hostReady, setHostReady] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -140,9 +151,35 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
   const [createError, setCreateError] = useState<string | null>(null);
   const flight = useRef<AbortController | null>(null);
   const live = useRef<readonly AgentContinuousMandateItem[]>([]);
-  const pending = operations(sessionSignal);
-  const keyFor = (id: string) => JSON.stringify([tenantId, subjectId, coreId, container?.type, container?.id, id]);
+  const ready = useRef<Page | null>(null);
+  const scope = JSON.stringify(['agent-mandate', tenantId, subjectId, coreId, container?.type, container?.id]);
+  const keyFor = (id: string) => scope + ':control:' + id;
+  const creationKey = scope + ':create';
+  const [creation, setCreation] = useState(() => creationReference(creationKey));
+  const openOperation = useRef<string | null>(null);
+  const locks = typeof navigator === 'undefined' ? undefined : navigator.locks;
   const reload = () => setPage({ filter, cursors: [] });
+  const form = source.creationForm;
+  const canCreate = Boolean(form?.preset?.coreId === coreId && typeof source.create === 'function' && typeof source.reconcileCreation === 'function'
+    && (!role || role.skills.some(skill => skill.coreId === coreId && skill.id === form.preset.presetId
+      && skill.configuration?.templateVersion === form.preset.templateVersion)));
+  const pageReady = hostReady && !error && !loading && ready.current === page;
+
+  // Form validation can finish after a drawer was closed or replaced.
+  useLayoutEffect(() => {
+    openOperation.current = canCreate && createOpen && pageReady && !creation.pending && !creation.blocked ? createOpId : null;
+    return () => { openOperation.current = null; };
+  }, [canCreate, createOpen, pageReady, creation, createOpId]);
+
+  useLayoutEffect(() => {
+    const refresh = (event: StorageEvent) => {
+      if (sessionSignal.aborted || flight.current || !current() || event.key && !event.key.startsWith(scope + ':')) return;
+      setCreation(creationReference(creationKey));
+      setPage(previous => ({ ...previous }));
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [scope, creationKey, sessionSignal, current]);
 
   useLayoutEffect(() => {
     const controller = new AbortController();
@@ -151,7 +188,10 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
     setBusy(false);
     setLoading(true);
     setError(null);
-    setHostReady(true);
+    setHostReady(false);
+    setCreateOpen(false);
+    setCreation(creationReference(creationKey));
+    ready.current = null;
     setSelectedId(null);
     setNext(null);
     setItems([]);
@@ -181,13 +221,19 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
             throw new Error('Invalid mandate scope');
           }
           seen.add(mandate.mandateId);
-          const original = pending.get(keyFor(mandate.mandateId)) ?? item.pendingUnknownOperation;
+          const saved = controlReference(keyFor(mandate.mandateId));
+          // Local storage cannot tell us whether a dispatch or a control actually occurred.
+          // Keep the server's observation intact and block only this row's controls.
+          if (saved.blocked) return { ...item, controlReferenceBlocked: true };
+          const original = saved.pending ?? item.pendingUnknownOperation;
           if (!original) return item;
-          if (!original.operationId || !Number.isSafeInteger(original.expectedRevision) || original.expectedRevision < 1
+          if (!validId(original.operationId) || !Number.isSafeInteger(original.expectedRevision) || original.expectedRevision < 1
             || !['pause', 'resume', 'revoke'].includes(original.action)) throw new Error('Invalid mandate operation');
           return { ...item, waitState: 'unknown_reconcile_required' as const, pendingUnknownOperation: original };
         });
         if (!valid()) return;
+        ready.current = page;
+        setHostReady(true);
         live.current = rows;
         setItems(rows);
         setNext(result.nextCursor);
@@ -201,63 +247,117 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
     queueMicrotask(() => void load());
     return () => {
       controller.abort();
+      ready.current = null;
       live.current = [];
       flight.current?.abort();
       flight.current = null;
     };
   }, [page, source, sessionSignal, tenantId, subjectId, coreId, container, current]);
 
-  async function control(item: AgentContinuousMandateItem, action?: Pending['action']) {
-    if (flight.current || sessionSignal.aborted || !current() || !live.current.includes(item)) return;
-    const { mandateId, status, revision } = item.mandate;
-    const key = keyFor(mandateId);
-    const previous = pending.get(key) ?? item.pendingUnknownOperation;
-    if (action && (previous || item.waitState === 'unknown_reconcile_required'
-      || (status !== 'active' && status !== 'paused') || (action === 'pause' && status !== 'active')
-      || (action === 'resume' && status !== 'paused'))) return;
-    const operation = action ? { operationId: createOperationId(action, mandateId), expectedRevision: revision,
-      action, submittedAt: new Date().toISOString() } : previous;
-    if (!operation) return;
-    const { operationId, expectedRevision } = operation;
+  // The browser lock covers the reference check through receipt validation. A lock,
+  // a list refresh or an abort never resolves a previously dispatched command.
+  async function operate(key: string, work: (signal: AbortSignal) => Promise<void>) {
+    if (flight.current || sessionSignal.aborted || !current() || document.hidden) throw Error('AI_SCOPE_CHANGED');
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, sessionSignal]);
-    const valid = () => !signal.aborted && flight.current === controller && current();
     flight.current = controller;
-    pending.set(key, operation);
     setBusy(true);
     setNotice(null);
     try {
-      const result = action
-        ? await source.transition({ mandateId, operationId, expectedRevision, action, signal,
-          reason: action === 'pause' ? 'Paused by operator in workbench'
-            : action === 'resume' ? 'Resumed by operator in workbench' : 'Revoked by operator in workbench' })
-        : await source.reconcileOperation({ mandateId, operationId, signal });
-      if (!valid()) return;
-      if ((result.status === 'observed' || result.status === 'rejected') && result.operationId === operationId
-        && result.mandateId === mandateId && result.tenantId === tenantId && result.action === operation.action
-        && (result.status === 'rejected' ? result.expectedRevision === expectedRevision
-          : result.revision === expectedRevision + 1 && result.outcome === (
-            operation.action === 'pause' ? 'paused' : operation.action === 'resume' ? 'active' : 'revoked'))) {
-        pending.delete(key);
-        live.current = [];
-        setNotice(result.status === 'rejected' ? label('操作被拒绝，请查看最新委托状态。', 'Request rejected. Check the current mandate.') : null);
-        reload();
-        return;
-      }
-    } catch {
-      // A disconnected mutation or a failed receipt read cannot establish rejection.
+      if (!locks) throw Error('AI_SETTINGS_REFERENCE_UNAVAILABLE');
+      await locks.request(key, { ifAvailable: true }, async lock => {
+        if (!lock || signal.aborted || !current() || document.hidden) throw Error('AI_SCOPE_CHANGED');
+        await work(signal);
+      });
     } finally {
-      if (valid()) {
+      if (flight.current === controller) {
         flight.current = null;
-        setBusy(false);
-        if (pending.get(key) === operation) {
-          const rows = live.current.map(row => row === item
-            ? { ...row, pendingUnknownOperation: operation, waitState: 'unknown_reconcile_required' as const } : row);
-          live.current = rows;
-          setItems(rows);
-          setNotice(label('结果尚未确认，请核对原操作。', 'Outcome unconfirmed. Check the original operation.'));
+        if (!signal.aborted && current()) {
+          setBusy(false);
+          setCreation(creationReference(creationKey));
         }
       }
+    }
+  }
+
+  async function control(item: MandateRow, action?: Pending['action']) {
+    const { mandateId, status, revision } = item.mandate;
+    const key = keyFor(mandateId);
+    try {
+      await operate(key, async signal => {
+        if (!live.current.includes(item) || item.controlReferenceBlocked || ready.current !== page) throw Error('AI_SCOPE_CHANGED');
+        const saved = controlReference(key);
+        const previous = saved.pending ?? item.pendingUnknownOperation;
+        if (saved.blocked || action && (previous || item.waitState === 'unknown_reconcile_required'
+          || (status !== 'active' && status !== 'paused') || action === 'pause' && status !== 'active'
+          || action === 'resume' && status !== 'paused')) throw Error('AI_REVISION_CONFLICT');
+        const operation = action ? { operationId: createOperationId(action, mandateId), expectedRevision: revision,
+          action, submittedAt: new Date().toISOString() } : previous;
+        if (!operation || !action && operation.operationId !== item.pendingUnknownOperation?.operationId) throw Error('AI_SCOPE_CHANGED');
+        const { operationId, expectedRevision } = operation;
+        if (action) retainSettingsReference(storage(), key, operation);
+        const result = action
+          ? await source.transition({ mandateId, operationId, expectedRevision, action, signal,
+            reason: action === 'pause' ? 'Paused by operator in workbench'
+              : action === 'resume' ? 'Resumed by operator in workbench' : 'Revoked by operator in workbench' })
+          : await source.reconcileOperation({ mandateId, operationId, signal });
+        if (signal.aborted || !current()) throw Error('AI_SCOPE_CHANGED');
+        if ((result.status !== 'observed' && result.status !== 'rejected') || result.operationId !== operationId
+          || result.mandateId !== mandateId || result.tenantId !== tenantId || result.action !== operation.action
+          || (result.status === 'rejected' ? result.expectedRevision !== expectedRevision || result.reason === 'idempotency_conflict'
+            : result.revision !== expectedRevision + 1 || result.outcome !== (
+              operation.action === 'pause' ? 'paused' : operation.action === 'resume' ? 'active' : 'revoked')))
+          throw Error('AI_RESULT_UNKNOWN');
+        clearSettingsReference(storage(), key, operation);
+        live.current = [];
+        reload();
+        if (result.status === 'rejected') {
+          setNotice(label('操作被拒绝，请查看最新委托状态。', 'Request rejected. Check the current mandate.'));
+          throw Error('AI_REQUEST_REJECTED');
+        }
+      });
+    } catch (cause) {
+      if (!sessionSignal.aborted && current() && !flight.current && !(cause instanceof Error && cause.message === 'AI_REQUEST_REJECTED')) {
+        setNotice(label('操作尚未核实，请核对原操作和浏览器存储权限。', 'Check the original operation and browser storage access.'));
+        reload();
+      }
+      throw cause;
+    }
+  }
+
+  async function createOrCheck(input?: AgentMandateCreateInput) {
+    try {
+      await operate(creationKey, async signal => {
+        const { pending, blocked } = creationReference(creationKey);
+        const operationId = input?.operationId ?? pending?.operationId;
+        if (blocked || !operationId || typeof source.reconcileCreation !== 'function'
+          || (input ? pending || ready.current !== page || operationId !== openOperation.current || !source.create
+            : operationId !== creation.pending?.operationId)) throw Error('AI_SETTINGS_REFERENCE_UNAVAILABLE');
+        const reference = { operationId };
+        if (input) retainSettingsReference(storage(), creationKey, reference);
+        const result = input ? await source.create!({ ...input, signal }) : await source.reconcileCreation({ operationId, signal });
+        if (signal.aborted || !current()) throw Error('AI_SCOPE_CHANGED');
+        if (input && result.status === 'rejected' && (result.reason === 'invalid_command' || result.reason === 'unauthorized')) {
+          clearSettingsReference(storage(), creationKey, reference);
+          setCreateError(label('创建被拒绝，请核对范围、权限、期限和预算。', 'Check scope, permissions, expiry and limits.'));
+          throw Error('AI_REQUEST_REJECTED');
+        }
+        if (result.status !== 'ok' || result.operationId !== operationId || result.revision !== 1
+          || !validId(result.mandateId) || typeof result.replayed !== 'boolean' || !input && !result.replayed)
+          throw Error('AI_RESULT_UNKNOWN');
+        clearSettingsReference(storage(), creationKey, reference);
+        setCreateOpen(false);
+        setPage({ filter: 'all', cursors: [] });
+      });
+    } catch (cause) {
+      if (!sessionSignal.aborted && current() && !flight.current && !(cause instanceof Error && cause.message === 'AI_REQUEST_REJECTED')) {
+        const saved = creationReference(creationKey);
+        if (saved.pending || saved.blocked) {
+          setCreateOpen(false);
+          if (!input && saved.pending) setNotice(label('未查到匹配的创建收据，已保留原编号。', 'No matching creation receipt was confirmed. The original reference was kept.'));
+        } else if (input) setCreateError(label('未能锁定原操作，请检查浏览器存储权限。', 'Check browser storage and lock availability.'));
+      }
+      throw cause;
     }
   }
 
@@ -280,11 +380,12 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
           </p>
         </div>
         <div className={styles.toolbarControls}>
-          {source.create && (
+          {canCreate && !creation.pending && (
             <Button
               type="primary"
-              disabled={busy || !hostReady}
+              disabled={busy || !pageReady || creation.blocked || !locks}
               onClick={() => {
+                if (flight.current || sessionSignal.aborted || !current() || ready.current !== page) return;
                 setCreateError(null);
                 setCreateOpId(createOperationId('create', coreId));
                 setCreateOpen(true);
@@ -314,9 +415,14 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
         </div>
       </div>
 
+      {!locks && <Alert type="warning" title={label('浏览器无法锁定原操作，暂时只能查看委托。', 'Mandates are read-only until browser locks are available.')} />}
+      {creation.blocked && <Alert type="warning" title={label('无法读取原创建编号，已暂停新建。请检查浏览器存储。', 'The original creation reference is unavailable. Check browser storage.')} />}
+      {creation.pending && <Alert type="warning" title={label('委托创建结果待核对，请勿重复提交。', 'Creation unconfirmed. Do not submit again.')}
+        description={creation.pending.operationId} action={typeof source.reconcileCreation === 'function' && <ActionButton disabled={busy || !locks}
+          variant="secondary" label={label('核对原创建结果', 'Check original creation')} onAction={() => createOrCheck()} />} />}
       {notice && <Alert type="warning" title={notice} />}
 
-      {!hostReady ? (
+      {!hostReady && !loading && !error ? (
         <EmptyScene
           scene="empty"
           title={label('当前业务宿主尚未接通持续事件委托服务', 'Continuous event delegation is not enabled on this host')}
@@ -341,7 +447,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
               {visible.map(item => {
                 const status = mandateStatusBadge(item.mandate.status, label);
                 const wait = waitStateBadge(item.waitState, label);
-                const lockedByUnknown = Boolean(item.pendingUnknownOperation) || busy || item.waitState === 'unknown_reconcile_required';
+                const controlsBlocked = busy || !locks || Boolean(item.controlReferenceBlocked);
+                const lockedByUnknown = controlsBlocked || Boolean(item.pendingUnknownOperation) || item.waitState === 'unknown_reconcile_required';
                 return (
                   <article key={item.mandate.mandateId} className={styles.mandateCard}>
                     <div className={styles.rowBetween}>
@@ -377,11 +484,13 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                         </div>
                         <div>
                           <dt>{label('执行中 / 并发上限', 'Running / concurrency')}</dt>
-                          <dd>{`${item.activeRunningCount} / ${item.mandate.concurrency.maxActiveRuns}`}</dd>
+                          <dd>{item.occupancyObserved === false ? label('未核实', 'Unavailable')
+                            : `${item.activeRunningCount} / ${item.mandate.concurrency.maxActiveRuns}`}</dd>
                         </div>
                         <div>
                           <dt>{label('等待处理', 'Waiting')}</dt>
-                          <dd>{`${item.waitingCount} ${label('项', 'items')}`}</dd>
+                          <dd>{item.occupancyObserved === false ? label('未核实', 'Unavailable')
+                            : `${item.waitingCount} ${label('项', 'items')}`}</dd>
                         </div>
                       </dl>
 
@@ -417,6 +526,10 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                       </div>
                     </div>
 
+                    {item.controlReferenceBlocked && <Alert type="warning" title={label(
+                      '无法读取这条委托的原操作编号。请检查浏览器存储后刷新。',
+                      'Cannot read this mandate’s original operation reference. Check browser storage and refresh.'
+                    )} />}
                     <div className={styles.actions}>
                       <ActionButton
                         variant="secondary"
@@ -452,7 +565,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                         <ActionButton
                           variant="secondary"
                           label={label('核对原操作键', 'Reconcile key')}
-                          disabled={busy}
+                          disabled={controlsBlocked}
                           onAction={() => control(item)}
                         />
                       )}
@@ -472,7 +585,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
       )}
 
       <AgentMandateDetailDrawer
-        busy={busy}
+        busy={busy || !locks || Boolean(selectedItem?.controlReferenceBlocked)}
         item={selectedItem}
         open={Boolean(selectedItem)}
         onClose={() => setSelectedId(null)}
@@ -481,40 +594,16 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
         }}
         onReconcile={async () => { if (selectedItem) await control(selectedItem); }}
       />
-      {source.create && (
+      {canCreate && form && (
         <CreateMandateDrawer
-          open={createOpen}
+          key={createOpId}
+          open={createOpen && pageReady && !creation.pending && !creation.blocked}
           operationId={createOpId}
           busy={busy}
           error={createError}
-          coreId={coreId}
+          configuration={form}
           onClose={() => { if (!busy) setCreateOpen(false); }}
-          onSubmit={async input => {
-            if (!source.create || flight.current || sessionSignal.aborted || !current()) return;
-            const controller = new AbortController();
-            const signal = AbortSignal.any([controller.signal, sessionSignal]);
-            flight.current = controller;
-            setBusy(true);
-            setCreateError(null);
-            try {
-              const outcome = await source.create({ ...input, signal });
-              if (signal.aborted || !current()) return;
-              if (outcome.status === 'ok') {
-                setCreateOpen(false);
-                setNotice(null);
-                reload();
-              } else {
-                setCreateError(label(`创建被拒绝：${outcome.reason}`, `Rejected: ${outcome.reason}`));
-              }
-            } catch {
-              if (!signal.aborted && current()) {
-                setCreateError(label('创建结果尚未确认，请先刷新核对已有委托，避免换键重复提交。', 'Outcome unconfirmed. Refresh to verify before submitting a new key.'));
-              }
-            } finally {
-              if (flight.current === controller) flight.current = null;
-              if (!signal.aborted && current()) setBusy(false);
-            }
-          }}
+          onSubmit={createOrCheck}
         />
       )}
     </section>
@@ -526,7 +615,7 @@ type CreateDraft = {
   purpose: string;
   triggerKind: 'schedule' | 'domain_event';
   scheduleId: string;
-  eventCoreId: 'crm' | 'rental';
+  eventCoreId: string;
   eventType: string;
   eventVersion: number;
   periodWindow: AgentMandateCreateInput['periodWindow'];
@@ -554,7 +643,7 @@ function CreateMandateDrawer({
   operationId,
   busy,
   error,
-  coreId,
+  configuration,
   onClose,
   onSubmit
 }: {
@@ -562,7 +651,7 @@ function CreateMandateDrawer({
   operationId: string;
   busy: boolean;
   error: string | null;
-  coreId: string;
+  configuration: NonNullable<AgentContinuousMandatesSource['creationForm']>;
   onClose(): void;
   onSubmit(input: AgentMandateCreateInput): Promise<void>;
 }) {
@@ -612,23 +701,16 @@ function CreateMandateDrawer({
       <div className={styles.drawerBody}>
         <Alert
           type="info"
-          title={label(
-            '持续委托仅授予方案草稿准备上限；每次执行前重新核对权限与预算，创建真实 CRM 待办仍须逐条人工审批。',
-            'Mandates only prepare drafts within strict limits. Permissions and budgets are checked before each run; creating CRM tasks still requires approval.'
-          )}
+          title={label(...configuration.boundary)}
         />
         {error && <Alert type="warning" title={error} />}
         <Form
           form={form}
           layout="vertical"
           initialValues={{
-            title: label('到期客户续租巡检', 'Renewal follow-up watch'),
-            purpose: label('按触发条件核对本人负责客户的到期租赁订单并准备跟进建议，待办创建须本人审批。', 'Review upcoming linked rental orders for my customers and prepare renewal drafts for approval.'),
+            title: label(...configuration.title),
+            purpose: label(...configuration.purpose),
             triggerKind: 'schedule',
-            scheduleId: 'weekday-09-00',
-            eventCoreId: coreId === 'rental' ? 'rental' : 'crm',
-            eventType: 'rental.order.expiring',
-            eventVersion: 1,
             periodWindow: 'daily',
             perWakeupCalls: 2,
             periodCalls: 20,
@@ -654,7 +736,7 @@ function CreateMandateDrawer({
               disabled={busy}
               options={[
                 { value: 'schedule', label: label('定时计划', 'Schedule') },
-                { value: 'domain_event', label: label('业务事件', 'Domain event') },
+                ...(configuration.eventCoreIds.length ? [{ value: 'domain_event' as const, label: label('业务事件', 'Domain event') }] : []),
               ]}
             />
           </Form.Item>
@@ -665,7 +747,7 @@ function CreateMandateDrawer({
           ) : (
             <>
               <Form.Item name="eventCoreId" label={label('事件来源 Core', 'Event core')} rules={[{ required: true }]}>
-                <Select<'crm' | 'rental'> disabled={busy} options={[{ value: 'crm', label: 'crm' }, { value: 'rental', label: 'rental' }]} />
+                <Select<string> disabled={busy} options={configuration.eventCoreIds.map(value => ({ value, label: value }))} />
               </Form.Item>
               <Form.Item name="eventType" label={label('事件类型', 'Event type')} rules={[{ required: true, pattern: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/ }]}>
                 <Input maxLength={128} disabled={busy} />

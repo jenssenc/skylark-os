@@ -1,5 +1,7 @@
 # 销售 CRM Core
 
+已接入选装 AI 服务的组合宿主可按[持续委托合同](src/agent-goal-http.ts)核对本人创建委托的原结果。[后台来源](admin/renewal-mandates.ts)只提供跟进草稿范围与事件来源选项。计划和事件须来自实际配置。创建回执只证明完成登记，触发投递、审批、创建待办和客户续租各有自己的依据。旧宿主缺核对接口时保留原编号，待同版装配后继续核对。
+
 当前组合的[协作读口](src/collaboration.ts)和[自动化读口](src/automation.ts)沿[原事务事实端口](src/platform-data-port.ts)读取同租户原事件。三个既有桥接键分别保留带收据的信封、单独信封、单独收据这三种返回类型。升级时须配套使用提供 `readAutomationEventReceipt` 与 `lockServiceOwnerFacts` 的公共服务及 CRM 宿主。旧桥接键和迁移不变。
 
 当前 PG17 候选以固定收口 ef1ca69935c900fb6fda6a5ebfb4231b47623a5e（Core/API `0.16.0`、数据 `0.15.0`）为业务来源，并三方保留底座 `f44b26d6754d1096882dde7209b57cf302bfe49d` 的多 Core 选择器、协作宿主和续租读口。后续未收口检查点未纳入。Agent 仍只到原研究 Run 准备；步骤执行、模型和真实外发保持原未完边界。

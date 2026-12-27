@@ -1,5 +1,7 @@
 # CRM AI 参加者
 
+[持续委托](src/renewal-mandates.ts)的创建和原结果核对共用服务端推导的委托编号。GET `agent/mandates/creation/:operationId` 重新核实当前成员、租户、跟进模板及原收据读权，只读取已有创建修订。已暂停或撤销的委托也可能有历史创建回执。未观察到对应操作时保持待核，不创建新委托或唤醒任务。该查询需配套的 CRM Core 路由及选装组合宿主。
+
 本包是同宿主公共 AI 与 CRM 的选装连接。普通 CRM Core 不依赖 AI。本包不认证成员、不启动 worker、不开事务、不调用模型，业务写入仅由原客户待办服务执行。
 
 入口 [renewal-task](src/renewal-task.ts) → 公共 [批准消费](../ai-native-server/src/approval-persistence.ts) → CRM [同事务参加者](../crm-core/src/renewal-task.ts) → 原 [待办服务](../crm-core/src/customer-task-service.ts) 与 [PostgreSQL 仓储](../crm-core/src/customer-task-postgres.ts)。公开出口为 `@rental-os/crm-ai-adapters`，读取 CRM 合同走其正式 `/contracts`、参加者走 `/collaboration`。
