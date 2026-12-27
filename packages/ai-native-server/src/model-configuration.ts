@@ -28,7 +28,17 @@ export { AiModelConfigurationResultUnknownError, AiModelConfigurationRevisionCon
 export { TenantModelConnectionResolver, createPublicTenantModelConnection } from './configuration/tenant-model-connection';
 export { PrismaTenantModelProfileRepository } from './configuration/tenant-model-profile.repository';
 export type { PlatformConnectionAuthority } from './configuration/platform-model-connection';
-export { PrismaPlatformModelConnection } from './configuration/platform-model-connection';
+export { PrismaPlatformModelConnection, platformModelCredentialReference } from './configuration/platform-model-connection';
+/** Host-side persistence ports. The authorized caller provides the original transaction and owner. */
+export { PrismaTenantModelConfigRepository, checkedTenantModelRecord, readStoredTenantModelConfiguration,
+  readLegacyModelConfiguration, type LegacyModelConfigurationBasis, type LegacyModelConfigurationSource }
+  from './runtime/tenant-model-config.repository';
+export { PrismaProviderProfileRepository, parseAiProviderProfileRecord }
+  from './runtime/provider-profile.repository';
+export { modelConfigurationOperationKey, validModelConfigurationOperation, readModelConfigurationOperation,
+  appendModelConfigurationOperation, type ModelConfigurationOperationWrite, type ModelConfigurationOperationOwner,
+  type ModelConfigurationOperationDb }
+  from './runtime/model-configuration-operation';
 
 type ScopeDatabase = Pick<PrismaClient, '$transaction' | 'aiScope'>;
 

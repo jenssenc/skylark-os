@@ -55,6 +55,11 @@ export interface PlatformConnectionAuthority {
   invoke(context: GatewayContext): Promise<void>;
 }
 
+/** A revision reference for comparing stored profiles. Resolving credentials still needs authority. */
+export function platformModelCredentialReference(profileId: string, revision: number) {
+  return `platform-model:${createHash('sha256').update(profileId).digest('hex')}:${revision}`;
+}
+
 /** Persistent platform resolver for the existing RoutedModelTransport. No
  * tenant fallback, new provider dispatcher or automatic module activation.
  */
@@ -69,7 +74,7 @@ export class PrismaPlatformModelConnection implements GatewayConnectionResolver 
   }
 
   private reference(profileId: string, nextRevision: number) {
-    return `platform-model:${createHash('sha256').update(profileId).digest('hex')}:${nextRevision}`;
+    return platformModelCredentialReference(profileId, nextRevision);
   }
   private decrypt(row: Connection, profile: Pick<AiProviderProfileRecord, 'id' | 'scopeId' | 'protocol' | 'model' | 'configRevision'>) {
     try {

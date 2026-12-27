@@ -16,6 +16,13 @@ export { ChatCompletionsStream, chatCompletionsUsage, chatCompletionsUsageSchema
 export { encodeNativeToolResultBody, nativeMessagesCountBody, nativeToolResultInputHash }
   from './runtime/native-tool-result.encoding';
 export { EmbeddingProbeAdapter } from './runtime/embedding-probe.adapter';
+export { AnthropicMessagesProtocolAdapter, ResponsesProtocolAdapter } from './runtime/native-messages.protocol';
+/** Pure counting codecs only. Admission, dispatch and original consumption stay with the selected host. */
+export { prepareCountTokensMaterial, prepareNativeCountTokensMaterial,
+  countTokensSupport, countTokensMaterialHash, responsesGenerationInputHash, messagesGenerationInputHash,
+  anthropicCountTokensRequest, responsesCountTokensRequest, parseCountTokensResponse,
+  type CountTokensProtocol, type CountTokensSupport, type CountTokensRequest, type CountTokensMaterial }
+  from './runtime/input-counting/count-tokens.protocol';
 export type PublicModelAdapter = ModelAdapter<never> & { readonly evidenceMode: 'live' | 'mock' };
 export type PublicModelAdapterOptions = StructuredProtocolOptions & ModelProtocolMedia & { embeddingProbe?: boolean };
 

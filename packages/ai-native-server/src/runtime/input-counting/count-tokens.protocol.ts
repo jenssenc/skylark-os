@@ -59,11 +59,13 @@ export interface CountTokensMaterial {
  * declared features; media parts and unregistered structured-output schemas
  * are rejected here, before any admission or egress. */
 export function prepareCountTokensMaterial(input: Readonly<ModelProtocolRequest>, policy: ModelProtocolPolicy<unknown>,
-  protocol: CountTokensProtocol = 'anthropic_messages'): CountTokensMaterial {
+  protocol: CountTokensProtocol = 'anthropic_messages', allowStreaming = true): CountTokensMaterial {
   const parsed = modelProtocolRequestSchema.safeParse(structuredClone(input));
   if (!parsed.success) throw new ModelGatewayError('INVALID_REQUEST');
   const request = parsed.data;
   const features = request.features ?? [];
+  // A host can require an invocation-only receipt even when its transport can stream.
+  if (!allowStreaming && features.includes('streaming')) throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
   if (protocol === 'openai_responses') {
     if (features.some(feature => feature !== 'streaming') || request.structuredSchemaHash !== undefined || request.messages.some(m => typeof m.content !== 'string'))
       throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
@@ -107,13 +109,13 @@ export function prepareCountTokensMaterial(input: Readonly<ModelProtocolRequest>
  * generation. Only the original resolver supplies value; no caller native IDs,
  * task authorization, dispatch or additional request is created by this codec. */
 export function prepareNativeCountTokensMaterial(input: Readonly<ModelProtocolRequest>, policy: ModelProtocolPolicy<unknown>,
-  value: ResolvedNativeToolResult): CountTokensMaterial {
+  value: ResolvedNativeToolResult, allowStreaming = true): CountTokensMaterial {
   if (!policy.nativeToolResults) throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
   const parsed = resolvedNativeToolResultSchema.safeParse(structuredClone(value));
   if (!parsed.success) throw new ModelGatewayError('INVALID_REQUEST');
   const selected = policy.selected(input.features ?? []);
   selected.parse('', [parsed.data.call]);
-  const original = prepareCountTokensMaterial(input, selected);
+  const original = prepareCountTokensMaterial(input, selected, 'anthropic_messages', allowStreaming);
   const body = encodeNativeToolResultBody('anthropic_messages', input,
     JSON.stringify({ ...JSON.parse(original.body), stream: false }), parsed.data);
   return { pathname: original.pathname, body: nativeMessagesCountBody(body) };
