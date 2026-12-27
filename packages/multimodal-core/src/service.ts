@@ -125,6 +125,7 @@ import { ExceptionsReceiptSchema, type ExceptionPermission } from "./exceptions/
 import type { ExceptionsRepository, StoredExceptionsReceipt } from "./exceptions/ports";
 import { createExceptionsServices, type ExceptionsModuleServices } from "./subdomains/services";
 import { createOriginReturnCargoParticipant } from "./exceptions/origin-return-source";
+import { canFinishAfterLossIn } from "./exceptions/loss-completion";
 import { createOriginReturnReleaseParticipant } from "./exceptions/origin-return-release";
 import { createTransportContractChangesSource } from "./exceptions/change-contract-execution";
 import { createReverseTransportPlanSource } from "./exceptions/reverse-plan-sources";
@@ -845,6 +846,8 @@ export class MultimodalService {
         CommunicationEvent.parse({ ...event, requesterUserId: null })) } }, clock);
     this.projectBatches = createProjectBatchesServices({ transportPlans: this.transportPlans }).projectBatches;
     this.waybills = new MultimodalWaybillsService(execution, {
+      canFinishAfterLossIn: (context, order, bill) => canFinishAfterLossIn(this.exceptions.cargo,
+        { ...context, store: context.store as MultimodalRepository, access: context.access as MultimodalAccess }, order, bill),
       railwayRequests: { customer: this.orders.workflow, events: { appendIn: async (context, event) => {
         const current = { store: context.store as MultimodalRepository, access: context.access as MultimodalAccess };
         const original = await bookingCommunicationEventIn(current.store, railwayStageCommunicationEvent(event));

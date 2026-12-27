@@ -190,11 +190,12 @@ export async function waybillResultRelationsIn<Native extends CarrierSourceNativ
     }
   }
   if (tripId) {
-    const terminalHistory = originalBills.size === 0;
+    const terminalHistory = receipt.action === "finish_trip" || receipt.action === "cancel_trip";
+    if (!terminalHistory && !originalBills.size) return undefined;
     if ([...originalBills.values()].some(bill => bill.tripId !== tripId)) return undefined;
     if (terminalHistory) {
-      // 原结束/取消不改运单，收据只列趟次及释放容量；范围须由该准确终态和完整历史成员证明。
-      if (!["finish_trip", "cancel_trip"].includes(receipt.action)) return undefined;
+      // 损失清空的运单可随结束同次结转，仍须核对整趟历史，不能只看收据中的少数成员。
+      if ([...originalBills.values()].some(bill => receipt.action !== "finish_trip" || bill.state !== "completed")) return undefined;
       const refs = receipt.records.filter(reference => reference.kind === "trip" && reference.id === tripId);
       if (refs.length !== 1 || record.kind === "capacity" && (record.value.state !== "released" || record.value.releasedAt === null)) return undefined;
       const raw = record.kind === "trip" ? record.value : await source.waybills.version("trip", tripId, refs[0].revision);
@@ -222,7 +223,7 @@ export async function waybillResultRelationsIn<Native extends CarrierSourceNativ
       const bill = originalBills.get(row.id) ?? await waybillSnapshotIn(source, "waybill", row);
       if (!bill) return undefined;
       if (terminalHistory) {
-        if (Date.parse(bill.updatedAt) >= Date.parse(at)) return undefined;
+        if (!originalBills.has(row.id) && Date.parse(bill.updatedAt) >= Date.parse(at)) return undefined;
         if (bill.tripId !== tripId) continue;
         if (!["completed", "cancelled", "deleted"].includes(bill.state)) return undefined;
       }

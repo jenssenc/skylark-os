@@ -3,6 +3,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { ExecutionRequest } from "../service";
 import type { PlansAccess, PlansStore } from "../transport-plans/ports";
 import type { OrdersDependencies } from "../orders/ports";
+import type { Order } from "../orders/contracts";
 import type { ResourceSafetyRepository } from "../resource-safety/ports";
 import type { CapacityReservation, CarrierDocument, Trip, Waybill, WaybillPermission, WaybillReceipt, WaybillRecord, WaybillRecordKind, WaybillRecordOf, WaybillsQuery } from "./contracts";
 import type { Booking, BookingQuery } from "./booking-contracts";
@@ -42,6 +43,8 @@ export interface WaybillsEvent { tenantId: string; enterpriseId: string; actorEn
   operationId: string; type: "waybill_assigned" | "waybill_loaded" | "waybill_departed" | "waybill_arrived" | "waybill_cancelled";
   record: { kind: "waybill"; id: string; revision: number; state: string }; evidence: string; occurredAt: string }
 export interface WaybillsDependencies extends Pick<OrdersDependencies, "payments" | "trunkFormation"> {
+  /** 只向已核权的承运方返回本单是否有已核销的损失，异常材料留在原合同。 */
+  canFinishAfterLossIn?(context: WaybillsContext, order: Order, bill: Waybill): Promise<boolean>;
   railwayRequests?: RailwayRequestsDependencies;
   projects?: Pick<MultimodalProjectPlansService, "execution" | "workflow">;
   reverseTransport?: Pick<MultimodalTransportPlansService, "reverseExecution">;

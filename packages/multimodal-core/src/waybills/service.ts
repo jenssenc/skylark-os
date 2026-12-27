@@ -57,13 +57,21 @@ export class MultimodalWaybillsService {
   page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const query = WaybillsQuery.parse(input);
     if (query.summary && query.kind !== "waybill") planConflict("仅运单可查询调度摘要");
+    if (query.summary === "finish" && !query.tripId) planConflict("结束核对须指定原趟次");
     if (query.from && query.until && Date.parse(query.from) >= Date.parse(query.until)) planConflict("查询时间范围无效");
     return this.read(principal, enterpriseId, async context => {
       const page = await context.store.waybills.page(enterpriseId, query);
-      const dispatch = [];
+      const dispatch = [], finishAfterLoss = [];
       for (const record of page.rows) {
         const basis = await this.readBasis(context, enterpriseId, record);
         if (!query.summary || !basis || record.kind !== "waybill") continue;
+        if (query.summary === "finish") {
+          const bill = record.value;
+          if (bill.tripId !== query.tripId || bill.operatorEnterpriseId !== enterpriseId) waybillDenied("仅原承运方可核对本趟结束条件");
+          if (bill.state === "arrived" && await this.workflow.dependencies.canFinishAfterLossIn?.(context, basis.order, bill))
+            finishAfterLoss.push({ id: bill.id, revision: bill.revision });
+          continue;
+        }
         // 只摘取本次核权所用的原段与执行方，不能把卖方当作受托承运企业。
         const bill = record.value, { order, commission, segment } = basis;
         if (order.id !== bill.orderId || order.tenantId !== bill.tenantId || segment.id !== bill.segmentId || segment.mode !== bill.mode)
@@ -75,7 +83,8 @@ export class MultimodalWaybillsService {
         dispatch.push(DispatchSummary.parse({ waybillId: bill.id, revision: bill.revision, segmentId: segment.id,
           segmentTitle: segment.title, contractMode: order.projectScope?.mode, operatorName, arrivalRoute: arrivalRoute(basis, bill) }));
       }
-      return { ...page, rows: page.rows.map(publicExecutionRecord), ...(query.summary ? { dispatch } : {}) };
+      return { ...page, rows: page.rows.map(publicExecutionRecord), ...(query.summary === "dispatch" && { dispatch }),
+        ...(query.summary === "finish" && { finishAfterLoss }) };
     });
   }
   get(principal: CorePrincipal, enterpriseId: string, kind: WaybillRecordKind, id: string, arrival = false) {

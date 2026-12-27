@@ -340,15 +340,24 @@ function WaybillDetail() {
     capacityBasis.current = nextCapacityBasis;
   }, [selectedCapacity, nextCapacityBasis, chooseWagons, selectedWagons, scheduleId, form]);
   // 只在准备结束趟次时核对原运单。局部页可以证明有未完成项，最终放行仍由服务端逐单核实。
-  const finishCheck = useQuery({ queryKey: [...queryKey, "finish-trip-waybills", enterpriseId, recordId, value?.revision],
+  const finishKey = [...queryKey, "finish-trip-waybills", enterpriseId, recordId, value?.revision];
+  const finishCheck = useQuery({ queryKey: finishKey,
     enabled: action === "finish" && record?.kind === "trip" && record.value.state === "arrived" && !operation.receipt,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const page = WaybillsPage.parse(await request(`/enterprises/${enterpriseId}/transport-execution`,
-        { params: { kind: "waybill", tripId: recordId, offset: 0, limit: 100 }, signal }));
-      if (page.rows.length !== Math.min(100, page.total) || page.rows.some(row => row.kind !== "waybill" || row.value.tripId !== recordId))
+        { params: { kind: "waybill", tripId: recordId, summary: "finish", offset: 0, limit: 100 }, signal }));
+      if (page.rows.length !== Math.min(100, page.total) || page.rows.some(row => row.kind !== "waybill" || row.value.tripId !== recordId
+        || row.value.operatorEnterpriseId !== enterpriseId))
         throw new Error("趟次关联运单不一致，请刷新后核对");
-      return { more: page.total > page.rows.length, pending: page.rows.flatMap(row => row.kind === "waybill"
-        && !["completed", "cancelled", "deleted"].includes(row.value.state) ? [row.value] : []) };
+      const pending: Waybill[] = [], cleared: string[] = [];
+      for (const row of page.rows) {
+        if (row.kind !== "waybill" || ["completed", "cancelled", "deleted"].includes(row.value.state)) continue;
+        const bill = row.value;
+        if (bill.state === "arrived" && page.finishAfterLoss?.some(ref => ref.id === bill.id && ref.revision === bill.revision))
+          cleared.push(bill.number);
+        else pending.push(bill);
+      }
+      return { more: page.total > page.rows.length, pending, cleared };
     } });
   const finishBlocked = action === "finish" && (!finishCheck.data || finishCheck.isFetching || Boolean(finishCheck.error) || finishCheck.data.pending.length > 0);
   const available: Record<string, string> = {};
@@ -377,6 +386,11 @@ function WaybillDetail() {
       throw new Error("原办理版本已变化或正在读取，请核对当前资料后重新选择动作");
     const action = selection.action, values = form.getFieldsValue(true),
       base = { operationId: crypto.randomUUID(), expectedRevision: selection.revision, evidence: values.evidence };
+    if (action === "finish") {
+      const checked = client.getQueryState(finishKey);
+      if (finishBlocked || checked?.status !== "success" || checked.fetchStatus !== "idle" || checked.data !== finishCheck.data)
+        throw new Error("请重新核对本趟运单及保管余量");
+    }
     const path = `/enterprises/${enterpriseId}/${kind === "waybill" ? "waybills" : "trips"}/${recordId}/${action}`;
     if (action === "assign") {
       const latestCargo = client.getQueryState<CargoOptions>(cargoKey);
@@ -580,8 +594,11 @@ function WaybillDetail() {
         {action === "finish" && <QueryState loading={finishCheck.isPending} error={finishCheck.error} onRetry={() => finishCheck.refetch({ throwOnError: true })}>
           {!finishCheck.error && finishCheck.data && (finishCheck.data.pending.length
             ? <Alert type="warning" title="本趟还有未结束运单" description={finishCheck.data.pending.slice(0, 5)
-              .map(bill => bill.number + " · " + waybillStates[bill.state]).join("、") + "。请先完成卸货交接或核对取消结果。"} />
+              .map(bill => bill.number + " · " + waybillStates[bill.state]).join("、") + "。请先核对卸货交接、损失处置或取消结果。"} />
             : <Alert type="info" title={finishCheck.data.more ? "仅核对前 100 份运单，提交时将核对全部运单" : "结束趟次将释放本趟占用的资源"} />)}
+          {!finishCheck.error && Boolean(finishCheck.data?.cleared.length) && <Alert type="info" title="损失处置后保管量已清零"
+            description={finishCheck.data?.cleared.join("、") + " 将随本趟结束。损失量单独记账，合同履约仍按原单核对。"} />}
+          <Button disabled={disabled || finishCheck.isFetching} onClick={() => finishCheck.refetch()}>重新核对本趟运单</Button>
         </QueryState>}
         {action && <>{noteField(["evidence"], "办理依据", disabled || finishBlocked)}
           {["load", "unload", "depart", "arrive"].includes(action) && <><OccurrenceFields disabled={disabled} />{dateField(["occurrence", "occurredAt"], "实际发生时间", disabled)}</>}

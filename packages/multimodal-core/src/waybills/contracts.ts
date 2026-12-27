@@ -100,7 +100,7 @@ export type WaybillRecord = z.infer<typeof WaybillRecordSchema>;
 export interface WaybillRecordMap { trip: Trip; waybill: Waybill; capacity: CapacityReservation; document: CarrierDocument; booking: Booking }
 export type WaybillRecordOf<Kind extends WaybillRecordKind> = WaybillRecordMap[Kind];
 export const WaybillsQuery = z.object({ kind: WaybillRecordKind, orderId: Id.optional(), tripId: Id.optional(), commissionId: Id.optional(), mode: TransportMode.optional(),
-  summary: z.literal("dispatch").optional(),
+  summary: z.enum(["dispatch", "finish"]).optional(),
   bookingType: z.enum(["schedule", "railway_bulk"]).optional(),
   state: z.string().regex(/^[a-z_]+$/).max(32).optional(), search: z.string().trim().max(160).optional(), from: At.optional(), until: At.optional(),
   offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
@@ -109,6 +109,7 @@ export type WaybillsQuery = z.infer<typeof WaybillsQuery>;
 export const DispatchSummary = z.object({ waybillId: Id, revision: TransportRevision, segmentId: Id, segmentTitle: PlanSegment.shape.title,
   contractMode: ProjectMode.optional(), operatorName: title.optional(), arrivalRoute: ArrivalRoute.optional() }).strict();
 export const WaybillsPage = z.object({ rows: z.array(WaybillRecordSchema), total: z.number().int().min(0),
+  finishAfterLoss: z.array(z.object({ id: Id, revision: TransportRevision }).strict()).max(100).optional(),
   dispatch: z.array(DispatchSummary).max(100).optional() }).strict();
 export const WaybillTaskSchema = z.object({ tenantId: PlatformId, enterpriseId: Id, ownerEnterpriseId: Id, orderId: Id, orderNumber: title,
   orderRevision: TransportRevision.optional(), planVersion: TransportRevision.optional(),
