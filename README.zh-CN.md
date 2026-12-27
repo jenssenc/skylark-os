@@ -109,7 +109,9 @@ npm run dev:migration-status   # 仅在核实备份且明确授权推进数据�
 npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.0.1:3000
 ```
 
-前端页面经 Vite HMR 热更新；契约、后端源码或迁移变更经编译与包边界校验后自动重启。从 GitHub（`zelo-core` 标签）安装的第三方 Core 按 `<Core ID>-<版本>-<SHA256>` 隔离落盘并通过部署锁装配，不覆盖 `packages/` 源码。完整环境变量与宿主说明见 [apps/platform-api](apps/platform-api/README.md)。
+前端页面经 Vite HMR 热更新。契约、后端源码或迁移变更经编译与包边界校验后自动重启。从 GitHub（`zelo-core` 标签）安装的第三方 Core 按 `<Core ID>-<版本>-<SHA256>` 隔离落盘并通过部署锁装配，不覆盖 `packages/` 源码。完整环境变量与宿主说明见 [apps/platform-api](apps/platform-api/README.md)。
+
+[同仓准备器](scripts/dev-workspace.cjs)在普通开发收据中记录各组编译输入和产物摘要。首次准备或旧收据无摘要时全量编译。后续启动和监听重建会复核源码、配置与依赖锁、Node 与 TypeScript、所选 Prisma Client 以及实际产物。某组失配时重编该组及下游。例如只改 CRM 服务端源码时，会重编 CRM 和组合 API，仍核全部选中包、迁移和部署锁。日志分别报告编译与打包时间。固定发行和选装 AI 候选仍按各自流程独立构建。
 
 完成同仓 `npm run dev:prepare` 后，`npm run test:payment-provider-currency`、`npm run test:tenant-integration-default`、`npm run test:integration-connectivity` 和 `npm run test:saas-subscription` 分别核对收单币种、原商户与文件依赖、离线探针和订阅。
 

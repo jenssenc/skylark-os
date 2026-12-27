@@ -113,6 +113,8 @@ npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.
 
 Frontend TSX/CSS hot-reloads via Vite; contract or backend edits rebuild and verify package boundaries before restarting. Third-party Cores installed from GitHub (`zelo-core` topic) are unpacked immutably under `<install-root>/<coreId>-<version>-<sha256>` and wired via deployment locks without touching `packages/`. See [apps/platform-api](apps/platform-api/README.md) and [README.zh-CN.md](README.zh-CN.md#同仓开发-rental-与-crm) for host configuration details.
 
+The [workspace builder](scripts/dev-workspace.cjs) records compiler inputs and output digests in the local development receipt. A first run or an older receipt without these digests requires a full build. On restart or a watched change, it checks sources, configuration, dependency locks, Node, TypeScript, generated Prisma clients and actual outputs. A CRM-only source edit rebuilds CRM and the combined API. Every run still checks the complete packages, migrations and deployment lock. The log separates compilation and packaging time. Fixed releases and opt-in AI candidates use their own builders.
+
 ### macOS Launcher
 
 Run [start-dev.sh](start-dev.sh) from the project directory, or double-click [start-dev.command](start-dev.command) in Finder:

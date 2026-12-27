@@ -6,6 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const os = require('node:os');
 const { createRequire } = require('node:module');
 const { isDeepStrictEqual } = require('node:util');
 const { spawn, execFileSync } = require('node:child_process');
@@ -144,31 +145,35 @@ function sourceCoreSelection() {
     if ([...sourceTools].some(([file, bytes]) => !unchanged(file, bytes)))
       throw Error('源码准备工具已变化，须重新启动原开发入口以加载同一版生产者');
   };
-  return { coreOrder, has: id => coreOrder.includes(id), requireConfigurationUnchanged, requireUnchanged() {
+  return { coreOrder, has: id => coreOrder.includes(id), previousCompilation: previous && JSON.parse(previous.receiptBytes).compilation,
+    requireConfigurationUnchanged, requireUnchanged() {
     requireConfigurationUnchanged();
     if (!unchanged(lockFile, previous?.previousBytes) || !unchanged(receiptFile, previous?.receiptBytes))
       throw Error('准备期间根工作区、npm 锁或原开发记录变化，停止发布混合材料');
   } };
 }
-function buildStages(publicAi, selection) {
-  const rentalMode = publicAi ? 'rental-ai' : 'rental';
-  return [
-    ['packages/platform-contracts'], ['packages/core-contracts'], ['packages/core-host'],
-    ['packages/platform-server', 'tsconfig.json', 'platform'], ['packages/platform-core-host', 'tsconfig.json', 'platform'],
-    ['apps/platform-api', 'tsconfig.json', 'platform'],
-    ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared'],
-    ['packages/shared', 'tsconfig.agent-desktop.json'], ['packages/rental-legacy-ai-data'],
-    ['packages/rental-core', 'tsconfig.json', rentalMode], ['packages/rental-core', 'tsconfig.native-clients.json'],
-    ['apps/rental-api', 'tsconfig.json', rentalMode],
-    ...(publicAi || selection.has('crm') ? [['packages/ai-native-data'], ['packages/ai-native-server', 'tsconfig.json', 'rental-ai']] : []),
-    ...(selection.has('crm') ? [['packages/crm-core', 'tsconfig.json', 'rental-ai']] : []),
-    ...(selection.has('multimodal') ? [['packages/platform-client-contracts'], ['packages/multimodal-core']] : []),
-    ...(publicAi ? [
-      ...(selection.has('crm') ? [['packages/crm-ai-adapters', 'tsconfig.json', rentalMode]] : []),
-      ['packages/rental-ai-adapters', 'tsconfig.json', rentalMode], ['packages/rental-legacy-ai-server', 'tsconfig.json', rentalMode],
-      ['apps/rental-api', 'tsconfig.ai.json', rentalMode], ['apps/crm-api', 'tsconfig.rental-collaboration-ai.json', rentalMode],
-    ] : [['apps/crm-api', 'tsconfig.rental-collaboration.json', rentalMode]]),
-  ];
+/** 仅普通源码组合。固定候选和选装 AI 仍走各自的完整构建器。Rental 合同与 shared 互为前置，保持组内顺序。 */
+function buildGroups(selection) {
+  return {
+    platform: [
+      ['packages/platform-contracts'], ['packages/core-contracts'], ['packages/core-host'],
+      ['packages/platform-server', 'tsconfig.json', 'platform'], ['packages/platform-core-host', 'tsconfig.json', 'platform'],
+    ],
+    rental: [
+      ['apps/platform-api', 'tsconfig.json', 'platform'],
+      ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared'],
+      ['packages/shared', 'tsconfig.agent-desktop.json'], ['packages/rental-legacy-ai-data'],
+      ['packages/rental-core', 'tsconfig.json', 'rental'], ['packages/rental-core', 'tsconfig.native-clients.json'],
+      ['apps/rental-api', 'tsconfig.json', 'rental'],
+    ],
+    adapters: [
+      ...(selection.has('crm') ? [['packages/ai-native-data'], ['packages/ai-native-server', 'tsconfig.json', 'rental-ai']] : []),
+      ...(selection.has('multimodal') ? [['packages/platform-client-contracts']] : []),
+    ],
+    crm: selection.has('crm') ? [['packages/crm-core', 'tsconfig.json', 'rental-ai']] : [],
+    multimodal: selection.has('multimodal') ? [['packages/multimodal-core']] : [],
+    host: [['apps/crm-api', 'tsconfig.rental-collaboration.json', 'rental']],
+  };
 }
 
 const sourcePreparationFiles = [
@@ -180,21 +185,23 @@ const sourcePreparationFiles = [
 
 /** 准备、打包与监听核同一批编译输入和生产工具；派生的 dist/Client/锁不进入摘要。 */
 function sourceBuildInputs(selection) {
-  const inputs = [...new Set(buildStages(false, selection).map(([directory]) => directory))].flatMap(directory => [
+  const groups = buildGroups(selection);
+  const inputs = [...new Set(Object.values(groups).flat().map(([directory]) => directory))].flatMap(directory => [
     path.join(directory, 'src'), path.join(directory, 'package.json'),
     ...fs.readdirSync(path.join(root, directory)).filter(name => /^tsconfig.*\.json$/.test(name)).map(name => path.join(directory, name))]);
   inputs.push('package.json', 'package-lock.json', 'tsconfig.base.json', 'apps/crm-admin/package.json', ...sourcePreparationFiles,
     'packages/rental-core/clients', 'packages/rental-core/prisma', 'apps/platform-api/prisma',
     ...(selection.has('crm') ? ['packages/crm-core/migrations'] : []),
     ...(selection.has('multimodal') ? ['packages/multimodal-core/migrations'] : []));
-  const signature = () => hash(inputs.map(input => {
+  const snapshot = () => new Map(inputs.map(input => {
     const source = path.join(root, input);
-    if (!fs.existsSync(source)) return input + '\0missing';
+    if (!fs.existsSync(source)) return [input, 'missing'];
     const files = fs.statSync(source).isDirectory() ? walk(source) : new Map([['', fs.readFileSync(source)]]);
-    return input + '\0' + hash([...files].sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, bytes]) => name + '\0' + hash(bytes)).join('\n'));
-  }).join('\n'));
-  return { inputs, signature };
+    return [input, hash([...files].sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, bytes]) => name + '\0' + hash(bytes)).join('\n'))];
+  }));
+  const signature = (values = snapshot()) => hash(JSON.stringify([...values]));
+  return { inputs, signature, snapshot, groups };
 }
 
 /** 收据记录当次全部工作区源码；后台、说明和包资产也须在打包期间保持同一快照。 */
@@ -260,39 +267,132 @@ function compileCollaboration(args) {
   if (failed) throw Error('所选 Core 的协作宿主编译失败');
 }
 
+// 摘要只用于本树开发编译。对照真实字节，不能把已有 dist、时间戳或上次锁当作编译成功。
+function compilationInputs(selection, groups, sources) {
+  const common = [...sources].filter(([file]) => !file.endsWith(path.sep + 'src'));
+  const compiler = ordinary(require.resolve('typescript'));
+  const installed = path.join(root, 'node_modules/.package-lock.json');
+  const clients = ['apps/platform-api/generated/client', 'apps/rental-api/generated/client',
+    ...(selection.has('crm') ? ['apps/rental-api/generated/client-ai'] : [])];
+  const environment = hash(JSON.stringify([root, process.version, process.platform, process.arch, selection.coreOrder,
+    common, hash(fs.readFileSync(compiler)), fs.existsSync(installed) && hash(fs.readFileSync(installed)),
+    clients.map(directory => directoryDigest(directory))]));
+  return Object.fromEntries(Object.entries(groups).map(([name, stages]) => [name, hash(JSON.stringify([
+    environment, stages.map(([directory]) => sources.get(path.join(directory, 'src'))),
+  ]))]));
+}
+
+function directoryDigest(directory) {
+  const target = path.join(root, directory);
+  if (!fs.existsSync(target)) return null;
+  if (path.relative(target, ordinary(target))) throw Error('编译目录不能经过链接：' + directory);
+  // 两份接口资料由打包工厂重新生成，仍由原包逐字节核对。
+  const files = walk(target, name => directory !== 'packages/rental-core/dist'
+    || !['http-openapi.json', 'http-openapi-portable.json'].includes(name));
+  if (!files.size) return null;
+  return hash(JSON.stringify([...files].map(([name, bytes]) => [name, hash(bytes)]).sort(([a], [b]) => a.localeCompare(b))));
+}
+
+function groupOutput(stages) {
+  const outputs = new Set(stages.map(([directory, config]) => {
+    const name = config === 'tsconfig.agent-desktop.json' ? 'dist-agent-desktop'
+      : config === 'tsconfig.native-clients.json' ? 'dist-clients'
+      : config === 'tsconfig.rental-collaboration.json' ? 'dist-collaboration' : 'dist';
+    return directory + '/' + name;
+  }));
+  const digests = [...outputs].map(directoryDigest);
+  return digests.includes(null) ? null : hash(JSON.stringify(digests));
+}
+
+function compilationProof(groups, inputs) {
+  return Object.fromEntries(Object.entries(groups).map(([name, stages]) => {
+    const output = groupOutput(stages);
+    if (!output) throw Error('同仓编译缺少产物：' + name);
+    return [name, { input: inputs[name], output }];
+  }));
+}
+
 async function build() {
+  const started = Date.now();
   const selection = sourceCoreSelection();
   dependencies();
-  const { signature } = sourceBuildInputs(selection), buildInputSha256 = signature();
+  const { signature, snapshot, groups } = sourceBuildInputs(selection), sources = snapshot(), buildInputSha256 = signature(sources);
   const publicClient = await ensureClient('platform');
   const rentalClient = await ensureClient('rental');
   const rentalAiClient = selection.has('crm')
     ? await ensureClient('rental-ai-public', { schemaPath: 'prisma-development-schema/ai/schema.prisma', clientDir: 'generated/client-ai' })
     : undefined;
-  for (const [directory, config = 'tsconfig.json', mode] of buildStages(false, selection)) {
+  const inputs = compilationInputs(selection, groups, sources);
+  const proof = {};
+  async function compile([directory, config = 'tsconfig.json', mode]) {
     console.log('[源码构建] ' + directory + '/' + config);
     const project = path.join(directory, config);
     if (mode) {
       const client = mode === 'platform' ? publicClient : mode === 'rental-ai' ? rentalAiClient : rentalClient;
       const compiler = directory === 'apps/crm-api' ? ['scripts/dev-workspace.cjs', 'compile-collaboration'] : ['scripts/build-selected-prisma.cjs'];
       await run([...compiler, '--project', project, '--mode', mode, '--client', client], offline);
+    } else if (directory === 'packages/shared' && config === 'tsconfig.json') {
+      // composite 的旧 tsbuildinfo 可能仍在，缺少产物时须重新发射全部文件。
+      await run(['node_modules/typescript/bin/tsc', '--build', project, '--force'], offline);
     } else await run(['node_modules/typescript/bin/tsc', '-p', project], offline);
   }
+  async function group(name, upstreamChanged) {
+    const begin = Date.now();
+    const stages = groups[name], previous = selection.previousCompilation?.[name];
+    const reusable = !upstreamChanged && !process.env.RENTAL_PRISMA_CLIENT && !process.env.RENTAL_PRISMA_LEGACY
+      && previous?.input === inputs[name] && previous.output && previous.output === groupOutput(stages);
+    if (!reusable) for (const stage of stages) await compile(stage);
+    const output = reusable ? previous.output : groupOutput(stages);
+    if (!output) throw Error('同仓编译缺少产物：' + name);
+    proof[name] = { input: inputs[name], output };
+    if (stages.length) console.log('[源码分组] ' + name + (reusable ? ' 已核对并复用 ' : ' 已编译 ') + stages.length + ' 项，' + (Date.now() - begin) + ' ms');
+    return !reusable;
+  }
+  const platformChanged = await group('platform', false);
+  // 两路只共用已完成的公共声明，各写自己的目录。任一路报错也等另一路退出，再交还监听器。
+  const rental = () => group('rental', platformChanged);
+  const peers = async () => {
+    const adaptersChanged = await group('adapters', platformChanged);
+    const crmChanged = await group('crm', adaptersChanged);
+    const multimodalChanged = await group('multimodal', adaptersChanged);
+    return crmChanged || multimodalChanged;
+  };
+  let changed;
+  if (os.availableParallelism() >= 4 && (process.constrainedMemory() || os.totalmem()) >= 8 * 1024 ** 3) {
+    const results = await Promise.allSettled([rental(), peers()]);
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    changed = results.some(result => result.value);
+  } else {
+    const rentalChanged = await rental();
+    changed = await peers() || rentalChanged;
+  }
+  await group('host', changed);
   selection.requireUnchanged();
   if (signature() !== buildInputSha256) throw Error('编译期间源码输入已变化，停止发布开发锁与准备收据。');
   // 每次用新进程读取刚编译的正式工厂，避免 Node 模块缓存保留上一版清单。
-  await run(['scripts/dev-workspace.cjs', 'materialize', '--build-input-sha256', buildInputSha256], offline);
+  const compiled = hash(JSON.stringify(Object.keys(groups).map(name => proof[name])));
+  const built = Date.now();
+  await run(['scripts/dev-workspace.cjs', 'materialize', '--build-input-sha256', buildInputSha256, '--compiled-sha256', compiled], offline);
   if (signature() !== buildInputSha256) throw Error('准备期间源码输入已变化，不能沿该准备结果启动。');
+  console.log('[源码准备] 编译与核对 ' + (built - started) + ' ms，打包与核对 ' + (Date.now() - built) + ' ms');
   return json(receiptFile);
 }
-function preparePackages(expectedBuildInputSha256) {
+function preparePackages(expectedBuildInputSha256, compiledSha256) {
   const selection = sourceCoreSelection();
-  const { signature } = sourceBuildInputs(selection), buildInputSha256 = expectedBuildInputSha256 ?? signature();
+  const { signature, snapshot, groups } = sourceBuildInputs(selection), buildInputSha256 = expectedBuildInputSha256 ?? signature();
   const requireBuildInputs = () => {
     if (!/^[a-f0-9]{64}$/u.test(buildInputSha256) || signature() !== buildInputSha256)
       throw Error('打包输入与当次编译不同，停止发布开发锁与准备收据。');
   };
   requireBuildInputs();
+  const checkCompilation = () => {
+    if (!compiledSha256) return undefined; // 独立物化不能为下一次启动背书。
+    const proof = compilationProof(groups, compilationInputs(selection, groups, snapshot()));
+    if (hash(JSON.stringify(Object.values(proof))) !== compiledSha256)
+      throw Error('源码编译输入、所选 Client 或实际编译产物发生变化，停止发布。');
+    return proof;
+  };
+  const compilation = checkCompilation();
   const sourceSha256 = sourceSnapshotSha256();
   // 此记录明确是工作目录材料：HEAD 只标基础提交，实际可变源码另记摘要，不冒充固定发行。
   const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', windowsHide: true }).trim();
@@ -371,7 +471,7 @@ function preparePackages(expectedBuildInputSha256) {
     if (name.endsWith('/migration.sql') && fs.existsSync(file) && !fs.readFileSync(file).equals(Buffer.from(bytes)))
       throw Error('已准备的迁移原文变化，拒绝覆盖：' + name);
   }
-  const receipt = { format: 'zelo-source-development-1', sourceRoot: root, baseCommit: commit, release: false, sourceSha256,
+  const receipt = { format: 'zelo-source-development-1', sourceRoot: root, baseCommit: commit, release: false, sourceSha256, compilation,
     lock: path.join(target, 'core.deployment.lock.json'), cores: prepared.lock.cores.map(({ manifest: m }) => ({ id: m.id, version: m.version,
       dataVersion: m.data.version, migrations: m.data.migrations.length })),
     platform: versions.platform, generatedAt: new Date().toISOString(),
@@ -393,6 +493,7 @@ function preparePackages(expectedBuildInputSha256) {
   receipt.coreArchives = require('./development-core-archives.cjs').preserveSourceCoreArchives(root, lockBytes,
     selection.coreOrder.map(id => packaged.get(id).packed));
   requireOriginalMaterials();
+  checkCompilation();
   require('./development-workspace-publication.cjs').publishSourcePreparation(root, prepared.files, receipt,
     requireOriginalMaterials, requireCurrentMaterials);
   console.log(JSON.stringify(receipt));
@@ -811,9 +912,12 @@ async function main() {
   // 保留原构建子进程生命周期；tsc 同步编译不能阻塞父启动器处理停止与清理。
   if (command === 'compile-collaboration') { compileCollaboration(args); return; }
   if (command === 'materialize') {
-    const options = namedArguments(args, { '--build-input-sha256': 'buildInputSha256' }, ['buildInputSha256']);
+    const options = namedArguments(args, { '--build-input-sha256': 'buildInputSha256', '--compiled-sha256': 'compiledSha256' },
+      ['buildInputSha256', 'compiledSha256']);
     if (options.buildInputSha256 !== undefined && !/^[a-f0-9]{64}$/u.test(options.buildInputSha256)) throw Error('编译输入摘要须为完整 SHA-256');
-    preparePackages(options.buildInputSha256);
+    if (options.compiledSha256 !== undefined && (!options.buildInputSha256 || !/^[a-f0-9]{64}$/u.test(options.compiledSha256)))
+      throw Error('编译产物摘要须与源码输入摘要配对');
+    preparePackages(options.buildInputSha256, options.compiledSha256);
     return;
   }
   if (command === 'check-platform-baseline') {
