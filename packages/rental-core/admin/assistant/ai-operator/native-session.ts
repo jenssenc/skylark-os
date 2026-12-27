@@ -173,24 +173,57 @@ export class NativeOperatorSession {
       // Reconcile the head before releasing the admission journal. A failed
       // read must leave the original refusal queryable after a reload.
       readRejectedHead: (request: AbortSignal) => this.metadata(locator, AbortSignal.any([signal, request]), true),
+      retireRejectedChat: () => {
+        this.check(signal);
+        if (!locator.pending || !displaySame(this.locate(locator.chatId), locator)) throw Error('AI_ORIGINAL_LOCATOR_CHANGED');
+        this.save({ ...locator, pending: false });
+        return () => this.save(locator);
+      },
     };
   }
-  private async acceptModelRejection(chatId: string, locator: Locator, frame: NativeFrame,
-    error: ConversationAdmissionModelRejectedError, signal: AbortSignal): Promise<NativeFrame> {
+  private acceptModelRejection(locator: Locator, frame: NativeFrame,
+    error: ConversationAdmissionModelRejectedError, signal: AbortSignal): NativeFrame {
     this.check(signal);
     const observed = error.head;
     if (!observed || error.observation.conversationId !== locator.conversationId || locator.conversationId !== frame.conversationId)
       throw Error('AI_SCOPE_CHANGED');
-    this.save({ ...locator, pending: false });
-    // A refusal closes only its own key. A different accepted turn must still
-    // be read; this cannot authorize a send under an older empty revision.
-    if (observed.currentTurn) return this.read(chatId, signal);
+    // A different accepted turn belongs to an independent conversation read.
+    // It must not supply this submission's answer or receive its draft.
     const same = this.checkPreset(observed, true);
-    const ready = same && observed.status === 'active' && observed.revision === error.observation.rejection.expectedRevision;
+    const ready = same && !observed.currentTurn && observed.status === 'active'
+      && observed.revision === error.observation.rejection.expectedRevision;
     const result: NativeFrame = { ...frame, turn: null, result: null, snapshot: undefined, observation: observed,
       phase: 'admission', historical: !ready, readyForNext: ready, admissionRejection: 'model_selection_changed' };
-    this.publish(chatId, result, signal);
+    this.publish(locator.chatId, result, signal);
     return result;
+  }
+  private async reconcilePending(locator: Locator, frame: NativeFrame, signal: AbortSignal) {
+    const journal = new ConversationAdmissionSession(frame.conversationId, this.admissionPorts(locator, signal),
+      () => !signal.aborted && this.d.current(), this.d.storage, this.admissionJournal(frame.conversationId));
+    try {
+      const current = frame.observation?.currentTurn, reference = journal.draftReference();
+      if (current && current.admissionKey === reference?.admissionKey) {
+        if (current.requestHash !== reference.requestHash) throw Error('AI_REVISION_CONFLICT');
+        // readTaskResult verifies this admission before and after the Task.
+        if (current.task) return;
+      }
+      // Another page may have advanced this conversation after a lost reply.
+      // Only the pending admission can settle the original request.
+      const receipt = await journal.reconcile(); this.check(signal);
+      const original = receipt.result;
+      if (!original || original.capabilityCode !== locator.scene
+        || frame.observation?.capabilityVersion && frame.observation.capabilityVersion !== original.capabilityVersion)
+        throw Error('AI_RESULT_UNKNOWN');
+      if (!displaySame(original, frame.turn)) {
+        if (frame.turn?.admissionKey === original.admissionKey) throw Error('AI_REVISION_CONFLICT');
+        frame.turn = original;
+        frame.historical = true;
+      }
+    } catch (error) {
+      if (error instanceof ConversationAdmissionModelRejectedError)
+        return this.acceptModelRejection(locator, frame, error, signal);
+      throw error;
+    } finally { journal.dispose(); }
   }
   private locators(): Locator[] {
     if (!this.d.storage) throw Error('AI_ORIGINAL_STORAGE_UNAVAILABLE');
@@ -380,12 +413,19 @@ export class NativeOperatorSession {
   }
   private rememberDraftRecovery(locator: Locator, frame: NativeFrame, receipt: AiConversationAdmissionResponseDraft | undefined, signal: AbortSignal) {
     const turn = frame.turn;
-    if (!locator.pending || !receipt || frame.historical || frame.requestedAdmissionKey || !turn?.task
-      || frame.observation?.currentTurn?.admissionKey !== turn.admissionKey) return false;
+    if (!locator.pending || !receipt || frame.requestedAdmissionKey || !turn?.task) return false;
     const journal = new ConversationAdmissionSession(frame.conversationId, this.d.api, () => !signal.aborted && this.d.current(), this.d.storage,
       this.admissionJournal(frame.conversationId));
     try {
       if (!journal.matchesReceipt(receipt)) return false;
+      const current = frame.observation?.currentTurn;
+      if (frame.historical || current?.admissionKey !== turn.admissionKey) {
+        // A verified earlier result can settle the pending locator. The
+        // admission journal stays intact, and no draft moves to the new turn.
+        if (current && current.admissionKey !== turn.admissionKey && frame.phase === 'result'
+          && displaySame(this.locate(locator.chatId), locator)) this.save({ ...locator, pending: false });
+        return false;
+      }
       this.draftRecoveries.set(frame, { conversationId: frame.conversationId, admissionKey: turn.admissionKey, taskId: turn.task.taskId });
       return true;
     } finally { journal.dispose(); }
@@ -433,6 +473,9 @@ export class NativeOperatorSession {
     const previous = this.locate(chatId);
     if (previous && (previous.conversationId !== conversationId || previous.scene !== scene)) throw Error('AI_ORIGINAL_LOCATOR_CHANGED');
     if (!admissionKey && previous?.beforeAdmission) return this.readInitialConversation(previous, signal);
+    // A pending admission has its own reference. An unrelated history page
+    // cannot settle it, and an unavailable page must not block its recovery.
+    if (!admissionKey && previous?.pending) return this.read(chatId, signal, undefined, true);
     const detail = await this.d.api.detail({ draftVersion: version, conversationId, limit: 20 }, scene, signal).catch((error: unknown) => {
       // A page can contain a revoked, unrelated turn. A revalidated head can
       // supply its current turn or support the independent Admission lookup.
@@ -442,8 +485,6 @@ export class NativeOperatorSession {
     });
     this.check(signal);
     const sameTemplate = this.checkPreset(detail.conversation, true);
-    if (!admissionKey && previous?.pending && !detail.conversation.currentTurn)
-      return this.read(chatId, signal);
     const locator = { chatId, conversationId, scene, pending: previous?.pending ?? false };
     this.historyLinks.set(chatId, locator);
     const turn = admissionKey ? await this.requestedTurn(conversationId, scene, admissionKey, signal, expectedTaskId)
@@ -482,11 +523,12 @@ export class NativeOperatorSession {
       const observed = await this.metadata(locator, signal, true), turn = observed.currentTurn;
       const sameTemplate = this.checkPreset(observed, true);
       const requestedAdmissionKey = previous?.requestedAdmissionKey, expectedTaskId = previous?.expectedTaskId;
+      const pending = locator.pending && !requestedAdmissionKey;
       let selectedTurn = requestedAdmissionKey
         ? await this.requestedTurn(locator.conversationId!, locator.scene, requestedAdmissionKey, signal, expectedTaskId)
-        : turn ?? previous?.turn ?? null;
+        : turn ?? (pending ? null : previous?.turn ?? null);
       let contextTurns = previous?.observation?.revision === observed.revision ? previous?.contextTurns : undefined;
-      if (!selectedTurn) {
+      if (!pending && !selectedTurn) {
         const detail = await this.d.api.detail({ draftVersion: version, conversationId: locator.conversationId!, limit: 20 }, locator.scene, signal);
         this.check(signal);
         if (JSON.stringify(detail.conversation) !== JSON.stringify(observed)) throw Error('AI_REVISION_CONFLICT');
@@ -502,26 +544,21 @@ export class NativeOperatorSession {
         selectedTurn = refreshed;
       }
       if (selectedTurn && observed.capabilityVersion && selectedTurn.capabilityVersion !== observed.capabilityVersion) throw Error('AI_SCOPE_CHANGED');
-      if (expectedTurn && (!selectedTurn || selectedTurn.turnId !== expectedTurn.turnId
-        || selectedTurn.admissionKey !== expectedTurn.admissionKey || selectedTurn.requestHash !== expectedTurn.requestHash
-        || selectedTurn.original.inputRef !== expectedTurn.original.inputRef || selectedTurn.task?.taskId !== expectedTurn.task?.taskId
-        || selectedTurn.task?.runId !== expectedTurn.task?.runId))
-        throw Error('AI_RESULT_UNKNOWN');
       const frame: NativeFrame = { conversationId: locator.conversationId!, scene: locator.scene, turn: selectedTurn,
         result: null, phase: 'unknown', historical: !sameTemplate || observed.status !== 'active' || turn === null
           || selectedTurn?.admissionKey !== turn?.admissionKey, observation: observed, contextTurns,
         ...(requestedAdmissionKey ? { requestedAdmissionKey } : {}), ...(expectedTaskId ? { expectedTaskId } : {}) };
-      if (locator.pending && !turn && !requestedAdmissionKey) {
-        const journal = new ConversationAdmissionSession(frame.conversationId, this.admissionPorts(locator, signal), () => !signal.aborted && this.d.current(), this.d.storage,
-          this.admissionJournal(frame.conversationId));
-        try { await journal.reconcile(); this.check(signal); }
-        catch (error) {
-          if (error instanceof ConversationAdmissionModelRejectedError) return this.acceptModelRejection(chatId, locator, frame, error, signal);
-          throw error;
-        } finally { journal.dispose(); }
+      if (pending) {
+        const refusal = await this.reconcilePending(locator, frame, signal);
+        if (refusal) return refusal;
       }
+      if (expectedTurn && (!frame.turn || frame.turn.turnId !== expectedTurn.turnId
+        || frame.turn.admissionKey !== expectedTurn.admissionKey || frame.turn.requestHash !== expectedTurn.requestHash
+        || frame.turn.original.inputRef !== expectedTurn.original.inputRef || frame.turn.task?.taskId !== expectedTurn.task?.taskId
+        || frame.turn.task?.runId !== expectedTurn.task?.runId))
+        throw Error('AI_RESULT_UNKNOWN');
       const receipt = await this.readTaskResult(frame, signal);
-      const head = await this.metadata(locator, signal, true, sameTemplate && Boolean(selectedTurn && emptyClosedHead(observed)));
+      const head = await this.metadata(locator, signal, true, sameTemplate && Boolean(frame.turn && emptyClosedHead(observed)));
       if (!displaySame(withoutClosedTurn(head), observed)) throw Error('AI_REVISION_CONFLICT');
       frame.observation = head;
       const held = this.frames.get(chatId);
@@ -743,7 +780,7 @@ export class NativeOperatorSession {
       return result;
     } catch (error) {
       if (frame && error instanceof ConversationAdmissionModelRejectedError && live()) {
-        await this.acceptModelRejection(input.chatId, locator, frame, error, signal);
+        this.acceptModelRejection(locator, frame, error, signal);
         observers?.modelSelectionRejected?.();
         throw error;
       }
@@ -780,6 +817,8 @@ export function nativeAgentRun(snapshot: AiTaskSnapshotDraft, label: NativeLabel
 }
 
 export function nativeResultText(frame: NativeFrame, label: NativeLabel = defaultLabel): string {
+  if (frame.admissionRejection && !frame.readyForNext) return label('原请求因模型选择失效被拒绝，会话已有变化。请重新读取原对话，输入仍保留。',
+    'The model selection was rejected and this conversation changed. Read the conversation again. Your input was retained.');
   if (frame.admissionRejection) return label('原请求已因模型选择失效被拒绝。请刷新模型列表并明确选择；本次未创建任务，输入仍保留。',
     'The original admission was rejected because its model selection changed. Refresh and choose explicitly; this admission created no task.');
   if (frame.turn && 'creation' in frame.turn) return label('原请求已永久关闭，未创建任务。',

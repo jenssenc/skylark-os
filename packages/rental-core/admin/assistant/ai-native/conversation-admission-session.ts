@@ -23,6 +23,9 @@ type Ports = { admit(command: AiConversationTurnAdmissionDraft, signal: AbortSig
   /** Direct chat has no separate review step. Persist its locator together
    * with the journal, after all asynchronous preparation and before dispatch. */
   recordChatLocator?(): void;
+  /** Retire the pending chat before its key. Restore the locator if the
+   * original journal could not be removed. Both storage steps are synchronous. */
+  retireRejectedChat?(): () => void;
   /** Keep the original key until a host that needs the current head can verify it. */
   readRejectedHead?(signal: AbortSignal): Promise<AiConversationObservationDraft> };
 export type ConversationAdmissionUnsent = Readonly<{ kind: 'unsent-admission' }>;
@@ -368,11 +371,19 @@ export class ConversationAdmissionSession {
         const observation = structuredClone(value);
         const head = await this.ports.readRejectedHead?.(controller.signal);
         this.check(controller.signal);
-        if (head && (head.conversationId !== original.conversationId || head.capabilityCode !== original.capabilityCode))
+        if (head && (head.conversationId !== original.conversationId || head.capabilityCode !== original.capabilityCode
+          || head.currentTurn?.admissionKey === original.admissionKey))
           throw Error('AI_SCOPE_CHANGED');
-        if (JSON.stringify(this.original()) !== JSON.stringify(original) || !this.storage) throw Error('AI_RESULT_UNKNOWN');
-        this.storage.removeItem(this.key);
-        if (this.storage.getItem(this.key) !== null) throw Error('AI_RESULT_UNKNOWN');
+        const saved = JSON.stringify(original);
+        if (JSON.stringify(this.original()) !== saved || !this.storage) throw Error('AI_RESULT_UNKNOWN');
+        const restore = this.ports.retireRejectedChat?.();
+        try {
+          this.storage.removeItem(this.key);
+          if (this.storage.getItem(this.key) !== null) throw Error('AI_RESULT_UNKNOWN');
+        } catch (error) {
+          if (restore && this.storage.getItem(this.key) === saved) restore();
+          throw error;
+        }
         // Only the exact durable original refusal closes this journal. A
         // null admission, timeout or ordinary failure cannot release it.
         this.publish({ locked: false, rotationPending: false, observation, feedback: 'rejected' });
