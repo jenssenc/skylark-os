@@ -20,7 +20,18 @@ const RUNTIME_OUTPUT = /^(?:apps|packages)\/[^/]+\/dist(?:-[^/]+)?\/.*\.(?:js|cj
 const MCP_MANIFEST = "data-contribution.json";
 const MCP_SQL = /^postgres-[a-z0-9-]+\.sql$/u;
 const CAPABILITY_ROOTS = { "ai-native": "packages/ai-native-data/", mcp: "packages/mcp-server/" };
-// 同一固定映射同时约束新装、公共数据前置和Rental后置扩展；不接受任意0.2.x。
+// 仅接受逐版核定的 PG 原件。旧发行的 schema、迁移及来源材料保持同一组摘要。
+const POSTGRES_AI_ASSETS = [
+  ["prisma-public/schema.prisma", "6576f1c843fdef4068fad22adcdb3c59b1b06cad677dc2d5d6274e913c872072"],
+  ["prisma-public/20261219000000-pg-initial.sql", "163ec517537ec038858f1d44f260380010728e097644f14fc9e0cf341572d29c"],
+  ["prisma-public/provenance.json", "d2fde4e4f27ab739b90d2a255fe4dfdce413831af6e081ec3fe3d11b49f5b588"],
+];
+const POSTGRES_AI_COLLABORATION_ASSETS = [
+  ...POSTGRES_AI_ASSETS,
+  ["prisma-public/20261220000000-pg-collaboration.sql", "5beb98ae42e2586e90a07fcaa1f8a07aef8e05c1c11ab15d9e1a5d79f5c8a156"],
+  ["prisma-public/collaboration.prisma", "97f00842e65f9ca5cd4ae49197e14db61f0bb0676af46b81ff60b64f230de5ec"],
+];
+// 同一固定映射同时约束新装、公共数据前置和Rental后置扩展。
 const FRESH_AI_RELEASES = new Map([
   ["0.2.0", { extensionMaximum: "0.2.1", platformDataMaximum: "0.1.10" }],
   ["0.2.2", { extensionMaximum: "0.2.3", platformDataMaximum: "0.1.10" }],
@@ -35,7 +46,8 @@ const FRESH_AI_RELEASES = new Map([
   ["0.2.20", { extensionMaximum: "0.2.21", platformDataMaximum: "0.1.17" }],
   ["0.2.22", { extensionMaximum: "0.2.23", platformDataMaximum: "0.1.17", sdkVersion: "0.2.23" }],
   ["0.2.24", { extensionMaximum: "0.2.25", platformDataMaximum: "0.1.17", sdkVersion: "0.2.25" }],
-  ["0.3.0", { extensionMaximum: "0.4.0", platformDataMaximum: "0.3.0", sdkVersion: "0.2.25" }]
+  ["0.3.0", { extensionMaximum: "0.4.0", platformDataMaximum: "0.3.0", sdkVersion: "0.2.25", postgres: POSTGRES_AI_ASSETS }],
+  ["0.3.2", { extensionMaximum: "0.4.0", platformDataMaximum: "0.3.0", sdkVersion: "0.3.3", postgres: POSTGRES_AI_COLLABORATION_ASSETS }]
 ]);
 // 与 Rental 的 rentalAiExtensionPrerequisites 逐版对应；旧锁范围不变，未知数据版不推断兼容。
 const FRESH_RENTAL_DATA_RANGES = new Map([
@@ -48,7 +60,7 @@ const FRESH_RENTAL_DATA_RANGES = new Map([
 ]);
 const AI_RELEASES = new Map([
   ["0.1.1", { dataVersion: "0.1.0", schema: "prisma/schema.prisma", entries: ["data", "prisma-schema", "preparation", "data-package", "postgres-data"] }],
-  ...[...FRESH_AI_RELEASES.keys()].map(version => [version, { dataVersion: version === "0.3.0" ? "0.3.0" : version === "0.2.24" ? "0.2.3" : version === "0.2.22" ? "0.2.2"
+  ...[...FRESH_AI_RELEASES].map(([version, release]) => [version, { dataVersion: release.postgres ? version : version === "0.2.24" ? "0.2.3" : version === "0.2.22" ? "0.2.2"
     : ["0.2.16", "0.2.18", "0.2.20"].includes(version) ? "0.2.1" : "0.2.0",
     schema: "prisma-public/schema.prisma", entries: ["public-data", "public-data-package", "public-postgres-data"] }])
 ]);
@@ -62,14 +74,6 @@ const FRESH_AI_MIGRATIONS = [
   ["20261208000000-task-read-relations", "20261208000000-task-read-relations", "f55eb73084ea145584e9a73ab05f7f3474171afa19fe5b361a72ff2f5199be5e"],
 ].map(([id, file, sha256]) => ({ id: `ai-native.${id}`, file: `prisma-public/${file}.sql`, sha256 }));
 const FRESH_AI_MIGRATION_COUNT = new Map([["0.2.0", 1], ["0.2.1", 2], ["0.2.2", 4], ["0.2.3", 5]]);
-// 当前 PG 发行独立于历史迁移前缀；摘要来自同版公共数据贡献，不改历史原件。
-const POSTGRES_AI_ASSETS = [
-  ["prisma-public/schema.prisma", "6576f1c843fdef4068fad22adcdb3c59b1b06cad677dc2d5d6274e913c872072"],
-  ["prisma-public/20261219000000-pg-initial.sql", "163ec517537ec038858f1d44f260380010728e097644f14fc9e0cf341572d29c"],
-  ["prisma-public/provenance.json", "d2fde4e4f27ab739b90d2a255fe4dfdce413831af6e081ec3fe3d11b49f5b588"],
-];
-const POSTGRES_AI_MIGRATIONS = [{ id: "ai-native.20261219000000-pg-initial",
-  file: POSTGRES_AI_ASSETS[1][0], sha256: POSTGRES_AI_ASSETS[1][1] }];
 const MCP_MIGRATIONS = [
   ["mcp.0001-oauth", "postgres-oauth-schema.sql"],
   ["mcp.0002-read-budget", "postgres-read-budget-schema.sql"],
@@ -177,7 +181,7 @@ function verifyCapabilityFiles(capability, files, digests, schema, label, prefix
   if (pinnedPostgresAiFragment) {
     // 公共 AI 只贡献模型；唯一 datasource 由已核的 PG 平台/宿主 schema 提供。
     // 仅这个精确发行和原摘要可使用片段，不能给未知包省略 provider 校验。
-    requireEvidence(capability.id === "ai-native" && capability.version === "0.3.0" && capability.data.version === "0.3.0"
+    requireEvidence(capability.id === "ai-native" && FRESH_AI_RELEASES.get(capability.version)?.postgres && capability.data.version === capability.version
       && schema === POSTGRES_AI_ASSETS[0][0] && declared.get(schema) === POSTGRES_AI_ASSETS[0][1]
       && sha256(files.get(prefix + schema)) === POSTGRES_AI_ASSETS[0][1], "公共 AI 的 PG schema 片段不是本版固定原件");
   } else if (!rawPostgresSqlFragment) requirePostgresSchema(files.get(prefix + schema), `正式 ${label} 数据包`);
@@ -197,23 +201,26 @@ function verifyAiData(capability, context, files, digests) {
   const variant = AI_RELEASES.get(capability.version);
   requireEvidence(variant && capability.data?.version === variant.dataVersion && capability.sha256 === context.aiDataSha256,
     "AI 数据发行版本、数据版本或宿主摘要不一致");
-  const material = verifyCapabilityFiles(capability, files, digests, variant.schema, "AI",
-    context.ledgerVersion === 2 ? "public-ai-data/" : CAPABILITY_ROOTS["ai-native"], capability.version === "0.3.0");
-  verifyCapabilityExports(material, variant.entries, "default", "AI");
   const fresh = FRESH_AI_RELEASES.get(capability.version);
+  const postgres = fresh?.postgres;
+  const material = verifyCapabilityFiles(capability, files, digests, variant.schema, "AI",
+    context.ledgerVersion === 2 ? "public-ai-data/" : CAPABILITY_ROOTS["ai-native"], Boolean(postgres));
+  verifyCapabilityExports(material, variant.entries, "default", "AI");
   if (fresh) {
-    const postgres = capability.version === "0.3.0";
-    const count = postgres ? 1 : FRESH_AI_MIGRATION_COUNT.get(variant.dataVersion);
+    const count = FRESH_AI_MIGRATION_COUNT.get(variant.dataVersion);
+    requireEvidence(postgres || count !== undefined, "公共 AI 数据包的新装迁移版本不一致");
     const previousSingleMigrationFormat = !postgres && variant.dataVersion === "0.2.0";
     const observed = capability.data.migrations;
-    const sql = postgres ? POSTGRES_AI_MIGRATIONS : FRESH_AI_MIGRATIONS.slice(0, count);
-    requireEvidence(count !== undefined && material.declared.size === 5 + 2 * variant.entries.length + count
+    const sql = postgres ? postgres.filter(([file]) => file.endsWith(".sql")).map(([file, sha256]) =>
+      ({ id: "ai-native." + posix.basename(file, ".sql"), file, sha256 })) : FRESH_AI_MIGRATIONS.slice(0, count);
+    const assetCount = postgres ? postgres.length : count + 2;
+    requireEvidence(material.declared.size === 3 + 2 * variant.entries.length + assetCount
       && material.declared.has("prisma-public/provenance.json")
-      && observed.length === count && sql.every((item, index) => observed[index]?.id === item.id && observed[index].file === item.file
+      && observed.length === sql.length && sql.every((item, index) => observed[index]?.id === item.id && observed[index].file === item.file
         // The original single-migration evidence pins its digest in the deployment lock.
         && (previousSingleMigrationFormat || observed[index].sha256 === item.sha256))
-      && (!postgres || POSTGRES_AI_ASSETS.every(([file, digest]) => material.declared.get(file) === digest)
-        && isDeepStrictEqual(capability.data.readable, { minInclusive: "0.3.0", maxExclusive: "0.4.0" }))
+      && (!postgres || postgres.every(([file, digest]) => material.declared.get(file) === digest)
+        && isDeepStrictEqual(capability.data.readable, { minInclusive: variant.dataVersion, maxExclusive: "0.4.0" }))
       && isDeepStrictEqual(capability.prerequisites, { platform: { minInclusive: postgres ? "0.2.0" : "0.1.8",
         maxExclusive: fresh.platformDataMaximum }, cores: [] }),
       "公共 AI 数据包的新装迁移、来源材料或前置不一致");
@@ -302,7 +309,7 @@ function verifyDeployment(files, deployment, lock, capabilities, digests, phased
     const ai = capabilities.find(item => item.id === "ai-native");
     const fresh = FRESH_AI_RELEASES.get(ai?.version);
     requireEvidence(fresh, "v2 后置扩展不支持所选 AI 数据发行版本");
-    const postgres = ai.version === "0.3.0";
+    const postgres = fresh.postgres;
     const post = phased.postCapability?.[0];
     const migration = postgres ? { id: "rental.20261219000000-pg-ai-extension", file: "prisma/ai-extension/20261219000000-pg-initial.sql",
       sha256: "866bf52381f386556a0c78cf097edd579b0d5212ca00721bca49b6957bb9e6ed", source: lock.cores[0].manifest.source }
@@ -592,7 +599,7 @@ function comparePreparedRental(previous, candidate) {
   const dataChanged = !isDeepStrictEqual(before.data, after.data);
   const aiVersions = [before.data["ai-native"]?.version, after.data["ai-native"]?.version];
   const requiresAiDataBridge = aiVersions.includes("0.1.0")
-    && aiVersions.some(version => ["0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.3.0"].includes(version));
+    && aiVersions.some(version => FRESH_AI_MIGRATION_COUNT.has(version) || FRESH_AI_RELEASES.get(version)?.postgres);
   const { ai: beforeAi, mcp: beforeMcp, coreIds: beforeCores } = previous.identity.selection;
   const { ai, mcp, coreIds } = candidate.identity.selection;
   const selectionChanged = beforeAi !== ai || beforeMcp !== mcp || !isDeepStrictEqual(beforeCores, coreIds);

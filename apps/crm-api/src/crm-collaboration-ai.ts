@@ -8,11 +8,17 @@ import { createCrmPlatformData } from "./crm-platform-data";
 
 export const prepareCrmAiHost: PrepareCrmHost = (lock, handoff) => prepareCrmHost(lock, handoff, (context, host, manifest) => {
   const agent: typeof import("@rental-os/crm-core/ai") = require("@rental-os/crm-core/ai");
-  const contribution = agent.createCrmRenewalContribution(manifest);
   const authorize = (tx: Parameters<NonNullable<typeof context.requireAgentRead>>[0], principal: Parameters<typeof agent.authorizeCrmAgent>[2]) =>
     agent.authorizeCrmAgent(host.principals, tx, principal);
   const history = context.agentHistory;
-  if (!history || !agent.CRM_RENEWAL_SCENE || !agent.CRM_FOLLOWUP_PRESET) return { contribution, authorize };
+  // 75 表基线支持原核对读口。只有包含协作增量的同版锁才能装配任务、派发和巡检。
+  const data = lock.dataCapabilities?.find(release => release.id === "ai-native");
+  if (!history || !agent.CRM_RENEWAL_SCENE || !agent.CRM_FOLLOWUP_PRESET
+    || data?.version !== "0.3.2" || data.data.version !== data.version
+    || data.data.migrations[1]?.id !== "ai-native.20261220000000-pg-collaboration") {
+    return { contribution: agent.createCrmRenewalContribution(manifest, "review"), authorize };
+  }
+  const contribution = agent.createCrmRenewalContribution(manifest, "followup");
   const { createCrmRenewalHistory }: typeof import("@rental-os/crm-ai-adapters") = require("@rental-os/crm-ai-adapters");
   const collaboration: typeof import("@rental-os/crm-core/collaboration") = require("@rental-os/crm-core/collaboration");
   const rental: typeof import("@rental-os/rental-core/collaboration") = require("@rental-os/rental-core/collaboration");

@@ -7,20 +7,37 @@ import { CRM_AGENT_DIRECTORY, CRM_RENEWAL_PRESET, CRM_RENEWAL_READ, CRM_RENEWAL_
   CrmCustomerTaskReceiptSchema, CrmCustomerTaskReceiptLookupSchema, CrmIdSchema, CrmRenewalQuerySchema, CrmRenewalReviewSchema,
   CRM_RENEWAL_ARTIFACTS } from "./contracts";
 
-export function createCrmRenewalContribution(manifest: CoreManifest) {
+export function createCrmRenewalContribution(manifest: CoreManifest, mode: "review" | "followup" = "followup") {
   const permissions = ["crm:agent:read", "crm:agent:run", "crm:customer:read", "crm:customer-field-name:read"];
   const resourceTypes = ["customer", "renewal-order"];
   const capability = CRM_RENEWAL_READ;
   const followupPermissions = [...permissions, "crm:task:read", "crm:task:create", "crm:task:process"];
   const receipt = CRM_FOLLOWUP_RECEIPT, create = CRM_FOLLOWUP_CREATE;
   const { link, review } = CRM_FOLLOWUP_CHECKPOINTS;
-  return parseCoreAiContribution(manifest, {
+  const reviewCapability = { ...capability, tool: { code: capability.id, version: capability.version }, effectLevel: "read",
+    inputSchema: CrmRenewalQuerySchema.extend({ customerId: CrmIdSchema }).required({ configuration: true }),
+    outputSchema: CrmRenewalReviewSchema, permissions, scopeKinds: ["tenant"], resourceTypes,
+    purposes: ["renewal-review"], projectionPolicy: "member-linked-orders-v1", preconditions: [link], approvalPolicy: "none" };
+  const reviewPreset = { id: CRM_RENEWAL_PRESET.presetId, version: CRM_RENEWAL_PRESET.templateVersion,
+    title: { default: "续租跟进", translations: { "en-US": "Renewal follow-up" } },
+    description: { default: "选择一个客户，按到期时间核对已关联的订单。",
+      translations: { "en-US": "Choose a customer and check linked orders by date." } },
+    goal: "核对所选客户本月到期的订单，整理回访前还需确认的问题。",
+    requiredPages: ["customers"], permissions, resourceTypes, capabilities: [capability],
+    modelPolicies: [], resourceLimits: { orders: 10 }, requiredScopePolicies: ["member-linked-orders-v1"],
+    optionalScopePolicies: [], requireApprovalFor: [], configurable: [] };
+  const identity = {
     contractVersion: CORE_AI_CONTRIBUTION_VERSION, coreId: CRM_CORE_ID, implementationVersion: CRM_CORE_VERSION,
     agentDirectory: CRM_AGENT_DIRECTORY,
-    capabilities: [{ ...capability, tool: { code: capability.id, version: capability.version }, effectLevel: "read",
-      inputSchema: CrmRenewalQuerySchema.extend({ customerId: CrmIdSchema }).required({ configuration: true }),
-      outputSchema: CrmRenewalReviewSchema, permissions, scopeKinds: ["tenant"], resourceTypes,
-      purposes: ["renewal-review"], projectionPolicy: "member-linked-orders-v1", preconditions: [link], approvalPolicy: "none" },
+  };
+  // 未装配协作数据时，能力目录也只发布核对模板，避免企业配置一个无法执行的写动作。
+  if (mode === "review") return parseCoreAiContribution(manifest, {
+    ...identity, capabilities: [reviewCapability], checkpoints: [{ id: link, capabilities: [capability] }],
+    presets: [reviewPreset], artifactRenderers: [], proposalTargets: [],
+  });
+  return parseCoreAiContribution(manifest, {
+    ...identity,
+    capabilities: [reviewCapability,
       { ...receipt, tool: { code: receipt.id, version: "1" }, effectLevel: "read",
         inputSchema: CrmCustomerTaskReceiptSchema.pick({ operationId: true, customerId: true }), outputSchema: CrmCustomerTaskReceiptLookupSchema,
         permissions: ["crm:agent:read", "crm:customer:read", "crm:task:read"], scopeKinds: ["tenant"], resourceTypes: ["customer-task"],
@@ -30,14 +47,7 @@ export function createCrmRenewalContribution(manifest: CoreManifest) {
         purposes: ["renewal-followup"], projectionPolicy: "own-customer-task", preconditions: [link, review],
         approvalPolicy: "mandatory_proposal", idempotencyPolicy: "original-renewal-intent", reconcileRead: receipt }],
     checkpoints: [{ id: link, capabilities: [capability, create] }, { id: review, capabilities: [create] }],
-    presets: [{ id: CRM_RENEWAL_PRESET.presetId, version: CRM_RENEWAL_PRESET.templateVersion,
-      title: { default: "续租跟进", translations: { "en-US": "Renewal follow-up" } },
-      description: { default: "选择一个客户，按到期时间核对已关联的订单。",
-        translations: { "en-US": "Choose a customer and check linked orders by date." } },
-      goal: "核对所选客户本月到期的订单，整理回访前还需确认的问题。",
-      requiredPages: ["customers"], permissions, resourceTypes, capabilities: [capability],
-      modelPolicies: [], resourceLimits: { orders: 10 }, requiredScopePolicies: ["member-linked-orders-v1"],
-      optionalScopePolicies: [], requireApprovalFor: [], configurable: [] },
+    presets: [reviewPreset,
       { id: CRM_FOLLOWUP_PRESET.presetId, version: CRM_FOLLOWUP_PRESET.templateVersion,
         title: { default: "跟进计划", translations: { "en-US": "Follow-up plan" } },
         description: { default: "审阅续租方案，批准后为本人安排一条 CRM 跟进待办。",

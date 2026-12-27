@@ -29,13 +29,22 @@ export const RENTAL_AI_EXTENSION_PREREQUISITES = {
   rental: { minInclusive: "0.2.0", maxExclusive: "0.3.0",
     initial: { id: "rental.20261219000000-pg-initial", sha256: "ba367a7a49c15b151b0a771a06f51b88f7be0b61b6776370a207b84dee79283d" } }
 } as const;
-/** PostgreSQL 17 baseline compatibility check; full migration hashes and physical plans remain mandatory. */
-export function rentalAiExtensionPrerequisites(release: CorePlatformDataCapabilityRelease, rentalDataVersion = "0.2.0") {
-  if (release.id !== "ai-native" || release.data.version !== "0.3.0" || release.version !== "0.3.0")
-    throw new Error("Rental AI 扩展缺少已核的公共数据版本");
+/** 仅匹配两份已登记的 PG 发行。原 SQL、摘要、物理结构与收据由所选数据包核实。 */
+export function matchesRentalPublicAiRelease(release: CorePlatformDataCapabilityRelease) {
+  return release.id === "ai-native" && release.version === release.data.version
+    && (release.version === "0.3.0" || release.version === "0.3.2");
+}
+
+function extensionPrerequisites(version: string, rentalDataVersion: string) {
   if (!isCoreVersionSupported(rentalDataVersion, RENTAL_AI_EXTENSION_PREREQUISITES.rental))
     throw new Error("Rental AI 扩展不支持该 Rental 数据版本");
-  return RENTAL_AI_EXTENSION_PREREQUISITES;
+  return { ...RENTAL_AI_EXTENSION_PREREQUISITES,
+    publicAi: { ...RENTAL_AI_EXTENSION_PREREQUISITES.publicAi, minInclusive: version } };
+}
+
+export function rentalAiExtensionPrerequisites(release: CorePlatformDataCapabilityRelease, rentalDataVersion = "0.2.0") {
+  if (!matchesRentalPublicAiRelease(release)) throw new Error("Rental AI 扩展缺少已核的公共数据版本");
+  return extensionPrerequisites(release.version, rentalDataVersion);
 }
 
 /** Observe the public tables with their selected keys and the Rental-owned
@@ -43,9 +52,7 @@ export function rentalAiExtensionPrerequisites(release: CorePlatformDataCapabili
  * ordered deployment contract; physical evidence alone cannot mark it applied. */
 export function createRentalAiPostgresPlans(ai: PublicAiDataContribution, extension: RentalAiDataExtension,
   release?: CorePlatformDataCapabilityRelease, rentalDataVersion = "0.2.0") {
-  if (!release && !isCoreVersionSupported(rentalDataVersion, RENTAL_AI_EXTENSION_PREREQUISITES.rental))
-    throw new Error("Rental 新数据版本的 AI 物理计划缺少固定公共发行");
-  if (release ? !isDeepStrictEqual(release.data, ai.data) : ai.data.version !== "0.3.0")
+  if (release && !isDeepStrictEqual(release.data, ai.data))
     throw new Error("Rental AI 物理计划与所选公共发行不一致");
   assertRentalAiDataExtension(extension);
   const created = new Set<string>(), own: string[] = [], keys: PostgresForeignKeyExtension[] = [];
@@ -62,7 +69,8 @@ export function createRentalAiPostgresPlans(ai: PublicAiDataContribution, extens
     publicAi,
     extension: {
       installation: "fresh-public" as const, owner: extension.owner, migration: { ...RENTAL_AI_EXTENSION_MIGRATION },
-      prerequisites: structuredClone(release ? rentalAiExtensionPrerequisites(release, rentalDataVersion) : RENTAL_AI_EXTENSION_PREREQUISITES), sql: extension.sql,
+      prerequisites: structuredClone(release ? rentalAiExtensionPrerequisites(release, rentalDataVersion)
+        : extensionPrerequisites(dataVersion, rentalDataVersion)), sql: extension.sql,
       readPhysical: (database: Pick<CoreHostSqlTransaction, "$queryRaw">) => readPostgresPhysicalData(database, expected, dataVersion)
     }
   };
