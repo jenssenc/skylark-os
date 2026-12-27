@@ -163,7 +163,10 @@ export const CrmRenewalBasisSchema = z.object({ taskId: CrmIdSchema, customerNam
 // 单独核对已请求停止、还没开始下一步的原运行。空步骤也必须绑定成员看到的运行修订。
 const interruptedStop = z.object({ participantTaskId: CrmIdSchema, participantRevision: CrmRevisionSchema,
   runId: CrmIdSchema, runRevision: CrmRevisionSchema, stepId: CrmIdSchema.nullable() }).strict();
-export const CrmRenewalStopSchema = z.object({ expectedRevision: CrmRevisionSchema, settle: interruptedStop.optional() }).strict();
+// 到期收尾须匹配本人看到的根任务版本和总期限。不能把一次普通停止或审批过期解释成到期核账。
+const expiredAssignment = z.object({ taskRevision: CrmRevisionSchema, expiresAt: timestamp }).strict();
+export const CrmRenewalStopSchema = z.object({ expectedRevision: CrmRevisionSchema,
+  settle: z.union([interruptedStop, expiredAssignment]).optional() }).strict();
 export const CrmRenewalStopReceiptSchema = z.object({ taskId: CrmIdSchema, revision: CrmRevisionSchema,
   cancellationRequested: z.literal(true) }).strict();
 const controlVersion = z.object({ expectedRevision: CrmRevisionSchema,

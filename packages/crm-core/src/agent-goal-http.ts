@@ -52,7 +52,7 @@ export const CRM_AGENT_GOAL_HTTP = {
     params: z.object({ operationId: CrmIdSchema }).strict(), response: CrmRenewalAssignmentLookupSchema, summary: "按交办操作号核对本人原任务" },
   renewalStop: { ...read, permission: "run", method: "POST", path: "agent/renewals/:taskId/stop", params: renewal,
     body: CrmRenewalStopSchema, response: CrmRenewalStopReceiptSchema,
-    summary: "停止原协作后续派发，或核对已经停止派发的原运行" },
+    summary: "停止原协作后续派发、结束已到期的交办或核对已停止派发的原运行" },
   renewalBasis: { ...read, method: "GET", path: "agent/renewals/:taskId/basis", params: renewal,
     response: CrmRenewalBasisSchema, summary: "按当前来源权限重读本人交办目标、订单和原预算" },
   renewalResult: { ...read, method: "GET", path: "agent/renewals/:taskId/result", params: renewal,

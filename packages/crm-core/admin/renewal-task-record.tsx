@@ -685,16 +685,20 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   const blocker = readOnly && task?.role === "coordinator" ? crmRenewalProgressBlocker(task) : progress.blocker;
   const receipt = task?.business.state === "recorded" ? task.business.receipt : undefined;
   const approval = task?.approval;
-  const allowStop = !readOnly && task?.role === "coordinator" && !task.cancellationRequested && !receipt
+  const canEnd = !readOnly && task?.role === "coordinator" && !task.cancellationRequested && !receipt && !task.control.manualSaved
     && ["queued", "running", "waiting_input", "waiting_confirmation", "waiting_external"].includes(task.status)
-    && Date.parse(task.expiresAt) > Date.parse(task.checkedAt) && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "run" }]);
-  const stop = async (settle?: Participant["interruptedStop"]) => {
-    if (!task || !available() || (settle ? !progress.canReconcile || !task.cancellationRequested : !allowStop))
+    && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "run" }]);
+  const allowStop = canEnd && task.expiresAt > task.checkedAt;
+  const closeExpired = canEnd && task.expiresAt <= task.checkedAt;
+  const stop = async (interrupted?: Participant["interruptedStop"]) => {
+    if (!task || !available() || (interrupted ? !progress.canReconcile || !task.cancellationRequested : !canEnd))
       throw Error("AI_SCOPE_CHANGED");
+    const settle = interrupted ?? (closeExpired ? { taskRevision: task.revision, expiresAt: task.expiresAt } : undefined);
     try {
       const result = CrmRenewalStopReceiptSchema.parse(await request("/agent/renewals/" + encodeURIComponent(taskId) + "/stop", {
         method: "post", data: { expectedRevision: task.collaborationRevision, settle }, retryAuthentication: false }));
-      if (result.taskId !== taskId || result.revision <= task.collaborationRevision) throw Error("AI_RESULT_UNKNOWN");
+      if (result.taskId !== taskId || result.revision <= task.collaborationRevision
+        || settle && result.revision !== task.collaborationRevision + 1) throw Error("AI_RESULT_UNKNOWN");
     } finally { if (current()) await refresh(); }
   };
   const canReadTask = cores.canAccess(CRM_CORE_ID, [{ resource: "task", action: "read" }, { resource: "customer", action: "read" }]);
@@ -832,7 +836,7 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
         {task.role === "coordinator" && <ResourceUsage task={task} />}
         {task.control.manualSaved && receipt && <Alert type="info" title={text("已由本人在 CRM 办理", "Handled manually in CRM")} />}
         {allowStop && canTakeOver && <HandoffStatus task={task} />}
-        {(human || paused) && !task.control.manualSaved && !task.cancellationRequested && <Alert type="info"
+        {(human || paused) && task.expiresAt > task.checkedAt && !task.control.manualSaved && !task.cancellationRequested && <Alert type="info"
           title={human ? text("人工已接管，助手已停止新派发", "Human takeover in effect") : text("已暂停新派发", "New dispatches paused")}
           description={human && canTakeOver && !readyForManual
             ? text("先核清各岗位的原运行和用量，再进入 CRM 填写待办。", "Check outstanding runs and usage before preparing the follow-up in CRM.")
@@ -850,6 +854,9 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
           prompt={text("停止后续派发？已经提交的动作仍需核对原结果。", "Stop dispatching work? Check any actions already submitted separately.")}
             onConfirm={() => stop()} />
         </div>}
+        {closeExpired && <ConfirmAction disabled={progress.busy} label={text("结束到期交办", "Close expired assignment")}
+          prompt={text("结束未办理的部分？已提交的动作和待核用量仍需逐项核对。",
+            "Close the remaining work? Submitted actions and pending usage still require reconciliation.")} onConfirm={() => stop()} />}
         {task.cancellationRequested && task.status !== "cancelled" && <Alert type="warning" title={text("已请求停止后续工作，请继续核对已提交的动作。", "Cancellation requested. Check submitted actions separately.")} />}
         {task.status === "cancelled" && !receipt && <Alert type="info" title={approval?.state === "rejected"
           ? text("已驳回这版安排，后续办理已停止。", "Proposal rejected. Further work has stopped.")

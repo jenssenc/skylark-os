@@ -24,6 +24,7 @@ import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary, type
 type Tx = Prisma.TransactionClient;
 type Bound = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>;
 type Collaboration = Prisma.AiCollaborationGetPayload<{}>;
+type StopOperation = 'transition_task' | 'claim_recovery_run';
 type NodeInput = { inputRevision: number; inputHash: string };
 type InitialPlan = {
   proposal: unknown;
@@ -50,6 +51,7 @@ const dispatchPreparation = dispatchCommand.omit({ taskId: true });
 const fence = z.string().regex(/^[1-9][0-9]{0,18}$/u).refine(value => BigInt(value) <= 9223372036854775807n);
 const originalRun = z.object({ participantTaskId: id, participantRevision: uint, runId: id, stepId: id }).strict();
 const interruptedStop = mutation.extend({ settle: originalRun.extend({ stepId: id.nullable(), runRevision: uint }) });
+const expiredStop = mutation.extend({ taskRevision: uint, expiresAt: z.string().datetime({ precision: 3 }) });
 const dispatchClaim = mutation.extend({ nodeId: z.string().min(1).max(64), planRevision: uint, reconcile: originalRun.optional(),
   expectedFence: fence.refine(value => BigInt(value) < 9223372036854775807n), holderId: key, leaseExpiresAt: z.date() }).strict();
 const approvedVersion = z.object({ proposalId: id, proposalRevision: uint, reviewedPayloadHash: nodeInput.shape.inputHash }).strict();
@@ -103,6 +105,8 @@ export function createPublicAiCollaborationPersistence(input: {
   transactions: AiTaskTransactionBoundary<Tx>;
   /** Same-database current installation and physical-data observer. */
   assertDataAvailable(tx: Tx): Promise<void>;
+  /** Only an explicitly installed current owner control may close expired work. A recovery read alone is insufficient. */
+  assertExpiredStopOn?(tx: Tx, row: Readonly<Collaboration>): Promise<void>;
   /** Verifies exact immutable input and current source rights for this node.
    * It must use the owning Core/knowledge reader on this transaction. */
   assertNodeInput(tx: Tx, row: Readonly<Collaboration>, node: Readonly<AiCollaborationPlanNode>, source: Readonly<NodeInput>): Promise<void>;
@@ -325,7 +329,7 @@ export function createPublicAiCollaborationPersistence(input: {
   }
 
   async function settleStoppedOn(tx: Tx, row: Collaboration, taskId: string, expectedRevision: number,
-    status: 'QUEUED' | 'RUNNING', deadline: Date, operation: 'transition_task' | 'claim_recovery_run') {
+    status: 'QUEUED' | 'RUNNING', deadline: Date, operation: StopOperation) {
     const access = async () => aiTaskAccessFromContext(await authority.actionOn(tx, taskId, operation), taskId, clock());
     const caller = await access();
     const requested = await tx.aiTask.findFirst({ where: { ...caller.where, scopeId: row.scopeId,
@@ -345,8 +349,8 @@ export function createPublicAiCollaborationPersistence(input: {
       { kind: 'TENANT', tenantId: caller.scope.tenantId, workspaceId: null })) throw conflict();
   }
 
-  async function stopTaskOn(tx: Tx, row: Collaboration, taskId: string) {
-    const access = async () => aiTaskAccessFromContext(await authority.actionOn(tx, taskId, 'transition_task'), taskId, clock());
+  async function stopTaskOn(tx: Tx, row: Collaboration, taskId: string, operation: StopOperation) {
+    const access = async () => aiTaskAccessFromContext(await authority.actionOn(tx, taskId, operation), taskId, clock());
     const caller = await access();
     const task = await tx.aiTask.findFirst({ where: { ...caller.where, scopeId: row.scopeId }, select: taskTransitionSelect });
     if (!task) throw denied();
@@ -363,17 +367,22 @@ export function createPublicAiCollaborationPersistence(input: {
         && steps.slice(0, -1).every(step => step.status === 'SUCCEEDED' && step.runId === last.runId)
         && await canSettlePendingCancellation(tx, row.scopeId, taskId, last.id, caller.scope.tenantId) : idle;
       if (canSettle && steps.every(step => step.effect === 'NONE')) {
+        // 到期后的短租约只在当前事务内结算原任务。禁止续期授权、派发或重置额度。
+        const recovery = operation === 'claim_recovery_run';
+        const policy = readAiCollaborationOriginalPolicy(row);
+        const deadline = recovery ? new Date(clock().getTime() + policy.maxLeaseMs) : row.expiresAt;
         await settleStoppedOn(tx, row, taskId, task.revision + 1,
-          task.status === 'QUEUED' ? 'QUEUED' : 'RUNNING', row.expiresAt, 'transition_task');
+          task.status === 'QUEUED' ? 'QUEUED' : 'RUNNING', deadline, operation);
+        if (recovery && !await isStoppedRunAccountedOn(tx, row, taskId, policy.resources.total)) throw conflict();
       }
     }
   }
 
   // 持有原根锁后，按固定顺序停止同一计划仍在队列或执行中的专业任务。
   // 已完成的岗位保留原结论。已持有 Run 或未知效果只登记停止请求。
-  async function stopCoordinatorOn(tx: Tx, row: Collaboration) {
+  async function stopCoordinatorOn(tx: Tx, row: Collaboration, operation: StopOperation = 'transition_task') {
     const taskId = row.rootTaskId;
-    await stopTaskOn(tx, row, taskId);
+    await stopTaskOn(tx, row, taskId, operation);
     const children = await tx.aiCollaborationDispatch.findMany({ where: { scopeId: row.scopeId, collaborationId: row.id,
       taskId: { not: taskId }, task: { status: { in: ['QUEUED', 'RUNNING', 'WAITING_INPUT', 'WAITING_CONFIRMATION', 'WAITING_EXTERNAL'] } } },
       orderBy: { taskId: 'asc' }, take: template.limits.nodes,
@@ -384,10 +393,10 @@ export function createPublicAiCollaborationPersistence(input: {
       for (const child of children) {
         const node = plan?.nodes.find(item => item.nodeId === child.nodeId);
         if (!node || node.role === 'coordinator' || node.dispatchKey !== child.dispatchKey) throw conflict();
-        const original = await locate(tx, child.taskId, 'transition_task');
+        const original = await locate(tx, child.taskId, operation === 'transition_task' ? operation : 'read_metadata');
         if (original.task.ownerId !== row.ownerId) throw denied();
         assertTaskInput(row, node, child, original.task);
-        await stopTaskOn(tx, row, child.taskId);
+        await stopTaskOn(tx, row, child.taskId, operation);
       }
     }
     // 只撤下本任务尚待决定的提案，保留原决定、消费和在途结果。
@@ -1131,6 +1140,26 @@ export function createPublicAiCollaborationPersistence(input: {
         if (!await isStoppedRunAccountedOn(tx, root, taskId, policy.resources.total)) throw conflict();
         await change(tx, root, {});
         return { collaborationId, revision: root.revision + 1 };
+      });
+    },
+
+    /** 到期只关闭后续工作。原运行有占用时仍须逐项核对，不能用时钟代替结清证据。 */
+    async closeExpired(value: unknown) {
+      const { collaborationId, expectedRevision, taskRevision, expiresAt } = parse(expiredStop, value);
+      const authorize = input.assertExpiredStopOn;
+      if (!authorize) throw denied();
+      return transact(collaborationId, async tx => {
+        const root = await locked(tx, collaborationId, 'read_metadata');
+        if (root.cancelRequestedAt || root.revision !== expectedRevision || root.expiresAt > clock()
+          || root.expiresAt.toISOString() !== expiresAt) throw conflict();
+        await authorize(tx, root);
+        const task = await tx.aiTask.findFirst({ where: { scopeId: root.scopeId, id: root.rootTaskId,
+          revision: taskRevision, cancelRequestedAt: null,
+          status: { in: ['QUEUED', 'RUNNING', 'WAITING_INPUT', 'WAITING_CONFIRMATION', 'WAITING_EXTERNAL'] } }, select: { id: true } });
+        if (!task) throw conflict();
+        const at = await stopCoordinatorOn(tx, root, 'claim_recovery_run');
+        await authorize(tx, root);
+        return { collaborationId, revision: root.revision + 1, requestedAt: at.toISOString() };
       });
     },
 

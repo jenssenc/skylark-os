@@ -59,7 +59,7 @@ type Options = Pick<Parameters<typeof createPublicTenantTaskAuthority>[0], 'auth
   };
 };
 type Bound = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>;
-type Permission = { kind: 'assign'; inputRef: string } | { kind: 'stop' | 'manual' | 'control' | 'progress'; taskId: string }
+type Permission = { kind: 'assign'; inputRef: string } | { kind: 'stop' | 'expired_stop' | 'manual' | 'control' | 'progress'; taskId: string }
   | { kind: 'reconcile'; taskId: string; participantTaskId: string; settlementOnly: boolean }
   | { kind: 'review'; taskId: string; rejection?: Parameters<Reader['decide']>[3] };
 const denied = () => new CrmError('denied', '当前成员无法读取原续租任务');
@@ -200,6 +200,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
   const taskAuthority = (permission?: Permission) => createPublicTenantTaskAuthority({ db, clock, auth: input.auth, principals: crm.principals,
     assertDataAvailable: input.assertDataAvailable, creationPermission: 'crm:agent:run',
     entryPermission: operation => ['read_metadata', 'read_events', 'read_step_terminal'].includes(operation) ? 'crm:agent:read'
+      : permission?.kind === 'expired_stop' ? operation === 'claim_recovery_run' ? 'crm:agent:run' : undefined
       : permission?.kind === 'reconcile' && (operation === 'claim_recovery_run' || operation === 'release_run') ? 'crm:agent:read'
       : permission?.kind === 'progress' && operation === 'release_run' ? 'crm:agent:read'
       : permission?.kind === 'progress' && operation === 'claim_run' ? 'crm:agent:run'
@@ -253,9 +254,10 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       const write = operation === 'transition_task' || operation === 'claim_run';
       if (permission?.kind === 'reconcile' && write && (operation !== 'transition_task'
         || permission.participantTaskId !== permission.taskId || taskId !== permission.taskId)) throw denied();
-      const stoppingChild = tx && operation === 'transition_task' && (permission?.kind === 'stop' || permission?.kind === 'manual')
+      const closing = permission?.kind === 'expired_stop' && operation === 'claim_recovery_run';
+      const stoppingChild = tx && (closing || operation === 'transition_task' && (permission?.kind === 'stop' || permission?.kind === 'manual'))
         && taskId !== permission.taskId ? permission.taskId : undefined;
-      if (write) {
+      if (write || closing) {
         if (!permission || !context.access.permissions.includes('crm:agent:run')
           || permission.kind !== 'progress' && !stoppingChild && (!tx || permission.kind !== 'assign' && taskId !== permission.taskId)) throw denied();
       } else if (!['read_metadata', 'read_events', 'read_step_terminal'].includes(operation)
@@ -318,6 +320,12 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         : authority.readActionOn(tx, id, 'read_step_terminal') });
     const collaboration = createPublicAiCollaborationPersistence({ db, authority, transactions, clock,
       assertDataAvailable: input.assertDataAvailable,
+      async assertExpiredStopOn(tx, root) {
+        if (root.id !== taskId || root.ownerId !== principal.subjectId || root.expiresAt > clock()) throw denied();
+        const actor = await authority.actionOn(tx, taskId, 'claim_recovery_run');
+        if (actor.scope.kind !== 'tenant' || actor.scope.tenantId !== principal.tenantId || actor.actor.kind !== 'user'
+          || actor.actor.userId !== principal.subjectId || !('access' in actor) || !actor.access.permissions.includes('crm:agent:run')) throw denied();
+      },
       async assertNodeInput(tx, root, node, source) {
         if (root.id !== taskId || root.ownerId !== principal.subjectId || node.nodeId !== 'coordinator:1') throw denied();
         await sources.assertReviewInputOn(tx, root.scopeId, taskId, source);
@@ -636,12 +644,17 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       }, { kind: 'manual', taskId });
     },
     stop(request, principal, taskId, expectedRevision, settle) {
+      const permission: Permission = !settle ? { kind: 'stop', taskId }
+        : 'expiresAt' in settle ? { kind: 'expired_stop', taskId }
+          : { kind: 'reconcile', taskId, participantTaskId: settle.participantTaskId, settlementOnly: true };
       return withMember(request, principal, async bound => {
         const { collaboration } = coordinator(bound, principal, taskId);
-        const result = settle ? await collaboration.settleInterruptedStop({ collaborationId: taskId, expectedRevision, settle })
-          : await collaboration.cancel({ collaborationId: taskId, expectedRevision });
+        const command = { collaborationId: taskId, expectedRevision };
+        const result = !settle ? await collaboration.cancel(command)
+          : 'expiresAt' in settle ? await collaboration.closeExpired({ ...command, ...settle })
+            : await collaboration.settleInterruptedStop({ ...command, settle });
         return { taskId: result.collaborationId, revision: result.revision, cancellationRequested: true as const };
-      }, settle ? { kind: 'reconcile', taskId, participantTaskId: settle.participantTaskId, settlementOnly: true } : { kind: 'stop', taskId });
+      }, permission);
     },
     review(request, principal, taskId) {
       return withMember(request, principal, bound => approvals(bound, principal, taskId).review(taskId), { kind: 'review', taskId });

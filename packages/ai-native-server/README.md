@@ -249,6 +249,8 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 `reconcileApprovedWait` 仅供原负责人核对进程中断的待办。以原任务、运行、审批修订和摘要定位，核对原分析、未启动的步骤及原账。恢复等待、回收过期租约和推进围栏在同一事务内完成，恢复后仍须单独确认执行。
 
+总期限届满后，`closeExpired` 由宿主显式提供原负责人控制权限，按原协作修订、任务修订及截止时刻核对。每个受影响的岗位都需要当前原运行核对权限。空闲运行可在同一事务内结束并复核原账，在途步骤和未知占用保留到逐项核实。收尾期间的短租约只用于事务内结算。
+
 `runtime/plan-graph-replan` 按原账扣除已用资源和新计划的步数、模型调用次数。传入 `attestedCheckpoints` 时按 `JSON.stringify([coreId, checkpointId])` 定位。只有在目录内唯一的检查点名才可单独使用。重规划时，直接和间接依赖的保留步骤均需已核实的 `originalReceiptRef`。
 
 审批关口须由宿主在对应能力版本登记 `approvalGate`。新动作使用原关口时，宿主须核对原批准仍适用于当前对象、内容和依据，再在 `revalidatedApprovalGates` 中传入 `JSON.stringify([原关口节点 ID, 新动作节点 ID])`。计划检查通过后仍需原审批消费和实时权限。
