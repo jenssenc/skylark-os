@@ -3,11 +3,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
-import { Alert, Button, CorePage, Form, Input, QueryState, Select, UnsavedChangesGuard,
+import { Alert, Button, CorePage, CorePageActions, Form, Input, QueryState, Select, UnsavedChangesGuard,
   useCoreForm, useCorePageHost, useCoreRequest, useLocale, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
-import { DataTableStatus, FormSection, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
-import { useAdminSession } from "@rental-os/platform-admin/runtime";
-import { clearSettingsReference, readSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
+import { ActionButton, DataTableStatus, Drawer, Modal, FormSection, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
+import { isTransientRefreshError, useAdminSession } from "@rental-os/platform-admin/runtime";
+import { useRecordOperation, type RecordOperation } from "./record-operation";
 import { CRM_CORE_ID, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, ChangeCrmManualActivitySchema, CreateCrmManualActivitySchema,
   CrmManualActivityScopeSchema, CrmManualActivityPageSchema, CrmManualActivityHistorySchema,
   CrmManualActivityReceiptSchema, CrmManualActivityReceiptLookupSchema, type CrmManualActivity,
@@ -17,17 +17,10 @@ import { CrmActivityAttachments } from "./activity-attachments";
 import "./crm-admin.css";
 
 const readPermissions = [{ resource: "customer", action: "read" }, { resource: "activity", action: "read" }];
-const storage = () => { try { return window.localStorage; } catch { return undefined; } };
-type Reference = { operationId: string };
 type Values = { kind: CrmManualActivity["kind"]; occurredAt: string; summary: string; participantsText?: string; reason: string };
 type Draft = { action: "create" } | { action: "correct" | "revoke"; activity: CrmManualActivity };
 const sameScope = (left: CrmManualActivityScope, right: CrmManualActivityScope) =>
   left.objectType === right.objectType && left.objectId === right.objectId;
-function parseReference(value: unknown): Reference | null {
-  if (!value || typeof value !== "object" || Object.keys(value).length !== 1 || !("operationId" in value)) return null;
-  const parsed = CrmIdSchema.safeParse(value.operationId);
-  return parsed.success ? { operationId: parsed.data } : null;
-}
 function rejected(error: unknown) {
   const response = (error as { response?: { status?: number; data?: { code?: string } } })?.response;
   return response?.status === 400 && response.data?.code === "input_invalid"
@@ -67,21 +60,19 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
   const base = `/activities/manual/${scope.objectType}/${encodeURIComponent(scope.objectId)}`;
   const pageKey = [...queryKey, "manual-activities", scope.objectType, scope.objectId, customerId];
   const journalKey = JSON.stringify(["core-operation", tenantId, userId, CRM_CORE_ID, "manual-activity", scope]);
-  const readJournal = () => readSettingsReference(storage(), journalKey, parseReference);
-  const [journal, setJournal] = useState(readJournal), [busy, setBusy] = useState(false), [failure, setFailure] = useState(false);
+  const { journal, reload: loadJournal, clear, retain } = useRecordOperation(journalKey);
+  const [busy, setBusy] = useState(false), [failure, setFailure] = useState(false);
   const [draft, setDraft] = useState<Draft>(), [confirmed, setConfirmed] = useState<CrmManualActivityReceipt>();
+  const [conflict, setConflict] = useState(false), [discard, setDiscard] = useState(false);
+  const { user } = useAdminSession();
   const [before, setBefore] = useState<{ occurredAt: string; id: string }>(), [includeRevoked, setIncludeRevoked] = useState(false);
   const [includeArchived, setIncludeArchived] = useState(false), [selected, setSelected] = useState<string>(), [historyBefore, setHistoryBefore] = useState<number>();
   const [attachmentOf, setAttachmentOf] = useState<string>();
   const [form] = Form.useForm<Values>(), active = useRef(false);
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
-  useEffect(() => {
-    const sync = (event: StorageEvent) => { if (event.key === null || event.key === journalKey) setJournal(readJournal()); };
-    window.addEventListener("storage", sync); return () => window.removeEventListener("storage", sync);
-  }, [journalKey]);
   const can = (action: string) => host.canAccess(CRM_CORE_ID, [{ resource: "activity", action }]);
   const canReadAttachments = host.canAccess(CRM_CORE_ID, [{ resource: "attachment", action: "read" }]);
-  const context = useQuery({ queryKey: [...pageKey, "parent"], retry: false, refetchOnWindowFocus: false, meta: { liveRefresh: false },
+  const context = useQuery({ queryKey: [...pageKey, "parent"], retry: false, gcTime: 0, refetchOnWindowFocus: false, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       if (scope.objectType === "lead") {
         const lead = CrmLeadSchema.parse(await request(`/leads/${encodeURIComponent(scope.objectId)}`, { signal }));
@@ -97,7 +88,7 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
         throw Error("CRM activity opportunity mismatch");
       return { title: detail.opportunity.title, archived: customer.archived, readOnly: customer.archived };
     } });
-  const query = useQuery({ queryKey: [...pageKey, "list", before, includeRevoked, includeArchived], enabled: context.isSuccess,
+  const query = useQuery({ queryKey: [...pageKey, "list", before, includeRevoked, includeArchived], enabled: context.isSuccess, gcTime: 0,
     retry: false, refetchOnWindowFocus: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const page = CrmManualActivityPageSchema.parse(await request(`${base}/query`, {
         method: "post", data: { before, includeRevoked, includeArchived, limit: 30 }, signal }));
@@ -106,7 +97,7 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
     } });
   const attachmentActivity = !context.isError && !query.isError && canReadAttachments
     ? query.data?.rows.find(row => row.id === attachmentOf) : undefined;
-  const history = useQuery({ queryKey: [...pageKey, "history", selected, historyBefore], enabled: Boolean(selected) && context.isSuccess,
+  const history = useQuery({ queryKey: [...pageKey, "history", selected, historyBefore], enabled: Boolean(selected) && context.isSuccess, gcTime: 0,
     retry: false, refetchOnWindowFocus: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const page = CrmManualActivityHistorySchema.parse(await request(`${base}/records/${encodeURIComponent(selected!)}/history`, {
         method: "post", data: { before: historyBefore, limit: 30 }, signal }));
@@ -115,7 +106,16 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
         ? row.activity.scope.objectType !== "customer" : !sameScope(row.activity.scope, scope)))) throw Error("CRM activity history mismatch");
       return page;
     } });
-  const clear = (reference: Reference) => { clearSettingsReference(storage(), journalKey, reference); if (active.current) setJournal(readJournal()); };
+  // 以原记录查询最新一版。列表可能正在翻页，或已过滤掉被撤销的活动。
+  const conflictId = conflict && draft && draft.action !== "create" ? draft.activity.id : undefined;
+  const latest = useQuery({ queryKey: [...pageKey, "conflict", conflictId], enabled: Boolean(conflictId) && context.isSuccess,
+    retry: false, refetchOnWindowFocus: false, gcTime: 0, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+      const versions = CrmManualActivityHistorySchema.parse(await request(`${base}/records/${encodeURIComponent(conflictId!)}/history`,
+        { method: "post", data: { limit: 1 }, signal }));
+      const record = versions.entries[0]?.activity;
+      if (!record || record.id !== conflictId || !sameScope(record.scope, scope)) throw Error("CRM activity revision mismatch");
+      return record;
+    } });
   const withLock = async <T,>(work: () => Promise<T>) => {
     setBusy(true); setFailure(false);
     try {
@@ -124,20 +124,37 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
         if (!lock || !active.current) throw Error("CRM activity operation busy");
         return work();
       });
-    } catch (error) { if (active.current) setFailure(true); throw error; }
+    } catch (error) {
+      if (active.current) {
+        setFailure(true);
+        const status = (error as { response?: { status?: number } } | null)?.response?.status;
+        if (status === 403 || status === 404) {
+          // 客户交接会同时改变活动、附件和历史的可见范围。先撤下原内容，再按当前身份读取。
+          clearEditor();
+          await client.resetQueries({ queryKey: pageKey });
+        }
+      }
+      throw error;
+    }
     finally { if (active.current) setBusy(false); }
   };
-  const confirm = async (receipt: CrmManualActivityReceipt, reference: Reference) => {
+  const confirm = async (receipt: CrmManualActivityReceipt, reference: RecordOperation) => {
     if (receipt.operationId !== reference.operationId || !sameScope(receipt.scope, scope)) throw Error("CRM activity receipt mismatch");
     if (!active.current) return receipt;
-    clear(reference); setConfirmed(receipt); setDraft(undefined);
+    const submittedHere = clear(reference);
+    // 操作号跨标签共享，草稿属于本窗口。核对另一窗口的收据不能关闭当前编辑器。
+    if (draft && !submittedHere) {
+      await client.invalidateQueries({ queryKey: pageKey });
+      return receipt;
+    }
+    setConfirmed(receipt); setDraft(undefined);
     setBefore(undefined); setSelected(receipt.id); setHistoryBefore(undefined);
     await client.invalidateQueries({ queryKey: pageKey });
     return receipt;
   };
   const save = (values: Values) => withLock(async () => {
-    const original = readJournal();
-    if (original.blocked || original.pending || !draft || !context.isSuccess || context.data.readOnly) throw Error("CRM activity cannot be dispatched");
+    const original = loadJournal();
+    if (original.blocked || original.pending || conflict || !draft || !context.isSuccess || context.data.readOnly) throw Error("CRM activity cannot be dispatched");
     const reference = { operationId: crypto.randomUUID() };
     const command = draft.action === "create" ? CreateCrmManualActivitySchema.parse({ operationId: reference.operationId,
       kind: values.kind, occurredAt: new Date(values.occurredAt).toISOString(), summary: values.summary,
@@ -145,59 +162,110 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
       : ChangeCrmManualActivitySchema.parse({ operationId: reference.operationId, action: draft.action,
         expectedRevision: draft.activity.revision, reason: values.reason, ...(draft.action === "correct" ? { summary: values.summary } : {}) });
     const url = draft.action === "create" ? base : `${base}/records/${encodeURIComponent(draft.activity.id)}/change`;
-    retainSettingsReference(storage(), journalKey, reference); setJournal(readJournal()); setConfirmed(undefined);
+    retain(reference);
+    setConfirmed(undefined);
     let result: CrmManualActivityReceipt;
     try {
       result = CrmManualActivityReceiptSchema.parse(await request(url, { method: "post", data: command, retryAuthentication: false }));
       if (result.action !== (draft.action === "create" ? "created" : draft.action === "correct" ? "corrected" : "revoked")
         || draft.action !== "create" && result.id !== draft.activity.id) throw Error("CRM activity result mismatch");
-    } catch (error) { if (rejected(error) && active.current) clear(reference); throw error; }
+    } catch (error) {
+      if (rejected(error) && active.current) {
+        clear(reference);
+        const status = (error as { response?: { status?: number } }).response?.status;
+        if (status === 409 && draft.action !== "create") setConflict(true);
+      }
+      throw error;
+    }
     // 收据核对之后才清除引用；刷新失败只影响读取，不再派发活动。
     return confirm(result, reference);
   });
   const disabled = busy || journal.blocked || Boolean(journal.pending) || context.isError || context.isFetching || query.isError || !context.data;
-  const editor = useCoreForm({ form, onSave: save, permissions: [{ resource: "activity", action: draft?.action === "create" ? "create" : "update" }], disabled });
+  const editor = useCoreForm({ form, onSave: save, permissions: [{ resource: "activity", action: draft?.action === "create" ? "create" : "update" }], disabled: disabled || conflict || context.data?.readOnly });
   useEffect(() => {
     // 保存钩子先核对原表单快照，再清理已经关闭的编辑区，避免把重置误报为未保存输入。
     if (confirmed && !draft && !editor.busy) { form.resetFields(); editor.markClean(); }
   }, [confirmed, draft, editor.busy, form]);
   const reconcile = () => withLock(async () => {
-    const reference = readJournal().pending;
-    if (!reference) throw Error("CRM original activity reference unavailable");
+    const reference = loadJournal().pending;
+    if (!reference || reference.operationId !== journal.pending?.operationId) throw Error("CRM original activity reference unavailable");
     const result = CrmManualActivityReceiptLookupSchema.parse(await request(`${base}/operations/${encodeURIComponent(reference.operationId)}`, { retryAuthentication: false }));
-    if (result.status !== "recorded") throw Error("CRM original activity result unavailable");
+    if (result.status !== "recorded") {
+      if (active.current) await context.refetch();
+      throw Error("CRM original activity result unavailable");
+    }
     return confirm(result.receipt, reference);
   });
   const begin = (value: Draft) => {
+    setConflict(false); setDiscard(false);
     form.resetFields(); setConfirmed(undefined); setFailure(false); setDraft(value);
     form.setFieldsValue(value.action === "create" ? { kind: "communication", summary: "", occurredAt: "", participantsText: "", reason: "" }
       : { summary: value.activity.summary, reason: "" });
     editor.markClean();
   };
-  const reload = async () => { setJournal(readJournal()); await context.refetch(); await query.refetch(); if (selected) await history.refetch(); };
+  const clearEditor = () => {
+    setDraft(undefined); setConflict(false); setDiscard(false);
+    form.resetFields(); editor.markClean();
+  };
+  const cancel = () => {
+    if (busy || editor.busy) return;
+    clearEditor(); setFailure(false);
+  };
+  const detailDenied = [history.error, latest.error].some(error => error && !isTransientRefreshError(error));
+  const restricted = detailDenied || [context.error, query.error].some(error => error && !isTransientRefreshError(error));
+  useLayoutEffect(() => {
+    if (!restricted && !context.isPending) return;
+    setSelected(undefined); setHistoryBefore(undefined); setAttachmentOf(undefined); setConfirmed(undefined);
+    if (draft) clearEditor();
+    if (detailDenied && context.isSuccess) {
+      // 历史或冲突读取被拒时，交接可能已撤销父对象读权。撤下旧列表，按当前归属重新取数。
+      void client.resetQueries({ queryKey: [...pageKey, "parent"], exact: true });
+      void client.resetQueries({ queryKey: [...pageKey, "list"] });
+    }
+  }, [restricted, detailDenied, context.isPending]);
+  const close = () => {
+    if (busy || editor.busy) return;
+    if (editor.dirty) setDiscard(true);
+    else cancel();
+  };
+  const useCurrentRevision = () => {
+    if (!draft || draft.action === "create" || !latest.isSuccess || latest.isFetching || latest.data.revoked
+      || latest.data.revision <= draft.activity.revision || disabled || !can("update") || context.data?.readOnly) return;
+    setDraft({ ...draft, activity: latest.data });
+    setConflict(false); setFailure(false);
+  };
+  const reload = async () => {
+    loadJournal();
+    if (!(await context.refetch()).isSuccess) return;
+    await query.refetch();
+    if (selected) await history.refetch();
+  };
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: text("返回对象", "Back to record"),
     to: { coreId: CRM_CORE_ID, pageId: scope.objectType === "lead" ? "lead-detail" : scope.objectType === "customer" ? "customer-detail" : "customer-opportunity",
       params: scope.objectType === "lead" ? { leadId: scope.objectId }
         : { customerId: customerId!, ...(scope.objectType === "opportunity" ? { opportunityId: scope.objectId } : {}) } } },
     { id: "reload", kind: "command", intent: "review", label: text("重新读取", "Reload"), disabled: busy || editor.busy || Boolean(draft), execute: reload }];
-  if (journal.pending) actions.push({ id: "reconcile", kind: "command", intent: "review", emphasis: "primary",
+  if (journal.pending) actions.push({ id: "reconcile", kind: "command", slot: draft ? "content:editor" : "actions", intent: "review", emphasis: "primary",
     label: text("核对原操作", "Read original operation"), disabled: busy, execute: reconcile });
   else if (draft) {
-    actions.push({ id: "save", kind: "save", emphasis: "primary", label: draft.action === "create" ? text("登记活动", "Record activity")
-      : draft.action === "correct" ? text("保存修正", "Save correction") : text("确认撤销", "Confirm revocation"), form, onSave: editor.submit, disabled: disabled || editor.busy });
-    actions.push({ id: "cancel", kind: "command", intent: "review", label: text("取消编辑", "Cancel editing"), disabled: busy || editor.busy,
-      confirmation: editor.dirty ? text("放弃未保存的修改？", "Discard unsaved changes?") : undefined,
-      execute: async () => { setDraft(undefined); form.resetFields(); editor.markClean(); } });
+    actions.push({ id: "cancel", kind: "command", slot: "content:editor", intent: "review", label: text("取消编辑", "Cancel editing"),
+      disabled: busy || editor.busy, execute: async () => close() });
+    actions.push({ id: "save", kind: "save", slot: "content:editor", emphasis: "primary", label: draft.action === "create" ? text("登记活动", "Record activity")
+      : draft.action === "correct" ? text("保存修正", "Save correction") : text("确认撤销", "Confirm revocation"), form, onSave: editor.submit,
+      disabled: disabled || conflict || context.data?.readOnly || editor.busy });
   } else if (can("create")) actions.push({ id: "create", kind: "command", intent: "review", emphasis: "primary",
     label: text("记录活动", "Record activity"), disabled: disabled || context.data?.readOnly, execute: async () => begin({ action: "create" }) });
+  const feedback = <>
+    {journal.blocked && <Alert type="error" title={text("无法保存原操作编号，已暂停提交", "Operation reference storage is unavailable. Submission is paused.")} />}
+    {journal.pending && <Alert type="warning" title={text("活动结果待核对", "Activity result needs confirmation")} description={journal.pending.operationId} />}
+    {failure && !conflict && <Alert type="warning" title={text("操作未确认，请检查输入、权限或核对原操作", "Check input, access or the original operation")} />}
+  </>;
   return <Form form={form} layout="vertical" {...editor.formProps}>
     <UnsavedChangesGuard dirty={editor.dirty || Boolean(journal.pending)} busy={busy || editor.busy} />
-    <CorePage<Values> summary={!context.error && !context.isFetching ? context.data?.title : undefined} actions={actions}>
-      {journal.blocked && <Alert type="error" title={text("无法保存原操作编号，已暂停提交", "Operation reference storage is unavailable; submission is paused")} />}
-      {journal.pending && <Alert type="warning" title={text("活动结果待核对", "Activity result needs confirmation")} description={journal.pending.operationId} />}
-      {(failure || Boolean(editor.error)) && <Alert type="warning" title={text("操作未确认，请检查输入、权限或核对原操作", "Check input, access or the original operation")} />}
+    <CorePage<Values> summary={!restricted && !context.error && !context.isFetching ? context.data?.title : undefined} actions={actions}>
+      {!draft && feedback}
       {confirmed && <Alert type="success" title={`${actionName(confirmed.action)}${text("已确认", " confirmed")}`} />}
-      <QueryState loading={context.isPending} error={context.error} onRetry={reload}>
+      <QueryState loading={context.isPending || detailDenied} error={context.error} onRetry={reload}>
         {context.data?.archived && <Alert type="info" title={text("客户已归档，仅可读取历史活动", "The customer is archived; activities are read-only")} />}
         {scope.objectType === "lead" && context.data?.readOnly && !context.data.archived &&
           <Alert type="info" title={text("线索已无效或转化，仅可读取原活动及附件", "This lead is invalid or converted; its activities and attachments are read-only")} />}
@@ -233,11 +301,35 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
           </QueryState>
         </div>
       </QueryState>
-      {attachmentActivity && !draft && <CrmActivityAttachments key={attachmentActivity.id} activityId={attachmentActivity.id}
+      {!restricted && attachmentActivity && !draft && <CrmActivityAttachments key={attachmentActivity.id} activityId={attachmentActivity.id}
         tenantId={tenantId} userId={userId} readOnly={Boolean(attachmentActivity.revoked || context.data?.readOnly)}
         close={() => setAttachmentOf(undefined)} />}
-      {draft && <div className="crm-uxd-card" style={{ marginTop: 16 }}>
-        <FormSection title={draft.action === "create" ? text("登记已发生的活动", "Record an activity") : draft.action === "correct" ? text("修正活动摘要", "Correct summary") : text("撤销活动", "Revoke activity")}>
+      <Drawer open={Boolean(draft) && !restricted} size={640} destroyOnHidden onClose={close} keyboard={!discard} maskClosable={!discard}
+        title={draft?.action === "correct" ? text("修正活动摘要", "Correct summary") : draft?.action === "revoke" ? text("撤销活动", "Revoke activity") : text("登记已发生的活动", "Record an activity")}
+        headerDescription={context.isSuccess ? context.data.title : undefined}
+        footer={<div className="crm-uxd-row-actions"><CorePageActions slot="content:editor" /></div>}>
+        {draft && !restricted && <div className="crm-uxd-stack">
+          {feedback}
+          {(context.isError || query.isError || context.data?.readOnly) && <Alert type="warning" title={text("原对象暂不可编辑，请重新读取", "Refresh the record to check access")}
+            action={<ActionButton label={text("重新读取", "Reload")} disabled={busy || editor.busy || context.isFetching} onAction={reload} />} />}
+          {conflict && draft.action !== "create" && <>
+            <Alert type="warning" title={text("活动已经变化，请核对最新版本", "The activity changed. Review the current version.")}
+              description={text("已保留你的输入，核对后需再次确认保存。", "Your edits are preserved. Review them before saving again.")} />
+            <QueryState loading={latest.isPending} error={latest.error} onRetry={() => latest.refetch()}>
+              {latest.isSuccess && <div className="crm-followup-item">
+                <strong>{text("最新记录", "Latest record")} · v{latest.data.revision}</strong>
+                <p>{latest.data.summary}</p>
+                {latest.data.revoked ? <span>{text("已撤销，无法再次修改", "Revoked. No further changes are available.")}</span>
+                  : latest.data.revision > draft.activity.revision && <Button disabled={disabled || latest.isFetching || !can("update") || context.data?.readOnly}
+                    onClick={useCurrentRevision}>{text("基于此版本继续编辑", "Continue with this version")}</Button>}
+                <ActionButton label={text("重新核对", "Check again")} disabled={latest.isFetching} onAction={() => latest.refetch({ throwOnError: true })} />
+              </div>}
+            </QueryState>
+          </>}
+          {draft.action !== "create" && <RecordFacts items={[
+            { key: "revision", label: text("原版本", "Original revision"), value: `v${draft.activity.revision}` },
+            { key: "summary", label: text("原摘要", "Original summary"), value: draft.activity.summary }
+          ]} />}
           <div className="crm-uxd-form-grid">
             {draft.action === "create" && <>
               <Form.Item name="kind" label={text("活动类型", "Type")} rules={[{ required: true }]}><Select disabled={disabled || editor.busy}
@@ -253,10 +345,19 @@ function ManualActivities({ scope, customerId, tenantId, userId }: {
               <Input maxLength={240} disabled={disabled || editor.busy} /></Form.Item>}
           </div>
           {draft.action === "create" && <p className="crm-uxd-note">{text("这条记录不会自动完成今天的跟进待办。", "Recording an activity does not automatically complete pending follow-up tasks.")}</p>}
-        </FormSection>
-      </div>}
-      {selected && <QueryState loading={history.isPending} error={history.error} onRetry={() => history.refetch()}>
-        <ListSection title={text("版本历史", "Version history")}><Table<CrmManualActivityVersion> rowKey={row => String(row.activity.revision)} dataSource={history.data?.entries ?? []} pagination={false} columns={[
+          {draft.action === "create" && context.isSuccess && <RecordFacts items={[
+            { key: "parent", label: text("关联对象", "Related record"), value: context.data.title },
+            { key: "author", label: text("记录人", "Recorded by"), value: user?.displayName || user?.account || "—" }
+          ]} />}
+        </div>}
+      </Drawer>
+      <Modal open={discard} title={text("放弃未保存的修改？", "Discard unsaved changes?")} okText={text("放弃并关闭", "Discard and close")}
+        cancelText={text("继续编辑", "Keep editing")} onCancel={() => setDiscard(false)} onOk={cancel}>
+        {journal.pending ? text("操作编号将保留，仍可核对原结果。", "The operation reference will be kept for reconciliation.")
+          : text("关闭后将清除本次未保存的输入。", "Closing will discard your unsaved edits.")}
+      </Modal>
+      {selected && context.isSuccess && query.isSuccess && <QueryState loading={history.isPending} error={history.error} onRetry={() => history.refetch()}>
+        <ListSection title={text("版本历史", "Version history")}><Table<CrmManualActivityVersion> rowKey={row => String(row.activity.revision)} dataSource={history.data?.entries ?? []} scroll={{ x: "max-content" }} pagination={false} columns={[
           { title: text("版本", "Revision"), render: (_, row) => row.activity.revision },
           { title: text("变动", "Change"), render: (_, row) => actionName(row.action) },
           { title: text("摘要", "Summary"), render: (_, row) => row.activity.summary },
