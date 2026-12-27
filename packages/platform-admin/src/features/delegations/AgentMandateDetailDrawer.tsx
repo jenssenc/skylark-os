@@ -6,7 +6,8 @@ import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, Drawer, Re
 import { useLocale } from '../../app/locale';
 import { isTransientRefreshError } from '../../runtime';
 import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useAgentTaskReadExpiry } from '../workbench/useAgentTaskReadExpiry';
-import { mandateRoundMatches, validMandateWakeups, type AgentContinuousMandateItem, type AgentContinuousMandatesSource,
+import { canResumeMandate, mandateCalls, mandateNextTime, mandateRoundMatches, validMandateWakeups,
+  type AgentContinuousMandateItem, type AgentContinuousMandatesSource,
   type AgentMandateRoundOutcomeView, type AgentMandateWakeupLogItem, type MandateLocator } from './mandate-types';
 import styles from './AgentContinuousMandates.module.css';
 
@@ -153,7 +154,10 @@ export function AgentMandateDetailDrawer({
     unknown: label('本轮结果待核', 'Round unverified') };
   const period = { hourly: label('每小时', 'Hourly'), daily: label('每天', 'Daily'),
     weekly: label('每周', 'Weekly'), monthly: label('每月', 'Monthly') };
-  const ceiling = item?.budgetUsage.effectivePeriodCalls;
+  const calls = item && mandateCalls(item);
+  const nextAt = item && mandateNextTime(item);
+  const status = { active: label('生效中', 'Active'), paused: label('已暂停', 'Paused'),
+    expired: label('已到期', 'Expired'), revoked: label('已撤销', 'Revoked') };
   const limits = (limit: AgentContinuousMandateItem['mandate']['budget']['perWakeup']) => [
     label('调用', 'Calls') + ' ' + limit.maxCalls,
     label('输入', 'Input') + ' ' + limit.maxInputTokens + ' token',
@@ -171,7 +175,7 @@ export function AgentMandateDetailDrawer({
       width={560}
       title={mandate ? `${label('持续委托详情', 'Delegation mandate')} · ${mandate.title}` : label('持续委托详情', 'Delegation mandate')}
     >
-      {item && mandate && (
+      {item && mandate && calls && (
         <div className={styles.drawerBody}>
           <Alert
             type="info"
@@ -201,8 +205,12 @@ export function AgentMandateDetailDrawer({
           )}
           <RecordFacts items={[
             { key: 'mandate', label: label('委托编号 / 修订', 'Mandate / revision'), value: `${mandate.mandateId} · v${mandate.revision}` },
+            { key: 'state', label: label('委托状态', 'Mandate status'), value: status[mandate.status] },
             { key: 'purpose', label: label('委托目标', 'Goal'), value: mandate.purpose, wide: true },
             { key: 'next', label: label('下一步', 'Next step'), value: item.nextWakeupSummary, wide: true },
+            ...(nextAt ? [{ key: 'nextAt', label: item.waitState === 'waiting_budget'
+              ? label('下期开始', 'Next period') : label('下次计划', 'Next schedule'),
+              value: new Date(nextAt).toLocaleString(locale, { timeZoneName: 'short' }) }] : []),
             ...(item.coverage ? [
               { key: 'interval', label: label('触发核对区间', 'Trigger review period'),
                 value: [item.coverage.from, item.coverage.through].map(at => new Date(at).toLocaleString(locale)).join(' – '), wide: true },
@@ -239,15 +247,15 @@ export function AgentMandateDetailDrawer({
             { key: 'validity', label: label('有效期限', 'Validity window'), value: [mandate.validFrom, mandate.expiresAt]
               .map(date => new Date(date).toLocaleString(locale, { timeZoneName: 'short' })).join(' → '), wide: true },
             { key: 'single', label: label('每次执行上限', 'Per-run limits'), value: limits(mandate.budget.perWakeup), wide: true },
-            { key: 'period', label: period[mandate.budget.periodWindow] + label('上限', ' limits'), value: limits(mandate.budget.period), wide: true },
-            ...(ceiling !== undefined ? [{ key: 'ceiling', label: label('本期生效次数上限', 'Effective call limit'),
-              value: ceiling ?? label('待核对', 'Unverified') }] : []),
+            { key: 'period', label: period[mandate.budget.periodWindow] + label('约定上限', ' agreed limits'), value: limits(mandate.budget.period), wide: true },
+            { key: 'ceiling', label: label('本期次数上限', 'Period call limit'), value: calls.ceiling ?? label('待核对', 'Unverified') },
+            { key: 'used', label: label('本期已用次数', 'Calls used'), value: calls.used ?? label('待核对', 'Unverified') },
+            ...(calls.available && calls.remaining !== null ? [{ key: 'calls', label: label('本期剩余次数', 'Calls remaining'),
+              value: calls.remaining }] : []),
             ...(item.budgetUsage.period && item.budgetUsage.observed ? [
               { key: 'window', label: label('本期统计区间', 'Current budget period'), wide: true,
                 value: [item.budgetUsage.period.start, item.budgetUsage.period.end]
-                  .map(date => new Date(date).toLocaleString(locale, { timeZoneName: 'short' })).join(' → ') },
-              ...(ceiling !== null && item.budgetUsage.periodCallsUsed !== null ? [{ key: 'calls', label: label('本期剩余次数', 'Calls remaining'),
-                value: Math.max(0, (ceiling ?? mandate.budget.period.maxCalls) - item.budgetUsage.periodCallsUsed) }] : [])
+                  .map(date => new Date(date).toLocaleString(locale, { timeZoneName: 'short' })).join(' → ') }
             ] : []),
             { key: 'slots', label: label('执行中 / 全部未结束', 'Running / all open'), value: `${item.activeRunningCount}/${mandate.concurrency.maxActiveRuns} · ${item.activeRunningCount + item.waitingCount}/${mandate.concurrency.maxTotalPendingTasks}` },
             { key: 'coalesce', label: label('合并限流窗口', 'Coalesce window'), value: `${mandate.concurrency.coalesceWindowMs} ms (${label('单批最多', 'max')} ${mandate.concurrency.maxCoalescedEventsPerBatch})` }
@@ -334,7 +342,7 @@ export function AgentMandateDetailDrawer({
             {mandate.status === 'paused' && (
               <ActionButton
                 variant="primary"
-                disabled={busy || controlBlocked || item.canResume === false || Boolean(item.pendingUnknownOperation) || item.waitState === 'unknown_reconcile_required'}
+                disabled={busy || controlBlocked || !canResumeMandate(item)}
                 label={label('恢复委托', 'Resume mandate')}
                 onAction={() => onTransition('resume')}
               />

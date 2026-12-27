@@ -35,7 +35,7 @@ import type {
   MandateLocator
 } from './mandate-types';
 import { validateAiDelegationMandateDraft } from '@rental-os/platform-contracts';
-import { mandateNotice, mandateRoundMatches, mandateStatusBucket, validMandateWakeups } from './mandate-types';
+import { canResumeMandate, mandateCalls, mandateNextTime, mandateNotice, mandateRoundMatches, mandateStatusBucket, validMandateWakeups } from './mandate-types';
 import { AgentMandateDetailDrawer } from './AgentMandateDetailDrawer';
 import styles from './AgentContinuousMandates.module.css';
 
@@ -73,26 +73,6 @@ function mandateStatusBadge(status: AgentContinuousMandateItem['mandate']['statu
 function budgetBar(used: number | null, max: number): number | null {
   if (used === null || !Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(max) || max <= 0) return null;
   return Math.max(0, Math.min(100, Math.round((used / max) * 100)));
-}
-
-function formatBudgetSummary(item: AgentContinuousMandateItem, label: (zh: string, en: string) => string): string {
-  const { budgetUsage, mandate } = item;
-  if (!budgetUsage.observed) return label('原账暂不可观察（不等于 0）', 'Ledger unavailable (not zero)');
-  const limit = mandate.budget.period;
-  const fraction = (used: number | null, max: number) => used !== null && Number.isSafeInteger(used) && used >= 0
-    ? used + '/' + max : label('未观察', 'N/A');
-  const parts = [
-    label('调用', 'Calls') + ' ' + fraction(budgetUsage.periodCallsUsed, limit.maxCalls),
-    label('输入 token', 'Input tokens') + ' ' + fraction(budgetUsage.periodInputTokensUsed, limit.maxInputTokens),
-    label('输出 token', 'Output tokens') + ' ' + fraction(budgetUsage.periodOutputTokensUsed, limit.maxOutputTokens)
-  ];
-  if (limit.maxMoneyMinorUnits !== undefined && limit.currencyCode) {
-    parts.push(budgetUsage.currencyCode === limit.currencyCode
-      ? label('金额', 'Money') + ' ' + fraction(budgetUsage.periodMoneyMinorUnitsUsed, limit.maxMoneyMinorUnits)
-        + ' ' + limit.currencyCode + label('（最小货币单位）', ' (minor units)')
-      : label('金额未核实', 'Amount unverified'));
-  }
-  return parts.join(' · ');
 }
 
 type Pending = NonNullable<AgentContinuousMandateItem['pendingUnknownOperation']>;
@@ -282,6 +262,10 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
           if (checked !== undefined) {
             const period = item.budgetUsage.period;
             const deadline = item.coverage?.firstDeadline;
+            const next = mandateNextTime(item);
+            if (next) until = Math.min(until, started + (Date.parse(next) - checked));
+            if (mandate.status === 'active' && Date.parse(mandate.validFrom) > checked)
+              until = Math.min(until, started + (Date.parse(mandate.validFrom) - checked));
             if (deadline) {
               if (!item.coverage?.awaiting || !(Date.parse(deadline) > checked && Date.parse(deadline) <= Date.parse(mandate.expiresAt)))
                 throw Error('Invalid trigger deadline');
@@ -296,7 +280,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
               until = Math.min(until, started + (Date.parse(mandate.expiresAt) - checked));
           } else if (mandate.status === 'active' || mandate.status === 'paused') {
             // 旧来源缺少服务端观察时间时，本地时钟只能缩短提醒窗口。
-            const ends = [mandate.expiresAt, item.coverage?.firstDeadline, item.budgetUsage.period?.end];
+            const ends = [mandate.expiresAt, item.coverage?.firstDeadline, item.budgetUsage.period?.end, mandateNextTime(item)];
             for (const end of ends) if (end) until = Math.min(until, started + (Date.parse(end) - Date.now()));
           }
           // 一笔回执或历史分页不完整时，仅撤下这份委托的对应读数，其他委托仍可核对。
@@ -383,7 +367,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
         const local = controlReference(key);
         if (local.blocked || item.controlBlocked) throw Error('AI_SETTINGS_REFERENCE_UNAVAILABLE');
         const previous = local.pending ?? item.pendingUnknownOperation;
-        if (action && (previous || action === 'resume' && (item.canResume === false || item.waitState === 'unknown_reconcile_required')
+        if (action && (previous || action === 'resume' && !canResumeMandate(item)
           || (status !== 'active' && status !== 'paused') || action === 'pause' && status !== 'active'
           || action === 'resume' && status !== 'paused')) throw Error('AI_REVISION_CONFLICT');
         const operation = action ? { operationId: createOperationId(action, mandateId), expectedRevision: revision,
@@ -627,7 +611,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                 const status = mandateStatusBadge(item.mandate.status, label);
                 const wait = waitStateBadge(item.waitState, label);
                 const { coverage } = item;
-                const ceiling = item.budgetUsage.effectivePeriodCalls;
+                const calls = mandateCalls(item);
+                const nextAt = mandateNextTime(item);
                 const controlLocked = Boolean(item.pendingUnknownOperation) || busy || item.controlBlocked;
                 return (
                   <article key={JSON.stringify([item.mandate.mandateId, item.mandate.revision])} className={styles.mandateCard}>
@@ -664,10 +649,8 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                         <div>
                           <dt>{label('下次触发条件', 'Next trigger')}</dt>
                           <dd>{item.nextWakeupSummary}</dd>
-                          {coverage?.nextAt && item.waitState === 'waiting_schedule' && <dd>
-                            {new Date(coverage.nextAt).toLocaleString(locale)}</dd>}
-                          {item.waitState === 'waiting_budget' && item.budgetUsage.period && <dd>
-                            {label('下期开始', 'Next period')} · {new Date(item.budgetUsage.period.end).toLocaleString(locale)}</dd>}
+                          {nextAt && <dd>{item.waitState === 'waiting_budget' ? label('下期开始', 'Next period') : label('下次计划', 'Next schedule')}
+                            {' · '}{new Date(nextAt).toLocaleString(locale, { timeZoneName: 'short' })}</dd>}
                         </div>
                         <div>
                           <dt>{label('执行中 / 并发上限', 'Running / concurrency')}</dt>
@@ -684,32 +667,34 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
 
                       <div className={styles.budgetPanel}>
                         <span className={styles.budgetHeading}>{label('本期用量与上限', 'Usage and limits this period')}</span>
-                        {ceiling === null && <p className={styles.meta}>{label('企业上限待核对，以下为委托原额度。', 'Tenant limit unavailable. Showing original limits.')}</p>}
-                        {ceiling != null && ceiling < item.mandate.budget.period.maxCalls && <p className={styles.meta}>
-                          {label('企业限制生效，本期原上限为 ', 'Tenant limit applied. Original period limit was ')}{item.mandate.budget.period.maxCalls}
+                        {calls.ceiling === null && <p className={styles.meta}>{label('企业上限待核对，委托原上限为 ', 'Tenant limit unverified. Original limit ')}{calls.original}</p>}
+                        {calls.ceiling !== null && calls.ceiling < calls.original && <p className={styles.meta}>
+                          {label('企业限制生效，本期原上限为 ', 'Tenant limit applied. Original period limit was ')}{calls.original}
                         </p>}
+                        {calls.available && calls.remaining !== null && <p className={styles.meta}>
+                          {label('本期剩余次数', 'Calls remaining')} · {calls.remaining}</p>}
                         {!item.budgetUsage.observed ? (
-                          <p className={styles.meta}>{formatBudgetSummary(item, label)}</p>
+                          <p className={styles.meta}>{label('原账用量待核对', 'Ledger usage unverified')}</p>
                         ) : (
                           <div className={styles.meterList}>
                             {[
-                              { key: 'calls', label: label('调用次数', 'Calls'), used: item.budgetUsage.periodCallsUsed, max: ceiling ?? item.mandate.budget.period.maxCalls, unit: label('次', ''), tone: 'accent' as const },
+                              { key: 'calls', label: label('调用次数', 'Calls'), used: calls.used, max: calls.ceiling, unit: label('次', ''), tone: 'accent' as const },
                               { key: 'in', label: label('输入', 'Input'), used: item.budgetUsage.periodInputTokensUsed, max: item.mandate.budget.period.maxInputTokens, unit: 'tokens', tone: 'violet' as const },
                               { key: 'out', label: label('输出', 'Output'), used: item.budgetUsage.periodOutputTokensUsed, max: item.mandate.budget.period.maxOutputTokens, unit: 'tokens', tone: 'success' as const },
                               ...(item.mandate.budget.period.maxMoneyMinorUnits !== undefined && item.mandate.budget.period.currencyCode && item.budgetUsage.currencyCode === item.mandate.budget.period.currencyCode
                                 ? [{ key: 'money', label: label('费用', 'Money'), used: item.budgetUsage.periodMoneyMinorUnitsUsed, max: item.mandate.budget.period.maxMoneyMinorUnits, unit: item.mandate.budget.period.currencyCode, tone: 'warning' as const }]
                                 : []),
-                            ].filter(meter => meter.key === 'calls' || meter.max > 0 || meter.used !== 0).map(meter => {
-                              const pct = budgetBar(meter.used, meter.max);
+                            ].filter(meter => meter.key === 'calls' || (meter.max ?? 0) > 0 || meter.used !== 0).map(meter => {
+                              const pct = meter.max === null ? null : budgetBar(meter.used, meter.max);
                               return (
                                 <div key={meter.key} className={styles.meterRow}>
                                   <div className={styles.meterLabel}>
                                     <span>{meter.label}</span>
-                                    <strong>{meter.used !== null ? `${meter.used} / ${meter.max}${meter.unit ? ` ${meter.unit}` : ''}` : label('未观察', 'N/A')}</strong>
+                                    <strong>{meter.used ?? label('待核', 'Unverified')} / {meter.max ?? label('待核', 'Unverified')} {meter.unit}</strong>
                                   </div>
-                                  <span className={styles.meterTrack} aria-hidden="true">
-                                    <span className={styles.meterFill} data-tone={meter.tone} style={{ width: `${pct ?? 0}%` }} />
-                                  </span>
+                                  {pct !== null && <span className={styles.meterTrack} aria-hidden="true">
+                                    <span className={styles.meterFill} data-tone={meter.tone} style={{ width: pct + '%' }} />
+                                  </span>}
                                 </div>
                               );
                             })}
@@ -750,7 +735,7 @@ function MandateList({ role, identityKey, source, sessionSignal, tenantId, subje
                       {item.mandate.status === 'paused' && (
                         <ActionButton
                           variant="primary"
-                          disabled={controlLocked || item.canResume === false || item.waitState === 'unknown_reconcile_required'}
+                          disabled={controlLocked || !canResumeMandate(item)}
                           label={label('恢复', 'Resume')}
                           onAction={() => control(item, 'resume')}
                         />

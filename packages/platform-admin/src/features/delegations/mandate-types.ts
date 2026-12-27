@@ -207,6 +207,35 @@ export function mandateStatusBucket(status: AiDelegationMandateStatus): 'active_
   return 'ended';
 }
 
+/** 原账用量保留在停止后的记录里。只有仍可等待触发的委托才展示可用次数。 */
+export function mandateCalls({ mandate, budgetUsage, waitState, pendingUnknownOperation }: AgentContinuousMandateItem) {
+  const original = mandate.budget.period.maxCalls;
+  const { effectivePeriodCalls, periodCallsUsed } = budgetUsage;
+  const ceiling = effectivePeriodCalls === undefined ? original
+    : effectivePeriodCalls !== null && Number.isSafeInteger(effectivePeriodCalls) && effectivePeriodCalls >= 0
+      ? Math.min(original, effectivePeriodCalls) : null;
+  const used = budgetUsage.observed && periodCallsUsed !== null && Number.isSafeInteger(periodCallsUsed) && periodCallsUsed >= 0
+    ? periodCallsUsed : null;
+  const remaining = ceiling === null || used === null ? null : Math.max(0, ceiling - used);
+  const available = mandate.status === 'active' && !pendingUnknownOperation
+    && (waitState === 'waiting_event' || waitState === 'waiting_schedule' || waitState === 'waiting_budget' && remaining === 0);
+  return { original, ceiling, used, remaining, available };
+}
+
+export function canResumeMandate(item: AgentContinuousMandateItem) {
+  if (item.mandate.status !== 'paused' || item.canResume === false || item.pendingUnknownOperation
+    || item.waitState === 'unknown_reconcile_required' || item.waitState === 'waiting_budget') return false;
+  // 旧来源不带企业上限，仍由原服务逐次裁定。显式未核实的限制不能回退为原额度。
+  return item.budgetUsage.effectivePeriodCalls === undefined || (mandateCalls(item).remaining ?? 0) > 0;
+}
+
+export function mandateNextTime({ mandate, coverage, budgetUsage, waitState }: AgentContinuousMandateItem) {
+  if (mandate.status === 'revoked' || mandate.status === 'expired') return;
+  const at = waitState === 'waiting_budget' && budgetUsage.observed ? budgetUsage.period?.end
+    : waitState === 'waiting_schedule' && mandate.status === 'active' && !coverage?.awaiting ? coverage?.nextAt : null;
+  if (at && Date.parse(at) < Date.parse(mandate.expiresAt)) return at;
+}
+
 /** 消息页和工作台每份委托只提示一个原因。停用后仍核对未决原键，
  * 已中断的触发不算漏检，单轮有结果也不代表业务交付或持续目标结束。 */
 export function mandateNotice(item: AgentContinuousMandateItem & { controlBlocked?: boolean }) {

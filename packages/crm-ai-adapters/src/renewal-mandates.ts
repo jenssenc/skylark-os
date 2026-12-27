@@ -73,6 +73,14 @@ function projectWakeupRow(row: Prisma.SystemParameterSetGetPayload<{ select: typ
 }
 
 type MandateItem = Awaited<ReturnType<Reader['listMandates']>>['items'][number];
+type WatchAccess = { available: false; reason: string }
+  | { available: true; templateVersion: string; templateDigest: string; rolePolicyDigest: string };
+type WatchUsage = Awaited<ReturnType<typeof readWatchUsage>>;
+
+// 企业可以在本期中途收紧上限。恢复与详情都须扣除整期原用量，暂停不会刷新额度。
+function hasWatchCalls(usage: WatchUsage, ceiling: number) {
+  return usage.available && usage.periodCallsUsed < ceiling;
+}
 
 /** 只在原委托读权内定位。合并事件常有相同入账时间，使用不可变的记录编号作次序。 */
 export async function readWakeupPageOn(tx: Tx, mandate: AiDelegationMandateDraft, beforeEventKey?: string) {
@@ -103,7 +111,7 @@ async function readableObservation(tx: Tx, principal: Principal, mandate: AiDele
 /** 收据只证明一次巡检。当前成员失去客户或订单读权后，仍可停止委托，但隐藏对象和派生摘要。 */
 async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDelegationMandateDraft, now: Date,
   reader: ReturnType<RenewalWatchHost['mapping']> | undefined, host: RenewalWatchHost | undefined,
-  current: { templateDigest: string; rolePolicyDigest: string } | undefined,
+  current: WatchAccess,
   coverageSource: AiDelegationMandateDraft, policy: CrmRenewalWatchPolicy | null): Promise<MandateItem> {
   if (principal.audience !== 'operator') throw conflict();
   // 公共委托允许时区偏移。仅对外投影统一成 CRM 毫秒 UTC 格式，原定义和操作摘要仍用原值核验。
@@ -111,7 +119,6 @@ async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDeleg
     validFrom: new Date(mandate.validFrom).toISOString(), expiresAt: new Date(mandate.expiresAt).toISOString(),
     createdAt: new Date(mandate.createdAt).toISOString(), updatedAt: new Date(mandate.updatedAt).toISOString(),
     revokedAt: mandate.revokedAt && new Date(mandate.revokedAt).toISOString() });
-  const enabled = host?.enabled === true;
   const supported = watchable(mandate);
   const observation = await readableObservation(tx, principal, mandate, reader);
   if (!observation) delete original.target;
@@ -134,49 +141,59 @@ async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDeleg
   const lastRound = head && latest ? (await watchReceipt(tx, mandate, latest.eventKey, observation, head))?.round ?? null : null;
   const pending = usage.pendingUnknown || coverage === null || rows.length !== recentWakeups.length
     || recentWakeups.some(item => item.disposition === 'reconcile_required') || !!head && !lastRound;
-  const authorized = current?.templateDigest === mandate.presetRef.templateDigest
-    && current.rolePolicyDigest === mandate.principal.rolePolicyDigest;
   const effectivePeriodCalls = policy ? watchCallLimit(policy, mandate) : 0;
-  const canResume = mandate.status === 'paused' && now.getTime() < Date.parse(mandate.expiresAt)
-    && enabled && authorized && supported && effectivePeriodCalls > 0
-    && !!observation?.sources.length && usage.available && !pending;
   const trigger = mandate.triggerAllowlist[0];
+  const paused = mandate.status === 'paused';
   let waitState: MandateItem['waitState'] = 'stopped';
-  let nextWakeupSummary = '已停止后续派发';
-  if (pending) {
+  let canResume = false;
+  let nextWakeupSummary: string;
+  if (mandate.status === 'revoked') nextWakeupSummary = '委托已撤销，不再派发，无法恢复';
+  else if (mandate.status === 'expired') nextWakeupSummary = '委托已到期，不再派发，无法恢复';
+  else if (!supported) nextWakeupSummary = '旧委托缺少已授权的巡检范围，请重新选择对象创建委托';
+  else if (!policy) nextWakeupSummary = '企业巡检限制暂时无法核对';
+  else if (trigger.kind === 'schedule' && !policy.limits.schedule) nextWakeupSummary = '企业已停用定时巡检';
+  else if (trigger.kind === 'domain_event' && !policy.limits.settlement) nextWakeupSummary = '企业已停用订单结算巡检';
+  else if (!effectivePeriodCalls) nextWakeupSummary = '企业已将所选预算周期的次数上限设为零';
+  else if (!current.available) nextWakeupSummary = current.reason;
+  else if (current.templateVersion !== mandate.presetRef.templateVersion || current.templateDigest !== mandate.presetRef.templateDigest)
+    nextWakeupSummary = '巡检技能版本已变化，请核对当前技能与原委托';
+  else if (current.rolePolicyDigest !== mandate.principal.rolePolicyDigest) nextWakeupSummary = '成员授权或数据范围已变化，请核对原委托';
+  else if (!observation?.sources.length) nextWakeupSummary = '请核对本人负责的客户、关联订单与读取权限';
+  else if (pending) nextWakeupSummary = '';
+  else if (!paused && slots.activeRunningCount) {
+    waitState = 'running_round';
+    nextWakeupSummary = '本轮检查正在运行';
+  } else if (!usage.available || slots.waitingHumanOrExternalCount) {
     waitState = 'unknown_reconcile_required';
-    nextWakeupSummary = '原派发结果待核对';
-  } else if (mandate.status === 'active') {
-    if (!supported) nextWakeupSummary = '旧委托缺少已授权的巡检范围，请重新选择对象创建委托';
-    else if (!enabled) nextWakeupSummary = '当前宿主未启用巡检';
-    else if (!policy) nextWakeupSummary = '企业巡检限制暂时无法核对';
-    else if (!effectivePeriodCalls) nextWakeupSummary = '企业已停用此触发方式或预算周期';
-    else if (!authorized) nextWakeupSummary = '请核对当前岗位技能、成员授权和租户权益';
-    else if (!observation?.sources.length) nextWakeupSummary = '请核对本人负责的客户、关联订单与读取权限';
-    else if (slots.activeRunningCount) {
-      waitState = 'running_round';
-      nextWakeupSummary = '本轮检查正在运行';
-    } else if (slots.waitingHumanOrExternalCount || !usage.available) {
-      waitState = 'unknown_reconcile_required';
-      nextWakeupSummary = '请核对原任务及用量记录';
-    } else if (usage.periodCallsUsed >= effectivePeriodCalls) {
-      if (Date.parse(usage.period.end) >= Date.parse(mandate.expiresAt)) {
-        nextWakeupSummary = '本期次数已用完，委托将在下期开始前或开始时到期';
-      } else {
-        waitState = 'waiting_budget';
-        nextWakeupSummary = coverage?.firstDeadline && coverage.firstDeadline <= usage.period.end
+    nextWakeupSummary = '请核对原任务及用量记录';
+  } else if (!hasWatchCalls(usage, effectivePeriodCalls)) {
+    if (Date.parse(usage.period.end) >= Date.parse(mandate.expiresAt)) {
+      nextWakeupSummary = '本期次数已用完，委托将在下期开始前或开始时到期';
+    } else {
+      waitState = 'waiting_budget';
+      nextWakeupSummary = paused ? '本期次数已用完，下期开始后可重新核对恢复条件'
+        : coverage?.firstDeadline && coverage.firstDeadline <= usage.period.end
           ? '本期次数已用完，最早一笔待派发记录将在下期开始前或开始时过期'
           : '本期次数已用完，下期按仍有效的触发条件核对';
-      }
-    } else if (trigger.kind === 'domain_event') {
-      waitState = 'waiting_event';
-      nextWakeupSummary = coverage?.awaiting ? '关联订单已结算，等待本轮核对' : '关联租赁订单结算后核对';
-    } else {
-      waitState = 'waiting_schedule';
-      nextWakeupSummary = coverage?.awaiting ? '已到计划时刻，等待本轮核对'
-        : coverage && !coverage.nextAt ? '有效期内没有后续计划时刻' : '周一至周五 09:00（北京时间）核对';
     }
+  } else if (paused) {
+    canResume = true;
+    nextWakeupSummary = '委托已暂停，手动恢复后只核对重新生效后的触发';
+  } else if (now.getTime() < Date.parse(mandate.validFrom)) nextWakeupSummary = '委托尚未生效';
+  else if (trigger.kind === 'domain_event') {
+    waitState = 'waiting_event';
+    nextWakeupSummary = coverage?.awaiting ? '关联订单已结算，等待本轮核对' : '关联租赁订单结算后核对';
+  } else if (coverage && !coverage.awaiting && !coverage.nextAt) nextWakeupSummary = '有效期内没有后续计划时刻';
+  else {
+    waitState = 'waiting_schedule';
+    nextWakeupSummary = coverage?.awaiting ? '已到计划时刻，等待本轮核对' : '周一至周五 09:00（北京时间）核对';
   }
+  // 停新和历史待核可以同时存在。保留停止原因，也让原键继续出现在提醒中。
+  if (pending) {
+    waitState = 'unknown_reconcile_required';
+    nextWakeupSummary = nextWakeupSummary ? nextWakeupSummary + '。原触发或派发结果仍待核对' : '请核对原触发和派发结果';
+  }
+  if (paused && !canResume) nextWakeupSummary = '已暂停，暂不能恢复。' + nextWakeupSummary;
   return { mandate: original, targetLabel, waitState, nextWakeupSummary, canResume, ...(coverage && { coverage }),
     activeRunningCount: slots.activeRunningCount, waitingCount: slots.waitingHumanOrExternalCount,
     lastRound, recentWakeups, hasMoreWakeups: hasMore, pendingUnknownOperation: null,
@@ -202,6 +219,23 @@ export function createRenewalMandates(input: {
   const members = createCrmAgentGoalAuthority(crm);
   const reader = watch?.mapping(crm.principals);
   const enabled = watch?.enabled === true;
+
+  // 读取原委托只要求原读权。另核对新巡检的业务准入、岗位和权益，失败时仍交付获权的原记录。
+  async function watchAccess(tx: Tx, principal: Principal, signed: Awaited<ReturnType<typeof crm.principals.lock>>): Promise<WatchAccess> {
+    if (!watch) return { available: false, reason: '当前宿主未装配巡检' };
+    if (!enabled) return { available: false, reason: '当前宿主未启用巡检' };
+    let reason = '请核对当前成员的巡检权限和业务准入';
+    try {
+      const lease = await members.human(tx, principal, 'run');
+      reason = '请核对企业巡检权益和有效期';
+      await input.entitlementOn(tx, principal.tenantId);
+      reason = '请核对岗位巡检技能和只读能力设置';
+      const { templateVersion, templateDigest } = await watch.configuration(tx);
+      reason = '请核对当前成员的巡检权限和业务准入';
+      await lease.revalidate();
+      return { available: true, templateVersion, templateDigest, rolePolicyDigest: watchRoleDigest(await signed.revalidate()) };
+    } catch { return { available: false, reason }; }
+  }
 
   function storeFor(tenantId: string, held?: Tx) {
     return createPrismaDelegationMandateStore<Tx>({ tenantId,
@@ -244,10 +278,6 @@ export function createRenewalMandates(input: {
                 || owned.presetRef.coreId !== CRM_CORE_ID || !managedPreset(owned.presetRef.presetId)) {
                 return { allowed: false, reason: 'unauthorized' };
               }
-              if (request.action === 'resume') {
-                await input.entitlementOn(tx, tenantId);
-                if (!(await readWatchUsage(tx, owned, clock())).available) return { allowed: false, reason: 'unauthorized' };
-              }
             }
             return { allowed: true };
           } catch {
@@ -270,11 +300,16 @@ export function createRenewalMandates(input: {
               // 创建时必须完全符合用户确认的预算。存量委托保留原定义，每轮取更低的当前上限。
               if (!ceiling || mandate.revision === 1 && ceiling < mandate.budget.period.maxCalls)
                 return { allowed: false, reason: 'policy_tightened' };
+              // 原操作回放在公共服务里先于此处返回。只有新的恢复请求需要重读本期额度。
+              const usage = mandate.status === 'paused' ? await readWatchUsage(tx, mandate, new Date(request.now)) : undefined;
+              if (usage && !hasWatchCalls(usage, ceiling)) return { allowed: false, reason: 'policy_tightened' };
               const principal = { tenantId, subjectId: mandate.principal.userId, audience: 'operator' as const };
               const lease = await crm.principals.lock(tx, principal, tenantId);
               const config = await watch.configuration(tx);
               const observation = await reader.readOn(tx, principal, mandate.target.objectId);
               const user = await lease.revalidate();
+              if (usage?.available && clock().getTime() >= Date.parse(usage.period.end))
+                return { allowed: false, reason: 'authority_unavailable' };
               if (mandate.presetRef.templateVersion !== config.templateVersion || mandate.presetRef.templateDigest !== config.templateDigest
                 || mandate.principal.rolePolicyDigest !== watchRoleDigest(user)
                 || !observation.sources.length || mandate.revision === 1 && observation.target.reference.revision !== mandate.target.revision)
@@ -337,17 +372,10 @@ export function createRenewalMandates(input: {
           statusFilter: query.statusFilter, limit: 10, ...(cursor ? { cursor } : {}),
           ...('mandateId' in query && { mandateId: query.mandateId }),
         });
-        let current: { templateDigest: string; rolePolicyDigest: string } | undefined;
-        if (enabled && watch && lease.user.permissions.includes('crm:agent:run')) {
-          try {
-            const config = await watch.configuration(tx);
-            await input.entitlementOn(tx, principal.tenantId);
-            current = { templateDigest: config.templateDigest, rolePolicyDigest: watchRoleDigest(await lease.revalidate()) };
-          } catch { /* 原收据和停止入口独立于当前派发资格。 */ }
-        }
+        const current = await watchAccess(tx, principal, lease);
         // 限制无法解析时停新，保留原委托、控制和收据。不能将损坏的限制回退为模板上限。
         const watchPolicy = await readWatchPolicyOn(tx, principal.tenantId).catch(() => null);
-        const watchEnabled = !!current && !!watchPolicy && (watchPolicy.limits.schedule || watchPolicy.limits.settlement)
+        const watchEnabled = current.available && !!watchPolicy && (watchPolicy.limits.schedule || watchPolicy.limits.settlement)
           && Object.values(watchPolicy.limits.periodCalls).some(value => value > 0);
         const now = clock();
         const items: MandateItem[] = [];
@@ -356,11 +384,15 @@ export function createRenewalMandates(input: {
           // 暂停期间不能生成应检次数，也不能从历史开通新派发。
           const source = item.status === 'expired' ? await store.lockMandateIn(tx, principal.tenantId, item.mandateId) : item;
           if (!source || source.revision !== item.revision || source.principal.userId !== principal.subjectId) throw conflict();
-          items.push(await projectMandateItem(tx, principal, item, now, reader, watch, current, source, watchPolicy));
+          // 公共列表取页后还要核权。跨过有效期时按本次 checkedAt 撤下旧控制，保留原头核对历史。
+          const visible = item.status !== 'revoked' && Date.parse(item.expiresAt) <= now.getTime()
+            ? { ...item, status: 'expired' as const } : item;
+          if (visible.status !== item.status && query.statusFilter !== 'all') throw conflict();
+          items.push(await projectMandateItem(tx, principal, visible, now, reader, watch, current, source, watchPolicy));
         }
         await lease.revalidate();
         return { items, nextCursor: encodeCursor(page.next), checkedAt: now.toISOString(), hostReady: true, watchEnabled,
-          ...(watchPolicy && current && { watchPolicy }) };
+          ...(watchPolicy && current.available && { watchPolicy }) };
       }, transactionOptions));
     },
     createMandate(request, principal, command: CrmCreateRenewalMandate) {
