@@ -41,6 +41,7 @@ import { Stepper } from "@/registry/components/stepper/stepper";
 import { Switch } from "@/registry/components/switch/switch";
 import { Timeline, type TimelineEvent } from "@/registry/components/timeline/timeline";
 import type { ClientDestination, ClientItem, ClientPageRequest } from "@rental-os/platform-client-contracts";
+import { quoteBenefitsId } from "../finance/quote-benefits";
 import { DiagonalArrowIcon, MoveRightIcon } from "./animated-icons";
 
 export interface ShipperViewRenderProps {
@@ -163,6 +164,7 @@ const DEDICATED_NO_STATUS_ROUTES = new Set([
 ]);
 
 export function shouldShowGenericStatusBar(shortRouteId: string, items: ClientItem[]): boolean {
+  if (shortRouteId === quoteBenefitsId) return false;
   if (DEDICATED_NO_STATUS_ROUTES.has(shortRouteId)) return false;
   const navigableCount = items.filter(i => Boolean(i.destination)).length;
   const staticCount = items.length - navigableCount;
@@ -1108,7 +1110,7 @@ function FinanceHubView({
 function QuoteList({ items, statusFilter, onNavigate }: Pick<ShipperViewRenderProps, "items" | "statusFilter" | "onNavigate">) {
   const [selected, select] = useState<string[]>([]);
   const [comparing, compare] = useState(false);
-  const isQuote = (row: ClientItem) => row.destination?.routeId.replace(/^multimodal[.]/, "") === "transport-quote";
+  const isQuote = (row: ClientItem) => ["transport-quote", quoteBenefitsId].includes(row.destination?.routeId.replace(/^multimodal[.]/, "") ?? "");
   const rows = items.filter(row => isQuote(row) && (statusFilter === "all" || row.status === statusFilter));
   const chosen = rows.filter(row => selected.includes(row.id));
   const focused = comparing && chosen.length >= 2;
@@ -1134,13 +1136,39 @@ function QuoteList({ items, statusFilter, onNavigate }: Pick<ShipperViewRenderPr
             select(ids => checked ? [...ids, row.id] : ids.filter(id => id !== row.id));
             if (!checked && chosen.length <= 2) compare(false);
           }} /> 加入对照</label>}
-          <Button type="button" size="sm" variant="secondary" onClick={() => onNavigate(row.destination!)}>核对报价与议价</Button>
+          <Button type="button" size="sm" variant="secondary" onClick={() => onNavigate(row.destination!)}>
+            {row.destination?.routeId.endsWith(quoteBenefitsId) ? "用所选券试算" : "核对报价与议价"}</Button>
         </div>
       </article>)}
     </div>
     {items.filter(row => !isQuote(row)).map(row => row.destination
       ? <div key={row.id}><Button type="button" size="sm" variant="ghost" onClick={() => onNavigate(row.destination!)}>{row.title}</Button></div>
       : <div key={row.id}><strong>{row.title}</strong><p>{row.detail}</p></div>)}
+  </div>;
+}
+
+function QuoteBenefitsView({ items, onNavigate, busy }: Pick<ShipperViewRenderProps, "items" | "onNavigate" | "busy">) {
+  const blocks = [
+    { title: "正式报价与原用券记录", rows: items.filter(item => item.id === "published" || item.id === "stopped" || item.id.startsWith("held")) },
+    { title: "本次试算 · 未占券", rows: items.filter(item => item.id.startsWith("trial-") || item.id.startsWith("selected-")) },
+    { title: "本企业的券", rows: items.filter(item => item.id.startsWith("option-")) },
+    { title: "核对与继续办理", rows: items.filter(item => ["original", "wallet", "refresh"].includes(item.id)) }
+  ];
+  return <div style={{ display: "grid", gap: 16 }}>
+    {blocks.map(block => !block.rows.length ? null : <section key={block.title} className="mm-ws-section-card">
+      <div className="mm-ws-section-head"><h2>{block.title}</h2></div>
+      <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))" }}>
+        {block.rows.map(row => <article key={row.id} className="mm-ws-line-card" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+          {(!row.destination || row.detail && row.id !== "trial-negotiate") && <strong>{row.title}</strong>}
+          {row.detail && <div className="mm-tabular" style={{ lineHeight: 1.7 }}>{row.detail}</div>}
+          {row.destination ? <Button type="button" disabled={busy} size="sm" variant={row.id.startsWith("trial-") ? "primary" : "secondary"}
+            onClick={() => onNavigate(row.destination!)}>{row.id.startsWith("held-coupon-") ? "查当前券状态"
+              : row.id.startsWith("selected-") && row.id !== "selected-clear" ? "移除此券"
+              : row.id.startsWith("option-") && row.detail ? "加入试算" : row.title}</Button>
+            : row.status && <Badge tone={statusBadgeTone(row.status)} size="sm">{row.status}</Badge>}
+        </article>)}
+      </div>
+    </section>)}
   </div>;
 }
 
@@ -1171,6 +1199,7 @@ export function ShipperRouteBody({
   onOpenPublicOpportunities,
   inlineFormMode = false,
 }: ShipperViewRenderProps & { inlineFormMode?: boolean }) {
+  if (shortRouteId === quoteBenefitsId) return <QuoteBenefitsView items={items} onNavigate={onNavigate} busy={busy} />;
   if (shortRouteId === "profile-account" || shortRouteId === "profile-account-edit") {
     return <ProfileAccountView items={items} busy={busy} onNavigate={onNavigate} />;
   }

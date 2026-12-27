@@ -46,7 +46,7 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
   const portal = createPortalClientPort(http);
   for (const route of portalClientRoutes(portal)) policies[route.id] = { read: route.load, actions: route.actions?.map(action => action.id) ?? [], receipt: portal.readReceipt };
   for (const route of [...transportClientRoutes(orders), ...transportTrackingClientRoutes(tracking),
-    ...bookingClientRoutes(bookings), quoteNegotiationClientRoute(negotiation, orders.quote), ...createCustomerBusinessRoutes(http, files)]) policies[route.id] = {
+    ...bookingClientRoutes(bookings), quoteNegotiationClientRoute(negotiation, orders.quote, http), ...createCustomerBusinessRoutes(http, files)]) policies[route.id] = {
     // 空白新建页不能证明有办理权，先核原本人需求读取。
     read: drafts.has(route.id) ? orders.demands : route.load,
     actions: route.actions?.map(action => action.id) ?? [], receipt: (reference, scope, life) => {
@@ -90,7 +90,8 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
         if (request.purpose === "action" && !request.reference && request.actionId) {
           if (currentPage.availableActionIds?.includes(request.actionId) === false) return { status: "unavailable" };
           // 提交前核所见批次、项目授权和账票依据。派发后记录本就可能变化，只核原操作结果。
-          if ((receiptAction(request.actionId) || aftercareAction(request.actionId) || financialAction(request.actionId) || coordinationAction(request.actionId))
+          if ((receiptAction(request.actionId) || aftercareAction(request.actionId) || financialAction(request.actionId)
+            || coordinationAction(request.actionId) || request.actionId === "request-quote-negotiation" || request.actionId === "accept-quote")
             && (!page.actionBasis || page.actionBasis !== currentPage.actionBasis))
             return { status: "unavailable" };
         }

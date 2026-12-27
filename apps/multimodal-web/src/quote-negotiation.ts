@@ -2,8 +2,10 @@
 import { ClientError, type ClientRoute } from "@rental-os/platform-client-contracts";
 import { createQuoteNegotiationClientPort, QUOTE_NEGOTIATION_ROUTE as routeId, REQUEST_QUOTE_NEGOTIATION_ACTION as actionId } from "@rental-os/multimodal-core/client-quote-negotiation";
 import { action, field, route, text } from "./transport";
+import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
+import { negotiationRequest, quoteBenefitChanged, quoteBenefitDestination, readQuoteBenefits } from "./finance/quote-benefits";
 
-export function quoteNegotiationClientRoute(port: ReturnType<typeof createQuoteNegotiationClientPort>, quote: ClientRoute["load"]) {
+export function quoteNegotiationClientRoute(port: ReturnType<typeof createQuoteNegotiationClientPort>, quote: ClientRoute["load"], http: OrdersClientRequest) {
   const load: ClientRoute["load"] = async (request, scope, lifetime) => {
     const page = await port.load(request, scope, lifetime);
     lifetime.assertCurrent();
@@ -19,7 +21,20 @@ export function quoteNegotiationClientRoute(port: ReturnType<typeof createQuoteN
     const deadline = Date.parse(validity?.detail ?? "");
     if (!validity || !Number.isFinite(deadline) || deadline <= Date.now()) return { ...page, availableActionIds: [],
       description: "本版报价已到截止时间或有效期无法核实。可查看原诉求和答复，重新议价请核对新报价。" };
-    return { ...page, items: [...original.items.filter(item => ["seller", "quote-version", "project-mode", "contract-scope", "total", "validity"].includes(item.id)), ...page.items] };
+    const items = original.items.filter(item => ["seller", "quote-version", "project-mode", "contract-scope", "total", "validity"].includes(item.id));
+    if (request.params.coupons !== undefined) {
+      // 议价历史和候选券独立翻页。只传原选择，不用历史页码定位优惠券。
+      const result = await readQuoteBenefits(http, { ...request, params: { ...request.params, offset: "0" } }, scope, lifetime)
+        .catch(error => { lifetime.assertCurrent(); if (!quoteBenefitChanged(error)) throw error; });
+      if (!result || result.version !== basis.version || result.revision !== basis.revision || !result.preview || result.validUntil !== validity.detail)
+        return { ...page, availableActionIds: [], description: "原选券或报价已变化，请返回正式报价重新选择。" };
+      const selection = quoteBenefitDestination({ ...result, id: result.quoteId }, result.selected.map(row => row.id));
+      items.push({ id: "coupon-request", title: "试算后带入的议价诉求，可在提交前修改", detail: negotiationRequest(result) },
+        { id: "coupon-review", title: "返回本次试算，查看费用分摊或改选", destination: selection });
+      return { ...page, items: [...items, ...page.items.map(item => item.destination?.routeId === routeId
+        ? { ...item, destination: { routeId, params: { ...selection.params, ...item.destination.params } } } : item)] };
+    }
+    return { ...page, items: [...items, ...page.items] };
   };
   return route(routeId, text("报价议价", "Quotation negotiation"), load, false, [action(routeId, actionId,
     text("提交议价诉求", "Send quotation feedback"), [

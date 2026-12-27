@@ -15,6 +15,7 @@ import { createMultimodalFinanceRoutes } from "./finance/contribution";
 import { invoicePage, refundPage, statementPage } from "./finance/decisions";
 import { withFinanceResults } from "./finance/results";
 import { couponPage, suggestionPage } from "./finance/benefits";
+import { quoteBenefitRoute } from "./finance/quote-benefits";
 import { refundApplicationsClientRoutes } from "./finance/refund-applications";
 import { prepaidBalancesClientRoutes } from "./finance/prepaid-balances";
 import { benefitReturnClientRoutes } from "./finance/benefit-returns";
@@ -64,6 +65,7 @@ export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: 
     ];
   });
   return [
+    quoteBenefitRoute(http),
     ...customerContainerUsageClientRoutes(http),
     ...deliveredUnpackingClientRoutes(http),
     ...createCustomerEvaluationClientPort(http).routes.map(withEvaluationSource),

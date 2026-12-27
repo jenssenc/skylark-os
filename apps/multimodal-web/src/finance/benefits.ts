@@ -54,7 +54,9 @@ export function couponPage(load: ClientRoute["load"]): ClientRoute["load"] {
     });
     if (focus && !items.some(item => item.id === focus && !item.destination)) items.unshift({ id: "coupon-location",
       title: "当前页未找到所查券", detail: "请核对券号 " + focus + " 及其他分页。领取、核销和撤回结果仍须核对原记录。" });
-    return { ...page, items };
+    const target = { enterpriseId: id.parse(request.params.enterpriseId), customerId: id.parse(request.params.customerId) };
+    return { ...page, items: items.map(item => item.status === "可用" && !item.destination && id.safeParse(item.id).success
+      ? { ...item, title: item.title + " · 选择报价试算", destination: { routeId: "transport-quotes", params: { ...target, couponId: item.id } } } : item) };
   };
 }
 

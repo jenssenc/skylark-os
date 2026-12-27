@@ -19,6 +19,10 @@ function basis(page: ClientPageData): unknown {
   try { return JSON.parse(page.actionBasis ?? "null"); } catch { return null; }
 }
 export function portalInitialValues(action: string, { page, request }: Fields["context"]): Record<string, string> {
+  if (action === "request-quote-negotiation") {
+    const suggestion = page.items.find(row => row.id === "coupon-request")?.detail;
+    if (suggestion) return { request: suggestion };
+  }
   if (action === "save-preferences") {
     const original = interestSource.safeParse(basis(page)).data?.preference;
     if (original) return { enabled: original.enabled ? "是" : "否", categoryIds: original.categoryIds.join("\n") };

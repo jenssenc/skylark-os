@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ClientError, type ClientDestination, type ClientItem, type ClientLifetime, type ClientPageRequest,
   type ClientScope } from "@rental-os/platform-client-contracts";
 import type { createOrdersClientPort, OrdersClientOptions, OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
+import { couponFromWallet, quoteBenefitDestination } from "../finance/quote-benefits";
 
 type OrdersFactory = typeof createOrdersClientPort;
 const Id = z.string().uuid(), Revision = z.number().int().positive(), Offset = z.number().int().min(0).max(1000000);
@@ -18,6 +19,7 @@ const DemandLocation = z.object({ kind: z.literal("demand"), value: z.object({ i
 const QuotedLine = z.object({ title: z.string(), quantity: z.string(), unit: z.string() });
 const QuotedService = z.object({ title: z.string(), fromAt: z.string().datetime(), untilAt: z.string().datetime(), boundaryEvidence: z.string() });
 const QuoteLocation = z.object({ kind: z.literal("quote"), value: z.object({ id: Id, tenantId: z.string(),
+  enterpriseId: Id, customerId: Id,
   demandId: Id, revision: Revision, version: Revision, shareId: Id, shareRevision: Revision,
   state: z.enum(["approved", "accepted", "expired", "superseded"]), releasedAt: z.string().datetime(),
   validUntil: z.string().datetime(), totals: z.object({ gross: z.string() }), collectionAccount: z.object({ currency: z.literal("CNY") }),
@@ -156,6 +158,7 @@ export function withCustomerProjectInquiry(factory: OrdersFactory): OrdersFactor
       },
       async quotes(request, scope, lifetime) {
         current(scope, lifetime);
+        const wallet = couponFromWallet(request);
         const id = Id.optional().parse(request.params.demandId);
         if (!id && request.params.demandRevision !== undefined) throw new ClientError("unavailable");
         const offset = Offset.parse(Number(request.params.offset ?? 0));
@@ -192,6 +195,20 @@ export function withCustomerProjectInquiry(factory: OrdersFactory): OrdersFactor
           groups.set(key, group);
           return quoteSummary(item, row.value, group);
         });
+        if (wallet) {
+          const choices = result.rows.map(row => row.value).filter(row => row.enterpriseId === wallet.enterpriseId
+            && row.customerId === wallet.customerId && row.state === "approved" && !deadlinePassed(row));
+          const available = items.flatMap(item => {
+            const quote = choices.find(row => row.id === item.id);
+            if (quote) return [{ ...item, title: "选此报价试算 · " + item.title, destination: quoteBenefitDestination(quote, [wallet.couponId]) }];
+            if ((item.id === "previous" || item.id === "next") && item.destination)
+              return [{ ...item, destination: { ...item.destination, params: { ...item.destination.params, ...wallet } } }];
+            return [];
+          });
+          return { ...page, title: "选择本企业的本人报价", description: "券号 " + wallet.couponId + "。按原报价分页，只显示同一企业、同一客户且未到期的正式报价。",
+            items: [...available, ...(!choices.length ? [{ id: "no-match", title: "本页没有相符的报价", detail: "可继续翻页。询价尚无正式报价时，请先等待企业报价。" }] : []),
+              { id: "coupon-back", title: "返回所选优惠券", destination: { routeId: "finance-benefits", params: wallet } }] };
+        }
         if (!id) return { ...page, items, description: "按需求和份额核对本页报价。请先确认服务范围、单位和时窗，再比较费用。" };
         return { ...page, title: "本需求的正式报价", description: "按原需求查看当前本人可读的报价；同一需求可能包含不同项目或服务份额，请进入详情核对范围及版本。",
           items: [...items, ...(result.rows.length ? [] : [{ id: "demand-quotes-empty", title: "本页暂无可查看的正式报价",
@@ -220,6 +237,8 @@ export function withCustomerProjectInquiry(factory: OrdersFactory): OrdersFactor
         const gates = { contract: "合同生效前", dispatch: "发运前", due: "约定付款" };
         return { ...page, ...(past ? { availableActionIds: [], description: "按本机时间已过报价截止时间，请刷新并向报价企业核对最新版本。" } : {}), items: [
           { id: "quote-version", title: "第 " + value.version + " 版报价", detail: "份额 " + value.shareId + " · 发布于 " + value.releasedAt },
+          { id: "quote-coupons", title: !past && value.state === "approved" ? "选券试算与原占用" : "查看原占用、核销与返还",
+            detail: "优惠按本企业本份额单独核对。试算不修改本版报价。", destination: quoteBenefitDestination(value) },
           { id: "quote-currency", title: "合同结算币种", detail: value.collectionAccount.currency + "（人民币）" },
           { id: "quote-signature", title: "签署要求", detail: "客户" + (terms.customerSignatureRequired ? "须签署" : "无签署要求")
             + "，企业" + (terms.enterpriseSignatureRequired ? "须签署" : "无签署要求") },
