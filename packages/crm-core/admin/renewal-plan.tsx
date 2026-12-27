@@ -1,6 +1,6 @@
 /** 在原任务内核对模型成果并补全 CRM 字段。未保存输入只留在本人当前页面，
  * 原草稿、提审和执行分别以相应的服务端收据为准。 */
-import { useImperativeHandle, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { createContext, useContext, useImperativeHandle, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, crmRenewalAwaitingSummary, crmRenewalProgressBlocker, CrmRenewalDraftHistorySchema, CrmRenewalResultSchema,
   CrmRenewalProgressSchema, CrmRenewalProgressReceiptSchema, CRM_RENEWAL_ARTIFACTS,
@@ -8,6 +8,7 @@ import { CRM_CORE_ID, crmRenewalAwaitingSummary, crmRenewalProgressBlocker, CrmR
 import { AgentRegisteredStructuredArtifactView, Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm,
   useCoreViewLifetime, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, Input, ListSection, QueryState, RecordDisclosure, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
+import { isTransientRefreshError } from "@rental-os/platform-admin/runtime";
 import { taskTimeFromZone, taskWallTime, useCrmTaskSchedule } from "./task-schedule-time";
 import { RenewalExcerpts, renewalRoleNames } from "./renewal-review";
 
@@ -26,8 +27,29 @@ export type RenewalEdits = {
 };
 const path = (id: string) => "/agent/renewals/" + encodeURIComponent(id);
 
+/** 分工、方案、草稿和审批可能同时展示同一来源。原接口明确拒绝时一并撤下，
+ * 当前页仍可按独立的任务权限查看进度和原业务收据。 */
+export const RenewalMaterialDenied = createContext<((error: unknown) => void) | undefined>(undefined);
+
+export function useRenewalMaterialRequest() {
+  const { request, queryKey } = useCoreRequest();
+  const withdraw = useContext(RenewalMaterialDenied);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const read = <T,>(url: string, options?: Parameters<typeof request>[1]) => request<T>(url, options).catch(error => {
+    // 切走页签会取消等待，但已返回的明确拒绝仍适用于这一批材料。
+    if (mounted.current) withdraw?.(error);
+    throw error;
+  });
+  return { request: read, queryKey };
+}
+
 export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, current: () => boolean,
-  available: () => boolean, refresh: () => Promise<CrmRenewalTaskRecord>) {
+  available: () => boolean, refresh: () => Promise<CrmRenewalTaskRecord>,
+  materials: { current(): boolean; withdraw(error: unknown): void }) {
   const { request } = useCoreRequest(), host = useCorePageHost();
   const [pendingAction, setAction] = useState<CrmRenewalProgress["action"]>(), [failed, setFailed] = useState(false);
   const [analysisRequested, setAnalysisRequested] = useState(false);
@@ -51,7 +73,7 @@ export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, curre
     const settlement = action.action === "reconcile" && !action.approval;
     const permitted = action.action === "reconcile" ? canReconcile : action.action === "reauthorize" ? canRenew
       : action.action === "save_draft" ? canDraft : allowed;
-    if (!task || !permitted || !available() || running.current) throw Error("AI_SCOPE_CHANGED");
+    if (!task || !permitted || !available() || running.current || !settlement && !materials.current()) throw Error("AI_SCOPE_CHANGED");
     const data = CrmRenewalProgressSchema.parse({ ...action, expectedRevision: task.collaborationRevision, taskRevision: task.revision });
     running.current = true;
     setAction(action.action);
@@ -69,6 +91,7 @@ export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, curre
       if (receipt.state !== expected) throw Error("AI_RESULT_UNKNOWN");
       if (action.action === "analyze") setAnalysisRequested(true);
     } catch (error) {
+      if (action.action === "save_draft") materials.withdraw(error);
       if (current() && action.action !== "save_draft") setFailed(true);
       throw error;
     } finally {
@@ -121,7 +144,7 @@ function DraftSummary({ taskId, resultId, saved, latestRevision, current, zone =
 export function DraftHistory({ taskId, revision, resultId, current, zone }: {
   taskId: string; revision: number; resultId?: string; current(): boolean; zone?: string;
 }) {
-  const { request, queryKey } = useCoreRequest(), en = useLocale().locale === "en-US";
+  const { request, queryKey } = useRenewalMaterialRequest(), en = useLocale().locale === "en-US";
   const [selected, select] = useState(revision);
   const read = useQuery({ queryKey: [...queryKey, "renewal-drafts", taskId, resultId, selected],
     retry: false, gcTime: 0, refetchOnWindowFocus: false, meta: { liveRefresh: false },
@@ -371,7 +394,7 @@ export type OpenRenewalAnalysis = (step: { runId: string; stepId: string; result
 export function RenewalPlan({ task, progress, current, showResult, showDrafts, edits, openAnalysis }: {
   task: CrmRenewalTaskRecord; progress: Progress; openAnalysis: RefObject<OpenRenewalAnalysis | null>;
   current(): boolean; showResult: boolean; showDrafts: boolean; edits: RenewalEdits }) {
-  const { request } = useCoreRequest(), { locale } = useLocale();
+  const { request } = useRenewalMaterialRequest(), { locale } = useLocale();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
   const [visible, setVisible] = useState<{ data: Result; until: number; editorKey: string }>();
   const [failed, setFailed] = useState(false);
@@ -389,7 +412,12 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, e
     try {
       const data = CrmRenewalResultSchema.parse(await request(path(task.taskId) + "/result", { signal }));
       const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, Date.parse(data.visibleUntil) - Date.parse(data.checkedAt));
-      if (signal.aborted || !selected() || !readable() || until <= performance.now() || data.taskId !== task.taskId) throw Error("AI_SCOPE_CHANGED");
+      if (signal.aborted || !readable() || until <= performance.now() || data.taskId !== task.taskId) throw Error("AI_SCOPE_CHANGED");
+      if (!selected()) {
+        // 移走焦点只取消定位。服务端已撤下的草稿不能留在另一页签继续编辑。
+        if (!data.drafts || !visible || data.resultId !== visible.data.resultId || data.contentHash !== visible.data.contentHash) setVisible(undefined);
+        throw new DOMException("AI_SCOPE_CHANGED", "AbortError");
+      }
       const model = data.actualModel;
       if (step && (model?.state !== "observed" || model.evidence !== "live" || model.resultStatus !== "completed"
         || model.runId !== step.runId || model.stepId !== step.stepId || data.resultId !== step.resultId
@@ -400,7 +428,11 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, e
         return { data, until, editorKey: same ? previous.editorKey : data.checkedAt };
       });
     } catch (error) {
-      if (!signal.aborted && selected() && readable()) { setVisible(undefined); setFailed(true); }
+      if (!signal.aborted && flight.current === controller && readable() && !(error instanceof DOMException && error.name === "AbortError")
+        && (selected() || !isTransientRefreshError(error))) {
+        setVisible(undefined);
+        setFailed(true);
+      }
       throw error;
     }
   };
