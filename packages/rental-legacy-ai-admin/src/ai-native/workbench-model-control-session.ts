@@ -63,6 +63,8 @@ function journal(raw: string, taskId: string): AiWorkbenchModelControlCommand {
 }
 
 type DisplayedSource = Readonly<{ taskId: string; sourceRunId?: string; sourceResultId?: string; enabled: boolean }>;
+const shows = (source: DisplayedSource, runId?: string, resultId?: string) =>
+  source.sourceRunId === runId && source.sourceResultId === resultId;
 
 export class WorkbenchModelControlSession {
   private source: DisplayedSource | null = null;
@@ -72,6 +74,7 @@ export class WorkbenchModelControlSession {
   private held: string | null = null;
   private state = initial();
   private applied: string | null = null;
+  private delivery: { from: DisplayedSource | null; target: AiWorkbenchModelControlObservation } | null = null;
   private observationKey: string | null = null;
   private readonly listeners = new Set<() => void>();
   constructor(private readonly input: { taskId: string; port: WorkbenchModelControlPort; store: WorkbenchModelControlStore;
@@ -121,25 +124,44 @@ export class WorkbenchModelControlSession {
     this.active = true;
     try { this.restore(); } catch { this.publish({ invalid: true, preparation: null, error: 'journal_unavailable' }); }
   }
+  private interrupt() {
+    this.delivery = null; this.generation++;
+    this.request?.abort(); this.request = null;
+  }
   setSource(source: DisplayedSource) {
     if (this.source === source) return;
+    const observed = this.state.observation;
+    if (!shows(source, this.source?.sourceRunId, this.source?.sourceResultId)
+      && !shows(source, observed?.runId, observed?.resultId)) this.applied = null;
     this.source = source;
+    // Loading the selected result may disable the pane and then install its
+    // successor. A third selection only cancels that read, never the command.
+    const delivery = this.delivery;
+    if (delivery && !shows(source, delivery.from?.sourceRunId, delivery.from?.sourceResultId)
+      && !shows(source, delivery.target.runId, delivery.target.resultId)) {
+      this.interrupt(); this.cancelObservation();
+      this.publish({ busy: null, error: 'result_unavailable' });
+      return;
+    }
     // Only a preparation or a queued lock attempt can be discarded. Once the
     // original command is recorded, losing the view cannot erase its key.
     const pending = this.state.busy === 'prepare' || this.state.busy === 'execute' && !!this.state.preparation;
-    if (pending) { this.generation++; this.request?.abort(); this.request = null; }
+    if (pending) this.interrupt();
     if (pending || this.state.preparation || this.state.error === 'source_unavailable')
       this.publish({ preparation: null, ...(pending ? { busy: null } : {}),
         ...(this.state.error === 'source_unavailable' ? { error: null } : {}) });
   }
   private checkSource(source: DisplayedSource | null, value: AiWorkbenchModelControlPreparation | AiWorkbenchModelControlCommand) {
     if (!source?.enabled || this.source !== source || source.taskId !== this.input.taskId || value.taskId !== source.taskId
-      || value.sourceRunId !== source.sourceRunId || value.sourceResultId !== source.sourceResultId) throw Error('AI_REVISION_CONFLICT');
+      || !shows(source, value.sourceRunId, value.sourceResultId)) throw Error('AI_REVISION_CONFLICT');
   }
   private deferChangedResult(source: DisplayedSource | null, observation: AiWorkbenchModelControlObservation) {
     // Preserve the receipt, but do not replace a different selection with a
     // delayed response. The operator can still explicitly reopen the result.
-    if (observation.status !== 'available' || source === this.source) return false;
+    if (observation.status !== 'available') return false;
+    const original = this.state.original;
+    if (source === this.source && (!source?.sourceResultId || shows(source, original?.sourceRunId, original?.sourceResultId)
+      || shows(source, observation.runId, observation.resultId))) return false;
     this.publish({ error: 'result_unavailable' });
     return true;
   }
@@ -148,7 +170,7 @@ export class WorkbenchModelControlSession {
     try { this.input.visible?.cancel(key); } catch { /* Observation cleanup cannot change the original operation outcome. */ }
   }
   suspend() {
-    this.generation++; this.request?.abort(); this.request = null;
+    this.interrupt();
     this.cancelObservation();
     this.applied = null;
     this.publish({ busy: null, preparation: null, observation: null, error: null });
@@ -196,11 +218,14 @@ export class WorkbenchModelControlSession {
       observation.resultId, observation.presentationRevision]);
     if (!force && signature === this.applied) return;
     this.check(signal);
+    const delivery = { from: this.source, target: observation };
+    this.delivery = delivery;
     try { await this.input.onAvailable(structuredClone(observation), signal); }
     catch (error) { if (this.active && !signal.aborted && this.input.current()) this.publish({ error: 'result_unavailable' }); throw error; }
+    finally { if (this.delivery === delivery) this.delivery = null; }
     this.check(signal); this.unchanged(); this.applied = signature;
   }
-  async prepare(source: DisplayedSource) {
+  async prepare(source = this.source) {
     if (!source?.enabled || source !== this.source || source.taskId !== this.input.taskId) throw Error('AI_SCOPE_CHANGED');
     return this.perform('prepare', async signal => {
       this.unchanged();
@@ -257,8 +282,8 @@ export class WorkbenchModelControlSession {
       } catch (error) { this.cancelObservation(observationKey); throw error; }
     });
   }
-  async read() {
-    const source = this.source;
+  async read(source = this.source, original = this.state.original) {
+    if (source !== this.source || original !== this.state.original) throw Error('AI_SCOPE_CHANGED');
     return this.perform('read', async signal => {
       const command = this.restore();
       if (!command) throw Error('AI_OPERATION_LOCATOR_UNAVAILABLE');
@@ -269,7 +294,8 @@ export class WorkbenchModelControlSession {
       if (!this.deferChangedResult(source, observation)) await this.apply(observation, signal);
     });
   }
-  async refreshResult() {
+  async refreshResult(source = this.source, observation = this.state.observation) {
+    if (source !== this.source || observation !== this.state.observation) throw Error('AI_SCOPE_CHANGED');
     return this.perform('refresh', async signal => {
       this.unchanged();
       if (this.state.observation?.status !== 'available') throw Error('AI_RESOURCE_UNAVAILABLE');

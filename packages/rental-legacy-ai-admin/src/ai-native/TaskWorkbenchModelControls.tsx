@@ -107,9 +107,9 @@ export function TaskWorkbenchModelControls({ identity, taskId, sourceEnabled, so
         pendingLabel={t('模型处理中…')} disabled={!canPrepare}
         onAction={() => session.execute(kind, preparation)} />)}
       {(state.original || state.invalid) && <ActionButton variant="secondary" label={t('核对本次模型操作')} pendingLabel={t('读取中…')}
-        disabled={!!state.busy} onAction={() => session.read()} />}
+        disabled={!!state.busy} onAction={() => session.read(source, state.original)} />}
       {state.error === 'result_unavailable' && state.observation?.status === 'available' && <ActionButton variant="secondary"
-        label={t('重读这次原结果')} pendingLabel={t('读取中…')} disabled={!!state.busy} onAction={() => session.refreshResult()} />}
+        label={t('重读这次原结果')} pendingLabel={t('读取中…')} disabled={!!state.busy} onAction={() => session.refreshResult(source, state.observation)} />}
     </div>
     {statusLabel(state) && <p className={styles.help} role="status">{t(statusLabel(state))}</p>}
     {state.error && <Alert type="warning" title={t(errorLabels[state.error])} />}
