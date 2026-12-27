@@ -83,15 +83,24 @@ export function businessWithRefunds(http: OrdersClientRequest): ClientRoute["loa
       active.assertCurrent(); return raw;
     } }).business(request, scope, life);
     life.assertCurrent();
-    const source = parties.extend({ refunds: z.array(z.object({ id: Id, movementId: Id, resultAt: z.string().datetime().nullable() })) }).parse(raw);
+    const source = parties.extend({ business: z.object({ id: Id, kind: z.enum(["transport", "service"]) }),
+      movements: z.array(z.object({ id: Id })), refunds: z.array(z.object({ id: Id, movementId: Id, resultAt: z.string().datetime().nullable() })) }).parse(raw);
     const originals = new Map(source.refunds.map(row => ["refund-" + row.id, row]));
-    if (!same(source, request) || originals.size !== source.refunds.length) throw new ClientError("unavailable");
-    return { ...page, items: page.items.map(item => {
+    if (!same(source, request) || source.business.kind !== request.params.businessKind || source.business.id !== request.params.businessId
+      || originals.size !== source.refunds.length) throw new ClientError("unavailable");
+    const items = page.items.map(item => {
       const row = originals.get(item.id);
       if (!row) return item;
       return { ...item, title: "原退款与申请记录", detail: [item.detail, "原款项 " + row.movementId, row.resultAt && "结果时间 " + row.resultAt].filter(Boolean).join(" · "),
         destination: { routeId: REFUND_APPLICATION_CLIENT_ROUTE, params: { ...parties.parse(source), refundId: row.id } } };
-    }) };
+    });
+    // 收款账户和开票入口始终可能存在。没有原收款时，空列表提示本身不会显示。
+    const hint = !source.movements.length && !source.refunds.length
+      ? "当前未查到本合同可见的收款或退款记录。若已转账，请向收款企业核实到账。已提交凭证的，请按原操作号查询，勿重复提交。"
+      : !source.refunds.length ? "当前未查到本合同的退款记录。可打开原收款，核对可申请的退款及依据。" : undefined;
+    return { ...page, description: [page.description, hint].filter(Boolean).join(" "), items: [...items,
+      { id: "source-contract", title: "核对原合同与付款约定", detail: "合同号 " + source.business.id,
+        destination: { routeId: "transport-order", params: { id: source.business.id } } }] };
   };
 }
 

@@ -46,6 +46,14 @@ const application = z.object({ operationId: id, application: base.extend({ id, r
 const carryover = z.object({ operationId: id, prepaid: z.object({ record: base.extend({ id, revision }) }) });
 const review = z.object({ operationId: id, record: z.object({ id, revision, enterpriseId: id, counterpartyId: id }) });
 const link = Symbol("financial-result");
+const accessDenied = Symbol("financial-write-denied");
+export function pendingFinanceMessage(value: ClientOperationResult) {
+  if (value.status !== "unknown" || value.reference.coreId !== "multimodal" || !financialAction(value.reference.actionId)) return;
+  if (accessDenied in value && value[accessDenied] === true)
+    return "提交时未通过权限核对。尚未取得原操作收据，请核对当前货主身份和办理权限后按原操作号查询，勿重复提交。";
+  if (value.reference.actionId === "submit-transfer")
+    return "尚未查到转账凭证的原收据。请按原操作号查询，勿重复提交。实际到账请向收款企业核实。";
+}
 interface ResultLink { label: string; route: string; params: Record<string, string>; summary: string }
 export function financialResult(value: ClientOperationResult): ResultLink | undefined {
   if (value.status === "recorded" && value.reference.coreId === "multimodal" && financialAction(value.reference.actionId))
@@ -73,8 +81,13 @@ function source(raw: unknown, kind: Kind) {
 // 原端口先核原操作、客户范围、对象与结果方向。仅在准备和回查各自的调用内观察同一次响应，既不补查又不保存业务正文。
 function observe(http: OrdersClientRequest, make: Factory, routeId: string, actionId: keyof typeof targets) {
   let raw: unknown;
+  let denied = false;
   const selected = make({ async request(path, input, life) {
-    const value = await http.request(path, input, life);
+    const value = await http.request(path, input, life).catch(error => {
+      // 客户会话只传递拒绝类别。不能将其当成 Core 的确定拒绝收据，也不能释放原号。
+      if (input.method === "post" && error instanceof ClientError && error.code === "denied") denied = true;
+      throw error;
+    });
     life.assertCurrent();
     // 旧余款退款收据缺合同时原端口还会复查款项。复权读取不能覆盖原收据。
     if (input.method === "post") raw = value;
@@ -83,6 +96,10 @@ function observe(http: OrdersClientRequest, make: Factory, routeId: string, acti
   } }).find(route => route.id === routeId)?.actions?.find(action => action.id === actionId);
   if (!selected) throw new ClientError("unavailable");
   const checked = (value: ClientOperationResult): ClientOperationResult => {
+    if (value.status === "unknown" && denied) {
+      const pending = { ...value, [accessDenied]: true };
+      return pending;
+    }
     if (value.status !== "recorded") return value;
     const kind = targets[actionId], [route, label] = destinations[kind];
     if (value.reference.actionId !== actionId || value.reference.routeId !== routeId) throw new ClientError("unavailable");

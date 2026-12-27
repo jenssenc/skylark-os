@@ -5,7 +5,7 @@ import { benefitOwners } from "../profile/benefit-owners";
 import { membershipAction, membershipReview, organizationResult, roster } from "../profile/organization";
 import { PendingOperations } from "./pending-operations";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
-import { financialAction, financialResult, pendingInvoice } from "../finance/results";
+import { financialAction, financialResult, pendingFinanceMessage, pendingInvoice } from "../finance/results";
 import { aftercareAction, aftercareResult } from "../transport/aftercare-result";
 import { aftercareReview } from "../transport/aftercare-review";
 import { coordinationReview, pendingCoordination } from "../transport/project-coordination";
@@ -1105,7 +1105,7 @@ export function MultimodalShipperWorkspace({
                   : state.feedback.status === "error"
                   ? clientErrorText(state.feedback.code, locale)
                   : state.feedback.status === "unknown"
-                    ? "原操作结果尚未确认，请继续用原操作号查询。也可回到工作台，查看本机待核操作。"
+                    ? pendingFinanceMessage(state.feedback) ?? "原操作结果尚未确认，请继续用原操作号查询。也可回到工作台，查看本机待核操作。"
                     : state.feedback.message}
                 {state.feedback.status !== "error" && <div className="mm-tabular" style={{ overflowWrap:"anywhere" }}>
                   操作号 {state.feedback.reference.operationKey}
