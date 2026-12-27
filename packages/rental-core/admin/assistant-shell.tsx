@@ -1,11 +1,9 @@
 /** 原 Web 主壳的 Agent/Admin 与 Copilot 组合，复用同一 assistant 和 Rental 会话。
  * 导航只消费宿主当前登记与授权；业务正文、桌面布局及公共壳由各原入口维护。 */
-import { Breadcrumb } from "antd";
 import { useEffect, useRef } from "react";
 import { matchPath, useLocation } from "react-router-dom";
 import type { PlatformShellProps } from "@rental-os/platform-admin";
-import { WorkspaceBreadcrumbCurrent } from "@rental-os/platform-admin/source/components/workspace/WorkspaceHeader";
-import { AnimatedIcon, RightOutlined, Tooltip } from "@rental-os/platform-admin/ui";
+import { WorkspacePanelToggle, WorkspaceSectionBreadcrumb } from "@rental-os/platform-admin/shell";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { createRentalShell, type RentalShellOptions } from "./browser-shell";
 import type { createRentalAssistant } from "./assistant";
@@ -62,10 +60,6 @@ export function createRentalAssistantShell({ assistant, ...options }: RentalAssi
     }
 
     const canUseOperator = Boolean(operatorRoute && resolveAllowed(operatorRoute.path));
-    const breadcrumbItems = [
-      { title: <span className="breadcrumb-section">{t("Agent工作台")}</span> },
-      { title: <WorkspaceBreadcrumbCurrent>{t("对话")}</WorkspaceBreadcrumbCurrent> },
-    ];
 
     return <RentalShell {...props} layout={sharedAgent ? props.layout : {
       ...props.layout,
@@ -84,19 +78,12 @@ export function createRentalAssistantShell({ assistant, ...options }: RentalAssi
         resetSearch();
         onNavigate(target);
       }} /> : props.layout?.sidebarExtra,
-      headerClassName: aiMode ? "operator-context-header" : props.layout?.headerClassName,
-      headerContext: aiMode ? <Breadcrumb aria-label={t("面包屑")}
-        separator={<RightOutlined size={13} className="workspace-breadcrumb-separator" />} items={breadcrumbItems} />
+      headerContext: aiMode ? <WorkspaceSectionBreadcrumb section={t("Agent工作台")} current={t("对话")} />
         : props.layout?.headerContext,
-      contentClassName: aiMode ? "ai-operator-host" : props.layout?.contentClassName,
-      headerPanelControl: !aiMode && copilot?.available && <Tooltip title={t(copilot.open ? "收起 Copilot" : "展开 Copilot")}>
-        <button type="button" className="workspace-copilot-entry" aria-label={t(copilot.open ? "收起 Copilot" : "展开 Copilot")}
-          aria-controls="business-copilot" aria-expanded={copilot.open} data-sound="press"
-          onClick={() => copilot.open ? copilot.close() : copilot.show()}>
-          <AnimatedIcon key={copilot.open ? "close" : "open"} name={copilot.open ? "panelRightClose" : "panelRightOpen"}
-            style={{ fontSize: 16 }} />
-        </button>
-      </Tooltip>,
+      contentMode: aiMode ? "canvas" : props.layout?.contentMode,
+      headerPanelControl: !aiMode && copilot?.available && <WorkspacePanelToggle buttonRef={copilot.toggleRef}
+        controls="business-copilot" open={copilot.open} label={t(copilot.open ? "收起 Copilot" : "展开 Copilot")}
+        onChange={open => open ? copilot.show() : copilot.close()} />,
       wrapContent: column => <CopilotLayout suspended={aiMode}>{column}</CopilotLayout>,
     }} />;
   }

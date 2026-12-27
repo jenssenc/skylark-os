@@ -510,34 +510,34 @@ html[data-appearance="dark"] .sider-pref-row .appearance-toggle-thumb { transfor
 }
 .sider-drawer .sider-shell { background: var(--app-sider-bg, var(--rental-color-bg-layout)); }
 
-/* Workspace owns the outer inset; content and Copilot own separate screen surfaces. */
+/* The shell owns the sidebar slots, content frame and gap to a docked panel. */
+.workspace-sidebar-control { flex-shrink: 0; padding: var(--space-1) var(--space-2) var(--space-2); }
+.workspace-sidebar-control[data-compact] { display: flex; justify-content: center; }
+.workspace-sidebar-control .arc-segmented { width: 100%; }
 .app-workspace {
+  --workspace-panel-gap: var(--rental-workspace-inset, 6px);
   min-width: 0;
   margin: var(--rental-workspace-inset, 6px) var(--rental-workspace-inset, 6px) var(--rental-workspace-inset, 6px) 0;
   overflow: hidden;
 }
 main.app-workspace { background: transparent; }
+.workspace-menu-trigger { position: relative; }
+.workspace-menu-positioner { z-index:1150; outline:none; }
+.workspace-menu { background:var(--surface); color:var(--foreground); border:1px solid var(--border); border-radius:var(--rental-ui-radius-container); box-shadow:var(--shadow-floating); padding:4px; min-width:192px; max-width:calc(100vw - 16px); outline:none; transform-origin:var(--transform-origin); }
+.workspace-menu-summary { padding:6px 8px; color:var(--text-secondary); font-size:12px; max-width:248px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.workspace-menu-item { position:relative; display:flex; align-items:center; gap:8px; min-height:32px; padding:6px 8px; border-radius:var(--rental-ui-radius-button); cursor:default; outline:none; font-size:13px; }
+.workspace-menu-item[data-highlighted] { background:var(--surface-muted); }
+.workspace-menu-item .rental-animated-icon { font-size:16px; }
 .workspace-main-panel { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; container: record-screen / inline-size; }
-.app-workspace > .workspace-main-panel,
-.app-workspace > .workspace-panel-host > .workspace-panel-content > .workspace-main-panel,
-.app-workspace > .copilot-host > .asp-page-column {
+.app-workspace .workspace-main-panel {
   border: 1px solid var(--rental-color-border-secondary);
   border-radius: var(--rental-ui-radius-lg);
   background: var(--surface);
 }
-.app-frame-stage[data-tenant-console] .app-workspace > .workspace-main-panel,
-.app-frame-stage[data-tenant-console] .app-workspace > .workspace-panel-host > .workspace-panel-content > .workspace-main-panel,
-.app-frame-stage[data-tenant-console] .app-workspace > .copilot-host > .asp-page-column {
+.app-frame-stage[data-tenant-console] .app-workspace .workspace-main-panel {
   background: var(--rental-shell-panel);
   border-radius: 16px;
   border-color: var(--rental-shell-border);
-}
-/* The shared content panel owns the edge in both tenant modes. */
-.app-frame-stage[data-tenant-console] .app-content.ai-operator-host {
-  background: var(--rental-shell-panel);
-  border-block-start: 0;
-  border-start-start-radius: 0;
-  border-start-end-radius: 0;
 }
 .workspace-context {
   display: flex;
@@ -606,9 +606,7 @@ main.app-workspace { background: transparent; }
 .breadcrumb-link:hover { color: var(--foreground); }
 .breadcrumb-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .workspace-context-actions { display: flex; flex: none; align-items: center; gap: var(--space-4); }
-/* AI side panel preview's .asp-reopen button geometry; hosted in the shared header.
-   Source: uiarc-pro-archive/preview/src/components/ai-side-panel/side-panel.css.
-   Only the entry is previewed here; no panel or assistant action is connected. */
+/* Shared panel toggle. Geometry from uiarc-pro-archive/preview/src/components/ai-side-panel/side-panel.css. */
 .workspace-copilot-entry {
   display: inline-flex;
   flex: none;
@@ -642,15 +640,22 @@ main.app-workspace { background: transparent; }
 .breadcrumb-home { cursor: pointer; }
 .app-content { min-height: 0; min-width: 0; padding: var(--rental-layout-page-top-gap) var(--space-6) var(--space-6); overflow: auto; scroll-padding-block: var(--space-4); background: transparent; }
 /* A scrollbar must not repeatedly change the width used to fit list controls. */
-.app-content:not(.ai-operator-host) { scrollbar-gutter: stable; }
-.app-frame-stage[data-tenant-console] .app-content:not(.ai-operator-host) {
+.app-content:not([data-workspace-canvas]) { scrollbar-gutter: stable; }
+.app-frame-stage[data-tenant-console] .app-content:not([data-workspace-canvas]) {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--rental-shell-muted) 26%, transparent) transparent;
 }
 @media (forced-colors: active) {
-  .app-frame-stage[data-tenant-console] .app-content:not(.ai-operator-host) { scrollbar-color: auto; }
+  .app-frame-stage[data-tenant-console] .app-content:not([data-workspace-canvas]) { scrollbar-color: auto; }
 }
 .content-canvas { width: 100%; min-width: 0; container: admin-content / inline-size; }
+/* The main panel owns the only border and corners, including full-bleed canvases. */
+.app-content[data-workspace-canvas] { display: flex; padding: 0; overflow: hidden; background: var(--rental-shell-panel, var(--surface)); }
+.app-content[data-workspace-canvas] > .content-canvas { flex: 1; min-height: 0; height: 100%; }
+.workspace-split { flex: 1; min-height: 0; }
+.workspace-tool-button { width: var(--rental-control-height-toolbar); min-width: var(--rental-control-height-toolbar); height: var(--rental-control-height-toolbar); padding: 0; flex: none; color: var(--text-secondary); }
+.workspace-split[data-compact] > [role="group"] > [role="separator"] { visibility: hidden; pointer-events: none; }
+.workspace-option-card { width: 100%; max-width: none; }
 /* Keep the first block at the host inset when a sidebar or zoom narrows the
    content panel without changing the viewport breakpoint. */
 @container admin-content (max-width: 540px) {
@@ -1320,9 +1325,7 @@ html[data-appearance="dark"] .appearance-toggle-thumb {
   .app-shell { height: 100vh; border: 0; border-radius: 0; box-shadow: none; }
   .login-frame { height: 100%; border: 0; border-radius: 0; box-shadow: none; }
   .app-workspace { margin: 0; border: 0; border-radius: 0; }
-  .app-workspace > .workspace-main-panel,
-  .app-workspace > .workspace-panel-host > .workspace-panel-content > .workspace-main-panel,
-  .app-workspace > .copilot-host > .asp-page-column { border: 0; border-radius: 0; }
+  .app-workspace .workspace-main-panel { border: 0; border-radius: 0; }
   .login-workspace { padding: 0; }
   .sider-drawer-trigger { top: 8px; left: 8px; }
   /* 窄屏内层卡片贴边留白收窄、去描边/阴影，避免"外框里还套一层卡片框"的双重边界感。 */
@@ -1390,7 +1393,7 @@ html[data-appearance="dark"] .appearance-toggle-thumb {
 .workspace-view-menu > div { align-items: center; justify-content: space-between; border-top: 1px solid var(--border); }
 .app-frame-stage:has(.workspace-in-focus) { --rental-workspace-inset: 0px; padding: 0; }
 .app-frame-stage:has(.workspace-in-focus) [data-slot="sidebar"] { display: none; }
-.app-frame-stage:has(.workspace-in-focus) :is(.app-shell, .workspace-main-panel,.asp-page-column) { border: 0; border-radius: 0; }
+.app-frame-stage:has(.workspace-in-focus) :is(.app-shell, .workspace-main-panel) { border: 0; border-radius: 0; }
 .app-frame-stage:has(.workspace-in-focus) .app-workspace { margin: 0; }
 /* Let the form use a full second row on smaller workspaces. Keep the global controls anchored. */
 @container record-screen (max-width: 920px) {

@@ -5,10 +5,9 @@ import { useRentalAssistant } from "../host";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { useNavigate } from "../host";
-import { ActionButton, Button, Input, Select, Tabs } from "@rental-os/platform-admin/ui";
+import { ActionButton, Button, ContentTransition, Input, Select, Tabs } from "@rental-os/platform-admin/ui";
 import type { AgentTaskPlanProps } from '@rental-os/platform-admin/core';
 import type { AiTaskHumanReviewDraft } from '@rental-os/shared';
-import { ContentTransition } from "@rental-os/platform-admin/source/components/workspace/ContentTransition";
 import { ConversationOrderPicker } from '../ai-native/ConversationOrderPicker';
 import { ConversationResult, type ConversationResultHandle, type ConversationResultNavigation, type ConversationReviewNavigation } from '../ai-native/ConversationResult';
 import { ConversationResultHistory } from '../ai-native/ConversationResultHistory';
@@ -244,6 +243,13 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
     && !!frame.snapshot && taskCenterSnapshotTerminal(frame.snapshot);
   const lifetime = useMemo(() => ({ mounted: false }), [binding]);
   useLayoutEffect(() => { lifetime.mounted = true; return () => { lifetime.mounted = false; }; }, [lifetime]);
+  // The editor survives a collapse. A callback captured during the previous
+  // presentation must stay invalid when the same turn becomes visible again.
+  const presentation = useMemo(() => ({ active: visible }), [binding, visible]);
+  useLayoutEffect(() => {
+    presentation.active = visible;
+    return () => { presentation.active = false; };
+  }, [presentation, visible]);
   const live = useRef({ binding, activeId: operator.activeId, running: operator.active.running, hasOriginal: operator.active.hasOriginal,
     readingOriginal: operator.readingOriginal, draftLocation: operator.draftFileLocation, visible, view, frame, observationKey });
   live.current = { binding, activeId: operator.activeId, running: operator.active.running, hasOriginal: operator.active.hasOriginal,
@@ -252,8 +258,8 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
   // authority. In-flight unknown operations remain owned by original journals.
   const ownsPane = () => lifetime.mounted && live.current.binding === binding && live.current.activeId === operator.activeId && operator.current();
   const retained = () => ownsPane() && !!live.current.frame;
-  const current = () => retained() && live.current.visible && !live.current.frame?.taskRead;
-  const visiblePane = (section: WorkspaceView) => current() && live.current.visible && (!tabbed || live.current.view === section);
+  const current = () => presentation.active && live.current.visible && retained() && !live.current.frame?.taskRead;
+  const visiblePane = (section: WorkspaceView) => current() && (!tabbed || live.current.view === section);
   const status = !frame?.taskRead && frame?.turn?.task?.taskId === frame?.snapshot?.taskId
     && frame?.turn?.capabilityCode === frame?.snapshot?.sceneCode && frame?.turn?.capabilityVersion === frame?.snapshot?.sceneVersion
     ? frame?.snapshot?.status : undefined;
@@ -279,11 +285,11 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
   }, [tabbed, viewSignal, workspaceViewKey]);
   const goalContextCurrent = () => ownsPane() && !live.current.running && !live.current.readingOriginal
     && canEditGoalContext(live.current.frame, live.current.hasOriginal);
-  const editingGoal = () => goalContextCurrent() && live.current.visible && (!tabbed || live.current.view === 'results');
+  const editingGoal = () => presentation.active && live.current.visible && goalContextCurrent() && (!tabbed || live.current.view === 'results');
   const goalFields = !operator.readingOriginal && canEditGoalContext(frame, operator.active.hasOriginal);
   const contextDraft = useConversationContextDraft(frame, goalContextCurrent, editingGoal);
   const chooseView = (next: WorkspaceView) => {
-    if (!lifetime.mounted || !operator.current() || !visible) return;
+    if (!presentation.active || !live.current.visible || !ownsPane()) return;
     if (tabbed && viewSignal && !viewSignal.aborted && workspaceViewKey && current()) {
       let views = retainedWorkspaceViews.get(viewSignal);
       if (!views) { views = new Map(); retainedWorkspaceViews.set(viewSignal, views); }
@@ -725,7 +731,7 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
       <p role="status">{label(...pending.notice)}</p>
       <Button onClick={event => openStage(pending, event.currentTarget)}>{label(...pending.action)}</Button>
     </div>}
-    <div className="operator-work-body" ref={workBody} tabIndex={-1} aria-label={label('原任务工作区', 'Original task workspace')}
+    <div className="operator-work-body" data-tabbed={tabbed || undefined} ref={workBody} tabIndex={-1} aria-label={label('原任务工作区', 'Original task workspace')}
       onPointerDownCapture={preserveInteraction} onKeyDownCapture={preserveInteraction} onFocusCapture={preserveInteraction}>
     <ContentTransition value={`${binding}${tabbed ? `:${view}` : ''}`}>
       <div hidden={!shown('results')} inert={!shown('results')}>
@@ -831,7 +837,7 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
           <div hidden={tabbed && view !== 'results' && view !== 'reviews'} inert={tabbed && view !== 'results' && view !== 'reviews'}
             ref={quoteApprovalRegion} tabIndex={returnDestination?.kind === 'reprepare' && returnDestination.host === 'approval' ? -1 : undefined}>
           <ConversationResult ref={currentResult} key={binding} identity={operator.identity} conversationId={frame.conversationId} turn={frame.turn}
-             current={retained} embedded autoRead={visible && !frame.taskRead && frame.resultRead !== 'unavailable'
+             current={current} canRetainDraft={retained} embedded autoRead={visible && !frame.taskRead && frame.resultRead !== 'unavailable'
               && (!operator.active.running || canFollowMaterial && modelResultRegistered && shown('results'))}
             presentationVisible={visible && !frame.taskRead && (!tabbed || view === 'results' || view === 'reviews')}
              resultUnavailable={frame.resultRead === 'unavailable'}
@@ -964,7 +970,7 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
             identity={operator.identity} conversationId={frame.conversationId} turn={frame.turn} snapshot={frame.snapshot}
              readOnly={frame.historical || halted || controlBlocked} current={() => visiblePane('activity')} onAccessDenied={deny} onAdmissionChanged={admissionChanged}
              resultNavigation={tabbed ? recoveryNavigation : undefined} /></div>}
-          {!frame.taskRead && <NativeRoundClosure key={binding} frame={frame} showRecovery={visible && shown('activity')}
+          {visible && !frame.taskRead && <NativeRoundClosure key={binding} frame={frame} showRecovery={shown('activity')}
             current={() => visiblePane('activity')} onAccessDenied={deny} onPrepared={() => chooseView('results')} />}
           {tabbed && visible && shown('activity') && !frame.taskRead && frame.turn?.task && <TaskUsageObservation key={frame.turn.task.taskId}
             taskId={frame.turn.task.taskId} current={() => visiblePane('activity')} onAccessDenied={deny} />}
@@ -973,7 +979,7 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
       {tabbed && !frame && view !== 'results' && <p className="operator-caption">{label('当前没有已连接的原任务，请先提出目标或核对原对话。', 'No original task is connected. Submit a goal or check its original conversation first.')}</p>}
     </ContentTransition>
     </div>
-    <footer className="operator-work-footer"><p className="operator-caption" role="status">{operator.notice}</p></footer>
+    <footer className="operator-work-footer" data-tabbed={tabbed || undefined}><p className="operator-caption" role="status">{operator.notice}</p></footer>
   </>;
 }
 

@@ -58,6 +58,7 @@ export default defineConfig(({ mode, command }) => {
   const port = Number(process.env.PORT ?? 5180);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("PORT 须为有效的后台开发端口");
   const platform = platformAdminVite(), virtual = "\0crm-core-manifest";
+  const sessionEntry = "\0crm-session";
   // Only this trusted host chooses optional imports. A manifest never supplies an executable module path.
   const crmModule = crm && collaboration
     ? `import { createCrmAdmin, createCrmWorkSources } from "@rental-os/crm-core/admin"; export const crm = { manifest: ${JSON.stringify(crm.manifest)}, contribution: createCrmAdmin({ renewalPolicy: ${aiRuntime} }), workSources: createCrmWorkSources() };`
@@ -71,8 +72,12 @@ export default defineConfig(({ mode, command }) => {
     envPrefix: [],
     define: publicEnvironmentDefinitions("admin", env),
     plugins: [...platform.plugins, { name: "crm-core-manifest",
-      resolveId: (source: string) => source === "virtual:crm-core-manifest" ? virtual : undefined,
-      load: (id: string) => id === virtual ? `${crmModule} ${multimodalModule} export default ${JSON.stringify(crm?.manifest ?? null)}; export const collaboration = ${collaboration}; export const aiRuntime = ${aiRuntime}; export const rental = ${JSON.stringify(rentalPin?.manifest ?? null)}; export const coreOrder = ${JSON.stringify(lock.cores.map(pin => pin.manifest.id))};` : undefined,
+      resolveId: (source: string) => source === "virtual:crm-core-manifest" ? virtual
+        : source === "virtual:crm-session" && collaboration ? sessionEntry : undefined,
+      load: (id: string) => {
+        if (id === sessionEntry && rentalPin) return `export const rentalOpenApi = ${JSON.stringify(rentalPin.manifest.entries.openapi)};`;
+        if (id === virtual) return `${crmModule} ${multimodalModule} export default ${JSON.stringify(crm?.manifest ?? null)}; export const collaboration = ${collaboration}; export const aiRuntime = ${aiRuntime}; export const rental = ${JSON.stringify(rentalPin?.manifest ?? null)}; export const coreOrder = ${JSON.stringify(lock.cores.map(pin => pin.manifest.id))};`;
+      },
       transformIndexHtml: { order: "pre", handler: (html: string) => collaboration
         ? html.replace('src="/src/main.tsx"', 'src="/src/rental-collaboration-main.tsx"').replace("云雀SaaS · CRM", "云雀SaaS · 业务管理") : html }
     }, tailwindcss(), react()],

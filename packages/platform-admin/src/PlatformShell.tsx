@@ -94,7 +94,7 @@ function activeDraftKey(state: AgentDraftState, origin: AgentDraftOrigin) {
 
 /** 可信宿主接回原 Agent/Copilot 呈现；插槽不改变菜单、路由或接口的授权集合。 */
 export type PlatformShellLayout = Pick<ComponentProps<typeof BusinessShell>,
-  "navigation" | "sidebarExtra" | "sidebarFooter" | "headerContext" | "headerClassName" | "headerPanelControl" | "contentClassName" | "wrapContent">;
+  "navigation" | "sidebarExtra" | "sidebarFooter" | "headerContext" | "headerClassName" | "headerPanelControl" | "contentMode" | "contentClassName" | "wrapContent">;
 
 export interface PlatformShellProps {
   children: ReactNode;
@@ -1262,7 +1262,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     sidebarExtra={layout?.sidebarExtra}
     sidebarFooter={layout?.sidebarFooter}
     headerClassName={[layout?.headerClassName, focusMode && "workspace-in-focus"].filter(Boolean).join(" ")}
-    contentClassName={layout?.contentClassName}
+    contentMode={layout?.contentMode} contentClassName={layout?.contentClassName}
     headerTitleTarget={false} headerContext={layout?.headerContext ?? (workspaceHome ? <div className="workspace-home-title"><House size={18} strokeWidth={1.6} aria-hidden="true" /><strong>{t("首页")}</strong><WorkspaceClock calendar /></div> : <Breadcrumb aria-label={t("面包屑")}
       separator={<RightOutlined size={13} className="workspace-breadcrumb-separator" />} items={items} />)}
     headerUtilities={<><AgentTaskReturn workbenchPath={agentAvailable && workbenchIntegrated ? "/agent" : "/work"} />

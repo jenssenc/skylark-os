@@ -50,9 +50,12 @@ for (const app of ['miniprogram', 'staff-miniprogram']) {
 test('admin order detail mounts the workbench only after a permitted explicit read', () => {
   const page = read('packages/rental-core/admin/orders/RentalOrderDetailPage.tsx');
   const main = read('apps/rental-admin/src/main.tsx');
+  const workspace = read('apps/rental-admin/src/workspace.tsx');
   const entry = read('packages/rental-core/admin/ai/OrderFactsEntry.tsx');
   assert.match(page, /<OrderFactsEntry key=[{]id[}] orderId=[{]id[}]/);
-  assert.ok(main.includes('from "@rental-os/rental-core/admin/ai/order-facts"'));
+  assert.ok(main.includes('await import("./workspace")') && main.includes('createRentalWorkspace(session, create)'));
+  assert.ok(workspace.includes('from "@rental-os/rental-core/admin/ai/order-facts"'));
+  assert.match(workspace, /createRentalAssistantBrowserHost\(\{[^]*?\bOrderFactsEntry,/);
   assert.ok(entry.includes("from '@rental-os/rental-legacy-ai-admin/workbench'"));
   assert.ok(entry.includes("current.hasPermission('rental-os:order:view')"));
   assert.ok(entry.includes('onAction={() => load(question)}'));

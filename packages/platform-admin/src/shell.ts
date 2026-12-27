@@ -1,4 +1,4 @@
-export { BusinessShell } from "./components/BusinessShell";
+export { BusinessShell, WorkspaceSectionBreadcrumb, WorkspaceSelectionCommand } from "./components/BusinessShell";
 export type { BusinessShellProps, ShellNavigation } from "./components/BusinessShell";
 export { NativeNavigation } from "./components/animate-sidebar/NativeNavigation";
 export type { ShellNavigationSection } from "./components/animate-sidebar/NativeNavigation";
@@ -13,11 +13,16 @@ export type { PageHeadingProps } from "./components/PageHeading";
 export { usePageDocumentTitle } from "./components/workspace/WorkspaceDocumentTitle";
 export { RecordFacts, type RecordFact } from "./components/RecordFacts";
 export { WorkspaceRouteReady } from "./components/workspace/WorkspaceNavigation";
-export { WorkspacePanel, WorkspacePanelToggle } from "./components/workspace/WorkspacePanel";
+export { WorkspaceSplit, WorkspaceOptionCard } from "./components/workspace/WorkspaceSplit";
+export { WorkspacePanel, WorkspacePanelToggle, WorkspaceToolButton } from "./components/workspace/WorkspacePanel";
+export { WorkspaceContextMenu, type WorkspaceContextMenuProps } from "./components/workspace/WorkspaceContextMenu";
+export { WorkspaceSidebarActions, WorkspaceSidebarControl, useWorkspaceSidebar,
+  type WorkspaceSidebarAction, type WorkspaceSidebarSection } from "./components/workspace/WorkspaceSidebar";
 export { QueryState } from "./components/QueryState";
 export { LoadingState } from "./components/LoadingState";
 export { SettingsWorkspace, SettingsGroups } from "./components/settings/SettingsWorkspace";
-export { WorkspacePageActions } from "./components/workspace/WorkspaceHeader";
+export { WorkspacePageActions, WorkspacePageTitle } from "./components/workspace/WorkspaceHeader";
+export { ArcLocale } from "./components/ui/ArcLocale";
 export { useServerFormSync } from "./app/useServerFormSync";
 export { AdminBrandMark, BrandIconProvider, useAdminBrandIcon } from "./app/BrandIconProvider";
 export { ADMIN_BRAND_NAME, ADMIN_DEFAULT_LOGO, ADMIN_DEFAULT_MARK, ADMIN_DEFAULT_FAVICON, ADMIN_LOGIN_DEFAULTS, defaultAdminBrandLogo, resolveAdminBrandName, resolveAdminLogo, resolveAdminMark, resolveAdminFavicon, applyAdminFavicon } from "./app/branding";

@@ -2,7 +2,7 @@
 import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import type { AuthUser, PlatformLoginResponse } from "@rental-os/platform-contracts";
 import { AI_PUBLIC_WORK_CENTER_PERMISSION } from "@rental-os/platform-contracts/ai-work-center";
-import { createBrowserRouter, createRoutesFromElements, Navigate, Outlet, RouterProvider, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { BrowserRouter, matchPath, useRoutes, createBrowserRouter, createRoutesFromElements, Navigate, Outlet, RouterProvider, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { coreNavigationEntries, corePageKey } from "@rental-os/core-contracts";
 import { AdminRuntimeProvider } from "./runtime";
 import { isTenantLoginAliasPath, resolveLoginTenantCode } from "./features/auth/login-entry";
@@ -30,7 +30,7 @@ import { useCoreSession } from "./core/useCoreSession";
 import { PlatformApplicationContext, usePlatformApplication, type PlatformAdminApplicationOptions } from "./application-context";
 import { createPublicAdminLocationAccess, LEGACY_PUBLIC_ADMIN_ROUTE_ALIASES, publicAdminNavigation,
   PLATFORM_AI_SETTINGS_PATH, TENANT_AI_SETTINGS_PATH, TENANT_AI_SETTINGS_PERMISSION } from "./application-navigation";
-import { lazyAdminPage } from "./lazyAdminPage";
+import { lazyAdminPage, PageLoadError } from "./lazyAdminPage";
 import { AGENT_CAPABILITIES_PATH } from "./features/agent-capabilities/access";
 import { canManagePublicResource } from "./application-access";
 import { useAdminRuntime, useAdminSession } from "./runtime";
@@ -199,6 +199,15 @@ function loginReturnPath(intent: LoginReturnIntent | undefined, tenantId?: strin
   return intent.path;
 }
 
+function requireSession(session: ApplicationOptions["session"], state: ReturnType<typeof session.getSnapshot>,
+  location: ReturnType<typeof useLocation>, previousOwner?: LoginReturnOwner) {
+  if (!state.ready || state.verificationError) return <SessionCheck error={state.verificationError} />;
+  if (!state.sessionVerified || !state.user) return <Navigate to="/login" replace state={{
+    returnTo: location.pathname + location.search + location.hash, returnEpoch: session.currentSessionEpoch(), returnOwner: previousOwner,
+  }} />;
+  return null;
+}
+
 function ProtectedLayout() {
   const navigate = useNavigate(), location = useLocation();
   const options = usePlatformApplication();
@@ -213,10 +222,8 @@ function ProtectedLayout() {
   useEffect(() => {
     if (state.sessionVerified && state.tenant && state.user) previousOwner.current = { tenantId: state.tenant.tenantId, subjectId: state.user.id };
   }, [state]);
-  if (!state.ready || state.verificationError) return <SessionCheck error={state.verificationError} />;
-  if (!state.sessionVerified || !state.user) return <Navigate to="/login" replace state={{
-    returnTo: location.pathname + location.search + location.hash, returnEpoch: session.currentSessionEpoch(), returnOwner: previousOwner.current,
-  }} />;
+  const gate = requireSession(session, state, location, previousOwner.current);
+  if (gate || !state.user) return gate;
   if (state.user.mustChangePassword) return <Suspense fallback={<div className="auth-loader"><LoadingState /></div>}>
     <PasswordChangeGate key={session.currentSessionEpoch()} onChange={session.changePassword}
       name={resolveAdminBrandName(state.tenant, state.user)} logo={resolveAdminLogo(state.tenant, state.user)} />
@@ -501,7 +508,101 @@ function ToolsPage() {
     : <PlatformToolsPage />;
 }
 
+function ApplicationProviders({ options, publicLogin, children }: {
+  options: ApplicationOptions; publicLogin: boolean; children: ReactNode;
+}) {
+  const { session } = options;
+  const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const identity = JSON.stringify([state.tenant?.tenantId, state.user?.id, state.user?.permissions, state.user?.dataScope,
+    state.user?.locationScope, state.user?.organizationId, session.currentSessionEpoch(), state.sessionVerified]);
+  const currentIdentity = useRef(identity); currentIdentity.current = identity;
+  const scope = useMemo(() => ({ identity, currentIdentity: () => currentIdentity.current }), [identity]);
+  return <AdminUiProvider queryClient={session.queryClient} scope={scope}
+    messages={options.messages}
+    soundScope={state.sessionVerified && state.user ? { key: JSON.stringify([state.tenant?.tenantId, state.user.id]), epoch: session.currentSessionEpoch() } : null}
+    accountThemeColor={state.sessionVerified && !publicLogin
+      ? state.user?.accountThemeColor?.trim() || (state.user && !state.user.isSaasAdmin && state.tenant?.tenantId === state.user.tenantId ? state.tenant?.themeColor : undefined)
+      : undefined}
+    radii={state.sessionVerified && !publicLogin ? { container: state.tenant?.adminContainerRadius, button: state.tenant?.adminButtonRadius,
+      input: state.tenant?.adminInputRadius, legacy: state.tenant?.adminCornerRadius } : undefined}>
+    <AdminRuntimeProvider runtime={session.runtime}><PlatformApplicationContext.Provider value={options}>
+      <PublicManagementCoreProvider adapter={options.management}><BrandIconProvider>{children}</BrandIconProvider></PublicManagementCoreProvider></PlatformApplicationContext.Provider></AdminRuntimeProvider>
+  </AdminUiProvider>;
+}
+
+// 普通宿主和延迟装配共用登录表单、企业登录回调与原回跳校验。
+function loginRoutes() {
+  return [
+    { path: "/login", element: <SignIn /> },
+    { path: "/login/:tenantCode", element: <SignIn /> },
+  ];
+}
+
+type EntryOptions = Pick<ApplicationOptions, "session" | "brandName" | "brand" | "loginDisplay" | "messages" | "federationLoginPage">;
+type WorkspaceMount = { element: ReactNode; dispose(): void };
+const workspaceEntrances = ["/", "/work", "/agent"];
+
+/** 仅为首次访问工作台或显式登录网址的 Web 宿主延迟业务装配。别名、行业深链和桌面桥接
+ * 直接交完整路由。原登录收到回执并完成导航后才退出，不能按缓存或登录中的状态切换。 */
+export function createPlatformAdminEntry(options: EntryOptions, load: () => Promise<
+  (create: typeof createPlatformAdminApplication) => WorkspaceMount
+>, direct = false) {
+  const { session } = options;
+  let disposed = false, mounted: WorkspaceMount | undefined;
+  const create = (input: ApplicationOptions) => {
+    if (input.session !== session) throw new Error("工作区必须复用原登录会话");
+    return buildApplication(input, direct);
+  };
+  function Entry() {
+    const [login, setLogin] = useState(() => !direct && (workspaceEntrances.some(path => matchPath(path, window.location.pathname))
+      || loginRoutes().some(route => matchPath(route.path, window.location.pathname))));
+    const [workspace, setWorkspace] = useState(mounted);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => { if (!direct) void session.bootstrap(); }, []);
+    useEffect(() => {
+      if (login || workspace || failed) return;
+      // 在公开登录路由卸载后创建完整 Router。严格模式及 HMR 淘汰的导入不再装配。
+      let current = true;
+      void load().then(prepare => {
+        if (current && !disposed) {
+          mounted ??= prepare(create);
+          setWorkspace(mounted);
+        }
+      }).catch(() => { if (current && !disposed) setFailed(true); });
+      return () => { current = false; };
+    }, [login, workspace, failed]);
+    if (workspace) return workspace.element;
+    return <ApplicationProviders options={options} publicLogin>
+      <Suspense fallback={<LoadingState />}>
+        {login ? <BrowserRouter><LoginEntry onWorkspace={() => setLogin(false)} /></BrowserRouter>
+          : failed ? <PageLoadError retry={() => setFailed(false)} /> : <LoadingState />}
+      </Suspense>
+    </ApplicationProviders>;
+  }
+  return Object.assign(Entry, { dispose() { disposed = true; mounted?.dispose(); } });
+}
+
+function LoginEntry({ onWorkspace }: { onWorkspace: () => void }) {
+  const { session } = usePlatformApplication();
+  const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const location = useLocation();
+  const proceed = <EnterWorkspace onWorkspace={onWorkspace} />;
+  return useRoutes([...loginRoutes(),
+    ...workspaceEntrances.map(path => ({ path, element: requireSession(session, state, location) ?? proceed })),
+    { path: "*", element: proceed },
+  ]);
+}
+
+function EnterWorkspace({ onWorkspace }: { onWorkspace: () => void }) {
+  useEffect(onWorkspace, [onWorkspace]);
+  return <LoadingState />;
+}
+
 export function createPlatformAdminApplication(input: ApplicationOptions) {
+  return buildApplication(input, true);
+}
+
+function buildApplication(input: ApplicationOptions, bootstrap: boolean) {
   // The tenant workbench ships with the shell. Its presence is not evidence
   // that a model, a task reader or a Core execution endpoint is installed.
   const options = { ...input, agentWorkspace: input.agentWorkspace ?? true,
@@ -520,8 +621,7 @@ export function createPlatformAdminApplication(input: ApplicationOptions) {
   const CommerceTenant = commerce?.tenantPage, CommerceOperator = commerce?.operatorPage, CommerceOnboarding = commerce?.onboardingPage;
   const invitationApi = createOperatorInvitationApi(session.apiBaseURL);
   const router = createBrowserRouter([{ element: <ApplicationRouterLayout />, errorElement: <RouteFailure />, children: [
-  { path: "/login", element: <SignIn /> },
-  { path: "/login/:tenantCode", element: <SignIn /> },
+  ...loginRoutes(),
   { path: "/:tenantCode", element: <TenantLoginAlias /> },
   { path: "/invite", element: <AcceptOperatorInvitationPage api={invitationApi} brandName={options.brandName} {...options.publicPageContent?.operatorInvitation} /> },
   ...(CommerceOnboarding ? [{ path: COMMERCE_ONBOARDING_PATH, element: <CommerceOnboarding apiBaseURL={session.apiBaseURL} brandName={options.brandName} /> }] : []),
@@ -599,24 +699,9 @@ export function createPlatformAdminApplication(input: ApplicationOptions) {
   };
 
   function PlatformAdminApplication() {
-  const state = useSyncExternalStore(session.subscribe, session.getSnapshot);
-  const publicLogin = useSyncExternalStore(router.subscribe, usesPublicAppearance);
-  useEffect(() => { void session.bootstrap(); }, []);
-  const identity = JSON.stringify([state.tenant?.tenantId, state.user?.id, state.user?.permissions, state.user?.dataScope,
-    state.user?.locationScope, state.user?.organizationId, session.currentSessionEpoch(), state.sessionVerified]);
-  const currentIdentity = useRef(identity); currentIdentity.current = identity;
-  const scope = useMemo(() => ({ identity, currentIdentity: () => currentIdentity.current }), [identity]);
-  return <AdminUiProvider queryClient={session.queryClient} scope={scope}
-    messages={options.messages}
-    soundScope={state.sessionVerified && state.user ? { key: JSON.stringify([state.tenant?.tenantId, state.user.id]), epoch: session.currentSessionEpoch() } : null}
-    accountThemeColor={state.sessionVerified && !publicLogin
-      ? state.user?.accountThemeColor?.trim() || (state.user && !state.user.isSaasAdmin && state.tenant?.tenantId === state.user.tenantId ? state.tenant?.themeColor : undefined)
-      : undefined}
-    radii={state.sessionVerified && !publicLogin ? { container: state.tenant?.adminContainerRadius, button: state.tenant?.adminButtonRadius,
-      input: state.tenant?.adminInputRadius, legacy: state.tenant?.adminCornerRadius } : undefined}>
-    <AdminRuntimeProvider runtime={session.runtime}><PlatformApplicationContext.Provider value={options}>
-      <PublicManagementCoreProvider adapter={options.management}><BrandIconProvider><RouterProvider router={router} /></BrandIconProvider></PublicManagementCoreProvider></PlatformApplicationContext.Provider></AdminRuntimeProvider>
-  </AdminUiProvider>;
+    const publicLogin = useSyncExternalStore(router.subscribe, usesPublicAppearance);
+    useEffect(() => { if (bootstrap) void session.bootstrap(); }, []);
+    return <ApplicationProviders options={options} publicLogin={publicLogin}><RouterProvider router={router} /></ApplicationProviders>;
   }
   const navigation = createPublicAdminLocationAccess({
     routes: router.routes, getSession: session.getSnapshot, platformAiAvailable: Boolean(PlatformAiPage), saasPages: options.saasPages,

@@ -6,8 +6,7 @@ import { AgentConversationIntro, AgentConversationSearch, AgentWorkspaceContentP
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { useAgentConversationTaskReadRecorder, useAgentTaskNavigation } from '@rental-os/platform-admin/core';
 import { ActionButton, Alert, AnimatedIcon, Button, ConfirmAction } from '@rental-os/platform-admin/ui';
-import { SidebarGroup, SidebarMenu, SidebarMenuItem, SidebarMenuButton, useSidebar } from '@rental-os/platform-admin/source/components/animate-sidebar/runtime/sidebar';
-import { Highlight, HighlightItem } from '@animate-ui/react/primitives/effects/highlight';
+import { WorkspaceSidebarActions, useWorkspaceSidebar, type WorkspaceSidebarAction } from '@rental-os/platform-admin/shell';
 import { corePageText } from '@rental-os/core-contracts';
 import { CoreAiConversationPresetSchema } from '@rental-os/core-contracts/ai';
 import { RENTAL_STANDARD_AI_SCENES, type RentalStandardAiPresetId } from '@rental-os/rental-core/ai';
@@ -475,7 +474,7 @@ function ConversationDraftClear({ draft, contextDraft }: Pick<PlatformAgentChatP
 /** Sidebar projection only. Reading history never creates a conversation, and
  * its local list cannot authorize a send or provide a replacement operation. */
 function StandardConversationNavigation({ capability }: Pick<PlatformAgentChatProps, 'capability'>) {
-  const operator = useOperator(), controls = useAgentWorkspaceControls(), { setOpenMobile, state, isMobile } = useSidebar();
+  const operator = useOperator(), controls = useAgentWorkspaceControls(), { collapsed, closeMobile } = useWorkspaceSidebar();
   const { locale } = useLocale(), en = locale === 'en-US';
   const [reading, setReading] = useState(false), pending = useRef(false), mounted = useRef(false);
   const keyword = controls.navigationQuery?.trim().toLocaleLowerCase() ?? '';
@@ -483,7 +482,7 @@ function StandardConversationNavigation({ capability }: Pick<PlatformAgentChatPr
   const recent = en ? 'Capability conversations' : '本能力对话', archived = en ? 'Archived conversations' : '已归档对话';
   const more = en ? 'Read more conversations' : '读取更多对话';
   const rows = operator.capabilityThreads.filter(thread => (thread.hasOriginal || thread.native) && matches(thread.title));
-  const expanded = isMobile || state === 'expanded';
+  const expanded = !collapsed;
   const hasMatches = expanded && (matches(recent) || matches(archived) || rows.length > 0 || Boolean(operator.historyPage?.next && matches(more)));
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { controls.reportNavigationMatches?.(hasMatches); return () => controls.reportNavigationMatches?.(false); },
@@ -496,27 +495,23 @@ function StandardConversationNavigation({ capability }: Pick<PlatformAgentChatPr
   };
   const disabled = reading || operator.active.running || !operator.current();
   if (!expanded) return null;
-  return <Highlight mode="parent" controlledItems value={rows.some(row => row.id === operator.activeId) ? operator.activeId : null}
-    hover={false} click={false} containerClassName="rental-sidebar-navigation" className="rental-sidebar-route-highlight">
-    <SidebarGroup className="agent-conversation-history"><SidebarMenu>
-      {matches(recent) && <SidebarMenuItem><SidebarMenuButton disabled={disabled} tooltip={recent} data-sound="press"
-        onClick={() => { void read(); }}><AnimatedIcon name="schedule" /><span>{reading ? en ? 'Reading…' : '读取中…' : recent}</span></SidebarMenuButton></SidebarMenuItem>}
-      {matches(archived) && <SidebarMenuItem><SidebarMenuButton disabled={disabled} tooltip={archived} data-sound="press"
-        onClick={() => { void read('archived'); }}><AnimatedIcon name="file" /><span>{archived}</span></SidebarMenuButton></SidebarMenuItem>}
-      {rows.map(thread => <SidebarMenuItem key={thread.id}><HighlightItem value={thread.id} asChild><div className="rental-sidebar-route-target">
-        <SidebarMenuButton tooltip={thread.title} disabled={disabled} isActive={operator.activeId === thread.id} data-sound="page"
-          aria-current={operator.activeId === thread.id ? 'page' : undefined} onClick={() => {
-            if (!operator.current()) return;
-            setOpenMobile(false);
-            if (thread.native?.conversationId && capability && controls.navigateFromSidebar) {
-              controls.navigateFromSidebar(`${agentCapabilityPath(capability)}&conversation=${encodeURIComponent(thread.native.conversationId)}`);
-            } else operator.selectConversation(thread.id);
-          }}><AnimatedIcon name="messages" /><span>{thread.title}</span></SidebarMenuButton>
-      </div></HighlightItem></SidebarMenuItem>)}
-      {operator.historyPage?.next && matches(more) && <SidebarMenuItem><SidebarMenuButton disabled={disabled} tooltip={more} data-sound="press"
-        onClick={() => { void read(operator.historyPage!.status, operator.historyPage!.next!); }}><AnimatedIcon name="refresh" /><span>{more}</span></SidebarMenuButton></SidebarMenuItem>}
-    </SidebarMenu></SidebarGroup>
-  </Highlight>;
+  const items: WorkspaceSidebarAction[] = [];
+  if (matches(recent)) items.push({ key: 'recent', label: reading ? en ? 'Reading…' : '读取中…' : recent,
+    tooltip: recent, icon: 'schedule', disabled, sound: 'press', onSelect: () => void read() });
+  if (matches(archived)) items.push({ key: 'archived', label: archived, icon: 'file', disabled, sound: 'press',
+    onSelect: () => void read('archived') });
+  for (const thread of rows) items.push({ key: 'thread:' + thread.id, label: thread.title, icon: 'messages', disabled,
+    sound: 'page', onSelect: () => {
+      if (!operator.current()) return;
+      closeMobile();
+      if (thread.native?.conversationId && capability && controls.navigateFromSidebar) {
+        controls.navigateFromSidebar(`${agentCapabilityPath(capability)}&conversation=${encodeURIComponent(thread.native.conversationId)}`);
+      } else operator.selectConversation(thread.id);
+    } });
+  const page = operator.historyPage;
+  if (page?.next && matches(more)) items.push({ key: 'more', label: more, icon: 'refresh', disabled, sound: 'press',
+    onSelect: () => void read(page.status, page.next!) });
+  return <WorkspaceSidebarActions sections={[{ key: 'history', items }]} selectedKey={'thread:' + operator.activeId} />;
 }
 
 type AssistantResumePoint = Readonly<{ revision: number; admissionKey: string; taskId?: string }>;
