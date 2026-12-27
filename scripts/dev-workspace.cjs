@@ -409,7 +409,7 @@ function preparePackages(expectedBuildInputSha256, compiledSha256) {
   const { renderCoreGuide } = api;
   const { corePackageFiles, readCorePackageFiles } = require('../packages/core-contracts/dist/package.js');
   const { packCoreDirectory } = require('../packages/core-contracts/dist/install.js');
-  const { CORE_ARCHIVE_LIMITS, readCoreArchive } = require('../packages/core-contracts/dist/archive.js');
+  const { CORE_ARCHIVE_LIMITS, readCoreArchive, withCoreArchiveCompressionCache } = require('../packages/core-contracts/dist/archive.js');
   const { createPublicPlatformDataPlan } = require('../apps/platform-api/dist/platform-data.js');
   const { createRentalManifest } = require('../packages/rental-core/dist/manifest.js');
   const { rentalHostReleaseOpenApi, rentalHostLegacyApiRoutes } = require('../apps/rental-api/dist/openapi.js');
@@ -441,12 +441,7 @@ function preparePackages(expectedBuildInputSha256, compiledSha256) {
   const publicPlan = createPublicPlatformDataPlan();
   const versions = { platform: json(path.join(root, 'package.json')).version, contract: api.CORE_CONTRACT_VERSION,
     node: process.versions.node, capabilities: {} };
-  const packedRental = packCoreDirectory(rentalRoot, versions, rentalHostLegacyApiRoutes());
-  const packedAdditional = additional.map(item => ({ ...item, packed: packCoreDirectory(item.directory, versions) }));
   const read = directory => readCorePackageFiles(directory, CORE_ARCHIVE_LIMITS.fileBytes, CORE_ARCHIVE_LIMITS.totalBytes);
-  // 部署计划和原包保全消费同一 TGZ，不在打包之后从活动目录拼入另一版材料。
-  const packaged = new Map([{ directory: rentalRoot, packed: packedRental }, ...packedAdditional].map(item =>
-    [item.packed.manifest.id, { ...item, files: readCoreArchive(item.packed.bytes, item.packed.sha256).files }]));
   const platformInputs = walk(path.join(root, 'apps/platform-api/prisma'));
   const publicInput = file => {
     const bytes = platformInputs.get(file);
@@ -455,15 +450,23 @@ function preparePackages(expectedBuildInputSha256, compiledSha256) {
   };
   const platformDigest = hash([...platformInputs].sort(([a], [b]) => a.localeCompare(b)).map(([name, bytes]) => name + '\0' + hash(bytes)).join('\n'));
   const release = { versions, source, sha256: platformDigest, data: publicPlan.data };
-  const prepared = createRentalDeploymentFiles({ release, pin: { manifest: rental, sha256: packedRental.sha256 }, coreOrder: selection.coreOrder,
-    coreFiles: packaged.get(rental.id).files, publicSchema: publicInput('schema.prisma').toString('utf8'),
-    publicMigrations: publicPlan.migrationNames.map((name, index) => ({ name,
-      sql: publicInput(path.posix.relative('prisma', publicPlan.data.migrations[index].file)) })),
-    additionalCores: packedAdditional.map(item => ({ pin: { manifest: item.manifest, sha256: item.packed.sha256 },
-      files: packaged.get(item.manifest.id).files })) });
-  // materialize 也可独立调用；旧 dist 不得忽略 coreOrder 后写出另一组合法但错配的锁。
-  const pins = new Map([[rental.id, { manifest: rental, sha256: packedRental.sha256 }],
-    ...packedAdditional.map(item => [item.manifest.id, { manifest: item.manifest, sha256: item.packed.sha256 }])]);
+  const { packaged, prepared, pins } = withCoreArchiveCompressionCache(() => {
+    const packedRental = packCoreDirectory(rentalRoot, versions, rentalHostLegacyApiRoutes());
+    const packedAdditional = additional.map(item => ({ ...item, packed: packCoreDirectory(item.directory, versions) }));
+    // 部署计划和原包保全消费同一 TGZ，不在打包之后从活动目录拼入另一版材料。
+    const packaged = new Map([{ directory: rentalRoot, packed: packedRental }, ...packedAdditional].map(item =>
+      [item.packed.manifest.id, { ...item, files: readCoreArchive(item.packed.bytes, item.packed.sha256).files }]));
+    const prepared = createRentalDeploymentFiles({ release, pin: { manifest: rental, sha256: packedRental.sha256 }, coreOrder: selection.coreOrder,
+      coreFiles: packaged.get(rental.id).files, publicSchema: publicInput('schema.prisma').toString('utf8'),
+      publicMigrations: publicPlan.migrationNames.map((name, index) => ({ name,
+        sql: publicInput(path.posix.relative('prisma', publicPlan.data.migrations[index].file)) })),
+      additionalCores: packedAdditional.map(item => ({ pin: { manifest: item.manifest, sha256: item.packed.sha256 },
+        files: packaged.get(item.manifest.id).files })) });
+    // materialize 也可独立调用；旧 dist 不得忽略 coreOrder 后写出另一组合法但错配的锁。
+    const pins = new Map([[rental.id, { manifest: rental, sha256: packedRental.sha256 }],
+      ...packedAdditional.map(item => [item.manifest.id, { manifest: item.manifest, sha256: item.packed.sha256 }])]);
+    return { packaged, prepared, pins };
+  });
   const expectedLock = { lockVersion: 1, platform: release, cores: selection.coreOrder.map(id => pins.get(id)) };
   const lockBytes = prepared.files.get('core.deployment.lock.json');
   if (!isDeepStrictEqual(prepared.lock, expectedLock) || !lockBytes

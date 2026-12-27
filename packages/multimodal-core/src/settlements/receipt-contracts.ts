@@ -2,5 +2,8 @@
 import { z } from "zod";
 import { EnterpriseSchema, Id } from "../enterprise-contracts";
 import { SettlementResultSchema } from "./contracts";
-export const SettlementReceiptSchema = z.object({ operationId: Id, enterprise: EnterpriseSchema, settlement: SettlementResultSchema }).strict();
+export type SettlementReceiptObject = z.ZodObject<{
+  operationId: typeof Id; enterprise: typeof EnterpriseSchema; settlement: typeof SettlementResultSchema;
+}, "strict">;
+export const SettlementReceiptSchema: SettlementReceiptObject = z.object({ operationId: Id, enterprise: EnterpriseSchema, settlement: SettlementResultSchema }).strict();
 export type SettlementReceipt = z.infer<typeof SettlementReceiptSchema>;

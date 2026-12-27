@@ -157,7 +157,14 @@ export const SubmitServiceDelivery = z.object({ operationId: Id, expectedRevisio
 export const ConfirmServiceDelivery = z.object({ operationId: Id, expectedRevision: TransportRevision, decision: z.enum(["accept", "dispute"]), evidence: TransportEvidence }).strict();
 export const WithdrawDemand = z.object({ operationId: Id, expectedRevision: TransportRevision, evidence: TransportEvidence }).strict();
 export const OrderRecordKind = z.enum(["demand", "share", "inquiry", "quote", "order", "delivery", "template"]);
-export const OrderDocumentSchema = z.discriminatedUnion("kind", [
+type DocumentBranch<K extends string, V extends z.ZodTypeAny> =
+  z.ZodObject<{ kind: z.ZodLiteral<K>; value: V }, "strict">;
+export const OrderDocumentSchema: z.ZodDiscriminatedUnion<"kind", [
+  DocumentBranch<"demand", typeof DemandSchema>, DocumentBranch<"share", typeof DemandShareSchema>,
+  DocumentBranch<"inquiry", typeof InquiryTargetSchema>, DocumentBranch<"quote", typeof QuoteSchema>,
+  DocumentBranch<"order", typeof OrderSchema>, DocumentBranch<"delivery", typeof ServiceDelivery>,
+  DocumentBranch<"template", typeof RecurringDemandSchema>
+]> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("demand"), value: DemandSchema }).strict(), z.object({ kind: z.literal("share"), value: DemandShareSchema }).strict(),
   z.object({ kind: z.literal("inquiry"), value: InquiryTargetSchema }).strict(), z.object({ kind: z.literal("quote"), value: QuoteSchema }).strict(),
   z.object({ kind: z.literal("order"), value: OrderSchema }).strict(), z.object({ kind: z.literal("delivery"), value: ServiceDelivery }).strict(),
@@ -178,7 +185,10 @@ export const InquirySummary = InquiryTargetSchema.pick({ enterpriseId: true, dem
   serviceWindow: PoolShareSchema.shape.serviceWindow.unwrap().extend({ modes: z.array(TransportMode).max(100) }).strict().optional(),
   serviceTime: ServiceDemandPayload.pick({ serviceFrom: true, serviceUntil: true }).strict().optional()
 }).strict();
-export const OrdersPage = z.object({ rows: z.array(OrderDocumentSchema), total: z.number().int().min(0),
+export const OrdersPage: z.ZodObject<{
+  rows: z.ZodArray<typeof OrderDocumentSchema>; total: z.ZodNumber;
+  inquirySummaries: z.ZodOptional<z.ZodArray<typeof InquirySummary>>;
+}, "strict"> = z.object({ rows: z.array(OrderDocumentSchema), total: z.number().int().min(0),
   inquirySummaries: z.array(InquirySummary).max(100).optional() }).strict();
 export const OrderResultReference = z.object({ kind: OrderRecordKind, id: Id, revision: TransportRevision, state: z.string().min(1).max(32) }).strict();
 export const OrdersReceiptSchema = z.object({ operationId: Id, tenantId: PlatformId, enterpriseId: Id.nullable(), requesterUserId: PlatformId,

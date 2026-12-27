@@ -42,6 +42,30 @@ function tarName(name: string): { name: string; prefix: string } {
   throw new Error("Core包路径超过USTAR支持的UTF-8长度");
 }
 
+// 只在宿主显式指定的一次同步准备内复用压缩。失败、返回或嵌套调用都不能把缓存带到下次准备。
+let compressionCache: { entries: Map<string, Uint8Array>; remaining: number } | undefined;
+export function withCoreArchiveCompressionCache<T>(prepare: () => T): T {
+  const previous = compressionCache;
+  compressionCache = { entries: new Map(), remaining: 32 * 1024 * 1024 };
+  try { return prepare(); }
+  finally { compressionCache = previous; }
+}
+
+function compressArchive(tar: Buffer): Buffer {
+  const cache = compressionCache;
+  if (!cache) return gzipSync(tar, { level: 9 });
+  // 文件和字节可原地改变。只认本次重建的完整 USTAR，不认 Map 身份、清单或来包自报摘要。
+  const key = digest(tar), cached = cache.entries.get(key);
+  if (cached) return Buffer.from(cached);
+  const bytes = gzipSync(tar, { level: 9 });
+  if (bytes.length <= cache.remaining && cache.entries.size < CORE_ARCHIVE_LIMITS.files) {
+    // 原锁重制会尝试不同的 OS 头，缓存不能和调用者共用可写缓冲区。
+    cache.entries.set(key, Uint8Array.from(bytes));
+    cache.remaining -= bytes.length;
+  }
+  return bytes;
+}
+
 export function createCoreArchive(files: ReadonlyMap<string, Uint8Array>): { bytes: Uint8Array; sha256: string } {
   const paths = [...files.keys()].sort(); names(paths);
   const chunks: Buffer[] = [];
@@ -60,7 +84,7 @@ export function createCoreArchive(files: ReadonlyMap<string, Uint8Array>): { byt
     chunks.push(header, Buffer.from(content), Buffer.alloc(padding(content.length) - content.length));
   }
   chunks.push(Buffer.alloc(2 * block));
-  const bytes = gzipSync(Buffer.concat(chunks), { level: 9 });
+  const bytes = compressArchive(Buffer.concat(chunks));
   return { bytes, sha256: digest(bytes) };
 }
 
