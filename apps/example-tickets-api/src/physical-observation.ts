@@ -3,6 +3,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join, raw, sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresPhysicalQueryTables } from "@rental-os/platform-core-host/postgres-physical";
 import type { CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 
@@ -141,12 +142,15 @@ export function createTicketsPhysicalPlans(root: Reader) {
           // Only the statically selected physical readers supply these names.
           // No business statement, parameters or caller SQL enters this view.
           if (!query || typeof query !== "object" || !("sql" in query) || !("values" in query)
-            || typeof query.sql !== "string" || !/^\s*(?:SELECT\b|WITH\s+target_tables\s+AS\s*\(\s*SELECT\b)/iu.test(query.sql)
-            || !/\b(?:pg_catalog|information_schema)\./iu.test(query.sql) || parameters.length || !Array.isArray(query.values)
-            || query.values.length < 1 || query.values.length > 256
-            || query.values.some(name => typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u.test(name)))
+            || typeof query.sql !== "string" || !/\b(?:pg_catalog|information_schema)\./iu.test(query.sql)
+            || parameters.length || !Array.isArray(query.values))
             throw Error("工单物理观察不是已登记的结构查询");
-          const names = [...new Set(query.values as string[])].sort(), key = JSON.stringify(names);
+          // 公共目录查询的参数还包含快照摘要。只取原查询登记的表名，普通工单 SELECT 沿原表名合同。
+          const tables = postgresPhysicalQueryTables(query) ?? (/^\s*SELECT\b/iu.test(query.sql) ? query.values : undefined);
+          if (!tables || tables.length < 1 || tables.length > 256
+            || tables.some(name => typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u.test(name)))
+            throw Error("工单物理观察不是已登记的结构查询");
+          const names = [...new Set(tables as readonly string[])].sort(), key = JSON.stringify(names);
           let holding = locked.get(key);
           if (!holding) {
             // The shared platform reader uses a single target_tables catalog CTE.

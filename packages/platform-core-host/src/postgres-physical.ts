@@ -47,6 +47,12 @@ const catalogues = new WeakMap<readonly PostgresTableShape[], {
   digest: string; parsed: CatalogSnapshot; sha256: string;
 }>();
 
+// 宿主在同一事务内锁表时只使用本次查询的目标表。其他绑定值（例如传输摘要）不参与锁表。
+const queryTables = new WeakMap<object, readonly string[]>();
+export function postgresPhysicalQueryTables(query: object): readonly string[] | undefined {
+  return queryTables.get(query);
+}
+
 // 每个声明最多保留一对已匹配的 CHECK 原文。每次先读当前目录，再核原文和验证状态。
 type ExpectedCheck = PostgresTableShape["checks"][number];
 const matchedChecks = new WeakMap<ExpectedCheck, { expected: string; observed: string }>();
@@ -77,7 +83,7 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
   // PG17 仍在同一条语句中读取全部目录。字节相同时只回传摘要，变化时返回本次完整快照。
   const projection = previous ? sql`CASE WHEN pg_catalog.sha256(pg_catalog.convert_to(snapshot, 'UTF8'))
     = pg_catalog.decode(${previous.digest}, 'hex') THEN ${previous.digest}::text ELSE snapshot END` : sql`snapshot`;
-  const snapshotRows = await database.$queryRaw<Array<{ snapshot: CatalogSnapshot | string }>>(sql`
+  const query = sql`
     WITH target_tables AS (
       SELECT c.oid, c.relname
       FROM pg_catalog.pg_class c
@@ -199,7 +205,9 @@ export async function readPostgresPhysicalData(database: Pick<CoreHostSqlTransac
             OR 0 = ANY(i.indkey::int2[])))
       )
     )::text AS snapshot
-    ) SELECT ${projection} AS "snapshot" FROM current_catalogue`);
+    ) SELECT ${projection} AS "snapshot" FROM current_catalogue`;
+  queryTables.set(query, Object.freeze(tableNames));
+  const snapshotRows = await database.$queryRaw<Array<{ snapshot: CatalogSnapshot | string }>>(query);
   if (!Array.isArray(snapshotRows) || snapshotRows.length !== 1 || !snapshotRows[0]?.snapshot) return;
   const snapshot = snapshotRows[0].snapshot;
   const matched = previous && snapshot === previous.digest ? previous : undefined;
