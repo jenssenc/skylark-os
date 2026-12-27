@@ -621,7 +621,7 @@ function ActionFormSurface({
             <div key={item.id}>{item.title} · {item.detail}</div>)}
           {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}
           {draft.signedAt && <div>签收时间 · {new Date(draft.signedAt).toLocaleString("zh-CN", { hour12: false })}（本机时间）</div>}
-          {draft.evidence && <div>办理说明 · {draft.evidence}</div>}
+          {draft.evidence && action.id !== "submit-transport-claim" && <div>办理说明 · {draft.evidence}</div>}
           {pastDeadline && !timedQuote ? <p role="status">{offerExpiry !== undefined ? "所选优惠已过期，请重新读取当前规则。" : "授权截止时间已过或无法核实，请更正后重新核对。"}</p>
           : review.problem ? <p role="status">{review.problem}</p> : <label>
             <input type="checkbox" required checked={reviewed} disabled={disabled || activity.busy}
@@ -1493,13 +1493,17 @@ export function MultimodalShipperWorkspace({
                   description={
                     state.page.error === "denied"
                       ? "请核对当前登录身份、所属组织和这份业务记录的访问权限。"
+                      : currentShortId === "transport-exception" && state.page.error === "unavailable"
+                      ? "暂时无法核对本记录。来源可能已更新，请从原合同重新打开当前记录。操作结果未知时只查原操作号。"
                       : clientErrorText(state.page.error ?? "unavailable", locale)
                   }
                   action={
-                    <div style={{ display: "flex", gap: 10 }}>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                       <Button type="button" variant="primary" size="sm" onClick={() => view.navigate(state.destination)}>
                         重新读取
                       </Button>
+                      {currentShortId === "transport-exception" && <Button type="button" variant="secondary" size="sm"
+                        onClick={() => goShort("transport-exception-orders")}>从合同查签收与售后</Button>}
                       <Button type="button" variant="secondary" size="sm" onClick={() => go(undefined)}>
                         返回工作台
                       </Button>

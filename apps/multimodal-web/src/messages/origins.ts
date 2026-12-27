@@ -11,7 +11,7 @@ import { createSettlementsClientPort, SETTLEMENT_CLIENT_ROUTES } from "@rental-o
 const Id = z.string().uuid();
 const Revision = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER - 1);
 // 只取正式读口已解码的数据中的导航字段，不使用消息正文、外链或登录号作业务定位。
-const MessageLocator = z.object({ id: Id, state: z.enum(["available", "withdrawn", "expired"]).optional(), source: z.object({ id: Id, kind: z.string(), revision: Revision }) });
+const MessageLocator = z.object({ id: Id, enterpriseId: Id.nullable(), state: z.enum(["available", "withdrawn", "expired"]).optional(), source: z.object({ id: Id, kind: z.string(), revision: Revision }) });
 const WaybillNoticeLocator = z.object({ topic: z.enum(["departure", "arrival"]), enterpriseId: Id,
   source: z.object({ kind: z.literal("waybill"), orderId: Id }) });
 const BookingLocator = z.object({ id: Id, tenantId: z.string(), requesterUserId: z.string(), enterpriseId: Id, revision: Revision,
@@ -141,13 +141,17 @@ export async function readCustomerMessageOrigins(http: OrdersClientRequest, requ
     const params = { kind: target.kind, id: sourceId };
     const items: ClientItem[] = [];
     try {
-      const { response } = await observePage(http, `/my/transport/exceptions/${target.kind}/${sourceId}`,
+      const { response, page: original } = await observePage(http, `/my/transport/exceptions/${target.kind}/${sourceId}`,
         reader => createExceptionsClientPort(reader).record({ params, search: "" }, scope, lifetime));
       lifetime.assertCurrent();
       const record = ExceptionLocator.parse(response), value = record.value;
-      if (record.kind !== target.kind || value.id !== sourceId || value.revision < origin.source.revision
+      if (record.kind !== target.kind || value.id !== sourceId || value.revision < origin.source.revision || value.enterpriseId !== origin.enterpriseId
         || value.tenantId !== scope.principal.tenantId || value.customerUserId !== scope.principal.subjectId) throw new ClientError("unavailable");
-      items.push({ id: "original-exception", title: target.title, destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.record, params } });
+      const status = original.items.find(row => row.id === "state")?.status;
+      const version = value.revision === origin.source.revision ? "原记录修订 " + value.revision
+        : "消息引用修订 " + origin.source.revision + "，当前为修订 " + value.revision + "，请按最新记录核对";
+      items.push({ id: "original-exception", title: target.title, detail: [version, status].filter(Boolean).join(" · "),
+        destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.record, params: { ...params, orderId: value.orderId } } });
       // 原合同号来自已核权的异常记录；再次读原订单，不能用消息正文或实际办理企业代替合同关系。
       const { orderId } = value;
       const order = await observePage(http, `/my/transport/records/order/${orderId}`,
@@ -156,7 +160,10 @@ export async function readCustomerMessageOrigins(http: OrdersClientRequest, requ
       const parent = OrderLocator.parse(order.response).value;
       if (parent.id !== orderId || parent.kind !== "transport" || parent.tenantId !== value.tenantId
         || parent.enterpriseId !== value.enterpriseId || parent.customerUserId !== value.customerUserId) throw new ClientError("denied");
-      items.push({ id: "original-exception-order", title: "查看原运输合同", destination: { routeId: "transport-order", params: { id: orderId } } },
+      items.push({ id: "original-exception-history", title: "查看本合同同类记录",
+          destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.workspace, params: { id: orderId, kind: target.kind } } },
+        { id: "original-exception-progress", title: "核对签收数量和未决事项", destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.fulfillment, params: { id: orderId } } },
+        { id: "original-exception-order", title: "查看原运输合同", destination: { routeId: "transport-order", params: { id: orderId } } },
         { id: "original-exception-tracking", title: "查看本合同货物轨迹", destination: { routeId: "transport-tracking", params: { orderId } } });
     } catch (error) {
       lifetime.assertCurrent();

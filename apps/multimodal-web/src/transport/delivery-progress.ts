@@ -41,7 +41,17 @@ export function trackingWithDeliveryEntry(load: ClientRoute["load"], orderRoute:
 
 export function deliveryRecordWithBatchReturn(load: ClientRoute["load"]): ClientRoute["load"] {
   return async (request, scope, lifetime) => {
-    const page = await load(request, scope, lifetime); lifetime.assertCurrent();
+    const page = await load(request, scope, lifetime).catch(error => {
+      // 原引用换版也会返回 stale。页面仍存活时须显示重查入口，不能当作已离开的会话静默丢弃。
+      lifetime.assertCurrent();
+      if (error instanceof ClientError && error.code === "stale") throw new ClientError("unavailable");
+      throw error;
+    });
+    lifetime.assertCurrent();
+    if (request.params.orderId !== undefined) {
+      const orderId = Id.parse(request.params.orderId), returns = page.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
+      if (returns.length !== 1 || returns[0].destination?.params?.id !== orderId) throw new ClientError("unavailable");
+    }
     if (request.params.kind !== "delivery") return page;
     const missingAuthority = page.items.filter(item => item.id === "no-authority"),
       originalOrder = page.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
@@ -91,7 +101,31 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
       ? [{ ...pendingEntry(Id.parse(item.id)), title: item.title + " · 待签与纸签核对", detail: item.detail },
         { ...item, title: item.title + " · 全部签收与售后" }] : [item]) };
   }, async workspace(request, scope, lifetime) {
-    if (request.params.kind !== "delivery") return port.workspace(request, scope, lifetime);
+    if (request.params.kind !== "delivery") {
+      const page = await port.workspace(request, scope, lifetime);
+      lifetime.assertCurrent();
+      const { kind } = request.params, orderId = Id.parse(request.params.id);
+      const category = kind && page.items.find(item => item.id === "kind-" + kind && item.destination?.routeId === routes.workspace
+        && item.destination.params?.id === orderId && item.destination.params.kind === kind);
+      if (kind && !category) throw new ClientError("unavailable");
+      // 原列表混合办理入口、分类与业务记录。分类下优先展示本次读到的记录，空页也保留回原合同的路径。
+      const records: ClientItem[] = [], links: ClientItem[] = [], pages: ClientItem[] = [];
+      for (const item of page.items) {
+        const target = item.destination;
+        if (target?.routeId === routes.record) {
+          if (!target.params?.kind || target.params.id !== item.id || kind && kind !== target.params.kind) throw new ClientError("unavailable");
+          records.push({ ...item, title: item.title + " · " + item.id.slice(-8),
+            destination: { ...target, params: { ...target.params, orderId } } });
+        } else if (item.id === "previous" || item.id === "next") pages.push(item);
+        else if (!kind || !item.id.startsWith("kind-")) links.push(item);
+      }
+      const name = category ? category.title.replace(/^查看/u, "") : "签收与售后";
+      const emptyText = pages.length ? "本页没有相关记录，请返回上一页核对。" : "本合同暂无" + name + "记录。";
+      return { ...page, title: "本合同" + name, emptyText, description: "合同号 " + orderId,
+        items: [...(records.length ? records : [{ id: "aftercare-empty", title: emptyText }]), ...pages,
+          ...(kind ? [{ id: "all-aftercare", title: "查看本合同全部签收与售后", destination: { routeId: routes.workspace, params: { id: orderId } } }] : []),
+          { id: "aftercare-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }, ...links] };
+    }
     const orderId = Id.parse(request.params.id), { page, raw } = await pageWithSource("workspace", orderId, request, scope, lifetime);
 
     const batches = BatchPresentation.parse(raw), visible = new Map(page.items.map(item => [item.id, item]));
@@ -131,6 +165,7 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
 // 按最近一次读到的原批次翻页。锚点已签或移除时回到现有列表，不把旧序号套给下一批。
 export function pendingBatches(orderId: string, ids: readonly string[], params: Readonly<Record<string, string>>): ClientItem[] {
   const cursor = Id.optional().parse(params.deliveryAfter), index = cursor ? ids.indexOf(cursor) : -1;
+  if (!ids.length) return [];
   const changed = cursor && (index < 0 || index + 1 >= ids.length);
   const start = changed ? 0 : index + 1, size = 20;
   const pager = (offset: number, title: string): ClientItem => ({ id: "delivery-page-" + offset, title,

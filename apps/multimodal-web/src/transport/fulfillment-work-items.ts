@@ -45,7 +45,7 @@ export function withCustomerFulfillmentWorkItems(factory: ExceptionsFactory): Ex
       // 用原记录锚点翻页。前一页有记录办结时，固定偏移会跳过仍待办的记录。
       const rows = groups.flatMap(group => [...(source[group.field] ?? [])].sort().map((id, index) => ({
         id: `fulfillment-work-${group.field}-${id}`, title: `${group.title} ${index + 1}`,
-        destination: { routeId: routes.record, params: { kind: group.kind, id } }
+        destination: { routeId: routes.record, params: { kind: group.kind, id, orderId } }
       })));
       const cursor = after ?? before;
       if (!rows.length && !cursor) return page;

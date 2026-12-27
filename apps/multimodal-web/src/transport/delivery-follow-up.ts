@@ -1,4 +1,4 @@
-/** 原签收差异及处置方案的双向入口；只读同源关联并复权，不裁定责任、不新增处置或签收动作。 */
+/** 原签收差异、应急保全及处置方案的双向入口。只读同源关联并复权，不裁定责任或办理签收。 */
 import { z } from "zod";
 import { withDeliverySource } from "./delivery-source";
 import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
@@ -7,7 +7,7 @@ import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rent
 
 type ExceptionsFactory = typeof createExceptionsClientPort;
 const routeId: typeof EXCEPTIONS_CLIENT_ROUTES.record = "transport-exception";
-const Id = z.string().uuid(), Revision = z.number().int().positive(), Kind = z.enum(["delivery", "incident", "disposition"]);
+const Id = z.string().uuid(), Revision = z.number().int().positive(), Kind = z.enum(["delivery", "incident", "disposition", "emergency"]);
 const base = { id: Id, tenantId: z.string(), enterpriseId: Id, operatorEnterpriseId: Id, orderId: Id,
   customerUserId: z.string(), projectId: Id.optional(), revision: Revision };
 const ids = (maximum: number) => z.array(Id).max(maximum).refine(values => new Set(values).size === values.length);
@@ -15,7 +15,10 @@ const ids = (maximum: number) => z.array(Id).max(maximum).refine(values => new S
 const Location = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("delivery"), value: z.object({ ...base, waybillId: Id, incidentIds: ids(300) }) }),
   z.object({ kind: z.literal("incident"), value: z.object({ ...base, deliveryId: Id.nullable(), waybillId: Id.nullable(), resolutionIds: ids(1000), affected: affectedPositions }) }),
-  z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id }) })
+  z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id }) }),
+  z.object({ kind: z.literal("emergency"), value: z.object({ ...base, incidentId: Id, incidentRevision: Revision, waybillId: Id.nullable(),
+    decision: z.object({ decision: z.enum(["confirm", "dispute"]), signedAt: z.string().datetime(),
+      method: z.enum(["customer_platform", "external_customer_document"]) }).nullable(), closedAt: z.string().datetime().nullable() }) })
 ]);
 type Location = z.infer<typeof Location>;
 function related(left: Location, right: Location): boolean {
@@ -25,7 +28,10 @@ function related(left: Location, right: Location): boolean {
   if (left.kind === "delivery" && right.kind === "incident") return left.value.incidentIds.includes(b.id)
     && right.value.deliveryId === a.id && right.value.waybillId === left.value.waybillId && a.operatorEnterpriseId === b.operatorEnterpriseId;
   if (left.kind === "incident" && right.kind === "disposition") return left.value.resolutionIds.includes(b.id) && right.value.incidentId === a.id;
-  if (left.kind === "incident" && right.kind === "delivery" || left.kind === "disposition" && right.kind === "incident") return related(right, left);
+  // 保全可由责任企业或实际承运企业登记。以原合同、同一运单和保全登记时的异常引用为准。
+  if (left.kind === "incident" && right.kind === "emergency") return right.value.incidentId === a.id
+    && right.value.incidentRevision <= a.revision && right.value.waybillId === left.value.waybillId;
+  if (left.kind === "incident" && right.kind === "delivery" || (left.kind === "disposition" || left.kind === "emergency") && right.kind === "incident") return related(right, left);
   return false;
 }
 
@@ -69,7 +75,7 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
       const before = origin ? (await read(origin.kind, origin.id)).source : undefined;
       if (before && before.value.revision !== origin!.revision) throw new ClientError("stale");
       const { page, source } = await read(kind.data, id);
-      if (kind.data === "delivery" && params.orderId !== undefined && params.orderId !== source.value.orderId)
+      if (params.orderId !== undefined && params.orderId !== source.value.orderId)
         throw new ClientError("unavailable");
       if ((offset || params.followUpPageRevision !== undefined)
         && Revision.parse(Number(params.followUpPageRevision)) !== source.value.revision) throw new ClientError("stale");
@@ -79,12 +85,22 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
         if (JSON.stringify(before) !== JSON.stringify(after)) throw new ClientError("stale");
       }
       const entry = (kind: z.infer<typeof Kind>, targetId: string, title: string): ClientItem => ({ id: `follow-up-${kind}-${targetId}`, title,
-        destination: { routeId, params: { kind, id: targetId, followUpKind: source.kind, followUpId: source.value.id, followUpRevision: String(source.value.revision) } } });
+        destination: { routeId, params: { kind, id: targetId, orderId: source.value.orderId, followUpKind: source.kind, followUpId: source.value.id, followUpRevision: String(source.value.revision) } } });
       const references = source.kind === "delivery" ? source.value.incidentIds : source.kind === "incident" ? source.value.resolutionIds : [];
       if (offset && offset >= references.length) throw new ClientError("stale");
       const items: ClientItem[] = [];
       let original = page.items;
+      if (source.kind === "emergency") {
+        const { decision, closedAt, incidentId, incidentRevision, orderId } = source.value;
+        const note = decision ? (decision.decision === "confirm" ? "确认保全事实" : "提出争议") + " · "
+          + (decision.method === "customer_platform" ? "客户线上办理" : "企业登记客户原件") + " · " + decision.signedAt : undefined;
+        original = page.items.map(item => item.id === "decision" && note ? { ...item, title: note }
+          : item.id === "close" && closedAt ? { ...item, title: "企业核结 · " + closedAt } : item);
+        items.push({ ...entry("incident", incidentId, "核对保全措施涉及的原异常"), detail: "保全登记时引用异常修订 " + incidentRevision + "，打开后查看当前记录。" },
+          { id: "emergency-order", title: "返回本运输合同", destination: { routeId: "transport-order", params: { id: orderId } } });
+      }
       if (source.kind === "incident") {
+        if (before?.kind === "emergency") items.push(entry("emergency", before.value.id, "返回本次应急保全与后补决定"));
         const groups = groupAffected(source.value.affected);
         const lines: ClientItem[] = groups?.size ? Array.from(groups, ([lineId, group]) => ({ id: "affected-" + lineId,
           title: "原异常涉及 " + affectedLabel(group), detail: "原货物行 " + lineId })) : [{ id: "affected-scope", title: "异常涉及量",
