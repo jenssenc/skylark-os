@@ -114,51 +114,64 @@ function verifiedRound(task: RoundTask, m: Mandate, wakeupId: string) {
   return { runId: run.id, finishedAt: run.endedAt.toISOString(), resultHash: step.resultRef };
 }
 
-/** 一个原 Task 对应一次能力调用。只有全部原 Step 和派发能互证、无模型调用，才可认定零 token。 */
-export async function readWatchUsage(tx: Tx, m: Mandate, now: Date) {
-  const unavailable = { available: false } as const;
-  if (!watchable(m) || m.budget.period.maxCalls > 200 || m.budget.perWakeup.maxCalls !== 1
-    || [m.budget.period, m.budget.perWakeup].some(limit => limit.maxMoneyMinorUnits !== undefined
-      || limit.maxInputTokens !== 0 || limit.maxOutputTokens !== 0)) return unavailable;
-  const start = periodStart(m.budget.periodWindow, now);
-  // 失联记录保留原值。即使已经跨期，也必须能逐键核实同一笔只读执行，才允许继续使用额度。
-  const unknown = await tx.systemParameterSet.findMany({ where: { ...watchWakeups(m), content: { path: ['status'], equals: 'unknown' } },
-    select: watchRecordSelect, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 201 });
-  if (unknown.length > 200) return unavailable;
+/** 一个原 Task 对应一次能力调用。只有全部原 Step 和派发能互证、无模型调用，才可认定零 token。
+ * 列表可同时核对当前页的失联记录，避免再读一次已核实的原任务。 */
+export async function readWatchUsage(tx: Tx, m: Mandate, now: Date, visible: readonly WatchRow[] = []) {
+  const visibleIds = new Set(visible.map(row => row.id));
   const recovered = new Set<string>();
   let latestRecovered: WatchRow | undefined;
+  const unavailable = (pendingUnknown = false) => ({ available: false, latestRecovered, pendingUnknown } as const);
+  if (!watchable(m) || m.budget.period.maxCalls > 200 || m.budget.perWakeup.maxCalls !== 1
+    || [m.budget.period, m.budget.perWakeup].some(limit => limit.maxMoneyMinorUnits !== undefined
+      || limit.maxInputTokens !== 0 || limit.maxOutputTokens !== 0)) return unavailable();
+  const start = periodStart(m.budget.periodWindow, now);
   const originals = new Map<string, { wakeupId: string; createdAt: Date }>();
-  if (unknown.length) {
-    const verified = await originalRounds(tx, m, unknown).catch(() => undefined);
-    if (!verified) return unavailable;
+  // 200 是单期调用上限，不是整个委托的事件数。失联原键可能跨期或来自同一合并批次。
+  // 沿同一事务逐页核实，任一未决即停止新派发，不因翻页或跨期重置占用。
+  let before: WatchRow | undefined;
+  for (;;) {
+    const rows: WatchRow[] = await tx.systemParameterSet.findMany({ where: { ...watchWakeups(m),
+      content: { path: ['status'], equals: 'unknown' },
+      ...(before && { OR: [{ createdAt: { lt: before.createdAt } }, { createdAt: before.createdAt, id: { lt: before.id } }] }) },
+      select: watchRecordSelect, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 201 });
+    if (!rows.length) break;
+    const page = rows.slice(0, 200);
+    const verified = await originalRounds(tx, m, page).catch(() => undefined);
+    if (!verified) return unavailable(true);
+    let pending = false;
     for (const [index, { record, round }] of verified.entries()) {
-      if (record.status !== 'unknown' || !round) return unavailable;
-      recovered.add(record.wakeupId);
+      if (record.status !== 'unknown' || !round) { pending = true; continue; }
+      if (visibleIds.has(page[index].id)) recovered.add(record.wakeupId);
       // 同窗口事件保留独立回执，只按第一条事件的派发键计一次。
       if (record.batchId) continue;
-      const row = unknown[index];
+      const row = page[index];
       latestRecovered ??= row;
-      if (row.createdAt >= start) originals.set(record.dispatchKey, { wakeupId: record.wakeupId, createdAt: row.createdAt });
+      if (row.createdAt < start) continue;
+      if (originals.has(record.dispatchKey) || originals.size >= 200) return unavailable(true);
+      originals.set(record.dispatchKey, { wakeupId: record.wakeupId, createdAt: row.createdAt });
     }
+    if (pending) return unavailable(true);
+    if (rows.length <= page.length) break;
+    before = page.at(-1);
   }
   const tasks = await tx.aiTask.findMany({ where: { ...watchTasks(m), createdAt: { gte: start } }, take: 201, select: roundSelect });
   const dispatches = await tx.systemParameterSet.findMany({ where: { ...watchWakeups(m), createdAt: { gte: start },
     content: { path: ['status'], equals: 'dispatched' } }, select: watchRecordSelect, take: 201 });
-  if (tasks.length > 200 || dispatches.length + originals.size !== tasks.length) return unavailable;
+  if (tasks.length > 200 || dispatches.length + originals.size !== tasks.length) return unavailable();
   for (const row of dispatches) {
     const record = readDelegationWakeupRecord(row, m.tenantId, m.mandateId);
-    if (!record || record.status !== 'dispatched' || originals.has(record.dispatchKey)) return unavailable;
+    if (!record || record.status !== 'dispatched' || originals.has(record.dispatchKey)) return unavailable();
     originals.set(record.dispatchKey, { wakeupId: record.wakeupId, createdAt: row.createdAt });
   }
   for (const task of tasks) {
-    if (!task.creationKey) return unavailable;
+    if (!task.creationKey) return unavailable();
     const original = originals.get(task.creationKey);
     // 两者均使用同一 PostgreSQL 事务的 CURRENT_TIMESTAMP，防止跨批次借用旧收据。
     if (!original || original.createdAt.getTime() !== task.createdAt.getTime()
-      || !verifiedRound(task, m, original.wakeupId)) return unavailable;
+      || !verifiedRound(task, m, original.wakeupId)) return unavailable();
     originals.delete(task.creationKey);
   }
-  return { available: true, readWithoutModel: true, recovered, latestRecovered,
+  return { available: true, readWithoutModel: true, latestRecovered, pendingUnknown: false, recovered,
     periodCallsUsed: tasks.length, periodInputTokensUsed: 0, periodOutputTokensUsed: 0,
     period: { start: start.toISOString(), end: periodEnd(m.budget.periodWindow, start).toISOString() } } as const;
 }
@@ -290,6 +303,14 @@ async function originalRounds(tx: Tx, m: Mandate, rows: WatchRow[]) {
     const proof = verifiedRound(task, m, first.record.wakeupId);
     return { record, round: proof ? { task, proof } : undefined };
   });
+}
+
+/** 历史页只证明本页的原键，不因其他轮次待核或整期账目不可用而撤销已核实的回执。 */
+export async function readRecoveredWakeups(tx: Tx, m: Mandate, rows: WatchRow[]) {
+  if (!watchable(m)) return new Set<string>();
+  const unknown = rows.filter(row => readDelegationWakeupRecord(row, m.tenantId, m.mandateId)?.status === 'unknown');
+  const verified = unknown.length ? await originalRounds(tx, m, unknown).catch(() => []) : [];
+  return new Set(verified.flatMap(({ record, round }) => round ? [record.wakeupId] : []));
 }
 
 /** 只比对触发、原派发和已结束的核对步骤，不补跑。时刻表最多回看七天，
@@ -441,7 +462,10 @@ export function createRenewalWatch(input: {
         async appendToCoalesceBatchIn() { throw denied(); }
       } });
       if (scheduled && await wakeups.findWakeupByEventKeyIn(tx, tenantId, mandateId, scheduled.eventKey)) return;
-      await verify(mandate);
+      // 先核当前订阅、成员权限及剩余额度。即使本次没有新事件，扫描也不能在失权、
+      // 额度耗尽或未知占用期间反复读取客户与订单。实际派发前仍由桥接器重新核账。
+      const admission = await mandates.authorizeMandateDispatchIn(tx, { tenantId, mandateId });
+      if (!admission.allowed || stopped || scheduled && !open(scheduled, clock())) return;
       const original = await mapping.readOn(tx, principal, mandate.target!.objectId);
       if (!original.sources.length) return;
       if (scheduled) confirmed.set(scheduled.eventKey, scheduled);

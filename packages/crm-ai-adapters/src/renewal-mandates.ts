@@ -11,7 +11,7 @@ import { CRM_CORE_ID, CRM_FOLLOWUP_PRESET, CRM_RENEWAL_PRESET, CRM_RENEWAL_READ,
   type CrmCreateRenewalMandate, type CrmRenewalWatchPolicy } from '@rental-os/crm-core/contracts';
 import type { CrmHttpApplication } from '@rental-os/crm-core/nest';
 
-import { createRenewalWatch, readWatchCoverage, readWatchUsage, watchable, watchOccupancy, watchReceipt, watchRoleDigest, watchWakeups, watchRecordSelect,
+import { createRenewalWatch, readRecoveredWakeups, readWatchCoverage, readWatchUsage, watchable, watchOccupancy, watchReceipt, watchRoleDigest, watchWakeups, watchRecordSelect,
   type RenewalWatchHost } from './renewal-watch';
 import type { AiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
 import { readWatchPolicyOn, watchCallLimit } from './renewal-watch-policy';
@@ -117,8 +117,9 @@ async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDeleg
   if (!observation) delete original.target;
   const targetLabel = CrmCustomerNameSchema.safeParse(observation?.target.fields.name).data;
   const { rows, hasMore } = await readWakeupPageOn(tx, mandate);
-  const usage = await readWatchUsage(tx, mandate, now);
-  const recentWakeups = rows.map(row => projectWakeupRow(row, principal.tenantId, mandate.mandateId, usage.available ? usage.recovered : undefined))
+  const usage = await readWatchUsage(tx, mandate, now, rows);
+  const confirmed = usage.available ? usage.recovered : await readRecoveredWakeups(tx, mandate, rows);
+  const recentWakeups = rows.map(row => projectWakeupRow(row, principal.tenantId, mandate.mandateId, confirmed))
     .filter((entry): entry is ProjectedWakeup => entry !== null);
   const slots = await watchOccupancy(tx, mandate);
   const coverage = await readWatchCoverage(tx, coverageSource, now, observation, host).catch(() => null);
@@ -126,16 +127,18 @@ async function projectMandateItem(tx: Tx, principal: Principal, mandate: AiDeleg
   const dispatched = await tx.systemParameterSet.findFirst({ where: { ...watchWakeups(mandate),
     content: { path: ['status'], equals: 'dispatched' } },
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: watchRecordSelect });
-  const recovered = usage.available && usage.latestRecovered;
-  const head = recovered && (!dispatched || recovered.createdAt > dispatched.createdAt) ? recovered : dispatched;
+  const recovered = usage.latestRecovered;
+  const head = recovered && (!dispatched || recovered.createdAt > dispatched.createdAt
+    || recovered.createdAt.getTime() === dispatched.createdAt.getTime() && recovered.id > dispatched.id) ? recovered : dispatched;
   const latest = head && readDelegationWakeupRecord(head, mandate.tenantId, mandate.mandateId);
   const lastRound = head && latest ? (await watchReceipt(tx, mandate, latest.eventKey, observation, head))?.round ?? null : null;
-  const pending = coverage === null || rows.length !== recentWakeups.length
+  const pending = usage.pendingUnknown || coverage === null || rows.length !== recentWakeups.length
     || recentWakeups.some(item => item.disposition === 'reconcile_required') || !!head && !lastRound;
   const authorized = current?.templateDigest === mandate.presetRef.templateDigest
     && current.rolePolicyDigest === mandate.principal.rolePolicyDigest;
   const effectivePeriodCalls = policy ? watchCallLimit(policy, mandate) : 0;
-  const canResume = enabled && authorized && supported && effectivePeriodCalls > 0
+  const canResume = mandate.status === 'paused' && now.getTime() < Date.parse(mandate.expiresAt)
+    && enabled && authorized && supported && effectivePeriodCalls > 0
     && !!observation?.sources.length && usage.available && !pending;
   const trigger = mandate.triggerAllowlist[0];
   let waitState: MandateItem['waitState'] = 'stopped';
@@ -476,10 +479,9 @@ export function createRenewalMandates(input: {
         const access = await service.authorizeMandateReceiptReadIn(tx, { actor: managementActor(principal), mandateId });
         if (!access.allowed || !watchable(access.mandate) || access.mandate.revision !== query.revision) throw conflict();
         const { rows, hasMore } = await readWakeupPageOn(tx, access.mandate, query.beforeEventKey);
-        const usage = rows.some(row => readDelegationWakeupRecord(row, principal.tenantId, mandateId)?.status === 'unknown')
-          ? await readWatchUsage(tx, access.mandate, clock()) : undefined;
+        const confirmed = await readRecoveredWakeups(tx, access.mandate, rows);
         const items = rows.map(row => {
-          const item = projectWakeupRow(row, principal.tenantId, mandateId, usage?.available ? usage.recovered : undefined);
+          const item = projectWakeupRow(row, principal.tenantId, mandateId, confirmed);
           if (!item) throw conflict();
           return item;
         });
