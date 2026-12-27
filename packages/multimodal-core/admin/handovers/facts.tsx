@@ -3,7 +3,7 @@ import { handoverCommission, isReverseHandoverExecution } from "../../src/handov
 import { Alert, ListSection, Table } from "@rental-os/platform-admin/core";
 import { RecordDetailStack, RecordFacts } from "@rental-os/platform-admin/ui";
 import { columnRole, ShortCode, TabularText } from "../list-ui";
-import type { HandoverRecord } from "../../src/handovers/contracts";
+import type { HandoverRecord, PickupHandover } from "../../src/handovers/contracts";
 import type { CargoMeasurement } from "../../src/transport-plans/contracts";
 import { at, conditions, differences, handoverProgress, handoverRole, handoverStatus, modeLabels, processes, taskEvents, unitLabels } from "./shared";
 import { ProjectTransferFacts } from "./project-facts";
@@ -15,6 +15,22 @@ function Measurement({ value }: { value: CargoMeasurement }) {
   return <RecordFacts items={factItems({ "毛重": value.gross, "皮重": value.tare, "净重": value.net, "称重单位": unitLabels[value.weightUnit], "体积（立方米）": value.volumeM3,
     "计量时间": at(value.measuredAt), "来源": value.source, "原计量号": value.externalReference, "计量证据": value.evidence })} />;
 }
+export function PickupReceiptLines({ receipt }: { receipt: PickupHandover }) {
+  return <ListSection title="逐来源交出与实收"><Table dataSource={receipt.lines} rowKey="positionId" pagination={false} columns={[
+    { title: "实物批次", key: "batch", ...columnRole.code(), render: (_, line) => <ShortCode value={receipt.sourcePositions?.find(row => row.positionId === line.positionId)?.batchId} empty="原单未记录" /> },
+    { title: "原位置", key: "position", ...columnRole.code(), render: (_, line) => <ShortCode value={line.positionId} /> },
+    { title: "位置版本", dataIndex: "expectedRevision", ...columnRole.compact() },
+    { title: "单位", key: "unit", ...columnRole.compact(), render: (_, line) => {
+      const source = receipt.sourcePositions?.find(row => row.positionId === line.positionId);
+      return source ? unitLabels[source.unit] : "原单未记录";
+    } },
+    { title: "交出量", key: "sent", ...columnRole.compact(), render: (_, line) => <TabularText>{line.quantity}</TabularText> },
+    { title: "货况", key: "condition", ...columnRole.compact(), render: (_, line) => conditions[line.condition] },
+    { title: "原实收量", key: "received", ...columnRole.compact(), render: (_, line) => <TabularText>{receipt.accepted.find(row => row.positionId === line.positionId)?.acceptedQuantity ?? "—"}</TabularText> },
+    { title: "差异", key: "difference", ...columnRole.compact(), render: (_, line) => { const received = receipt.accepted.find(row => row.positionId === line.positionId); return received ? differences[received.difference] : "—"; } }
+  ]} /></ListSection>;
+}
+
 export function HandoverFacts({ record, enterpriseId }: { record: HandoverRecord; enterpriseId: string }) {
   const value = record.value;
   return <RecordDetailStack>
@@ -43,19 +59,7 @@ export function HandoverFacts({ record, enterpriseId }: { record: HandoverRecord
       "实际接收": at(record.value.receivedAt), "接收办理人": record.value.decidedBy, "交出操作": record.value.submissionOperationId, "接收或结束操作": record.value.decisionOperationId,
       "原实收移动": record.value.movementId, "原实收位置": record.value.destinationPositionIds.join("、") || null,
       "原隔离或冻结": record.value.holdIds.join("、") || null, "交出依据": record.value.evidence, "接收或结束依据": record.value.decisionEvidence })} /></ListSection>
-      <ListSection title="逐来源交出与实收"><Table dataSource={record.value.lines} rowKey="positionId" pagination={false} columns={[
-        { title: "实物批次", key: "batch", ...columnRole.code(), render: (_, line) => <ShortCode value={record.value.sourcePositions?.find(row => row.positionId === line.positionId)?.batchId} empty="原单未记录" /> },
-        { title: "原位置", key: "position", ...columnRole.code(), render: (_, line) => <ShortCode value={line.positionId} /> },
-        { title: "位置版本", dataIndex: "expectedRevision", ...columnRole.compact() },
-        { title: "单位", key: "unit", ...columnRole.compact(), render: (_, line) => {
-          const source = record.value.sourcePositions?.find(row => row.positionId === line.positionId);
-          return source ? unitLabels[source.unit] : "原单未记录";
-        } },
-        { title: "交出量", key: "sent", ...columnRole.compact(), render: (_, line) => <TabularText>{line.quantity}</TabularText> },
-        { title: "货况", key: "condition", ...columnRole.compact(), render: (_, line) => conditions[line.condition] },
-        { title: "原实收量", key: "received", ...columnRole.compact(), render: (_, line) => <TabularText>{record.value.accepted.find(row => row.positionId === line.positionId)?.acceptedQuantity ?? "—"}</TabularText> },
-        { title: "差异", key: "difference", ...columnRole.compact(), render: (_, line) => { const received = record.value.accepted.find(row => row.positionId === line.positionId); return received ? differences[received.difference] : "—"; } }
-      ]} /></ListSection>
+      <PickupReceiptLines receipt={record.value} />
       {record.value.lines.map(line => <ListSection key={line.positionId} title={"交出计量 · " + line.positionId}><Measurement value={line.measurement} /><p>{line.evidence}</p></ListSection>)}
       {record.value.accepted.map(line => <ListSection key={"received-" + line.positionId} title={"实收计量 · " + line.positionId}><Measurement value={line.measurement} /><p>{line.evidence}</p></ListSection>)}
       {record.value.state === "reversed" && <Alert type="info" title="本次实收已冲回" description="原实收量和计量凭据用于回查。重新交出前，请按原委托核对当前可交量。" />}</>}
