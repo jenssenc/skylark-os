@@ -1,6 +1,7 @@
 /** Closed client-side schemas for the five registered UIArc structured artifact
  * views (AGW-06.5 / §12.4). Validation here only protects rendering; server-side
  * Core authority still owns permissions, pricing precision, approvals and receipts. */
+import { AI_TASK_STATUSES_DRAFT } from '@rental-os/platform-contracts/ai-task';
 
 export const AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES = Object.freeze([
   'scheme_comparison',
@@ -114,17 +115,21 @@ export interface AgentExecutionReceiptArtifact {
   actions: readonly AgentExecutionReceiptActionItem[];
 }
 
+// 兼容只提供汇总状态的既有成果。原任务和逐项核验可以直接保留更精确的状态。
+const executionStates = [...AI_TASK_STATUSES_DRAFT, 'waiting', 'unknown'] as const;
+const criterionStates = ['satisfied', 'pending', 'unverified', 'degraded', 'failed', 'unknown', 'stale', 'unavailable'] as const;
+
 export interface AgentVerificationCriterionItem {
   criterionId: string;
   title: string;
-  status: 'satisfied' | 'pending' | 'unverified' | 'degraded';
+  status: typeof criterionStates[number];
   sourceText?: string;
 }
 
 export interface AgentVerificationSummaryArtifact {
   title: string;
   /** Three independent axes — never collapsed into one optimistic boolean. */
-  taskExecutionStatus: 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+  taskExecutionStatus: typeof executionStates[number];
   businessVerificationStatus: 'verified' | 'partial' | 'unverified' | 'failed';
   ledgerSettlementStatus: 'settled' | 'pending_settlement' | 'unknown' | 'unavailable';
   criteria: readonly AgentVerificationCriterionItem[];
@@ -367,10 +372,11 @@ export function parseRegisteredStructuredArtifact(
   }
 
   // verification_summary
+  const execution = executionStates.find(status => status === payload.taskExecutionStatus);
   const title = safeText(payload.title, 160);
   const nextStepAdvice = payload.nextStepAdvice === undefined ? undefined : safeText(payload.nextStepAdvice, 400);
   if (!title || (payload.nextStepAdvice !== undefined && !nextStepAdvice)
-    || typeof payload.taskExecutionStatus !== 'string' || !['running', 'waiting', 'succeeded', 'failed', 'cancelled', 'unknown'].includes(payload.taskExecutionStatus)
+    || !execution
     || typeof payload.businessVerificationStatus !== 'string' || !['verified', 'partial', 'unverified', 'failed'].includes(payload.businessVerificationStatus)
     || typeof payload.ledgerSettlementStatus !== 'string' || !['settled', 'pending_settlement', 'unknown', 'unavailable'].includes(payload.ledgerSettlementStatus)
     || !Array.isArray(payload.criteria) || payload.criteria.length > 40) return null;
@@ -378,14 +384,15 @@ export function parseRegisteredStructuredArtifact(
   for (const raw of payload.criteria) {
     if (!isRecord(raw)) return null;
     const criterionId = safeId(raw.criterionId);
+    const status = criterionStates.find(state => state === raw.status);
     const cTitle = safeText(raw.title, 200);
     const sourceText = raw.sourceText === undefined ? undefined : safeText(raw.sourceText, 200);
     if (!criterionId || criteria.some(item => item.criterionId === criterionId) || !cTitle || (raw.sourceText !== undefined && !sourceText)
-      || typeof raw.status !== 'string' || !['satisfied', 'pending', 'unverified', 'degraded'].includes(raw.status)) return null;
+      || !status) return null;
     criteria.push({
       criterionId,
       title: cTitle,
-      status: raw.status as AgentVerificationCriterionItem['status'],
+      status,
       sourceText: sourceText ?? undefined
     });
   }
@@ -393,7 +400,7 @@ export function parseRegisteredStructuredArtifact(
     view: 'verification_summary',
     data: {
       title,
-      taskExecutionStatus: payload.taskExecutionStatus as AgentVerificationSummaryArtifact['taskExecutionStatus'],
+      taskExecutionStatus: execution,
       businessVerificationStatus: payload.businessVerificationStatus as AgentVerificationSummaryArtifact['businessVerificationStatus'],
       ledgerSettlementStatus: payload.ledgerSettlementStatus as AgentVerificationSummaryArtifact['ledgerSettlementStatus'],
       criteria,

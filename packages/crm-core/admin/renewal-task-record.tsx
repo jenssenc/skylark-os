@@ -483,7 +483,7 @@ function OriginalPlan({ task, current, refresh, resultNavigation }: { task: CrmR
     taskBasis={{ taskId: task.taskId, revision: task.revision, cursor: task.planCursor, status: task.status,
       sceneCode: CRM_RENEWAL_SCENE.code, sceneVersion: CRM_RENEWAL_SCENE.version }}
     artifactRenderer={AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER}
-    verificationArtifact={task.status === "partially_succeeded" || !hasReceiptBinding ? undefined : {
+    verificationArtifact={!hasReceiptBinding ? undefined : {
       coreId: CRM_CORE_ID, registration: CRM_RENEWAL_ARTIFACTS.verification, context: task,
     }}
     toolLabels={{ [AI_TEXT_MODEL_STEP_CODE]: ["续租分析", "Renewal analysis"],

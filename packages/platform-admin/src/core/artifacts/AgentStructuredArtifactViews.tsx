@@ -348,9 +348,15 @@ function VerificationSummary({ data }: { data: AgentVerificationSummaryArtifact 
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const taskMap: Record<AgentVerificationSummaryArtifact['taskExecutionStatus'], { text: string; tone: DataTableStatusTone }> = {
+    queued: { text: label('排队中', 'Queued'), tone: 'info' },
     running: { text: label('执行中', 'Running'), tone: 'active' },
     waiting: { text: label('等待介入/回执', 'Waiting'), tone: 'warning' },
-    succeeded: { text: label('任务运行结束', 'Run finished'), tone: 'success' },
+    waiting_input: { text: label('等待补充资料', 'Awaiting input'), tone: 'warning' },
+    waiting_confirmation: { text: label('等待确认', 'Awaiting confirmation'), tone: 'warning' },
+    waiting_external: { text: label('等待外部结果', 'Awaiting external result'), tone: 'warning' },
+    cancel_requested: { text: label('已请求停止', 'Cancellation requested'), tone: 'warning' },
+    partially_succeeded: { text: label('部分完成', 'Partly completed'), tone: 'warning' },
+    succeeded: { text: label('运行成功', 'Run succeeded'), tone: 'success' },
     failed: { text: label('执行失败', 'Failed'), tone: 'error' },
     cancelled: { text: label('已取消', 'Cancelled'), tone: 'neutral' },
     unknown: { text: label('状态未知待核', 'Unknown'), tone: 'warning' }
@@ -370,6 +376,10 @@ function VerificationSummary({ data }: { data: AgentVerificationSummaryArtifact 
   const critMap: Record<AgentVerificationSummaryArtifact['criteria'][number]['status'], { text: string; tone: DataTableStatusTone }> = {
     satisfied: { text: label('已核实', 'Satisfied'), tone: 'success' },
     pending: { text: label('等待结果', 'Pending'), tone: 'info' },
+    unknown: { text: label('结果待核对', 'Check original result'), tone: 'warning' },
+    failed: { text: label('未达成', 'Not met'), tone: 'error' },
+    stale: { text: label('依据已变化', 'Evidence changed'), tone: 'warning' },
+    unavailable: { text: label('依据暂不可读', 'Evidence unavailable'), tone: 'warning' },
     unverified: { text: label('未核实', 'Unverified'), tone: 'warning' },
     degraded: { text: label('来源降级', 'Degraded'), tone: 'error' }
   };
@@ -384,22 +394,22 @@ function VerificationSummary({ data }: { data: AgentVerificationSummaryArtifact 
       <h3 className={styles.title}>{data.title}</h3>
       <div className={styles.axisGrid}>
         <div className={styles.axisBox}>
-          <span className={styles.meta}>{label('1. 任务执行轴', '1. Task execution')}</span>
+          <span className={styles.meta}>{label('任务执行', 'Task execution')}</span>
           <DataTableStatus tone={taskMap[data.taskExecutionStatus].tone}>{taskMap[data.taskExecutionStatus].text}</DataTableStatus>
         </div>
         <div className={styles.axisBox}>
-          <span className={styles.meta}>{label('2. 业务核验轴', '2. Business verification')}</span>
+          <span className={styles.meta}>{label('业务核验', 'Business verification')}</span>
           <DataTableStatus tone={bizMap[data.businessVerificationStatus].tone}>{bizMap[data.businessVerificationStatus].text}</DataTableStatus>
         </div>
         <div className={styles.axisBox}>
-          <span className={styles.meta}>{label('3. 模型与资源原账轴', '3. Ledger settlement')}</span>
+          <span className={styles.meta}>{label('模型与资源用量', 'Model and resource usage')}</span>
           <DataTableStatus tone={ledgerMap[data.ledgerSettlementStatus].tone}>{ledgerMap[data.ledgerSettlementStatus].text}</DataTableStatus>
         </div>
       </div>
       {!fullyComplete && (
         <Alert
           type="warning"
-          title={label('三轴中仍有未核实或未结清项，当前不可认定为全部完成。', 'Not all three axes are verified and settled; this goal cannot be marked fully complete.')}
+          title={label('请逐项核对任务结果、交付条件和用量。', 'Review the task outcome, deliverables and usage.')}
         />
       )}
       {data.criteria.length > 0 && (

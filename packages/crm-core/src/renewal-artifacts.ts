@@ -135,8 +135,11 @@ export function matchesRenewalVerification(report: z.infer<typeof CrmRenewalVeri
   const [analysis, followup] = report.criteria;
   if (report.criteria.length !== 2 || analysis.criterionId !== "analysis" || followup.criterionId !== "followup") return false;
   const [run] = report.plans.runs;
-  if (report.plans.runs.length !== 1 || run.plan.state !== "observed" || run.plan.steps.length !== 2) return false;
+  const lead = task.participants.find(row => row.role === "coordinator" && row.taskId === task.taskId);
+  if (!lead || report.plans.runs.length !== 1 || run.runId !== lead.runId || run.plan.state !== "observed" || run.plan.steps.length !== 2) return false;
   const { steps } = run.plan;
+  const registered = steps.flatMap(step => step.registration.state === "observed" ? [step.registration.stepId] : []);
+  if (registered.at(-1) !== lead.stepId) return false;
   return report.criteria.every(({ evidence }, index) => !evidence || renewalPlanDestination(task,
     { task: observed, runId: run.runId, step: steps[index], evidence })?.kind === (index ? "receipt" : "analysis"));
 }
@@ -147,17 +150,14 @@ const verification = z.object({ report: CrmRenewalVerificationSchema, context: C
   const en = locale === "en-US";
   const criteria = report.criteria.map(({ criterionId, state, evidence }) => ({ criterionId,
     title: criterionId === "analysis" ? en ? "Renewal analysis" : "续租跟进分析" : en ? "Approved CRM follow-up" : "获批的 CRM 跟进待办",
-    status: state === "verified" ? "satisfied" : state === "pending" ? "pending"
-      : state === "stale" || state === "unavailable" ? "degraded" : "unverified",
+    status: state === "verified" ? "satisfied" : state,
     sourceText: evidence?.kind === "source_revalidated_result" ? evidence.resultId : evidence?.resource.resourceId,
   }));
-  const status = task.status;
   const complete = report.satisfied && task.business.state === "recorded";
   const budget = crmRenewalBudgetBlocker(task, false);
   const occupied = budget === "pending" || budget === "reserved";
   return { title: en ? "Follow-up verification" : "跟进交付核验",
-    taskExecutionStatus: status === "succeeded" || status === "failed" || status === "cancelled" || status === "running"
-      ? status : "waiting",
+    taskExecutionStatus: task.status,
     businessVerificationStatus: complete ? "verified" : report.criteria.some(row => row.state === "verified") ? "partial"
       : report.criteria.some(row => row.state === "failed") ? "failed" : "unverified",
     ledgerSettlementStatus: budget === "unverified" ? "unavailable"

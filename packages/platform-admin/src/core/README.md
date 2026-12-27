@@ -293,6 +293,8 @@ import { Button } from "@rental-os/platform-admin/ui";
 
 `AgentGoalVerificationSummary` 也可用于原成果页，调用方继续负责响应的当前身份、Task 水位、显示生命周期和失效撤回。摘要验证公共合同，只展示读到的证据，不额外读取、不创建 Task、不批准或派发动作。
 
+登记的 `verification-summary` 视图可直接显示原任务状态，包括部分完成、已请求停止和等待外部结果。逐项条件保留未达成、结果待核、依据变化和暂不可读的差别。业务核验和用量结清分别来自原业务凭据与用量记录。
+
 ## 原任务的结构化成果
 
 服务端在 `@rental-os/core-contracts/ai` 的 `parseCoreAiContribution` 中沿用 `artifactRenderers`。每项声明 `{ kind, view, schema, pageId? }`，`kind` 在本 Core 唯一，`schema.parse` 从本 Core 原读口校验并投影出[显示字段](artifacts/artifact-view-schemas.ts)。`view` 使用合同允许的 `scheme-comparison`、`structured-draft`、`approval-diff`、`execution-receipt` 或 `verification-summary`。服务端无需导入后台代码。
