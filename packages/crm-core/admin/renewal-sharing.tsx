@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AI_TASK_PARTICIPANT_MANAGE_PERMISSION, isAiTaskParticipantValue, type AiTaskParticipantCommand,
   type AiTaskParticipantOperation } from "@rental-os/platform-contracts";
 import { CRM_CORE_ID, CrmCustomerAccessCandidatesSchema } from "@rental-os/crm-core/contracts";
-import { useCoreRequest, useLocale, useOriginalTaskReadExpiry, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS } from "@rental-os/platform-admin/core";
+import { useCoreRequest, useCoreViewLifetime, useLocale, useOriginalTaskReadExpiry, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS } from "@rental-os/platform-admin/core";
 import { clearSettingsReference, readSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, Modal, QueryState, RecordFacts, Select } from "@rental-os/platform-admin/ui";
@@ -12,7 +12,8 @@ import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, Modal, Q
 const storage = () => { try { return window.localStorage; } catch { return undefined; } };
 const path = "/agent/renewals/sharing/";
 type Member = ReturnType<typeof CrmCustomerAccessCandidatesSchema.parse>["rows"][number];
-type Props = { taskId: string; shareUntil: string; readOnly: boolean; current(): boolean; close(): void };
+type Props = { taskId: string; shareUntil: string; checkedAt: string; readStarted: number;
+  readOnly: boolean; current(): boolean; close(): void };
 
 function matches(command: AiTaskParticipantCommand, receipt: AiTaskParticipantOperation) {
   if (receipt.state !== "committed" || receipt.operationId !== command.operationId) return false;
@@ -21,10 +22,12 @@ function matches(command: AiTaskParticipantCommand, receipt: AiTaskParticipantOp
     && row.revision === (command.expectedRevision ?? 0) + 1 && (command.state !== "active" || row.expiresAt === command.expiresAt);
 }
 
-export function RenewalSharing({ taskId, shareUntil, readOnly, current, close }: Props) {
+export function RenewalSharing({ taskId, shareUntil, checkedAt, readStarted, readOnly, current, close }: Props) {
   const { request, queryKey } = useCoreRequest(), { locale } = useLocale(), session = useAdminSession();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
   const time = (date: string) => new Date(date).toLocaleString(locale);
+  // 截止时间按服务端核对时刻折算到本页单调时钟，已用的请求时间也计入窗口。
+  const deadline = (iso: string) => readStarted + (Date.parse(iso) - Date.parse(checkedAt));
   const key = JSON.stringify(["core-operation", session.tenant?.tenantId, session.user?.id, CRM_CORE_ID, "task-sharing", taskId]);
   const read = () => readSettingsReference(storage(), key, value =>
     isAiTaskParticipantValue("AiTaskParticipantCommand", value) && value.taskId === taskId ? value : null);
@@ -67,27 +70,37 @@ export function RenewalSharing({ taskId, shareUntil, readOnly, current, close }:
         || value.state === "observed" && (value.participant.subjectId !== selection || value.participant.taskId !== taskId))
         throw Error("AI_SCOPE_CHANGED");
       const record = value.state === "observed" ? value.participant : null;
-      return { record, until: Math.min(started + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS,
-        record?.state === "active" ? started + Math.max(0, Date.parse(record.expiresAt) - Date.now()) : Infinity) };
+      const until = Math.min(started + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, deadline(shareUntil),
+        record?.state === "active" ? deadline(record.expiresAt) : Infinity);
+      if (!(until > performance.now())) throw Error("AI_SCOPE_CHANGED");
+      return { record, until };
     } });
   const observed = !observation.error && !observation.isFetching && observation.data && performance.now() < observation.data.until
     ? observation.data : undefined;
   const until = Math.min(candidates.data?.until ?? Infinity, member ? observation.data?.until ?? Infinity : Infinity);
-  useOriginalTaskReadExpiry(until, () => { if (allowed() && !pending && !busy) refresh(value => value + 1); });
+  useOriginalTaskReadExpiry(until, () => {
+    if (allowed() && !pending && !busy && !candidates.error && !observation.error) refresh(value => value + 1);
+  });
   const record = observed?.record;
   const disabled = busy || journal.blocked || !navigator.locks;
+  const expiresAt = expiry?.isValid() ? expiry.toISOString() : undefined;
+  const validExpiry = () => !!expiresAt && deadline(expiresAt) > performance.now() && deadline(expiresAt) <= deadline(shareUntil);
+  const review = useCoreViewLifetime(JSON.stringify([key, readOnly, shareUntil, member?.memberId, record?.revision,
+    observed?.until, expiresAt, generation, pending?.operationId]));
   const share = async (target: Member, state: "active" | "revoked") => {
-    if (!allowed() || !observed || disabled || performance.now() >= until || !navigator.locks) throw Error("AI_SCOPE_CHANGED");
+    const prepared = () => review.isCurrent() && allowed() && observed && member?.memberId === target.memberId
+      && performance.now() < until && (state === "revoked" || validExpiry());
+    if (!prepared() || disabled || !navigator.locks) throw Error("AI_SCOPE_CHANGED");
     const locator = { taskId, subjectId: target.memberId, operationId: crypto.randomUUID() };
-    const command = state === "active" && !readOnly && expiry?.isValid()
-      ? { ...locator, state, expectedRevision: record?.revision ?? null, expiresAt: expiry.toISOString() }
+    const command = state === "active" && !readOnly && expiresAt
+      ? { ...locator, state, expectedRevision: record?.revision ?? null, expiresAt }
       : state === "revoked" && record?.state === "active" ? { ...locator, state, expectedRevision: record.revision } : null;
     if (!isAiTaskParticipantValue("AiTaskParticipantCommand", command)) throw Error("AI_INVALID_INPUT");
     setBusy(true); setNotice(undefined); setConflict(false);
     try {
       await navigator.locks.request(key, { ifAvailable: true }, async lock => {
         const saved = read();
-        if (!lock || saved.blocked || saved.pending || !allowed() || performance.now() >= until) throw Error("AI_SCOPE_CHANGED");
+        if (!lock || saved.blocked || saved.pending || !prepared()) throw Error("AI_SCOPE_CHANGED");
         retainSettingsReference(storage(), key, command);
         const receipt = await request(path + "replace", { method: "post", data: { command }, retryAuthentication: false }).catch(error => {
           if (error?.response?.status === 409 && error.response.data?.code === "sharing_not_submitted") {
@@ -120,7 +133,6 @@ export function RenewalSharing({ taskId, shareUntil, readOnly, current, close }:
       });
     } finally { setBusy(false); setJournal(read()); refresh(value => value + 1); }
   }
-  const validExpiry = expiry?.isValid() && expiry.valueOf() > Date.now() && expiry.valueOf() <= Date.parse(shareUntil);
   const next = page?.next;
   return <Modal open title={text("管理任务共享", "Manage task sharing")} onCancel={close} footer={null}>
     <p>{text("客户续租跟进", "Renewal follow-up")} · {taskId}</p>
@@ -156,9 +168,9 @@ export function RenewalSharing({ taskId, shareUntil, readOnly, current, close }:
             <p>{text("最晚可共享至 ", "Latest expiry ")}{time(shareUntil)}</p>
             <DatePicker aria-label={text("共享截止时间", "Share until")} placeholder={text("共享截止时间", "Share until")}
               showTime value={expiry} disabled={disabled} onChange={value => setExpiry(value ?? null)} />
-            {expiry && !validExpiry && <Alert type="warning" title={text("请选择当前时间之后、最晚期限以内的时间。",
+            {expiry && !validExpiry() && <Alert type="warning" title={text("请选择当前时间之后、最晚期限以内的时间。",
               "Choose a future date within the sharing window.")} />}
-            <ConfirmAction key={JSON.stringify([selection, record?.revision, expiry?.valueOf()])} disabled={disabled || !validExpiry}
+            <ConfirmAction key={JSON.stringify([selection, record?.revision, expiresAt, shareUntil])} disabled={disabled || !validExpiry()}
               label={record?.state === "active" ? text("修改期限", "Change expiry") : text("共享摘要", "Share summary")}
               prompt={text("允许这位成员在所选期限内查看任务摘要？", "Allow this member to view the summary until the chosen expiry?")}
               onConfirm={() => share(member, "active")} />

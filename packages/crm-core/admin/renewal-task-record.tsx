@@ -803,6 +803,7 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
       // 交办可以早于材料读取权到期。届时撤下旧操作，按原任务重新核权。
       const deadlines = [Date.parse(data.expiresAt)];
       if (data.approval) deadlines.push(Date.parse(data.approval.expiresAt));
+      if (data.shareUntil) deadlines.push(Date.parse(data.shareUntil));
       for (const role of data.participants) {
         if (role.queueDeadline) deadlines.push(Date.parse(role.queueDeadline) + 1);
       }
@@ -962,12 +963,14 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   const recommendation = !restricted && task?.role === "coordinator" && <RenewalPlan key={[task.revision, task.planRevision, task.control.revision].join(":")}
     task={task} progress={progress} edits={edits} current={materialCurrent} openAnalysis={openAnalysis}
     showResult={delivery === "original_model_output"} showDrafts={draftRevision === undefined} />;
+  const shareUntil = task?.shareUntil && task.shareUntil > task.checkedAt ? task.shareUntil : undefined;
   return <CorePage summary={text("客户续租跟进", "Renewal follow-up")} actions={[
-    ...(task?.shareUntil ? [{ id: "share", kind: "command" as const, intent: "review" as const,
+    ...(shareUntil ? [{ id: "share", kind: "command" as const, intent: "review" as const,
       label: readOnly ? text("管理共享", "Manage sharing") : text("共享任务", "Share task"), execute: async () => setSharing(true) }] : []),
     { id: "refresh", kind: "command", intent: "review", label: text("重新核对", "Refresh"), disabled: query.isFetching, execute: recheck },
   ]}>
-    {sharing && task?.shareUntil && <RenewalSharing taskId={taskId} shareUntil={task.shareUntil} readOnly={readOnly}
+    {sharing && task && shareUntil && started !== undefined && <RenewalSharing taskId={taskId} shareUntil={shareUntil}
+      checkedAt={task.checkedAt} readStarted={started} readOnly={readOnly}
       current={available} close={() => setSharing(false)} />}
     <RenewalMaterialDenied.Provider value={withdraw}>
     <QueryState loading={query.isFetching} hasData={!!task} error={query.error} onRetry={recheck}>
