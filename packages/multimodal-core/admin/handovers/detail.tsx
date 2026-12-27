@@ -102,6 +102,16 @@ function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
     to: destination("handovers-detail", { enterpriseId, kind: "handover", recordId: record.value.handoverId }) });
   if (record?.kind === "task") actions.push({ id: "task-stay", kind: "navigate", label: "原存储关系", disabled: editor.busy || operation.busy,
     to: destination("handovers-detail", { enterpriseId, kind: "stay", recordId: record.value.stayId }) });
+  if (allowed && record?.kind === "task" && record.value.process === "rework" && record.value.qualityId && record.value.operatorEnterpriseId === enterpriseId) {
+    const task = record.value, qualityId = record.value.qualityId;
+    const locked = editor.busy || editor.dirty || operation.busy || attachments.dirty || attachments.busy;
+    actions.push({ id: "rework-quality", kind: "navigate", label: "原返工检验", permissions: permit("handovers:read"), disabled: locked,
+      to: destination("handovers-detail", { enterpriseId, kind: "quality", recordId: qualityId }) });
+    if (task.projectTransfer && (task.state === "completed" || task.state === "cancelled" && task.completed.length)) {
+      actions.push({ id: "rework-recheck", kind: "navigate", label: "返工后复检", permissions: permit("handovers:inspect"), disabled: locked,
+        to: destination("project-quality-recheck", { enterpriseId, orderId: task.projectTransfer.receiver.orderId, qualityId }) });
+    }
+  }
   if (allowed && active && record && session.data?.tenantId && session.isCurrent("multimodal") && can("handovers:read") && can("waybills:read") && can("waybills:manage")
     && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") {
     const next = receivingWaybillAction(record, { tenantId: session.data.tenantId, enterpriseId });

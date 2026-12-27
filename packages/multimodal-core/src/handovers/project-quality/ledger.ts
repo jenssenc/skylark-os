@@ -20,6 +20,19 @@ export async function inspectProjectCargoIn(workflow: HandoversWorkflow, context
   const source = quality.sourceHoldId ? facts.holds.find(value => value.id === quality.sourceHoldId) : undefined, changes: ProjectPlanRecord[] = [],
     original = workflow.projects().workflow;
   if (source) {
+    if (quality.previousQualityId) {
+      const tasks = await context.store.handovers.projectRecords(project.id, "task");
+      for (const task of tasks) {
+        if (task.process !== "rework" || task.qualityId !== quality.previousQualityId || task.state === "draft") continue;
+        if (task.state !== "cancelled" && task.state !== "completed")
+          planConflict("原检验还有未结束的返工作业，请先核实完成量或取消剩余作业");
+        // 已取消的作业可能已返工一部分，复检不能使用处理前采集的旧样本。
+        if (!task.completed.length) continue;
+        const lastWork = task.occurrences.filter(row => row.action === "progress" || row.action === "complete").at(-1);
+        if (!lastWork || Date.parse(quality.performedAt) <= Date.parse(lastWork.occurredAt))
+          planConflict("复检须使用原返工作业实际处理后的样本，请核对采样时间");
+      }
+    }
     if (quality.isolationSourceId !== quality.rootQualityId && !isReceivedHold(inspection, source))
       planConflict("原交接隔离与当前实收来源不符，不能登记检验");
     if (source.projectId !== project.id || source.positionId !== position.id || source.contractId !== order.id || source.responsibleEnterpriseId !== quality.operatorEnterpriseId
