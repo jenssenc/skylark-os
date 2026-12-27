@@ -109,6 +109,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
   const liveHost = useRef<ReturnType<typeof createConversationWorkbenchHost> | null>(null);
   const reviewRequested = useRef(onReviewRequested); reviewRequested.current = onReviewRequested;
   const request = useRef<AbortController | null>(null), generation = useRef(0), mounted = useRef(false);
+  const verifiedReads = useRef(0);
   const renderGeneration = generation.current;
   const scope = useRef({ owner, basisKey, current, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed });
   scope.current = { owner, basisKey, current, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed };
@@ -280,6 +281,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     if (!active() || !readVisible.current || request.current || generation.current !== renderGeneration) throw Error('AI_SCOPE_CHANGED');
     if (control && control.taskId !== turn.task?.taskId) throw Error('AI_RESOURCE_UNAVAILABLE');
     const controller = new AbortController(); request.current = controller;
+    const before = verifiedReads.current;
     const recheckedUnavailable = presentation.current.unavailableScope;
     const abort = controlSignal ? AbortSignal.any([controller.signal, controlSignal]) : controller.signal;
     // Keep the display instance and its unsubmitted candidate while the
@@ -288,10 +290,13 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     const ownsRead = () => active() && scope.current.basisKey === basisKey && generation.current === renderGeneration && request.current === controller;
     const reading = () => ownsRead() && readVisible.current && !abort.aborted && presentation.current.unavailableScope === recheckedUnavailable;
     try {
-      const value = await loadOriginalResult(control, abort, () => {
+      const check = () => {
         if (!reading()) throw Error(readVisible.current ? 'AI_SCOPE_CHANGED' : 'AI_OBSERVATION_HIDDEN');
-      });
+      };
+      const value = await loadOriginalResult(control, abort, check);
+      check();
       const result = value.status === 'observed' && value.result.status === 'available' ? value.result : null;
+      verifiedReads.current++;
       publish({ owner, basisKey, result: value, display: result ? { taskId: result.taskId, runId: result.runId, resultId: result.resultId } : null,
         busy: false, error: false, recheckedUnavailable });
       scope.current.onResultChange?.(value, control ? undefined : taskSnapshot);
@@ -299,9 +304,10 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
       if (result && presentation.current.visible) host?.port.activate();
     } catch (failure) {
       const report = reading();
-      // An explicit original result or Task refusal still applies after the
-      // pane suspends its read. A cancelled local read has no such authority.
-      const originalRefusal = !control && originalMember() && conversationReadAccessDenied(failure, false);
+      // Hiding the pane does not void a refusal. A later verified read of this
+      // turn supersedes it. Other turns still retire their own parked drafts.
+      const originalRefusal = !control && originalMember() && conversationReadAccessDenied(failure, false)
+        && (scope.current.owner !== owner || verifiedReads.current === before);
       if (failure instanceof ConversationModelResultRefusal && ownsResultRead(controller, renderGeneration)) {
         withdrawModelPresentation(true);
         scope.current.onResultChange?.(null, taskSnapshot);

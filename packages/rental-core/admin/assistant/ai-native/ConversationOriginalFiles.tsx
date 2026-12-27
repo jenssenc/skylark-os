@@ -50,6 +50,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
   const scope = useRef({ owner, visit, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged });
   scope.current = { owner, visit, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged };
   const flight = useRef<AbortController | null>(null), mounted = useRef(false);
+  const verifiedReads = useRef(0);
   const [view, setView] = useState(() => emptyView(owner));
   const latest = useRef(view); latest.current = view;
   const publish = (next: View) => { latest.current = next; setView(next); };
@@ -84,6 +85,10 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
     const previous = latest.current;
     if (file && (previous.owner !== owner || !previous.material?.observation.files.includes(file))) throw Error('AI_SCOPE_CHANGED');
     const controller = new AbortController(), signal = AbortSignal.any([controller.signal, session]);
+    // A hidden request can still revoke access until a newer read has passed
+    // both admission and task checks. A retry that merely started is no proof.
+    const before = verifiedReads.current;
+    const mayWithdraw = () => mounted.current && owns() && verifiedReads.current === before;
     // Keep the initiating file control mounted while rechecking its access.
     // A previous signed URL is always withdrawn before the new request starts.
     flight.current = controller; publish({ ...emptyView(owner), material: file ? previous.material : null, busy: true });
@@ -96,7 +101,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       const admission = await aiConversationsApi.admission(query, signal);
       const verified = validateAiConversationAdmissionDraft(admission, query);
       if (verified && admission.result && !displaySame(admission.result, turn)) {
-        if (mounted.current && owns()) { clear(); scope.current.onAdmissionChanged(); }
+        if (mayWithdraw()) { clear(); scope.current.onAdmissionChanged(); }
         throw Error('AI_REVISION_CONFLICT');
       }
       check();
@@ -125,11 +130,12 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       const after = await verify(); check();
       if (after !== basis) throw Error('AI_REVISION_CONFLICT');
       if (download && !isAiConversationFileDownloadObservation(download.receipt, downloadQuery(download.file))) throw Error('AI_RESOURCE_UNAVAILABLE');
+      verifiedReads.current++;
       publish({ owner, material, download, downloadFeedback: null, busy: false, error: null });
     } catch (error) {
       // File ACL failures withdraw this file view. An original Admission or
       // Task refusal also withdraws the owning turn, including a late refusal.
-      if (mounted.current && owns() && conversationReadAccessDenied(error, active())) {
+      if (mayWithdraw() && conversationReadAccessDenied(error, active())) {
         if (checkingTask) { clear(); scope.current.onAccessDenied(); }
         else {
           clear(); publish({ ...emptyView(scope.current.owner), error: 'access_denied' });
