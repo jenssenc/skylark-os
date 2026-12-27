@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, crmRenewalAwaitingSummary, crmRenewalProgressBlocker, CrmRenewalDraftHistorySchema, CrmRenewalResultSchema,
   CrmRenewalProgressSchema, CrmRenewalProgressReceiptSchema, CRM_RENEWAL_ARTIFACTS,
   type CrmRenewalTaskRecord, type CrmRenewalProgress, type CrmRenewalFollowupDraft } from "@rental-os/crm-core/contracts";
-import { AgentRegisteredStructuredArtifactView, Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm, UnsavedChangesGuard,
+import { AgentRegisteredStructuredArtifactView, Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm,
   useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, Input, ListSection, QueryState, RecordDisclosure, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { taskTimeFromZone, taskWallTime, useCrmTaskSchedule } from "./task-schedule-time";
@@ -14,13 +14,23 @@ import { RenewalExcerpts, renewalRoleNames } from "./renewal-review";
 type Result = ReturnType<typeof CrmRenewalResultSchema.parse>;
 type Action<T> = T extends CrmRenewalProgress ? Omit<T, "expectedRevision" | "taskRevision"> : never;
 type Draft = CrmRenewalFollowupDraft["fields"];
-export type RenewalDraft = { resultId: string; contentHash: string; timeZone: string; fields: Draft; base?: string };
+export type RenewalDraft = {
+  resultId: string; contentHash: string; timeZone: string; fields: Draft; base?: string;
+  // 夏令时回拨时，同一墙上时间可能对应两个时刻，必须沿编辑开始时的偏移量核实。
+  prior?: Pick<Draft, "dueAt" | "remindAt">;
+};
+export type RenewalEdits = {
+  draft: RefObject<RenewalDraft | undefined>;
+  update(value?: RenewalDraft): void;
+  saving(value: boolean): void;
+};
 const path = (id: string) => "/agent/renewals/" + encodeURIComponent(id);
 
 export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, current: () => boolean,
   available: () => boolean, refresh: () => Promise<CrmRenewalTaskRecord>) {
   const { request } = useCoreRequest(), host = useCorePageHost();
-  const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
+  const [pendingAction, setAction] = useState<CrmRenewalProgress["action"]>(), [failed, setFailed] = useState(false);
+  const [analysisRequested, setAnalysisRequested] = useState(false);
   const running = useRef(false);
   const authorized = task?.role === "coordinator" && task.business.state === "unconfirmed" && !task.cancellationRequested
     && ["queued", "running", "waiting_input", "waiting_confirmation"].includes(task.status)
@@ -44,7 +54,7 @@ export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, curre
     if (!task || !permitted || !available() || running.current) throw Error("AI_SCOPE_CHANGED");
     const data = CrmRenewalProgressSchema.parse({ ...action, expectedRevision: task.collaborationRevision, taskRevision: task.revision });
     running.current = true;
-    setBusy(true);
+    setAction(action.action);
     setFailed(false);
     try {
       const receipt = CrmRenewalProgressReceiptSchema.parse(await request(path(task.taskId) + (settlement ? "/settlement" : "/progress"), {
@@ -57,15 +67,17 @@ export function useRenewalProgress(task: CrmRenewalTaskRecord | undefined, curre
       }
       const expected = action.action === "propose" ? "awaiting_approval" : action.action === "reauthorize" ? "reauthorized" : "read_original";
       if (receipt.state !== expected) throw Error("AI_RESULT_UNKNOWN");
+      if (action.action === "analyze") setAnalysisRequested(true);
     } catch (error) {
       if (current() && action.action !== "save_draft") setFailed(true);
       throw error;
     } finally {
       try { if (current() && action.action !== "save_draft") await refresh(); }
-      finally { running.current = false; setBusy(false); }
+      finally { running.current = false; setAction(undefined); }
     }
   }
-  return { busy, failed, allowed, blocker, canDraft, canRenew, canReconcile, submit };
+  const watching = pendingAction === "analyze" || pendingAction === "specialists" || pendingAction === "supplement" || pendingAction === "execute";
+  return { busy: !!pendingAction, watching, analysisRequested, failed, allowed, blocker, canDraft, canRenew, canReconcile, submit };
 }
 export type Progress = ReturnType<typeof useRenewalProgress>;
 
@@ -74,6 +86,18 @@ const version = ({ revision, fingerprint }: CrmRenewalFollowupDraft) => ({ revis
 function localFields(fields: Draft, zone: string): Draft {
   return { title: fields.title, dueAt: fields.dueAt ? taskWallTime(fields.dueAt, zone) : "",
     remindAt: fields.remindAt ? taskWallTime(fields.remindAt, zone) : "" };
+}
+
+function sameLocalTime(value: string | undefined, saved: string | undefined, zone: string, prior?: string) {
+  if (!value || !saved) return !value && !saved;
+  try { return taskTimeFromZone(value, zone, prior) === saved; }
+  catch { return false; }
+}
+
+function matchesDraft(edit: RenewalDraft, saved: CrmRenewalFollowupDraft) {
+  return edit.fields.title.trim() === saved.fields.title
+    && sameLocalTime(edit.fields.dueAt, saved.fields.dueAt, edit.timeZone, edit.prior?.dueAt)
+    && sameLocalTime(edit.fields.remindAt, saved.fields.remindAt, edit.timeZone, edit.prior?.remindAt);
 }
 
 /** 同一当地时刻可能对应两个原时间。审批、草稿与历史均标明偏移量，保留原有毫秒。 */
@@ -138,25 +162,32 @@ function SavedVersions({ result, versions, current, zone }: { result: Result; ve
   </RecordDisclosure>;
 }
 
-function FollowupFields({ result, progress, current, draft, zone, reload }: { result: Result; progress: Progress; zone: string;
-  current(): boolean; draft: RefObject<RenewalDraft | undefined>; reload(): Promise<void> }) {
+function FollowupFields({ result, progress, current, edits, zone, reload }: { result: Result; progress: Progress; zone: string;
+  current(): boolean; edits: RenewalEdits; reload(): Promise<void> }) {
   const { locale } = useLocale();
   const [form] = Form.useForm<Draft>();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
   const { contentHash, resultId } = result;
-  const restored = draft.current?.resultId === resultId && draft.current.contentHash === contentHash && draft.current.timeZone === zone
-    ? draft.current : undefined;
+  const { draft } = edits;
+  const [restored] = useState(() => draft.current?.resultId === resultId && draft.current.contentHash === contentHash && draft.current.timeZone === zone
+    ? draft.current : undefined);
   const [versions, setVersions] = useState(result.drafts ?? []);
   const [latest] = versions;
-  const matchesSaved = !!restored && !!latest && sameFields(restored.fields, localFields(latest.fields, zone));
+  // datetime-local 会省略空值、零秒和尾随零。按原时区和已保存时刻核对，避免失联后误判为另一份修改。
+  const [matchesSaved] = useState(() => !!restored && !!latest && matchesDraft(restored, latest));
   const [changed, setChanged] = useState(!!restored && !matchesSaved);
   const [failed, setFailed] = useState(false);
   const [conflict, setConflict] = useState(!!restored && !matchesSaved && restored.base !== latest?.fingerprint);
   const blocked = failed || conflict || progress.busy;
   const initial = restored?.fields ?? (latest ? localFields(latest.fields, zone) : { title: text("确认客户续租意向", "Confirm renewal plans") });
-  const fieldsFor = (fields: Draft): Draft => ({ title: fields.title.trim(),
-    ...(fields.dueAt && { dueAt: taskTimeFromZone(fields.dueAt, zone, latest?.fields.dueAt) }),
-    ...(fields.remindAt && { remindAt: taskTimeFromZone(fields.remindAt, zone, latest?.fields.remindAt) }) });
+  const editFor = (fields: Draft, base?: CrmRenewalFollowupDraft): RenewalDraft => ({ resultId, contentHash, timeZone: zone,
+    fields, base: base?.fingerprint, prior: base && { dueAt: base.fields.dueAt, remindAt: base.fields.remindAt } });
+  const fieldsFor = (fields: Draft): Draft => {
+    const prior = draft.current ? draft.current.prior : latest?.fields;
+    return { title: fields.title.trim(),
+      ...(fields.dueAt && { dueAt: taskTimeFromZone(fields.dueAt, zone, prior?.dueAt) }),
+      ...(fields.remindAt && { remindAt: taskTimeFromZone(fields.remindAt, zone, prior?.remindAt) }) };
+  };
   const editor = useCoreForm({ form, disabled: blocked || !!latest && !changed, permissions: [{ resource: "agent", action: "run" }],
     async onSave(fields) {
       if (!current()) throw Error("AI_SCOPE_CHANGED");
@@ -167,17 +198,37 @@ function FollowupFields({ result, progress, current, draft, zone, reload }: { re
         setVersions(latest ? [saved, latest] : [saved]);
         const local = form.getFieldsValue();
         const edited = !sameFields(local, fields);
-        draft.current = edited ? { resultId, contentHash, timeZone: zone, fields: local, base: saved.fingerprint } : undefined;
+        edits.update(edited ? editFor(local, saved) : undefined);
         setChanged(edited);
       } catch (error) {
         if (current()) setFailed(true);
         throw error;
       }
     } });
+  useLayoutEffect(() => {
+    edits.saving(editor.busy || progress.busy);
+    return () => edits.saving(false);
+  }, [edits, editor.busy, progress.busy]);
+  useLayoutEffect(() => {
+    if (matchesSaved && !changed && restored && draft.current === restored) edits.update();
+  }, [changed, matchesSaved, restored, draft, edits]);
+  // 另一窗口保存了新版本时保留当前输入和焦点，只更新供本人核对的基版。
+  useLayoutEffect(() => {
+    const incoming = result.drafts?.[0];
+    if (!incoming || !result.drafts || incoming.revision <= (latest?.revision ?? 0)) return;
+    setVersions(result.drafts);
+    if (draft.current && !matchesDraft(draft.current, incoming)) {
+      setConflict(draft.current.base !== incoming.fingerprint);
+      return;
+    }
+    form.setFieldsValue(localFields(incoming.fields, zone));
+    edits.update();
+    editor.markClean(); setChanged(false); setConflict(false); setFailed(false);
+  }, [result.drafts, latest, draft, form, zone]);
   const useLatest = async () => {
     if (!current() || !latest) throw Error("AI_SCOPE_CHANGED");
     form.setFieldsValue(localFields(latest.fields, zone));
-    draft.current = undefined;
+    edits.update();
     editor.markClean(); setChanged(false); setConflict(false);
   };
   const submit = async () => {
@@ -191,7 +242,7 @@ function FollowupFields({ result, progress, current, draft, zone, reload }: { re
     catch { throw Error(text("请填写有效的本地时间", "Enter a valid local time")); }
   };
   return <ListSection title={text("安排本人跟进", "Plan my follow-up")}>
-    <UnsavedChangesGuard dirty={changed} busy={editor.busy || progress.busy} />
+    {changed && <span role="status">{text("本页有未保存的修改", "Unsaved changes on this page")}</span>}
     {failed && <Alert type="warning" title={text("保存结果待核对，已保留本页输入。", "Save unverified. Your edits are retained.")}
       action={<ActionButton label={text("核对原草稿", "Check saved draft")} onAction={reload} />} />}
     <SavedVersions result={result} versions={versions} current={current} zone={zone} />
@@ -201,15 +252,18 @@ function FollowupFields({ result, progress, current, draft, zone, reload }: { re
         <ActionButton label={text("采用已保存版", "Use saved version")} onAction={useLatest} />
         <ActionButton variant="secondary" label={text("保留我的修改继续编辑", "Keep editing my changes")} onAction={async () => {
           if (!current() || !draft.current) throw Error("AI_SCOPE_CHANGED");
-          draft.current.base = latest.fingerprint; setConflict(false);
+          edits.update({ ...draft.current, base: latest.fingerprint }); setConflict(false);
         }} />
       </div></>} />}
     <Form form={form} layout="vertical" initialValues={initial} {...editor.formProps}
       onValuesChange={(delta, fields) => {
         editor.formProps.onValuesChange?.(delta, fields);
         if (!current()) return;
-        draft.current = { resultId, contentHash, timeZone: zone, fields, base: conflict ? restored?.base : latest?.fingerprint };
-        setChanged(true);
+        const edit = draft.current ? { ...draft.current, fields } : editFor(fields, latest);
+        const dirty = !latest || !matchesDraft(edit, latest);
+        edits.update(dirty ? edit : undefined);
+        setChanged(dirty);
+        if (!dirty) setConflict(false);
       }}>
         <Form.Item name="title" label={text("跟进内容", "Follow-up")} rules={[{ required: true, whitespace: true, max: 160 }]}>
           <Input maxLength={160} disabled={progress.busy} />
@@ -281,18 +335,18 @@ export function RenewalAnalyses({ analyses }: Pick<Result, "analyses">) {
 export type OpenRenewalAnalysis = (step: { runId: string; stepId: string; resultId: string; contentHash?: string },
   selected: () => boolean) => Promise<void>;
 
-export function RenewalPlan({ task, progress, current, showResult, showDrafts, draft, openAnalysis }: {
+export function RenewalPlan({ task, progress, current, showResult, showDrafts, edits, openAnalysis }: {
   task: CrmRenewalTaskRecord; progress: Progress; openAnalysis: RefObject<OpenRenewalAnalysis | null>;
-  current(): boolean; showResult: boolean; showDrafts: boolean; draft: RefObject<RenewalDraft | undefined> }) {
+  current(): boolean; showResult: boolean; showDrafts: boolean; edits: RenewalEdits }) {
   const { request } = useCoreRequest(), { locale } = useLocale();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
-  const [visible, setVisible] = useState<{ data: Result; until: number }>();
+  const [visible, setVisible] = useState<{ data: Result; until: number; editorKey: string }>();
   const [failed, setFailed] = useState(false);
   const active = useRef(false), output = useRef<HTMLDivElement>(null);
   const flight = useRef<AbortController | null>(null);
   useOriginalTaskReadExpiry(visible?.until ?? Infinity, () => setVisible(undefined));
   const readable = () => active.current && current();
-  const read = async (step?: Parameters<OpenRenewalAnalysis>[0], selected = readable) => {
+  const read = async (step?: Parameters<OpenRenewalAnalysis>[0], selected = readable, background = false) => {
     if (!readable() || !selected()) throw Error("AI_SCOPE_CHANGED");
     flight.current?.abort();
     const controller = new AbortController(), { signal } = controller;
@@ -307,7 +361,10 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, d
       if (step && (model?.state !== "observed" || model.evidence !== "live" || model.resultStatus !== "completed"
         || model.runId !== step.runId || model.stepId !== step.stepId || data.resultId !== step.resultId
         || step.contentHash && data.contentHash !== step.contentHash)) throw Error("AI_REVISION_CONFLICT");
-      setVisible({ data, until });
+      setVisible(previous => {
+        const same = background && previous?.data.resultId === data.resultId && previous.data.contentHash === data.contentHash;
+        return { data, until, editorKey: same ? previous.editorKey : data.checkedAt };
+      });
     } catch (error) {
       if (!signal.aborted && selected() && readable()) { setVisible(undefined); setFailed(true); }
       throw error;
@@ -323,11 +380,19 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, d
       output.current?.scrollIntoView({ block: "nearest" });
     });
   });
+  // 只为已经打开的编辑器提前重核。原可见期是硬上限，慢应答或撤权时先撤下旧材料。
+  const renewAt = progress.canDraft && visible && Date.parse(visible.data.visibleUntil) - Date.parse(visible.data.checkedAt) >= ORIGINAL_TASK_DETAIL_READ_WINDOW_MS
+    ? visible.until - 5000 : Infinity;
+  useOriginalTaskReadExpiry(renewAt, () => {
+    if (visible && visible.until > performance.now() && readable() && navigator.onLine && !progress.busy)
+      void read(undefined, readable, true).catch(() => { /* 失败时通过原入口重新核权。 */ });
+  });
+  const openResult = showResult || !!progress.canDraft && (progress.analysisRequested || !!edits.draft.current);
   useLayoutEffect(() => {
     active.current = true;
-    if (showResult) void read().catch(() => { /* 原读口失败时保留重读入口。 */ });
+    if (openResult) void read().catch(() => { /* 原读口失败时保留重读入口。 */ });
     return () => { active.current = false; flight.current?.abort(); };
-  }, [showResult, task.taskId, task.revision]);
+  }, [task.taskId, task.revision]);
   if (task.status === "queued" && progress.allowed && !task.approval) {
     const specialists = task.participants.filter(item => item.role !== "coordinator");
     const pending = specialists.filter(item => item.status !== "succeeded");
@@ -371,8 +436,8 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, d
       </RecordDisclosure>
       <RenewalAnalyses analyses={result.analyses} />
     </ListSection>
-    {progress.canDraft ? <ScheduledFollowup result={result}
-      progress={progress} draft={draft} current={() => readable() && until > performance.now()} reload={() => read()} />
+    {progress.canDraft ? <ScheduledFollowup key={visible.editorKey} result={result}
+      progress={progress} edits={edits} current={() => readable() && until > performance.now()} reload={() => read()} />
       : showDrafts && result.drafts && <SavedVersions result={result} versions={result.drafts} current={() => readable() && until > performance.now()} />}
   </div>;
 }
@@ -380,7 +445,19 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, d
 function ScheduledFollowup(props: Omit<Parameters<typeof FollowupFields>[0], "zone">) {
   const schedule = useCrmTaskSchedule(), { locale } = useLocale();
   if (!props.result.drafts) return <Alert type="warning" title={locale === "en-US" ? "Check access to your saved drafts." : "请核对本人草稿读取权限。"} />;
+  const held = props.edits.draft.current, en = locale === "en-US";
+  if (held && schedule.data && (held.resultId !== props.result.resultId || held.contentHash !== props.result.contentHash
+    || held.timeZone !== schedule.data.timeZone)) {
+    return <Alert type="warning" title={en ? "The result or time zone changed. Your unsaved edits are held separately."
+      : "成果或时区已变更，已单独保留本页未保存的修改。"}
+      action={<ConfirmAction tone="danger" disabled={props.progress.busy} label={en ? "Discard edits" : "放弃修改"}
+        prompt={en ? "Discard the unsaved follow-up text and schedule?" : "放弃尚未保存的跟进内容和排期？"}
+        onConfirm={async () => {
+          if (!props.current() || held !== props.edits.draft.current) throw Error("AI_SCOPE_CHANGED");
+          props.edits.update();
+        }} />} />;
+  }
   return <QueryState loading={schedule.isPending} error={schedule.error} onRetry={() => schedule.refetch()}>
-    {schedule.data && <FollowupFields {...props} key={schedule.data.timeZone + props.result.checkedAt} zone={schedule.data.timeZone} />}
+    {schedule.data && <FollowupFields {...props} key={schedule.data.timeZone} zone={schedule.data.timeZone} />}
   </QueryState>;
 }

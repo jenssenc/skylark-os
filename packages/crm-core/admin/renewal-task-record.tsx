@@ -14,7 +14,7 @@ import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskR
   crmRenewalAwaitingSummary, crmRenewalBudgetBlocker, crmRenewalProgressBlocker,
   type CrmRenewalProgressBlocker, type CrmRenewalTaskRecord } from "@rental-os/crm-core/contracts";
 import { AgentRegisteredStructuredArtifactView, AgentTaskPlan, type AgentTaskPlanProps, type AgentTaskPlanSource, CorePage,
-  ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale,
+  ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, UnsavedChangesGuard, useCorePageHost, useCoreRequest, useCoreSession, useLocale,
   useOriginalTaskReadExpiry, useOriginalTaskReadLifetime, useOriginalTaskReadRecorder, useOriginalTaskRoute } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession } from "@rental-os/platform-admin/runtime";
 import { clearSettingsReference, readSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
@@ -24,7 +24,7 @@ import { RenewalSharing } from "./renewal-sharing";
 import { RenewalComparison } from "./renewal-comparison";
 import { RenewalExcerpts, RenewalLimits, renewalQuantity, renewalRoleNames as roleNames } from "./renewal-review";
 import { DraftHistory, RenewalAnalyses, RenewalEvidence, RenewalModel, RenewalPlan,
-  useRenewalProgress, type OpenRenewalAnalysis, type Progress, type RenewalDraft } from "./renewal-plan";
+  useRenewalProgress, type OpenRenewalAnalysis, type Progress, type RenewalDraft, type RenewalEdits } from "./renewal-plan";
 
 const statuses = {
   queued: ["已登记", "Registered"], running: ["运行中", "Running"], waiting_confirmation: ["等待确认", "Awaiting confirmation"],
@@ -153,11 +153,12 @@ function SubmittedFollowup({ data, until, current }: { data: ReturnType<typeof C
 
 /** 历史提审内容单独按需核权。收起或离开时撤下正文，决定和原业务收据仍由外层核对。 */
 function ApprovalSnapshot({ task, approval, current }: { task: CrmRenewalTaskRecord; approval: Approval; current(): boolean }) {
-  const host = useCorePageHost(), { request } = useCoreRequest(), session = useAdminSession(), en = useLocale().locale === "en-US";
+  const cores = useCoreSession(), { request } = useCoreRequest(), session = useAdminSession(), en = useLocale().locale === "en-US";
   const [snapshot, setSnapshot] = useState<{ data: ReturnType<typeof CrmRenewalApprovalSnapshotSchema.parse>; until: number }>();
   const [failed, setFailed] = useState(false);
   const reading = useRef<AbortController | undefined>(undefined);
-  const allowed = current() && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "read" },
+  // 原记录页只声明任务读权。审批正文还须有正常业务准入、字段和待办读权，服务端再核本人及原来源。
+  const allowed = current() && cores.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "read" },
     { resource: "customer", action: "read" }, { resource: "customer-field-name", action: "read" }, { resource: "task", action: "read" }]);
   useLayoutEffect(() => {
     if (!allowed) setSnapshot(undefined);
@@ -503,14 +504,32 @@ export function renewalTaskPages(): CoreAdminContribution<ComponentType>["pages"
 }
 
 function RenewalTaskRecord() {
-  const lifetime = useOriginalTaskReadLifetime(useAdminRuntime()), host = useCorePageHost(), { locale } = useLocale();
+  const runtime = useAdminRuntime(), session = useAdminSession();
+  const lifetime = useOriginalTaskReadLifetime(runtime), host = useCorePageHost(), { locale } = useLocale();
   const shared = host.page.definition.id === "renewal-shared";
   const route = useOriginalTaskRoute(shared ? "renewals-shared" : "renewals"), taskId = CrmIdSchema.safeParse(route.taskId).data;
   if (!taskId) return <CorePage><Alert type="info" title={locale === "en-US" ? "Open a task from My tasks." : "请从「我的任务」打开原任务。"} /></CorePage>;
-  if (!lifetime.visible) return null;
-  const key = JSON.stringify([taskId, host.lifetimeKey, lifetime.revision, route.search.toString()]);
-  return shared ? <SharedSummary key={key} taskId={taskId} current={lifetime.current} />
-    : <Original key={key} taskId={taskId} route={route} current={lifetime.current} />;
+  if (!session.sessionVerified || !session.tenant || !session.user) return null;
+  const key = JSON.stringify([runtime.currentSessionEpoch(), session.tenant.tenantId, session.user.id,
+    host.lifetimeKey, taskId, route.search.toString()]);
+  if (shared) return lifetime.visible ? <SharedSummary key={key + lifetime.revision} taskId={taskId} current={lifetime.current} /> : null;
+  return <OwnerTask key={key} taskId={taskId} route={route} lifetime={lifetime} />;
+}
+
+/** 切到其他标签时立即撤下获权正文。只保留本会话本人在这项任务尚未保存的编辑，重新核权后才能恢复。 */
+function OwnerTask({ taskId, route, lifetime }: { taskId: string; route: ReturnType<typeof useOriginalTaskRoute>;
+  lifetime: ReturnType<typeof useOriginalTaskReadLifetime> }) {
+  const draft = useRef<RenewalDraft | undefined>(undefined);
+  const [dirty, setDirty] = useState(false), [saving, setSaving] = useState(false);
+  const edits = useMemo<RenewalEdits>(() => ({ draft, saving: setSaving, update(value) {
+    draft.current = value;
+    setDirty(!!value);
+  } }), []);
+  return <>
+    <UnsavedChangesGuard dirty={dirty} busy={saving} />
+    {lifetime.visible && <Original key={lifetime.revision} taskId={taskId} route={route} visit={lifetime.revision}
+      current={lifetime.current} edits={edits} />}
+  </>;
 }
 
 /** 只读参与关系始终按原列表精确核对。原办理、工作成果和客户定位属于发起人。 */
@@ -604,8 +623,9 @@ function FollowupStatus({ read, current, taskId, checkedAt, receipt }: {
   </div>;
 }
 
-function Original({ taskId, route, current }: { taskId: string; route: ReturnType<typeof useOriginalTaskRoute>; current(): boolean }) {
-  const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), { locale } = useLocale();
+function Original({ taskId, route, current, edits, visit }: { taskId: string; route: ReturnType<typeof useOriginalTaskRoute>;
+  current(): boolean; edits: RenewalEdits; visit: number }) {
+  const host = useCorePageHost(), cores = useCoreSession(), { request, queryKey } = useCoreRequest(), { locale } = useLocale();
   const index = locale === "en-US" ? 1 : 0;
   const text = (zh: string, en: string) => index ? en : zh;
   const at = (time: string) => new Date(time).toLocaleString(locale);
@@ -613,10 +633,8 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
   const readOnly = host.page.definition.purpose === "original_read";
   const delivery = readOnly ? route.search.get("delivery") : null;
   const draftRevision = delivery === "original_saved_output" ? Number(route.search.get("draftRevision")) : undefined;
-  // 原文到期必须撤下。本人尚未提交的安排只在同一页面代次、同一原成果重新核实后恢复。
-  const draft = useRef<RenewalDraft | undefined>(undefined);
   const openAnalysis = useRef<OpenRenewalAnalysis | null>(null), receiptPanel = useRef<HTMLDivElement>(null);
-  const query = useQuery({ queryKey: [...queryKey, "renewal-task", taskId, route.search.toString()], retry: false, gcTime: 0,
+  const query = useQuery({ queryKey: [...queryKey, "renewal-task", taskId, route.search.toString(), visit], retry: false, gcTime: 0,
     meta: { liveRefresh: false }, refetchOnWindowFocus: false, queryFn: async ({ signal }) => {
       const started = performance.now();
       const data = CrmRenewalTaskRecordSchema.parse(await request("/agent/renewals/" + encodeURIComponent(CrmIdSchema.parse(taskId)), { signal }));
@@ -636,22 +654,34 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
         || draftRevision !== undefined && (!Number.isInteger(draftRevision) || draftRevision < 1 || draftRevision > 2147483647
           || route.search.get("draftRevision") !== String(draftRevision))
         || delivery === "original_core_receipt" && data.business.state !== "recorded")) throw Error("AI_REVISION_CONFLICT");
-      return { data, until };
+      return { data, until, started };
     } });
+  const backgroundRead = useRef<number | undefined>(undefined);
   const until = query.data?.until ?? Infinity;
+  const started = query.data?.started;
   const available = () => current() && host.canAccess(CRM_CORE_ID, host.page.definition.permissions) && performance.now() < until;
-  const task = !query.isFetching && !query.error && available() ? query.data?.data : undefined;
+  const task = (!query.isFetching || backgroundRead.current === started) && !query.error && available() ? query.data?.data : undefined;
   const [participant, selectParticipant] = useState<Participant>();
   const [sharing, setSharing] = useState(false);
   useLayoutEffect(() => { if (!task) selectParticipant(undefined); }, [task]);
   useLayoutEffect(() => { if (task) record(task.taskId, available); }, [task, record, until]);
   useOriginalTaskReadExpiry(until, () => { if (current() && navigator.onLine && !query.isFetching && !query.error) void query.refetch(); });
   const refresh = async () => {
+    backgroundRead.current = undefined;
     const result = await query.refetch();
     if (result.error || !result.data || !current()) throw Error("AI_RESOURCE_UNAVAILABLE");
     return result.data.data;
   };
   const progress = useRenewalProgress(readOnly ? undefined : task, current, available, refresh);
+  // 只刷新原任务读口。有实际在途工作时跟进岗位进度，编辑中提前核权，手动刷新和到期仍撤下旧内容。
+  const running = progress.watching || task?.participants.some(row => row.inProgress);
+  const nextCheck = started === undefined ? Infinity : running ? started + 5000
+    : progress.canDraft && until - started >= ORIGINAL_TASK_DETAIL_READ_WINDOW_MS ? until - 5000 : Infinity;
+  useOriginalTaskReadExpiry(nextCheck, () => {
+    if (!task || !available() || !navigator.onLine || query.isFetching || query.error) return;
+    backgroundRead.current = started;
+    void query.refetch({ cancelRefetch: false });
+  });
   const blocker = readOnly && task?.role === "coordinator" ? crmRenewalProgressBlocker(task) : progress.blocker;
   const receipt = task?.business.state === "recorded" ? task.business.receipt : undefined;
   const approval = task?.approval;
@@ -667,7 +697,7 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
       if (result.taskId !== taskId || result.revision <= task.collaborationRevision) throw Error("AI_RESULT_UNKNOWN");
     } finally { if (current()) await refresh(); }
   };
-  const canReadTask = host.canAccess(CRM_CORE_ID, [{ resource: "task", action: "read" }, { resource: "customer", action: "read" }]);
+  const canReadTask = cores.canAccess(CRM_CORE_ID, [{ resource: "task", action: "read" }, { resource: "customer", action: "read" }]);
   const canOpen = !readOnly && canReadTask;
   const readFollowup = async (signal?: AbortSignal) => {
     if (!receipt || !canReadTask || !available()) throw Error("AI_SCOPE_CHANGED");
@@ -732,7 +762,7 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
   ]}>
     {sharing && task?.shareUntil && <RenewalSharing taskId={taskId} shareUntil={task.shareUntil} readOnly={readOnly}
       current={available} close={() => setSharing(false)} />}
-    <QueryState loading={query.isFetching} error={query.error} onRetry={refresh}>
+    <QueryState loading={query.isFetching} hasData={!!task} error={query.error} onRetry={refresh}>
       {task ? <RecordDetailStack>
         {readOnly && route.openManagement && task.role === "coordinator" && <ActionButton
           label={receipt ? text("前往核对待办", "Check follow-up") : text("进入原任务办理", "Open task to continue")}
@@ -766,7 +796,8 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
         {progress.failed && <Alert type="warning" title={text("本次办理尚未核实，请核对原任务、交办授权和模型预算。",
           "Check the original task, authorization and model budget.")} />}
         {draftRevision !== undefined && <DraftHistory taskId={taskId} revision={draftRevision} current={available} />}
-        {task.role === "coordinator" && <RenewalPlan task={task} progress={progress} draft={draft} current={available} openAnalysis={openAnalysis}
+        {task.role === "coordinator" && <RenewalPlan key={[task.revision, task.planRevision, task.control.revision].join(":")}
+          task={task} progress={progress} edits={edits} current={available} openAnalysis={openAnalysis}
           showResult={delivery === "original_model_output"} showDrafts={draftRevision === undefined} />}
         {!readOnly && approval && <ApprovalReview key={[approval.payloadHash, approval.state, task.collaborationRevision].join(":")}
           task={task} approval={approval} current={available} refresh={refresh} progress={progress} />}
@@ -833,7 +864,8 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
             { key: "time", label: approval.decidedAt ? text("决定时间", "Decision time") : text("审批期限", "Approval deadline"), value: at(approval.decidedAt ?? approval.expiresAt) },
           ]} />}
           {approval && task.role === "coordinator" && (readOnly || !progress.allowed || approval.state !== "pending") &&
-            <ApprovalSnapshot key={approval.payloadHash} task={task} approval={approval} current={available} />}
+            <ApprovalSnapshot key={[approval.payloadHash, approval.state, approval.decidedAt].join(":")}
+              task={task} approval={approval} current={available} />}
           {receipt && <div ref={receiptPanel} tabIndex={-1}>
             <AgentRegisteredStructuredArtifactView key={locale} registration={CRM_RENEWAL_ARTIFACTS.receipt}
               binding={{ coreId: CRM_CORE_ID, taskId, artifactId: receipt.operationId, revision: receipt.revision, current: available, deadline: until }}
