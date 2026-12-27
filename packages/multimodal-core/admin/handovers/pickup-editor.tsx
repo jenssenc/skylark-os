@@ -1,13 +1,13 @@
-/** 原接回节点交出草稿；只从已获权接受委托取来源，待核原号锁定输入并沿公共恢复。 */
+/** 节点交出草稿仅从已获权的项目委托或原接回范围取货。原操作待核时锁定输入。 */
 import { useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, QueryState, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { FormSection, RecordFacts, Select } from "@rental-os/platform-admin/ui";
-import { handoverCommission } from "../../src/handovers/execution-contracts";
+import { handoverCommission, isReverseHandoverExecution } from "../../src/handovers/execution-contracts";
 import { Id } from "../../src/enterprise-contracts";
 import { HandoverRecordSchema, PickupHandoverPreparation, SavePickupHandover } from "../../src/handovers/contracts";
 import { PlanOrderChoice, PlanRecordChoice } from "../transport-plans/shared";
-import { CargoFields, dateField, noteField } from "./fields";
+import { CargoFields, dateField, exhaustedPosition, noteField } from "./fields";
 import { destination, HandoverFeedback, permit, recordPath, useHandoverNavigation, useHandoverOperation } from "./shared";
 import { useEnterpriseWorkAccess } from "../directory-shared";
 import { factItems, refText } from "./facts";
@@ -35,8 +35,11 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
     return result;
   } });
   const { allowed } = useEnterpriseWorkAccess(enterpriseId, "dispatch");
-  const basis = !allowed || source.error || source.isFetching ? undefined : source.data,
-    disabled = operation.busy || operation.unknown || !operation.ready || Boolean(operation.receipt) || !basis || !isNew && (!previous || record.isFetching || previous.state !== "draft");
+  const basis = !allowed || source.error || source.isFetching ? undefined : source.data;
+  const exhausted = Boolean(basis?.positions.every(exhaustedPosition));
+  const locked = operation.busy || operation.unknown || !operation.ready || Boolean(operation.receipt) || !basis
+    || !isNew && (!previous || record.isFetching || previous.state !== "draft");
+  const disabled = locked || exhausted;
   const editor = useCoreForm({ form, permissions: permit("handovers:manage"), disabled, onSave: async (values: Values) => {
     if (disabled || !basis) throw new Error("先读取原已接受委托及可交出量");
     const fresh = await source.refetch({ throwOnError: true });
@@ -52,13 +55,14 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
   else if (allowed && !operation.receipt) actions.push({ id: "save", kind: "command", label: "保存交出草稿", emphasis: "primary", permissions: permit("handovers:manage"), disabled,
     pending: editor.busy, confirmation: "保存本次节点交出草稿？", execute: async () => editor.submit(await form.validateFields()) });
   const sourceLocked = !isNew || !allowed || hasDetails || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt);
+  const fieldsLocked = locked || editor.busy || (exhausted && !hasDetails);
   return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange} disabled={!allowed || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt)}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage title="接回节点交出" actions={actions}>
+    <CorePage title={basis && isReverseHandoverExecution(basis.receiverExecution) ? "接回节点交出" : "节点交出"} actions={actions}>
       <HandoverFeedback operation={operation} error={editor.error} />
       {isNew && !sourceId && <FormSection title="原接受委托"><Form.Item name="orderId" label="原运输合同" rules={[{ required: true }]}><PlanOrderChoice enterpriseId={enterpriseId}
         disabled={sourceLocked} onChange={() => { form.setFieldsValue({ commissionId: undefined, flowId: undefined, lines: [] }); }} /></Form.Item>
-        {orderId && <Form.Item name="commissionId" label="已接受首段委托" rules={[{ required: true }]}><PlanRecordChoice enterpriseId={enterpriseId} orderId={orderId} kind="commission" state="accepted"
+        {orderId && <Form.Item name="commissionId" label="已接受的运输委托" rules={[{ required: true }]}><PlanRecordChoice enterpriseId={enterpriseId} orderId={orderId} kind="commission" state="accepted"
           disabled={sourceLocked} onChange={() => form.setFieldsValue({ flowId: undefined, lines: [] })} /></Form.Item>}</FormSection>}
       <QueryState loading={!isNew && record.isPending || Boolean(commissionId) && source.isPending} error={record.error || source.error}
         onRetry={() => record.error ? record.refetch({ throwOnError: true }) : source.refetch({ throwOnError: true })}>
@@ -67,9 +71,10 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
           {basis.flows && <FormSection title="原共同计划批次"><Select aria-label="原共同计划批次" value={basis.receiverExecution.flowId} options={basis.flows.map(row => ({ value: row.id, label: row.title }))}
             disabled={sourceLocked}
             onChange={value => form.setFieldsValue({ flowId: value, lines: [] })} /></FormSection>}
-          <CargoFields measured disabled={disabled || editor.busy} positions={basis.positions} positionLabel="本次节点当前可交位置"
+          {exhausted && <Alert type="info" title="当前批次没有可交货物" description="请核对原保管位置、预留、冻结及已交数量。" />}
+          <CargoFields measured disabled={fieldsLocked} positions={basis.positions} positionLabel="本次节点当前可交位置"
             onPosition={(index, revision) => { form.setFieldValue(["lines", index, "expectedRevision"], revision); editor.formProps.onValuesChange?.({}, form.getFieldsValue()); }} />
-          {dateField(["occurredAt"], "实际交出时间", disabled || editor.busy)}{noteField(["evidence"], "本次交出依据", disabled || editor.busy)}</>
+          {dateField(["occurredAt"], "实际交出时间", fieldsLocked)}{noteField(["evidence"], "本次交出依据", fieldsLocked)}</>
           : !commissionId && <Alert type="info" title="请选择原接受委托" description="也可从原首段委托详情进入，来源将按当前权限重新核对。" />}
       </QueryState>
     </CorePage></Form>;

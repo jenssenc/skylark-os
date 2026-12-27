@@ -54,14 +54,24 @@ export function WholeBoxFields({ disabled, expected }: { disabled: boolean; expe
     </FormSection>)}{!expected && <Button disabled={disabled || items.length >= 100} onClick={() => add({ measurementChoice: "none" })}>添加现场实箱</Button>}</>}</Form.List>
   </FormSection>;
 }
-export type CargoPositionChoice = { id: string; revision: number; available?: string; quantity?: string; unit?: string; title?: string };
+export type CargoPositionChoice = { id: string; revision: number; batchId?: string; available?: string; quantity?: string; unit?: string; title?: string };
+export const exhaustedPosition = ({ available }: CargoPositionChoice) => available !== undefined && /^0(?:\.0+)?$/.test(available);
+const shortNumber = (id: string) => id.slice(0, 8) + "…" + id.slice(-4);
+function positionOption(position: CargoPositionChoice, accepted: boolean) {
+  const { id, revision, batchId, title, unit, available, quantity } = position;
+  const unitLabel = cargoUnitOptions.find(row => row.value === unit)?.label ?? unit;
+  const amount = available !== undefined ? "可交 " + available : (accepted ? "交出 " : "实存 ") + (quantity ?? "待核");
+  const label = [title, batchId && "实物批次 " + shortNumber(batchId), "位置 " + shortNumber(id), "版本 " + revision,
+    [amount, unitLabel].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
+  return { value: id, label, disabled: exhaustedPosition(position) };
+}
 export function CargoFields({ disabled, measured = false, accepted = false, manifest = false, positions, positionLabel = "本运单当前可交位置", onPosition, extra }: { disabled: boolean; measured?: boolean; accepted?: boolean; manifest?: boolean;
   positions?: readonly CargoPositionChoice[]; positionLabel?: string; onPosition?: (index: number, revision: number) => void; extra?: (index: number) => ReactNode }) {
   return <FormSection title={accepted ? "本次实际接收" : "本次货物"} description={manifest ? "按完整原清单接收，箱内未逐件核验。外观损坏或可疑时选对应差异。"
     : accepted ? "逐来源填写本次实收和差异；未收量与破损隔离由原服务处理。" : "引用原货物位置及版本；数量按原计量单位填写。"}>
     <Form.List name="lines">{(fields, { add, remove }) => <>{fields.map(item => <FormSection key={item.key} title={`货物 ${item.name + 1}`}>
       {positions ? <Form.Item name={[item.name, "positionId"]} label={positionLabel} rules={[{ required: true }]}><Select disabled={disabled || accepted}
-        options={positions.map(value => ({ value: value.id, label: `${value.title ?? value.id} · 版本 ${value.revision} · ${value.available !== undefined ? `可交 ${value.available}` : `实存 ${value.quantity ?? "待核"}`} ${value.unit ?? ""}` }))}
+        options={positions.map(value => positionOption(value, accepted))}
         onChange={id => { const value = positions.find(row => row.id === id); if (value) onPosition?.(item.name, value.revision); }} /></Form.Item>
         : textField([item.name, "positionId"], "原货物位置", 36, disabled || accepted)}
       {!accepted && numericField([item.name, "expectedRevision"], "原位置版本", disabled || Boolean(positions))}
@@ -70,7 +80,12 @@ export function CargoFields({ disabled, measured = false, accepted = false, mani
         return <>{current && current.revision !== getFieldValue(["lines", item.name, "expectedRevision"]) && <Alert type="warning" title="原位置版本待重新核对" description="保留本行数量和凭证，核对后再采用当前位置版本。" />}
           <Button disabled={disabled || !current || !onPosition} onClick={() => current && onPosition?.(item.name, current.revision)}>采用原位置当前版本</Button></>;
       }}</Form.Item>}
-      {quantityField([item.name, accepted ? "acceptedQuantity" : "quantity"], manifest ? "原清单全量" : accepted ? "本次实收量" : "本次交出或作业量", disabled || manifest)}
+      <Form.Item noStyle shouldUpdate>{({ getFieldValue }) => {
+        const current = positions?.find(row => row.id === getFieldValue(["lines", item.name, "positionId"]));
+        const unit = cargoUnitOptions.find(row => row.value === current?.unit)?.label;
+        const label = manifest ? "原清单全量" : accepted ? "本次实收量" : "本次交出或作业量";
+        return quantityField([item.name, accepted ? "acceptedQuantity" : "quantity"], unit ? label + "（" + unit + "）" : label, disabled || manifest);
+      }}</Form.Item>
       {measured && <><Form.Item name={[item.name, accepted ? "difference" : "condition"]} label={accepted ? "差异类型" : "交出货况"} rules={[{ required: true }]}><Select disabled={disabled}
         options={options(manifest ? { none: "无外观差异", damage: "箱体受损", needs_review: "外观待核" } : accepted ? differences : conditions)} /></Form.Item>
         {!manifest && <MeasurementFields name={[item.name, "measurement"]} disabled={disabled} />}{noteField([item.name, "evidence"], "本行实际依据", disabled)}</>}

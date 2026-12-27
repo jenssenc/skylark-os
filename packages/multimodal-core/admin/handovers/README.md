@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `handovers` | `/handovers` | 无参数，读取当前受权企业目录 |
 | `handovers-enterprise` | `/handovers/enterprises/:enterpriseId` | 当前办理企业 `enterpriseId` |
-| `handovers-detail` | `/handovers/enterprises/:enterpriseId/:kind/:recordId` | 当前企业、五类原对象 `kind`、原对象 `recordId` |
+| `handovers-detail` | `/handovers/enterprises/:enterpriseId/:kind/:recordId` | 当前企业、六类原对象 `kind`、原对象 `recordId` |
 | `handovers-edit` | `/handovers/enterprises/:enterpriseId/edit/:kind/:recordId` | 原草稿标识，或 `recordId="new"` 准备新草稿 |
 | `handovers-prepare` | `/handovers/enterprises/:enterpriseId/prepare/:kind/:sourceId` | 沿下表原对象准备，来源必须重新读取 |
 | `handovers-pickup-successors` | `/handovers/enterprises/:enterpriseId/pickup-successors/:sourceId` | 本方原保管委托，读取获权的后继交出范围 |
@@ -18,7 +18,9 @@
 | `direct-transfer-source-edit` | `/handovers/enterprises/:enterpriseId/direct-source/:recordId/:handoverId` | 原运单及尚未提交的过驳交出草稿 |
 | `direct-transfer-load` | `/handovers/enterprises/:enterpriseId/direct-load/:recordId` | 本企业下段草稿，读取全部已提交过驳并确认实装 |
 
-`kind` 只接受 `handover / quality / station / stay / task`。公共 `resolveCorePageLocation` 要求参数集合与登记路径完全一致，不接受额外 query 型参数。`handovers-prepare` 固定映射：`handover` 的 `sourceId` 是本企业已到达运单；`stay` 是本企业启用场站；`task` 是本企业已预留或已实收存储任务；`quality` 是本企业已记录、尚未通过且具原隔离的检验。`station` 没有来源准备入口。地址只定位原对象，不能携带授权、实际数量或货物当前版本；新复检回填同份原隔离数量，但不拿前次货物版本、标准或样本充当本次事实。
+`kind` 接受 `pickup_handover / handover / quality / station / stay / task`。公共 `resolveCorePageLocation` 要求参数集合与登记路径完全一致。`handovers-prepare` 以 `sourceId` 定位原对象。节点交出引用获权的已接受委托，普通交接引用本企业已到达运单，存储引用已启用场站，作业引用已预留或实收的存储任务。复检沿本企业未通过且有原隔离的检验回填同份原隔离数量，货物版本、标准及样本由本次重新核对。场站没有来源准备入口。
+
+[节点交出](pickup-editor.tsx)按原计划批次读取保管位置。位置选项显示实物批次、位置版本、可交量和原单位。填写实物资料后锁定批次，零可交量时可切换到另一批次。[详情](facts.tsx)按原位置对照交出、实收、差异和计量凭据，旧单缺单位时明确标出。更正由交出方申请，接收方另一名办理人核实并答复。申请、拒绝和撤回保留原实收。已领用时由[原服务](../../src/handovers/project-pickup-ledger.ts)拦截冲回。
 
 所有页面要求 `handovers:read`。保存／排程／实际作业使用 `handovers:manage`，接收与更正确认使用 `handovers:confirm`，检验使用 `handovers:inspect`。企业首页额外消费 `enterprise:read`；已知受权企业可直接进入列表。项目直接合同目录及本方货物账消费 `plans:read`，委托执行来源及出站运单消费 `waybills:read`；节点、检验标准和作业人仍沿原公共目录。前端仅按当前页面权限、原回显关系和实际用户提示可办理动作，当前成员岗位、监管只读、企业范围和每次业务资格仍由原服务重新核验；协调及原合同读取权不会转成交出或接收权。
 

@@ -10,14 +10,19 @@ import { handoverDenied, type HandoversWorkflow } from "./context";
 import type { HandoversContext, HandoverEvent } from "./ports";
 import { assertPickupHandoverReadIn, pickupSourceScope, type PickupHandoverScope } from "./pickup-context";
 import { assertPickupHandoverConfirmationIn, assertPickupHandoverCorrectionRequestIn } from "./pickup-history";
+import { isReverseHandoverExecution } from "./execution-contracts";
+import { assertProjectPickupReadIn } from "./project-pickup-context";
+import type { ProjectPickupCargo } from "./project-pickup-ledger";
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 export class PickupHandoverCorrections {
-  constructor(readonly workflow: HandoversWorkflow) {}
+  constructor(readonly workflow: HandoversWorkflow, private readonly projectCargo: ProjectPickupCargo) {}
   private async current(context: HandoversContext, enterpriseId: string, id: string, revision: number, sender: boolean) {
     const value = await this.workflow.get(context, "pickup_handover", id); expectPlanRevision(value, revision);
     if (sender ? value.operatorEnterpriseId !== enterpriseId : value.receiverEnterpriseId !== enterpriseId)
       handoverDenied("节点更正须由原交出方申请、原接收方确认或拒绝");
-    const scope = await assertPickupHandoverReadIn(this.workflow, context, value);
+    const scope = isReverseHandoverExecution(value.receiverExecution)
+      ? await assertPickupHandoverReadIn(this.workflow, context, value)
+      : await assertProjectPickupReadIn(this.workflow, context, value, "release");
     return { value, scope };
   }
   private async publish(context: HandoversContext, enterpriseId: string, operationId: string, previous: PickupHandover, value: PickupHandover,
@@ -31,7 +36,11 @@ export class PickupHandoverCorrections {
     return workflow.change(principal, enterpriseId, "handovers:manage", "request_pickup_handover_reversal", id, command, async context => {
       const { value: previous, scope } = await this.current(context, enterpriseId, id, command.expectedRevision, true);
       if (previous.state !== "confirmed") planConflict("只能对原已确认节点交接申请更正");
-      const facts = await scope.cargo.factsIn(context, scope.source); await assertPickupHandoverConfirmationIn(context, previous, facts.movements);
+      if ("projects" in scope) await this.projectCargo.correctionIn(context, scope, previous);
+      else {
+        const facts = await scope.cargo.factsIn(context, scope.source);
+        await assertPickupHandoverConfirmationIn(context, previous, facts.movements);
+      }
       const now = workflow.clock().toISOString(), value: PickupHandover = { ...previous, ...workflow.stamp(context, previous), state: "correction_requested",
         correction: { requestedRevision: previous.revision + 1, requestedBy: context.access.userId, requestedAt: now, requestOperationId: command.operationId,
           requestEvidence: command.evidence, decision: "requested", decidedBy: null, decidedAt: null, decisionOperationId: null, decisionEvidence: null, movementId: null } };
@@ -61,8 +70,10 @@ export class PickupHandoverCorrections {
       const correction = await assertPickupHandoverCorrectionRequestIn(context, previous);
       if (correction.requestedBy === context.access.userId) handoverDenied("节点更正须由接收方另一实际办理人确认");
       const now = workflow.clock().toISOString(); if (Date.parse(now) < Date.parse(correction.requestedAt)) planConflict("更正确认不能早于原申请");
-      const movementId = await this.reverseIn(context, scope, previous, command.operationId, now, command.evidence),
-        value: PickupHandover = { ...previous, ...workflow.stamp(context, previous), state: "reversed",
+      const movementId = "projects" in scope
+        ? await this.projectCargo.reverseIn(context, scope, previous, command.operationId, now, command.evidence)
+        : await this.reverseIn(context, scope, previous, command.operationId, now, command.evidence);
+      const value: PickupHandover = { ...previous, ...workflow.stamp(context, previous), state: "reversed",
           correction: { ...correction, decision: "reversed", decidedBy: context.access.userId, decidedAt: now,
             decisionOperationId: command.operationId, decisionEvidence: command.evidence, movementId } };
       return this.publish(context, enterpriseId, command.operationId, previous, value, "reverse_pickup_handover", "pickup_handover_reversed", command.evidence);

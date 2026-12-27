@@ -9,6 +9,7 @@ import type { HandoversContext } from "./ports";
 import type { HandoverCargoTransactions } from "./ledger";
 import { assertProjectPickupReadIn, projectPickupAvailableIn, projectPickupScopeIn } from "./project-pickup-context";
 import { ProjectPickupCargo } from "./project-pickup-ledger";
+import { pickupSourceSnapshot } from "./pickup-context";
 export class ProjectPickupHandovers {
   readonly cargo: ProjectPickupCargo;
   constructor(readonly workflow: HandoversWorkflow, measurements: HandoverCargoTransactions) { this.cargo = new ProjectPickupCargo(measurements); }
@@ -29,7 +30,7 @@ export class ProjectPickupHandovers {
     const positions = await projectPickupAvailableIn(context, scope);
     return PickupHandoverPreparation.parse({ orderId: commission.orderId, node: scope.node, receiverEnterpriseId: scope.receiver.executorEnterpriseId,
       receiverLegalName: scope.receiverLegalName, receiverExecution: scope.receiver.reference, flows: flows.map(row => ({ id: row.id, title: row.title })),
-      positions: positions.map(({ position, available }) => ({ id: position.id, revision: position.revision, lineId: position.lineId,
+      positions: positions.map(({ position, available }) => ({ id: position.id, revision: position.revision, batchId: position.batchId, lineId: position.lineId,
         title: (scope.receiver.order.payload.kind === "transport" ? scope.receiver.order.payload.cargo.find(row => row.lineId === position.lineId)?.title : undefined) ?? position.lineId,
         quantity: position.quantity, unit: position.unit, available })) });
   }
@@ -46,7 +47,9 @@ export class ProjectPickupHandovers {
         state: "draft", receiverEnterpriseId: scope.receiver.executorEnterpriseId, receiverLegalName: scope.receiverLegalName, receiverExecution: scope.receiver.reference,
         node: scope.node, lines: command.lines, occurredAt: command.occurredAt, evidence: command.evidence, submittedBy: null, submittedAt: null, submissionOperationId: null,
         decidedBy: null, decidedAt: null, decisionOperationId: null, decisionEvidence: null, receivedAt: null, accepted: [], holdIds: [], movementId: null, destinationPositionIds: [] });
-      await this.cargo.validateIn(context, scope, value); await context.store.handovers.save({ kind: "pickup_handover", value }, command.expectedRevision);
+      const facts = await this.cargo.validateIn(context, scope, value);
+      value.sourcePositions = pickupSourceSnapshot(value.lines, facts.positions);
+      await context.store.handovers.save({ kind: "pickup_handover", value }, command.expectedRevision);
       return workflow.result(context, enterpriseId, command.operationId, "save_pickup_handover", { kind: "pickup_handover", value });
     });
   }
