@@ -348,10 +348,13 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       if (current.revision !== cmd.expectedRevision) return refuse('revision_conflict');
 
       let now = ports.clock();
+      // 自然到期只投影终态，原头可能仍为 active 或 paused。旧页迟到的停止命令
+      // 也不能改写到期结论。此前已办操作仍在上方按原键返回当时的结果。
       if (current.status === 'revoked' || current.status === 'expired'
-        || cmd.action === 'resume' && !(Date.parse(now) < Date.parse(current.expiresAt))) {
+        || Date.parse(now) >= Date.parse(current.expiresAt)) {
         return refuse('terminal_mandate_immutable');
       }
+      if (!(Date.parse(now) >= Date.parse(current.updatedAt))) throw Error('AI_RESOURCE_UNAVAILABLE');
 
       let nextStatus: AiDelegationMandateDraft['status'] = current.status;
       let nextPauseReason = current.pauseReason;
@@ -367,8 +370,10 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
           requiredCapabilities: current.allowedCapabilities, now });
         if (!live.allowed || !live.tenantActive) return { status: 'rejected', reason: 'unauthorized' };
         // 等待复权期间发生的事件仍属于暂停区间。恢复从核准时刻起生效。
-        now = ports.clock();
-        if (!(Date.parse(now) < Date.parse(current.expiresAt))) return refuse('terminal_mandate_immutable');
+        const verifiedAt = ports.clock();
+        if (!(Date.parse(verifiedAt) >= Date.parse(now))) throw Error('AI_RESOURCE_UNAVAILABLE');
+        if (Date.parse(verifiedAt) >= Date.parse(current.expiresAt)) return refuse('terminal_mandate_immutable');
+        now = verifiedAt;
         nextStatus = 'active';
         nextPauseReason = null;
       } else {
@@ -414,7 +419,8 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
 
     const now = ports.clock();
     const nowMs = Date.parse(now);
-    if (Number.isNaN(nowMs) || nowMs < Date.parse(mandate.validFrom)) return { allowed: false, reason: 'mandate_not_yet_valid' };
+    if (!(nowMs >= Math.max(Date.parse(mandate.validFrom), Date.parse(mandate.updatedAt))))
+      return { allowed: false, reason: 'mandate_not_yet_valid' };
     if (nowMs >= Date.parse(mandate.expiresAt)) return { allowed: false, reason: 'mandate_expired' };
 
     const allowedKeys = new Set(mandate.allowedCapabilities.map(c => `${c.id}@${c.version}`));

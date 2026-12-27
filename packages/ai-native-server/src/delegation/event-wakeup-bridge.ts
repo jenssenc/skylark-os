@@ -265,9 +265,18 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
           continue;
         }
         const liveMandate = auth.mandate;
+        // 恢复只开启新的生效区间。补送的历史键仍可按上面的原记录核对，
+        // 暂停期间发生的事件及尚未到时的计划不能借当前权限新开一轮。
+        const activeSince = Math.max(Date.parse(liveMandate.validFrom), Date.parse(liveMandate.updatedAt));
+        const expires = Date.parse(liveMandate.expiresAt);
+        const withinPeriod = (event: AiWakeupTriggerEnvelopeDraft, at: number) => {
+          const occurred = Date.parse(event.occurredAt);
+          return activeSince <= occurred && occurred <= at && at < expires;
+        };
         if (!liveMandate.triggerAllowlist.some(rule => triggerMatchesRule(envelope.trigger, rule))
           || liveMandate.revision !== candidate.revision
-          || await ports.store.verifyTriggerIn(tx, liveMandate, envelope) !== 'current') {
+          || await ports.store.verifyTriggerIn(tx, liveMandate, envelope) !== 'current'
+          || !withinPeriod(envelope, Date.parse(ports.clock()))) {
           outcomes.push({ disposition: 'unavailable', mandateId: candidate.mandateId,
             eventKey: envelope.eventKey, reason: 'Mandate or original trigger changed during authorization' });
           continue;
@@ -307,6 +316,21 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
             continue;
           }
           if (openBatch && openBatch.eventKeys.length < liveMandate.concurrency.maxCoalescedEventsPerBatch) {
+            // 追加也会永久占用原事件键。等候批次锁时可能已停用、失权或跨期。
+            const gate = await ports.mandates.authorizeMandateDispatchIn(tx, {
+              tenantId: envelope.tenantId, mandateId: liveMandate.mandateId
+            });
+            const canAppend = () => {
+              const at = Date.parse(ports.clock());
+              return gate.allowed && withinPeriod(envelope, at) && at < Date.parse(openBatch.windowEndsAt)
+                && (!gate.budgetPeriod || Date.parse(gate.budgetPeriod.start) <= at && at < Date.parse(gate.budgetPeriod.end));
+            };
+            if (!gate.allowed || requestFingerprint(gate.mandate) !== requestFingerprint(liveMandate)
+              || await ports.store.verifyTriggerIn(tx, gate.mandate, envelope) !== 'current' || !canAppend()) {
+              outcomes.push({ disposition: 'unavailable', mandateId: liveMandate.mandateId,
+                eventKey: envelope.eventKey, reason: 'Unable to confirm coalescing authority' });
+              continue;
+            }
             const expectedCount = openBatch.eventKeys.length + 1;
             const appended = await ports.store.appendToCoalesceBatchIn(tx, {
               tenantId: envelope.tenantId,
@@ -327,6 +351,8 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
               status: 'coalesced',
               batchId: openBatch.batchId
             });
+            // 追加和占键必须同事务回滚，过期时不留下已合并的假回执。
+            if (!canAppend()) throw Error('AI_WAKEUP_BATCH_MISMATCH');
             outcomes.push({
               disposition: 'coalesced',
               mandateId: liveMandate.mandateId,
@@ -396,7 +422,7 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
             eventKey: envelope.eventKey, reason: 'Budget period changed before dispatch' });
           continue;
         }
-        if (!(dispatchAt >= Date.parse(gate.mandate.validFrom) && dispatchAt < Date.parse(gate.mandate.expiresAt))) {
+        if (!withinPeriod(envelope, dispatchAt) || batch.some(event => !withinPeriod(event, dispatchAt))) {
           outcomes.push({ disposition: 'unavailable', mandateId: liveMandate.mandateId,
             eventKey: envelope.eventKey, reason: 'Mandate outside dispatch window' });
           continue;
