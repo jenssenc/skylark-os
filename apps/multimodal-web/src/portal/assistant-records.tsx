@@ -17,7 +17,7 @@ export const targets: Readonly<Record<string, readonly string[]>> = {
   "transport-quotes": ["transport-quote"],
   "transport-bookings": ["transport-booking"],
   "transport-demands": ["transport-demand"],
-  "transport-exception-orders": ["transport-exceptions"],
+  "transport-exception-orders": ["transport-exceptions", "transport-fulfillment"],
   "customer-finance": ["finance-business", "finance-invoices"],
   "customer-communications-support": ["customer-communications-support-detail"],
   "profile-customer-relationships": ["profile-customer-records", "customer-finance"],

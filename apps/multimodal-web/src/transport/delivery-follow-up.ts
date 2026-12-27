@@ -1,5 +1,6 @@
 /** 原签收差异及处置方案的双向入口；只读同源关联并复权，不裁定责任、不新增处置或签收动作。 */
 import { z } from "zod";
+import { withDeliverySource } from "./delivery-source";
 import { ClientError, type ClientItem } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 
@@ -60,13 +61,15 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
           const prepared = z.record(z.unknown()).parse(preparation);
           if (JSON.stringify(Location.parse({ kind, value: prepared[kind] })) !== JSON.stringify(source)) throw new ClientError("stale");
         }
-        return { page, source };
+        return { page: kind === "delivery" ? withDeliverySource(page, preparation, scope) : page, source };
       }
       const params = request.params, hasOrigin = [params.followUpKind, params.followUpId, params.followUpRevision].some(value => value !== undefined);
       const origin = hasOrigin ? { kind: Kind.parse(params.followUpKind), id: Id.parse(params.followUpId), revision: Revision.parse(Number(params.followUpRevision)) } : undefined;
       const before = origin ? (await read(origin.kind, origin.id)).source : undefined;
       if (before && before.value.revision !== origin!.revision) throw new ClientError("stale");
       const { page, source } = await read(kind.data, id);
+      if (kind.data === "delivery" && params.orderId !== undefined && params.orderId !== source.value.orderId)
+        throw new ClientError("unavailable");
       if ((offset || params.followUpPageRevision !== undefined)
         && Revision.parse(Number(params.followUpPageRevision)) !== source.value.revision) throw new ClientError("stale");
       if (before) {

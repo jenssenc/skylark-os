@@ -2,7 +2,7 @@
 import type { ClientAction, ClientContribution, ClientRoute } from "@rental-os/platform-client-contracts";
 import { action, field, route, text } from "./index";
 import { deliveryRecordWithBatchReturn } from "./delivery-progress";
-import { deliveryContinuation } from "./delivery-continuation";
+import { authorityContinuation, deliveryContinuation } from "./delivery-continuation";
 export interface MultimodalExceptionsClientPort {
   home: ClientRoute["load"]; workspace: ClientRoute["load"]; record: ClientRoute["load"]; fulfillment: ClientRoute["load"];
   report: ClientRoute["load"]; authority: ClientRoute["load"]; revoke: ClientRoute["load"]; confirm: ClientRoute["load"]; decide: ClientRoute["load"];
@@ -119,7 +119,7 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
         field("description", "实际情况", "What happened", true, true), evidence
       ], port.prepareReport, port)
     ]),
-    route("transport-receipt-authority", text("确认收货授权", "Confirm receipt authority"), port.authority, false, [
+    route("transport-receipt-authority", text("确认收货授权", "Confirm receipt authority"), authorityContinuation(port), false, [
       action("transport-receipt-authority", "grant-receipt-authority", text("确认本项收货授权", "Confirm this receipt authority"), [
         field("signerName", "收货人姓名", "Recipient name", true, false, 160),
         field("pickupCredentialType", "自提才填：证件类型（身份证／驾驶证／护照）", "Pickup only: identity_card / driver_license / passport", false, false, 24),

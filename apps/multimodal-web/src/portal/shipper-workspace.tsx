@@ -2,6 +2,7 @@ import { SHIPPER_OVERVIEW } from "../profile";
 import { AddressReview, profileChanges } from "../profile/fields";
 import { bookParams } from "../profile/pages";
 import { PendingOperations } from "./pending-operations";
+import { receiptAction, resultTarget } from "../transport/delivery-result";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
 import { ShippingPrompt } from "./shipping-assistant";
@@ -352,6 +353,14 @@ function ActionReview({ actionId, page, disabled }: { actionId: string; page: Cl
       : reward ? "已核对所选规则、有效期与使用条件，确认本次办理。"
       : "我已核对需求内容和询价对象，同意提交本次询价。"}</label>
   </section>;
+}
+
+function CopyOperation({ value }: { value: string }) {
+  const [label, setLabel] = useState("复制操作号");
+  return <Button type="button" size="sm" variant="secondary" onClick={async () => {
+    try { await navigator.clipboard.writeText(value); setLabel("操作号已复制"); }
+    catch { setLabel("请长按上方操作号复制"); }
+  }}>{label}</Button>;
 }
 
 function ActionFormSurface({
@@ -915,6 +924,8 @@ export function MultimodalShipperWorkspace({
 
   const activeAction = pageActions.find(a => a.id === activeActionId);
   const pendingTopic = state.pending.some(ref => ref.actionId === "toggle-topic");
+  const receipt = state.feedback && state.feedback.status !== "error" && receiptAction(state.feedback.reference.actionId) ? state.feedback : undefined;
+  const saved = receipt && resultTarget(receipt);
 
   return (
     <ShippingPrompt.Provider value={currentShortId==="transport-draft" && prompt?.generation===state.generation?prompt.text:""}>
@@ -1018,6 +1029,27 @@ export function MultimodalShipperWorkspace({
                     : state.feedback.message}
                 {state.feedback.status !== "error" && <div className="mm-tabular" style={{ overflowWrap:"anywhere" }}>
                   操作号 {state.feedback.reference.operationKey}
+                </div>}
+                {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
+                  {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
+                    {receipt.status === "unknown" && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => { if (canLeave()) void view.readReceipt(receipt.reference); }}>按原号核对</Button>}
+                    {saved && <>
+                      <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("transport-exception",
+                        { kind: saved.kind, id: saved.id, ...(saved.kind === "delivery" ? { orderId: saved.orderId } : {}) })}>
+                        {saved.kind === "delivery" ? "核对本批实收与差异" : "查看本次授权"}</Button>
+                      {saved.kind === "authority" && currentShortId === "transport-receipt-authority" && state.request.params.id === saved.orderId
+                        && state.request.params.deliveryId && state.page.data?.items.some(item => item.id === "delivery-current-record") &&
+                        <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("transport-exception",
+                          { id: state.request.params.deliveryId, kind: "delivery", orderId: saved.orderId })}>返回本批办理签收</Button>}
+                      <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                        onClick={() => goShort("transport-fulfillment", { id: saved.orderId })}>核对净交付与未决事项</Button>
+                      <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                        onClick={() => goShort("transport-order", { id: saved.orderId })}>返回原运输订单</Button>
+                    </>}
+                  </div>
                 </div>}
               </Alert>
             </div>
@@ -1344,10 +1376,10 @@ export function MultimodalShipperWorkspace({
               {state.page.status === "error" && !addressStopped && (
                 <EmptyState
                   icon={<MessageSquareWarning size={22} />}
-                  title={state.page.error === "denied" ? "暂未开通该业务模块权限" : "当前页面未能完成读取"}
+                  title={state.page.error === "denied" ? "当前身份暂时无法查看此项业务" : "当前页面未能完成读取"}
                   description={
                     state.page.error === "denied"
-                      ? "当前账号尚未分配此业务模块的客户访问范围，请联系所属企业管理员或平台运营完成权限配置。"
+                      ? "请核对当前登录身份、所属组织和这份业务记录的访问权限。"
                       : clientErrorText(state.page.error ?? "unavailable", locale)
                   }
                   action={

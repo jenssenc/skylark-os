@@ -10,6 +10,8 @@ import { bookingClientRoutes } from "./transport/bookings";
 import { createCustomerWaybillTrackingPort } from "./transport/waybill-tracking";
 import { createCustomerOrderFlowPorts } from "./transport/customer-order-flow";
 import { createCustomerAftercareClientPort } from "./transport/customer-aftercare";
+import { createCustomerDeliveryProgressPort } from "./transport/delivery-progress";
+import { receiptAction } from "./transport/delivery-result";
 import { exceptionsClientRoutes } from "./transport/exceptions";
 import { deliveryReceiptFileDestination } from "./transport/receipt-file";
 import { createCustomerBusinessRoutes, type InvoiceClientFiles } from "./client-business";
@@ -48,7 +50,8 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
       const action = route.actions?.find(value => value.id === reference.actionId); if (!action) throw new ClientError("denied");
       return action.readReceipt(reference, scope, life);
     } };
-  const exceptions = createCustomerAftercareClientPort(http, attachments ? { deliveryReceiptFileDestination } : {});
+  const exceptions = createCustomerDeliveryProgressPort(http, createCustomerAftercareClientPort, TRANSPORT_CLIENT_ROUTES.order,
+    attachments ? { deliveryReceiptFileDestination } : {});
   for (const route of exceptionsClientRoutes(exceptions)) policies[route.id] = {
     read: route.load, actions: route.actions?.map(action => action.id) ?? [], receipt: exceptions.readReceipt
   };
@@ -81,8 +84,12 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
         const page = request.request ?? { params: {}, search: "" };
         if (drafts.has(request.routeId) && page.params.id) return { status: "denied" };
         const currentPage = await policy.read(page, request.scope, lifetime);
-        if (request.purpose === "action" && !request.reference && request.actionId
-          && currentPage.availableActionIds?.includes(request.actionId) === false) return { status: "unavailable" };
+        if (request.purpose === "action" && !request.reference && request.actionId) {
+          if (currentPage.availableActionIds?.includes(request.actionId) === false) return { status: "unavailable" };
+          // 落单前核同次展示的批次、授权及纸签预览。派发后记录本就可能变化，只核原操作结果。
+          if (receiptAction(request.actionId) && (!page.actionBasis || page.actionBasis !== currentPage.actionBasis))
+            return { status: "unavailable" };
+        }
       }
       lifetime.assertCurrent();
       return { status: "allowed" };
