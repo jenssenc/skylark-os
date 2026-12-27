@@ -8,7 +8,7 @@ import { BillingCalculationSchema, BillingQuery, BillingResultSchema, BillingSel
   ChangeBillingVersionState, ChangePricingRuleVersionState, ChangeChargeState, ChargeDefinitionFields, PricingRuleFields, SaveChargeDefinition, SavePricingRule,
   SaveTaxProfile, TaxProfileFields, type BillingCalculatedLine, type BillingCalculation, type BillingPermission, type BillingResult,
   type ChargeDefinition, type PricingRule, type PricingSnapshot, type TaxProfile } from "./contracts";
-import { calculateBillingLine, validatePricingRule, validateTaxProfile } from "./calculation";
+import { calculateBillingLine, validatePricingRule, validatePricingSnapshot, validateTaxProfile } from "./calculation";
 import { totalAmounts } from "./decimal";
 import { assertScheduledRuleRetirement, pricingEffectiveUntil } from "./retirement";
 import type { BillingAccess, BillingEnterpriseReader, BillingExecution, BillingStore, BillingStoredReceipt } from "./ports";
@@ -36,7 +36,8 @@ export class MultimodalBillingService {
     if (enterprise.tenantId !== access.tenantId) throw new MultimodalError("not_found", "企业不存在或不可见");
     if (write && (access.supervisionRead || access.globalRead || access.operationsRead)) throw new MultimodalError("denied", "平台及监管账号不能代物流企业修改或发布计费规则");
     if (!write && access.supervisionRead) return;
-    const member = (await store.members(enterprise.id)).find(value => value.userId === access.userId && value.active);
+    const members = (await store.members(enterprise.id)).filter(value => value.userId === access.userId);
+    const member = members.length === 1 && members[0].enterpriseId === enterprise.id && members[0].active ? members[0] : undefined;
     if (!member || !(write ? ["administrator", "finance"] : ["administrator", "finance", "business"]).includes(member.role))
       throw new MultimodalError("denied", "当前企业成员岗位不能办理计费资料");
   }
@@ -65,7 +66,8 @@ export class MultimodalBillingService {
       const context = await this.context(store, access, enterpriseId); await this.authorize(context, permission);
       const previous = await store.receipt(input.operationId);
       if (previous) {
-        if (previous.actorId !== access.userId || previous.fingerprint !== fingerprint || !previous.billing)
+        if (previous.operationId !== input.operationId || previous.actorId !== access.userId || previous.fingerprint !== fingerprint || !previous.billing
+          || previous.enterprise.id !== enterpriseId || previous.enterprise.tenantId !== access.tenantId)
           throw new MultimodalError("operation_conflict", "操作号已用于其他请求，请核对原结果");
         await this.assertReceipt(store, access, previous);
         return BillingReceiptSchema.parse({ operationId: previous.operationId, enterprise: previous.enterprise,
@@ -185,10 +187,13 @@ export class MultimodalBillingService {
   }
   private async seller(context: Context, partyId: string | null, scope: ChargeDefinition["serviceScope"], verify: boolean, evaluatedAt?: Date) {
     const party = partyId === null ? undefined : await context.store.directory.party(context.enterprise.id, partyId);
-    if (partyId !== null && (!party || party.kind !== "carrier" || party.state === "deleted")) conflict("采购销售方须为本企业目录中的合作承运商或服务供应商");
+    if (partyId !== null && (!party || party.id !== partyId || party.tenantId !== context.access.tenantId || party.enterpriseId !== context.enterprise.id
+      || party.kind !== "carrier" || party.state === "deleted")) conflict("采购销售方须为本企业目录中的合作承运商或服务供应商");
     if (party && !party.registrationCode) conflict("合作方法律主体代码尚未核实");
     if (verify && (party ? party.state !== "active" : context.enterprise.state !== "active")) conflict("销售方尚未启用新增业务");
     const qualifications = await context.store.directory.qualifications(context.enterprise.id, partyId);
+    if (qualifications.some(value => value.tenantId !== context.access.tenantId || value.enterpriseId !== context.enterprise.id || value.partyId !== partyId))
+      throw new MultimodalError("denied", "计费资格与原企业或销售方不符");
     // 试算资格与规则、税务共用结果记录时点，跨上海日期也不混用另一日的资格结论。
     const now = evaluatedAt ?? this.clock();
     const valid = qualifications.filter(value => qualificationValidity(value, now) === "valid");
@@ -253,6 +258,7 @@ export class MultimodalBillingService {
         snapshot = { format: "multimodal-billing-v1", ruleId: previous.id, ruleVersion: previous.version, publishedRevision: previous.revision + 1,
           publishedAt: this.clock().toISOString(), publishedBy: context.access.userId, tenantId: context.access.tenantId,
           enterpriseId, rule: PricingRuleFields.strip().parse(previous), charge, tax, seller };
+        requireValid(validatePricingSnapshot(snapshot));
       }
       const planned = parsed.decision === "retire" && parsed.retireAt !== undefined;
       const value: PricingRule = { ...previous, ...this.stamp(context, previous), state: parsed.decision === "publish" || planned ? "published" : parsed.decision === "retire" ? "retired" : "deleted",
@@ -270,6 +276,20 @@ export class MultimodalBillingService {
   async publishedPurchaseMappingIn(store: BillingStore, access: BillingAccess, enterpriseId: string, ruleId: string): Promise<PricingSnapshot> {
     return this.publishedMappingIn(store, access, enterpriseId, ruleId, "purchase");
   }
+  /** 试算和实际费用映射都须核对同一发布版本。排定停用只能改变生命周期，不改变计价口径。 */
+  private async verifyCurrent(context: Context, rule: PricingRule, snapshot: PricingSnapshot, now: Date) {
+    const charge = await this.charge(context, rule.chargeDefinitionId), tax = await this.tax(context, rule.taxProfileId);
+    if (charge.state !== "active" || tax.state !== "published" || !activeAt(tax, now)) conflict("收费项或税务版本已停止新使用");
+    if (rule.publishedAt !== snapshot.publishedAt || rule.publishedBy !== snapshot.publishedBy || rule.revision < snapshot.publishedRevision
+      || JSON.stringify(PricingRuleFields.strip().parse(rule)) !== JSON.stringify(PricingRuleFields.parse(snapshot.rule)))
+      conflict("原计费规则与发布快照不一致，请核实单价、税基和舍入规则");
+    if (tax.version !== snapshot.tax.version || tax.revision !== snapshot.tax.revision || tax.publishedAt !== snapshot.tax.publishedAt
+      || tax.publishedBy !== snapshot.tax.publishedBy || JSON.stringify(TaxProfileFields.strip().parse(tax)) !== JSON.stringify(TaxProfileFields.strip().parse(snapshot.tax)))
+      conflict("原税务版本与发布快照不一致，请核实税目、税率和舍入规则");
+    const seller = await this.seller(context, tax.sellerPartyId, snapshot.charge.serviceScope, true, now);
+    if (!tax.seller || [tax.seller, snapshot.seller].some(value => value.kind !== seller.kind || value.id !== seller.id
+      || value.legalName !== seller.legalName || value.registrationCode !== seller.registrationCode)) conflict("销售方身份与发布版本不符");
+  }
   private async publishedMappingIn(store: BillingStore, access: BillingAccess, enterpriseId: string, ruleId: string,
     direction: "sales" | "purchase"): Promise<PricingSnapshot> {
     Id.parse(enterpriseId); Id.parse(ruleId);
@@ -279,21 +299,9 @@ export class MultimodalBillingService {
     if (context.enterprise.state !== "active" || rule.state !== "published" || !rule.snapshot
       || rule.direction !== direction || !activeAt(rule, now)
       || rule.tenantId !== access.tenantId || rule.enterpriseId !== enterpriseId || rule.id !== ruleId) return conflict("本企业收费映射尚未配置为当前可用的原方向发布版本");
-    const charge = await this.charge(context, rule.chargeDefinitionId), tax = await this.tax(context, rule.taxProfileId);
-    if (charge.state !== "active" || tax.state !== "published" || !activeAt(tax, now) || (direction === "sales") !== (tax.sellerPartyId === null)
-      || charge.tenantId !== access.tenantId || charge.enterpriseId !== enterpriseId || charge.id !== rule.chargeDefinitionId
-      || tax.tenantId !== access.tenantId || tax.enterpriseId !== enterpriseId || tax.id !== rule.taxProfileId)
-      return conflict("本企业收费项或原销售方税务配置尚未可用");
     const snapshot = rule.snapshot;
-    assertBillingSnapshotScope(snapshot, access.tenantId, enterpriseId);
-    const seller = await this.seller(context, tax.sellerPartyId, snapshot.charge.serviceScope, true, now);
-    if (snapshot.ruleId !== ruleId || snapshot.ruleVersion !== rule.version
-      || snapshot.rule.chargeDefinitionId !== charge.id || snapshot.rule.taxProfileId !== tax.id
-      || seller.kind !== (direction === "sales" ? "enterprise" : "carrier") || seller.id !== (tax.sellerPartyId ?? enterpriseId) || seller.legalName !== snapshot.seller.legalName
-      || seller.registrationCode !== snapshot.seller.registrationCode || snapshot.rule.direction !== direction
-      || snapshot.tax.version !== tax.version || snapshot.tax.taxCategory !== tax.taxCategory
-      || snapshot.tax.treatment !== tax.treatment || snapshot.tax.rate !== tax.rate || snapshot.tax.rounding !== tax.rounding)
-      return conflict("原销售主体或税务版本与本企业原发布映射不一致");
+    requireValid(validatePricingSnapshot(snapshot));
+    await this.verifyCurrent(context, rule, snapshot, now);
     await this.authorize(await this.context(store, access, enterpriseId), "billing:read");
     return snapshot;
   }
@@ -314,12 +322,8 @@ export class MultimodalBillingService {
         if (rule.state !== "published" || !rule.snapshot) reasons.push("规则尚未发布或已停止新使用");
         if (!activeAt(rule, now)) reasons.push("规则不在当前有效期");
         if (rule.snapshot) {
-          const charge = await this.charge(context, rule.chargeDefinitionId), tax = await this.tax(context, rule.taxProfileId);
-          if (charge.state !== "active" || tax.state !== "published" || !activeAt(tax, now)) reasons.push("收费项或税务版本已停止新使用");
-          try {
-            const seller = await this.seller(context, tax.sellerPartyId, rule.snapshot.charge.serviceScope, true, now);
-            if (seller.id !== rule.snapshot.seller.id || seller.legalName !== rule.snapshot.seller.legalName || seller.registrationCode !== rule.snapshot.seller.registrationCode) reasons.push("销售方身份与发布版本不符");
-          } catch (error) { if (error instanceof MultimodalError && error.code === "state_conflict") reasons.push(error.message); else throw error; }
+          try { await this.verifyCurrent(context, rule, rule.snapshot, now); }
+          catch (error) { if (error instanceof MultimodalError && error.code === "state_conflict") reasons.push(error.message); else throw error; }
         }
         lines.push(reasons.length ? { ...line, snapshot: rule.snapshot, status: "unavailable", reasons, amounts: null }
           : calculateBillingLine(rule.snapshot!, line));

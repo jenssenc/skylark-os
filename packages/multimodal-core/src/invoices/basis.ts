@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../contracts";
 import { BillingDecimal } from "../billing/contracts";
+import { assertBillingSnapshotScope } from "../billing/receipts";
 import type { Charge, ChargeAdjustment } from "../settlements/contracts";
 import { chargeAmounts, moneyCents } from "../settlements/ledger";
 import { ConfirmInvoiceBasis, InvoiceBasisPreparationSchema, InvoiceBasisSchema, InvoiceId, VerifiedInvoiceBasisSchema,
@@ -22,24 +23,35 @@ const payableInvoiceFields = ({ revision, updatedAt, updatedBy, deductibleTax, t
 async function source(store: InvoiceStore, access: InvoiceAccess, enterpriseId: string, chargeId: string) {
   InvoiceId.parse(enterpriseId); InvoiceId.parse(chargeId);
   const enterprise = await store.find(enterpriseId), charge = await store.settlements.charge(enterpriseId, chargeId);
-  if (!enterprise || enterprise.tenantId !== access.tenantId || !charge || charge.tenantId !== access.tenantId || charge.enterpriseId !== enterpriseId || charge.state !== "confirmed")
+  if (!enterprise || enterprise.id !== enterpriseId || enterprise.tenantId !== access.tenantId || !charge || charge.id !== chargeId
+    || charge.tenantId !== access.tenantId || charge.enterpriseId !== enterpriseId || charge.state !== "confirmed")
     throw new MultimodalError("not_found", "须先取得当前企业已确认的实际费用");
   if (charge.source.kind === "claim") invoiceConflict("赔付或追偿不是运输销购价款，须取得该理赔独立税票权威，不能按债务方向生成运输开票依据");
   const party = await store.directory.party(enterpriseId, charge.counterpartyId);
-  if (!party || party.state === "deleted") throw new MultimodalError("not_found", "原实际交易主体不可见");
+  if (!party || party.id !== charge.counterpartyId || party.tenantId !== access.tenantId || party.enterpriseId !== enterpriseId || party.state === "deleted")
+    throw new MultimodalError("not_found", "原实际交易主体不可见");
   const adjustments = await store.settlements.adjustments(enterpriseId, chargeId), amounts = chargeAmounts(charge, adjustments);
   const own = { kind: "organization" as const, legalName: enterprise.legalName, taxId: enterprise.creditCode },
     other = { kind: party.entityKind, legalName: party.legalName, taxId: party.registrationCode },
     seller = charge.direction === "receivable" ? own : other, buyer = charge.direction === "receivable" ? other : own;
   // 核准外部价税保留本企业收费/税务快照；没有计价试算不等于没有原税务依据。
   const snapshot = charge.billing.status === "ready" || charge.amountAuthority === "verified_external" ? charge.billing.snapshot : null;
+  if (snapshot) {
+    assertBillingSnapshotScope(snapshot, access.tenantId, enterpriseId);
+    if (snapshot.ruleId !== charge.billing.ruleId || snapshot.rule.direction !== (charge.direction === "receivable" ? "sales" : "purchase")
+      || snapshot.seller.id !== (charge.direction === "receivable" ? enterpriseId : charge.counterpartyId))
+      invoiceConflict("计税依据与原费用的销售方、方向或规则不一致");
+  }
   const benefitLine = charge.benefits?.lines.find(value => value.lineId === charge.billing.lineId);
   const discountGross = charge.contractPricing?.kind === "measured" && charge.contractPricing.benefits
     ? charge.contractPricing.benefits.remainingDiscountGross : benefitLine?.discountGross;
   if (charge.benefits && !benefitLine) invoiceConflict("原费用缺少对应优惠行，不能推定折后税基");
   // 原优惠按含税折后金额反算；未抵扣行仍保留原计价口径，不因当前券配置改变。
   const contractPrice = charge.contractPricing?.kind === "fixed_total" && charge.contractPricing.revisedTotal;
-  const priceBasis = (charge.amountAuthority === "core_calculation" || contractPrice) && snapshot
+  // 委托应收和附加费在核准时已经按本企业发布映射校验三项价税，开票不能再次选择另一种口径。
+  const mapped = charge.amountAuthority === "verified_external" && charge.billing.status === "unavailable"
+    && (charge.source.lineId.startsWith("additional-") || charge.source.kind === "commission" && charge.direction === "receivable");
+  const priceBasis = (charge.amountAuthority === "core_calculation" || contractPrice || mapped) && snapshot
     ? discountGross && moneyCents(discountGross) > 0n ? "inclusive" as const : snapshot.rule.priceBasis : null;
   const tax = snapshot ? { category: snapshot.tax.taxCategory, treatment: snapshot.tax.treatment, rate: snapshot.tax.rate, rounding: snapshot.tax.rounding } : null;
   const sourceFingerprint = fingerprint(charge, adjustments, seller, buyer);
@@ -58,6 +70,8 @@ async function latestBasis(store: InvoiceStore, tenantId: string, enterpriseId: 
 export async function readVerifiedInvoiceBasis(store: InvoiceStore, access: InvoiceAccess, enterpriseId: string, chargeId: string): Promise<InvoiceBasis | undefined> {
   const current = await source(store, access, enterpriseId, chargeId), { latest } = await latestBasis(store, access.tenantId, enterpriseId, chargeId);
   if (!latest) return;
+  if (current.priceBasis && current.priceBasis !== latest.basis.priceBasis)
+    return invoiceConflict("原开票依据缺少或不符合原费用的计价税基，请重新核实并追加版本");
   if (latest.sourceFingerprint === current.sourceFingerprint && latest.basis.chargeRevision === current.charge.revision) return latest.basis;
   if (current.charge.direction === "payable" && current.charge.deductibleTax !== null && current.charge.taxEvidence !== null
     && latest.basis.direction === "incoming" && latest.basis.chargeRevision < current.charge.revision) {

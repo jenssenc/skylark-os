@@ -51,6 +51,16 @@ export function fromMoney(value: string): Exact {
   if (!/^(0|[1-9]\d{0,23})\.\d{2}$/.test(value)) throw new Error("金额精度或范围不符");
   return exact(BigInt(value.replace(".", "")), 100n);
 }
+/** 只接收已到分的计价额。含税价先舍入未税额再取差，未税价先舍入税额，不能把两种口径互换。 */
+export function standardTaxAmounts(pricingAmount: string, basis: "inclusive" | "exclusive", rate: string, rounding: Rounding): BillingTotals {
+  const amount = fromMoney(pricingAmount), fraction = decimal(rate);
+  if (basis === "inclusive") {
+    const net = money(divide(amount, add(exact(1n), fraction)), rounding);
+    return { net, tax: money(subtract(amount, fromMoney(net)), "down"), gross: pricingAmount };
+  }
+  const tax = money(multiply(amount, fraction), rounding);
+  return { net: pricingAmount, tax, gross: money(add(amount, fromMoney(tax)), "down") };
+}
 export function totalAmounts(values: BillingTotals[]): BillingTotals | null {
   if (!values.length) return null;
   const sum = (field: keyof BillingTotals) => money(values.reduce((total, value) => add(total, fromMoney(value[field])), exact(0n)), "down");

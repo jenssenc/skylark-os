@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
 import { BillingCalculatedLine, BillingTotals } from "../billing/contracts";
+import { calculateBillingLine } from "../billing/calculation";
+import { assertBillingSnapshotScope } from "../billing/receipts";
 import { ContractChargePricing, isNewFixedTotalApproval, isZeroFixedTotal, type RevisedFixedTotal } from "../billing/contract-line-pricing";
 import { RevenuePerformanceBasis } from "./revenue-performance/contracts";
 import { compare, decimal } from "../billing/decimal";
@@ -110,36 +112,50 @@ export class SettlementChargeService {
         || contractPricing.projectId !== (parsed.project?.projectId ?? null)
         || compare(decimal(contractPricing.actualTonnes), decimal(contractPricing.effectiveTonnes)) !== 0)))
       settlementConflict("原合同价格性质、实测范围与本笔费用金额依据不一致");
-    if (parsed.amountAuthority === "core_calculation" && billing.status !== "ready") settlementConflict("实际计费数量或税务金额尚未核明");
+
     if (!parsed.amountEvidence.trim()) settlementConflict("实际金额缺少原计算或合法外部核实依据");
     if (benefits && (benefits.tenantId !== context.access.tenantId || benefits.enterpriseId !== context.enterprise.id || parsed.direction !== "receivable"
       || benefits.customerId !== parsed.counterpartyId || !measuredBenefits
       && JSON.stringify(benefits.calculation.lines.find(line => line.lineId === billing.lineId)) !== JSON.stringify(billing))) settlementConflict("原优惠快照不属于该客户、企业或原费用行");
     if (parsed.amountAuthority === "core_calculation") {
-      const expected = measuredBenefits && benefits && billing.status === "ready" ? assertMeasuredBenefitAllocation(benefits, billing, measuredBenefits)
+      // 只复算已接受的原行。原价、计量和税额均须可复核，优惠后的实际金额另按原分摊核对。
+      if (billing.status !== "ready" || billing.ruleId !== billing.snapshot.ruleId || billing.lineId !== source.lineId)
+        return settlementConflict("计费行与原费用或计费版本不一致");
+      const computed = calculateBillingLine(billing.snapshot, { lineId: billing.lineId, ruleId: billing.ruleId, measurements: billing.measurements });
+      if (computed.status !== "ready" || computed.unit !== billing.unit || computed.quantity !== billing.quantity
+        || computed.chargeableDays !== billing.chargeableDays || computed.minimumApplied !== billing.minimumApplied
+        || computed.pricingAmount !== billing.pricingAmount || JSON.stringify(computed.amounts) !== JSON.stringify(billing.amounts))
+        settlementConflict("原计费量、费用或价税与成交时的计费快照不一致，须核对原交易");
+      const expected = measuredBenefits && benefits ? assertMeasuredBenefitAllocation(benefits, billing, measuredBenefits)
         : benefits ? benefits.lines.find(line => line.lineId === billing.lineId)?.discounted : billing.amounts;
       if (!expected || JSON.stringify(BillingTotals.parse(expected)) !== JSON.stringify(BillingTotals.parse(parsed.amounts))) settlementConflict("实际费用金额须采用原计算及原行优惠分摊快照");
     }
     if (!billing.snapshot || billing.snapshot.tenantId !== context.access.tenantId || billing.snapshot.enterpriseId !== context.enterprise.id
-      || source.kind !== "claim" && billing.snapshot.rule.direction !== (parsed.direction === "receivable" ? "sales" : "purchase")) settlementConflict("实际费用的计费版本或方向不属于当前企业");
+      || source.kind !== "claim" && billing.snapshot.rule.direction !== (parsed.direction === "receivable" ? "sales" : "purchase")) return settlementConflict("实际费用的计费版本或方向不属于当前企业");
+    assertBillingSnapshotScope(billing.snapshot, context.access.tenantId, context.enterprise.id);
     const counterparty = await context.store.directory.party(context.enterprise.id, parsed.counterpartyId);
+    if (!counterparty || counterparty.id !== parsed.counterpartyId || counterparty.enterpriseId !== context.enterprise.id || counterparty.tenantId !== context.access.tenantId)
+      return settlementConflict("费用往来方与本企业原档案不符");
     if (source.kind === "claim") {
       const basis = assertClaimChargeIdentity(parsed)!;
       await assertClaimChargeAuthority(context, this.runner.sources, parsed);
       const current = await this.runner.sources.claimBasis!(context.store, context.access, context.enterprise.id, source.id);
       if (JSON.stringify(current) !== JSON.stringify(basis)) settlementConflict("理赔原确认版本已变化，须重新读取费用依据");
-      if (!counterparty || counterparty.kind !== claimParties(basis).partyKind || billing.snapshot!.charge.category !== "compensation"
+      if (counterparty.kind !== claimParties(basis).partyKind || billing.snapshot.charge.category !== "compensation"
         || parsed.amountAuthority !== "verified_external" || parsed.benefits !== null || billing.status !== "ready"
         || JSON.stringify(billing.amounts) !== JSON.stringify(parsed.amounts)
-        || billing.snapshot!.rule.direction !== (basis.direction === "customer_compensation" ? "sales" : "purchase")
-        || billing.snapshot!.seller.registrationCode !== parsed.seller.registrationCode)
+        || billing.snapshot.rule.direction !== (basis.direction === "customer_compensation" ? "sales" : "purchase")
+        || billing.snapshot.seller.registrationCode !== parsed.seller.registrationCode)
         settlementConflict("理赔费用须使用独立核定的赔付科目和实际价税依据，不能套运输优惠或方向推定主体");
     } else {
-      if (parsed.claim || !counterparty || counterparty.state === "deleted" || counterparty.kind !== (parsed.direction === "receivable" ? "customer" : "carrier")) settlementConflict("交易对方未关联本企业原客户或供应商");
+      if (parsed.claim || counterparty.state === "deleted" || counterparty.kind !== (parsed.direction === "receivable" ? "customer" : "carrier")) settlementConflict("交易对方未关联本企业原客户或供应商");
+      if (billing.ruleId !== billing.snapshot.ruleId || billing.snapshot.seller.registrationCode !== parsed.seller.registrationCode
+        || billing.snapshot.seller.id !== (parsed.direction === "receivable" ? context.enterprise.id : parsed.counterpartyId))
+        settlementConflict("实际费用的税务销售方与原交易或计费版本不一致");
       const own = parsed.direction === "receivable" ? parsed.seller : parsed.buyer, other = parsed.direction === "receivable" ? parsed.buyer : parsed.seller;
       if (own.enterpriseId !== context.enterprise.id || own.registrationCode !== context.enterprise.creditCode || own.directoryPartyId !== null
-        || other.directoryPartyId !== parsed.counterpartyId || other.registrationCode !== counterparty!.registrationCode || other.kind !== counterparty!.entityKind
-        || other.enterpriseId !== counterparty!.linkedEnterpriseId || other.enterpriseId === context.enterprise.id) settlementConflict("买卖双方与原法律主体关系不符，自营成本须单独分摊");
+        || other.directoryPartyId !== parsed.counterpartyId || other.registrationCode !== counterparty.registrationCode || other.kind !== counterparty.entityKind
+        || other.enterpriseId !== counterparty.linkedEnterpriseId || other.enterpriseId === context.enterprise.id) settlementConflict("买卖双方与原法律主体关系不符，自营成本须单独分摊");
     }
     return { ...parsed, ...(contractPricing ? { contractPricing } : {}), ...(parsed.project ? { project: FinancialProjectSnapshot.parse(parsed.project) } : {}), source: FeeSourceReference.parse(parsed.source), business: BusinessReference.parse(parsed.business),
       seller: LegalPartySnapshot.parse(parsed.seller), buyer: LegalPartySnapshot.parse(parsed.buyer), billing, benefits, amounts: BillingTotals.parse(parsed.amounts) };
