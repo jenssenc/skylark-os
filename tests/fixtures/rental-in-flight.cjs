@@ -68,12 +68,13 @@ module.exports = async function inFlight(pg, database, seed = false) {
   const url = new URL(pg.url(database));
   assert.equal(url.searchParams.get('host'), pg.dir);
   assert.equal(url.pathname, '/' + database);
-  const db = new PrismaClient({ datasourceUrl: url.href });
+  const db = new PrismaClient({ datasourceUrl: url.href, log: seed ? [] : [{ emit: 'event', level: 'query' }] });
   try {
     if (seed) await db.$transaction(sample, { timeout: 20000 });
     await verify(db, !seed);
     if (!seed) {
-      const { inventory, refunds, callbacks } = require('../helpers/rental-pg17-contention.cjs');
+      const { inventory, refunds, callbacks, enterprisePolicy } = require('../helpers/rental-pg17-contention.cjs');
+      await enterprisePolicy(db, { ...scope, orderId });
       await inventory(db, { ...scope, orderId });
       await refunds(db, { ...scope, orderId });
       await callbacks(db, { ...scope, orderId });

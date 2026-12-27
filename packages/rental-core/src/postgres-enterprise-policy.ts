@@ -30,6 +30,14 @@ export class EnterprisePolicyService {
   constructor(private readonly prisma: RentalEnterprisePolicyStorage, private readonly commands: EnterpriseCommandService,
     private readonly access: Pick<EnterpriseAccessService, "requireAction">) {}
 
+  /** 仅用于当前政策与新业务。原订单的历史读取和退款沿各自的履约权限办理。 */
+  private async lockActiveTenant(tx: Prisma.TransactionClient, tenantId: string, mode: "shared" | "exclusive") {
+    const lock = mode === "shared" ? prismaRuntime.sql`FOR SHARE` : prismaRuntime.sql`FOR UPDATE`;
+    const rows = await tx.$queryRaw<Array<{ id: string }>>(prismaRuntime.sql`
+      SELECT id FROM "Tenant" WHERE id=${tenantId} AND status='active' ${lock}`);
+    if (!rows.length) throw new ForbiddenException("商户不可用");
+  }
+
   private validate(p: EnterpriseScopePolicy) {
     const ids = (values: unknown, max: number): values is string[] => Array.isArray(values) && values.length <= max
       && new Set(values).size === values.length && values.every(id => typeof id === "string" && !!id.trim() && id.length <= 191);
@@ -206,8 +214,7 @@ export class EnterprisePolicyService {
     // Lifecycle and policy writers take Tenant X. Read every company's relation
     // and both payment modes under the original shared fence, including lock waits.
     const snapshot = await this.prisma.$transaction(async tx => {
-      const tenant = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "Tenant" WHERE id=${context.tenantId} AND status='active' FOR SHARE`;
-      if (!tenant.length) throw new ForbiddenException("商户不可用");
+      await this.lockActiveTenant(tx, context.tenantId, "shared");
       await this.commands.customer(context, tx);
       assertScope();
       const now = new Date();
@@ -301,7 +308,7 @@ export class EnterprisePolicyService {
     if (snapshot?.bookingIdentity !== "enterprise_employee") return;
     // All ECP policy/member writes take this same tenant lock. The authoritative
     // read belongs before stock locking and persists until the order commits.
-    await tx.$queryRaw`SELECT id FROM "Tenant" WHERE id=${tenantId} AND status='active' FOR UPDATE`;
+    await this.lockActiveTenant(tx, tenantId, "exclusive");
     const delegation = await readQuoteEnterpriseDelegation(tx, tenantId, quote.id);
     if (delegation || binding?.merchantDelegation) {
       if (!delegation || !binding?.merchantDelegation) throw new ForbiddenException("原报价须使用本人委托源与Core封存证明");
@@ -341,7 +348,7 @@ export class EnterprisePolicyService {
     if (!tx) throw new ConflictException("企业新支出需要原业务事务，不能以非事务入口执行");
     // Ordinary expense transactions share the parent fence; never upgrade a
     // shared lock acquired by their transaction entry into an exclusive lock.
-    await tx.$queryRaw`SELECT id FROM "Tenant" WHERE id=${tenantId} AND status='active' FOR SHARE`;
+    await this.lockActiveTenant(tx, tenantId, "shared");
     const current = await this.evaluate(tenantId, workspaceId, snapshot.personalCustomerId, {
       bookingIdentity: snapshot.bookingIdentity, corporateCustomerId: snapshot.corporateCustomerId,
       enterpriseContractAndPayer: snapshot.enterpriseContractAndPayer,
@@ -366,8 +373,9 @@ export class EnterprisePolicyService {
     tx: Prisma.TransactionClient, binding?: ApprovedExtensionBinding) {
     const snapshot = order.membershipSnapshot;
     if (snapshot?.bookingIdentity !== "enterprise_employee") return;
-    await tx.$queryRaw`SELECT id FROM "Tenant" WHERE id=${tenantId} AND status='active' FOR SHARE`;
+    // 员工自费沿订单检查取得同一共享锁，企业付款才在此处锁定并核对变更批准。
     if (!snapshot.enterpriseContractAndPayer) { await this.assertOrderAction(tenantId, workspaceId, order, tx, priced.payableAmount); return; }
+    await this.lockActiveTenant(tx, tenantId, "shared");
     const current = await this.revalidateOrderExpense(tenantId, workspaceId, order, tx);
     if (!current) return;
     await this.assertQuoteAmount(tenantId, snapshot.corporateCustomerId!, snapshot.corporateMembershipId!, priced, tx);

@@ -8,6 +8,45 @@ const { RentalFundingService } = require('@rental-os/rental-core/postgres-fundin
 const { createRentalBusinessTenantFence } = require('@rental-os/rental-core/postgres-business-fence');
 const { requestFingerprint } = require('@rental-os/platform-contracts/request-fingerprint');
 
+// 还原库没有企业政策标记，沿存量分支核对租户锁。未创建企业授权、报价、订单或真实续租。
+async function enterprisePolicy(db, { tenantId, workspaceId, orderId }) {
+  const { EnterprisePolicyService } = require('@rental-os/rental-core/postgres-enterprise-policy');
+  const service = new EnterprisePolicyService(db);
+  const identity = { bookingIdentity: 'enterprise_employee', personalCustomerId: 'employee',
+    corporateCustomerId: 'company', corporateMembershipId: 'member' };
+  const order = { tenantId, id: orderId, membershipSnapshot: identity };
+  const quote = { ...order, id: 'enterprise-quote', request: { bookingIdentity: identity } };
+  const corporate = { ...order, membershipSnapshot: { ...identity, enterpriseContractAndPayer: true } };
+  const price = { payableAmount: 1, currency: 'CNY' };
+  const actions = [
+    ['UPDATE', tx => service.assertOrderCreation(tenantId, workspaceId, quote, tx)],
+    ['SHARE', tx => service.assertOrderAction(tenantId, workspaceId, order, tx)],
+    ['SHARE', tx => service.assertExtensionAction(tenantId, workspaceId, order, price, tx)],
+    ['SHARE', tx => service.assertExtensionAction(tenantId, workspaceId, corporate, price, tx)]
+  ];
+  let modes;
+  db.$on('query', ({ query }) => {
+    const lock = modes && query.match(/FROM "Tenant" .*FOR (SHARE|UPDATE)/);
+    if (lock) modes.push(lock[1]);
+  });
+  const rollback = new Error('仅回滚本次商户状态演练');
+  await db.$transaction(async tx => {
+    for (const status of ['ACTIVE', 'FROZEN', 'DISABLED']) {
+      if (status !== 'ACTIVE') await tx.tenant.update({ where: { id: tenantId }, data: { status } });
+      for (const [expected, check] of actions) {
+        modes = [];
+        if (status === 'ACTIVE') await check(tx);
+        else await assert.rejects(check(tx), { status: 403, message: '商户不可用' });
+        assert.deepEqual(modes, [expected]);
+        modes = undefined;
+      }
+    }
+    throw rollback;
+  }).catch(error => { if (error !== rollback) throw error; });
+  assert.equal((await db.tenant.findUniqueOrThrow({ where: { id: tenantId } })).status, 'ACTIVE');
+  console.log('PASS 企业政策建单排他锁、确认和两种续租各一次共享锁，冻结及停用均拒绝');
+}
+
 async function refunds(db, where) {
   const { tenantId, workspaceId, orderId } = where;
   // 两条 8 元实收样本，对应 12.34 元应收。任一支付单都足以单独受理 3 元，但订单最多可退 3.66 元。
@@ -178,4 +217,4 @@ async function inventory(db, where) {
     console.log(JSON.stringify({ inventoryParticipants: pids.size, availableUnits: 1, reservations: 1, conflicts: 1 }));
   });
 }
-module.exports = { refunds, inventory, callbacks };
+module.exports = { refunds, inventory, callbacks, enterprisePolicy };
