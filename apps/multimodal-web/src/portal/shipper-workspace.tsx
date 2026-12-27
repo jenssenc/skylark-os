@@ -90,6 +90,7 @@ import {
 } from "@rental-os/platform-client-contracts";
 import { bindClientBrowser, clientHash } from "@rental-os/platform-client-web";
 import { PUBLISHING_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-publishing";
+import { CUSTOMER_COMMUNICATION_ROUTES } from "@rental-os/multimodal-core/client-communications";
 import { PORTAL_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-portal";
 import type {
   ClientActionFieldContext,
@@ -274,6 +275,10 @@ const PORTAL_PARENT_ROUTES: Readonly<Record<string, string>> = {
   [PUBLISHING_CLIENT_ROUTES.reportDeliveries]: PUBLISHING_CLIENT_ROUTES.reports,
   [PUBLISHING_CLIENT_ROUTES.createReport]: PUBLISHING_CLIENT_ROUTES.reports,
 };
+
+function subscriptionRoute(id: string) {
+  return id === PUBLISHING_CLIENT_ROUTES.news || id === CUSTOMER_COMMUNICATION_ROUTES.subscriptions || id === CUSTOMER_COMMUNICATION_ROUTES.subscription;
+}
 
 function stripNamespace(routeId: string | undefined): string {
   if (!routeId) return "";
@@ -627,7 +632,7 @@ function ActionFormSurface({
           {message.length > 2000 ? "请缩短诉求及补充条件后再提交。" : "提交后等待销售答复，原报价的价格和有效期保持不变。"}
         </Alert>}
 
-      {feedback && (feedback.status === "error" || feedback.status === "rejected") && (
+      {feedback && (!inline || !subscriptionRoute(shortRouteId)) && (feedback.status === "error" || feedback.status === "rejected") && (
         <Alert tone="danger" title="未能完成提交">
           {feedback.status === "error" ? clientErrorText(feedback.code, locale) : feedback.message}
         </Alert>
@@ -651,7 +656,7 @@ function ActionFormSurface({
       <section className="mm-ws-section-card">
         <div className="mm-ws-section-head">
           <h2>{action.label[locale]}</h2>
-          <p>填写并确认本次办理内容，提交后将自动生成可核对的原操作回执。</p>
+          <p>{subscriptionRoute(shortRouteId) ? "保存后请核对当前设置。若结果待核，请按原操作号查询。" : "核对后再提交。若未收到结果，请按原操作号查询。"}</p>
         </div>
         {formInner}
       </section>
@@ -695,6 +700,14 @@ export function MultimodalShipperWorkspace({
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [activeActionId, setActiveActionId] = useState<string | null>(null);
 
+  // 操作后页面会先卸载再重读。若原表单已经卸载，仍要收起这次提交的抽屉。
+  useLayoutEffect(() => {
+    const result = state.feedback;
+    if ((result?.status === "recorded" || result?.status === "unknown") && result.reference.routeId === state.destination?.routeId) {
+      setActiveActionId(id => id === result.reference.actionId ? null : id);
+    }
+  }, [state.feedback, state.destination?.routeId]);
+
   const editors = useRef(new Map<string, ClientEditorActivity>());
   const editorGeneration = useRef(state.generation);
   const retainedPage = useRef<{ generation: number; data?: ClientPageData }>({ generation: state.generation });
@@ -714,7 +727,22 @@ export function MultimodalShipperWorkspace({
   }
   const editorPage = retainedPage.current.data;
   // 拒绝后原视图会重读页面。仅在该次读取期间保留表单，原依据改变就重新核对。
-  const retainingRejected = state.page.status === "loading" && state.feedback?.status === "rejected";
+  const currentShortId = stripNamespace(state.destination?.routeId);
+  const subscriptionError = subscriptionRoute(currentShortId) && state.feedback?.status === "error" && state.feedback.code === "unavailable";
+  const retainingRejected = state.page.status === "loading" && (state.feedback?.status === "rejected" || subscriptionError);
+
+  // 准备阶段的版本冲突没有写入收据。只重读这次失败对应的页面，不能按新状态重做旧选择。
+  const rechecked = useRef<typeof state.feedback>(undefined);
+  useLayoutEffect(() => {
+    const { feedback, generation } = state;
+    if (feedback?.status !== "error" || rechecked.current === feedback || state.busy || state.page.status !== "ready") return;
+    const live = view.getSnapshot();
+    if (live.generation !== generation || live.feedback !== feedback || live.page.data !== state.page.data) return;
+    if (!subscriptionError && !(currentShortId === CUSTOMER_COMMUNICATION_ROUTES.message && feedback.code === "unavailable")
+      && !["denied", "anonymous", "disabled", "route_missing"].includes(feedback.code)) return;
+    rechecked.current = feedback;
+    void view.reload();
+  }, [view, state, subscriptionError, currentShortId]);
 
   useEffect(() => {
     setSearchDraft(state.request.search ?? "");
@@ -799,7 +827,6 @@ export function MultimodalShipperWorkspace({
   };
 
   const currentRoute = view.runtime.routes.find(item => item.id === state.destination?.routeId);
-  const currentShortId = stripNamespace(currentRoute?.id ?? state.destination?.routeId);
   const addressStopped = currentShortId === "profile-address" && state.feedback?.status === "recorded"
     && state.feedback.reference.actionId === "delete-address" && state.feedback.reference.targetId === state.request.params.id;
 
@@ -1065,7 +1092,10 @@ export function MultimodalShipperWorkspace({
                       : "操作已记录"
                 }
               >
-                {state.feedback.status === "error"
+                {subscriptionError
+                  ? state.page.status === "ready" ? "未能保存原选择。已重新读取本人订阅，请按下方当前设置核对。"
+                    : state.page.status === "loading" ? "未能保存原选择，正在重新读取本人订阅。" : "未能核对当前订阅，请刷新后再查看。"
+                  : state.feedback.status === "error"
                   ? clientErrorText(state.feedback.code, locale)
                   : state.feedback.status === "unknown"
                     ? "原操作结果尚未确认，请继续用原操作号查询。也可回到工作台，查看本机待核操作。"

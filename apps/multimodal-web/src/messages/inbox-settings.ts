@@ -1,5 +1,6 @@
 /** 原客户读口负责解码和授权。列表开关只保存同次读取的主题与版本，不能用准备时的新版本替换所见依据。 */
 import { z } from "zod";
+import { messageTime } from "./inbox-received-range";
 import { ClientError, type ClientRoute } from "@rental-os/platform-client-contracts";
 import { createCustomerCommunicationClientRoutes, CUSTOMER_COMMUNICATION_ROUTES as routes,
   type CustomerCommunicationClientRequest, type CustomerSupportNavigation } from "@rental-os/multimodal-core/client-communications";
@@ -8,6 +9,7 @@ const topic = z.string().min(1).max(64);
 const setting = z.object({ topic, revision: z.number().int().nonnegative(), enabled: z.boolean() });
 const settings = z.array(setting);
 const message = z.object({ id: z.string().uuid(), revision: z.number().int().positive(),
+  receivedAt: z.string().datetime(),
   readAt: z.string().datetime().nullable(), archivedAt: z.string().datetime().nullable(),
   state: z.enum(["available", "withdrawn", "expired"]).optional(), importance: z.enum(["normal", "important"]).optional(),
   source: z.object({ id: z.string().uuid(), revision: z.number().int().positive() }), enterpriseId: z.string().uuid().nullable(),
@@ -43,19 +45,22 @@ export function websiteCommunicationRoutes(http: CustomerCommunicationClientRequ
           const row = messages.get(item.id);
           if (!row || item.destination.params?.id !== row.id) throw new ClientError("unavailable");
           const context = messageContext(row);
-          if (!context) return { ...item, title: row.state === "withdrawn" ? "通知已撤回" : "通知已失效" };
+          const received = item.detail?.replace(row.receivedAt, messageTime(row.receivedAt));
+          if (!context) return { ...item, title: row.state === "withdrawn" ? "通知已撤回" : "通知已失效", detail: received };
           const text = Array.from(row.text?.trim().replace(/\s+/gu, " ") ?? "");
           const summary = text.slice(0, 90).join("") + (text.length > 90 ? "…" : "");
           const importance = row.importance === "important" ? "重要" : row.importance === "normal" ? "普通" : undefined;
           return { ...item, status: [importance, item.status].filter(Boolean).join(" · "),
-            detail: [summary, item.detail, context].filter(Boolean).join("\n") };
+            detail: [summary, received, context].filter(Boolean).join("\n") };
         }) };
       }
       if (route.id === routes.message) {
         const value = message.parse(raw), basis = JSON.parse(page.actionBasis ?? "null");
         if (value.id !== request.params.id || basis?.id !== value.id || basis.revision !== value.revision) throw new ClientError("unavailable");
         const context = messageContext(value);
-        return { ...page, items: context ? [...page.items, { id: "source-reference", title: "消息来源", detail: context }] : page.items,
+        const items = page.items.map(item => (item.id === "received" || item.id === "occurred") && item.detail
+          ? { ...item, detail: messageTime(item.detail) } : item);
+        return { ...page, items: context ? [...items, { id: "source-reference", title: "消息来源", detail: context }] : items,
           availableActionIds: [value.readAt ? "unread" : "read", value.archivedAt ? "restore" : "archive", "clear"]
           .filter(id => page.availableActionIds?.includes(id) !== false) };
       }
@@ -65,7 +70,7 @@ export function websiteCommunicationRoutes(http: CustomerCommunicationClientRequ
         throw new ClientError("unavailable");
       return { ...page, actionBasis: JSON.stringify(settings.parse(rows)), items: page.items.map(item => {
         const row = rows.find(value => value.topic === item.id);
-        return row ? { ...item, detail: row.updatedAt ? "保存于 " + row.updatedAt : "尚无个人覆盖设置" } : item;
+        return row ? { ...item, detail: row.updatedAt ? "保存于 " + messageTime(row.updatedAt) : "尚无个人覆盖设置" } : item;
       }) };
     } };
   });

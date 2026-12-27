@@ -81,13 +81,13 @@ export function NewsSubscriptionFields(props: Fields) {
   ];
   if (!source || !state || !options.length) return <p role="status">当前没有可调整的订阅，请稍后重新读取。</p>;
   return <div className="mm-form-stack">
-    {selected.length > 0 && <div>当前已选的可见分类为 {selected.map(row => row.title).join("、")}。保存指定分类后仅订阅本次勾选项。</div>}
     {request.params.categoryId && !source.stopOnly && <div>{origin ? "来自「" + origin.title + "」，请核对订阅范围。" : "来源分类当前不可选，请核对后再保存。"}</div>}
     <Select label="本次订阅调整" value={mode} required disabled={disabled} placeholder="请选择订阅范围或停用" options={options}
       onValueChange={value => onUpdate(value === "pause" ? { enabled: "停用", categoryMode: "", categoryIds: "" }
         : value === "all" ? { enabled: "订阅", categoryMode: "名称", categoryIds: "全部" }
         : { enabled: "订阅", categoryMode: "编号", categoryIds: ids })} />
     {mode === "some" && <>
+      <p>保存后仅订阅本次勾选项，未勾选和已不可选的分类将不再保留。</p>
       {selected.length > 30 && <p>当前可见分类超过 30 项，请明确勾选要保留的分类。</p>}
       <CategoryChoices {...props} news />
       {!draft.categoryIds && <p role="status">请至少选择一个分类。</p>}

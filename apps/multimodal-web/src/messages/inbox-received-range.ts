@@ -3,6 +3,13 @@ import { ClientError } from "@rental-os/platform-client-contracts";
 
 export const INBOX_DATES_ROUTE = "message-inbox-dates";
 
+/** 收件、批量截止和订阅保存时间与筛选日使用同一时区。原版本和操作参数仍使用服务端时间。 */
+export function messageTime(instant: string) {
+  const date = new Date(instant);
+  return Number.isFinite(date.getTime())
+    ? date.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) + "（北京时间）" : instant;
+}
+
 function dayBound(day: string, end: boolean) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day.startsWith("0000")) throw new ClientError("unavailable");
   const calendar = new Date(`${day}T00:00:00.000Z`);
