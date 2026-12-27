@@ -9,7 +9,7 @@ import type { z } from "zod";
 import dayjs, { type Dayjs } from "dayjs";
 import { Alert, Button, CorePage, Form, Input, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { DatePicker, FormSection, RecordFacts } from "@rental-os/platform-admin/ui";
-import { canRecordInvoiceRedInformation, ConfirmRedInformation, PrepareInvoiceDecision, ReviewInvoiceDecision, InvoiceAttachment, InvoiceDetailSchema, InvoiceId, InvoiceRequestSchema, MatchInvoice, MatchCorrectedInvoice,
+import { canRecordInvoiceRedInformation, redInformationSettled, ConfirmRedInformation, PrepareInvoiceDecision, ReviewInvoiceDecision, InvoiceAttachment, InvoiceDetailSchema, InvoiceId, InvoiceRequestSchema, MatchInvoice, MatchCorrectedInvoice,
   InvoiceObservationSchema, RecordInvoiceEvent, RegisterExternalInvoice, ResolveInvoiceCorrection, ResolveInvoiceObservation, SaveInvoiceCorrectionRequest, SaveInvoiceRequest, unresolvedInvoiceEvents, type InvoicePermission } from "../../src/invoices/contracts";
 import { InvoiceReceiptSchema } from "../../src/invoices/receipts";
 import { enterpriseOperationFailure, useEnterpriseOperation } from "../operations";
@@ -38,15 +38,15 @@ function decisionOptions(request: ReturnType<typeof InvoiceRequestSchema.parse> 
   const { state, externalOperationId, documentId, colour, redConfirmation } = request;
   const reversible = !externalOperationId && !documentId && !request.externalReference;
   if (prepare) {
-    if (state === "draft") result.submit = "提交申请";
+    if (reversible && state === "draft") result.submit = "提交申请";
     if (reversible && ["draft", "returned", "submitted", "approved"].includes(state)) result.withdraw = "撤回尚未外发申请";
     return result;
   }
   if (reversible && (state === "submitted" || state === "approved")) result.return = "退回重审";
-  if (state === "submitted") result.approve = "审核并占用额度";
-  if (state === "approved" && (colour === "blue" || (redConfirmation && redConfirmation.state !== "pending")))
+  if (reversible && state === "submitted") result.approve = "审核并占用额度";
+  if (reversible && state === "approved" && (colour === "blue" || redInformationSettled(redConfirmation)))
     result.start_external = "登记开始官方渠道办理";
-  if (state === "approved" && request.externalReference) result.unknown = "按原受理引用核实结果";
+  if (state === "approved" && (request.externalReference || externalOperationId)) result.unknown = "按原受理引用核实结果";
   if ((state === "issuing" || state === "unknown") && externalOperationId) {
     result.unknown = "原外发结果尚未核实";
     if (!documentId) result.confirm_failed = "已取得确定失败依据";
@@ -624,7 +624,7 @@ function InvoiceForm() {
         {kind === "prepare-decision" && !noDecision && select(["decision"], "办理动作", choices)}
         {kind === "decision" && !noDecision && <>{select(["decision"], "办理动作", choices)}
           {recordsOfficialReference && text(["externalReference"], "官方渠道原受理或结果引用",
-            decision === "confirm_failed" || decision === "start_external" && !reviewedRequest?.externalReference)}</>}
+            decision === "confirm_failed" || decision === "start_external")}</>}
         {kind === "red-information" && <>
           {redInformationInFlight && <Alert type="info" title="补录原红字确认" description="沿原外发号记录官方事实。保存只更新红字确认，红票仍须另行核对匹配。" />}
           {redInformationRequest && !canRecordInvoiceRedInformation(redInformationRequest) && <Alert type="info" title="该申请没有可补录的红字确认事项" />}

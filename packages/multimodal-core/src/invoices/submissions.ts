@@ -4,84 +4,62 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import { MultimodalError } from "../contracts";
 import { InvoiceId, InvoiceRequestSchema, type InvoiceRequest } from "./contracts";
 import type { InvoiceAccess, InvoiceSources, InvoiceStore } from "./ports";
-import type { InvoiceContext, InvoiceContextRunner } from "./context";
+import { invoiceCustomerContextIn, type InvoiceContext, type InvoiceContextRunner } from "./context";
 import { InvoiceCorrectionService } from "./corrections";
-import { assertInvoiceQuota, invoiceQuota, redInvoiceQuota, validateInvoiceAmounts } from "./ledger";
+import { InvoiceRequestService } from "./requests";
 import { decodeInvoiceResult, InvoiceReceiptSchema } from "./receipts";
 import { assertInvoiceRequestOriginalScope } from "./documents";
 import { InvoiceSubmissionMaterial, InvoiceSubmissionPreview, InvoiceSubmissionResult, PrepareInvoiceDraftSubmission, SubmitExistingInvoiceDraft } from "./submission-contracts";
 export * from "./submission-contracts";
 const denied = (): never => { throw new MultimodalError("denied", "当前身份无权提交该原开票申请"); };
 const conflict = (message: string): never => { throw new MultimodalError("state_conflict", message); };
+type SubmissionContext = InvoiceContext & { memberRevision?: number };
+type SubmissionScope = Pick<SubmitExistingInvoiceDraft, "enterpriseId" | "customerId">;
 export class InvoiceDraftSubmissionService {
-  constructor(private readonly runner: InvoiceContextRunner) {}
-  private async context(principal: CorePrincipal, store: InvoiceStore, access: InvoiceAccess, command: Pick<SubmitExistingInvoiceDraft, "enterpriseId" | "customerId">, write: boolean): Promise<InvoiceContext> {
+  private readonly requests: InvoiceRequestService;
+  constructor(private readonly runner: InvoiceContextRunner) {
+    this.requests = new InvoiceRequestService(runner, new InvoiceCorrectionService(runner));
+  }
+  private async context(principal: CorePrincipal, store: InvoiceStore, access: InvoiceAccess, command: SubmissionScope, write: boolean): Promise<SubmissionContext> {
     if (principal.tenantId !== access.tenantId || principal.subjectId !== access.userId || !["client", "operator"].includes(principal.audience)) denied();
     if (principal.audience === "operator") {
       if (command.customerId !== null) denied();
       const context = await this.runner.context(store, access, command.enterpriseId); await this.runner.authorize(context, "invoices:prepare", write); return context;
     }
-    if (!command.customerId || !access.invoicePermissions?.includes("invoices:self")) denied();
-    const enterprise = await store.find(command.enterpriseId), customer = await store.directory.party(command.enterpriseId, command.customerId!);
-    const member = (await store.directory.customerMembers(command.enterpriseId, command.customerId!)).find(value => value.userId === access.userId && value.active);
-    if (!enterprise || enterprise.tenantId !== access.tenantId || !customer || customer.kind !== "customer" || customer.state === "deleted"
-      || !member || !["administrator", "finance"].includes(member.role)) return denied();
-    return { store, access, enterprise };
+    if (!command.customerId) return denied();
+    return invoiceCustomerContextIn(store, access, command.enterpriseId, command.customerId, true);
+  }
+  private async finish(principal: CorePrincipal, context: SubmissionContext, scope: SubmissionScope, write: boolean) {
+    const current = await this.context(principal, context.store, context.access, scope, write);
+    if (current.memberRevision !== context.memberRevision) return denied();
   }
   private async current(context: InvoiceContext, command: Pick<SubmitExistingInvoiceDraft, "requestId" | "customerId">): Promise<InvoiceRequest> {
     const value = await context.store.invoices.request(context.enterprise.id, command.requestId);
-    if (!value) return denied();
+    if (!value || value.id !== command.requestId) return denied();
     await this.visible(context, value, command.customerId); return value;
   }
   /** 历史收据的每条原业务仍须复权，不能只核已被修订的当前申请行。 */
   private async visible(context: InvoiceContext, value: InvoiceRequest, customerId: string | null): Promise<void> {
     if (!value || value.tenantId !== context.access.tenantId || value.enterpriseId !== context.enterprise.id) return denied();
     assertInvoiceRequestOriginalScope(value, context.enterprise.id);
-    if (customerId) {
-      if (value.purpose !== "business" || value.counterpartyId !== customerId) return denied();
-      for (const line of value.lines) {
-        const charge = await this.runner.charge(context, line.chargeId), basis = line.basis;
-        if (charge.direction !== "receivable" || charge.counterpartyId !== customerId || !basis || line.rawOriginal
-          || basis.tenantId !== context.access.tenantId || basis.enterpriseId !== context.enterprise.id || basis.chargeId !== line.chargeId
-          || basis.direction !== "outgoing" || basis.counterpartyId !== customerId) return denied();
-        const references = [charge.business, basis.business].filter((reference, index, all) => all.findIndex(item => item.kind === reference.kind && item.id === reference.id) === index);
-        for (const business of references) {
-          const fact: Awaited<ReturnType<InvoiceSources["customerBusiness"]>> = await this.runner.sources.customerBusiness?.(context.store, context.access, context.enterprise.id, customerId, business);
-          if (!fact || fact.tenantId !== context.access.tenantId || fact.enterpriseId !== context.enterprise.id || fact.customerId !== customerId
-            || fact.userId !== context.access.userId || fact.business.kind !== business.kind || fact.business.id !== business.id) return denied();
-        }
+    if (!customerId) return this.runner.assertResultAccess(context, { kind: "request", value });
+    if (value.purpose !== "business" || value.counterpartyId !== customerId) return denied();
+    for (const line of value.lines) {
+      const charge = await this.runner.charge(context, line.chargeId), basis = line.basis;
+      if (charge.direction !== "receivable" || charge.counterpartyId !== customerId || !basis || line.rawOriginal
+        || basis.tenantId !== context.access.tenantId || basis.enterpriseId !== context.enterprise.id || basis.chargeId !== line.chargeId
+        || basis.direction !== "outgoing" || basis.counterpartyId !== customerId) return denied();
+      const references = [charge.business, basis.business].filter((reference, index, all) => all.findIndex(item => item.kind === reference.kind && item.id === reference.id) === index);
+      for (const business of references) {
+        const fact: Awaited<ReturnType<InvoiceSources["customerBusiness"]>> = await this.runner.sources.customerBusiness?.(context.store, context.access, context.enterprise.id, customerId, business);
+        if (!fact || fact.tenantId !== context.access.tenantId || fact.enterpriseId !== context.enterprise.id || fact.customerId !== customerId
+          || fact.userId !== context.access.userId || fact.business.kind !== business.kind || fact.business.id !== business.id) return denied();
       }
     }
   }
   private expected(value: InvoiceRequest, command: SubmitExistingInvoiceDraft) {
     this.runner.expected(value, command.expectedRevision);
     if (value.state !== "draft" || requestFingerprint(value) !== command.draftHash) conflict("原开票草稿或预览已变化，请重新确认");
-  }
-  /** 当前费用/原蓝票额度仅复验，不保存新依据覆盖原申请快照。 */
-  private async revalidate(context: InvoiceContext, value: InvoiceRequest) {
-    if (value.purpose === "correction") { await new InvoiceCorrectionService(this.runner).revalidate(context, value); return; }
-    for (const line of value.lines) {
-      const charge = await this.runner.charge(context, line.chargeId), facts = await this.runner.facts(context, line.chargeId);
-      if (charge.direction !== "receivable" || !line.basis || line.rawOriginal) conflict("申请不属于本企业原销售费用");
-      let basis;
-      if (value.colour === "blue") {
-        if (line.originalAllocationId !== null) conflict("蓝票申请不能关联红冲原行");
-        basis = await this.runner.basis(context, line.chargeId);
-        assertInvoiceQuota(line.amounts, invoiceQuota(basis, facts.allocations, facts.requests, facts.books, facts.observations, value.id));
-      } else {
-        const original = facts.allocations.find(item => item.id === line.originalAllocationId && item.colour === "blue");
-        if (!original) return conflict("原有效蓝票分配已不存在");
-        for (const id of await context.store.invoices.documentRedIds(original.documentId)) {
-          const book = await context.store.invoices.bookByDocument(context.enterprise.id, id);
-          if (!book || book.state !== "matched" || !book.activeMatchId) conflict("原蓝票存在未匹配红票，须先核原结果");
-        }
-        basis = original.basis;
-        assertInvoiceQuota(line.amounts, redInvoiceQuota(original, facts.allocations, facts.requests, value.id));
-      }
-      validateInvoiceAmounts(line.amounts, basis.tax, value.colour === "red", basis.priceBasis);
-      if (requestFingerprint(basis) !== requestFingerprint(line.basis) || basis.counterpartyId !== value.counterpartyId
-        || requestFingerprint(basis.header) !== requestFingerprint(value.header)) conflict("原费用或开票依据已变化，须退回原草稿重新核实");
-    }
   }
   private result(command: SubmitExistingInvoiceDraft, value: InvoiceRequest): InvoiceSubmissionResult {
     return InvoiceSubmissionResult.parse({ operationId: command.operationId, enterpriseId: command.enterpriseId, customerId: command.customerId,
@@ -96,7 +74,12 @@ export class InvoiceDraftSubmissionService {
   }
   async prepareIn(principal: CorePrincipal, store: InvoiceStore, access: InvoiceAccess, input: unknown) {
     const command = SubmitExistingInvoiceDraft.parse(input), context = await this.context(principal, store, access, command, true), value = await this.current(context, command);
-    this.expected(value, command); await this.revalidate(context, value);
+    return this.preview(principal, context, command, value);
+  }
+  private async preview(principal: CorePrincipal, context: SubmissionContext, command: SubmitExistingInvoiceDraft, value: InvoiceRequest) {
+    this.expected(value, command);
+    await this.requests.revalidateIssuableIn(context, value);
+    await this.finish(principal, context, command, true);
     const { id, revision, enterpriseId, counterpartyId, colour, purpose, header, lines, amounts, updatedAt } = value;
     return InvoiceSubmissionPreview.parse({ id, revision, enterpriseId, counterpartyId, colour, purpose, header,
       lines: lines.map(line => ({ chargeId: line.chargeId, amounts: line.amounts })), amounts, updatedAt, state: "draft", draftHash: command.draftHash });
@@ -106,7 +89,8 @@ export class InvoiceDraftSubmissionService {
     return this.runner.execution.run({ principal, permission: principal.audience === "client" ? "invoices:self" : "invoices:prepare", purpose: "business" }, async (store, access) => {
       const context = await this.context(principal, store, access, { enterpriseId, customerId }, true), value = await this.current(context, { customerId, requestId });
       if (value.state !== "draft") conflict("原申请已提交或办理，请读取原申请结果");
-      await this.revalidate(context, value);
+      await this.requests.revalidateIssuableIn(context, value);
+      await this.finish(principal, context, { enterpriseId, customerId }, true);
       return InvoiceSubmissionMaterial.parse({ enterpriseId, customerId, preview: { id: value.id, revision: value.revision, enterpriseId,
         counterpartyId: value.counterpartyId, colour: value.colour, purpose: value.purpose, header: value.header,
         lines: value.lines.map(line => ({ chargeId: line.chargeId, amounts: line.amounts })), amounts: value.amounts, updatedAt: value.updatedAt, state: "draft", draftHash: requestFingerprint(value) } });
@@ -115,9 +99,9 @@ export class InvoiceDraftSubmissionService {
   prepare(principal: CorePrincipal, input: unknown) {
     const selection = PrepareInvoiceDraftSubmission.parse(input);
     return this.runner.execution.run({ principal, permission: principal.audience === "client" ? "invoices:self" : "invoices:prepare", purpose: "business" }, async (store, access) => {
-      const scope = { ...selection, draftHash: "0".repeat(64) }, context = await this.context(principal, store, access, scope, true);
-      const original = await this.current(context, scope), command = SubmitExistingInvoiceDraft.parse({ ...selection, draftHash: requestFingerprint(original) });
-      return { command, preview: await this.prepareIn(principal, store, access, command) };
+      const context = await this.context(principal, store, access, selection, true), original = await this.current(context, selection);
+      const command = SubmitExistingInvoiceDraft.parse({ ...selection, draftHash: requestFingerprint(original) });
+      return { command, preview: await this.preview(principal, context, command, original) };
     });
   }
   async observeIn(principal: CorePrincipal, store: InvoiceStore, access: InvoiceAccess, input: unknown) {
@@ -130,6 +114,7 @@ export class InvoiceDraftSubmissionService {
     if (result?.kind !== "request" || result.value.id !== command.requestId || result.value.state !== "submitted"
       || result.value.revision !== command.expectedRevision + 1) return conflict("原申请提交收据不一致");
     await this.current(context, command); await this.visible(context, result.value, command.customerId);
+    await this.finish(principal, context, command, false);
     return { status: "recorded" as const, receipt: this.result(command, result.value) };
   }
   observe(principal: CorePrincipal, input: unknown) {
@@ -147,15 +132,19 @@ export class InvoiceDraftSubmissionService {
       const result = decodeInvoiceResult(previous.invoice, access.tenantId, command.enterpriseId);
       if (result?.kind !== "request" || result.value.id !== command.requestId || result.value.state !== "submitted"
         || result.value.revision !== command.expectedRevision + 1) return conflict("原申请提交收据不一致");
-      await this.current(context, command); await this.visible(context, result.value, command.customerId); return this.result(command, result.value);
+      await this.current(context, command); await this.visible(context, result.value, command.customerId);
+      await this.finish(principal, context, command, true);
+      return this.result(command, result.value);
     }
     if (!["active", "suspended"].includes(context.enterprise.state)) conflict("企业尚未开通申请办理");
-    const value = await this.current(context, command); this.expected(value, command); await this.revalidate(context, value);
+    const value = await this.current(context, command); this.expected(value, command); await this.requests.revalidateIssuableIn(context, value);
     // 原号回读已在上方返回；只有本次新提交重核当前逐行争议，不改旧收据。
     await this.beforeSubmit(context, command);
     const submitted = InvoiceRequestSchema.parse({ ...value, ...this.runner.stamp(context, value), state: "submitted", resultEvidence: command.evidence });
     await store.invoices.saveRequest(submitted, value.revision);
     await store.saveReceipt({ ...InvoiceReceiptSchema.parse({ operationId: command.operationId, enterprise: context.enterprise, invoice: { kind: "request", value: submitted } }), actorId: access.userId, fingerprint });
+    await this.visible(context, submitted, command.customerId);
+    await this.finish(principal, context, command, true);
     return this.result(command, submitted);
   }
   submit(principal: CorePrincipal, input: unknown) {

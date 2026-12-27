@@ -7,7 +7,8 @@ import { canRecordInvoiceRedInformation, ConfirmRedInformation, DecideInvoiceReq
   type InvoiceRequest } from "./contracts";
 import type { InvoiceContext, InvoiceContextRunner } from "./context";
 import type { InvoiceCorrectionService } from "./corrections";
-import { assertInvoiceQuota, invoiceConflict, invoiceQuota, redInvoiceQuota, sumInvoiceAmounts, validateInvoiceAmounts } from "./ledger";
+import { assertInvoiceQuota, invoiceConflict, invoiceQuota, redInvoiceQuota, sameInvoiceAmounts, sumInvoiceAmounts, validateInvoiceAmounts } from "./ledger";
+import { assertBlueAllocationScope, assertInvoiceOriginalResolved } from "./matching";
 import { assertInvoiceRequestOriginalScope } from "./documents";
 import { readSettlementScopeIn } from "../settlements/list-scope/service";
 import { assertStatementDisputeInvoiceCapacityIn } from "../settlements/statement-disputes/invoice-changes";
@@ -30,7 +31,7 @@ export class InvoiceRequestService {
   }
   async find(context: InvoiceContext, id: string) {
     Id.parse(id); const value = await context.store.invoices.request(context.enterprise.id, id);
-    if (!value) throw new MultimodalError("not_found", "票据申请不存在或不可见");
+    if (!value || value.id !== id || value.tenantId !== context.access.tenantId) throw new MultimodalError("not_found", "票据申请不存在或不可见");
     assertInvoiceRequestOriginalScope(value, context.enterprise.id); return value;
   }
   get(principal: CorePrincipal, enterpriseId: string, id: string) { return this.runner.read(principal, enterpriseId, async context => {
@@ -65,6 +66,7 @@ export class InvoiceRequestService {
     const keys = selections.map(value => `${value.chargeId}:${value.originalAllocationId ?? "blue"}`);
     if (new Set(keys).size !== keys.length) invoiceConflict("同一费用或原蓝票分配不能在申请中重复");
     const lines: InvoiceRequest["lines"] = [];
+    const verifiedBlue = new Set<string>();
     for (const selection of selections) {
       const charge = await this.runner.charge(context, selection.chargeId);
       if (charge.direction !== "receivable") invoiceConflict("开具申请只供本企业实际对客销售费用，采购须登记真实来票");
@@ -76,13 +78,22 @@ export class InvoiceRequestService {
         assertInvoiceQuota(selection.amounts, invoiceQuota(basis, facts.allocations, facts.requests, facts.books, facts.observations, requestId));
       } else {
         const original = selection.originalAllocationId ? facts.allocations.find(value => value.id === selection.originalAllocationId && value.colour === "blue") : undefined;
-        if (!original) invoiceConflict("红票申请须关联本费用原有效蓝票分配");
-        for (const documentId of await context.store.invoices.documentRedIds(original!.documentId)) {
-          const book = await context.store.invoices.bookByDocument(context.enterprise.id, documentId);
-          if (!book || book.state !== "matched" || !book.activeMatchId) invoiceConflict("原税票已有未在本企业核实匹配的红票，不能重复占用红冲额度");
+        if (!original) return invoiceConflict("红票申请须关联本费用原有效蓝票分配");
+        assertBlueAllocationScope(original, charge);
+        if (!verifiedBlue.has(original.documentId)) {
+          const repository = context.store.invoices, enterpriseId = context.enterprise.id;
+          await assertInvoiceOriginalResolved(repository, enterpriseId, original.documentId);
+          for (const documentId of await repository.documentRedIds(original.documentId)) {
+            const book = await repository.bookByDocument(enterpriseId, documentId);
+            if (!book || book.tenantId !== context.access.tenantId || book.enterpriseId !== enterpriseId || book.documentId !== documentId
+              || book.direction !== "outgoing" || book.counterpartyId !== charge.counterpartyId || book.state !== "matched" || !book.activeMatchId)
+              invoiceConflict("原税票已有未在本企业核实匹配的红票，不能重复占用红冲额度");
+            await assertInvoiceOriginalResolved(repository, enterpriseId, documentId);
+          }
+          verifiedBlue.add(original.documentId);
         }
-        assertInvoiceQuota(selection.amounts, redInvoiceQuota(original!, facts.allocations, facts.requests, requestId));
-        basis = original!.basis;
+        assertInvoiceQuota(selection.amounts, redInvoiceQuota(original, facts.allocations, facts.requests, requestId));
+        basis = original.basis;
       }
       // 红冲以原真实蓝票分配的逐项额度为准，不按后来配置或净额公式重算官方原税额。
       validateInvoiceAmounts(selection.amounts, basis.tax, colour === "red", basis.priceBasis);
@@ -106,12 +117,18 @@ export class InvoiceRequestService {
       return invoiceConflict("原申请的红冲重开来源不能换接或删除");
     return source.reference;
   }
-  private async revalidateIssuableIn(context: InvoiceContext, value: InvoiceRequest) {
+  /** 普通申请、原草稿提交和开具准备复用同一原行校验。历史收据不重算。 */
+  async revalidateIssuableIn(context: InvoiceContext, value: InvoiceRequest) {
+    if (value.tenantId !== context.access.tenantId || value.enterpriseId !== context.enterprise.id
+      || !sameInvoiceAmounts(sumInvoiceAmounts(value.lines.map(line => line.amounts)), value.amounts))
+      invoiceConflict("原申请企业或逐行价税合计不符，须回原记录核实");
+    if (await hasInvoiceExternalFactIn(context, value)) invoiceConflict("原申请已有官方引用、外发或真实票据依据，请沿原操作核实结果");
     if (value.purpose === "correction") await this.corrections.revalidate(context, value);
     else {
       if (value.reissue) await this.reissueIn(context, value.reissue, value.colour, value.lines, value);
       const lines = await this.lines(context, value.colour, value.lines, value.id);
-      if (JSON.stringify(lines) !== JSON.stringify(value.lines)) invoiceConflict("实际费用或开票依据已变化，须退回草稿重新核实，不覆盖原申请");
+      if (lines[0].basis!.counterpartyId !== value.counterpartyId || JSON.stringify(lines[0].basis!.header) !== JSON.stringify(value.header)
+        || JSON.stringify(lines) !== JSON.stringify(value.lines)) invoiceConflict("实际费用或开票依据已变化，须退回草稿重新核实，不覆盖原申请");
     }
   }
   save(principal: CorePrincipal, enterpriseId: string, input: unknown) {
@@ -145,29 +162,28 @@ export class InvoiceRequestService {
       if (parsed.decision === "submit" || parsed.decision === "approve" || parsed.decision === "start_external") {
         const expected = parsed.decision === "submit" ? "draft" : parsed.decision === "approve" ? "submitted" : "approved";
         if (previous.state !== expected) invoiceConflict("当前申请状态不能执行该动作");
+        if (parsed.decision !== "start_external" && parsed.externalReference) invoiceConflict("提交与审核不能提前登记外部受理引用");
         await this.revalidateIssuableIn(context, previous);
         if (parsed.decision === "start_external") {
           if (previous.colour === "red" && !redInformationSettled(previous.redConfirmation)) invoiceConflict("红字信息所需确认尚未核实，不能开始外部开具");
-          if (!parsed.externalReference && !previous.externalReference) invoiceConflict("外部人工开具须记录原官方渠道受理或资料交付引用");
-          if (previous.externalReference && parsed.externalReference && previous.externalReference !== parsed.externalReference)
-            invoiceConflict("已保存官方渠道原引用，须沿该引用核对，不能替换原外发依据");
-          externalOperationId ??= randomUUID(); state = "issuing";
+          if (!parsed.externalReference) invoiceConflict("外部人工开具须记录原官方渠道受理或资料交付引用");
+          externalOperationId = randomUUID(); state = "issuing";
         } else state = parsed.decision === "submit" ? "submitted" : "approved";
       } else if (parsed.decision === "return" || parsed.decision === "withdraw") {
         if (!(["submitted", "approved"].includes(previous.state) || parsed.decision === "withdraw" && ["draft", "returned"].includes(previous.state))
           || parsed.externalReference || await hasInvoiceExternalFactIn(context, previous)) invoiceConflict("已有外发号、官方引用或真实票据依据的申请须核原结果，不能按退回或撤回释放占用");
         state = parsed.decision === "return" ? "returned" : "withdrawn";
       } else {
-        const followOriginal = parsed.decision === "unknown" && previous.state === "approved" && previous.externalReference !== null;
+        const followOriginal = parsed.decision === "unknown" && previous.state === "approved" && (previous.externalReference !== null || previous.externalOperationId !== null);
+        if (parsed.decision === "unknown" && previous.externalReference && parsed.externalReference && parsed.externalReference !== previous.externalReference)
+          invoiceConflict("已登记官方渠道原引用，须沿原引用核对结果");
         if (followOriginal) {
           // 旧记录可能只有受理引用。沿同一官方引用登记待核，不重审旧金额，也不外发。
-          if (parsed.externalReference && parsed.externalReference !== previous.externalReference)
-            invoiceConflict("已保存官方渠道原引用，须沿该引用核对原结果");
           externalOperationId ??= randomUUID();
         } else if (!["issuing", "unknown"].includes(previous.state) || !previous.externalOperationId)
           invoiceConflict("只有原外发请求可以登记待核或确定失败");
         if (parsed.decision === "confirm_failed") {
-          if (!parsed.externalReference || await context.store.invoices.bookByRequest(enterpriseId, id)
+          if (!parsed.externalReference || previous.documentId || await context.store.invoices.bookByRequest(enterpriseId, id)
             || (await context.store.invoices.requestObservations(enterpriseId, id)).some(value => value.state === "pending")) invoiceConflict("释放占用须有确定失败依据，已有真实票据或同号待核事实须先核明");
           state = "failed";
         } else state = "unknown";
@@ -199,11 +215,12 @@ export class InvoiceRequestService {
   redQuota(principal: CorePrincipal, enterpriseId: string, allocationId: string) {
     Id.parse(allocationId); return this.runner.read(principal, enterpriseId, async context => {
       const original = await context.store.invoices.allocation(enterpriseId, allocationId);
-      if (!original) throw new MultimodalError("not_found", "原有效蓝票分配不存在");
+      if (!original || original.id !== allocationId) throw new MultimodalError("not_found", "原有效蓝票分配不存在");
       const charge = await readInvoiceChargeIn(context, this.runner.sources, original.chargeId);
       if (original.basis.tenantId !== context.access.tenantId || original.basis.enterpriseId !== enterpriseId
         || original.basis.business.kind !== charge.business.kind || original.basis.business.id !== charge.business.id)
         throw new MultimodalError("denied", "原蓝票分配不属于当前获权业务");
+      assertBlueAllocationScope(original, charge);
       const facts = await this.runner.facts(context, original.chargeId); return redInvoiceQuota(original, facts.allocations, facts.requests);
     });
   }
