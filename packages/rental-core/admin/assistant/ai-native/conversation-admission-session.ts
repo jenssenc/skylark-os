@@ -20,6 +20,9 @@ type Capability = 'order_explanation' | 'opening_diagnosis' | 'quote_clarificati
 type Marker = AiConversationTurnReferenceDraft & { expectedRevision: number; requestHash: string; capabilityCode: Capability; rotation?: ConversationClosureProof };
 type Ports = { admit(command: AiConversationTurnAdmissionDraft, signal: AbortSignal): Promise<unknown>;
   admission(command: AiConversationTurnReferenceDraft, signal: AbortSignal): Promise<unknown>;
+  /** Direct chat has no separate review step. Persist its locator together
+   * with the journal, after all asynchronous preparation and before dispatch. */
+  recordChatLocator?(): void;
   /** Keep the original key until a host that needs the current head can verify it. */
   readRejectedHead?(signal: AbortSignal): Promise<AiConversationObservationDraft> };
 export type ConversationAdmissionUnsent = Readonly<{ kind: 'unsent-admission' }>;
@@ -69,6 +72,7 @@ function marker(value: unknown, conversationId: string): value is Marker {
 export class ConversationAdmissionSession {
   private active = true; private request: AbortController | null = null; private listeners = new Set<() => void>();
   private command: AiConversationTurnAdmissionDraft | null = null; private state: ConversationAdmissionState;
+  private chatMarker: Marker | null = null;
   private unsentReview: ConversationAdmissionUnsent | null = null;
   constructor(private readonly conversationId: string, private readonly ports: Ports, private readonly current: () => boolean,
     private readonly storage: Storage | undefined, private readonly key: string, private readonly newKey = () => globalThis.crypto.randomUUID()) {
@@ -81,9 +85,9 @@ export class ConversationAdmissionSession {
   snapshot = () => this.state;
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   activate() { this.active = true; }
-  retract() { this.command = null; this.unsentReview = null; this.request?.abort(); this.publish({ prepared: false, reviewedInput: null, reviewedSections: null, reviewedQuote: null, reviewedGoal: null, observation: null, feedback: this.state.locked ? 'unknown' : 'idle' }); }
+  retract() { this.command = null; this.chatMarker = null; this.unsentReview = null; this.request?.abort(); this.publish({ prepared: false, reviewedInput: null, reviewedSections: null, reviewedQuote: null, reviewedGoal: null, observation: null, feedback: this.state.locked ? 'unknown' : 'idle' }); }
   dispose() {
-    this.active = false; this.command = null; this.unsentReview = null; this.request?.abort();
+    this.active = false; this.command = null; this.chatMarker = null; this.unsentReview = null; this.request?.abort();
     this.state = Object.freeze({ ...this.state, prepared: false, reviewedInput: null,
       reviewedSections: null, reviewedQuote: null, reviewedGoal: null, observation: null });
   }
@@ -145,13 +149,26 @@ export class ConversationAdmissionSession {
         expectedRevision: command.expectedRevision, capabilityCode: request.sceneCode as Capability, requestHash: await commandHash(command.request) };
       this.check(controller.signal); if (!marker(original, this.conversationId)) throw Error('AI_INVALID_INPUT');
       if (this.storage.getItem(this.key) !== null) { this.publish({ locked: true }); throw Error('AI_RESULT_UNKNOWN'); }
-      const saved = JSON.stringify(original); if (saved.length > JOURNAL_MAX_LENGTH) throw Error('AI_INVALID_INPUT');
       this.publish({ locked: true });
-      this.storage.setItem(this.key, saved); if (this.storage.getItem(this.key) !== saved) throw Error('AI_RESOURCE_UNAVAILABLE');
+      if (this.ports.recordChatLocator) this.chatMarker = original;
+      else this.record(original);
       this.command = structuredClone(command); this.showReviewed(request);
     } catch (failure) { if (this.active) this.publish({ prepared: false, feedback: this.state.locked ? 'unknown' : 'unavailable' }); throw failure; }
     finally { if (this.request === controller) this.request = null; if (this.active) this.publish({ busy: false }); }
   };
+  private record(original: Marker) {
+    const saved = JSON.stringify(original); if (saved.length > JOURNAL_MAX_LENGTH) throw Error('AI_INVALID_INPUT');
+    if (!this.storage || this.storage.getItem(this.key) !== null) throw Error('AI_RESULT_UNKNOWN');
+    this.storage.setItem(this.key, saved);
+    if (this.storage.getItem(this.key) !== saved) throw Error('AI_RESOURCE_UNAVAILABLE');
+    try { this.ports.recordChatLocator?.(); }
+    catch (error) {
+      // Only this exact synchronously prepared command is provably unsent.
+      // Once admit() is entered even a lost reply must retain both keys.
+      if (this.storage.getItem(this.key) === saved) this.storage.removeItem(this.key);
+      throw error;
+    }
+  }
   private original(): Marker {
     const raw = this.storage?.getItem(this.key); if (!raw || raw.length > JOURNAL_MAX_LENGTH) throw Error('AI_RESULT_UNKNOWN');
     const value: unknown = JSON.parse(raw); if (!marker(value, this.conversationId)) throw Error('AI_RESULT_UNKNOWN');
@@ -330,17 +347,20 @@ export class ConversationAdmissionSession {
   reconcile = () => this.run(false);
   private async run(send: boolean) {
     this.check(); if (this.request) throw Error('AI_BUSY');
-    const original = this.original(), command = this.command && structuredClone(this.command);
+    const chatMarker = send ? this.chatMarker : null;
+    const original = chatMarker ?? this.original(), command = this.command && structuredClone(this.command);
     if (send && (original.rotation || !command || !this.state.prepared || command.admissionKey !== original.admissionKey)) throw Error('AI_RESULT_UNKNOWN');
     if (send && this.unsentReview) this.retainedUnsent(this.unsentReview);
     const controller = new AbortController(); this.request = controller;
     // Once a send is attempted, even an invalid/unknown reply cannot resend it.
     withdrawConversationUnsentAdmission(this.unsentReview ?? undefined); this.unsentReview = null;
+    this.chatMarker = null;
     this.command = null; this.publish({ busy: true, locked: true, prepared: false, reviewedInput: null, reviewedSections: null, reviewedQuote: null, reviewedGoal: null, observation: null });
     try {
       if (send && (command!.conversationId !== original.conversationId || command!.expectedRevision !== original.expectedRevision
         || command!.request.sceneCode !== original.capabilityCode || await commandHash(command!.request) !== original.requestHash)) throw Error('AI_RESULT_UNKNOWN');
       this.check(controller.signal);
+      if (chatMarker) this.record(chatMarker);
       const value = await (send ? this.ports.admit(command!, controller.signal) : this.ports.admission({ draftVersion: original.draftVersion,
         conversationId: original.conversationId, admissionKey: original.admissionKey }, controller.signal));
       this.check(controller.signal);

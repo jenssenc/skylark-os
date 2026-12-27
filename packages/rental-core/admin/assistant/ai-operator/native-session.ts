@@ -26,7 +26,7 @@ import type { AiTaskLiveTextPreviewDraft } from '@rental-os/platform-contracts/a
 import type { AiConversationModelsReadDraft } from '@rental-os/shared';
 import { RENTAL_STANDARD_AI_SCENES, type RentalStandardAiPresetId } from '@rental-os/rental-core/ai';
 import { ConversationTurnPageUnavailable } from '../ai-native/conversation-history-reader';
-import { conversationModelConflict, conversationReadAccessDenied } from '../ai-native/conversation-read-errors';
+import { conversationModelConflict, conversationReadAccessDenied, conversationReceiptUnavailable } from '../ai-native/conversation-read-errors';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
 
 export type NativeScene = 'quote_clarification' | 'order_explanation' | 'opening_diagnosis';
@@ -320,8 +320,8 @@ export class NativeOperatorSession {
       const bound: Locator = { ...locator, conversationId: receipt.conversationId, pending: false, beforeAdmission: true };
       const observed = await this.metadata(bound, signal);
       // The original repository creates the empty head and its receipt in one
-      // transaction. Any admitted turn advances the revision. The local stage
-      // is cleared before preparing an Admission, even if that preparation fails.
+      // transaction. Any admitted turn advances the revision. The creation
+      // locator remains available until an Admission has its own journal.
       if (observed.status !== 'active' || observed.currentTurn || observed.revision !== receipt.revision
         || this.d.storage?.getItem(this.admissionJournal(receipt.conversationId)) !== null
         || !displaySame(this.locate(locator.chatId), locator)) throw Error('AI_RESULT_UNKNOWN');
@@ -596,10 +596,11 @@ export class NativeOperatorSession {
     if (input.scene === 'order_explanation' && !['status', 'fees', 'payments', 'next_steps'].includes(input.question ?? '')) throw Error('请明确选择本次订单问题。');
     if (input.scene === 'opening_diagnosis' && (!input.sections?.length || input.sections.length > 9
       || input.sections.some(section => !id(section)) || new Set(input.sections).size !== input.sections.length)) throw Error('请明确选择开业检查分区。');
-    const existing = this.locate(input.chatId);
+    const existing = this.locate(input.chatId), previous = this.frames.get(input.chatId);
     // Only read()/open() reconcile a prior attempt. A new message is never
     // silently answered with an old result or used to rotate an unknown turn.
-    if (existing && (!this.frames.get(input.chatId)?.readyForNext || existing.scene !== input.scene))
+    if (existing && (!previous?.readyForNext || !previous.observation || previous.conversationId !== existing.conversationId
+      || previous.scene !== input.scene || existing.scene !== input.scene))
       throw Error('当前轮次已受理，新输入尚未发送。请先核对原结果并使用原补充信息入口。');
     if (this.locators().some(row => row.pending)) throw Error('原请求结果待核对，请先核对上次提交或读取原对话。');
     this.busy = true;
@@ -636,37 +637,58 @@ export class NativeOperatorSession {
           throw new NativeModelPreflightError('changed');
         }
       } else if (input.modelSelection !== undefined) throw Error('此旧入口不接受能力内的模型选择。');
-      this.save(locator);
-      if (!locator.conversationId) await this.createConversation(locator, signal, observers?.creationPending);
-      if (!locator.conversationId) throw Error('AI_RESULT_UNKNOWN');
-      frame = { conversationId: locator.conversationId, scene: input.scene, turn: null, result: null, phase: 'admission', historical: false };
-      this.publish(input.chatId, frame, signal, existing ? undefined : 'created');
-      const observed = await this.metadata(locator, signal);
-      frame = { ...frame, observation: observed };
-      if (locator.beforeAdmission) {
-        if (observed.status !== 'active' || observed.revision !== 1 || observed.currentTurn
-          || this.d.storage?.getItem(this.admissionJournal(frame.conversationId)) !== null) throw Error('AI_RESULT_UNKNOWN');
-        delete locator.beforeAdmission;
+      if (!locator.conversationId) {
         this.save(locator);
+        await this.createConversation(locator, signal, observers?.creationPending);
+        if (!locator.conversationId) throw Error('AI_RESULT_UNKNOWN');
+        frame = { conversationId: locator.conversationId, scene: input.scene, turn: null, result: null, phase: 'admission', historical: false };
+        this.publish(input.chatId, frame, signal, 'created');
       }
-      const admission = new ConversationAdmissionSession(frame.conversationId, {
+      // A read failure on an existing conversation is not a pending write.
+      // Keep the verified round for retry, but never use it for a newer head.
+      const conversationId = locator.conversationId;
+      const observed = await this.metadata(locator, signal).catch(error => {
+        if (existing && live() && this.frames.get(input.chatId) === previous
+          && (conversationReadAccessDenied(error) || conversationReceiptUnavailable(error))) this.withholdTask(input.chatId);
+        throw error;
+      });
+      if (existing && (this.frames.get(input.chatId) !== previous || !displaySame(this.locate(input.chatId), existing)))
+        throw Error('AI_SCOPE_CHANGED');
+      if (observed.status !== 'active' || observed.currentTurn || locator.beforeAdmission && observed.revision !== 1
+        || existing && previous?.observation && !displaySame(withoutClosedTurn(previous.observation), observed)) {
+        if (existing) this.withholdTask(input.chatId);
+        throw Error('AI_REVISION_CONFLICT');
+      }
+      const submitting: NativeFrame = { conversationId, scene: input.scene, turn: null, result: null,
+        phase: 'admission', historical: false, observation: observed };
+      const admission = new ConversationAdmissionSession(conversationId, {
         ...this.admissionPorts(locator, signal),
+        recordChatLocator: () => {
+          this.check(signal);
+          if (this.frames.get(input.chatId) !== (existing ? previous : frame)
+            || !displaySame(this.locate(input.chatId), existing ?? locator)
+            || this.locators().some(row => row.pending && row.chatId !== input.chatId)) throw Error('AI_SCOPE_CHANGED');
+          delete locator.beforeAdmission;
+          this.save(locator);
+        },
         admit: (command, requestSignal) => {
           const active = AbortSignal.any([signal, requestSignal]);
           this.check(active);
+          frame = submitting;
+          if (existing) this.publish(input.chatId, frame, signal);
           // The in-memory reply must follow the actual request key even when the acknowledgement is lost.
           observers?.admissionDispatched?.({ conversationId: command.conversationId, admissionKey: command.admissionKey });
           return this.d.api.admit(command, active);
         },
       }, live, this.d.storage,
-        this.admissionJournal(frame.conversationId)); resources.push(admission);
+        this.admissionJournal(conversationId)); resources.push(admission);
       if (input.scene === 'quote_clarification') await admission.prepareQuoteGoal(observed, input.text, input.modelSelection, input.deliverable);
       else if (input.scene === 'opening_diagnosis') await admission.prepareOpening(observed, input.sections!, input.modelSelection);
       else await admission.prepare(observed, input.orderId!, input.question!, input.modelSelection);
       this.check(signal); await admission.send(); this.check(signal);
       const turn = admission.snapshot().observation?.result;
       if (!turn) throw Error('AI_RESULT_UNKNOWN');
-      frame = { ...frame, turn, phase: 'task' }; this.publish(input.chatId, frame, signal, 'admitted');
+      frame = { ...submitting, turn, phase: 'task' }; this.publish(input.chatId, frame, signal, 'admitted');
       const creation = new ConversationTaskCreationSession(frame.conversationId, this.d.api, live, this.d.storage,
         `ai-conversation-task-creation:${this.d.identity}:${frame.conversationId}:${turn.admissionKey}`); resources.push(creation);
       const recovery = await creation.create(turn); this.check(signal);
