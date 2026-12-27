@@ -346,11 +346,10 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
   const sources = available?.sources.length ? available : null;
   const withdrawObservedResult = (source: AiTaskModelObservationDraft) => {
     const observed = latest.current.result;
-    // A source refusal can outlast the pane. It still applies to this exact
-    // result and Task basis, without withdrawing a newer result's authority.
+    // A refusal can outlast the pane. A separate reread can return the same
+    // identifiers, so only withdraw the observation that supplied the source.
     if (!active() || liveHost.current !== host || scope.current.basisKey !== basisKey
-      || observed && (observed.status !== 'observed' || observed.result.taskId !== source.taskId
-        || observed.result.runId !== source.runId || observed.result.resultId !== source.resultId)) return false;
+      || observed?.status !== 'observed' || observed.result !== source) return false;
     request.current?.abort(); request.current = null;
     withdrawModelPresentation(true);
     scope.current.onResultChange?.(null, taskSnapshot);
