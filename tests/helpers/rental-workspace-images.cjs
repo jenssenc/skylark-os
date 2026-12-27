@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { createPublicPlatformDataPlan } = require('@rental-os/platform-api/data-plan');
 const { readOrdinary, readTree, checkRuntimeClosure, createRuntimeVerifier, rentalWorkspaceDockerfile } = require('../../scripts/package-rental-host.cjs');
 const { selectWorkspaces, projectHostLock } = require('../../scripts/rental-host-lock.cjs');
 const root = path.resolve(__dirname, '../..');
@@ -35,6 +36,15 @@ function inputs({ files: deployment, coreFiles, lock }) {
   }
   const platform = 'apps/platform-api/prisma/schema.prisma';
   files.set(platform, readOrdinary(path.join(root, platform)));
+  // 组合迁移由 Rental 运行，启动时公共宿主另从自身包内重读原件。两处固定为同一份字节。
+  const { data: foundation, migrationNames } = createPublicPlatformDataPlan();
+  assert.deepEqual(lock.platform.data, foundation);
+  for (const [i, migration] of foundation.migrations.entries()) {
+    const bytes = deployment.get('migrations/' + migrationNames[i] + '/migration.sql');
+    assert.ok(bytes, '组合部署缺少公共迁移 ' + migration.id);
+    assert.equal(hash(bytes), migration.sha256, migration.id);
+    files.set('apps/platform-api/' + migration.file, bytes);
+  }
   for (const [name, bytes] of deployment) files.set('apps/rental-api/prisma-deployment/' + name, bytes);
   const runtime = checkRuntimeClosure(files, selected, npm, 'apps/rental-api/dist/main.js', require('typescript'));
   const projected = projectHostLock(npm, selected, 'disabled', runtime.runtimePeers);
@@ -86,7 +96,8 @@ module.exports = async function verifyImages(task, material, build) {
       assert.equal(image.Config.Labels['org.opencontainers.image.revision'], revision);
       assert.equal(image.Config.Labels['skylark.ci.lock'], deployment);
       if (kind === 'api') {
-        const node = docker('run', '--rm', '--network', 'none', '--entrypoint', 'node', image.Id, '-p', 'process.versions.node').trim();
+        const node = docker('run', '--rm', '--network', 'none', '--entrypoint', 'node', image.Id, '-e',
+          "require('@rental-os/platform-api/data-plan').createPublicPlatformDataPlan(); console.log(process.versions.node)").trim();
         assert.equal(node, material.lock.platform.versions.node);
       }
       const file = kind === 'web' ? '/usr/share/nginx/html/index.html' : '/app/apps/rental-api/prisma-deployment/core.deployment.lock.json';
@@ -141,6 +152,13 @@ function verifyRestoredPair({ task, prefix, docker, images, pg, target, password
       input: json({ password, webEntry, ca: fs.readFileSync(path.join(tls, 'fullchain.pem'), 'utf8') }),
       timeout: 150000, stdio: ['pipe', 'inherit', 'inherit'] });
     for (const id of containers) assert.equal(docker('inspect', '--format', '{{.State.Running}}', id).trim(), 'true');
+  } catch (error) {
+    // exec 进程也会随主进程退出，不能仅凭 137 判为内存不足。只报告容器状态，不输出配置或原始日志。
+    for (const [i, id] of containers.entries()) {
+      const state = docker('inspect', '--format', '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}', id);
+      console.error(i === 0 ? 'API' : 'Web', '状态、退出码、内存终止', state.trim());
+    }
+    throw error;
   } finally {
     try { if (containers.length) docker('rm', '--force', '--volumes', ...containers); }
     finally { docker('network', 'rm', network); }
