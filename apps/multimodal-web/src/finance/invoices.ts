@@ -18,7 +18,10 @@ export interface MultimodalInvoiceClientPort {
 export function invoiceClientRoutes(port: MultimodalInvoiceClientPort): ClientContribution["routes"] {
   return [
     route(INVOICE_CLIENT_ROUTES.business, text("我的发票", "My invoices"), port.business),
-    route(INVOICE_CLIENT_ROUTES.book, text("真实发票与文件", "Invoice and original files"), port.book, [
+    route(INVOICE_CLIENT_ROUTES.book, text("真实发票与文件", "Invoice and original files"), async (...args) => {
+      const page = await port.book(...args);
+      return page.actionBasis && args[0].params.attachmentId ? page : { ...page, availableActionIds: [] };
+    }, [
       action(INVOICE_CLIENT_ROUTES.book, "download-original", text("下载所选真实原票", "Download selected original invoice"), [], port.prepareDownload, port.readReceipt)
     ]),
     route(INVOICE_CLIENT_ROUTES.request, text("开票申请进度", "Invoice request progress"), port.request, [

@@ -3,11 +3,12 @@ import { AddressReview, profileChanges } from "../profile/fields";
 import { bookParams } from "../profile/pages";
 import { PendingOperations } from "./pending-operations";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
+import { financialAction, financialResult, pendingInvoice } from "../finance/results";
 import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
 import { ShippingPrompt } from "./shipping-assistant";
-import { amountSource } from "../finance/amount-fields";
+import { financeReview } from "../finance/review";
 import { AssistantGuide } from "./assistant-guide";
 import { WebsiteMark, useWebsiteChannel, useWebsiteOverlayProps } from "./channel";
 /** 多式联运认证货主中心工作台：基于 UIArc 组件体系重构侧栏导航、工作台概览、结构化记录卡片与抽屉式业务表单，完整保留 ClientView 会话与原操作幂等寿命。 */
@@ -332,14 +333,12 @@ function ActionReview({ actionId, page, disabled }: { actionId: string; page: Cl
     </Alert>;
   }
   const quote = actionId === "accept-quote";
-  const payment = actionId === "confirm-payment";
   const reward = actionId === "claim-coupon" || actionId === "exchange-points";
-  if (!quote && !payment && !reward && actionId !== "submit-demand") return null;
-  const facts = page.items.filter(item => payment ? !item.destination || item.destination.routeId.endsWith(".finance-business")
-    : reward ? item.id === "points" || (item.id.startsWith("offer-") && item.status === "已选中") : !item.destination);
+  if (!quote && !reward && actionId !== "submit-demand") return null;
+  const facts = page.items.filter(item => reward ? item.id === "points" || (item.id.startsWith("offer-") && item.status === "已选中") : !item.destination);
   if (quote) return <QuoteReview facts={facts} disabled={disabled} />;
   return <section className="mm-ws-line-card">
-    <strong>{payment ? "核对各收款企业和金额" : reward ? "本次所选优惠" : "核对本次询价"}</strong>
+    <strong>{reward ? "本次所选优惠" : "核对本次询价"}</strong>
     {page.description && <p>{page.description}</p>}
     <dl className="mm-ws-kv-grid">
       {facts.map(item => (
@@ -349,9 +348,7 @@ function ActionReview({ actionId, page, disabled }: { actionId: string; page: Cl
         </div>
       ))}
     </dl>
-    <label><input type="checkbox" required disabled={disabled} /> {payment
-      ? "已核对各项收款人和金额。本次只确认付款方案，实际付款和到账另行核实。"
-      : reward ? "已核对所选规则、有效期与使用条件，确认本次办理。"
+    <label><input type="checkbox" required disabled={disabled} /> {reward ? "已核对所选规则、有效期与使用条件，确认本次办理。"
       : "我已核对需求内容和询价对象，同意提交本次询价。"}</label>
   </section>;
 }
@@ -404,11 +401,10 @@ function ActionFormSurface({
     check();
     return () => clearTimeout(timer);
   }, [expiry]);
-  const missingCharges = (action.id === "decide-statement-lines" || action.id === "submit-invoice")
-    && !amountSource(action.id, context.page, context.request);
   const overlayProps = useWebsiteOverlayProps();
   const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
-  const review = useMemo(() => deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
+  const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
+    : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
   // 仅认可当前页和客户核过的这一份输入。任何改动、拒绝后重读或切换批次均须重新确认。
   const [checked, setChecked] = useState<{ page: ClientPageData; values: typeof draft }>();
   const reviewed = checked?.page === context.page && checked.values === draft;
@@ -519,7 +515,7 @@ function ActionFormSurface({
       return;
     }
     if (
-      !currentEditor() || missingCharges || needsSelection ||
+      !currentEditor() || needsSelection ||
       contextRef.current.disabled ||
       blocked() ||
       submitting.current ||
@@ -570,7 +566,6 @@ function ActionFormSurface({
         </Alert>
       )}
 
-        {missingCharges && <Alert tone="warning" title="暂不能核对选中的原费用">请关闭表单并刷新后重新选择费用。</Alert>}
         {pastDeadline && <Alert tone="warning" title="暂不能提交本版报价">
           按本机时间已到截止时间或有效期无法核实。请刷新并核对新报价，议价不会延长有效期。
         </Alert>}
@@ -597,6 +592,7 @@ function ActionFormSurface({
         />
         {review && <section className="mm-ws-line-card mm-receipt-review" aria-label="提交前复看">
           <strong>提交前复看</strong>
+          {financialAction(action.id) && context.page.description && action.id !== "decide-statement-lines" && <div>{context.page.description}</div>}
           {context.page.items.filter(item => ["delivery-identity", "delivery-place", "delivery-offer-time", "delivery-payment-check", "signer", "contract"].includes(item.id)).map(item =>
             <div key={item.id}>{item.title} · {item.detail}</div>)}
           {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}
@@ -625,7 +621,7 @@ function ActionFormSurface({
             取消
           </Button>
         )}
-        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || missingCharges || needsSelection || awaitingReview || pastDeadline || changes?.valid === false}>
+        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || needsSelection || awaitingReview || pastDeadline || changes?.valid === false}>
           {action.label[locale]}
         </Button>
       </div>
@@ -806,7 +802,8 @@ export function MultimodalShipperWorkspace({
     return undefined;
   }, [currentShortId]);
 
-  const pageActions =
+  const invoicePending = currentShortId === "finance-invoice-request" && pendingInvoice(state.request, state.pending);
+  const pageActions = invoicePending ? [] :
     currentRoute?.actions?.filter(
       action =>
         action.id !== "toggle-topic" &&
@@ -945,8 +942,10 @@ export function MultimodalShipperWorkspace({
 
   const activeAction = pageActions.find(a => a.id === activeActionId);
   const pendingTopic = state.pending.some(ref => ref.actionId === "toggle-topic");
-  const receipt = state.feedback && state.feedback.status !== "error" && receiptAction(state.feedback.reference.actionId) ? state.feedback : undefined;
+  const receipt = state.feedback && state.feedback.status !== "error" &&
+    (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
   const saved = receipt && resultTarget(receipt);
+  const financial = receipt && financialResult(receipt);
 
   return (
     <ShippingPrompt.Provider value={currentShortId==="transport-draft" && prompt?.generation===state.generation?prompt.text:""}>
@@ -1053,9 +1052,12 @@ export function MultimodalShipperWorkspace({
                 </div>}
                 {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
                   {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
-                  {!saved && <div>{pendingReceiptLabel(receipt.reference)}</div>}
+                  {financial && <div>原单据 {financial.id} · 原修订 {financial.revision}</div>}
+                  {!saved && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
+                    {financial && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => goShort(financial.route, financial.params)}>{financial.label}</Button>}
                     {receipt.status === "unknown" && <Button type="button" size="sm" disabled={activity().busy}
                       onClick={() => { if (canLeave()) void view.readReceipt(receipt.reference); }}>按原号核对</Button>}
                     {saved && <>
@@ -1094,6 +1096,7 @@ export function MultimodalShipperWorkspace({
                 <strong style={{ fontSize: 14, color: "var(--foreground)" }}>待核对的原业务操作（{state.pending.length}）</strong>
                 <Badge tone="warning" size="sm">幂等保护中</Badge>
               </div>
+              {invoicePending && <p>本申请有待核结果，请先查询原操作号，再修订、提交或撤回申请。</p>}
               <div style={{ display: "grid", gap: 8 }}>
                 {state.pending.map(reference => (
                   <div key={reference.operationKey} className="mm-ws-pending-row">

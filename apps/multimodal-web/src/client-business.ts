@@ -12,6 +12,8 @@ import { createCustomerEvaluationClientPort, CUSTOMER_EVALUATION_ROUTES } from "
 import { EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 import { TRANSPORT_CLIENT_ROUTES } from "./transport";
 import { createMultimodalFinanceRoutes } from "./finance/contribution";
+import { invoicePage, refundPage, statementPage } from "./finance/decisions";
+import { withFinanceResults } from "./finance/results";
 import { refundApplicationsClientRoutes } from "./finance/refund-applications";
 import { prepaidBalancesClientRoutes } from "./finance/prepaid-balances";
 import { benefitReturnClientRoutes } from "./finance/benefit-returns";
@@ -49,8 +51,16 @@ function withEvaluationSource(route: ClientRoute): ClientRoute {
 export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: InvoiceClientFiles): ClientRoute[] {
   const business = createCustomerBusinessPorts(http, files);
   const splits = createInvoiceRequestSplitClientPort(http);
-  const invoices = { ...business.invoices, request: splits.withRequestSplitEntry(business.invoices.request) };
-  const finance = createMultimodalFinanceRoutes({ ...business.settlements, ...business.benefits }, invoices);
+  const finance = withFinanceResults(http, transport => {
+    const ports = transport === http ? business : createCustomerBusinessPorts(transport, files);
+    const invoices = { ...ports.invoices, request: invoicePage(splits.withRequestSplitEntry(ports.invoices.request)) };
+    const refunds = ports.refundApplications;
+    return [
+      ...createMultimodalFinanceRoutes({ ...ports.settlements, ...ports.benefits, statement: statementPage(transport) }, invoices),
+      ...refundApplicationsClientRoutes({ ...refunds, load: refundPage(refunds.load, false), loadApplication: refundPage(refunds.loadApplication, true) }),
+      ...statementDisputeClientRoutes(createStatementDisputeClientPort(transport))
+    ];
+  });
   return [
     ...customerContainerUsageClientRoutes(http),
     ...deliveredUnpackingClientRoutes(http),
@@ -58,9 +68,7 @@ export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: 
     business.financeHub,
     ...finance.map(route => files || route.id !== "finance-invoice" ? route : { ...route, actions: [] }),
     ...invoiceRequestSplitClientRoutes(splits.family),
-    ...refundApplicationsClientRoutes(business.refundApplications),
     ...prepaidBalancesClientRoutes(business.prepaidBalances),
-    ...statementDisputeClientRoutes(createStatementDisputeClientPort(http)),
     ...benefitReturnClientRoutes(business.benefitReturns.benefitReturns)
   ];
 }
