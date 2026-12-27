@@ -1,7 +1,7 @@
 /** Trusted React controls outside the opaque display. The original server
  * selects the source and executes one model operation; frame messages have
  * no path to these handlers or to business preparation/approval. */
-import { createContext, useContext, useEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import type { AiWorkbenchModelControlObservation, AiWorkbenchModelControlKind } from '@rental-os/shared/ai-admin';
 import { ActionButton, Alert } from '@rental-os/platform-admin/ui';
 import { createAiModelControlApi } from '../api/aiModelControl';
@@ -22,6 +22,11 @@ export function TaskWorkbenchModelControlProvider({ value, children }: { value: 
 }
 export const useTaskWorkbenchModelControlHost = () => useContext(ControlHostContext);
 const kindLabels: Record<AiWorkbenchModelControlKind, string> = { reinterpret: '重新解释', reformat: '重新排版' };
+const pageVisible = () => !document.hidden;
+function subscribeVisibility(notify: () => void) {
+  document.addEventListener('visibilitychange', notify);
+  return () => document.removeEventListener('visibilitychange', notify);
+}
 const errorLabels: Record<NonNullable<WorkbenchModelControlState['error']>, string> = {
   source_unavailable: '当前无法准备模型操作，仍可查看原结果或使用人工入口。',
   operation_unknown: '本次调用结果待核对，请读取原操作。',
@@ -48,12 +53,16 @@ export function TaskWorkbenchModelControls({ identity, taskId, sourceEnabled, so
   const visible = useVisibleObservationHost();
   const storageKey = workbenchModelControlStorageKey({ tenantId: auth.tenant?.tenantId ?? '',
     workspaceId: auth.currentWorkspaceId ?? '', userId: auth.user?.id ?? '', taskId });
-  const scope = useRef({ identity, taskId, storageKey, sourceEnabled, current, onAvailable });
-  scope.current = { identity, taskId, storageKey, sourceEnabled, current, onAvailable };
+  const shown = useSyncExternalStore(subscribeVisibility, pageVisible, () => false) && current();
+  // A return to the same result is a new visit. Keep the original operation
+  // journal alive across visits, but never carry a preparation between them.
+  const source = useMemo(() => ({ taskId, sourceRunId, sourceResultId,
+    enabled: shown && sourceEnabled && !!sourceRunId && !!sourceResultId }), [shown, sourceEnabled, taskId, sourceRunId, sourceResultId]);
+  const scope = useRef({ identity, taskId, storageKey, current, onAvailable });
+  useLayoutEffect(() => { scope.current = { identity, taskId, storageKey, current, onAvailable }; });
   const session = useMemo(() => new WorkbenchModelControlSession({ taskId, port, visible,
     current: () => scope.current.identity === identity && scope.current.taskId === taskId && scope.current.storageKey === storageKey
       && !document.hidden && scope.current.current(),
-    sourceEnabled: () => scope.current.sourceEnabled,
     newKey: () => crypto.randomUUID(),
     store: { read: () => window.localStorage.getItem(storageKey), write: value => window.localStorage.setItem(storageKey, value),
       exclusive: async work => {
@@ -63,18 +72,16 @@ export function TaskWorkbenchModelControls({ identity, taskId, sourceEnabled, so
     onAvailable: (value, signal) => scope.current.onAvailable(value, signal),
   }), [identity, taskId, storageKey, visible, port]);
   const state = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
-  useEffect(() => {
+  useLayoutEffect(() => { session.setSource(source); }, [session, source]);
+  useLayoutEffect(() => {
+    if (!shown) return;
     session.activate();
     // Reopening may observe only the retained operation, never prepare or run.
     if (session.snapshot().original && !session.snapshot().invalid) void session.read().catch(() => undefined);
     return () => session.dispose();
-  }, [session]);
+  }, [session, shown]);
   useEffect(() => {
-    const changed = () => {
-      if (document.hidden) session.suspend();
-      else if (scope.current.current() && session.snapshot().original) void session.read().catch(() => undefined);
-    };
-    document.addEventListener('visibilitychange', changed);
+    if (!shown) return;
     // Storage events are hints to reread the original journal, not operation
     // receipts. Abort old delivery before inspecting another tab's locator.
     const journalChanged = (event: StorageEvent) => {
@@ -83,22 +90,22 @@ export function TaskWorkbenchModelControls({ identity, taskId, sourceEnabled, so
       if (!document.hidden && scope.current.current()) void session.read().catch(() => undefined);
     };
     window.addEventListener('storage', journalChanged);
-    return () => { document.removeEventListener('visibilitychange', changed); window.removeEventListener('storage', journalChanged); };
-  }, [session]);
-  useEffect(() => { session.clearPreparation(); }, [session, sourceEnabled, sourceRunId, sourceResultId]);
-  if (!current() || document.hidden) return null;
+    return () => window.removeEventListener('storage', journalChanged);
+  }, [session, shown, storageKey]);
+  if (!shown) return null;
+  const preparation = state.preparation;
   const complete = state.observation?.status === 'available' || state.observation?.status === 'failed';
   const writesAvailable = typeof navigator.locks?.request === 'function' && typeof globalThis.crypto?.randomUUID === 'function';
-  const canPrepare = sourceEnabled && writesAvailable && !state.busy && !state.invalid && (!state.original || complete);
+  const canPrepare = source.enabled && writesAvailable && !state.busy && !state.invalid && (!state.original || complete);
   return <section aria-label={t('解释与排版操作')} aria-busy={!!state.busy}>
     <p className={styles.help}>{t('重新解释或排版会调用模型，可能消耗额度。修改租赁条件请回原业务入口重新办理。')}</p>
     {!writesAvailable && <Alert type="warning" title={t('当前浏览器无法安全记录模型操作，请使用支持跨标签锁的浏览器。')} />}
     <div className={styles.toolbar}>
       <ActionButton variant="secondary" label={t('核对当前原结果')} pendingLabel={t('读取中…')} disabled={!canPrepare}
-        onAction={() => session.prepare()} />
-      {state.preparation?.kinds.map(kind => <ActionButton key={kind} variant="secondary" label={t(kindLabels[kind])}
-        pendingLabel={t('模型处理中…')} disabled={!!state.busy || state.invalid || !sourceEnabled || !writesAvailable}
-        onAction={() => session.execute(kind)} />)}
+        onAction={() => session.prepare(source)} />
+      {preparation?.kinds.map(kind => <ActionButton key={kind} variant="secondary" label={t(kindLabels[kind])}
+        pendingLabel={t('模型处理中…')} disabled={!canPrepare}
+        onAction={() => session.execute(kind, preparation)} />)}
       {(state.original || state.invalid) && <ActionButton variant="secondary" label={t('核对本次模型操作')} pendingLabel={t('读取中…')}
         disabled={!!state.busy} onAction={() => session.read()} />}
       {state.error === 'result_unavailable' && state.observation?.status === 'available' && <ActionButton variant="secondary"

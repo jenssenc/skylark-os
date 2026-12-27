@@ -6,7 +6,8 @@ import { AI_TASK_DRAFT_VERSION, AI_WORKBENCH_MODEL_CONTROL_VERSION, AI_WORKBENCH
   AI_WORKBENCH_DISPLAY_HTTP_SCHEMAS, type AiWorkbenchModelControlCommand, type AiWorkbenchModelControlKind,
   type AiWorkbenchModelControlPreparation, type AiWorkbenchModelControlReference, type AiWorkbenchModelControlObservation,
   type AiTaskModelObservationDraft, type AiTaskSnapshotDraft } from '@rental-os/shared/ai-admin';
-import { validateTaskCenterSnapshot } from './task-center-reader';
+import { isAiGatewayModelObservation } from '@rental-os/platform-contracts/ai-gateway';
+import { taskCenterSnapshotKey, validateTaskCenterSnapshot } from './task-center-reader';
 import type { LiveVisibleObservationSession } from './visible-observation-session';
 
 type Values = {
@@ -61,7 +62,10 @@ function journal(raw: string, taskId: string): AiWorkbenchModelControlCommand {
   return command;
 }
 
+type DisplayedSource = Readonly<{ taskId: string; sourceRunId?: string; sourceResultId?: string; enabled: boolean }>;
+
 export class WorkbenchModelControlSession {
+  private source: DisplayedSource | null = null;
   private active = false;
   private generation = 0;
   private request: AbortController | null = null;
@@ -71,7 +75,7 @@ export class WorkbenchModelControlSession {
   private observationKey: string | null = null;
   private readonly listeners = new Set<() => void>();
   constructor(private readonly input: { taskId: string; port: WorkbenchModelControlPort; store: WorkbenchModelControlStore;
-    current(): boolean; sourceEnabled(): boolean; newKey(): string;
+    current(): boolean; newKey(): string;
     visible?: LiveVisibleObservationSession | null;
     onAvailable(value: AiWorkbenchModelControlObservation, signal: AbortSignal): Promise<void> }) {
     parseWorkbenchModelControl('AiWorkbenchDisplayReadDraft', { taskId: input.taskId });
@@ -117,7 +121,28 @@ export class WorkbenchModelControlSession {
     this.active = true;
     try { this.restore(); } catch { this.publish({ invalid: true, preparation: null, error: 'journal_unavailable' }); }
   }
-  clearPreparation() { this.publish({ preparation: null }); }
+  setSource(source: DisplayedSource) {
+    if (this.source === source) return;
+    this.source = source;
+    // Only a preparation or a queued lock attempt can be discarded. Once the
+    // original command is recorded, losing the view cannot erase its key.
+    const pending = this.state.busy === 'prepare' || this.state.busy === 'execute' && !!this.state.preparation;
+    if (pending) { this.generation++; this.request?.abort(); this.request = null; }
+    if (pending || this.state.preparation || this.state.error === 'source_unavailable')
+      this.publish({ preparation: null, ...(pending ? { busy: null } : {}),
+        ...(this.state.error === 'source_unavailable' ? { error: null } : {}) });
+  }
+  private checkSource(source: DisplayedSource | null, value: AiWorkbenchModelControlPreparation | AiWorkbenchModelControlCommand) {
+    if (!source?.enabled || this.source !== source || source.taskId !== this.input.taskId || value.taskId !== source.taskId
+      || value.sourceRunId !== source.sourceRunId || value.sourceResultId !== source.sourceResultId) throw Error('AI_REVISION_CONFLICT');
+  }
+  private deferChangedResult(source: DisplayedSource | null, observation: AiWorkbenchModelControlObservation) {
+    // Preserve the receipt, but do not replace a different selection with a
+    // delayed response. The operator can still explicitly reopen the result.
+    if (observation.status !== 'available' || source === this.source) return false;
+    this.publish({ error: 'result_unavailable' });
+    return true;
+  }
   private cancelObservation(key = this.observationKey) {
     if (key === this.observationKey) this.observationKey = null;
     try { this.input.visible?.cancel(key); } catch { /* Observation cleanup cannot change the original operation outcome. */ }
@@ -175,24 +200,27 @@ export class WorkbenchModelControlSession {
     catch (error) { if (this.active && !signal.aborted && this.input.current()) this.publish({ error: 'result_unavailable' }); throw error; }
     this.check(signal); this.unchanged(); this.applied = signature;
   }
-  async prepare() {
+  async prepare(source: DisplayedSource) {
+    if (!source?.enabled || source !== this.source || source.taskId !== this.input.taskId) throw Error('AI_SCOPE_CHANGED');
     return this.perform('prepare', async signal => {
       this.unchanged();
-      if (!this.input.sourceEnabled() || this.state.invalid || this.state.original && !terminal(this.state.observation)) throw Error('AI_RESULT_UNKNOWN');
+      if (this.state.invalid || this.state.original && !terminal(this.state.observation)) throw Error('AI_RESULT_UNKNOWN');
       const value = await this.input.port.prepare({ taskId: this.input.taskId }, signal); this.check(signal); this.unchanged();
       const preparation = parseWorkbenchModelControl('AiWorkbenchModelControlPreparation', value);
-      if (preparation.taskId !== this.input.taskId || !this.input.sourceEnabled()) throw Error('AI_SCOPE_CHANGED');
+      this.checkSource(source, preparation);
       this.publish({ preparation });
     });
   }
-  async execute(kind: AiWorkbenchModelControlKind) {
-    const preparation = this.state.preparation;
-    if (!preparation || !preparation.kinds.includes(kind) || this.state.invalid || !this.input.sourceEnabled()
+  async execute(kind: AiWorkbenchModelControlKind, preparation: AiWorkbenchModelControlPreparation) {
+    const source = this.source;
+    if (!preparation || this.state.preparation !== preparation || !preparation.kinds.includes(kind) || this.state.invalid
       || this.state.original && !terminal(this.state.observation)) throw Error('AI_RESOURCE_UNAVAILABLE');
+    this.checkSource(source, preparation);
     return this.perform('execute', async signal => {
-      const command = await this.input.store.exclusive(() => {
+      const { command, response, observationKey } = await this.input.store.exclusive(() => {
         this.check(signal); this.unchanged();
-        if (this.state.preparation !== preparation || !this.input.sourceEnabled()) throw Error('AI_REVISION_CONFLICT');
+        if (this.state.preparation !== preparation) throw Error('AI_REVISION_CONFLICT');
+        this.checkSource(source, preparation);
         const command = parseWorkbenchModelControl('AiWorkbenchModelControlCommand', { taskId: preparation.taskId,
           operationId: this.input.newKey(), kind, expectedTaskRevision: preparation.expectedTaskRevision,
           sourceRunId: preparation.sourceRunId, sourceResultId: preparation.sourceResultId,
@@ -200,24 +228,28 @@ export class WorkbenchModelControlSession {
         const raw = JSON.stringify({ version: AI_WORKBENCH_MODEL_CONTROL_VERSION, command });
         // Remember before attempting the write. A lost storage acknowledgement
         // is not permission to send or replace the original operation.
-        this.publish({ original: command, preparation: null, observation: null });
-        this.publish({ invalid: true });
+        this.publish({ original: command, preparation: null, observation: null, invalid: true });
         this.input.store.write(raw);
         if (this.input.store.read() !== raw) { this.publish({ invalid: true }); throw Error('AI_OPERATION_LOCATOR_UNAVAILABLE'); }
         this.held = raw; this.publish({ invalid: false }); this.check(signal);
-        return command;
+        this.cancelObservation();
+        let observationKey: string | null = null;
+        try { observationKey = this.input.visible?.begin({ taskId: command.taskId,
+          trigger: 'original_model_control', originKey: command.operationId }) ?? null; } catch { /* Optional client measurement. */ }
+        this.observationKey = observationKey;
+        // Start in the same turn as the journal write. Never hold the browser
+        // lock for the network response or leave an await before dispatch.
+        this.check(signal); this.unchanged(); this.checkSource(source, command);
+        const response = this.input.port.execute(structuredClone(command), signal)
+          .then(value => ({ value }), error => ({ error }));
+        return { command, response, observationKey };
       });
-      this.check(signal); this.unchanged(); this.cancelObservation();
-      let observationKey: string | null = null;
-      // The persisted original command owns the start. No clock or observation
-      // key enters its journal, and observation failure cannot block dispatch.
-      try { observationKey = this.input.visible?.begin({ taskId: command.taskId,
-        trigger: 'original_model_control', originKey: command.operationId }) ?? null; } catch { /* Optional client measurement. */ }
-      this.observationKey = observationKey;
       try {
+        const outcome = await response;
         this.check(signal); this.unchanged();
-        const value = await this.input.port.execute(structuredClone(command), signal); this.check(signal); this.unchanged();
-        const observation = this.accept(value, command);
+        if ('error' in outcome) throw outcome.error;
+        const observation = this.accept(outcome.value, command);
+        if (this.deferChangedResult(source, observation)) { this.cancelObservation(observationKey); return; }
         let bound = false;
         try { bound = this.input.visible?.bindControl(observationKey, observation) ?? false; } catch { /* Keep the original result readable. */ }
         if (!bound) this.cancelObservation(observationKey);
@@ -226,13 +258,15 @@ export class WorkbenchModelControlSession {
     });
   }
   async read() {
+    const source = this.source;
     return this.perform('read', async signal => {
       const command = this.restore();
       if (!command) throw Error('AI_OPERATION_LOCATOR_UNAVAILABLE');
       const value = await this.input.port.read({ taskId: command.taskId, operationId: command.operationId }, signal);
       this.check(signal);
       const observation = this.accept(value, command);
-      this.unchanged(); await this.apply(observation, signal);
+      this.unchanged();
+      if (!this.deferChangedResult(source, observation)) await this.apply(observation, signal);
     });
   }
   async refreshResult() {
@@ -260,7 +294,10 @@ export async function readWorkbenchControlResult(reads: {
     || steps[0].status !== 'succeeded') throw Error('AI_RESOURCE_UNAVAILABLE');
   const result = await reads.result(original.taskId, original.resultId, signal); check();
   const keys = ['contractVersion','taskId','runId','resultId','sceneCode','status','text','sources','observedAt','businessExecution','execution'];
-  if (!result || Object.keys(result).length !== keys.length || Object.keys(result).some(key => !keys.includes(key))
+  if (!result || keys.some(key => !Object.hasOwn(result, key)) || Object.keys(result).some(key => key !== 'model' && !keys.includes(key))
+    || result.model !== undefined && (!isAiGatewayModelObservation(result.model) || result.model.state === 'observed'
+      && (result.model.runId !== original.runId || result.model.stepId !== steps[0].stepId
+        || result.status === 'available' && result.model.resultStatus !== 'completed'))
     || result.contractVersion !== AI_TASK_DRAFT_VERSION || result.taskId !== original.taskId || result.runId !== original.runId
     || result.resultId !== original.resultId || result.sceneCode !== first.sceneCode
     || !['order_explanation','opening_diagnosis','quote_clarification'].includes(result.sceneCode)
@@ -276,8 +313,6 @@ export async function readWorkbenchControlResult(reads: {
       || typeof result.text.value !== 'string' || new TextEncoder().encode(result.text.value).length > 131072
       || result.text.trust !== 'unverified_model_text_not_execution_evidence')) throw Error('AI_RESOURCE_UNAVAILABLE');
   const latest = await snapshot();
-  if (first.revision !== latest.revision || first.cursor !== latest.cursor || first.status !== latest.status
-    || first.sceneCode !== latest.sceneCode || first.updatedAt !== latest.updatedAt
-    || JSON.stringify(first.steps) !== JSON.stringify(latest.steps)) throw Error('AI_REVISION_CONFLICT');
+  if (taskCenterSnapshotKey(first) !== taskCenterSnapshotKey(latest)) throw Error('AI_REVISION_CONFLICT');
   return { snapshot: latest, result: structuredClone(result), coverage: 'original_control_reference' as const };
 }
