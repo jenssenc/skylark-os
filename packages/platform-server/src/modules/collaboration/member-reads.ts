@@ -56,11 +56,14 @@ export class CollaborationMemberReads<Tx extends AutomationIdentityTransaction> 
   private actor(principal: PlatformPrincipal) {
     return { tenantId: principal.tenantId, userId: principal.subjectId, audience: "operator" as const };
   }
-  private async observe(tx: Tx, principal: PlatformPrincipal, store: PostgresCollaborationStore<Tx>, mapping: CollaborationMapping) {
-    if (!mapping.active || mapping.tenantId !== principal.tenantId || mapping.definitionId !== this.definition.id
-      || mapping.definitionVersion !== this.definition.version) throw denied();
-    const unique = await store.uniqueActiveSource({ ...mapping, source: mapping.source });
-    if (!unique || requestFingerprint(unique) !== requestFingerprint(mapping)) throw denied();
+  private async observe(tx: Tx, principal: PlatformPrincipal, store: PostgresCollaborationStore<Tx>,
+    requested: CollaborationMapping | Pick<CollaborationMapping, "source" | "target">) {
+    const { source, target } = requested;
+    const mapping = await store.uniqueActiveSource({ definitionId: this.definition.id, definitionVersion: this.definition.version, source });
+    if (!mapping?.active || mapping.tenantId !== principal.tenantId || mapping.definitionId !== this.definition.id
+      || mapping.definitionVersion !== this.definition.version || coreObjectKey(mapping.source) !== coreObjectKey(source)
+      || coreObjectKey(mapping.target) !== coreObjectKey(target)
+      || "id" in requested && requestFingerprint(mapping) !== requestFingerprint(requested)) throw denied();
     return this.objects.withPair(tx, this.projection, this.actor(principal), mapping, "business", "read", async observations => {
       const value = { mapping: { id: mapping.id, revision: mapping.revision, definitionId: mapping.definitionId,
         definitionVersion: mapping.definitionVersion }, ...observations };
@@ -68,13 +71,26 @@ export class CollaborationMemberReads<Tx extends AutomationIdentityTransaction> 
     }, true);
   }
   /** 最多10条显式映射。complete只指本次有限关系集，不表示客户的全量订单或全部业务事实。 */
-  readTargetOn(tx: Tx, principal: PlatformPrincipal, reference: CollaborationReference) {
+  readTargetOn(tx: Tx, principal: PlatformPrincipal, reference: CollaborationReference, selectedSource?: CollaborationReference) {
     principal = structuredClone(principal);
     const target = CollaborationReferenceSchema.parse(reference);
+    const source = CollaborationReferenceSchema.optional().parse(selectedSource);
+    if (source && (source.tenantId !== principal.tenantId || source.coreId !== this.definition.source.coreId
+      || source.objectType !== this.definition.source.objectType || source.container?.type !== this.definition.source.containerType)) throw denied();
     return this.withMember(tx, principal, () => this.objects.withObject(tx, this.projection.target,
       { actor: this.actor(principal), reference: target, purpose: "business", intent: "read", fields: this.projection.target.fields },
       async current => {
         const store = new PostgresCollaborationStore(tx, principal.tenantId);
+        // 点查按完整来源键核全局唯一，不暴露其他目标、候选数量或隐藏游标。
+        if (source) {
+          try {
+            const match = await this.observe(tx, principal, store, { source, target });
+            return { target: current, sources: [match], mappingCoverage: "partial" as const };
+          } catch (error) {
+            if (error instanceof ForbiddenException || error instanceof NotFoundException) throw denied();
+            throw error;
+          }
+        }
         const candidates = await store.byTarget({ definitionId: this.definition.id, definitionVersion: this.definition.version, target });
         const sources: CollaborationMemberSource[] = [];
         let complete = candidates.length <= COLLABORATION_MAPPING_PAGE_SIZE;

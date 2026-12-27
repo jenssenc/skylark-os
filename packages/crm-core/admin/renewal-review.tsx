@@ -1,7 +1,7 @@
 /** 续租前核对原客户和订单。选择仅在本人工作区内交接，每次重读均核对整组依据。 */
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentPreparationProps } from "@rental-os/platform-admin/application";
-import { MappingCandidate } from "@rental-os/platform-admin/collaboration";
+import { LinkedRecordLookup, MappingCandidate } from "@rental-os/platform-admin/collaboration";
 import { CoreAgentReference, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useOriginalTaskReadExpiry, useCoreSession, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession } from "@rental-os/platform-admin/runtime";
 import { clearSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
@@ -16,12 +16,14 @@ import { taskTimeFromZone } from "./task-schedule-time";
 import { renewalAssignmentJournal } from "./renewal-work";
 
 type Order = CrmRenewalReview["orders"][number];
+type LocatedOrder = NonNullable<CrmRenewalSelection["locatedOrder"]>;
+type OrderLookup = { order: LocatedOrder; current(): boolean; lifetime: AbortSignal };
 type TimeField = CrmRenewalSelection["timeField"];
 type Props = {
   customerId: string;
   revision: number;
   timeZone: string;
-  read(query: { expectedRevision: number; selection?: CrmRenewalSelection }, signal: AbortSignal): Promise<unknown>;
+  read(query: { expectedRevision: number; selection?: CrmRenewalSelection; locatedOrder?: LocatedOrder }, signal: AbortSignal): Promise<unknown>;
   resume?: CrmRenewalSelection;
   fixedSelection?: CrmRenewalSelection;
   onVerified?(selection: CrmRenewalSelection): void;
@@ -33,7 +35,7 @@ type Props = {
 export function RenewalReview({ customerId, revision, timeZone, read, resume, fixedSelection, onVerified, onManualFollowup, manualLabel, assignmentControls }: Props) {
   const { locale } = useLocale();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
-  const [review, setReview] = useState<CrmRenewalReview>();
+  const [review, setReview] = useState<CrmRenewalReview & { locatedOrder?: LocatedOrder }>();
   const [range, setRange] = useState<Pick<CrmRenewalSelection, "from" | "until">>();
   const [timeField, setTimeField] = useState<TimeField>("endAt");
   const [selected, select] = useState<string[]>([]);
@@ -73,17 +75,24 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
     const date = order[timeField];
     return Boolean(range && date && date >= range.from && date < range.until);
   };
-  const verify = async (selection?: CrmRenewalSelection, open = false, background = false) => {
+  const verify = async (selection?: CrmRenewalSelection, open = false, background = false, lookup?: OrderLookup) => {
     if (request.current || document.hidden) throw Error("Renewal review unavailable");
     const controller = new AbortController();
+    const signal = lookup ? AbortSignal.any([controller.signal, lookup.lifetime]) : controller.signal;
     request.current = controller;
     const started = performance.now();
     setFailure(undefined); setPending(true);
-    if (!background) { setReview(undefined); setChecked(undefined); setDeadline(Infinity); }
+    // 查找期间保留搜索来源，换页、换空间或撤权时由原来源终止这次点查。
+    if (lookup) select([]);
+    if (!background && !lookup) { setReview(undefined); setChecked(undefined); setDeadline(Infinity); }
     try {
-      const result = CrmRenewalReviewSchema.parse(await read({ expectedRevision: revision, selection }, controller.signal));
-      if (controller.signal.aborted || document.hidden) throw new DOMException("Review cancelled", "AbortError");
+      const result = CrmRenewalReviewSchema.parse(await read({ expectedRevision: revision, selection, locatedOrder: lookup?.order }, signal));
+      if (signal.aborted || document.hidden || lookup && !lookup.current()) throw new DOMException("Review cancelled", "AbortError");
       const keys = new Set(result.orders.map(order => order.hash));
+      const locatedOrder = lookup?.order ?? selection?.locatedOrder;
+      if (locatedOrder && (result.mappingCoverage !== "partial" || result.orders.length !== 1
+        || result.orders[0].orderId !== locatedOrder.orderId || result.orders[0].workspaceId !== locatedOrder.workspaceId))
+        throw Error("Renewal link unavailable");
       if (result.customerId !== customerId || result.revision !== revision || keys.size !== result.orders.length
         || selection && (result.observationHash !== selection.observationHash || keys.size !== selection.orders.length
           || selection.orders.some(key => !keys.has(key)) || result.orders.some(order => {
@@ -92,19 +101,20 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
           }))) throw Error("Renewal review mismatch");
       const until = started + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
       if (performance.now() >= until || background && performance.now() >= deadline) throw Error("Renewal review expired");
-      setReview(result); setChecked(selection); select([]);
+      setReview({ ...result, locatedOrder }); setChecked(selection); select([]);
       setDeadline(until);
       if (selection) setTimeField(selection.timeField);
-      setRange(selection ? { from: selection.from, until: selection.until } : undefined);
+      if (!lookup) setRange(selection ? { from: selection.from, until: selection.until } : undefined);
       if (selection && !background) {
         if (open) manual.current?.(selection);
         else onVerified?.(selection);
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
-        setReview(undefined); setChecked(undefined); setDeadline(Infinity);
+      if (!signal.aborted) {
+        if (!lookup) { setReview(undefined); setChecked(undefined); setDeadline(Infinity); }
         const status = (error as { response?: { status?: number } })?.response?.status;
-        setFailure(status === 409 ? text("客户或订单已变化，请重新读取后再选择。", "Records changed. Reload and select again.")
+        setFailure(lookup ? text("无法核实这笔订单与客户的唯一有效关联，请核对经营空间和双方权限。", "Check the workspace, access and unique customer link for this order.")
+          : status === 409 ? text("客户或订单已变化，请重新读取后再选择。", "Records changed. Reload and select again.")
           : status === 403 || status === 404 ? text("当前无法查看这些依据，请核对客户和订单权限。", "Check access to the customer and orders.")
           : text("暂时无法核对续租依据，请稍后重试。", "Renewal records are unavailable. Try again later."));
       }
@@ -132,8 +142,16 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
     {failure && <Alert type="warning" title={failure} />}
     {review && <>
       <p>{text("客户版本", "Customer revision")} {revision} · {text("核对时间", "Checked")} {at(review.observedAt)} · {timeZone}</p>
-      {review.mappingCoverage === "partial" && <Alert type="warning"
-        title={text("部分关联无法核实，请人工补查。", "Some links could not be verified. Review them manually.")} />}
+      {review.mappingCoverage === "partial" && <>
+        <Alert type="warning" title={review.locatedOrder
+          ? text("本次只核对指定订单，未覆盖其他关联。", "Only the selected order was checked. Other links are outside this review.")
+          : text("本次未覆盖全部关联，请补查其他订单。", "Coverage is partial. Check other linked orders separately.")} />
+        {!checked && !fixedSelection && <LinkedRecordLookup coreId="rental" workSourceId="orders"
+          onSelect={(orderId, container, current, lifetime) => {
+            if (!container || !current() || lifetime.aborted || pending) return;
+            void verify(undefined, false, false, { order: { orderId, workspaceId: container.id }, current, lifetime }).catch(() => {});
+          }} />}
+      </>}
       {missingDates > 0 && <Alert type="info" title={text(
         `${missingDates} 笔订单缺少「${fields[timeField]}」时间，可改选时间依据或查原订单。`,
         `${missingDates} orders lack a date for “${fields[timeField]}”. Choose another date basis or check the orders.`)} />}
@@ -154,9 +172,9 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
               } catch { setFailure(text("该时区的日期范围无效，请重新选择。", "Select valid dates for this time zone.")); }
             }} />
         </ListFilterBar>}
-        <Table<Order> rowKey="hash" dataSource={review.orders} pagination={false} scroll={{ x: "max-content" }}
+        <Table<Order> key={review.observationHash} rowKey="hash" dataSource={review.orders} pagination={false} scroll={{ x: "max-content" }}
           onRefresh={refresh} rowSelection={checked ? undefined : { selectedRowKeys: selected,
-            getCheckboxProps: row => ({ disabled: !inRange(row) }),
+            getCheckboxProps: row => ({ disabled: pending || !inRange(row) }),
             onChange: (_, rows) => select(rows.filter(inRange).map(row => row.hash)) }}
           columns={[
             { title: text("订单 / 空间", "Order / workspace"), render: (_, row) => <DataTableText primary={row.orderId} secondary={row.workspaceId} /> },
@@ -181,9 +199,10 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
         </> : <ListFilterBar>
           <span>{range ? text("只可选择范围内有时间依据的订单", "Only orders with dates in range can be selected")
             : text("选择时间范围，再勾选本次跟进的订单", "Choose dates and select orders to follow up")}</span>
-          <ActionButton disabled={!selected.length || !range} label={text("复核所选订单", "Verify selected orders")} onAction={async () => {
+          <ActionButton disabled={pending || !selected.length || !range} label={text("复核所选订单", "Verify selected orders")} onAction={async () => {
             if (!range || !selected.length) throw Error("Renewal selection unavailable");
-            await verify({ observationHash: review.observationHash, orders: selected, timeField, ...range });
+            await verify({ observationHash: review.observationHash, orders: selected, timeField, ...range,
+              ...(review.locatedOrder && { locatedOrder: review.locatedOrder }) });
           }} />
         </ListFilterBar>}
       </>}
@@ -201,6 +220,8 @@ function sameSelection(value: unknown, customer: Customer, selection: CrmRenewal
   const original = CrmRenewalReferenceSchema.safeParse(value).data;
   return !!original && !original.operationId && original.customerId === customer.id && original.expectedRevision === customer.revision
     && original.selection.observationHash === selection.observationHash && original.selection.from === selection.from
+    && original.selection.locatedOrder?.workspaceId === selection.locatedOrder?.workspaceId
+    && original.selection.locatedOrder?.orderId === selection.locatedOrder?.orderId
     && original.selection.until === selection.until && original.selection.timeField === selection.timeField
     && original.selection.orders.length === selection.orders.length
     && original.selection.orders.every((order, index) => order === selection.orders[index]);

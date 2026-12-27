@@ -27,7 +27,7 @@ export function createCrmRenewalSources(input: {
     principal = structuredClone(principal); customerId = CrmIdSchema.parse(customerId);
     const orderSelection = CrmRenewalSelectionSchema.optional().parse(orders);
     const knowledgeSelection = structuredClone(selection);
-    const window = await mapping.readOn(native, principal, customerId);
+    const window = await mapping.readOn(native, principal, customerId, orderSelection?.locatedOrder);
     const objects = orderSelection ? selectCrmRenewalOrders(window, orderSelection) : window;
     const documents = knowledge
       ? await knowledge.readOn(native, { tenantId: principal.tenantId, actorId: principal.subjectId }, knowledgeSelection, observeDeadline)

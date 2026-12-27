@@ -16,6 +16,8 @@
 
 普通成员场景使用独立的 [CollaborationMemberReads](member-reads.ts)，由调用者传入原短事务、原主体权威和双方 **member** 对象参加者。`readTargetOn` 先核目标对象，再按完整目标引用反查显式有效关系；每条来源均从全部有效映射核唯一，再核双方对象及字段。最多读取10条关系，超出、有歧义或不可读时仅标 `mappingCoverage: partial`，不返回隐藏对象、数量或候选游标。`complete` 只表示此次有限的显式映射集，不表示该客户全量订单。当前查询沿旧表精确 JSON 定位，没有补造目标索引；真实数据查询耗时和锁竞争仍须在宿主核验。
 
+向 `readTargetOn` 传入完整的来源引用时，读口按来源键核实唯一有效映射、目标和双方权限。只返回这一条关联，覆盖状态固定为 `partial`。来源未关联、存在歧义、关联到其他目标或当前不可读时统一拒绝。
+
 返回来源含映射修订、Core对象版本、字段及服务器摘要。`revalidateOn` 在交接或交付前重核同一原主体、映射唯一性和全部字段摘要；摘要不授予读权。成员参加者仅接受业务读取，不能使用原自动化 `objects` 取得管理委托。此入口不注册HTTP、不建立事务/身份，也不能把请求主体权威交给后台worker。
 
 四张表 `collaboration_mappings`、`collaboration_mapping_versions`、`collaboration_runs`、`collaboration_steps` 只持有关系、原操作和执行定位；步骤成功、attempt、租约、重试及 unknown 唯一读取 `AutomationExecution + AsyncJob`。各领域仍分别提交业务与原收据，不承诺跨 Core 原子事务。来源事件与规则、动作键、委托及每个提供的投影字段都核持久原账。后继事件必须具有原协作和因果引用，前步结果未确认时不得重复创建前步业务。

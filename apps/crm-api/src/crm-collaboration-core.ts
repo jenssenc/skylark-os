@@ -105,9 +105,9 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
       // Revalidate the complete original window before handing it to a consumer.
       const renewalReads = mapping && {
         async readOn(...args: Parameters<NonNullable<typeof mapping>["readOn"]>) {
-          const [tx, actor, customerId] = args;
+          const [tx, actor, customerId, lookup] = args;
           const principal = structuredClone(actor);
-          const snapshot = await mapping.readOn(tx, principal, customerId);
+          const snapshot = await mapping.readOn(tx, principal, customerId, lookup);
           return mapping.revalidateOn(tx, principal, snapshot);
         },
         revalidateOn: mapping.revalidateOn
@@ -128,7 +128,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
             lease = await selectedAgent.authorize(tx, member);
             await requireRead(tx, { ...query.configuration, presetId: preset.presetId }, core.CRM_RENEWAL_READ);
           }
-          const observation = await renewalReads.readOn(tx, member, customerId);
+          const observation = await renewalReads.readOn(tx, member, customerId, review.selection?.locatedOrder ?? review.locatedOrder);
           await lease?.revalidate();
           return collaboration.projectCrmRenewalReview(observation, customerId, review);
         };

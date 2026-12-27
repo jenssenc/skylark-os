@@ -31,6 +31,15 @@ function useSourceContainer(source: CoreWorkSource) {
   return { key: useSyncExternalStore(runtime.subscribe, read), read, catalogue };
 }
 
+/** 由已登记的工作来源提供定位。只有原业务读口复核后的正式关联才可参与后续办理。 */
+export function LinkedRecordLookup({ coreId, workSourceId, onSelect }: {
+  coreId: string; workSourceId: string; onSelect: CandidateSelection;
+}) {
+  const { workSources } = usePlatformApplication();
+  const source = workSources?.find(item => item.kind === "search" && item.coreId === coreId && item.id === workSourceId);
+  return source ? <AssistantBusinessLookup source={source} onCandidate={onSelect} /> : null;
+}
+
 /** Deliberate lookup on the business side. No result or query becomes model input. */
 export function AssistantBusinessLookup({ source, onCandidate }: Pick<WorkSourceProps, "source" | "onCandidate">) {
   const { key, read } = useSourceContainer(source), { locale } = useLocale();
@@ -54,7 +63,7 @@ function LookupForm({ source, label, containerKey, current, onCandidate }: {
   const [value, setValue] = useState(""), [submitted, setSubmitted] = useState("");
   const en = useLocale().locale === "en-US";
   return <>
-    <p className="agent-desk-hint">{onCandidate ? en ? "Select an authorized record to review a possible link." : "选择一条有权查看的记录，核对双方资料后再确认关联。"
+    <p className="agent-desk-hint">{onCandidate ? en ? "Select an authorized record to review its link." : "选择一条有权查看的记录，核对双方的关联。"
       : en ? "Only authorized records are shown. Open a record to continue manually. Nothing is sent to the assistant."
       : "按本人业务权限查找，打开原记录手动办理。查询内容和结果不会传给助手。"}</p>
     <form onSubmit={event => { event.preventDefault(); if (current()) setSubmitted(value.trim()); }}>
