@@ -29,6 +29,9 @@ export interface BudgetAuthority {
     transaction?: Prisma.TransactionClient): Promise<BudgetGrant>;
 }
 export type BudgetRevalidate = (transaction?: Prisma.TransactionClient) => Promise<void>;
+/** A legacy authority can resolve outside the ledger transaction. The admission
+ * check must still read the original claim on the already held connection. */
+export type BudgetReserveRevalidate = (authorizationTx?: Prisma.TransactionClient, claimTx?: Prisma.TransactionClient) => Promise<void>;
 export interface BudgetReserveCommand {
   association: AiUsageAssociationDraft;
   callId: string;
@@ -69,7 +72,7 @@ export interface BudgetEvidencePort {
 export interface BudgetTransactionRepository {
   settings(key: BudgetPolicyKey): Promise<BudgetPolicy | null>;
   saveSettings(key: BudgetPolicyKey, settings: AiUsageSettingsDraft, expectedRevision: number, revalidate: () => Promise<void>, operation?: BudgetSettingsOperation): Promise<BudgetPolicy>;
-  reserve(quote: BudgetQuote, command: BudgetReserveCommand, identityHash: string, revalidate: BudgetRevalidate): Promise<BudgetRecord>;
+  reserve(quote: BudgetQuote, command: BudgetReserveCommand, identityHash: string, revalidate: BudgetReserveRevalidate): Promise<BudgetRecord>;
   get(id: string, association: AiUsageAssociationDraft): Promise<BudgetRecord | null>;
   /** Exact original ledger event only. Optional for legacy adapters; absence
    * cannot be inferred from a current balance or by replaying mutate. */

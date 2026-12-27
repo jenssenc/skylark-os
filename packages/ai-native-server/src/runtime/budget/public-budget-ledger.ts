@@ -11,6 +11,44 @@ export type { BudgetAction, BudgetStatus, BudgetPolicyKey, BudgetPolicy, BudgetS
   BudgetGrant, BudgetAuthority, BudgetRevalidate, BudgetReserveCommand, BudgetQuote, BudgetQuotePort,
   BudgetRecord, BudgetUsageEvidence, BudgetEvidencePort, BudgetTransactionRepository } from './budget.ports';
 export { BudgetService } from './budget.service';
+export { quantityAtoms, sameUnit, assertPositiveQuantity } from './budget-quantity';
+export { taskMoneyLimitSchema, validateBudgetSettings, presentBudgetSettingsFields,
+  assertBudgetSettingsPermit, presentPlatformBudgetSettings } from './budget-settings';
+export { budgetSettingsOperationSchema, platformBudgetOperationSchema, platformBudgetReceiptSchema,
+  platformBudgetOperationTarget, platformBudgetOperationWhere, budgetSettingsReceiptSchema,
+  settingsOperationId, checkedSettingsOperation } from './budget-settings-operation';
+export { assertBudgetPolicyBinding } from './budget-policy-binding';
+export { byokMeterScene, BYOK_METER_LIMITS, assertByokMeterLimits, ensureByokMeterPolicy }
+  from './byok-usage-meter';
+export { creditAllocations, creditAtoms, creditAmount, creditConsumption, assertPlatformCreditLimit }
+  from './platform-credit-limit';
+export { platformCreditScene, ensurePlatformCreditPolicy } from './platform-credit-policy';
+export { SubscriptionBudgetEntitlementAdapter, ServerBudgetAuthorityAdapter,
+  PersistedBudgetEvidenceAdapter, unavailableBudgetDependencies, type BudgetAuthorizationSource,
+  type BudgetEntitlementSource, type SubscriptionBudgetEntitlementReader, type BudgetEvidenceBinding,
+  type PersistedBudgetEvidenceSource } from './budget-dependency-adapters';
+export { BudgetGatewayAdapter, isPlatformGatewayContext, type GatewayBudgetReserveRequest,
+  type BudgetGatewayInvocationBinding, type PlatformGatewayContext, type BudgetGatewayContext,
+  type BudgetGatewayBindingSource, type BudgetGatewayLifecycle, type BudgetGatewayUsageBoundary }
+  from './budget-gateway-adapter';
+export { PersistentGatewayBudget } from './persistent-gateway-budget';
+export { PrismaGatewayAccountingFacts, checkedAccountingCall, type GatewayActualUsagePricing,
+  type GatewayAccountingFacts } from './prisma-gateway-accounting-facts';
+export { readOriginalBudgetRecord, type BudgetLedgerDatabase } from './prisma-budget-ledger.repository';
+export { assertTaskMoneyLimit } from './task-money-limit';
+
+/** Host hooks cannot supply a collaboration budget. Only createPublicBudgetLedger
+ * below consumes the participant bound to the original database and Task boundary. */
+export type HostBudgetLedgerHooks = Pick<BudgetLedgerTransactionHooks, 'beginSettings' | 'withTask' | 'nativeAuthorization'>;
+export type BudgetDispatchCheck = NonNullable<BudgetLedgerTransactionHooks['assertDispatch']>;
+export class HostBudgetLedgerRepository extends PrismaBudgetLedgerRepository {
+  constructor(db: BudgetLedgerDatabase, hooks: HostBudgetLedgerHooks, assertDispatch: BudgetDispatchCheck, clock?: () => Date) {
+    if (typeof assertDispatch !== 'function' || typeof hooks?.beginSettings !== 'function' || typeof hooks.withTask !== 'function')
+      throw new BudgetError('UNAVAILABLE');
+    super(db, { beginSettings: hooks.beginSettings.bind(hooks), withTask: hooks.withTask.bind(hooks),
+      nativeAuthorization: hooks.nativeAuthorization, assertDispatch }, clock);
+  }
+}
 
 type TaskTransactions = Pick<ReturnType<typeof createAiTaskTransactionBoundary<Prisma.TransactionClient>>, 'withAiTaskTransaction'>;
 

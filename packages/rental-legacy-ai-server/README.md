@@ -2,6 +2,8 @@
 
 请成套构建本包和同版本公共 AI 服务。[租户配置仓储](src/runtime/tenant-model-profile.repository.ts)与[平台连接](src/runtime/platform-model-connection.ts)沿用 Rental 的授权和原事务，配置、Profile 与原操作收据从公共 `model-configuration` 引用。Responses 和 Messages 由公共 `model-adapters` 编解码。[输入计数](src/runtime/input-counting/count-tokens.protocol.ts)只接受非流式请求，原工具结果也沿用该限制。供应商调用、工具权限和用量入账仍由原宿主控制。任务转换与检查点共用公共校验，断线只停止等待，恢复时须核对原操作。
 
+[模型能力检测](src/runtime/text-capability-probe.ts)和[原证据读取](src/configuration/provider-capability-evidence.ts)复用公共配置实现，实际派发和写入继续受宿主控制。[预算账本](src/runtime/budget/prisma-budget-ledger.repository.ts)在原 Task 锁内检查工作空间任务的人工接管状态，租户级[用量归属](src/runtime/budget/prisma-gateway-accounting-facts.ts)仍只允许运营人员。预占后缺少可信回执时按原调用核账，不能重新派发。
+
 请求绑定、平台管理事务、租户配置事务与会话原结果关联已沿公共包的 `request-binding`、`platform-transactions`、`tenant-configuration-transactions` 和 `runtime/original-result-reads` 单源提供。原路径保持兼容。任务恢复的主体类型仍由[原读取器](src/runtime/task-owner-access.ts)裁定，不能从通用服务支持的调用方推断本宿主也已开放。
 
 本包维护既有 Rental 请求、历史订单与原收据的兼容性，后续只修缺陷。新增通用能力沿[公共 AI 服务](../ai-native-server/README.md)演进。切换执行路径前须核对同一主体、业务范围、批准、预算和原操作的恢复结果。一次动作只允许一个执行者，结果未知时沿原键核对。
