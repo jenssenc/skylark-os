@@ -5,6 +5,8 @@ import { Alert, CorePage, DataTableText, Form, Input, ListSection, QueryState, T
 import { RecordDetailLayout, RecordDetailStack, RecordFacts, Tabs, type DataTableStatusTone, type RecordFact } from "@rental-os/platform-admin/ui";
 import { DecideSafetyRecord, SafetyPage, SafetyRecordSchema, safetyTarget, type SafetyAction, type SafetyRecord } from "../../src/resource-safety/contracts";
 import type { TransportReference } from "../../src/transport-resources/contracts";
+import { HandoversPage } from "../../src/handovers/contracts";
+import { handoverProgress, handoverStatus, recordTitle } from "../handovers/shared";
 import { ActionPanel, columnRole, MultimodalList, RowAction, RowActions, shortAt, ShortCode, StatusPill, TabularText } from "../list-ui";
 import { confirmationLabels, modeLabels, sourceLabels } from "../transport-resources/shared";
 import { dateField } from "../transport-resources/fields";
@@ -96,6 +98,41 @@ function SafetyFacts({ record }: { record: SafetyRecord }) {
   </RecordDetailStack>;
 }
 
+function StationSafetyTasks({ enterpriseId, sourceId, kind }: { enterpriseId: string; sourceId: string; kind: "equipment" | "training" }) {
+  const { request, queryKey } = useCoreRequest(), { navigate } = useSafetyNavigation();
+  const [offset, setOffset] = useState(0), [limit, setLimit] = useState(10);
+  const key = [...queryKey, "station-safety-tasks", enterpriseId, kind, sourceId, offset, limit];
+  const query = useQuery({ queryKey: key, queryFn: async ({ signal }) => {
+    const page = HandoversPage.parse(await request(`/enterprises/${enterpriseId}/handovers`, {
+      params: { kind: "task", stationSafetyId: sourceId, offset, limit }, signal
+    }));
+    const rows = page.rows.map(record => {
+      if (record.kind !== "task" || record.value.operatorEnterpriseId !== enterpriseId) throw new Error("作业与当前企业不符");
+      const reference = record.value[kind].find(item => item.id === sourceId);
+      if (!reference) throw new Error("作业缺少所查安全资料的原版本");
+      return { record, version: reference.version };
+    });
+    return { rows, total: page.total };
+  } });
+  const title = kind === "equipment" ? "使用该设备的在办作业" : "引用该培训记录的在办作业";
+  return <MultimodalList query={query} queryKey={key} rowKey={row => row.record.value.id} title={title} caption={title}
+    pagination={{ offset, limit, onChange: (next, size) => { setOffset(next); setLimit(size); } }} columns={[
+      { title: "作业 / 任务号", key: "task", ...columnRole.primary(180), render: (_, { record }) =>
+        <DataTableText primary={recordTitle(record)} secondary={<ShortCode value={record.value.id} />} /> },
+      { title: "作业时段", key: "window", ...columnRole.dateTime(148), render: (_, { record }) =>
+        <DataTableText primary={shortAt(record.value.from)} secondary={shortAt(record.value.until)} /> },
+      { title: "采用版本", key: "version", ...columnRole.compact(90), render: (_, row) => <TabularText>v{row.version}</TabularText> },
+      { title: "计划 / 已报量", key: "progress", ...columnRole.text(142), render: (_, { record }) => {
+        const [primary, secondary] = handoverProgress(record);
+        return <DataTableText primary={primary} secondary={secondary} />;
+      } },
+      { title: "状态", key: "state", ...columnRole.status(96), render: (_, { record }) => handoverStatus(record, enterpriseId) },
+      { title: "操作", ...columnRole.actions(96), render: (_, { record }) => <RowActions>
+        <RowAction disabled={query.isFetching || Boolean(query.error)} onClick={() => navigate("handovers-detail", { enterpriseId, kind: "task", recordId: record.value.id })}>查看作业</RowAction>
+      </RowActions> }
+    ]} />;
+}
+
 type Decision = { evidence: string; occurredAt: string | null; reviewInspection: TransportReference | null; action?: SafetyAction };
 export function SafetyDetailPage() {
   const { params, can, navigate } = useSafetyNavigation(), { request, queryKey } = useCoreRequest(), recordId = params.recordId;
@@ -111,6 +148,7 @@ export function SafetyDetailPage() {
     return operation.execute(`/resource-safety/${recordId}/${["review", "release"].includes(values.action) ? "review" : "actions"}`, body);
   } });
   const configurable = record && ["standard", "equipment", "plan", "driver_policy"].includes(record.kind), target = record ? safetyTarget(record.data) : undefined;
+  const stationSource = record?.kind === "equipment" || record?.kind === "training" ? record : target?.kind === "equipment" ? target.reference : undefined;
   const choices: SafetyAction[] = record?.state === "draft" ? [configurable || ["maintenance", "unavailability"].includes(record.kind) ? "activate" : "record", "delete_draft"] : [];
   if (configurable && record?.activeVersion) choices.push("retire");
   if (record?.kind === "maintenance") { if (record.state === "active") choices.push("start"); if (record.state === "in_progress") choices.push("complete"); if (record.state === "completed") choices.push("review"); }
@@ -120,7 +158,7 @@ export function SafetyDetailPage() {
   const actions: CoreAdminPageAction<Decision>[] = [{ id: "back", kind: "navigate", label: "返回安全资料", slot: "navigation", to: record ? destination("resource-safety-list", { owner: record.enterpriseId ?? "public", kind: record.kind }) : destination("resource-safety") }];
   if (record && (configurable || record.state === "draft") && record.state !== "deleted") actions.push({ id: "edit", kind: "navigate", label: "编辑资料草稿", permissions: permit("resource-safety:manage"), disabled: operation.unknown || operation.busy,
     to: destination("resource-safety-edit", { owner: record.enterpriseId ?? "public", kind: record.kind, recordId }) });
-  if (target?.kind === "transport") actions.push({ id: "readiness", kind: "navigate", label: "核对安全及运输影响", permissions: [...permit("resource-safety:read"), ...permit("transport:read")],
+  if (target?.kind === "transport") actions.push({ id: "readiness", kind: "navigate", label: stationSource ? "核对场站节点安全" : "核对安全及运输影响", permissions: [...permit("resource-safety:read"), ...permit("transport:read")],
     to: destination("resource-safety-gate", { resourceId: target.reference.id }) });
   if (operation.unknown) actions.push({ id: "reconcile", kind: "command", label: "核对原办理", emphasis: "primary", pending: operation.busy, execute: async () => { const result = await operation.reconcile(); editor.markClean(); return result; } });
   else if (operation.receipt && record?.state !== "deleted") actions.push({ id: "reload", kind: "command", label: "读取当前事实继续办理", pending: query.isFetching,
@@ -151,6 +189,8 @@ export function SafetyDetailPage() {
           {needsTime && dateField(["occurredAt"], "实际开始、完成或复核时间", unavailable || editor.busy)}
           {permitted.includes("review") && <Form.Item name="reviewInspection" label="维修完成后的通过检查" rules={[{ required: true }]}><SafetyReferenceSelect enterpriseId={record.enterpriseId} kind="inspection" state="recorded" disabled={unavailable || editor.busy} /></Form.Item>}
         </ActionPanel>}<SafetyFacts record={record} />
+        {record.id === recordId && record.enterpriseId && record.state !== "deleted" && stationSource && can("handovers:read") &&
+          <StationSafetyTasks key={stationSource.id} enterpriseId={record.enterpriseId} sourceId={stationSource.id} kind={record.kind === "training" ? "training" : "equipment"} />}
       </RecordDetailStack>}</QueryState> : <RecordDetailStack>
         <MultimodalList<SafetyRecord> query={history} queryKey={key} rowKey="revision" caption="原版本历史" pagination={{ offset, limit, onChange: (next, size) => { setOffset(next); setLimit(size); } }} columns={[
           { title: "版本", dataIndex: "revision", ...columnRole.compact(80), render: value => <TabularText>{`v${value}`}</TabularText> },

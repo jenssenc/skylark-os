@@ -169,10 +169,23 @@ export class MultimodalHandoversService {
             .filter(reservation => reservation.positionId === value.id && reservation.state === "reserved" && reservation.waybillId === outbound?.id), reservation => reservation.quantity)) })) });
     });
   }
+  private async stationSafetyKind(context: HandoversContext, enterpriseId: string, query: HandoversQuery) {
+    if (!query.stationSafetyId) return;
+    if (query.kind !== "task" || query.sharedBoxAnchorId || query.receiverCommissionId || query.waybillId)
+      planConflict("设备与培训只支持查询本企业在办场站作业");
+    if (!context.access.resourceSafetyPermissions?.includes("resource-safety:read")) handoverDenied("缺少安全资料读取权限");
+    const source = await context.store.resourceSafety.get(query.stationSafetyId);
+    // 停用和换版后仍要找回采用旧版凭证的在办任务，不能只查当前有效版本。
+    if (!source || source.tenantId !== context.access.tenantId || source.enterpriseId !== enterpriseId || source.state === "deleted"
+      || source.id !== query.stationSafetyId || source.kind !== "equipment" && source.kind !== "training")
+      handoverDenied("设备或培训记录不属于本企业可见的安全资料");
+    return source.kind;
+  }
   page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const query = HandoversQuery.parse(input);
     return this.workflow.execution.run({ principal, permission: "handovers:read", purpose: "business" }, async (store, access) => {
       const context = this.workflow.context(principal, { store, access }); await this.workflow.enterprise(context, enterpriseId, "handovers:read");
+      const safetyKind = await this.stationSafetyKind(context, enterpriseId, query);
       if (query.sharedBoxAnchorId) {
         if (query.kind !== "handover" || query.orderId || query.waybillId || query.receiverCommissionId || query.stationId || query.stayId || query.state)
           return planConflict("共同整箱只按本方原待确认交接读取");
@@ -187,6 +200,10 @@ export class MultimodalHandoversService {
         handoverDenied("接收查询须沿本企业实际执行的原接受委托");
       const page = await store.handovers.page(enterpriseId, commission ? { ...query, orderId: commission.orderId } : query);
       for (const record of page.rows) {
+        if (safetyKind && (record.kind !== "task" || record.value.operatorEnterpriseId !== enterpriseId
+          || !["scheduled", "accepted", "running", "paused"].includes(record.value.state)
+          || !record.value[safetyKind].some(ref => ref.id === query.stationSafetyId)))
+          handoverDenied("场站作业与所查安全资料不符");
         if (commission) {
           const received = record.kind === "pickup_handover" ? { id: handoverCommission(record.value.receiverExecution)?.id,
             enterpriseId: record.value.receiverEnterpriseId, orderId: record.value.receiverExecution.orderId }

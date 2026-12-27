@@ -27,11 +27,11 @@
 - MM08：`validateInspectionStandard`及`evaluateInspection`按原货类标准、单位、数值阈值、必检项目和有效样本数给出判断。`requiresCargoIsolation`只说明须由MM08在原货物事务应用隔离，不能据此宣称已隔离或已机械剔除。
 - 原运输影响接口为可选同事务参加者`transportImpacts.forResource(resourceId,access)`。尚未装配时返回明确not_connected，不返回伪造空清单。接入方必须逐运单当前复权，不能泄漏其他企业任务。
 
-## 仍需接线与核收
+## 安全资料与在办作业
 
-中心权限与仓储装配、统一收据和HTTP／菜单由专项负责人接入。MM07真实在途影响、正式占用重核、MM08货物隔离及设备任务冲突尚未集成；设备记录和培训可保存不等于这些验收已经通过。现有安全核对入口针对运输资源／公共节点，设备级任务准入需与MM08同事务接点一并核收。
+[安全详情](../../admin/resource-safety/detail.tsx)从本企业设备、培训或以设备为对象的检查、维修、限制记录进入[原交接分页](../handovers/service.ts)。查询按设备或培训记录号匹配本经营企业的已排程、已接单、作业中和已暂停任务，逐项核对当前交接与安全资料读权。设备换版或停用后仍可查原任务采用的版本。[交接仓储](../handovers/postgres.ts)在分页和计数前应用同一筛选。
 
-采用已有TypeScript的noEmit检查与同源OpenAPI转换检查；不启动宿主、不连接业务数据库、不执行迁移。原有包prelint/prebuild可能重建共享依赖，执行前须审阅。完整业务验收仍需要中心装配后的原宿主和真实持久行为证据。
+[场站作业](../handovers/station-tasks.ts)在排程、开工和复工时按[原安全事实](../handovers/station-safety.ts)重核设备及培训。运输资源的[在途影响](../waybills/facts.ts)另按实际运力占用和运单读取权核对。查询结果供责任人办理，停用或维修本身不会改派或取消作业。
 
 ## 原材料填入待核检查草稿
 
