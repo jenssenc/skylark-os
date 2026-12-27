@@ -90,7 +90,7 @@ exports.originalModelApplicationHarness = async (sceneCode = 'order_explanation'
         workspaceId: call.context.workspaceId, actorId: bound.actorId, sceneCode: bound.sceneCode, callId: a.requestId,
         requestId: a.requestId, idempotencyKey: a.idempotencyKey, runId: a.runId, stepId: a.stepId, actionId: a.actionId,
         configRevision: a.config.configRevision, configurationHash: loadRental('@rental-os/rental-legacy-ai-server/runtime/rental-adapters/rental-idempotency.repository').requestFingerprint(a.config),
-        priceVersion: a.priceVersion, status: 'reserved', dispatchState: 'not_dispatched' };
+        priceVersion: a.priceVersion, expiresAt: new Date(bound.expiresAt), status: 'reserved', dispatchState: 'not_dispatched' };
       await h.db.aiBudgetReservation.create({ data: row }); await financial.link(call, row.id); return { id: row.id };
     }, dispatch: async (call, id) => {
       await h.db.aiBudgetReservation.updateMany({ where: { id }, data: { dispatchState: 'dispatched' } });

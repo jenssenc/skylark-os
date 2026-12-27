@@ -64,7 +64,8 @@ async function modelHostHarness(kind) {
       await h.db.aiBudgetReservation.create({ data: { id, scopeId: call.binding.scope.id, scopeKind: 'WORKSPACE',
         ...call.context, callId: call.request.callId, requestId: a.requestId, idempotencyKey: a.idempotencyKey,
         runId: a.runId, stepId: a.stepId, actionId: a.actionId, sceneCode: binding.sceneCode, priceVersion: a.priceVersion,
-        configRevision: a.config.configRevision, configurationHash: requestFingerprint(a.config), status: 'reserved', dispatchState: 'not_dispatched' } });
+        configRevision: a.config.configRevision, configurationHash: requestFingerprint(a.config),
+        expiresAt: new Date(binding.expiresAt), status: 'reserved', dispatchState: 'not_dispatched' } });
       await financial.link(call, id); control.events.push('reserve'); return { id };
     }, dispatch: async (call, id) => {
       await h.db.aiBudgetReservation.updateMany({ where: { id }, data: { dispatchState: 'dispatched' } });
