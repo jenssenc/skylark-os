@@ -3,6 +3,7 @@ import { AddressReview, profileChanges } from "../profile/fields";
 import { bookParams } from "../profile/pages";
 import { PendingOperations } from "./pending-operations";
 import { receiptAction, resultTarget } from "../transport/delivery-result";
+import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
 import { ShippingPrompt } from "./shipping-assistant";
@@ -407,6 +408,11 @@ function ActionFormSurface({
     && !amountSource(action.id, context.page, context.request);
   const overlayProps = useWebsiteOverlayProps();
   const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
+  const review = useMemo(() => deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
+  // 仅认可当前页和客户核过的这一份输入。任何改动、拒绝后重读或切换批次均须重新确认。
+  const [checked, setChecked] = useState<{ page: ClientPageData; values: typeof draft }>();
+  const reviewed = checked?.page === context.page && checked.values === draft;
+  const awaitingReview = review && (Boolean(review.problem) || !reviewed);
   const changes = profileChanges(action, context.page, draft);
   const modified = (values: Readonly<Record<string, string>>) => {
     const profile = profileChanges(action, context.page, values);
@@ -507,6 +513,7 @@ function ActionFormSurface({
     event.preventDefault();
     const profile = profileChanges(action, context.page, currentDraft.current);
     if (profile && (!profile.valid || currentDraft.current !== draft)) return;
+    if (review && (awaitingReview || currentDraft.current !== draft || view.getSnapshot().page.data !== context.page)) return;
     if (expiry !== undefined && (!Number.isFinite(expiry) || Date.now() >= expiry)) {
       markExpired(true);
       return;
@@ -521,6 +528,7 @@ function ActionFormSurface({
       return;
     }
     submitting.current = true;
+    if (review) setChecked(undefined);
     publish();
     void view
       .execute(action.id, { ...(profile?.values ?? currentDraft.current) })
@@ -587,6 +595,19 @@ function ActionFormSurface({
           }}
           onNavigate={onNavigate}
         />
+        {review && <section className="mm-ws-line-card mm-receipt-review" aria-label="提交前复看">
+          <strong>提交前复看</strong>
+          {context.page.items.filter(item => ["delivery-identity", "delivery-place", "delivery-offer-time", "delivery-payment-check", "signer", "contract"].includes(item.id)).map(item =>
+            <div key={item.id}>{item.title} · {item.detail}</div>)}
+          {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}
+          {draft.signedAt && <div>签收时间 · {new Date(draft.signedAt).toLocaleString("zh-CN", { hour12: false })}（本机时间）</div>}
+          {draft.evidence && <div>办理说明 · {draft.evidence}</div>}
+          {review.problem ? <p role="status">{review.problem}</p> : <label>
+            <input type="checkbox" required checked={reviewed} disabled={disabled || activity.busy}
+              onChange={event => setChecked(event.currentTarget.checked ? { page: context.page, values: draft } : undefined)} />
+            <span>{review.confirm}</span>
+          </label>}
+        </section>}
         {negotiating && <Alert tone={message.length > 2000 ? "warning" : "info"} title={"议价原文预览（" + message.length + " / 2000）"}>
           <div style={{ whiteSpace:"pre-wrap", overflowWrap:"anywhere" }}>{message || "请填写议价诉求与原因。"}</div>
           {message.length > 2000 ? "请缩短诉求及补充条件后再提交。" : "提交后等待销售答复，原报价的价格和有效期保持不变。"}
@@ -604,7 +625,7 @@ function ActionFormSurface({
             取消
           </Button>
         )}
-        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || missingCharges || needsSelection || pastDeadline || changes?.valid === false}>
+        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || missingCharges || needsSelection || awaitingReview || pastDeadline || changes?.valid === false}>
           {action.label[locale]}
         </Button>
       </div>

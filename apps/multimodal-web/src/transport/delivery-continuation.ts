@@ -1,6 +1,6 @@
 /** 签收表单按原批次当前可办入口续接；状态变化后展示原详情，不推定本次操作结果。 */
 import { z } from "zod";
-import { batchFacts, deliverySource } from "./delivery-source";
+import { batchFacts, deliverySource, retainDeliverySource } from "./delivery-source";
 import { ClientError, type ClientItem, type ClientRoute } from "@rental-os/platform-client-contracts";
 import type { EXCEPTIONS_CLIENT_ROUTES, ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import { deliveryActualInputBasis } from "./delivery-actual-input";
@@ -37,6 +37,7 @@ export function authorityContinuation(port: Pick<ExceptionsClientPort, "record" 
       const included = page.items.filter(row => wanted.has(row.id));
       if (included.length !== wanted.size) throw new ClientError("unavailable");
       links.unshift({ id: "authority-batch", title: "本批交付号", detail: id + "。本批涉及 " + included.map(row => row.title).join("、") + "。请按原授权范围勾选合同货物。" });
+      return retainDeliverySource({ ...page, items: [...links, ...page.items] }, source);
     }
     return { ...page, items: [...links, ...page.items] };
   };
@@ -82,7 +83,7 @@ export function deliveryContinuation(port: DeliveryReads, kind: "confirm" | "pro
       })) throw new ClientError("unavailable");
       facts.push({ id: "delivery-authority-window", title: "本次本人授权有效期", detail: authority.validFrom + " 至 " + authority.validUntil },
         ...record.items.filter(row => row.id === "delivery-release" || row.id === "pickup-checked"));
-      return { ...form, items: [...facts, ...form.items, ...links] };
+      return retainDeliverySource({ ...form, items: [...facts, ...form.items, ...links] }, observed);
     }
     const canVerify = form.items.some(row => row.id === "proxy-original" && row.destination)
       && form.items.some(row => row.id.startsWith("authority-") && row.id !== "authority-missing");

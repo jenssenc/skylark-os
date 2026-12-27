@@ -3,6 +3,8 @@ import { ProfileFields } from "../profile/fields";
 import { ShippingAssistant, type ShippingValues } from "./shipping-assistant";
 import { isoToLocalInput, localInputToIso } from "./shipping-time";
 import { AmountFields } from "../finance/amount-fields";
+import { authorityChoices } from "../transport/delivery-review";
+import { deliverySource } from "../transport/delivery-source";
 import { Fragment, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { MapPin, Plus, Trash2 } from "lucide-react";
 import { Alert } from "@/registry/components/alert/alert";
@@ -89,6 +91,7 @@ function DateTimeField({
   label,
   value,
   min,
+  seconds = false,
   required,
   disabled,
   onChange,
@@ -96,6 +99,7 @@ function DateTimeField({
   label: string;
   value: string;
   min?: string;
+  seconds?: boolean;
   required?: boolean;
   disabled: boolean;
   onChange: (iso: string) => void;
@@ -106,12 +110,13 @@ function DateTimeField({
       <label htmlFor={id} className="mm-ws-dt-label">{label}（{Intl.DateTimeFormat().resolvedOptions().timeZone}）</label>
       <input id={id}
         type="datetime-local"
-        min={isoToLocalInput(min) || undefined}
+        step={seconds ? 1 : 60}
+        min={isoToLocalInput(min, seconds) || undefined}
         className="mm-ws-dt-input"
-        value={isoToLocalInput(value)}
+        value={isoToLocalInput(value, seconds)}
         required={required}
         disabled={disabled}
-        onChange={e => onChange(localInputToIso(e.target.value))}
+        onChange={e => onChange(localInputToIso(e.target.value, seconds))}
       />
     </div>
   );
@@ -1042,6 +1047,38 @@ export function ShipperStructuredFields({
         }
 
         if (action.id === "grant-receipt-authority" && field.name.startsWith("pickup") && !pageItems.some(item => item.id === "pickup")) return null;
+        const grant = action.id === "grant-receipt-authority", confirm = action.id === "confirm-transport-delivery";
+        const proxy = action.id === "verify-transport-delivery-proxy";
+        if ((grant && field.name === "lineNumbers") || (proxy && field.name === "authorityNumber")) {
+          const rows = authorityChoices(context.page, context.request, proxy);
+          const batch = deliverySource(context.page);
+          const selected = (draft[field.name] ?? "").split(",").filter(Boolean);
+          return <fieldset key={field.name} className="mm-ws-line-card mm-receipt-choices" disabled={disabled || busy}>
+            <legend>{proxy ? "选择纸签时的原授权" : "逐项选择授权货物"}</legend>
+            {!rows.length && <p role="alert">原依据无法定位，请返回原记录重新核对。</p>}
+            {rows.map((row, index) => {
+              const number = String(index + 1);
+              return <label key={row.id}>
+                <input type={proxy ? "radio" : "checkbox"} name={field.name} value={number} required={proxy}
+                  checked={selected.includes(number)} onChange={event => {
+                    const next = event.currentTarget.checked ? [...selected, number] : selected.filter(value => value !== number);
+                    onUpdate({ [field.name]: proxy ? number : next.join(",") });
+                  }} />
+                <span><strong>{row.title}{batch?.lines.some(line => line.lineId === row.id) && " · 本批货物"}</strong>
+                  {row.detail && <span>{row.detail}</span>}</span>
+              </label>;
+            })}
+          </fieldset>;
+        }
+        if (confirm && field.name === "weightUnit") {
+          return <div key={field.name}>
+            <Select label="本批计量重量单位（有实收或计量时必填）" placeholder="按原凭证选择"
+              value={draft.weightUnit ?? ""} disabled={disabled || busy} onValueChange={weightUnit => onUpdate({ weightUnit })}
+              options={[{ value: "kg", label: "千克（kg）" }, { value: "tonne", label: "吨（t）" }]} />
+            {draft.weightUnit && <Button type="button" size="sm" variant="ghost" disabled={disabled || busy}
+              onClick={() => onUpdate({ weightUnit: "" })}>清除单位选择</Button>}
+          </div>;
+        }
         const choices = transportChoices(action.id, field.name);
         if (choices) {
           return <Select key={field.name} label={choices.label} placeholder="请选择" value={draft[field.name] ?? ""}
@@ -1054,6 +1091,7 @@ export function ShipperStructuredFields({
           return (
             <DateTimeField
               key={field.name}
+              seconds={grant || confirm}
               label={cleanFieldLabel(field.label[locale], field.required).replace(/（含时区，如[^）]+）/u, "")}
               value={draft[field.name] ?? ""}
               required={field.required}

@@ -1,12 +1,14 @@
 /** 货主逐货物填写原签收字段；沿公共编辑寿命和未保存保护，原客户端继续解析、准备、执行及查原号。 */
 import { useId, useRef, useState } from "react";
+import { boxReview, cargoReview, cargoUnit } from "./delivery-review";
+import { deliverySource } from "./delivery-source";
 import { clientScopeKey } from "@rental-os/platform-client-contracts";
 import type { ClientActionFieldContext, ClientShellProps } from "@rental-os/platform-client-web/customer";
 import { changeDeliveryActualInput, deliveryActualInputBasis, deliveryActualInputRows, validDeliveryActualCell, type DeliveryActualInputBasis } from "./delivery-actual-input";
 
 const local = (routeId: string) => routeId.startsWith("multimodal.") ? routeId.slice("multimodal.".length) : routeId;
 const labels = [["实际收到", "Received"], ["拒收", "Refused"], ["短少", "Shortage"], ["实收中破损", "Damaged within received"],
-  ["实测净重", "Measured net weight"], ["实测体积（m³）", "Measured volume (m³)"], ["本行货况依据", "Cargo condition evidence"]] as const;
+  ["实测净重", "Measured net weight"], ["实测体积（m³）", "Measured volume (m³)"], ["货况、拒收原因或保留意见及依据", "Condition, refusal reasons or reservations and evidence"]] as const;
 const measurementFields = new Set(["weightUnit", "measuredAt", "measurementSource", "measurementReference", "measurementEvidence"]);
 
 function DeliveryActualField({ context, basis }: { context: ClientActionFieldContext; basis: DeliveryActualInputBasis }) {
@@ -25,15 +27,22 @@ function DeliveryActualField({ context, basis }: { context: ClientActionFieldCon
   const editable = () => current() && !live.current.disabled && !view.getSnapshot().busy;
   if (!value && accepted.current !== source) accepted.current = source;
   const boxes = basis.wholeBoxTransfer?.boxes, width = boxes ? 4 : 7;
+  const delivery = deliverySource(page)?.delivery;
+  const reference = !en && delivery && <details className="mm-receipt-batch">
+    <summary>交付号尾号 {delivery.id.slice(-8)} · 应收 {boxes ? boxes.length + " 箱" : basis.lines.length + " 行"}</summary>
+    <p>交付节点 {delivery.node.id} · 版本 {delivery.node.version}</p>
+    <p>可提时段待与交付方核对。发起交付时间见本批详情。</p>
+    <ol>{basis.lines.map(line => <li key={line.positionId}>{line.title} · {line.quantity} {cargoUnit(line.unit)}</li>)}</ol>
+  </details>;
   const changed = accepted.current !== source, rows = deliveryActualInputRows(value, boxes?.length ?? basis.lines.length, width);
   const update = (next: string) => {
     if (!editable()) return;
-    if (context.field.maxLength !== undefined && next.length > context.field.maxLength) { setError("length"); return; }
+    if (context.field.maxLength !== undefined && next.length > context.field.maxLength) { context.setValue(value); setError("length"); return; }
     context.setValue(next); setError(undefined);
   };
   const updateCell = (row: number, column: number, next: string) => {
     if (!editable() || !rows) return;
-    if (!validDeliveryActualCell(next)) { setError("separator"); return; }
+    if (!validDeliveryActualCell(next)) { context.setValue(value); setError("separator"); return; }
     const currentRows = boxes && column === 0 && next === "none" ? rows.map((cells, index) => index === row ? [cells[0], "", ...cells.slice(2)] : cells) : rows;
     update(changeDeliveryActualInput(currentRows, row, column, next, width));
   };
@@ -54,10 +63,11 @@ function DeliveryActualField({ context, basis }: { context: ClientActionFieldCon
       required={context.field.required} disabled={disabled} maxLength={context.field.maxLength} value={value} onChange={event => update(event.target.value)} /></label>
   </section>;
   if (boxes) return <section aria-labelledby={`${prefix}-title`}>
+    {reference}
     <h2 id={`${prefix}-title`}>{en ? "Confirm unopened boxes" : "核对实际收到的未开箱整箱"}</h2>
     <p>{en ? "Check each box and enter the seal you see. Confirm only complete boxes with intact exteriors. Contents are received against the original manifest."
       : "请逐箱现场核对并填写实见封志。仅确认实际收齐、外观完好的整箱，箱内按原清单签收。"}</p>
-    <ul className="zc-items">{boxes.map((box, index) => <li key={box.container.id}><div>
+    <ul className="mm-receipt-rows">{boxes.map((box, index) => <li key={box.container.id}><div>
       <h3>{index + 1}. {box.sent.registry} {box.sent.identifier} · {box.containerType}</h3>
       <p>{en ? "Recorded seal: " : "交出方原封志："}{box.sent.seal ?? (en ? "none" : "无")}</p>
       <label>{en ? "Actual seal" : "现场是否有封志"}<select required disabled={disabled} value={rows[index][0]} onChange={event => updateCell(index, 0, event.target.value)}>
@@ -69,24 +79,47 @@ function DeliveryActualField({ context, basis }: { context: ClientActionFieldCon
         <option value="">{en ? "Select" : "请选择"}</option><option value="intact">{en ? "Intact; full box received" : "外观完好，已收到完整原箱"}</option>
         <option value="damaged">{en ? "Damage observed" : "发现箱体损伤"}</option><option value="needs_review">{en ? "Needs review" : "有异议，待核"}</option>
       </select></label>
-      <label>{en ? "What you verified on site" : "本箱现场核对依据"}<input required disabled={disabled} value={rows[index][3]} onChange={event => updateCell(index, 3, event.target.value)} /></label>
+      <label>{en ? "What you verified on site" : "本箱现场核对依据"}<input required maxLength={2000} disabled={disabled} value={rows[index][3]} onChange={event => updateCell(index, 3, event.target.value)} /></label>
+      {!en && rows[index].some(Boolean) && boxReview(box.sent, rows[index]) && <p role="status">{boxReview(box.sent, rows[index])}</p>}
     </div></li>)}</ul>
     {error && <p role="alert">{error === "separator" ? en ? "Remove vertical bars or line breaks." : "请移除竖线或换行。"
       : en ? "Shorten the evidence before continuing." : "请缩短整箱核对依据后继续。"}</p>}
   </section>;
   return <section aria-labelledby={`${prefix}-title`}>
+    {reference}
     <h2 id={`${prefix}-title`}>{en ? "Actual receipt by cargo line" : "逐货物填写实际签收"}</h2>
     <p id={`${prefix}-help`}>{en ? "Enter every quantity, including zero. Received + refused + shortage must equal the batch quantity. For received cargo measured by weight or volume, enter the matching measured net weight or volume. Use - for an unmeasured secondary dimension."
-      : "每项数量都须明确填写，包括 0。实收＋拒收＋短少须等于本批量。按重量或体积计量且有实收时，要填写与实收一致的实测净重或体积。未测的辅助计量项填 -。"}</p>
-    <ul className="zc-items">{basis.lines.map((line, index) => <li key={line.positionId}><div>
-      <h3>{index + 1}. {line.title}</h3><p>{en ? "Batch quantity: " : "本批量："}{line.quantity} {line.unit}</p>
-      {labels.map((label, column) => <label key={column} htmlFor={`${prefix}-${index}-${column}`}>
-        {label[en ? 1 : 0]}{column < 4 ? `（${line.unit}）` : ""}
-        <input id={`${prefix}-${index}-${column}`} type="text" inputMode={column < 4 ? "decimal" : "text"}
-          disabled={disabled} required aria-describedby={`${prefix}-help`} value={rows[index][column]}
-          onChange={event => updateCell(index, column, event.target.value)} />
-      </label>)}
-    </div></li>)}</ul>
+      : "每项数量都须明确填写，包括 0。实收＋拒收＋短少须等于本批量。按重量或体积计量且有实收时，要填写与实收一致的实测净重或体积。未测的辅助计量项请点“未测”。破损已计入实收，不重复扣量。"}</p>
+    <ul className="mm-receipt-rows">{basis.lines.map((line, index) => {
+      const row = rows[index], unit = en ? line.unit : cargoUnit(line.unit);
+      const issue = !en && row.some(Boolean) && cargoReview(line, row, context.values.weightUnit);
+      return <li key={line.positionId}><div>
+        <h3>{index + 1}. {line.title}</h3>
+        <strong>{en ? "Batch quantity: " : "本批应收 "}{line.quantity} {unit}</strong>
+        <div className="mm-receipt-amounts">
+          {labels.map((label, column) => {
+            const id = prefix + "-" + index + "-" + column, dimension = column === 4 || column === 5;
+            const unmeasured = dimension && ["-", "—"].includes(row[column]);
+            const suffix = column < 4 ? unit : column === 4 && context.values.weightUnit ? cargoUnit(context.values.weightUnit) : "";
+            return <div key={column}>
+              <label htmlFor={id}>{label[en ? 1 : 0]}{suffix && "（" + suffix + "）"}</label>
+              {column === 6 ? <textarea id={id} rows={2} required maxLength={2000} disabled={disabled} value={row[column]}
+                placeholder={en ? "Single line" : "填写现场事实、原因与凭证，请勿换行"}
+                onChange={event => updateCell(index, column, event.target.value)} /> :
+                <input id={id} type="text" inputMode={column < 4 && ["piece", "vehicle", "container"].includes(line.unit) ? "numeric" : "decimal"}
+                  maxLength={19} disabled={disabled || unmeasured} required aria-describedby={prefix + "-help"} value={row[column]}
+                  onChange={event => updateCell(index, column, event.target.value)} />}
+              {dimension && <button type="button" aria-pressed={unmeasured} disabled={disabled || (!unmeasured && Boolean(row[column]))}
+                aria-label={label[en ? 1 : 0] + (en ? " not measured" : "未测")}
+                onClick={() => updateCell(index, column, unmeasured ? "" : "-")}>
+                {unmeasured ? en ? "Enter value" : "改为实测" : en ? "Not measured" : "未测"}
+              </button>}
+            </div>;
+          })}
+        </div>
+        {issue && <p role="status">{issue}</p>}
+      </div></li>;
+    })}</ul>
     {error && <p role="alert">{error === "separator"
       ? en ? "Remove vertical bars or line breaks from this field." : "请去掉本格中的竖线或换行后再填写。"
       : en ? "The batch input is too long. Shorten the cargo evidence before continuing." : "本批输入超过原字段长度，请缩短货况依据后继续。"}</p>}

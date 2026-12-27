@@ -133,6 +133,8 @@ export function isInlineFormRoute(shortRouteId: string, actionCount: number, ite
     shortRouteId === "transport-demand-addresses" ||
     shortRouteId === "transport-demand-lines" ||
     shortRouteId === "transport-demand-share" ||
+    shortRouteId === "transport-receipt-authority" ||
+    shortRouteId === "transport-delivery-confirm" ||
     shortRouteId === "finance-transfer" ||
     shortRouteId === "finance-refund-draft" ||
     shortRouteId === "finance-payment-prepare"
