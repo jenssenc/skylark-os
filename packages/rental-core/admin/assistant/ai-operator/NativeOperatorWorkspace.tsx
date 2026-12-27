@@ -30,7 +30,7 @@ import { reviewDraftSignal, withdrawReviewDrafts } from '../ai-native/review-dra
 import { rememberQuoteWorkbenchReturn, type QuoteWorkbenchAnchor, type QuoteWorkbenchDestination,
   type QuoteWorkbenchReturn } from '../ai-native/quote-workbench-return';
 import { ConversationTaskRecovery, type ConversationRecoveryResultNavigation } from '../ai-native/ConversationTaskRecovery';
-import { ConversationTaskPlan, conversationPlanApprovalTarget, conversationPlanResultTarget } from '../ai-native/ConversationTaskPlan';
+import { ConversationTaskPlan, conversationModelPlanStep, conversationPlanApprovalTarget, conversationPlanResultTarget } from '../ai-native/ConversationTaskPlan';
 import { TaskCancellation } from "@rental-os/rental-legacy-ai-admin/source/ai-native/TaskCancellation";
 import { TaskUsageObservation } from '../../task-center/TaskUsageObservation';
 import { useAiManagementLocale } from "@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale";
@@ -39,7 +39,7 @@ import { AgentRun } from './archive/agent-run/AgentRun';
 import { nativeAgentRun, nativeClosedTurn, nativeResultModel, nativeResultText, type NativeFrame } from './native-session';
 import { TaskModelSummary } from './TaskModelSummary';
 import { useOperator } from './OperatorContext';
-import { taskCenterSnapshotKey, taskCenterSnapshotTerminal } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults, taskCenterSnapshotKey, taskCenterSnapshotTerminal } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
 
 type WorkspaceView = 'results' | 'plan' | 'reviews' | 'activity';
 type WorkspaceStage = { key: string; view: WorkspaceView; notice: [string, string]; action: [string, string];
@@ -77,25 +77,27 @@ export type NativeTurnFilesNavigation = Omit<NativeTaskStageNavigation, 'stageKe
 
 /** A new registered locator can guide the pane before a readable result
  * arrives. The original result/receipt surfaces still verify the content. */
-function registeredResultKeys(snapshot: NativeFrame['snapshot']): string[] {
-  return snapshot?.steps.flatMap(step => {
-    if (step.kind === 'model' && step.resultId) return [JSON.stringify([step.kind, step.runId, step.stepId, step.resultId])];
-    if (step.kind === 'confirmation' && step.status !== 'pending' && step.status !== 'running')
-      return [JSON.stringify([step.kind, step.runId, step.stepId, step.status])];
-    return [];
-  }) ?? [];
+function registeredResults(snapshot: NativeFrame['snapshot']) {
+  if (!snapshot) return { keys: [], hasModel: false };
+  const models = taskCenterModelResults(snapshot);
+  const keys = models.map(step => JSON.stringify(['model', step.runId, step.stepId, step.resultId]));
+  for (const step of snapshot.steps) if (step.kind === 'confirmation' && step.status !== 'pending' && step.status !== 'running')
+    keys.push(JSON.stringify([step.kind, step.runId, step.stepId, step.status]));
+  return { keys, hasModel: models.length > 0 };
 }
 
 function taskResultTarget(frame: NativeFrame | undefined, resultId: string): ResultTarget | null {
   const taskId = frame?.turn?.task?.taskId;
   if (!frame || !taskId || frame.taskRead || frame.turn?.material !== 'retained') return null;
-  const result = frame.result?.status === 'observed' ? frame.result.result : null;
-  if (result?.taskId === taskId && result.resultId === resultId)
-    return { kind: 'current', reference: { runId: result.runId, resultId } };
   const snapshot = frame.snapshot;
   if (snapshot?.taskId !== taskId || snapshot.sceneCode !== frame.turn.capabilityCode || snapshot.sceneVersion !== frame.turn.capabilityVersion) return null;
-  const runs = [...new Set(snapshot.steps.filter(step => step.kind === 'model' && step.resultId === resultId).map(step => step.runId))];
-  return runs.length === 1 ? { kind: 'saved', reference: { runId: runs[0], resultId } } : null;
+  const registered = taskCenterModelResults(snapshot).find(step => step.resultId === resultId);
+  const result = frame.result?.status === 'observed' ? frame.result.result : null;
+  if (result?.taskId === taskId && result.resultId === resultId) {
+    if (snapshot.steps.some(step => step.resultId === resultId) && registered?.runId !== result.runId) return null;
+    return { kind: 'current', reference: { runId: result.runId, resultId } };
+  }
+  return registered ? { kind: 'saved', reference: { runId: registered.runId, resultId } } : null;
 }
 
 function receiptTaskId(frame: NativeFrame | undefined, reference: ActivityReceiptStep): string | undefined {
@@ -240,7 +242,7 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
   const shown = (section: WorkspaceView) => !tabbed || view === section;
   const observationKey = frame?.snapshot ? taskCenterSnapshotKey(frame.snapshot) : '';
   const canFollowMaterial = visible && !!frame?.snapshot && !frame.taskRead;
-  const modelResultRegistered = frame?.snapshot?.steps.some(step => step.kind === 'model' && step.resultId);
+  const { keys: registered, hasModel: modelResultRegistered } = useMemo(() => registeredResults(frame?.snapshot), [frame?.snapshot]);
   const receiptStepRegistered = frame?.snapshot?.steps.some(step => step.kind === 'confirmation');
   const verifyDeliverable = frame?.turn?.material === 'retained' && Boolean(frame.turn.quoteDeliverable || frame.observation?.capabilityBinding)
     && !!frame.snapshot && taskCenterSnapshotTerminal(frame.snapshot);
@@ -315,8 +317,8 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
   };
   const openModelPlan = (reference: SavedResult, origin: Element) => {
     const snapshot = live.current.frame?.snapshot;
-    const steps = snapshot?.steps.filter(step => step.kind === 'model' && step.runId === reference.runId && step.resultId === reference.resultId);
-    if (snapshot && steps?.length === 1) openStepPlan({ ...steps[0], taskId: snapshot.taskId }, origin);
+    const step = snapshot && conversationModelPlanStep(snapshot, reference);
+    if (snapshot && step) openStepPlan({ ...step, taskId: snapshot.taskId }, origin);
   };
   const openApprovalPlan = (review: AiTaskHumanReviewDraft, origin: Element) => {
     const snapshot = live.current.frame?.snapshot;
@@ -672,7 +674,6 @@ function NativeOperatorWorkspaceContent({ binding, selections, visible, tabbed, 
   };
   useEffect(() => { selections.set(binding, selection); }, [binding, selections, selection]);
   const stage = taskWorkspaceStage(frame);
-  const registered = useMemo(() => registeredResultKeys(frame?.snapshot), [frame?.snapshot]);
   const resultKey = frame?.result?.status === 'observed' && frame.result.result.status === 'available'
     ? JSON.stringify([frame.result.result.runId, frame.result.result.resultId]) : undefined;
   useEffect(() => {

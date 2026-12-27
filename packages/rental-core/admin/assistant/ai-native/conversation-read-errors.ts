@@ -10,12 +10,16 @@ const interruptedReads = new WeakSet<object>();
 export function conversationModelConflict(value: AiConversationTaskResultDraft, snapshot: AiTaskSnapshotDraft) {
   if (value.status !== 'observed') return false;
   const { taskId, runId, resultId, model, status } = value.result;
-  if (model?.state !== 'observed') return false;
   if (taskId !== snapshot.taskId || value.turn.capabilityCode !== snapshot.sceneCode
     || value.turn.capabilityVersion !== snapshot.sceneVersion) return true;
+  const registered = snapshot.steps.some(step => step.resultId === resultId);
+  // Older replies can lack both model metadata and a persisted step link.
+  // An explicit conflicting link still invalidates a legacy reply.
+  if (model?.state !== 'observed') return registered && !taskCenterModelResults(snapshot).some(step =>
+    step.resultId === resultId && step.runId === runId);
   // An unresolved step can be queried by its original recovery reference
   // before the Task publishes a terminal result id.
-  if (status === 'unknown' && !snapshot.steps.some(step => step.resultId === resultId))
+  if (status === 'unknown' && !registered)
     return !snapshot.steps.some(step => step.kind === 'model' && step.status === 'unknown' && !step.resultId
       && step.stepId === model.stepId && step.runId === runId);
   return !taskCenterModelResults(snapshot).some(step => step.resultId === resultId && step.runId === runId && step.stepId === model.stepId);

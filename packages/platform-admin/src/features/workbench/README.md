@@ -57,6 +57,8 @@
 
 模型菜单代表下一次请求的选择。已返回的消息按原任务、运行、模型步骤和结果标识核对原调用。平台托管时不猜测未披露的模型名，企业自配沿原观察显示模型，模拟记录单独标明。当前选择变化不覆盖历史调用。
 
+[历史模型记录](../../../../rental-core/admin/assistant/ai-native/ConversationModelRecord.tsx)、任务动态和计划往返共用[原任务的结果定位规则](../../../../rental-legacy-ai-admin/src/ai-native/task-center-reader.ts)。同一任务内的结果编号必须唯一，其他运行或业务步骤占用相同编号时撤下该入口。未决调用仍可按原恢复记录核对，不把它当作已保存的答案。
+
 [模型目录](agent-models.ts)在页面隐藏或原定位失效时撤下候选。重新读取期间不能沿用旧菜单发送，原选择无法识别或已不再获准时需要本人重选。[最近对话](AgentConversationHistory.tsx)读取失败可单独重读，空页有后续定位时仍可继续查找。重复游标或无效定位会停止本次读取。
 
 [Rental 会话](../../../../rental-core/admin/assistant/ai-operator/native-session.ts)发送前复核模型目录和原会话修订。已有会话在读取阶段断线，保留草稿，不生成待核受理。新建会话失联按原创建键核对。直接发送前同时记录[原受理键](../../../../rental-core/admin/assistant/ai-native/conversation-admission-session.ts)和会话定位，发出后失联只按原键查询。模型选择遭拒时，核实原拒绝记录和会话后再提示重选。

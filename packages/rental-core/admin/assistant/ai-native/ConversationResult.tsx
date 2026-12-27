@@ -35,7 +35,7 @@ import type { QuoteAnswerReference } from './conversation-quote-confirmation-ses
 import { conversationModelConflict, conversationReadAccessDenied, conversationReceiptUnavailable, conversationResultRefusalNeedsProof } from './conversation-read-errors';
 import { withdrawReviewDrafts } from './review-draft-lifetime';
 import type { QuoteWorkbenchDestination, RememberQuoteGuiDeparture } from './quote-workbench-return';
-import { taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults, taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
 import styles from "@rental-os/rental-legacy-ai-admin/source/ai-native/AiManagement.module.css";
 
@@ -266,11 +266,13 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     if (control && (value.status !== 'observed' || value.result.runId !== control.runId
       || value.result.resultId !== control.resultId || value.lineage.kind !== 'model_control'
       || value.result.status !== 'available')) throw Error('AI_REVISION_CONFLICT');
-    // A model control may have created a successor run since the pane opened.
-    // Check its step against a fresh snapshot, not the previous run's basis.
-    if (taskSnapshot && turn.task && (!control || value.status === 'observed' && value.result.model?.state === 'observed')) {
+    // History does not pass a snapshot. Verify recorded calls there too.
+    // A control can create a successor, so only ordinary reads are pinned to the pane's basis.
+    const verifyCall = value.status === 'observed' && (readOnly || value.result.model?.state === 'observed');
+    if (turn.task && (verifyCall || taskSnapshot && !control)) {
       const after = validateTaskCenterSnapshot(await aiTaskCenterApi.snapshot(turn.task.taskId, abort), turn.task.taskId); check();
-      if ((!control && taskCenterSnapshotKey(after) !== basisKey) || conversationModelConflict(value, after)) throw Error('AI_REVISION_CONFLICT');
+      if ((!control && taskSnapshot && taskCenterSnapshotKey(after) !== basisKey) || conversationModelConflict(value, after))
+        throw Error('AI_REVISION_CONFLICT');
     }
     return value;
   };
@@ -456,8 +458,8 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     {result && showResult && <>
       {!embedded && <p className={styles.help}>{t('模型文本不证明业务已完成；本次只读，不启动模型或业务。')}</p>}
       {result.status === 'observed' && <TaskModelSummary result={result.result} details={readOnly} />}
-      {onOpenPlan && result.status === 'observed' && (!taskSnapshot || taskSnapshot.steps.some(step => step.kind === 'model'
-        && step.runId === result.result.runId && step.resultId === result.result.resultId)) && <Button size="small" variant="outlined" onClick={event => {
+      {onOpenPlan && result.status === 'observed' && (!taskSnapshot || taskCenterModelResults(taskSnapshot).some(step =>
+        step.runId === result.result.runId && step.resultId === result.result.resultId)) && <Button size="small" variant="outlined" onClick={event => {
         if (displaying() && resultReadCurrent(latest.current) && !latest.current.busy && latest.current.result === result)
           onOpenPlan(result.result, event.currentTarget);
       }}>{locale === 'en-US' ? 'View original plan step' : '查看原计划步骤'}</Button>}

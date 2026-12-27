@@ -21,7 +21,7 @@ import { ConversationOrderHandoff } from './ConversationOrderHandoff';
 import { ConversationOriginalFiles } from './ConversationOriginalFiles';
 import { ConversationResult } from './ConversationResult';
 import { ConversationModelRecord, type ConversationModelRecordHandle, type SavedResult } from './ConversationModelRecord';
-import { ConversationTaskPlan, conversationPlanResultTarget } from './ConversationTaskPlan';
+import { ConversationTaskPlan, conversationModelPlanStep, conversationPlanResultTarget } from './ConversationTaskPlan';
 import type { TaskHumanStep } from './TaskHumanApproval';
 import { ConversationTurnPageUnavailable } from './conversation-history-reader';
 import { conversationReadAccessDenied } from './conversation-read-errors';
@@ -446,12 +446,10 @@ function HistoricalTaskMaterials({ identity, conversationId, turn, planId, model
     const snapshot = shown.snapshot;
     if (!snapshot || !planDestination || !planDestination.current()) return;
     const { target } = planDestination;
-    const candidates = snapshot.steps.filter(step => target.kind === 'model'
-      ? step.kind === 'model' && step.runId === target.reference.runId && step.resultId === target.reference.resultId
-      : step.kind === 'confirmation' && snapshot.taskId === target.step.taskId && step.runId === target.step.runId
-        && step.stepId === target.step.stepId && step.revision === target.step.revision);
-    if (candidates.length !== 1) return;
-    const [step] = candidates;
+    const step = target.kind === 'model' ? conversationModelPlanStep(snapshot, target.reference)
+      : snapshot.steps.find(item => item.kind === 'confirmation' && snapshot.taskId === target.step.taskId
+        && item.runId === target.step.runId && item.stepId === target.step.stepId && item.revision === target.step.revision);
+    if (!step) return;
     return { taskId: snapshot.taskId, runId: step.runId, stepId: step.stepId, stepRevision: step.revision, origin: planDestination.origin,
       current: () => taskCurrent() && planDestination.current() };
   }, [planDestination, shown.snapshot]);
