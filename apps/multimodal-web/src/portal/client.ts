@@ -6,7 +6,10 @@ export function portalClientRoutes(port: PortalClientPort): ClientContribution["
   const note = field("note", "办理说明", "Explanation", true, true), material = field("materials", "材料（每行：材料名称：说明）", "Materials (one name: description per line)", false, true, 12000),
     files = field("files", "材料文件（每行：材料名称 | 原文件标识 | 原版本 | 说明）", "Files (material name | file ID | version | caption)", false, true, 6000);
   return [{ ...route(routes.content, text("新闻与资讯", "News and information"), port.content, true), searchable: true },
-    route(routes.article, text("内容详情", "Article"), port.article, false, [action(routes.article, "record-read", text("记为已阅读", "Mark as read"), [], port.prepareRead, port)]),
+    // 原阅读收据按内容编号定位。同篇待核只查原号，其他文章仍可独立登记。
+    route(routes.article, text("内容详情", "Article"), port.article, false, [
+      { ...action(routes.article, "record-read", text("记为已阅读", "Mark as read"), [], port.prepareRead, port), pendingScope: "route-target" }
+    ]),
     route(routes.comments, text("评论", "Comments"), port.comments, false, [action(routes.comments, "submit-comment", text("提交评论审核", "Submit comment for review"), [field("body", "评论内容", "Comment", true, true, 2000)], port.prepareComment(false), port)]),
     route(routes.comment, text("回复与举报", "Reply and report"), port.comment, false, [action(routes.comment, "submit-comment", text("回复评论", "Reply"), [field("body", "回复内容", "Reply", true, true, 2000)], port.prepareComment(true), port),
       action(routes.comment, "report-comment", text("举报评论", "Report comment"), [field("reason", "举报原因", "Reason", true, true, 2000)], port.prepareReport, port)]),

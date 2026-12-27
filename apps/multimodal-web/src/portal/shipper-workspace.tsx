@@ -12,6 +12,8 @@ import { coordinationReview, pendingCoordination } from "../transport/project-co
 import { coordinationAction, coordinationResult } from "../transport/project-coordination-result";
 import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
+import { TRANSPORT_CLIENT_ROUTES } from "../transport";
+import { QUOTE_NEGOTIATION_ROUTE } from "@rental-os/multimodal-core/client-quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
 import { ShippingPrompt } from "./shipping-assistant";
 import { financeReview } from "../finance/review";
@@ -728,8 +730,10 @@ export function MultimodalShipperWorkspace({
   const editorPage = retainedPage.current.data;
   // 拒绝后原视图会重读页面。仅在该次读取期间保留表单，原依据改变就重新核对。
   const currentShortId = stripNamespace(state.destination?.routeId);
-  const subscriptionError = subscriptionRoute(currentShortId) && state.feedback?.status === "error" && state.feedback.code === "unavailable";
-  const retainingRejected = state.page.status === "loading" && (state.feedback?.status === "rejected" || subscriptionError);
+  const unavailable = state.feedback?.status === "error" && state.feedback.code === "unavailable";
+  const subscriptionError = unavailable && subscriptionRoute(currentShortId);
+  const quoteError = unavailable && (currentShortId === TRANSPORT_CLIENT_ROUTES.quote || currentShortId === QUOTE_NEGOTIATION_ROUTE);
+  const retainingRejected = state.page.status === "loading" && (state.feedback?.status === "rejected" || subscriptionError || quoteError);
 
   // 准备阶段的版本冲突没有写入收据。只重读这次失败对应的页面，不能按新状态重做旧选择。
   const rechecked = useRef<typeof state.feedback>(undefined);
@@ -738,11 +742,11 @@ export function MultimodalShipperWorkspace({
     if (feedback?.status !== "error" || rechecked.current === feedback || state.busy || state.page.status !== "ready") return;
     const live = view.getSnapshot();
     if (live.generation !== generation || live.feedback !== feedback || live.page.data !== state.page.data) return;
-    if (!subscriptionError && !(currentShortId === CUSTOMER_COMMUNICATION_ROUTES.message && feedback.code === "unavailable")
+    if (!subscriptionError && !quoteError && !(currentShortId === CUSTOMER_COMMUNICATION_ROUTES.message && feedback.code === "unavailable")
       && !["denied", "anonymous", "disabled", "route_missing"].includes(feedback.code)) return;
     rechecked.current = feedback;
     void view.reload();
-  }, [view, state, subscriptionError, currentShortId]);
+  }, [view, state, subscriptionError, quoteError, currentShortId]);
 
   useEffect(() => {
     setSearchDraft(state.request.search ?? "");
@@ -1092,7 +1096,10 @@ export function MultimodalShipperWorkspace({
                       : "操作已记录"
                 }
               >
-                {subscriptionError
+                {quoteError
+                  ? state.page.status === "ready" ? "未能按原条件办理。已重读本版报价，请核对当前状态。若销售已改价，请返回我的报价查看新版本。"
+                    : state.page.status === "loading" ? "正在核对原报价及可办理状态。" : "暂时无法核对原报价，请重新读取。"
+                  : subscriptionError
                   ? state.page.status === "ready" ? "未能保存原选择。已重新读取本人订阅，请按下方当前设置核对。"
                     : state.page.status === "loading" ? "未能保存原选择，正在重新读取本人订阅。" : "未能核对当前订阅，请刷新后再查看。"
                   : state.feedback.status === "error"

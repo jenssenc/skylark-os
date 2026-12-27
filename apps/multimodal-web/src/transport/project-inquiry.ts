@@ -245,7 +245,7 @@ export function withCustomerProjectInquiry(factory: OrdersFactory): OrdersFactor
           { id: "quote-completion", title: "完成条件", detail: terms.completionCondition },
           { id: "quote-payment", title: "付款方式", detail: paymentMode[terms.paymentMode] },
           ...terms.paymentMilestones.map(row => ({ id: "quote-due-" + row.code, title: row.title + " · " + gates[row.gate],
-            detail: row.dueAt ?? "原报价未指定到期时间" })),
+            detail: row.dueAt ?? "此付款节点未另约具体时间" })),
           ...(value.promisedArrivalAt ? [{ id: "quote-arrival", title: "承诺到达", detail: value.promisedArrivalAt }] : []),
           ...(value.projectScope?.includedServices ?? []).map((service, index) => ({ id: "included-service-" + index,
             title: "本合同包含 · " + service.title, detail: service.fromAt + " 至 " + service.untilAt + "，" + service.boundaryEvidence })),

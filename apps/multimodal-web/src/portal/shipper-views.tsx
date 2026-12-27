@@ -547,9 +547,9 @@ function SupportDetailView({
       title: entry.title.replace(/^(本人|客服)\s*·\s*/, ""),
       meta: entry.status,
       detail: bodyLines.length ? (
-        <div style={{ display: "grid", gap: 4 }}>
+        <div style={{ display: "grid", gap: 4, overflowWrap: "anywhere" }}>
           {bodyLines.map((line, idx) => (
-            <p key={idx} style={{ margin: 0 }}>{line}</p>
+            <p key={idx} style={{ margin: 0, whiteSpace: "pre-wrap" }}>{line}</p>
           ))}
         </div>
       ) : undefined,
@@ -605,7 +605,9 @@ function SupportDetailView({
           <div className="mm-ws-section-head">
             <h2>沟通与办理进展</h2>
           </div>
-          <Timeline events={timelineEvents} now={Date.now()} label="客服工单处理时间线" />
+          <Timeline key={timelineEvents.at(-1)?.id} events={timelineEvents} now={Date.now()} label="客服工单处理时间线"
+            locale="zh-CN" timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone}
+            defaultExpanded={timelineEvents.map(event => event.id)} />
         </section>
       )}
     </div>

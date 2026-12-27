@@ -102,7 +102,7 @@ export function createCustomerMessagesConsumer(routes: readonly ClientRoute[], s
         const original = await detail.load(request, scope, lifetime); lifetime.assertCurrent();
         if (original.items.some(item => item.id === `action-${response}` && item.destination?.routeId === route.id && item.destination.params?.id === id))
           throw error;
-        return { ...original, description: ["此操作已不适用于当前工单。", original.description].filter(Boolean).join(" "),
+        return { ...original, description: ["当前工单已无此操作，请核对下方处理进度。", original.description].filter(Boolean).join(" "),
           actionBasis: undefined, availableActionIds: [], items: [...original.items, back] };
       }
     } } satisfies ClientRoute;
