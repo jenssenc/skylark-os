@@ -564,6 +564,7 @@ function ActionFormSurface({
           draft={draft}
           disabled={disabled}
           busy={activity.busy}
+          otherFieldBusy={name => submitting.current || [...fields.current].some(([field, value]) => name !== field && value.busy)}
           locale={locale}
           pageItems={pageItems}
           context={context}

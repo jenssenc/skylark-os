@@ -20,7 +20,7 @@ import { createMessagesPublishingAccess, createMessagesPublishingContribution } 
 import { createPortalClientPort } from "@rental-os/multimodal-core/client-portal";
 import { portalClientRoutes } from "./portal/client";
 import { createCustomerProfileAccess, createCustomerProfileContribution } from "./profile";
-import { createCustomerAttachmentAccess } from "./attachments/access";
+import { createCustomerAttachmentAccess, isAttachmentAction } from "./attachments/access";
 import type { CustomerAttachmentServices } from "./attachments/runtime";
 
 export function createMultimodalClientAccess(http: OrdersClientRequest, session: ClientSessionPort, files?: InvoiceClientFiles,
@@ -53,10 +53,12 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
     read: route.load, actions: route.actions?.map(action => action.id) ?? [], receipt: exceptions.readReceipt
   };
   const attachmentAccess = attachments && createCustomerAttachmentAccess(attachments, (routeId, request, scope, life) => {
+    const support = customerMessages.contribution.routes.find(route => route.id === routeId);
+    if (support) return support.load(request, scope, life);
     const policy = policies[routeId]; if (!policy) throw new ClientError("denied"); return policy.read(request, scope, life);
   });
   return { async authorize(request, lifetime) {
-    if (customerMessageRoutes.has(request.routeId)) return customerMessages.access.authorize(request, lifetime);
+    if (customerMessageRoutes.has(request.routeId) && !isAttachmentAction(request.actionId)) return customerMessages.access.authorize(request, lifetime);
     if (messageRoutes.has(request.routeId)) return messages.authorize(request, lifetime);
     if (profileRoutes.has(request.routeId)) return profile.authorize(request, lifetime);
     lifetime.assertCurrent();

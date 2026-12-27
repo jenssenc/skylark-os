@@ -35,6 +35,7 @@ export interface ShipperStructuredFieldsProps {
   draft: Readonly<Record<string, string>>;
   disabled: boolean;
   busy: boolean;
+  otherFieldBusy: (name: string) => boolean;
   locale: ClientLocale;
   pageItems: readonly ClientItem[];
   context: Omit<ClientPageSupplementContext, "onActivityChange">;
@@ -712,6 +713,7 @@ export function ShipperStructuredFields({
   draft,
   disabled,
   busy,
+  otherFieldBusy,
   locale,
   pageItems,
   context,
@@ -1007,7 +1009,8 @@ export function ShipperStructuredFields({
       {fields.map(field => {
         const fieldContext: ClientActionFieldContext = {
           ...context,
-          disabled: disabled || busy,
+          // 文件组件自己管理忙碌。把自身的读取反传为禁用，会在每次恢复可用时再次触发读取。
+          disabled: disabled || otherFieldBusy(field.name),
           action,
           field,
           values: draft,

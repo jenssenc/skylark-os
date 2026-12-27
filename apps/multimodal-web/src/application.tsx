@@ -23,7 +23,7 @@ import { deliveryReceiptFileDestination } from "./transport/receipt-file";
 import { customerEvaluationHistoryDestination } from "@rental-os/multimodal-core/client-service-evaluations";
 import { withCustomerEvaluationFields, withCustomerEvaluationResult } from "./messages/service-evaluation";
 import { createCustomerBusinessRoutes, namespaceMultimodalWebsite, type InvoiceClientFiles } from "./client-business";
-import { ATTACHMENT_CLIENT_ROUTES, attachmentClientRoutes } from "./attachments/routes";
+import { ATTACHMENT_CLIENT_ROUTES, attachmentClientRoutes, cooperationFiles } from "./attachments/routes";
 import { createCustomerAttachmentSlots } from "./attachments/assembly";
 import type { CustomerAttachmentServices } from "./attachments/runtime";
 import { createPortalClientPort } from "@rental-os/multimodal-core/client-portal";
@@ -62,7 +62,7 @@ export function createMultimodalCustomerContribution(http: OrdersClientRequest, 
     ...createCustomerProfileContribution(http, session, { verification: attachments?.verification }).routes,
     ...createCustomerMessagesConsumer(createCustomerCommunicationClientRoutes(http, supportNavigation), session).contribution.routes,
     ...createMessagesPublishingContribution(http).routes,
-    ...portalClientRoutes(createPortalClientPort(http)),
+    ...portalClientRoutes({ ...createPortalClientPort(http), ...(attachments ? { cooperation: cooperationFiles(http) } : {}) }),
     ...(attachments ? attachmentClientRoutes(attachments, attachments.bridge) : []),
     ...transportClientRoutes({ ...orders, quote: withQuoteNegotiationEntry(orders.quote) }), quoteNegotiationClientRoute(createQuoteNegotiationClientPort(http), orders.quote),
     ...transportTrackingClientRoutes(createCustomerWaybillTrackingPort(http)), ...bookingClientRoutes(bookings),

@@ -1,6 +1,7 @@
 /** 从当前授权页恢复本人选择和待补材料。提交仍使用原端口，由服务端复核版本及文件归属。 */
 import { z } from "zod";
-import { CooperationTask, PortalPreference, PortalReference, PortalRevision } from "@rental-os/multimodal-core/portal-contracts";
+import { PortalPreference, PortalReference, PortalRevision } from "@rental-os/multimodal-core/portal-contracts";
+import { originalMaterials, taskEvidence } from "../attachments/routes";
 import type { ClientPageData } from "@rental-os/platform-client-contracts";
 import { Alert } from "@/registry/components/alert/alert";
 import { Button } from "@/registry/components/button/button";
@@ -13,8 +14,6 @@ import type { ShipperStructuredFieldsProps } from "./shipper-forms";
 type Fields = Pick<ShipperStructuredFieldsProps, "draft" | "disabled" | "onUpdate" | "context">;
 const newsSource = z.object({ revision: PortalRevision, stopOnly: z.boolean() });
 const interestSource = z.object({ preference: PortalPreference.pick({ enabled: true, categoryIds: true }) });
-const taskSource = PortalReference.extend({ taskId: CooperationTask.shape.id,
-  progress: CooperationTask.pick({ completionEvidence: true, delayReason: true }) });
 const materialsSource = PortalReference.extend({ materialNames: z.array(z.string().min(1).max(200)).max(30) });
 function basis(page: ClientPageData): unknown {
   try { return JSON.parse(page.actionBasis ?? "null"); } catch { return null; }
@@ -26,11 +25,18 @@ export function portalInitialValues(action: string, { page, request }: Fields["c
   }
   if (action === "supplement-cooperation") {
     const original = page.items.find(row => row.id === "proposal")?.detail;
-    if (original) return { proposal: original };
+    const rows = originalMaterials(page);
+    // 原服务按材料名称整项替换。文本端口只支持逐行 PDF 引用，其他类型保留原说明并让申请人明确核对。
+    const materials = rows.filter(row => !/[：\r\n]/u.test(row.name) && !/[\r\n]/u.test(row.description))
+      .map(row => row.name + "：" + row.description).join("\n");
+    const files = rows.flatMap(row => row.files.filter(file => file.kind === "document" && !/[|：\r\n]/u.test(row.name)
+      && !/[|\r\n]/u.test(file.caption)).map(file => [row.name, file.fileId, file.version, file.caption].join(" | "))).join("\n");
+    return { proposal: original ?? "", materials, files };
   }
   if (action === "progress-cooperation") {
-    const original = taskSource.safeParse(basis(page)).data;
-    if (original && original.id === request.params.id && original.taskId === request.params.taskId) return original.progress;
+    const original = taskEvidence(page, request);
+    // 原任务端口已保留本版所有证据。只回填说明，新选文件通过独立的追加字段传递。
+    if (original) return { completionEvidence: original.progress.completionEvidence, delayReason: original.progress.delayReason };
   }
   return {};
 }
@@ -100,6 +106,9 @@ export function PortalPreferencesFields(props: Fields) {
 export function CooperationMaterials({ draft, context: { page, request }, onUpdate, disabled }: Fields) {
   const original = materialsSource.safeParse(basis(page)).data;
   const names = original?.materialNames ?? [];
+  const selected = new Set((draft.files ?? "").split("\n").map(line => line.split(" | ").slice(0, 3).map(part => part.trim()).join(" | ")));
+  const removed = originalMaterials(page).flatMap(row => row.files.filter(file => file.kind !== "document"
+    || !selected.has([row.name, file.fileId, file.version].join(" | "))).map(file => ({ name: row.name, file })));
   const lines = draft.materials ? draft.materials.split("\n") : [];
   const forName = (name: string) => lines.filter(line => line.startsWith(name + "："));
   const other = lines.filter(line => !names.some(name => line.startsWith(name + "：")));
@@ -114,5 +123,11 @@ export function CooperationMaterials({ draft, context: { page, request }, onUpda
       value={editable ? other.join("\n") : draft.materials ?? ""} disabled={disabled} maxLength={12000}
       onChange={event => update([...(editable ? names.flatMap(forName) : []), event.target.value])} />
     {request.params.revision === undefined && <p>同名补件将替换原材料，请一并核对本项要保留的文件。</p>}
+    {removed.length > 0 && <Alert title="以下原件将不再随同名材料提交" tone="warning">
+      <ul>{removed.map(({ name, file }) => <li key={name + file.fileId}>{name} · {file.caption} · {file.version}</li>)}</ul>
+      <label key={JSON.stringify(removed.map(({ name, file }) => [name, file.fileId, file.version]))}>
+        <input type="checkbox" required disabled={disabled} /> 我已核对要替换的原件，确认按本次选择提交
+      </label>
+    </Alert>}
   </section>;
 }
