@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { MotionGlobalConfig } from "motion/react";
 import { registerCoreAdminPages, type CoreRegisteredPage } from "@rental-os/core-contracts";
-import { createPlatformAdminApplication, type PlatformAdminApplicationOptions, type PlatformAgentContribution } from "@rental-os/platform-admin/application";
+import { createPlatformAdminApplication, lazyAdminPage, type PlatformAdminApplicationOptions, type PlatformAgentContribution } from "@rental-os/platform-admin/application";
 import { createPublicPlatformModelSettingsPage } from "@rental-os/ai-native-admin/platform-model-settings/public-application";
 import { createPublicTenantModelSettingsPage } from "@rental-os/ai-native-admin/tenant-model-settings/public-application";
 import { useCoreSession, type CoreRouteComponent } from "@rental-os/platform-admin/core";
@@ -16,7 +16,7 @@ import { AnimatedIcon, type AnimatedIconName } from "@rental-os/platform-admin/u
 import { applyMotionPreference, isMotionReduced } from "@rental-os/platform-admin/motion";
 import { CollaborationPage } from "@rental-os/platform-admin/collaboration";
 import { AutomationPage } from "@rental-os/platform-admin/automation";
-import { FederationSettingsPage, FederationLoginPage, EnterpriseAccountPage } from "@rental-os/platform-admin/external-integrations";
+import { ExternalIntegrationsPage, FederationSettingsPage, FederationLoginPage, EnterpriseAccountPage } from "@rental-os/platform-admin/external-integrations";
 import { createRentalAdminContribution, createRentalBrowserAdminHost, createRentalNavigation,
   createRentalNavigationPresentation, createRentalShell, rentalPublicManagement,
   rentalPublicPageContent, createRentalWorkSources } from "@rental-os/rental-core/admin";
@@ -142,6 +142,14 @@ function useCoreWorkspaces(): ReturnType<NonNullable<PlatformAdminApplicationOpt
     },
   } };
 }
+// 普通组合具有连接器与接口文档。服务身份、Webhook 和经营账单由同一选装模块提供。
+const external = import.meta.env.VITE_EXTERNAL_INTEGRATIONS_ENABLED === "true";
+function IntegrationDirectory() {
+  return <ExternalIntegrationsPage sections={[
+    ...(external ? ["services", "webhooks"] as const : []), "connectors", "api",
+    ...(sessionOptions.federation ? ["federation"] as const : [])
+  ]} />;
+}
 previous?.app?.dispose();
 const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, pages,
   // The selected AI host already owns /settings/ai through its guarded workspace alias.
@@ -156,6 +164,12 @@ const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand:
   agentCapabilitySource: preview ? "preview" : "configured",
   agentDemo: preview,
   workSources: [...createRentalWorkSources(), ...(crm?.workSources ?? [])],
+  externalIntegrationsPage: IntegrationDirectory,
+  ...(external ? { commerce: {
+    tenantPage: lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceTenantPage)),
+    operatorPage: lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceOperatorPage)),
+    onboardingPage: lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceOnboardingPage))
+  } } : {}),
   ...(sessionOptions.federation ? { federationSettingsPage: FederationSettingsPage, federationLoginPage: FederationLoginPage,
     enterpriseAccountPage: EnterpriseAccountPage } : {}),
   coreRouteAliases: navigation.aliases, getCoreContainer: navigation.getCoreContainer,

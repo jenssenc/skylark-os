@@ -597,6 +597,33 @@ test('a list keeps its ready content during loading but hides it after authoriza
   assert.equal(render({ loading: true, transitionKey: 'tenant-b' }).props['value'], 'tenant-b:loading');
 });
 
+test('a Webhook receipt lookup can retry after a timeout without releasing an uncertain write', async () => {
+  let verified = true;
+  const runtime = { currentSessionEpoch: () => 1, getSession: () => ({ sessionVerified: verified }) };
+  const { useExternalCommand } = load('packages/platform-admin/src/features/external-integrations/shared.tsx', {
+    react: { useEffect: effect => effect(), useRef: current => ({ current }), useState: value => [value, () => {}] },
+    '../../app/locale': { useLocale: () => ({ locale: 'zh-CN' }) },
+    '../../runtime': { useAdminRuntime: () => runtime },
+    '../../components/ui': {},
+    './client': { canManageExternalIntegrations: () => true },
+  });
+  const write = useExternalCommand();
+  const lookup = useExternalCommand(true, 'read_original_result');
+  const timeout = async () => { throw new Error('timeout'); };
+  await assert.rejects(write.run(timeout), /timeout/);
+  await assert.rejects(lookup.run(timeout), /timeout/);
+  let requests = 0;
+  const readOriginal = async () => { requests++; return 'original'; };
+  const reading = lookup.run(readOriginal);
+  assert.equal(lookup.run(readOriginal), reading);
+  assert.equal(await reading, 'original');
+  await assert.rejects(write.run(readOriginal), /external_operation_requires_original_read/);
+  const pending = lookup.run(readOriginal);
+  verified = false;
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(requests, 1);
+});
+
 test('subscription detail retains its editor through temporary refresh failures and hides it after denial or a record change', () => {
   const refs = [];
   let cursor = 0;

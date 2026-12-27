@@ -4,6 +4,8 @@
 
 同仓开发从 Zelo 根运行 `npm run dev:prepare`、`npm run dev`；5175 为当前源码 HMR。原 `rental-collaboration` 模式继续服务完整固定包，新增 `monorepo` 只接受显式本机 serve 和本树开发回执。底座统一 Shell/token，Core 仅贡献获权页面。
 
+组合后台的“外部系统接入”按宿主展示连接器、接口文档和已装配的企业登录。本机已完成相应迁移时，用 `ZELO_DEV_EXTERNAL_INTEGRATIONS=1 npm run dev` 同时选装服务身份、Webhook、套餐与账单及申请恢复入口。固定组合的 Web 只在配套[外部接入 API](../crm-api/src/rental-external-integrations-main.ts)时设置 `VITE_EXTERNAL_INTEGRATIONS_ENABLED=true`，企业登录另按实际装配设置 `VITE_FEDERATION_ENABLED=true`。自助开通、操作权限和投递均由服务端裁定。
+
 开发热更新复用同一浏览器会话与 React root，并释放旧 Router 的监听，页面工厂更新传到入口时不会再创建第二份会话或挂载根。会话工厂或配置变化才释放旧本地会话实例并重新创建，仍通过原服务端核权；移除入口时清理 root、Router 和会话。普通页面组件沿 React Fast Refresh，宿主／页面工厂重建可能重置局部表单状态，不会自动提交业务。生产构建没有 HMR 状态。
 
 本应用默认选择独立 CRM Core。登录、公共设置、侧栏、面包屑、主题、会话、HTTP 客户端和查询缓存由 `@rental-os/platform-admin` 提供，CRM 配置、客户、服务记录和跟进页从 `@rental-os/crm-core/admin` 装配。业务规则与授权仍由 CRM API 和公共身份服务裁定。

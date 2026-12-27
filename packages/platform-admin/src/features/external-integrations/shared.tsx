@@ -8,7 +8,7 @@ import { canManageExternalIntegrations } from "./client";
 import styles from "./ExternalIntegrations.module.css";
 
 export function useExternalText() { const { locale } = useLocale(); return (zh: string, en: string) => locale === "en-US" ? en : zh; }
-export function useExternalCommand(management = true) {
+export function useExternalCommand(management = true, intent: "write" | "read_original_result" = "write") {
   const runtime = useAdminRuntime(), text = useExternalText(), epoch = runtime.currentSessionEpoch();
   const inFlight = useRef<Promise<unknown> | null>(null), alive = useRef(true), uncertainNow = useRef(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState<string>(), [uncertain, setUncertain] = useState(false);
@@ -28,17 +28,21 @@ export function useExternalCommand(management = true) {
         const status = caught?.response?.status;
         const unknown = caught?.name !== "ZodError" && ![400, 401, 403, 404, 409, 422, 429].includes(status);
         // 同步阻止旧回调再提交；不能等待React重渲染才锁住unknown。
-        uncertainNow.current = unknown;
-        setUncertain(unknown);
-        setError(unknown ? text("操作结果待核。请关闭编辑并刷新原记录，勿重复提交。", "Outcome unconfirmed. Close the editor and refresh the original record before another change.")
+        const lockWrite = unknown && intent === "write";
+        uncertainNow.current = lockWrite;
+        setUncertain(lockWrite);
+        setError(unknown && intent === "read_original_result"
+          ? text("尚未核实原回执，请稍后按原投递编号再次查询。", "The original receipt is unconfirmed. Check the same delivery ID again later.")
+          : unknown ? text("操作结果待核。请关闭编辑并刷新原记录，勿重复提交。", "Outcome unconfirmed. Close the editor and refresh the original record before another change.")
           : status === 409 ? text("配置或可用额度已变化，请刷新记录后核对。", "The configuration or available allowance changed. Refresh the record.")
           : status === 429 ? text("操作过于频繁，请稍后再试。", "Too many requests. Try again later.")
           : status === 401 || status === 403 ? text("当前身份无权完成操作，请重新核对授权。", "Your current identity is not authorized for this operation.")
           : text("请求未被接受，请检查字段和当前配置。", "The request was rejected. Check the fields and current configuration."));
       } throw caught; }).then(async value => {
         // 原写入已有成功回执，随后列表读取失败不能改称unknown或暗示重派。
-        if (current()) try { await accept?.(value); } catch { if (current()) setError(text(
-          "操作已确认，但列表刷新失败。请刷新原记录查看结果。", "Operation confirmed, but the list refresh failed. Refresh the original record.")); }
+        if (current()) try { await accept?.(value); } catch { if (current()) setError(intent === "read_original_result"
+          ? text("已查到原回执，请刷新原记录核对最新状态。", "Receipt found. Refresh the original record to verify its current state.")
+          : text("操作已确认，但列表刷新失败。请刷新原记录查看结果。", "Operation confirmed, but the list refresh failed. Refresh the original record.")); }
         return value;
       }).finally(() => { inFlight.current = null; if (current()) setBusy(false); });
     inFlight.current = promise; return promise;
@@ -93,6 +97,8 @@ export function NumericField({ name, label, min, max }: { name: string; label: s
     getValueFromEvent={event => event.target.value === "" ? undefined : Number(event.target.value)}><Input type="number" step={1} min={min} max={max} /></Form.Item>;
 }
 export function Pager({ next, previous, onNext, onPrevious }: { next?: string | null; previous: boolean; onNext(): void; onPrevious(): void }) {
-  const text = useExternalText(); return <div className={styles.actions}><Button disabled={!previous} onClick={onPrevious}>{text("上一页", "Previous")}</Button>
+  const text = useExternalText();
+  if (!previous && !next) return null;
+  return <div className={styles.actions}><Button disabled={!previous} onClick={onPrevious}>{text("上一页", "Previous")}</Button>
     <Button disabled={!next} onClick={onNext}>{text("下一页", "Next")}</Button></div>;
 }

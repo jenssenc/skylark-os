@@ -3,11 +3,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AlertTriangle, ArrowLeft, Blocks, Building2, Link2, Link2Off, ListChecks, Network, RefreshCw, SlidersHorizontal } from "lucide-react";
-import { CollaborationIdSchema, SaveCollaborationMappingSchema, type CollaborationMapping, type CollaborationReference, type CollaborationRun } from "@rental-os/core-contracts/collaboration";
+import { CollaborationIdSchema, SaveCollaborationMappingSchema, type CollaborationMapping, type CollaborationReference, type CollaborationRun, type SaveCollaborationMapping } from "@rental-os/core-contracts/collaboration";
 import { useLocale } from "../../app/locale";
 import { usePlatformApplication } from "../../application-context";
 import { PageHeading, QueryState, resolveAdminBrandName } from "../../shell";
-import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, EmptyScene, Form, Input, ListSection, Result, SaveButton, Select, Switch, Table, Tabs } from "../../components/ui";
+import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, EmptyScene, Form, Input, ListSection, Modal, Result, SaveButton, Select, Switch, Table, Tabs } from "../../components/ui";
+import { RecordFacts } from "../../components/RecordFacts";
 import { UnsavedChangesGuard } from "../../core";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import { COLLABORATION_PAGE_PATH, canManageCollaboration, useCollaborationApi, type MappingQuery, type MappingSaveResult } from "./client";
@@ -80,6 +81,14 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
   const [unconfirmedReceipt, setUnconfirmedReceipt] = useState<string>();
   const [dirty, setDirty] = useState(false);
   const saveBlocked = pendingOperation !== null;
+  const [review, setReview] = useState<SaveCollaborationMapping>();
+  const decision = useRef<((confirmed: boolean) => void) | null>(null);
+  const finishReview = (confirmed: boolean) => {
+    decision.current?.(confirmed);
+    decision.current = null;
+    setReview(undefined);
+  };
+  useEffect(() => () => decision.current?.(false), []);
   useEffect(() => {
     const refresh = () => { if (command.isCurrent()) setPendingOperation(readMappingOperation(operationKey)); };
     const onStorage = (event: StorageEvent) => { if (event.key === operationKey || event.key === null) refresh(); };
@@ -150,20 +159,29 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
   }, value => acceptPage(value.applied, previous, value.result));
   const historyMove = (id: string, before: number | undefined, previous: Array<number | undefined>) => command.run(
     () => api.history(id, before), value => { setHistory(value.rows); setHistoryPage({ id, before, previous, next: value.nextRevision }); });
-  const save = async (values: MappingFields) => command.run(assertCurrent =>
-    withOperationLock(assertCurrent, async () => {
+  const save = async (values: MappingFields) => command.run(async assertCurrent => {
+    if (readPending() !== null) return "original_operation_pending" as const;
+    const { source, target, definition } = references(values), operationId = crypto.randomUUID();
+    const parsed = SaveCollaborationMappingSchema.safeParse({ operationId, id: editing?.id, expectedRevision: editing?.revision ?? 0,
+      definitionId: definition.id, definitionVersion: definition.version, source, target, active: values.active, reason: values.reason });
+    if (!parsed.success) {
+      const fields: Record<string, keyof MappingFields> = { "source.objectId": "sourceId", "source.revision": "sourceRevision",
+        "source.container.id": "sourceContainer", "target.objectId": "targetId", "target.revision": "targetRevision",
+        "target.container.id": "targetContainer", reason: "reason", active: "active", definitionId: "definition" };
+      form.setFields(parsed.error.issues.map(issue => ({ name: fields[issue.path.join(".")] ?? "definition",
+        errors: [text("请按正式字段限制填写有效值，文本不能仅为空白。", "Enter a valid value within the field limits; text cannot be blank.")] })));
+      throw new Error("mapping_input_invalid");
+    }
+    // 核对的是校验后的原请求，等待用户期间不占用跨标签页的操作锁。
+    if (editing?.active && !parsed.data.active) {
+      const confirmed = await new Promise<boolean>(resolve => {
+        decision.current = resolve;
+        setReview(parsed.data);
+      });
+      if (!confirmed) return "cancelled" as const;
+    }
+    return withOperationLock(assertCurrent, async () => {
       if (readPending() !== null) return "original_operation_pending" as const;
-      const { source, target, definition } = references(values), operationId = crypto.randomUUID();
-      const parsed = SaveCollaborationMappingSchema.safeParse({ operationId, id: editing?.id, expectedRevision: editing?.revision ?? 0,
-        definitionId: definition.id, definitionVersion: definition.version, source, target, active: values.active, reason: values.reason });
-      if (!parsed.success) {
-        const fields: Record<string, keyof MappingFields> = { "source.objectId": "sourceId", "source.revision": "sourceRevision",
-          "source.container.id": "sourceContainer", "target.objectId": "targetId", "target.revision": "targetRevision",
-          "target.container.id": "targetContainer", reason: "reason", active: "active", definitionId: "definition" };
-        form.setFields(parsed.error.issues.map(issue => ({ name: fields[issue.path.join(".")] ?? "definition",
-          errors: [text("请按正式字段限制填写有效值，文本不能仅为空白。", "Enter a valid value within the field limits; text cannot be blank.")] })));
-        throw new Error("mapping_input_invalid");
-      }
       localStorage.setItem(operationKey, operationId); setPendingOperation(operationId);
       const result: MappingSaveResult = await api.save(parsed.data);
       if (releaseOperation(result.operationId, assertCurrent)) {
@@ -176,7 +194,9 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
         }
       }
       return result;
-    })).then(result => {
+    });
+  }).then(result => {
+    if (result === "cancelled") throw new DOMException("Cancelled", "AbortError");
     if (result === "original_operation_pending") throw new Error(result);
     // 已处理的确定拒绝仍是保存失败，不能让原SaveButton将未保存草稿标为已保存。
     if (result && typeof result === "object" && "state" in result && result.state === "not_submitted") throw new Error("mapping_not_submitted");
@@ -187,6 +207,20 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
     targetId: row.target.objectId, targetRevision: row.target.revision, targetContainer: row.target.container?.id, active: row.active, reason: "" }); };
   return <div className={styles.stack}>
     <UnsavedChangesGuard dirty={dirty} busy={command.busy} />
+    <Modal open={Boolean(review)} destroyOnHidden title={text("停用这条关联？", "Disable this mapping?")}
+      onCancel={() => finishReview(false)} onOk={() => finishReview(true)} okButtonProps={{ danger: true, disabled: saveBlocked }}
+      okText={text("确认停用", "Disable mapping")} cancelText={text("取消", "Cancel")}>
+      {review && <div className={styles.stack}>
+        <strong className={styles.reference}>{review.id} · v{review.expectedRevision}</strong>
+        <RecordFacts layout="rows" items={[
+          { key: "source", label: text("来源", "Source"), value: review.source.objectId + " · v" + review.source.revision },
+          { key: "target", label: text("目标", "Target"), value: review.target.objectId + " · v" + review.target.revision },
+          { key: "reason", label: text("原因", "Reason"), value: review.reason }
+        ]} />
+        <p>{text("后续协作将停用这条关联。既有协作保留当时的目标和版本。",
+          "Future collaborations will skip this mapping. Existing collaborations keep their original targets and revisions.")}</p>
+      </div>}
+    </Modal>
     {command.error && <Alert type="error" title={command.error} />}{message && <Alert type={messageTone} title={message} />}
     {pendingOperation === undefined && <Alert type="warning" title={text("无法读取本机的原操作记录，暂不能保存关联。", "The original operation record is unavailable in this browser. Saving is disabled.")} />}
     {pendingOperation != null && <Alert type="warning" title={unconfirmedReceipt === pendingOperation

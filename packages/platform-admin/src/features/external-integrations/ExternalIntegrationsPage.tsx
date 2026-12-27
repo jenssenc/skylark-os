@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowRight, ArrowUpRight, Info, Mail, Plug, SlidersHorizontal, Unplug } from "lucide-react";
 import { PlatformSettingReference } from "../../core/BusinessAgent";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Button, DataTableStatus, DataTableText, EmptyScene, Result, Table, Tabs, type DataTableStatusTone } from "../../components/ui";
+import { Button, DataTableStatus, DataTableText, EmptyScene, Result, Table, Tabs, useCompactList, type DataTableStatusTone } from "../../components/ui";
 import { PageHeading, QueryState } from "../../shell";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import { resolveAdminBrandName } from "../../app/branding";
@@ -40,7 +40,29 @@ function Connectors() {
     last_check_failed: text("上次检查失败", "Last check failed"),
     last_check_passed: text("上次检查通过", "Last live check passed"),
   };
+  const { compact, toggle } = useCompactList();
   const rows = catalog.data?.items ?? [];
+  type Connector = (typeof rows)[number];
+  const identity = (row: Connector) => {
+    const isMail = row.declaration.capability === "email" || /smtp|mail/i.test(row.declaration.id);
+    return <div className={styles.identityCell}>
+      <span className="uxd-symbol" aria-hidden="true">{isMail ? <Mail size={16} /> : <Plug size={16} />}</span>
+      <DataTableText primary={row.declaration.title} secondary={`${row.declaration.id} · v${row.declaration.version}`} />
+    </div>;
+  };
+  const status = (row: Connector) => <DataTableStatus variant="soft" tone={CONNECTOR_TONE[row.state] ?? "neutral"}>
+    {labels[row.state] ?? row.state}
+  </DataTableStatus>;
+  const actions = (row: Connector) => <div className={styles.actions}>
+    {hasTenantIntegrationPermission(session.user) && <Button type="link" style={{ paddingInline: 0 }}
+      onClick={() => open(tenantIntegrationLocation({ capability: row.declaration.capability, provider: row.declaration.provider }), hasTenantIntegrationPermission)}>
+      <span>{text("配置与连接检查", "Configure and check")}</span><ArrowUpRight size={13} aria-hidden="true" />
+    </Button>}
+    {row.resultEntry === "tenant_dispatch" && hasTenantMessagingPermission(session.user, "system:integration:manage") && <Button type="link" style={{ paddingInline: 0 }}
+      onClick={() => open("/tenant/dispatch", user => hasTenantMessagingPermission(user, "system:integration:manage"))}>
+      <span>{text("查看投递结果", "Delivery results")}</span><ArrowUpRight size={13} aria-hidden="true" />
+    </Button>}
+  </div>;
   return <QueryState loading={catalog.isPending} error={catalog.error} onRetry={() => catalog.refetch()}>
     <div className={styles.stack}>
       <div className={styles.sectionBar}>
@@ -52,37 +74,16 @@ function Connectors() {
       <Table rowKey={row => row.declaration.id} pagination={false} dataSource={rows}
         refreshing={catalog.isFetching} onRefresh={() => catalog.refetch({ throwOnError: true })}
         locale={{ emptyText: <EmptyScene compact scene="empty" title={text("当前尚未装配外部连接器", "No installed connectors")} /> }}
+        toolbarAction={toggle} fixedColumns={compact} compactRow={compact ? row => <div className={styles.compactRow}>
+          <div className={styles.rowHead}>{identity(row)}{status(row)}</div>
+          <span className={styles.note}>{text("上次检查时间", "Last checked")} · {row.configuration?.lastTestAt ?? "—"}</span>
+          {actions(row)}
+        </div> : undefined}
         columns={[
-          {
-            title: text("连接器", "Connector"),
-            render: (_, row) => {
-              const isMail = row.declaration.capability === "email" || /smtp|mail/i.test(row.declaration.id);
-              return <div className={styles.identityCell}>
-                <span className="uxd-symbol" aria-hidden="true">{isMail ? <Mail size={16} /> : <Plug size={16} />}</span>
-                <DataTableText primary={row.declaration.title} secondary={`${row.declaration.id} · v${row.declaration.version}`} />
-              </div>;
-            }
-          },
-          {
-            title: text("连接检查", "Connection check"),
-            render: (_, row) => <DataTableStatus variant="soft" tone={CONNECTOR_TONE[row.state] ?? "neutral"}>
-              {labels[row.state] ?? row.state}
-            </DataTableStatus>
-          },
+          { title: text("连接器", "Connector"), render: (_, row) => identity(row) },
+          { title: text("连接检查", "Connection check"), render: (_, row) => status(row) },
           { title: text("上次检查时间", "Last checked"), render: (_, row) => row.configuration?.lastTestAt ?? "—" },
-          {
-            title: text("操作", "Actions"),
-            render: (_, row) => <div className={styles.actions}>
-              {hasTenantIntegrationPermission(session.user) && <Button type="link" style={{ paddingInline: 0 }}
-                onClick={() => open(tenantIntegrationLocation({ capability: row.declaration.capability, provider: row.declaration.provider }), hasTenantIntegrationPermission)}>
-                <span>{text("配置与连接检查", "Configure and check")}</span><ArrowUpRight size={13} aria-hidden="true" />
-              </Button>}
-              {row.resultEntry === "tenant_dispatch" && hasTenantMessagingPermission(session.user, "system:integration:manage") && <Button type="link" style={{ paddingInline: 0 }}
-                onClick={() => open("/tenant/dispatch", user => hasTenantMessagingPermission(user, "system:integration:manage"))}>
-                <span>{text("查看投递结果", "Delivery results")}</span><ArrowUpRight size={13} aria-hidden="true" />
-              </Button>}
-            </div>
-          }
+          { title: text("操作", "Actions"), render: (_, row) => actions(row) }
         ]} />
       <section className={styles.flowCard} aria-label={text("从连接到投递", "From connection to delivery")}>
         <h4>{text("从连接到投递", "From connection to delivery")}</h4>
@@ -126,10 +127,15 @@ export function ExternalIntegrationsPage({ sections = ["services", "webhooks", "
     .filter(tab => sections.some(section => section === tab.key));
   const view = tabs.some(tab => tab.key === search.get("view")) ? search.get("view")! : tabs[0]?.key;
   const openApiDocs = tabs.some(tab => tab.key === "api") ? () => setSearch({ view: "api" }) : undefined;
+  const openServices = tabs.some(tab => tab.key === "services") ? () => setSearch({ view: "services" }) : undefined;
   return <div className={styles.stack} key={runtime.currentSessionEpoch()}><PageHeading brandName={resolveAdminBrandName(session.tenant, session.user)} title={text("外部系统接入", "External integrations")} />
     {tabs.length > 1 && <Tabs className="uxd-section-tabs" activeKey={view} items={tabs} onChange={key => setSearch({ view: key })} />}
     {view && <div data-agent-reference-scope=""><PlatformSettingReference id={view} revision="integration-section-v1"
       label={tabs.find(tab => tab.key === view)!.label} /></div>}
-    {view === "services" ? <ServiceIdentities onOpenApiDocs={openApiDocs} /> : view === "webhooks" ? <Webhooks /> : view === "connectors" ? <Connectors /> : view === "api" ? <ApiDocumentation /> : view === "federation" ? <FederationManagement /> : null}
+    {view === "services" && <ServiceIdentities onOpenApiDocs={openApiDocs} />}
+    {view === "webhooks" && <Webhooks />}
+    {view === "connectors" && <Connectors />}
+    {view === "api" && <ApiDocumentation onOpenServices={openServices} />}
+    {view === "federation" && <FederationManagement />}
   </div>;
 }
