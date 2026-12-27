@@ -6,7 +6,7 @@ import { ADDITIONAL_CHARGE_SERVICE, AdditionalChargeController } from "./nest";
 import { createAdditionalChargeServices, type AdditionalChargeModuleContext, type AdditionalChargeModuleServices } from "./services";
 const files = ["contracts", "http", "index", "integrity", "module", "postgres", "nest", "operations", "original", "ports", "service", "services"];
 export const additionalChargeModule = {
-  id: "finance-additional-charge-bases", createServices: createAdditionalChargeServices, http: ADDITIONAL_CHARGE_HTTP,
+  id: "finance-additional-charge-bases", createServices: createAdditionalChargeServices, http: ADDITIONAL_CHARGE_HTTP as typeof ADDITIONAL_CHARGE_HTTP,
   serviceHttp: {}, permissions: [], openApiSchema: () => undefined,
   controllers: [AdditionalChargeController], providers: [{ provide: ADDITIONAL_CHARGE_SERVICE, inject: [MULTIMODAL_HTTP_SERVICE],
     useFactory(service: AdditionalChargeModuleServices) {

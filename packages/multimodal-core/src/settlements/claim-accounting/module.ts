@@ -6,7 +6,7 @@ import { CLAIM_ACCOUNTING_SERVICE, ClaimAccountingController } from "./nest";
 import { createClaimAccountingServices, type ClaimAccountingModuleContext, type ClaimAccountingModuleServices } from "./services";
 const files = ["contracts", "http", "index", "integrity", "module", "postgres", "nest", "operations", "ports", "service", "services"];
 export const claimAccountingModule = {
-  id: "finance-claim-accounting", createServices: createClaimAccountingServices, http: CLAIM_ACCOUNTING_HTTP,
+  id: "finance-claim-accounting", createServices: createClaimAccountingServices, http: CLAIM_ACCOUNTING_HTTP as typeof CLAIM_ACCOUNTING_HTTP,
   serviceHttp: {}, permissions: [], openApiSchema: () => undefined,
   controllers: [ClaimAccountingController], providers: [{ provide: CLAIM_ACCOUNTING_SERVICE, inject: [MULTIMODAL_HTTP_SERVICE],
     useFactory(service: ClaimAccountingModuleServices) {

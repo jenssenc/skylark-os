@@ -10,7 +10,7 @@ import { createSettlementChargeImportServices, type SettlementChargeImportContex
 const files = ["contracts", "service", "http", "index", "services", "module-http", "handlers", "nest", "module"];
 export const settlementChargeImportModule = {
   id: "finance-charge-source-import", createServices: createSettlementChargeImportServices,
-  http: SETTLEMENT_CHARGE_IMPORT_HTTP, serviceHttp: {}, permissions: [],
+  http: SETTLEMENT_CHARGE_IMPORT_HTTP as typeof SETTLEMENT_CHARGE_IMPORT_HTTP, serviceHttp: {}, permissions: [],
   openApiSchema(schema: z.ZodTypeAny): Record<string, unknown> | undefined {
     if (schema !== PreviewChargeImport) return;
     // 预检须逐行返回原格式错误；保存仍用严格行合同，未知输入不代表可入账。

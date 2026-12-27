@@ -11,8 +11,8 @@ const enterprise = z.object({ enterpriseId: z.string().uuid() }).strict(), owned
 const read = { ...business, method: "GET", permission: "plans:read" } as const, write = { ...business, method: "POST", response: PlansReceiptSchema } as const;
 const semantic = "原事务和当前授权逐对象核验；节点版本、合同余量、货物守恒、双方接受和原事件须同时成立。计划草稿不预留资源，单证草稿不等于签发。";
 export const MULTIMODAL_PLANS_HTTP = {
-  plansPage: { ...read, path: "enterprises/:enterpriseId/transport-plans", params: enterprise, query: PlansQuery, response: PlansPage, summary: "查询本企业运输计划和货物记录" },
-  plansGet: { ...read, path: "enterprises/:enterpriseId/transport-plans/:kind/:id", params: owned.extend({ kind: PlanRecordKind }), response: PlanRecordSchema, summary: "读取原计划、货物或委托对象" },
+  plansPage: { ...read, path: "enterprises/:enterpriseId/transport-plans", params: enterprise, query: PlansQuery, response: PlansPage as typeof PlansPage, summary: "查询本企业运输计划和货物记录" },
+  plansGet: { ...read, path: "enterprises/:enterpriseId/transport-plans/:kind/:id", params: owned.extend({ kind: PlanRecordKind }), response: PlanRecordSchema as typeof PlanRecordSchema, summary: "读取原计划、货物或委托对象" },
   plansLedger: { ...read, path: "enterprises/:enterpriseId/transport-orders/:id/cargo", params: owned, response: CargoLedger, summary: "核对原合同数量和互斥货物位置" },
   plansSave: { ...write, permission: "plans:manage", startsNewBusiness: true, path: "enterprises/:enterpriseId/transport-plans", params: enterprise, body: SaveTransportPlan.describe(semantic), summary: "保存计划版本及批次流草稿" },
   plansConfirm: { ...write, permission: "plans:confirm", startsNewBusiness: true, path: "enterprises/:enterpriseId/transport-plans/:id/confirm", params: owned, body: ConfirmTransportPlan, summary: "确认原计划版本，不代替委托或订舱" },
@@ -31,8 +31,8 @@ export const MULTIMODAL_PLANS_HTTP = {
   commissionsIssue: { ...write, permission: "plans:confirm", startsNewBusiness: true, path: "enterprises/:enterpriseId/commissions/:id/issue", params: owned, body: IssueCommission, summary: "发出明确版本委托等待对方接受" },
   commissionsCancel: { ...write, permission: "plans:confirm", path: "enterprises/:enterpriseId/commissions/:id/cancel", params: owned, body: CancelCommission, summary: "撤回未接受委托或申请双方取消" },
   commissionsExternal: { ...write, permission: "plans:confirm", path: "enterprises/:enterpriseId/commissions/:id/external-response", params: owned, body: RespondCommission, summary: "据实登记非平台方的委托应答凭证" },
-  commissionsReceived: { ...read, path: "enterprises/:enterpriseId/received-commissions", params: enterprise, query: PlansQuery.extend({ kind: z.literal("commission") }), response: SupplierCommissionPage, summary: "查询本企业实际受托任务" },
-  commissionsReceivedGet: { ...read, path: "enterprises/:enterpriseId/received-commissions/:id", params: owned, response: SupplierCommission, summary: "读取本企业双边委托必要字段" },
+  commissionsReceived: { ...read, path: "enterprises/:enterpriseId/received-commissions", params: enterprise, query: PlansQuery.extend({ kind: z.literal("commission") }), response: SupplierCommissionPage as typeof SupplierCommissionPage, summary: "查询本企业实际受托任务" },
+  commissionsReceivedGet: { ...read, path: "enterprises/:enterpriseId/received-commissions/:id", params: owned, response: SupplierCommission as typeof SupplierCommission, summary: "读取本企业双边委托必要字段" },
   commissionsRespond: { ...write, permission: "commissions:respond", path: "enterprises/:enterpriseId/received-commissions/:id/respond", params: owned, body: RespondCommission, summary: "受托企业接受、拒绝、建议变更或确认取消" },
   plansDocument: { ...write, permission: "plans:manage", path: "enterprises/:enterpriseId/transport-document-drafts", params: enterprise, body: SaveTransportDocumentDraft, summary: "按原实收证据保存联运单证草稿" }
 } as const;

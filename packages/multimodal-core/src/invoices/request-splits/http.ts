@@ -13,16 +13,16 @@ const base = { audience: "operator", purpose: "business", startsNewBusiness: fal
 export const INVOICE_REQUEST_SPLIT_HTTP = {
   prepareInvoiceRequestSplit: { ...base, method: "POST", path: "enterprises/:enterpriseId/invoices/requests/:requestId/split/prepare",
     permission: "invoices:read", summary: "只读核对已审核原申请、分票价税守恒和可转换占用", params: parent,
-    body: PrepareInvoiceRequestSplit, response: InvoiceRequestSplitPreparation },
+    body: PrepareInvoiceRequestSplit, response: InvoiceRequestSplitPreparation as typeof InvoiceRequestSplitPreparation },
   commitInvoiceRequestSplit: { ...base, method: "POST", path: "enterprises/:enterpriseId/invoices/requests/:requestId/split",
     permission: "invoices:review", summary: "人工整体拆分未外发审批并原子转换到子申请占用", params: parent,
-    body: CommitInvoiceRequestSplit, response: InvoiceRequestSplitReceipt },
+    body: CommitInvoiceRequestSplit, response: InvoiceRequestSplitReceipt as typeof InvoiceRequestSplitReceipt },
   invoiceRequestSplitFamily: { ...base, method: "GET", path: "enterprises/:enterpriseId/invoices/requests/:requestId/split",
-    permission: "invoices:read", summary: "读取原分票关系、不可变审批与当前子申请", params: parent, response: InvoiceRequestSplitFamilyLookup },
+    permission: "invoices:read", summary: "读取原分票关系、不可变审批与当前子申请", params: parent, response: InvoiceRequestSplitFamilyLookup as typeof InvoiceRequestSplitFamilyLookup },
   invoiceRequestSplitReceipt: { ...base, purpose: "original_receipt", method: "GET", path: "enterprises/:enterpriseId/invoices/request-splits/operations/:operationId",
-    permission: "invoices:read", summary: "仅回读本人原分票收据，不再生成子申请", params: enterprise.extend({ operationId: InvoiceId }).strict(), response: InvoiceRequestSplitLookup },
+    permission: "invoices:read", summary: "仅回读本人原分票收据，不再生成子申请", params: enterprise.extend({ operationId: InvoiceId }).strict(), response: InvoiceRequestSplitLookup as typeof InvoiceRequestSplitLookup },
   customerInvoiceRequestSplitFamily: { ...base, audience: "client", method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/invoices/requests/:requestId/split",
-    permission: "invoices:self", summary: "客户只读本人原申请与分票子申请关系，不含内部依据", params: customer, response: CustomerInvoiceRequestSplitLookup }
+    permission: "invoices:self", summary: "客户只读本人原申请与分票子申请关系，不含内部依据", params: customer, response: CustomerInvoiceRequestSplitLookup as typeof CustomerInvoiceRequestSplitLookup }
 } as const satisfies Readonly<Record<string, SubdomainHttpRoute>>;
 export function createInvoiceRequestSplitHttpHandlers(service: InvoiceRequestSplitService) {
   return {
