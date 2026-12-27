@@ -5,21 +5,20 @@ import { createSettlementsClientPort } from "@rental-os/multimodal-core/client-s
 import { createRefundApplicationsClientPort } from "@rental-os/multimodal-core/client-refund-applications";
 import { createPrepaidBalancesClientPort } from "@rental-os/multimodal-core/client-prepaid-balances";
 import { createBenefitsClientPort } from "@rental-os/multimodal-core/client-benefits";
-import { createCustomerBenefitReturnClientPort } from "@rental-os/multimodal-core/client-benefit-returns";
 import { createInvoicesClientPort, type InvoiceClientFiles } from "@rental-os/multimodal-core/client-invoices";
 import { createCustomerFinanceHub, customerContainerUsageClientRoutes, deliveredUnpackingClientRoutes } from "@rental-os/multimodal-core/client-customer";
 import { createCustomerEvaluationClientPort, CUSTOMER_EVALUATION_ROUTES } from "@rental-os/multimodal-core/client-service-evaluations";
 import { EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 import { TRANSPORT_CLIENT_ROUTES } from "./transport";
 import { createMultimodalFinanceRoutes } from "./finance/contribution";
-import { invoicePage, refundPage, statementPage } from "./finance/decisions";
+import { businessWithRefunds, invoicePage, refundDetailPage, refundDraftPage, statementPage } from "./finance/decisions";
 import { withFinanceResults } from "./finance/results";
 import { withPaymentSource } from "./finance/surplus";
 import { benefitSourcePage, couponPage } from "./finance/benefits";
 import { quoteBenefitRoute } from "./finance/quote-benefits";
 import { refundApplicationsClientRoutes } from "./finance/refund-applications";
 import { prepaidBalancesClientRoutes } from "./finance/prepaid-balances";
-import { benefitReturnClientRoutes } from "./finance/benefit-returns";
+import { benefitReturnClientRoutes, benefitReturnPage } from "./finance/benefit-returns";
 import { statementDisputeClientRoutes } from "./finance/statement-disputes";
 import { createStatementDisputeClientPort } from "@rental-os/multimodal-core/client-statement-disputes";
 import { createInvoiceRequestSplitClientPort } from "@rental-os/multimodal-core/client-invoice-splits";
@@ -29,7 +28,7 @@ export type { InvoiceClientFiles } from "@rental-os/multimodal-core/client-invoi
 export function createCustomerBusinessPorts(http: OrdersClientRequest, files?: InvoiceClientFiles) {
   const invoices = createInvoicesClientPort(http, files ?? { async prepare() { throw new ClientError("unavailable"); } });
   return { settlements: createSettlementsClientPort(http), refundApplications: createRefundApplicationsClientPort(http), prepaidBalances: createPrepaidBalancesClientPort(http),
-    benefits: createBenefitsClientPort(http), benefitReturns: createCustomerBenefitReturnClientPort(http), invoices, financeHub: createCustomerFinanceHub(http) };
+    benefits: createBenefitsClientPort(http), benefitReturns: { benefitReturns: benefitReturnPage(http) }, invoices, financeHub: createCustomerFinanceHub(http) };
 }
 
 // 原历史页即使没有评价也会提供办理入口。回链只取同次已核权的交付定位，目标页再按当前身份读取。
@@ -61,10 +60,10 @@ export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: 
     const prepaid = ports.prepaidBalances;
     return [
       ...createMultimodalFinanceRoutes({ ...ports.settlements, ...ports.benefits, statement: statementPage(transport),
-        refund: withPaymentSource(transport),
+        business: businessWithRefunds(transport), refund: withPaymentSource(transport),
         benefitsWithLedger: couponPage(ports.benefits.benefitsWithLedger), pointsLedger: benefitSourcePage(transport, "pointsLedger"),
         suggestionRewards: benefitSourcePage(transport, "suggestionRewards") }, invoices),
-      ...refundApplicationsClientRoutes({ ...refunds, load: refundPage(refunds.load, false), loadApplication: refundPage(refunds.loadApplication, true) }),
+      ...refundApplicationsClientRoutes({ ...refunds, load: refundDraftPage(transport), loadApplication: refundDetailPage(refunds.loadApplication) }),
       ...prepaidBalancesClientRoutes({ ...prepaid, loadProposal: withPaymentSource(transport, prepaid.loadProposal),
         loadRefund: withPaymentSource(transport, prepaid.loadRefund) }),
       ...statementDisputeClientRoutes(createStatementDisputeClientPort(transport))
