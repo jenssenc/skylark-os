@@ -12,6 +12,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { useLocale } from "../../app/locale";
 import { ADMIN_TABLE_METRICS } from "../../app/designTokens";
 import { useTableRefresh } from "./data-table/TableRefreshContext";
+import { useNarrowListScreen } from "./data-table/useCompactList";
 import { ListControlsContext, ListHeadingContext, ListSectionTitle, useListControls, useListHeading, type ListToolbarHeading } from "./ListSection";
 import { DataTable, DataTableColumnHeader } from "./data-table/DataTable";
 import { DataTableToolbar } from "./data-table/DataTableToolbar";
@@ -142,13 +143,17 @@ function BusinessTable<T extends object>(props: BusinessTableProps<T> & { toolba
   const { identity } = useBusinessUiScope();
   const [selection, setSelection] = useDataTableSelection(`${identity}:${window.location.pathname}`);
   const viewKey = `rental-list-view:${identity}:${window.location.pathname}:${props.cardView?.kind ?? props.caption ?? "table"}`;
-  const [savedView, setSavedView] = useState<{key:string; value:"list"|"cards"}>(() => {
-    let value: string | null = null;
-    try { value = sessionStorage.getItem(viewKey); } catch { /* Restricted storage keeps the component usable. */ }
-    const phoneCards = props.cardView?.preferCardsOnPhone && window.matchMedia("(max-width: 639px)").matches;
-    return { key: viewKey, value: value === "cards" || value === "list" ? value : phoneCards ? "cards" : props.cardView?.defaultView ?? "list" };
-  });
-  const view = savedView.key === viewKey ? savedView.value : props.cardView?.defaultView ?? "list";
+  const phoneCards = useNarrowListScreen(Boolean(props.cardView?.preferCardsOnPhone));
+  const [savedView, setSavedView] = useState<{ key: string; value: "list" | "cards" }>();
+  // 只记住用户主动切换的视图，首次打开或旋转屏幕时仍可采用当前屏宽的默认值。
+  const preference = useMemo(() => {
+    if (savedView?.key === viewKey) return savedView.value;
+    try {
+      const value = sessionStorage.getItem(viewKey);
+      if (value === "cards" || value === "list") return value;
+    } catch { /* Restricted storage keeps the component usable. */ }
+  }, [viewKey, savedView]);
+  const view = preference ?? (phoneCards ? "cards" : props.cardView?.defaultView ?? "list");
   const setView = (value:"list"|"cards") => {
     setSavedView({key:viewKey,value});
     try { sessionStorage.setItem(viewKey,value); } catch { /* View preferences are optional. */ }
@@ -316,6 +321,8 @@ function BusinessTable<T extends object>(props: BusinessTableProps<T> & { toolba
   const pager = paged && total > 0 ? <Pagination {...config} showSizeChanger={config.showSizeChanger ?? true} hideOnSinglePage={config.hideOnSinglePage ?? false}
     disabled={loading || config.disabled} current={current} pageSize={pageSize} total={total} onShowSizeChange={undefined} onChange={changePage} /> : undefined;
   const empty = (typeof props.locale?.emptyText === "function" ? props.locale.emptyText() : props.locale?.emptyText) ?? t("暂无数据");
+  const compactRow = !selectable && !props.expandable ? props.compactRow : undefined;
+  const cards = view === "cards" ? props.cardView : undefined;
   return <div data-copilot-list="" data-copilot-source={props.caption} className={`${styles.root} ${selectedRows.length ? capabilityStyles.reserved : ""} ${props.className ?? ""}`} style={props.style}>
     {props.title?.(pageRows)}
     <DataTableToolbar table={table} label={id => labels[id] ?? id} onRefresh={props.onRefresh ?? undefined} busy={loading} controls={props.toolbar} heading={props.toolbarHeading}
@@ -326,12 +333,13 @@ function BusinessTable<T extends object>(props: BusinessTableProps<T> & { toolba
         <ListTransferTools config={exportConfig} rows={remote ? pageRows : !exportConfig || !sorting.length ? source
           : table.getPrePaginationRowModel().rows.map(row => row.original)} busy={loading} importConfig={props.importConfig} />
       </>} trailingExtra={<>{props.cardView && <ListViewSwitch value={view} onChange={setView} />}{props.toolbarAction}</>} />
-    <ContentTransition value={view}>{props.compactRow && !selectable && !props.expandable ? <>
-      {!pageRows.length ? <div className={styles.compactEmpty} role="region" aria-label={props.caption}>
+    <ContentTransition value={view}>{!pageRows.length && (compactRow || cards) ? <>
+      <div className={styles.compactEmpty} role="region" aria-label={props.caption} aria-busy={loading}>
         {loading ? <LoadingState /> : typeof empty === "string" ? <EmptyScene compact scene={props.emptyScene ?? "empty"} title={empty} /> : empty}
-      </div> : <ul className={styles.compactList} aria-label={props.caption} aria-busy={props.refreshing || loading}>
-        {pageModel.map(row => <li key={row.id}>{props.compactRow?.(row.original)}</li>)}
-      </ul>}{pager}</> : props.cardView && view === "cards" && source.length > 0 ? <><ListCards key={identity} rows={pageRows} config={props.cardView} busy={loading}
+      </div>{pager}</> : compactRow && !cards ? <>
+      <ul className={styles.compactList} aria-label={props.caption} aria-busy={props.refreshing || loading}>
+        {pageModel.map(row => <li key={row.id}>{compactRow(row.original)}</li>)}
+      </ul>{pager}</> : cards ? <><ListCards key={identity} rows={pageRows} config={cards} busy={loading}
       canSelect={row => !selectionConfig?.getCheckboxProps?.(row)?.disabled} getKey={(_, index) => pageModel[index].id}
       selected={new Set(Object.keys(selectedState).filter(key => selectedState[key]))}
       onSelect={selectable ? (row, checked, id) => {

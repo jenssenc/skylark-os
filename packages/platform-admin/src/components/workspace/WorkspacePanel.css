@@ -15,6 +15,8 @@
 .workspace-panel-host.is-embedded .workspace-panel-resizer { width:var(--rental-workspace-inset,8px); }
 .workspace-panel-heading { display:flex; align-items:center; justify-content:space-between; gap:var(--space-2); padding:var(--space-3) var(--space-4); border-bottom:1px solid var(--border); font-size:var(--rental-typography-panel-title-size); font-weight:var(--rental-typography-panel-title-weight); }
 .workspace-panel-body { min-height:0; flex:1; overflow:auto; padding:var(--space-4); font-size:var(--rental-typography-meta-size); scrollbar-width:thin; }
+/* 弹层归还焦点时只滚动正文，避免把移出视口的助手面板一起滚回来。 */
+.workspace-panel-host.is-sheet { overflow:clip; }
 .workspace-panel-host.is-sheet > .workspace-panel-dock { position:absolute; inset:auto 0 0; z-index:3; width:100%; height:74%; transform:translateY(101%); transition:transform 460ms cubic-bezier(.22,1,.36,1); border-radius:var(--rental-ui-radius-container) var(--rental-ui-radius-container) 0 0; }
 .workspace-panel-host.is-sheet.is-open > .workspace-panel-dock { transform:translateY(0); }
 .workspace-panel-host.is-sheet .workspace-panel-inner { width:100%; margin-inline-start:0; border-width:1px 0 0; border-radius:var(--rental-ui-radius-container) var(--rental-ui-radius-container) 0 0; }
