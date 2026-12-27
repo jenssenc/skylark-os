@@ -80,16 +80,27 @@ const handoverReceiptTone = (state: string): DataTableStatusTone => {
   if (["rejected", "withdrawn", "reversed", "suspended", "cancelled"].includes(state)) return "error";
   return "neutral";
 };
-export function HandoverFeedback({ operation, error }: { operation: ReturnType<typeof useHandoverOperation>; error?: unknown }) {
+export function HandoverFeedback({ operation, error, current }: {
+  operation: ReturnType<typeof useHandoverOperation>;
+  error?: unknown;
+  current?: { kind: HandoverRecordKind; id: string; reading: boolean; readCurrent(): Promise<void> };
+}) {
   const { navigate } = useTransportNavigation();
   return <>{operation.unknown && <Alert type="warning" title="原结果待核对" description={`保留原操作 ${operation.operationId}；核清前不重新提交。`} />}
-    {!operation.unknown && Boolean(operation.failure || error) && <Alert type="error" title="本次办理未完成" description={transportOperationFailure(operation.failure || error)} />}
+    {!operation.unknown && !operation.receipt && Boolean(operation.failure || error) && <Alert type="error" title="本次办理未完成" description={transportOperationFailure(operation.failure || error)} />}
     {operation.receipt && <><Alert type="success" title="原办理已记录" description={`操作 ${operation.receipt.operationId}。以下为本次全部对象，详情读取各自当前状态。`} />
       <Table dataSource={operation.receipt.records} rowKey={row => `${row.kind}:${row.id}`} pagination={false} columns={[
         { title: "对象", key: "kind", ...columnRole.primary(160), render: (_, ref) => kinds[ref.kind] },
         { title: "原版本", dataIndex: "revision", ...columnRole.compact(84), render: value => <TabularText>{`v${value}`}</TabularText> },
         { title: "原状态", key: "state", ...columnRole.status(112), render: (_, ref) => <StatusPill tone={handoverReceiptTone(ref.state)}>{states[ref.state] ?? ref.state}</StatusPill> },
-        { title: "操作", ...columnRole.actions(116), render: (_, ref) => <RowActions><RowAction onClick={() => navigate("handovers-detail", { enterpriseId: operation.receipt!.enterpriseId, kind: ref.kind, recordId: ref.id })}>读取当前资料</RowAction></RowActions> }
+        { title: "操作", ...columnRole.actions(116), render: (_, ref) => {
+          const here = current?.kind === ref.kind && current.id === ref.id;
+          return <RowActions><RowAction disabled={here && current.reading} onClick={() => {
+            // 同一路由不会重新挂载，失败仍由当前详情的 QueryState 展示并保留收据。
+            if (here) void current.readCurrent().catch(() => undefined);
+            else navigate("handovers-detail", { enterpriseId: operation.receipt!.enterpriseId, kind: ref.kind, recordId: ref.id });
+          }}>读取当前资料</RowAction></RowActions>;
+        } }
       ]} /></>}
   </>;
 }

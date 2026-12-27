@@ -176,9 +176,10 @@ function TransferEditor({ enterpriseId, planId, flowId, waybillId, kind, id }: {
   }
   const positions = source?.waybill.positions.map(position => ({ ...position, title: source.waybill.cargo.find(line => line.lineId === position.lineId)!.title,
     unit: source.waybill.cargo.find(line => line.lineId === position.lineId)!.unit })) ?? [];
-  return <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage<Values> title={`${isNew ? "准备" : "修改"}逆向${kind === "stay" ? "存储" : "交出"}草稿`} summary="保存后再分别办理预留、实际作业、提交和双签。" actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+  return <CorePage<Values> title={`${isNew ? "准备" : "修改"}逆向${kind === "stay" ? "存储" : "交出"}草稿`} summary="保存后再分别办理预留、实际作业、提交和双签。" actions={actions}>
+    <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}>
       <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
         {source && <><SourceFacts source={source} /><FormSection title="原接收依据">
           <Form.Item name="expectedWaybillRevision" label="采用的原运单版本" rules={[{ required: true }]}><SourceRevisionChoice currentRevision={source.waybill.waybillRevision} disabled={disabled} /></Form.Item>
@@ -199,5 +200,6 @@ function TransferEditor({ enterpriseId, planId, flowId, waybillId, kind, id }: {
               <Button disabled={disabled || fields.length >= 30} onClick={() => add("")}>添加照片依据</Button></>}</Form.List></FormSection></>}
         <FormSection title="办理依据">{noteField(["evidence"], "真实依据与说明", disabled)}</FormSection></>}
       </QueryState>
-    </CorePage></Form>;
+    </Form>
+  </CorePage>;
 }

@@ -56,10 +56,10 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
     pending: editor.busy, confirmation: "保存本次节点交出草稿？", execute: async () => editor.submit(await form.validateFields()) });
   const sourceLocked = !isNew || !allowed || hasDetails || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt);
   const fieldsLocked = locked || editor.busy || (exhausted && !hasDetails);
-  return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange} disabled={!allowed || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt)}>
+  return <CorePage title={basis && isReverseHandoverExecution(basis.receiverExecution) ? "接回节点交出" : "节点交出"} actions={actions}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage title={basis && isReverseHandoverExecution(basis.receiverExecution) ? "接回节点交出" : "节点交出"} actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange} disabled={!allowed || operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt)}>
       {isNew && !sourceId && <FormSection title="原接受委托"><Form.Item name="orderId" label="原运输合同" rules={[{ required: true }]}><PlanOrderChoice enterpriseId={enterpriseId}
         disabled={sourceLocked} onChange={() => { form.setFieldsValue({ commissionId: undefined, flowId: undefined, lines: [] }); }} /></Form.Item>
         {orderId && <Form.Item name="commissionId" label="已接受的运输委托" rules={[{ required: true }]}><PlanRecordChoice enterpriseId={enterpriseId} orderId={orderId} kind="commission" state="accepted"
@@ -77,5 +77,6 @@ export function PickupHandoverEditor({ enterpriseId, id, sourceId }: { enterpris
           {dateField(["occurredAt"], "实际交出时间", fieldsLocked)}{noteField(["evidence"], "本次交出依据", fieldsLocked)}</>
           : !commissionId && <Alert type="info" title="请选择原接受委托" description="也可从原首段委托详情进入，来源将按当前权限重新核对。" />}
       </QueryState>
-    </CorePage></Form>;
+    </Form>
+  </CorePage>;
 }

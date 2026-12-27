@@ -179,9 +179,10 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
       const result = await record.refetch({ throwOnError: true }); if (!result.data) throw new Error("未取得当前草稿"); form.resetFields(); populate(result.data);
     } });
   const sourceError = waybill.error || station.error || stay.error;
-  return <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || attachments.dirty || operation.unknown} busy={editor.busy || attachments.busy || operation.busy} />
-    <CorePage<Values> title={isNew ? createLabels[kind] : `修改${kinds[kind]}`} actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+  return <CorePage<Values> title={isNew ? createLabels[kind] : `修改${kinds[kind]}`} actions={actions}>
+    <UnsavedChangesGuard dirty={editor.dirty || attachments.dirty || operation.unknown} busy={editor.busy || attachments.busy || operation.busy} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}>
       {!canEdit && !operation.unknown && !operation.receipt && <QueryState loading={work.pending} error={work.error} onRetry={work.retry}>
         <Alert type="warning" title="当前企业或岗位不能保存这份资料" />
       </QueryState>}
@@ -243,5 +244,6 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
           <Button disabled={disabled} onClick={() => remove(item.name)}>移除前序</Button></FormSection>)}<Button disabled={disabled || !stay.data || stay.isFetching || Boolean(stay.error) || fields.length >= 100} onClick={() => add(null)}>添加前序</Button></>}</Form.List></FormSection></>}
       <FormSection title="办理依据">{noteField(["evidence"], "真实依据与说明", disabled)}</FormSection>
       </QueryState>
-    </CorePage></Form>;
+    </Form>
+  </CorePage>;
 }

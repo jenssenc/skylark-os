@@ -59,10 +59,10 @@ function Page({ enterpriseId, orderId, qualityId }: { enterpriseId: string; orde
     permissions: permit("handovers:inspect"), disabled: disabled || editor.busy });
   if (!operation.unknown && !operation.receipt) actions.push({ id: "refresh", kind: "command", label: "重新读取原来源", disabled: editor.busy || operation.busy || sources.isFetching,
     execute: async () => { await sources.refetch({ throwOnError: true }); if (qualityId) await predecessor.refetch({ throwOnError: true }); } });
-  return <Form form={form} layout="vertical" disabled={operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt)} {...editor.formProps}>
+  return <CorePage<Values> title={qualityId ? "原项目货物复检" : "项目货物检验"} summary={page ? `合同 ${page.orderNumber} · 本企业实际保管货物；草稿保存后再独立登记检验。` : "读取本企业原项目保管位置与检验依据。"} actions={actions}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage<Values> title={qualityId ? "原项目货物复检" : "项目货物检验"} summary={page ? `合同 ${page.orderNumber} · 本企业实际保管货物；草稿保存后再独立登记检验。` : "读取本企业原项目保管位置与检验依据。"} actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={operation.busy || operation.unknown || editor.busy || Boolean(operation.receipt)} {...editor.formProps}>
       {qualityId && <QueryState loading={predecessor.isPending || predecessor.isFetching} error={predecessor.error} onRetry={() => predecessor.refetch({ throwOnError: true })}>
         {prior && <Alert type="info" title="沿原隔离复检" description={`本次量 ${prior.quantity}，原隔离 ${prior.holdId}。使用新的实际采样时间和样本，原检验记录保留。`} />}</QueryState>}
       <QueryState loading={sources.isPending || sources.isFetching} error={sources.error} onRetry={() => sources.refetch({ throwOnError: true })}>
@@ -94,6 +94,6 @@ function Page({ enterpriseId, orderId, qualityId }: { enterpriseId: string; orde
           {dateField(["performedAt"], "本次实际采样时间", editor.busy)}{textField(["performedBy"], "实际检验人", 160, editor.busy)}
         </FormSection><ObservationFields disabled={editor.busy || operation.busy || operation.unknown} />{noteField(["evidence"], "本次真实检验依据", editor.busy)}</>}
       </QueryState>
-    </CorePage>
-  </Form>;
+    </Form>
+  </CorePage>;
 }
