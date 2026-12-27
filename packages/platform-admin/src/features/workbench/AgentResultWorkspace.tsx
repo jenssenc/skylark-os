@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffe
 import { createPortal } from 'react-dom';
 import { useLocale } from "../../app/locale";
 import { Tabs } from "../../components/ui";
+import { WorkspaceHeaderScope } from "../../components/workspace/WorkspaceHeader";
 import { FileTextOutlined, SafetyCertificateOutlined, CalendarOutlined, HistoryOutlined } from "../../components/ui/icons";
 import type { AgentDemoController } from "./AgentDemo";
 import type { PlatformAgentDraftContext, PlatformAgentDraftHandoff } from "../../application-context";
@@ -124,7 +125,8 @@ function TaskMaterials({ report, open, updateKey, attention, children }: {
     report(!open && seen !== updateKey ? attention : null);
   }, [attention, open, report, seen, updateKey]);
   // 窄屏首次展开才启动材料读口。收起后由原页面按可见期限撤下正文。
-  return open || seen !== undefined ? children : null;
+  if (!open && seen === undefined) return null;
+  return <WorkspaceHeaderScope active={open}>{children}</WorkspaceHeaderScope>;
 }
 
 /** Only moves presentation into the shared Agent navigation; the conversation

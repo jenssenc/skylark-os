@@ -15,7 +15,7 @@ import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskR
   crmRenewalAwaitingSummary, crmRenewalBudgetBlocker, crmRenewalProgressBlocker,
   type CrmRenewalProgressBlocker, type CrmRenewalTaskRecord } from "@rental-os/crm-core/contracts";
 import { AgentRegisteredStructuredArtifactView, AgentTaskPlan, type AgentTaskPlanProps, type AgentTaskPlanSource, CorePage,
-  OriginalTaskWorkspace, type AgentWorkspaceAttention,
+  OriginalTaskWorkspace, useCoreViewLifetime, type AgentWorkspaceAttention,
   ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, UnsavedChangesGuard, useCorePageHost, useCoreRequest, useCoreSession, useLocale,
   useOriginalTaskReadExpiry, useOriginalTaskReadLifetime, useOriginalTaskReadRecorder, useOriginalTaskRoute } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession } from "@rental-os/platform-admin/runtime";
@@ -177,8 +177,9 @@ function ApprovalSnapshot({ task, approval, current }: { task: CrmRenewalTaskRec
   const [snapshot, setSnapshot] = useState<{ data: ReturnType<typeof CrmRenewalApprovalSnapshotSchema.parse>; until: number }>();
   const [failed, setFailed] = useState(false);
   const reading = useRef<AbortController | undefined>(undefined);
+  const section = useCoreViewLifetime(approval.payloadHash);
   // 原记录页只声明任务读权。审批正文还须有正常业务准入、字段和待办读权，服务端再核本人及原来源。
-  const allowed = current() && cores.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "read" },
+  const allowed = section.active && current() && cores.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "read" },
     { resource: "customer", action: "read" }, { resource: "customer-field-name", action: "read" }, { resource: "task", action: "read" }]);
   useLayoutEffect(() => {
     if (!allowed) setSnapshot(undefined);
@@ -187,7 +188,7 @@ function ApprovalSnapshot({ task, approval, current }: { task: CrmRenewalTaskRec
   useOriginalTaskReadExpiry(snapshot?.until ?? Infinity, () => setSnapshot(undefined));
   if (!allowed) return null;
   const inspect = async () => {
-    if (!current()) return;
+    if (!section.isCurrent() || !current()) return;
     reading.current?.abort();
     const controller = new AbortController(), started = performance.now();
     reading.current = controller;
@@ -197,7 +198,7 @@ function ApprovalSnapshot({ task, approval, current }: { task: CrmRenewalTaskRec
       const data = CrmRenewalApprovalSnapshotSchema.parse(await request(path, { method: "post", signal: controller.signal,
         data: { proposalId: approval.proposalId, proposalRevision: approval.revision, reviewedPayloadHash: approval.payloadHash } }));
       const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, Date.parse(data.visibleUntil) - Date.parse(data.checkedAt));
-      if (controller.signal.aborted || !current()) return;
+      if (controller.signal.aborted || !section.isCurrent() || !current()) return;
       const original = data.approval;
       if (data.taskId !== task.taskId || data.ownerId !== session.user?.id || data.planRevision !== task.planRevision
         || original.proposalId !== approval.proposalId || original.revision !== approval.revision || original.payloadHash !== approval.payloadHash
@@ -233,10 +234,15 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
   const [preview, setPreview] = useState<{ review: Review; until: number }>();
   const [failed, setFailed] = useState(false), [busy, setBusy] = useState(false);
   const active = useRef(false);
+  const reading = useRef<AbortController | undefined>(undefined);
   useLayoutEffect(() => {
     active.current = true;
     const changed = (event: StorageEvent) => {
-      if (event.key === null || event.key === key) { setPreview(undefined); setJournal(read()); }
+      if (event.key === null || event.key === key) {
+        reading.current?.abort();
+        setPreview(undefined);
+        setJournal(read());
+      }
     };
     window.addEventListener("storage", changed);
     return () => { active.current = false; window.removeEventListener("storage", changed); };
@@ -254,20 +260,29 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
     && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action: "run" }, { resource: "customer", action: "read" },
       { resource: "customer-field-name", action: "read" }, { resource: "task", action: "read" },
       { resource: "task", action: "create" }, { resource: "task", action: "process" }]);
-  const canReview = () => active.current && current() && permitted;
+  const section = useCoreViewLifetime(JSON.stringify([key, approval.payloadHash, !!permitted]));
+  useLayoutEffect(() => {
+    if (!section.active || !permitted) setPreview(undefined);
+    return () => reading.current?.abort();
+  }, [section.isCurrent, permitted]);
+  const canReview = () => active.current && section.isCurrent() && current() && permitted;
   const inspect = async () => {
     if (!canReview()) throw Error("AI_ACCESS_DENIED");
+    reading.current?.abort();
+    const controller = new AbortController();
+    reading.current = controller;
     setFailed(false);
     const started = performance.now();
     try {
-      const review = CrmRenewalApprovalReviewSchema.parse(await request(path + "/review"));
+      const review = CrmRenewalApprovalReviewSchema.parse(await request(path + "/review", { signal: controller.signal }));
+      if (controller.signal.aborted) throw Error("AI_SCOPE_CHANGED");
       const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS,
         Math.min(Date.parse(review.visibleUntil), Date.parse(review.expiresAt)) - Date.parse(review.checkedAt));
       if (!canReview() || review.taskId !== task.taskId || review.ownerId !== session.user?.id || !sameProposal(review, approval)
         || review.collaborationRevision !== task.collaborationRevision || review.approvalState !== approval.state
         || review.planRevision !== task.planRevision || review.expiresAt !== approval.expiresAt || until <= performance.now()) throw Error("AI_SCOPE_CHANGED");
       setPreview({ review, until });
-    } catch (error) { if (active.current) setFailed(true); throw error; }
+    } catch (error) { if (!controller.signal.aborted && canReview()) setFailed(true); throw error; }
   };
   const decide = async (decision: "approved" | "rejected") => {
     if (!preview || !canReview() || !navigator.locks || decision === "approved" && !progress.allowed) throw Error("AI_ACCESS_DENIED");
@@ -296,6 +311,7 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
     }
   };
   const approved = approval.state === "approved";
+  if (!section.active) return null;
   if ((!approved && approval.state !== "pending") || task.cancellationRequested || task.business.state !== "unconfirmed" || task.control.state !== "active"
     || !["waiting_confirmation", "running"].includes(task.status)) return null;
   if (task.workBlocker || progress.blocker === "expired" || task.grantState && task.grantState !== "current" || approved && !progress.allowed) return null;

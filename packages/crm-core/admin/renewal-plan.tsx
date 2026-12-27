@@ -6,7 +6,7 @@ import { CRM_CORE_ID, crmRenewalAwaitingSummary, crmRenewalProgressBlocker, CrmR
   CrmRenewalProgressSchema, CrmRenewalProgressReceiptSchema, CRM_RENEWAL_ARTIFACTS,
   type CrmRenewalTaskRecord, type CrmRenewalProgress, type CrmRenewalFollowupDraft } from "@rental-os/crm-core/contracts";
 import { AgentRegisteredStructuredArtifactView, Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm,
-  useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
+  useCoreViewLifetime, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, Input, ListSection, QueryState, RecordDisclosure, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { taskTimeFromZone, taskWallTime, useCrmTaskSchedule } from "./task-schedule-time";
 import { RenewalExcerpts, renewalRoleNames } from "./renewal-review";
@@ -180,12 +180,14 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
     ? draft.current : undefined);
   const [versions, setVersions] = useState(result.drafts ?? []);
   const [latest] = versions;
+  const section = useCoreViewLifetime(JSON.stringify([result.taskId, resultId, contentHash, zone, latest?.fingerprint]));
+  const canEdit = () => section.isCurrent() && current();
   // datetime-local 会省略空值、零秒和尾随零。按原时区和已保存时刻核对，避免失联后误判为另一份修改。
   const [matchesSaved] = useState(() => !!restored && !!latest && matchesDraft(restored, latest));
   const [changed, setChanged] = useState(!!restored && !matchesSaved);
   const [failed, setFailed] = useState(false);
   const [conflict, setConflict] = useState(!!restored && !matchesSaved && restored.base !== latest?.fingerprint);
-  const blocked = failed || conflict || progress.busy;
+  const blocked = !section.active || failed || conflict || progress.busy;
   const initial = restored?.fields ?? (latest ? localFields(latest.fields, zone) : { title: text("确认客户续租意向", "Confirm renewal plans") });
   const editFor = (fields: Draft, base?: CrmRenewalFollowupDraft): RenewalDraft => ({ resultId, contentHash, timeZone: zone,
     fields, base: base?.fingerprint, prior: base && { dueAt: base.fields.dueAt, remindAt: base.fields.remindAt } });
@@ -198,7 +200,8 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
   };
   const editor = useCoreForm({ form, disabled: blocked || !!latest && !changed, permissions: [{ resource: "agent", action: "run" }],
     async onSave(fields) {
-      if (!current()) throw Error("AI_SCOPE_CHANGED");
+      if (!canEdit() || !sameFields(form.getFieldsValue(), fields)) throw Error("AI_SCOPE_CHANGED");
+      // 发出后只按原任务核对保存结果。收起工作区不会撤销已经提交的保存。
       try {
         const saved = await progress.submit({ action: "save_draft", resultId, contentHash,
           base: latest ? version(latest) : null, fields: fieldsFor(fields) });
@@ -234,14 +237,17 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
     editor.markClean(); setChanged(false); setConflict(false); setFailed(false);
   }, [result.drafts, latest, draft, form, zone]);
   const useLatest = async () => {
-    if (!current() || !latest) throw Error("AI_SCOPE_CHANGED");
+    if (!canEdit() || !latest) throw Error("AI_SCOPE_CHANGED");
     form.setFieldsValue(localFields(latest.fields, zone));
     edits.update();
     editor.markClean(); setChanged(false); setConflict(false);
   };
   const submit = async () => {
-    const fields = fieldsFor(await form.validateFields());
-    if (!current() || blocked || !latest || !fields.dueAt || !sameFields(latest.fields, fields)) throw Error("AI_SCOPE_CHANGED");
+    if (!canEdit() || blocked || !latest || changed) throw Error("AI_SCOPE_CHANGED");
+    const validated = await form.validateFields();
+    if (!canEdit() || !sameFields(form.getFieldsValue(), validated)) throw Error("AI_SCOPE_CHANGED");
+    const fields = fieldsFor(validated);
+    if (!fields.dueAt || !sameFields(latest.fields, fields)) throw Error("AI_SCOPE_CHANGED");
     const { title, dueAt, remindAt } = fields;
     await progress.submit({ action: "propose", resultId, contentHash, draft: version(latest),
       command: { title, dueAt, ...(remindAt && { remindAt }) } });
@@ -252,8 +258,8 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
     catch { throw Error(text("请填写有效的本地时间", "Enter a valid local time")); }
   };
   const change = (delta: Partial<Draft>, fields: Draft) => {
+    if (!canEdit()) return;
     editor.formProps.onValuesChange?.(delta, fields);
-    if (!current()) return;
     const edit = draft.current ? { ...draft.current, fields } : editFor(fields, latest);
     const dirty = !latest || !matchesDraft(edit, latest);
     edits.update(dirty ? edit : undefined);
@@ -272,7 +278,7 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
         zone={zone} current={current} /><div className="crm-uxd-row-actions">
         <ActionButton label={text("采用已保存版", "Use saved version")} onAction={useLatest} />
         <ActionButton variant="secondary" label={text("保留我的修改继续编辑", "Keep editing my changes")} onAction={async () => {
-          if (!current() || !draft.current) throw Error("AI_SCOPE_CHANGED");
+          if (!canEdit() || !draft.current) throw Error("AI_SCOPE_CHANGED");
           edits.update({ ...draft.current, base: latest.fingerprint }); setConflict(false);
         }} />
       </div></>} />}
@@ -285,7 +291,7 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
             placeholder={text("写下核实后的跟进方案、仍需确认的问题和下一步。", "Record the follow-up plan, open questions and next steps.")} />
         </Form.Item>
         {!planText && suggestion && suggestion.length <= 4000 && <Button disabled={progress.busy} onClick={() => {
-          if (!current() || form.getFieldValue("planText")) return;
+          if (!canEdit() || form.getFieldValue("planText")) return;
           form.setFieldsValue({ planText: suggestion });
           change({ planText: suggestion }, form.getFieldsValue());
         }}>{text("带入助手建议后修改", "Edit a copy of the recommendation")}</Button>}
@@ -304,7 +310,10 @@ function FollowupFields({ result, progress, current, edits, zone, reload }: { re
           <Input type="datetime-local" step="0.001" disabled={progress.busy} />
         </Form.Item>
       <div className="crm-uxd-row-actions">
-        <SaveButton form={form} onSave={editor.submit} disabled={blocked || editor.busy || !!latest && !changed} label={text("保存草稿", "Save draft")} />
+        <SaveButton form={form} onSave={async fields => {
+          if (!canEdit()) throw Error("AI_SCOPE_CHANGED");
+          return editor.submit(fields);
+        }} disabled={blocked || editor.busy || !!latest && !changed} label={text("保存草稿", "Save draft")} />
         <ActionButton disabled={!progress.allowed || blocked || editor.busy || changed || !latest?.fields.dueAt}
           label={text("提交已保存版供审批", "Submit saved draft for approval")} onAction={submit} />
       </div>
@@ -469,16 +478,17 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, e
 
 function ScheduledFollowup(props: Omit<Parameters<typeof FollowupFields>[0], "zone">) {
   const schedule = useCrmTaskSchedule(), { locale } = useLocale();
+  const section = useCoreViewLifetime(props.result.resultId);
   if (!props.result.drafts) return <Alert type="warning" title={locale === "en-US" ? "Check access to your saved drafts." : "请核对本人草稿读取权限。"} />;
   const held = props.edits.draft.current, en = locale === "en-US";
   if (held && schedule.data && (held.resultId !== props.result.resultId || held.contentHash !== props.result.contentHash
     || held.timeZone !== schedule.data.timeZone)) {
     return <Alert type="warning" title={en ? "The result or time zone changed. Your unsaved edits are held separately."
       : "成果或时区已变更，已单独保留本页未保存的修改。"}
-      action={<ConfirmAction tone="danger" disabled={props.progress.busy} label={en ? "Discard edits" : "放弃修改"}
+      action={<ConfirmAction tone="danger" disabled={!section.active || props.progress.busy} label={en ? "Discard edits" : "放弃修改"}
         prompt={en ? "Discard the unsaved follow-up text and schedule?" : "放弃尚未保存的跟进内容和排期？"}
         onConfirm={async () => {
-          if (!props.current() || held !== props.edits.draft.current) throw Error("AI_SCOPE_CHANGED");
+          if (!section.isCurrent() || !props.current() || held !== props.edits.draft.current) throw Error("AI_SCOPE_CHANGED");
           props.edits.update();
         }} />} />;
   }

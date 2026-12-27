@@ -4,6 +4,7 @@ export { CoreAgentReference, type CoreAgentReferenceProps } from "./BusinessAgen
 export type { CoreAdminActionSlot, CoreAdminPageAction, CorePageHost } from "./CorePage";
 export { useCoreRequest } from "./useCoreRequest";
 export { useCoreForm } from "./useCoreForm";
+export { useCoreViewLifetime } from "./useCoreViewLifetime";
 export { CoreList } from "./CoreList";
 export type { CoreListQuery } from "./CoreList";
 export { CoreTenantGrantPanel, CoreMemberAssignmentPanel, CoreDeploymentAdmissionPanel } from "./CoreAccessPanel";
