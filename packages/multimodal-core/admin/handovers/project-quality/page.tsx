@@ -126,7 +126,7 @@ function Page({ enterpriseId, orderId, qualityId }: { enterpriseId: string; orde
             options={(selected?.modes ?? []).map(value => ({ value, label: modeLabels[value] }))} /></Form.Item>
           <Form.Item name="standard" label="适用检验标准" rules={[{ required: true }]}><QualityStandardSelect enterpriseId={enterpriseId} disabled={editor.busy || operation.busy || operation.unknown} /></Form.Item>
           {dateField(["performedAt"], "本次实际采样时间", editor.busy)}{textField(["performedBy"], "实际检验人", 160, editor.busy)}
-        </FormSection><ObservationFields disabled={editor.busy || operation.busy || operation.unknown} />{noteField(["evidence"], "本次真实检验依据", editor.busy)}</>}
+        </FormSection><ObservationFields source="standard" enterpriseId={enterpriseId} disabled={editor.busy || operation.busy || operation.unknown} />{noteField(["evidence"], "本次真实检验依据", editor.busy)}</>}
       </QueryState>
     </Form>
   </CorePage>;

@@ -19,6 +19,10 @@
 
 所有写入均CAS追加版本并在同一原事务保存原收据及审计。执行事实确认后不可覆盖编辑；配置后继草稿保留原生效指针。只有从未生效、未被引用的草稿可删除；已使用对象停用且保留历史。
 
+[检查编辑页](../../admin/resource-safety/editor.tsx)和[交接检验](../handovers/README.md)共用[原标准与样本录入](../../admin/resource-safety/fields.tsx)。安全分页的 `versionScope=active` 读取生效指针，按 `standardPurpose` 区分资源与货检，搜索、计数及分页使用同一版本。维护列表默认读取最新修订。版本历史可按 `revision` 精确回查，同时指定生效范围时，已被替换或停用的版本返回空页。
+
+检查按当前计划引用的原标准取样，后继草稿不会顶替生效版。项目只带入编码和单位，允许登记实际单位与缺样，录入后改选依据须先移除样本组。保存只写草稿，登记时由原服务复核并计算结论。
+
 [维修草稿](../../admin/resource-safety/editor.tsx)选定对象后只列本对象已登记的不合格检查，切换对象时清除原选择。[复核页](../../admin/resource-safety/detail.tsx)只列同一对象在实际完修时刻及以后通过的检查。原安全分页以 `targetId`、`targetKind`、`inspectionOutcome` 和 `performedFrom` 在统计总数和取页前筛选，时间比较采用实际检查时刻。保存与复核仍由[业务服务](service.ts)核对原版本、对象、检查结论和办理时序。
 
 ## 直接消费者

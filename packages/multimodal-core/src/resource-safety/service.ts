@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
 import { qualificationValidity } from "../directory";
-import { RESOURCE_MODES, TransportHistoryQuery, type TransportReference } from "../transport-resources/contracts";
-import { DecideSafetyRecord, SaveSafetyRecord, SafetyQuery, SafetyRecordSchema, SafetyReadinessQuery, SafetyImpactLookup, safetyTarget,
+import { RESOURCE_MODES, type TransportReference } from "../transport-resources/contracts";
+import { DecideSafetyRecord, SaveSafetyRecord, SafetyHistoryQuery, SafetyQuery, SafetyRecordSchema, SafetyReadinessQuery, SafetyImpactLookup, safetyTarget,
   type ResourceSafetyPermission, type SafetyAction, type SafetyData, type SafetyReceipt, type SafetyRecord, type SafetyTarget } from "./contracts";
 import type { ResourceSafetyAccess, ResourceSafetyExecution, ResourceSafetyStore, SafetyReference, SafetyTransportRead } from "./ports";
 import { evaluateInspection, validateInspectionStandard } from "./rules";
@@ -85,10 +85,18 @@ export class MultimodalResourceSafetyService {
     });
   }
   history(principal: CorePrincipal, id: string, input: unknown) {
-    const query = TransportHistoryQuery.parse(input);
+    const query = SafetyHistoryQuery.parse(input);
     return this.run({ principal, permission: "resource-safety:read", purpose: "business" }, async (store, access) => {
       const context = { store, access }, value = await this.current(context, id);
-      await this.authorize(context, value.enterpriseId, "resource-safety:read"); return store.resourceSafety.history(id, query.offset, query.limit);
+      await this.authorize(context, value.enterpriseId, "resource-safety:read");
+      if (!query.revision && !query.versionScope) return store.resourceSafety.history(id, query.offset, query.limit);
+      // 有新草稿时，生效计划与它引用的原标准可能都早于最新修订。
+      const version = query.revision ?? value.activeVersion;
+      if (!version || query.versionScope === "active" && version !== value.activeVersion) return { rows: [], total: 0 };
+      const record = await store.resourceSafety.version({ id, version });
+      if (!record || record.tenantId !== access.tenantId || record.enterpriseId !== value.enterpriseId || record.kind !== value.kind)
+        return { rows: [], total: 0 };
+      return { rows: query.offset === 0 ? [record] : [], total: 1 };
     });
   }
   receipt(principal: CorePrincipal, operationId: string) {

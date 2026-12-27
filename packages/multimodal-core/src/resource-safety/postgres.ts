@@ -34,11 +34,16 @@ export class PostgresResourceSafetyRepository implements ResourceSafetyRepositor
     return value;
   }
   async page(query: SafetyQuery) {
+    // 选择原依据时展示生效版，维护列表仍展示最新草稿。搜索、用途和总数均按同一版本计算。
+    const active = query.versionScope === "active";
+    const revision = active ? sql`c.active_version` : sql`c.revision`;
+    const state = active ? sql`(v.body ->> 'state')` : sql`c.state`;
     const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint }>>(sql`
       WITH visible AS (SELECT ${columns},v.updated_at AS "updatedAt" FROM "multimodal_safety_records" c
-        JOIN "multimodal_safety_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision
+        JOIN "multimodal_safety_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=${revision}
         WHERE c.tenant_id=${this.tenantId} AND c.enterprise_id IS NOT DISTINCT FROM ${query.enterpriseId ?? null} AND c.kind=${query.kind} AND c.state<>'deleted'
-          ${query.state ? sql`AND c.state=${query.state}` : empty} ${query.targetId ? sql`AND c.target_id=${query.targetId}` : empty}
+          ${query.state ? sql`AND ${state}=${query.state}` : empty} ${query.targetId ? sql`AND c.target_id=${query.targetId}` : empty}
+          ${query.standardPurpose ? sql`AND v.body #>> '{data,purpose}' = ${query.standardPurpose}` : empty}
           ${query.targetKind ? sql`AND v.body #>> '{data,target,kind}' = ${query.targetKind}` : empty}
           ${query.inspectionOutcome ? sql`AND v.body #>> '{data,evaluation,outcome}' = ${query.inspectionOutcome}` : empty}
           ${query.performedFrom ? sql`AND CAST(v.body #>> '{data,performedAt}' AS TIMESTAMPTZ) >= CAST(${query.performedFrom} AS TIMESTAMPTZ)` : empty}

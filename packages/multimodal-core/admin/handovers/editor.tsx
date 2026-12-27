@@ -217,7 +217,7 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
         <Form.Item name="mode" label="运输方式" rules={[{ required: true }]}><Select options={options(modeLabels)} disabled={disabled} /></Form.Item>
         <Form.Item name="standard" label="原货物检验标准版本" rules={[{ required: true }]}><QualityStandardSelect enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>
         {dateField(["performedAt"], "实际检验时间", disabled)}{textField(["performedBy"], "实际检验人", 160, disabled)}{textField(["previousQualityId"], "原检验（复检时填写）", 36, disabled, false)}{textField(["sourceHoldId"], "原隔离来源（解除该隔离时填写）", 36, disabled, false)}
-      </FormSection><ObservationFields disabled={disabled} /></>}
+      </FormSection><ObservationFields source="standard" enterpriseId={enterpriseId} disabled={disabled} /></>}
       {kind === "station" && <><FormSection title="场站经营档案">{textField(["title"], "经营场站名称", 160, disabled)}<Form.Item name="node" label="已发布公共节点版本" rules={[{ required: true }]}><ReferenceSelect kind="node" label="公共节点" disabled={disabled} /></Form.Item>
         {textField(["contact"], "业务联系人", 160, disabled)}{noteField(["operatingEvidence"], "经营与使用依据", disabled)}</FormSection><StationFields disabled={disabled} /></>}
       {kind === "stay" && <><FormSection title="到站与存储安排"><Form.Item name="stationId" label="本企业已启用场站" rules={[{ required: true }]}><HandoverChoice enterpriseId={enterpriseId} kind="station" state="active" disabled={disabled || !isNew} /></Form.Item>
