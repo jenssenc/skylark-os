@@ -2,6 +2,8 @@
 
 [工作台助手](../portal/assistant-guide.tsx) 通过客户业务页核对本人记录和获权单位范围。发货资料在本机整理，查运按配置复用[原任务面板](../transport/task-panel.tsx)，支付、签收、逐合同确认和原操作恢复保留在原业务入口。
 
+[签收与售后核对](../portal/assistant-records.tsx)只沿已选合同当次返回的链接读取批次、异常、退回处置、索赔、应急及保险。关键词用于排列入口，不能指定合同或生成办理参数。返回上一级会重新读取，明细失权时清除候选。结果不明时可定位到[本机待核操作](../portal/pending-operations.tsx)，由本人选择原号核对。
+
 以下是待装配的通用助手适配器。[index.ts](index.ts) 可消费 Core 的六个 `multimodal.customer-assistant-*` ClientRoute，返回原 `ClientContribution` 与当前会话 `ClientAccessPort`。合并到宿主原同一 Core contribution 和 access 分派；不再创建 Runtime、会话、HTTP或聊天 Shell。
 
 Core 浏览器出口候选为 [customer-assistant/client.ts](../../../../packages/multimodal-core/ai/customer-assistant/client.ts)。正式包出口和根装配由中心负责，当前没有跨包深层源码 import。原 Task/批准/业务依赖、预填编辑与公共客户端路由前缀冲突详见 [模块说明](../../../../packages/multimodal-core/ai/customer-assistant/README.md)。

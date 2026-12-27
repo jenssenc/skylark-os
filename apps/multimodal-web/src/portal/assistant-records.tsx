@@ -1,15 +1,17 @@
 /** 货主助手按客户选择读取同一业务路由。只展示原列表、详情和下一入口，写入、收据和恢复均由原业务负责。 */
-import { useContext, useEffect, useId, useState } from "react";
-import { clientScopeKey, type ClientDestination, type ClientItem, type ClientPageData, type ClientView } from "@rental-os/platform-client-contracts";
+import { useCallback, useContext, useEffect, useId, useRef, useState } from "react";
+import { ClientError, clientScopeKey, type ClientDestination, type ClientItem, type ClientPageData, type ClientView } from "@rental-os/platform-client-contracts";
 import { Button } from "@/registry/components/button/button";
 import { Input } from "@/registry/components/input/input";
 import { CustomerTaskContext, WorkspaceTracking } from "../transport/task-panel";
 import { benefitOwners } from "../profile/benefit-owners";
+import { aftercareContract, aftercareSummary, prioritizeAftercare } from "./assistant-aftercare";
 
 export interface Workspace {
   view: ClientView;
   navigate(destination: ClientDestination): void;
   startDraft(prompt: string): void;
+  focusPending(): void;
 }
 
 // 限定可在对话展开的只读页面。表单、附件、签收和资金操作只跳转至相应原页面。
@@ -31,7 +33,7 @@ const isPage = (item: ClientItem, route: string) => item.destination && local(it
   && ["first", "previous", "next"].includes(item.id);
 
 type Reading = { page: ClientPageData; readAt: string };
-function useReading(view: ClientView, destination: ClientDestination) {
+function useReading(view: ClientView, destination: ClientDestination, onDenied?: () => void) {
   const { generation, session } = view.getSnapshot();
   const owner = session.status === "authenticated" ? clientScopeKey(session.scope) : undefined;
   const [result, setResult] = useState<Reading | null>();
@@ -56,10 +58,16 @@ function useReading(view: ClientView, destination: ClientDestination) {
       return page;
     }, undefined, { request }).then(page => {
       if (current()) setResult({ page, readAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }) });
-    }, () => { if (current()) setResult(null); });
+    }, error => {
+      if (!current()) return;
+      setResult(null);
+      // 同一会话中也可能撤权。明细被拒时一并撤下先前的候选列表，再由用户重查。
+      if (error instanceof ClientError && (error.code === "anonymous" || error.code === "denied")) onDenied?.();
+    });
     return () => { active = false; stop(); view.runtime.cancel(slot); };
-  }, [view, owner, generation, slot, destination, attempt]);
-  return { result, refresh() { setResult(undefined); retry(n => n + 1); } };
+  }, [view, owner, generation, slot, destination, attempt, onDenied]);
+  const clear = useCallback(() => setResult(null), []);
+  return { result, clear, refresh() { setResult(undefined); retry(n => n + 1); } };
 }
 
 function ReadStatus({ failed, refresh }: { failed: boolean; refresh(): void }) {
@@ -76,18 +84,24 @@ function RecordContent({ item }: { item: ClientItem }) {
     {item.detail && <p>{item.detail}</p>}</div>;
 }
 
-function OriginalDetail({ workspace, item }: { workspace: Workspace; item: ClientItem }) {
+type GuideProps = { workspace: Workspace; kinds: readonly string[] };
+
+type DetailProps = GuideProps & { item: ClientItem; onDenied(): void };
+function OriginalDetail({ workspace, item, kinds, follow, onDenied }: DetailProps & { follow(destination: ClientDestination): void }) {
   const { view, navigate } = workspace;
   const destination = item.destination!;
-  const { result, refresh } = useReading(view, destination);
+  const { result, refresh } = useReading(view, destination, onDenied);
   const flow = useContext(CustomerTaskContext);
   const [count, show] = useState(6);
   if (!result) return <ReadStatus failed={result === null} refresh={refresh} />;
   const { page, readAt } = result;
-  const facts = page.items.filter(row => !row.destination);
+  const orderId = local(destination.routeId) === "transport-order" ? destination.params?.id : aftercareContract(destination);
+  const facts = page.items.filter(row => !row.destination && aftercareSummary(destination, row));
   const links = page.items.filter(row => row.destination && find(view, row.destination.routeId));
+  const related = orderId ? prioritizeAftercare(links, kinds) : links;
   return <section className="mm-guide-detail" aria-label="核对原记录">
     <div><strong>{page.title}</strong> · {readAt} 读取{page.description && <p>{page.description}</p>}</div>
+    {orderId && local(destination.routeId) === "transport-exception" && <p>合同号 {orderId} · 记录号 {destination.params?.id}。完整材料和可办理事项请在原页核对。</p>}
     {facts.slice(0, count).map(row => <RecordContent key={row.id} item={row} />)}
     {!page.items.length && <p>{page.emptyText}</p>}
     {facts.length > count && <Button type="button" size="sm" variant="ghost" onClick={() => show(n => n + 6)}>继续核对明细（余 {facts.length - count} 项）</Button>}
@@ -96,26 +110,51 @@ function OriginalDetail({ workspace, item }: { workspace: Workspace; item: Clien
       <Button type="button" size="sm" onClick={() => navigate(destination)}>打开原记录办理</Button>
       <Button type="button" size="sm" variant="secondary" onClick={refresh}>重新核对</Button>
     </div>
-    {links.map(row => <div className="mm-guide-row" key={row.id}>
+    {related.map(row => <div className="mm-guide-row" key={row.id}>
       <RecordContent item={row} />
-      <Button type="button" size="sm" variant="secondary" aria-label={"打开" + row.title} onClick={() => navigate(row.destination!)}>前往</Button>
+      <div className="mm-guide-actions">
+        {orderId && aftercareContract(row.destination!) === orderId &&
+          <Button type="button" size="sm" variant="secondary" aria-label={"核对" + row.title} onClick={() => follow(row.destination!)}>继续核对</Button>}
+        <Button type="button" size="sm" variant="secondary" aria-label={"打开" + row.title} onClick={() => navigate(row.destination!)}>前往</Button>
+      </div>
     </div>)}
   </section>;
 }
 
-function Candidates({ workspace, destination, turn }: {
-  workspace: Workspace; destination: ClientDestination; turn(next: ClientDestination): void;
+function RelatedRecords({ workspace, item, kinds, onDenied }: DetailProps) {
+  // 只保留本次已选入口，往返均重挂读取组件，重核原页权限和版本，不复用旧正文。
+  const [path, setPath] = useState<ClientDestination[]>([]);
+  const panel = useRef<HTMLDivElement>(null);
+  const destination = path.at(-1) ?? item.destination!;
+  function move(next: ClientDestination[]) {
+    setPath(next);
+    panel.current?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView({ block: "start" });
+  }
+  return <div className="mm-guide-results" tabIndex={-1} ref={panel}>
+    {path.length > 0 && <div className="mm-guide-actions">
+      <Button type="button" variant="secondary" size="sm" onClick={() => move(path.slice(0, -1))}>返回上一级</Button>
+      {path.length > 1 && <Button type="button" variant="ghost" size="sm" onClick={() => move([])}>重查所选合同</Button>}
+    </div>}
+    <OriginalDetail key={JSON.stringify(destination)} workspace={workspace} item={path.length ? { ...item, destination } : item}
+      kinds={kinds} onDenied={onDenied} follow={next => move([...path, next])} />
+  </div>;
+}
+
+function Candidates({ workspace, destination, turn, kinds }: GuideProps & {
+  destination: ClientDestination; turn(next: ClientDestination): void;
 }) {
   const { view, navigate } = workspace;
   const route = local(destination.routeId);
-  const { result, refresh } = useReading(view, destination);
+  const { result, refresh, clear } = useReading(view, destination);
   const [selected, select] = useState<string>();
   const [filter, search] = useState("");
   const [count, show] = useState(5);
-  if (!result) return <ReadStatus failed={result === null} refresh={refresh} />;
+  if (!result) return <ReadStatus failed={result === null} refresh={() => { select(undefined); refresh(); }} />;
   const { page, readAt } = result;
   const items = page.items.filter(item => !isPage(item, route));
-  const visible = items.filter(row => [row.title, row.detail, row.status, row.id].some(value => value?.includes(filter.trim())));
+  const visible = items.filter(row => [row.title, row.detail, row.status, row.id, row.destination && aftercareContract(row.destination)]
+    .some(value => value?.includes(filter.trim())));
   return <div className="mm-guide-results">
     <div className="mm-guide-actions">
       <strong>{page.title} · {readAt} 读取</strong>
@@ -137,7 +176,7 @@ function Candidates({ workspace, destination, turn }: {
             <Button type="button" size="sm" variant="secondary" onClick={() => navigate(target)}>打开原页</Button>
           </div>}
         </div>
-        {canRead && selected === item.id && <OriginalDetail workspace={workspace} item={item} />}
+        {canRead && selected === item.id && <RelatedRecords workspace={workspace} item={item} kinds={kinds} onDenied={clear} />}
       </div>;
     })}
     <div className="mm-guide-actions">
@@ -149,8 +188,8 @@ function Candidates({ workspace, destination, turn }: {
   </div>;
 }
 
-export function MyRecords({ workspace, route }: { workspace: Workspace; route: string }) {
+export function MyRecords({ workspace, route, kinds }: GuideProps & { route: string }) {
   const [destination, turn] = useState<ClientDestination>(() => ({ routeId: find(workspace.view, route)?.id ?? route }));
   if (!find(workspace.view, destination.routeId)) return <p role="status">此入口暂不可用。</p>;
-  return <Candidates key={JSON.stringify(destination)} workspace={workspace} destination={destination} turn={turn} />;
+  return <Candidates key={JSON.stringify(destination)} workspace={workspace} destination={destination} turn={turn} kinds={kinds} />;
 }

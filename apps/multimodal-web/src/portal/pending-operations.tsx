@@ -1,5 +1,5 @@
 /** 工作台只检索原客户存储中待核的操作。逐条复核原收据权限，读结果仍交同一 ClientView。 */
-import { createContext, useContext, useEffect, useId, useState } from "react";
+import { createContext, useContext, useEffect, useId, useState, type Ref } from "react";
 import { clientScopeKey, type ClientOperationReference, type ClientOperationStore, type ClientView } from "@rental-os/platform-client-contracts";
 import { Button } from "@/registry/components/button/button";
 import { pendingReceiptLabel } from "../transport/delivery-result";
@@ -10,7 +10,7 @@ type Result = { allowed: Entry[]; incomplete: boolean };
 const same = (a: ClientOperationReference, b: ClientOperationReference) =>
   a.operationKey === b.operationKey && a.coreId === b.coreId && a.routeId === b.routeId && a.actionId === b.actionId && a.targetId === b.targetId;
 
-export function PendingOperations({ view }: { view: ClientView }) {
+export function PendingOperations({ view, buttonRef }: { view: ClientView; buttonRef: Ref<HTMLButtonElement> }) {
   const source = useContext(PendingSource);
   const [attempt, refresh] = useState(0);
   const [result, publish] = useState<Result>();
@@ -60,7 +60,7 @@ export function PendingOperations({ view }: { view: ClientView }) {
   return <section className="mm-ws-pending-card" aria-label="跨页核对原操作">
     <div className="mm-ws-line-card-head" style={{ flexWrap:"wrap" }}>
       <strong>提交后没有收到结果？</strong>
-      <Button type="button" size="sm" variant="secondary" loading={loading} disabled={busy || loading}
+      <Button ref={buttonRef} type="button" size="sm" variant="secondary" loading={loading} disabled={busy || loading}
         onClick={() => refresh(n => n + 1)}>查看本机待核操作</Button>
     </div>
     <p role="status">{result?.incomplete ? "部分原操作当前无法核对，请确认所选身份、权限与网络后再查。"

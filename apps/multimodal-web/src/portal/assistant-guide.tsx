@@ -2,6 +2,8 @@
 import { CustomerTaskContext } from "../transport/task-panel";
 import { useContext, useState } from "react";
 import { MyRecords, targets, type Workspace } from "./assistant-records";
+import { matchingAftercare } from "./assistant-aftercare";
+import { PendingSource } from "./pending-operations";
 import { benefitOwners } from "../profile/benefit-owners";
 import { Sparkles } from "lucide-react";
 import { Button } from "@/registry/components/button/button";
@@ -15,7 +17,7 @@ const topics = [
   ["查订舱","transport-bookings",/订舱|舱位|班期|预订/,"查看订舱申请、改班和确认状态。"],
   ["对账开票","customer-finance",/账|票|付款|收款|退款|费用/,"从原账单核对费用、付款与发票记录。"],
   ["需求进度","transport-demands",/我的需求|草稿|受理|需求进度|派单/,"选择需求查看获派、询价和办理进度。"],
-  ["签收与异常","transport-exception-orders",/签收|交付|到货|拒收|短少|异常|货损|破损|索赔|理赔|售后|评价/,"选定合同后核对交付批次、签收记录与异常处理。"],
+  ["签收与售后","transport-exception-orders",/售后|未决|履约|待签/,"选定责任合同，核对交付批次、异常、索赔或应急记录。"],
   ["货主身份","profile-customer-relationships",/身份|授权|单位|成员|组织|企业合同|企业账/,"核对服务企业、货主和当前岗位，再打开该身份的合同或账票。"],
   ["优惠与积分",benefitOwners,/优惠|券|积分|兑换|抵扣|返还|奖励/,"按货主和服务企业核对券、积分流水和奖励来源。"],
   ["投诉建议","customer-communications-support",/客服|售后|投诉|建议|工单|回访|奖励/,"从原服务入口提出问题，跟踪处理结果和建议奖励。"],
@@ -31,6 +33,7 @@ export function AssistantGuide({ open, available, home=false, workspace }: {
   open:(name:string)=>void; available:(name:string)=>boolean; home?:boolean; workspace?:Workspace;
 }) {
   const flow = useContext(CustomerTaskContext);
+  const pending = useContext(PendingSource);
   const [expanded, expand] = useState(false);
   const [question,setQuestion] = useState("");
   const [selected,select]=useState("");
@@ -40,7 +43,10 @@ export function AssistantGuide({ open, available, home=false, workspace }: {
     else open(route);
   }
   const [role,setRole]=useState("customer");
-  const matches=topics.filter(([,route,pattern])=>available(route) && (!question.trim() || pattern.test(question)));
+  const kinds = matchingAftercare(question);
+  const checkPending = workspace && pending && /待核|原操作|原号|原结果|收据|没收到结果|未收到结果|提交后|重复提交|超时|断网/.test(question);
+  const matches=topics.filter(([,route,pattern])=>available(route) && (!question.trim() || pattern.test(question)
+    || route === "transport-exception-orders" && kinds.length > 0));
   return <section className="mm-guide" aria-label={home?"AI 与 Agent 服务":"货主助手"}>
     <div className="mm-assistant-head">
       {home ? <h2>AI 与物流 Agent</h2> : <strong><Sparkles size={16} /> 货主助手</strong>}
@@ -53,21 +59,23 @@ export function AssistantGuide({ open, available, home=false, workspace }: {
       <small>物流企业人员请从管理后台进入本企业业务首页。</small>
     </div> : <>
       {home ? <p>登录后可整理发货需求、核对报价和跟踪订单。开票、签收与合同确认均在本人有权办理的原记录中完成。</p>
-        : <form onSubmit={event=>{event.preventDefault(); if(question.trim() && matches.length===1)choose(matches[0][1]);}}>
+        : <form onSubmit={event=>{event.preventDefault(); if(checkPending) workspace.focusPending(); else if(question.trim() && matches.length===1)choose(matches[0][1]);}}>
             <Input label="想办理什么业务？" placeholder="例如：我要发货、查运踪、核对运费或申请开票" value={question}
               maxLength={100} onChange={event=>{select("");setQuestion(event.target.value);}} />
           </form>}
       {!home && <p>本页按关键词定位业务，可核对本人或获授权单位的原记录。自由对话与自动代办暂未接通。{flow ? "查运任务需逐份核对合同权限。" : "查运任务未接通，可查看合同下的运踪。"}</p>}
       <div className="mm-guide-actions">
+        {checkPending && <Button type="button" size="sm" onClick={workspace.focusPending}>前往待核操作</Button>}
         {matches.slice(0,home?5:question.trim() || expanded?topics.length:7).map(([label,route])=>
           <Button key={route} size="sm" type="button" aria-pressed={workspace && targets[route] ? selected===route : undefined} variant={selected===route || (!selected && route==="transport-draft")?"primary":"secondary"}
             onClick={()=>choose(route)}>{label}</Button>)}
         {!home && !question.trim() && matches.length > 7 && <Button type="button" size="sm" variant="ghost" aria-expanded={expanded}
           onClick={() => { if (expanded) select(""); expand(!expanded); }}>{expanded ? "收起更多业务" : "更多业务"}</Button>}
-        {!matches.length && <span>未找到对应入口，请尝试“发货”“查单”“账单”或“客服”。</span>}
+        {!matches.length && !checkPending && <span>未找到对应入口，请尝试“发货”“查单”“账单”或“客服”。</span>}
       </div>
-      {workspace && selected && <MyRecords key={selected} workspace={workspace} route={selected}/>}
-      {!home && !selected && question.trim() && matches.length===1 && <p aria-live="polite">{matches[0][3]}</p>}
+      {checkPending && <p role="status">提交后结果不明时，请按原操作号读取收据，先不要重新提交。</p>}
+      {workspace && selected && <MyRecords key={selected} workspace={workspace} route={selected} kinds={kinds}/>}
+      {!home && !selected && !checkPending && question.trim() && matches.length===1 && <p aria-live="polite">{matches[0][3]}</p>}
     </>}
   </section>;
 }

@@ -75,7 +75,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
         const claim = source.value;
         return { ...page, items: [...page.items,
           { id: "claim-original-incident", title: "查看所关联异常的当前记录", detail: `本索赔引用异常修订 ${claim.incidentRevision}。`,
-            destination: { routeId: routes.record, params: { kind: "incident", id: claim.incidentId,
+            destination: { routeId: routes.record, params: { kind: "incident", id: claim.incidentId, orderId: claim.orderId,
               claimOriginId: claim.id, claimOriginRevision: String(claim.revision) } } },
           { id: "claim-original-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: claim.orderId } } }
         ] };
@@ -99,7 +99,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
       const originalItems = claim.state === "withdrawn" || claim.state === "rejected" ? page.items : page.items.filter(row => row.id !== "submit-claim");
       return { ...page, items: [...originalItems,
         { id: "claim-origin-version", title: "本索赔的异常引用", detail: `索赔引用修订 ${claim.incidentRevision}；当前异常修订 ${incident.revision}。当前记录不替代索赔时的历史正文。` },
-        { id: "claim-origin-return", title: "返回本次索赔与费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id } } },
+        { id: "claim-origin-return", title: "返回本次索赔与费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } },
         { id: "claim-origin-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: claim.orderId } } }
       ] };
     } };

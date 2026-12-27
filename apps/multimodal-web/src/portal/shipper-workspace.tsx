@@ -711,6 +711,7 @@ export function MultimodalShipperWorkspace({
   }, [state.feedback, state.destination?.routeId]);
 
   const editors = useRef(new Map<string, ClientEditorActivity>());
+  const pendingButton = useRef<HTMLButtonElement>(null);
   const editorGeneration = useRef(state.generation);
   const retainedPage = useRef<{ generation: number; data?: ClientPageData }>({ generation: state.generation });
   const [, bumpActivity] = useState(0);
@@ -1136,7 +1137,7 @@ export function MultimodalShipperWorkspace({
                       onClick={() => goShort(financial.route, financial.params)}>{financial.label}</Button>}
                     {aftercare && <>
                       <Button type="button" size="sm" disabled={activity().busy}
-                        onClick={() => goShort("transport-exception", { kind: aftercare.kind, id: aftercare.id })}>核对本次{aftercare.label}</Button>
+                        onClick={() => goShort("transport-exception", { kind: aftercare.kind, id: aftercare.id, orderId: aftercare.orderId })}>核对本次{aftercare.label}</Button>
                       <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
                         onClick={() => goShort("transport-order", { id: aftercare.orderId })}>返回原运输订单</Button>
                     </>}
@@ -1230,7 +1231,10 @@ export function MultimodalShipperWorkspace({
                   </div>
                 </div>
                 <AssistantGuide key={state.generation} available={route=>route==="register" ? Boolean(onOpenApplications) : Boolean(toFullRouteId(route,view.runtime.routes))}
-                  workspace={{view,navigate:go,startDraft:text=>{
+                  workspace={{view,navigate:go,focusPending:()=>{
+                    pendingButton.current?.scrollIntoView({ block: "center" });
+                    pendingButton.current?.focus({ preventScroll: true });
+                  },startDraft:text=>{
                     const routeId=toFullRouteId("transport-draft",view.runtime.routes);
                     if (!routeId || !canLeave() || state.sessionBusy || view.getSnapshot().generation!==state.generation) return;
                     // 一次导航只交给紧接着的草稿，发货资料不进 URL、历史记录或本地存储。
@@ -1241,7 +1245,7 @@ export function MultimodalShipperWorkspace({
                   open={route=>{ if(route==="register"){ if(canLeave()) onOpenApplications?.(); } else goShort(route); }} />
               </section>
 
-              <PendingOperations key={state.generation} view={view} />
+              <PendingOperations key={state.generation} view={view} buttonRef={pendingButton} />
 
               <section>
                 <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-muted)", marginBottom: 12 }}>
