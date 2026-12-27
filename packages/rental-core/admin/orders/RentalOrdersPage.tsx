@@ -1,12 +1,12 @@
 /** Rental 订单列表保留原服务端筛选、分页与导出，并通过正式页面声明接入公共外壳。 */
 import { useSearchParams } from "react-router-dom";
-import { DataTableStatus, Tabs } from "@rental-os/platform-admin/ui";
+import { CardFacts, ContentTransition, DataTableStatus, ListCards, ListViewSwitch, Segmented, Tabs, useCompactList, type ListCard } from "@rental-os/platform-admin/ui";
 import { ShipmentList } from "./ShipmentList";
 import { rentalOrderCreateLocation } from "./pages";
 import { useRentalOrderContext, rentalOrderSessionIdentity } from "./page-context";
 import { InfoCircleOutlined, PlusOutlined } from "@rental-os/platform-admin/ui";
 import type { RentalCoreOrderStatus, RentalOrder, RentalOrderAssignmentFilter, RentalOrderListQuery } from "@rental-os/rental-core";
-import { RENTAL_ORDER_LIST_DEFAULT_PAGE_SIZE } from "@rental-os/rental-core";
+import { formatRentalMoney, RENTAL_ORDER_LIST_DEFAULT_PAGE_SIZE } from "@rental-os/rental-core";
 import { useQuery } from "@tanstack/react-query";
 import { getCoreRowModel, useReactTable, type SortingState, type VisibilityState } from "@tanstack/react-table";
 import { Checkbox, EmptyScene } from "@rental-os/platform-admin/ui";
@@ -21,11 +21,15 @@ import { ADMIN_TABLE_COLUMN_WIDTH } from "@rental-os/platform-admin/ui";
 import { CorePage } from "@rental-os/platform-admin/core";
 import { LoadingState } from "@rental-os/platform-admin/shell";
 import { PageEnter } from "@rental-os/platform-admin/ui";
-import { orderStatusLabels, rentalOrderColumns } from "./rentalOrderColumns";
+import { fulfillmentLabel, orderLineQuantity, OrderStatusBadge, orderStatusLabels, rentalOrderColumns } from "./rentalOrderColumns";
+import { plannedReturnAt, orderTimingNotice } from "./orderListPresentation";
+import { RentalOrderRowActions } from "./RentalOrderRowActions";
+import { hasPendingFeeReview } from "./orderFeeReview";
 import styles from "./RentalOrdersPage.module.css";
 
 const statusLabels = orderStatusLabels;
 const EMPTY_ORDERS: RentalOrder[] = [];
+const quickModes = ["carrier_shipping", "store_pickup_return", "delivery"] as const satisfies readonly RentalOrder["fulfillmentMode"][];
 // Order-specific narrative minimum; shared lists inherit the same natural layout.
 const ORDER_CONTENT_LAYOUT = {
   compactColumns: ["select", "orderNo", "payableAmount", "actions"],
@@ -79,6 +83,11 @@ function OrderList({ view }: { view: React.ReactNode }) {
   const [keywordInput, setKeywordInput] = useState("");
   const [keyword, setKeyword] = useState("");
   const [status, setStatus] = useState<RentalCoreOrderStatus>();
+  const [fulfillmentMode, setFulfillmentMode] = useState<RentalOrder["fulfillmentMode"]>();
+  const [updated, setUpdated] = useState<[Dayjs | null, Dayjs | null] | null>(null);
+  const { narrow } = useCompactList();
+  const [display, setDisplay] = useState<"list" | "cards">();
+  const layout = display ?? (narrow ? "cards" : "list");
   const [period, setPeriod] = useState<[Dayjs | null, Dayjs | null] | null>(null);
   // ORDER-CLOSE-02：待裁定费用会阻止关单，必须能在列表上直接筛出来，
   // 否则运营只能逐单点开才知道哪张单卡在费用审核上。
@@ -94,6 +103,9 @@ function OrderList({ view }: { view: React.ReactNode }) {
     page,
     pageSize,
     status,
+    fulfillmentMode,
+    updatedFrom: updated?.[0]?.startOf("day").toISOString(),
+    updatedBefore: updated?.[1]?.add(1, "day").startOf("day").toISOString(),
     keyword: keyword || undefined,
     // 区间筛选按**当前**归还时间：续租过的订单实际占用到 effectiveEndAt，
     // 读原 endAt 会让它在覆盖续租那几天的筛选里查不出来（判据在服务端）。
@@ -107,13 +119,15 @@ function OrderList({ view }: { view: React.ReactNode }) {
   const listScope = JSON.stringify([live.scope, queryScope]);
   const orders = useQuery({ queryKey: ["rental-core", "orders", listScope, query], queryFn: ({ signal }) => rentalCoreApi.orderPage(query, { signal }), placeholderData: (previous, previousQuery) => previousQuery?.queryKey[2] === listScope ? previous : undefined, ...live.queryOptions });
   const profile = useQuery({ queryKey: ["rental-core", "profile", queryScope], queryFn: ({ signal }) => rentalCoreApi.profile({ signal }) });
-  const readable = !orders.isError || isTransientRefreshError(orders.error);
+  // 切换条件时，前一页占位数据不能作为新条件的汇总、详情或办理入口。
+  const readable = !orders.isPlaceholderData && (!orders.isError || isTransientRefreshError(orders.error));
   const rows = readable ? orders.data?.items ?? EMPTY_ORDERS : EMPTY_ORDERS;
   const summary = readable ? orders.data?.summary : undefined;
   // Only a first load or another page's placeholder blocks existing controls.
   const waitingForRows = orders.isLoading || orders.isPlaceholderData;
   const total = readable ? orders.data?.total ?? 0 : 0;
   const exportConfig: ListExport<RentalOrder> = { filename: t("租赁订单"), scope: "filtered", fields: [
+    { label: t("履约方式"), value: row => fulfillmentLabel(row.fulfillmentMode, t) },
     { label: t("订单号"), value: row => row.orderNo }, { label: t("使用人"), value: row => row.membershipSnapshot?.personalCustomerName ?? row.customerName },
     { label: t("企业"), value: row => row.membershipSnapshot?.corporateCustomerName }, { label: t("计划取机"), value: row => row.startAt },
     { label: t("计划还机"), value: row => row.effectiveEndAt ?? row.endAt }, { label: t("应付"), value: row => Number.isFinite(row.payableAmount) ? row.payableAmount : undefined },
@@ -127,13 +141,14 @@ function OrderList({ view }: { view: React.ReactNode }) {
     if (epoch !== currentSessionEpoch()) throw new Error("Export session changed");
     return result;
   };
-  useEffect(() => { setRowSelection({}); }, [page, pageSize, assignment, keyword, status, query.from, query.to, pendingFeeOnly, JSON.stringify(sorting)]);
+  const resultKey = JSON.stringify([selectionScope, query]);
+  useEffect(() => { setRowSelection({}); }, [resultKey]);
   const itemLabel = profile.data?.terminology.itemLabel ?? "商品";
   const pickupLabel = profile.data?.terminology.pickupLabel ?? "领取";
   const returnLabel = profile.data?.terminology.returnLabel ?? "归还";
   const columnLabels = useMemo<Record<string, string>>(() => ({
     orderNo: t("订单"), createdAt: t("创建时间"), customerName: t("使用人 / 主体"), items: t(itemLabel),
-    startAt: t(`计划${pickupLabel}`), endAt: t(`计划${returnLabel}`),
+    fulfillmentMode: t("履约方式"), startAt: t(`计划${pickupLabel}`), endAt: t(`计划${returnLabel}`),
     status: t("状态"), payableAmount: t("应付"), allocations: t("实际资源 / 分配"),
     fulfillment: t("取还地点"), security: t("押金 / 预授权"), quoteNo: t("报价快照"), actions: t("操作"),
   }), [t, itemLabel, pickupLabel, returnLabel]);
@@ -158,12 +173,34 @@ function OrderList({ view }: { view: React.ReactNode }) {
   const applyFilter = <T,>(setter: (value: T) => void) => (value: T) => { setter(value); setPage(1); };
   const localizedAssignmentFilterOptions = assignmentFilterOptions.map(({ label, value }) => ({ value, label: t(label) }));
   const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({ value, label: t(label) }));
-  const hasFilters = assignment !== "all" || Boolean(keywordInput || keyword || status || period?.some(Boolean) || pendingFeeOnly);
+  const hasFilters = assignment !== "all" || Boolean(keywordInput || keyword || status || fulfillmentMode || updated || period?.some(Boolean) || pendingFeeOnly);
   const searchNotApplied = keywordInput.trim() !== keyword;
   const clearFilters = () => {
     setAssignment("all"); setKeywordInput(""); setKeyword(""); setStatus(undefined);
-    setPeriod(null); setPendingFeeOnly(false); setPage(1);
+    setFulfillmentMode(undefined); setUpdated(null); setPeriod(null); setPendingFeeOnly(false); setPage(1);
   };
+  const cards: ListCard<RentalOrder> = {
+    title: row => row.orderNo,
+    subtitle: row => row.membershipSnapshot?.personalCustomerName ?? row.customerName,
+    status: row => <OrderStatusBadge status={row.status} t={t} />,
+    body: row => {
+      const notice = orderTimingNotice(row, now);
+      return <CardFacts items={[
+        { label: columnLabels.items, value: row.lines.map(line => `${line.itemGroupName} ${orderLineQuantity(line, t)}`).join("、") || "—", fullWidth: true },
+        { label: columnLabels.fulfillmentMode, value: fulfillmentLabel(row.fulfillmentMode, t) },
+        { label: columnLabels.payableAmount, value: Number.isFinite(row.payableAmount) ? formatRentalMoney(row.payableAmount, row.currency) : "—" },
+        { label: columnLabels.startAt, value: dayjs(row.startAt).format("YYYY-MM-DD HH:mm") },
+        { label: columnLabels.endAt, value: dayjs(plannedReturnAt(row)).format("YYYY-MM-DD HH:mm") },
+        ...(notice ? [{ label: t("订单履约"), value: <DataTableStatus variant="soft" tone={notice.tone === "danger" ? "error" : "warning"}>{t(notice.label)}</DataTableStatus> }] : []),
+        ...(hasPendingFeeReview(row) ? [{ label: t("费用"), value: t("待裁定费用") }] : [])
+      ]} />;
+    },
+    actions: (row, afterClose) => <RentalOrderRowActions order={row} permissions={permissions} t={t}
+      pickupLabel={pickupLabel} returnLabel={returnLabel} openOrder={(id, action) => afterClose(() => navigation.openOrder(id, action))} />,
+  };
+  const pager = <Pagination current={page} pageSize={pageSize} total={total} showSizeChanger disabled={waitingForRows}
+    showTotal={count => t(count === 1 ? "共 1 单" : "共 {count} 单", { count })}
+    onChange={(nextPage, nextSize) => { if (nextSize !== pageSize) { setPageSize(nextSize); setPage(1); } else setPage(nextPage); }} />;
   if (orders.isLoading) return <div className="route-loader"><LoadingState /></div>;
   return <PageEnter className={styles.page}>
     <CorePage title="租赁订单" view={view}
@@ -171,9 +208,24 @@ function OrderList({ view }: { view: React.ReactNode }) {
       actions={canCreate ? [{ id: "create", kind: "navigate", label: { default: t("新建订单") }, emphasis: "primary",
         permissions: [{ resource: "order", action: "create" }], icon: <PlusOutlined />, to: rentalOrderCreateLocation() }] : []}>
       <div className={styles.filters} role="region" aria-label={t("订单筛选")}>
-        <DataTableToolbar extra={<ListTransferTools config={exportConfig} rows={rows} loadExportRows={loadExportRows} busy={waitingForRows || orders.isError} />} table={table} label={id => columnLabels[id] ?? id} onRefresh={() => orders.refetch()} busy={waitingForRows} keyboardShortcut controls={<>
-            <SearchField label={t("搜索订单")} placeholder={t("订单号、个人会员或企业名称，回车搜索")} value={keywordInput} onValueChange={(value) => { setKeywordInput(value); if (!value) applyFilter(setKeyword)(""); }} onSearch={(value) => applyFilter(setKeyword)(value.trim())} />
-          <ListFilterItem label={t("租期范围")} active={Boolean(period?.some(Boolean))} width="dateRange" priority>
+        <DataTableToolbar extra={<ListTransferTools config={exportConfig} rows={rows} loadExportRows={loadExportRows} busy={waitingForRows || orders.isError} />}
+          table={table} label={id => columnLabels[id] ?? id} onRefresh={() => orders.refetch()} busy={waitingForRows} keyboardShortcut
+          hideColumns={layout === "cards"} trailingExtra={<ListViewSwitch value={layout} onChange={setDisplay} />} controls={<>
+          <SearchField label={t("搜索订单号、商品或客户")} placeholder={t("单号/商品/客户")} value={keywordInput} onValueChange={(value) => { setKeywordInput(value); if (!value) applyFilter(setKeyword)(""); }} onSearch={(value) => applyFilter(setKeyword)(value.trim())} />
+          <Segmented<RentalOrder["fulfillmentMode"] | "all"> aria-label={t("履约方式")} value={fulfillmentMode ?? "all"}
+            options={[{ label: t("全部"), value: "all" }, ...quickModes.map(value => ({ label: fulfillmentLabel(value, t), value }))]}
+            onChange={value => applyFilter(setFulfillmentMode)(value === "all" ? undefined : value)} />
+          <ListFilterItem label={t("订单状态")} active={Boolean(status)}>
+            <Select allowClear placeholder={t("全部状态")} aria-label={t("订单状态")} options={statusOptions} value={status} onChange={value => applyFilter(setStatus)(value as RentalCoreOrderStatus | undefined)} />
+          </ListFilterItem>
+          <ListFilterItem label={t("更新日期")} active={Boolean(updated)} width="dateRange">
+            <DatePicker.RangePicker value={updated} placeholder={[t("更新起日"), t("更新止日")]}
+              presets={[
+                { label: t("今天"), value: (): [Dayjs, Dayjs] => [dayjs(), dayjs()] },
+                { label: t("近 7 天"), value: (): [Dayjs, Dayjs] => [dayjs().subtract(6, "day"), dayjs()] }
+              ]} onChange={applyFilter(setUpdated)} />
+          </ListFilterItem>
+          <ListFilterItem label={t("租期范围")} active={Boolean(period?.some(Boolean))} width="dateRange" collapsed>
             <DatePicker.RangePicker value={period} onChange={applyFilter(setPeriod)} presets={[
           { label: t("今天"), value: (): [Dayjs, Dayjs] => [dayjs().startOf("day"), dayjs().endOf("day")] },
           { label: t("近 7 天"), value: (): [Dayjs, Dayjs] => [dayjs().subtract(6, "day").startOf("day"), dayjs().endOf("day")] },
@@ -185,9 +237,6 @@ function OrderList({ view }: { view: React.ReactNode }) {
           <ListFilterItem label={t("分配进度")} active={assignment !== "all"} collapsed>
             <Select allowClear aria-label={t("分配进度")} placeholder={t("全部分配")} value={assignment === "all" ? undefined : assignment}
               onChange={value => applyFilter(setAssignment)((value ?? "all") as RentalOrderAssignmentFilter | "all")} options={localizedAssignmentFilterOptions.filter(option => option.value !== "all")} />
-          </ListFilterItem>
-          <ListFilterItem label={t("订单状态")} active={Boolean(status)} collapsed>
-            <Select allowClear placeholder={t("全部状态")} aria-label={t("订单状态")} options={statusOptions} value={status} onChange={value => applyFilter(setStatus)(value as RentalCoreOrderStatus | undefined)} />
           </ListFilterItem>
           <ListFilterItem label={t("待裁定费用")} active={pendingFeeOnly} width="wide" collapsed>
           <div className={styles.feeCondition}>
@@ -209,14 +258,19 @@ function OrderList({ view }: { view: React.ReactNode }) {
       </div>}
       {orders.isError && <Alert className={styles.error} type="error" showIcon title={t("订单读取失败")} description={t("筛选条件已保留，请重试读取。")}
         action={<Button onClick={() => void orders.refetch()}>{t("重试")}</Button>} />}
-      {(!orders.isError || rows.length > 0) &&
-        <DataTable compactHeader contentLayout={ORDER_CONTENT_LAYOUT} table={table} caption={t("租赁订单")} busy={orders.isPlaceholderData} refreshing={orders.isFetching} loading={orders.isLoading} animated
-          motionScope={JSON.stringify([selectionScope, page, pageSize, assignment, keyword, status, query.from, query.to, pendingFeeOnly])}
+      {(!orders.isError || rows.length > 0) && <ContentTransition value={layout}>
+        {layout === "cards" && rows.length ? <>
+          <ListCards key={selectionScope} rows={rows} config={cards} getKey={row => row.id}
+            selected={new Set(table.getSelectedRowModel().rows.map(row => row.id))} busy={waitingForRows || orders.isError}
+            onSelect={(row, checked) => table.getRow(row.id).toggleSelected(checked)} />
+          {pager}
+        </> :
+        <DataTable compactHeader contentLayout={ORDER_CONTENT_LAYOUT} table={table} caption={t("租赁订单")} busy={orders.isPlaceholderData} refreshing={orders.isFetching} loading={waitingForRows} animated
+          motionScope={resultKey}
           empty={<EmptyScene compact scene={hasFilters ? 'search' : 'empty'} title={t(hasFilters ? "没有符合筛选条件的订单" : "暂无订单")}
             action={hasFilters ? <Button onClick={clearFilters}>{t('清除筛选')}</Button> : undefined} />}
-          footer={<><Pagination current={page} pageSize={pageSize} total={total} showSizeChanger disabled={waitingForRows}
-            showTotal={(count) => t(count === 1 ? "共 1 单" : "共 {count} 单", { count })}
-            onChange={(nextPage, nextSize) => { if (nextSize !== pageSize) { setPageSize(nextSize); setPage(1); } else setPage(nextPage); }} /></>} />}
+          footer={pager} />}
+      </ContentTransition>}
     <ListSelectionBar key={selectionScope} rows={rows.filter(row => rowSelection[row.id])} clear={() => setRowSelection({})} onSelectPage={() => table.toggleAllPageRowsSelected(true)} config={exportConfig} busy={waitingForRows || orders.isError} />
     </CorePage>
   </PageEnter>;

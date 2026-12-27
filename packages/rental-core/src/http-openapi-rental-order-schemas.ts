@@ -2,6 +2,7 @@
  * 当前身份、经营空间、对象可见性及敏感资料释放由原 Guard 和 Core 读取入口裁定。 */
 import type {
   CustomerOrderSubjectSnapshot,
+  ManageRentalAllocationRequest,
   RentalAllocation,
   RentalAssignmentState,
   RentalCapabilityDecisionSnapshot,
@@ -42,6 +43,17 @@ export const shipmentBillingStageSchema: SchemaObject = {
 };
 
 export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
+  ManageRentalAllocationRequest: objectOf({
+    submissionId: { type: "string", format: "uuid", description: "可选的 v4 UUID，随原分配历史返回，仅供核对。" },
+    expectedPeriod: objectOf({ startAt: timestampSchema, endAt: timestampSchema }, ["startAt", "endAt"]),
+    action: { type: "string", enum: ["preassign", "lock", "unlock", "release", "reassign"] },
+    expectedRevision: { type: "integer", minimum: 0 },
+    selections: { ...arrayOf(objectOf({
+      reservationId: { type: "string", minLength: 1 }, itemGroupId: { type: "string", minLength: 1 },
+      assetIds: arrayOf(stringSchema), quantity: { type: "integer", minimum: 1, maximum: 10000 }
+    }, ["reservationId"])), minItems: 1 },
+    allocationIds: { ...arrayOf(stringSchema), minItems: 1 }, reason: stringSchema
+  } satisfies Record<keyof ManageRentalAllocationRequest, SchemaObject>, ["action", "expectedRevision"]),
   RentalOrderLine: objectOf({
     id: stringSchema,
     pricingGroupId: stringSchema,
@@ -120,6 +132,8 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
         at: stringSchema,
         actor: stringSchema,
         action: stringSchema,
+        submissionId: { type: "string", format: "uuid" },
+        expectedRevision: { type: "integer", minimum: 0 },
         reason: stringSchema,
         before: arrayOf("RentalOrderAllocation"),
         after: arrayOf("RentalOrderAllocation")

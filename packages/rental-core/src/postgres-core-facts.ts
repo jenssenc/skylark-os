@@ -1094,6 +1094,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     }
     if (query.status) conditions.push(sql`o.\"status\" = ${query.status}`);
     if (query.locationId) conditions.push(sql`(o.\"fulfillmentLocationId\" = ${query.locationId} OR o.\"returnLocationId\" = ${query.locationId})`);
+    if (query.fulfillmentMode) conditions.push(sql`o."fulfillmentMode" = ${query.fulfillmentMode}`);
+    if (query.updatedFrom && query.updatedBefore) {
+      conditions.push(sql`o."updatedAt" >= ${new Date(query.updatedFrom)} AND o."updatedAt" < ${new Date(query.updatedBefore)}`);
+    }
     // Correlate events with the already scoped order. Multiple milestones never multiply the order count.
     const shipmentMatch = query.shipment ? sql`SELECT 1 FROM rental_carrier_shipment_events e
       WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id
@@ -1113,6 +1117,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         o.\"orderNo\" LIKE ${pattern}
         OR o.\"customerName\" LIKE ${pattern}
         OR o.\"payerSubjectCustomerId\" LIKE ${pattern}
+        OR EXISTS (SELECT 1 FROM rental_order_lines line WHERE line."orderId" = o.id AND line."itemGroupName" LIKE ${pattern})
         ${shipmentMatch ? sql`OR EXISTS (${shipmentMatch} AND e."trackingNumber" LIKE ${pattern} ${shipmentWindow})` : empty}
         OR (o.\"membershipSnapshot\" ->> 'corporateCustomerName') LIKE ${pattern}
       )`);

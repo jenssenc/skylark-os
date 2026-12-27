@@ -1298,6 +1298,11 @@ export class RentalCoreController {
    * 空间不由客户端传入，与其他路由一样从会话解析。
    */
   @Get("orders") async orders(@Req() req: AuthenticatedRequest, @Query() query: ListRentalOrdersQueryDto) {
+    const { updatedFrom, updatedBefore } = query;
+    if ((updatedFrom !== undefined || updatedBefore !== undefined)
+      && (!updatedFrom || !updatedBefore || !(Date.parse(updatedFrom) < Date.parse(updatedBefore)))) {
+      throw new BadRequestException("请选择有效的订单更新日期范围");
+    }
     const { shipmentUpdatedFrom: from, shipmentUpdatedBefore: before } = query;
     if (from !== undefined || before !== undefined) {
       if (!query.shipment || !from || !before || !(Date.parse(from) < Date.parse(before))) {
@@ -1860,7 +1865,18 @@ export class RentalCoreController {
     if (["unlock", "release", "reassign"].includes(body.action) && !hasPermissionCode(req.user, "rental-os:order:reassign")) throw new ForbiddenException("解锁、释放及改配需要独立的资源改配权限");
     const tenantId = req.user.tenantId;
     return this.idempotent.execute({ tenantId, action: "order.assignment", key: idempotencyKeyOf(req), fallbackKey: `assignment:${id}:${body.expectedRevision}`, orderId: id, request: { id, ...body },
-      run: (tx) => this.allocation.manage(tenantId, id, body, tx, req.user.displayName),
+      run: async (tx) => {
+        try { return await this.allocation.manage(tenantId, id, body, tx, req.user.displayName); }
+        catch (error) {
+          // 仅业务校验拒绝会退出本次事务。原键冲突、提交和回读异常仍交幂等执行器判定。
+          if (error instanceof ConflictException && body.submissionId) {
+            const detail = error.getResponse();
+            throw new ConflictException({ ...(typeof detail === "string" ? { message: detail } : detail),
+              statusCode: 409, rejectedSubmissionId: body.submissionId });
+          }
+          throw error;
+        }
+      },
       replay: async () => this.service.getOrder(tenantId, id) });
   }
   @Get("orders/:id/internal-notes") async listInternalOrderNotes(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
@@ -2367,14 +2383,25 @@ export class RentalCoreController {
       request: { orderId: id, newEndAt: body.newEndAt, services: body.services ?? [] },
       orderId: id,
       run: async (tx) => {
-        const { priced } = await this.priceExtension(tenantId, id, body, tx);
-        const result = await this.service.requestOrderExtension(
-          tenantId,
-          id,
-          priced,
-          { idempotencyKey: key, memo: body.memo, operator: req.user.displayName },
-          tx
-        );
+        let result;
+        try {
+          const { priced } = await this.priceExtension(tenantId, id, body, tx);
+          result = await this.service.requestOrderExtension(
+            tenantId,
+            id,
+            priced,
+            { idempotencyKey: key, memo: body.memo, operator: req.user.displayName },
+            tx
+          );
+        } catch (error) {
+          // 只标记锁内定价或受理拒绝。同键并发、提交和原收据回读异常仍由幂等执行器裁定。
+          if (error instanceof ConflictException) {
+            const detail = error.getResponse();
+            throw new ConflictException({ ...(typeof detail === "string" ? { message: detail } : detail),
+              statusCode: 409, rejectedExtensionKey: key });
+          }
+          throw error;
+        }
         await this.business.synchronizeExtensionCoupon(tenantId, result.extension, tx);
         // Core 已在同一事务核对资金/授信；只有真正生效才占用新增服务容量。
         if (result.extension.status === "effective") {

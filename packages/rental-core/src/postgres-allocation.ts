@@ -325,6 +325,11 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
     const state = order.assignment ?? { revision: 0, history: [] };
     if (state.revision !== input.expectedRevision)
       throw new ConflictException("分配结果已更新，请刷新后重试");
+    // 已生效的续租不一定推进分配版本。以锁内原单复核用户确认过的时段。
+    if (input.expectedPeriod && (
+      Date.parse(input.expectedPeriod.startAt) !== Date.parse(order.startAt) ||
+      Date.parse(input.expectedPeriod.endAt) !== Date.parse(order.effectiveEndAt ?? order.endAt)
+    )) throw new ConflictException("订单租期已变化，请重新核对资源");
     if (
       state.operationLock &&
       Date.parse(state.operationLock.expiresAt) > Date.now()
@@ -623,6 +628,7 @@ export class RentalAllocationService<TTransaction extends RentalAllocationTransa
           at,
           actor,
           action: input.action,
+          ...(input.submissionId ? { submissionId: input.submissionId, expectedRevision: state.revision } : {}),
           reason: input.reason?.trim(),
           before,
           after: structuredClone(order.allocations),

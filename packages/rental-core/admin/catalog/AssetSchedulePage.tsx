@@ -28,6 +28,26 @@ const kindLabels: Record<RentalAssetScheduleEntry["kind"], string> = { reservati
 const workOrderLabels: Record<RentalWorkOrderType, string> = { cleaning: "清洁工单", restock: "补货/缺件工单", calibration: "校准工单", repair: "维修工单" };
 const statusLabels: Record<string, string> = { available: "可用", reserved: "已预占", rented: "租赁中", inspection: "检查中", maintenance: "维护中", disabled: "停用" };
 
+type Overlap = RentalAssetScheduleRow["overlaps"][number];
+type ScheduleSelection = { snapshot: RentalAssetSchedule; asset: RentalAssetScheduleRow; entry?: RentalAssetScheduleEntry; period?: Overlap };
+
+// 冲突及同时预占数来自原库存投影。按半开区间定位已有条带，准备和周转也可能是唯一相交的部分。
+function intersectsReservation(entry: RentalAssetScheduleEntry, period: Overlap) {
+  return ["reservation", "rental", "preparation", "turnaround"].includes(entry.kind)
+    && (!entry.startAt || Date.parse(entry.startAt) < Date.parse(period.endAt))
+    && (!entry.endAt || Date.parse(entry.endAt) > Date.parse(period.startAt));
+}
+
+function compareReservations({ asset, snapshot }: ScheduleSelection, period: Overlap) {
+  const entries = asset.entries.filter(entry => intersectsReservation(entry, period));
+  const from = Math.max(Date.parse(snapshot.startAt), Math.min(Date.parse(period.startAt), ...entries.map(entry => Date.parse(entry.startAt ?? snapshot.startAt))));
+  const until = Math.min(Date.parse(snapshot.endAt), Math.max(Date.parse(period.endAt), ...entries.map(entry => Date.parse(entry.endAt ?? snapshot.endAt))));
+  const start = new Date(from).toISOString(), end = new Date(until).toISOString();
+  const bars = scheduleLanes(entries, start, end);
+  return { start, end, bars, left: (Date.parse(period.startAt) - from) / (until - from) * 100,
+    width: (Date.parse(period.endAt) - Date.parse(period.startAt)) / (until - from) * 100 };
+}
+
 export function AssetSchedulePage(context: RentalCatalogPageContext) {
   const [searchParams, setSearchParams] = useSearchParams();
   const assetId = searchParams.get("assetId") ?? undefined;
@@ -76,8 +96,14 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
       setTimeZone(data.timeZone); setDate(current => current ?? businessDateKey(data.observedAt, data.timeZone));
     }
   }, [data, date, timeZone]);
-  const [selection, setSelection] = useState<{ snapshot: RentalAssetSchedule; entry?: RentalAssetScheduleEntry; asset?: RentalAssetScheduleRow }>();
+  const [selection, setSelection] = useState<ScheduleSelection>();
   const selected = selection?.snapshot === data ? selection : undefined;
+  const overlapRows = data?.rows.filter(row => row.overlaps.length > 0) ?? [];
+  const compare = (asset: RentalAssetScheduleRow, period = asset.overlaps[0]) => {
+    if (data && isCurrentSnapshot(data)) setSelection({ snapshot: data, asset, period });
+  };
+  const comparison = selected?.period && compareReservations(selected, selected.period);
+  const details = selected?.entry ? [selected.entry] : comparison?.bars.map(bar => bar.entry) ?? selected?.asset.entries ?? [];
   const [preparation, setPreparation] = useState<{ snapshot: RentalAssetSchedule; entry: RentalAssetScheduleEntry; asset?: RentalAssetScheduleRow; newEndAt?: string }>();
   useEffect(() => {
     if (query.isFetching || preparation && preparation.snapshot !== data) setPreparation(undefined);
@@ -204,7 +230,6 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
       </div>
       <QueryState loading={query.isLoading || !query.error && (!date || !timeZone)} error={query.error} onRetry={refresh} transitionKey={JSON.stringify(params)}>
         {data && (() => {
-          const overlapRows = data.rows.filter(row => row.overlaps.length > 0);
           const rangeStart = Date.parse(range.startAt);
           const rangeEnd = Date.parse(range.endAt);
           const position = (instant: string) => `${(Date.parse(instant) - rangeStart) / (rangeEnd - rangeStart) * 100}%`;
@@ -222,7 +247,7 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
               <span className={styles.legendItem}><i className={styles.legendDot} data-kind="buffer" aria-hidden />{t("缓冲")}</span>
               <span className={styles.legendItem}><i className={styles.legendDot} data-kind="hold" aria-hidden />{t("停用/管控")}</span>
               <span className={styles.legendItem}><i className={styles.legendDot} data-kind="conflict" aria-hidden />{t("有冲突")}</span>
-              {overlapRows.length > 0 && <Button type="link" size="small" onClick={() => setSelection({ snapshot: data, asset: overlapRows[0] })}>{t("查看冲突")} {overlapRows.length}</Button>}
+              {overlapRows.length > 0 && <Button type="link" size="small" onClick={() => compare(overlapRows[0])}>{t("查看冲突")} {overlapRows.length}</Button>}
             </div>
           </div>}
           <ContentTransition value={view}>
@@ -248,7 +273,8 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
                       {bars.length ? bars.map(({ entry, lane, left, width }) => <span key={`${data.observedAt}:${entry.id}`}><button type="button" className={styles.bar}
                         data-kind={entry.kind} data-open={!entry.endAt} style={{ left: `${left}%`, width: `${width}%`, top: `${lane * 40 + 8}px` }}
                         aria-label={`${asset.assetNo} · ${label(entry)} · ${format(entry.startAt)} — ${format(entry.endAt)}`}
-                        title={`${label(entry)} · ${format(entry.startAt)} — ${format(entry.endAt)}`} onClick={() => setSelection({ snapshot: data, asset, entry })}>
+                        title={`${label(entry)} · ${format(entry.startAt)} — ${format(entry.endAt)}`} onClick={() => setSelection({ snapshot: data, asset, entry,
+                          period: asset.overlaps.find(period => intersectsReservation(entry, period)) })}>
                         {label(entry)}{!entry.endAt ? ` · ${t("结束未定")}` : ""}
                       </button>{canPrepare(entry) && entry.endAt === entry.order?.effectiveEndAt
                         && Date.parse(entry.endAt) > Date.parse(data.startAt) && Date.parse(entry.endAt) < Date.parse(data.endAt) && <ScheduleExtensionHandle
@@ -277,7 +303,7 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
                 <span>{t("重叠区间包含准备及周转缓冲，请进入原订单处理；本提示不会自动改配库存。")}</span>
               </div>
             </div>
-            <Button type="primary" onClick={() => setSelection({ snapshot: data, asset: overlapRows[0] })}>{t("查看冲突详情")}</Button>
+            <Button type="primary" onClick={() => compare(overlapRows[0])}>{t("查看冲突详情")}</Button>
           </div>}
           <Pagination current={data.page} pageSize={data.pageSize} total={data.total} showSizeChanger={false} onChange={value => { setSelection(undefined); setPage(value); }} />
           <ListSection title={t("区间容量")}><p className={styles.help}>{t("容量覆盖当前地点与型号的完整可见库存，不随资产编号、状态或分页缩小。")}</p><Table rowKey={row => `${row.locationId}:${row.itemGroupId}`} dataSource={data.capacity} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
@@ -299,7 +325,8 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
         })()}
       </QueryState>
     </div>}
-    <Drawer open={Boolean(selected)} title={selected?.asset?.assetNo ?? t("排班详情")} onClose={() => setSelection(undefined)} destroyOnHidden
+    <Drawer open={Boolean(selected)} title={selected?.period ? t("排班冲突 · {asset}", { asset: selected.asset.assetNo }) : selected?.asset.assetNo ?? t("排班详情")}
+      size={selected?.asset.overlaps.length && !narrow ? 640 : undefined} onClose={() => setSelection(undefined)} destroyOnHidden
       placement={narrow ? "bottom" : "right"} style={narrow ? { height: "min(75dvh, 640px)", maxHeight: "100dvh" } : undefined}>
       {selected && <div className={styles.workspace}>
         {selected.asset && <RecordFacts items={[{ key: "model", label: t("型号"), value: selected.asset.itemGroupName }, { key: "location", label: t("地点"), value: selected.asset.locationName },
@@ -307,14 +334,39 @@ function AssetScheduleBody({ api, scopeKey, currentScopeKey, assetId, clearAsset
         {selected.asset && selected.asset.overlaps.length > 0 && <ListSection title={t("预占重叠")}>
           <Alert type="warning" showIcon title={t("同一资产存在同时生效的预占")}
             description={t("重叠区间包含原准备及周转缓冲，限当前查询时段。请进入原订单处理；本提示不会改配或释放库存。")}/>
-          <Table rowKey="startAt" dataSource={selected.asset.overlaps} pagination={{ pageSize: 5 }} columns={[
+          {overlapRows.length > 1 && <Select aria-label={t("本页有冲突的资产")} value={selected.asset.id}
+            options={overlapRows.map(asset => ({ value: asset.id, label: `${asset.assetNo} · ${overlapLabel(asset)}` }))}
+            onChange={id => { const asset = overlapRows.find(row => row.id === id); if (asset) compare(asset); }} />}
+          {comparison && selected.period ? <div className={styles.workspace}>
+            <Select aria-label={t("冲突时段")} value={selected.period.startAt}
+              options={selected.asset.overlaps.map(period => ({ value: period.startAt,
+                label: `${format(period.startAt)} — ${format(period.endAt)} · ${t("同时预占数")} ${period.reservationCount}` }))}
+              onChange={start => compare(selected.asset, selected.asset.overlaps.find(period => period.startAt === start))} />
+            <div className={styles.comparison}>
+              <div className={styles.bounds}><span>{format(comparison.start)}</span><span>{format(comparison.end)}</span></div>
+              <div className={styles.track} style={{ height: Math.max(1, ...comparison.bars.map(bar => bar.lane + 1)) * 40 }}>
+                {comparison.bars.map(({ entry, lane, left, width }) => <button type="button" key={entry.id} className={styles.bar}
+                  data-kind={entry.kind} aria-pressed={selected.entry === entry} title={`${label(entry)} · ${format(entry.startAt)} — ${format(entry.endAt)}`}
+                  style={{ left: `${left}%`, width: `${width}%`, top: lane * 40 + 4 }}
+                  onClick={() => setSelection({ ...selected, entry: selected.entry === entry ? undefined : entry })}>
+                  {label(entry)} · {format(entry.startAt)} — {format(entry.endAt)}
+                </button>)}
+                <span className={styles.overlap} aria-hidden style={{ left: `${comparison.left}%`, width: `${comparison.width}%` }} />
+              </div>
+            </div>
+            {selected.entry && <Button onClick={() => compare(selected.asset, selected.period)}>{t("查看此时段全部冲突安排")}</Button>}
+          </div> : <Table rowKey="startAt" dataSource={selected.asset.overlaps} pagination={{ pageSize: 5 }} scroll={{ x: "max-content" }} columns={[
             { title: t("开始"), dataIndex: "startAt", render: (value: string) => format(value) },
             { title: t("结束"), dataIndex: "endAt", render: (value: string) => format(value) },
-            { title: t("同时预占数"), dataIndex: "reservationCount" }
-          ]}/>
-          {selected.entry && <Button onClick={() => setSelection({ snapshot: selected.snapshot, asset: selected.asset })}>{t("查看该资产全部排班记录")}</Button>}
+            { title: t("同时预占数"), dataIndex: "reservationCount" },
+            { title: t("操作"), render: (_, period) => <Button onClick={() => compare(selected.asset, period)}>{t("对照冲突")}</Button> }
+          ]}/>}
+          <div className={styles.controls}>
+            {(selected.entry || comparison) && <Button onClick={() => setSelection({ snapshot: selected.snapshot, asset: selected.asset })}>{t("查看该资产全部排班记录")}</Button>}
+            {view === "gantt" && <Button type="link" onClick={() => { setSelection(undefined); setView("list"); }}>{t("改用排班清单")}</Button>}
+          </div>
         </ListSection>}
-        {(selected.entry ? [selected.entry] : selected.asset?.entries ?? []).map(entry => <div key={entry.id} className={styles.detail}>
+        {details.map(entry => <div key={entry.id} className={styles.detail}>
           <strong>{label(entry)}</strong>
           <RecordFacts items={[{ key: "start", label: t("开始"), value: format(entry.startAt) }, { key: "end", label: t("结束"), value: format(entry.endAt) },
             ...(entry.order ? [{ key: "orderStatus", label: t("订单状态"), value: t(orderStatusLabels[entry.order.status]) }] : []),
