@@ -171,7 +171,8 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       : shown.error === 'changed' ? label('原轮次或附件依据已变化，请重新读取本轮附件。', 'The turn or file reference changed. Read the files from this turn again.')
         : label('本轮附件暂不可读取，请重新核对。', 'These files are unavailable. Read them again to verify access.')} />}
     {shown.material && (shown.material.observation.files.length ? <>
-      <p className="operator-caption">{label('文件内容读取情况尚未核实。', 'Whether the file content was read is unverified.')}</p>
+      <p className="operator-caption">{label('此处仅列出本轮关联的文件。尚未核实提取范围和模型读取情况。',
+        'These files are linked to this turn. Extraction coverage and model access to their contents are unverified.')}</p>
       <ul>{shown.material.observation.files.map(file => {
         const download = shown.download?.file === file ? shown.download : null;
         const feedback = shown.downloadFeedback?.file === file ? shown.downloadFeedback.status : null;

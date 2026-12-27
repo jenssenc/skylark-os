@@ -28,7 +28,7 @@ import { isTransientRefreshError } from '@rental-os/platform-admin/runtime';
 import { useConversationModels } from './conversation-models';
 import { RENTAL_STANDARD_AI_SCENES, type RentalStandardAiPresetId } from '@rental-os/rental-core/ai';
 import { useNativeTaskObservation } from './task-observation';
-import { conversationReadAccessDenied } from '../ai-native/conversation-read-errors';
+import { conversationReadAccessDenied, conversationReceiptUnavailable } from '../ai-native/conversation-read-errors';
 import { addDraftAttachments, canUploadDraftAttachment, draftAttachmentNeedsReconciliation, operateDraftAttachment, readDraftAttachments, writeDraftAttachments,
   type DraftAttachment, type DraftAttachmentAction, type DraftAttachments } from '../ai-native/conversation-draft-attachments';
 import { emptyTaskGuiControlView, TaskGuiControlSession } from '../ai-native/task-gui-control-session';
@@ -517,18 +517,25 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     });
   }
   const ownsDraftFileLocation = () => refs.current.draftFileLocation === draftFileLocation && current();
-  const canEditDraftFiles = () => {
+  // 上传入口可能在草稿恢复时暂不可用。仍可移除本地选择和已结上传，不能丢弃失联原键。
+  const canManageLocalFiles = () => {
     const binding = workbenchRef.current;
-    return Boolean(aiConversationDraftFilesApi && binding?.contextDraft && binding.beginDraftHandoff && scene && enabled
+    return Boolean(binding?.contextDraft && binding.beginDraftHandoff && scene && enabled
       && ownsDraftFileLocation() && !binding.admissionKey && !binding.taskId && !request.current);
   };
+  const canEditDraftFiles = () => Boolean(aiConversationDraftFilesApi && canManageLocalFiles());
   const canPrepareDraftFiles = () => {
+    if (!canEditDraftFiles() || !scene) return false;
     const frame = native.frame(activeId), conversationId = workbenchRef.current?.conversationId;
     const scope = readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.scope;
-    if (scope && (scope.conversationId !== frame?.conversationId || scope.expectedRevision !== frame.observation?.revision)) return false;
-    return canEditDraftFiles() && !(!conversationId && scene && pendingSubmissions(scene).length)
-      && (frame ? frame.readyForNext === true && !frame.taskRead && !frame.requestedAdmissionKey
-      && (!conversationId || frame.conversationId === conversationId) : !conversationId);
+    // 返回新目标时，上一会话的组件可能尚未切走。不能让它替新草稿准备上传。
+    if (!conversationId) {
+      try { return !scope && !frame && !native.hasOriginal(activeId) && !pendingSubmissions(scene).length; }
+      catch { return false; }
+    }
+    return frame?.conversationId === conversationId && frame.readyForNext === true && !frame.taskRead && !frame.requestedAdmissionKey
+      && frame.observation?.status === 'active' && frame.observation.currentTurn === null
+      && (!scope || scope.conversationId === conversationId && scope.expectedRevision === frame.observation.revision);
   };
   const canCheckDraftFile = (item: DraftAttachment) => {
     const binding = workbenchRef.current, draft = readDraftAttachments(binding?.contextDraft?.read(), scene);
@@ -570,7 +577,7 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     if (!canPrepareDraftFiles()) throw Error('AI_SCOPE_CHANGED');
     updateDraftFiles(draft => ({ ...draft, items: addDraftAttachments(draft.items, files, id) }));
   };
-  const canRemoveDraftFile = (item: DraftAttachment) => canEditDraftFiles() && !draftAttachmentNeedsReconciliation(item)
+  const canRemoveDraftFile = (item: DraftAttachment) => canManageLocalFiles() && !draftAttachmentNeedsReconciliation(item)
     && Boolean(readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.items.includes(item));
   const removeDraftFile = (item: DraftAttachment) => {
     if (!canRemoveDraftFile(item)) return;
@@ -613,9 +620,9 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       if (!selected() || !canOpenDraftFileDownload(item, receipt)) throw Error('AI_SCOPE_CHANGED');
       return receipt;
     } catch (error) {
-      if (selected() && conversationReadAccessDenied(error, false)) {
+      if (selected() && conversationReceiptUnavailable(error)) {
         updateDraftFiles(draft => ({ ...draft, items: draft.items.map(file => file === item
-          ? { ...file, observed: undefined, reference: undefined } : file) }));
+          ? { ...file, observed: undefined, reference: undefined, withheld: true } : file) }));
       }
       throw Error(taskReadLabel('无法获取当前附件的下载链接。', 'A download link could not be retrieved for this attachment.'));
     } finally { finish(); }
@@ -656,8 +663,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       if (selected()) setNotice('');
     } catch (error) {
       if (selected() && conversationReadAccessDenied(error, false)) {
-        updateDraftFiles(draft => ({ ...draft, items: draft.items.map(file => file.uploadKey === uploadKey
-          ? { ...file, observed: undefined, reference: undefined } : file) }));
+        updateDraftFiles(draft => ({ ...draft, items: draft.items.map(file => file.uploadKey === uploadKey && file.attempt
+          ? { ...file, observed: undefined, reference: undefined, withheld: true } : file) }));
         setNotice(taskReadLabel('当前无法读取此草稿附件。权限恢复后可核对原上传。', 'This draft file cannot be read. Check the original upload after access returns.'));
       }
       throw Error(taskReadLabel('附件状态尚未确认。请核对原上传。', 'The file status is unverified. Check its original upload.'));
@@ -925,7 +932,11 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     if (request.current) return blocked('request', '请等待当前原请求完成，输入仍保留。', 'Wait for the current original request. Your input is retained.');
     if (!workbenchRef.current?.conversationId && scene && pendingSubmissions(scene).length)
       return blocked('submission', '请先核对上次提交，输入和草稿条件仍保留。', 'Check the previous submission first. Your input and draft conditions are retained.');
-    if (readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.items.length)
+    const files = readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.items;
+    if (files?.some(draftAttachmentNeedsReconciliation)) return blocked('files',
+      '上传结果仍待核对。请先核对原上传，再移除附件并发送文字。',
+      'Check the original upload before removing the files and sending text.');
+    if (files?.length)
       return blocked('files', '当前会话尚未开放随消息提交附件。发送文字前请从草稿移除文件。',
         'This conversation cannot submit attachments with a message yet. Remove the files before sending the text.');
     if (models.required && !models.canSend()) return blocked('model', '请刷新模型列表并选择当前获准的模型或组织策略。消息仍保留在输入框。',
@@ -1204,7 +1215,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       && active.native.turn.admissionKey === stoppedReply.admission.admissionKey,
     readingOriginal, originalLocationUnavailable: unavailableLocation?.routeKey === location.key && unavailableLocation.location === selectedLocation,
     pendingSubmissionCount: workbench && !workbench.conversationId && scene ? pendingSubmissions(scene).length : 0, recoverPendingSubmission,
-    draftFilesEnabled: Boolean(aiConversationDraftFilesApi && sharedDraft),
+    draftFilesEnabled: Boolean(sharedDraft && (aiConversationDraftFilesApi || draftFiles?.items.length)),
+    draftFilesAvailable: Boolean(aiConversationDraftFilesApi),
     draftFileLocation, draftFiles, draftFileWork: draftFileWork?.uploadKey, draftFileAction: draftFileWork?.action,
     canEditDraftFiles, canPrepareDraftFiles, canCheckDraftFile, canRemoveDraftFile, addDraftFiles, removeDraftFile, actOnDraftFile,
     canDownloadDraftFile, canOpenDraftFileDownload, readDraftFileDownload, orderSearchDraft, draftClearReason, clearGoalDraft,

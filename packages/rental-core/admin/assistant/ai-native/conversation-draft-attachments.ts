@@ -13,7 +13,7 @@ export type DraftAttachmentAction = 'upload' | 'check' | 'recover';
 type Observation = AiConversationFileReceipt['status'];
 export type DraftAttachment = { uploadKey: string; fileName: string; mimeType: string; sizeBytes: number; file?: File;
   attempt?: 'begin' | 'put' | 'complete'; observed?: Observation; sessionId?: string; fileAssetId?: string;
-  checksum?: string; reference?: AiTaskAttachmentReferenceDraft };
+  checksum?: string; reference?: AiTaskAttachmentReferenceDraft; withheld?: true };
 export type DraftAttachments = { scope?: AiConversationFileDraft; items: readonly DraftAttachment[] };
 
 export function readDraftAttachments(value: DraftFields, scene: string | undefined): DraftAttachments | undefined {
@@ -27,12 +27,17 @@ export function writeDraftAttachments(value: DraftFields, scene: string, draft: 
   return Object.keys(rest).length ? { scene, ...rest } : undefined;
 }
 
+// Match the original storage input checks before allocating an upload key.
+// A rejected local selection has no server receipt to reconcile.
+const scriptableTypes = new Set(['text/html', 'application/xhtml+xml', 'image/svg+xml', 'text/javascript', 'application/javascript']);
 export function addDraftAttachments(existing: readonly DraftAttachment[], files: readonly File[], key: () => string) {
   if (existing.length + files.length > AI_TASK_ATTACHMENT_LIMIT) throw Error('AI_DRAFT_FILE_LIMIT');
   return [...existing, ...files.map(file => {
     const fileName = file.name.trim();
     if (!fileName || fileName.length > 180 || /[\\/\u0000-\u001f\u007f]/u.test(fileName) || !file.type || file.type.length > 127
-      || file.size < 1 || file.size > draftAttachmentMaxBytes) throw Error('AI_DRAFT_FILE_INVALID');
+      || !Number.isSafeInteger(file.size) || file.size < 1 || file.size > draftAttachmentMaxBytes) throw Error('AI_DRAFT_FILE_INVALID');
+    if (!/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u.test(file.type) || scriptableTypes.has(file.type))
+      throw Error('AI_DRAFT_FILE_TYPE');
     return { uploadKey: key(), fileName, mimeType: file.type, sizeBytes: file.size, file };
   })];
 }
@@ -59,7 +64,7 @@ export async function operateDraftAttachment({ api, action, scope, item, signal,
       || receipt.status === 'completed' && item.checksum && receipt.reference.contentHash !== item.checksum
       || item.sessionId && item.sessionId !== receipt.sessionId || item.fileAssetId && item.fileAssetId !== receipt.fileAssetId)
       throw Error('AI_REVISION_CONFLICT');
-    advance({ ...item, sessionId: receipt.sessionId, fileAssetId: receipt.fileAssetId, observed: receipt.status,
+    advance({ ...item, sessionId: receipt.sessionId, fileAssetId: receipt.fileAssetId, observed: receipt.status, withheld: undefined,
       file: receipt.status === 'pending_upload' || receipt.status === 'upload_unavailable' ? item.file : undefined,
       reference: receipt.status === 'completed' ? receipt.reference : undefined });
   };
@@ -67,7 +72,7 @@ export async function operateDraftAttachment({ api, action, scope, item, signal,
 
   if (action === 'check') {
     if (!item.attempt) throw Error('AI_INVALID_INPUT');
-    advance({ ...item, observed: undefined, reference: undefined });
+    advance({ ...item, observed: undefined, reference: undefined, withheld: true });
     observe(await read());
     return;
   }
