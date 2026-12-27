@@ -30,8 +30,9 @@ type Page = BusinessAgentPageScope;
 type Selection = { key: object; locator: string; coreId?: string; resourceType?: string; label: string; kind: CoreAgentReferenceProps["kind"]; skills?: readonly string[];
   facts: readonly { label: string; value: string }[]; current(): boolean };
 type Captured = Selection & { at: number };
+type QuestionDraft = { owner: object; text: string; source: object; recipient: AgentCapabilityPreset | null };
 type Bridge = { coreId?: string; controls: Map<HTMLButtonElement, Selection>;
-  choose(values: Selection[], ask: boolean): void; canAdd(values: Selection[]): boolean; retire(key: object): void };
+  choose(values: Selection[], ask: boolean): void; canAdd(values: Selection[]): boolean; recheck(key: object): void; retire(key: object): void };
 const Panel = createContext<Bridge | null>(null), PageScope = BusinessAgentPageContext;
 export function BusinessAgentProvider({ value, children }: { value: Bridge | null; children: ReactNode }) {
   return <Panel.Provider value={value}>{children}
@@ -77,14 +78,22 @@ function ReferenceButton({ kind, label, id, revision, facts = [], skills, resour
       try { return platform || latest.current.page?.current() === true; } catch { return false; }
     },
     skills: valid ? allowed?.slice() : undefined, facts: valid ? facts.map(f => ({ label: f.label, value: f.value })) : [] };
-  useLayoutEffect(() => { latest.current = valid ? { key, page } : null; });
+  useLayoutEffect(() => {
+    latest.current = valid ? { key, page } : null;
+    // A row can lose access or become busy without changing its revision
+    // or rerendering the shell that owns the reference tray.
+    if (valid) bridge?.recheck(key);
+  });
   useLayoutEffect(() => {
     const el = button.current;
     if (!valid || !bridge || !el) return;
     bridge.controls.set(el, value);
     return () => { bridge.controls.delete(el); };
   }, [bridge, key, valid]);
-  useLayoutEffect(() => () => { latest.current = null; bridge?.retire(key); }, [key, bridge]);
+  useLayoutEffect(() => () => {
+    if (latest.current?.key === key) latest.current = null;
+    bridge?.retire(key);
+  }, [key, bridge]);
   if (!bridge || !valid) return null;
   const title = en ? "Ask Agent" : "问 Agent";
   return <Tooltip title={title + " · " + label}><Button ref={button} type="text" size="small" htmlType="button"
@@ -98,7 +107,9 @@ export function useBusinessAgent(enabled: boolean, coreId: string | undefined, o
   const location = useLocation();
   const owner = useMemo(() => ({}), [enabled, identity, coreId, location.key, location.pathname, location.search, location.hash]);
   const [picked, pick] = useState<{owner: object; value: Selection & { visit: object }}>();
-  const active = useRef<{ key: object } | undefined>(undefined);
+  // Page-only questions also have a visit. Removing the last reference must
+  // not silently restore the skill or callbacks from before it was chosen.
+  const active = useRef<{ key?: object }>({});
   const liveOwner = useRef<object | undefined>(owner);
   const currentPage = () => liveOwner.current === owner && !document.hidden
     && location.key === (window.history.state?.key ?? "default") && location.pathname === window.location.pathname
@@ -112,7 +123,9 @@ export function useBusinessAgent(enabled: boolean, coreId: string | undefined, o
   const store = (values: Captured[]) => { kept.current = values; setItems(values); };
   // Keep the recipient with the draft, even when the panel unmounts. A null
   // recipient means that typing began without a single unambiguous choice.
-  const [draft, write] = useState<{owner: object; text: string; source?: object; recipient: AgentCapabilityPreset | null}>();
+  const [draft, setDraft] = useState<QuestionDraft>();
+  const latestDraft = useRef(draft);
+  const write = (next?: QuestionDraft) => { latestDraft.current = next; setDraft(next); };
   const bridge = useMemo<Bridge | null>(() => {
     if (!enabled) return null;
     const canAdd = (values: Selection[]) => new Set([...kept.current.filter(v => v.current()), ...values].map(v => v.locator)).size <= 10;
@@ -129,40 +142,49 @@ export function useBusinessAgent(enabled: boolean, coreId: string | undefined, o
       setLimit(false);
       // Two controls can refer to different revisions of the same record.
       // Replacing a tray item also retires the old selection and its inline chat.
-      if (active.current && !kept.current.some(item => item.key === active.current?.key)) {
-        active.current = undefined;
+      if (active.current.key && !kept.current.some(item => item.key === active.current.key)) {
+        active.current = {};
         pick(undefined);
       }
       if (ask && !editing.current) {
         // Batch selection is for inspection only. Never send one arbitrary member of a batch.
         const value = values.length === 1 ? values[0] : undefined;
-        const visit = value && (active.current?.key === value.key ? active.current : { key: value.key });
+        const visit = value && active.current.key === value.key ? active.current : { key: value?.key };
         active.current = visit;
-        pick(value && visit && { owner, value: { ...value, visit, current: () => active.current === visit && value.current() } });
+        pick(value && { owner, value: { ...value, visit, current: () => active.current === visit && value.current() } });
         requestFocus(n => n + 1);
       }
       open(true);
     },
+    recheck(key) {
+      const item = kept.current.find(value => value.key === key);
+      if (item && !item.current()) this.retire(key);
+    },
     retire(key) {
       if (kept.current.some(v => v.key === key)) { store(kept.current.filter(v => v.key !== key)); setLimit(false); }
-      if (active.current?.key !== key) return;
-      active.current = undefined;
+      if (active.current.key !== key) return;
+      active.current = {};
       pick(undefined);
     } };
   }, [owner, coreId, enabled, open]);
   useLayoutEffect(() => {
     liveOwner.current = owner;
-    active.current = undefined;
+    active.current = {};
     pick(undefined); write(undefined); store([]); setLimit(false); requestFocus(0);
     if (enabled) open(false);
-    return () => { liveOwner.current = undefined; active.current = undefined; };
+    return () => { liveOwner.current = undefined; active.current = {}; };
   }, [owner, open]);
+  useLayoutEffect(() => {
+    for (const item of kept.current) if (!item.current()) bridge?.retire(item.key);
+  });
   const selection = picked?.owner === owner && picked.value.current() ? picked.value : undefined;
+  const visit = selection?.visit ?? active.current;
   const local = draft?.owner === owner ? draft : undefined;
   // Returning to the same record after a replacement is a new selection.
   // Keep the typed question, but require confirmation before reusing it.
-  const changed = !!local?.text && local.source !== selection?.visit;
-  const current = () => currentPage() && !editing.current && (selection ? selection.current() : !active.current);
+  const changed = !!local?.text && local.source !== visit;
+  const current = () => currentPage() && !editing.current && active.current === visit && latestDraft.current === local
+    && (selection ? selection.current() : !active.current.key && !kept.current.length);
   useLayoutEffect(() => {
     if (!local?.text) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
@@ -171,21 +193,18 @@ export function useBusinessAgent(enabled: boolean, coreId: string | undefined, o
   }, [!!local?.text]);
   return { bridge, selection, items: liveOwner.current === owner ? items.filter(v => v.current()) : [], focus, limit, current,
     remove: (key: object) => bridge?.retire(key), text: local?.text ?? "", changed,
-    recipient: local?.source === selection?.visit ? local?.recipient : changed ? null : undefined,
+    recipient: local?.source === visit ? local.recipient : changed ? null : undefined,
     chooseRecipient: (skill: AgentCapabilityPreset) => {
-      if (!changed && current()) write({ owner, source: selection?.visit, text: local?.text ?? "", recipient: skill });
+      if (!changed && current()) write({ owner, source: visit, text: local?.text ?? "", recipient: skill });
     },
     setText: (text: string, skill?: AgentCapabilityPreset) => {
-      if (!currentPage() || selection && !selection.current()) return;
-      write(previous => {
-        if (!text) return undefined;
-        if (previous?.owner === owner && previous.text) return { ...previous, text };
-        return { owner, text, source: selection?.visit, recipient: skill ?? null };
-      });
+      if (!current()) return;
+      write(!text ? undefined : local?.text ? { ...local, text }
+        : { owner, text, source: visit, recipient: skill ?? null });
     },
     confirmReference: () => {
       if (changed && local && current())
-        write({ ...local, source: selection?.visit, recipient: null });
+        write({ ...local, source: visit, recipient: null });
     } };
 }
 
@@ -240,8 +259,10 @@ export function BusinessAgentPanel({ context, pageTitle, roles, transfer, close,
   const [warning, warn] = useState("");
   const [, recheckSource] = useState(0);
   const [showFacts, setFacts] = useState(false);
-  const [answer, setAnswer] = useState<{key: object; question: string; index: number}>();
-  useLayoutEffect(() => { setFacts(false); setAnswer(undefined); warn(""); }, [selection?.key]);
+  const [answer, setAnswer] = useState<{visit: object; question: string; index: number}>();
+  const [leaving, setLeaving] = useState(false);
+  useLayoutEffect(() => { setFacts(false); setAnswer(undefined); warn(""); }, [selection?.visit]);
+  useLayoutEffect(() => { setLeaving(false); }, [selection?.visit, text]);
   const matchesPage = (skill: AgentCapabilityPreset) => skill.coreId === bridge?.coreId
     && !!pageId && (selection?.skills === undefined || selection.skills.includes(skill.id))
     && (selection && registry
@@ -270,7 +291,7 @@ export function BusinessAgentPanel({ context, pageTitle, roles, transfer, close,
     warn(""); setText(value, selected?.skill);
   };
   const facts = selection?.facts ?? [];
-  const reply = answer && answer.key === selection?.key ? facts[answer.index] : undefined;
+  const reply = answer && answer.visit === selection?.visit ? facts[answer.index] : undefined;
   const answerNode = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (reply) answerNode.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -280,10 +301,10 @@ export function BusinessAgentPanel({ context, pageTitle, roles, transfer, close,
     fact.label + "是多少", "当前" + fact.label, "当前" + fact.label + "是什么", "check " + fact.label,
     "what is the " + fact.label].some(phrase => normalizeField(phrase) === normalizeField(text)));
   const field = matches.length === 1 && text.trim() ? facts.indexOf(matches[0]) : -1;
-  const check = (index: number, prompt: string) => {
+  const check = (index: number, prompt?: string) => {
     if (selection && context.current() && facts[index]) {
-      setAnswer({ key: selection.key, question: prompt, index });
-      if (prompt === text && !context.changed) change("");
+      setAnswer({ visit: selection.visit, question: prompt ?? text, index });
+      if (prompt === undefined && !context.changed) change("");
     }
   };
   return <section ref={panel} className="business-agent" aria-label={t("业务助手", "Business assistant")}>
@@ -336,7 +357,14 @@ export function BusinessAgentPanel({ context, pageTitle, roles, transfer, close,
         : t("当前页面没有可用的对话技能。仅核对页面已显示的资料。", "No chat skill is available for this page. Only visible facts can be checked.")}</p>
         {availability === "failed" && <ActionButton variant="secondary" label={t("重新核对", "Retry")}
           onAction={() => directory.retryFailed(bridge?.coreId)} />}
-        <Button type="text" onClick={() => navigate("/agent?view=new")}>{t("查看全部助手", "All assistants")}</Button></>}
+        {leaving && text && <p role="status">{t("离开会清空本页问题。可先复制问题或留在本页核对。",
+          "Leaving clears this question. Copy it first or stay to check this page.")}</p>}
+        <Button type="text" onClick={() => {
+          if (!context.current()) return;
+          if (text && !leaving) setLeaving(true);
+          else navigate("/agent?view=new");
+        }}>{leaving && text ? t("放弃问题并离开", "Discard and leave") : t("查看全部助手", "All assistants")}</Button>
+        {leaving && text && <Button type="text" onClick={() => setLeaving(false)}>{t("留在本页", "Stay on page")}</Button>}</>}
     </div>
     {!pending && (!!unique.length || !!facts.length || !!text) && <footer>
       {!!unique.length && <Select<string> aria-label={t("接收问题的助手与技能", "Assistant and skill")}
@@ -350,14 +378,17 @@ export function BusinessAgentPanel({ context, pageTitle, roles, transfer, close,
       <Input.TextArea aria-label={t("向助手提问", "Ask a question")} rows={2} maxLength={3800} value={text}
         placeholder={facts.length ? t("例如，查看", "Try: Check ") + facts[0].label : t("输入你想核对的问题…", "What would you like to check?")}
         onChange={event => change(event.target.value)} />
-      {context.changed ? <div role="status"><p>{t("引用已变化。请确认问题适用于当前对象。", "The reference changed. Check the question before continuing.")}</p>
-        <Button size="small" onClick={() => { warn(""); context.confirmReference(); }}>{t("使用当前引用", "Use this reference")}</Button></div>
+      {context.changed ? <div role="status"><p>{selection
+        ? t("引用已变化。请确认问题适用于当前对象。", "The reference changed. Check the question before continuing.")
+        : t("已移除原引用。请重新选择，或确认只询问当前页面。", "The reference was removed. Choose another or ask about this page only.")}</p>
+        <Button size="small" onClick={() => { warn(""); context.confirmReference(); }}>{selection
+          ? t("使用当前引用", "Use this reference") : t("仅询问本页", "Ask about this page only")}</Button></div>
         : matches.length > 1 ? <p role="status">{t("匹配多个字段，请点上方的快捷核对。", "Several fields match. Choose a quick check above.")}</p>
         : field >= 0 ? <p>{t("从当前页面核对，不调用模型。", "Check this page without using a model.")}</p>
         : <p>{unique.length ? t("仅带入名称和问题，表单字段与附件不会自动发送。", "Only the label and question are carried over. No form fields or files are sent.")
           : t("输入上方字段名即可核对。其他问题需要接入相应技能。", "Enter a field name above. Other questions require an authorized skill.")}</p>}
       {warning && <p role="status">{warning}</p>}
-      {field >= 0 ? <Button type="primary" disabled={context.changed} onClick={() => check(field, text)}>{t("本页核对", "Check here")}</Button>
+      {field >= 0 ? <Button type="primary" disabled={context.changed} onClick={() => check(field)}>{t("本页核对", "Check here")}</Button>
         : unique.length > 0 && <Button type="primary" disabled={context.changed || matches.length > 1 || !selected || !question} onClick={() => {
         if (context.changed || matches.length > 1 || !selected || !question || !context.current() || !usable(selected.skill)) return;
         if (!transfer(selected.skill, question, target)) warn(t("该技能已有草稿或当前范围已变更。问题已保留，请先核对。", "A draft exists or access changed. Your question is still here."));
