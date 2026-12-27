@@ -17,6 +17,7 @@ import { useLocation } from "../host";
 import { OPERATOR_CAPABILITIES, type OperatorArtifact, type OperatorCapability } from './capabilities';
 import type { CoreAiConversationPreset } from '@rental-os/core-contracts/ai';
 import { NativeOperatorSession, canShowNativeLiveText, nativeResultText as renderNativeResult, nativeResultModel as renderNativeModel, nativeAgentRun,
+  ConversationAdmissionModelRejectedError, NativeModelPreflightError,
   OriginalConversationLocationMismatch, type NativeAdmissionReference, type NativeFrame, type NativeLiveText, type NativeScene, type NativeSend } from './native-session';
 import { useAiManagementLocale } from "@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale";
 import type { LiveVisibleObservationSession, VisibleSourceReference } from "@rental-os/rental-legacy-ai-admin/source/ai-native/visible-observation-session";
@@ -475,6 +476,13 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     location: selectedLocation, routeKey: location.key, presentation: sharedDraft?.presentation,
     locationVerified: !workbench?.conversationId || matchesWorkbenchLocation(workbench.conversationId, workbench.admissionKey, workbench.taskId),
     busy: active.running, current });
+  // A refusal recovered by reading the original key has no live send observer.
+  // Invalidate the choice on entry, without clearing a later explicit selection.
+  useLayoutEffect(() => {
+    if (!active.native?.admissionRejection || !models.required || !frameMatchesWorkbench(active.native, workbenchRef.current)) return;
+    models.requireReselection();
+    if (!active.running) void models.read().catch(() => undefined);
+  }, [activeId, active.native?.conversationId, active.native?.admissionRejection]);
   function finishReply(reply: RunningReply) {
     if (runningReply.current !== reply) return;
     runningReply.current = null;
@@ -767,7 +775,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
           adoptTaskDraft(chatId, frame, tracked.apply);
         if (!workbench?.conversationId && !frame.turn && frame.readyForNext) tracked.createdConversationId = frame.conversationId;
       }
-      showOriginalReply(chatId, frame); settleStoppedReply(chatId, frame); setNotice('');
+      showOriginalReply(chatId, frame); settleStoppedReply(chatId, frame);
+      setNotice(frame.admissionRejection ? nativeResultText(frame) : '');
       return frame;
     } catch (error) {
       if (selected()) {
@@ -853,7 +862,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     setDetails(previous => ({ ...previous, [chatId]: { ...previous[chatId], capabilityId: item.id, native: frame, hasOriginal: true, running: false, step: 0 } }));
     lastConversation.current.set(item.id, chatId); setActiveId(chatId); setView('chat');
     settleStoppedReply(chatId, frame);
-    setNotice(emptyInitial ? taskReadLabel('原会话已核对。确认目标后可手动发送。', 'The original conversation was verified. Review the goal before sending.') : '');
+    setNotice(frame.admissionRejection ? nativeResultText(frame)
+      : emptyInitial ? taskReadLabel('原会话已核对。确认目标后可手动发送。', 'The original conversation was verified. Review the goal before sending.') : '');
   }
   async function recoverPendingSubmission(chatId?: string) {
     const workbench = workbenchRef.current;
@@ -1059,7 +1069,23 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       if (resultCurrent()) settleDraft?.(draftAtSend);
     } catch (error) {
       const frame = native.frame(targetId), originalAdmission = started?.admission;
-      if (!selectedReply() || !originalReplyUncertain(error)) throw error;
+      if (!selectedReply()) throw error;
+      if (error instanceof NativeModelPreflightError) {
+        const message = error.reason === 'changed'
+          ? taskReadLabel('模型选择已失效，消息未提交。请刷新后重新选择，输入已保留。', 'Your model selection expired. Refresh and choose again. Your message was not submitted.')
+          : error.reason === 'denied'
+            ? taskReadLabel('无权读取此会话的模型目录，消息未提交。', 'You cannot read this conversation’s model list. Your message was not submitted.')
+            : error.reason === 'unavailable'
+              ? taskReadLabel('模型服务当前不可用，消息未提交。请在模型列表中核对原因。', 'Model service is unavailable. Check the model list. Your message was not submitted.')
+              : taskReadLabel('发送前无法核实模型目录，消息未提交。请刷新模型列表。', 'The model list could not be verified. Refresh it. Your message was not submitted.');
+        setNotice(message); yield { type: 'pending' as const, message }; return;
+      }
+      if (error instanceof ConversationAdmissionModelRejectedError && frame?.admissionRejection
+        && reply.admission?.conversationId === frame.conversationId && reply.admission.admissionKey === error.observation.admissionKey) {
+        const message = nativeResultText(frame);
+        setNotice(message); yield { type: 'pending' as const, message }; return;
+      }
+      if (!originalReplyUncertain(error)) throw error;
       if (!originalAdmission && workbenchRef.current && !workbenchRef.current.conversationId && pendingSubmissions(scene).some(row => row.chatId === targetId)) {
         const message = taskReadLabel('上次提交待核对，输入仍保留。', 'The previous submission needs verification. Your input is retained.');
         setNotice(message); yield { type: 'pending' as const, message }; return;

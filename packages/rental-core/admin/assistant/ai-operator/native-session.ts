@@ -5,7 +5,7 @@ type AiTaskCenterApi = ReturnType<typeof createAiTaskCenterApi>;
  * admission, Task and model sessions. Stores locators only. Recovery/history
  * never replay a write; approvals and Core mutations remain in their own hosts. */
 import { AI_CONVERSATION_DRAFT_VERSION, AI_QUOTE_GOAL_DRAFT_VERSION, validateAiQuoteGoalInputDraft, validateAiConversationObservationDraft,
-  validateAiConversationAdmissionDraft, validateAiConversationTaskResultDraft,
+  validateAiConversationAdmissionDraft, validateAiConversationTaskResultDraft, validateAiConversationModelsResponseDraft,
   type AiConversationTurnObservationDraft, type AiConversationTaskResultDraft, type AiTaskSnapshotDraft,
   type AiConversationAdmissionResponseDraft, type AiConversationObservationDraft, type AiConversationTurnReferenceDraft,
   type AiQuoteDeliverableDraft, type AiSceneModelExecutionDraft } from '@rental-os/shared';
@@ -54,6 +54,13 @@ type Locator = { chatId: string; scene: NativeScene; conversationId: string | nu
 export class OriginalConversationLocationMismatch extends Error {
   constructor() { super('AI_ORIGINAL_LOCATOR_MISMATCH'); }
 }
+/** Only raised before any creation marker or admission has been written. */
+export class NativeModelPreflightError extends Error {
+  constructor(readonly reason: 'denied' | 'read' | 'unavailable' | 'changed') {
+    super('AI_MODEL_PREFLIGHT_FAILED');
+  }
+}
+export { ConversationAdmissionModelRejectedError };
 type LiveTextObserver = { current(): boolean; update(value: NativeLiveText | null): void };
 type NativeSendObservers = {
   creationPending?(): void;
@@ -160,12 +167,20 @@ export class NativeOperatorSession {
     return !expected || actual?.templateDigest === expected.templateDigest;
   }
   private check(signal: AbortSignal) { if (signal.aborted || !this.d.current()) throw Error('AI_SCOPE_CHANGED'); }
+  private admissionPorts(locator: Locator, signal: AbortSignal) {
+    return {
+      ...this.d.api,
+      // Reconcile the head before releasing the admission journal. A failed
+      // read must leave the original refusal queryable after a reload.
+      readRejectedHead: (request: AbortSignal) => this.metadata(locator, AbortSignal.any([signal, request]), true),
+    };
+  }
   private async acceptModelRejection(chatId: string, locator: Locator, frame: NativeFrame,
     error: ConversationAdmissionModelRejectedError, signal: AbortSignal): Promise<NativeFrame> {
     this.check(signal);
-    if (error.observation.conversationId !== locator.conversationId || locator.conversationId !== frame.conversationId)
+    const observed = error.head;
+    if (!observed || error.observation.conversationId !== locator.conversationId || locator.conversationId !== frame.conversationId)
       throw Error('AI_SCOPE_CHANGED');
-    const observed = await this.metadata(locator, signal, true); this.check(signal);
     this.save({ ...locator, pending: false });
     // A refusal closes only its own key. A different accepted turn must still
     // be read; this cannot authorize a send under an older empty revision.
@@ -426,6 +441,8 @@ export class NativeOperatorSession {
     });
     this.check(signal);
     const sameTemplate = this.checkPreset(detail.conversation, true);
+    if (!admissionKey && previous?.pending && !detail.conversation.currentTurn)
+      return this.read(chatId, signal);
     const locator = { chatId, conversationId, scene, pending: previous?.pending ?? false };
     this.historyLinks.set(chatId, locator);
     const turn = admissionKey ? await this.requestedTurn(conversationId, scene, admissionKey, signal, expectedTaskId)
@@ -494,7 +511,7 @@ export class NativeOperatorSession {
           || selectedTurn?.admissionKey !== turn?.admissionKey, observation: observed, contextTurns,
         ...(requestedAdmissionKey ? { requestedAdmissionKey } : {}), ...(expectedTaskId ? { expectedTaskId } : {}) };
       if (locator.pending && !turn && !requestedAdmissionKey) {
-        const journal = new ConversationAdmissionSession(frame.conversationId, this.d.api, () => !signal.aborted && this.d.current(), this.d.storage,
+        const journal = new ConversationAdmissionSession(frame.conversationId, this.admissionPorts(locator, signal), () => !signal.aborted && this.d.current(), this.d.storage,
           this.admissionJournal(frame.conversationId));
         try { await journal.reconcile(); this.check(signal); }
         catch (error) {
@@ -596,14 +613,26 @@ export class NativeOperatorSession {
           throw Error('请先选择当前获准的模型或组织策略。');
         const query: AiConversationModelsReadDraft = { draftVersion: version, capabilityCode: input.scene, capabilityVersion: scene.version,
           ...(existing?.conversationId ? { conversationId: existing.conversationId } : { capabilityPreset: this.preset }) };
-        const { catalogue } = await this.d.api.models(query, signal); this.check(signal);
+        const response = await this.d.api.models(query, signal).catch((error: unknown) => {
+          this.check(signal);
+          const denied = conversationReadAccessDenied(error, false);
+          if (denied) observers?.modelSelectionRejected?.();
+          throw new NativeModelPreflightError(denied ? 'denied' : 'read');
+        });
+        this.check(signal);
+        if (!validateAiConversationModelsResponseDraft(response, query)) throw new NativeModelPreflightError('read');
+        const { catalogue } = response;
         // Read before any new local operation marker or admission, under the
         // existing busy guard. Changed choices cannot become a new default.
-        if (catalogue.status !== 'available') throw Error('模型目录当前不可用，请刷新后核对。消息仍保留。');
+        if (catalogue.status !== 'available') {
+          if (['configuration_changed', 'configuration_missing', 'service_disabled', 'no_allowed_model'].includes(catalogue.reason))
+            observers?.modelSelectionRejected?.();
+          throw new NativeModelPreflightError('unavailable');
+        }
         const requestedModel = aiGatewayModelSelectionKey(input.modelSelection);
         if (!catalogue.candidates.some(candidate => aiGatewayModelSelectionKey(candidate.selection) === requestedModel)) {
           observers?.modelSelectionRejected?.();
-          throw Error('模型选择已失效，请刷新模型列表并重新选择。消息仍保留。');
+          throw new NativeModelPreflightError('changed');
         }
       } else if (input.modelSelection !== undefined) throw Error('此旧入口不接受能力内的模型选择。');
       this.save(locator);
@@ -620,7 +649,7 @@ export class NativeOperatorSession {
         this.save(locator);
       }
       const admission = new ConversationAdmissionSession(frame.conversationId, {
-        ...this.d.api,
+        ...this.admissionPorts(locator, signal),
         admit: (command, requestSignal) => {
           const active = AbortSignal.any([signal, requestSignal]);
           this.check(active);

@@ -19,7 +19,9 @@ type Storage = Pick<globalThis.Storage, 'getItem' | 'setItem' | 'removeItem'>;
 type Capability = 'order_explanation' | 'opening_diagnosis' | 'quote_clarification';
 type Marker = AiConversationTurnReferenceDraft & { expectedRevision: number; requestHash: string; capabilityCode: Capability; rotation?: ConversationClosureProof };
 type Ports = { admit(command: AiConversationTurnAdmissionDraft, signal: AbortSignal): Promise<unknown>;
-  admission(command: AiConversationTurnReferenceDraft, signal: AbortSignal): Promise<unknown> };
+  admission(command: AiConversationTurnReferenceDraft, signal: AbortSignal): Promise<unknown>;
+  /** Keep the original key until a host that needs the current head can verify it. */
+  readRejectedHead?(signal: AbortSignal): Promise<AiConversationObservationDraft> };
 export type ConversationAdmissionUnsent = Readonly<{ kind: 'unsent-admission' }>;
 type UnsentAdmission = { storage: Storage; key: string; original: string; command: AiConversationTurnAdmissionDraft;
   lifetime: AbortSignal; withdraw(): void };
@@ -40,7 +42,7 @@ export type ConversationAdmissionState = Readonly<{ busy: boolean; locked: boole
   rotationPending: boolean;
   observation: AiConversationAdmissionResponseDraft | null; feedback: 'idle' | 'prepared' | 'admitted' | 'rejected' | 'unknown' | 'unavailable' }>;
 export class ConversationAdmissionModelRejectedError extends Error {
-  constructor(readonly observation: AiConversationAdmissionRejectionDraft) {
+  constructor(readonly observation: AiConversationAdmissionRejectionDraft, readonly head?: AiConversationObservationDraft) {
     super('原请求因模型选择失效被拒绝，请刷新模型列表后明确选择。消息仍保留。');
     this.name = 'ConversationAdmissionModelRejectedError';
   }
@@ -343,14 +345,18 @@ export class ConversationAdmissionSession {
         conversationId: original.conversationId, admissionKey: original.admissionKey }, controller.signal));
       this.check(controller.signal);
       if (validateAiConversationAdmissionRejectionDraft(value, original)) {
+        const observation = structuredClone(value);
+        const head = await this.ports.readRejectedHead?.(controller.signal);
+        this.check(controller.signal);
+        if (head && (head.conversationId !== original.conversationId || head.capabilityCode !== original.capabilityCode))
+          throw Error('AI_SCOPE_CHANGED');
         if (JSON.stringify(this.original()) !== JSON.stringify(original) || !this.storage) throw Error('AI_RESULT_UNKNOWN');
         this.storage.removeItem(this.key);
         if (this.storage.getItem(this.key) !== null) throw Error('AI_RESULT_UNKNOWN');
-        const observation = structuredClone(value);
         // Only the exact durable original refusal closes this journal. A
         // null admission, timeout or ordinary failure cannot release it.
         this.publish({ locked: false, rotationPending: false, observation, feedback: 'rejected' });
-        throw new ConversationAdmissionModelRejectedError(observation);
+        throw new ConversationAdmissionModelRejectedError(observation, head);
       }
       const observation = this.observed(value, original);
       if (JSON.stringify(this.original()) !== JSON.stringify(original)) throw Error('AI_RESULT_UNKNOWN');
