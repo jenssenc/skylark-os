@@ -13,6 +13,7 @@ import { RailwayRequestView } from "../../src/waybills/rail-requests/contracts";
 import { positive, quantity, sumQuantity } from "../../src/transport-plans/rules";
 import { compare, decimal } from "../../src/billing/decimal";
 import { waybillCommissionOrigin } from "./commission-origin";
+import { InsuranceCoveragePanel } from "../exceptions/insurance";
 import { WaybillHandoverResults } from "./handover-results";
 
 type Values = Record<string, unknown>;
@@ -581,6 +582,9 @@ function WaybillDetail() {
       </ListSection> : <TripWaybills key={enterpriseId + ":" + record.value.id} enterpriseId={enterpriseId} trip={record.value} disabled={sourceNavigationDisabled} />)}
       {currentSource && record?.kind === "waybill" && !record.value.reverseExecution && ["arrived", "handover", "completed"].includes(record.value.state)
         && <WaybillHandoverResults bill={record.value} enterpriseId={enterpriseId} sourceKey={detailKey} navigationDisabled={sourceNavigationDisabled} />}
+      {currentSource && record?.kind === "waybill" && record.value.enterpriseId === enterpriseId && can("exceptions:read")
+        && !record.value.reverseExecution && !["draft", "cancelled", "deleted"].includes(record.value.state)
+        && <InsuranceCoveragePanel enterpriseId={enterpriseId} orderId={record.value.orderId} waybill={record.value} />}
       {kind === "waybill" && <ListSection title="本运单承运原始单据"><QueryState loading={documents.isPending} error={documents.error} onRetry={() => documents.refetch({ throwOnError: true })}>
         <Table rowKey="id" pagination={false} dataSource={documents.data?.rows ?? []} columns={[{ title: "原单号", dataIndex: "number" }, { title: "类型", dataIndex: "documentType", render: value => documentTypes[value as keyof typeof documentTypes] },
           { title: "真实签发方", dataIndex: "issuer" }, { title: "本单分配", key: "cargo", render: (_, value) => value.allocations.flatMap(value => value.cargo).map(line => `${line.quantity} ${transportUnit(line.unit)}`).join("、") }]} />

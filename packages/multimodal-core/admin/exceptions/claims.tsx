@@ -1,27 +1,43 @@
 /** 索赔申请表绑定原异常准备结果；金额为原材料登记，客户确认及费用处理分别办理。 */
 import { useQuery } from "@tanstack/react-query";
-import { CorePage, Form, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+import { Alert, CorePage, Form, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { ClaimFinanceStatusSchema, ClaimPreparationSchema, SubmitSupplierRecovery, SubmitTransportClaim } from "../../src/exceptions/claim-contracts";
-import { Alert } from "@rental-os/platform-admin/core";
-import { dateField, ExceptionsFeedback, noteField, permit, quantityField, useExceptionOperation, useExceptionsNavigation } from "./shared";
+import { transportUnit } from "../waybills/shared";
+import { dateField, exceptionMoney, exceptionMoneyField, ExceptionsFeedback, noteField, permit, quantityField, useExceptionOperation, useExceptionsNavigation } from "./shared";
 type Values = Record<string, unknown>;
-export function ClaimEditor({ incidentId, recovery, onBack }: { incidentId: string; recovery: boolean; onBack: () => void }) {
+const revisionKey = (value: { id: string; revision: number }) => `${value.id}/${value.revision}`;
+export function ClaimEditor({ incidentId, incidentRevision, orderId, recovery, onBack }: {
+  incidentId: string; incidentRevision: number; orderId: string; recovery: boolean; onBack: () => void;
+}) {
   const { params, navigate } = useExceptionsNavigation(), { enterpriseId } = params, { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Values>();
-  const query = useQuery({ queryKey: [...queryKey, "exception-claim-preparation", enterpriseId, incidentId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+  const query = useQuery({ queryKey: [...queryKey, "exception-claim-preparation", enterpriseId, orderId, incidentId, incidentRevision], refetchOnMount: "always", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const data = ClaimPreparationSchema.parse(await request(`/enterprises/${enterpriseId}/transport-incidents/${incidentId}/claim-preparation`, { signal }));
-    if (data.incidentId !== incidentId) throw new Error("原异常索赔范围不符"); return data;
+    if (data.incidentId !== incidentId || data.orderId !== orderId || data.incidentRevision !== incidentRevision)
+      throw new Error("原合同或异常修订已变化，请返回原异常重新核对");
+    return data;
   } });
-  const operation = useExceptionOperation(query.data?.orderId ?? incidentId, enterpriseId, true),
-    unavailable = !query.data || Boolean(query.error) || query.isFetching || !operation.ready || operation.unknown || operation.busy || Boolean(operation.receipt);
+  const operation = useExceptionOperation(orderId, enterpriseId, true);
+  const data = query.isSuccess && !query.isPlaceholderData ? query.data : undefined;
+  const missing: string[] = [];
+  if (data && recovery) {
+    if (!data.confirmedClaims.length) missing.push("本异常尚无客户确认的赔付方案");
+    if (!data.commissions.length) missing.push("本合同尚无已接受的采购委托");
+  }
+  const unavailable = !data || missing.length > 0 || query.isFetching || !operation.ready || operation.unknown || operation.busy || Boolean(operation.receipt);
   const editor = useCoreForm({ form, permissions: permit("exceptions:manage"), disabled: unavailable, onSave: async values => {
-    if (!query.data || unavailable) throw new Error("请先读取原异常资料");
-    const amounts = values.amounts as Record<string, unknown> | undefined, policy = query.data.policies.find(value => value.id === values.policyId),
-      source = query.data.confirmedClaims.find(value => value.id === values.relatedClaimId), commission = query.data.commissions.find(value => value.id === values.commissionId),
-      fields = { operationId: crypto.randomUUID(), incidentId, expectedIncidentRevision: query.data.incidentRevision,
-        requestedAmount: values.requestedAmount, currency: "CNY", reason: values.reason, evidence: values.evidence, originEvidence: values.originEvidence,
+    if (!data || unavailable) throw new Error("请先读取原异常资料");
+    const amounts = values.amounts as Record<string, unknown> | undefined;
+    const policy = data.policies.find(value => revisionKey(value) === values.policyId);
+    if (values.policyId && !policy) throw new Error("所选保单版本已变化，请重新核对原件");
+    const source = data.confirmedClaims.find(value => revisionKey(value) === values.relatedClaimId);
+    const commission = data.commissions.find(value => revisionKey(value) === values.commissionId);
+    if (recovery && (!source || !commission)) throw new Error("请重新选择本次确认的赔付方案和委托修订");
+    const fields = { operationId: crypto.randomUUID(), incidentId, expectedIncidentRevision: incidentRevision,
+        requestedAmount: exceptionMoney(values.requestedAmount), currency: "CNY", reason: values.reason, evidence: values.evidence, originEvidence: values.originEvidence,
         deadlineAt: values.deadlineAt ?? null, deadlineEvidence: values.deadlineEvidence, policy: policy ? { id: policy.id, revision: policy.revision } : null,
-        cargo: query.data.cargo.filter(line => amounts?.[line.lineId] !== undefined && amounts[line.lineId] !== null && amounts[line.lineId] !== "")
+        cargo: data.cargo.filter(line => amounts?.[line.lineId] !== undefined && amounts[line.lineId] !== null && amounts[line.lineId] !== "")
           .map(line => ({ lineId: line.lineId, unit: line.unit, quantity: amounts![line.lineId] })) };
+    if (!fields.cargo.length) throw new Error("请填写本次索赔涉及的货物数量");
     return operation.execute(`/enterprises/${enterpriseId}/${recovery ? "transport-recoveries" : "transport-claims"}`,
       recovery ? SubmitSupplierRecovery.parse({ ...fields, relatedClaimId: source?.id, expectedRelatedClaimRevision: source?.revision,
         commissionId: commission?.id, expectedCommissionRevision: commission?.revision }) : SubmitTransportClaim.parse(fields));
@@ -38,16 +54,17 @@ export function ClaimEditor({ incidentId, recovery, onBack }: { incidentId: stri
     <CorePage<Values> title={recovery ? "供应商追偿申请" : "客户赔付申请"} actions={actions}><ExceptionsFeedback operation={operation} error={editor.error} />
       <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>
       <ListSection title="原异常与实际依据">
-        {query.data?.cargo.map(line => quantityField(["amounts", line.lineId], `${line.title}（${line.unit}，本合同 ${line.quantity}，无涉留空）`, disabled))}
-        {quantityField(["requestedAmount"], "申请金额（CNY，两位小数）", disabled)}{noteField(["reason"], "申请理由", disabled)}
+        {missing.length > 0 && <Alert type="warning" title="暂不能申请追偿" description={missing.join("。") + "。"} />}
+        {data?.cargo.map(line => quantityField(["amounts", line.lineId], `${line.title}（${transportUnit(line.unit)}，本合同 ${line.quantity}，无涉留空）`, disabled))}
+        {exceptionMoneyField("requestedAmount", "申请金额", disabled)}{noteField(["reason"], "申请理由", disabled)}
         {noteField(["originEvidence"], "原申请及申请人身份依据", disabled)}{noteField(["evidence"], "货损、交接及责任调查材料", disabled)}
         {dateField(["deadlineAt"], "原约定时限（未知留空）", disabled, false)}{noteField(["deadlineEvidence"], "期限原依据（未知明确说明）", disabled)}
         <Form.Item name="policyId" label="关联准确已核保单（可选）"><Select allowClear disabled={disabled}
-          options={query.data?.policies.map(value => ({ value: value.id, label: `${value.policyNumber} · 修订 ${value.revision}` }))} /></Form.Item>
+          options={data?.policies.map(value => ({ value: revisionKey(value), label: `${value.policyNumber} · 修订 ${value.revision}` }))} /></Form.Item>
         {recovery && <><Form.Item name="relatedClaimId" label="本异常客户已确认赔付" rules={[{ required: true }]}><Select disabled={disabled}
-          options={query.data?.confirmedClaims.map(value => ({ value: value.id, label: `${value.amount} CNY · 修订 ${value.revision}` }))} /></Form.Item>
+          options={data?.confirmedClaims.map(value => ({ value: revisionKey(value), label: `${value.amount} CNY · 修订 ${value.revision}` }))} /></Form.Item>
           <Form.Item name="commissionId" label="真实已接受采购委托" rules={[{ required: true }]}><Select disabled={disabled}
-            options={query.data?.commissions.map(value => ({ value: value.id, label: `${value.title} · ${value.supplier}` }))} /></Form.Item></>}
+            options={data?.commissions.map(value => ({ value: revisionKey(value), label: `${value.title} · ${value.supplier} · 修订 ${value.revision}` }))} /></Form.Item></>}
       </ListSection>
     </CorePage></Form>;
 }

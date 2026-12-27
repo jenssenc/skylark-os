@@ -3,7 +3,9 @@ import { useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, ListSection, QueryState, Select, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { InsuranceCoverageSchema, InsuranceOptionsSchema, SaveInsurancePolicy, type InsurancePolicy } from "../../src/exceptions/insurance-contracts";
-import { dateField, destination, ExceptionsFeedback, noteField, permit, quantityField, textField, useExceptionOperation, useExceptionsNavigation } from "./shared";
+import { at, dateField, destination, exceptionMoney, exceptionMoneyField, ExceptionsFeedback, noteField, permit, quantityField, textField, useExceptionOperation, useExceptionsNavigation } from "./shared";
+import { transportUnit } from "../waybills/shared";
+import type { Waybill } from "../../src/waybills/contracts";
 type Values = Record<string, unknown>;
 export function InsuranceEditor({ policy, onBack }: { policy?: InsurancePolicy; onBack?: () => void }) {
   const { params, navigate } = useExceptionsNavigation(), { enterpriseId } = params, orderId = policy?.orderId ?? params.orderId,
@@ -24,7 +26,7 @@ export function InsuranceEditor({ policy, onBack }: { policy?: InsurancePolicy; 
       scope: "contract", shareCoverageWithProject: false, planId: plan.id, expectedPlanRevision: plan.revision, segmentIds: values.segmentIds,
       cargo: query.data.cargo.filter(line => amounts?.[line.lineId] !== undefined && amounts[line.lineId] !== "" && amounts[line.lineId] !== null)
         .map(line => ({ lineId: line.lineId, unit: line.unit, quantity: amounts![line.lineId] })),
-      policyNumber: values.policyNumber, insurer: values.insurer, policyholder: values.policyholder, insured: values.insured, currency: "CNY", insuredValue: values.insuredValue,
+      policyNumber: values.policyNumber, insurer: values.insurer, policyholder: values.policyholder, insured: values.insured, currency: "CNY", insuredValue: exceptionMoney(values.insuredValue),
       validFrom: values.validFrom, validUntil: values.validUntil, issuedAt: values.issuedAt, insuranceType: values.insuranceType,
       deductible: values.deductible, exclusions: values.exclusions, claimInstructions: values.claimInstructions, policyEvidence: values.policyEvidence }));
   } });
@@ -45,7 +47,7 @@ export function InsuranceEditor({ policy, onBack }: { policy?: InsurancePolicy; 
         {textField(["policyNumber"], "保单号", 160, disabled)}{textField(["insuranceType"], "险种", 160, disabled)}
         {(["insurer", "policyholder", "insured"] as const).map((key, index) => <ListSection key={key} title={["保险人", "投保人", "被保险人"][index]}>
           {textField([key, "legalName"], "名称", 160, disabled)}{noteField([key, "identityEvidence"], "主体身份依据", disabled)}</ListSection>)}
-        {quantityField(["insuredValue"], "保险价值（CNY，最多两位小数）", disabled)}
+        {exceptionMoneyField("insuredValue", "保险价值", disabled)}
         {dateField(["issuedAt"], "原件签发时间", disabled)}{dateField(["validFrom"], "保险开始", disabled)}{dateField(["validUntil"], "保险截止", disabled)}
         {noteField(["deductible"], "免赔条款（无免赔也须按原件明确填写）", disabled)}{noteField(["exclusions"], "除外条款", disabled)}
         {noteField(["claimInstructions"], "理赔所需资料与时效依据", disabled)}{noteField(["policyEvidence"], "保单原件依据", disabled)}
@@ -54,18 +56,36 @@ export function InsuranceEditor({ policy, onBack }: { policy?: InsurancePolicy; 
         options={query.data?.plans.map(value => ({ value: value.id, label: `计划版本 ${value.version} · 修订 ${value.revision}` }))} onChange={() => form.setFieldValue("segmentIds", [])} /></Form.Item>
         <Form.Item name="segmentIds" label="原件覆盖段" rules={[{ required: true }]}><Select mode="multiple" disabled={disabled || !plan}
           options={plan?.segments.map(value => ({ value: value.id, label: value.title }))} /></Form.Item>
-        {query.data?.cargo.map(line => quantityField(["amounts", line.lineId], `${line.title}（${line.unit}，原约定 ${line.quantity}，未覆盖留空）`, disabled))}
+        {query.data?.cargo.map(line => quantityField(["amounts", line.lineId], `${line.title}（${transportUnit(line.unit)}，原约定 ${line.quantity}，未覆盖留空）`, disabled))}
       </ListSection>
     </CorePage></Form>;
 }
-export function InsuranceCoveragePanel({ enterpriseId, orderId }: { enterpriseId: string; orderId: string }) {
-  const { request, queryKey } = useCoreRequest(), query = useQuery({ queryKey: [...queryKey, "exception-insurance-coverage", enterpriseId, orderId], queryFn: async ({ signal }) =>
-    InsuranceCoverageSchema.parse(await request(`/enterprises/${enterpriseId}/transport-insurance/coverage`, { signal, params: { orderId } })) });
+export function InsuranceCoveragePanel({ enterpriseId, orderId, waybill }: { enterpriseId: string; orderId: string; waybill?: Waybill }) {
+  const { request, queryKey } = useCoreRequest();
+  const query = useQuery({ queryKey: [...queryKey, "exception-insurance-coverage", enterpriseId, orderId, waybill?.id, waybill?.revision],
+    refetchOnMount: "always", queryFn: async ({ signal }) => {
+      const params = waybill ? { orderId, waybillId: waybill.id } : { orderId };
+      const result = InsuranceCoverageSchema.parse(await request(`/enterprises/${enterpriseId}/transport-insurance/coverage`, { signal, params }));
+      if (result.orderId !== orderId) throw new Error("保险覆盖不属于当前合同");
+      if (waybill && (result.segments.length !== 1 || result.segments[0].segmentId !== waybill.segmentId))
+        throw new Error("运输段已变化，请重新读取原运单");
+      return result;
+    } });
+  const coverage = query.isSuccess && !query.isPlaceholderData && !query.isFetching ? query.data : undefined;
   const labels = { documented_scope: "原件已核覆盖范围", pending_verification: "待核验原件", uncovered: "未覆盖" };
-  return <ListSection title="逐段保险覆盖"><QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
-    {query.data?.segments.map(segment => <ListSection key={segment.segmentId} title={segment.title}><Table rowKey="lineId" pagination={false} dataSource={segment.cargo} columns={[
-      { title: "货物", dataIndex: "title" }, { title: "数量", dataIndex: "quantity" }, { title: "单位", dataIndex: "unit" }, { title: "覆盖", key: "status", render: (_, line) => labels[line.status] },
-      { title: "保单", key: "policy", render: (_, line) => line.policies.map(value => `${value.insurer} · ${value.policyNumber}；免赔：${value.deductible}；除外：${value.exclusions}`).join("；") || "尚无相符保单" }
-    ]} /></ListSection>)}{query.data?.warnings.map((title, index) => <Alert key={index} type="info" title={title} />)}
+  return <ListSection title={waybill ? "本运单保险覆盖" : "逐段保险覆盖"}>
+    <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+      {coverage?.segments.map(segment => <ListSection key={segment.segmentId} title={segment.title}>
+        <p>核对时段 {at(segment.fromAt)} 至 {at(segment.untilAt)}</p>
+        <Table rowKey="lineId" pagination={false} dataSource={segment.cargo} columns={[
+          { title: "货物", dataIndex: "title" },
+          { title: "数量", key: "quantity", render: (_, line) => line.quantity + " " + transportUnit(line.unit) },
+          { title: "覆盖", key: "status", render: (_, line) => labels[line.status] },
+          { title: "保单原件与条款", key: "policy", render: (_, line) => line.policies.length ? line.policies.map(value => <div key={value.id}>
+            {value.insurer} · {value.policyNumber} · {labels[value.status]} · 免赔 {value.deductible} · 除外 {value.exclusions}
+          </div>) : "尚无相符保单" }
+        ]} />
+      </ListSection>)}
+      {coverage?.warnings.map((title, index) => <Alert key={index} type="info" title={title} />)}
   </QueryState></ListSection>;
 }

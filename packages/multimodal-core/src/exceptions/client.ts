@@ -9,7 +9,7 @@ import { Id } from "../enterprise-contracts";
 import type { OrdersClientRequest } from "../orders/client";
 import { CustomerOrderDocument, CustomerOrdersPage } from "../orders/projections";
 import { effectiveOrderAllocations } from "../orders/contract-obligations";
-import { PROJECT_CLIENT_ROUTES } from "../orders/project-client";
+import { PROJECT_CLIENT_ROUTES, projectCargoUnit } from "../orders/project-client";
 import { ConfirmDelivery, DecideDisposition, DELIVERY_NON_COLLECTION_LABELS, DeliveryPreparationSchema, DeliveryProxyVerificationPreview, DispositionPreparationSchema, ExceptionAction, ExceptionRecordKind, ExceptionRecordSchema, ExceptionsPage,
   ExceptionsReceiptLookup, ExceptionsReceiptSchema, FulfillmentStatusSchema, GrantReceiptAuthority, IncidentDraftPreview, IncidentDraftSource,
   PICKUP_CREDENTIAL_LABELS, PickupIdentification, ReportIncident, SaveIncidentDraft, SubmitIncidentDraft, VerifyDeliveryProxy, type ExceptionRecord, type DeliveryPreparation } from "./contracts";
@@ -599,7 +599,7 @@ export function createExceptionsClientPort(http: OrdersClientRequest, navigation
       const value = await get(request, scope, lifetime, "incident"), data = ClaimPreparationSchema.parse(await read(`/my/transport/incidents/${value.value.id}/claim-preparation`, scope, lifetime));
       if (data.incidentId !== value.value.id || data.incidentRevision !== value.value.revision || data.orderId !== value.value.orderId) throw new ClientError("unavailable");
       return { title: "向本合同责任企业提出索赔", description: "按原异常和实际受损货物申请，责任待调查；申请金额不表示企业已确认赔付。", items: [
-        ...recordItems(value), ...data.cargo.map((line, index) => ({ id: line.lineId, title: `货物 ${index + 1}：${line.title}`, detail: `${line.quantity} ${line.unit}` })),
+        ...recordItems(value), ...data.cargo.map((line, index) => ({ id: line.lineId, title: `货物 ${index + 1}：${line.title}`, detail: `${line.quantity} ${projectCargoUnit(line.unit)}` })),
         ...data.policies.map((policy, index) => ({ id: policy.id, title: `保单 ${index + 1}：${policy.policyNumber}`, detail: `修订 ${policy.revision}` }))], emptyText: "尚无原异常资料。",
         actionBasis: JSON.stringify(ExceptionClientBasis.parse({ id: value.value.id, orderId: value.value.orderId, revision: value.value.revision, state: value.value.state, kind: "incident", claimPreparation: data })) };
     },
@@ -632,7 +632,7 @@ export function createExceptionsClientPort(http: OrdersClientRequest, navigation
       return { title: "登记已有保单", description: "按真实原件填写；保存后由责任企业核验，保险人接口未连接。项目保单须明确同意共享覆盖摘要。",
         items: [...data.plans.flatMap((plan, index) => [{ id: plan.id, title: `计划 ${index + 1}：版本 ${plan.version}`, detail: `修订 ${plan.revision}` },
           ...plan.segments.map((segment, number) => ({ id: `${plan.id}-${segment.id}`, title: `计划 ${index + 1} 的段 ${number + 1}：${segment.title}`, detail: `${segment.departureFrom} → ${segment.arrivalUntil}` }))]),
-          ...data.cargo.map((line, index) => ({ id: line.lineId, title: `货物 ${index + 1}：${line.title}`, detail: `${line.quantity} ${line.unit}` })),
+          ...data.cargo.map((line, index) => ({ id: line.lineId, title: `货物 ${index + 1}：${line.title}`, detail: `${line.quantity} ${projectCargoUnit(line.unit)}` })),
           ...(insuranceScope === "contract" && data.scopes.includes("project") ? [{ id: "project", title: "改为登记全项目统一保单", destination: { routeId: routes.insuranceDraft, params: { id, scope: "project" } } }] : [])],
         emptyText: "尚无已确认计划。", actionBasis: JSON.stringify(ExceptionClientBasis.parse({ id, orderId: id, revision: original.revision, state: original.state, kind: "order", insurance: data, insuranceScope })) };
     },
@@ -641,7 +641,9 @@ export function createExceptionsClientPort(http: OrdersClientRequest, navigation
       if (data.orderId !== id) throw new ClientError("unavailable");
       const labels = { documented_scope: "原件已核覆盖范围", pending_verification: "待核验原件", uncovered: "未覆盖" };
       return { title: "逐段保险覆盖", items: [...data.segments.flatMap(segment => segment.cargo.map(line => ({ id: `${segment.segmentId}-${line.lineId}`,
-        title: `${segment.title} · ${line.title}`, status: labels[line.status], detail: `${line.quantity} ${line.unit}；${line.policies.map(value => `${value.insurer} ${value.policyNumber}；免赔：${value.deductible}；除外：${value.exclusions}`).join("；") || "尚无相符保单"}` }))),
+        title: `${segment.title} · ${line.title}`, status: labels[line.status],
+        detail: `${line.quantity} ${projectCargoUnit(line.unit)}；核对时段 ${segment.fromAt} 至 ${segment.untilAt}；`
+          + (line.policies.map(value => `${value.insurer} ${value.policyNumber} · ${labels[value.status]}；免赔：${value.deductible}；除外：${value.exclusions}`).join("；") || "尚无相符保单") }))),
         ...data.warnings.map((detail, index) => ({ id: `warning-${index}`, title: "覆盖说明", detail })),
         { id: "back", title: "返回合同签收与异常", destination: { routeId: routes.workspace, params: { id } } }], emptyText: "尚无可核对运输段。" };
     },

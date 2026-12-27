@@ -22,7 +22,7 @@ import { EmergencyEditor } from "./emergency";
 import { IncidentDraftDetailPage } from "./incident-drafts";
 import { ReverseArrangementFields } from "./reverse-arrangement";
 import { supportsDispositionReplacement } from "./disposition-replacement";
-import { dateField, destination, dispositionKinds, ExceptionFacts, ExceptionsFeedback, exceptionState, noteField, options, permit, quantityField, ReferenceSelect,
+import { dateField, destination, dispositionKinds, ExceptionFacts, exceptionMoney, exceptionMoneyField, ExceptionsFeedback, exceptionState, noteField, options, permit, quantityField, ReferenceSelect,
   textField, useExceptionAccess, useExceptionOperation, useExceptionsNavigation } from "./shared";
 type Values = Record<string, unknown>;
 export function ExceptionDetailPage() { const { params } = useExceptionsNavigation(); return params.kind === "incident_draft" ? <IncidentDraftDetailPage /> : <Detail key={`${params.enterpriseId}:${params.kind}:${params.recordId}`} />; }
@@ -96,12 +96,16 @@ function Detail() {
       if (record.value.state === "offered") available.claimDecision = "登记对方本版本签署凭据";
       if (["submitted", "offered"].includes(record.value.state)) available.claimReject = "说明依据拒绝申请";
     }
-    if (["submitted", "offered"].includes(record.value.state) && record.value.requesterEnterpriseId === enterpriseId && can("exceptions:manage")) available.claimWithdraw = "原申请人撤回";
+    if (["submitted", "offered"].includes(record.value.state) && record.value.requesterEnterpriseId === enterpriseId
+      && record.value.createdBy === session.data?.subjectId && can("exceptions:manage")) available.claimWithdraw = "原申请人撤回";
   }
   if (owner && record?.kind === "policy") {
     if (record.value.state === "draft") {
       if (can("exceptions:confirm")) available.policyVerify = "核验保险人原件";
-      if (record.value.sourceEnterpriseId === enterpriseId && can("exceptions:manage")) { available.policyEdit = "编辑本人保单草稿"; available.policyWithdraw = "撤回本人保单草稿"; }
+      if (record.value.sourceEnterpriseId === enterpriseId && record.value.createdBy === session.data?.subjectId && can("exceptions:manage")) {
+        available.policyEdit = "编辑本人保单草稿";
+        available.policyWithdraw = "撤回本人保单草稿";
+      }
     }
     if (record.value.state === "documented" && can("exceptions:confirm")) available.policyCancel = "登记保险人已生效撤保凭据";
   }
@@ -152,7 +156,7 @@ function Detail() {
     }
     if (record.kind === "claim") {
       const path = `${prefix}/transport-claims/${recordId}`;
-      if (action === "claimOffer") return operation.execute(`${path}/offer`, OfferTransportClaim.parse({ ...base, amount: values.amount, currency: "CNY", dueAt: values.dueAt,
+      if (action === "claimOffer") return operation.execute(`${path}/offer`, OfferTransportClaim.parse({ ...base, amount: exceptionMoney(values.amount), currency: "CNY", dueAt: values.dueAt,
         liabilityEvidence: values.liabilityEvidence, handoverEvidence: values.handoverEvidence }));
       if (action === "claimDecision") return operation.execute(`${path}/decision-external`, RegisterClaimDecision.parse({ ...base, decision: values.decision,
         signedBy: values.signedBy, signedAt: values.signedAt, identityEvidence: values.identityEvidence }));
@@ -253,6 +257,15 @@ function Detail() {
     && !query.error && !query.isPlaceholderData) actions.push({ id: "delivery-waybill", kind: "navigate", label: "原交付运单", permissions: permit("waybills:read"),
       disabled: unavailable || editor.busy || editor.dirty || attachmentActivity.busy || attachmentActivity.dirty,
       to: destination("waybills-detail", { enterpriseId, kind: "waybill", recordId: record.value.waybillId }) });
+  if (owner && record?.kind === "claim" && can("exceptions:read")) {
+    const claim = record.value;
+    actions.push({ id: "incident", kind: "navigate", label: "查看原异常", permissions: permit("exceptions:read"), disabled: linkBlocked,
+      to: destination("exceptions-detail", { enterpriseId, kind: "incident", recordId: claim.incidentId }) });
+    if (claim.relatedClaimId) actions.push({ id: "compensation", kind: "navigate", label: "查看原客户赔付", permissions: permit("exceptions:read"),
+      disabled: linkBlocked, to: destination("exceptions-detail", { enterpriseId, kind: "claim", recordId: claim.relatedClaimId }) });
+    if (claim.commissionId && can("plans:read")) actions.push({ id: "commission", kind: "navigate", label: "查看原采购委托", permissions: permit("plans:read"),
+      disabled: linkBlocked, to: destination("transport-plans-detail", { enterpriseId, kind: "commission", recordId: claim.commissionId }) });
+  }
   if (owner && record?.kind === "claim" && record.value.state === "confirmed" && record.value.offer && record.value.decision?.decision === "accept"
     && !query.error && !query.isPlaceholderData && can("settlements:read")) {
     const accounting = claimAccountingAction(enterpriseId, record.value.id);
@@ -328,7 +341,9 @@ function Detail() {
   const positions = ledger.data?.positions.filter(position => !/^0(?:\.0+)?$/.test(position.quantity)
     && (record?.kind !== "incident" || !record.value.affected.length || record.value.affected.some(line => line.positionId === position.id))) ?? [];
   const holds = ledger.data?.holds.filter(hold => hold.sourceId === recordId && hold.state === "frozen") ?? [];
-  if ((action === "claimSubmit" || action === "claimRecovery") && record?.kind === "incident" && available[action]) return <ClaimEditor incidentId={recordId} recovery={action === "claimRecovery"} onBack={() => setAction(undefined)} />;
+  if ((action === "claimSubmit" || action === "claimRecovery") && record?.kind === "incident" && available[action])
+    return <ClaimEditor incidentId={recordId} orderId={record.value.orderId} incidentRevision={record.value.revision}
+      recovery={action === "claimRecovery"} onBack={() => setAction(undefined)} />;
   if (action === "policyEdit" && record?.kind === "policy" && available.policyEdit) return <InsuranceEditor policy={record.value} onBack={() => setAction(undefined)} />;
   if (action === "emergencyRecord" && record?.kind === "incident" && available.emergencyRecord) return <EmergencyEditor incidentId={recordId} onBack={() => setAction(undefined)} />;
   if (action === "emergencyPlanEdit" && record?.kind === "emergency_plan" && available.emergencyPlanEdit) return <EmergencyEditor plan={record.value} onBack={() => setAction(undefined)} />;
@@ -356,7 +371,7 @@ function Detail() {
         {action === "emergencyClose" && dateField(["completedAt"], "保全措施实际完成时间", disabled)}
         {action === "emergencyDecision" && <><Form.Item name="decision" label="原客户决定" rules={[{ required: true }]}><Select disabled={disabled} options={options({ confirm: "确认原保全事实", dispute: "对保全事实有争议" })} /></Form.Item>
           {textField(["signedBy"], "原客户签署人", 160, disabled)}{dateField(["signedAt"], "实际签署时间", disabled)}{noteField(["identityEvidence"], "客户签署身份依据", disabled)}</>}
-        {action === "claimOffer" && <>{quantityField(["amount"], "本次方案金额（CNY，两位小数）", disabled)}{dateField(["dueAt"], "拟结算期限", disabled)}
+        {action === "claimOffer" && <>{exceptionMoneyField("amount", "本次方案金额", disabled)}{dateField(["dueAt"], "拟结算期限", disabled)}
           {noteField(["liabilityEvidence"], "实际责任核定依据", disabled)}{noteField(["handoverEvidence"], "原货物与交接证据", disabled)}</>}
         {action === "claimDecision" && <><Form.Item name="decision" label="原对方决定" rules={[{ required: true }]}><Select disabled={disabled} options={options({ accept: "接受此版本方案", reject: "拒绝此版本方案" })} /></Form.Item>
           {textField(["signedBy"], "原对方签署人", 160, disabled)}{dateField(["signedAt"], "实际签署时间", disabled)}{noteField(["identityEvidence"], "原对方签署身份依据", disabled)}</>}

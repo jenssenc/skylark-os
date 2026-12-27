@@ -1,6 +1,7 @@
 /** 签收与异常沿公共页面、原HTTP及唯一操作恢复；合同方与实际办理企业分别核对。 */
-import { Alert, ListSection, Table } from "@rental-os/platform-admin/core";
+import { Alert, Form, Input, ListSection, Table } from "@rental-os/platform-admin/core";
 import { RecordDetailStack, RecordFacts } from "@rental-os/platform-admin/ui";
+import { BillingMoney } from "../../src/billing/contracts";
 import { DELIVERY_NON_COLLECTION_LABELS, ExceptionsReceiptLookup, ExceptionsReceiptSchema, type ExceptionRecord, type DeliveryPreparation } from "../../src/exceptions/contracts";
 import { useMultimodalOriginalOperation, transportOperationFailure } from "../transport-resources/operation";
 import { at, useTransportNavigation } from "../transport-resources/shared";
@@ -15,6 +16,25 @@ import { EMERGENCY_MEASURES, EMERGENCY_SCENARIOS } from "../../src/exceptions/em
 import { ReverseArrangementFacts } from "./reverse-arrangement";
 export { at, destination, options, permit, unitLabels, useTransportNavigation as useExceptionsNavigation } from "../transport-resources/shared";
 export { dateField, noteField, quantityField, textField, ReferenceSelect } from "../transport-resources/fields";
+
+/** 保额、索赔和赔付方案均精确到分。只补位，超精度不得在录入时替用户舍入。 */
+export function exceptionMoney(input: unknown) {
+  const raw = typeof input === "string" ? input.trim() : "";
+  let normalized = raw;
+  if (!raw.includes(".")) normalized += ".00";
+  else if (/\.\d$/.test(raw)) normalized += "0";
+  const result = BillingMoney.safeParse(normalized);
+  if (!result.success || result.data === "0.00") throw new Error("请输入大于零的人民币金额，最多两位小数");
+  return result.data;
+}
+
+export function exceptionMoneyField(name: string, label: string, disabled: boolean) {
+  return <Form.Item name={name} label={label + "（元）"} rules={[{ required: true, message: "请填写" + label },
+    { validator: async (_, value) => { exceptionMoney(value); } }]}>
+    <Input inputMode="decimal" disabled={disabled} placeholder="最多两位小数" />
+  </Form.Item>;
+}
+
 /** 既有履约的录入由企业经办处理，确认只供管理员和业务岗。查看与原收据恢复独立。 */
 export function useExceptionAccess(enterpriseId: string, permitted: (key: string) => boolean) {
   const work = useEnterpriseWorkAccess(enterpriseId, "orders");
@@ -128,27 +148,40 @@ export function ExceptionFacts({ record, lines }: { record: ExceptionRecord; lin
       { key: "direction", label: "事项", value: record.value.direction === "customer_compensation" ? "对客户赔付" : "向原供应商追偿" },
       { key: "responsible", label: "合同责任企业", value: record.value.responsible.legalName }, { key: "party", label: "实际对方", value: record.value.counterparty.legalName },
       { key: "request", label: "申请金额", value: `${record.value.requestedAmount} ${record.value.currency}` },
+      { key: "incident", label: "原异常发生时间", value: at(record.value.incidentOccurredAt) },
+      { key: "origin", label: "原申请与身份依据", value: record.value.originEvidence, wide: true },
+      { key: "policy", label: "所引保单", value: record.value.policy ? `${record.value.policy.id} · 修订 ${record.value.policy.revision}` : "未关联保单", wide: true },
+      ...(record.value.commissionId ? [{ key: "commission", label: "所引委托", value: `${record.value.commissionId} · 修订 ${record.value.commissionRevision ?? "待核"}`, wide: true }] : []),
       { key: "reason", label: "申请理由", value: record.value.reason, wide: true }, { key: "evidence", label: "原材料", value: record.value.evidence, wide: true },
       { key: "deadline", label: "登记时限", value: record.value.deadlineAt ? at(record.value.deadlineAt) : "未核定" }, { key: "deadlineEvidence", label: "时限依据", value: record.value.deadlineEvidence, wide: true },
       { key: "offer", label: "本版本方案金额", value: record.value.offer ? `${record.value.offer.amount} ${record.value.offer.currency}` : "尚未提出" },
+      { key: "due", label: "拟结算期限", value: record.value.offer ? at(record.value.offer.dueAt) : "尚未提出" },
+      { key: "offerEvidence", label: "方案凭据", value: record.value.offer?.evidence ?? "尚未提出", wide: true },
       { key: "liability", label: "责任依据", value: record.value.offer?.liabilityEvidence ?? "待核定，不自动裁决", wide: true },
       { key: "handover", label: "交接依据", value: record.value.offer?.handoverEvidence ?? "尚未核定", wide: true },
       { key: "decision", label: "对方确认", value: record.value.decision ? `${record.value.decision.decision === "accept" ? "同意" : "拒绝"} · ${at(record.value.decision.signedAt)} · ${record.value.decision.evidence}` : "未确认", wide: true },
       { key: "closure", label: "终止依据", value: record.value.closeEvidence ?? "尚未终止", wide: true }
+    ]} /><Table rowKey="lineId" dataSource={record.value.cargo} pagination={false} columns={[
+      { title: "原货物行", dataIndex: "lineId" }, { title: "索赔数量", key: "quantity", render: (_, line) => line.quantity + " " + transportUnit(line.unit) }
     ]} /></ListSection>}
     {record.kind === "policy" && <ListSection title="保险原件及覆盖范围"><RecordFacts items={[
       { key: "number", label: "保单号", value: record.value.policyNumber }, { key: "insurer", label: "保险人", value: record.value.insurer.legalName },
       { key: "holder", label: "投保人", value: record.value.policyholder.legalName }, { key: "insured", label: "被保险人", value: record.value.insured.legalName },
       { key: "type", label: "险种", value: record.value.insuranceType }, { key: "value", label: "保险价值", value: `${record.value.insuredValue} ${record.value.currency}` },
+      { key: "issuedAt", label: "签发时间", value: at(record.value.issuedAt) },
+      { key: "plan", label: "登记依据", value: `${record.value.scope === "project" ? "项目统一保单" : "本合同保单"} · 计划版本 ${record.value.plan.version} · 修订 ${record.value.plan.revision}` },
       { key: "period", label: "保险期间", value: `${at(record.value.validFrom)} → ${at(record.value.validUntil)}`, wide: true },
       { key: "scope", label: "覆盖段", value: record.value.plan.segments.map(value => value.title).join("、"), wide: true },
       { key: "deductible", label: "免赔", value: record.value.deductible, wide: true }, { key: "exclusions", label: "除外", value: record.value.exclusions, wide: true },
       { key: "claims", label: "理赔资料与时效", value: record.value.claimInstructions, wide: true }, { key: "evidence", label: "原件", value: record.value.policyEvidence, wide: true },
-      { key: "verified", label: "核验来源", value: record.value.verification?.evidence ?? "未核验，不表示承保成功", wide: true },
-      { key: "cancel", label: "撤保原件", value: record.value.cancellation ? `${at(record.value.cancellation.effectiveAt)} · ${record.value.cancellation.evidence}` : "未登记撤保" },
+      { key: "verified", label: "保险人确认与核验凭据", value: record.value.verification
+        ? `${at(record.value.verification.issuerConfirmedAt)} · ${record.value.verification.documentReference} · ${record.value.verification.evidence}` : "原件尚未核验", wide: true },
+      { key: "cancel", label: "撤保生效时间与原件", value: record.value.cancellation
+        ? `${at(record.value.cancellation.effectiveAt)} · ${record.value.cancellation.documentReference} · ${record.value.cancellation.evidence}` : "未登记撤保", wide: true },
+      ...(record.value.withdrawalEvidence ? [{ key: "withdrawal", label: "撤回草稿依据", value: record.value.withdrawalEvidence, wide: true }] : []),
       { key: "connection", label: "保险人接口", value: "未连接" }
     ]} /><Table rowKey="lineId" dataSource={record.value.cargo} pagination={false} columns={[
-      { title: "原货物行", dataIndex: "lineId" }, { title: "数量", dataIndex: "quantity" }, { title: "单位", dataIndex: "unit" }
+      { title: "原货物行", dataIndex: "lineId" }, { title: "投保数量", key: "quantity", render: (_, line) => line.quantity + " " + transportUnit(line.unit) }
     ]} /></ListSection>}
     {record.kind === "change_request" && <ListSection title="原变更申请与影响"><RecordFacts items={[
       { key: "kind", label: "申请类型", value: transportChangeLabel(record.value.proposal.kind) },
