@@ -778,6 +778,10 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
     // 带任一分页参数返回 { items, page, pageSize, total } 信封。空间取自会话。
     method: "get", path: "/api/rental/v1/orders", tag: "RentalCore", operationId: "listRentalCoreOrders",
     summary: "List Rental Core orders (server-side filters and sorting before pagination; paged envelope when page/pageSize given)", permissions: ["rental-os:order:view"], responseSchema: "RentalOrderListResponse",
+    errorResponses: {
+      "400": { description: "查询参数无效。运单更新时间须与寄送方向同用，起止时间须成对传入并包含时区。", schema: "RentalHttpErrorResponse" },
+      "409": { description: "读取期间订单分页、汇总或寄送记录不一致，请按原筛选条件重新读取。", schema: "RentalHttpErrorResponse" }
+    },
     parameters: [
       clientLocationParameter,
       queryParam("page", { type: "integer", minimum: 1, maximum: 1000000 }),
@@ -788,6 +792,8 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
       queryParam("to", { type: "string", description: "原 DTO 接收 ISO8601 日期或时间，筛选起租时点早于 to 的订单。" }),
       queryParam("assignment", { type: "string", enum: ["pending", "partial", "unlocked", "locked", "issue"] }),
       queryParam("shipment", { type: "string", enum: ["all", "outbound", "return"], description: "只查有对应承运记录的订单，分页响应含本页寄送记录。" }),
+      queryParam("shipmentUpdatedFrom", { type: "string", format: "date-time", description: "同方向同运单号最近承运事件的起点（含），须含时区并与 shipment 及 shipmentUpdatedBefore 同用。" }),
+      queryParam("shipmentUpdatedBefore", { type: "string", format: "date-time", description: "同方向同运单号最近承运事件的终点（不含），须含时区并晚于 shipmentUpdatedFrom。" }),
       queryParam("pendingFeeOnly", { oneOf: [{ type: "boolean" }, { type: "string" }], description: "原 DTO 将 true、字符串 true 或 1 转为 true，其余请求值转为 false。" }),
       queryParam("sort", { type: "string", maxLength: 256, description: "Ordered unique field.asc/field.desc priorities, comma-separated, max 8. Fields: createdAt, orderNo, customerName, startAt, endAt, payableAmount, quoteNo, status. Applied before pagination with an id tie-breaker." })
     ]

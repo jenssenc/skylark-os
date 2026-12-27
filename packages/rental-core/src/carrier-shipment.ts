@@ -1,5 +1,5 @@
 /** 原承运里程碑、在途占用与计租窗口规则；事件写入、当前授权及库存事务由原调用者处理。 */
-import type { RentalCarrierShipmentEventType } from "./contracts";
+import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, type RentalCarrierShipmentEventType, type RentalOrder, type RentalOrderListQuery, type RentalOrderPage } from "./contracts";
 
 export interface CarrierShipmentTimelineFact {
   type: RentalCarrierShipmentEventType;
@@ -16,6 +16,73 @@ export interface CarrierShipmentEventAttempt {
 }
 
 const timestamp = (value: string | Date) => value instanceof Date ? value.getTime() : Date.parse(value);
+
+interface ShipmentPageEvent {
+  orderId: string;
+  type: string;
+  occurredAt: Date;
+  trackingNumber: string;
+  carrierName: string;
+  hasEvidence: boolean;
+}
+
+type ShipmentBillingStage = NonNullable<RentalOrderPage["shipments"]>[number]["billingStage"];
+
+/** 按整单核对原签收、交寄凭证和实际起租时间，缺失或冲突时留待核实。 */
+export function shipmentBillingStage(events: readonly ShipmentPageEvent[], actualRentalStartAt?: string): ShipmentBillingStage {
+  const dispatch = events.filter(event => event.type === "outbound_dispatched");
+  if (dispatch.length !== 1 || !dispatch[0].hasEvidence) return;
+  if (!actualRentalStartAt) {
+    return events.length === 1 ? "awaiting_signature" : undefined;
+  }
+  const signed = events.filter(event => event.type === "customer_signed");
+  if (signed.length !== 1 || !signed[0].hasEvidence || signed[0].occurredAt.getTime() !== timestamp(actualRentalStartAt)
+    || signed[0].occurredAt < dispatch[0].occurredAt) return;
+  const handoff = events.filter(event => event.type === "customer_handoff");
+  const received = events.filter(event => event.type === "warehouse_received");
+  if (!handoff.length) return received.length ? undefined : "started";
+  if (handoff.length !== 1 || !handoff[0].hasEvidence) return;
+  if (received.length > 1 || received.length && received[0].occurredAt < handoff[0].occurredAt) return;
+  return carrierBillableWindow({ signedAt: signed[0].occurredAt, handoffAt: handoff[0].occurredAt }) ? "stopped" : undefined;
+}
+
+/** 输入为已获权当页、按发生时间倒序的承运记录。方向和日期只筛选运单，不截断整单计租依据。 */
+export function shipmentPageEvents(
+  rows: readonly ShipmentPageEvent[],
+  direction: NonNullable<RentalOrderListQuery["shipment"]>,
+  window: RentalOrderPage["shipmentWindow"],
+  orders: readonly Pick<RentalOrder, "id" | "actualRentalStartAt">[]
+) {
+  const byOrder = new Map<string, ShipmentPageEvent[]>();
+  for (const event of rows) {
+    const events = byOrder.get(event.orderId) ?? [];
+    events.push(event);
+    byOrder.set(event.orderId, events);
+  }
+  const stages = new Map<string, ShipmentBillingStage>();
+  for (const order of orders) {
+    stages.set(order.id, shipmentBillingStage(byOrder.get(order.id) ?? [], order.actualRentalStartAt));
+  }
+  const period = window && { from: Date.parse(window.from), before: Date.parse(window.before) };
+  const matches = new Map<string, boolean>();
+  const shipments: NonNullable<RentalOrderPage["shipments"]> = [];
+  for (const { orderId, type, occurredAt, trackingNumber, carrierName } of rows) {
+    if (!stages.has(orderId)) continue;
+    const eventType = RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.find(value => value === type);
+    if (!eventType) continue;
+    const side = eventType === "customer_handoff" || eventType === "warehouse_received" ? "return" : "outbound";
+    if (direction !== "all" && side !== direction) continue;
+    if (period) {
+      const key = JSON.stringify([orderId, side, trackingNumber]);
+      if (!matches.has(key)) matches.set(key, occurredAt.getTime() >= period.from && occurredAt.getTime() < period.before);
+      if (!matches.get(key)) continue;
+    }
+    const billingStage = stages.get(orderId);
+    shipments.push({ orderId, type: eventType, occurredAt: occurredAt.toISOString(), carrierName, trackingNumber,
+      ...(billingStage ? { billingStage } : {}) });
+  }
+  return shipments;
+}
 
 /** 签收和仓库验收分别与取还检查/库存事务原子落库，不允许从普通时间线入口预写。 */
 export function canRecordCarrierShipmentEventDirectly(type: RentalCarrierShipmentEventType): boolean {

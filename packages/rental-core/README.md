@@ -1,6 +1,6 @@
 # Zelo Rental Core
 
-[寄送运单](admin/orders/ShipmentList.tsx)沿订单页切换。分页读取 GET /rental/v1/orders 时可传 shipment=all、outbound 或 return，按订单分页并返回本页已获权订单对应的承运事件摘要。搜索可匹配当前方向的运单号。同一订单可有寄出和退回两行，合计按订单数显示。未传参数时沿原响应，缺少摘要提示服务未提供。详情、证据和所有办理均回原订单。
+[寄送运单](admin/orders/ShipmentList.tsx)沿订单页切换。分页读取 GET /rental/v1/orders 时可传 shipment=all、outbound 或 return，按订单分页并返回本页已获权订单对应的承运事件摘要。搜索可匹配当前方向的运单号。同一订单可有寄出和退回两行，合计按订单数显示。可成对传入 shipmentUpdatedFrom（含）和 shipmentUpdatedBefore（不含），按同方向同运单号最新承运事件的发生时间筛选，响应中 shipmentWindow 回显该范围。billingStage 依据整单签收、交寄凭证标记计租阶段。详情回读原订单的承运事件，办理仍在原订单进行。
 
 同仓初始来源为原 `Zelo-rental-core` 已合提交 `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`。本包继续纳入原行业扩展固定 `f732e8d301bdc718b423d1c4c4fa4a2d13d294c9` 的资产来源、成本及原租金/现金归属成果，保留当前跨 Core 收据交接、会话装配和三行业模板。当前 PostgreSQL 17 数据为 `0.2.0` 的独立空 schema 初始基线；原 `0.1.16` 的十六份迁移属于历史分期，旧发行、七份既有 SQL 与新增九份 SQL 的原字节和身份保留。新开发在本仓 `packages/rental-core` 提交。
 

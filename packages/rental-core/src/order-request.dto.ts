@@ -66,6 +66,7 @@ import {
   IsEnum,
   IsIn,
   IsISO8601,
+  IsRFC3339,
   IsNotEmpty,
   IsNumber,
   IsObject,
@@ -1233,6 +1234,12 @@ export class UpdateRentalServiceOccurrenceDto implements UpdateRentalServiceOccu
 export class ListRentalOrdersQueryDto implements RentalOrderListQuery {
   @IsOptional() @IsIn(["all", "outbound", "return"])
   shipment?: "all" | "outbound" | "return";
+
+  @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
+  shipmentUpdatedFrom?: string;
+
+  @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
+  shipmentUpdatedBefore?: string;
 
   @IsOptional() @IsString() @MaxLength(256)
   sort?: string;

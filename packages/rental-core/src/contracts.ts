@@ -764,6 +764,8 @@ export interface RentalCarrierShipmentEvent {
   workspaceId: string;
   orderId: string;
   type: RentalCarrierShipmentEventType;
+  /** 整单签收、交寄凭证核实的计租阶段，仅在读取时提供。依据不足、时间冲突或旧宿主省略。 */
+  billingStage?: "awaiting_signature" | "started" | "stopped";
   occurredAt: string;
   carrierName: string;
   trackingNumber: string;
@@ -6411,6 +6413,9 @@ export type RentalOrderSortField = (typeof RENTAL_ORDER_SORT_FIELDS)[number];
 export interface RentalOrderListQuery {
   /** 仅筛选有对应承运事件的寄送订单，按订单分页。 */
   shipment?: "all" | "outbound" | "return";
+  /** 按同方向同运单号的最后一次承运事件筛选。随 shipment 成对传入含时区的完整时间戳，起点含、终点不含。 */
+  shipmentUpdatedFrom?: string;
+  shipmentUpdatedBefore?: string;
   /** 宿主已校验的门店筛选，仅与原地点/dataScope范围求交，不授予访问权。 */
   locationId?: string;
   page?: number;
@@ -6435,7 +6440,9 @@ export interface RentalOrderListQuery {
 
 export interface RentalOrderPage {
   /** Only for paged shipment reads. No evidence files or operator identity. */
-  shipments?: Pick<RentalCarrierShipmentEvent, "orderId" | "type" | "occurredAt" | "trackingNumber" | "carrierName">[];
+  shipments?: Array<Pick<RentalCarrierShipmentEvent, "orderId" | "type" | "occurredAt" | "trackingNumber" | "carrierName" | "billingStage">>;
+  /** 回显服务端实际使用的时间范围，供新页面识别尚未支持时间筛选的宿主。 */
+  shipmentWindow?: { from: string; before: string };
   items: RentalOrder[];
   page: number;
   pageSize: number;

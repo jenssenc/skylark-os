@@ -36,6 +36,10 @@ import {
 } from "./http-openapi-contract";
 
 const timestampSchema: SchemaObject = { type: "string", format: "date-time" };
+export const shipmentBillingStageSchema: SchemaObject = {
+  type: "string", enum: ["awaiting_signature", "started", "stopped"],
+  description: "整单承运凭证所示的未起租、计租中或已止租。依据不足或时间冲突时省略。"
+};
 
 export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   RentalOrderLine: objectOf({
@@ -535,8 +539,10 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       summary: ref("RentalOrderListSummary"),
       shipments: { type: "array", items: objectOf({
         orderId: stringSchema, type: { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] },
-        occurredAt: { type: "string", format: "date-time" }, trackingNumber: stringSchema, carrierName: stringSchema
-      }, ["orderId", "type", "occurredAt", "trackingNumber", "carrierName"]) }
+        occurredAt: { type: "string", format: "date-time" }, trackingNumber: stringSchema, carrierName: stringSchema,
+        billingStage: shipmentBillingStageSchema
+      }, ["orderId", "type", "occurredAt", "trackingNumber", "carrierName"]) },
+      shipmentWindow: objectOf({ from: { type: "string", format: "date-time" }, before: { type: "string", format: "date-time" } }, ["from", "before"])
     } satisfies Record<keyof RentalOrderPage, SchemaObject>, ["items", "page", "pageSize", "total"]),
     description: "提供 page 或 pageSize 时的原分页响应。摘要按同一筛选集合计算，历史调用方可省略 summary。",
     example: { items: [], page: 1, pageSize: 20, total: 0, summary: { statusBreakdown: [], pendingFeeCount: 0 } }

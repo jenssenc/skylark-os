@@ -1100,7 +1100,12 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       AND e.type IN (${join(query.shipment === "outbound" ? ["outbound_dispatched", "customer_signed"]
         : query.shipment === "return" ? ["customer_handoff", "warehouse_received"]
         : ["outbound_dispatched", "customer_signed", "customer_handoff", "warehouse_received"])})` : undefined;
-    if (shipmentMatch) conditions.push(sql`o."fulfillmentMode" = 'carrier_shipping' AND EXISTS (${shipmentMatch})`);
+    // 在订单计数、摘要和分页之前按运单的最新进展筛选，避免签收后的旧寄出记录仍命中旧日期。
+    const shipmentWindow = query.shipmentUpdatedFrom && query.shipmentUpdatedBefore ? sql`
+      GROUP BY e."trackingNumber", (e.type IN ('customer_handoff', 'warehouse_received'))
+      HAVING MAX(e."occurredAt") >= ${new Date(query.shipmentUpdatedFrom)}
+         AND MAX(e."occurredAt") < ${new Date(query.shipmentUpdatedBefore)}` : empty;
+    if (shipmentMatch) conditions.push(sql`o."fulfillmentMode" = 'carrier_shipping' AND EXISTS (${shipmentMatch} ${shipmentWindow})`);
     const keyword = query.keyword?.trim();
     if (keyword) {
       const pattern = `%${keyword.replace(/[\\%_]/g, "\\$&")}%`;
@@ -1108,7 +1113,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         o.\"orderNo\" LIKE ${pattern}
         OR o.\"customerName\" LIKE ${pattern}
         OR o.\"payerSubjectCustomerId\" LIKE ${pattern}
-        ${shipmentMatch ? sql`OR EXISTS (${shipmentMatch} AND e."trackingNumber" LIKE ${pattern})` : empty}
+        ${shipmentMatch ? sql`OR EXISTS (${shipmentMatch} AND e."trackingNumber" LIKE ${pattern} ${shipmentWindow})` : empty}
         OR (o.\"membershipSnapshot\" ->> 'corporateCustomerName') LIKE ${pattern}
       )`);
     }

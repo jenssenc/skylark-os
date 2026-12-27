@@ -98,7 +98,7 @@ import { inspectionClosureError, validateInspectionCustomerResponse } from "./in
 import { inspectionEvidenceIds, inspectionEvidenceRequiredError } from "./inspection-evidence";
 import { serviceCancellationAmounts, type ServiceCancellationSelection } from "./service-cancellation";
 import { redactDeliveryAddressPhone } from "./delivery-address-privacy";
-import { canRecordCarrierShipmentEventDirectly, carrierBillableWindow, carrierShipmentEventError, rentalOrderDueAt } from "./carrier-shipment";
+import { canRecordCarrierShipmentEventDirectly, carrierBillableWindow, carrierShipmentEventError, rentalOrderDueAt, shipmentBillingStage, shipmentPageEvents } from "./carrier-shipment";
 import { returnPricingSlices } from "./return-pricing";
 import { exchangePickupInspectionRequirements } from "./exchange-inspection";
 import { PlatformOperationLogService } from "@rental-os/platform-server/operation-log";
@@ -358,7 +358,7 @@ export class RentalCoreController {
   private async carrierShipmentEvents(tenantId: string, orderId: string, tx?: Prisma.TransactionClient) {
     const workspaceId = this.service.resolveWorkspaceId(tenantId);
     const rows = await (tx ?? this.prisma).rentalCarrierShipmentEvent.findMany({
-      where: { tenantId, workspaceId, orderId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }]
+      where: { tenantId, workspaceId, orderId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }]
     });
     return rows.map((row) => ({ ...row, evidenceFileAssetIds: carrierEvidenceIds(row.evidenceFileAssetIds) }));
   }
@@ -392,7 +392,12 @@ export class RentalCoreController {
   async listCarrierShipmentEvents(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     const order = await this.service.getOrder(req.user.tenantId, id);
     if (order.fulfillmentMode !== "carrier_shipping") throw new ConflictException("该订单不是承运寄送订单");
-    return this.carrierShipmentEvents(req.user.tenantId, id);
+    assertRentalClientOrderLocation(rentalClientLocationId(req), order);
+    const events = await this.carrierShipmentEvents(req.user.tenantId, id);
+    const billingStage = shipmentBillingStage(events.map(event => ({
+      ...event, hasEvidence: event.evidenceFileAssetIds.some(assetId => assetId.trim().length > 0)
+    })), order.actualRentalStartAt);
+    return billingStage ? events.map(event => ({ ...event, billingStage })) : events;
   }
 
   @Post("orders/:id/carrier-shipment/events")
@@ -1293,6 +1298,12 @@ export class RentalCoreController {
    * 空间不由客户端传入，与其他路由一样从会话解析。
    */
   @Get("orders") async orders(@Req() req: AuthenticatedRequest, @Query() query: ListRentalOrdersQueryDto) {
+    const { shipmentUpdatedFrom: from, shipmentUpdatedBefore: before } = query;
+    if (from !== undefined || before !== undefined) {
+      if (!query.shipment || !from || !before || !(Date.parse(from) < Date.parse(before))) {
+        throw new BadRequestException("请选择寄送方向和有效的运单更新日期范围");
+      }
+    }
     const result = await this.service.queryOrders(req.user.tenantId, { ...query, locationId: rentalClientLocationId(req) });
     if (query.page === undefined && query.pageSize === undefined) return result.items;
     if (!query.shipment) return result;
@@ -1301,12 +1312,24 @@ export class RentalCoreController {
     const ids = result.items.filter(order => order.fulfillmentMode === "carrier_shipping").map(order => order.id);
     const rows = ids.length ? await this.prisma.rentalCarrierShipmentEvent.findMany({
       where: { tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: { in: ids },
-        type: { in: query.shipment === "outbound" ? ["outbound_dispatched", "customer_signed"]
-          : query.shipment === "return" ? ["customer_handoff", "warehouse_received"] : [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] } },
-      select: { orderId: true, type: true, occurredAt: true, trackingNumber: true, carrierName: true },
+        type: { in: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] } },
+      select: { orderId: true, type: true, occurredAt: true, trackingNumber: true, carrierName: true, evidenceFileAssetIds: true },
       orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }, { id: "desc" }]
     }) : [];
-    return { ...result, shipments: rows.map(event => ({ ...event, occurredAt: event.occurredAt.toISOString() })) };
+    const shipmentWindow = from && before ? { from, before } : undefined;
+    const events = rows.map(({ evidenceFileAssetIds, ...event }) => ({
+      ...event, hasEvidence: carrierEvidenceIds(evidenceFileAssetIds).some(id => id.trim().length > 0)
+    }));
+    const shipments = shipmentPageEvents(events, query.shipment, shipmentWindow, result.items);
+    // 订单分页与事件投影分次读取。并发签收可能令原命中的运单移出日期范围，不能交回一页空行和旧总数。
+    const projected = new Set(shipments.map(event => event.orderId));
+    const expected = Math.min(result.pageSize, Math.max(0, result.total - (result.page - 1) * result.pageSize));
+    const summaryTotal = result.summary?.statusBreakdown.reduce((count, entry) => count + entry.count, 0);
+    if (result.items.length !== expected || (summaryTotal !== undefined && summaryTotal !== result.total)
+      || result.items.some(order => !projected.has(order.id))) {
+      throw new ConflictException("寄送记录已变化，请重新读取当前筛选结果");
+    }
+    return { ...result, shipmentWindow, shipments };
   }
   /**
    * DOC-PRINT-01：订单详情页与 APP 统一读取同一份服务端客户凭证快照。
