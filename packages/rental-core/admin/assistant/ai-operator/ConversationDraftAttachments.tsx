@@ -1,7 +1,7 @@
 /** Original draft upload controls and retained receipt recovery. Local edits
  * stay with their task draft. Downloads recheck the same completed receipt;
  * signed links belong only to the visible instance. */
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { AI_TASK_ATTACHMENT_LIMIT, type AiConversationFileDownloadObservationDraft } from '@rental-os/platform-contracts/ai-original-result';
 import { ActionButton, Alert, Button, FileUpload } from '@rental-os/platform-admin/ui';
 import { useAiManagementLocale } from '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale';
@@ -96,6 +96,17 @@ export function ConversationDraftAttachments() {
       throw error;
     } finally { if (request.current === pending) request.current = null; }
   };
+  const followDownload = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!currentDownload || !download || liveDownload.current !== download) { event.preventDefault(); return; }
+    liveDownload.current = null;
+    if (!ownsFile(currentDownload.item) || !scope.current.operator.canOpenDraftFileDownload(currentDownload.item, currentDownload.receipt)) {
+      event.preventDefault();
+      forgetDownload(download, Date.parse(currentDownload.receipt.expiresAt) <= Date.now());
+    } else {
+      // Let the browser follow the authorized link before removing it.
+      setTimeout(() => forgetDownload(download), 0);
+    }
+  };
   if (!operator.draftFilesEnabled || !operator.current()) return null;
   const items = operator.draftFiles?.items ?? [], editable = operator.canEditDraftFiles();
   if (!items.length && !canPrepare) return null;
@@ -183,17 +194,9 @@ export function ConversationDraftAttachments() {
               successLabel={label('下载链接已就绪', 'Download link ready')}
               onAction={() => readDownload(item)} />}
             {currentDownload?.item === item && <a href={currentDownload.receipt.downloadUrl} download={item.fileName}
-              target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => {
-                if (!download || liveDownload.current !== download) { event.preventDefault(); return; }
-                liveDownload.current = null;
-                if (!ownsFile(item) || !scope.current.operator.canOpenDraftFileDownload(item, currentDownload.receipt)) {
-                  event.preventDefault();
-                  forgetDownload(download, Date.parse(currentDownload.receipt.expiresAt) <= Date.now());
-                } else {
-                  // Let the browser follow the authorized link before removing it.
-                  setTimeout(() => forgetDownload(download), 0);
-                }
-              }}>{label('下载原附件', 'Download original attachment')}</a>}
+              target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={followDownload}
+              onAuxClick={event => { if (event.button === 1) followDownload(event); }}>
+              {label('下载原附件', 'Download original attachment')}</a>}
             <Button htmlType="button" size="small" variant="outlined" disabled={!operator.canRemoveDraftFile(item)}
               aria-describedby={needsReconciliation ? removalHint : undefined}
               onClick={() => operator.removeDraftFile(item)}>{label('从草稿移除', 'Remove from draft')}</Button>

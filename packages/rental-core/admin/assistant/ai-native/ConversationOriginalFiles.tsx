@@ -1,7 +1,7 @@
 /** Explicit metadata and download reads for one retained original turn.
  * Admission and Task checks surround each file read. Signed URLs stay in this
  * visible instance and never enter a draft, model input or original receipt. */
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type Ref } from 'react';
 import { AI_CONVERSATION_DRAFT_VERSION, validateAiConversationAdmissionDraft, validateAiConversationTurnDraft,
   type AiConversationTurnObservationDraft } from '@rental-os/shared';
 import { isAiConversationFileDownloadObservation, isAiConversationOriginalFilesObservation,
@@ -46,8 +46,9 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
   const actor = actorOf(auth), admissionOwner = JSON.stringify([identity, actor, conversationId, turn]);
   const owner = JSON.stringify([admissionOwner, observationKey]);
   const eligible = validateAiConversationTurnDraft(turn) && turn.material === 'retained' && !!turn.task && !('creation' in turn);
-  const scope = useRef({ owner, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged });
-  scope.current = { owner, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged };
+  const visit = useMemo(() => ({}), [owner, visible, api, session]);
+  const scope = useRef({ owner, visit, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged });
+  scope.current = { owner, visit, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged };
   const flight = useRef<AbortController | null>(null), mounted = useRef(false);
   const [view, setView] = useState(() => emptyView(owner));
   const latest = useRef(view); latest.current = view;
@@ -59,7 +60,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       && now.sessionVerified && !!now.token && !!now.user && !now.user.isSaasAdmin
       && !!now.tenant?.tenantId && !!now.currentWorkspaceId && actorOf(now) === actor;
   };
-  const permitted = () => !!api && eligible && owns() && scope.current.owner === owner
+  const permitted = () => !!api && eligible && owns() && scope.current.visit === visit
     && scope.current.visible && !document.hidden && scope.current.current();
   const clear = () => { flight.current?.abort(); flight.current = null; publish(emptyView(owner)); };
   const allowed = permitted();
@@ -108,7 +109,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       return basis;
     };
     try {
-      const basis = await verify();
+      const basis = await verify(); check();
       if (file && previous.material?.taskBasis !== basis) throw Error('AI_REVISION_CONFLICT');
       checkingTask = false;
       let material: FileMaterial, download: Download | null = null;
@@ -121,7 +122,8 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
         if (!isAiConversationOriginalFilesObservation(observation, originalQuery)) throw Error('AI_RESOURCE_UNAVAILABLE');
         material = { observation, taskBasis: basis };
       }
-      if (await verify() !== basis) throw Error('AI_REVISION_CONFLICT');
+      const after = await verify(); check();
+      if (after !== basis) throw Error('AI_REVISION_CONFLICT');
       if (download && !isAiConversationFileDownloadObservation(download.receipt, downloadQuery(download.file))) throw Error('AI_RESOURCE_UNAVAILABLE');
       publish({ owner, material, download, downloadFeedback: null, busy: false, error: null });
     } catch (error) {
@@ -148,10 +150,22 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
     if (now.owner === owner && now.download === download) publish({ ...now, download: null,
       downloadFeedback: expired ? { file: download.file, status: 'expired' } : null });
   };
-  const canOpen = (download: Download) => mounted.current && permitted() && !flight.current
+  const used = useRef(new WeakSet<Download>());
+  const canOpen = (download: Download) => mounted.current && permitted() && !flight.current && !used.current.has(download)
     && latest.current.owner === owner && latest.current.download === download
     && latest.current.material?.observation.files.includes(download.file)
     && isAiConversationFileDownloadObservation(download.receipt, downloadQuery(download.file));
+  const follow = (event: MouseEvent<HTMLAnchorElement>, download: Download) => {
+    if (!canOpen(download)) {
+      event.preventDefault();
+      forgetDownload(download, Date.parse(download.receipt.expiresAt) <= Date.now());
+      return;
+    }
+    // Claim this link synchronously. Removing it must wait for the browser's
+    // default action, but another click cannot reuse it in that interval.
+    used.current.add(download);
+    setTimeout(() => forgetDownload(download), 0);
+  };
   useImperativeHandle(ref, () => ({ read: () => read() }));
   useEffect(() => {
     const download = view.owner === owner ? view.download : null;
@@ -185,10 +199,9 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
                 : feedback === 'expired' ? label('重新获取下载链接', 'Renew download link') : label('获取下载链接', 'Get download link')}
               successLabel={label('下载链接已就绪', 'Download link ready')} />
             {download && canOpen(download) && <a href={download.receipt.downloadUrl} download={file.fileName} target="_blank"
-              rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => {
-                if (!canOpen(download)) { event.preventDefault(); forgetDownload(download, Date.parse(download.receipt.expiresAt) <= Date.now()); }
-                else setTimeout(() => forgetDownload(download), 0);
-              }}>{label('下载原附件', 'Download original attachment')}</a>}
+              rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => follow(event, download)}
+              onAuxClick={event => { if (event.button === 1) follow(event, download); }}>
+              {label('下载原附件', 'Download original attachment')}</a>}
           </div>
           {feedback && <p className="operator-caption" role="status">{feedback === 'retry'
             ? label('下载读取暂未完成，可按同一原文件重新核对。', 'The download read did not complete. Retry using the same original file.')
