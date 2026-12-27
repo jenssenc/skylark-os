@@ -2,14 +2,17 @@
 /** 原 ClientAuth/Guard 的离线当前会话租约；只用内存行与可等待行锁，不连接数据库或启动服务。 */
 const assert = require("node:assert/strict");
 const { createHmac } = require("node:crypto");
-require("ts-node").register({ transpileOnly: true, compilerOptions: {
-  target: "ES2022", module: "commonjs", moduleResolution: "node", experimentalDecorators: true, emitDecoratorMetadata: true
-} });
-const { ClientAuthService } = require("../packages/rental-core/src/postgres-client-auth");
-const { createRentalAuthorization } = require("../packages/rental-core/src/http-auth");
-const { runWithRequestIdentity, enterRequestIdentity, getRequestIdentity } = require("@rental-os/platform-server/request-identity");
-const { hashOpaqueToken } = require("@rental-os/platform-server/password");
-const contracts = require("@rental-os/shared");
+// 主入口和客户事务入口必须共用调用方的源码加载器，否则两份 ALS 无法核对同一请求。
+function sessionServices(loader) {
+  const read = name => loader.load(loader.resolveSource(__filename, name, true));
+  return {
+    ClientAuthService: read("../packages/rental-core/src/postgres-client-auth").ClientAuthService,
+    createRentalAuthorization: read("../packages/rental-core/src/http-auth").createRentalAuthorization,
+    identity: read("@rental-os/platform-server/request-identity"),
+    hashOpaqueToken: read("@rental-os/platform-server/password").hashOpaqueToken,
+    contracts: read("@rental-os/shared")
+  };
+}
 
 const secret = "client-current-session-offline-secret";
 const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -23,7 +26,7 @@ const signed = changes => {
   return `${header}.${body}.${createHmac("sha256", `${secret}:client`).update(`${header}.${body}`).digest("base64url")}`;
 };
 
-function fixture() {
+function fixture({ ClientAuthService, hashOpaqueToken, identity: { runWithRequestIdentity, enterRequestIdentity } }) {
   const state = {
     tenant: { id: "tenant", code: "merchant", status: "ACTIVE" },
     customer: { id: "customer", tenantId: "tenant", customerType: "personal", status: "active", name: "客户", phone: "synthetic-phone" },
@@ -74,7 +77,7 @@ function fixture() {
     const active = () => assert.ok(open, "租约不得在已结束事务中读取");
     const tx = { ...tables(owner, active), async $queryRaw(query) {
       active();
-      const table = /FROM (Tenant|customer_profiles|customer_accounts|client_auth_sessions|customer_memberships) /u.exec(query.sql)?.[1];
+      const table = /FROM ("Tenant"|customer_profiles|customer_accounts|client_auth_sessions|customer_memberships) /u.exec(query.sql)?.[1].replaceAll('"', '');
       assert.ok(table, `意外 SQL：${query.sql}`);
       assert.match(query.sql, /FOR UPDATE$/u);
       assert.equal(query.values[0], "tenant");
@@ -112,15 +115,18 @@ function fixture() {
 const rejected = error => [401, 403, 409].includes(error?.status);
 let groups = 0, completed = false;
 async function check(name, consume) { await consume(); groups++; console.log(`PASS ${name}`); }
-process.once("beforeExit", () => assert.ok(completed, "租约测试不能留下未结束的等待"));
 
 async function main() {
+  const { createControllerSourceLoader } = require("../scripts/controller-sources.cjs");
+  const services = sessionServices(createControllerSourceLoader(require("node:path").resolve(__dirname, "..")));
+  const { ClientAuthService, createRentalAuthorization, contracts, identity: { runWithRequestIdentity, getRequestIdentity } } = services;
+  const createFixture = () => fixture(services);
   const oldSecret = process.env.AUTH_TOKEN_SECRET;
   process.env.AUTH_TOKEN_SECRET = secret;
   Date.now = () => now;
   try {
     await check("原 Guard 同实例投影、同事务重验、精确锁序及零旁路写", async () => {
-      const f = fixture(), authorization = createRentalAuthorization(contracts);
+      const f = createFixture(), authorization = createRentalAuthorization(contracts);
       const guard = new authorization.Guard({}, undefined, f.auth, { assertAllowed: async () => {} });
       await runWithRequestIdentity({}, async () => {
         const req = { method: "GET", url: "/client/v1/orders/original", headers: { authorization: `Bearer ${signed()}` } };
@@ -143,7 +149,7 @@ async function main() {
     });
 
     await check("复制投影、伪造签名、跨实例与跨请求均不能取得租约", async () => {
-      const f = fixture();
+      const f = createFixture();
       await assert.rejects(() => f.auth.authenticate(signed({ typ: "operator" })), rejected);
       await assert.rejects(() => f.auth.authenticate(signed().replace(/.$/u, "!")), rejected);
       await f.request(async context => {
@@ -168,7 +174,7 @@ async function main() {
         ...["tenant", "customer", "account", "session", "membership"].map(key => state => { state[key] = undefined; })
       ];
       for (const change of cases) {
-        const f = fixture();
+        const f = createFixture();
         await f.request(async context => {
           const writes = f.writes; change(f.state);
           await assert.rejects(() => f.tx(async tx => { await f.auth.lockCurrentSession(tx, context); assert.fail("不应执行业务"); }), rejected);
@@ -184,7 +190,7 @@ async function main() {
         state => { state.workspace.name = "changed"; }, state => { state.workspace.categoryCode = "camera"; },
         state => { state.session.wechatIdentityId = "changed"; }];
       for (const change of cases) {
-        const f = fixture(); await f.request(async context => {
+        const f = createFixture(); await f.request(async context => {
           change(f.state); await assert.rejects(() => f.tx(tx => f.auth.lockCurrentSession(tx, context)), error => error?.status === 409);
         });
       }
@@ -192,10 +198,10 @@ async function main() {
 
     await check("原会员只读资格保留，临时密码恢复例外不进入业务租约", async () => {
       for (const status of ["active", "suspended", "risk_restricted"]) {
-        const f = fixture(); f.state.membership.status = status;
+        const f = createFixture(); f.state.membership.status = status;
         await f.request(context => f.tx(async tx => assert.equal((await f.auth.lockCurrentSession(tx, context)).current.membershipStatus, status)));
       }
-      const f = fixture(); f.state.account.mustChangePassword = true;
+      const f = createFixture(); f.state.account.mustChangePassword = true;
       await assert.rejects(() => f.auth.authenticate(signed()), error => error?.status === 403);
       await f.request(async context => {
         assert.equal(context.customerId, "customer");
@@ -205,7 +211,7 @@ async function main() {
 
     await check("签名 access 到期与持久 session 到期分别在返回前复验", async () => {
       for (const expiry of ["access", "session"]) {
-        const f = fixture(), startedAt = now;
+        const f = createFixture(), startedAt = now;
         if (expiry === "session") f.state.session.expiresAt = new Date(now + 1000);
         await f.request(async context => {
           context.expiresAt = Number.MAX_SAFE_INTEGER;
@@ -218,7 +224,7 @@ async function main() {
 
     await check("等待 Tenant 或 Session 行锁后使用撤权后的真实行", async () => {
       for (const key of ["Tenant", "client_auth_sessions"]) {
-        const f = fixture(); await f.request(async context => {
+        const f = createFixture(); await f.request(async context => {
           const unblock = await f.hold(key), waiting = defer();
           f.onWait = locked => { if (locked === key) waiting.resolve(); };
           const result = f.tx(tx => f.auth.lockCurrentSession(tx, context));
@@ -231,7 +237,7 @@ async function main() {
     });
 
     await check("实际 logout 等待当前 session 租约结束且原重复退出幂等", async () => {
-      const f = fixture(); await f.request(async context => {
+      const f = createFixture(); await f.request(async context => {
         const locked = defer(), release = defer(), logoutWaiting = defer(); let logoutDone = false;
         f.onWait = (key, owner) => { if (key === "client_auth_sessions" && owner.startsWith("write")) logoutWaiting.resolve(); };
         const transaction = f.tx(async tx => {
@@ -249,7 +255,7 @@ async function main() {
     });
 
     await check("revalidate 拒绝同事务变化，失效租约不因恢复而复活", async () => {
-      const f = fixture(); await f.request(context => f.tx(async tx => {
+      const f = createFixture(); await f.request(context => f.tx(async tx => {
         const lease = await f.auth.lockCurrentSession(tx, context);
         f.state.membership.status = "risk_restricted";
         await assert.rejects(() => lease.revalidate(), error => error?.status === 409);
@@ -261,7 +267,7 @@ async function main() {
     await check("异步读取期间原 ALS 或 context 变化不能返回另一身份", async () => {
       for (const change of [context => { context.workspaceId = "other"; }, () => { getRequestIdentity().userId = "other"; },
         () => { getRequestIdentity().audience = "operator"; }]) {
-        const f = fixture(); await f.request(async context => {
+        const f = createFixture(); await f.request(async context => {
           f.readHook = async (table, owner) => { if (table === "membership" && owner !== "root") change(context); };
           await assert.rejects(() => f.tx(tx => f.auth.lockCurrentSession(tx, context)), error => error?.status === 403);
         });
@@ -274,4 +280,8 @@ async function main() {
   assert.equal(groups, 10); completed = true;
   console.log(`client current session lease: ${groups} groups passed`);
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { fixture, sessionServices, signed, secret };
+if (require.main === module) {
+  process.once("beforeExit", () => assert.ok(completed, "租约测试不能留下未结束的等待"));
+  main().catch(error => { console.error(error); process.exitCode = 1; });
+}

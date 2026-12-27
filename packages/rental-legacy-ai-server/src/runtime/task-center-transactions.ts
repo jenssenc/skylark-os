@@ -19,7 +19,7 @@ import type { AiTaskCredentialSource } from './task-current-action.authority';
 import { readOriginalTaskModelProvenance } from './task-request/prisma-original-request.repository';
 import { originalIdentityHash } from './task-request/original-request.authority';
 import { originalBody, parseStoredOriginalRequest } from './task-request/original-request.validation';
-import { holdAiTaskDeploymentAdmission, withAiTaskTransactionAuthority, type AiTaskTransactionReference } from './task-transaction-authority';
+import { holdAiTaskDeploymentAdmission, readOriginalRecoveryOrigin, withAiTaskTransactionAuthority, type AiTaskTransactionReference } from './task-transaction-authority';
 import { requireOriginalConversationBindingIn, requireOriginalConversationToolBindingIn,
   type AiCoreConversationBindings } from './core-conversation-bindings';
 import { assertCoreConversationToolPolicyIn } from './core-conversation-tool-policy';
@@ -142,28 +142,13 @@ export async function withTaskCenterTransactions<T>(dependencies: TaskCenterTran
   };
   // 原恢复可计量观察耗时，不能增加执行身份。仅服务端已登记的恢复调用选择此目的；
   // 每个参加事务及其提交前均核对同一 Run/Step/Plan 集合，不靠 HTTP body 放行。
-  const recoveryOrigin = async (reader: TaskCenterTransactionDb) => {
-    if (typeof reader.aiRun.findMany !== 'function' || typeof reader.aiTaskRunPlan?.findMany !== 'function') throw unavailable();
-    const task = await readTask(reader), where = { scopeId: task.scopeId, taskId };
-    const runs = await reader.aiRun.findMany({ where, orderBy: { sequence: 'asc' }, take: 1001,
-      select: { id: true, taskId: true, scopeId: true, sequence: true, actorKind: true, actorId: true,
-        resourceOriginRunId: true, inputReceiptId: true } });
-    const steps = await reader.aiStep.findMany({ where, orderBy: { id: 'asc' }, take: 1001,
-      select: { id: true, taskId: true, scopeId: true, runId: true, actionId: true, requestFingerprint: true,
-        inputRef: true, toolCode: true, toolVersion: true, sequence: true } });
-    const plans = await reader.aiTaskRunPlan.findMany({ where, orderBy: { runId: 'asc' }, take: 1001,
-      select: { taskId: true, scopeId: true, runId: true, planHash: true } });
-    if (!runs.length || runs.length > 1000 || steps.length > 1000 || plans.length > 1000
-      || runs.some(run => run.scopeId !== task.scopeId || run.taskId !== taskId || run.actorKind !== 'USER' || run.actorId !== ownerId)
-      || steps.some(step => step.scopeId !== task.scopeId || step.taskId !== taskId || !runs.some(run => run.id === step.runId))
-      || plans.some(plan => plan.scopeId !== task.scopeId || plan.taskId !== taskId || !runs.some(run => run.id === plan.runId))) throw denied();
-    return hash({ runs, steps, plans });
-  };
+  const recoveryOrigin = async (reader: TaskCenterTransactionDb) =>
+    readOriginalRecoveryOrigin(reader, await readTask(reader), { kind: 'USER', id: ownerId });
   const originalRecovery = purpose === 'original_recovery' ? await recoveryOrigin(db) : undefined;
   const binding = hash({ identity: originalIdentity, taskId, purpose });
   return withAiTaskTransactionAuthority({ binding, begin: async (tx, reference) => {
     await live();
-    if ('$transaction' in tx || reference.kind === 'creation' || originalRecovery !== undefined && reference.kind !== 'task') throw denied();
+    if ('$transaction' in tx || reference.kind === 'creation' || originalRecovery && !originalRecovery.accepts(reference)) throw denied();
     const task = await readTask(db), source = await readSource(db, task), business = await readBusinessSteps(db, task);
     if (!source && (!business.length || task.sceneCode !== 'quote_clarification')) throw unavailable();
     const immutableTask = taskKey(task), sourceKey = hash(source);
@@ -231,11 +216,11 @@ export async function withTaskCenterTransactions<T>(dependencies: TaskCenterTran
       const latest = await readTask(tx);
       if (taskKey(latest) !== immutableTask || hash(await readSource(tx, latest)) !== sourceKey
         || hash(await readBusinessSteps(tx, latest)) !== hash(business)) throw denied();
-      if (originalRecovery !== undefined && await recoveryOrigin(tx) !== originalRecovery) throw denied();
+      if (originalRecovery !== undefined && (await recoveryOrigin(tx)).fingerprint !== originalRecovery.fingerprint) throw denied();
     };
     const verifyReference = async (key: AiTaskTransactionReference) => {
       await live();
-      if (key.kind === 'creation' || originalRecovery !== undefined && key.kind !== 'task') throw denied();
+      if (key.kind === 'creation' || originalRecovery && !originalRecovery.accepts(key)) throw denied();
       // Stop/reject has its own original task-control policy. It cannot mint a
       // new run from expired input; nested new-work references must recheck it.
       if (originalRecovery === undefined && key.kind !== 'task_control') {

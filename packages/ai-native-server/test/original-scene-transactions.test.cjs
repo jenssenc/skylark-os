@@ -7,19 +7,21 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '../../..');
 const args = process.argv.slice(2);
 if (args.length && (args.length !== 2 || args[0] !== '--deps' || !args[1])) throw Error('只接受 --deps <node_modules>');
 const deps = path.resolve(args[1] || path.join(root, 'node_modules'));
 const temporary = path.join(root, 'output/.tmp/dev2-original-scene-transactions');
 if (fs.existsSync(temporary)) throw Error('任务临时目录应不存在');
-Object.assign(process.env, { DATABASE_URL: 'postgresql://offline:offline@127.0.0.1:1/rental_os_offline',
-  AI_OFFLINE_WRITE_ROOT: temporary, AI_OFFLINE_AUDIT: path.join(temporary, 'guard.log'), TEMP: temporary, TMP: temporary });
+process.env.DATABASE_URL = 'postgresql://offline:offline@127.0.0.1:1/rental_os_offline?schema=public';
+if (!process.env.AI_OFFLINE_WRITE_ROOT) Object.assign(process.env, { AI_OFFLINE_WRITE_ROOT: temporary,
+  AI_OFFLINE_AUDIT: path.join(temporary, 'guard.log'), TEMP: temporary, TMP: temporary });
 require(path.join(root, 'tests/fixtures/ai-native/prisma-offline-preload.cjs'));
 const { createControllerSourceLoader } = require(path.join(root, 'scripts/controller-sources.cjs'));
 const loader = createControllerSourceLoader(root, deps);
 const load = file => loader.load(path.join(root, file));
+// 与选装宿主共用同一份 Rental 运行时和数据库视图标识。
+const loadRuntime = name => loader.load(loader.resolveSource(__filename, '@rental-os/rental-legacy-ai-server/runtime/' + name, true));
 const runtime = load('packages/platform-server/src/prisma-runtime.ts').prismaRuntime;
 const identity = loader.load(loader.resolveSource(__filename, '@rental-os/platform-server/request-identity', true));
 const shared = load('packages/shared/src/index.ts');
@@ -38,28 +40,21 @@ const recoveryRoute = httpPolicy.routes.find(route => route.controller.name === 
 assert(recoveryRoute);
 const { RentalCoreFactRepository } = load('packages/rental-core/src/postgres-core-facts.ts');
 const { RentalBusinessFactRepository } = load('packages/rental-core/src/postgres-business-facts.ts');
-const { AiTaskCurrentIdentityAuthority } = load('packages/ai-native-server/src/runtime/task-current-identity.authority.ts');
-const { PrismaOriginalRequestRepository } = load('packages/ai-native-server/src/runtime/task-request/prisma-original-request.repository.ts');
-const { originalIdentityHash } = load('packages/ai-native-server/src/runtime/task-request/original-request.authority.ts');
-const { parseOriginalRequest } = load('packages/ai-native-server/src/runtime/task-request/original-request.validation.ts');
-const { aiPersistenceScopeColumns } = load('packages/ai-native-server/src/runtime/persistence-scope.ts');
-const { requestFingerprint } = load('packages/ai-native-server/src/runtime/rental-adapters/rental-idempotency.repository.ts');
-const { withOriginalSceneTaskTransactions } = load('packages/ai-native-server/src/runtime/scenes/original-scene-transactions.ts');
-const { createOriginalSceneInputTransactions } = load('packages/ai-native-server/src/runtime/scenes/original-scene-input-transactions.ts');
-const { withTaskCenterTransactions } = load('packages/ai-native-server/src/runtime/task-center-transactions.ts');
-const { holdAiTaskDeploymentAdmission, withAiTaskTransaction } = load('packages/ai-native-server/src/runtime/task-transaction-authority.ts');
-const { composeAiOriginalScenes } = load('packages/ai-native-server/src/runtime/scenes/original-scenes.composition.ts');
-const { composeRequestBoundOriginalScenes } = load('packages/ai-native-server/src/runtime/scenes/request-bound-scenes.application.ts');
+const { AiTaskCurrentIdentityAuthority } = loadRuntime('task-current-identity.authority');
+const { PrismaOriginalRequestRepository } = loadRuntime('task-request/prisma-original-request.repository');
+const { originalIdentityHash } = loadRuntime('task-request/original-request.authority');
+const { parseOriginalRequest } = loadRuntime('task-request/original-request.validation');
+const { aiPersistenceScopeColumns } = loadRuntime('persistence-scope');
+const { requestFingerprint } = loadRuntime('rental-adapters/rental-idempotency.repository');
+const { withOriginalSceneTaskTransactions } = loadRuntime('scenes/original-scene-transactions');
+const { createOriginalSceneInputTransactions } = loadRuntime('scenes/original-scene-input-transactions');
+const { withTaskCenterTransactions } = loadRuntime('task-center-transactions');
+const { holdAiTaskDeploymentAdmission, withAiTaskTransaction } = loadRuntime('task-transaction-authority');
+const { composeAiOriginalScenes } = loadRuntime('scenes/original-scenes.composition');
+const { composeRequestBoundOriginalScenes } = loadRuntime('scenes/request-bound-scenes.application');
 const { user: syntheticUser } = require(path.join(root, 'tests/fixtures/ai-native/authorization-baseline.cjs'));
 
-// Reuse the existing rollback/SQL transport fixture. Its sole legacy Prisma import
-// only needs Decimal; bind that import to the exact official schema-free runtime.
-const storeFile = path.join(root, 'tests/fixtures/ai-native/task-input-store.cjs');
-const storeModule = { exports: {} }, fixtureRequire = createRequire(storeFile);
-new Function('require', 'module', 'exports', fs.readFileSync(storeFile, 'utf8'))(
-  name => name === '../../../apps/api/node_modules/@prisma/client' ? { Prisma: runtime } : fixtureRequire(name),
-  storeModule, storeModule.exports);
-const { createTaskInputStore, clone } = storeModule.exports;
+const { createTaskInputStore, clone } = require(path.join(root, 'tests/fixtures/ai-native/task-input-store.cjs'));
 const authorization = createRentalAuthorization(shared);
 const bodies = [
   { sceneCode: 'order_explanation', input: { orderId: 'order-a', question: 'status' } },
@@ -81,7 +76,7 @@ function fixture(body = bodies[0], selectedLocations = false, extraTables = {}) 
   const member = { userId: user.id, workspaceId: 'workspace-a', tenantId: 'tenant-a', isActive: true,
     workspace: { status: 'ACTIVE' }, role, dataScope: null,
     locationScope: selectedLocations ? { mode: 'selected', locationIds: ['location-a'] } : { mode: 'all', locationIds: [] } };
-  const store = createTaskInputStore({ organizationUnit: [], rentalFulfillmentLocation: [], ...extraTables,
+  const store = createTaskInputStore({ organizationUnit: [], rentalFulfillmentLocation: [], aiConversationTurn: [], ...extraTables,
     aiScope: [scope], aiTaskOriginalRequest: [], aiTask: [], aiRun: [], aiStep: [],
     aiTaskPlanPolicy: [...new Set(bodies.map(body => body.sceneCode))].map(sceneCode => ({ scopeId: scope.id, sceneCode,
       sceneVersion: '1', revision: 1, enabled: true, allowedTools: [], limits: {}, expiresAt })),
@@ -129,6 +124,11 @@ function fixture(body = bodies[0], selectedLocations = false, extraTables = {}) 
     if (sql.includes('FROM business_workspaces')) {
       assert(sql.includes("status = 'active'"), '原生 SQL 必须使用 schema 映射值 active');
       return tx.businessWorkspace.findMany({ where: { tenantId: v[0], id: v[1], status: 'ACTIVE' } });
+    }
+    if (sql.includes('FROM ai_conversation_turns')) {
+      assert.equal(tx, state.currentTx);
+      assert(sql.endsWith('WHERE "scopeId"=? AND "originalRequestId"=? FOR SHARE'));
+      return tx.aiConversationTurn.findMany({ where: { scopeId: v[0], originalRequestId: v[1] } });
     }
     if (sql.includes('FROM ai_task_original_requests')) {
       if (state.lateInput) { const change = state.lateInput; state.lateInput = undefined; await change(tx); }
@@ -507,7 +507,8 @@ async function main() {
       await assert.rejects(f.inputRequests.save(reissue, true));
       assert.equal(await f.db.aiTaskOriginalRequest.count({}), 1);
       const tail = f.trace.slice(at), inputAt = tail.findIndex(entry => entry.includes('FROM ai_task_original_requests'));
-      assert.equal(tail.slice(0, inputAt).filter(entry => entry.includes('FROM `rental_orders`')).length, 2);
+      assert(inputAt >= 0);
+      assert.equal(tail.slice(0, inputAt).filter(entry => entry.includes('FROM "rental_orders"')).length, 2);
       assert(!tail.includes('aiTaskOriginalRequest.create'));
     }, { seed: false, operation: '' });
   });
@@ -543,5 +544,5 @@ async function main() {
   console.log(JSON.stringify({ checks: count, real: ['Auth', 'Guard', 'WorkspacePrincipal', 'CoreAccess', 'OrderRepository', 'OriginalRequestRepository', 'TaskCreationRepository'],
     database: 'in-memory rollback transport', modelCalls: 0, diskOutputs: 0 }));
 }
-module.exports = { fixture, bodies, reference, inputRef, load, loader, shared, identity, runtime, aiPersistenceScopeColumns, requestFingerprint, deploymentContinuation };
+module.exports = { fixture, bodies, reference, inputRef, load, loadRuntime, loader, shared, identity, runtime, aiPersistenceScopeColumns, requestFingerprint, deploymentContinuation };
 if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });

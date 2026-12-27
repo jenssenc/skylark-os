@@ -297,7 +297,9 @@ const originalWork = async () => {
       // Settling old usage cannot require new-work admission. Public hosts
       // still hold a control-only principal/source lease through COMMIT.
       return this.nativeScope || recoveryTime
-        ? this.transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId: input.taskId }, originalWork)
+        ? this.transactions.withAiTaskTransaction(tx, recoveryTime
+          ? { kind: 'task_control', taskId: input.taskId, recoveryRunId: input.lease.runId }
+          : { kind: 'task_control', taskId: input.taskId }, originalWork)
         : originalWork();
 }, { isolationLevel: prismaRuntime.TransactionIsolationLevel.Serializable, maxWait: 2500, timeout: 5000 });
     const fresh = await this.db.aiTaskExecutionBudget.findUnique({ where: { scopeId_taskId: { scopeId, taskId: input.taskId } } });
@@ -326,7 +328,9 @@ const originalWork = async () => {
     const operation = recoveryTime ? 'recovery_time' : 'write';
     const access = await this.access(input.taskId, input.lease, operation), policy = await this.policy(input.taskId, input.lease, recoveryTime);
     return this.db.$transaction(async tx => {
-return this.transactions.withAiTaskTransaction(tx, { kind: recoveryTime ? 'task_control' : 'task', taskId: input.taskId }, async () => {
+      return this.transactions.withAiTaskTransaction(tx, recoveryTime
+        ? { kind: 'task_control', taskId: input.taskId, recoveryRunId: input.lease.runId }
+        : { kind: 'task', taskId: input.taskId }, async () => {
       await this.currentTask(tx, input.taskId, input.lease, access, operation);
       const held = await this.activeLease(tx, access.scopeId, input.lease);
       if (held.leaseExpiresAt?.getTime() !== Date.parse(input.expiresAt)) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');

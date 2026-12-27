@@ -7,7 +7,8 @@ import { AiTaskRepositoryError } from './task-errors';
 export type AiTaskTransactionReference =
   | { kind: 'creation'; inputRef: string; sceneCode: string }
   | { kind: 'task'; taskId: string }
-  | { kind: 'task_control'; taskId: string; operation?: 'claim_recovery_run' | 'release_run' }
+  // recoveryRunId is only for metering an existing planned Run. It cannot request a lease operation.
+  | { kind: 'task_control'; taskId: string; operation?: 'claim_recovery_run' | 'release_run'; recoveryRunId?: string }
   | { kind: 'step'; stepId: string }
   | { kind: 'invocation'; callId: string; tenantSubject?: { tenantId: string; actorId: string } };
 export interface AiTaskTransactionAuthority<Transaction extends object> {
@@ -72,6 +73,8 @@ export function createAiTaskTransactionBoundary<Transaction extends object>(
   /** Enter before the first Task/Run/Scope lock in the owning transaction. */
   async function withAiTaskTransaction<T>(transaction: Transaction, reference: AiTaskTransactionReference,
     consume: () => Promise<T>): Promise<T> {
+    if (reference.kind === 'task_control' && reference.recoveryRunId !== undefined
+      && (reference.operation !== undefined || typeof reference.recoveryRunId !== 'string' || !reference.recoveryRunId)) throw denied();
     const scope = scopes.getStore();
     if (!scope) {
       if (!selection || selection.isRequired()) throw denied();

@@ -125,7 +125,8 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
           return result;
         };
         if (mode === 'work' || mode === 'recovery_time' || this.nativeScope) return this.transactions.withAiTaskTransaction(tx,
-          { kind: mode === 'work' ? 'task' : 'task_control', taskId: lease.taskId }, work);
+          mode === 'recovery_time' ? { kind: 'task_control', taskId: lease.taskId, recoveryRunId: lease.runId }
+            : { kind: mode === 'work' ? 'task' : 'task_control', taskId: lease.taskId }, work);
         return work();
       }, { isolationLevel: prismaRuntime.TransactionIsolationLevel.Serializable, maxWait: 2500, timeout: 5000 });
     } catch (error) {

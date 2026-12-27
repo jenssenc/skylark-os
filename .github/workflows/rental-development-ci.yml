@@ -111,6 +111,12 @@ jobs:
           node --require ./tests/fixtures/ai-native/prisma-offline-preload.cjs --test --test-concurrency=1 \
             tests/ai-native-contract-consumer.test.cjs tests/ai-native-leaf-publication.test.cjs \
             tests/ai-native-plan-input-source.test.cjs
+          # 原脚本自行核对事务和退出状态。串行运行，保留原业务时限。
+          node --require ./tests/fixtures/ai-native/prisma-offline-preload.cjs tests/client-current-session-lease.test.cjs
+          for entry in scene-policy-transactions original-scene-transactions original-scene-execution client-selected-transactions; do
+            node --require ./tests/fixtures/ai-native/prisma-offline-preload.cjs --no-compilation-cache \
+              "packages/ai-native-server/test/$entry.test.cjs" --deps "$PWD/node_modules"
+          done
           test ! -e "$AI_OFFLINE_AUDIT"
       - name: 清理本次固定历史检出
         if: always()

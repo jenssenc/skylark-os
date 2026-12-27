@@ -4,28 +4,13 @@
  * node --no-compilation-cache packages/ai-native-server/test/client-selected-transactions.test.cjs --deps <node_modules>
  * 无磁盘输出、服务、默认 Client、真实模型或数据库。 */
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
-const { createRequire } = require('node:module');
 const { randomUUID } = require('node:crypto');
-const { load, loader, shared, identity, runtime, aiPersistenceScopeColumns, deploymentContinuation } = require('./original-scene-transactions.test.cjs');
+const { load, loadRuntime, loader, shared, identity, runtime, aiPersistenceScopeColumns, deploymentContinuation } = require('./original-scene-transactions.test.cjs');
 const root = path.resolve(__dirname, '../../..');
-// Reuse the original ClientAuth fixture definitions without executing its test
-// main or modifying any assertion. Production code is loaded unmodified.
-const sessionFile = path.join(root, 'tests/client-current-session-lease.test.cjs');
-const sessionText = fs.readFileSync(sessionFile, 'utf8');
-const fixtureEnd = sessionText.indexOf('\nconst rejected =');
-assert(fixtureEnd > 0);
-const sessionRequire = name => name === 'ts-node' ? { register() {} }
-  : name.startsWith('.') || name.startsWith('@rental-os/')
-    ? loader.load(loader.resolveSource(sessionFile, name, true)) : loader.requireDependency(name);
-const { fixture: sessionFixture, signed, secret } = new Function('require', sessionText.slice(0, fixtureEnd)
-  + '\nreturn { fixture, signed, secret };')(sessionRequire);
-const storeFile = path.join(root, 'tests/fixtures/ai-native/task-input-store.cjs'), storeModule = { exports: {} };
-new Function('require', 'module', 'exports', fs.readFileSync(storeFile, 'utf8'))(
-  name => name === '../../../apps/api/node_modules/@prisma/client' ? { Prisma: runtime } : createRequire(storeFile)(name),
-  storeModule, storeModule.exports);
-const { createTaskInputStore, clone } = storeModule.exports;
+const { fixture: sessionFixture, sessionServices, signed, secret } = require('../../../tests/client-current-session-lease.test.cjs');
+const services = sessionServices(loader);
+const { createTaskInputStore, clone } = require(path.join(root, 'tests/fixtures/ai-native/task-input-store.cjs'));
 const { ClientAuthService } = load('packages/rental-core/src/postgres-client-auth.ts');
 const { ClientApiService } = load('packages/rental-core/src/postgres-client-application.ts');
 const { RentalCoreFactRepository } = load('packages/rental-core/src/postgres-core-facts.ts');
@@ -33,17 +18,17 @@ const { createRentalAuthorization } = load('packages/rental-core/src/http-auth.t
 const { createRentalApplicationAccess } = load('packages/rental-core/src/application-access.ts');
 const { createPostgresCoreDeploymentAdmission } = load('packages/core-host/src/postgres-deployment-admission.ts');
 const { captureRentalClientInternalAuthority, captureRentalInternalAuthority } = load('packages/rental-core/src/application-internal-authority.ts');
-const { createAiGuardedClientSession } = load('packages/ai-native-server/src/runtime/client-scene.composition.ts');
+const { createAiGuardedClientSession } = loadRuntime('client-scene.composition');
 const { composeStandardClientBookingEntry, WebsiteClientEntryController, WechatClientEntryController, AI_WEBSITE_ENTRY, AI_WECHAT_ENTRY } =
-  load('packages/ai-native-server/src/runtime/scenes/standard-client-entry.application.ts');
-const { AI_NATIVE_CLIENT_ENTRY_PROVIDERS } = load('packages/ai-native-server/src/runtime/ai-native-application.providers.ts');
-const { PrismaClientSceneMaterialRepository } = load('packages/ai-native-server/src/runtime/scenes/prisma-client-scene-material.repository.ts');
-const { AI_BODY_STORAGE, AiBodyStorageCodec } = load('packages/ai-native-server/src/runtime/privacy/ai-body-storage.codec.ts');
+  loadRuntime('scenes/standard-client-entry.application');
+const { AI_NATIVE_CLIENT_ENTRY_PROVIDERS } = loadRuntime('ai-native-application.providers');
+const { PrismaClientSceneMaterialRepository } = loadRuntime('scenes/prisma-client-scene-material.repository');
+const { AI_BODY_STORAGE, AiBodyStorageCodec } = loadRuntime('privacy/ai-body-storage.codec');
 const { SecretBox } = loader.load(loader.resolveSource(__filename, '@rental-os/platform-server/secret-box', true));
 const { ConfigService } = loader.requireDependency('@nestjs/config');
 
 function fixture(channel = 'web', options = {}) {
-  const authRows = sessionFixture(), now = new Date(), expiresAt = new Date(now.getTime() + 600000);
+  const authRows = sessionFixture(services), now = new Date(), expiresAt = new Date(now.getTime() + 600000);
   const scopes = [{ kind: 'platform' }, { kind: 'tenant', tenantId: 'tenant' },
     { kind: 'workspace', tenantId: 'tenant', workspaceId: 'workspace' }].map((value, index) =>
       ({ id: `scope-${index}`, ...aiPersistenceScopeColumns(value) }));
@@ -118,7 +103,7 @@ function fixture(channel = 'web', options = {}) {
       const sql = q.sql.replace(/\s+/gu, ' ').trim();
       state.events.push({ owner, sql, identity: identity.getRequestIdentity() });
       if (sql.startsWith('INSERT INTO ai_client_scene_materials')) {
-        const fields = sql.match(/\(([^)]+)\) VALUES/u)[1].split(',').map(value => value.trim());
+        const fields = sql.match(/\(([^)]+)\) VALUES/u)[1].split(',').map(value => value.trim().replace(/^"(\w+)"$/u, '$1'));
         const row = Object.fromEntries(fields.map((field, index) => [field, clone(q.values[index])]));
         for (const field of ['command', 'material', 'publication']) row[field] = JSON.parse(row[field]);
         await db.aiClientSceneMaterial.create({ data: row });
@@ -230,7 +215,7 @@ async function modelFixture(transport, channel = 'web') {
   for (const row of f.state.aiBudgetPolicy) {
     row.settingsJson.allowedModels = ['offline-model']; row.settingsJson.maxCallsPerRun = 5;
   }
-  const { tenantModelCredentialReference } = load('packages/ai-native-server/src/runtime/tenant-model-config.service.ts');
+  const { tenantModelCredentialReference } = loadRuntime('tenant-model-config.service');
   const settings = { enabled: true, protocol: 'openai_chat_completions', baseUrl: 'https://model.invalid/v1',
     model: 'offline-model', timeoutMs: 1000, maxConcurrent: 1, maxOutputTokens: 64 };
   await f.db.aiTenantModelConfiguration.create({ data: { tenantId: 'tenant', revision: 1, mode: 'tenant_managed',
@@ -248,12 +233,12 @@ async function seedTextEvidence(f, profile) {
   // Same formal receipt shape as original-scene-execution.test.cjs, with this
   // fixture's scope/profile. The real verifier validates every link. This is a
   // synthetic database sample, not a live supplier probe or real capability claim.
-  const { capabilityProfileFingerprint } = load('packages/ai-native-server/src/runtime/capability-verification.ts');
+  const { capabilityProfileFingerprint } = loadRuntime('capability-verification');
   const { textProbeIntent, textProbeConfiguration, textDigest, textProbeEvidenceHash, TEXT_PROBE_METHOD, TEXT_PROBE_TTL_MS } =
-    load('packages/ai-native-server/src/runtime/text-capability-probe.ts');
+    loadRuntime('text-capability-probe');
   const { PrismaTextCapabilityReceiptRepository, createPersistedTextCapabilityEvidence } =
-    load('packages/ai-native-server/src/runtime/prisma-text-capability-receipt.repository.ts');
-  const { requestFingerprint: hash } = load('packages/ai-native-server/src/runtime/rental-adapters/rental-idempotency.repository.ts');
+    loadRuntime('prisma-text-capability-receipt.repository');
+  const { requestFingerprint: hash } = loadRuntime('rental-adapters/rental-idempotency.repository');
   const now = new Date(Date.now() - 1000), prepared = textProbeIntent('client-offline-proof', 'scope-2');
   const context = { tenantId: 'tenant', workspaceId: 'workspace', actorId: 'probe-operator' };
   const fingerprint = capabilityProfileFingerprint(profile), configuration = textProbeConfiguration(profile, { kind: 'workspace', tenantId: 'tenant' });
@@ -341,7 +326,7 @@ async function main() {
       const transactions = [...new Set(f.state.events.filter(event => event.sql?.endsWith('FOR UPDATE')).map(event => event.owner))];
       for (const owner of transactions) {
         const events = f.state.events.filter(event => event.owner === owner && event.sql).map(event => event.sql);
-        assert.match(events[0], /^SELECT "id" FROM "Tenant" .*FOR UPDATE$/u);
+        assert.match(events[0], /^SELECT id FROM "Tenant" WHERE id=\? FOR UPDATE$/u);
         assert(events.findIndex(sql => sql.includes('platform_core_access_locks')) > events.findIndex(sql => sql.includes('client_auth_sessions')));
         assert(events.findIndex(sql => sql.includes('FROM "rental_orders"') || sql.includes('FROM rental_orders')) > events.findIndex(sql => sql.includes('platform_core_access_locks')));
       }
@@ -521,7 +506,7 @@ async function main() {
           return result;
         };
         f.state.beforeQuery = async (sql, tx, owner) => {
-          if (revoked || !vault || !sql.startsWith('SELECT "id" FROM "Tenant" ')
+          if (revoked || !vault || sql !== 'SELECT id FROM "Tenant" WHERE id=? FOR UPDATE'
             || !f.state.events.some(event => event.owner === owner && event.isolation === 'ReadCommitted')) return;
           revoked = true;
           if (kind === 'core') f.state.grant = 'disabled';

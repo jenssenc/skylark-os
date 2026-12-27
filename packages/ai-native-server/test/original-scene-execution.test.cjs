@@ -5,7 +5,7 @@
  * 全程零磁盘产物，不实例化Client、不连接业务库或真实模型。 */
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { fixture, bodies, reference, load, loader, shared, identity, runtime, aiPersistenceScopeColumns, requestFingerprint } = require('./original-scene-transactions.test.cjs');
+const { fixture, bodies, reference, load, loadRuntime, loader, shared, identity, runtime, aiPersistenceScopeColumns, requestFingerprint } = require('./original-scene-transactions.test.cjs');
 const extraTables = ['aiTaskActionPolicy','aiTaskExecutionBudget','aiTaskEvent','aiTaskInputRequest','aiTaskInputReceipt',
     'aiTaskResultArtifact','aiProviderProfile','aiTenantModelConfiguration','systemParameterSet','aiPlatformModelConnection',
     'aiProviderCapabilityEvidence','aiTextCapabilityReceipt','aiModelConfigurationOperation','aiInvocationAdmission',
@@ -13,26 +13,26 @@ const extraTables = ['aiTaskActionPolicy','aiTaskExecutionBudget','aiTaskEvent',
     'aiConversation','aiConversationTurn','aiConversationTurnAcceptance','aiConversationModelDisclosure','rentalRuleVersion',
     'aiTaskExecutionPhaseStart','aiTaskExecutionPhaseReceipt','aiApprovedOrderSnapshot','aiProposal','aiApproval',
     'aiTaskRunPreparation','aiTaskRunOverhead','aiDataErasure','customerProfile'];
-const { createOriginalTaskStartAdmission } = load('packages/ai-native-server/src/runtime/task-start-admission.composition.ts');
-const { composeTaskExecutionAdmission } = load('packages/ai-native-server/src/runtime/task-execution-admission.application.ts');
-const { composeAiOriginalScenes } = load('packages/ai-native-server/src/runtime/scenes/original-scenes.composition.ts');
-const { composeRequestBoundPersistedOriginalSceneModel, composeRequestBoundPersistedOriginalOrderRead } = load('packages/ai-native-server/src/runtime/scenes/request-bound-scenes.application.ts');
-const { withOriginalSceneTaskTransactions } = load('packages/ai-native-server/src/runtime/scenes/original-scene-transactions.ts');
-const { createTaskProviderDispatchCheck } = load('packages/ai-native-server/src/runtime/task-provider-dispatch.ts');
-const { RoutedModelTransport } = load('packages/ai-native-server/src/runtime/routed-model-transport.ts');
-const { capabilityProfileFingerprint } = load('packages/ai-native-server/src/runtime/capability-verification.ts');
-const { tenantModelCredentialReference } = load('packages/ai-native-server/src/runtime/tenant-model-config.service.ts');
-const { textProbeIntent, textProbeConfiguration, textDigest, textProbeEvidenceHash, TEXT_PROBE_METHOD, TEXT_PROBE_TTL_MS } = load('packages/ai-native-server/src/runtime/text-capability-probe.ts');
-const { PrismaTextCapabilityReceiptRepository, createPersistedTextCapabilityEvidence } = load('packages/ai-native-server/src/runtime/prisma-text-capability-receipt.repository.ts');
+const { createOriginalTaskStartAdmission } = loadRuntime('task-start-admission.composition');
+const { composeTaskExecutionAdmission } = loadRuntime('task-execution-admission.application');
+const { composeAiOriginalScenes } = loadRuntime('scenes/original-scenes.composition');
+const { composeRequestBoundPersistedOriginalSceneModel, composeRequestBoundPersistedOriginalOrderRead } = loadRuntime('scenes/request-bound-scenes.application');
+const { withOriginalSceneTaskTransactions } = loadRuntime('scenes/original-scene-transactions');
+const { createTaskProviderDispatchCheck } = loadRuntime('task-provider-dispatch');
+const { RoutedModelTransport } = loadRuntime('routed-model-transport');
+const { capabilityProfileFingerprint } = loadRuntime('capability-verification');
+const { tenantModelCredentialReference } = loadRuntime('tenant-model-config.service');
+const { textProbeIntent, textProbeConfiguration, textDigest, textProbeEvidenceHash, TEXT_PROBE_METHOD, TEXT_PROBE_TTL_MS } = loadRuntime('text-capability-probe');
+const { PrismaTextCapabilityReceiptRepository, createPersistedTextCapabilityEvidence } = loadRuntime('prisma-text-capability-receipt.repository');
 const { SecretBox } = load('packages/platform-server/src/common/secret-box.ts');
 const { RentalCoreService } = load('packages/rental-core/src/postgres-core-runtime.ts');
 const { MembershipService } = load('packages/rental-core/src/postgres-membership.ts');
 const { RentalBusinessService } = load('packages/rental-core/src/postgres-business-runtime.ts');
 const { RentalBusinessConfigRepository } = load('packages/rental-core/src/postgres-business-configuration.ts');
 const { ConfigService } = loader.requireDependency('@nestjs/config');
-const { AiOriginalQuoteModelExecutionController, AI_ORIGINAL_SCENE_PERSISTED_MODEL_REQUESTS } = load('packages/ai-native-server/src/runtime/scenes/original-scenes.controller.ts');
-const { AiOriginalOpeningModelExecutionController, AI_ORIGINAL_OPENING_MODEL_REQUESTS } = load('packages/ai-native-server/src/runtime/scenes/opening-model-execution.controller.ts');
-const { AiOriginalOrderReadController, AI_ORIGINAL_ORDER_READ_HTTP_REQUESTS } = load('packages/ai-native-server/src/runtime/scenes/original-order-read.controller.ts');
+const { AiOriginalQuoteModelExecutionController, AI_ORIGINAL_SCENE_PERSISTED_MODEL_REQUESTS } = loadRuntime('scenes/original-scenes.controller');
+const { AiOriginalOpeningModelExecutionController, AI_ORIGINAL_OPENING_MODEL_REQUESTS } = loadRuntime('scenes/opening-model-execution.controller');
+const { AiOriginalOrderReadController, AI_ORIGINAL_ORDER_READ_HTTP_REQUESTS } = loadRuntime('scenes/original-order-read.controller');
 const limits = { maxSteps: 10, maxCalls: 5, maxConcurrent: 1, maxTotalMs: 60000, maxStepMs: 15000, maxOutputBytes: 131072 };
 let checks = 0;
 const test = async (name, work) => { await work(); checks++; console.log('PASS ' + name); };
@@ -66,6 +66,10 @@ function setup(body = bodies[0]) {
         if (/FROM (?:ai_scopes|ai_task_plan_policies|ai_tasks|ai_runs|ai_steps|ai_task_run_|ai_task_execution_budgets|ai_task_input_requests|ai_budget_policies)/u.test(q.sql)) {
           f.trace.push('sql:' + q.sql.replace(/\s+/gu, ' ').trim());
           if (q.sql.includes('FROM ai_scopes')) return tx.aiScope.findMany({ where: { id: q.values[0] } });
+          if (q.sql.trim() === 'SELECT id, "scopeId" FROM ai_tasks WHERE "scopeId" = ? AND id = ? FOR UPDATE') {
+            assert.equal(tx, f.state.currentTx);
+            return tx.aiTask.findMany({ where: { scopeId: q.values[0], id: q.values[1] }, select: { scopeId: true, id: true } });
+          }
           return [];
         }
         return original(query, ...values);
