@@ -209,7 +209,11 @@ export const InquiryRange = ProjectShareReference.extend({
   mode: ContractProjectSnapshot.shape.mode, projectNumber: title, from: title, to: title,
   fromAt: At, untilAt: At, modes: z.array(TransportMode).max(100)
 }).strict();
-export const InquiryView = z.object({ inquiry: InquiryTargetSchema, share: DemandShareSchema, requesterUserId: PlatformId, payload: DemandPayload,
+export const InquiryView: z.ZodObject<{
+  inquiry: typeof InquiryTargetSchema; share: typeof DemandShareSchema; requesterUserId: typeof PlatformId; payload: typeof DemandPayload;
+  range: z.ZodOptional<typeof InquiryRange>;
+  receivedOrder: z.ZodOptional<z.ZodObject<Pick<typeof OrderSchema.shape, "id" | "internalNumber" | "state" | "revision">, "strict">>;
+}, "strict"> = z.object({ inquiry: InquiryTargetSchema, share: DemandShareSchema, requesterUserId: PlatformId, payload: DemandPayload,
   range: InquiryRange.optional(), receivedOrder: OrderSchema.pick({ id: true, internalNumber: true, state: true, revision: true }).strict().optional()
 }).strict();
 export const RepeatDemandDraft = z.object({ sourceDemandId: Id, evidence: TransportEvidence, payloadDraft: z.discriminatedUnion("kind", [

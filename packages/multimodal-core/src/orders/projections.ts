@@ -17,7 +17,15 @@ const CustomerQuoteComparisonLine = CustomerQuoteLine.pick({ lineId: true, title
 const PreviousPublishedQuote = QuoteSchema.pick({ id: true, version: true, validUntil: true, planSummary: true, promisedArrivalAt: true })
   .extend({ totals: BillingTotals, paymentMode: ContractTerms.shape.paymentMode, paymentMilestones: z.array(PaymentMilestone).min(1).max(20),
     lines: z.array(CustomerQuoteComparisonLine).max(100) }).strict();
-export const CustomerQuoteSchema = QuoteSchema.pick({ id: true, tenantId: true, enterpriseId: true, revision: true, version: true, demandId: true, shareId: true, customerId: true,
+export const CustomerQuoteSchema: z.ZodObject<Pick<typeof QuoteSchema.shape,
+  "id" | "tenantId" | "enterpriseId" | "revision" | "version" | "demandId" | "shareId" | "customerId" | "state" |
+  "validUntil" | "planSummary" | "promisedArrivalAt" | "terms" | "customer" | "releasedAt" | "acceptedAt" | "projectScope" | "addressSnapshots"> & {
+  seller: z.ZodObject<Pick<typeof QuoteSchema.shape.seller.shape, "id" | "legalName" | "creditCode">, "strict">;
+  collectionAccount: z.ZodObject<Pick<typeof QuoteSchema.shape.collectionAccount.shape,
+    "id" | "accountName" | "bankName" | "accountNumber" | "currency" | "channelStatus">, "strict">;
+  payload: typeof DemandPayload; shareRevision: z.ZodNumber; lines: z.ZodArray<typeof CustomerQuoteLine>;
+  totals: typeof BillingTotals; previousPublished: z.ZodOptional<typeof PreviousPublishedQuote>;
+}, "strict"> = QuoteSchema.pick({ id: true, tenantId: true, enterpriseId: true, revision: true, version: true, demandId: true, shareId: true, customerId: true,
   state: true, validUntil: true, planSummary: true, promisedArrivalAt: true, terms: true, customer: true, releasedAt: true, acceptedAt: true, projectScope: true, addressSnapshots: true })
   .extend({ seller: QuoteSchema.shape.seller.pick({ id: true, legalName: true, creditCode: true }),
     collectionAccount: QuoteSchema.shape.collectionAccount.pick({ id: true, accountName: true, bankName: true, accountNumber: true, currency: true, channelStatus: true }),
@@ -30,7 +38,11 @@ export function customerConditionalRelease(value: TrunkFailureRelease | undefine
   return value ? CustomerConditionalRelease.parse({ ...CustomerConditionalRelease.omit({ releasedCargo: true }).strip().parse(value), releasedCargo: value.source.cargo,
     physicalDisposition: value.transport.physicalDisposition }) : undefined;
 }
-export const CustomerOrderSchema = OrderSchema.omit({ acceptedQuote: true, benefitReservation: true, createdBy: true, updatedBy: true, trunkFailureRelease: true })
+export const CustomerOrderSchema: z.ZodObject<
+  Omit<typeof OrderSchema.shape, "acceptedQuote" | "benefitReservation" | "createdBy" | "updatedBy" | "trunkFailureRelease"> & {
+    acceptedQuote: z.ZodNullable<typeof CustomerQuoteSchema>; benefitReservationId: z.ZodNullable<z.ZodString>;
+    conditionalRelease: z.ZodOptional<typeof CustomerConditionalRelease>;
+  }, "strict"> = OrderSchema.omit({ acceptedQuote: true, benefitReservation: true, createdBy: true, updatedBy: true, trunkFailureRelease: true })
   .extend({ acceptedQuote: CustomerQuoteSchema.nullable(), benefitReservationId: z.string().uuid().nullable(), conditionalRelease: CustomerConditionalRelease.optional() }).strict();
 type CustomerDocumentBranch<TKind extends string, TValue extends z.ZodTypeAny> =
   z.ZodObject<{ kind: z.ZodLiteral<TKind>; value: TValue }, "strict">;

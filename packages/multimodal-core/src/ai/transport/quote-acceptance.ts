@@ -16,7 +16,18 @@ import type { MultimodalRepository } from "../../service";
 import { withMultimodalNative } from "../../postgres";
 import { QuoteAcceptInput } from "./contracts";
 
-export const OriginalQuoteAcceptance = z.object({ version: z.literal("multimodal-quote-accept-1"), input: QuoteAcceptInput,
+type QuoteBasis = z.ZodObject<{ id: typeof Id; revision: typeof TransportRevision }, "strict">;
+export const OriginalQuoteAcceptance: z.ZodObject<{
+  version: z.ZodLiteral<"multimodal-quote-accept-1">; input: typeof QuoteAcceptInput;
+  preview: z.ZodObject<{
+    quote: typeof CustomerQuoteSchema; customerUserId: z.ZodString;
+    orderBasis: z.ZodObject<{ id: typeof Id; revision: typeof TransportRevision; state: z.ZodLiteral<"received"> }, "strict">;
+    shareBasis: QuoteBasis; demandBasis: QuoteBasis;
+    projectBasis: z.ZodNullable<z.ZodObject<{ id: typeof Id; revision: typeof TransportRevision;
+      mode: z.ZodEnum<["SINGLE_LEAD", "MULTI_DIRECT"]>; configurationRevision: typeof TransportRevision }, "strict">>;
+    sourceHash: z.ZodString;
+  }, "strict">;
+}, "strict"> = z.object({ version: z.literal("multimodal-quote-accept-1"), input: QuoteAcceptInput,
   preview: z.object({ quote: CustomerQuoteSchema, customerUserId: z.string().min(1).max(191),
     orderBasis: z.object({ id: Id, revision: TransportRevision, state: z.literal("received") }).strict(),
     shareBasis: z.object({ id: Id, revision: TransportRevision }).strict(), demandBasis: z.object({ id: Id, revision: TransportRevision }).strict(),

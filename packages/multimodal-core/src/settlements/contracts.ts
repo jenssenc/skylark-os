@@ -292,7 +292,24 @@ export const ChargeDetailSchema = z.object({ charge: ChargeSchema, due: ChargeDu
   quantityChanges: z.array(ChargeQuantityChangeOption).max(200).optional(),
   collection: ChargeCollection.nullable().optional() }).strict();
 export const MovementDetailSchema = z.object({ movement: MoneyMovementSchema, allocations: z.array(SettlementAllocationSchema), refunds: z.array(RefundSchema), balance: MovementBalanceSchema, funding: PaymentFundingSchema }).strict();
-export const SettlementResultSchema = z.discriminatedUnion("kind", [
+type SettlementValue<K extends string, S extends z.ZodTypeAny> = z.ZodObject<{ kind: z.ZodLiteral<K>; value: S }, "strict">;
+export const SettlementResultSchema: z.ZodDiscriminatedUnion<"kind", [
+  z.ZodObject<{ kind: z.ZodLiteral<"charge">; value: typeof ChargeSchema; adjustment: z.ZodNullable<typeof ChargeAdjustmentSchema>;
+    evidence: typeof BillingEvidence; deductionBasis: z.ZodOptional<typeof DeductibleInvoiceBasis> }, "strict">,
+  SettlementValue<"charge_due", typeof ChargeDueSchema>,
+  SettlementValue<"revenue", typeof RevenueRecognitionSchema>,
+  z.ZodObject<{ kind: z.ZodLiteral<"movement">; value: typeof MoneyMovementSchema; evidence: typeof BillingEvidence }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"allocation">; values: z.ZodArray<typeof SettlementAllocationSchema> }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"refund">; value: typeof RefundSchema; reversals: z.ZodArray<typeof SettlementAllocationSchema> }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"statement">; value: typeof StatementSchema; evidence: typeof BillingEvidence }, "strict">,
+  SettlementValue<"cost", typeof CostAllocationSchema>,
+  SettlementValue<"closeout", typeof CloseoutSchema>,
+  SettlementValue<"reconciliation", typeof ReconciliationDraftSchema>,
+  SettlementValue<"payment_order", typeof PaymentOrderSchema>,
+  SettlementValue<"payment_item", typeof SellerPaymentItemSchema>,
+  SettlementValue<"payment_allocation", typeof PaymentAllocationPlanSchema>,
+  SettlementValue<"allocation_reversal", typeof AllocationReversalSchema>
+]> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("charge"), value: ChargeSchema, adjustment: ChargeAdjustmentSchema.nullable(), evidence: BillingEvidence,
     deductionBasis: DeductibleInvoiceBasis.optional() }).strict(),
   z.object({ kind: z.literal("charge_due"), value: ChargeDueSchema }).strict(),
