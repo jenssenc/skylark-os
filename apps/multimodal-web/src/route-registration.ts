@@ -2,6 +2,7 @@
 import { ClientError, type ClientAccessPort, type ClientContribution, type ClientDestination, type ClientOperationReference,
   type ClientOperationResult, type ClientOperationStore } from "@rental-os/platform-client-contracts";
 import { invoiceRequestKey } from "./finance/results";
+import { aftercareGroup } from "./transport/aftercare-result";
 
 // 不同入口可处理同一原对象。只比较端口产生的定位，不解析定位授予任何业务权限。
 function originalGroup(value: ClientOperationReference) {
@@ -16,6 +17,7 @@ function originalGroup(value: ClientOperationReference) {
     case "submit-demand": case "withdraw-demand": case "save-demand-lines": case "save-demand-addresses": return "demand";
     case "save-recurring-template": case "activate-recurring-template": case "pause-recurring-template":
     case "end-recurring-template": case "generate-recurring-drafts": return "template";
+    default: return aftercareGroup(value.actionId);
   }
 }
 

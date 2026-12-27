@@ -4,6 +4,7 @@ import { bookParams } from "../profile/pages";
 import { PendingOperations } from "./pending-operations";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
 import { financialAction, financialResult, pendingInvoice } from "../finance/results";
+import { aftercareAction, aftercareResult } from "../transport/aftercare-result";
 import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
@@ -943,9 +944,11 @@ export function MultimodalShipperWorkspace({
   const activeAction = pageActions.find(a => a.id === activeActionId);
   const pendingTopic = state.pending.some(ref => ref.actionId === "toggle-topic");
   const receipt = state.feedback && state.feedback.status !== "error" &&
-    (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
+    (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId)
+      || aftercareAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
   const saved = receipt && resultTarget(receipt);
   const financial = receipt && financialResult(receipt);
+  const aftercare = receipt && aftercareResult(receipt);
 
   return (
     <ShippingPrompt.Provider value={currentShortId==="transport-draft" && prompt?.generation===state.generation?prompt.text:""}>
@@ -1053,11 +1056,18 @@ export function MultimodalShipperWorkspace({
                 {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
                   {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
                   {financial && <div>原单据 {financial.id} · 原修订 {financial.revision}</div>}
+                  {aftercare && <div>{aftercare.label} {aftercare.id} · 原修订 {aftercare.revision}</div>}
                   {!saved && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
                     {financial && <Button type="button" size="sm" disabled={activity().busy}
                       onClick={() => goShort(financial.route, financial.params)}>{financial.label}</Button>}
+                    {aftercare && <>
+                      <Button type="button" size="sm" disabled={activity().busy}
+                        onClick={() => goShort("transport-exception", { kind: aftercare.kind, id: aftercare.id })}>核对本次{aftercare.label}</Button>
+                      <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                        onClick={() => goShort("transport-order", { id: aftercare.orderId })}>返回原运输订单</Button>
+                    </>}
                     {receipt.status === "unknown" && <Button type="button" size="sm" disabled={activity().busy}
                       onClick={() => { if (canLeave()) void view.readReceipt(receipt.reference); }}>按原号核对</Button>}
                     {saved && <>

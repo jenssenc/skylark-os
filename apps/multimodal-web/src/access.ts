@@ -15,6 +15,7 @@ import { receiptAction } from "./transport/delivery-result";
 import { exceptionsClientRoutes } from "./transport/exceptions";
 import { deliveryReceiptFileDestination } from "./transport/receipt-file";
 import { financialAction } from "./finance/results";
+import { aftercareAction } from "./transport/aftercare-result";
 import { createCustomerBusinessRoutes, type InvoiceClientFiles } from "./client-business";
 import { createCustomerCommunicationClientRoutes } from "@rental-os/multimodal-core/client-communications";
 import { suggestionRewardDestination } from "@rental-os/multimodal-core/client-benefits";
@@ -88,7 +89,8 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
         if (request.purpose === "action" && !request.reference && request.actionId) {
           if (currentPage.availableActionIds?.includes(request.actionId) === false) return { status: "unavailable" };
           // 提交前核所见批次、授权和账票依据。派发后记录本就可能变化，只核原操作结果。
-          if ((receiptAction(request.actionId) || financialAction(request.actionId)) && (!page.actionBasis || page.actionBasis !== currentPage.actionBasis))
+          if ((receiptAction(request.actionId) || aftercareAction(request.actionId) || financialAction(request.actionId))
+            && (!page.actionBasis || page.actionBasis !== currentPage.actionBasis))
             return { status: "unavailable" };
         }
       }

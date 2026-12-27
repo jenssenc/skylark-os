@@ -3,10 +3,11 @@ import { z } from "zod";
 import { ClientError, type ClientAction, type ClientOperationReference, type ClientOperationResult } from "@rental-os/platform-client-contracts";
 import { createExceptionsClientPort, type ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
+import { aftercare, aftercareAction, checkedAftercare } from "./aftercare-result";
 
 const target = Symbol("delivery-result");
 const Id = z.string().uuid();
-const receipt = z.object({ orderId: Id, records: z.array(z.object({ kind: z.string(), id: Id, state: z.string(), revision: z.number().int().positive() })) });
+const receipt = z.object({ orderId: Id, incidentId: Id.optional(), records: z.array(z.object({ kind: z.string(), id: Id, state: z.string(), revision: z.number().int().positive() })) });
 const decisions = new Map([
   ["confirm-transport-delivery", "confirmed"], ["verify-transport-delivery-proxy", "confirmed"],
   ["dispute-transport-delivery-proxy", "proxy_disputed"], ["grant-receipt-authority", "active"], ["revoke-receipt-authority", "revoked"]
@@ -39,7 +40,9 @@ function observe(http: OrdersClientRequest) {
     const granting = actionId === "grant-receipt-authority";
     const kind = granting || actionId === "revoke-receipt-authority" ? "authority" : "delivery";
     const saved = receipt.safeParse(source);
-    if (!saved.success || !state || orderId && saved.data.orderId !== orderId) throw new ClientError("unavailable");
+    if (!saved.success || orderId && saved.data.orderId !== orderId) throw new ClientError("unavailable");
+    if (aftercareAction(actionId)) return checkedAftercare(result, saved.data);
+    if (!state) throw new ClientError("unavailable");
     const matches = saved.data.records.filter(row => row.kind === kind);
     if (matches.length !== 1 || matches[0].state !== state || (granting ? saved.data.orderId : matches[0].id) !== targetId)
       throw new ClientError("unavailable");
@@ -57,7 +60,7 @@ function observe(http: OrdersClientRequest) {
 }
 
 export function withDeliveryResults(http: OrdersClientRequest, port: ExceptionsClientPort): ExceptionsClientPort {
-  const prepare = (key: "prepareConfirm" | "prepareProxyVerify" | "prepareProxyDispute" | "prepareAuthority" | "prepareRevoke"): ClientAction["prepare"] =>
+  const prepare = (key: Extract<keyof ExceptionsClientPort, `prepare${string}`>): ClientAction["prepare"] =>
     async (request, values, scope, life) => {
       const original = observe(http);
       const prepared = await original.port[key](request, values, scope, life);
@@ -70,10 +73,13 @@ export function withDeliveryResults(http: OrdersClientRequest, port: ExceptionsC
         return original.checked(result, orderId, fromDeliveryId);
       } };
     };
-  return { ...port, prepareConfirm: prepare("prepareConfirm"), prepareProxyVerify: prepare("prepareProxyVerify"),
+  const observed = { ...port };
+  for (const [key] of Object.values(aftercare)) observed[key] = prepare(key);
+  return { ...observed, prepareConfirm: prepare("prepareConfirm"), prepareProxyVerify: prepare("prepareProxyVerify"),
     prepareProxyDispute: prepare("prepareProxyDispute"), prepareAuthority: prepare("prepareAuthority"), prepareRevoke: prepare("prepareRevoke"),
     async readReceipt(reference, scope, life) {
-      if (!receiptAction(reference.actionId)) return port.readReceipt(reference, scope, life);
+      if (!receiptAction(reference.actionId) && !aftercareAction(reference.actionId)) return port.readReceipt(reference, scope, life);
+      if (!Id.safeParse(reference.targetId).success) throw new ClientError("unavailable");
       const original = observe(http);
       const result = await original.port.readReceipt(reference, scope, life);
       life.assertCurrent();
