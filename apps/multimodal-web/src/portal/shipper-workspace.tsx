@@ -6,6 +6,8 @@ import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/d
 import { financialAction, financialResult, pendingInvoice } from "../finance/results";
 import { aftercareAction, aftercareResult } from "../transport/aftercare-result";
 import { aftercareReview } from "../transport/aftercare-review";
+import { coordinationReview, pendingCoordination } from "../transport/project-coordination";
+import { coordinationAction, coordinationResult } from "../transport/project-coordination-result";
 import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
@@ -389,11 +391,13 @@ function ActionFormSurface({
   blocked(): boolean;
 }) {
   const { view, locale, disabled, generation, routeId } = context;
+  const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
   const timedQuote = action.id === "accept-quote" || action.id === "request-quote-negotiation";
-  const expiry = timedQuote ? Date.parse(context.page.items.find(row => row.id === "validity")?.detail ?? "") : undefined;
+  const expiry = timedQuote ? Date.parse(context.page.items.find(row => row.id === "validity")?.detail ?? "")
+    : action.id === "authorize-project-coordinator" && draft.validUntil ? Date.parse(draft.validUntil) : undefined;
   const [pastDeadline, markExpired] = useState(false);
   useEffect(() => {
-    if (expiry === undefined) return;
+    if (expiry === undefined) { markExpired(false); return; }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = () => {
       const remaining = expiry - Date.now();
@@ -404,8 +408,8 @@ function ActionFormSurface({
     return () => clearTimeout(timer);
   }, [expiry]);
   const overlayProps = useWebsiteOverlayProps();
-  const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
   const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
+    : coordinationAction(action.id) ? coordinationReview(action.id, context.page, context.request, draft)
     : aftercareAction(action.id) ? aftercareReview(action.id, context.page, context.request, draft)
     : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
   // 仅认可当前页和客户核过的这一份输入。任何改动、拒绝后重读或切换批次均须重新确认。
@@ -570,7 +574,7 @@ function ActionFormSurface({
         </Alert>
       )}
 
-        {pastDeadline && <Alert tone="warning" title="暂不能提交本版报价">
+        {pastDeadline && timedQuote && <Alert tone="warning" title="暂不能提交本版报价">
           按本机时间已到截止时间或有效期无法核实。请刷新并核对新报价，议价不会延长有效期。
         </Alert>}
         <ActionReview actionId={action.id} page={context.page} disabled={disabled || activity.busy || pastDeadline} />
@@ -602,7 +606,8 @@ function ActionFormSurface({
           {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}
           {draft.signedAt && <div>签收时间 · {new Date(draft.signedAt).toLocaleString("zh-CN", { hour12: false })}（本机时间）</div>}
           {draft.evidence && <div>办理说明 · {draft.evidence}</div>}
-          {review.problem ? <p role="status">{review.problem}</p> : <label>
+          {pastDeadline && !timedQuote ? <p role="status">授权截止时间已过或无法核实，请更正后重新核对。</p>
+          : review.problem ? <p role="status">{review.problem}</p> : <label>
             <input type="checkbox" required checked={reviewed} disabled={disabled || activity.busy}
               onChange={event => setChecked(event.currentTarget.checked ? { page: context.page, values: draft } : undefined)} />
             <span>{review.confirm}</span>
@@ -807,7 +812,8 @@ export function MultimodalShipperWorkspace({
   }, [currentShortId]);
 
   const invoicePending = currentShortId === "finance-invoice-request" && pendingInvoice(state.request, state.pending);
-  const pageActions = invoicePending ? [] :
+  const coordinationPending = currentShortId === "transport-project-coordinator" && editorPage && pendingCoordination(editorPage, state.request, state.pending);
+  const pageActions = invoicePending || coordinationPending ? [] :
     currentRoute?.actions?.filter(
       action =>
         action.id !== "toggle-topic" &&
@@ -948,10 +954,11 @@ export function MultimodalShipperWorkspace({
   const pendingTopic = state.pending.some(ref => ref.actionId === "toggle-topic");
   const receipt = state.feedback && state.feedback.status !== "error" &&
     (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId)
-      || aftercareAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
+      || aftercareAction(state.feedback.reference.actionId) || coordinationAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
   const saved = receipt && resultTarget(receipt);
   const financial = receipt && financialResult(receipt);
   const aftercare = receipt && aftercareResult(receipt);
+  const coordination = receipt && coordinationResult(receipt);
 
   return (
     <ShippingPrompt.Provider value={currentShortId==="transport-draft" && prompt?.generation===state.generation?prompt.text:""}>
@@ -1060,9 +1067,12 @@ export function MultimodalShipperWorkspace({
                   {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
                   {financial && <div>原单据 {financial.id} · 原修订 {financial.revision}</div>}
                   {aftercare && <div>{aftercare.label} {aftercare.id} · 原修订 {aftercare.revision}</div>}
+                  {coordination && <div>项目 {coordination.projectId} · 原修订 {coordination.revision}</div>}
                   {!saved && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
+                    {coordination && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => goShort("transport-project", { id: coordination.shareId })}>核对本项目当前授权与答复</Button>}
                     {financial && <Button type="button" size="sm" disabled={activity().busy}
                       onClick={() => goShort(financial.route, financial.params)}>{financial.label}</Button>}
                     {aftercare && <>
@@ -1110,6 +1120,7 @@ export function MultimodalShipperWorkspace({
                 <Badge tone="warning" size="sm">幂等保护中</Badge>
               </div>
               {invoicePending && <p>本申请有待核结果，请先查询原操作号，再修订、提交或撤回申请。</p>}
+              {coordinationPending && <p>本项目还有待核的协调操作。请先查询原操作号，再发出邀请或撤销原授权。</p>}
               <div style={{ display: "grid", gap: 8 }}>
                 {state.pending.map(reference => (
                   <div key={reference.operationKey} className="mm-ws-pending-row">

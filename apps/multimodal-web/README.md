@@ -40,6 +40,8 @@
 
 客服建议详情从原本人已获权工单的企业、客户和建议号导航到建议奖励页；[页面](src/application.tsx)与[准入](src/access.ts)消费同一个正式 `client-benefits` 目的地。奖励页仍重新核本人范围，建议采纳不代表积分或券已发放，导航不新增发奖动作。
 
+多直接合同的[项目协调授权](src/transport/project-coordination.ts)分别展示所选合同企业和当前授权企业。再次邀请会替换原授权，撤销作用于整个项目的当前授权。进入时核原份额和所选合同，提交依据使用项目原修订。两种操作共用[原收据](src/transport/project-coordination-result.ts)，仅沿收据中的来源份额返回原项目。当前协调方、有效期与企业答复须重新读取。
+
 现场签收从本人运输合同、签收与售后、货主助手进入[待签批次](src/transport/delivery-progress.ts)。待签列表按原履约结果中的批次翻页，旧定位消失时回到当前首页。缺授权时在[原合同办理](src/transport/delivery-continuation.ts)后返回同批复核。签收、纸签通过和争议共用批次待核保护，失应答只按原号读[原收据](src/transport/delivery-result.ts)。原结果核对动作、批次和决定方向，当前净交付与未决差异另沿合同核实。短信核验未接入，普通客户会话仍只可按本人授权办理。
 
 [售后逐行填写](src/transport/aftercare-fields.tsx)沿[当次原记录](src/transport/aftercare-input.ts)定位合同货物、保险计划与覆盖段。索赔保留原货物序号，限定本次异常涉及的范围。起点交还、逆向收回的实收量和计量由货主逐项填写，数量与方案不符时先退回核对。提交前[复看](src/transport/aftercare-review.ts)随页面依据或本次输入变化而失效。

@@ -35,6 +35,7 @@ const same = (left: ClientOperationReference, right: ClientOperationReference) =
   && left.operationKey === right.operationKey && left.targetId === right.targetId;
 export function action(routeId: string, id: string, label: ClientText, fields: readonly ClientActionField[], prepare: ClientAction["prepare"], port: Pick<MultimodalTransportClientPort, "readReceipt">): ClientAction {
   // 同一对象有方向相反的决定。提交结果未知时，不允许从另一动作发起撤回或争议。
+  // 项目协调入口的 id 是份额，原动作目标是项目，不能标为 route-target。待核保护按原项目处理。
   const exclusive = aftercareAction(id) || routeId === TRANSPORT_CLIENT_ROUTES.projectConfirm || routeId === TRANSPORT_CLIENT_ROUTES.demand
     || routeId === TRANSPORT_CLIENT_ROUTES.delivery || routeId === "transport-delivery-confirm"
     || routeId === "transport-delivery-proxy-verify" || routeId === "transport-receipt-authority" || routeId === "transport-receipt-revoke";

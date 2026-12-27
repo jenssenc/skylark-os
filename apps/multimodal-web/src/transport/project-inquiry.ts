@@ -58,7 +58,8 @@ function quoteSummary(item: ClientItem, quote: Quote, group: number): ClientItem
 }
 const ProjectLocation = z.discriminatedUnion("status", [
   z.object({ status: z.literal("configured"), project: z.object({ id: Id, revision: Revision, tenantId: z.string(),
-    requesterUserId: z.string(), demandId: Id }) }),
+    requesterUserId: z.string(), demandId: Id, number: z.string(), contractIds: z.array(Id),
+    coordinator: z.object({ enterpriseId: Id }).nullable() }) }),
   z.object({ status: z.literal("legacy") }), z.object({ status: z.literal("unconfigured") })
 ]);
 const Basis = z.object({ id: Id, revision: Revision, shareRevision: Revision.optional() });
@@ -123,7 +124,19 @@ export function withCustomerProjectInquiry(factory: OrdersFactory): OrdersFactor
         const value = lookup.project, basis = ProjectBasis.parse(JSON.parse(page.actionBasis ?? "null"));
         if (value.tenantId !== scope.principal.tenantId || value.requesterUserId !== scope.principal.subjectId
           || basis.id !== id || basis.projectId !== value.id || basis.revision !== value.revision) throw new ClientError("unavailable");
-        return { ...page, items: [...page.items, { id: "project-original-demand", title: "查看原需求与各份报价",
+        // 原项目只返回合同定位，不能按合同在列表中的位置猜测卖方或承运段。
+        const contracts = new Map(value.contractIds.map((orderId, index) => [orderId, index + 1]));
+        if (contracts.size !== value.contractIds.length) throw new ClientError("unavailable");
+        const items = page.items.map(item => {
+          if (item.id === "coordination" && value.coordinator) return { ...item,
+            detail: "协调企业编号 " + value.coordinator.enterpriseId + " · 仅涉及共同计划与进度。" + (item.detail ?? "") };
+          const dest = item.destination;
+          const orderId = dest?.routeId === "transport-project-coordinator" ? dest.params?.orderId
+            : dest?.routeId === "transport-order" && item.id === dest.params?.id ? item.id : undefined;
+          if (!orderId || !contracts.has(orderId)) return item;
+          return { ...item, title: "合同 " + contracts.get(orderId) + " · " + item.title, detail: "合同标识 " + orderId };
+        });
+        return { ...page, description: "项目 " + value.number + " · 修订 " + value.revision, items: [...items, { id: "project-original-demand", title: "查看原需求与各份报价",
           detail: "从本项目的原需求继续查看正式报价；各份服务范围与合同分别办理。",
           destination: { routeId: routes.demand, params: { id: value.demandId } } }] };
       },
