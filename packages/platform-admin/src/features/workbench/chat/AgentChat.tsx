@@ -172,6 +172,11 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     const selectedId = host.selectedModel ?? localModel.id;
     const model = availableModels.find(item => item.id === selectedId) ?? unavailableModel;
     const disabled = blocked || host.readOnly === true || typeof respond !== 'function' || typeof host.canSend !== 'function';
+    const chat = chats.find(item => item.id === activeId);
+    const messages = useMemo(() => chat ? visibleMessages(chat) : [], [chat]);
+    // Reopening a chat or restoring its controls does not restore callbacks
+    // captured before the switch. The draft itself still belongs to the chat.
+    const visit = useMemo(() => ({}), [activeId, disabled, host.readOnly, host.attachments, model.id, model.disabled]);
     // Resolve the input during render. A passive reset leaves a frame where
     // the previous chat's attachments and text belong to the new recipient.
     const [inputs, setInputs] = useState(() => new Map<string | null, LocalInput>());
@@ -192,15 +197,21 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     const draft = host.composer?.value ?? input.text;
     const tooLong = host.maxInputLength !== undefined && draft.length > host.maxInputLength;
     const setDraft = host?.composer?.onChange ?? setLocalDraft;
-    const changeDraft = (value: string) => { setEditConflict(false); setDraft(value); };
-    const liveComposer = useRef({ activeId, draft, setDraft, input, filesBlocked, mounted: false });
+    const liveComposer = useRef({ activeId, visit, chat, messages, draft, setDraft, input, filesBlocked, mounted: false });
     useLayoutEffect(() => {
-      liveComposer.current = { activeId, draft, setDraft, input, filesBlocked, mounted: true };
+      liveComposer.current = { activeId, visit, chat, messages, draft, setDraft, input, filesBlocked, mounted: true };
       return () => { liveComposer.current.mounted = false; };
-    }, [activeId, draft, setDraft, input, filesBlocked]);
+    }, [activeId, visit, chat, messages, draft, setDraft, input, filesBlocked]);
+    const currentVisit = useCallback(() => liveComposer.current.mounted && liveComposer.current.visit === visit && !document.hidden, [visit]);
+    const changeDraft = (value: string) => {
+      if (disabled || !currentVisit()) return;
+      setEditConflict(false); liveComposer.current.setDraft(value);
+    };
     const [menu, setMenu] = useState<'chats' | 'models' | null>(null), [announcement, setAnnouncement] = useState(host.notice);
-    const [busy, setBusy] = useState(false), [atBottom, setAtBottom] = useState(true);
-    const flight = useRef<{ chatId: string; cancel(): void } | null>(null);
+    const [replyId, setReplyId] = useState<string | null>(null), [atBottom, setAtBottom] = useState(true);
+    const [waitingFor, setWaitingFor] = useState<string | null>(null);
+    const busy = replyId !== null;
+    const flight = useRef<{ id: string; chatId: string; cancel(): void } | null>(null);
     const root = useRef<HTMLElement>(null), thread = useRef<HTMLDivElement>(null), composer = useRef<HTMLTextAreaElement>(null), files = useRef<HTMLInputElement>(null);
     const picker = useRef<HTMLInputElement | null>(null);
     const chatsButton = useRef<HTMLButtonElement>(null), modelsButton = useRef<HTMLButtonElement>(null);
@@ -225,8 +236,6 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       }
       return [...groups];
     }, [menu, chats, historyConversationIds]);
-    const chat = chats.find(item => item.id === activeId);
-    const messages = useMemo(() => chat ? visibleMessages(chat) : [], [chat]);
     const versions = useMemo(() => {
       const groups = { user: new Map<string, ChatNode[]>(), assistant: new Map<string, ChatNode[]>() };
       for (const node of chat?.nodes ?? []) {
@@ -248,10 +257,21 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       return true;
     }, []);
     const stop = useCallback(() => {
-      if (cancelReply()) setAnnouncement('回复已停止');
-      setBusy(false);
+      if (cancelReply()) setAnnouncement('已停止接收回复');
+      setReplyId(null);
     }, [cancelReply]);
-    const stopFromControl = () => { if (!flight.current) return; stop(); host?.onStop?.(); };
+    const stopFromControl = () => {
+      if (!currentVisit() || !replyId || flight.current?.id !== replyId || flight.current.chatId !== activeId) return;
+      stop(); host.onStop?.();
+    };
+    useEffect(() => {
+      if (!replyId || host.demoSourceLinks) return;
+      // This is a local wait hint only. Elapsed time cannot settle or retry a submission.
+      const timer = setTimeout(() => {
+        if (flight.current?.id === replyId) setWaitingFor(replyId);
+      }, 15_000);
+      return () => clearTimeout(timer);
+    }, [replyId, host.demoSourceLinks]);
     useEffect(() => () => { cancelReply(); if (!store?.objectUrls) objectUrls.current.forEach(url => URL.revokeObjectURL(url)); }, [cancelReply]);
     useEffect(() => {
       if (!menu) return;
@@ -367,7 +387,7 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
           return node?.status === 'thinking' || node?.status === 'streaming' ? updateNode(value, id, { status: 'stopped' }) : value;
         });
       };
-      const pending = { chatId: targetChat.id, cancel };
+      const pending = { id, chatId: targetChat.id, cancel };
       flight.current = pending;
       const ownsReply = () => flight.current === pending && !abort.signal.aborted;
       const markPending = (message: string) => {
@@ -379,7 +399,7 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       };
       const displayModel = host?.pendingReplyModel ?? chosenModel;
       mutate(targetChat.id, value => appendNode(value, { id, parent, role: 'assistant', content: '', model: displayModel, status: 'thinking', tools: [], sources: [] }));
-      setBusy(true);
+      setReplyId(id);
       setAnnouncement(host?.pendingReplyModel ? displayModel.name : `${chosenModel.name} is replying`);
       followLatest();
       let endedWithStatus = false, receivedText = false;
@@ -416,12 +436,12 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
         markPending(notice);
         return false;
       } finally {
-        if (flight.current === pending) { flight.current = null; setBusy(false); }
+        if (flight.current === pending) { flight.current = null; setReplyId(null); }
       }
     }, [mutate, respond, host.language, host.demoSourceLinks, host?.onReplyStarted, host?.pendingReplyModel, followLatest]);
     const send = (prompt?: string) => {
       const text = prompt ?? draft, filesToSend = prompt === undefined ? attachments : [];
-      if (disabled || document.hidden || !liveComposer.current.mounted || liveComposer.current.activeId !== activeId
+      if (disabled || !currentVisit() || liveComposer.current.messages !== messages
         || liveComposer.current.input !== input || liveComposer.current.draft !== draft || filesBlocked || liveComposer.current.filesBlocked
         || flight.current || (!text.trim() && !filesToSend.length) || model.disabled || store && !chat
         || host.maxInputLength !== undefined && text.length > host.maxInputLength || !host.canSend(text)) return;
@@ -484,9 +504,9 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     // Typing should not invalidate every earlier message. Read the committed
     // composer only on interaction and reject events from a previous chat.
     const chatId = chat?.id;
-    const editMessage = useCallback((_message: ChatNode, text: string) => {
+    const editMessage = useCallback((message: ChatNode, text: string) => {
       const current = liveComposer.current;
-      if (!chatId || !current.mounted || current.activeId !== chatId || disabled || flight.current) return false;
+      if (!currentVisit() || disabled || flight.current || message.role !== 'user' || !current.messages.includes(message)) return false;
       if (current.draft && current.draft !== text) {
         setEditConflict(true);
         setAnnouncement(host.editAsDraft?.conflict ?? (host.language === 'en-US' ? 'Keep or clear the current draft first.' : '请先处理当前草稿。'));
@@ -497,23 +517,25 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       current.setDraft(text);
       composer.current?.focus();
       return true;
-    }, [chatId, disabled, host.editAsDraft?.conflict, host.language]);
+    }, [currentVisit, disabled, host.editAsDraft?.conflict, host.language]);
     const retry = useCallback((message: ChatNode) => {
-      if (disabled || flight.current || liveComposer.current.activeId !== chatId) return;
+      if (!currentVisit() || disabled || flight.current || message.role !== 'assistant' || !liveComposer.current.messages.includes(message)) return;
       host.onRetry?.(message.id);
-    }, [chatId, disabled, host.onRetry]);
+    }, [currentVisit, disabled, host.onRetry]);
     const pickVersion = useCallback((message: ChatNode) => {
-      if (!chatId || liveComposer.current.activeId !== chatId) return;
-      stop(); mutate(chatId, value => ({ ...value, choices: { ...value.choices, [message.parent]: message.id } }));
+      const current = liveComposer.current;
+      if (!chatId || !currentVisit() || disabled || flight.current || !current.chat?.nodes.includes(message)
+        || !current.messages.some(node => node.parent === message.parent && node.role === message.role)) return;
+      mutate(chatId, value => ({ ...value, choices: { ...value.choices, [message.parent]: message.id } }));
       setAnnouncement('已切换消息版本');
-    }, [chatId, mutate, stop]);
+    }, [chatId, currentVisit, disabled, mutate]);
     const feedback = useCallback((message: ChatNode, value: 'up' | 'down') => {
-      if (!chatId || liveComposer.current.activeId !== chatId) return;
+      if (!chatId || !currentVisit() || disabled || !liveComposer.current.messages.includes(message)) return;
       const next = message.feedback === value ? null : value;
       mutate(chatId, item => updateNode(item, message.id, { feedback: next }));
       onFeedback?.(message, next);
       setAnnouncement(onFeedback ? 'Feedback recorded' : '评价已保存在本地');
-    }, [chatId, mutate, onFeedback]);
+    }, [chatId, currentVisit, disabled, mutate, onFeedback]);
     const switchChat = (id: string | null) => {
       setMenu(null);
       if (id && id === activeId) return;
@@ -537,7 +559,7 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       previews, host.demoSourceLinks, host.editAsDraft?.label, host.originalReplyLabel, host.renderText]);
     const hostedEmpty = () => host?.emptyState?.({ hasDraft: Boolean(draft || attachments.length), disabled: disabled || busy,
       fill: value => {
-        if (disabled || busy || liveComposer.current.activeId !== activeId || liveComposer.current.draft || attachments.length || !value.trim()) return;
+        if (!currentVisit() || disabled || flight.current || liveComposer.current.draft || liveComposer.current.input.attachments.length || !value.trim()) return;
         changeDraft(value); composer.current?.focus();
       }, send: value => { if (!disabled && !busy && !liveComposer.current.draft && !attachments.length) send(value); } });
     return <section ref={root} className={`ai-chat ${className}`} aria-label="AI chat" style={style} onKeyDown={event => {
@@ -567,13 +589,17 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
         <div className="chat-column" key={activeId ?? 'empty'}>{turns.length ? turns
         : hostedEmpty() ?? <div className="chat-empty"><h2>{greeting}</h2><div className="chat-suggestions">{suggestions.slice(0, 3).map(suggestion => <button key={suggestion.label}
           disabled={disabled || busy || Boolean(draft || attachments.length)} onClick={() => {
-            if (!disabled && !busy && !liveComposer.current.draft && liveComposer.current.activeId === activeId && !attachments.length) {
+            if (currentVisit() && !disabled && !flight.current && !liveComposer.current.draft && !liveComposer.current.input.attachments.length) {
               changeDraft(suggestion.prompt ?? suggestion.label); composer.current?.focus();
             }
           }}>{suggestion.icon === 'database' ? <Database size={17} /> : suggestion.icon === 'search' ? <Search size={17} /> : <Zap size={17} />}<span>{suggestion.label}</span><ArrowUp size={14} /></button>)}</div></div>}</div></div>
         {!atBottom && messages.length > 0 && <button className="chat-jump" aria-label={text('回到最新消息', 'Jump to latest message')} onClick={followLatest}><ArrowDown size={16} /></button>}
       </div>
       <div className="chat-composer-wrap"><form className="chat-composer" onSubmit={event => { event.preventDefault(); send(); }}>
+        {busy && waitingFor === replyId && !host.demoSourceLinks && <p className="chat-state-label" role="status">
+          {text('仍在等待本次回复。停止接收后，原任务可能仍在执行，请核对原结果。',
+            'Still waiting for this reply. If you stop receiving it, the original task may continue. Check its result.')}
+        </p>}
         {host?.composerContext && <div className="chat-composer-context">{host.composerContext}</div>}
         {host?.composerControls}
         {!!attachments.length && <div className="chat-attachments">{attachments.map((file, index) => {
@@ -597,7 +623,11 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
             if (host?.selectedModel === undefined) setModel(item);
             setMenu(null); setAnnouncement(`${item.name} selected`); modelsButton.current?.focus();
           }}><ModelMark model={item} /><span><strong>{item.name}</strong><small>{item.note}</small></span>{item.id === model.id && <Check size={14} />}</button>)}{host?.modelActions}</div>}
-        </div><button className="chat-send" type={busy ? 'button' : 'submit'} aria-label={busy ? text('停止回复', 'Stop reply') : text('发送消息', 'Send message')} disabled={disabled || (!busy && (filesBlocked || tooLong || model.disabled || (!draft.trim() && !attachments.length) || Boolean(host?.sendAvailable && !host.sendAvailable(draft))))} onClick={busy ? stopFromControl : undefined}>{busy ? <Square size={13} fill="currentColor" /> : <ArrowUp size={18} />}</button></div></div>
+        </div><button className="chat-send" type={busy ? 'button' : 'submit'}
+          aria-label={busy ? text('停止接收回复', 'Stop receiving reply') : text('发送消息', 'Send message')}
+          disabled={!busy && (disabled || filesBlocked || tooLong || model.disabled || (!draft.trim() && !attachments.length)
+            || Boolean(host.sendAvailable && !host.sendAvailable(draft)))} onClick={busy ? stopFromControl : undefined}>
+          {busy ? <Square size={13} fill="currentColor" /> : <ArrowUp size={18} />}</button></div></div>
         <input key={activeId} ref={files} type="file" multiple className="sr-only" disabled={disabled || host.attachments !== true} tabIndex={-1} aria-label={text('选择附件', 'Choose attachments')} onChange={event => {
           const valid = event.currentTarget === picker.current && event.currentTarget === files.current;
           if (valid) picker.current = null;
