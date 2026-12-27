@@ -1,6 +1,6 @@
 /** CRM 研究与续租任务合同。交办登记、人工决定和已核实的 CRM 业务收据分别投影。 */
 import { z } from "zod";
-import { AI_ERROR_CODES, AI_TASK_STATUSES_DRAFT, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from "@rental-os/platform-contracts/ai-task";
+import { AI_ERROR_CODES, AI_TASK_STATUSES_DRAFT, AI_STEP_STATUSES_DRAFT, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from "@rental-os/platform-contracts/ai-task";
 import { AI_TASK_DELIVERY_KINDS, type AiTaskAttentionKind } from "@rental-os/platform-contracts";
 import { isAiTaskPlanObservation, type AiTaskPlanObservationDraft } from "@rental-os/platform-contracts/ai-task-plan";
 import { isAiTaskGoalVerification, type AiTaskGoalVerificationDraft } from "@rental-os/platform-contracts/ai-goal-verification";
@@ -259,10 +259,12 @@ export const CrmRenewalApprovalReviewSchema = proposal.extend({ taskId: CrmIdSch
 const resourceUsage = z.array(z.object({ resource: z.enum(["steps", "calls", "active_ms", "output_bytes"]),
   limit: CrmRevisionSchema, consumed: z.number().int().nonnegative().safe(), reserved: z.number().int().nonnegative().safe(),
   pending: z.number().int().nonnegative().safe(), remaining: z.number().int().nonnegative().safe() }).strict()).length(4);
+const eventCursor = z.string().regex(/^(0|[1-9][0-9]{0,19})$/);
+const activityWindow = z.object({ revision: CrmRevisionSchema, cursor: eventCursor }).strict();
 export const CrmRenewalTaskRecordSchema = z.object({
   taskId: CrmIdSchema, revision: CrmRevisionSchema, status: taskStatus, updatedAt: timestamp,
   shareUntil: timestamp.optional(),
-  planCursor: z.string().regex(/^(0|[1-9][0-9]{0,19})$/).optional(),
+  planCursor: eventCursor.optional(),
   role: z.enum(AI_COLLABORATION_ROLES), mode: z.enum(["single", "multi"]), planRevision: z.number().int().min(0).max(8),
   supplementsPerRole: z.literal(1).optional(),
   expiresAt: timestamp, collaborationRevision: CrmRevisionSchema, cancellationRequested: z.boolean(),
@@ -282,6 +284,7 @@ export const CrmRenewalTaskRecordSchema = z.object({
   participants: z.array(z.object({ role: z.enum(AI_COLLABORATION_ROLES), roleVersion: CrmRevisionSchema,
     generation: z.union([z.literal(1), z.literal(2)]),
     taskId: CrmIdSchema.optional(), runId: CrmIdSchema.optional(), stepId: CrmIdSchema.optional(),
+    activity: activityWindow.extend({ visibleUntil: timestamp }).optional(),
     dispatched: z.boolean().optional(), inProgress: z.boolean().optional(), needsReconciliation: z.boolean().optional(),
     queueDeadline: timestamp.optional(), failureCode: z.enum(AI_ERROR_CODES).optional(),
     reconcileRevision: CrmRevisionSchema.optional(),
@@ -299,6 +302,39 @@ export const CrmRenewalTaskRecordSchema = z.object({
   checkedAt: timestamp, visibleUntil: timestamp,
 }).strict();
 export type CrmRenewalTaskRecord = z.infer<typeof CrmRenewalTaskRecordSchema>;
+
+/** 只交付本人所选岗位的原进度，不交付事件载荷、业务正文或执行权限。游标与任务修订独立。 */
+export const CrmRenewalActivityQuerySchema = activityWindow.extend({ participantTaskId: CrmIdSchema,
+  runId: CrmIdSchema, collaborationRevision: CrmRevisionSchema, after: eventCursor });
+const activityEntry = z.object({ cursor: eventCursor, taskRevision: CrmRevisionSchema, occurredAt: timestamp }).strict();
+export const CRM_RENEWAL_ACTIVITY_LIMIT = 10;
+export const CrmRenewalActivitySchema = CrmRenewalActivityQuerySchema.extend({ taskId: CrmIdSchema,
+  checkedAt: timestamp, visibleUntil: timestamp, nextAfter: eventCursor.nullable(),
+  reset: z.enum(["cursor_expired", "unsupported_version"]).optional(),
+  entries: z.array(z.discriminatedUnion("type", [
+    activityEntry.extend({ type: z.literal("task.transition"), from: taskStatus, to: taskStatus }),
+    activityEntry.extend({ type: z.literal("step.registered"), sequence: CrmRevisionSchema.max(2) }),
+    activityEntry.extend({ type: z.literal("step.changed"), sequence: CrmRevisionSchema.max(2), status: z.enum(AI_STEP_STATUSES_DRAFT) }),
+    activityEntry.extend({ type: z.literal("task.output_ready") }),
+    activityEntry.extend({ type: z.literal("task.input_refreshed"), revision: CrmRevisionSchema }),
+  ])).max(CRM_RENEWAL_ACTIVITY_LIMIT),
+});
+export type CrmRenewalActivity = z.infer<typeof CrmRenewalActivitySchema>;
+export function matchesCrmRenewalActivity(taskId: string, query: z.infer<typeof CrmRenewalActivityQuerySchema>, page: CrmRenewalActivity) {
+  if (taskId !== page.taskId || page.participantTaskId !== query.participantTaskId || page.runId !== query.runId
+    || page.collaborationRevision !== query.collaborationRevision || page.revision !== query.revision || page.cursor !== query.cursor
+    || page.after !== query.after || page.checkedAt >= page.visibleUntil || BigInt(page.after) > BigInt(page.cursor)) return false;
+  if (page.reset) return page.entries.length === 0 && page.nextAfter === null;
+  let cursor = page.after, revision = 0;
+  for (const entry of page.entries) {
+    if (BigInt(entry.cursor) <= BigInt(cursor) || BigInt(entry.cursor) > BigInt(page.cursor)
+      || entry.taskRevision < revision || entry.taskRevision > page.revision) return false;
+    cursor = entry.cursor;
+    revision = entry.taskRevision;
+  }
+  return page.nextAfter === null ? cursor === page.cursor
+    : page.entries.length === CRM_RENEWAL_ACTIVITY_LIMIT && page.nextAfter === cursor && cursor !== page.cursor;
+}
 
 // 分工版本属于协作根任务，与某个岗位的 Run 计划、草稿和批准分别计版。
 const rolePlanVersion = z.object({ revision: CrmRevisionSchema.max(5), createdAt: timestamp }).strict();

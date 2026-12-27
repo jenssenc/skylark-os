@@ -9,6 +9,7 @@ import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskR
   CRM_RENEWAL_SCENE, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_ARTIFACTS, renewalScheduleTime, renewalCreationFields,
   renewalPlanDestination, matchesRenewalVerification, renewalCurrentFollowup,
   CrmRenewalPlanSchema, CrmRenewalRolePlansSchema, CrmRenewalVerificationSchema, CrmRenewalApprovalSnapshotSchema,
+  CrmRenewalActivitySchema, matchesCrmRenewalActivity, type CrmRenewalActivity,
   CrmRenewalStopReceiptSchema, CrmRenewalControlReceiptSchema, CrmRenewalParticipantResultSchema, canPrepareCrmRenewalTakeover,
   CrmRenewalApprovalSnapshotQuerySchema, CrmRenewalDecisionReceiptSchema, CrmRenewalDecisionSchema,
   crmRenewalAwaitingSummary, crmRenewalBudgetBlocker, crmRenewalProgressBlocker,
@@ -483,6 +484,64 @@ function ParticipantAnalysis({ task, row, progress, current, close }: { task: Cr
   </div>;
 }
 
+function activityLabel(entry: CrmRenewalActivity["entries"][number], index: number) {
+  switch (entry.type) {
+    case "task.transition": return statuses[entry.from][index] + " → " + statuses[entry.to][index];
+    case "task.output_ready": return ["已登记原结果", "Original result recorded"][index];
+    case "task.input_refreshed": return ["已更新补充问题", "Input request updated"][index] + " · v" + entry.revision;
+    case "step.registered":
+    case "step.changed": {
+      const step = entry.sequence === 1 ? ["方案分析", "Analysis"] : ["跟进待办", "Follow-up"];
+      const states = { pending: ["待执行", "Pending"], running: ["执行中", "Running"], succeeded: ["步骤成功", "Step succeeded"],
+        failed: ["步骤失败", "Step failed"], unknown: ["结果待核对", "Outcome unknown"], cancelled: ["已取消", "Cancelled"] };
+      return step[index] + " · " + (entry.type === "step.registered" ? statuses.queued : states[entry.status])[index];
+    }
+  }
+}
+
+/** 每页只保留上一页定位。后退和重新打开均回到原任务读口核权。 */
+function RoleActivity({ task, row, current, close }: { task: CrmRenewalTaskRecord; row: Participant; current(): boolean; close(): void }) {
+  const { request, queryKey } = useCoreRequest(), { locale } = useLocale(), index = locale === "en-US" ? 1 : 0;
+  const [positions, setPositions] = useState([{ after: "0", revision: 0 }]);
+  const position = positions[positions.length - 1];
+  const { taskId: participantTaskId, runId, activity } = row;
+  const read = useQuery({ queryKey: [...queryKey, "renewal-activity", task.taskId, task.collaborationRevision,
+    participantTaskId, runId, activity, position], retry: false, gcTime: 0, refetchOnWindowFocus: false, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      if (!participantTaskId || !runId || !activity || !current()) throw Error("AI_SCOPE_CHANGED");
+      const started = performance.now();
+      const query = { participantTaskId, runId, revision: activity.revision, cursor: activity.cursor,
+        collaborationRevision: task.collaborationRevision, after: position.after };
+      const data = CrmRenewalActivitySchema.parse(await request("/agent/renewals/" + encodeURIComponent(task.taskId) + "/activity",
+        { method: "post", signal, data: query }));
+      const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, Date.parse(data.visibleUntil) - Date.parse(data.checkedAt));
+      if (signal.aborted || !current() || performance.now() >= until || !matchesCrmRenewalActivity(task.taskId, query, data)
+        || data.visibleUntil > activity.visibleUntil || data.entries.some(entry => entry.taskRevision < position.revision
+          || row.role !== "coordinator" && "sequence" in entry && entry.sequence !== 1)) throw Error("AI_REVISION_CONFLICT");
+      return { data, until };
+    } });
+  const until = read.data?.until ?? Infinity;
+  useOriginalTaskReadExpiry(until, () => { if (current() && !read.isFetching && !read.error) void read.refetch(); });
+  const page = current() && !read.isFetching && !read.error && performance.now() < until ? read.data?.data : undefined;
+  const name = roleNames[row.role][index] + (row.generation === 2 ? ["（补充）", " (supplement)"][index] : "");
+  const last = page?.entries.at(-1);
+  return <RecordDetailStack>
+    <div><strong>{name} · {index ? "Run history" : "执行记录"}</strong>
+      <Button type="text" onClick={close}>{index ? "Hide history" : "收起记录"}</Button></div>
+    <QueryState loading={read.isFetching} hasData={!!page} error={read.error} onRetry={() => read.refetch()}>
+      {page?.reset ? <Alert type="warning" title={index ? "Refresh the task to check the available history." : "原记录位置已失效，请重新核对任务。"} />
+        : page && (last ? <RecordFacts items={page.entries.map(entry => ({ key: entry.cursor,
+          label: new Date(entry.occurredAt).toLocaleString(locale) + " · v" + entry.taskRevision, value: activityLabel(entry, index) }))} />
+          : <p>{index ? "No activity recorded yet." : "暂无执行记录。"}</p>)}
+      {page && <div>
+        {positions.length > 1 && <Button onClick={() => setPositions(positions.slice(0, -1))}>{index ? "Previous" : "上一页"}</Button>}
+        {page.nextAfter && last && <Button onClick={() => setPositions([...positions, { after: last.cursor, revision: last.taskRevision }])}>
+          {index ? "Next" : "下一页"}</Button>}
+      </div>}
+    </QueryState>
+  </RecordDetailStack>;
+}
+
 function RolePlanHistory({ task, current }: { task: CrmRenewalTaskRecord; current(): boolean }) {
   const { request } = useCoreRequest(), { locale } = useLocale(), en = locale === "en-US";
   type Versions = ReturnType<typeof CrmRenewalRolePlansSchema.parse>["versions"];
@@ -731,6 +790,9 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   const available = () => current() && host.canAccess(CRM_CORE_ID, host.page.definition.permissions) && performance.now() < until;
   const task = (!query.isFetching || backgroundRead.current === started) && !query.error && available() ? query.data?.data : undefined;
   const [participant, selectParticipant] = useState<Participant>();
+  const [activityId, selectActivity] = useState<string>();
+  const activity = task?.participants.find(row => row.taskId === activityId && row.activity && row.runId);
+  useLayoutEffect(() => { if (!activity) selectActivity(undefined); }, [activity]);
   const [sharing, setSharing] = useState(false);
   useLayoutEffect(() => { if (!task) selectParticipant(undefined); }, [task]);
   useLayoutEffect(() => { if (task) record(task.taskId, available); }, [task, record, until]);
@@ -986,9 +1048,14 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
                   onConfirm={() => progress.submit({ action: "reconcile", participantTaskId: taskId,
                     participantRevision: reconcileRevision, runId, stepId })} />;
               } },
+              { title: text("执行记录", "Run history"), render: (_, row) => row.taskId && row.runId && row.activity
+                ? <Button type="text" onClick={() => selectActivity(activityId === row.taskId ? undefined : row.taskId)}>
+                  {activityId === row.taskId ? text("收起记录", "Hide history") : text("查看记录", "View history")}</Button> : "—" },
               { title: text("原任务 / 运行 / 最近步骤", "Task / run / latest step"), render: (_, row) => row.taskId
                 ? <div>{[row.taskId, row.runId, row.stepId].map((id, position) => id && <div key={position}>{id}</div>)}</div> : "—" },
             ]} />
+          {activity && <RoleActivity key={JSON.stringify([task.taskId, task.collaborationRevision, activity.taskId, activity.runId, activity.activity])}
+            task={task} row={activity} current={available} close={() => selectActivity(undefined)} />}
           {participant && task.participants.includes(participant) && <ParticipantAnalysis key={participant.taskId}
             task={task} row={participant} progress={progress} current={available} close={() => selectParticipant(undefined)} />}
         </ListSection>}

@@ -4,7 +4,7 @@ import { Body, Controller, Get, HttpCode, HttpException, Inject, Module, Param, 
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { isAiTaskMetadataPage } from "@rental-os/platform-contracts";
 import { z } from "zod";
-import { CrmError, matchesCrmRenewalComparison, matchesCrmRenewalRoles, type CrmRenewalReview } from "./contracts";
+import { CrmError, matchesCrmRenewalActivity, matchesCrmRenewalComparison, matchesCrmRenewalRoles, type CrmRenewalReview } from "./contracts";
 import { CRM_HTTP, CRM_HTTP_BASE } from "./http";
 import { CrmSettingsService } from "./service";
 import { CrmCustomerService } from "./customer-service";
@@ -77,6 +77,8 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
       revision: number): Promise<z.infer<typeof CRM_HTTP.renewalDraftHistory.response>>;
     participantResult(request: IncomingMessage, principal: CorePrincipal, taskId: string,
       participantTaskId: string): Promise<z.infer<typeof CRM_HTTP.renewalParticipantResult.response>>;
+    activity(request: IncomingMessage, principal: CorePrincipal, taskId: string,
+      query: z.infer<typeof CRM_HTTP.renewalActivity.body>): Promise<z.infer<typeof CRM_HTTP.renewalActivity.response>>;
     plan(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalPlan.response>>;
     rolePlans(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalRolePlans.response>>;
     verification(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalVerification.response>>;
@@ -468,6 +470,16 @@ export class CrmController {
       const route = CRM_HTTP.renewalTaskRecord, { taskId } = route.params.parse(params);
       const result = route.response.safeParse(await this.renewalRuntime().read(request, who, taskId));
       if (!result.success || result.data.taskId !== taskId) throw new ServiceUnavailableException("原任务结果无法核实");
+      return result.data;
+    });
+  }
+  @Post(CRM_HTTP.renewalActivity.path) @HttpCode(200)
+  renewalActivity(@Req() request: IncomingMessage, @Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(async who => {
+      const route = CRM_HTTP.renewalActivity, { taskId } = route.params.parse(params), query = route.body.parse(body);
+      const result = route.response.safeParse(await this.renewalRuntime().activity(request, who, taskId, query));
+      if (!result.success || !matchesCrmRenewalActivity(taskId, query, result.data))
+        throw new ServiceUnavailableException("请重新核对岗位执行记录");
       return result.data;
     });
   }

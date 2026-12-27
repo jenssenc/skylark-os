@@ -22,6 +22,7 @@ import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
 import { CRM_RENEWAL_SCENE as scene, CRM_RENEWAL_PROPOSAL_TARGET, CrmError,
   CrmRenewalTaskRecordSchema, CrmRenewalResultSchema, CrmRenewalParticipantResultSchema, crmRenewalProgressBlocker,
   canPrepareCrmRenewalTakeover, crmRenewalAwaitingSummary, crmRenewalBudgetBlocker,
+  CRM_RENEWAL_ACTIVITY_LIMIT, CRM_RENEWAL_STEPS, matchesCrmRenewalActivity, type CrmRenewalActivity,
   type CrmRenewalTaskRecord, type CrmRenewalObservation, type CrmRenewalComparison } from '@rental-os/crm-core/contracts';
 import { createCrmAgentGoalAuthority, createCrmRenewalTaskParticipant } from '@rental-os/crm-core/collaboration';
 import type { CrmHttpApplication } from '@rental-os/crm-core/nest';
@@ -357,6 +358,11 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       },
     } });
   }
+  function taskObservations(bound: Bound) {
+    return createPublicTaskObservation({ db, clock, actions: bound.actions, list: bound.identities.resolve,
+      resultKind: code => code === tool.code ? 'confirmation' : undefined, observePersistedMetadataPolicy: true,
+      collaborationRootsOnly: true });
+  }
   function originalPlan(bound: Bound, principal: Principal, taskId: string) {
     const { sources } = coordinator(bound, principal, taskId);
     const checks = renewalGoalEvidence(step => db.$transaction(async tx => {
@@ -477,6 +483,55 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         } }, taskId, command), command.action === 'reconcile'
           ? { kind: 'reconcile', taskId, participantTaskId: command.participantTaskId, settlementOnly: !command.approval }
           : { kind: 'progress', taskId });
+    },
+    activity(request, principal, taskId, query) {
+      return withMember(request, principal, async bound => {
+        const { participantTaskId, runId, after } = query;
+        // 原事件仓储在读前与交付前分别复权。随后按原协作图重核所选岗位、运行和页尾，防止跨任务拼接。
+        const page = await taskObservations(bound).events({ taskId: participantTaskId, after, limit: CRM_RENEWAL_ACTIVITY_LIMIT });
+        if (page.taskId !== participantTaskId) throw denied();
+        const snapshot = await db.$transaction(async tx => {
+          const record = await recordReader(bound, principal, taskId)(tx);
+          const member = record.participants.find(row => row.taskId === participantTaskId && row.runId === runId);
+          if (record.role !== 'coordinator' || !member?.activity) throw denied();
+          if (record.collaborationRevision !== query.collaborationRevision || member.activity.revision !== query.revision
+            || member.activity.cursor !== query.cursor) throw conflict();
+          const visibleUntil = member.activity.visibleUntil < record.visibleUntil ? member.activity.visibleUntil : record.visibleUntil;
+          if ('status' in page) return { visibleUntil, reset: page.reason, entries: [], nextAfter: null };
+          const context = await bound.readActionOn(tx, participantTaskId, 'read_step_terminal');
+          const { where } = aiTaskAccessFromContext(context, participantTaskId, clock());
+          const steps = await tx.aiStep.findMany({ where: { taskId: participantTaskId, runId, task: { is: where } }, take: 3,
+            orderBy: { sequence: 'asc' }, select: { id: true, sequence: true, revision: true, resultRef: true, toolCode: true, toolVersion: true } });
+          const expected = member.role === 'coordinator' ? [CRM_RENEWAL_STEPS.analysis, CRM_RENEWAL_STEPS.followup] : [CRM_RENEWAL_STEPS.analysis];
+          if (steps.some((step, i) => step.sequence !== i + 1 || step.toolCode !== expected[i]?.toolCode
+            || step.toolVersion !== expected[i].toolVersion)) throw conflict();
+          const entries = page.events.map((event): CrmRenewalActivity['entries'][number] => {
+            if (event.taskId !== participantTaskId) throw denied();
+            const { cursor, taskRevision, occurredAt } = event, entry = { cursor, taskRevision, occurredAt };
+            switch (event.type) {
+              case 'task.transition': return { ...entry, type: event.type, from: event.data.from, to: event.data.to };
+              case 'step.registered':
+              case 'step.changed': {
+                const step = steps.find(row => row.id === event.data.stepId);
+                if (!step || event.data.runId !== runId || event.data.stepRevision > step.revision
+                  || event.type === 'step.registered' && event.data.sequence !== step.sequence) throw conflict();
+                return event.type === 'step.changed' ? { ...entry, type: event.type, sequence: step.sequence, status: event.data.status }
+                  : { ...entry, type: event.type, sequence: step.sequence };
+              }
+              case 'task.output_ready':
+                if (steps[0]?.resultRef !== event.data.resultId || steps[1]?.resultRef === event.data.resultId) throw conflict();
+                return { ...entry, type: event.type };
+              case 'task.input_refreshed': return { ...entry, type: event.type, revision: event.data.revision };
+              case 'access.revoked': throw denied();
+            }
+          });
+          return { visibleUntil, entries, nextAfter: page.hasMore ? page.nextCursor : null };
+        }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 });
+        await bound.actions.resolve(participantTaskId, 'read_events');
+        const result = { taskId, ...query, ...snapshot, checkedAt: clock().toISOString() };
+        if (!matchesCrmRenewalActivity(taskId, query, result)) throw conflict();
+        return result;
+      });
     },
     plan(request, principal, taskId) {
       return withMember(request, principal, async bound => {
@@ -734,10 +789,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         if (query.relation !== undefined || query.initiatorId && query.initiatorId !== principal.subjectId) throw denied();
         if (query.sceneCode && query.sceneCode !== scene.code) return { items: [], nextCursor: null,
           readValidity: { checkedAt: clock().toISOString(), items: [] } };
-        const observation = createPublicTaskObservation({ db, clock, actions: bound.actions, list: bound.identities.resolve,
-          resultKind: code => code === tool.code ? 'confirmation' : undefined, observePersistedMetadataPolicy: true,
-          collaborationRootsOnly: true });
-        return observation.list({ ...query, sceneCode: scene.code, initiatorId: principal.subjectId });
+        return taskObservations(bound).list({ ...query, sceneCode: scene.code, initiatorId: principal.subjectId });
       });
     },
     async observe(request, principal, taskId) {
@@ -922,8 +974,11 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
             // 只传达本人可读的原失败码，未知码及供应商原文不进入任务页。
             const failure = verified && last?.status === 'FAILED' && last.resultRef
               ? CrmRenewalTaskRecordSchema.shape.participants.element.shape.failureCode.safeParse(last.errorCode) : undefined;
+            const events = item?.actionPolicies.find(policy => policy.operation === 'read_events');
             participants.push({ role: node.role, roleVersion: node.roleVersion, generation: node.generation, required: node.required,
               dispatched: !!dispatch,
+              ...(rootId === taskId && item && verified && events && events.expiresAt > now && { activity: {
+                cursor: item.eventCursor.toString(), revision: item.revision, visibleUntil: events.expiresAt.toISOString() } }),
               ...(failure?.success && { failureCode: failure.data }),
               ...(item && { taskId: item.id, needsReconciliation, inProgress, interruptedStop }),
               ...(interruptedApproval && { interruptedApprovalRunRevision: run.revision }),
