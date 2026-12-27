@@ -733,7 +733,9 @@ export function MultimodalShipperWorkspace({
   const unavailable = state.feedback?.status === "error" && state.feedback.code === "unavailable";
   const subscriptionError = unavailable && subscriptionRoute(currentShortId);
   const quoteError = unavailable && (currentShortId === TRANSPORT_CLIENT_ROUTES.quote || currentShortId === QUOTE_NEGOTIATION_ROUTE);
-  const retainingRejected = state.page.status === "loading" && (state.feedback?.status === "rejected" || subscriptionError || quoteError);
+  const aftercareError = unavailable
+    && view.runtime.routes.some(route => route.id === state.destination?.routeId && route.actions?.some(action => aftercareAction(action.id) || receiptAction(action.id)));
+  const retainingRejected = state.page.status === "loading" && (state.feedback?.status === "rejected" || subscriptionError || quoteError || aftercareError);
 
   // 准备阶段的版本冲突没有写入收据。只重读这次失败对应的页面，不能按新状态重做旧选择。
   const rechecked = useRef<typeof state.feedback>(undefined);
@@ -742,11 +744,11 @@ export function MultimodalShipperWorkspace({
     if (feedback?.status !== "error" || rechecked.current === feedback || state.busy || state.page.status !== "ready") return;
     const live = view.getSnapshot();
     if (live.generation !== generation || live.feedback !== feedback || live.page.data !== state.page.data) return;
-    if (!subscriptionError && !quoteError && !(currentShortId === CUSTOMER_COMMUNICATION_ROUTES.message && feedback.code === "unavailable")
+    if (!subscriptionError && !quoteError && !aftercareError && !(currentShortId === CUSTOMER_COMMUNICATION_ROUTES.message && feedback.code === "unavailable")
       && !["denied", "anonymous", "disabled", "route_missing"].includes(feedback.code)) return;
     rechecked.current = feedback;
     void view.reload();
-  }, [view, state, subscriptionError, quoteError, currentShortId]);
+  }, [view, state, subscriptionError, quoteError, aftercareError, currentShortId]);
 
   useEffect(() => {
     setSearchDraft(state.request.search ?? "");
@@ -853,7 +855,9 @@ export function MultimodalShipperWorkspace({
 
   const invoicePending = currentShortId === "finance-invoice-request" && pendingInvoice(state.request, state.pending);
   const coordinationPending = currentShortId === "transport-project-coordinator" && editorPage && pendingCoordination(editorPage, state.request, state.pending);
-  const pageActions = invoicePending || coordinationPending ? [] :
+  const aftercarePending = state.pending.some(ref => (aftercareAction(ref.actionId) || receiptAction(ref.actionId))
+    && ref.targetId === state.request.params.id && ref.routeId === state.destination?.routeId);
+  const pageActions = invoicePending || coordinationPending || aftercarePending ? [] :
     currentRoute?.actions?.filter(
       action =>
         action.id !== "toggle-topic" &&
@@ -1099,6 +1103,9 @@ export function MultimodalShipperWorkspace({
                 {quoteError
                   ? state.page.status === "ready" ? "未能按原条件办理。已重读本版报价，请核对当前状态。若销售已改价，请返回我的报价查看新版本。"
                     : state.page.status === "loading" ? "正在核对原报价及可办理状态。" : "暂时无法核对原报价，请重新读取。"
+                  : aftercareError
+                  ? state.page.status === "ready" ? "未能按原条件办理。已重读当前记录，请核对数量、版本和办理状态后再决定。"
+                    : state.page.status === "loading" ? "正在核对原记录和办理状态。" : "暂时无法核对原记录，请重新读取。"
                   : subscriptionError
                   ? state.page.status === "ready" ? "未能保存原选择。已重新读取本人订阅，请按下方当前设置核对。"
                     : state.page.status === "loading" ? "未能保存原选择，正在重新读取本人订阅。" : "未能核对当前订阅，请刷新后再查看。"
@@ -1173,6 +1180,7 @@ export function MultimodalShipperWorkspace({
               </div>
               {invoicePending && <p>本申请有待核结果，请先查询原操作号，再修订、提交或撤回申请。</p>}
               {coordinationPending && <p>本项目还有待核的协调操作。请先查询原操作号，再发出邀请或撤销原授权。</p>}
+              {aftercarePending && <p>本次办理结果待核。请先查询原操作号，勿重复提交或改作其他决定。</p>}
               <div style={{ display: "grid", gap: 8 }}>
                 {state.pending.map(reference => (
                   <div key={reference.operationKey} className="mm-ws-pending-row">

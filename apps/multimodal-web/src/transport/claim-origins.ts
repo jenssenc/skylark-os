@@ -1,7 +1,8 @@
 /** 索赔与原异常的获权回链；读取当前原记录，不把当前正文当作索赔时的历史版本，不办理赔付。 */
 import { z } from "zod";
-import { ClientError, type ClientPageRequest, type ClientScope, type ClientLifetime } from "@rental-os/platform-client-contracts";
+import { ClientError, type ClientItem, type ClientPageRequest, type ClientScope, type ClientLifetime } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
+import { cargoUnit } from "./delivery-review";
 
 type ExceptionsFactory = typeof createExceptionsClientPort;
 const routes = { record: "transport-exception", workspace: "transport-exceptions" } satisfies
@@ -9,12 +10,18 @@ const routes = { record: "transport-exception", workspace: "transport-exceptions
 const orderRoute: typeof import("./index").TRANSPORT_CLIENT_ROUTES.order = "transport-order";
 const Id = z.string().uuid(), Revision = z.number().int().positive();
 const base = { id: Id, tenantId: z.string(), enterpriseId: Id, orderId: Id, customerUserId: z.string(), projectId: Id.optional(), revision: Revision };
-// 完整对象继续由原客户端解码；此处只保留导航的来源定位。
+// 原客户端先解码整份记录及同修订的费用。仅提取客户赔付及原货物行，不读取内部追偿。
 const Location = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("claim"), value: z.object({ ...base, direction: z.literal("customer_compensation"),
+    state: z.enum(["submitted", "offered", "confirmed", "rejected", "withdrawn"]), operatorEnterpriseId: Id,
+    counterparty: z.object({ directoryPartyId: Id.nullable() }), closeEvidence: z.string().nullable(),
+    cargo: z.array(z.object({ lineId: Id, quantity: z.string(), unit: z.string() })).min(1),
     incidentId: Id, incidentRevision: Revision, incidentOccurredAt: z.string().datetime() }) }),
   z.object({ kind: z.literal("incident"), value: z.object({ ...base, occurredAt: z.string().datetime() }) })
 ]);
+const fees = z.object({ claimId: Id, claimRevision: Revision, status: z.enum(["not_ready", "not_connected", "available"]),
+  charges: z.array(z.object({ id: Id, revision: Revision, amount: z.string(), currency: z.literal("CNY"), state: z.string() })) });
+const chargeState: Readonly<Record<string, string>> = { draft: "草稿", confirmed: "费用已确认", void: "已作废" };
 
 export function withCustomerClaimOrigins(factory: ExceptionsFactory): ExceptionsFactory {
   return (http, navigation) => {
@@ -24,7 +31,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
       if (scope.principal.audience !== "client") throw new ClientError("denied");
       const id = Id.parse(request.params.id), recordPath = `/my/transport/exceptions/${kind}/${id}`;
       const financePath = kind === "claim" ? `/my/transport/claims/${id}/finance` : undefined;
-      let raw: unknown;
+      let raw: unknown, finance: unknown;
       const seen = new Set<string>();
       const page = await factory({ async request(path, input, life) {
         lifetime.assertCurrent();
@@ -33,6 +40,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
         seen.add(path);
         const result = await http.request(path, input, life); lifetime.assertCurrent();
         if (path === recordPath) raw = result;
+        if (path === financePath) finance = result;
         return result;
       } }, navigation).record(request, scope, lifetime);
       lifetime.assertCurrent();
@@ -41,7 +49,22 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
         || source.value.customerUserId !== scope.principal.subjectId || financePath && !seen.has(financePath)) throw new ClientError("unavailable");
       const back = page.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
       if (back.length !== 1 || back[0].destination?.params?.id !== source.value.orderId) throw new ClientError("unavailable");
-      return { page, source };
+      if (source.kind !== "claim") return { page, source };
+      const claim = source.value, status = fees.parse(finance), customerId = claim.counterparty.directoryPartyId;
+      if (claim.operatorEnterpriseId !== claim.enterpriseId || status.claimId !== claim.id || status.claimRevision !== claim.revision
+        || (claim.state === "confirmed") !== (status.status !== "not_ready") || status.status !== "available" && status.charges.length
+        || new Set(status.charges.map(row => row.id)).size !== status.charges.length
+        || new Set(claim.cargo.map(row => row.lineId)).size !== claim.cargo.length) throw new ClientError("unavailable");
+      const items = page.items.flatMap<ClientItem>(item => item.id === "amount" ? [item, ...claim.cargo.map(row => ({
+        id: "claim-line-" + row.lineId, title: "原申请量 " + row.quantity + cargoUnit(row.unit), detail: "原货物行 " + row.lineId }))]
+        : item.id === "finance" ? [item, ...status.charges.map(row => ({ id: "claim-charge-" + row.id,
+          title: "赔付费用 " + row.amount + " " + row.currency, status: chargeState[row.state] ?? "状态待核",
+          detail: "费用号 " + row.id + " · 修订 " + row.revision + "。实际到账请按付款凭证另行核实。" }))] : [item]);
+      if (claim.closeEvidence) items.push({ id: "claim-closed", title: "原处理依据", detail: claim.closeEvidence });
+      // 客户账务列出应付运费，赔付是企业应付，不能把账单余额当成赔付进度。
+      if (customerId) items.push({ id: "claim-order-finance", title: "另查同合同运费与账单", detail: "赔付费用见本页原索赔记录。",
+        destination: { routeId: "finance-business", params: { enterpriseId: claim.enterpriseId, customerId, businessKind: "transport", businessId: claim.orderId } } });
+      return { page: { ...page, items }, source };
     }
     return { ...port, async record(request, scope, lifetime) {
       const { params } = request, hasClaimOrigin = params.claimOriginId !== undefined || params.claimOriginRevision !== undefined;
@@ -73,7 +96,8 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
       const after = (await read("claim", originRequest, scope, lifetime)).source;
       if (JSON.stringify(before) !== JSON.stringify(after)) throw new ClientError("stale");
       lifetime.assertCurrent();
-      return { ...page, items: [...page.items,
+      const originalItems = claim.state === "withdrawn" || claim.state === "rejected" ? page.items : page.items.filter(row => row.id !== "submit-claim");
+      return { ...page, items: [...originalItems,
         { id: "claim-origin-version", title: "本索赔的异常引用", detail: `索赔引用修订 ${claim.incidentRevision}；当前异常修订 ${incident.revision}。当前记录不替代索赔时的历史正文。` },
         { id: "claim-origin-return", title: "返回本次索赔与费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id } } },
         { id: "claim-origin-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: claim.orderId } } }

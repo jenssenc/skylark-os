@@ -4,13 +4,15 @@ import { ClientError, type ClientItem, type ClientPageData, type ClientPageReque
 import { createExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 import { cargoUnit } from "./delivery-review";
+import { affectedPositions, claimCargo } from "./claim-quantity";
+import { claimRoutes, claimSubmitAction, incidentClaims } from "./claim-continuation";
 
 const id = z.string().uuid(), revision = z.number().int().positive();
 const line = z.object({ lineId: id, quantity: z.string(), unit: z.string() });
 const cargo = z.array(line.extend({ title: z.string() })).min(1).max(100);
 const basis = z.object({ id, orderId: id, revision });
 const incidentRecord = z.object({ kind: z.literal("incident"), value: basis.extend({ tenantId: z.string(), customerUserId: z.string(),
-  occurredAt: z.string().datetime(), affected: z.array(line).max(100) }) });
+  enterpriseId: id, projectId: id.optional(), occurredAt: z.string().datetime(), affected: affectedPositions }) });
 const claim = basis.extend({ kind: z.literal("incident"), claimPreparation: z.object({ incidentId: id, incidentRevision: revision,
   orderId: id, cargo, policies: z.array(z.object({ id, policyNumber: z.string(), revision })) }) });
 const coverage = z.enum(["contract", "project"]);
@@ -23,7 +25,7 @@ const source = Symbol("claim-source");
 type Affected = Pick<z.infer<typeof incidentRecord>["value"], "affected" | "occurredAt" | "orderId" | "id" | "revision">;
 const unique = (ids: string[]) => new Set(ids).size === ids.length;
 
-// 索赔准备列出本合同全部货物。沿原端口的同次异常读取限制可选范围，不能在筛选后重新编号。
+// 不同版本的准备口可能已按异常筛选。保留当次端口的货物序号和合同分配量，另核原异常涉及量。
 export function claimSubmission(http: OrdersClientRequest): ClientRoute["load"] {
   return async (request, scope, life) => {
     let observed: unknown;
@@ -40,15 +42,23 @@ export function claimSubmission(http: OrdersClientRequest): ClientRoute["load"] 
     if (scope.principal.audience !== "client" || value.customerUserId !== scope.principal.subjectId
       || value.tenantId !== scope.principal.tenantId || id !== request.params.id) throw new ClientError("unavailable");
     const result = { ...page, [source]: { id, orderId, revision, occurredAt, affected } };
-    const input = cargoOptions("submit-transport-claim", result, request);
+    const previous = await incidentClaims(http, createExceptionsClientPort, value, scope, life);
+    life.assertCurrent();
+    const links: ClientItem[] = [
+      { id: "claim-incident", title: "核对原异常和处理记录", detail: "异常号 " + id + " · 修订 " + revision,
+        destination: { routeId: claimRoutes.record, params: { kind: "incident", id } } },
+      { id: "claim-order", title: "查看本次责任合同", detail: "合同号 " + orderId, destination: { routeId: "transport-order", params: { id: orderId } } },
+      { id: "claim-history", title: "本合同全部客户赔付", destination: { routeId: claimRoutes.workspace, params: { id: orderId, kind: "claim" } } }
+    ];
+    if (previous.active) return { title: "核对原索赔", description: "本异常已有处理中的申请或已确认的方案。请打开原索赔查看进度和费用。若上次提交结果待核，请继续查询原操作号。",
+      emptyText: "", availableActionIds: [], items: [...previous.items, ...links] };
+    const input = cargoOptions(claimSubmitAction, result, request);
     if (!input || input.kind !== "claim") throw new ClientError("unavailable");
     const items = page.items.map(item => {
       const line = input.cargo.find(row => row.lineId === item.id);
       return line ? { ...item, detail: line.info } : item;
     });
-    return { ...result, items: [...items,
-      { id: "claim-incident", title: "核对原异常和处理记录", destination: { routeId: "transport-exception", params: { kind: "incident", id } } },
-      { id: "claim-order", title: "查看本次责任合同", destination: { routeId: "transport-order", params: { id: orderId } } }] };
+    return { ...result, items: [...items, ...previous.items, ...links] };
   };
 }
 
@@ -80,21 +90,16 @@ export function cargoOptions(action: string, page: ClientPageData, { params }: C
     return expected.size === ids.length && displayed.length === ids.length && displayed.every(item => !item.destination)
       && unique(displayed.map(item => item.id));
   };
-  if (action === "submit-transport-claim") {
+  if (action === claimSubmitAction) {
     const basis = claim.safeParse(raw).data;
     const original = (page as ClientPageData & { [source]?: Affected })[source];
     if (!basis || basis.id !== params.id || !original || original.id !== basis.id || original.orderId !== basis.orderId || original.revision !== basis.revision) return;
     const { claimPreparation: data } = basis;
     if (data.incidentId !== basis.id || data.orderId !== basis.orderId || data.incidentRevision !== basis.revision
-      || !shown([...data.cargo.map(row => row.lineId), ...data.policies.map(row => row.id)])
-      || original.affected.some(row => !data.cargo.some(line => line.lineId === row.lineId && line.unit === row.unit))) return;
-    return { kind: "claim" as const, policies: data.policies, occurredAt: original.occurredAt, cargo: data.cargo.map(row => {
-      const quantities = original.affected.filter(value => value.lineId === row.lineId).map(value => value.quantity + cargoUnit(row.unit));
-      const eligible = !original.affected.length || quantities.length > 0;
-      const info = "合同分配 " + row.quantity + cargoUnit(row.unit) + " · " + (!eligible ? "不在本次异常范围"
-        : quantities.length ? "原异常涉及 " + quantities.join("、") : "原异常未逐行登记数量");
-      return { ...row, eligible, info };
-    }) };
+      || !shown([...data.cargo.map(row => row.lineId), ...data.policies.map(row => row.id)])) return;
+    const cargo = claimCargo(data.cargo, original.affected);
+    if (!cargo?.some(row => row.eligible)) return;
+    return { kind: "claim" as const, policies: data.policies, occurredAt: original.occurredAt, cargo };
   }
   if (action !== "save-transport-insurance") return;
   const basis = insurance.safeParse(raw).data;
@@ -104,7 +109,7 @@ export function cargoOptions(action: string, page: ClientPageData, { params }: C
     || insuranceScope === "project" && !data.projectId || !shown([...data.cargo.map(row => row.lineId), ...data.plans.map(row => row.id),
       ...data.plans.flatMap(plan => plan.segments.map(segment => plan.id + "-" + segment.id))])) return;
   const project = insuranceScope === "project";
-  return { kind: "insurance" as const, plans: data.plans, project, cargo: data.cargo.map(row => ({ ...row, eligible: true,
+  return { kind: "insurance" as const, plans: data.plans, project, cargo: data.cargo.map(row => ({ ...row, eligible: true, limit: row.quantity,
     info: (project ? "项目约定 " : "合同分配 ") + row.quantity + cargoUnit(row.unit) })) };
 }
 export function returnLines(action: string, page: ClientPageData, { params }: ClientPageRequest) {

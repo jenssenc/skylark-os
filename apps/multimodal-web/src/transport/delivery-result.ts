@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ClientError, type ClientAction, type ClientOperationReference, type ClientOperationResult } from "@rental-os/platform-client-contracts";
 import { createExceptionsClientPort, type ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
-import { aftercare, aftercareAction, checkedAftercare } from "./aftercare-result";
+import { aftercare, aftercareAction, aftercareTargetLabel, checkedAftercare } from "./aftercare-result";
 
 const target = Symbol("delivery-result");
 const Id = z.string().uuid();
@@ -15,7 +15,9 @@ const decisions = new Map([
 export const receiptAction = (id: string) => decisions.has(id);
 interface Target { kind: "authority" | "delivery"; id: string; orderId: string; revision: number; fromDeliveryId?: string }
 export function pendingReceiptLabel(reference: ClientOperationReference): string | undefined {
-  if (reference.coreId !== "multimodal" || !receiptAction(reference.actionId) || !Id.safeParse(reference.targetId).success) return;
+  if (reference.coreId !== "multimodal" || !Id.safeParse(reference.targetId).success) return;
+  if (aftercareAction(reference.actionId)) return aftercareTargetLabel(reference.actionId) + " " + reference.targetId;
+  if (!receiptAction(reference.actionId)) return;
   const object = reference.actionId === "grant-receipt-authority" ? "运输合同"
     : reference.actionId === "revoke-receipt-authority" ? "收货授权" : "交付批次";
   return object + " " + reference.targetId;

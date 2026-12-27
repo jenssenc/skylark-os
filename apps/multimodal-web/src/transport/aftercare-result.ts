@@ -33,6 +33,10 @@ export const aftercare = {
   "confirm-reverse-return": ["prepareReverseReturn", "disposition", "executed", "record"]
 } as const satisfies Record<string, readonly [Prepare, Kind, string, "order" | "incident" | "record"]>;
 export const aftercareAction = (id: string): id is keyof typeof aftercare => Object.hasOwn(aftercare, id);
+export function aftercareTargetLabel(id: keyof typeof aftercare) {
+  const [,kind,,target] = aftercare[id];
+  return target === "incident" ? "原异常" : target === "order" ? "运输合同" : names[kind];
+}
 export function aftercareGroup(id: string) {
   if (!aftercareAction(id)) return;
   const [,kind,,target] = aftercare[id];

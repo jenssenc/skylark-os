@@ -43,8 +43,10 @@ function cargoDetails(action: string, page: ClientPageData, request: ClientPageR
   for (const [index, row] of options.cargo.entries()) {
     const text = rows[index][0];
     if (!text) continue;
-    const entered = quantity(text), limit = quantity(row.quantity);
-    if (!row.eligible || !entered || limit === undefined || entered > limit) return row.title + "的数量须大于零，且在原业务范围内。";
+    const entered = quantity(text), maximum = row.limit;
+    if (!row.eligible || !maximum) return row.title + "不在本次异常范围内，请核对原记录。";
+    const limit = quantity(maximum);
+    if (!entered || !limit || entered > limit) return row.title + "的数量须大于零，且不能超过 " + maximum + cargoUnit(row.unit) + "。";
     if (["piece", "container", "vehicle"].includes(row.unit) && entered % 1000000n !== 0n) return "件、箱、车的数量须为整数。";
     lines.push(row.title + " · " + row.info + " · 本次 " + text + cargoUnit(row.unit));
   }
@@ -54,7 +56,8 @@ function cargoDetails(action: string, page: ClientPageData, request: ClientPageR
     const selected = indices(values.policyNumber, options.policies.length);
     if (!selected || selected.length > 1) return mismatch;
     const policy = options.policies[selected[0]];
-    lines.push("申请 " + values.requestedAmount + " 元 · " + (values.reason ?? ""), policy ? "关联保单 " + policy.policyNumber + " · 修订 " + policy.revision : "本次未关联保单",
+    lines.push("申请 " + values.requestedAmount + " 元 · " + (values.reason ?? ""), "申请人依据 · " + (values.originEvidence ?? ""),
+      "索赔材料 · " + (values.evidence ?? ""), policy ? "关联保单 " + policy.policyNumber + " · 修订 " + policy.revision : "本次未关联保单",
       "索赔截止 · " + (values.deadlineAt ? time(values.deadlineAt) : "未核定") + " · " + (values.deadlineEvidence ?? ""));
     return;
   }
@@ -115,7 +118,8 @@ export function aftercareReview(action: string, page: ClientPageData, request: C
   if (!aftercareAction(action)) return;
   const confirm = confirmations[action];
   const orderForm = action === "save-transport-change" || action === "save-transport-insurance" || action === "submit-transport-claim";
-  const lines = page.items.filter(row => !row.destination && row.id !== "contract" && (!orderForm || ["state", "category", "resolution"].includes(row.id)))
+  const lines = page.items.filter(row => action === "submit-transport-claim" && ["claim-incident", "claim-order"].includes(row.id)
+    || !row.destination && row.id !== "contract" && (!orderForm || ["state", "category", "resolution"].includes(row.id)))
     .map(row => [row.title, row.status, row.detail].filter(Boolean).join(" · "));
   let problem: string | undefined;
   if (!page.actionBasis) problem = mismatch;

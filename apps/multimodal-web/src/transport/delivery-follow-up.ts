@@ -1,6 +1,7 @@
 /** 原签收差异及处置方案的双向入口；只读同源关联并复权，不裁定责任、不新增处置或签收动作。 */
 import { z } from "zod";
 import { withDeliverySource } from "./delivery-source";
+import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
 import { ClientError, type ClientItem } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 
@@ -13,7 +14,7 @@ const ids = (maximum: number) => z.array(Id).max(maximum).refine(values => new S
 // 完整业务对象仍由原客户端解码；这里只保留建立和复核导航所需的原引用。
 const Location = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("delivery"), value: z.object({ ...base, waybillId: Id, incidentIds: ids(300) }) }),
-  z.object({ kind: z.literal("incident"), value: z.object({ ...base, deliveryId: Id.nullable(), waybillId: Id.nullable(), resolutionIds: ids(1000) }) }),
+  z.object({ kind: z.literal("incident"), value: z.object({ ...base, deliveryId: Id.nullable(), waybillId: Id.nullable(), resolutionIds: ids(1000), affected: affectedPositions }) }),
   z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id }) })
 ]);
 type Location = z.infer<typeof Location>;
@@ -82,6 +83,17 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
       const references = source.kind === "delivery" ? source.value.incidentIds : source.kind === "incident" ? source.value.resolutionIds : [];
       if (offset && offset >= references.length) throw new ClientError("stale");
       const items: ClientItem[] = [];
+      let original = page.items;
+      if (source.kind === "incident") {
+        const groups = groupAffected(source.value.affected);
+        const lines: ClientItem[] = groups?.size ? Array.from(groups, ([lineId, group]) => ({ id: "affected-" + lineId,
+          title: "原异常涉及 " + affectedLabel(group), detail: "原货物行 " + lineId })) : [{ id: "affected-scope", title: "异常涉及量",
+          detail: groups ? "原异常未逐行登记数量，请按原合同和实际损失核对。" : "原货位或计量单位无法核对，请联系责任企业。" }];
+        original = [{ id: "incident-order", title: "核对责任合同", detail: "合同号 " + source.value.orderId,
+          destination: { routeId: "transport-order", params: { id: source.value.orderId } } }, ...lines,
+          ...page.items.flatMap(item => item.id !== "submit-claim" ? [item] : groups
+            ? [{ ...item, title: "核对本异常的索赔记录或提出申请" }] : [])];
+      }
       if (source.kind === "incident" && source.value.deliveryId) items.push(entry("delivery", source.value.deliveryId, "返回原交付批次与签收"));
       if (source.kind === "disposition") items.push(entry("incident", source.value.incidentId, "返回原异常及处理依据"));
       if (references.length) {
@@ -96,7 +108,7 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
         if (offset + 20 < references.length) items.push(pager(offset + 20, "下一页关联事项"));
       }
       lifetime.assertCurrent();
-      return items.length ? { ...page, items: [...page.items, ...items] } : page;
+      return items.length || original !== page.items ? { ...page, items: [...original, ...items] } : page;
     } };
   };
 }
