@@ -1169,8 +1169,27 @@ export function describeRepositorySchema(source: RepositorySource, expression: t
       : reader.issues.size || refs.some(ref => ref.status !== "indexed") ? "source-reference" : "indexed" };
 }
 
+/** 沿公开 buildPaths 的直接调用定位同一文件内的构造器。不同包的同名函数不能互借默认值。 */
+function rendererCall(source: RepositorySource, caller: ts.FunctionDeclaration, name: string) {
+  const declarations = new Set<ts.FunctionDeclaration>();
+  const visit = (node: ts.Node) => {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name) {
+      const symbol = source.checker.getSymbolAtLocation(node.expression);
+      const target = symbol && source.target(symbol).valueDeclaration;
+      if (target && ts.isFunctionDeclaration(target) && target.body && target.parent === caller.getSourceFile())
+        declarations.add(target);
+    }
+    ts.forEachChild(node, visit);
+  };
+  if (caller.body) visit(caller.body);
+  return declarations.size === 1 ? [...declarations][0] : undefined;
+}
+
 /** 正式操作列表只补当前 Controller 的资料，不将未执行的生成器当作已挂载接口。 */
-export function repositoryApiDocumentation(source: RepositorySource): Map<string, RepositoryApiDocumentation> {
+export function repositoryApiDocumentation(source: RepositorySource, httpEntries: ReadonlyMap<string, string> = new Map(),
+  owners: ReadonlyMap<ts.SourceFile, string> = new Map()): Map<string, RepositoryApiDocumentation> {
+  const owner = (file: ts.SourceFile) => owners.get(file) ?? repositoryPath(source.root, file.fileName).split("/").slice(0, 2).join("/");
   const result = new Map<string, RepositoryApiDocumentation>();
   const requestOperations = new Map<string, { node: ts.Expression; method: string; path: string; packageDirectory: string;
     maps: ts.Expression[]; bindings: Map<ts.Symbol, ExpressionBinding>; seen: Set<ts.Node> }>();
@@ -1187,25 +1206,43 @@ export function repositoryApiDocumentation(source: RepositorySource): Map<string
   const readValue = (expression: ts.Expression | undefined, bindings: Map<ts.Symbol, ExpressionBinding>, seen: Set<ts.Node>) =>
     expression && bindings.size ? new StaticSchemaReader(source).read(expression, "", bindings, seen) : source.value(expression);
   const schemaMaps = variables.filter(node => node.name.getText().endsWith("SCHEMAS"));
-  const pathDefaults = new Map<boolean, ts.Expression>();
+  const pathDefaults = new Map<string, ts.Expression>();
   const responseRenderers = new Map<string, Details>();
   const requestRenderers = new Map<string, Details>();
+  const renderers = new Map<ts.SourceFile, { operation: ts.FunctionDeclaration; parameters: ts.FunctionDeclaration }>();
+  const aggregates = new Map<string, ts.VariableDeclaration>();
+  for (const [directory, entry] of httpEntries) {
+    const symbols = source.exports(entry);
+    const own = (node: ts.Node) => owner(node.getSourceFile()) === directory;
+    const schemas = symbols.filter(item => item.name.endsWith("_HTTP_COMPONENT_SCHEMAS"));
+    const map = schemas.length === 1 && source.target(schemas[0]).valueDeclaration;
+    if (map && ts.isVariableDeclaration(map) && own(map)) aggregates.set(directory, map);
+    const exported = symbols.find(item => item.name === "buildPaths");
+    const builder = exported && source.target(exported).valueDeclaration;
+    if (!builder || !ts.isFunctionDeclaration(builder) || !own(builder)) continue;
+    const operation = rendererCall(source, builder, "operation");
+    const parameters = operation && rendererCall(source, operation, "pathParameters");
+    if (operation && parameters) renderers.set(builder.getSourceFile(), { operation, parameters });
+  }
   for (const file of source.program.getSourceFiles()) {
     const path = repositoryPath(source.root, file.fileName);
     const platform = path === "packages/platform-server/src/platform-openapi.ts";
-    if (!platform && path !== "packages/rental-core/src/http-openapi-contract.ts") continue;
+    const renderer = renderers.get(file);
+    if (!platform && !renderer) continue;
+    const packageDirectory = owner(file);
     const visit = (node: ts.Node) => {
       if (ts.isObjectLiteralExpression(node) && source.value(property(node, "in")) === "path"
         && source.value(property(node, "required")) === true) {
         const schema = property(node, "schema");
-        if (schema) pathDefaults.set(platform, schema);
+        if (schema) pathDefaults.set(packageDirectory, schema);
       }
       ts.forEachChild(node, visit);
     };
     for (const statement of file.statements) {
       if (!ts.isFunctionDeclaration(statement) || !statement.body) continue;
-      if (statement.name?.text === (platform ? "createPlatformOpenApi" : "pathParameters")) visit(statement.body);
-      if (statement.name?.text !== (platform ? "createPlatformOpenApi" : "operation")) continue;
+      const platformRenderer = platform && statement.name?.text === "createPlatformOpenApi";
+      if (platformRenderer || statement === renderer?.parameters) visit(statement.body);
+      if (!platformRenderer && statement !== renderer?.operation) continue;
       const declarations: Details[] = [];
       const defaults: Record<string, Details> = Object.create(null);
       const requestDefaults: Record<string, Details> = Object.create(null);
@@ -1255,11 +1292,11 @@ export function repositoryApiDocumentation(source: RepositorySource): Map<string
         ts.forEachChild(node, visitResponses);
       };
       visitResponses(statement.body);
-      requestRenderers.set(path.split("/").slice(0, 2).join("/"), {
+      requestRenderers.set(packageDirectory, {
         source: sourceReference(statement, source.root), defaults: requestDefaults,
         declarations: requestDeclarations, conditions: requestConditions, status: "source-reference"
       });
-      responseRenderers.set(path.split("/").slice(0, 2).join("/"), {
+      responseRenderers.set(packageDirectory, {
         source: sourceReference(statement, source.root), defaults, declarations, status: "source-reference"
       });
     }
@@ -1268,22 +1305,23 @@ export function repositoryApiDocumentation(source: RepositorySource): Map<string
     && repositoryPath(source.root, node.getSourceFile().fileName) === "packages/platform-server/src/platform-openapi.ts");
   const queryReader = new StaticSchemaReader(source);
   const querySchemas = queryMap?.initializer ? queryReader.read(queryMap.initializer) : UNRESOLVED;
-  const describeParameters = (node: ts.Expression, route: string, platform: boolean,
+  const describeParameters = (node: ts.Expression, route: string, packageDirectory: string,
     fields: Record<string, ts.Expression | undefined>, maps: ts.Expression[], bindings: Map<ts.Symbol, ExpressionBinding>, seen: Set<ts.Node>): Details => {
+    const platform = packageDirectory === "packages/platform-server";
     const explicit = fields.parameters && describeRepositorySchema(source, fields.parameters, maps, "", bindings, seen);
     const value = explicit?.schema;
     const issues = Array.isArray(explicit?.issues) ? explicit.issues.filter((issue): issue is string => typeof issue === "string") : [];
     if (explicit && explicit.status !== "indexed") issues.unshift("declared-parameters:source-reference");
     const parameters: SchemaValue[] = Array.isArray(value) ? value : [];
     const sources: DevelopmentSourceReference[] = explicit ? [sourceReference(fields.parameters!, source.root)] : [];
-    // 公共生成器显式 parameters 覆盖推导列表，Rental 生成器仅补缺少的路径参数。
-    const supportsRenderer = platform || repositoryPath(source.root, node.getSourceFile().fileName).startsWith("packages/rental-core/");
+    // 公共生成器显式 parameters 覆盖推导列表，已定位的 Core 生成器仅补缺少的路径参数。
+    const supportsRenderer = platform || responseRenderers.has(packageDirectory);
     const infer = supportsRenderer && (!fields.parameters || !platform && Array.isArray(value)
       && value.every(item => item !== null && typeof item === "object" && !Array.isArray(item)
         && typeof item.name === "string" && typeof item.in === "string"));
     if (infer) {
       const names = [...route.matchAll(/\{([^}]+)\}/g)].map(match => match[1]);
-      const expression = pathDefaults.get(platform);
+      const expression = pathDefaults.get(packageDirectory);
       const pathSchema = expression && describeRepositorySchema(source, expression, maps);
       for (const name of names) {
         if (parameters.some(item => item !== null && typeof item === "object" && !Array.isArray(item) && item.in === "path" && item.name === name)) continue;
@@ -1432,8 +1470,7 @@ export function repositoryApiDocumentation(source: RepositorySource): Map<string
   const describe = (node: ts.Expression, method: unknown, path: unknown, fields: Record<string, ts.Expression | undefined>,
     bindings = new Map<ts.Symbol, ExpressionBinding>(), seen = new Set<ts.Node>()) => {
     if (typeof method !== "string" || typeof path !== "string" || !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return;
-    const file = repositoryPath(source.root, node.getSourceFile().fileName);
-    const packageDirectory = file.split("/").slice(0, 2).join("/");
+    const packageDirectory = owner(node.getSourceFile());
     const platform = packageDirectory === "packages/platform-server";
     const route = platform ? `/api${path.replace(/:([A-Za-z0-9_]+)/g, "{$1}")}` : path;
     const key = `${method.toUpperCase()} ${route}`;
@@ -1444,15 +1481,15 @@ export function repositoryApiDocumentation(source: RepositorySource): Map<string
       if (expression && ts.isIdentifier(expression) && expression.text === "undefined"
         && !source.checker.getSymbolAtLocation(expression)?.declarations?.length) fields[name] = undefined;
     }
-    const ownMaps = schemaMaps.filter(map => repositoryPath(source.root, map.getSourceFile().fileName).startsWith(packageDirectory + "/"));
-    const aggregateMaps = ownMaps.filter(map => map.name.getText() === (platform ? "PLATFORM_OPENAPI_SCHEMAS" : "RENTAL_HTTP_COMPONENT_SCHEMAS"));
+    const ownMaps = schemaMaps.filter(map => owner(map.getSourceFile()) === packageDirectory);
+    const aggregateMaps = ownMaps.filter(map => platform ? map.name.getText() === "PLATFORM_OPENAPI_SCHEMAS" : map === aggregates.get(packageDirectory));
     const componentMaps = ownMaps.filter(map => map.name.getText().endsWith("COMPONENT_SCHEMAS"));
     const maps = (aggregateMaps.length ? aggregateMaps : componentMaps.length ? componentMaps : ownMaps).map(map => map.name as ts.Identifier);
     const schemas = Object.fromEntries(["requestSchema", "responseSchema", "parameters"].flatMap(name => {
       const expression = fields[name];
       return expression ? [[name, describeRepositorySchema(source, expression, maps, platform ? "Platform." : "", bindings, seen)]] : [];
     }));
-    const parameters = describeParameters(node, route, platform, fields, maps, bindings, seen);
+    const parameters = describeParameters(node, route, packageDirectory, fields, maps, bindings, seen);
     schemas.parameters = parameters;
     let errorResponses: Details | undefined;
     if (fields.errorResponses) {

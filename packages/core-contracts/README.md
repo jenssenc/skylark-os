@@ -301,9 +301,11 @@ Controller 参数与请求体沿路由索引的同一父类遍历连接原方法
 
 `openapiSource.errorResponses` 提供原操作表显式错误响应的状态码、说明、schema 和字段出处。字符串 schema 按状态码连接到 `schemas` 中的原定义与递归引用，内联 schema 沿原表的字段及引用读取。动态错误表、成员覆盖和缺失引用在该资料的 `status` / `issues` 中保留，请求、成功响应和生成器默认分支按各自来源核验。[原错误响应生成](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi-contract.ts)
 
-`openapiSource.requestOptions` 从原操作的外层展开读取正文必填、媒体类型和 multipart 编码，保留原值、字段及覆盖来源。字符串按原值读取，动态写入和无法核定所属接口的覆盖保留 `source-reference`。`requestRenderer` 定位公共和 Rental 原生成器的正文条件、缺省必填及媒体类型，最终正文沿对应生成器核对。[公共正文生成](../platform-server/src/platform-openapi.ts) · [Rental 正文生成](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi-contract.ts)
+开发索引从当前 Core 的 `./http-openapi` 公开出口定位生成器。只有能静态确认 `buildPaths`、`operation` 和 `pathParameters` 在同一文件直接调用时才读取对应默认值。每个包单独解析，优先使用该出口唯一的 `*_HTTP_COMPONENT_SCHEMAS` 本包声明。缺少生成器时保留显式字段和来源缺口，不执行模块或据此确认路由已经挂载。[入口筛选](src/repository-index.ts) · [参数与响应读取](src/repository-openapi.ts)
 
-`openapiSource.responseOptions` 提供成功码、原始响应媒体类型、响应头、302 跳转、限流和不可用原因的原值、表达式、字段及默认出处。媒体类型和说明字符串按原值读取，嵌套 schema 引用继续沿原定义定位。省略的客户端限流选项使用原 `clientOperation` 的默认表达式，显式 false、未知覆盖和成员写入分别保留准确结果。`responseRenderer` 定位所属平台或 Rental 原渲染函数、默认表达式和按源码顺序排列的响应声明。其 `source-reference` 状态保留原响应组合与宿主转换的核对入口，独立贡献的可用性转换沿同源函数读取。[公共响应生成](../platform-server/src/platform-openapi.ts) · [Rental 独立贡献](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi.ts)
+`openapiSource.requestOptions` 从原操作的外层展开读取正文必填、媒体类型和 multipart 编码，保留原值、字段及覆盖来源。字符串按原值读取，动态写入和无法核定所属接口的覆盖保留 `source-reference`。`requestRenderer` 定位公共和各 Core 原生成器的正文条件、缺省必填及媒体类型，最终正文沿对应生成器核对。[公共正文生成](../platform-server/src/platform-openapi.ts) · [Rental 历史正文生成](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi-contract.ts)
+
+`openapiSource.responseOptions` 提供成功码、原始响应媒体类型、响应头、302 跳转、限流和不可用原因的原值、表达式、字段及默认出处。媒体类型和说明字符串按原值读取，嵌套 schema 引用继续沿原定义定位。省略的客户端限流选项使用原 `clientOperation` 的默认表达式，显式 false、未知覆盖和成员写入分别保留准确结果。`responseRenderer` 定位所属平台或 Core 原渲染函数、默认表达式和按源码顺序排列的响应声明。其 `source-reference` 状态保留原响应组合与宿主转换的核对入口，独立贡献的可用性转换沿同源函数读取。[公共响应生成](../platform-server/src/platform-openapi.ts) · [Rental 历史独立贡献](https://github.com/JinPen-G/Zelo-rental-core/blob/78edf34dea4ca7ee7d20abe318f6f9696413beb2/src/http-openapi.ts)
 
 `apiFieldsStatus=indexed` 表示已登记字段资料可静态读取。正式接口贡献的 `details.openapi` 保留请求体、参数、响应、递归引用和 JSON Pointer，原 `x-schemaStatus`、`x-schemaGaps` 继续表达字段完整性。Controller/DTO 对照、动态资料与实际运行按各自入口核验。CLI 显示来源、状态和缺口，`--json` 保留完整资料。
 

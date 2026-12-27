@@ -142,6 +142,13 @@ test("工单清单静态资产沿正式schema展开，动态无效与覆盖保�
     return encoding ? Buffer.from(text).toString(encoding) : Buffer.from(text);
   };
   try {
+    // 默认参数不代表查询时已选定宿主。选装条件未知时不能把普通版的 30 项当作完整发行清单。
+    const unselected = buildRepositoryCapabilityIndex(root).capabilities.find(item => item.id === "core:example-tickets");
+    assert.equal(Object.hasOwn(unselected.details.manifest, "assets"), false);
+    assert.ok(unselected.details.unresolvedMetadata.includes("assets"));
+    assert.equal(unselected.details.assetsSource.status, "source-reference");
+    assert.ok(unselected.details.assetsSource.issues.includes("/30:dynamic-condition"));
+    manifestFixture = originalRead(manifestFile, "utf8").replace(/\boptions\.(?:ai|mcp)\b/g, "false");
     const index = buildRepositoryCapabilityIndex(root);
     const core = index.capabilities.find(item => item.id === "core:example-tickets");
     const names = ["contracts", "service", "server", "manifest", "postgres", "http", "nest", "openapi", "metadata", "package", "platform-host", "ai-status", "ai-http"];
@@ -271,7 +278,26 @@ test("Rental页面聚合追实际订单描述，直接数组定位而控制流�
   };
   try {
     const index = buildRepositoryCapabilityIndex(root), pages = index.capabilities.filter(item => item.kind === "page" && item.owner === "rental");
-    assert.equal(pages.length, 31);
+    const event = index.capabilities.find(item => item.id === "api:POST:/api/rental/v1/orders/{id}/carrier-shipment/events");
+    const api = event.details.openapiSource;
+    assert.equal(api.requestRenderer.source.path, "packages/rental-core/src/http-openapi-contract.ts");
+    assert.deepEqual(api.responseRenderer.source, api.requestRenderer.source);
+    assert.deepEqual(api.schemas.parameters.schema, [
+      { name: "Idempotency-Key", in: "header", required: true, schema: { type: "string", minLength: 1, maxLength: 191 } },
+      { name: "id", in: "path", required: true, schema: { type: "string" } }
+    ]);
+    assert.deepEqual(pages.map(page => page.id.slice("page:rental:".length)).sort(), [
+      "asset-acquisition-detail", "asset-acquisitions", "asset-controls", "asset-detail", "asset-schedule", "asset-transfers",
+      "assets", "capabilities", "client-channel", "corporate-member-detail", "corporate-members", "coupons", "discounts",
+      "fixed-composition-detail", "fixed-compositions", "governance", "item-groups", "legacy-discounts", "locations",
+      "marketing-calendar", "marketing-plan-detail", "membership-plans", "membership-reviews", "membership-rewards",
+      "operating-lot-detail", "operating-lots", "operation-report", "order-create", "order-detail", "orders",
+      "payment-reconciliation", "payment-reconciliation-detail", "personal-member-detail", "personal-members", "pricing",
+      "pricing-groups", "pricing-version-detail", "pricing-versions", "qualification-types", "services", "tenant-readiness",
+      "work-order-detail", "work-orders", "workbench"
+    ]);
+    // 核实出处指向的声明，避免仅增加 import 就使行号断言失效。
+    const lineAt = (file, line) => originalRead(path.join(root, file), "utf8").split(/\r?\n/u)[line - 1];
     for (const [id, route] of [["orders", "/orders"], ["order-create", "/orders/new"], ["order-detail", "/orders/:id"]]) {
       const page = pages.find(item => item.id === `page:rental:${id}`);
       assert.equal(page.entry.path, `/cores/rental${route}`);
@@ -287,36 +313,35 @@ test("Rental页面聚合追实际订单描述，直接数组定位而控制流�
     const version = pages.find(item => item.id === "page:rental:orders").details.implementationVersionSource;
     assert.equal(version.status, "source-reference");
     const rootVersion = version.contributions.find(item => item.source.path === "packages/rental-core/admin/index.tsx");
-    assert.equal(rootVersion.source.line, 56);
-    assert.equal(rootVersion.parameter.line, 42);
+    assert.match(lineAt(rootVersion.source.path, rootVersion.source.line), /return \{ coreId: orders.coreId, implementationVersion,/);
+    assert.match(lineAt(rootVersion.parameter.path, rootVersion.parameter.line), /createRentalAdminContribution\(implementationVersion: string,/);
     assert.equal(rootVersion.expression, "implementationVersion");
-    for (const [id, group, index, line] of [
-      ["work-orders", "work-orders", 0, 16], ["work-order-detail", "work-orders", 1, 26],
-      ["payment-reconciliation", "payment-reconciliation", 0, 11], ["payment-reconciliation-detail", "payment-reconciliation", 1, 21],
-      ["qualification-types", "membership", 0, 15], ["membership-reviews", "membership", 1, 32],
-      ["personal-members", "membership", 2, 42], ["personal-member-detail", "membership", 3, 52],
-      ["corporate-members", "membership", 4, 62], ["corporate-member-detail", "membership", 5, 72],
-      ["membership-plans", "membership", 6, 82], ["membership-rewards", "membership", 7, 92],
-      ["workbench", "operations", 0, 11], ["operation-report", "operations", 1, 18],
+    for (const [id, group, index] of [
+      ["work-orders", "work-orders", 0], ["work-order-detail", "work-orders", 1],
+      ["payment-reconciliation", "payment-reconciliation", 0], ["payment-reconciliation-detail", "payment-reconciliation", 1],
+      ["qualification-types", "membership", 0], ["membership-reviews", "membership", 1],
+      ["personal-members", "membership", 2], ["personal-member-detail", "membership", 3],
+      ["corporate-members", "membership", 4], ["corporate-member-detail", "membership", 5],
+      ["membership-plans", "membership", 6], ["membership-rewards", "membership", 7],
+      ["workbench", "operations", 0], ["operation-report", "operations", 1],
     ]) {
       const page = pages.find(item => item.id === `page:rental:${id}`), descriptor = page.details.descriptorSource;
       assert.equal(descriptor.schema.id, id);
       assert.equal(page.entry.path, `/cores/rental${descriptor.schema.path}`);
       assert.equal(descriptor.arrayIndex, index);
       assert.ok(descriptor.fieldSources.some(field => field.pointer === "/id"
-        && field.source.path === `packages/rental-core/admin/${group}/pages.ts` && field.source.line === line));
+        && field.source.path === `packages/rental-core/admin/${group}/pages.ts` && lineAt(field.source.path, field.source.line).includes(`id: "${id}"`)));
       assert.equal(descriptor.fieldSources.some(field => /^\/\d+(?:\/|$)/u.test(field.pointer)), false);
       assert.ok(descriptor.issues.some(issue => issue.startsWith("/permissions:") || issue.startsWith("/permissions/")));
-      const componentLine = { "work-orders": 26, "payment-reconciliation": 28, membership: 41, operations: 28 }[group];
       assert.ok(descriptor.unresolvedFieldSources.some(field => field.pointer === "/component"
-        && field.source.path === `packages/rental-core/admin/${group}/index.tsx` && field.source.line === componentLine));
+        && field.source.path === `packages/rental-core/admin/${group}/index.tsx` && lineAt(field.source.path, field.source.line).includes("component: Page")));
       assert.ok(descriptor.unresolvedFieldSources.some(field => field.pointer === "/permissions" && field.source.path.endsWith(`/${group}/pages.ts`)));
       assert.equal(descriptor.unresolvedFieldSources.some(field => /^\/\d+(?:\/|$)/u.test(field.pointer)), false);
       assert.equal(Object.hasOwn(descriptor, "sourceFields"), false);
       if (id === "qualification-types") {
         const membershipVersion = page.details.implementationVersionSource.contributions.find(item => item.source.path.endsWith("/membership/index.tsx"));
-        assert.equal(membershipVersion.source.line, 33);
-        assert.equal(membershipVersion.parameter.line, 28);
+        assert.equal(lineAt(membershipVersion.source.path, membershipVersion.source.line).trim(), "implementationVersion,");
+        assert.equal(lineAt(membershipVersion.parameter.path, membershipVersion.parameter.line).trim(), "implementationVersion: string,");
       }
       for (const field of ["permissions", "component", "implementationVersion"]) assert.ok(page.details.unresolvedMetadata.includes(field));
     }
