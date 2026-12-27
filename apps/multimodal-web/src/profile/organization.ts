@@ -76,7 +76,7 @@ export function organizationRoutes(routes: readonly ClientRoute[], http: Profile
       const rows = page.items.filter(item => !["first", "next", "organizations"].includes(item.id));
       const navigation = page.items.filter(item => !rows.includes(item));
       // 合同、账票和身份一起过滤，不能把一条记录显示在另一家单位下方。
-      const group = (id: string) => id.replace(/^(records|billing)-/u, "");
+      const group = (id: string) => id.replace(/^(records|billing|benefits)-/u, "");
       const visible = new Set(rows.filter(item => !query || matches(item, query)).map(item => group(item.id)));
       const items = rows.filter(item => visible.has(group(item.id)));
       if (!items.length) items.push({ id: "empty", title: query ? "本页没有匹配的单位或岗位" : page.emptyText });

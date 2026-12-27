@@ -1,6 +1,7 @@
 import { SHIPPER_OVERVIEW } from "../profile";
 import { AddressReview, profileChanges } from "../profile/fields";
 import { bookParams } from "../profile/pages";
+import { benefitOwners } from "../profile/benefit-owners";
 import { membershipAction, membershipReview, organizationResult, roster } from "../profile/organization";
 import { PendingOperations } from "./pending-operations";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
@@ -51,6 +52,7 @@ import {
   Repeat,
   Search,
   Sparkles,
+  Ticket,
   UserCheck,
 } from "lucide-react";
 import { DiagonalArrowIcon, MoveLeftIcon } from "./animated-icons";
@@ -169,6 +171,12 @@ const NAV_GROUPS: NavGroupSpec[] = [
     id: "finance",
     title: "账务",
     items: [
+      {
+        shortId: benefitOwners,
+        label: "优惠与积分",
+        icon: <Ticket size={16} />,
+        matchPrefixes: ["finance-benefit", "finance-points-ledger", "finance-suggestion-rewards"],
+      },
       {
         shortId: "customer-finance",
         label: "我的账单",
@@ -1405,6 +1413,7 @@ export function MultimodalShipperWorkspace({
                         <SearchField
                           label="关键词筛选"
                           placeholder={currentShortId === roster ? "完整 KH 申请号、姓名、尾号或岗位"
+                            : currentShortId === benefitOwners ? "按货主或服务企业筛选本页"
                             : ["profile-customer-organizations", "profile-customer-relationships"].includes(currentShortId) ? "按单位、服务企业或岗位筛选本页" : "输入编号、标题或关键词"}
                           value={searchDraft}
                           onValueChange={setSearchDraft}

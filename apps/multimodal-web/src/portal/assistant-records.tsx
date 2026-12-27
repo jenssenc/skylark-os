@@ -4,6 +4,7 @@ import { clientScopeKey, type ClientDestination, type ClientItem, type ClientPag
 import { Button } from "@/registry/components/button/button";
 import { Input } from "@/registry/components/input/input";
 import { CustomerTaskContext, WorkspaceTracking } from "../transport/task-panel";
+import { benefitOwners } from "../profile/benefit-owners";
 
 export interface Workspace {
   view: ClientView;
@@ -20,7 +21,8 @@ export const targets: Readonly<Record<string, readonly string[]>> = {
   "transport-exception-orders": ["transport-exceptions", "transport-fulfillment"],
   "customer-finance": ["finance-business", "finance-invoices"],
   "customer-communications-support": ["customer-communications-support-detail"],
-  "profile-customer-relationships": ["profile-customer-records", "customer-finance"],
+  "profile-customer-relationships": ["profile-customer-records", "customer-finance", "finance-benefits"],
+  [benefitOwners]: ["finance-benefits", "finance-points-ledger"],
   "portal-cooperations": ["portal-cooperation"],
 };
 const local = (routeId: string) => routeId.replace(/^multimodal\./u, "");

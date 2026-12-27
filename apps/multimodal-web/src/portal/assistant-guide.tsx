@@ -2,6 +2,7 @@
 import { CustomerTaskContext } from "../transport/task-panel";
 import { useContext, useState } from "react";
 import { MyRecords, targets, type Workspace } from "./assistant-records";
+import { benefitOwners } from "../profile/benefit-owners";
 import { Sparkles } from "lucide-react";
 import { Button } from "@/registry/components/button/button";
 import { Input } from "@/registry/components/input/input";
@@ -16,7 +17,8 @@ const topics = [
   ["需求进度","transport-demands",/我的需求|草稿|受理|需求进度|派单/,"选择需求查看获派、询价和办理进度。"],
   ["签收与异常","transport-exception-orders",/签收|交付|到货|拒收|短少|异常|货损|破损|索赔|理赔|售后|评价/,"选定合同后核对交付批次、签收记录与异常处理。"],
   ["货主身份","profile-customer-relationships",/身份|授权|单位|成员|组织|企业合同|企业账/,"核对服务企业、货主和当前岗位，再打开该身份的合同或账票。"],
-  ["投诉建议","customer-communications-support",/客服|售后|投诉|建议|工单|回访/,"从原服务入口提出问题，跟踪处理结果。"],
+  ["优惠与积分",benefitOwners,/优惠|券|积分|兑换|抵扣|返还|奖励/,"按货主和服务企业核对券、积分流水和奖励来源。"],
+  ["投诉建议","customer-communications-support",/客服|售后|投诉|建议|工单|回访|奖励/,"从原服务入口提出问题，跟踪处理结果和建议奖励。"],
   ["合作进度","portal-cooperations",/合作|面谈|补件|实施/,"在原申请中查看补件要求和实施任务。"],
   ["查消息","customer-communications-inbox",/通知|消息|收件/,"查看通知及关联业务。"],
   ["地址簿","profile-address-books",/地址|收货人|联系人/,"管理发货与收货地址。"],

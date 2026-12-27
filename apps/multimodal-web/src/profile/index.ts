@@ -3,6 +3,7 @@ import { ClientError, clientScopeKey, type ClientAccessPort, type ClientContribu
 import { createProfileClientPort, customerProfileRoutes, PROFILE_ROUTES, verificationForm, type ProfileClientRequest } from "@rental-os/multimodal-core/client-profile";
 import { websiteProfileRoute, withBookName } from "./pages";
 import { membershipAction, organizationResult, organizationRoutes } from "./organization";
+import { withBenefitOwners } from "./benefit-owners";
 import type { CustomerAttachmentServices } from "../attachments/runtime";
 
 export const SHIPPER_OVERVIEW = "shipper-overview";
@@ -24,7 +25,8 @@ function overview(session: ClientSessionPort): ClientRoute {
 type ProfileOptions = { accountEditing?: boolean; verification?: CustomerAttachmentServices["verification"] };
 function profileRoutes(http: ProfileClientRequest, session: ClientSessionPort, options: ProfileOptions) {
   const port = createProfileClientPort(http, session);
-  return [overview(session), ...customerProfileRoutes({ ...port, links: organizationRoutes(port.links, http, session),
+  const links = organizationRoutes(withBenefitOwners(http, session, port.links), http, session);
+  return [overview(session), ...customerProfileRoutes({ ...port, links,
     verification: options.verification ?? port.verification }, options)
     .map(route => websiteProfileRoute(route, http, session, options.accountEditing === true))];
 }
