@@ -26,7 +26,7 @@ import type { AiTaskLiveTextPreviewDraft } from '@rental-os/platform-contracts/a
 import type { AiConversationModelsReadDraft } from '@rental-os/shared';
 import { RENTAL_STANDARD_AI_SCENES, type RentalStandardAiPresetId } from '@rental-os/rental-core/ai';
 import { ConversationTurnPageUnavailable } from '../ai-native/conversation-history-reader';
-import { conversationReadAccessDenied } from '../ai-native/conversation-read-errors';
+import { conversationModelConflict, conversationReadAccessDenied } from '../ai-native/conversation-read-errors';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
 
 export type NativeScene = 'quote_clarification' | 'order_explanation' | 'opening_diagnosis';
@@ -274,7 +274,7 @@ export class NativeOperatorSession {
     const frame = this.frames.get(chatId);
     if (!frame?.turn || !frame.snapshot || frame.taskRead || taskCenterSnapshotKey(frame.snapshot) !== taskCenterSnapshotKey(basis)
       || !validateAiConversationTaskResultDraft(value, { draftVersion: version, conversationId: frame.conversationId,
-        admissionKey: frame.turn.admissionKey }, frame.turn)) throw Error('AI_REVISION_CONFLICT');
+        admissionKey: frame.turn.admissionKey }, frame.turn) || conversationModelConflict(value, frame.snapshot)) throw Error('AI_REVISION_CONFLICT');
     const next: NativeFrame = { ...frame, result: structuredClone(value), resultRead: undefined,
       phase: value.status === 'observed' && value.result.status !== 'unknown' ? 'result' : 'unknown' };
     this.publish(chatId, next, this.lifetime.signal); return next;
@@ -408,6 +408,7 @@ export class NativeOperatorSession {
       throw Error('AI_SCOPE_CHANGED');
     try {
       frame.result = await this.d.api.currentResult(reference, turn, signal); this.check(signal);
+      if (conversationModelConflict(frame.result, frame.snapshot)) throw Error('AI_REVISION_CONFLICT');
       if (frame.result.status === 'observed' && frame.result.result.status !== 'unknown') frame.phase = 'result';
     } catch (error) {
       this.check(signal);
@@ -775,7 +776,6 @@ export function nativeResultText(frame: NativeFrame, label: NativeLabel = defaul
   if (frame.snapshot?.status === 'waiting_input') return label('原任务等待补充，请查看成果区的待处理事项。', 'The original task requires input. Review the pending item in the workspace.');
   if (frame.snapshot?.status === 'waiting_confirmation') return label('原任务等待确认，请在成果区核对审批材料。', 'The original task requires confirmation. Check the review material in the workspace.');
   if (frame.snapshot?.status === 'waiting_external') return label('原任务正在等待外部结果，可查看原任务记录。', 'The original task is waiting for an external result. Its activity is available to review.');
-  if (frame.resultRead === 'unavailable') return label('当前无法读取原模型结果，可独立核对原任务和业务收据。', 'The original model result is unavailable. Check the original task and business receipts independently.');
   if (result?.status === 'no_task_observed') return label('已读取原受理记录，尚未观察到任务关联。', 'The original admission was read. No linked task has been observed yet.');
   if (result?.status === 'no_unique_result') return label('该轮次没有唯一可定位的原模型结果，可从成果区核对已登记的材料。', 'This turn has no uniquely identifiable model result. Check the registered material in the workspace.');
   return label('原结果待核对，请读取原结果。需要补充条件或业务确认时，请在右侧原任务入口办理。', 'Check the original result. Use the original task to add information or confirm an action.');
@@ -788,7 +788,7 @@ export function nativeResultModel(frame: NativeFrame, label: NativeLabel = defau
   if (!model || model.state !== 'observed') return { id: 'original-model-unavailable',
     name: label('原调用信息未提供', 'Original model information unavailable') };
   return { id: `original-model:${model.invocationId}`,
-    name: model.serviceMode === 'tenant_managed' ? model.model : label('组织模型策略', 'Organization model policy'),
+    name: model.serviceMode === 'tenant_managed' ? model.model : label('平台托管，未披露模型名称', 'Platform managed, model name not disclosed'),
     note: model.evidence === 'mock' ? label('模拟记录 · 无真实调用证明', 'Mock record · not evidence of a live call')
       : label('来自原调用记录', 'From the original call record') };
 }

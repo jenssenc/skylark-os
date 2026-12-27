@@ -32,7 +32,7 @@ import { formatTimestamp } from '@rental-os/rental-legacy-ai-admin/source/ai-nat
 import { safeDisplayText } from "@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display";
 import { useAiManagementLocale } from "@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale";
 import type { QuoteAnswerReference } from './conversation-quote-confirmation-session';
-import { conversationReadAccessDenied, conversationReceiptUnavailable, conversationResultRefusalNeedsProof } from './conversation-read-errors';
+import { conversationModelConflict, conversationReadAccessDenied, conversationReceiptUnavailable, conversationResultRefusalNeedsProof } from './conversation-read-errors';
 import { withdrawReviewDrafts } from './review-draft-lifetime';
 import type { QuoteWorkbenchDestination, RememberQuoteGuiDeparture } from './quote-workbench-return';
 import { taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
@@ -266,9 +266,11 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     if (control && (value.status !== 'observed' || value.result.runId !== control.runId
       || value.result.resultId !== control.resultId || value.lineage.kind !== 'model_control'
       || value.result.status !== 'available')) throw Error('AI_REVISION_CONFLICT');
-    if (taskSnapshot && !control && turn.task) {
+    // A model control may have created a successor run since the pane opened.
+    // Check its step against a fresh snapshot, not the previous run's basis.
+    if (taskSnapshot && turn.task && (!control || value.status === 'observed' && value.result.model?.state === 'observed')) {
       const after = validateTaskCenterSnapshot(await aiTaskCenterApi.snapshot(turn.task.taskId, abort), turn.task.taskId); check();
-      if (taskCenterSnapshotKey(after) !== basisKey) throw Error('AI_REVISION_CONFLICT');
+      if ((!control && taskCenterSnapshotKey(after) !== basisKey) || conversationModelConflict(value, after)) throw Error('AI_REVISION_CONFLICT');
     }
     return value;
   };

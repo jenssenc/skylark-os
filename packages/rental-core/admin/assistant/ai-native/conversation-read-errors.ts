@@ -1,6 +1,25 @@
 /** Read failures never grant authority. Withdraw the whole current surface for
  * original access/scope refusals, including adapters without an HTTP status. */
+import type { AiConversationTaskResultDraft, AiTaskSnapshotDraft } from '@rental-os/shared';
+import { taskCenterModelResults } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+
 const interruptedReads = new WeakSet<object>();
+
+/** A run may contain multiple model calls. The conversation contract checks
+ * the run, while only the Task snapshot can corroborate its step and result. */
+export function conversationModelConflict(value: AiConversationTaskResultDraft, snapshot: AiTaskSnapshotDraft) {
+  if (value.status !== 'observed') return false;
+  const { taskId, runId, resultId, model, status } = value.result;
+  if (model?.state !== 'observed') return false;
+  if (taskId !== snapshot.taskId || value.turn.capabilityCode !== snapshot.sceneCode
+    || value.turn.capabilityVersion !== snapshot.sceneVersion) return true;
+  // An unresolved step can be queried by its original recovery reference
+  // before the Task publishes a terminal result id.
+  if (status === 'unknown' && !snapshot.steps.some(step => step.resultId === resultId))
+    return !snapshot.steps.some(step => step.kind === 'model' && step.status === 'unknown' && !step.resultId
+      && step.stepId === model.stepId && step.runId === runId);
+  return !taskCenterModelResults(snapshot).some(step => step.resultId === resultId && step.runId === runId && step.stepId === model.stepId);
+}
 
 /** Keep the original error code, but distinguish a local presentation lifetime
  * ending from an authority refusal when the pane has already reopened. */
