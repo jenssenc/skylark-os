@@ -58,12 +58,18 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
       if (failure instanceof ClientError && ["denied", "anonymous", "stale"].includes(failure.code)) {
         setPage(undefined); setProof(undefined); setReady(false); setResolved(undefined);
       }
-      setError(failure instanceof AttachmentBrowserError ? failure.message : failure instanceof ClientError ? clientErrorText(failure.code, locale)
+      setError(failure instanceof ClientError && failure.code === "denied"
+        ? t("当前身份无法办理这项文件操作。请核对原业务和文件权限，再重新读取。", "Check access to this record and file, then read it again.")
+        : failure instanceof AttachmentBrowserError ? failure.message : failure instanceof ClientError ? clientErrorText(failure.code, locale)
         : t("文件办理未完成，输入已保留。请重读原结果或核对当前权限。", "The file action did not finish. Your input is retained; read the original result or check access."));
     }
     finally { if (live()) { locked.current = false; setBusy(false); callback.current({ dirty: dirtyRef.current, busy: false }); } }
   };
-  const pending = async (live: Live) => { const value = await browser.pending(); if (live()) { setOriginal(value); setReady(true); } };
+  const pending = async (live: Live) => {
+    setReady(false);
+    const value = await browser.pending();
+    if (live()) { setOriginal(value); setReady(true); }
+  };
   const clearSelection = () => { setProof(undefined); setFileId(""); setAdopted(false); setNotice(""); setError(""); };
   const show = (value: AttachmentProof, live: Live) => { if (live()) { setProof(value); setFileId(value.fileId); setAdopted(false); } };
   const uploadState = (status: string) => status === "completed" ? t("原文件已归档。", "The original file is archived.")
@@ -85,12 +91,13 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
     try { const value = await browser.list(offset, 10); if (live()) setPage(value); }
     finally { if (live()) setLoading(false); }
   };
+  const readFiles = async (live: Live) => {
+    // 拒绝后重读也须核对同一对象的原上传定位。列表恢复不能清除未决上传或恢复旧下载证明。
+    try { await list(live); } finally { if (live() && !readOnly) await pending(live); }
+  };
   useEffect(() => {
     if (disabled || selectedFile) return;
-    void run(async live => {
-      // 列表故障不能吞掉同一对象已保存的原上传定位。
-      try { await list(live); } finally { if (live() && !readOnly) await pending(live); }
-    });
+    void run(readFiles);
   }, [browser, offset, disabled, selectedFile, readOnly]);
   const inspect = (id: string) => run(async live => {
     clearSelection(); setSessionId(""); setFileId(id);
@@ -112,8 +119,8 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
   return <section aria-labelledby={`${prefix}-title`} aria-busy={busy}>
     <h2 id={`${prefix}-title`}>{title ?? t("原文件附件", "Original attachments")}</h2>
     {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
-    {!selectedFile && !page && !loading && error && browser.capabilities.list &&
-      <button type="button" disabled={blocked} onClick={() => { void run(list); }}>{t("重新读取可见文件", "Read available files again")}</button>}
+    {!selectedFile && !page && !loading && !busy && browser.capabilities.list &&
+      <button type="button" disabled={blocked} onClick={() => { void run(readFiles); }}>{t("重新读取可见文件", "Read available files again")}</button>}
     {loading ? <p role="status">{t("正在读取原文件…", "Reading original files…")}</p> : page && <>
       <ul className="zc-items">{page.rows.map(row => <li key={row.id}><div><strong>{row.fileName}</strong><p>{row.mimeType} · {row.sizeBytes} {t("字节", "bytes")}</p>
         <div className="zc-controls"><button type="button" disabled={blocked} onClick={() => { void inspect(row.id); }}>{t("核对文件", "Inspect file")}</button>
