@@ -41,6 +41,12 @@ export interface PlatformAgentTaskSource {
   sceneLabels?: Readonly<Record<string, CorePageText>>;
   /** 查询技能可以定位原任务；此绑定只用于岗位筛选，不启用会话或执行。 */
   taskBinding?: Readonly<{ presetId: string; templateVersion: string; scene: { code: string; version: string } }>;
+  /** 本机只保留本人原交办号。原收据提供任务定位，打开前还须按原场景和成员查任务。 */
+  assignmentReceipt?: {
+    pending(): string | undefined;
+    subscribe(changed: () => void): () => void;
+    read(operationId: string, signal: AbortSignal): Promise<{ operationId: string; taskId: string }>;
+  };
   /** Set only when the original list accepts bounded exact scene matches as part of its search. */
   registeredSceneSearch?: true;
   /** 明确原读口实际覆盖的关系；未声明沿原兼容的本人发起范围，不能当作所有参与任务。 */
@@ -133,6 +139,10 @@ export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSour
     if (seen.has(key) || !page || page.path.includes(':') || page.definition.purpose === 'configuration'
       || !CorePageDescriptorSchema.shape.id.safeParse(source.id).success || !CorePageTextSchema.safeParse(source.label).success
       || typeof source.list !== 'function' || typeof source.workspace !== 'function'
+      || source.assignmentReceipt !== undefined && (!source.assignmentReceipt || !agentTaskSourceIsInitiatorOnly(source)
+        || !source.taskBinding?.scene?.code || !source.taskBinding.scene.version || !coreOriginalReadPage(pages, page)
+        || typeof source.assignmentReceipt.pending !== 'function' || typeof source.assignmentReceipt.subscribe !== 'function'
+        || typeof source.assignmentReceipt.read !== 'function')
       || source.mandates !== undefined && (!source.mandates || !agentTaskSourceIsMine(source)
         || typeof source.mandates.list !== 'function' || typeof source.mandates.transition !== 'function'
         || typeof source.mandates.reconcileOperation !== 'function'

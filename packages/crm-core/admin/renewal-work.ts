@@ -1,15 +1,46 @@
 /** 工作台只投影本人原任务和已核实的事项种类。分页锚点属于原列表，
  * 不能由过滤后的待处理记录拼出。正文和业务操作始终留在原任务。 */
-import { CRM_RENEWAL_ATTENTION_KINDS, CRM_RENEWAL_SCENE, CrmIdSchema, CrmRenewalObservationSchema } from "@rental-os/crm-core/contracts";
+import { CRM_CORE_ID, CRM_RENEWAL_ATTENTION_KINDS, CRM_RENEWAL_SCENE, CrmIdSchema, CrmRenewalObservationSchema,
+  CrmRenewalAssignmentLookupSchema, CrmRenewalAssignmentSchema } from "@rental-os/crm-core/contracts";
 import { AI_TASK_ATTENTION_PAGE_SIZE, AI_TASK_DELIVERY_WINDOW, isAiTaskMetadataQuery, projectAiTaskPreviewMetadata,
   type AiTaskAttentionSource, type AiTaskDeliverySource, type AiTaskMetadataQueryDraft } from "@rental-os/platform-contracts";
 import type { PlatformAgentTaskSource } from "@rental-os/platform-admin/application";
 import type { AdminRuntime } from "@rental-os/platform-admin/runtime";
+import { readSettingsReference } from "@rental-os/platform-admin/forms";
 
 type Readers = AiTaskAttentionSource & AiTaskDeliverySource & Required<Pick<PlatformAgentTaskSource,
-  "readFilteredAttention" | "deliveryNavigation">>;
+  "readFilteredAttention" | "deliveryNavigation" | "assignmentReceipt">>;
 type Delivery = NonNullable<PlatformAgentTaskSource["deliveryNavigation"]>;
 type Filter = Parameters<Readers["readFilteredAttention"]>[0];
+
+const reference = CrmRenewalAssignmentSchema.pick({ operationId: true });
+const storage = () => { try { return window.localStorage; } catch { return undefined; } };
+
+/** 技能页与停新后的任务页共用原操作号。浏览器只能提示查收，服务端独立核对当前成员与原任务。 */
+export function renewalAssignmentJournal(runtime: AdminRuntime) {
+  const keyForMember = () => {
+    const { tenant, user, sessionVerified } = runtime.getSession();
+    if (!sessionVerified || !tenant?.tenantId || !user?.id || user.isSaasAdmin || user.mustChangePassword) return;
+    return JSON.stringify(["core-operation", tenant.tenantId, user.id, CRM_CORE_ID, "renewal-assignment"]);
+  };
+  const status = () => readSettingsReference(storage(), keyForMember() ?? "", value => reference.safeParse(value).data ?? null);
+  const pending = () => status().pending?.operationId;
+  const subscribe = (changed: () => void) => {
+    const onStorage = (event: StorageEvent) => { if (!event.key || event.key === keyForMember()) changed(); };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  };
+  const read = async (operationId: string, signal: AbortSignal) => {
+    const key = keyForMember();
+    const live = () => !!key && !signal.aborted && keyForMember() === key && pending() === operationId;
+    if (!live()) throw Error("AI_SCOPE_CHANGED");
+    const result = CrmRenewalAssignmentLookupSchema.parse(await runtime.request(
+      "/cores/crm/agent/renewals/operations/" + encodeURIComponent(operationId) + "/receipt", { signal }));
+    if (!live() || result.state !== "registered" || result.receipt.operationId !== operationId) throw Error("AI_RESULT_UNKNOWN");
+    return result.receipt;
+  };
+  return { keyForMember, status, storage, receipt: { pending, subscribe, read } };
+}
 
 export function renewalWork(runtime: AdminRuntime, list: PlatformAgentTaskSource["list"]): Readers {
   async function observe(query: AiTaskMetadataQueryDraft, request: AbortSignal, current: () => boolean) {
@@ -68,7 +99,7 @@ export function renewalWork(runtime: AdminRuntime, list: PlatformAgentTaskSource
     return { locations, nextCursor, page: { items: entries, incomplete, hasMore: nextCursor !== null,
       readValidity: readValidity && { ...readValidity, items: readValidity.items.filter((_, index) => items[index].row.deliveries.length) } } };
   };
-  return { attentionKinds: CRM_RENEWAL_ATTENTION_KINDS,
+  return { attentionKinds: CRM_RENEWAL_ATTENTION_KINDS, assignmentReceipt: renewalAssignmentJournal(runtime).receipt,
     readAttention: ({ taskId, cursor }, signal, current) => pending(cursor ? { cursor } : {}, signal, current, taskId),
     readFilteredAttention: pending,
     readDeliveries: async (signal, current) => (await deliveries({}, signal, current)).page,

@@ -11,7 +11,7 @@ import { clearSettingsReference, readSettingsReference, retainSettingsReference 
 import { CRM_CORE_ID, CRM_RENEWAL_PRESET, CrmIdSchema, CrmCustomerSchema, CreateCrmCustomerTaskSchema, ChangeCrmCustomerTaskSchema,
   CrmRenewalBasisSchema, CrmRenewalTaskRecordSchema, CrmRenewalManualSchema, canPrepareCrmRenewalTakeover,
   CreateCrmManualCustomerTaskSchema, CrmRenewalReferenceSchema, type CrmRenewalCheck,
-  CrmCustomerTaskPageSchema, CrmCustomerTaskHistorySchema, CrmCustomerTaskReceiptSchema, CrmCustomerTaskReceiptLookupSchema, CrmCustomerTaskCurrentSchema,
+  CrmCustomerTaskPageSchema, CrmCustomerTaskHistorySchema, CrmCustomerTaskReceiptSchema, CrmCustomerTaskReceiptLookupSchema, renewalCurrentFollowup,
   CrmLeadSchema, CrmLeadTaskPageSchema, CrmLeadTaskHistorySchema, CrmLeadTaskReceiptSchema, CrmLeadTaskReceiptLookupSchema,
   type CrmCustomerTask, type CrmCustomerTaskVersion, type CrmCustomerTaskReceipt,
   type CrmLeadTask, type CrmLeadTaskVersion, type CrmLeadTaskReceipt } from "@rental-os/crm-core/contracts";
@@ -214,10 +214,8 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
       if (!fromAssistant || isLead || !("customerId" in result.receipt) || result.receipt.action !== "created")
         throw Error("CRM original task scope changed");
       const path = base + "/operations/" + encodeURIComponent(reference.operationId) + "/current";
-      const { receipt, current } = CrmCustomerTaskCurrentSchema.parse(await request(path, { signal }));
-      if (receipt.operationId !== reference.operationId || receipt.customerId !== result.receipt.customerId
-        || receipt.taskId !== result.receipt.taskId || receipt.revision !== result.receipt.revision
-        || current.id !== receipt.taskId || current.customerId !== parentId) throw Error("CRM current task unavailable");
+      const { current } = renewalCurrentFollowup(await request(path, { signal }), result.receipt);
+      if (current.customerId !== parentId) throw Error("CRM current task unavailable");
     }
     return result.receipt;
   };
@@ -227,13 +225,13 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
     return confirm(await readReceipt(reference), reference);
   });
   // 从助手回看已确认的办理，只定位原历史，不清除本页可能另有的待核操作。
-  const originalOperation = original?.customerId === parentId ? original.operationId
-    : !isLead ? CrmIdSchema.safeParse(taskRoute.operationId).data : undefined;
-  const originalReceipt = useQuery({ queryKey: [...pageKey, "renewal-receipt", originalOperation],
+  const originalOperation = original?.operationId ?? (!isLead ? CrmIdSchema.safeParse(taskRoute.operationId).data : undefined);
+  const originalReceipt = useQuery({ queryKey: [...pageKey, "renewal-receipt", originalOperation, original?.customerId],
     enabled: !!originalOperation && parent.isSuccess, retry: false, gcTime: 0, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
-      const receipt = await readReceipt({ operationId: CrmIdSchema.parse(originalOperation) }, signal, taskRoute.operationId === originalOperation);
-      if (receipt.action !== "created") throw Error("CRM task creation unavailable");
+      const receipt = await readReceipt({ operationId: CrmIdSchema.parse(originalOperation) }, signal, true);
+      if (receipt.action !== "created" || receipt.revision !== 1 || original && (!("customerId" in receipt)
+        || receipt.customerId !== original.customerId)) throw Error("CRM task creation unavailable");
       return receipt;
     } });
   useEffect(() => {
@@ -268,7 +266,7 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
     <CorePage<Values> summary={!parent.error && !parent.isFetching ? parent.data?.name : undefined} actions={actions}>
       {takeoverTaskId && !confirmed && <Alert type="info" title={text("已从销售助手进入人工办理", "Manual follow-up from the sales assistant")}
         description={text("本人保存后，返回原任务核对同一份 CRM 收据。", "After saving, return to the original task to check the CRM receipt.")} />}
-      {handoff && original?.customerId === parentId && !draft && <ListFilterBar>
+      {handoff && original && (original.customerId === parentId || original.operationId && originalReceipt.isSuccess) && !draft && <ListFilterBar>
         <Button disabled={busy || Boolean(journal.pending)} onClick={() => {
           const submitted = renewalOperation.current;
           if (submitted && confirmed?.action === "created" && confirmed.operationId === submitted.operationId) {
@@ -276,7 +274,9 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
             handoff.back(confirmed.operationId, { customerId: parentId, expectedRevision, selection });
           } else handoff.back();
         }}>{text("返回销售助手", "Return to sales assistant")}</Button>
-        {parent.isSuccess && parent.data.revision !== original.expectedRevision && <span role="status">
+        {original.customerId !== parentId ? <span role="status">
+          {text("客户已合并，原待办现归属当前客户。", "The original follow-up now belongs to this merged customer.")}</span>
+        : parent.isSuccess && parent.data.revision !== original.expectedRevision && <span role="status">
           {text("客户版本已变化，请重新选择订单。", "The customer changed. Select orders again.")}</span>}
       </ListFilterBar>}
       {originalOperation && parent.isSuccess && <QueryState loading={originalReceipt.isPending} error={originalReceipt.error} onRetry={() => originalReceipt.refetch()}>

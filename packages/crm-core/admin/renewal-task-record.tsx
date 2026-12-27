@@ -7,7 +7,7 @@ import type { CoreAdminContribution } from "@rental-os/core-contracts";
 import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskRecordSchema, CrmRenewalApprovalReviewSchema, CrmRenewalBasisSchema,
   CRM_RENEWAL_SCENE, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_ARTIFACTS, renewalScheduleTime, renewalCreationFields,
-  renewalPlanDestination, matchesRenewalVerification,
+  renewalPlanDestination, matchesRenewalVerification, renewalCurrentFollowup,
   CrmRenewalPlanSchema, CrmRenewalVerificationSchema, CrmRenewalApprovalSnapshotSchema,
   CrmRenewalStopReceiptSchema, CrmRenewalControlReceiptSchema, CrmRenewalParticipantResultSchema, canPrepareCrmRenewalTakeover,
   CrmRenewalApprovalSnapshotQuerySchema, CrmRenewalDecisionReceiptSchema, CrmRenewalDecisionSchema,
@@ -702,11 +702,8 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   const readFollowup = async (signal?: AbortSignal) => {
     if (!receipt || !canReadTask || !available()) throw Error("AI_SCOPE_CHANGED");
     const path = "/customers/" + encodeURIComponent(receipt.customerId) + "/tasks/operations/" + encodeURIComponent(receipt.operationId);
-    const result = CrmCustomerTaskCurrentSchema.parse(await request(path + "/current", { signal }));
-    const { receipt: original, current } = result;
-    if (!available() || original.customerId !== receipt.customerId || original.operationId !== receipt.operationId
-      || original.taskId !== receipt.taskId || original.revision !== receipt.revision || current.id !== receipt.taskId
-      || current.revision < receipt.revision) throw Error("AI_SCOPE_CHANGED");
+    const result = renewalCurrentFollowup(await request(path + "/current", { signal }), receipt);
+    if (!available()) throw Error("AI_SCOPE_CHANGED");
     return result;
   };
   const resultNavigation: AgentTaskPlanProps["resultNavigation"] = task && {
