@@ -1,8 +1,9 @@
 /** 报表显示原Core值、时间口径及可追溯组成行；已列组成与完整指标分开，不从页面补算缺项。 */
+import { useMemo, useState } from "react";
 import { Alert, Button, ListSection, Select, Table, useCoreRequest } from "@rental-os/platform-admin/core";
 import { useMultimodalListState } from "../transport-resources/shared";
-import { DataTableStatus, RecordDetailStack, RecordFacts, Tabs } from "@rental-os/platform-admin/ui";
-import type { ReportOutput } from "../../src/reporting/contracts";
+import { DataTableStatus, Drawer, RecordDetailStack, RecordFacts, Tabs } from "@rental-os/platform-admin/ui";
+import type { ReportMetric, ReportOutput, ReportReference, ReportRow } from "../../src/reporting/contracts";
 import { reportTime, sourceNames, useOpenMetricSource, useReportingNavigation } from "./shared";
 import { ReportingChart } from "./charts";
 import { StationActivity } from "./station-activity";
@@ -11,9 +12,65 @@ import styles from "../list-ui.module.css";
 const displayTerms = new Map(Object.entries({ road: "公路", rail: "铁路", air: "航空", water: "水运", transfer: "中转", active: "已生效",
   driver: "司机", carrier: "承运商", confirmed: "已确认", cancelled: "已取消", signed: "已签收", completed: "已完成", in_transit: "运输中", delivered: "已交付" }));
 function term(value: string | null) { return !value ? "待核" : displayTerms.get(value) ?? value; }
+
+function dailyRows(metric: ReportMetric, timeZone: string) {
+  const rows = new Map<string, ReportRow[]>();
+  if (!["duration_trend", "orders_trend", "revenue_trend"].includes(metric.id) || !metric.rows.length) return rows;
+  // 与 reportAggregates 的业务日键对齐，监管范围只关联服务端已投影的组成行。
+  let date: Intl.DateTimeFormat;
+  try { date = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }); }
+  catch { return rows; }
+  for (const row of metric.rows) {
+    if (!row.at) continue;
+    const key = date.format(new Date(row.at));
+    const entries = rows.get(key);
+    if (entries) entries.push(row);
+    else rows.set(key, [row]);
+  }
+  return rows;
+}
+
+function ReportComposition({ value, metric }: { value: ReportOutput; metric: ReportMetric }) {
+  const openSource = useOpenMetricSource();
+  const [selection, setSelection] = useState<ReportOutput["aggregates"][number]>();
+  const aggregates = value.aggregates.filter(row => row.metricId === metric.id);
+  const byDate = useMemo(() => dailyRows(metric, value.query.timeZone), [metric, value.query.timeZone]);
+  const day = selection && aggregates.includes(selection) ? selection : undefined;
+  const entries = day && byDate.get(day.key);
+  const source = (reference: ReportReference, label: string) => <Button key={`${reference.enterpriseId}:${reference.kind}:${reference.id}:${reference.version}`}
+    onClick={() => openSource(metric.id, reference)}>{label}</Button>;
+  const records = (rows: ReportRow[]) => <Table rowKey="key" scroll={{ x: "max-content" }} dataSource={rows} pagination={{ pageSize: 10 }} columns={[
+    { title: "组成记录", dataIndex: "label" }, { title: "原值", key: "amount", render: (_, row) => row.value === null ? "待核" : `${row.value} ${row.unit}` },
+    { title: "时间", dataIndex: "at", render: stamp => stamp ? reportTime(stamp, value.query.timeZone) : "—" }, { title: "区域", dataIndex: "region" },
+    { title: "依据", key: "facts", render: (_, row) => row.facts.map(item => `${item.label}：${/方式|状态|类型/.test(item.label) ? term(item.value) : item.value ?? "待核"}`).join("；") },
+    { title: "原记录", key: "source", render: (_, row) => row.references.map(reference => source(reference, `查看${sourceNames[reference.kind] ?? "记录"}`)) }
+  ]} />;
+  return <>
+    {aggregates.length > 0 && <Table rowKey="key" scroll={{ x: "max-content" }} dataSource={aggregates} pagination={{ pageSize: 10 }} columns={[
+      { title: "按业务时区或地区归集", dataIndex: "label" }, { title: "已列组成汇总", key: "value", render: (_, row) => row.value === null ? "待核" : `${row.value} ${row.unit}` },
+      { title: "组成条数", dataIndex: "samples" }, { title: "缺项", dataIndex: "missing", render: missing => missing.join("；") },
+      { title: "查看", key: "source", render: (_, row) => byDate.has(row.key)
+        ? <Button type="link" aria-label={`查看 ${row.label} 明细`} onClick={() => setSelection(row)}>查看当日明细</Button>
+        : row.references.map(reference => source(reference, "查看原记录")) }
+    ]} />}
+    {value.scope.supervision && metric.rows.length === 0 ? <Alert type="info" title="当前范围没有可查阅的原始明细" /> : records(metric.rows)}
+    <Drawer open={Boolean(entries)} size="large" destroyOnHidden onClose={() => setSelection(undefined)}
+      title={`${day?.label ?? ""} ${metric.id === "revenue_trend" ? "收入" : metric.label}明细`} headerDescription={`${metric.timeBasis} · ${value.query.timeZone}`}
+      footer={<Button onClick={() => setSelection(undefined)}>返回报表</Button>}>
+      {day && entries && <RecordDetailStack>
+        <RecordFacts items={[
+          { key: "amount", label: "当日已列组成汇总", value: day.value === null ? "待核" : `${day.value} ${day.unit}` },
+          { key: "samples", label: "汇总条数", value: day.samples }, { key: "visible", label: "当前可查明细", value: entries.length }
+        ]} />
+        {day.missing.length > 0 && <Alert type="warning" title="当日数据存在缺项" description={day.missing.join("；")} />}
+        {records(entries)}
+      </RecordDetailStack>}
+    </Drawer>
+  </>;
+}
+
 export function ReportingOutput({ value }: { value: ReportOutput }) {
   const { navigate, params } = useReportingNavigation(), { queryKey } = useCoreRequest();
-  const openSource = useOpenMetricSource();
   const [display, change] = useMultimodalListState(queryKey, "report-view:" + params.enterpriseId + ":" + (params.recordId ?? "preview"), { group: "metrics", metric: "" });
   const selected = value.metrics.find(item => item.id === display.metric) ?? value.metrics[0];
   const time = (stamp: string) => reportTime(stamp, value.query.timeZone);
@@ -23,7 +80,7 @@ export function ReportingOutput({ value }: { value: ReportOutput }) {
       { key: "definition", label: "指标定义版本", value: value.definitionVersion }, { key: "generated", label: "报告生成时间", value: time(value.generatedAt) },
       { key: "enterprises", label: "企业范围", value: value.scope.enterpriseIds.length > 1 ? "共 " + value.scope.enterpriseIds.length + " 家" : value.scope.enterpriseIds[0], wide: true }]} />
       {value.missing.length > 0 && <Alert type="warning" title="数据尚不完整" description={value.missing.join("；")} />}</ListSection>
-    <Tabs className="uxd-section-tabs" activeKey={display.group} onChange={group => change({ ...display, group })} items={[
+<Tabs className="uxd-section-tabs" activeKey={display.group} onChange={group => change({ ...display, group })} items={[
       { key: "metrics", label: "业务指标" }, { key: "financial", label: "财务看板" },
       { key: "orders", label: "项目与合同" }, { key: "capacity", label: "运力" },
       { key: "trips", label: "趟次消耗" }, { key: "modes", label: "分段与中转" }, { key: "performance", label: "运输绩效" }
@@ -63,7 +120,7 @@ export function ReportingOutput({ value }: { value: ReportOutput }) {
       })}
     </div>}
     {display.group === "metrics" && value.metrics.filter(metric => metric.id === selected?.id).map(metric => <ListSection key={metric.id} title={metric.label}
-      controls={<Select aria-label="选择业务指标" showSearch={{ optionFilterProp: "label" }} value={metric.id} options={value.metrics.map(item => ({ value: item.id, label: item.label }))}
+      extra={<Select aria-label="选择业务指标" showSearch={{ optionFilterProp: "label" }} value={metric.id} options={value.metrics.map(item => ({ value: item.id, label: item.label }))}
         onChange={id => change({ ...display, metric: id })} />}>
       <RecordFacts items={[{ key: "value", label: metric.id === "taxes" ? "已确认实缴税费" : "当前值",
         value: metric.value === null ? metric.id === "taxes" ? "实缴资料待补" : "待核或见组成明细" : `${metric.value} ${metric.unit}` },
@@ -74,18 +131,8 @@ export function ReportingOutput({ value }: { value: ReportOutput }) {
         title={metric.status === "unavailable" ? "指标来源尚未接入" : "指标存在缺项"}
         description={metric.missing.length ? metric.missing.join("；") : "当前没有可确认的完整指标值，请核原组成和时间口径。"} />}
       <ReportingChart metric={metric} aggregates={value.aggregates} query={value.query} />
-      {value.aggregates.some(row => row.metricId === metric.id) && <Table rowKey="key" scroll={{ x: "max-content" }} dataSource={value.aggregates.filter(row => row.metricId === metric.id)} pagination={{ pageSize: 10 }} columns={[
-        { title: "按业务时区或地区归集", dataIndex: "label" }, { title: "已列组成汇总", key: "value", render: (_, row) => row.value === null ? "待核" : `${row.value} ${row.unit}` },
-        { title: "组成条数", dataIndex: "samples" }, { title: "缺项", dataIndex: "missing", render: missing => missing.join("；") },
-        { title: "原记录", key: "source", render: (_, row) => row.references.map(reference => <Button key={`${reference.enterpriseId}:${reference.kind}:${reference.id}:${reference.version}`}
-          onClick={() => openSource(metric.id, reference)}>查看原记录</Button>) }
-      ]} />}
-      {value.scope.supervision && metric.rows.length === 0 ? <Alert type="info" title="当前范围没有可查阅的原始明细" /> :
-      <Table rowKey="key" scroll={{ x: "max-content" }} dataSource={metric.rows} pagination={{ pageSize: 10 }} columns={[{ title: "组成记录", dataIndex: "label" },
-        { title: "原值", key: "amount", render: (_, row) => row.value === null ? "待核" : `${row.value} ${row.unit}` }, { title: "时间", dataIndex: "at", render: stamp => stamp ? time(stamp) : "—" }, { title: "区域", dataIndex: "region" },
-        { title: "依据", key: "facts", render: (_, row) => row.facts.map(item => `${item.label}：${/方式|状态|类型/.test(item.label) ? term(item.value) : item.value ?? "待核"}`).join("；") },
-        { title: "原记录", key: "source", render: (_, row) => row.references.map(reference => <Button key={`${reference.enterpriseId}:${reference.kind}:${reference.id}:${reference.version}`} onClick={() => openSource(metric.id, reference)}>查看{sourceNames[reference.kind] ?? "记录"}</Button>) }
-      ]} />}</ListSection>)}
+      <ReportComposition value={value} metric={metric} />
+    </ListSection>)}
     {display.group === "capacity" && <ListSection title="四方式与中转能力"><Table rowKey={row => `${row.mode}:${row.resourceId}:${row.unit}:${row.window.from}`} scroll={{ x: "max-content" }} dataSource={value.capacities} pagination={{ pageSize: 10 }} columns={[
       { title: "方式", dataIndex: "mode", render: value => term(value) }, { title: "资源", dataIndex: "resourceId" }, { title: "单位", dataIndex: "unit" }, { title: "扣停用后额定能力", dataIndex: "supply", render: value => value ?? "待核" },
       { title: "确认占用", dataIndex: "occupied", render: value => value ?? "待核" }, { title: "利用率", dataIndex: "utilization", render: value => value === null ? "不计算" : `${value}%` },

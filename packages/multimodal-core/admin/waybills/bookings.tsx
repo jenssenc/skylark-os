@@ -72,7 +72,9 @@ export function BookingDetailPage() {
           { key: "scope", label: "服务范围", value: value.contractSource.scopeTitle }, { key: "period", label: "约定时段", value: `${at(value.contractSource.fromAt)} → ${at(value.contractSource.untilAt)}` }
         ]} /></ListSection>}
         {value.offer && <ListSection title="企业提议与客户决定"><RecordFacts items={[{ key: "offer", label: "提议版本", value: value.offer.version }, { key: "schedule", label: "提议班次", value: `${value.offer.schedule.title} · ${value.offer.schedule.code}` },
-          { key: "time", label: "提议发到时间", value: `${at(value.offer.schedule.departureAt)} → ${at(value.offer.schedule.arrivalAt)}` }, { key: "valid", label: "提议有效至", value: at(value.offer.validUntil) },
+          { key: "time", label: "提议发到时间", value: `${at(value.offer.schedule.departureAt)} → ${at(value.offer.schedule.arrivalAt)}` },
+          { key: "cutoff", label: "提议班期截止", value: value.offer.schedule.cutoffAt ? at(value.offer.schedule.cutoffAt) : "待核实" },
+          { key: "valid", label: "提议有效至", value: at(value.offer.validUntil) },
           { key: "capacity", label: "可供份额", value: value.offer.capacities.map(line => `${line.quantity} ${unitLabels[line.unit]}`).join("、") }, { key: "gap", label: "申请余量缺口", value: gaps.length ? gaps.map(line => `${line.quantity} ${unitLabels[line.unit]}`).join("、") : "本次提议覆盖原申请维度" },
           { key: "terms", label: "提议条件", value: value.offer.terms, wide: true }, { key: "decision", label: "客户决定", value: value.customerDecision ? `${value.customerDecision.decision === "accept" ? "接受" : "拒绝"} · ${at(value.customerDecision.decidedAt)} · ${value.customerDecision.evidence}` : "尚未确认", wide: true }]} /></ListSection>}
         <ListSection title="承运回执"><RecordFacts items={[
@@ -96,7 +98,9 @@ export function BookingDetailPage() {
         setAction(next); form.resetFields(); if (next === "offer" && value) form.setFieldsValue({ schedule: value.offer?.schedule.reference ?? value.requestedSchedule?.reference, capacities: value.offer?.capacities ?? value.requested });
         if (next === "external" && value?.observations[0]) form.setFieldsValue({ provider: value.observations[0].provider, reference: value.observations[0].reference }); editor.markClean();
       }} />{action && <>{noteField(["evidence"], "本次真实依据", disabled)}
-        {action === "offer" && <><Form.Item name="schedule" label="提议的公开班期" rules={[{ required: true }]}><ReferenceSelect kind="schedule" enterpriseId={enterpriseId} label="公开班期" disabled={disabled} /></Form.Item>
+        {action === "offer" && value && <><Form.Item name="schedule" label="提议的公开班期" rules={[{ required: true }]}>
+          <ReferenceSelect kind="schedule" enterpriseId={enterpriseId} label="公开班期" disabled={disabled} compareFor={value} />
+        </Form.Item>
           <Form.List name="capacities">{(fields, { add, remove }) => <>{fields.map(field => <FormSection key={field.key} title={`确认份额 ${field.name + 1}`}><Form.Item name={[field.name, "unit"]} label="容量单位" rules={[{ required: true }]}><Select disabled={disabled} options={options(unitLabels)} /></Form.Item>
             {quantityField([field.name, "quantity"], "可供数量", disabled)}<Button disabled={disabled} onClick={() => remove(field.name)}>移除此维度</Button></FormSection>)}<Button disabled={disabled || fields.length >= 7} onClick={() => add({ unit: undefined, quantity: null })}>添加班期容量维度</Button></>}</Form.List>
           {dateField(["validUntil"], "提议有效至", disabled)}{noteField(["terms"], "需客户明确接受的条件", disabled)}</>}

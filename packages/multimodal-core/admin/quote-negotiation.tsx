@@ -22,7 +22,8 @@ import {
   StatusPill,
   TabularText,
 } from "./list-ui";
-import { EnterpriseEntry, EnterprisePickerList } from "./transport-resources/shared";
+import { EnterprisePickerList } from "./transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "./enterprise-workspace";
 import { transportOperationFailure, useMultimodalOriginalOperation } from "./transport-resources/operation";
 
 const home = "quote-negotiations", list = "enterprise-quote-negotiations", detail = "quote-negotiation-detail";

@@ -8,7 +8,8 @@ import { PlanEtaObservation, PlanEtaPage } from "../../src/optimization/eta-cont
 import { PlanOrderChoice } from "../transport-plans/shared";
 import { PlanEtaEditor } from "./eta-editor";
 import { EtaFacts, etaStates } from "./eta-shared";
-import { EnterpriseEntry, EnterprisePickerList, at, destination, permit, useTransportNavigation as useOptimizationNavigation } from "../transport-resources/shared";
+import { EnterprisePickerList, at, destination, permit, useTransportNavigation as useOptimizationNavigation } from "../transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
 function Home() {
   const { can, navigate } = useOptimizationNavigation();
   return <EnterpriseEntry pageId="plan-eta-list" render={id => <Observations direct={id} />}>

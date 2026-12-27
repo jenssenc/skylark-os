@@ -2,35 +2,104 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button, Form, Input, QueryState, Select, useCoreRequest } from "@rental-os/platform-admin/core";
-import { DatePicker, FormSection } from "@rental-os/platform-admin/ui";
+import { Alert, DatePicker, Drawer, FormSection, ListSection, RecordDetailStack, RecordFacts } from "@rental-os/platform-admin/ui";
 import dayjs, { type Dayjs } from "dayjs";
 import { PartyPage } from "@rental-os/multimodal-core/contracts";
 import { PricingRulePage } from "../../src/billing/contracts";
-import { TransportPage, type ResourceType, type TransportKind, type TransportReference } from "../../src/transport-resources/contracts";
+import { TransportPage, type ResourceType, type TransportKind, type TransportRecord, type TransportReference } from "../../src/transport-resources/contracts";
+import type { Booking } from "../../src/waybills/booking-contracts";
 import { InlineControls, RepeaterAddButton, RepeaterFooter, RepeaterRemoveButton } from "../list-ui";
-import { modeLabels, options, unitLabels, useTransportNavigation } from "./shared";
+import { at, capacityLabels, confirmationLabels, modeLabels, options, unitLabels, useTransportNavigation } from "./shared";
 
-export function ReferenceSelect({ value, onChange, kind, enterpriseId, disabled, label, resourceType, multiple = false }: {
+type ScheduleRequest = Pick<Booking, "requestedSchedule" | "requested">;
+
+function publicSchedules(rows: TransportRecord[], enterpriseId: string | undefined, request: ScheduleRequest) {
+  return rows.flatMap(row => {
+    const data = row.data;
+    if (!enterpriseId || row.enterpriseId !== enterpriseId || row.state !== "published" || row.publishedVersion !== row.revision
+      || row.kind !== "schedule" || data.kind !== "schedule" || data.visibility !== "public" || data.mode !== request.requestedSchedule?.mode) return [];
+    // 只提示原版本已明确的限制，实际余量、合同和截单时间由原提议命令核对。
+    let reason: string | undefined;
+    if (data.movementState === "cancelled") reason = "班期已取消";
+    else if (data.capacityBasis === "reported" || row.source.confirmation !== "confirmed" || !row.source.confirmedAt) reason = "企业份额尚未确认";
+    else if (request.requested.some(line => !data.capacities.some(capacity => capacity.unit === line.unit))) reason = "缺少原申请的容量单位";
+    else if (data.capacities.some(line => line.confirmed === null)) reason = "确认容量待核";
+    return [{ row, data, reason }];
+  }).sort((a, b) => {
+    if (!a.data.cutoffAt || !b.data.cutoffAt) return Number(!a.data.cutoffAt) - Number(!b.data.cutoffAt);
+    return Date.parse(a.data.cutoffAt) - Date.parse(b.data.cutoffAt);
+  });
+}
+
+export function ReferenceSelect({ value, onChange, kind, enterpriseId, disabled, label, resourceType, multiple = false, compareFor }: {
   value?: TransportReference | TransportReference[] | null; onChange?: (value: TransportReference | TransportReference[] | null) => void;
   kind: TransportKind; resourceType?: ResourceType; enterpriseId?: string; disabled?: boolean; label: string; multiple?: boolean;
+  compareFor?: ScheduleRequest;
 }) {
   const { request, queryKey } = useCoreRequest(), [search, setSearch] = useState(""), [offset, setOffset] = useState(0);
-  const query = useQuery({ meta: { liveRefresh: false }, queryKey: [...queryKey, "transport-reference", kind, enterpriseId, search, offset], queryFn: async ({ signal }) =>
-    TransportPage.parse(await request("/transport-resource-pages", { params: { kind, enterpriseId, search, offset, limit: 20, state: "published", sort: "title_asc" }, signal })) });
+  const [comparing, setComparing] = useState(false);
+  const original = compareFor?.requestedSchedule;
+  const mode = original?.mode;
+  const query = useQuery({ meta: { liveRefresh: false }, queryKey: [...queryKey, "transport-reference", kind, enterpriseId, search, offset, ...(mode ? [mode] : [])], queryFn: async ({ signal }) =>
+    TransportPage.parse(await request("/transport-resource-pages", { params: { kind, enterpriseId, search, offset, limit: 20, state: "published", sort: "title_asc", ...(mode && { mode }) }, signal })) });
   const selected = value ? Array.isArray(value) ? value : [value] : [];
-  const choices = (query.error ? [] : query.data?.rows ?? [])
+  const rows = query.error ? [] : query.data?.rows ?? [];
+  const schedules = compareFor && publicSchedules(rows, enterpriseId, compareFor);
+  const choices: { value: string; label: string; disabled?: boolean }[] = schedules ? schedules.map(({ row, data, reason }) => ({
+    value: `${row.id}:${row.revision}`, disabled: Boolean(reason),
+    label: `${data.code} · ${row.title} · ${at(data.departureAt)} 出发 · 版本 ${row.revision}${reason ? ` · ${reason}` : ""}`
+  })) : rows
     .filter(row => !resourceType || (row.data.kind === "resource" && row.data.resourceType === resourceType))
     .map(row => ({ value: `${row.id}:${row.revision}`, label: `${row.title} · 版本 ${row.revision}` }));
   for (const ref of selected) if (!choices.some(choice => choice.value === `${ref.id}:${ref.version}`)) choices.push({ value: `${ref.id}:${ref.version}`, label: `已保存引用 · ${ref.id} · 版本 ${ref.version}` });
   const decode = (key: string): TransportReference => { const [id, version] = key.split(":"); return { id, version: Number(version) }; };
-  return <><InlineControls><Input value={search} disabled={disabled} placeholder={`搜索${label}`} aria-label={`搜索${label}`} allowClear
-    onChange={event => { setSearch(event.target.value); setOffset(0); }} />
-    <Select placeholder={resourceType && !choices.length && !query.isFetching ? `本页无可选${label}` : `选择${label}`} aria-label={label} disabled={disabled || Boolean(query.error)} allowClear mode={multiple ? "multiple" : undefined} showSearch={false}
+  const searchField = <Input value={search} disabled={disabled} placeholder={`搜索${label}`} aria-label={`搜索${label}`} allowClear
+    onChange={event => { setSearch(event.target.value); setOffset(0); }} />;
+  const pages = <><Button disabled={disabled || !offset || query.isFetching} onClick={() => setOffset(offset - 20)}>上一页</Button>
+    <Button disabled={disabled || query.isFetching || offset + 20 >= (query.data?.total ?? 0)} onClick={() => setOffset(offset + 20)}>下一页</Button></>;
+  return <><InlineControls>{searchField}
+    <Select placeholder={resourceType && !choices.length && !query.isFetching ? `本页无可选${label}` : `选择${label}`} aria-label={label} disabled={disabled || Boolean(query.error) || Boolean(compareFor && query.isFetching)} allowClear mode={multiple ? "multiple" : undefined} showSearch={false}
       value={multiple ? selected.map(ref => `${ref.id}:${ref.version}`) : selected[0] ? `${selected[0].id}:${selected[0].version}` : undefined} options={choices}
       onChange={(next: string | string[] | undefined) => onChange?.(multiple ? (Array.isArray(next) ? next : []).map(decode) : typeof next === "string" ? decode(next) : null)} />
-    <Button disabled={disabled || !offset || query.isFetching} onClick={() => setOffset(offset - 20)}>上一页</Button>
-    <Button disabled={disabled || query.isFetching || offset + 20 >= (query.data?.total ?? 0)} onClick={() => setOffset(offset + 20)}>下一页</Button></InlineControls>
-    <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState></>;
+    {pages}
+    {original && <Button disabled={disabled} onClick={() => setComparing(true)}>比较班期</Button>}
+  </InlineControls>
+    {!comparing && <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>}
+    {original && compareFor && schedules && <Drawer title="比较公开班期" size="large" open={comparing} destroyOnHidden onClose={() => setComparing(false)}
+      headerDescription={`${modeLabels[original.mode]} · ${compareFor.requested.map(line => `${line.quantity} ${unitLabels[line.unit]}`).join("、")} · 上海时间`}
+      footer={<Button onClick={() => setComparing(false)}>返回提议</Button>}>
+      <RecordDetailStack>
+        <RecordFacts items={[
+          { key: "code", label: "原申请班期", value: `${original.code} · ${original.title} · v${original.reference.version}` },
+          { key: "cutoff", label: "原班期截止", value: original.cutoffAt ? at(original.cutoffAt) : "待核实" },
+          { key: "times", label: "原发到时间", value: `${at(original.departureAt)} → ${at(original.arrivalAt)}`, wide: true }
+        ]} />
+        <InlineControls>{searchField}{pages}</InlineControls>
+        <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+          {!query.error && !schedules.length && <Alert type="info" title="本页没有同一运输方式的公开班期" />}
+          {schedules.map(({ row, data, reason }) => {
+            const active = selected[0]?.id === row.id && selected[0].version === row.revision;
+            const requested = original.reference.id === row.id && original.reference.version === row.revision;
+            return <ListSection key={row.id} title={`${data.code} · ${row.title} · v${row.revision}${requested ? " · 原班期" : ""}`}
+              extra={<Button disabled={disabled || query.isFetching || Boolean(reason)} type={active ? "primary" : "default"}
+                onClick={() => { if (!active) onChange?.({ id: row.id, version: row.revision }); setComparing(false); }}>
+                {active ? "当前选择" : "选此班期"}</Button>}>
+              <RecordFacts items={[
+                { key: "cutoff", label: "班期截止", value: data.cutoffAt ? at(data.cutoffAt) : "待核实" },
+                { key: "departure", label: "计划出发", value: at(data.departureAt) }, { key: "arrival", label: "计划到达", value: at(data.arrivalAt) },
+                { key: "declared", label: "登记容量", value: data.capacities.map(line => `${line.declared ?? "待核"} ${unitLabels[line.unit]}`).join("、") },
+                { key: "confirmed", label: "已确认容量", value: data.capacities.map(line => `${line.confirmed ?? "待核"} ${unitLabels[line.unit]}`).join("、") },
+                { key: "basis", label: "容量依据", value: capacityLabels[data.capacityBasis] },
+                { key: "source", label: "资料取得时间", value: `${at(row.source.observedAt)} · ${confirmationLabels[row.source.confirmation]}` }
+              ]} />
+              {data.movementState === "delayed" && <Alert type="warning" title="班期已知晚点" />}
+              {reason && <Alert type="warning" title={reason} />}
+            </ListSection>;
+          })}
+        </QueryState>
+      </RecordDetailStack>
+    </Drawer>}
+  </>;
 }
 export function DirectorySelect({ value, onChange, enterpriseId, kind, disabled }: {
   value?: string | TransportReference | null; onChange?: (value: string | TransportReference | null) => void;

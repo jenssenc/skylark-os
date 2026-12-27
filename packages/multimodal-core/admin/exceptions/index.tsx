@@ -2,7 +2,8 @@
 import { useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
-import { AppliedListSearch, EnterpriseEntry, EnterprisePickerList, modeLabels, options, useMultimodalListState } from "../transport-resources/shared";
+import { AppliedListSearch, EnterprisePickerList, modeLabels, options, useMultimodalListState } from "../transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
 import { useEnterpriseWorkAccess } from "../directory-shared";
 import { columnRole, MultimodalList, RowAction, RowActions, shortAt, ShortCode } from "../list-ui";
 import { executionStatus, transportUnit, waybillStates } from "../waybills/shared";
