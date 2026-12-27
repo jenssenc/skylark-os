@@ -9,7 +9,7 @@ const units: Readonly<Record<string, string>> = { tonne: "吨", kg: "千克", m3
 export const cargoUnit = (unit: string) => units[unit] ?? unit;
 
 // 原数量格式最多 12 位整数、6 位小数。在同一精度核对用户输入，避免浮点舍入。
-function quantity(input: string) {
+export function quantity(input: string) {
   if (!/^(0|[1-9][0-9]{0,11})([.][0-9]{1,6})?$/u.test(input)) return;
   const [units, fraction = ""] = input.split(".");
   return BigInt(units + fraction.padEnd(6, "0"));
@@ -61,7 +61,8 @@ export function authorityChoices(page: ClientPageData, request: ClientPageReques
   if (source.kind === "order" && source.orderId !== source.id) return [];
   const ids = source.kind === "order" ? source.lineIds : source.proxyAuthorities.map(row => "authority-" + row.id);
   const items = new Map(page.items.map(item => [item.id, item]));
-  if (new Set(ids).size !== ids.length || ids.some(key => !items.has(key) || items.get(key)?.destination)) return [];
+  if (new Set(ids).size !== ids.length || ids.some(key => !items.has(key) || items.get(key)?.destination)
+    || page.items.filter(item => ids.includes(item.id)).length !== ids.length) return [];
   return ids.map(key => items.get(key)!);
 }
 

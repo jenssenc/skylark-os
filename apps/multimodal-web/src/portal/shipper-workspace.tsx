@@ -5,6 +5,7 @@ import { PendingOperations } from "./pending-operations";
 import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
 import { financialAction, financialResult, pendingInvoice } from "../finance/results";
 import { aftercareAction, aftercareResult } from "../transport/aftercare-result";
+import { aftercareReview } from "../transport/aftercare-review";
 import { deliveryReview } from "../transport/delivery-review";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
@@ -405,6 +406,7 @@ function ActionFormSurface({
   const overlayProps = useWebsiteOverlayProps();
   const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
   const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
+    : aftercareAction(action.id) ? aftercareReview(action.id, context.page, context.request, draft)
     : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
   // 仅认可当前页和客户核过的这一份输入。任何改动、拒绝后重读或切换批次均须重新确认。
   const [checked, setChecked] = useState<{ page: ClientPageData; values: typeof draft }>();
@@ -469,7 +471,8 @@ function ActionFormSurface({
 
   const update = (patch: Readonly<Record<string, string>>, life?: ClientLifetime, silentInit = false) => {
     life?.assertCurrent();
-    if (!currentEditor() || contextRef.current.disabled || blocked() || submitting.current) {
+    if (!currentEditor() || contextRef.current.disabled || blocked() || submitting.current
+      || aftercareAction(action.id) && (view.getSnapshot().page.data !== context.page || currentDraft.current !== draft)) {
       if (life) throw new ClientError("stale");
       return;
     }
@@ -593,7 +596,7 @@ function ActionFormSurface({
         />
         {review && <section className="mm-ws-line-card mm-receipt-review" aria-label="提交前复看">
           <strong>提交前复看</strong>
-          {financialAction(action.id) && context.page.description && action.id !== "decide-statement-lines" && <div>{context.page.description}</div>}
+          {(financialAction(action.id) || aftercareAction(action.id)) && context.page.description && action.id !== "decide-statement-lines" && <div>{context.page.description}</div>}
           {context.page.items.filter(item => ["delivery-identity", "delivery-place", "delivery-offer-time", "delivery-payment-check", "signer", "contract"].includes(item.id)).map(item =>
             <div key={item.id}>{item.title} · {item.detail}</div>)}
           {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}

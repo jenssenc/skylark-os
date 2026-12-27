@@ -3,6 +3,8 @@ import { ProfileFields } from "../profile/fields";
 import { ShippingAssistant, type ShippingValues } from "./shipping-assistant";
 import { isoToLocalInput, localInputToIso } from "./shipping-time";
 import { AmountFields } from "../finance/amount-fields";
+import { AftercareFields } from "../transport/aftercare-fields";
+import { returning } from "../transport/aftercare-input";
 import { authorityChoices } from "../transport/delivery-review";
 import { deliverySource } from "../transport/delivery-source";
 import { Fragment, useEffect, useId, useMemo, useState, type ReactNode } from "react";
@@ -61,6 +63,7 @@ const DATETIME_FIELD_NAMES = new Set([
   "measuredAt",
   "issuedAt",
   "expiresAt",
+  "deadlineAt",
 ]);
 
 function transportChoices(action: string, field: string) {
@@ -71,7 +74,7 @@ function transportChoices(action: string, field: string) {
   }
   if (action === "save-transport-change" && field === "kind") return { label: "申请类型",
     values: ["改线", "改派", "调整分批", "调整交付时间", "变更货物", "取消或终止", "退回"] };
-  if (field === "category" && ["report-transport-incident", "save-transport-incident-draft"].includes(action)) {
+  if (field === "category" && ["report-transport-incident", "save-transport-incident-draft", "edit-transport-incident-draft"].includes(action)) {
     return { label: "异常类别", values: ["拒收", "短少", "破损", "延误", "损失待核", "退回", "其他"] };
   }
 }
@@ -1032,6 +1035,12 @@ export function ShipperStructuredFields({
         if (field.name === "materials" && ["submit-cooperation", "supplement-cooperation"].includes(action.id)) {
           return <CooperationMaterials key={field.name} draft={draft} context={context} disabled={disabled || busy} onUpdate={onUpdate} />;
         }
+        const change = action.id === "save-transport-change", returned = returning(action.id);
+        if (change && field.name === "requestedArrivalAt" && draft.kind !== "调整交付时间") return null;
+        if (change && ["cargoChanges", "lineNumbers"].includes(field.name) || returned && field.name === "returnLines"
+          || action.id === "save-transport-insurance" && ["planNumber", "segmentNumbers", "shareCoverage", "cargoLines"].includes(field.name)
+          || action.id === "submit-transport-claim" && ["policyNumber", "cargoLines"].includes(field.name))
+          return <AftercareFields key={field.name} context={fieldContext} update={onUpdate} />;
         const custom = renderField?.(fieldContext);
         if (custom !== undefined) {
           return (
@@ -1070,9 +1079,9 @@ export function ShipperStructuredFields({
             })}
           </fieldset>;
         }
-        if (confirm && field.name === "weightUnit") {
+        if ((confirm || returned) && field.name === "weightUnit") {
           return <div key={field.name}>
-            <Select label="本批计量重量单位（有实收或计量时必填）" placeholder="按原凭证选择"
+            <Select label={returned ? "收回计量重量单位" : "本批计量重量单位（有实收或计量时必填）"} required={returned} placeholder="按原凭证选择"
               value={draft.weightUnit ?? ""} disabled={disabled || busy} onValueChange={weightUnit => onUpdate({ weightUnit })}
               options={[{ value: "kg", label: "千克（kg）" }, { value: "tonne", label: "吨（t）" }]} />
             {draft.weightUnit && <Button type="button" size="sm" variant="ghost" disabled={disabled || busy}
@@ -1084,17 +1093,22 @@ export function ShipperStructuredFields({
           return <Select key={field.name} label={choices.label} placeholder="请选择" value={draft[field.name] ?? ""}
             disabled={disabled || busy} required={field.required || field.name === "pickupCredentialType"}
             options={choices.values.map(value => ({ value, label: value }))}
-            onValueChange={value => onUpdate({ [field.name]: value })} />;
+            onValueChange={value => {
+              if (!change || field.name !== "kind" || value === draft.kind) return onUpdate({ [field.name]: value });
+              if ((draft.cargoChanges || draft.requestedArrivalAt) && !window.confirm("更换申请类型会清除已填的拟交付时间或逐行变更内容，确定更换吗？")) return;
+              onUpdate({ kind: value, cargoChanges: "", requestedArrivalAt: "" });
+            }} />;
         }
 
         if (DATETIME_FIELD_NAMES.has(field.name)) {
+          const required = field.required || (change && field.name === "requestedArrivalAt");
           return (
             <DateTimeField
               key={field.name}
-              seconds={grant || confirm}
-              label={cleanFieldLabel(field.label[locale], field.required).replace(/（含时区，如[^）]+）/u, "")}
+              seconds={grant || confirm || returned || field.name === "deadlineAt" || field.name === "occurredAt" || action.id === "save-transport-insurance"}
+              label={cleanFieldLabel(field.label[locale], required).replace(/（含时区，如[^）]+）/u, "")}
               value={draft[field.name] ?? ""}
-              required={field.required}
+              required={required}
               disabled={disabled || busy}
               onChange={iso => onUpdate({ [field.name]: iso })}
             />
