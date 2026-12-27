@@ -4,7 +4,7 @@
  * call the host getter directly or reinterpret failure as a tenant-wide scope. */
 import { useAssistantWork } from "./AgentResultWorkspace";
 import { lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { corePageKey, corePageText, type CoreSessionContext } from '@rental-os/core-contracts';
 import { usePlatformApplication, type PlatformAdminApplicationOptions } from '../../application-context';
 import { useCoreSession } from '../../core/useCoreSession';
@@ -29,9 +29,10 @@ export function supportsTaskDelivery(source: PlatformAgentTaskSource) {
   return "readDeliveries" in source && typeof source.readDeliveries === "function";
 }
 
-export type MandateAttentionTarget = MandateLocator & { sourceKey: string; containerKey: string };
+export type MandateAttentionTarget = MandateLocator & Pick<SourceBinding, 'source' | 'containerKey' | 'grant'>;
 type MandateNavigation = {
   mandateTarget?: MandateAttentionTarget;
+  onClearMandateTarget?(): void;
   onOpenMandateUpdates?(target?: MandateAttentionTarget): void;
 };
 
@@ -85,7 +86,7 @@ export function AgentTaskCollection(props: MandateNavigation & {
       : english ? 'Some sources do not provide work items. Check their original tasks.' : '部分来源未接入待处理事项，请到原任务核对。'}</p>}
     {sources.length ? <Suspense fallback={<p className="agent-source-empty" role="status">{locale === 'en-US' ? 'Reading task entry…' : '正在读取任务入口…'}</p>}>
       <CollectionReaders key={owner} section={props.section} chosen={chosen} scopeKey={owner} view={view} sources={sources} directory={cores.data}
-        onOpenMandateUpdates={props.onOpenMandateUpdates} mandateTarget={props.mandateTarget}
+        onOpenMandateUpdates={props.onOpenMandateUpdates} mandateTarget={props.mandateTarget} onClearMandateTarget={props.onClearMandateTarget}
         current={readCurrent} canReadSource={canReadSource} subscribeDirectory={cores.subscribeDirectory} presentation={presentation} />
     </Suspense> : cores.data && !unknown && <Empty description={requested.length ? (english
       ? 'No original task source is available to this member in this scope' : '当前成员在此范围内没有可读取的原任务来源')
@@ -99,7 +100,7 @@ type SourceBinding = AgentTaskSourceBinding & { grant: string | undefined;
 const sourceKey = (source: PlatformAgentTaskSource) => corePageKey(source.coreId, source.id);
 
 function CollectionReaders({ view, section, chosen, scopeKey, sources, directory, current, canReadSource, subscribeDirectory, presentation,
-  onOpenMandateUpdates, mandateTarget }: MandateNavigation & {
+  onOpenMandateUpdates, mandateTarget, onClearMandateTarget }: MandateNavigation & {
   chosen: string;
   section?: 'deliveries' | 'mandates';
   view: AgentTaskCollectionView; scopeKey: string; sources: readonly PlatformAgentTaskSource[]; directory?: CoreSessionContext;
@@ -109,7 +110,7 @@ function CollectionReaders({ view, section, chosen, scopeKey, sources, directory
   const options = usePlatformApplication(), runtime = useAdminRuntime(), { locale } = useLocale();
   const {role} = useAssistantWork();
   const english = locale === 'en-US';
-  const viewLink = useAgentTaskCollectionViewLink(chosen);
+  const viewLink = useAgentTaskCollectionViewLink(chosen), navigate = useNavigate();
   const target = (view: 'tasks' | 'attention') => viewLink(view, role?.id);
   const [, retryScopes] = useState(0);
   const mounted = useRef(false), activeBindings = useRef<ReadonlySet<SourceBinding>>(new Set());
@@ -205,31 +206,45 @@ function CollectionReaders({ view, section, chosen, scopeKey, sources, directory
   const readers = changed ? bindings : previous.bindings;
   activeBindings.current = new Set(readers);
   const failures = sources.filter(source => failedScopes.current.has(sourceKey(source)));
+  const home = view === 'home';
+  // 同一委托读口可能同时挂在多个任务场景。只在对应成员、Core 和经营范围内合并，
+  // 精确定位必须命中原来源，不能把另一来源的首屏当作命中的委托。
+  const mandateReaders = home || section === 'mandates' ? readers.filter(binding => binding.source.mandates
+    && (!mandateTarget || binding.source.mandates.readMandate && mandateTarget.source === binding.source
+      && mandateTarget.grant === binding.grant && mandateTarget.containerKey === binding.containerKey)) : [];
+  const mandates = mandateReaders.map((binding, index) => {
+    const source = binding.source.mandates, session = runtime.getSession();
+    const tenantId = session.tenant?.tenantId, subjectId = session.user?.id;
+    if (!source || !tenantId || !subjectId || !session.sessionVerified || mandateReaders.some((other, before) => before < index
+      && other.source.mandates === source && other.source.coreId === binding.source.coreId && other.containerKey === binding.containerKey)) return null;
+    return <Suspense key={binding.generation} fallback={null}>
+      <Mandates role={role} source={source} identityKey={scopeKey} subjectId={subjectId} sessionSignal={runtime.currentSessionSignal()}
+        initial={mandateTarget} onClearTarget={mandateTarget && onClearMandateTarget}
+        onOpenUpdates={onOpenMandateUpdates && (item => onOpenMandateUpdates(item && {
+          ...item, source: binding.source, containerKey: binding.containerKey, grant: binding.grant,
+        }))}
+        onViewAll={home ? () => {
+          if (!binding.scopeCurrent()) return;
+          const link = viewLink('mandates', role?.id);
+          navigate(link.to, { state: link.state });
+        } : undefined}
+        tenantId={tenantId} coreId={binding.source.coreId} container={binding.container} current={binding.scopeCurrent} />
+    </Suspense>;
+  });
   return <>
     {failures.map(source => <Alert key={`${source.coreId}:${source.id}`} type="warning"
       title={`${directory?.cores.find(entry => entry.core.id === source.coreId)?.core.name ?? source.coreId} · ${corePageText(source.label, locale)}`}
       description={english ? 'The business scope for this source changed or could not be read.' : '此任务来源的业务范围已变化或暂无法读取。'}
       action={<Button onClick={() => { failedScopes.current.delete(sourceKey(source)); retryScopes(value => value + 1); }}>{english ? 'Retry' : '重试'}</Button>} />)}
+    {mandateTarget && !mandateReaders.length && <Alert type="warning"
+      title={english ? 'The original mandate is unavailable in this scope.' : '当前范围无法核对这份原委托。'}
+      action={onClearMandateTarget && <Button onClick={onClearMandateTarget}>{english ? 'All mandates' : '返回全部委托'}</Button>} />}
     {readers.length > 0 && (section === 'deliveries' ? <Deliveries paged scopeKey={scopeKey} readers={readers} presentation={presentation} />
       : view === 'attention' ? <Attention scopeKey={scopeKey} readers={readers} presentation={presentation} />
       : view === 'recent' ? <Recent scopeKey={scopeKey} readers={readers} presentation={presentation} />
-      : view === 'tasks' ? <>
-        {section !== 'mandates' && <Tasks scopeKey={scopeKey} readers={readers} presentation={presentation} />}
-        {section === 'mandates' && readers.map(binding => {
-          const source = binding.source.mandates, session = runtime.getSession();
-          const tenantId = session.tenant?.tenantId, subjectId = session.user?.id;
-          if (!source || !tenantId || !subjectId || !session.sessionVerified) return null;
-          const key = sourceKey(binding.source);
-          const initial = mandateTarget?.sourceKey === key && mandateTarget.containerKey === binding.containerKey ? mandateTarget : undefined;
-          return <Suspense key={binding.generation} fallback={null}>
-            <Mandates role={role} source={source} identityKey={scopeKey} subjectId={subjectId} sessionSignal={runtime.currentSessionSignal()}
-              initial={initial} onOpenUpdates={onOpenMandateUpdates && (target => onOpenMandateUpdates(target && {
-                ...target, sourceKey: key, containerKey: binding.containerKey,
-              }))}
-              tenantId={tenantId} coreId={binding.source.coreId} container={binding.container} current={binding.scopeCurrent} />
-          </Suspense>;
-        })}
-      </> : <>
+      : section === 'mandates' ? mandates
+      : view === 'tasks' ? <Tasks scopeKey={scopeKey} readers={readers} presentation={presentation} /> : <>
+    {mandates}
     <div className="home-progress">
     {readers.some(({ source }) => supportsAgentTaskAttention(source)) && <section aria-label={english ? 'Needs attention' : '等我决定'}>
       <div className="agent-section-heading"><h2>{english ? 'Needs attention' : '等我决定'}</h2>

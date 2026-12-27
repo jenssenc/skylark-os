@@ -50,12 +50,12 @@ function ConnectedInbox({ coreId, children, selected, readers }: InboxProps & {
   const member = () => {
     const { user, tenant, sessionVerified } = runtime.getSession();
     if (sessionVerified && tenant?.tenantId && user?.id && !user.isSaasAdmin && !user.mustChangePassword)
-      return JSON.stringify([tenant.tenantId, user.id, runtime.currentSessionEpoch()]);
+      return JSON.stringify([coreId, tenant.tenantId, user, runtime.currentSessionEpoch()]);
   };
   const owner = member();
   // Only carry a locator to the adjacent tab in this visit. The destination
   // reads the original again, including when its status has since changed.
-  const [focus, setFocus] = useState<{ owner: string; visit: number; from: string; target: MandateAttentionTarget }>();
+  const [focus, setFocus] = useState<{ owner: string; visit: number; from: string; destination?: string; target: MandateAttentionTarget }>();
   const generation = Symbol();
   useLayoutEffect(() => {
     visit.current = generation;
@@ -66,9 +66,14 @@ function ConnectedInbox({ coreId, children, selected, readers }: InboxProps & {
   const attention = canOpen(attentionView), mandates = canOpen(mandatesView);
   const activeKey = selected === attentionView && attention || selected === mandatesView && mandates ? selected : 'messages';
   const focused = active && activeKey === mandatesView && owner && focus?.owner === owner && focus.visit === lifetime.revision
+    && (!focus.destination || focus.destination === location.key)
     ? focus.target : undefined;
   useLayoutEffect(() => {
-    if (focus && !focused && (location.key !== focus.from || !active || owner !== focus.owner || lifetime.revision !== focus.visit))
+    // Once this tab has received the locator, Back to the very same message
+    // entry must also retire it. Forward is a new visit to the list.
+    if (!focus) return;
+    if (focused && !focus.destination) setFocus({ ...focus, destination: location.key });
+    else if (!focused && (focus.destination || location.key !== focus.from || !active || owner !== focus.owner || lifetime.revision !== focus.visit))
       setFocus(undefined);
   }, [focus, focused, location.key, active, owner, lifetime.revision]);
   const en = locale === 'en-US';
@@ -110,6 +115,7 @@ function ConnectedInbox({ coreId, children, selected, readers }: InboxProps & {
       ...(attention ? [{ key: attentionView, label: en ? 'Task follow-up' : '任务待处理',
         children: activeKey === attentionView && <AgentTaskCollection view="attention" chosen={coreId} inbox /> }] : []),
       ...(mandates ? [{ key: mandatesView, label: en ? 'Mandate updates' : '委托动态',
-        children: activeKey === mandatesView && <AgentTaskCollection view="tasks" chosen={coreId} section="mandates" mandateTarget={focused} /> }] : []),
+        children: activeKey === mandatesView && <AgentTaskCollection view="tasks" chosen={coreId} section="mandates" mandateTarget={focused}
+          onClearMandateTarget={() => setFocus(undefined)} /> }] : []),
     ]} />;
 }

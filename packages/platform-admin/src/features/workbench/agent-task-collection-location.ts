@@ -55,12 +55,12 @@ export function agentTaskCollectionLocationScope(view: string, location: Pick<Lo
   if (!subject || values.length !== 1) return;
   if (inbox && view === 'attention' && values[0] === 'agent-task-attention')
     return [...subject, view, location.pathname] as const;
-  if (location.pathname === '/agent' && ['tasks', 'attention', 'recent', 'deliveries'].includes(view) && values[0] === view)
+  if (location.pathname === '/agent' && ['tasks', 'attention', 'recent', 'deliveries', 'mandates'].includes(view) && values[0] === view)
     return [...subject, view] as const;
 }
 
 type TaskView = 'tasks' | 'attention' | 'recent';
-type AgentTaskCollectionTarget = TaskView | 'deliveries';
+type AgentTaskCollectionTarget = TaskView | 'deliveries' | 'mandates';
 type TaskViewState = { view: TaskView; chosen: string; collection?: Retained };
 type TaskViewJournal = { subject: string; timeOrigin: number; views: TaskViewState[] };
 export type AgentTaskCollectionViewLink = { to: string; state?: object };

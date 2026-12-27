@@ -49,7 +49,12 @@ export interface AgentMandateWakeupLogItem {
   summary: string;
 }
 
-export type MandateLocator = { mandateId: string; revision: number };
+export type MandateLocator = {
+  mandateId: string;
+  revision: number;
+  /** 仅在本次访问中使用。轮次和等待原因可以在控制修订不变时更新。 */
+  notice?: { reason: NonNullable<ReturnType<typeof mandateNotice>>; status: AiDelegationMandateStatus; until: number };
+};
 
 export interface AgentContinuousMandateItem {
   /** Current authorized name, independent of the stored title and target revision. */
@@ -174,17 +179,21 @@ export function mandateStatusBucket(status: AiDelegationMandateStatus): 'active_
   return 'ended';
 }
 
-/** 每份委托在消息页只提示一个最需处理的问题。失联优先于原轮次，缺少证据不推算用量。 */
-export function mandateNotice(item: AgentContinuousMandateItem) {
+/** 消息页和工作台每份委托只提示一个原因。停用后仍核对未决原键，
+ * 已中断的触发不算漏检，单轮有结果也不代表业务交付或持续目标结束。 */
+export function mandateNotice(item: AgentContinuousMandateItem & { controlBlocked?: boolean }) {
   const { coverage, waitState, lastRound, budgetUsage } = item;
-  if (item.pendingUnknownOperation || waitState === 'unknown_reconcile_required') return 'reconcile';
+  if (item.controlBlocked) return 'storage';
+  if (item.pendingUnknownOperation || waitState === 'unknown_reconcile_required' || lastRound?.roundStatus === 'unknown'
+    || item.recentWakeups.some(entry => entry.disposition === 'reconcile_required')) return 'reconcile';
   if (item.mandate.status !== 'active') return;
   if (waitState === 'waiting_human_approval' || lastRound?.roundStatus === 'waiting_human') return 'approval';
-  if (lastRound?.roundStatus === 'unknown' || lastRound?.roundStatus === 'failed') return 'reconcile';
-  if (coverage?.missed || coverage?.unverified || coverage?.partial || coverage?.historyTruncated
-    || lastRound?.roundStatus === 'partial' || lastRound?.review === 'sources_changed') return 'coverage';
-  if (waitState === 'waiting_budget' && coverage?.firstDeadline && budgetUsage.period
+  if (lastRound?.roundStatus === 'failed') return 'reconcile';
+  if (coverage?.missed) return 'missed';
+  if (waitState === 'waiting_budget' && coverage?.awaiting && coverage.firstDeadline && budgetUsage.observed && budgetUsage.period
     && Date.parse(coverage.firstDeadline) <= Date.parse(budgetUsage.period.end)) return 'budget';
   if (waitState === 'stopped') return 'stopped';
-  if (lastRound?.review === 'result') return 'result';
+  if (coverage?.unverified || coverage?.partial || coverage?.historyTruncated
+    || lastRound?.roundStatus === 'partial' || lastRound?.review === 'sources_changed') return 'coverage';
+  if (lastRound?.roundStatus === 'succeeded' && lastRound.review === 'result') return 'result';
 }
