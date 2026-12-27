@@ -1,5 +1,6 @@
 /** 当前CustomerWebsite原Runtime参加者；切身份/范围/页面即时失效，不创建客户会话或operator身份。 */
 import { ClientError, clientScopeKey, type ClientLifetime, type ClientPageRequest, type ClientScope, type ClientView } from "@rental-os/platform-client-contracts";
+import { AttachmentBrowserError } from "@rental-os/multimodal-core/client-attachments";
 import type { AttachmentBoundary, AttachmentBrowserApi, AttachmentBrowserTransfer,
   AttachmentLocator, AttachmentProof, AttachmentReceiptLocator, AttachmentReferenceStore, AttachmentTask } from "@rental-os/multimodal-core/client-attachments";
 import type { AttachmentClientBridge } from "./bridge";
@@ -66,6 +67,9 @@ export function createCustomerAttachmentBrowser(input: CustomerAttachmentConnect
     const reference = original ? { coreId: "multimodal", routeId, actionId: ATTACHMENT_CLIENT_ACTIONS.recover,
       operationKey: (original.sessionId ?? original.uploadKey)!, targetId: input.bridge.targetKey(original.target) } : undefined;
     const purpose = task === "recover" && original ? "original_receipt" : task === "upload" || task === "download" ? "action" : "page";
+    // 恢复只能使用原存储或本次手填的一种定位，页面附带的同名参数不得覆盖原键。
+    const { sessionId: _session, uploadKey: _key, ...business } = request.params;
+    let fileError: AttachmentBrowserError | undefined;
     const stopView = view.subscribe(() => { if (!current()) runtime.cancel(slot(task)); });
     try { return await runtime.withAccess(routeId, purpose, slot(task), async (active, base) => {
       if (clientScopeKey(active) !== owner || !current()) throw new ClientError("stale");
@@ -74,9 +78,19 @@ export function createCustomerAttachmentBrowser(input: CustomerAttachmentConnect
           const stopBase = base.onCancel(listener), stopView = view.subscribe(() => { if (!current()) listener(); });
           if (!current()) listener(); return () => { stopBase(); stopView(); };
         } };
-      life.assertCurrent(); const value = await work(life); life.assertCurrent(); return value;
-    }, ATTACHMENT_CLIENT_ACTIONS[task], { request: original ? { ...request, params: { ...request.params,
+      life.assertCurrent();
+      try { const value = await work(life); life.assertCurrent(); return value; }
+      catch (error) {
+        if (error instanceof AttachmentBrowserError) fileError = error;
+        throw error;
+      }
+    }, ATTACHMENT_CLIENT_ACTIONS[task], { request: original ? { ...request, params: { ...business,
       ...(original.sessionId ? { sessionId: original.sessionId } : { uploadKey: original.uploadKey! }) } } : request, ...(reference ? { reference } : {}) }); }
+    catch (error) {
+      // 公共 Runtime 会归一化非 ClientError。仅在本页仍有效时显示原文件端口的可处理提示。
+      if (fileError && current() && error instanceof ClientError && error.code === "unavailable") throw fileError;
+      throw error;
+    }
     finally { stopView(); }
   } };
   const browser = input.bridge.createBrowser({ locator: input.locator, boundary, api, transfer: input.transfer, originals });

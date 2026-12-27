@@ -37,7 +37,7 @@ export function createCustomerAttachmentAccess(source: CustomerAttachmentService
     const api = source.api(request.scope, locator);
     if (action === ATTACHMENT_CLIENT_ACTIONS.recover && request.purpose === "original_receipt") {
       const ref = request.reference, sessionId = page.params.sessionId, uploadKey = page.params.uploadKey;
-      if (!ref || ref.coreId !== "multimodal" || ref.routeId !== request.routeId || ref.actionId !== action
+      if (!!sessionId === !!uploadKey || !ref || ref.coreId !== "multimodal" || ref.routeId !== request.routeId || ref.actionId !== action
         || ref.targetId !== source.bridge.targetKey(locator.target) || ref.operationKey !== (sessionId || uploadKey)) throw new ClientError("denied");
       if (sessionId && api.readUpload) await api.readUpload({ target: locator.target, sessionId }, life);
       else if (!sessionId && uploadKey && api.readUploadKey) await api.readUploadKey({ target: locator.target, idempotencyKey: uploadKey }, life);

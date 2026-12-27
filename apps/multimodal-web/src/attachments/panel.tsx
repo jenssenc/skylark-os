@@ -36,11 +36,12 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
   const callback = useRef(onActivityChange), disabledRef = useRef(disabled); callback.current = onActivityChange; disabledRef.current = disabled;
   const [file, setFile] = useState<File>(), [fileId, setFileId] = useState(selectedFile?.fileId ?? ""), [sessionId, setSessionId] = useState("");
   const [proof, setProof] = useState<AttachmentProof | undefined>(selectedFile), [original, setOriginal] = useState<AttachmentOriginalReference>();
+  const [resolved, setResolved] = useState<{ key: string; status: "completed" | "failed" }>();
+  const confirmed = original && resolved?.key === original.uploadKey ? resolved.status : undefined;
   const [ready, setReady] = useState(Boolean(readOnly)), [busy, setBusy] = useState(false), [adopted, setAdopted] = useState(false);
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
   const [page, setPage] = useState<Awaited<ReturnType<AttachmentBrowser["list"]>>>(), [offset, setOffset] = useState(0), [loading, setLoading] = useState(false);
-  const unsavedSession = Boolean(sessionId && sessionId !== original?.sessionId);
-  const dirty = Boolean(file || original || !readOnly && (fileId && fileId !== proof?.fileId || unsavedSession || onSelect && proof && !adopted));
+  const dirty = Boolean(file || original || !readOnly && (fileId && fileId !== proof?.fileId || sessionId || onSelect && proof && !adopted));
   const dirtyRef = useRef(dirty); dirtyRef.current = dirty;
   const t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   useEffect(() => { callback.current({ dirty, busy }); }, [dirty, busy]);
@@ -55,15 +56,30 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
     catch (failure) {
       if (!live()) return;
       if (failure instanceof ClientError && ["denied", "anonymous", "stale"].includes(failure.code)) {
-        setPage(undefined); setProof(undefined); setReady(false);
+        setPage(undefined); setProof(undefined); setReady(false); setResolved(undefined);
       }
       setError(failure instanceof AttachmentBrowserError ? failure.message : failure instanceof ClientError ? clientErrorText(failure.code, locale)
         : t("文件办理未完成，输入已保留。请重读原结果或核对当前权限。", "The file action did not finish. Your input is retained; read the original result or check access."));
     }
     finally { if (live()) { locked.current = false; setBusy(false); callback.current({ dirty: dirtyRef.current, busy: false }); } }
   };
-  const pending = async (live: Live) => { const value = await browser.pending(); if (live()) { setOriginal(value); if (value?.sessionId) setSessionId(value.sessionId); setReady(true); } };
+  const pending = async (live: Live) => { const value = await browser.pending(); if (live()) { setOriginal(value); setReady(true); } };
+  const clearSelection = () => { setProof(undefined); setFileId(""); setAdopted(false); setNotice(""); setError(""); };
   const show = (value: AttachmentProof, live: Live) => { if (live()) { setProof(value); setFileId(value.fileId); setAdopted(false); } };
+  const uploadState = (status: string) => status === "completed" ? t("原文件已归档。", "The original file is archived.")
+    : status === "failed" ? t("原上传已确认失败。", "The original upload has failed.")
+    : t("原上传仍待核，请按原编号查询。", "The original upload is still unresolved. Check the same upload again.");
+  // 手填查询只用于查阅。只有原上传返回的确定结果才能结束相应定位，释放时 Core 还会再次复核。
+  const observeOriginal = (value: Awaited<ReturnType<AttachmentBrowser["recover"]>>, live: Live) => {
+    if (!live()) return;
+    setOriginal(value.reference);
+    setResolved(value.status === "completed" || value.status === "failed" ? { key: value.reference.uploadKey, status: value.status } : undefined);
+    if (value.status === "completed" && value.proof) {
+      show(value.proof, live);
+      setFile(undefined);
+      if (input.current) input.current.value = "";
+    }
+  };
   const list = async (live: Live) => {
     if (!browser.capabilities.list) return; setLoading(true); setPage(undefined);
     try { const value = await browser.list(offset, 10); if (live()) setPage(value); }
@@ -77,7 +93,7 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
     });
   }, [browser, offset, disabled, selectedFile, readOnly]);
   const inspect = (id: string) => run(async live => {
-    setProof(undefined); setAdopted(false); setFileId(id);
+    clearSelection(); setSessionId(""); setFileId(id);
     show(await browser.inspect(id), live);
   });
   const download = (value: AttachmentProof) => run(async live => {
@@ -109,7 +125,7 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
     </>}
     {!readOnly && <>
       <label htmlFor={`${prefix}-file`}>{t("已有原文件标识", "Existing original file ID")}<input id={`${prefix}-file`} value={fileId} maxLength={191} disabled={blocked}
-        onChange={event => { setFileId(event.target.value); setProof(undefined); setAdopted(false); }} /></label>
+        onChange={event => { clearSelection(); setSessionId(""); setFileId(event.target.value); }} /></label>
       <div className="zc-controls"><button type="button" disabled={blocked || !fileId || !browser.capabilities.inspect} onClick={() => { void inspect(fileId); }}>{t("核对原文件", "Inspect original")}</button>
       </div>
     </>}
@@ -123,7 +139,7 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
       <label htmlFor={`${prefix}-upload`}>{t("选择材料文件", "Choose a material file")}<input ref={input} id={`${prefix}-upload`} type="file"
         accept={browser.target.scene === "support_case" ? "image/jpeg,image/png,image/webp,application/pdf" : "application/pdf"}
         disabled={blocked || !ready || !!original || !browser.capabilities.upload}
-        onChange={event => { setFile(event.target.files?.[0]); setNotice(""); setProof(undefined); setFileId(""); setAdopted(false); }} /></label>
+        onChange={event => { clearSelection(); setSessionId(""); setFile(event.target.files?.[0]); }} /></label>
       <p>{browser.target.scene === "support_case"
         ? t("支持 JPEG、PNG、WebP 或 PDF，最大 20 MiB。上传后核对文件，再选入本次回复。", "JPEG, PNG, WebP, or PDF up to 20 MiB. After upload, inspect and select the file.")
         : t("支持 PDF，最大 20 MiB。上传后核对文件，再选入当前材料。", "PDF files up to 20 MiB. After upload, inspect the file and select it for this material.")}</p>
@@ -134,24 +150,31 @@ function Files({ browser, downloadOriginal, title, locale = "zh-CN", disabled, r
         if (!allowed.includes(file.type)) throw new AttachmentBrowserError("invalid", browser.target.scene === "support_case"
           ? t("请选择 JPEG、PNG、WebP 或 PDF 证据文件。", "Choose a JPEG, PNG, WebP, or PDF file.")
           : t("请选择 PDF 材料文件。", "Choose a PDF material file."));
-        setReady(false);
-        try { const result = await browser.upload(file); if (result.proof) show(result.proof, live); }
+        clearSelection(); setSessionId(""); setReady(false); setResolved(undefined);
+        try { observeOriginal(await browser.upload(file), live); }
         finally { if (live()) await pending(live); }
       }); }}>{t("上传并归档", "Upload and archive")}</button>
       {!browser.capabilities.upload && <p role="status">{t("当前上传服务或原定位存储不可用。", "Upload or original reference storage is unavailable.")}</p>}
     </>}
     {!readOnly && <>
       {!ready && <button type="button" disabled={blocked} onClick={() => { void run(pending); }}>{t("读取原上传定位", "Read original upload reference")}</button>}
-      {original && <div><p>{t("有原上传待核，请先读取原结果后继续。", "An original upload needs checking. Read its result before continuing.")}</p>
-        <button type="button" disabled={blocked} onClick={() => { void run(async live => { const value = await browser.recover(original);
-          if (live()) { setOriginal(value.reference); if (value.reference.sessionId) setSessionId(value.reference.sessionId); if (value.proof) show(value.proof, live);
-            setNotice(value.status === "completed" ? t("原文件已归档。", "The original file is archived.") : value.status === "failed" ? t("原上传已确认失败。", "The original upload has failed.") : t("原上传仍待核。", "The original upload is still unresolved.")); }
+      {original && <div><p role="status">{uploadState(confirmed ?? "unknown")}</p>
+        <button type="button" disabled={blocked} onClick={() => { void run(async live => {
+          clearSelection(); setSessionId(""); setResolved(undefined);
+          observeOriginal(await browser.recover(original), live);
         }); }}>{t("读取原上传", "Read original upload")}</button>
-        <button type="button" disabled={blocked} onClick={() => { void run(async live => { await browser.releaseOriginal(original); if (live()) { setOriginal(undefined); setSessionId(""); } }); }}>{t("结束已确认上传的跟进", "Finish tracking a confirmed upload")}</button>
+        {confirmed && <button type="button" disabled={blocked} onClick={() => { void run(async live => {
+          await browser.releaseOriginal(original);
+          if (live()) { setOriginal(undefined); setResolved(undefined); setReady(true); }
+        }); }}>{t("结束已确认上传的跟进", "Finish tracking a confirmed upload")}</button>}
       </div>}
-      <label htmlFor={`${prefix}-session`}>{t("原上传编号", "Original upload ID")}<input id={`${prefix}-session`} value={sessionId} maxLength={191} disabled={blocked} onChange={event => setSessionId(event.target.value)} /></label>
-      <button type="button" disabled={blocked || !sessionId || !browser.capabilities.recover} onClick={() => { void run(async live => { const value = await browser.readSession(sessionId);
-        if (value.proof) show(value.proof, live); if (live()) setNotice(value.status === "completed" ? t("原文件已归档。", "The original file is archived.") : value.status === "failed" ? t("原上传已确认失败。", "The original upload has failed.") : t("原上传仍待核。", "The original upload is still unresolved."));
+      <label htmlFor={`${prefix}-session`}>{t("另查原上传编号", "Look up another upload ID")}<input id={`${prefix}-session`} value={sessionId} maxLength={191} disabled={blocked}
+        onChange={event => { clearSelection(); setSessionId(event.target.value); }} /></label>
+      <button type="button" disabled={blocked || !sessionId || !browser.capabilities.recover} onClick={() => { void run(async live => {
+        clearSelection();
+        const value = await browser.readSession(sessionId);
+        if (value.proof) show(value.proof, live);
+        if (live()) setNotice(uploadState(value.status));
       }); }}>{t("核对原上传编号", "Inspect original upload")}</button>
     </>}
   </section>;

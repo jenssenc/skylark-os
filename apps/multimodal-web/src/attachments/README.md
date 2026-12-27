@@ -35,7 +35,9 @@
 
 `createCustomerAttachmentOriginals` 按正式 `clientOperationOwnerKey` 保留原安全定位，键格式沿用 `multimodal:attachment-original:<owner>:<target>`。只存 target/uploadKey/sessionId/fileId，写后回读，不存正文、URL 或凭据。创建前先保留原 key；响应丢失只观察同一个 key/session，HTTP 无记录的 null 映射为 browser 合同的 undefined/unknown。过期、失应答和取消不证明失败，不能换号创建；只有原服务确认 completed/failed 后才能结束跟进并释放定位。
 
-`onActivityChange` 并入原父编辑器 dirty/busy。同页办理后的重新读取隐藏并停用旧依据，同时保留编辑组件和输入；拒绝、unknown、准备失败不清草稿，仅当前动作 recorded 后清理。文件忙碌时阻止父提交、同页其他动作、切范围和离开；空闲但有未保存输入时沿原确认。选入回调使用原 ClientLifetime，最终仍由原用户确认及服务端提交，不建立嵌套 form。
+手填上传编号只查该次结果，切换编号立即撤下之前的待选原件。手填查询不会改写原上传定位。原上传确认归档后清空本地文件选择，保留核验后的原件供选入。结果待核时只保留查询入口，确定完成或失败后才能请求结束跟进。
+
+`onActivityChange` 并入原父编辑器 dirty/busy。文件忙碌时阻止父提交、同页其他动作、切范围和离开。空闲但有未保存输入时沿原确认。选入回调使用原 ClientLifetime，最终仍由原用户确认及服务端提交。原业务拒绝后只在同一版本保留输入，业务提交结果未知时沿原号回查。
 
 ## 验证入口与边界
 
