@@ -128,9 +128,12 @@ function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
   if (transfer && (record!.value.enterpriseId === enterpriseId || transfer.receiverEnterpriseId === enterpriseId && transfer.receiver.basis.kind === "direct_contract"))
     actions.push({ id: "project", kind: "navigate", label: "本方项目计划", permissions: permit("plans:read"), disabled: editor.busy || operation.busy,
       to: destination("transport-project-plans", { enterpriseId, projectId: transfer.receiver.projectId }) });
-  if (record?.kind === "handover" && record.value.state === "confirmed" && record.value.receiverEnterpriseId === enterpriseId && record.value.destinationPositionIds.length) {
-    const orderId = record.value.projectTransfer?.receiver.orderId ?? (record.value.reverseTransfer?.source.projectId ? record.value.reverseTransfer.receiver.orderId : undefined);
-    if (allowed && orderId) actions.push({ ...projectQualityAction(enterpriseId, orderId), disabled: disabled || editor.busy });
+  if (allowed && (record?.kind === "handover" || record?.kind === "pickup_handover") && record.value.state === "confirmed"
+    && record.value.receiverEnterpriseId === enterpriseId && record.value.destinationPositionIds.length) {
+    const orderId = record.kind === "pickup_handover"
+      ? (isReverseHandoverExecution(record.value.receiverExecution) ? undefined : record.value.orderId)
+      : record.value.projectTransfer?.receiver.orderId ?? (record.value.reverseTransfer?.source.projectId ? record.value.reverseTransfer.receiver.orderId : undefined);
+    if (orderId) actions.push({ ...projectQualityAction(enterpriseId, orderId), disabled: disabled || editor.busy || editor.dirty || attachments.dirty || attachments.busy });
   }
   if (allowed && !disabled && record?.kind === "quality" && record.value.state === "recorded" && record.value.evaluation?.outcome !== "passed" && record.value.holdId && record.value.operatorEnterpriseId === enterpriseId) actions.push({ id: "recheck", kind: "navigate", label: "安排复检", permissions: permit("handovers:inspect"), to: destination("handovers-prepare", { enterpriseId, kind: "quality", sourceId: id }) });
   // 字段与写命令单独锁定，收据、原号核对和返回始终在锁定范围外。回车不能跳过页头确认。

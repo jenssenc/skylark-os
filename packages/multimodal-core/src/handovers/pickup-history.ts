@@ -12,7 +12,9 @@ async function readConfirmedPickupIn(context: PickupHistoryContext, movement: Re
   const repository = context.store.handovers;
   if (!repository || movement.source.kind !== "handover" || movement.movementType !== "handover" || movement.reversedMovementId)
     planConflict("节点交接缺少原双签仓储或准确移动来源");
-  const saved = await repository.version("pickup_handover", movement.source.id, movement.source.revision), value = PickupHandoverSchema.parse(saved),
+  const saved = await repository.version("pickup_handover", movement.source.id, movement.source.revision);
+  if (!saved) planConflict("节点交接缺少原实收版本");
+  const value = PickupHandoverSchema.parse(saved),
     previous = await repository.version("pickup_handover", value.id, value.revision - 1), original = await repository.operation(movement.operationId),
     submitted = value.submissionOperationId ? await repository.operation(value.submissionOperationId) : null;
   if (value.id !== movement.source.id || value.revision !== movement.source.revision || value.tenantId !== movement.tenantId

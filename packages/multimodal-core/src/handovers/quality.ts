@@ -10,7 +10,7 @@ import { HandoverAction, QualitySchema, SaveQuality, type Quality } from "./cont
 import { handoverDenied, type HandoversWorkflow } from "./context";
 import { INSPECTION_MATERIAL_DOCUMENT_BINDING, InspectionMaterialDocumentBasis, InspectionMaterialDocumentTarget, inspectionMaterialDocumentBusinessId } from "../resource-safety/material-document-contracts";
 import type { HandoverCargoTransactions } from "./ledger";
-import { projectInspectionSourceIn } from "./project-quality/source";
+import { isReceivedHold, projectInspectionSourceIn } from "./project-quality/source";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { InspectionMaterialDraft } from "../resource-safety/material-contracts";
 import { CargoInspectionMaterialPreparation } from "./material-preparation-contracts";
@@ -120,7 +120,9 @@ export class HandoverQuality {
   }
   private async saveDraftIn(context: HandoversContext, enterpriseId: string, command: ReturnType<typeof SaveQuality.parse>, material?: ReturnType<typeof InspectionMaterialDraft.parse>) {
       const { workflow } = this;
-      const { order, position } = await this.source(context, enterpriseId, command.orderId, command.positionId); expectPlanRevision(position, command.expectedPositionRevision);
+      const source = await this.source(context, enterpriseId, command.orderId, command.positionId);
+      const { order, position } = source;
+      expectPlanRevision(position, command.expectedPositionRevision);
       const previous = command.id ? await workflow.get(context, "quality", command.id) : undefined; expectPlanRevision(previous, command.expectedRevision);
       if (previous && (previous.state !== "draft" || previous.operatorEnterpriseId !== enterpriseId || previous.positionId !== position.id || previous.orderId !== order.id)) planConflict("只能编辑本企业同份货物的检验草稿");
       positive(command.quantity, position.unit);
@@ -131,15 +133,18 @@ export class HandoverQuality {
           || !predecessor.holdId || compare(decimal(predecessor.quantity), decimal(command.quantity)) !== 0 || Date.parse(command.performedAt) <= Date.parse(predecessor.performedAt)) planConflict("复检须沿未通过的原检验同份隔离量，并保留后续真实采样时间");
         if (sourceHoldId && sourceHoldId !== predecessor.holdId) planConflict("复检不能更换原隔离");
         sourceHoldId = predecessor.holdId; isolationSourceId = predecessor.isolationSourceId; rootQualityId = predecessor.rootQualityId;
+      } else if (sourceHoldId && source.project) {
+        const hold = source.facts.holds.find(row => row.id === sourceHoldId);
+        if (!hold?.sourceId || !isReceivedHold(source, hold) || compare(decimal(hold.quantity), decimal(command.quantity)) !== 0)
+          planConflict("项目检验只能接续本次实收位置的整笔原交接隔离");
+        isolationSourceId = hold.sourceId;
       } else if (sourceHoldId) {
-        const hold = order.projectScope ? await context.store.transportPlans.projects.get("hold", sourceHoldId) : await context.store.transportPlans.get("hold", sourceHoldId);
-        if (!hold || hold.tenantId !== context.access.tenantId || hold.positionId !== position.id || !hold.sourceId || (order.projectScope
-          ? !("projectId" in hold) || hold.projectId !== order.projectScope.projectId || hold.contractId !== order.id || hold.responsibleEnterpriseId !== enterpriseId
-          : !("orderId" in hold) || hold.orderId !== order.id)) planConflict("只能接续本合同实际保管位置的原交接隔离");
-        const handover = await workflow.get(context, "handover", hold!.sourceId!);
+        const hold = await context.store.transportPlans.get("hold", sourceHoldId);
+        if (!hold || hold.tenantId !== context.access.tenantId || hold.positionId !== position.id || !hold.sourceId || hold.orderId !== order.id)
+          planConflict("只能接续本合同实际保管位置的原交接隔离");
+        const handover = await workflow.get(context, "handover", hold.sourceId);
         if (!["confirmed", "correction_requested"].includes(handover.state) || handover.receiverEnterpriseId !== enterpriseId || !handover.destinationPositionIds.includes(position.id) || !handover.holdIds.includes(sourceHoldId)) handoverDenied("货物隔离不是本接收方的原交接结果");
-        if (order.projectScope && (handover.reverseTransfer?.receiver.orderId ?? handover.projectTransfer?.receiver.orderId) !== order.id) handoverDenied("项目隔离不属于本接收合同");
-        isolationSourceId = hold!.sourceId!;
+        isolationSourceId = hold.sourceId;
       }
       const value = QualitySchema.parse({ ...stamp, enterpriseId: order.enterpriseId, operatorEnterpriseId: enterpriseId, orderId: order.id, state: "draft",
         positionId: position.id, positionRevision: position.revision, quantity: command.quantity, mode: command.mode, standard: command.standard, observations: command.observations,

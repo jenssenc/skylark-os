@@ -8,17 +8,20 @@ import { planConflict, positive, positionAvailability } from "../../transport-pl
 import type { Quality } from "../contracts";
 import type { HandoversContext } from "../ports";
 import type { HandoversWorkflow } from "../context";
-import { projectInspectionSourceIn } from "./source";
+import { isReceivedHold, projectInspectionSourceIn } from "./source";
 
 export async function inspectProjectCargoIn(workflow: HandoversWorkflow, context: HandoversContext, order: Order, quality: Quality, passed: boolean) {
   if (!order.projectScope) planConflict("项目检验缺少原合同项目关联");
   await context.store.orders.lockProject(order.projectScope.projectId);
   const repository = context.store.transportPlans.projects; await repository.lockPositions([quality.positionId]);
-  const { project, facts, position } = await projectInspectionSourceIn(workflow, context, quality.operatorEnterpriseId, order, quality.positionId);
+  const inspection = await projectInspectionSourceIn(workflow, context, quality.operatorEnterpriseId, order, quality.positionId);
+  const { project, facts, position } = inspection;
   expectPlanRevision(position, quality.positionRevision);
   const source = quality.sourceHoldId ? facts.holds.find(value => value.id === quality.sourceHoldId) : undefined, changes: ProjectPlanRecord[] = [],
     original = workflow.projects().workflow;
   if (source) {
+    if (quality.isolationSourceId !== quality.rootQualityId && !isReceivedHold(inspection, source))
+      planConflict("原交接隔离与当前实收来源不符，不能登记检验");
     if (source.projectId !== project.id || source.positionId !== position.id || source.contractId !== order.id || source.responsibleEnterpriseId !== quality.operatorEnterpriseId
       || source.lineId !== position.lineId || source.unit !== position.unit || source.sourceId !== quality.isolationSourceId || source.state !== "frozen"
       || compare(decimal(source.quantity), decimal(quality.quantity)) !== 0) planConflict("项目复检须沿本企业同合同、同位置的准确原隔离量");
