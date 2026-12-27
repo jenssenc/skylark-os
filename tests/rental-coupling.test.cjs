@@ -1,5 +1,5 @@
 'use strict';
-/** 与当前提交的首个父版本逐项比对，PR 合并提交的首父即目标分支。
+/** 检查测试的宿主导入和 Rental 源码的静态耦合。后者与首父比对，PR 合并提交的首父即目标分支。
  * 仅分析受控源码可见的静态访问，不从旧包中删除兼容出口，也不以源码代替实库外键检查。 */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,6 +20,62 @@ const legacy = '@rental-os/rental-legacy-ai-admin';
 const exportsMap = require('../packages/rental-legacy-ai-admin/package.json').exports;
 const sections = ['src', 'admin', 'clients'].map(name => 'packages/rental-core/' + name);
 const code = /\.[cm]?[jt]sx?$/;
+
+// 仅解析装载语句，避免把 Git 原件、路径断言和文档字符串误报为运行依赖。
+function forbiddenImports(file, source, forbidden) {
+  const found = [];
+  function visit(node) {
+    let specifier;
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
+    if (ts.isExternalModuleReference(node)) specifier = node.expression;
+    if (ts.isCallExpression(node)) {
+      const call = node.expression;
+      if (call.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(call) && call.text === 'require')
+          || (ts.isPropertyAccessExpression(call) && ts.isIdentifier(call.expression)
+            && call.expression.text === 'require' && call.name.text === 'resolve')) specifier = node.arguments[0];
+    }
+    if (specifier && ts.isStringLiteralLike(specifier)) {
+      const name = specifier.text.replaceAll('\\', '/');
+      const target = name.startsWith('.') ? path.posix.join(path.posix.dirname(file), name) : path.posix.normalize(name);
+      if (forbidden.test(target)) found.push(name);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(ts.createSourceFile(file, source, ts.ScriptTarget.Latest));
+  return found;
+}
+
+function checkImports(paths, forbidden) {
+  const files = git('ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...paths).split('\0').filter(file => code.test(file));
+  assert.ok(files.length);
+  const violations = [];
+  for (const file of files) {
+    const absolute = path.join(root, file);
+    if (!fs.existsSync(absolute)) continue;
+    for (const specifier of forbiddenImports(file, fs.readFileSync(absolute, 'utf8'), forbidden)) violations.push({ file, specifier });
+  }
+  console.log({ sources: files.length, forbiddenImports: violations.length });
+  assert.deepEqual(violations, []);
+}
+
+test('当前测试和夹具不从退役 API 或后台直接导入', () => {
+  const retired = /^apps\/(?:api|admin)(?:\/|$)/;
+  assert.deepEqual(forbiddenImports('tests/helpers/check.cjs',
+    "require('../../apps/api/a'); import('../../apps/admin/b'); require.resolve('../../apps/api/c'); " +
+    "export * from '../../apps/admin/d'; read('apps/api/a'); require('../../apps/rental-api/e');", retired),
+    ['../../apps/api/a', '../../apps/admin/b', '../../apps/api/c', '../../apps/admin/d']);
+  checkImports(['tests'], retired);
+});
+
+test('公共底座不能反向导入业务 Core，组合依赖留在宿主', () => {
+  const core = /^(?:@rental-os|packages)\/[^/]+-core(?:\/|$)/;
+  assert.deepEqual(forbiddenImports('packages/core-host/src/check.ts',
+    "import type { Order } from '@rental-os/rental-core/contracts'; require('../../crm-core/src'); " +
+    "import '@rental-os/platform-core-host'; const file = 'packages/rental-core/src';", core),
+    ['@rental-os/rental-core/contracts', '../../crm-core/src']);
+  checkImports(['packages/core-contracts/src', 'packages/core-host/src', 'packages/platform-*/src/**',
+    'packages/ai-native-*/src/**', 'apps/platform-api/src'], core);
+});
 
 function scan(file, source, checkExports = true) {
   const entries = new Map();
