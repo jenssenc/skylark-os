@@ -6,7 +6,8 @@ import { bindAiTaskMetadataWindow, isAiTaskMetadataPage } from "@rental-os/platf
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
 import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, CrmIdSchema, CrmCustomerTaskCurrentSchema, CrmRenewalTaskRecordSchema, CrmRenewalApprovalReviewSchema, CrmRenewalBasisSchema,
-  CRM_RENEWAL_SCENE, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_ARTIFACTS, renewalScheduleTime, renewalPlanDestination, matchesRenewalVerification,
+  CRM_RENEWAL_SCENE, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_ARTIFACTS, renewalScheduleTime, renewalCreationFields,
+  renewalPlanDestination, matchesRenewalVerification,
   CrmRenewalPlanSchema, CrmRenewalVerificationSchema, CrmRenewalApprovalSnapshotSchema,
   CrmRenewalStopReceiptSchema, CrmRenewalControlReceiptSchema, CrmRenewalParticipantResultSchema, canPrepareCrmRenewalTakeover,
   CrmRenewalApprovalSnapshotQuerySchema, CrmRenewalDecisionReceiptSchema, CrmRenewalDecisionSchema,
@@ -544,20 +545,63 @@ function SharedSummary({ taskId, current }: { taskId: string; current(): boolean
   </CorePage>;
 }
 
-/** 创建回执只证明当时建立的待办。每次回到原任务都按现行 CRM 权限读取当前版本。 */
-function FollowupStatus({ task }: { task: ReturnType<typeof CrmCustomerTaskCurrentSchema.parse>["current"] }) {
+type CurrentFollowup = ReturnType<typeof CrmCustomerTaskCurrentSchema.parse>;
+
+/** 首版按需从原历史读取，随后复核当前主档和待办。失权时连同旧正文一起撤下。 */
+function FollowupStatus({ read, current, taskId, checkedAt, receipt }: {
+  read(signal: AbortSignal): Promise<CurrentFollowup>; current(): boolean; taskId: string; checkedAt: string;
+  receipt: Extract<CrmRenewalTaskRecord["business"], { state: "recorded" }>["receipt"];
+}) {
   const { locale } = useLocale(), en = locale === "en-US";
+  const { request, queryKey } = useCoreRequest(), userId = useAdminSession().user?.id;
   const zone = useCrmTaskSchedule().data?.timeZone ?? "UTC";
+  const [compare, setCompare] = useState<{ customerId: string; revision: number }>();
+  const followup = useQuery({ queryKey: [...queryKey, "renewal-current", taskId, receipt.operationId, checkedAt, compare],
+    retry: false, gcTime: 0, refetchOnWindowFocus: false, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      if (!userId || !current()) throw Error("AI_SCOPE_CHANGED");
+      if (!compare) return { latest: await read(signal), created: undefined };
+      const path = "/customers/" + encodeURIComponent(compare.customerId) + "/tasks/records/"
+        + encodeURIComponent(receipt.taskId) + "/history";
+      const history = await request(path, { method: "post", signal, data: { before: 2, limit: 1 } });
+      const latest = await read(signal);
+      if (latest.current.customerId !== compare.customerId || latest.current.revision < compare.revision)
+        throw Error("AI_REVISION_CONFLICT");
+      return { latest, created: renewalCreationFields(history, latest.receipt, userId) };
+    } });
+  if (!current()) return null;
+  if (followup.isFetching || followup.isPending) return <span role="status">{en ? "Checking the follow-up…" : "正在核对待办…"}</span>;
+  if (followup.isError) return <Alert type="warning" title={en ? "Check follow-up access and versions." : "暂时无法核对待办，请确认读取权限和版本。"}
+    action={<ActionButton label={compare ? (en ? "Return to current version" : "回到当前版本") : (en ? "Check again" : "重新核对")}
+      onAction={async () => { if (compare) setCompare(undefined); else await followup.refetch({ throwOnError: true }); }} />} />;
+  const { latest, created } = followup.data;
+  const task = latest.current;
+  const time = (iso: string) => renewalScheduleTime(iso, locale, zone);
   const states = { pending: en ? "Pending" : "待跟进", completed: en ? "Completed" : "已完成", cancelled: en ? "Cancelled" : "已取消" };
-  return <RecordFacts items={[
+  return <div className="crm-uxd-stack"><RecordFacts items={[
     { key: "state", label: en ? "Current follow-up" : "待办现状", value: states[task.state] + " · v" + task.revision },
-    { key: "updated", label: en ? "Updated" : "待办更新于", value: renewalScheduleTime(task.updatedAt, locale, zone) },
-    { key: "title", label: en ? "Follow-up" : "跟进内容", value: task.title, wide: true },
-    ...(task.state === "pending" ? [
-      { key: "due", label: en ? "Due" : "当前截止时间", value: renewalScheduleTime(task.dueAt, locale, zone) },
-      { key: "remind", label: en ? "Reminder" : "当前提醒时间", value: renewalScheduleTime(task.remindAt ?? task.dueAt, locale, zone) },
+    { key: "updated", label: task.revision === 1 ? (en ? "Created" : "待办创建于") : (en ? "Updated" : "待办更新于"), value: time(task.updatedAt) },
+    ...(task.customerId !== receipt.customerId ? [
+      { key: "originalCustomer", label: en ? "Customer at creation" : "创建时客户编号", value: receipt.customerId },
+      { key: "currentCustomer", label: en ? "Current customer" : "当前客户编号", value: task.customerId },
     ] : []),
-  ]} />;
+    { key: "title", label: en ? "Follow-up" : "跟进内容", value: task.title, wide: true },
+    ...(task.state === "pending" || created ? [
+      { key: "due", label: en ? "Due date on record" : "本版截止时间", value: time(task.dueAt) },
+      { key: "remind", label: en ? "Reminder on record" : "本版提醒时间", value: time(task.remindAt ?? task.dueAt) },
+    ] : []),
+  ]} />
+    {task.revision > 1 && <div className="crm-uxd-row-actions">
+      <Button onClick={() => setCompare(created ? undefined : { customerId: task.customerId, revision: task.revision })}>{created ? (en ? "Hide original" : "收起创建记录")
+        : (en ? "Compare with original" : "对照创建时的安排")}</Button>
+    </div>}
+    {created && <RecordFacts items={[
+      { key: "created", label: en ? "Created · v1" : "待办创建于 · v1", value: time(created.createdAt) },
+      { key: "originalTitle", label: en ? "Original follow-up" : "原跟进内容", value: created.title, wide: true },
+      { key: "originalDue", label: en ? "Original due date" : "原截止时间", value: time(created.dueAt) },
+      { key: "originalReminder", label: en ? "Original reminder" : "原提醒时间", value: time(created.remindAt ?? created.dueAt) },
+    ]} />}
+  </div>;
 }
 
 function Original({ taskId, route, current }: { taskId: string; route: ReturnType<typeof useOriginalTaskRoute>; current(): boolean }) {
@@ -628,16 +672,13 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
   const readFollowup = async (signal?: AbortSignal) => {
     if (!receipt || !canReadTask || !available()) throw Error("AI_SCOPE_CHANGED");
     const path = "/customers/" + encodeURIComponent(receipt.customerId) + "/tasks/operations/" + encodeURIComponent(receipt.operationId);
-    const { receipt: original, current } = CrmCustomerTaskCurrentSchema.parse(await request(path + "/current", { signal }));
+    const result = CrmCustomerTaskCurrentSchema.parse(await request(path + "/current", { signal }));
+    const { receipt: original, current } = result;
     if (!available() || original.customerId !== receipt.customerId || original.operationId !== receipt.operationId
       || original.taskId !== receipt.taskId || original.revision !== receipt.revision || current.id !== receipt.taskId
       || current.revision < receipt.revision) throw Error("AI_SCOPE_CHANGED");
-    return current;
+    return result;
   };
-  const followup = useQuery({ queryKey: [...queryKey, "renewal-current", taskId, receipt?.operationId, task?.checkedAt],
-    enabled: !!receipt && canReadTask, retry: false, gcTime: 0, refetchOnWindowFocus: false, meta: { liveRefresh: false },
-    queryFn: ({ signal }) => readFollowup(signal) });
-  const latestTask = canReadTask && followup.isSuccess && !followup.isFetching ? followup.data : undefined;
   const resultNavigation: AgentTaskPlanProps["resultNavigation"] = task && {
     canOpen: reference => !progress.busy && available() && !!renewalPlanDestination(task, reference),
     actionLabel: reference => reference.step.toolCode === AI_TEXT_MODEL_STEP_CODE
@@ -707,7 +748,7 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
               || latest.business.receipt.taskId !== receipt.taskId || latest.business.receipt.customerId !== receipt.customerId
               || latest.business.receipt.revision !== receipt.revision) throw Error("AI_SCOPE_CHANGED");
             // 客户合并后原收据仍指向旧主档。跳转只采用这次按原键重新获权的当前归属。
-            const { customerId } = await readFollowup();
+            const { current: { customerId } } = await readFollowup();
             if (!route.openReceipt("customer-tasks", { customerId }, receipt.operationId)) throw Error("AI_SCOPE_CHANGED");
           }} /> : undefined} />
           : task.business.state === "unknown" ? <Alert type="warning" title={task.business.reason === "receipt_unavailable"
@@ -719,10 +760,8 @@ function Original({ taskId, route, current }: { taskId: string; route: ReturnTyp
             && (task.status === "waiting_confirmation" || task.status === "running")
             ? text("已批准，请核对安排后执行创建待办。", "Approved. Check the details before creating the follow-up.")
             : text("提案已批准，待核实 CRM 待办收据。", "Approved. Check the original CRM receipt.")} />}
-        {receipt && canReadTask && (latestTask ? <FollowupStatus task={latestTask} /> : followup.isError
-          ? <Alert type="warning" title={text("暂时无法核对待办当前版本。", "The current follow-up could not be verified.")}
-            action={<ActionButton label={text("重新核对", "Check again")} onAction={refresh} />} />
-          : <span role="status">{text("正在核对待办当前版本…", "Checking the current follow-up…")}</span>)}
+        {receipt && canReadTask && <FollowupStatus key={receipt.operationId} read={readFollowup} current={available}
+          receipt={receipt} taskId={taskId} checkedAt={task.checkedAt} />}
         {progress.busy && <span role="status">{text("正在办理，请等待原任务更新…", "Processing the original task…")}</span>}
         {progress.failed && <Alert type="warning" title={text("本次办理尚未核实，请核对原任务、交办授权和模型预算。",
           "Check the original task, authorization and model budget.")} />}

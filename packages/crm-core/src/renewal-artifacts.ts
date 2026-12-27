@@ -6,7 +6,7 @@ import { CRM_RENEWAL_PRESET, CRM_RENEWAL_PROPOSAL_TARGET } from "./ai-research-c
 import { CrmRenewalApprovalSnapshotSchema, CrmRenewalDraftHistorySchema, CrmRenewalTaskRecordSchema,
   CRM_RENEWAL_SCENE, CRM_RENEWAL_STEPS, CrmRenewalVerificationSchema, crmRenewalBudgetBlocker,
   type CrmRenewalFollowupDraft, type CrmRenewalTaskRecord } from "./agent-task-contracts";
-import { CrmCustomerTaskCurrentSchema } from "./customer-task-contracts";
+import { CrmCustomerTaskCurrentSchema, CrmCustomerTaskHistorySchema } from "./customer-task-contracts";
 
 export function renewalScheduleTime(iso: string, locale: string, timeZone?: string) {
   const value = new Date(iso);
@@ -70,6 +70,19 @@ const receipt = CrmRenewalTaskRecordSchema.pick({ taskId: true }).extend({
     status: "committed", businessIdempotencyKey: receipt.operationId, receiptId: receipt.operationId,
   }] };
 });
+
+/** 客户合并会改变待办的当前归属。首版只认原收据中的客户、处理人和创建时刻。 */
+export function renewalCreationFields(history: unknown, original: z.infer<typeof CrmCustomerTaskCurrentSchema>["receipt"], ownerId: string) {
+  const page = CrmCustomerTaskHistorySchema.parse(history);
+  const [entry] = page.entries;
+  if (page.entries.length !== 1 || page.next !== undefined || entry.action !== "created" || entry.actorId !== ownerId)
+    throw Error("CRM task creation unavailable");
+  const { task } = entry;
+  if (task.id !== original.taskId || task.revision !== original.revision || task.customerId !== original.customerId
+    || task.createdBy !== ownerId || task.assigneeId !== ownerId || task.state !== "pending" || task.resolution
+    || task.createdAt !== entry.at || task.updatedAt !== task.createdAt) throw Error("CRM task creation mismatch");
+  return { createdAt: task.createdAt, title: task.title, dueAt: task.dueAt, remindAt: task.remindAt };
+}
 
 type Reference = { task: AiTaskPlanObservationDraft["task"]; runId: string; step: AiTaskPlanStepObservationDraft;
   evidence?: AiGoalCriterionEvidenceDraft };
