@@ -110,7 +110,7 @@ export function isMultimodalCustomerPath(path: string, method: "get" | "post") {
     "benefits/(?:offers|coupons|points|points-ledger)", `benefits/suggestions/${id}/rewards`,
     `benefits/operations/${id}`, `benefits/reservations/${id}/returns`];
   const writes = ["finance/(?:transfers|refund-drafts|payments)", `finance/payments/${id}/confirmation`, `finance/statements/${id}/(?:confirmation|dispute)`,
-    `finance/statements/${id}/line-review/decisions`,
+    `finance/statements/${id}/line-review/decisions`, `benefits/quotes/${id}/preview`,
     "finance/prepaid-balances", "finance/prepaid-balances/refund-drafts", `finance/prepaid-balances/${id}/(?:confirm|cancel)`,
     "finance/refund-applications", "finance/refund-applications/preview", `finance/refund-applications/${id}/withdraw`,
     "invoices/requests", `invoices/requests/${id}/(?:revision|decision)`, `invoices/books/${id}/downloads`];

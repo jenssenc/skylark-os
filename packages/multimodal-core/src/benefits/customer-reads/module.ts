@@ -8,6 +8,7 @@ import type { BenefitCustomerReadServices } from "./services";
 export { createBenefitCustomerReadServices } from "./services";
 export type { BenefitCustomerReadContext, BenefitCustomerReadServices } from "./services";
 const modules = ["customer-reads/module", "customer-reads/module-http", "customer-reads/nest", "customer-reads/services",
+  "customer-reads/quote-contracts", "customer-reads/quote-service", "customer-reads/quote-client",
   "customer-ledger", "customer-ledger-contracts", "customer-ledger-http", "customer-ledger-client",
   "customer-rewards/contracts", "customer-rewards/http", "customer-rewards/index", "customer-rewards/service",
   "customer-rewards/source", "customer-rewards/client"];

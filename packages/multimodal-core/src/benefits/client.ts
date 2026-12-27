@@ -8,6 +8,7 @@ import { ClientRecordId, customerPath, financeScope, financeTarget, observedFina
 import { createBenefitsLedgerClientPort } from "./customer-ledger-client";
 import { createSuggestionRewardsClientPort } from "./customer-rewards/client";
 export { customerSuggestionRewardItems, suggestionRewardDestination } from "./customer-rewards/client";
+export { createCustomerQuoteBenefitClient, type CustomerQuoteBenefitPage } from "./customer-reads/quote-client";
 export const BENEFITS_CLIENT_ROUTE = "finance-benefits";
 const Basis = z.object({ enterpriseId: ClientRecordId, customerId: ClientRecordId, offer: CustomerBenefitOffer }).strict();
 const state: Record<string, string> = { available: "可用", reserved: "报价占用中", consumed: "已使用", expired: "已到期", revoked: "已撤回" };

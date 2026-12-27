@@ -15,7 +15,7 @@ function orderContext(store: BenefitsStore, access: BenefitsAccess): OrdersConte
 }
 
 // 原订单服务消费权益参加者，按请求取得已装配服务，避免构造顺序导致另建执行器或提前捕获空实例。
-export function createBenefitOrderSources(getOrders: () => Pick<MultimodalOrdersService, "assertReadIn">): Pick<BenefitsSources, "quote" | "acceptance" | "reservation"> {
+export function createBenefitOrderSources(getOrders: () => Pick<MultimodalOrdersService, "assertReadIn">): Pick<BenefitsSources, "quote" | "acceptance" | "reservation" | "customerQuote"> {
   const mode = (context: OrdersContext) => context.principal.audience === "client" ? "customer" as const : "enterprise" as const;
   const assertRead = async (context: OrdersContext, document: Parameters<MultimodalOrdersService["assertReadIn"]>[1], enterpriseId: string) => {
     const orders = getOrders();
@@ -29,6 +29,20 @@ export function createBenefitOrderSources(getOrders: () => Pick<MultimodalOrders
     return quote;
   };
   return {
+    async customerQuote(store, access, enterpriseId, quoteId) {
+      const context = orderContext(store, access);
+      if (context.principal.audience !== "client") throw new MultimodalError("denied", "须沿本人客户身份核对报价");
+      const quote = await quoteIn(context, enterpriseId, quoteId);
+      if (!quote || quote.customerUserId !== access.userId || !quote.releasedAt) return;
+      const orders = context.store.orders, share = await orders.get("share", quote.shareId);
+      if (!share || share.id !== quote.shareId || share.tenantId !== access.tenantId || share.demandId !== quote.demandId) return;
+      await assertRead(context, { kind: "share", value: share }, enterpriseId);
+      // 正在编辑的后继版本不替代已发给客户的报价。核当前发布版，不能取企业最新草稿。
+      const published = quote.state === "approved" ? await orders.publishedQuote(quote.inquiryId) : undefined;
+      const open = published?.id === quote.id && published.revision === quote.revision && published.version === quote.version
+        && share.state === "open" && !share.acceptedQuoteId && !share.orderId;
+      return { quote, shareRevision: share.revision, open };
+    },
     async quote(store, access, enterpriseId, quoteId, purpose) {
       const context = orderContext(store, access);
       if (purpose !== "retirement" || context.principal.audience !== "client") {

@@ -68,6 +68,10 @@ export interface BenefitSuggestionFacts {
   state: "approved" | "revoked"; evidence: string; revision: number;
 }
 export interface BenefitsSources {
+  /** 仅供货主核对已发布的原版本，企业草稿不能借试算提前展示。 */
+  customerQuote?(store: BenefitsStore, access: BenefitsAccess, enterpriseId: string, quoteId: string): Promise<{
+    quote: import("../orders/contracts").Quote; shareRevision: number; open: boolean;
+  } | undefined>;
   /** 原报价和已成交订单的当前读取权威；只核原身份关联，不重算历史金额或要求仍可新增业务。 */
   reservation(store: BenefitsStore, access: BenefitsAccess, enterpriseId: string,
     reference: Pick<BenefitReservation, "quoteId" | "customerId" | "orderId" | "orderKind">): Promise<{

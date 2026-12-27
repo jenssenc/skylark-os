@@ -1272,6 +1272,11 @@ export class MultimodalController {
   confirmInvoiceBasis(params: unknown, body: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Post(HTTP.confirmInvoiceBasis.path) @HttpCode(200)
   confirmInvoiceBasis(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "confirmInvoiceBasis", who, params, body, undefined)); }
+  selfQuoteBenefits(params: unknown, body: unknown): ReturnType<MultimodalService["benefits"]["selfQuoteBenefits"]>;
+  @Post(HTTP.selfQuoteBenefits.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  selfQuoteBenefits(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => this.service.benefits.selfQuoteBenefits(who, params, body));
+  }
   selfBenefitOffers(params: unknown, query: Record<string, unknown>): ReturnType<MultimodalService["benefits"]["selfOffers"]>;
   @Get(HTTP.selfBenefitOffers.path) @Header("Cache-Control", "no-store")
   selfBenefitOffers(@Param() params: unknown, @Query() query: Record<string, unknown>) { return this.invoke(who => { const p = HTTP.selfBenefitOffers.params.parse(params); return this.service.benefits.selfOffers(who, p.enterpriseId, p.customerId, this.paging(query)); }); }

@@ -14,6 +14,8 @@ import { BenefitsTransactions } from "./transactions";
 import { CustomerBenefitOffer, CustomerBenefitOffers } from "./customer-contracts";
 import { readBenefitReservationIn } from "./read-authority";
 import { CustomerBenefitsLedgerService } from "./customer-ledger";
+import { CustomerQuoteBenefitRequest, CustomerQuoteBenefitScope } from "./customer-reads/quote-contracts";
+import { customerQuoteBenefitsIn } from "./customer-reads/quote-service";
 
 export class MultimodalBenefitsService {
   readonly transactions: BenefitsTransactions;
@@ -177,6 +179,14 @@ export class MultimodalBenefitsService {
   }
   coupons(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const query = BenefitsQuery.parse(input); return this.read(principal, enterpriseId, "benefits:read", ({ store }) => store.benefits.coupons(enterpriseId, query));
+  }
+  selfQuoteBenefits(principal: CorePrincipal, params: unknown, input: unknown) {
+    const scope = CustomerQuoteBenefitScope.parse(params), query = CustomerQuoteBenefitRequest.parse(input);
+    return this.read(principal, scope.enterpriseId, "benefits:self", context => {
+      if (principal.subjectId !== context.access.userId || principal.tenantId !== context.access.tenantId)
+        throw new MultimodalError("denied", "客户身份与本次报价读取不符");
+      return customerQuoteBenefitsIn(context, this.sources, this.transactions, scope, query, this.clock);
+    }, scope.customerId);
   }
   selfCoupons(principal: CorePrincipal, enterpriseId: string, customerId: string, input: unknown) {
     const query = BenefitsQuery.parse(input);

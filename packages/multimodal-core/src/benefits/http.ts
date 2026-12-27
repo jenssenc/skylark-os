@@ -5,6 +5,7 @@ import { AwardSuggestion, BenefitPreviewSchema, BenefitReservationViewSchema, Be
   RewardCandidatePage, RewardCandidateQuery, SaveBenefitRule, SuggestionRewardPage } from "./contracts";
 import { BenefitsReceiptSchema, CustomerBenefitsReceiptSchema, CustomerCouponPage, CustomerPointsBalanceSchema } from "./receipts";
 import { CustomerBenefitOffers, CustomerBenefitsReceiptLookup } from "./customer-contracts";
+import { CustomerQuoteBenefitPage, CustomerQuoteBenefitRequest, CustomerQuoteBenefitScope } from "./customer-reads/quote-contracts";
 const scope = z.object({ enterpriseId: z.string().uuid() }).strict(), record = scope.extend({ recordId: z.string().uuid() });
 const self = scope.extend({ customerId: z.string().uuid() });
 const business = { purpose: "business", startsNewBusiness: false } as const;
@@ -27,6 +28,9 @@ export const MULTIMODAL_BENEFITS_HTTP = {
   previewBenefits: { ...business, method: "POST", path: "enterprises/:enterpriseId/benefits/preview", permission: "benefits:preview", summary: "读取原报价费用并试算候选优惠，不占用券", params: scope, body: PreviewBenefits, response: BenefitPreviewSchema }
 } as const;
 export const MULTIMODAL_BENEFITS_CLIENT_HTTP = {
+  selfQuoteBenefits: { ...business, audience: "client", method: "POST", path: "enterprises/:enterpriseId/customers/:customerId/benefits/quotes/:quoteId/preview",
+    permission: "benefits:self", summary: "按本人正式报价核对选券试算与原占用核销，不改变报价或券", params: CustomerQuoteBenefitScope,
+    body: CustomerQuoteBenefitRequest, response: CustomerQuoteBenefitPage },
   selfBenefitOffers: { ...business, audience: "client", method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/benefits/offers", permission: "benefits:self", summary: "读取当前可领取或兑换规则的客户投影", params: self, query: BenefitsQuery, response: CustomerBenefitOffers },
   selfBenefitReceipt: { ...business, purpose: "original_receipt", audience: "client", method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/benefits/operations/:operationId", permission: "benefits:self", summary: "按当前客户成员读取本人原领取或兑换结果", params: self.extend({ operationId: z.string().uuid() }), response: CustomerBenefitsReceiptLookup },
   selfBenefitCoupons: { ...business, audience: "client", method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/benefits/coupons", permission: "benefits:self", summary: "读取当前客户成员本人及客户共用券", params: self, query: BenefitsQuery, response: CustomerCouponPage },
