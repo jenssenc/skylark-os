@@ -40,6 +40,8 @@ test("CRM 平台事实端口发送 PG 17 双引号参数化 SQL 且平台源故�
 
   const outageTx = {
     $queryRaw: async () => { throw new Error("ECONNREFUSED platform-db"); },
+    // 具备原事务的完整形状，仍要求读口实际触达故障来源且绝不写入。
+    $executeRaw: async () => assert.fail("平台事实读取不得执行写入"),
   };
   const outagePort = createCrmPlatformData()(outageTx);
   await assert.rejects(() => outagePort.readPlatformFact(["tenant-1", "crm"]), /ECONNREFUSED platform-db/u);
