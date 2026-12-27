@@ -1,6 +1,7 @@
 /** 合并到现有CustomerWebsite和ClientAccessPort；沿同一个公共client会话，不创建个人资料宿主。 */
 import { ClientError, clientScopeKey, type ClientAccessPort, type ClientContribution, type ClientRoute, type ClientSessionPort } from "@rental-os/platform-client-contracts";
-import { createProfileClientPort, customerProfileRoutes, verificationForm, type ProfileClientRequest } from "@rental-os/multimodal-core/client-profile";
+import { createProfileClientPort, customerProfileRoutes, PROFILE_ROUTES, verificationForm, type ProfileClientRequest } from "@rental-os/multimodal-core/client-profile";
+import { websiteProfileRoute, withBookName } from "./pages";
 import type { CustomerAttachmentServices } from "../attachments/runtime";
 
 export const SHIPPER_OVERVIEW = "shipper-overview";
@@ -22,11 +23,14 @@ function overview(session: ClientSessionPort): ClientRoute {
 type ProfileOptions = { accountEditing?: boolean; verification?: CustomerAttachmentServices["verification"] };
 function profileRoutes(http: ProfileClientRequest, session: ClientSessionPort, options: ProfileOptions) {
   const port = createProfileClientPort(http, session);
-  return [overview(session), ...customerProfileRoutes({ ...port, verification: options.verification ?? port.verification }, options)];
+  return [overview(session), ...customerProfileRoutes({ ...port, verification: options.verification ?? port.verification }, options)
+    .map(route => websiteProfileRoute(route, http, session, options.accountEditing === true))];
 }
 
 export function createCustomerProfileContribution(http: ProfileClientRequest, session: ClientSessionPort, options: ProfileOptions = {}): ClientContribution {
-  return { coreId: "multimodal", version: "0.1.0", audience: "client", routes: profileRoutes(http, session, options) };
+  const routes = profileRoutes(http, session, options);
+  const books = routes.find(route => route.id === PROFILE_ROUTES.books)!.load;
+  return { coreId: "multimodal", version: "0.1.0", audience: "client", routes: routes.map(route => withBookName(route, books)) };
 }
 export function createCustomerProfileAccess(http: ProfileClientRequest, session: ClientSessionPort, options: ProfileOptions = {}): ClientAccessPort {
   const routes: ClientRoute[] = profileRoutes(http, session, options);
@@ -45,6 +49,15 @@ export function createCustomerProfileAccess(http: ProfileClientRequest, session:
         await action!.readReceipt(reference, request.scope, lifetime);
       } else {
         const page = request.request ?? { params: {}, search: "" };
+        // 停用后详情不再可读。派发后只能用同一用户、同一地址的原停用收据核实，不能以查无地址推断成功。
+        const ref = request.reference;
+        if (route.id === PROFILE_ROUTES.address && action?.id === "delete-address" && ref) {
+          if (ref.coreId !== request.coreId || ref.routeId !== route.id || ref.actionId !== action.id || ref.targetId !== page.params.id)
+            return { status: "denied" };
+          const result = await action.readReceipt(ref, request.scope, lifetime);
+          lifetime.assertCurrent();
+          if (result.status === "recorded") return { status: "allowed" };
+        }
         const current = await route.load(page, request.scope, lifetime);
         if (action && current.availableActionIds?.includes(action.id) === false) {
           // 提交进入待审后，原动作仅凭同一主体、同号的已记录收据通过派发后复核。

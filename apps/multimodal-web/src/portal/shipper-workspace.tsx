@@ -1,4 +1,6 @@
 import { SHIPPER_OVERVIEW } from "../profile";
+import { AddressReview, profileChanges } from "../profile/fields";
+import { bookParams } from "../profile/pages";
 import { PendingOperations } from "./pending-operations";
 import { negotiationText } from "../quote-negotiation";
 import { portalInitialValues } from "./portal-fields";
@@ -199,7 +201,7 @@ const NAV_GROUPS: NavGroupSpec[] = [
         shortId: "profile-account",
         label: "账户资料",
         icon: <UserCheck size={16} />,
-        matchPrefixes: ["profile-account-"],
+        matchPrefixes: ["profile-account-", "profile-customer-contact"],
       },
       {
         shortId: "profile-customer-relationships",
@@ -396,6 +398,11 @@ function ActionFormSurface({
     && !amountSource(action.id, context.page, context.request);
   const overlayProps = useWebsiteOverlayProps();
   const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
+  const changes = profileChanges(action, context.page, draft);
+  const modified = (values: Readonly<Record<string, string>>) => {
+    const profile = profileChanges(action, context.page, values);
+    return profile ? Object.keys(profile.values).length > 0 : Object.values(values).some(Boolean);
+  };
   const negotiating = action.id === "request-quote-negotiation";
   const message = negotiating ? negotiationText(draft) : "";
   const needsSelection = (action.id === "save-news-subscription" && !(
@@ -430,7 +437,7 @@ function ActionFormSurface({
     };
     setActivity(next);
     report(action.id, {
-      dirty: (touched.current && Object.values(nextDraft).some(Boolean)) || next.dirty,
+      dirty: (touched.current && modified(nextDraft)) || next.dirty,
       busy: next.busy,
     });
   };
@@ -472,7 +479,7 @@ function ActionFormSurface({
     const child = [...fields.current.values()];
     if (submitting.current || child.some(v => v.busy)) return;
     if (
-      ((touched.current && Object.values(currentDraft.current).some(Boolean)) || child.some(v => v.dirty)) &&
+      ((touched.current && modified(currentDraft.current)) || child.some(v => v.dirty)) &&
       !window.confirm("当前表单有未保存的填写内容，确定放弃吗？")
     ) {
       return;
@@ -489,6 +496,8 @@ function ActionFormSurface({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const profile = profileChanges(action, context.page, currentDraft.current);
+    if (profile && (!profile.valid || currentDraft.current !== draft)) return;
     if (expiry !== undefined && (!Number.isFinite(expiry) || Date.now() >= expiry)) {
       markExpired(true);
       return;
@@ -505,10 +514,14 @@ function ActionFormSurface({
     submitting.current = true;
     publish();
     void view
-      .execute(action.id, { ...currentDraft.current })
+      .execute(action.id, { ...(profile?.values ?? currentDraft.current) })
       .then(() => {
         if (!current()) return;
         const result = view.getSnapshot().feedback;
+        if (shortRouteId.startsWith("profile-") && result?.status === "error" && ["denied", "anonymous"].includes(result.code)) {
+          void view.reload();
+          return;
+        }
         if ((result?.status === "recorded" || result?.status === "unknown") && result.reference.actionId === action.id && result.reference.routeId === routeId) {
           currentDraft.current = {};
           touched.current = false;
@@ -531,7 +544,10 @@ function ActionFormSurface({
 
   const formInner = (
     <form className="mm-form-stack" aria-busy={activity.busy} onSubmit={handleSubmit} style={{ paddingTop: inline ? 0 : 8 }}>
-      {(!action.fields || action.fields.length === 0) && !["claim-coupon", "exchange-points"].includes(action.id) && (
+      {(action.id === "delete-address" || action.id === "default-address") && (
+        <AddressReview page={context.page} deleting={action.id === "delete-address"} disabled={disabled || activity.busy} />
+      )}
+      {(!action.fields || action.fields.length === 0) && !["delete-address", "default-address", "claim-coupon", "exchange-points"].includes(action.id) && (
         <Alert tone="info" title="确认执行本次操作">
           请核对当前对象及操作内容，确认后再办理。
         </Alert>
@@ -578,7 +594,7 @@ function ActionFormSurface({
             取消
           </Button>
         )}
-        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || missingCharges || needsSelection || pastDeadline}>
+        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || missingCharges || needsSelection || pastDeadline || changes?.valid === false}>
           {action.label[locale]}
         </Button>
       </div>
@@ -739,6 +755,8 @@ export function MultimodalShipperWorkspace({
 
   const currentRoute = view.runtime.routes.find(item => item.id === state.destination?.routeId);
   const currentShortId = stripNamespace(currentRoute?.id ?? state.destination?.routeId);
+  const addressStopped = currentShortId === "profile-address" && state.feedback?.status === "recorded"
+    && state.feedback.reference.actionId === "delete-address" && state.feedback.reference.targetId === state.request.params.id;
 
   // Locate active navigation group & primary nav item
   const activeNavMatch = useMemo(() => {
@@ -1318,7 +1336,11 @@ export function MultimodalShipperWorkspace({
                 </div>
               )}
 
-              {state.page.status === "error" && (
+              {state.page.status === "error" && addressStopped && (
+                <EmptyState icon={<MapPin size={22} />} title="原地址已停用" description="已确认单据保留历史快照。编辑中的需求请重新选择地址。"
+                  action={<Button type="button" variant="primary" onClick={() => goShort("profile-addresses", bookParams(state.request))}>返回所属地址簿</Button>} />
+              )}
+              {state.page.status === "error" && !addressStopped && (
                 <EmptyState
                   icon={<MessageSquareWarning size={22} />}
                   title={state.page.error === "denied" ? "暂未开通该业务模块权限" : "当前页面未能完成读取"}
@@ -1369,7 +1391,7 @@ export function MultimodalShipperWorkspace({
                   {currentRoute && editorPage && isInlineFormRoute(currentShortId, pageActions.length, businessItems.length) && pageActions[0]
                     && !clientActionPending(pageActions[0], state.request, state.pending) && (
                     <ActionFormSurface
-                      key={JSON.stringify([pageActions[0].id, editorPage.actionBasis])}
+                      key={JSON.stringify([state.generation, pageActions[0].id, editorPage.actionBasis])}
                       shortRouteId={currentShortId}
                       action={pageActions[0]}
                       open
@@ -1458,7 +1480,7 @@ export function MultimodalShipperWorkspace({
               )}
 
               {currentRoute && editorPage && activeAction && !isInlineFormRoute(currentShortId, pageActions.length, businessItems.length) && (
-                <Fragment key={JSON.stringify([activeAction.id, editorPage.actionBasis])}>
+                <Fragment key={JSON.stringify([state.generation, activeAction.id, editorPage.actionBasis])}>
                   <ActionFormSurface
                     shortRouteId={currentShortId}
                     action={activeAction}

@@ -7,6 +7,7 @@ function originalGroup(value: ClientOperationReference) {
   if (/^(?:multimodal\.)?customer-communications-support-(reply|close|reopen)$/u.test(value.routeId)
     && ["reply", "close", "reopen"].includes(value.actionId)) return "support";
   switch (value.actionId) {
+    case "save-address": case "default-address": case "delete-address": return "address";
     case "confirm-statement": case "dispute-statement": case "decide-statement-lines": return "statement";
     case "request-quote-negotiation": case "accept-quote": return "quote";
     case "authorize-project-coordinator": case "revoke-project-coordinator": return "coordination";

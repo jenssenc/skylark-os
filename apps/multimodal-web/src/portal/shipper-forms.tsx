@@ -1,4 +1,5 @@
 /** 货主中心结构化业务表单渲染器：将底层协议扁平字符串字段映射为真实的 UIArc 分组表单（货物明细行编辑器、地址簿/手填切换、本地日期时间选择器、下拉选择与多选分类标签），保持原提交协议 100% 兼容。 */
+import { ProfileFields } from "../profile/fields";
 import { ShippingAssistant, type ShippingValues } from "./shipping-assistant";
 import { isoToLocalInput, localInputToIso } from "./shipping-time";
 import { AmountFields } from "../finance/amount-fields";
@@ -921,85 +922,8 @@ export function ShipperStructuredFields({
   }
 
   // 5. 新增 / 编辑收发地址簿记录
-  if (action.id === "save-address") {
-    const isCreate = shortRouteId === "profile-address-create";
-    return (
-      <div style={{ display: "grid", gap: 16 }}>
-        <div className="mm-grid-2">
-          <Input
-            label="联系人姓名"
-            placeholder="收发货对接人姓名"
-            value={draft.contactName ?? ""}
-            disabled={disabled || busy}
-            required={isCreate}
-            onChange={e => onUpdate({ contactName: e.target.value })}
-          />
-          <Input
-            label="联系电话"
-            placeholder="手机或固定电话"
-            value={draft.contactPhone ?? ""}
-            disabled={disabled || busy}
-            required={isCreate}
-            onChange={e => onUpdate({ contactPhone: e.target.value })}
-          />
-        </div>
-        <div className="mm-grid-3">
-          <Input
-            label="省份 / 直辖市"
-            placeholder="例如：河南省"
-            value={draft.province ?? ""}
-            disabled={disabled || busy}
-            onChange={e => onUpdate({ province: e.target.value })}
-          />
-          <Input
-            label="城市"
-            placeholder="例如：郑州市"
-            value={draft.city ?? ""}
-            disabled={disabled || busy}
-            onChange={e => onUpdate({ city: e.target.value })}
-          />
-          <Input
-            label="区 / 县"
-            placeholder="例如：管城回族区"
-            value={draft.district ?? ""}
-            disabled={disabled || busy}
-            onChange={e => onUpdate({ district: e.target.value })}
-          />
-        </div>
-        <Input
-          label="街道门牌 / 场站详细地址"
-          placeholder="请输入准确的仓库、铁路货场、码头或街道门牌地址"
-          value={draft.street ?? ""}
-          disabled={disabled || busy}
-          required={isCreate}
-          onChange={e => onUpdate({ street: e.target.value })}
-        />
-        <div className="mm-grid-2">
-          <Input
-            label="地址简称标签（选填）"
-            placeholder="例如：华中成品仓 / 二号站台"
-            value={draft.label ?? ""}
-            disabled={disabled || busy}
-            onChange={e => onUpdate({ label: e.target.value })}
-          />
-          <Input
-            label="邮政编码（选填）"
-            placeholder="6 位邮编"
-            value={draft.postalCode ?? ""}
-            disabled={disabled || busy}
-            onChange={e => onUpdate({ postalCode: e.target.value })}
-          />
-        </div>
-        <Textarea
-          label="进场与装卸备注（选填）"
-          placeholder="例如：园区限高、收货作业时间窗或门岗预约要求"
-          rows={2}
-          value={draft.notes ?? ""}
-          disabled={disabled || busy}
-          onChange={e => onUpdate({ notes: e.target.value })}
-        />
-      </div>
-    );
+  if (["save-address", "save-account", "save-contact"].includes(action.id)) {
+    return <ProfileFields {...{ context, action, draft, locale, onUpdate }} disabled={disabled || busy} />;
   }
 
   // 6. 公开班期预订申请

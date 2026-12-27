@@ -34,6 +34,8 @@ import {
 import { Badge } from "@/registry/components/badge/badge";
 import { Button } from "@/registry/components/button/button";
 import { EmptyState } from "@/registry/components/empty-state/empty-state";
+import { Input } from "@/registry/components/input/input";
+import { bookParams } from "../profile/pages";
 import SegmentedControl from "@/registry/components/segmented-control/segmented-control";
 import { Stepper } from "@/registry/components/stepper/stepper";
 import { Switch } from "@/registry/components/switch/switch";
@@ -99,6 +101,8 @@ export function extractHeaderShortcutItems(shortRouteId: string, items: ClientIt
         item.id === "create-report" ||
         item.id === "controls" ||
         item.id === "edit" ||
+        item.id === "edit-contact" ||
+        item.id === "profile-back" ||
         item.id === "action-reply" ||
         item.id === "action-close" ||
         item.id === "action-reopen" ||
@@ -142,6 +146,7 @@ const DEDICATED_NO_STATUS_ROUTES = new Set([
   "profile-account",
   "profile-account-edit",
   "profile-address-books",
+  "profile-addresses",
   "profile-address-select",
   "customer-communications-inbox",
   "customer-communications-message",
@@ -196,7 +201,7 @@ function ProfileAccountView({ items, busy, onNavigate }: Pick<ShipperViewRenderP
       <section className="mm-ws-section-card">
         <div className="mm-ws-section-head">
           <h2>基本资料与主体归属</h2>
-          <p>账号基本信息与联系方式由平台身份服务统一维护。</p>
+            <p>登录信息由平台身份服务维护。业务电话、邮箱和通讯地址在本人业务联系资料中单独管理。</p>
         </div>
         <dl className="mm-ws-kv-grid">
           {basicFields.map(field => {
@@ -708,6 +713,29 @@ function WizardChoiceCardsView({
   );
 }
 
+function AddressDirectory({ shortRouteId, request, items, busy, onNavigate, emptyText, headerShortcuts }: ShipperViewRenderProps) {
+  const [search, setSearch] = useState("");
+  const list = shortRouteId === "profile-addresses";
+  const keyword = search.trim().toLocaleLowerCase();
+  const rows = keyword ? items.filter(item => [item.title, item.detail, item.status].some(text => text?.toLocaleLowerCase().includes(keyword))) : items;
+  return <div className="mm-form-stack">
+    <div className="mm-ws-toolbar-card">
+      {list && <SegmentedControl value={request.params.purpose || "all"}
+        options={[{ value: "all", label: "全部用途" }, { value: "sender", label: "发货" }, { value: "recipient", label: "收货" }]}
+        onValueChange={purpose => {
+          const { directoryOffset } = request.params;
+          if (!busy) onNavigate({ routeId: "multimodal.profile-addresses", params: { ...bookParams(request),
+            ...(directoryOffset ? { directoryOffset } : {}), ...(purpose === "all" ? {} : { purpose }) } });
+        }} />}
+      <Input label={list ? "在本页按简称、地区、联系人或默认标识筛选" : "在本页按单位、服务企业或权限筛选"}
+        placeholder={list ? "仅匹配列表中已显示的信息" : "输入单位名称或可维护、只读"} autoComplete="off" disabled={busy}
+        value={search} maxLength={160} onChange={event => setSearch(event.target.value)} />
+    </div>
+    <AddressBooksView shortRouteId={shortRouteId} items={rows} emptyText={keyword ? "本页没有匹配的记录" : emptyText}
+      onNavigate={onNavigate} createShortcut={keyword ? undefined : headerShortcuts?.find(row => row.id === "create")} />
+  </div>;
+}
+
 function AddressBooksView({
   shortRouteId,
   items,
@@ -1172,15 +1200,8 @@ export function ShipperRouteBody({
     return <WizardChoiceCardsView shortRouteId={shortRouteId} items={items} onNavigate={onNavigate} />;
   }
   if (shortRouteId === "profile-address-books" || shortRouteId === "profile-addresses") {
-    return (
-      <AddressBooksView
-        shortRouteId={shortRouteId}
-        items={items}
-        emptyText={emptyText}
-        onNavigate={onNavigate}
-        createShortcut={headerShortcuts[0]}
-      />
-    );
+    return <AddressDirectory key={JSON.stringify(request.params)}
+      {...{ shortRouteId, request, items, emptyText, statusFilter, onNavigate, headerShortcuts, busy }} />;
   }
   if (shortRouteId === "customer-communications-inbox") {
     return <InboxView items={items} emptyText={emptyText} onNavigate={onNavigate} />;
