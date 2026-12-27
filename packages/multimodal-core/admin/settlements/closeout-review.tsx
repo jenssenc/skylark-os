@@ -30,6 +30,8 @@ type CheckRow = { name: string; desk: string; expected: string; actual: string; 
 /** 仅说明本合同实际读到的证据；表内计数不能授予结清或项目归档。 */
 function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
   const fees = report.contractFees, details = report.details, service = report.business.kind === "service";
+  const blockers = review?.blockers ?? [];
+  const count = (area: keyof typeof closeoutDesks) => blockers.filter(item => item.area === area).length;
   const state = (done: boolean | null): CheckRow["state"] => done === null ? "待核" : done ? "已核" : "待处理";
   const rows: CheckRow[] = [
     { name: service ? "服务验收" : "实物交付", desk: service ? "服务经办" : "运输调度", expected: service ? "各服务行客户验收" : "各货物行的交付或合法处置",
@@ -45,8 +47,8 @@ function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
     const lines = fees?.rows.filter(row => row.direction === (sales ? "receivable" : "payable")) ?? [];
     const unsettled = lines.filter(row => !["confirmed", "no_receivable", "reference_only", "commission_cancelled"].includes(row.state)).length;
     rows.push({ name: sales ? "原成交行" : "委托收费行", desk: closeoutDesks[side], expected: sales ? "客户已接受的报价" : "本合同逐项委托及接受版本",
-      actual: notApplicable ? "独立服务无运输段委托" : !known ? "未取得完整原件" : `已列 ${lines.length} 行，${unsettled} 行未处理`,
-      state: notApplicable ? "不适用" : unsettled ? "待处理" : !known || !lines.length ? "待核" : "已核",
+      actual: notApplicable ? "独立服务无运输段委托" : !known ? "未取得完整原件" : `已列 ${lines.length} 行，${unsettled} 行未处理，${count(side)} 项阻断`,
+      state: notApplicable ? "不适用" : unsettled || count(side) ? "待处理" : !known || !lines.length || !review ? "待核" : "已核",
       next: sales ? "逐行准备、核价或确认费用" : "核对委托接受、撤销和应付" });
   }
   const additional = report.additionalFees, open = additional?.filter(fee => fee.charge?.state !== "confirmed").length;
@@ -63,7 +65,16 @@ function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
       state: knownGap ? "待处理" : pending.length || !lines.length || report.invoicesComplete !== true ? "待核" : "已核",
       next: red ? "优先核对超额原票与红冲" : outgoing ? "核对未开金额和交付结果" : "核对未收票及匹配差异" });
   }
-  const blockers = review?.blockers ?? [];
+  for (const [area, name, expected, next] of [
+    ["cost", "自营成本", "原核准版本与实际分摊", "核实漏记、未入账及更正依据"],
+    ["payment", "收付与余款", "原收付、净核销与本合同余款去向", "按原凭证核对到账、退回与双签结转"],
+    ["refund", "退款与退回", "原申请、处理结果与反向核销", "结果未明时只核对原操作及凭据"]
+  ] as const) {
+    const pending = count(area);
+    rows.push({ name, desk: closeoutDesks[area], expected, next,
+      actual: !review ? "未取得核对结果" : pending ? `${pending} 项待处理` : "当前已查范围未见阻断",
+      state: pending ? "待处理" : review && !count("scope") ? "已核" : "待核" });
+  }
   rows.push({ name: "财务结清", desk: closeoutDesks.scope, expected: "本方债权债务、差异及余款处置",
     state: !review ? "待核" : review.state === "settled" ? "已核" : "待处理",
     actual: !review ? "未取得财务核对结果" : review.state === "settled" ? (review.lastConfirmed ? `已按第 ${review.lastConfirmed.version} 版结清` : "已结清") : blockers.length ? `${blockers.length} 项待处理` : "待正式确认",

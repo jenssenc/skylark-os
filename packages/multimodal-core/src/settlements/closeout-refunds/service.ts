@@ -98,8 +98,12 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
       if (candidate.kind === "refund") {
         const raw = await ledger.refund(enterprise.id, candidate.id);
         if (!raw) { missing(`退款${candidate.id}原记录缺失`); facts.push([candidate, null]); continue; }
-        const value = RefundSchema.parse(raw); owned(value, candidate.id); currentRefunds.set(value.id, value); facts.push([candidate, value]);
-        if (await related(value)) await refundStatus(value);
+        const value = RefundSchema.parse(raw); owned(value, candidate.id); currentRefunds.set(value.id, value);
+        // 合付候选按整笔收付找到。核实只涉及别的合同后，不让它的后续状态重开本报告。
+        const matches = await related(value);
+        if (matches === false) continue;
+        facts.push([candidate, value]);
+        if (matches) await refundStatus(value);
       } else {
         const raw = await joined.applications.get(enterprise.id, candidate.id);
         if (!raw) { missing(`退款申请${candidate.id}原记录缺失`); facts.push([candidate, null]); continue; }
@@ -107,8 +111,9 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
         const rawRefund = await ledger.refund(enterprise.id, value.refundId);
         const current = rawRefund ? RefundSchema.parse(rawRefund) : undefined;
         if (current) { owned(current, value.refundId); currentRefunds.set(current.id, current); }
-        facts.push([candidate, value, current ?? null]);
         const originalRelated = await related(value.draft), currentRelated = current ? await related(current) : null;
+        if (originalRelated === false && currentRelated === false) continue;
+        facts.push([candidate, value, current ?? null]);
         if (value.customerId !== null) {
           const movement = await ledger.movement(enterprise.id, value.draft.movementId);
           if (movement && (movement.kind !== "receipt" || movement.counterpartyId !== value.customerId)) return denied();
@@ -140,7 +145,7 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
     for (const value of checked) await assertSettlementReceiptAuthority(context, runner.sources, { kind: "refund", value, reversals: [] });
     const messages = [...reasons];
     return { complete, pending, reasons: messages.length > 100 ? [...messages.slice(0, 100), `另有${messages.length - 100}项退款依据待处理，请沿原退款及申请列表核对`] : messages,
-      hasRecords: selected.length > 0, sourceFingerprint: requestFingerprint({ business, facts }) };
+      hasRecords: facts.length > 0, sourceFingerprint: requestFingerprint({ business, facts }) };
   };
   return { readIn, wrapCloseoutSource: original => async (store, access, enterpriseId, input) => {
     const business = BusinessReference.parse(input), context = await runner.context(store, access, enterpriseId);
