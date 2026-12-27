@@ -14,6 +14,7 @@ import { CRM_CORE_ID, CrmCustomerPageSchema, CrmCustomerSchema, CrmCustomerTaskR
   type CrmRenewalReview, type CrmRenewalSelection } from "@rental-os/crm-core/contracts";
 import { taskTimeFromZone } from "./task-schedule-time";
 import { renewalAssignmentJournal } from "./renewal-work";
+import { RenewalConversations, selectedConversation } from "./renewal-conversations";
 
 type Order = CrmRenewalReview["orders"][number];
 type LocatedOrder = NonNullable<CrmRenewalSelection["locatedOrder"]>;
@@ -503,7 +504,9 @@ function AssignmentOptions({ customer, selection, goal, until, assign, configura
     draft?.update(fields => sameSelection(fields?.renewal, customer, selection) ? { ...fields, renewalOptions: next } : fields);
   };
   const { mode, knowledge = [], specialists } = options;
+  const continuation = selectedConversation(draft);
   const command = { customerId: customer.id, expectedRevision: customer.revision, selection, configuration, goal, mode,
+    ...(continuation && { continuation }),
     ...(knowledge.length ? { knowledge } : {}) };
   return <div className="crm-uxd-stack"><ListFilterBar>
     <Select<Options["mode"]> aria-label={en ? "Assignment mode" : "办理方式"} value={mode}
@@ -571,15 +574,20 @@ function useRenewalAssignment({ assignment, configuration, isCurrent, draft: con
     const goal = assignment.goal.trim();
     const assign = (draft: CrmRenewalPreparation, reviewedHash: string, expires: number) => run(async signal => navigator.locks.request(key, { ifAvailable: true }, async lock => {
       const prior = read();
-      if (!lock || prior.pending || prior.blocked || keyForMember() !== key || !isCurrent() || signal.aborted || document.hidden || performance.now() >= expires)
+      if (!lock || prior.pending || prior.blocked || keyForMember() !== key || !isCurrent() || signal.aborted || document.hidden || performance.now() >= expires
+        || JSON.stringify(draft.continuation) !== JSON.stringify(selectedConversation(context)))
         throw Error("AI_SCOPE_CHANGED");
       const reference = { operationId: crypto.randomUUID() };
       const command = CrmRenewalAssignmentSchema.parse({ ...reference, ...draft, reviewedHash });
+      const submitted = context?.read();
+      const settle = context?.captureSubmittedText?.(assignment.goal);
       retainSettingsReference(storage(), key, reference);
       try {
         const result = CrmRenewalAssignmentReceiptSchema.parse(await runtime.request(path + "/assign", {
           method: "post", data: command, signal, retryAuthentication: false }));
         if (result.operationId !== reference.operationId || result.mode !== command.mode) throw Error("AI_RESULT_UNKNOWN");
+        // 只清理服务端已受理的版本，等候期间的新输入保留在原草稿。
+        settle?.(submitted);
         return result;
       } catch (error) {
         const response = (error as { response?: { status: number; data?: { code?: string } } }).response;
@@ -617,7 +625,15 @@ function useRenewalAssignment({ assignment, configuration, isCurrent, draft: con
 export function RenewalPreparation(props: AgentPreparationProps) {
   const cores = useCoreSession();
   const scope = cores.data?.cores.filter(entry => [CRM_CORE_ID, "rental"].includes(entry.core.id));
-  return <CustomerSelection key={JSON.stringify(scope)} {...props} />;
+  // 只有主动切换才重置当前选择。受理后清除已提交草稿时原收据仍须展示。
+  const [generation, setGeneration] = useState(0);
+  const assignment = props.assignment;
+  return <CustomerSelection key={JSON.stringify([scope, generation])} {...props} returned={generation ? undefined : props.returned}
+    assignment={assignment && { ...assignment, startTurn(goal, fields) {
+      if (!assignment.startTurn?.(goal, fields)) return false;
+      setGeneration(value => value + 1);
+      return true;
+    } }} />;
 }
 
 function CustomerSelection(props: AgentPreparationProps) {
@@ -639,7 +655,7 @@ function CustomerSelection(props: AgentPreparationProps) {
     const origin = CrmRenewalReferenceSchema.safeParse(returned.reference).data;
     if (!origin) return;
     const renewal = CrmRenewalReferenceSchema.parse({ ...origin, operationId: returned.operationId ?? origin.operationId });
-    draft?.update(() => ({ renewal }));
+    draft?.update(fields => ({ continuation: fields?.continuation, renewal }));
   }, [returned]);
   const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
   const flight = useRef<AbortController | undefined>(undefined);
@@ -725,6 +741,7 @@ function CustomerSelection(props: AgentPreparationProps) {
   const ownTasks = customer && customer.ownerId === session.user?.id && cores.canAccess(CRM_CORE_ID, [{ resource: "task", action: "read" }]);
   return <section className="crm-uxd-stack" aria-label={text("核对客户与订单", "Review customer and orders")}>
     {followup?.status}
+    {assignment && !operation && <RenewalConversations {...props} assignment={assignment} />}
     {original && <ListFilterBar>
       {operation && <ActionButton disabled={busy || !canReadReceipt()} label={text("核对人工待办原收据", "Check manual task receipt")}
         onAction={() => search(0, "receipt")} />}
@@ -733,7 +750,7 @@ function CustomerSelection(props: AgentPreparationProps) {
       <ConfirmAction disabled={busy} label={text("移除本次引用", "Remove reference")}
         prompt={operation ? text("移除本页的原待办定位？", "Remove this page’s task reference?")
           : text("移除已选择的客户、订单、岗位分工和知识引用？", "Remove the selected customer, orders, roles and policy references?")}
-        onConfirm={async () => { if (isCurrent()) { clear(); draft?.update(() => undefined); } }} />
+        onConfirm={async () => { if (isCurrent()) { clear(); draft?.update(fields => fields?.continuation ? { continuation: fields.continuation } : undefined); } }} />
     </ListFilterBar>}
     {receipt && original && <Alert type="success" title={text("CRM 已记录本人手动创建的待办", "Manual task recorded by CRM")}
       description={text("待办", "Task") + " · " + receipt.taskId + " · " + text("版本", "Revision") + " " + receipt.revision
@@ -769,7 +786,7 @@ function CustomerSelection(props: AgentPreparationProps) {
       }} onVerified={selection => {
         // 原收据和客户选择分别核权。只有本人明确移除后，才可用另一笔选择覆盖原收据定位。
         if (current() && !operation) draft?.update(fields => sameSelection(fields?.renewal, customer, selection)
-          ? fields : { renewal: { customerId: customer.id, expectedRevision: customer.revision, selection } });
+          ? fields : { continuation: fields?.continuation, renewal: { customerId: customer.id, expectedRevision: customer.revision, selection } });
       }} manualLabel={text("前往客户待办", "Open customer tasks")}
       assignmentControls={ownTasks && followup ? (selection, until) => followup.controls(customer, selection, until) : undefined}
       onManualFollowup={ownTasks && !operation && !assignment ? selection => openPage("customer-tasks", { customerId: customer.id },
@@ -783,7 +800,7 @@ function CustomerSelection(props: AgentPreparationProps) {
         current={current} onRecorded={() => {
           // 原范围随映射版本失效，必须重新读取后由本人选择本次订单。
           setLinkRevision(value => value + 1);
-          if (original?.customerId === customer.id) draft?.update(() => undefined);
+          if (original?.customerId === customer.id) draft?.update(fields => fields?.continuation ? { continuation: fields.continuation } : undefined);
         }} />}
     {assignment && customer && !ownTasks && <Alert type="info" title={text("只能为本人负责的客户交办跟进。", "Only customers you own can be assigned for follow-up.")} />}
     {operation && <p>{text("本次已有原待办。请先核对收据，另办时移除本次引用。",

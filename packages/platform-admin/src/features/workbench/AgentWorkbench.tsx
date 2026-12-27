@@ -612,7 +612,12 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
     {Panel && skill.configuration && current() && <>
       <AgentCapabilityScope skill={skill} />
       <Panel configuration={skill.configuration} returned={transfer.returned} draft={workspace.contextDraft}
-        assignment={assignment ? { goal: value, openOriginal } : undefined}
+        assignment={assignment ? { goal: value, openOriginal, startTurn(goal, fields) {
+          if (!workspace.contextDraft || !current() || !transfer.current() || document.hidden || goal.length > 4000) return false;
+          workspace.contextDraft.update(() => fields);
+          change(goal);
+          return true;
+        } } : undefined}
         isCurrent={current} openPage={openPage} />
     </>}
     <p className="agent-desk-hint">{assignment ? en ? "Review the proposal in My tasks before any business action." : "交办后，在「我的任务」审阅方案并决定是否批准。"

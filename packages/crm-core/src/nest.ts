@@ -89,6 +89,7 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
     manual(request: IncomingMessage, principal: CorePrincipal, taskId: string,
       input: z.infer<typeof CRM_HTTP.renewalManual.body>): Promise<z.infer<typeof CRM_HTTP.renewalManual.response>>;
     basis(request: IncomingMessage, principal: CorePrincipal, taskId: string): Promise<z.infer<typeof CRM_HTTP.renewalBasis.response>>;
+    conversations(request: IncomingMessage, principal: CorePrincipal, query: z.infer<typeof CRM_HTTP.renewalConversations.body>): Promise<z.infer<typeof CRM_HTTP.renewalConversations.response>>;
     prepare(request: IncomingMessage, principal: CorePrincipal, command: z.infer<typeof CRM_HTTP.renewalPrepare.body>): Promise<z.infer<typeof CRM_HTTP.renewalPrepare.response>>;
     assign(request: IncomingMessage, principal: CorePrincipal, command: z.infer<typeof CRM_HTTP.renewalAssign.body>): Promise<z.infer<typeof CRM_HTTP.renewalAssign.response>>;
     assignment(request: IncomingMessage, principal: CorePrincipal, operationId: string): Promise<z.infer<typeof CRM_HTTP.renewalAssignment.response>>;
@@ -271,6 +272,16 @@ export class CrmController {
       const route = CRM_HTTP.renewalKnowledgeSources, query = route.body.parse(body);
       const result = route.response.safeParse(await this.renewalRuntime().knowledgeSources(request, who, query));
       if (!result.success) throw new ServiceUnavailableException("知识片段索引暂不可用");
+      return result.data;
+    });
+  }
+  @Post(CRM_HTTP.renewalConversations.path) @HttpCode(200)
+  renewalConversations(@Req() request: IncomingMessage, @Body() body: unknown) {
+    return this.invoke(async who => {
+      const route = CRM_HTTP.renewalConversations, query = route.body.parse(body);
+      const result = route.response.safeParse(await this.renewalRuntime().conversations(request, who, query));
+      if (!result.success || query.conversationId && result.data.items.some(item => item.conversationId !== query.conversationId))
+        throw new ServiceUnavailableException("原对话暂时无法核实");
       return result.data;
     });
   }

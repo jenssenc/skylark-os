@@ -688,6 +688,9 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         return { taskId, resultId: result.resultId, latestRevision, drafts, ...await validity() };
       }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 }));
     },
+    conversations(request, principal, query) {
+      return withMember(request, principal, bound => assignments.conversations(bound, query));
+    },
     prepare(request, principal, command) {
       return withMember(request, principal, bound => assignments.prepare(bound, command));
     },

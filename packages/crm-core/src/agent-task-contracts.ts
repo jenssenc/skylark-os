@@ -1,5 +1,6 @@
 /** CRM 研究与续租任务合同。交办登记、人工决定和已核实的 CRM 业务收据分别投影。 */
 import { z } from "zod";
+import { CoreAiConversationBindingSchema } from "@rental-os/core-contracts/ai";
 import { AI_ERROR_CODES, AI_TASK_STATUSES_DRAFT, AI_STEP_STATUSES_DRAFT, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from "@rental-os/platform-contracts/ai-task";
 import { AI_TASK_DELIVERY_KINDS, type AiTaskAttentionKind } from "@rental-os/platform-contracts";
 import { isAiTaskPlanObservation, type AiTaskPlanObservationDraft } from "@rental-os/platform-contracts/ai-task-plan";
@@ -10,7 +11,7 @@ import { CreateCrmCustomerTaskSchema, CrmCustomerTaskReceiptSchema } from "./cus
 import { CrmCustomerNameSchema, CrmCustomerSchema, CrmRenewalCheckSchema, CrmRenewalReviewSchema, CrmRenewalSelectionSchema } from "./customer-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
-import { CRM_AI_RESEARCH_SCENE, CRM_FOLLOWUP_TOOL } from "./ai-research-contracts";
+import { CRM_AI_RESEARCH_SCENE, CRM_FOLLOWUP_PRESET, CRM_FOLLOWUP_TOOL } from "./ai-research-contracts";
 
 export const CrmAgentResearchTaskRequestSchema = z.object({ goalId: CrmIdSchema,
   expectedRevision: CrmRevisionSchema.max(4294967295), expectedPlanVersion: CrmRevisionSchema.max(4294967295) }).strict();
@@ -113,8 +114,25 @@ export const CrmRenewalOperationsSchema = z.object({ checkedAt: timestamp, total
   watch: z.object({ state: z.enum(["not_installed", "disabled", "starting", "observed", "unavailable", "stopped"]),
     lastScanAt: timestamp.nullable() }).strict() }).strict();
 export type CrmRenewalPolicyChange = z.infer<typeof CrmRenewalPolicyChangeSchema>;
+// 绑定只由服务端从已经核准的配置生成。客户端续聊只带上次看到的会话和任务定位。
+export const CrmFollowupBindingSchema = CoreAiConversationBindingSchema.extend({
+  coreId: z.literal(CRM_FOLLOWUP_PRESET.coreId), presetId: z.literal(CRM_FOLLOWUP_PRESET.presetId),
+  templateVersion: z.literal(CRM_FOLLOWUP_PRESET.templateVersion),
+});
+export const CrmRenewalContinuationSchema = z.object({ conversationId: z.string().uuid(),
+  revision: CrmRevisionSchema.max(2147483646), previousTaskId: CrmIdSchema }).strict();
+export type CrmRenewalContinuation = z.infer<typeof CrmRenewalContinuationSchema>;
+export const CrmRenewalConversationQuerySchema = z.object({
+  conversationId: z.string().uuid().optional(), beforeId: z.string().uuid().optional(),
+}).strict();
+export const CrmRenewalConversationsSchema = z.object({ items: z.array(z.object({
+  conversationId: z.string().uuid(), revision: CrmRevisionSchema, turnId: z.string().uuid(),
+  number: CrmRevisionSchema, createdAt: timestamp, taskId: CrmIdSchema, status: taskStatus,
+}).strict()).max(10), nextId: z.string().uuid().nullable(), checkedAt: timestamp, visibleUntil: timestamp }).strict();
+export type CrmRenewalConversations = z.infer<typeof CrmRenewalConversationsSchema>;
 export const CrmRenewalPreparationSchema = CrmRenewalCheckSchema.required({ configuration: true }).extend({
   customerId: CrmIdSchema, goal: z.string().trim().min(1).max(4000).regex(/^[^\u0000]+$/),
+  continuation: CrmRenewalContinuationSchema.optional(),
   mode: z.enum(["single", "multi"]),
   /** 省略时沿用企业给本次资料开放的岗位。成员只能缩小专业分工。 */
   specialists: z.array(z.enum(AI_COLLABORATION_ROLES).exclude(["coordinator"])).min(1).max(3).optional(),

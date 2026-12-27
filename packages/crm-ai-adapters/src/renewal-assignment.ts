@@ -23,6 +23,7 @@ import { CrmError, CRM_RENEWAL_SCENE as scene, CrmRenewalAssignmentSchema, CrmRe
 import { CrmRenewalSourceManifestSchema, type createCrmRenewalInputParticipant } from './renewal-inputs';
 import { createCrmRenewalSources, projectRenewalExcerpts } from './renewal-sources';
 import { renewalOperationId } from './renewal-task';
+import { previousRenewalTurn, registerRenewalTurn, renewalConversationsOn } from './renewal-conversations';
 
 type Tx = Prisma.TransactionClient;
 type Authority = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>;
@@ -154,9 +155,35 @@ export function createRenewalAssignments(input: {
     return { context, scopeId: scope.id, principal, policy, payload, authorizationBindingHash, inputHash, limits, original, visibleUntil };
   }
 
+  async function conversations(authority: Authority, query: { conversationId?: string; beforeId?: string }) {
+    return db.$transaction(async tx => {
+      const context = await authority.principalOn(tx);
+      const scope = await tx.aiScope.findUnique({ where: { scopeKey: aiPersistenceScopeColumns(context.scope).scopeKey } });
+      const tenantId = context.scope.tenantId, ownerId = context.actor.userId;
+      if (!scope || scope.kind !== 'TENANT' || scope.tenantId !== tenantId || scope.workspaceId !== null) throw denied();
+      return renewalConversationsOn(tx, { scopeId: scope.id, tenantId, ownerId }, query,
+        taskId => authority.readActionOn(tx, taskId, 'read_metadata'), clock);
+    }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 });
+  }
+
+  async function priorOn(tx: Tx, authority: Authority, current: Awaited<ReturnType<typeof currentOn>>) {
+    const { scopeId, principal, payload: { command } } = current;
+    if (!command.continuation) return;
+    const previous = await bindingOn(tx, authority, command.continuation.previousTaskId, 'history');
+    if (previous.root.scopeId !== scopeId || previous.root.ownerId !== principal.subjectId) throw denied();
+    return previousRenewalTurn(tx, { scopeId, tenantId: principal.tenantId, ownerId: principal.subjectId }, command,
+      { inputRef: previous.inputRef, inputHash: previous.root.confirmedInputHash, customerId: previous.payload.command.customerId });
+  }
+
+  async function preflightOn(tx: Tx, authority: Authority, command: CrmRenewalPreparation) {
+    const current = await currentOn(tx, authority, command);
+    await priorOn(tx, authority, current);
+    return current;
+  }
+
   async function prepare(authority: Authority, raw: CrmRenewalPreparation): Promise<CrmRenewalPreparationReview> {
     const command = CrmRenewalPreparationSchema.parse(raw);
-    const { policy, limits, inputHash, payload, original, visibleUntil } = await db.$transaction(tx => currentOn(tx, authority, command),
+    const { policy, limits, inputHash, payload, original, visibleUntil } = await db.$transaction(tx => preflightOn(tx, authority, command),
       { isolationLevel: 'ReadCommitted', maxWait: 2500, timeout: 5000 });
     const now = clock();
     if (visibleUntil <= now.getTime()) throw denied();
@@ -281,8 +308,16 @@ export function createRenewalAssignments(input: {
   const requestKey = (operationId: string) => 'crm-renewal:' + operationId;
   async function assign(authority: Authority, raw: CrmRenewalAssignment) {
     const { reviewedHash, operationId, ...command } = CrmRenewalAssignmentSchema.parse(raw);
+    // 首次提交已推进对话版本。相同交办重入只能返回原收据，不能再次领取上一轮。
+    const recorded = await lookup(authority, operationId);
+    if (recorded.state === 'registered') {
+      const original = await db.$transaction(tx => bindingOn(tx, authority, recorded.receipt.taskId, 'history'),
+        { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 });
+      if (original.root.confirmedInputHash !== reviewedHash || hash(original.payload.command) !== hash(command)) throw conflict();
+      return recorded.receipt;
+    }
     // 只在进入原 Task 写事务前回报明确拒绝。写事务及其后的异常必须核对原操作。
-    const initial = await db.$transaction(tx => currentOn(tx, authority, command),
+    const initial = await db.$transaction(tx => preflightOn(tx, authority, command),
       { isolationLevel: 'ReadCommitted', maxWait: 2500, timeout: 5000 }).catch(error => {
         if (isRenewalPreflightConflict(error)) throw rejected();
         throw error;
@@ -347,6 +382,9 @@ export function createRenewalAssignments(input: {
             payload: initial.payload, contentHash: inputHash, authorizationBindingHash: initial.authorizationBindingHash,
             policyRevision: policy.revision, policyHash: policy.configurationHash, createdAt: at, expiresAt: policyDeadline,
           }, select: { id: true } });
+          const previous = await priorOn(tx, authority, initial);
+          await registerRenewalTurn(tx, { tenantId, scopeId, ownerId }, command,
+            { inputRef, inputHash, operationId, requestKey: requestKey(operationId), at }, previous);
           await registerRenewalActions(tx, scopeId, created.taskId, policyDeadline, readUntil);
           await input.crm.audit.recordCoreBusinessReceipt(tx, { tenantId, userId: ownerId, coreId: 'crm',
             targetType: 'crm-renewal-assignment', targetId: created.taskId, operationId, revision: 1,
@@ -371,5 +409,5 @@ export function createRenewalAssignments(input: {
     if (receipt.state !== 'registered' || receipt.receipt.taskId !== result.taskId) throw conflict();
     return receipt.receipt;
   }
-  return { prepare, assign, lookup, basis, basisOn, originalOn, bindingOn, entitlementOn, workBlockerOn };
+  return { conversations, prepare, assign, lookup, basis, basisOn, originalOn, bindingOn, entitlementOn, workBlockerOn };
 }

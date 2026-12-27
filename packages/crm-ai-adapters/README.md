@@ -1,5 +1,7 @@
 # CRM AI 参加者
 
+销售跟进的[对话和轮次](src/renewal-conversations.ts)与原交办在同一事务内登记。目录仅返回本人获权的任务定位和状态，回看目标、方案和收据分别沿原任务读取。续聊须选同一客户，重新核对订单、知识、技能及预算。上一轮含专业岗位仍在办理或账目待核时暂停追加。每轮有独立提案和批准，原交办号重入只核对原结果。旧任务仍从「我的任务」打开。
+
 本包是同宿主公共 AI 与 CRM 的选装连接。[显式 AI 宿主](../../apps/crm-api/src/crm-collaboration-ai.ts)提供当前成员、权限、数据和密钥服务。[续租任务](src/renewal-history.ts)沿原 Task、Run 和 Step 推进，模型调用经公共 Gateway，客户待办由 CRM 原服务写入。
 
 入口 [renewal-task](src/renewal-task.ts) → 公共 [批准消费](../ai-native-server/src/approval-persistence.ts) → CRM [同事务参加者](../crm-core/src/renewal-task.ts) → 原 [待办服务](../crm-core/src/customer-task-service.ts) 与 [PostgreSQL 仓储](../crm-core/src/customer-task-postgres.ts)。公开出口为 `@rental-os/crm-ai-adapters`，读取 CRM 合同走其正式 `/contracts`、参加者走 `/collaboration`。
