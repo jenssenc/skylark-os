@@ -6,6 +6,7 @@ const path = require('node:path');
 const { createHash, randomBytes } = require('node:crypto');
 const { startTestPostgres } = require('../fixtures/isolated-pg17.cjs');
 const postgres = require('../../scripts/ops/platform-backup-postgres.cjs');
+const { fileInventory, restoreFiles } = require('../../scripts/ops/platform-backup.cjs');
 const { assertPostgresDump, rewriteBackupForTarget } = require('../../scripts/ops/restore-core.cjs');
 const root = path.resolve(__dirname, '../..');
 const prepared = path.join(root, 'apps/rental-api/prisma-development');
@@ -87,31 +88,45 @@ async function exercise(pg, profile, directory, migrations, platformTables, { up
   node(db, [path.join(root, 'apps/platform-api/dist/initialize.js')]);
   const users = pg.sql(db, 'SELECT count(*) FROM "User"');
   assert.ok(Number(users) > 0);
-  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, db, true);
+  const sourceFiles = path.join(directory, 'source-files'), targetFiles = path.join(directory, 'restored-files');
+  fs.mkdirSync(sourceFiles, { mode: 0o700 });
+  fs.mkdirSync(targetFiles, { mode: 0o700 });
+  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, db, sourceFiles, true);
   if (upgrade) {
     // 只证明现有增量在基线数据上可前进，不把它当作旧发行版应用的升级。
     const before = ledger(pg, db);
+    const existingUsers = pg.sql(db, 'SELECT id FROM "User" ORDER BY id COLLATE "C"');
     for (const [name, bytes] of upgrade) { apply(name, bytes); migrations.set(name, bytes); }
     migrate(db, 'deploy');
     assert.deepEqual(ledger(pg, db), expected());
     assert.equal(ledger(pg, db).length, before.length + upgrade.size);
-    assert.equal(pg.sql(db, 'SELECT count(*) FROM "User"'), users);
+    assert.equal(pg.sql(db, 'SELECT id FROM "User" ORDER BY id COLLATE "C"'), existingUsers);
   }
   const original = fingerprint(pg, db);
   const links = platformTables && crossReferences(pg, db, platformTables);
   if (links) assert.ok(links.toPlatform <= 107 && links.fromPlatform <= 3, '新增平台跨域外键');
-  // 选用测试集群创建时的套接字，不读取外部连接串。只调用产品备份的数据库层。
+  // 复用数据库与文件备份层。组合宿主没有 platform-only 发行凭证，不替它生成凭证。
   const config = database => ({ host: pg.dir, port: pg.port, user: pg.user, database, schema: 'public', sslmode: 'disable' });
   const source = config(db), destination = config(target);
   const tables = await postgres.inventory(source);
   const start = Date.now();
-  const backup = await postgres.withReadLock(source, tables, async locked => ({
-    bytes: await postgres.dump(locked), migrations: await postgres.migrationFingerprint(locked)
-  }));
+  const backup = await postgres.withReadLock(source, tables, async locked => {
+    const files = fileInventory(sourceFiles), pointInTime = new Date().toISOString();
+    const bytes = await postgres.dump(locked), migrations = await postgres.migrationFingerprint(locked);
+    assert.deepEqual(fileInventory(sourceFiles), files);
+    assert.equal(files.length, platformTables ? 1 : 0);
+    return { bytes, migrations, files, pointInTime };
+  });
   const dumped = Date.now();
   pg.sql('postgres', 'CREATE DATABASE ' + target + ' TEMPLATE template0');
   const sql = rewriteBackupForTarget(assertPostgresDump(backup.bytes), db, target);
   await postgres.restoreDump(destination, sql);
+  if (platformTables) {
+    assert.throws(() => restoreFiles(targetFiles, [{ ...backup.files[0], sha256: '0'.repeat(64) }]), /backup_file_digest/);
+    assert.deepEqual(fs.readdirSync(targetFiles), []);
+  }
+  restoreFiles(targetFiles, backup.files);
+  if (platformTables) assert.throws(() => restoreFiles(targetFiles, backup.files), /restore_files_not_empty/);
   const restored = Date.now();
   assert.deepEqual(ledger(pg, target), expected());
   assert.deepEqual(fingerprint(pg, target), original);
@@ -133,9 +148,11 @@ async function exercise(pg, profile, directory, migrations, platformTables, { up
     await verifyRecoveredHost(pg.url(target), password, pg.dir, directory);
   }
   if (profile === 'l1') await verifyRecoveredHost(pg.url(target), password, pg.dir);
-  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, target);
+  if (platformTables) await require('../fixtures/rental-in-flight.cjs')(pg, target, targetFiles);
+  assert.deepEqual(fileInventory(sourceFiles), backup.files);
   assert.deepEqual(fingerprint(pg, db), original);
-  console.log(JSON.stringify({ profile, tables: original.tables.length, migrations: migrations.size, dumpMs: dumped - start,
+  console.log(JSON.stringify({ profile, pointInTime: backup.pointInTime, restoredAt: new Date(restored).toISOString(),
+    attachments: backup.files.length, tables: original.tables.length, migrations: migrations.size, dumpMs: dumped - start,
     restoreMs: restored - dumped, bytes: backup.bytes.length, changedTables: 0, links }));
   return new Set(original.tables);
 }
