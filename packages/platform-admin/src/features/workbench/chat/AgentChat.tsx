@@ -100,10 +100,11 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     return <div className={`chat-fold ${open ? 'is-open' : ''}`}><button type="button" className={`chat-fold-trigger ${busy ? 'chat-shimmer' : ''}`} aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>{label}<ChevronRight size={13} /></button><div className="chat-fold-grid" inert={!open}><div id={id}>{children}</div></div></div>;
   }
   const MessageTurn = memo(function MessageTurn({ message, siblings, onVersion, onEdit, onRetry, onCopy, onFeedback,
-    busy, hosted = false, readOnly = false, english = false, links, editDraftLabel, originalReplyLabel, renderText }: {
+    busy, hosted = false, readOnly = false, english = false, links, previews, editDraftLabel, originalReplyLabel, renderText }: {
     message: ChatNode; siblings: ChatNode[]; onVersion: (message: ChatNode) => void; onEdit: (message: ChatNode, text: string) => boolean;
     onRetry?: (message: ChatNode) => void; onCopy: (text: string) => void; onFeedback: (message: ChatNode, value: 'up' | 'down') => void; busy: boolean; hosted?: boolean;
     english?: boolean; links: ChatContentLinks; editDraftLabel?: string; originalReplyLabel?: string;
+    previews?: { current: string[] };
     readOnly?: boolean; renderText?: (message: AiChatMessage, body: ReactNode) => ReactNode;
   }) {
     const [editing, setEditing] = useState(false), [edit, setEdit] = useState(message.content);
@@ -132,7 +133,9 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); saveEdit(); }
       }} /><div><button onClick={cancelEdit}>{text('取消', 'Cancel')}</button><button onClick={saveEdit} disabled={busy || !edit.trim()}>{text('放入输入框', 'Use as draft')}</button></div></div> : <>
         {message.role === 'user' ? <div className="chat-user-body"><div className="chat-bubble"><ChatMarkdown content={message.content} onCopy={onCopy} links={hosted ? 'none' : 'web'} />
-          {!!message.attachments?.length && <div className="chat-attachments">{message.attachments.map(file => <span className="chat-file" key={file.id}>{file.preview ? <img src={file.preview} alt="" /> : <FileText size={15} />}<span>{file.name}</span></span>)}</div>}
+          {previews && !!message.attachments?.length && <div className="chat-attachments">{message.attachments.map(file => <span className="chat-file" key={file.id}>
+            {file.preview?.startsWith('blob:') && previews.current.includes(file.preview) ? <img src={file.preview} alt="" /> : <FileText size={15} />}
+            <span>{file.name}</span></span>)}</div>}
         </div></div> : <div className="chat-assistant-body">
           <div className="chat-reasoning"><ModelMark model={message.model} /><Fold label={summaryLabel} busy={message.status === 'thinking' && !message.thoughtFor}><p>{links === 'sources' && message.reasoning || text('任务步骤与事实来源见工作区。', 'See the results workspace for steps and sources.')}</p></Fold></div>
           {!!message.tools?.length && <div className="chat-tools">{message.tools.map(tool => <ToolCall key={tool.id} tool={tool} linkSources={links !== 'none'} />)}</div>}
@@ -173,7 +176,9 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     // the previous chat's attachments and text belong to the new recipient.
     const [inputs, setInputs] = useState(() => new Map<string | null, LocalInput>());
     const input = inputs.get(activeId) ?? emptyInput;
-    const attachments = host.attachments === true ? input.attachments : emptyInput.attachments;
+    const attachments = input.attachments;
+    // A withdrawn picker cannot turn a goal with files into a text-only send.
+    const filesBlocked = host.attachments !== true && attachments.length > 0;
     const editInput = useCallback((change: (previous: LocalInput) => LocalInput) => setInputs(previous => {
       const next = new Map(previous), value = change(previous.get(activeId) ?? emptyInput);
       if (value.text || value.attachments.length) next.set(activeId, value);
@@ -188,11 +193,11 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     const tooLong = host.maxInputLength !== undefined && draft.length > host.maxInputLength;
     const setDraft = host?.composer?.onChange ?? setLocalDraft;
     const changeDraft = (value: string) => { setEditConflict(false); setDraft(value); };
-    const liveComposer = useRef({ activeId, draft, setDraft, mounted: false });
+    const liveComposer = useRef({ activeId, draft, setDraft, input, filesBlocked, mounted: false });
     useLayoutEffect(() => {
-      liveComposer.current = { activeId, draft, setDraft, mounted: true };
+      liveComposer.current = { activeId, draft, setDraft, input, filesBlocked, mounted: true };
       return () => { liveComposer.current.mounted = false; };
-    }, [activeId, draft, setDraft]);
+    }, [activeId, draft, setDraft, input, filesBlocked]);
     const [menu, setMenu] = useState<'chats' | 'models' | null>(null), [announcement, setAnnouncement] = useState(host.notice);
     const [busy, setBusy] = useState(false), [atBottom, setAtBottom] = useState(true);
     const flight = useRef<{ chatId: string; cancel(): void } | null>(null);
@@ -203,6 +208,7 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     const scrollPositions = useRef(new Map<string, { top: number; follow: boolean }>());
     const follow = useRef(true), localObjectUrls = useRef<string[]>([]);
     const objectUrls = store?.objectUrls ?? localObjectUrls;
+    const previews = host.attachments === true ? objectUrls : undefined;
     const followingFrame = useRef(0), lastScrollTop = useRef(0);
     const requestFollow = useRef<(() => void) | null>(null);
     const menuId = useId();
@@ -416,6 +422,7 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
     const send = (prompt?: string) => {
       const text = prompt ?? draft, filesToSend = prompt === undefined ? attachments : [];
       if (disabled || document.hidden || !liveComposer.current.mounted || liveComposer.current.activeId !== activeId
+        || liveComposer.current.input !== input || liveComposer.current.draft !== draft || filesBlocked || liveComposer.current.filesBlocked
         || flight.current || (!text.trim() && !filesToSend.length) || model.disabled || store && !chat
         || host.maxInputLength !== undefined && text.length > host.maxInputLength || !host.canSend(text)) return;
       const target = chat ?? fromMessages(uid(), text.trim().slice(0, 42) || 'Attachments', []);
@@ -425,7 +432,8 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
           const next = new Map(previous); next.delete(activeId); next.set(target.id, input); return next;
         });
       }
-      const path = messages;
+      const path = host.attachments === true ? messages : messages.map(message =>
+        message.attachments?.length ? { ...message, attachments: undefined } : message);
       const user: ChatNode = { id: uid(), role: 'user', parent: path.at(-1)?.id ?? ROOT,
         content: host?.preserveInput ? text : text.trim(), attachments: filesToSend };
       mutate(target.id, value => appendNode(value, user));
@@ -523,10 +531,10 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       const siblings = versions[message.role].get(message.parent)!;
       return <MessageTurn key={message.id} message={message} siblings={siblings.length > 1 ? siblings : noVersions}
         onVersion={pickVersion} onEdit={editMessage} onRetry={host.onRetry ? retry : undefined} onCopy={copy} onFeedback={feedback}
-        busy={busy || disabled} hosted readOnly={host.readOnly} english={english} links={host.demoSourceLinks ? 'sources' : 'none'}
+        busy={busy || disabled} hosted readOnly={host.readOnly} english={english} previews={previews} links={host.demoSourceLinks ? 'sources' : 'none'}
         editDraftLabel={host.editAsDraft?.label} originalReplyLabel={host.originalReplyLabel} renderText={host.renderText} />;
     }), [messages, versions, pickVersion, editMessage, host.onRetry, retry, copy, feedback, busy, disabled, host.readOnly, english,
-      host.demoSourceLinks, host.editAsDraft?.label, host.originalReplyLabel, host.renderText]);
+      previews, host.demoSourceLinks, host.editAsDraft?.label, host.originalReplyLabel, host.renderText]);
     const hostedEmpty = () => host?.emptyState?.({ hasDraft: Boolean(draft || attachments.length), disabled: disabled || busy,
       fill: value => {
         if (disabled || busy || liveComposer.current.activeId !== activeId || liveComposer.current.draft || attachments.length || !value.trim()) return;
@@ -568,7 +576,14 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
       <div className="chat-composer-wrap"><form className="chat-composer" onSubmit={event => { event.preventDefault(); send(); }}>
         {host?.composerContext && <div className="chat-composer-context">{host.composerContext}</div>}
         {host?.composerControls}
-        {!!attachments.length && <div className="chat-attachments">{attachments.map(file => <span key={file.id} className="chat-file">{file.preview ? <img src={file.preview} alt="" /> : <FileText size={16} />}<span>{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}><X size={13} /></button></span>)}</div>}
+        {!!attachments.length && <div className="chat-attachments">{attachments.map((file, index) => {
+          const name = filesBlocked ? text('本地附件 ', 'Local file ') + (index + 1) : file.name;
+          return <span key={file.id} className="chat-file">
+            {!filesBlocked && file.preview ? <img src={file.preview} alt="" /> : <FileText size={16} />}
+            <span>{name}</span><button type="button" disabled={disabled} aria-label={text('移除', 'Remove ') + name}
+              onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}><X size={13} /></button>
+          </span>;
+        })}</div>}
         <div className="chat-input-row"><textarea ref={composer} rows={2} disabled={disabled} aria-invalid={tooLong || undefined} aria-label={text('消息', 'Message')} placeholder={placeholder} value={draft} onChange={event => { changeDraft(event.target.value); }} onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
         }} /></div><div className="chat-composer-toolbar"><button type="button" className="chat-icon" aria-label={text('添加附件', 'Add attachments')}
@@ -582,20 +597,23 @@ export function createAgentChat(presentation: AgentChatPresentation = {}) {
             if (host?.selectedModel === undefined) setModel(item);
             setMenu(null); setAnnouncement(`${item.name} selected`); modelsButton.current?.focus();
           }}><ModelMark model={item} /><span><strong>{item.name}</strong><small>{item.note}</small></span>{item.id === model.id && <Check size={14} />}</button>)}{host?.modelActions}</div>}
-        </div><button className="chat-send" type={busy ? 'button' : 'submit'} aria-label={busy ? text('停止回复', 'Stop reply') : text('发送消息', 'Send message')} disabled={disabled || (!busy && (tooLong || model.disabled || (!draft.trim() && !attachments.length) || Boolean(host?.sendAvailable && !host.sendAvailable(draft))))} onClick={busy ? stopFromControl : undefined}>{busy ? <Square size={13} fill="currentColor" /> : <ArrowUp size={18} />}</button></div></div>
-        <input ref={files} type="file" multiple className="sr-only" disabled={disabled || host.attachments !== true} tabIndex={-1} aria-label="Choose attachments" onChange={event => {
+        </div><button className="chat-send" type={busy ? 'button' : 'submit'} aria-label={busy ? text('停止回复', 'Stop reply') : text('发送消息', 'Send message')} disabled={disabled || (!busy && (filesBlocked || tooLong || model.disabled || (!draft.trim() && !attachments.length) || Boolean(host?.sendAvailable && !host.sendAvailable(draft))))} onClick={busy ? stopFromControl : undefined}>{busy ? <Square size={13} fill="currentColor" /> : <ArrowUp size={18} />}</button></div></div>
+        <input key={activeId} ref={files} type="file" multiple className="sr-only" disabled={disabled || host.attachments !== true} tabIndex={-1} aria-label={text('选择附件', 'Choose attachments')} onChange={event => {
           const valid = event.currentTarget === picker.current && event.currentTarget === files.current;
-          picker.current = null;
+          if (valid) picker.current = null;
           if (!valid || disabled || !host.attachments || document.hidden) { event.currentTarget.value = ''; return; }
           const picked = [...(event.target.files ?? [])].map(file => {
             const preview = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
             if (preview) objectUrls.current.push(preview);
             return { id: uid(), name: file.name, size: file.size, type: file.type, preview };
           });
-          setAttachments(previous => [...previous, ...picked]); event.target.value = ''; setAnnouncement('Files attached locally. Nothing uploaded.');
+          setAttachments(previous => [...previous, ...picked]); event.target.value = '';
+          setAnnouncement(text('已选择本地附件，尚未上传。', 'Files selected locally. Nothing uploaded.'));
         }} />
       </form><div className="chat-notice" role="status">{tooLong
         ? text('输入已超过 ' + host.maxInputLength + ' 字符，请缩短后再发送。', 'Shorten the message to ' + host.maxInputLength + ' characters before sending.')
+        : filesBlocked ? text('附件功能暂不可用。请等功能恢复，或移除本地附件后再发送文字。',
+          'Attachments are unavailable. Wait for access or remove local files before sending text.')
         : editConflict && host?.editAsDraft ? host.editAsDraft.conflict
         : host.notice}</div></div>
       <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
