@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { Prisma } from '@prisma/client';
+import type { KnowledgeDocumentRetention } from '@rental-os/ai-native-server/knowledge-persistence';
 import { type AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { AI_KNOWLEDGE_DRAFT_VERSION } from '@rental-os/platform-contracts';
 import type { KnowledgeDocumentPorts, KnowledgeRecord, KnowledgeAction, KnowledgeAuthorizationRequest, KnowledgeRepositoryPort } from './knowledge.ports';
@@ -11,15 +11,7 @@ import { AI_RETENTION_POLICY } from '../privacy/retention-policy';
 /** Server-only binding to the ORIGINAL repository transaction. The caller
  * supplies its transaction-bound repository, not another storage/runtime chain.
  * The server composition owns this port; HTTP and model input never supply it. */
-export type KnowledgeDeletionOwner = { tenantId: string; workspaceId: string };
-export interface KnowledgeDocumentRetention {
-  lockSource(tx: Prisma.TransactionClient, scope: AiExecutionContext['scope']): Promise<{ scopeId: string; owner: KnowledgeDeletionOwner }>;
-  inspectSource(tx: Prisma.TransactionClient, scopeId: string, kind: 'knowledge', resourceId: string,
-    owner: KnowledgeDeletionOwner): Promise<'clear' | 'held' | 'unavailable'>;
-  eraseCopies(tx: Prisma.TransactionClient, input: { scopeId: string; owner: KnowledgeDeletionOwner;
-    kind: 'knowledge'; resourceId: string; now: Date; check(): Promise<void> }): Promise<unknown>;
-  withTransaction<T>(work: (tx: Prisma.TransactionClient, repository: KnowledgeRepositoryPort) => Promise<T>): Promise<T>;
-}
+export type { KnowledgeDocumentRetention, KnowledgeDeletionOwner } from '@rental-os/ai-native-server/knowledge-persistence';
 
 /** Original document lifecycle/CAS and read authorization. Explicit deletion
  * checks retained source evidence in the same scope-locked transaction. Logical

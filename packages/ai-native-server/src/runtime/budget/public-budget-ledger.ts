@@ -6,8 +6,10 @@ import { BudgetError } from './budget.ports';
 import { PrismaBudgetLedgerRepository, type BudgetLedgerDatabase, type BudgetLedgerTransactionHooks } from './prisma-budget-ledger.repository';
 import { consumeAiCollaborationModelBudget } from '../../collaboration-model-budget';
 
-export { BudgetError } from './budget.ports';
-export type { BudgetAuthority, BudgetEvidencePort, BudgetQuotePort } from './budget.ports';
+export { BudgetError, isOriginalBudgetLifecycleAction } from './budget.ports';
+export type { BudgetAction, BudgetStatus, BudgetPolicyKey, BudgetPolicy, BudgetSettingsOperation,
+  BudgetGrant, BudgetAuthority, BudgetRevalidate, BudgetReserveCommand, BudgetQuote, BudgetQuotePort,
+  BudgetRecord, BudgetUsageEvidence, BudgetEvidencePort, BudgetTransactionRepository } from './budget.ports';
 export { BudgetService } from './budget.service';
 
 type TaskTransactions = Pick<ReturnType<typeof createAiTaskTransactionBoundary<Prisma.TransactionClient>>, 'withAiTaskTransaction'>;

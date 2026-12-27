@@ -7,5 +7,10 @@ export { KnowledgeError, KnowledgeCommitUnknownError } from './runtime/knowledge
 export { authorizePublicKnowledgeReadOn, createPublicAiKnowledgeSourceReader, unselectedAiKnowledgeSources,
   type AiKnowledgeNativeSourceAuthority, type AiKnowledgeSelectableChunk, type AiKnowledgeSelectablePage,
   type AiKnowledgeSourceSnapshot, type AiKnowledgeSourceSubject } from './runtime/knowledge/knowledge-native-sources';
+export type { KnowledgeDocumentRetention, KnowledgeDeletionOwner } from './runtime/knowledge/knowledge-document.service';
 export type { KnowledgeAuthorizationPort, KnowledgeFilePort, KnowledgeSearchAuthorizationPort,
-  KnowledgeContentPort, KnowledgeGrant, MemoryAuthorizationPort } from './runtime/knowledge/knowledge.ports';
+  KnowledgeContentPort, KnowledgeGrant, MemoryAuthorizationPort, KnowledgeUploadRevision,
+  KnowledgeAction, KnowledgeAuthorizationRequest, KnowledgeClock, KnowledgeOperation, KnowledgeIndexJob,
+  KnowledgeIndexPort, KnowledgeInvalidationPort, KnowledgeRecord, KnowledgeRepositoryPort, KnowledgeParserPort,
+  KnowledgeDocumentConstraint, KnowledgeSearchPort, MemoryAction, MemoryConfirmation, MemoryConfirmationPort,
+  MemoryRepositoryPort, StructuredMemoryPorts, KnowledgeDocumentPorts } from './runtime/knowledge/knowledge.ports';

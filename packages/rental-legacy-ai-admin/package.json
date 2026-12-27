@@ -84,6 +84,7 @@
     "lint": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@rental-os/ai-native-admin": "0.3.0",
     "@rental-os/platform-admin": "0.1.0",
     "@rental-os/platform-contracts": "0.1.0",
     "@rental-os/shared": "0.1.0",

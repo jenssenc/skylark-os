@@ -2,6 +2,8 @@
 
 通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
 
+选装宿主须配套构建公共包和兼容包。知识、批准消费与预算参加者分别从 [knowledge-persistence](src/knowledge-persistence.ts)、[public-approval-persistence](src/runtime/public-approval-persistence.ts) 和 [public-budget-ledger](src/runtime/budget/public-budget-ledger.ts) 引用原类型。预算的 `isOriginalBudgetLifecycleAction` 仅分类既有预留动作，每次处理仍核原关联、权限与凭据。[task-observation](src/task-observation.ts) 的 `projectAiTaskWireEvent` 仅投影已获准的事件行，读取与正文擦除使用同一字段清单。它不查询数据库，也不判定访问权。
+
 委托管理、原控制回执与事件唤醒沿用原有公共出口。宿主须自行装配可信事件源、当前授权、预算和原派发收据，安装本包不会自动启动巡检。局部重规划、跨 Core 候选和批次交付核验保留在仓库源码中，未向宿主导出。依赖早期开发版这些入口的接入方须保持原版配对，待宿主完成授权、业务执行和恢复验证后再升级。
 
 `@rental-os/ai-native-server/collaboration-plan` 按固定续租模板核对提案、依赖和原派发记录，生成受限的计划修订及原客户待办意图标识。默认单人协调，多角色模式只支持客户、租赁、政策知识三项分析。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据，本模块不启动任务或创建待办。

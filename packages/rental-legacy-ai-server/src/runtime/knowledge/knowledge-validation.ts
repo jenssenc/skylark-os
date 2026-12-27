@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { fingerprint } from '../../knowledge-fingerprint';
 import { z } from 'zod';
 import { type AiExecutionContext, type AiExecutionScope } from '@rental-os/platform-contracts/ai-gateway';
 import { AI_KNOWLEDGE_DRAFT_VERSION, type AiKnowledgeChunkDraft, type AiKnowledgeDocumentDraft, type AiMemoryDraft } from '@rental-os/platform-contracts';
@@ -52,7 +52,7 @@ export async function authorize(port: KnowledgeAuthorizationPort, context: AiExe
 export function queueIndex(record: KnowledgeRecord, kind: 'upsert' | 'remove', operationId: string): KnowledgeRecord {
   return { ...record, indexJob: { operationId, kind, status: 'pending', documentVersion: record.document.documentVersion, aclRevision: record.document.aclRevision, generation: record.revision } };
 }
-export function fingerprint(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
+export { fingerprint };
 export function operationFingerprint(context: Pick<AiExecutionContext, 'scope' | 'actor' | 'audience'>, value: unknown): string {
   return fingerprint(['knowledge-operation-v1', { scope: structuredClone(context.scope), actor: actor(context), audience: context.audience }, value]);
 }

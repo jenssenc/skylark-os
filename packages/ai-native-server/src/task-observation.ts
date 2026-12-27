@@ -21,7 +21,8 @@ import { TaskGoalVerificationReader, type TaskGoalEvidenceSource, type TaskGoalV
 import type { AiTaskGoalVerificationReadDraft } from '@rental-os/platform-contracts/ai-goal-verification';
 
 export { aiTaskMetadataQuerySchema, type AiTaskListAuthority } from './runtime/ai-task-list.repository';
-export { TaskEventReader, type TaskEventDatabase, type TaskResultKind } from './runtime/task-event-reader';
+// Pure projection for an already authorized row. It neither reads the store nor grants access.
+export { TaskEventReader, projectAiTaskWireEvent, type TaskEventDatabase, type TaskResultKind } from './runtime/task-event-reader';
 export { aiTaskAccessFromContext } from './runtime/task-owner-access';
 export { aiTaskHasUnresolvedEffects } from './runtime/task-unresolved-effects';
 export { createRelatedTaskObservation, type TaskReadRelationSource, type TaskRelationSubject } from './runtime/task-related-read';
