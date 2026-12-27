@@ -17,6 +17,13 @@ export { AiPlatformRetentionRestoreVerifier, type AiPlatformRetentionRestorePerm
 export { retentionPublicKeyHash } from './runtime/privacy/retention-restore';
 export { PlatformRetentionOperations, type PlatformRetentionHost, type PlatformRetentionIdentity } from './runtime/privacy/platform-retention';
 export { createAiTaskBodyErasure } from './runtime/privacy/task-body-erasure';
+export { aiTaskHasUnresolvedEffects } from './runtime/task-unresolved-effects';
+export { retentionHttpRequest, retentionHttpResponse, platformRetentionHttpRequest, platformRetentionHttpResponse }
+  from './runtime/privacy/retention-http.contract';
+export { logInterruptedRetention, retentionCandidate, retentionPageObservation, logRetentionPage }
+  from './runtime/privacy/retention-page-observation';
+/** Only the page format is shared. Each verifier still issues and checks its own permits. */
+export { signManifestPages, verifyManifestPages } from './runtime/privacy/retention-manifest-pages';
 
 type Tx = Prisma.TransactionClient;
 type Reader = Pick<Tx, '$queryRaw'>;

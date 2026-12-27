@@ -1,5 +1,7 @@
 # AI Native 服务端
 
+[正文存储](src/runtime/privacy/prisma-ai-body-storage.ts)复用公共包的字段处理和事务绑定，保留 Rental 的视图标识和原始 SQL 材料绑定。知识的版本、索引、缓存和结构化记忆复用[公共实现](../ai-native-server/src/knowledge-persistence.ts)。来源权限、业务事实、Nest 注入标识与恢复凭证仍归当前宿主。
+
 请成套构建本包和同版本公共 AI 服务。[租户配置仓储](src/runtime/tenant-model-profile.repository.ts)与[平台连接](src/runtime/platform-model-connection.ts)沿用 Rental 的授权和原事务，配置、Profile 与原操作收据从公共 `model-configuration` 引用。Responses 和 Messages 由公共 `model-adapters` 编解码。[输入计数](src/runtime/input-counting/count-tokens.protocol.ts)只接受非流式请求，原工具结果也沿用该限制。供应商调用、工具权限和用量入账仍由原宿主控制。任务转换与检查点共用公共校验，断线只停止等待，恢复时须核对原操作。
 
 [模型能力检测](src/runtime/text-capability-probe.ts)和[原证据读取](src/configuration/provider-capability-evidence.ts)复用公共配置实现，实际派发和写入继续受宿主控制。[预算账本](src/runtime/budget/prisma-budget-ledger.repository.ts)在原 Task 锁内检查工作空间任务的人工接管状态，租户级[用量归属](src/runtime/budget/prisma-gateway-accounting-facts.ts)仍只允许运营人员。预占后缺少可信回执时按原调用核账，不能重新派发。

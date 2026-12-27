@@ -1,5 +1,7 @@
 # Zelo 公共 AI 服务端
 
+选装宿主用 [createAiBodyStorageHost](src/runtime/public-rental-adapter-ports.ts) 绑定自己的正文视图标识。编解码、字段清单和原事务绑定共用[正文存储实现](src/runtime/privacy/prisma-ai-body-storage.ts)。跨宿主或不同编解码器的视图不能混用。恢复清单只复用[分页格式和签验逻辑](src/platform-retention.ts)，仍须由对应宿主核验本次恢复的范围和凭证。
+
 通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
 
 `model-configuration` 提供配置校验、原连接、Profile 仓储与原操作收据。宿主须核实当前权限，在原事务内提交，按原主体和工作空间核对保存结果。`model-adapters` 提供 Responses 和 Messages 编解码、流式解析、用量校验与计数材料生成。宿主提供已授权工具、选择计数范围并控制实际调用，材料摘要不能替代用量收据。`task-transitions` 和 `task-steps` 校验转换条件及检查点，提交仍须原租约、修订和授权。`request-binding` 的 `withRequestAbort` 只停止等待。断线后须按原操作核对执行结果。

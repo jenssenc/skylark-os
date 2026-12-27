@@ -8,7 +8,11 @@ export type { AiTaskRepositoryAuthority } from './task-persistence.repository';
 export { TaskEventReader, type TaskEventDatabase } from './task-event-reader';
 export { PlatformRetentionOperations, platformRetentionCleanupSchema, type PlatformRetentionIdentity } from './privacy/platform-retention';
 export { createAiTaskBodyErasure } from './privacy/task-body-erasure';
-export { createAiBodyStorageDatabase } from './privacy/prisma-ai-body-storage';
+export { createAiBodyStorageDatabase, createAiBodyStorageHost, AiBodyStorageUnknownError, AI_BODY_STORAGE_KINDS,
+  type AiBodyStorageKind, type AiBodyStorageCursor, type AiBodyStorageMetadata, type AiBodyProtectionPage }
+  from './privacy/prisma-ai-body-storage';
+export { AI_BODY_STORAGE_VERSION, AI_BODY_TITLE_PLACEHOLDER, AiBodyStorageCodec, isAiBodyRecord, type AiBodyCipher }
+  from './privacy/ai-body-storage.codec';
 
 /** The opted-in host binds this token to the same selected Client's AI view. */
 export const AI_NATIVE_BODY_DATABASE = Symbol('AI_NATIVE_BODY_DATABASE');
