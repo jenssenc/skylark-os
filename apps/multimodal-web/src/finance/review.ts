@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { ClientItem, ClientPageData, ClientPageRequest } from "@rental-os/platform-client-contracts";
 import { selectedInvoiceLine } from "./decisions";
 import { financialAction } from "./results";
+import { offerReview } from "./benefits";
 
 const id = z.string().uuid(), charge = z.object({ chargeId: id });
 const statement = z.object({ statement: z.object({ id, enterpriseId: id, counterpartyId: id, direction: z.literal("receivable"),
@@ -15,7 +16,7 @@ const fixed = /^(0|[1-9][0-9]{0,23})\.[0-9]{2}$/u;
 const titles = ["未税", "税额", "含税"];
 const fields = ["net", "tax", "gross"];
 type Values = Readonly<Record<string, string>>;
-interface Review { confirm: string; lines?: string[]; problem?: string }
+interface Review { confirm: string; lines?: string[]; problem?: string; expiresAt?: number }
 const describe = (item: ClientItem) => [item.title, item.status, item.detail].filter(Boolean).join(" · ");
 
 // 单笔和合票均以已核的原业务、费用顺序为准。找不到原行或定位不唯一时仅允许回到原业务重新选择。
@@ -84,6 +85,7 @@ function lineReview(action: string, page: ClientPageData, request: ClientPageReq
 
 export function financeReview(action: string, page: ClientPageData, request: ClientPageRequest, values: Values): Review | undefined {
   if (!financialAction(action)) return;
+  if (action === "claim-coupon" || action === "exchange-points") return offerReview(action, page, request);
   if (action === "submit-invoice" || action === "decide-statement-lines") return lineReview(action, page, request, values);
   const only = (...keys: string[]) => page.items.filter(item => keys.includes(item.id)).map(describe);
   if (action === "confirm-statement" || action === "dispute-statement") {

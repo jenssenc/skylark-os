@@ -337,12 +337,11 @@ function ActionReview({ actionId, page, disabled }: { actionId: string; page: Cl
     </Alert>;
   }
   const quote = actionId === "accept-quote";
-  const reward = actionId === "claim-coupon" || actionId === "exchange-points";
-  if (!quote && !reward && actionId !== "submit-demand") return null;
-  const facts = page.items.filter(item => reward ? item.id === "points" || (item.id.startsWith("offer-") && item.status === "已选中") : !item.destination);
+  if (!quote && actionId !== "submit-demand") return null;
+  const facts = page.items.filter(item => !item.destination);
   if (quote) return <QuoteReview facts={facts} disabled={disabled} />;
   return <section className="mm-ws-line-card">
-    <strong>{reward ? "本次所选优惠" : "核对本次询价"}</strong>
+    <strong>核对本次询价</strong>
     {page.description && <p>{page.description}</p>}
     <dl className="mm-ws-kv-grid">
       {facts.map(item => (
@@ -352,8 +351,7 @@ function ActionReview({ actionId, page, disabled }: { actionId: string; page: Cl
         </div>
       ))}
     </dl>
-    <label><input type="checkbox" required disabled={disabled} /> {reward ? "已核对所选规则、有效期与使用条件，确认本次办理。"
-      : "我已核对需求内容和询价对象，同意提交本次询价。"}</label>
+    <label><input type="checkbox" required disabled={disabled} /> 我已核对需求内容和询价对象，同意提交本次询价。</label>
   </section>;
 }
 
@@ -392,9 +390,14 @@ function ActionFormSurface({
 }) {
   const { view, locale, disabled, generation, routeId } = context;
   const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
+  const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
+    : coordinationAction(action.id) ? coordinationReview(action.id, context.page, context.request, draft)
+    : aftercareAction(action.id) ? aftercareReview(action.id, context.page, context.request, draft)
+    : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
   const timedQuote = action.id === "accept-quote" || action.id === "request-quote-negotiation";
+  const offerExpiry = review && "expiresAt" in review && typeof review.expiresAt === "number" ? review.expiresAt : undefined;
   const expiry = timedQuote ? Date.parse(context.page.items.find(row => row.id === "validity")?.detail ?? "")
-    : action.id === "authorize-project-coordinator" && draft.validUntil ? Date.parse(draft.validUntil) : undefined;
+    : action.id === "authorize-project-coordinator" && draft.validUntil ? Date.parse(draft.validUntil) : offerExpiry;
   const [pastDeadline, markExpired] = useState(false);
   useEffect(() => {
     if (expiry === undefined) { markExpired(false); return; }
@@ -408,10 +411,6 @@ function ActionFormSurface({
     return () => clearTimeout(timer);
   }, [expiry]);
   const overlayProps = useWebsiteOverlayProps();
-  const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
-    : coordinationAction(action.id) ? coordinationReview(action.id, context.page, context.request, draft)
-    : aftercareAction(action.id) ? aftercareReview(action.id, context.page, context.request, draft)
-    : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
   // 仅认可当前页和客户核过的这一份输入。任何改动、拒绝后重读或切换批次均须重新确认。
   const [checked, setChecked] = useState<{ page: ClientPageData; values: typeof draft }>();
   const reviewed = checked?.page === context.page && checked.values === draft;
@@ -606,7 +605,7 @@ function ActionFormSurface({
           {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}
           {draft.signedAt && <div>签收时间 · {new Date(draft.signedAt).toLocaleString("zh-CN", { hour12: false })}（本机时间）</div>}
           {draft.evidence && <div>办理说明 · {draft.evidence}</div>}
-          {pastDeadline && !timedQuote ? <p role="status">授权截止时间已过或无法核实，请更正后重新核对。</p>
+          {pastDeadline && !timedQuote ? <p role="status">{offerExpiry !== undefined ? "所选优惠已过期，请重新读取当前规则。" : "授权截止时间已过或无法核实，请更正后重新核对。"}</p>
           : review.problem ? <p role="status">{review.problem}</p> : <label>
             <input type="checkbox" required checked={reviewed} disabled={disabled || activity.busy}
               onChange={event => setChecked(event.currentTarget.checked ? { page: context.page, values: draft } : undefined)} />
@@ -1065,7 +1064,7 @@ export function MultimodalShipperWorkspace({
                 </div>}
                 {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
                   {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
-                  {financial && <div>原单据 {financial.id} · 原修订 {financial.revision}</div>}
+                  {financial && <div>{financial.summary}</div>}
                   {aftercare && <div>{aftercare.label} {aftercare.id} · 原修订 {aftercare.revision}</div>}
                   {coordination && <div>项目 {coordination.projectId} · 原修订 {coordination.revision}</div>}
                   {!saved && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}

@@ -14,6 +14,7 @@ import { TRANSPORT_CLIENT_ROUTES } from "./transport";
 import { createMultimodalFinanceRoutes } from "./finance/contribution";
 import { invoicePage, refundPage, statementPage } from "./finance/decisions";
 import { withFinanceResults } from "./finance/results";
+import { couponPage, suggestionPage } from "./finance/benefits";
 import { refundApplicationsClientRoutes } from "./finance/refund-applications";
 import { prepaidBalancesClientRoutes } from "./finance/prepaid-balances";
 import { benefitReturnClientRoutes } from "./finance/benefit-returns";
@@ -56,7 +57,8 @@ export function createCustomerBusinessRoutes(http: OrdersClientRequest, files?: 
     const invoices = { ...ports.invoices, request: invoicePage(splits.withRequestSplitEntry(ports.invoices.request)) };
     const refunds = ports.refundApplications;
     return [
-      ...createMultimodalFinanceRoutes({ ...ports.settlements, ...ports.benefits, statement: statementPage(transport) }, invoices),
+      ...createMultimodalFinanceRoutes({ ...ports.settlements, ...ports.benefits, statement: statementPage(transport),
+        benefitsWithLedger: couponPage(ports.benefits.benefitsWithLedger), suggestionRewards: suggestionPage(ports.benefits.suggestionRewards) }, invoices),
       ...refundApplicationsClientRoutes({ ...refunds, load: refundPage(refunds.load, false), loadApplication: refundPage(refunds.loadApplication, true) }),
       ...statementDisputeClientRoutes(createStatementDisputeClientPort(transport))
     ];

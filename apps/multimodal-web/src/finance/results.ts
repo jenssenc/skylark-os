@@ -4,6 +4,7 @@ import { ClientError, type ClientAction, type ClientOperationReference, type Cli
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 
 const targets = {
+  "claim-coupon": "coupon", "exchange-points": "coupon",
   "confirm-statement": "statement", "dispute-statement": "statement", "decide-statement-lines": "review",
   "prepare-payment": "payment_order", "confirm-payment": "payment_order", "submit-transfer": "movement",
   "create-refund-draft": "refund", "submit-refund-application": "application", "withdraw-refund-application": "application",
@@ -11,6 +12,7 @@ const targets = {
 } as const;
 type Kind = typeof targets[keyof typeof targets];
 const destinations: Record<Kind, [string, string]> = {
+  coupon: ["finance-benefits", "核对本企业当前券与积分"],
   statement: ["finance-statement", "查看原账单"], review: ["finance-statement-line-review", "核对原账单逐行反馈"],
   payment_order: ["finance-payment-order", "核对原付款单与到账进度"], movement: ["finance-movement", "核对原款项与核销进度"],
   refund: ["finance-refund-applications", "查看原退款草稿与申请记录"], application: ["finance-refund-application", "查看本次退款申请"],
@@ -36,10 +38,11 @@ export function pendingInvoice(request: ClientPageRequest, pending: readonly Cli
 }
 
 const receipt = base.extend({ operationId: id, recordId: id, revision, kind: z.string() });
+const benefitReceipt = z.object({ operationId: id, coupon: base.extend({ id, name: z.string(), ruleVersion: z.number().int() }) });
 const application = z.object({ operationId: id, application: base.extend({ id, revision }) });
 const review = z.object({ operationId: id, record: z.object({ id, revision, enterpriseId: id, counterpartyId: id }) });
 const link = Symbol("financial-result");
-interface ResultLink { label: string; route: string; params: Record<string, string>; id: string; revision: number }
+interface ResultLink { label: string; route: string; params: Record<string, string>; summary: string }
 export function financialResult(value: ClientOperationResult): ResultLink | undefined {
   if (value.status === "recorded" && value.reference.coreId === "multimodal" && financialAction(value.reference.actionId))
     return (value as ClientOperationResult & { [link]?: ResultLink })[link];
@@ -72,11 +75,22 @@ function observe(http: OrdersClientRequest, make: Factory, routeId: string, acti
   const checked = (value: ClientOperationResult): ClientOperationResult => {
     if (value.status !== "recorded") return value;
     const kind = targets[actionId], [route, label] = destinations[kind];
+    if (value.reference.actionId !== actionId || value.reference.routeId !== routeId) throw new ClientError("unavailable");
+    // 领取和兑换收据只给当时的券与规则版本，不是券的当前修订或状态。
+    if (kind === "coupon") {
+      const { operationId, coupon } = benefitReceipt.parse(raw);
+      if (operationId !== value.reference.operationKey) throw new ClientError("unavailable");
+      const params = { enterpriseId: coupon.enterpriseId, customerId: coupon.customerId, couponId: coupon.id };
+      const summary = coupon.name + " · 原券规则第 " + coupon.ruleVersion + " 版 · 券号 " + coupon.id;
+      const verified = { ...value, [link]: { route, label, params, summary } satisfies ResultLink };
+      return verified;
+    }
     const { operationId, recordId, revision, customerId, enterpriseId } = source(raw, kind);
-    if (operationId !== value.reference.operationKey || value.reference.actionId !== actionId || value.reference.routeId !== routeId)
+    if (operationId !== value.reference.operationKey)
       throw new ClientError("unavailable");
     const params = { enterpriseId, customerId, [kind === "refund" ? "refundId" : "id"]: recordId };
-    const verified = { ...value, [link]: { route, label, params, id: recordId, revision } satisfies ResultLink };
+    const summary = "原单据 " + recordId + " · 原修订 " + revision;
+    const verified = { ...value, [link]: { route, label, params, summary } satisfies ResultLink };
     return verified;
   };
   return { selected, checked };
