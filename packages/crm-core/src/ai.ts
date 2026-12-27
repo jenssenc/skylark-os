@@ -4,7 +4,8 @@ import { AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER } from "@rental-os/platform-con
 import { CORE_AI_CONTRIBUTION_VERSION, parseCoreAiContribution } from "@rental-os/core-contracts/ai";
 import { CRM_AGENT_DIRECTORY, CRM_RENEWAL_PRESET, CRM_RENEWAL_READ, CRM_RENEWAL_PROPOSAL_TARGET, CRM_CORE_ID, CRM_CORE_VERSION,
   CRM_FOLLOWUP_PRESET, CRM_FOLLOWUP_RECEIPT, CRM_FOLLOWUP_CREATE, CRM_FOLLOWUP_TOOL, CRM_FOLLOWUP_CHECKPOINTS, CreateCrmCustomerTaskSchema,
-  CrmCustomerTaskReceiptSchema, CrmCustomerTaskReceiptLookupSchema, CrmIdSchema, CrmRenewalQuerySchema, CrmRenewalReviewSchema } from "./contracts";
+  CrmCustomerTaskReceiptSchema, CrmCustomerTaskReceiptLookupSchema, CrmIdSchema, CrmRenewalQuerySchema, CrmRenewalReviewSchema,
+  CRM_RENEWAL_ARTIFACTS } from "./contracts";
 
 export function createCrmRenewalContribution(manifest: CoreManifest) {
   const permissions = ["crm:agent:read", "crm:agent:run", "crm:customer:read", "crm:customer-field-name:read"];
@@ -45,7 +46,8 @@ export function createCrmRenewalContribution(manifest: CoreManifest) {
         permissions: followupPermissions, resourceTypes: [...resourceTypes, "customer-task"], capabilities: [capability, receipt, create],
         modelPolicies: ["tenant-renewal-text"], resourceLimits: { orders: 10, tasks: 1 }, requiredScopePolicies: ["member-linked-orders-v1", "own-customer-task"],
         optionalScopePolicies: [], requireApprovalFor: [create], configurable: [] }],
-    artifactRenderers: [AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER], proposalTargets: [CRM_RENEWAL_PROPOSAL_TARGET],
+    artifactRenderers: [AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER, ...Object.values(CRM_RENEWAL_ARTIFACTS)],
+    proposalTargets: [CRM_RENEWAL_PROPOSAL_TARGET],
   });
 }
 

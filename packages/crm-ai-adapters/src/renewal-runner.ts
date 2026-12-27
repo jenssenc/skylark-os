@@ -2,7 +2,7 @@
  * 模型只接收本岗位投影。唯一业务写动作须有原提案、决定和未开始的 Step。 */
 import type { AiStep, AiTaskResultArtifact, AiTaskExecutionCharge, Prisma, PrismaClient } from '@prisma/client';
 import type { AiExecutionContext, AiGatewayIntentDraft } from '@rental-os/platform-contracts/ai-gateway';
-import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION, type AiStepStateDraft } from '@rental-os/platform-contracts/ai-task';
+import type { AiStepStateDraft } from '@rental-os/platform-contracts/ai-task';
 import type { AiCollaborationPlanNode } from '@rental-os/platform-contracts/ai-collaboration';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { createPersistentAiTaskRunner, withAiTaskHeldPreparationDefinition,
@@ -22,8 +22,8 @@ import { aiTaskRunPlanSchema, aiTaskRunnerLimitsSchema } from '@rental-os/ai-nat
 import type { createPublicTenantTaskAuthority } from '@rental-os/ai-native-server/public-tenant-task-authority';
 import type { AiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
 import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
-import { CRM_RENEWAL_SCENE, CrmIdSchema, type CrmRenewalProgress } from '@rental-os/crm-core/contracts';
-import { CRM_RENEWAL_REGISTRATION_REF, CRM_RENEWAL_AI_TOOL, CrmRenewalAiActionSchema } from './renewal-task';
+import { CRM_RENEWAL_SCENE, CRM_RENEWAL_STEPS, CrmIdSchema, type CrmRenewalProgress } from '@rental-os/crm-core/contracts';
+import { CrmRenewalAiActionSchema } from './renewal-task';
 import { renewalGoal } from './renewal-goal';
 import type { createCrmRenewalFollowup } from './renewal-followup';
 import type { CrmRenewalSourceManifest } from './renewal-inputs';
@@ -43,10 +43,8 @@ export type RenewalRunHost = { db: PrismaClient; transactions: AiTaskTransaction
   receiptOn(tx: Tx, taskId: string, scopeId: string): Promise<{ operationId: string; taskId: string } | null> };
 const denied = () => new AiTaskRepositoryError('AI_ACCESS_DENIED');
 const unavailable = () => new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
-export const analysis = { registrationRef: 'renewal-analysis', toolCode: AI_TEXT_MODEL_STEP_CODE, toolVersion: AI_TOOL_DRAFT_VERSION,
-  operation: 'external_unknown' } as const;
-const followupStep = { registrationRef: CRM_RENEWAL_REGISTRATION_REF, toolCode: CRM_RENEWAL_AI_TOOL.code,
-  toolVersion: CRM_RENEWAL_AI_TOOL.version, operation: 'idempotent' } as const;
+export const analysis = CRM_RENEWAL_STEPS.analysis;
+const followupStep = CRM_RENEWAL_STEPS.followup;
 const priceVersion = 'original-invocation-call-1';
 const leaseKey = ({ runId, holderId, revision, fencingToken }: AiTaskRunnerLease) => ({ runId, holderId, revision, fencingToken });
 

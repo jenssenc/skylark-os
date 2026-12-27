@@ -1,11 +1,11 @@
 /** 在原任务内核对模型成果并补全 CRM 字段。未保存输入只留在本人当前页面，
  * 原草稿、提审和执行分别以相应的服务端收据为准。 */
-import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CRM_CORE_ID, crmRenewalAwaitingSummary, crmRenewalProgressBlocker, CrmRenewalDraftHistorySchema, CrmRenewalResultSchema,
-  CrmRenewalProgressSchema, CrmRenewalProgressReceiptSchema,
+  CrmRenewalProgressSchema, CrmRenewalProgressReceiptSchema, CRM_RENEWAL_ARTIFACTS,
   type CrmRenewalTaskRecord, type CrmRenewalProgress, type CrmRenewalFollowupDraft } from "@rental-os/crm-core/contracts";
-import { Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm, UnsavedChangesGuard,
+import { AgentRegisteredStructuredArtifactView, Form, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useCoreForm, UnsavedChangesGuard,
   useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, Input, ListSection, QueryState, RecordDisclosure, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { taskTimeFromZone, taskWallTime, useCrmTaskSchedule } from "./task-schedule-time";
@@ -77,22 +77,13 @@ function localFields(fields: Draft, zone: string): Draft {
 }
 
 /** 同一当地时刻可能对应两个原时间。审批、草稿与历史均标明偏移量，保留原有毫秒。 */
-export function renewalScheduleTime(iso: string, locale: string, timeZone?: string) {
-  const value = new Date(iso);
-  return value.toLocaleString(locale, { timeZone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "shortOffset",
-    ...(value.getUTCMilliseconds() && { fractionalSecondDigits: 3 as const }) });
-}
-
-function DraftSummary({ saved, zone }: { saved: CrmRenewalFollowupDraft; zone?: string }) {
-  const { locale } = useLocale(), en = locale === "en-US";
-  const { title, dueAt, remindAt } = saved.fields;
-  return <RecordFacts items={[
-    { key: "version", label: en ? "Saved draft" : "已保存草稿", value: "v" + saved.revision + " · " + new Date(saved.savedAt).toLocaleString(locale) },
-    { key: "title", label: en ? "Follow-up" : "跟进内容", value: title },
-    { key: "due", label: en ? "Due" : "截止时间", value: dueAt ? renewalScheduleTime(dueAt, locale, zone) : en ? "To be set" : "待补充" },
-    { key: "remind", label: en ? "Reminder" : "提醒时间", value: remindAt ? renewalScheduleTime(remindAt, locale, zone) : en ? "At deadline" : "截止时提醒" },
-  ]} />;
+function DraftSummary({ taskId, resultId, saved, latestRevision, current, zone = "UTC" }: {
+  taskId: string; resultId: string; saved: CrmRenewalFollowupDraft; latestRevision: number; current(): boolean; zone?: string;
+}) {
+  const { locale } = useLocale(), registration = CRM_RENEWAL_ARTIFACTS.draft;
+  return <AgentRegisteredStructuredArtifactView key={[locale, zone, latestRevision, saved.fingerprint].join(":")}
+    registration={registration} binding={{ coreId: CRM_CORE_ID, taskId, artifactId: resultId, revision: saved.revision, current }}
+    artifact={{ kind: registration.kind, payload: { resultId, saved, latestRevision, display: { locale, timeZone: zone } } }} />;
 }
 
 /** 历史只读。翻页不替换编辑表单的基版，也不能把旧稿带进提审。 */
@@ -127,7 +118,8 @@ export function DraftHistory({ taskId, revision, resultId, current, zone }: {
             {selected < page.latestRevision - 1 && <Button onClick={() => select(page.latestRevision)}>{en ? "Latest" : "查看最新"}</Button>}
           </div>
         </div>
-        {page.drafts.map(saved => <DraftSummary key={saved.fingerprint} saved={saved} zone={zone} />)}
+        {page.drafts.map(saved => <DraftSummary key={saved.fingerprint} taskId={taskId} resultId={page.resultId} saved={saved}
+          latestRevision={page.latestRevision} zone={zone} current={() => current() && performance.now() < until} />)}
       </>}
     </QueryState>
   </ListSection>;
@@ -138,7 +130,8 @@ function SavedVersions({ result, versions, current, zone }: { result: Result; ve
   const [latest, previous] = versions;
   if (!latest) return null;
   return <RecordDisclosure title={(en ? "View saved versions" : "查看已保存版本") + " · v" + latest.revision}>
-    <DraftSummary saved={latest} zone={zone} />{previous && <DraftSummary saved={previous} zone={zone} />}
+    {versions.map(saved => <DraftSummary key={saved.fingerprint} taskId={result.taskId} resultId={result.resultId}
+      saved={saved} latestRevision={latest.revision} zone={zone} current={current} />)}
     {previous && previous.revision > 1 && (earlier
       ? <DraftHistory key={latest.fingerprint} taskId={result.taskId} revision={previous.revision} resultId={result.resultId} current={current} zone={zone} />
       : <Button onClick={() => showEarlier(true)}>{en ? "View earlier versions" : "查看更早版本"}</Button>)}
@@ -203,7 +196,8 @@ function FollowupFields({ result, progress, current, draft, zone, reload }: { re
       action={<ActionButton label={text("核对原草稿", "Check saved draft")} onAction={reload} />} />}
     <SavedVersions result={result} versions={versions} current={current} zone={zone} />
     {conflict && latest && <Alert type="warning" title={text("已保存版本有变化，请核对后选择。", "The saved version changed. Compare before continuing.")}
-      description={<><DraftSummary saved={latest} zone={zone} /><div className="crm-uxd-row-actions">
+      description={<><DraftSummary saved={latest} taskId={result.taskId} resultId={resultId} latestRevision={latest.revision}
+        zone={zone} current={current} /><div className="crm-uxd-row-actions">
         <ActionButton label={text("采用已保存版", "Use saved version")} onAction={useLatest} />
         <ActionButton variant="secondary" label={text("保留我的修改继续编辑", "Keep editing my changes")} onAction={async () => {
           if (!current() || !draft.current) throw Error("AI_SCOPE_CHANGED");
@@ -284,34 +278,55 @@ export function RenewalAnalyses({ analyses }: Pick<Result, "analyses">) {
   </RecordDisclosure>)}</>;
 }
 
-export function RenewalPlan({ task, progress, current, showResult, showDrafts, draft }: { task: CrmRenewalTaskRecord; progress: Progress;
+export type OpenRenewalAnalysis = (step: { runId: string; stepId: string; resultId: string; contentHash?: string },
+  selected: () => boolean) => Promise<void>;
+
+export function RenewalPlan({ task, progress, current, showResult, showDrafts, draft, openAnalysis }: {
+  task: CrmRenewalTaskRecord; progress: Progress; openAnalysis: RefObject<OpenRenewalAnalysis | null>;
   current(): boolean; showResult: boolean; showDrafts: boolean; draft: RefObject<RenewalDraft | undefined> }) {
   const { request } = useCoreRequest(), { locale } = useLocale();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
   const [visible, setVisible] = useState<{ data: Result; until: number }>();
   const [failed, setFailed] = useState(false);
-  const active = useRef(false);
+  const active = useRef(false), output = useRef<HTMLDivElement>(null);
+  const flight = useRef<AbortController | null>(null);
   useOriginalTaskReadExpiry(visible?.until ?? Infinity, () => setVisible(undefined));
   const readable = () => active.current && current();
-  const read = async (signal?: AbortSignal) => {
-    if (!readable()) throw Error("AI_SCOPE_CHANGED");
+  const read = async (step?: Parameters<OpenRenewalAnalysis>[0], selected = readable) => {
+    if (!readable() || !selected()) throw Error("AI_SCOPE_CHANGED");
+    flight.current?.abort();
+    const controller = new AbortController(), { signal } = controller;
+    flight.current = controller;
     const started = performance.now();
     setFailed(false);
     try {
       const data = CrmRenewalResultSchema.parse(await request(path(task.taskId) + "/result", { signal }));
       const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, Date.parse(data.visibleUntil) - Date.parse(data.checkedAt));
-      if (signal?.aborted || !readable() || until <= performance.now() || data.taskId !== task.taskId) throw Error("AI_SCOPE_CHANGED");
+      if (signal.aborted || !selected() || !readable() || until <= performance.now() || data.taskId !== task.taskId) throw Error("AI_SCOPE_CHANGED");
+      const model = data.actualModel;
+      if (step && (model?.state !== "observed" || model.evidence !== "live" || model.resultStatus !== "completed"
+        || model.runId !== step.runId || model.stepId !== step.stepId || data.resultId !== step.resultId
+        || step.contentHash && data.contentHash !== step.contentHash)) throw Error("AI_REVISION_CONFLICT");
       setVisible({ data, until });
     } catch (error) {
-      if (!signal?.aborted && readable()) { setVisible(undefined); setFailed(true); }
+      if (!signal.aborted && selected() && readable()) { setVisible(undefined); setFailed(true); }
       throw error;
     }
   };
+  useImperativeHandle(openAnalysis, () => async (step, selected) => {
+    if (progress.busy) throw Error("AI_SCOPE_CHANGED");
+    await read(step, selected);
+    const signal = flight.current?.signal;
+    requestAnimationFrame(() => {
+      if (signal?.aborted || !selected() || !readable()) return;
+      output.current?.focus({ preventScroll: true });
+      output.current?.scrollIntoView({ block: "nearest" });
+    });
+  });
   useLayoutEffect(() => {
     active.current = true;
-    const controller = new AbortController();
-    if (showResult) void read(controller.signal).catch(() => { /* 原读口失败时保留重读入口。 */ });
-    return () => { active.current = false; controller.abort(); };
+    if (showResult) void read().catch(() => { /* 原读口失败时保留重读入口。 */ });
+    return () => { active.current = false; flight.current?.abort(); };
   }, [showResult, task.taskId, task.revision]);
   if (task.status === "queued" && progress.allowed && !task.approval) {
     const specialists = task.participants.filter(item => item.role !== "coordinator");
@@ -339,7 +354,7 @@ export function RenewalPlan({ task, progress, current, showResult, showDrafts, d
       : text("查看原方案", "Open original analysis")} onAction={() => read()} />
   </div>;
   const { data: result, until } = visible;
-  return <div className="crm-uxd-detail-grid">
+  return <div className="crm-uxd-detail-grid" ref={output} tabIndex={-1}>
     <ListSection title={text("销售助手建议", "Sales assistant recommendation")}>
       <RecordFacts items={[
         { key: "customer", label: text("客户", "Customer"), value: result.customerName },

@@ -83,6 +83,7 @@ export * from "./customer-contracts";
 export * from "./ai-research-contracts";
 export * from "./agent-goal-contracts";
 export * from "./agent-task-contracts";
+export * from "./renewal-artifacts";
 export * from "./agent-run-contracts";
 export * from "./contact-contracts";
 export * from "./contact-point-contracts";

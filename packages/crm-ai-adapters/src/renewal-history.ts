@@ -99,13 +99,15 @@ async function comparisonTiming(tx: Tx, root: Pick<Prisma.AiCollaborationGetPayl
     activeMs: active && !active.pending && !active.reserved ? active.consumed : null };
 }
 
+type VerifiedEffect = Pick<CrmRenewalTaskRecord, 'approval' | 'business'>;
+
 /** 原审批的定位来自负责人 Step。只在决定、消费及 Core 原收据三方一致时展示业务完成。 */
 async function readEffect(tx: Tx, principal: Principal, taskId: string, scopeId: string,
-  tasks: ReturnType<typeof createCrmRenewalTaskParticipant<Tx>>, now: Date, expected?: { runId: string; stepId: string }) {
+  tasks: ReturnType<typeof createCrmRenewalTaskParticipant<Tx>>, now: Date, expected?: { runId: string; stepId: string }): Promise<VerifiedEffect> {
   const key = { scopeId, taskId };
   const actions = [renewalActionId({ tenantId: principal.tenantId, collaborationId: taskId }), CRM_RENEWAL_AI_ACTION_ID];
   const steps = await tx.aiStep.findMany({ where: { ...key, OR: [{ toolCode: tool.code }, { actionId: { in: actions } }] },
-    select: { id: true, runId: true, actionId: true, toolCode: true, toolVersion: true, requestFingerprint: true, effect: true, status: true }, take: 2 });
+    select: { id: true, runId: true, sequence: true, actionId: true, toolCode: true, toolVersion: true, requestFingerprint: true, effect: true, status: true }, take: 2 });
   const waiting = { state: 'unconfirmed' } as const, unknown = { state: 'unknown' } as const;
   if (expected && (steps[0]?.id !== expected.stepId || steps[0].runId !== expected.runId)) throw conflict();
   if (!steps.length) return { approval: null, business: waiting };
@@ -119,16 +121,19 @@ async function readEffect(tx: Tx, principal: Principal, taskId: string, scopeId:
   if (records.length !== 1 || record.requestFingerprint !== step.requestFingerprint || record.sequence !== 1) throw conflict();
   const version = record.proposalVersion, head = version.proposal, decision = version.approvals[0];
   const payload = version.payload as unknown as AiProposalPayloadDraft<string, string>;
+  const legacy = step.actionId === CRM_RENEWAL_AI_ACTION_ID;
   if (proposals.fingerprintAiProposalDraft(payload) !== version.payloadHash || payload.taskId !== taskId
     || payload.proposalId !== record.proposalId || payload.revision !== record.proposalRevision
     || version.revision !== payload.revision || head.id !== payload.proposalId
-    || step.actionId !== CRM_RENEWAL_AI_ACTION_ID && (payload.proposalId !== step.id || payload.revision !== 1)
+    || !legacy && (step.sequence !== 2 || payload.proposalId !== step.id || payload.revision !== 1)
     || payload.scope.kind !== 'tenant' || payload.scope.tenantId !== principal.tenantId || payload.audience !== 'operator'
     || payload.actions.length !== 1 || payload.atomicity !== 'single_action' || new Date(payload.expiresAt).getTime() !== version.expiresAt.getTime()
     || version.approvals.length > 1 || record.consumptions.length > 1) throw conflict();
   const action = payload.actions[0], customerId = action.target.resourceId;
   const operationId = renewalOperationId({ tenantId: principal.tenantId, ownerId: principal.subjectId, collaborationId: taskId, customerId });
-  if (action.actionId !== step.actionId || action.input.recordId !== operationId || action.input.contentHash !== step.requestFingerprint
+  if (action.actionId !== step.actionId || action.toolCode !== tool.code || action.toolVersion !== tool.version
+    || action.target.resourceType !== target(legacy)
+    || action.input.recordId !== operationId || action.input.contentHash !== step.requestFingerprint
     || hash(action.input) !== hash(action.preview)) throw conflict();
   if (decision && (decision.actorKind !== 'USER' || decision.actorId !== principal.subjectId || decision.audience !== 'OPERATOR'
     || decision.payloadHash !== version.payloadHash || decision.issuedAt > now || decision.issuedAt >= decision.expiresAt
@@ -523,6 +528,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           || value.sourcesHash !== renewalFollowupSourcesHash(result.resultId, result.contentHash, result.manifest, checked.configuration)
           || drafts.length && hash(drafts[0].fields) !== hash(fields)) throw conflict();
         return { taskId, approval, ownerId: value.ownerId, planRevision: value.planRevision, resultId: result.resultId,
+          target: { customerId: value.customerId, revision: basis.orders.revision },
           command: value.command, customerName: basis.customerName, drafts, ...await validity() };
       }, { isolationLevel: 'RepeatableRead', maxWait: 2500, timeout: 5000 }));
     },
@@ -857,7 +863,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         const hasAnalysis = taskId === rootId && !!await tx.aiStep.findFirst({ where: { scopeId, taskId, sequence: 1,
           toolCode: AI_TEXT_MODEL_STEP_CODE, toolVersion: AI_TOOL_DRAFT_VERSION, status: 'SUCCEEDED', resultRef: { not: null } },
           select: { id: true } });
-        const effect = taskId === rootId ? await readEffect(tx, principal, taskId, scopeId, tasks, clock())
+        const effect: VerifiedEffect = taskId === rootId ? await readEffect(tx, principal, taskId, scopeId, tasks, clock())
           : { approval: null, business: { state: 'unconfirmed' } };
         const fence = await createPrismaGuiFenceStore({ db: tx, clock }).get(principal.tenantId, rootId);
         const state = fence?.controlState ?? 'active';
@@ -899,10 +905,12 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           const registered = item.taskId && queued.get(item.taskId);
           if (registered) item.queueDeadline = collaborationQueueDeadline(registered, usage.maxQueueMs).toISOString();
         }
+        // 耗尽额度不影响结清。模型原账和执行资源都必须没有在途占用。
+        const budget = crmRenewalBudgetBlocker({ modelUsage, resourceUsage }, false);
+        const clear = !incomplete && (!budget || budget === 'exhausted');
         if (taskId === rootId && control.state === 'taken_over_by_human' && !control.manualSaved && !root.cancelRequestedAt) {
           // 接管只拦新派发。待办录入前，按与人工提交相同的原运行和占用检查核实是否还有在途工作。
-          const budget = crmRenewalBudgetBlocker({ modelUsage, resourceUsage }, false);
-          control.executionSettled = !incomplete && (!budget || budget === 'exhausted')
+          control.executionSettled = clear
             && !participants.some(item => item.inProgress || item.needsReconciliation);
           if (control.executionSettled) {
             for (const id of tasksToVerify) {
@@ -913,9 +921,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
             }
           }
         }
-        if (settlement === 'settled' && (!modelUsage || !resourceUsage || resourceUsage.some(row => row.reserved || row.pending))) {
-          settlement = 'pending';
-        }
+        if (settlement === 'settled' && !clear) settlement = 'pending';
         // 旧交办没有登记事件读取政策。保留原收据入口，禁止补造计划读权。
         const events = taskId === rootId && task.actionPolicies.find(item => item.operation === 'read_events');
         // 换会话后仍可独立核对原收据。只在尚能推进的岗位任务上提示续签。
@@ -936,7 +942,9 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           ...(shareUntil && { shareUntil: shareUntil.toISOString() }),
           ...(events && events.expiresAt >= visibleUntil && { planCursor: task.eventCursor.toString() }),
           updatedAt: task.updatedAt.toISOString(), expiresAt: root.expiresAt.toISOString(), mode: root.mode, planRevision: root.planRevision,
-          collaborationRevision: root.revision, cancellationRequested: Boolean(task.cancelRequestedAt || root.cancelRequestedAt), participants, ...effect,
+          collaborationRevision: root.revision, cancellationRequested: Boolean(task.cancelRequestedAt || root.cancelRequestedAt), participants,
+          approval: effect.approval, business: effect.business.state === 'recorded'
+            ? { ...effect.business, receiptHash: hash(effect.business.receipt) } : effect.business,
           control, settlement, modelUsage, resourceUsage, roleUsage: usage?.roleUsage, hasAnalysis, grantState,
           ...(root.mode === 'multi' && usage?.supplementsPerRole && { supplementsPerRole: usage.supplementsPerRole }),
           checkedAt: checkedAt.toISOString(), visibleUntil: visibleUntil.toISOString() });

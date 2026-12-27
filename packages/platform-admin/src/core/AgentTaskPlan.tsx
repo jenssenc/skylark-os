@@ -6,6 +6,7 @@ import { ActionButton, Alert, Select, Accordion } from '../components/ui';
 import { useLocale } from '../app/locale';
 import { useAgentTaskPlan, type AgentTaskPlanReadOptions, type AgentTaskPlanViewMode } from './useAgentTaskPlan';
 import { AgentArtifactView, type AgentArtifactRendererRegistration } from './AgentArtifactView';
+import { AgentRegisteredStructuredArtifactView } from './artifacts';
 import { AgentGoalCriteriaSummary, AgentGoalPlanSummary, AgentGoalVerificationSummary,
   AgentTaskPlanResultLink, agentTaskPlanStepReference, agentObservationText, agentTaskStepLabels,
   type AgentTaskPlanResultReference, type AgentTaskPlanResultActions } from './AgentTaskPlanPresentation';
@@ -16,6 +17,9 @@ export interface AgentTaskPlanProps extends AgentTaskPlanReadOptions {
   /** The selected Core's original contribution entry. Unknown kinds or schemas
    * remain unavailable until the platform implements that registered view. */
   artifactRenderer?: AgentArtifactRendererRegistration;
+  /** A Core can bind its original receipt and ledger observation to this exact
+   * verification read. The renderer receives no decision or execution handler. */
+  verificationArtifact?: { coreId: string; registration: AgentArtifactRendererRegistration; context: unknown };
   /** UI locators only. The host rechecks its original result authority and this
    * display lifetime before changing the view after an asynchronous read. */
   resultNavigation?: {
@@ -27,7 +31,7 @@ export interface AgentTaskPlanProps extends AgentTaskPlanReadOptions {
 }
 const noToolLabels = Object.freeze({});
 
-export function AgentTaskPlan({ toolLabels = noToolLabels, artifactRenderer, resultNavigation, stepFocus, ...options }: AgentTaskPlanProps) {
+export function AgentTaskPlan({ toolLabels = noToolLabels, artifactRenderer, verificationArtifact, resultNavigation, stepFocus, ...options }: AgentTaskPlanProps) {
   const { allowed, permitted, view: shown, read, selectedRun, setSelectedRun, sections, setSections, mode, setMode } = useAgentTaskPlan(options);
   const { locale } = useLocale(), label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const result = shown.result;
@@ -114,7 +118,13 @@ export function AgentTaskPlan({ toolLabels = noToolLabels, artifactRenderer, res
     {shown.verificationFailed && <Alert type="warning" title={label('交付条件暂未核实；下方是重新读取的当前计划，可再次核验。',
       'Deliverable verification failed. The current plan was read again; verification can be retried.')} />}
     {!options.source.verification && <p className={styles.help}>{label('此任务暂未提供交付条件核验。', 'Deliverable verification is unavailable for this task.')}</p>}
-    {shown.verification && <AgentGoalVerificationSummary report={shown.verification} />}
+    {shown.verification && (shown.verification.state === 'observed' && verificationArtifact?.registration.view === 'verification-summary'
+      ? <AgentRegisteredStructuredArtifactView key={shown.verification.observedAt + locale}
+          registration={verificationArtifact.registration}
+          binding={{ coreId: verificationArtifact.coreId, taskId: options.taskId, artifactId: options.taskId,
+            revision: shown.verification.plans.task.revision, current: permitted }}
+          artifact={{ kind: verificationArtifact.registration.kind, payload: { report: shown.verification, context: verificationArtifact.context, locale } }} />
+      : <AgentGoalVerificationSummary report={shown.verification} />)}
     {shown.verification && shown.verification.plans.runs.at(-1)?.runId !== run?.runId && <p className={styles.help}>
       {label('交付条件核验对应当前任务；下方展示所选历史运行。', 'Deliverable verification applies to the current task; the selected historical run is shown below.')}</p>}
     {result?.goal.state === 'observed' && <p className={styles.goal}>{agentObservationText(result.goal.text, AI_TASK_PLAN_OBSERVATION_LIMITS.goalCharacters)}</p>}

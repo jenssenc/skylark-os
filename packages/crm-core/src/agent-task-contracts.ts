@@ -1,6 +1,6 @@
 /** CRM 研究与续租任务合同。交办登记、人工决定和已核实的 CRM 业务收据分别投影。 */
 import { z } from "zod";
-import { AI_ERROR_CODES, AI_TASK_STATUSES_DRAFT } from "@rental-os/platform-contracts/ai-task";
+import { AI_ERROR_CODES, AI_TASK_STATUSES_DRAFT, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from "@rental-os/platform-contracts/ai-task";
 import { AI_TASK_DELIVERY_KINDS, type AiTaskAttentionKind } from "@rental-os/platform-contracts";
 import { isAiTaskPlanObservation, type AiTaskPlanObservationDraft } from "@rental-os/platform-contracts/ai-task-plan";
 import { isAiTaskGoalVerification, type AiTaskGoalVerificationDraft } from "@rental-os/platform-contracts/ai-goal-verification";
@@ -10,7 +10,7 @@ import { CreateCrmCustomerTaskSchema, CrmCustomerTaskReceiptSchema } from "./cus
 import { CrmCustomerNameSchema, CrmCustomerSchema, CrmRenewalCheckSchema, CrmRenewalReviewSchema, CrmRenewalSelectionSchema } from "./customer-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
-import { CRM_AI_RESEARCH_SCENE } from "./ai-research-contracts";
+import { CRM_AI_RESEARCH_SCENE, CRM_FOLLOWUP_TOOL } from "./ai-research-contracts";
 
 export const CrmAgentResearchTaskRequestSchema = z.object({ goalId: CrmIdSchema,
   expectedRevision: CrmRevisionSchema.max(4294967295), expectedPlanVersion: CrmRevisionSchema.max(4294967295) }).strict();
@@ -33,6 +33,13 @@ export type CrmAgentResearchTaskLink = z.infer<typeof CrmAgentResearchTaskLinkSc
 
 /** 原工作台只返回本人任务、计划角色和已核对的最小收据。正文需单独核对全部来源。 */
 export const CRM_RENEWAL_SCENE = Object.freeze({ code: "crm-customer-renewal", version: "1" });
+/** 负责人运行与成果定位共用原登记。专业岗位只执行第一步。 */
+export const CRM_RENEWAL_STEPS = Object.freeze({
+  analysis: Object.freeze({ registrationRef: "renewal-analysis", toolCode: AI_TEXT_MODEL_STEP_CODE,
+    toolVersion: AI_TOOL_DRAFT_VERSION, operation: "external_unknown" } as const),
+  followup: Object.freeze({ registrationRef: "crm-renewal-followup", toolCode: CRM_FOLLOWUP_TOOL.code,
+    toolVersion: CRM_FOLLOWUP_TOOL.version, operation: "idempotent" } as const),
+});
 export const CrmRenewalPlanSchema = z.custom<AiTaskPlanObservationDraft>(value => {
   const task = (value as AiTaskPlanObservationDraft | undefined)?.task;
   return task?.sceneCode === CRM_RENEWAL_SCENE.code && task.sceneVersion === CRM_RENEWAL_SCENE.version
@@ -272,7 +279,8 @@ export const CrmRenewalTaskRecordSchema = z.object({
   approval: z.object({ proposalId: CrmIdSchema, revision: CrmRevisionSchema, payloadHash, expiresAt: timestamp,
     state: z.enum(["pending", "approved", "rejected", "expired", "closed"]), decidedAt: timestamp.nullable() }).strict().nullable(),
   business: z.discriminatedUnion("state", [
-    z.object({ state: z.literal("recorded"), receipt: CrmCustomerTaskReceiptSchema.extend({ action: z.literal("created") }) }).strict(),
+    z.object({ state: z.literal("recorded"), receipt: CrmCustomerTaskReceiptSchema.extend({ action: z.literal("created") }),
+      receiptHash: payloadHash.optional() }).strict(),
     z.object({ state: z.literal("unknown"), reason: z.literal("receipt_unavailable").optional() }).strict(),
     z.object({ state: z.literal("unconfirmed") }).strict(),
   ]),
@@ -285,7 +293,9 @@ export const CrmRenewalApprovalSnapshotQuerySchema = proposal;
 export const CrmRenewalApprovalSnapshotSchema = CrmRenewalApprovalReviewSchema.pick({
   taskId: true, ownerId: true, planRevision: true, resultId: true, customerName: true, command: true,
   drafts: true, checkedAt: true, visibleUntil: true,
-}).extend({ approval: CrmRenewalTaskRecordSchema.shape.approval.unwrap() });
+}).extend({ approval: CrmRenewalTaskRecordSchema.shape.approval.unwrap(),
+  // 旧读口未投影客户定位。缺失时只核对原字段，不从当前主档补写提审版本。
+  target: CrmRenewalReviewSchema.pick({ customerId: true, revision: true }).optional() });
 
 // 只对照两份已登记的本人交办。运行、审批和原收据各自展示，缺证的时间和用量保留为空。
 const elapsed = z.number().int().safe().nonnegative().nullable();
