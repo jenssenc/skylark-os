@@ -368,7 +368,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       verification: { db: bodyDatabase, sources: checks, resultSources: sources.resultSources } });
     async function assertCurrent(plans: Awaited<ReturnType<typeof reader.plans>>) {
       await db.$transaction(async tx => {
-        const original = await assignments.originalOn(tx, bound, taskId);
+        const original = await assignments.originalOn(tx, bound, taskId, 'history');
         checkRenewalPlan(plans, original);
         const row = await tx.aiTask.findFirst({ where: { id: taskId, scopeId: original.root.scopeId,
           revision: plans.task.revision, eventCursor: BigInt(plans.task.cursor) }, select: { id: true } });
@@ -381,7 +381,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
   // 旧版草稿和最新方案必须通过同一条原成果、映射、知识及本人待办权限链。
   type Assignment = Awaited<ReturnType<typeof assignments.originalOn>>;
   async function analysisOn(tx: Tx, authority: Bound, principal: Principal, taskId: string, checked?: Assignment) {
-    const { basis, root, original } = checked ?? await assignments.originalOn(tx, authority, taskId);
+    const { basis, root, original } = checked ?? await assignments.originalOn(tx, authority, taskId, 'history');
     const { sources } = coordinator(authority, principal, taskId);
     const result = await sources.readAnalysisOn(tx, root.scopeId, taskId);
     if (result.manifest.nodeId !== 'coordinator:1' || result.manifest.collaborationId !== taskId
@@ -477,7 +477,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
     participantResult(request, principal, taskId, participantTaskId) {
       return withMember(request, principal, authority => db.$transaction(async tx => {
         if (taskId === participantTaskId) throw denied();
-        const { basis, root, original } = await assignments.originalOn(tx, authority, taskId);
+        const { basis, root, original } = await assignments.originalOn(tx, authority, taskId, 'history');
         const { scopeId } = root;
         // 在读取正文前先核对父子关系。负责人汇总尚未完成时，专业岗位可独立交付已核实的分析。
         await authority.readActionOn(tx, participantTaskId, 'read_step_terminal');
@@ -517,7 +517,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
     },
     approvalSnapshot(request, principal, taskId, query) {
       return withMember(request, principal, bound => db.$transaction(async tx => {
-        const checked = await assignments.originalOn(tx, bound, taskId);
+        const checked = await assignments.originalOn(tx, bound, taskId, 'history');
         const { basis, result, readDrafts, validity } = await analysisOn(tx, bound, principal, taskId, checked);
         const { scopeId } = checked.root;
         const { approval } = await readEffect(tx, principal, taskId, scopeId, tasks, clock(), {
@@ -543,8 +543,8 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
     compare(request, principal, taskId, query) {
       return withMember(request, principal, bound => db.$transaction(async tx => {
         if (taskId === query.otherTaskId) throw conflict();
-        const first = await assignments.originalOn(tx, bound, taskId);
-        const second = await assignments.originalOn(tx, bound, query.otherTaskId);
+        const first = await assignments.originalOn(tx, bound, taskId, 'history');
+        const second = await assignments.originalOn(tx, bound, query.otherTaskId, 'history');
         if (!first.comparisonKey || first.comparisonKey !== second.comparisonKey || first.root.mode === second.root.mode)
           throw new CrmError('state_conflict', '请选取相同交办依据和政策下的另一种办理方式');
         const deadlines: number[] = [];
@@ -613,7 +613,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
       return withMember(request, principal, async bound => {
         const { collaboration } = coordinator(bound, principal, taskId);
         const result = await collaboration.control({ collaborationId: taskId, ...command }, async (tx, root) => {
-          await assignments.basisOn(tx, bound, taskId, true);
+          await assignments.basisOn(tx, bound, taskId, 'resume');
           const task = await tx.aiTask.findUnique({ where: { id: taskId }, select: { status: true } });
           if (!task) throw conflict();
           await assertRenewalUsageOn(tx, root.scopeId, taskId, principal.tenantId, task.status === 'QUEUED');
@@ -627,7 +627,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
         const { customerId, command, reviewedHash, ...revision } = submitted;
         const { collaboration } = coordinator(bound, principal, taskId);
         return collaboration.commitManual({ collaborationId: taskId, ...revision }, async (tx, root) => {
-          const basis = await assignments.basisOn(tx, bound, taskId);
+          const basis = await assignments.basisOn(tx, bound, taskId, 'current');
           if (basis.orders.customerId !== customerId || basis.limits.reviewedHash !== reviewedHash
             || basis.operationId !== command.operationId) throw conflict();
           const effect = await readEffect(tx, principal, taskId, root.scopeId, tasks, clock());
@@ -707,7 +707,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           // 手动保存不依赖模型成果。打开事项前先核对本人接管版本、客户与当前待办资格。
           try {
             const basis = await withMember(request, principal, bound => db.$transaction(async tx => {
-              const { basis, root } = await assignments.originalOn(tx, bound, taskId);
+              const { basis, root } = await assignments.originalOn(tx, bound, taskId, 'current');
               const fence = await createPrismaGuiFenceStore({ db: tx, clock }).get(principal.tenantId, taskId);
               if (root.revision !== record.collaborationRevision || root.cancelRequestedAt || !fence
                 || fence.controlState !== 'taken_over_by_human' || fence.controlRevision !== control.revision
@@ -942,6 +942,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           && effect.business.state === 'unconfirmed' && !control.manualSaved
           && ['QUEUED', 'RUNNING', 'WAITING_INPUT', 'WAITING_CONFIRMATION'].includes(task.status)
           ? await observeAiCollaborationSessionOn(tx, root, bound, clock) : undefined;
+        const workBlocker = grant && await assignments.workBlockerOn(tx, bound, taskId);
         const reader = await bound.readActionOn(tx, taskId, 'read_step_terminal');
         const shareUntil = taskId === rootId && input.taskMembers && 'access' in reader
           && reader.access.permissions.includes(AI_TASK_PARTICIPANT_MANAGE_PERMISSION)
@@ -958,7 +959,7 @@ export function createCrmRenewalHistory(input: Options): Reader & Pick<ReturnTyp
           collaborationRevision: root.revision, cancellationRequested: Boolean(task.cancelRequestedAt || root.cancelRequestedAt), participants,
           approval: effect.approval, business: effect.business.state === 'recorded'
             ? { ...effect.business, receiptHash: hash(effect.business.receipt) } : effect.business,
-          control, settlement, modelUsage, resourceUsage, roleUsage: usage?.roleUsage, hasAnalysis, grantState,
+          control, settlement, modelUsage, resourceUsage, roleUsage: usage?.roleUsage, hasAnalysis, grantState, workBlocker,
           ...(root.mode === 'multi' && usage?.supplementsPerRole && { supplementsPerRole: usage.supplementsPerRole }),
           checkedAt: checkedAt.toISOString(), visibleUntil: visibleUntil.toISOString() });
     };

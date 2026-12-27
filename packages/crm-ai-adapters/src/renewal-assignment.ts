@@ -164,8 +164,8 @@ export function createRenewalAssignments(input: {
       knowledge: projectRenewalExcerpts(original.documents) };
   }
 
-  /** 封存登记只用于比对原目标和派发凭据。正文交付或新工作另核现行技能和每一项来源。 */
-  async function bindingOn(tx: Tx, authority: Authority, taskId: string) {
+  /** 原身份摘要参与冻结指纹。本人只读时逐项复验当前读权，执行及核账仍须匹配原执行身份。 */
+  async function bindingOn(tx: Tx, authority: Authority, taskId: string, purpose: 'history' | 'execution' = 'execution') {
       const context = await authority.readActionOn(tx, taskId, 'read_step_terminal');
       if (context.scope.kind !== 'tenant' || context.actor.kind !== 'user' || context.audience !== 'operator') throw denied();
       const tenantId = context.scope.tenantId, ownerId = context.actor.userId;
@@ -183,7 +183,7 @@ export function createRenewalAssignments(input: {
         id: inputRef, scopeId, contractVersion, sceneCode: scene.code, sceneVersion: scene.version, audience: 'OPERATOR',
         ownerKind: 'USER', ownerId, revision: task.inputRevision, contentHash: inputHash, status: 'STORED', erasedAt: null } });
       if (!row || row.policyRevision !== root.policyRevision || row.policyHash !== root.policyHash
-        || row.authorizationBindingHash !== taskModelIdentity(context)) throw denied();
+        || purpose === 'execution' && row.authorizationBindingHash !== taskModelIdentity(context)) throw denied();
       const { authorizationBindingHash, policyHash, policyRevision } = row;
       const payload = storedInput.parse(row.payload), { command } = payload;
       if (hash({ contractVersion, payload, authorizationBindingHash, scopeId, policyHash, policyRevision }) !== inputHash
@@ -191,15 +191,16 @@ export function createRenewalAssignments(input: {
       const principal = { tenantId, subjectId: ownerId, audience: 'operator' as const };
       const retentionUntil = task.actionPolicies[0].expiresAt;
       if (retentionUntil <= clock()) throw denied();
-      return { context, principal, root, payload, limits, inputRef, inputRevision: task.inputRevision, retentionUntil };
+      return { context, principal, root, payload, limits, inputRef, inputRevision: task.inputRevision, retentionUntil, authorizationBindingHash };
   }
-  async function originalOn(tx: Tx, authority: Authority, taskId: string, resume = false) {
-      const { context, principal, root, payload, limits, inputRef, inputRevision, retentionUntil } = await bindingOn(tx, authority, taskId);
+  async function originalOn(tx: Tx, authority: Authority, taskId: string, purpose: 'history' | 'current' | 'resume') {
+      const { context, principal, root, payload, limits, inputRef, inputRevision, retentionUntil, authorizationBindingHash } =
+        await bindingOn(tx, authority, taskId, purpose === 'history' ? 'history' : 'execution');
       const { command } = payload, { tenantId, subjectId: ownerId } = principal;
       const { scopeId, policyRevision, policyHash, confirmedInputHash: inputHash } = root;
-      const authorizationBindingHash = taskModelIdentity(context);
-      if (hash(await input.configurationOn(tx)) !== hash(command.configuration)) throw conflict();
-      if (resume) {
+      // 技能目录检查包含新业务准入。历史成果沿冻结的版本核验，不能借此恢复执行。
+      if (purpose !== 'history' && hash(await input.configurationOn(tx)) !== hash(command.configuration)) throw conflict();
+      if (purpose === 'resume') {
         if (await entitlementOn(tx, tenantId) !== payload.entitlementRevision) throw conflict();
         await tasks.verifyAssignmentOn(tx, principal, command.customerId);
       }
@@ -224,12 +225,26 @@ export function createRenewalAssignments(input: {
       return { basis, original, root, principal, context, limits, inputRef, inputRevision, comparisonKey, retentionUntil,
         configuration: command.configuration, entitlementRevision: payload.entitlementRevision };
   }
-  async function basisOn(tx: Tx, authority: Authority, taskId: string, resume = false) {
-    return (await originalOn(tx, authority, taskId, resume)).basis;
+  async function basisOn(tx: Tx, authority: Authority, taskId: string, purpose: 'current' | 'resume') {
+    return (await originalOn(tx, authority, taskId, purpose)).basis;
+  }
+  /** 仅提示原任务可否继续。已关闭的技能不遮住原收据，读取成功也不能代替派发前的复权。 */
+  async function workBlockerOn(tx: Tx, authority: Authority, taskId: string) {
+    try {
+      const { context, root, payload } = await bindingOn(tx, authority, taskId);
+      if (!('access' in context) || !context.access.permissions.includes('crm:agent:run')
+        || hash(await input.configurationOn(tx)) !== hash(payload.command.configuration)) return 'skillUnavailable' as const;
+      const policy = await tx.aiCollaborationPolicy.findUnique({ where: { scopeId_templateId_templateVersion: {
+        scopeId: root.scopeId, templateId: root.templateId, templateVersion: root.templateVersion } } });
+      if (!policy?.enabled || policy.scopeKind !== 'TENANT' || policy.revision !== root.policyRevision || policy.expiresAt <= clock()
+        || policy.configurationHash !== root.policyHash || hash(policy.configuration) !== root.policyHash) return 'policyChanged' as const;
+    } catch {
+      return 'skillUnavailable' as const;
+    }
   }
   async function basis(authority: Authority, taskId: string) {
     return db.$transaction(async tx => {
-      const { basis, root } = await originalOn(tx, authority, taskId);
+      const { basis, root } = await originalOn(tx, authority, taskId, 'history');
       const grant = await observeAiCollaborationSessionOn(tx, root, authority, clock);
       if (Date.parse(basis.visibleUntil) <= clock().getTime()) throw denied();
       return { ...basis, needsReauthorization: grant.state === 'renewal_required' && root.expiresAt > clock() };
@@ -356,5 +371,5 @@ export function createRenewalAssignments(input: {
     if (receipt.state !== 'registered' || receipt.receipt.taskId !== result.taskId) throw conflict();
     return receipt.receipt;
   }
-  return { prepare, assign, lookup, basis, basisOn, originalOn, bindingOn, entitlementOn };
+  return { prepare, assign, lookup, basis, basisOn, originalOn, bindingOn, entitlementOn, workBlockerOn };
 }

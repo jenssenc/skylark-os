@@ -260,6 +260,7 @@ export const CrmRenewalTaskRecordSchema = z.object({
   expiresAt: timestamp, collaborationRevision: CrmRevisionSchema, cancellationRequested: z.boolean(),
   settlement: z.enum(["unverified", "pending", "settled"]), hasAnalysis: z.boolean().optional(),
   grantState: z.enum(["current", "renewal_required", "unavailable"]).optional(),
+  workBlocker: z.enum(["skillUnavailable", "policyChanged"]).optional(),
   modelUsage: z.object({ limit: modelLimit, consumed: modelLimit, reserved: modelLimit,
     reportedUsage: z.object({ settledCalls: z.number().int().positive().max(256), inputTokens: z.number().int().nonnegative().safe(),
       outputTokens: z.number().int().nonnegative().safe() }).strict().optional(),
@@ -333,7 +334,7 @@ export function matchesCrmRenewalComparison(taskId: string, query: z.infer<typeo
 /** 人工填表不消耗模型额度。只有本人已接管且原执行已核清才可进入，保存时由原事务再次核权。 */
 export function canPrepareCrmRenewalTakeover(task: CrmRenewalTaskRecord) {
   const { control } = task;
-  return task.role === "coordinator" && control.state === "taken_over_by_human" && control.revision > 0
+  return task.role === "coordinator" && task.workBlocker !== "skillUnavailable" && control.state === "taken_over_by_human" && control.revision > 0
     && control.executionSettled === true && !control.manualSaved && !task.cancellationRequested
     && task.business.state === "unconfirmed" && task.approval?.state !== "approved" && task.expiresAt > task.checkedAt
     && ["queued", "waiting_input", "waiting_confirmation"].includes(task.status);
@@ -343,7 +344,8 @@ type UsageReview = Pick<CrmRenewalTaskRecord, "modelUsage" | "resourceUsage" | "
   participants?: readonly Pick<CrmRenewalTaskRecord["participants"][number], "role" | "required" | "status">[];
 };
 type BudgetBlocker = "unverified" | "pending" | "reserved" | "exhausted";
-export type CrmRenewalProgressBlocker = BudgetBlocker | "expired" | "queueExpired" | "ended" | "working" | "specialist" | "grantUnavailable" | "reauthorize";
+export type CrmRenewalProgressBlocker = BudgetBlocker | NonNullable<CrmRenewalTaskRecord["workBlocker"]>
+  | "expired" | "queueExpired" | "ended" | "working" | "specialist" | "grantUnavailable" | "reauthorize";
 
 /** 两类用量各按原单位核对。跟进待办消耗任务资源，分析完成后无需再留一次模型调用。 */
 export function crmRenewalBudgetBlocker({ modelUsage, resourceUsage: total, roleUsage, participants }: UsageReview,
@@ -393,6 +395,7 @@ export function crmRenewalProgressBlocker(task: CrmRenewalTaskRecord): CrmRenewa
     && item.queueDeadline && item.queueDeadline < task.checkedAt)) return "queueExpired";
   if (task.participants.some(item => item.role !== "coordinator" && item.required && item.status !== "succeeded"
     && !(task.status === "queued" && (item.status === null || item.status === "queued")))) return "specialist";
+  if (task.workBlocker) return task.workBlocker;
   if (task.grantState === "unavailable") return "grantUnavailable";
   const budget = crmRenewalBudgetBlocker(task, task.status === "queued");
   if (budget) return budget;

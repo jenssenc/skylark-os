@@ -65,7 +65,7 @@ async function settleRenewal(host: Host, taskId: string, command: Extract<CrmRen
     followup, runId, taskId: participantTaskId,
     inputRef: node.nodeId === lead ? binding.inputRef : childReference(taskId, node.nodeId),
     async checkResumeOn(tx) {
-      const live = await assignments.originalOn(tx, authority, taskId, true);
+      const live = await assignments.originalOn(tx, authority, taskId, 'resume');
       if (live.root.confirmedInputHash !== manifest.goalHash) throw conflict();
     } });
   const claim = await collaboration.claimDispatch({ collaborationId: taskId, expectedRevision: root.revision, nodeId: node.nodeId,
@@ -82,7 +82,7 @@ export async function advanceRenewal(host: Host, taskId: string, command: CrmRen
   if (recovery && !recovery.approval) return settleRenewal(host, taskId, recovery);
   const analyzing = command.action === 'analyze' || command.action === 'specialists' || command.action === 'supplement';
   const { original, stages } = await db.$transaction(async tx => {
-    const data = await assignments.originalOn(tx, authority, taskId, !recovery);
+    const data = await assignments.originalOn(tx, authority, taskId, recovery ? 'current' : 'resume');
     if (analyzing || command.action === 'execute') {
       await assertRenewalUsageOn(tx, data.root.scopeId, taskId, data.principal.tenantId, analyzing);
     }
@@ -133,7 +133,7 @@ export async function advanceRenewal(host: Host, taskId: string, command: CrmRen
       const manifest = manifests.get(node.nodeId);
       if (!manifest || row.confirmedInputHash !== manifest.goalHash || source.inputRevision !== manifest.inputRevision
         || hash(manifest) !== source.inputHash) throw conflict();
-      const live = await assignments.originalOn(tx, authority, taskId, !recovery);
+      const live = await assignments.originalOn(tx, authority, taskId, recovery ? 'current' : 'resume');
       if (live.original.hash !== original.original.hash || live.basis.limits.reviewedHash !== root.confirmedInputHash) throw conflict();
     } });
   const followup = host.approvals(collaboration);
@@ -141,7 +141,7 @@ export async function advanceRenewal(host: Host, taskId: string, command: CrmRen
     if (command.reviewedHash !== basis.limits.reviewedHash || !['QUEUED', 'WAITING_INPUT', 'WAITING_CONFIRMATION', 'RUNNING'].includes(task.status)) throw conflict();
     await collaboration.renewGrant({ collaborationId: taskId, expectedRevision: root.revision, creationOperationKey: initial.operationKey,
       operationKey: hash([root.id, root.revision, command.reviewedHash]) }, async tx => {
-      const live = await assignments.basisOn(tx, authority, taskId, true);
+      const live = await assignments.basisOn(tx, authority, taskId, 'resume');
       await assertRenewalUsageOn(tx, scopeId, taskId, principal.tenantId, task.status === 'QUEUED');
       if (live.limits.reviewedHash !== command.reviewedHash || !await tx.aiTask.findFirst({ where: {
         scopeId, id: taskId, revision: command.taskRevision, status: task.status, cancelRequestedAt: null }, select: { id: true } })) throw conflict();

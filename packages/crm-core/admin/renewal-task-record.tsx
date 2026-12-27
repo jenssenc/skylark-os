@@ -55,6 +55,8 @@ const progressMessages: Record<CrmRenewalProgressBlocker, [string, string]> = {
   queueExpired: ["岗位排队已超时，请核对分工进度。可按权限人工接管或停止任务。", "A role exceeded the queue limit. Check role progress for takeover or cancellation."],
   reauthorize: ["请先打开「核对原目标与预算」，用当前会话重新授权本次交办。", "Open the original goal and limits to renew this assignment for your current session."],
   grantUnavailable: ["原交办授权无法核实，请核对原记录。", "Assignment authorization is unavailable. Check the original records."],
+  skillUnavailable: ["当前无法继续办理。请核对原跟进技能的版本和本人权限。", "Check the original follow-up skill version and your access before continuing."],
+  policyChanged: ["原协作策略已变更或停用。请核对原成果和待办收据。", "The original collaboration policy changed or was disabled. Check the results and follow-up receipt."],
   specialist: ["必要的专业分析未完成，请查看分工进度。", "Review incomplete specialist tasks before continuing."],
 };
 const resourceNames = {
@@ -277,7 +279,7 @@ function ApprovalReview({ task, approval, current, refresh, progress }: { task: 
   const approved = approval.state === "approved";
   if ((!approved && approval.state !== "pending") || task.cancellationRequested || task.business.state !== "unconfirmed" || task.control.state !== "active"
     || !["waiting_confirmation", "running"].includes(task.status)) return null;
-  if (progress.blocker === "expired" || task.grantState && task.grantState !== "current" || approved && !progress.allowed) return null;
+  if (task.workBlocker || progress.blocker === "expired" || task.grantState && task.grantState !== "current" || approved && !progress.allowed) return null;
   if (journal.pending || journal.blocked) return <Alert type="warning" title={text("请先核对这笔审批的原决定，避免重复提交。",
     "Check the original decision before submitting again.")} action={<ActionButton label={text("核对原决定", "Check decision")} onAction={refresh} />} />;
   if (!permitted) return <Alert type="info" title={text("审批需要当前跟进技能和本人待办权限。", "Review requires the follow-up skill and personal task permissions.")} />;
@@ -737,7 +739,7 @@ function Original({ taskId, route, current, edits, visit }: { taskId: string; ro
   };
   const human = task?.control.state === "taken_over_by_human", paused = task?.control.state === "paused";
   const canTakeOver = canOpen && host.canAccess(CRM_CORE_ID, [{ resource: "task", action: "create" }, { resource: "task", action: "process" }])
-    && task?.business.state === "unconfirmed" && approval?.state !== "approved";
+    && task?.business.state === "unconfirmed" && task.workBlocker !== "skillUnavailable" && approval?.state !== "approved";
   const readyForManual = canTakeOver && canPrepareCrmRenewalTakeover(task);
   const control = async (action: "pause" | "human_takeover" | "resume") => {
     if (!task || !allowStop || !available()) throw Error("AI_SCOPE_CHANGED");
