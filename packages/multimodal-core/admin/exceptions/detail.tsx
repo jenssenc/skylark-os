@@ -1,5 +1,5 @@
 /** 原对象详情集中办理签收、撤回与处置；客户决定不在企业入口代办，实际处置另留时间及凭据。 */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { transportUnit } from "../waybills/shared";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
@@ -31,11 +31,20 @@ function Detail() {
   const can = useExceptionAccess(enterpriseId, permitted);
   const [attachmentActivity, setAttachmentActivity] = useState<AttachmentActivity>({ dirty: false, busy: false });
   const [action, setAction] = useState<string>(), operation = useExceptionOperation(recordId, enterpriseId), dispositionKind = Form.useWatch("dispositionKind", form) as string | undefined;
+  const recorded = operation.receipt?.records.find(item => item.kind === kind && item.id === recordId);
   const query = useQuery({ queryKey: [...queryKey, "exception-detail", enterpriseId, kind, recordId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const record = ExceptionRecordSchema.parse(await request(`/enterprises/${enterpriseId}/transport-exceptions/${kind}/${recordId}`, { signal }));
-    if (record.kind !== kind || record.value.id !== recordId) throw new Error("原签收异常对象不符"); return record;
+    if (record.kind !== kind || record.value.id !== recordId) throw new Error("原签收异常对象不符");
+    if (recorded && record.value.revision < recorded.revision) throw new Error("原记录尚未更新到收据版本，请重新读取");
+    return record;
   } });
-  const record = query.data, value = record?.value, owner = value?.enterpriseId === enterpriseId;
+  const { refetch } = query;
+  useEffect(() => {
+    if (recorded) void refetch();
+  }, [recorded, refetch]);
+  const waiting = Boolean(recorded && query.data && query.data.value.revision < recorded.revision);
+  const record = query.error || query.isPlaceholderData || waiting ? undefined : query.data;
+  const value = record?.value, owner = value?.enterpriseId === enterpriseId;
   const preparation = useQuery({ queryKey: [...queryKey, "exception-signing", enterpriseId, recordId, value?.revision], enabled: record?.kind === "delivery", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const result = DeliveryPreparationSchema.parse(await request(`/enterprises/${enterpriseId}/transport-deliveries/${recordId}/preparation`, { signal }));
     if (result.delivery.id !== recordId || result.delivery.enterpriseId !== value?.enterpriseId || result.delivery.revision !== value?.revision) throw new Error("签收批次已变化，请重新读取原详情"); return result;
@@ -224,6 +233,16 @@ function Detail() {
   if (owner && shortage && value && can("handovers:read")) actions.push({ id: "pickup-shortage", kind: "navigate",
     label: "原交出短少", permissions: permit("handovers:read"), disabled: editor.dirty || editor.busy || operation.busy || operation.unknown,
     to: destination("exceptions-pickup-shortages", { enterpriseId, orderId: value.orderId, handoverId: shortage.handoverId }) });
+  const linkBlocked = query.isFetching || editor.dirty || editor.busy || operation.busy || operation.unknown || attachmentActivity.dirty || attachmentActivity.busy;
+  if (owner && record?.kind === "incident" && can("exceptions:read")) {
+    const submitted = operation.receipt?.action === "propose_disposition"
+      ? operation.receipt.records.find(item => item.kind === "disposition")?.id : undefined;
+    const ids = record.value.resolutionIds, proposal = submitted ?? ids[ids.length - 1];
+    if (proposal && ids.includes(proposal) && proposal !== record.value.supervision?.request.proposalId)
+      actions.push({ id: "disposition", kind: "navigate", label: submitted ? "查看本次处置方案" : "最近提出的处置方案",
+        permissions: permit("exceptions:read"), disabled: linkBlocked,
+        to: destination("exceptions-detail", { enterpriseId, kind: "disposition", recordId: proposal }) });
+  }
   if (owner && record?.kind === "incident" && record.value.supervision) actions.push({ id: "supervision-proposal", kind: "navigate",
     label: "查看转办所涉原方案", permissions: permit("exceptions:read"),
     to: destination("exceptions-detail", { enterpriseId, recordId: record.value.supervision.request.proposalId, kind: "disposition" }) });
@@ -241,6 +260,8 @@ function Detail() {
       disabled: query.isFetching || operation.unknown || operation.busy || editor.busy || editor.dirty });
   }
   if (owner && record?.kind === "disposition") {
+    if (can("exceptions:read")) actions.push({ id: "incident", kind: "navigate", label: "查看原异常", permissions: permit("exceptions:read"),
+      disabled: linkBlocked, to: destination("exceptions-detail", { enterpriseId, kind: "incident", recordId: record.value.incidentId }) });
     if (isReversePickupKind(record.value.kind) && record.value.state === "executed" && record.value.movementId && record.value.reverseArrangement)
       actions.push({ id: "reverse-plan", kind: "navigate", label: "原同批逆向运输", permissions: permit("plans:read"),
         disabled: operation.unknown || operation.busy || editor.busy || editor.dirty,
@@ -316,7 +337,9 @@ function Detail() {
       onBack={() => value ? navigate("exceptions-order", { enterpriseId, orderId: value.orderId, side: owner ? "owner" : "supplier" }) : navigate("exceptions-enterprise", { enterpriseId })}
       header={<CorePage<Values> title="签收与异常办理" actions={actions}>{null}</CorePage>}>
       <ExceptionsFeedback operation={operation} error={editor.error} />
-      <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{record && <ExceptionFacts record={record} lines={record.kind === "delivery" ? preparation.data?.lines : disposition.data?.lines} />}</QueryState>
+      <QueryState loading={query.isPending || query.isPlaceholderData || (waiting && !query.error)} error={query.error} onRetry={() => refetch({ throwOnError: true })}>
+        {record && <ExceptionFacts record={record} lines={record.kind === "delivery" ? preparation.data?.lines : disposition.data?.lines} />}
+      </QueryState>
       {record?.kind === "delivery" && record.value.wholeBoxTransfer && <ListSection title="未开箱整箱签收">
         {record.value.wholeBoxTransfer.boxes.map(box => <p key={box.container.id}>{box.sent.registry} {box.sent.identifier} · {box.containerType} · {box.positionIds.length} 条原在箱清单 · {box.received
           ? `已核封志及外观：${box.received.evidence}` : "待获权收货人验封"}</p>)}

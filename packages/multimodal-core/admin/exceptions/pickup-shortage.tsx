@@ -1,5 +1,5 @@
 /** 只选原交出短少行。提交绑定所选交接和货位修订，沿原异常收据恢复。 */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, CorePage, Form, ListSection, QueryState, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest,
   type CoreAdminPageAction } from "@rental-os/platform-admin/core";
@@ -25,24 +25,38 @@ function Shortages({ enterpriseId, orderId, handoverId }: { enterpriseId: string
   const { request, queryKey } = useCoreRequest(), cache = useQueryClient(), { can, navigate } = useExceptionsNavigation();
   const work = useEnterpriseWorkAccess(enterpriseId, "dispatch"), [form] = Form.useForm<Values>();
   const [selection, select] = useState<{ revision: number; row: Row }>();
+  const operation = useMultimodalOriginalOperation({ module: "exceptions", sharedPageScope: "pickup-shortage/" + handoverId,
+    receipt: input => {
+      const receipt = ExceptionsReceiptSchema.parse(input), incident = receipt.records[0];
+      if (receipt.action !== "report_incident" || receipt.enterpriseId !== enterpriseId || receipt.records.length !== 1
+        || incident.kind !== "incident" || incident.revision !== 1 || incident.state !== "open") throw new Error("收据与原短少报告不符");
+      return receipt;
+    }, lookup: ExceptionsReceiptLookup.parse,
+    identity: receipt => ({ id: receipt.orderId, tenantId: receipt.tenantId, enterpriseId: receipt.actorEnterpriseId }),
+    recovery: { lookup: (read, operationId) => read(exceptionReceiptPath(enterpriseId, operationId)) } }, orderId, enterpriseId);
+  const report = operation.receipt?.records[0];
   const key = [...queryKey, "pickup-shortages", enterpriseId, orderId, handoverId];
   const query = useQuery({ queryKey: key, meta: { liveRefresh: false }, refetchOnMount: "always", queryFn: async ({ signal }) => {
     const result = PickupShortages.parse(await request("/enterprises/" + enterpriseId + "/pickup-handovers/" + handoverId + "/shortages", { signal }));
     if (result.handoverId !== handoverId || result.orderId !== orderId || result.enterpriseId !== enterpriseId)
       throw new Error("交出单与当前合同或企业不符");
+    if (report && !result.rows.some(row => row.incidentId === report.id && (!selection || row.positionId === selection.row.positionId)))
+      throw new Error("原交出行尚未读到本次异常，请重新核对");
     return result;
   } });
-  const operation = useMultimodalOriginalOperation({ module: "exceptions", sharedPageScope: "pickup-shortage/" + handoverId,
-    receipt: ExceptionsReceiptSchema.parse, lookup: ExceptionsReceiptLookup.parse,
-    identity: receipt => ({ id: receipt.orderId, tenantId: receipt.tenantId, enterpriseId: receipt.actorEnterpriseId }),
-    recovery: { lookup: (read, operationId) => read(exceptionReceiptPath(enterpriseId, operationId)) } }, orderId, enterpriseId);
-  const data = query.error || query.isPlaceholderData || !query.isFetchedAfterMount ? undefined : query.data;
+  // 转办不改变交接修订。提交和断线恢复后都要从原交出单读到异常，才能继续处理下一行。
+  const { refetch } = query;
+  useEffect(() => {
+    if (report) void refetch();
+  }, [report, refetch]);
+  const waiting = Boolean(report && !query.data?.rows.some(row => row.incidentId === report.id));
+  const data = query.error || query.isPlaceholderData || !query.isFetchedAfterMount || waiting ? undefined : query.data;
   const current = data?.rows.find(row => row.positionId === selection?.row.positionId);
   const changed = Boolean(selection && (selection.revision !== data?.revision || !current || current.incidentId
     || current.positionRevision !== selection.row.positionRevision || current.shortage !== selection.row.shortage));
-  const readOnly = !data || query.isFetching || !operation.ready || operation.busy || operation.unknown || Boolean(operation.receipt);
+  const readOnly = !data || query.isFetching || !operation.ready || operation.busy || operation.unknown;
   const mayReport = work.canPlan && can("exceptions:manage");
-  const disabled = readOnly || !mayReport || !selection || changed;
+  const disabled = readOnly || Boolean(report) || !mayReport || !selection || changed;
   const editor = useCoreForm({ form, permissions: permit("exceptions:manage"), disabled, onSave: async (values: Values) => {
     const checked = cache.getQueryState(key);
     if (disabled || !data || !selection || checked?.status !== "success" || checked.fetchStatus !== "idle" || checked.data !== data)
@@ -57,12 +71,11 @@ function Shortages({ enterpriseId, orderId, handoverId }: { enterpriseId: string
   const back = { enterpriseId, kind: "pickup_handover", recordId: handoverId };
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", slot: "navigation", label: "原节点交接",
     to: destination("handovers-detail", back) }];
-  const report = operation.receipt?.records.find(row => row.kind === "incident");
   if (operation.unknown) actions.push({ id: "recover", kind: "command", label: "核对原报告", disabled: operation.busy,
     execute: async () => { const receipt = await operation.reconcile(); editor.markClean(); return receipt; } });
-  else if (report) actions.push({ id: "reported", kind: "navigate", label: "查看已报异常", emphasis: "primary",
+  else if (report && data) actions.push({ id: "reported", kind: "navigate", label: "查看已报异常", emphasis: "primary",
     to: destination("exceptions-detail", { enterpriseId, kind: "incident", recordId: report.id }) });
-  else if (selection) {
+  else if (selection && !report) {
     actions.push({ id: "restart", kind: "command", label: "重新核对", disabled: editor.busy || operation.busy || query.isFetching,
       confirmation: editor.dirty ? "清除本行输入并重读交接短少？" : undefined,
       execute: async () => { await query.refetch({ throwOnError: true }); select(undefined); form.resetFields(); editor.markClean(); } });
@@ -75,7 +88,7 @@ function Shortages({ enterpriseId, orderId, handoverId }: { enterpriseId: string
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
     <RecordDetailLayout title="核对交出短少" onBack={() => navigate("handovers-detail", back)} header={<CorePage<Values> actions={actions}>{null}</CorePage>}>
       <ExceptionsFeedback operation={operation} error={editor.error} />
-      <QueryState loading={query.isPending || query.isPlaceholderData || work.pending} error={query.error || work.error}
+      <QueryState loading={query.isPending || query.isPlaceholderData || work.pending || (waiting && !query.error)} error={query.error || work.error}
         onRetry={() => work.error ? work.retry() : query.refetch({ throwOnError: true })}>{data && <RecordDetailStack>
         <ListSection title={"节点实收 · " + at(data.receivedAt)}><Table<Row> rowKey="positionId" pagination={false} dataSource={data.rows} columns={[
           { title: "货物", dataIndex: "title", ...columnRole.primary() },
@@ -86,7 +99,10 @@ function Shortages({ enterpriseId, orderId, handoverId }: { enterpriseId: string
           { title: "办理", ...columnRole.actions(), render: (_, row) => row.incidentId
             ? <RowAction disabled={editor.busy || editor.dirty || operation.busy || operation.unknown} onClick={() => navigate("exceptions-detail",
               { enterpriseId, kind: "incident", recordId: row.incidentId! })}>查看异常</RowAction>
-            : mayReport ? <RowAction disabled={readOnly || editor.busy || editor.dirty} onClick={() => select({ revision: data.revision, row })}>
+            : mayReport ? <RowAction disabled={readOnly || editor.busy || editor.dirty} onClick={() => {
+              if (report) operation.prepareNext();
+              form.resetFields(); editor.markClean(); select({ revision: data.revision, row });
+            }}>
               {row.positionId === selection?.row.positionId ? "已选择" : "登记异常"}</RowAction> : "待登记" }
         ]} /></ListSection>
         {changed && !report && <Alert type="warning" title="交接或货位已变化，请重新核对后选择" />}
