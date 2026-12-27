@@ -4,7 +4,15 @@ import type { SystemUserRow } from "@rental-os/platform-contracts";
 import type { CoreDeploymentAdmissionObservation } from "@rental-os/core-contracts";
 import type { CoreHostSqlClient, CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import { CrmError } from "./contracts";
-export interface CrmPlatformDataPort {
+// 桥接键沿用原版，调用方不能自选事件字段或把收据投影当作事件正文。
+type EventLocator = readonly [tenantId: string, eventId: string];
+type EventReceipt = { fingerprint: string; receiptReference: string | null };
+interface CrmEventFactsV1 {
+  readAutomationEvent(key: EventLocator): Promise<Array<EventReceipt & { envelope: unknown }>>;
+  readAutomationEvent2(key: EventLocator): Promise<Array<{ envelope: unknown }>>;
+  readAutomationEvent3(key: EventLocator): Promise<EventReceipt[]>;
+}
+export interface CrmPlatformDataPort extends CrmEventFactsV1 {
   readCrmDeploymentAdmission(): Promise<CoreDeploymentAdmissionObservation>;
   lockServiceMember(member: { tenantId: string; userId: string }, readUser: (id: string) => Promise<SystemUserRow | undefined>): Promise<SystemUserRow>;
   readCrmMemberAssignment<T>(parameters: readonly unknown[]): Promise<T>;
@@ -12,11 +20,8 @@ export interface CrmPlatformDataPort {
   readPlatformFact<T>(parameters: readonly unknown[]): Promise<T>;
   readPlatformFact2<T>(parameters: readonly unknown[]): Promise<T>;
   readAutomationRule<T>(parameters: readonly unknown[]): Promise<T>;
-  readAutomationEvent<T>(parameters: readonly unknown[]): Promise<T>;
   readPlatformFact3<T>(parameters: readonly unknown[]): Promise<T>;
-  readAutomationEvent2<T>(parameters: readonly unknown[]): Promise<T>;
   readCollaborationSteps<T>(parameters: readonly unknown[]): Promise<T>;
-  readAutomationEvent3<T>(parameters: readonly unknown[]): Promise<T>;
   readAvailableCrmMembers<T>(parameters: readonly unknown[]): Promise<T>;
   readPlatformFact4<T>(parameters: readonly unknown[]): Promise<T>;
   readCrmMemberAssignment3<T>(parameters: readonly unknown[]): Promise<T>;

@@ -1,5 +1,7 @@
 # AI Native 服务端
 
+请求绑定、平台管理事务、租户配置事务与会话原结果关联已沿公共包的 `request-binding`、`platform-transactions`、`tenant-configuration-transactions` 和 `runtime/original-result-reads` 单源提供。原路径保持兼容。任务恢复的主体类型仍由[原读取器](src/runtime/task-owner-access.ts)裁定，不能从通用服务支持的调用方推断本宿主也已开放。
+
 本包维护既有 Rental 请求、历史订单与原收据的兼容性，后续只修缺陷。新增通用能力沿[公共 AI 服务](../ai-native-server/README.md)演进。切换执行路径前须核对同一主体、业务范围、批准、预算和原操作的恢复结果。一次动作只允许一个执行者，结果未知时沿原键核对。
 
 本包承接原 AI Native 的请求工厂、Runtime、任务仓储、唯一 Gateway、模型财务账、知识与正文保留实现，以及 Rental 的业务失败出箱参加者。原入口再导出同一实现；拆分不更换状态机、工具、批准、金额规则或未知结果语义。导入和构造不会启动 Worker、清理任务、模型请求或数据库连接。

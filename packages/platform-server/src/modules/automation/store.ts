@@ -105,6 +105,25 @@ export async function readAutomationEventRecord<T = unknown>(transaction: Automa
   if (rows.length !== 1) return null;
   return { envelope: parseAutomationJson<T>(rows[0].envelope), fingerprint: rows[0].fingerprint };
 }
+type EventReceipt = Pick<StoredAutomationEvent, "fingerprint" | "receiptReference">;
+/** 原操作以事件指纹和收据引用共同定位。只核收据时不读取正文，保留同一行的原始投影。 */
+export function readAutomationEventReceipt(transaction: AutomationTransaction, tenantId: string, id: string,
+  projection: "receipt"): Promise<EventReceipt | null>;
+export function readAutomationEventReceipt(transaction: AutomationTransaction, tenantId: string, id: string,
+  projection: "receipt_with_envelope"): Promise<(EventReceipt & { envelope: unknown }) | null>;
+export async function readAutomationEventReceipt(transaction: AutomationTransaction, tenantId: string, id: string,
+  projection: "receipt" | "receipt_with_envelope") {
+  assertAutomationTransaction(transaction);
+  if (projection === "receipt_with_envelope") {
+    const rows = await transaction.$queryRaw<Array<EventReceipt & { envelope: unknown }>>`
+      SELECT "envelope", "fingerprint", "receiptReference" FROM automation_events WHERE "tenantId" = ${tenantId} AND "id" = ${id}`;
+    return rows.length === 1 ? rows[0] : null;
+  }
+  if (projection !== "receipt") throw new Error("automation_event_projection_invalid");
+  const rows = await transaction.$queryRaw<EventReceipt[]>`
+    SELECT "fingerprint", "receiptReference" FROM automation_events WHERE "tenantId" = ${tenantId} AND "id" = ${id}`;
+  return rows.length === 1 ? rows[0] : null;
+}
 export async function writeAutomationAudit(transaction: AutomationTransaction, tenantId: string, userId: string | null,
   action: string, id: string, detail: Record<string, string | number | boolean | null>): Promise<void> {
   // 不记录事件payload、动作输入、Token、原错误消息或完整业务正文。

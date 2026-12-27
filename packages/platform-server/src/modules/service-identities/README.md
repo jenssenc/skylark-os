@@ -4,6 +4,8 @@
 
 ## 装配与当前权威
 
+跨 Core 的服务参加者通过 [lockServiceOwnerFacts](authority.ts) 在原事务依次锁定租户、负责人及[角色和权限关系](../platform/platform-operator-roles.ts)。该方法只冻结当前事实。使用方仍须读取有效账号、核对服务租约、对象范围和原收据，不能据此签发会话或代表负责人执行人类操作。
+
 从 [正式合同](../../../../core-contracts/src/service-identities.ts)登记 `CoreServiceIdentityAuthority`，分别实现同一原事务的 `assertGrant` 和 `assertCurrent`。负责人、当前 Core 开通、对象、字段、数据可读版本和批准仍由该 Core 判断；授权目录不证明已获调用权。`purpose: business` 用于新动作，`original_receipt` 只读原结果，不能借停用后的恢复发起新动作。
 
 `createPlatformServiceIdentities({database, authentication, commerce, participants})` 消费原 Auth 仓储、同一数据库和正式 `PLATFORM_COMMERCE`。宿主在 `PlatformServerModule.register({commerce:{serviceIdentityAuthorities:[serviceIdentityCommerceAuthority()]}})` 登记服务身份占用事实，再把同一运行实例交给 `PlatformServiceIdentitiesModule`。默认缺经营政策返回 unavailable，旧订阅的 `managed:false` 不表示无限额度。创建/恢复、原占用和凭据同事务；超限整体回滚。撤销释放占用，轮换不改变原 `acquiredAt`。显式 `releaseExpired` 每轮至多处理20项，保存原审计和结果引用。

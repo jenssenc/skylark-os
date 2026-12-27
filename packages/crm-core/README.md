@@ -1,5 +1,7 @@
 # 销售 CRM Core
 
+当前组合的[协作读口](src/collaboration.ts)和[自动化读口](src/automation.ts)沿[原事务事实端口](src/platform-data-port.ts)读取同租户原事件。三个既有桥接键分别保留带收据的信封、单独信封、单独收据这三种返回类型。升级时须配套使用提供 `readAutomationEventReceipt` 与 `lockServiceOwnerFacts` 的公共服务及 CRM 宿主。旧桥接键和迁移不变。
+
 当前 PG17 候选以固定收口 ef1ca69935c900fb6fda6a5ebfb4231b47623a5e（Core/API `0.16.0`、数据 `0.15.0`）为业务来源，并三方保留底座 `f44b26d6754d1096882dde7209b57cf302bfe49d` 的多 Core 选择器、协作宿主和续租读口。后续未收口检查点未纳入。Agent 仍只到原研究 Run 准备；步骤执行、模型和真实外发保持原未完边界。
 
 [PG17 初始基线](migrations/001-crm-pg17.sql)含完整 120 表、919 列、325 索引、134 CHECK 和 159 内部外键，跨平台/其他 Core 外键为零。补齐 44 个外键子列索引、75 条非负约束及一个既有主键超集的等价唯一索引。原 56 份迁移只在固定 Git 来源保留；当前新链用于新 PG17 库，后续只追加，不改历史原账。

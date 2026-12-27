@@ -7,8 +7,8 @@ import { CoreEventEnvelopeSchema, CoreEventIdSchema, type CoreEventEnvelope } fr
 import type { AutomationObservationPurpose } from "@rental-os/core-contracts/automation";
 import type { CollaborationReference } from "@rental-os/core-contracts/collaboration";
 import type { CoreServiceIdentityAuthority, CoreServiceOperationScope, CoreServiceOperationTarget, ServicePrincipal } from "@rental-os/core-contracts/service-identities";
-import type { AutomationIdentityReader } from "@rental-os/platform-server/automation";
-import type { ServiceHttpOperation } from "@rental-os/platform-server/service-identities";
+import { readAutomationEventRecord, type AutomationIdentityReader } from "@rental-os/platform-server/automation";
+import { lockServiceOwnerFacts, type ServiceHttpOperation } from "@rental-os/platform-server/service-identities";
 import type { WebhookConnector } from "@rental-os/platform-server/external-webhooks";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { RENTAL_CORE_ID } from "./core-identity";
@@ -18,18 +18,7 @@ type Tx = Prisma.TransactionClient;
 type Member = { tenantId: string; userId: string };
 /** 只冻结原Auth可变事实，角色/范围解释仍由原读取器负责；不创建账号、会话、token或委托。 */
 export async function lockRentalServiceMember(tx: Tx, identities: AutomationIdentityReader<Tx>, member: Member) {
-  if (!tx || "$transaction" in tx) throw new ForbiddenException("服务读取必须在原事务内");
-  const tenants = await tx.$queryRaw<Array<{ status: string }>>`SELECT status FROM "Tenant" WHERE id=${member.tenantId} FOR UPDATE`;
-  const users = await tx.$queryRaw<Array<{ roleId: string | null }>>`SELECT "roleId" FROM "User" WHERE "tenantId"=${member.tenantId} AND id=${member.userId} FOR UPDATE`;
-  if (tenants.length !== 1 || tenants[0].status.toLowerCase() !== "active" || users.length !== 1) throw new ForbiddenException("服务负责人当前租户或账号不可用");
-  const memberships = await tx.$queryRaw<Array<{ roleId: string }>>`SELECT "roleId" FROM "UserRole" WHERE "userId"=${member.userId} ORDER BY "roleId" FOR UPDATE`;
-  const roles = new Set(memberships.map(row => row.roleId)); if (users[0].roleId) roles.add(users[0].roleId);
-  for (const roleId of [...roles].sort()) {
-    const current = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "Role" WHERE "tenantId"=${member.tenantId} AND id=${roleId} FOR UPDATE`;
-    if (current.length !== 1) throw new ForbiddenException("服务负责人角色已不可用");
-    const permissions = await tx.$queryRaw<Array<{ permissionId: string }>>`SELECT "permissionId" FROM "RolePermission" WHERE "roleId"=${roleId} ORDER BY "permissionId" FOR UPDATE`;
-    for (const row of permissions) await tx.$queryRaw`SELECT id FROM "Permission" WHERE id=${row.permissionId} FOR UPDATE`;
-  }
+  await lockServiceOwnerFacts(tx, member);
   const user = await identities.findUserByIdInPostgresTransaction(member.userId, tx);
   if (!user || user.id !== member.userId || user.tenantId !== member.tenantId || !user.isActive || user.isSaasAdmin || user.mustChangePassword)
     throw new ForbiddenException("服务负责人当前身份不可用");
@@ -70,11 +59,11 @@ export function createRentalCompletionServices(input: {
   };
   async function readEvent(tx: Tx, principal: ServicePrincipal, id: string, purpose: AutomationObservationPurpose) {
     if (principal.kind !== "service" || principal.audience !== "service") throw new ForbiddenException("需要显式服务主体");
-    const rows = await tx.$queryRaw<Array<{ envelope: unknown; fingerprint: string }>>`SELECT envelope,fingerprint FROM automation_events WHERE "tenantId"=${principal.tenantId} AND id=${id}`;
-    if (rows.length !== 1) throw new ForbiddenException("原Rental事件不可用");
-    const event = CoreEventEnvelopeSchema.parse(typeof rows[0].envelope === "string" ? JSON.parse(rows[0].envelope) : rows[0].envelope);
+    const original = await readAutomationEventRecord(tx, principal.tenantId, id);
+    if (!original) throw new ForbiddenException("原Rental事件不可用");
+    const event = CoreEventEnvelopeSchema.parse(original.envelope);
     if (event.tenantId !== principal.tenantId || event.id !== id || event.coreId !== RENTAL_CORE_ID || event.type !== "order.settled"
-      || event.version !== 1 || requestFingerprint(event) !== rows[0].fingerprint) throw new ForbiddenException("原Rental事件不一致");
+      || event.version !== 1 || requestFingerprint(event) !== original.fingerprint) throw new ForbiddenException("原Rental事件不一致");
     await input.confirm(tx, principal, event, purpose); return event;
   }
   const projection = (event: CoreEventEnvelope, selected: readonly string[]) => ({ coreId: RENTAL_CORE_ID, type: event.type, version: event.version,

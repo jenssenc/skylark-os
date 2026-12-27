@@ -55,6 +55,9 @@ test('configuration-management permission does not replace invocation resource a
 });
 
 test('customer task policy management uses original Guard, scoped CAS and atomic original audit recovery', async t => {
+  // Loading the real controllers and compiling contracts can outlast the 60 s fixture.
+  // Exercise permission revocation and credential expiry separately on the same request.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const h = setup(), rows = [], logs = [], modelPlans = []; let loseReply = false, failAudit = false;
   const same = (row, where) => Object.entries(where).every(([key, value]) => row[key] === value);
   const db = {
@@ -248,11 +251,16 @@ const forged: AiClientPolicyChangeResponseDraft = { ...policy, execution: 'grant
 // @ts-expect-error an absent plan carries no configuration
 const absent: AiClientModelPlanReadResponseDraft = { state: 'not_configured', execution: 'not_attested', revision: 1 };
 `), []);
+  const granted = h.state.user.permissions;
   h.state.user.permissions = [];
   await assert.rejects(http.read(request, key), fails(403, 'AI_ACCESS_DENIED'));
   await assert.rejects(http.operation(request, { ...key, operationKey: nextPolicy.operationKey }), fails(403, 'AI_ACCESS_DENIED'));
   await assert.rejects(planApplication.readModelPlan(await h.credentials.current()), e => e.code === 'AI_ACCESS_DENIED');
   await assert.rejects(service.read(key), e => e.code === 'AI_ACCESS_DENIED');
   await assert.rejects(service.operation({ ...key, operationKey: input.operationKey }), e => e.code === 'AI_ACCESS_DENIED');
+  h.state.user.permissions = granted;
+  assert.equal((await http.read(request, key)).policy.revision, 5);
+  t.mock.timers.tick(61_000);
+  await assert.rejects(http.read(request, key), fails(403, 'AI_ACCESS_DENIED'));
   assert.equal(logs.length, 5);
 });

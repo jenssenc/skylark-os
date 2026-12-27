@@ -4,6 +4,8 @@ import { ForbiddenException } from "@nestjs/common";
 import { empty, join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import { createPostgresCoreDeploymentAdmission } from "@rental-os/core-host/postgres-deployment-admission";
+import { lockServiceOwnerFacts } from "@rental-os/platform-server/service-identities";
+import { readAutomationEventEnvelope, readAutomationEventReceipt } from "@rental-os/platform-server/automation";
 import type { CrmPlatformDataFactory } from "@rental-os/crm-core/platform-host";
 import { assertPlatformFactObservation, PlatformBridgeError, PlatformFactRequestSchema, platformBridgeSha256,
   type PlatformFactBridge, type PlatformFactRequest } from "@rental-os/core-contracts/platform-bridge";
@@ -61,22 +63,9 @@ function nativePlatformFacts(tx: CoreHostSqlTransaction) {
     // 原公共准入服务必须使用宿主的公共事实事务，Core 不把自身 Schema 的连接冒充公共读口。
     readCrmDeploymentAdmission: () => createPostgresCoreDeploymentAdmission(tx).readCurrent("crm"),
     async lockServiceMember(parameters: readonly unknown[]) {
-        count(parameters, 2);
-        const member = { tenantId: parameters[0], userId: parameters[1] };
-        if (!tx || "$transaction" in tx) throw new ForbiddenException("服务读取必须在原事务内");
-        const tenants = await tx.$queryRaw<Array<{ status: string }>>`SELECT status::text AS status FROM "Tenant" WHERE id=${member.tenantId} FOR UPDATE`;
-        const users = await tx.$queryRaw<Array<{ roleId: string | null }>>`SELECT "roleId" FROM "User" WHERE "tenantId"=${member.tenantId} AND id=${member.userId} FOR UPDATE`;
-        if (tenants.length !== 1 || tenants[0].status.toLowerCase() !== "active" || users.length !== 1) throw new ForbiddenException("服务负责人租户或账号不可用");
-        const memberships = await tx.$queryRaw<Array<{ roleId: string }>>`SELECT "roleId" FROM "UserRole" WHERE "userId"=${member.userId} ORDER BY "roleId" FOR UPDATE`;
-        const roles = new Set(memberships.map(row => row.roleId)); if (users[0].roleId) roles.add(users[0].roleId);
-        for (const roleId of [...roles].sort()) {
-          const current = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "Role" WHERE "tenantId"=${member.tenantId} AND id=${roleId} FOR UPDATE`;
-          if (current.length !== 1) throw new ForbiddenException("服务负责人角色已不可用");
-          const permissions = await tx.$queryRaw<Array<{ permissionId: string }>>`SELECT "permissionId" FROM "RolePermission" WHERE "roleId"=${roleId} ORDER BY "permissionId" FOR UPDATE`;
-          for (const row of permissions) await tx.$queryRaw`SELECT id FROM "Permission" WHERE id=${row.permissionId} FOR UPDATE`;
-        }
-        return true;
-      
+      count(parameters, 2);
+      await lockServiceOwnerFacts(tx, { tenantId: identifier(parameters[0]), userId: identifier(parameters[1]) });
+      return true;
     },
     readCrmMemberAssignment<T>(parameters: readonly unknown[]): Promise<T> {
       if (parameters.length !== 2) throw new Error("CRM公共事实参数不完整");
@@ -99,24 +88,25 @@ function nativePlatformFacts(tx: CoreHostSqlTransaction) {
       return tx.$queryRaw<T>(sql`SELECT "updatedAt" FROM "automation_rules"
           WHERE "tenantId"=${parameters[0]} AND id=${parameters[1]}`);
     },
-    readAutomationEvent<T>(parameters: readonly unknown[]): Promise<T> {
-      if (parameters.length !== 2) throw new Error("CRM公共事实参数不完整");
-      return tx.$queryRaw<T>(sql`
-      SELECT envelope,fingerprint,"receiptReference" FROM "automation_events" WHERE "tenantId"=${parameters[0]} AND id=${parameters[1]}`);
+    async readAutomationEvent(p: Parameters) {
+      count(p, 2);
+      const row = await readAutomationEventReceipt(tx, identifier(p[0]), identifier(p[1]), "receipt_with_envelope");
+      return row ? [row] : [];
     },
-    readAutomationEvent2<T>(parameters: readonly unknown[]): Promise<T> {
-      if (parameters.length !== 2) throw new Error("CRM公共事实参数不完整");
-      return tx.$queryRaw<T>(sql`SELECT envelope FROM "automation_events" WHERE "tenantId"=${parameters[0]} AND id=${parameters[1]}`);
+    async readAutomationEvent2(p: Parameters) {
+      count(p, 2);
+      const envelope = await readAutomationEventEnvelope(tx, identifier(p[0]), identifier(p[1]));
+      return envelope === null ? [] : [{ envelope }];
     },
     readCollaborationSteps<T>(parameters: readonly unknown[]): Promise<T> {
       if (parameters.length !== 2) throw new Error("CRM公共事实参数不完整");
       return tx.$queryRaw<T>(sql`SELECT "runId" FROM "collaboration_steps"
           WHERE "tenantId"=${parameters[0]} AND "automationExecutionId"=${parameters[1]}`);
     },
-    readAutomationEvent3<T>(parameters: readonly unknown[]): Promise<T> {
-      if (parameters.length !== 2) throw new Error("CRM公共事实参数不完整");
-      return tx.$queryRaw<T>(sql`
-        SELECT fingerprint,"receiptReference" FROM "automation_events" WHERE "tenantId"=${parameters[0]} AND id=${parameters[1]}`);
+    async readAutomationEvent3(p: Parameters) {
+      count(p, 2);
+      const row = await readAutomationEventReceipt(tx, identifier(p[0]), identifier(p[1]), "receipt");
+      return row ? [row] : [];
     },
     readAvailableCrmMembers<T>(parameters: readonly unknown[]): Promise<T> {
       if (parameters.length !== 7) throw new Error("CRM公共事实参数不完整");
