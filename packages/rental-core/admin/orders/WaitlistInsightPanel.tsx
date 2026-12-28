@@ -1,0 +1,118 @@
+/** 只有候补分析和经营收益均获授权才按需读取。分组、成交与缺件各用原身份，不在页面分摊或累计整单金额。 */
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table } from "@rental-os/platform-admin/ui";
+import type { WaitlistPeriod } from "@rental-os/rental-core";
+import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
+import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
+import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
+import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
+import { RENTAL_ORDER_PAGES } from "./pages";
+import { OrderMoney } from "./OrderDetailSummary";
+
+type Insight = Awaited<ReturnType<WaitlistClient["insight"]>>;
+type Options = { value: string; label: string }[];
+const sources = { instant: "当次找货", intent: "留存候补" };
+export const waitlistStatuses = { active: "等待中", paused: "已暂停", expired: "已过期", cancelled: "已取消", converted: "已转单" };
+
+export function samePeriod(a: WaitlistPeriod, b: WaitlistPeriod) {
+  return Date.parse(a.from) === Date.parse(b.from) && Date.parse(a.before) === Date.parse(b.before)
+    && Date.parse(a.asOf) === Date.parse(b.asOf) && a.locationId === b.locationId && a.itemGroupId === b.itemGroupId;
+}
+
+export function WaitlistInsightPanel({ client, period, scope, items, places }: {
+  client: WaitlistClient; period: WaitlistPeriod; scope: string; items: Options; places: Options;
+}) {
+  const { getSession, runtime, navigation } = useRentalOrderContext();
+  const { t, locale } = useLocale(), host = useCorePageHost();
+  const [open, setOpen] = useState(false);
+  const canRead = () => {
+    const session = getSession();
+    return session.authenticated && session.sessionVerified && rentalOrderSessionIdentity(session, runtime.currentSessionEpoch()) === scope
+      && session.hasPermission("rental-os:member:view") && session.hasPermission("rental-os:order:view")
+      && session.hasPermission("rental-core:waitlist:analyze") && session.hasPermission("rental-core:asset:profit:view")
+      && host.canAccess("rental", RENTAL_ORDER_PAGES.waitlist.permissions)
+      && host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions);
+  };
+  const check = () => { if (!canRead()) throw new DOMException(t("经营范围已变化"), "AbortError"); };
+  const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "insight", period], enabled: open && canRead(),
+    retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      check();
+      const data = await client.insight(period);
+      check();
+      if (signal.aborted || !samePeriod(period, data.period) || !data.timeZone) throw new Error(t("候补范围已变化"));
+      new Intl.DateTimeFormat(locale, { timeZone: data.timeZone });
+      return data;
+    } });
+  if (!canRead()) return null;
+  if (!open) return <div><Button onClick={() => setOpen(true)}>{t("联合核对")}</Button></div>;
+  const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const at = (value: string | null) => value ? new Date(value).toLocaleString(locale, { timeZone: data?.timeZone }) : t("未提供");
+  const tax = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 6 });
+  const amount = (value: number | null, currency: string) => value == null ? t("未提供") : <OrderMoney value={value} currency={currency} />;
+  const intent = (id: string) => <Button type="link" onClick={() => {
+    if (canRead() && host.canAccess("rental", RENTAL_ORDER_PAGES.waitlistDetail.permissions))
+      host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_ORDER_PAGES.waitlistDetail.id, params: { intentId: id } }));
+  }}>{id}</Button>;
+  const assets = (trade: Insight["trades"][number]) => <Table rowKey={row => JSON.stringify([row.assetId, row.month])}
+    dataSource={trade.assets} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+      { title: t("资产编号"), dataIndex: "assetId" }, { title: t("服务月份"), dataIndex: "month" },
+      { title: t("已归属租金"), render: (_, row) => amount(row.rent, trade.currency) },
+      { title: t("操作"), render: (_, row) => <AssetPeriodLink assetId={row.assetId} month={row.month} check={check} /> }
+    ]} />;
+  return <ListSection title={t("联合核对")} extra={<Button onClick={() => setOpen(false)}>{t("收起")}</Button>}>
+    <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+      {data && <RecordDetailStack>
+        <RecordFacts items={[
+          { key: "range", label: t("登记区间"), value: at(period.from) + " — " + at(period.before) },
+          { key: "asOf", label: t("截至时点"), value: at(period.asOf) }, { key: "zone", label: t("时区"), value: data.timeZone },
+          { key: "location", label: t("地点"), value: places.find(row => row.value === period.locationId)?.label ?? period.locationId ?? t("全部地点") },
+          { key: "group", label: t("商品"), value: items.find(row => row.value === period.itemGroupId)?.label ?? period.itemGroupId ?? t("全部商品") }
+        ]} />
+        <ListSection title={t("按来源、币种与税率核对")}>
+          <Table rowKey={row => JSON.stringify([row.source, row.currency, row.taxRate])} dataSource={data.groups} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+            { title: t("来源"), render: (_, row) => t(sources[row.source]) }, { title: t("币种"), dataIndex: "currency" },
+            { title: t("税率"), render: (_, row) => tax.format(row.taxRate) },
+            { title: t("报价数"), dataIndex: "quotes" }, { title: t("应付报价"), render: (_, row) => amount(row.quoted, row.currency) },
+            { title: t("成交订单"), dataIndex: "orders" }, { title: t("原成交金额"), render: (_, row) => amount(row.ordered, row.currency) },
+            { title: t("成交后撤单"), dataIndex: "cancelled" }, { title: t("撤单金额"), render: (_, row) => amount(row.cancelledAmount, row.currency) }
+          ]} />
+        </ListSection>
+        <ListSection title={t("整单需求与缺件恢复")}>
+          <Table rowKey="intentId" dataSource={data.demands} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+            { title: t("候补编号"), render: (_, row) => intent(row.intentId) },
+            { title: t("候补状态"), render: (_, row) => t(waitlistStatuses[row.status]) }, { title: t("修订"), dataIndex: "revision" },
+            { title: t("整单行数"), dataIndex: "lines" }, { title: t("缺件行数"), render: (_, row) => row.shortages.length },
+            { title: t("登记时间"), render: (_, row) => at(row.requestedAt) }, { title: t("首次观察缺件"), render: (_, row) => at(row.missingAt) },
+            { title: t("预计恢复"), render: (_, row) => at(row.expectedAt) }, { title: t("首次观察到恢复"), render: (_, row) => at(row.recoveredAt) },
+            { title: t("最近核对"), render: (_, row) => at(row.lastCheckedAt) }
+          ]} expandable={{ rowExpandable: row => row.shortages.length > 0, expandedRowRender: row =>
+            <Table rowKey={line => JSON.stringify([line.lineId, line.itemGroupId, line.reason])} dataSource={row.shortages} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+              { title: t("需求行"), dataIndex: "lineId" }, { title: t("商品"), render: (_, line) => <DataTableText
+                primary={items.find(item => item.value === line.itemGroupId)?.label ?? line.itemGroupId} secondary={line.itemGroupId} /> },
+              { title: t("缺件数量"), render: (_, line) => line.missingQuantity ?? t("未提供") }, { title: t("原因"), render: (_, line) => t(line.reason) }
+            ]} /> }} />
+        </ListSection>
+        <ListSection title={t("原报价、订单与逐件归属")}>
+          <Table rowKey="quoteId" dataSource={data.trades} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+            { title: t("来源"), render: (_, row) => row.intentId ? intent(row.intentId) : t(sources[row.source]) },
+            { title: t("采用方案"), render: (_, row) => t(planLabels[row.kind]) }, { title: t("报价单"), dataIndex: "quoteId" },
+            { title: t("币种"), dataIndex: "currency" }, { title: t("税率"), render: (_, row) => tax.format(row.taxRate) },
+            { title: t("应付报价"), render: (_, row) => amount(row.quoted, row.currency) },
+            { title: t("原订单"), render: (_, row) => row.orderId ? <Button type="link" onClick={() => {
+              if (row.orderId && canRead() && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions)) navigation.openOrder(row.orderId);
+            }}>{row.orderId}</Button> : t("未提供") },
+            { title: t("原成交金额"), render: (_, row) => amount(row.ordered, row.currency) },
+            { title: t("成交后撤单"), render: (_, row) => row.cancelled ? <DataTableStatus tone="warning" variant="soft">{t("已撤单")}</DataTableStatus> : "—" },
+            { title: t("原单归属净现金"), render: (_, row) => amount(row.attributedCash, row.currency) },
+            { title: t("待核缺口"), render: (_, row) => row.gaps.map(reason => t(reason)).join(" · ") || "—" }
+          ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: assets }} />
+        </ListSection>
+      </RecordDetailStack>}
+    </QueryState>
+  </ListSection>;
+}

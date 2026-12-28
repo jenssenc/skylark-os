@@ -150,7 +150,7 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
     slices.push({ startAt: iso(from), endAt: iso(until), quantities, idle, overlap, issues: problems });
     from = until;
   }
-  const rawPercent = rawRegisteredMillis > 0n && (coveredMillis === end - start || gaps.every(gap => conflicts.has(gap.reason)))
+  const rawPercent = rawRegisteredMillis > 0n && gaps.every(gap => gap.reason === "over_capacity" || gap.reason === "overlapping_rent")
     ? Number((rawRentedMillis * 10_000n + rawRegisteredMillis / 2n) / rawRegisteredMillis) / 100 : null;
   const status = conflict ? "conflict" : coveredMillis === 0 ? "missing" : coveredMillis < end - start ? "partial"
     : totals.registered === 0n ? "not_applicable" : "complete";

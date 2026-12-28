@@ -10,7 +10,7 @@ import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { effectiveStatus, WaitStore, waitRow } from "./postgres-waitlist";
 import { WaitRead } from "./postgres-waitlist-read";
-import { scanWaitlist } from "./postgres-waitlist-scan";
+import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
 import { WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { WaitTrade } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
@@ -38,7 +38,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
   const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.notifications);
   const scan = RENTAL_APPLICATION_JOB_DESCRIPTORS.find(job => job.id === "scan_waitlist");
   return {
-    store, read: new WaitRead(store), trade: new WaitTrade(store, client.api, match), notifications,
+    store, read: new WaitRead(store, primary.core), trade: new WaitTrade(store, client.api, match), notifications,
     original: (actor, key) => access.db.$transaction(async tx => {
       const check = await access.enter(tx, actor, true);
       const result = await store.original(tx, actor, key);
@@ -56,8 +56,12 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 原投递 fence 已按 retry_due_notifications 锁定同一工作区并复核配置。
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
-        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number }>>(sql`
-          SELECT p."intentId",p.revision,p."approvedBy",p.supply FROM rental_waitlist_opportunities p
+        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date }>>(sql`
+          SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt" FROM rental_waitlist_opportunities p
+          JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
+            AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
+            AND o."observedAt">=p."observedAt" AND o."observedAt"<p."expiresAt" AND o."actorId"=p."approvedBy"
+            AND o.source='preview' AND o.result->>'status'='available'
           JOIN rental_notification_templates t ON t."tenantId"=p."tenantId" AND t."workspaceId"=p."workspaceId"
           JOIN rental_tenant_business_settings s ON s."tenantId"=p."tenantId" AND s."workspaceId"=p."workspaceId"
           WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p.id=${id} AND p."logId"=${log.id}
@@ -87,6 +91,8 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         if (!log.recipientEncrypted || input.secrets.decrypt(log.recipientEncrypted).recipient !== contact.phone.trim()
           || access.contactKey(scope, row.customerId, contact.phone) !== row.contactHash) return "contact_changed";
         if (!await waitFrequency(tx, row, id)) return "frequency_limited";
+        // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
+        if (!await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";
         const won = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "dispatchedAt"=(clock_timestamp() AT TIME ZONE 'UTC')
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id} AND "logId"=${log.id} AND reason IS NULL
             AND "dispatchedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);

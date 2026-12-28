@@ -14,6 +14,7 @@ export interface RentalOrderSession {
   user?: AuthUser;
   currentWorkspaceId?: string;
   hasPermission: (permission: string) => boolean;
+  hasTenantMembershipPermission?: (permission: string) => boolean;
 }
 
 export interface RentalOrderCustomerPreviewProps {

@@ -16,7 +16,7 @@ import { UtilizationPanel } from "./UtilizationPanel";
 const metrics: Record<keyof AssetPeriodAmounts, string> = {
   rent: "归属租金", capital: "资本化成本", expense: "日常费用", depreciation: "管理折旧", impairment: "减值",
   received: "实收", refunded: "客户实退", voided: "核销冲销", capitalPaid: "资本实付", expensePaid: "经营实付",
-  disposal: "处置实收", contribution: "经营贡献", afterDepreciation: "折旧后贡献", netCash: "净现金流"
+  disposal: "处置实收", contribution: "经营贡献", afterDepreciation: "折旧后贡献", netCash: "经营净现金贡献"
 };
 const coverage = { incomplete: "回本依据不足", not_applicable: "不适用", uncovered: "尚未回本", covered: "已回本", uncovered_again: "回本后再次出现缺口" };
 const origins = { order: "订单", work_order: "养护工单", receipt: "取得凭证", disposal: "实物处置", depreciation: "管理折旧" };

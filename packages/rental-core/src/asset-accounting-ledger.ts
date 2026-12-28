@@ -104,8 +104,9 @@ export function periodTotals(entries: AssetPeriodEntry[], withDepreciation: bool
   totals.contribution = totals.rent === null && totals.expense === null ? null : sumMoney([totals.rent ?? 0,-(totals.expense ?? 0)]);
   totals.afterDepreciation = !withDepreciation || totals.contribution === null ? null
     : sumMoney([totals.contribution, -(totals.depreciation ?? 0), -(totals.impairment ?? 0)]);
-  const cash = entries.filter(row => ["received","refunded","voided","expensePaid","disposal"].includes(row.metric));
-  totals.netCash = cash.length ? sumMoney(cash.map(row => ["received","disposal"].includes(row.metric) ? row.amount : -row.amount)) : null;
+  // 处置实收只单列并参与回本。资本性实付是投入，两者均不进入经营净现金贡献。
+  const cash = entries.filter(row => ["received","refunded","voided","expensePaid"].includes(row.metric));
+  totals.netCash = cash.length ? sumMoney(cash.map(row => row.metric === "received" ? row.amount : -row.amount)) : null;
   return totals;
 }
 

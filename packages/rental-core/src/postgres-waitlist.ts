@@ -125,7 +125,11 @@ export class WaitStore {
       const demand = fields.demand, demandKey = waitDemandKey(demand), locations = waitLocations(demand);
       const changed = prev?.demandKey !== demandKey;
       let contactHash = prev?.contactHash ?? null;
-      if ("fields" in input || action === "resume") {
+      // 本人只撤回同意，不以原商品仍在售、地址仍有效或短信渠道仍在线为前提。
+      const withdrawOnly = actor.client && prev && action === "revise" && prev.fields.consent?.sms && !fields.consent?.sms
+        && hash(prev.fields.demand) === hash(demand) && prev.fields.expiresAt === fields.expiresAt;
+      if (withdrawOnly) contactHash = null;
+      else if ("fields" in input || action === "resume") {
         const contact = await this.access.demand(tx, actor, customerId, demand, grant);
         if (!actor.client && "fields" in input && fields.consent?.sms) throw new ForbiddenException("代办员工不能代客户同意提醒");
         if ("fields" in input) {

@@ -1,6 +1,8 @@
 /** 将原库存流水和状态事件还原为经营区间。每个来源保留原键，不能跨过断链延续上一个余额。 */
 import { assetUtilizationBounds, type AssetTimeFact, type AssetTimeGap, type AssetTimeGapReason,
   type AssetTimeKind, type AssetUtilizationWindow } from "./asset-utilization";
+import { bufferedRentalPeriod } from "./occupancy";
+import type { RentalRuleConfig } from "./contracts";
 
 export class UtilizationHistory {
   readonly facts: AssetTimeFact[] = [];
@@ -27,10 +29,32 @@ export class UtilizationHistory {
   }
 
   gap(reason: AssetTimeGapReason, start = this.start, end = this.end, sourceId?: string) {
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      reason = "source_conflict";
+      start = this.start;
+      end = this.end;
+    }
     if (start >= end || end <= this.start || start >= this.end) return;
     this.gaps.push({ reason, sourceId, startAt: new Date(Math.max(this.start, start)).toISOString(),
       endAt: new Date(Math.min(this.end, end)).toISOString() });
   }
+}
+
+/** 起租前的准备和之后的预占在实际领取、撤销或失效时截止。不能把预占算成已出租。 */
+export function readReservationTimeline(history: UtilizationHistory, sourceId: string, locationId: string, quantity: number,
+  start: number, end: number, boundAt: number, releasedAt: number, rule: RentalRuleConfig) {
+  const until = Math.min(end, releasedAt, history.end);
+  if (boundAt >= until || until <= history.start) return;
+  const minutes = rule?.fulfillment?.pickupBufferMinutes ?? 0;
+  if (!Number.isSafeInteger(minutes) || minutes < 0 || !Number.isFinite(new Date(start - minutes * 60_000).getTime())
+    || !Number.isFinite(new Date(end + (rule?.fulfillment?.returnBufferMinutes ?? 0) * 60_000).getTime()) || start >= end) {
+    history.gap("reservation_missing", boundAt, until, sourceId);
+    return;
+  }
+  const period = bufferedRentalPeriod(new Date(start).toISOString(), new Date(end).toISOString(), rule);
+  const preparation = Math.max(Date.parse(period.startAt), boundAt);
+  if (preparation < Math.min(start, until)) history.add("buffer", sourceId, locationId, preparation, Math.min(start, until), quantity);
+  if (Math.max(start, boundAt) < until) history.add("reserved", sourceId, locationId, Math.max(start, boundAt), until, quantity);
 }
 
 export interface StockTimeEntry {
@@ -41,6 +65,32 @@ export interface StockTimeEntry {
   quantityDelta: number;
   maintenanceQuantity: number;
   maintenanceDelta: number;
+}
+
+const beforeKey = (row: StockTimeEntry) => row.onHandBefore + ":" + (row.maintenanceQuantity - row.maintenanceDelta);
+const afterKey = (row: StockTimeEntry) => row.onHandAfter + ":" + row.maintenanceQuantity;
+
+function lastStockEntry(batch: StockTimeEntry[], previous?: StockTimeEntry) {
+  if (batch.length === 1) return !previous || afterKey(previous) === beforeKey(batch[0]) ? batch[0] : undefined;
+  const next = new Map(batch.map(row => [beforeKey(row), row]));
+  if (next.size !== batch.length) return;
+  // 查询只带期初前最后一批，同毫秒转入再隔离时原余额可能非零。沿唯一链头衔接，环或分叉均不能猜。
+  let key: string;
+  if (previous) key = afterKey(previous);
+  else {
+    const endings = new Set(batch.map(afterKey));
+    const heads = [...next.keys()].filter(value => !endings.has(value));
+    if (heads.length !== 1) return;
+    key = heads[0];
+  }
+  let last: StockTimeEntry | undefined;
+  while (next.size) {
+    last = next.get(key);
+    if (!last) return;
+    next.delete(key);
+    key = afterKey(last);
+  }
+  return last;
 }
 
 /** 同一地点同一事务可同时有归还转入、隔离。只有前后像能唯一串起才决定该时刻的余额，不能按 UUID 猜顺序。 */
@@ -67,26 +117,14 @@ export function readStockTimeline(history: UtilizationHistory, locationId: strin
       && row.onHandBefore + row.quantityDelta === row.onHandAfter && row.maintenanceQuantity >= 0
       && row.maintenanceQuantity <= row.onHandAfter && row.maintenanceQuantity - row.maintenanceDelta >= 0
       && row.maintenanceQuantity - row.maintenanceDelta <= row.onHandBefore);
-    let last = previous;
-    // 同毫秒内有多条时，对每个前像只允许一条后继，歧义保留为缺口。
-    const next = new Map(batch.map(row => [row.onHandBefore + ":" + (row.maintenanceQuantity - row.maintenanceDelta), row]));
-    if (valid && next.size === batch.length) {
-      let key = last ? last.onHandAfter + ":" + last.maintenanceQuantity : "0:0";
-      while (next.has(key)) {
-        last = next.get(key)!;
-        next.delete(key);
-        key = last.onHandAfter + ":" + last.maintenanceQuantity;
-      }
-    }
-    if (next.size) {
-      const incomplete = !previous && valid && batch.length === 1;
-      history.gap(incomplete ? "ledger_missing" : "ledger_conflict", previous?.createdAt.getTime() ?? unknownFrom, at, batch[0].id);
-      if (!valid || batch.length > 1) history.gap("ledger_conflict", at, entries[i]?.createdAt.getTime() ?? history.end, batch[0].id);
-      last = valid && batch.length === 1 ? batch[0] : undefined;
-    } else if (previous) emit(previous, at);
+    const last = valid ? lastStockEntry(batch, previous) : undefined;
+    if (previous && last) emit(previous, at);
+    else if (previous) history.gap("ledger_conflict", unknownFrom, at, batch[0].id);
     else if (unknownFrom < at) history.gap("ledger_missing", unknownFrom, at);
     unknownFrom = at;
-    previous = last;
+    // 前像与上一批断链时仅拒绝中间区间，完整的新后像仍可成为恢复起点。
+    previous = last ?? (valid ? lastStockEntry(batch) : undefined);
+    if (!previous) history.gap("ledger_conflict", at, entries[i]?.createdAt.getTime() ?? history.end, batch[0].id);
   }
   if (!previous) history.gap("ledger_missing", unknownFrom);
   else if (previous.createdAt.getTime() >= history.end) return;
@@ -97,18 +135,18 @@ export function readStockTimeline(history: UtilizationHistory, locationId: strin
 }
 
 export interface AssetSiteChange { at: number; locationId: string; sourceId: string }
-export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: string | null; toStatus: string; source: string }
+export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: string | null; toStatus: string; source: string; sourceId: string | null }
 
 /** 地点只从冻结的交接、调拨、签收等原时点向后延续。全空间单件在地点未知时仍能核实在册时间。 */
 export function readAssetTimeline(history: UtilizationHistory, states: readonly AssetStateEntry[], sites: AssetSiteChange[],
-  activatedAt: number | null, exitedAt: number | null, locationId: string | undefined) {
+  activatedAt: number | null, exitedAt: number | null, locationId: string | undefined, pickupOrders: ReadonlySet<string>) {
   const until = Math.min(history.end, exitedAt ?? history.end);
   if (activatedAt === null) {
     history.gap("activation_missing", history.start, until);
     return;
   }
   if (exitedAt !== null && exitedAt < activatedAt) history.gap("source_conflict", exitedAt, activatedAt);
-  if (activatedAt >= until) return;
+  if (activatedAt >= until || until <= history.start) return;
   const start = Math.max(activatedAt, history.start);
   const first = states[0];
   if (!first || first.source !== "onboarding" || first.fromStatus !== null) {
@@ -117,11 +155,22 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
   }
   history.gap("status_missing", start, Math.min(until, first.createdAt.getTime()));
   sites.sort((a, b) => a.at - b.at);
+  for (let i = 1; i < sites.length; i++) {
+    if (sites[i].at === sites[i - 1].at && sites[i].locationId !== sites[i - 1].locationId) {
+      let end = i + 1;
+      while (end < sites.length && sites[end].at === sites[i].at) end++;
+      history.gap("source_conflict", Math.max(start, sites[i].at), Math.min(until, sites[end]?.at ?? until), sites[i].sourceId);
+      i = end - 1;
+    }
+  }
   let site = 0;
   for (let i = 0; i < states.length; i++) {
     const state = states[i], next = states[i + 1];
     const from = Math.max(start, state.createdAt.getTime()), to = Math.min(until, next?.createdAt.getTime() ?? until);
-    if (next && next.fromStatus !== state.toStatus && from < to) history.gap("status_missing", from, to, state.id);
+    if (next && next.fromStatus !== state.toStatus) history.gap("status_missing", from, to, state.id);
+    if (i && state.source === "onboarding") history.gap("source_conflict", start, until, state.id);
+    if (state.toStatus === "RENTED" && (state.source !== "order" || !state.sourceId || !pickupOrders.has(state.sourceId)))
+      history.gap("pickup_missing", from, to, state.id);
     if (from >= to) continue;
     for (let at = from; at < to;) {
       while (site < sites.length && sites[site].at <= at) site++;

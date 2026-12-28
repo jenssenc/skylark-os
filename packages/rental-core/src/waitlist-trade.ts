@@ -8,7 +8,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
 import { waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, requireActive, saveRevision, type WaitRow } from "./postgres-waitlist";
-import { bindWaitConsumption, waitKey } from "./postgres-waitlist-order";
+import { bindWaitConsumption, waitKey, waitOrderProof } from "./postgres-waitlist-order";
 import { waitlistQuoteTerms, type WaitlistMatchInput } from "./waitlist-matching";
 import type { WaitlistCandidate, WaitlistDelegated, WaitlistMatch, WaitlistOrderInput, WaitlistQuote,
   WaitlistQuoteInput, WaitlistReceipt, WaitlistSearch } from "./waitlist";
@@ -160,11 +160,10 @@ export class WaitTrade {
         const row = selection.intentId ? await waitRow(tx, actor, selection.intentId, true) : undefined;
         if (row) { if (row.customerId !== customerId) throw conflict(); requireActive(row, selection.revision!); }
         return { revalidate: async () => {
-          const quote = await tx.rentalQuote.findFirst({ where: { tenantId, workspaceId, id: quoteId }, select: { consumedOrderId: true } });
-          const orderId = quote?.consumedOrderId;
-          if (!orderId || !await tx.rentalOrder.findFirst({ where: { id: orderId, tenantId, workspaceId, quoteId, customerId }, select: { id: true } })
-            || !await tx.rentalOrderIdempotencyRecord.findFirst({ where: { tenantId, workspaceId, action: "rental.order.create", orderId,
-              idempotencyKey: key, requestHash: binding.requestFingerprint, status: "succeeded" }, select: { id: true } })) throw conflict();
+          const proof = await waitOrderProof(tx, actor, customerId, operationId, request);
+          if (!proof || proof.quoteId !== quoteId || proof.key !== key || proof.intentId !== selection.intentId
+            || proof.revision !== selection.revision || selection.orderRequest?.fingerprint !== binding.requestFingerprint) throw conflict();
+          const { orderId } = proof;
           await this.store.command(tx, actor, operationId, request, async () => {
             const now = new Date();
             if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${now},"convertedIntent"="intentId"
@@ -177,8 +176,7 @@ export class WaitTrade {
               await saveRevision(tx, after, { actorId: customerId, source: "personal", operationId, action: "order" });
             }
             return { customerId, locations: row ? waitLocations(row.fields.demand) : [binding.request.fulfillmentLocationId],
-              receipt: { state: "committed", operationId, action: "order", orderId,
-                ...(row ? { intentId: row.id, revision: row.revision + 1, status: "converted" } : {}) } };
+              receipt: proof.receipt };
           });
           await check();
         } };

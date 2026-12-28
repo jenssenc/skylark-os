@@ -50,6 +50,16 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 | **经营工作台与多端 SDK** | 经营概览、报表分析与 CSV 导出；随包提供租户官网、企业客户门户、客户与员工微信小程序四端消费 SDK | [经营工作台](admin/operations/README.md) · [客户端目录](#阅读路线) |
 | **可选 AI Native 与 MCP** | 不装 AI 即可完整运行全部业务；选装后复用 Zelo 统一 Model Gateway、审批链、原收据核对与受控 MCP | [AI 业务源](src/application-ai-sources.ts) · [AI 工作台前端](admin/assistant/README.md) |
 
+### 资产经营和缺货候补
+
+资产经营与候补按租户订阅、经营空间和岗位分别开通。启用前由宿主按[数据计划](src/data.ts)顺序应用 PostgreSQL 17 的追加迁移，保留原有入库、订单和资金记录。可先核对以下入口。
+
+- [资产经营](admin/catalog/AssetAccountingPage.tsx)按单件或经营批次选择经营月份。[期间服务](src/postgres-asset-accounting.ts)核对原接收、工单、租金、实付和处置，分列服务期、登记期和现金。先核对原成本分类，再凭实际付款行登记支出。月结保留当时明细，迟到更正登记到开放期间。导出另核权限和预览版本。数量库存缺少逐批履约时请从明细核对待归属金额。
+- [经营时间](src/asset-utilization.ts)按原交付和在册区间计算。缺履历、重复出租和零分母单独显示。[资产退出](admin/catalog/AssetExitsPage.tsx)从申请、审批进入原实物办理，交接前重新核对冲突。处置款单独核验。[退出服务](src/postgres-asset-exit.ts)保留原操作与处置凭证。
+- [客户与员工入口](clients/waitlist.ts)可按整单查找供给。保存意向、同意联系、选定方案、获取正式报价和提交订单是独立动作。[候补后台](admin/orders/WaitlistPage.tsx)按当前客户和地点范围办理。通知机会不锁库存，外部送达依赖原渠道回执。遇到断线先按原操作号核对，只有原订单成功并关联来源才计为转单。
+
+在宿主组合中使用仓库根目录的 `npm run dev:prepare` 核对包、HTTP 接口与数据计划。可从[授权清单](src/http-access-policy.ts)、[期间合同](src/asset-accounting-period.ts)和[候补合同](src/waitlist.ts)查看具体边界。
+
 ### 公共岗位与模型适配
 
 原对话历史经 [useRentalHistorySource](admin/assistant/ai-operator/AgentWorkbenchChat.tsx) 提供本人列表、场景、经营空间及原轮次定位。最近、归档、草稿提示、翻页与打开前核对由[底座历史组件](../platform-admin/src/features/workbench/AgentConversationHistory.tsx)负责。旧宿主的历史入口复用同一组件。

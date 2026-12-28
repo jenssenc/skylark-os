@@ -8,7 +8,9 @@ import { CoreList, CorePage, QueryState, useCorePageHost } from "@rental-os/plat
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DataTableStatus, DataTableText, DatePicker, ListFilterItem, ListSection, Table,
   RecordDetailStack, RecordFacts, Select, Tabs, useCompactList } from "@rental-os/platform-admin/ui";
-import { createRentalStaffWaitlistApi } from "../../clients/waitlist";
+import { useWaitlistClient } from "./WaitlistOrderSource";
+import { waitlistStatuses as status } from "./WaitlistInsightPanel";
+import { WaitlistDelegation } from "./WaitlistDelegation";
 import { WAITLIST_STATUSES, type WaitlistIntent, type WaitlistListQuery, type WaitlistStatus } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
@@ -16,7 +18,6 @@ import { RENTAL_ORDER_PAGES } from "./pages";
 import { OrderMoney } from "./OrderDetailSummary";
 import { WaitlistBatchPanel, WaitlistStatisticsPanel } from "./WaitlistOperations";
 
-const status = { active: "等待中", paused: "已暂停", expired: "已过期", cancelled: "已取消", converted: "已转单" };
 const matches = { available: "有可选方案", shortage: "整单缺货", unsupported: "条件不支持", restricted: "资格受限",
   unavailable: "暂时无法核实", incomplete: "未查全" };
 const opportunities = { pending: "待处理", queued: "已排队", accepted: "渠道已受理", delivered: "已送达", failed: "发送失败",
@@ -39,14 +40,11 @@ export function RentalWaitlistPage() {
 
 function Directory({ scope, intentId }: { scope: string; intentId?: string }) {
   const { t, locale } = useLocale(), host = useCorePageHost();
-  const { api, session, requestOriginal, navigation } = useRentalOrderContext();
+  const { api, session, navigation } = useRentalOrderContext();
   const [params, setParams] = useSearchParams();
   const [tab, setTab] = useState("list");
   const can = (action: string) => session.authenticated && session.sessionVerified && host.canAccess("rental", [{ resource: "waitlist", action }]);
-  const client = createRentalStaffWaitlistApi({ request: (path, options) => requestOriginal(path, {
-    method: options?.method === "POST" ? "post" : "get", data: options?.data, retryAuthentication: false,
-    headers: options?.idempotencyKey ? { "Idempotency-Key": options.idempotencyKey } : undefined
-  }) });
+  const client = useWaitlistClient();
   const statusFilter = WAITLIST_STATUSES.find(key => key === params.get("status"));
   const reason = Object.keys(matches).find(key => key === params.get("reason")) as WaitlistListQuery["reason"];
   const page = Math.max(1, Math.min(100000, Number.parseInt(params.get("page") || "1", 10) || 1));
@@ -68,9 +66,11 @@ function Directory({ scope, intentId }: { scope: string; intentId?: string }) {
     host.navigate(params.size ? path + "?" + params.toString() : path);
   };
   const prefix = ["rental-core", "waitlist", scope];
-  const mayRead = can("view") && session.hasPermission("rental-os:member:view");
+  const mayRead = can("view") && session.hasPermission("rental-core:waitlist:view") && session.hasPermission("rental-os:member:view");
+  const catalog = ["rental-core:catalog:view", "rental-core:catalog:manage", "rental-os:order:view", "rental-os:order:create"]
+    .some(permission => session.hasPermission(permission));
   const itemQuery = useQuery({ queryKey: [...prefix, "items"], retry: false,
-    enabled: mayRead && session.hasPermission("rental-core:catalog:view"), queryFn: ({ signal }) => api.itemGroups({ signal }) });
+    enabled: mayRead && catalog, queryFn: ({ signal }) => api.itemGroups({ signal }) });
   const placeQuery = useQuery({ queryKey: [...prefix, "locations"], retry: false,
     enabled: mayRead && session.hasPermission("rental-os:station:view"), queryFn: ({ signal }) => api.locations({ signal }) });
   const places = placeQuery.isSuccess && !placeQuery.isPlaceholderData ? placeQuery.data.map(row => ({ value: row.id, label: row.name })) : [];
@@ -97,12 +97,19 @@ function Directory({ scope, intentId }: { scope: string; intentId?: string }) {
     } });
   const row = read.isSuccess && !read.isPlaceholderData && read.fetchStatus === "idle" ? read.data : undefined;
   const demand = row?.fields.demand, last = row?.lastObservation;
+  const canNotify = can("notify") && session.hasPermission("system:integration:manage") && session.user?.locationScope?.mode === "all"
+    && (session.user.dataScope === "all" || session.user.dataScope === "store");
+  const delegated = <WaitlistDelegation scope={scope} client={client} row={row} detail={!!intentId} go={go}
+    canManage={can("manage") && session.hasPermission("rental-core:waitlist:manage")}
+    items={itemQuery.isSuccess ? itemQuery.data.filter(item => item.status === "enabled").map(item => ({ label: item.name, value: item.id })) : []}
+    places={placeQuery.isSuccess ? placeQuery.data.filter(item => item.status === "enabled") : []} />;
   const compact = useCompactList();
   if (!mayRead) return <CorePage title={t("缺货候补")}><Alert type="warning" title={t("候补读取受限")} /></CorePage>;
   if (intentId) return <CorePage title={t("候补详情")} summary={row?.intentId} actions={[
     { id: "list", kind: "open", label: { default: t("返回候补清单") }, slot: "navigation", open: () => go() },
     { id: "reload", kind: "command", label: { default: t("刷新") }, disabled: read.isFetching, execute: () => read.refetch({ throwOnError: true }) }
   ]}>
+    {delegated}
     <QueryState loading={read.isPending || read.isFetching} error={read.error} onRetry={() => read.refetch({ throwOnError: true })}>
       {row && demand && <RecordDetailStack>
         <ListSection title={t("候补条件")} extra={<Badge value={row.status} />}>
@@ -182,10 +189,11 @@ function Directory({ scope, intentId }: { scope: string; intentId?: string }) {
       { title: t("操作"), render: (_, row) => <Button onClick={() => open(row)}>{t("查看详情")}</Button> }
     ]} />;
   return <CorePage title={t("缺货候补")}>
+    {tab === "list" && delegated}
     <Tabs activeKey={tab} onChange={setTab} items={[
       { key: "list", label: t("候补清单"), children: queue },
-      ...(can("notify") && session.hasPermission("system:integration:manage") ? [{ key: "notify", label: t("到货通知"), children: <WaitlistBatchPanel client={client} scope={scope} places={places} /> }] : []),
-      ...(can("analyze") ? [{ key: "statistics", label: t("转化统计"), children: <WaitlistStatisticsPanel client={client} scope={scope} places={places} items={items} /> }] : [])
+      ...(canNotify ? [{ key: "notify", label: t("到货通知"), children: <WaitlistBatchPanel client={client} scope={scope} places={places} /> }] : []),
+      ...(can("analyze") && session.hasPermission("rental-os:order:view") ? [{ key: "statistics", label: t("转化统计"), children: <WaitlistStatisticsPanel client={client} scope={scope} places={places} items={items} /> }] : [])
     ]} />
   </CorePage>;
 }

@@ -11,7 +11,7 @@ import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
-import { sessionApi } from "../data/authClient";
+import { captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { siteRepository } from "../data/siteRepository";
 import { knownMoney } from "../data/money";
 import { Img } from "../components/Img";
@@ -341,6 +341,38 @@ export function OrdersPage() {
   );
 }
 
+function OrderSource({ orderId }: { orderId: string }) {
+  const { href, language } = useSite();
+  const en = language === "en";
+  const [value, setValue] = useState<Awaited<ReturnType<typeof waitlistApi.orderSource>>>();
+  const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
+  const version = useRef(0);
+  useEffect(() => () => { version.current++; }, []);
+  const check = async () => {
+    const owner = captureCustomerHostSession();
+    if (busy || !owner?.current()) return;
+    const request = ++version.current;
+    setValue(undefined); setBusy(true); setFailed(false);
+    try {
+      const source = await waitlistApi.orderSource(orderId);
+      if (version.current !== request || !owner.current()) return;
+      if (source.orderId !== orderId || !Number.isFinite(Date.parse(source.observedAt)) ||
+        !(source.source === "instant" || source.source === "intent" && source.revision > 0 && /^[A-Za-z0-9_.:-]{1,191}$/.test(source.intentId)))
+        throw new Error("Order source unavailable");
+      setValue(source);
+    } catch {
+      if (version.current === request && owner.current()) setFailed(true);
+    } finally { if (version.current === request) setBusy(false); }
+  };
+  return <div>
+    <button type="button" className="button button-outline" disabled={busy} onClick={check}>{en ? "Check booking source" : "核对找货来源"}</button>
+    {failed && <p role="status">{en ? "No source could be verified." : "暂未查到可核对的找货来源。"}</p>}
+    {value && <p role="status">{value.source === "intent" ?
+      <Link to={href("/account?section=waitlist&intentId=" + encodeURIComponent(value.intentId))}>{en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
+      : (en ? "Instant search" : "当次找货")} · {en ? value.kind : ({ original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" })[value.kind]} · {date(value.observedAt)}</p>}
+  </div>;
+}
+
 /** 费用与状态读取原订单，支付由原幂等意图入口执行。 */
 export function OrderDetailPage() {
   const { tenant, tenantCode, href, isRemote, localizeProduct, language, t } =
@@ -538,6 +570,8 @@ export function OrderDetailPage() {
               title={title}
               description={statusLabel(order.status, t)}
             />
+            {orderId && order.id === orderId && session?.customer.customerType === "personal" &&
+              <OrderSource key={JSON.stringify([tenantCode, currentWorkspace?.workspaceCode, session.customer.customerId, orderId, revision])} orderId={orderId} />}
             {remote &&
               orderId &&
               session?.customer.customerType === "personal" && (

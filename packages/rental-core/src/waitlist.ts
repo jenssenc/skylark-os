@@ -81,6 +81,8 @@ export interface WaitlistListQuery {
   status?: WaitlistStatus; locationId?: string; itemGroupId?: string; from?: string; before?: string;
   reason?: WaitlistMatch["status"]; page?: number; pageSize?: number;
 }
+/** 员工从原客户进入时在服务端分页前收窄；本人接口不接受指定客户。 */
+export interface WaitlistStaffListQuery extends WaitlistListQuery { customerId?: string }
 export interface WaitlistPage { items: WaitlistIntent[]; page: number; pageSize: number; total: number }
 export type WaitlistAction = "register" | "revise" | "pause" | "resume" | "cancel" | "delegate" | "revoke" | "open" | "quote" | "order" | "notify";
 export interface WaitlistReceipt {
@@ -90,6 +92,19 @@ export interface WaitlistReceipt {
 }
 export type WaitlistOriginal = WaitlistReceipt | { state: "unknown"; operationId: string; retryable: false };
 export interface WaitlistPeriod { from: string; before: string; asOf: string; locationId?: string; itemGroupId?: string }
+/** 仅在候补、原订单和资产经营权限的交集内返回。金额按原单身份去重，缺件不承载整单金额。 */
+export interface WaitlistInsight {
+  period: WaitlistPeriod;
+  timeZone: string;
+  groups: Array<{ source: "instant" | "intent"; currency: RentalCurrency; taxRate: number; quotes: number; quoted: number;
+    orders: number; ordered: number | null; cancelled: number; cancelledAmount: number | null }>;
+  demands: Array<{ intentId: string; status: WaitlistStatus; revision: number; requestedAt: string; lastCheckedAt: string | null;
+    missingAt: string | null; recoveredAt: string | null; expectedAt: string | null; shortages: WaitlistShortage[]; lines: number }>;
+  trades: Array<{ source: "instant" | "intent"; intentId: string | null; quoteId: string; kind: WaitlistCandidate["kind"];
+    quoted: number; currency: RentalCurrency; taxRate: number; orderId: string | null; ordered: number | null;
+    cancelled: boolean; gaps: string[]; assets: Array<{ assetId: string; month: string; rent: number }>;
+    attributedCash: number | null }>;
+}
 export interface WaitlistStatistics {
   period: WaitlistPeriod; registered: number; converted: number; conversionRate: number | null;
   active: number; paused: number; cancelled: number; expired: number; cancelledOrders: number;

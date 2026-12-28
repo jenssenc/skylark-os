@@ -1,91 +1,54 @@
 /** 预览只说明扫描当时的范围。发送前由服务端按原批次再核，断线只查原操作。 */
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, DatePicker, ListFilterBar, ListFilterItem, RecordDetailStack,
   RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
 import dayjs from "dayjs";
-import type { createRentalStaffWaitlistApi } from "../../clients/waitlist";
+import type { WaitlistClient } from "./WaitlistOrderSource";
+import { samePeriod, WaitlistInsightPanel } from "./WaitlistInsightPanel";
 import type { WaitlistBatch, WaitlistPeriod, WaitlistReceipt } from "@rental-os/rental-core";
-import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { useWaitlistOperation } from "./useWaitlistOperation";
 
 type Options = Array<{ value: string; label: string }>;
-type Props = { scope: string; client: ReturnType<typeof createRentalStaffWaitlistApi>; places: Options };
-type Pending = { operationId: string; locationId: string };
+type Props = { scope: string; client: WaitlistClient; places: Options };
 
 export function WaitlistBatchPanel({ client, scope, places }: Props) {
   const { t } = useLocale(), cache = useQueryClient();
-  const { session, getSession, runtime, references } = useRentalOrderContext();
   const [location, setLocation] = useState<string>();
-  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [error, setError] = useState("");
   const [receipt, setReceipt] = useState<WaitlistReceipt>();
-  const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const owner = rentalOrderSessionScope(session);
-  const key = owner && "rental:waitlist:notify:v1:" + owner;
-  const [, redraw] = useState(0);
-  useEffect(() => {
-    const update = (event: StorageEvent) => {
-      if (event.key === key || event.key === null) redraw(n => n + 1);
-    };
-    window.addEventListener("storage", update);
-    return () => window.removeEventListener("storage", update);
-  }, [key]);
-  let storage: Storage | undefined;
-  try { storage = globalThis.localStorage; } catch { storage = undefined; }
-  const read = () => references.read(storage, key, input => {
-    const row = input as Pending | undefined;
-    return row && Object.keys(row).length === 2 && typeof row.locationId === "string" && /^[A-Za-z0-9_.:-]{1,191}$/.test(row.locationId)
-      && typeof row.operationId === "string" && /^[a-z0-9_-]{1,128}$/i.test(row.operationId) ? row : null;
-  });
-  const state = read();
-  const blocked = !key || !storage || !globalThis.navigator?.locks || state.blocked;
-  const assertCurrent = () => {
-    const user = getSession();
-    if (!alive.current || rentalOrderSessionIdentity(user, runtime.currentSessionEpoch()) !== scope
-      || !user.hasPermission("rental-core:waitlist:notify") || !user.hasPermission("system:integration:manage")
-      || !user.hasPermission("rental-os:member:view")) throw new Error(t("候补读取受限"));
-  };
+  const state = useWaitlistOperation(scope, client, "notify");
+  const { busy, blocked, check } = state;
   const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "preview", location], enabled: false,
     retry: false, gcTime: 0, meta: { liveRefresh: false }, queryFn: async () => {
-      assertCurrent();
+      check();
       if (!location) throw new Error(t("请选择地点"));
       const preview = await client.preview(location);
-      assertCurrent();
+      check();
       if (preview.locationId !== location) throw new Error(t("候补范围已变化"));
       return preview;
     } });
-  const batch = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" && !receipt ? query.data : undefined;
+  const batch = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" && !receipt && !error && !state.pending ? query.data : undefined;
   const snapshot = useRef(batch); snapshot.current = batch;
   const perform = async (preview?: WaitlistBatch) => {
-    assertCurrent();
-    setBusy(true); setError("");
+    setError("");
     try {
-      await navigator.locks.request(key, { ifAvailable: true }, async lock => {
-        assertCurrent();
-        const current = read();
-        if (!lock || blocked || current.blocked) throw new Error(t("无法保留通知原操作"));
-        let ref = current.pending;
-        if (preview) {
-          if (ref || snapshot.current !== preview) throw new Error(t("请重新预览通知范围"));
-          ref = { operationId: crypto.randomUUID(), locationId: preview.locationId };
-          references.retain(storage, key, ref);
-        }
-        if (!ref || !preview && ref.operationId !== state.pending?.operationId) throw new Error(t("请重新预览通知范围"));
-        const result = preview ? await client.notify({ locationId: ref.locationId, batchKey: preview.batchKey,
-          confirmed: true, operationId: ref.operationId }) : await client.original(ref.operationId);
-        assertCurrent();
-        if (result.state !== "committed" || result.operationId !== ref.operationId || result.action !== "notify" || !result.batchId)
-          throw new Error(t("通知结果待核，请查询原操作"));
-        references.clear(storage, key, ref);
-        setReceipt(result);
-        await cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
-      });
+      const operationId = preview ? crypto.randomUUID() : "";
+      const result = await state.run(preview ? {
+        reference: { operationId, locationId: preview.locationId },
+        check: () => { if (snapshot.current !== preview) throw new Error(t("请重新预览通知范围")); },
+        send: () => client.notify({ locationId: preview.locationId, batchKey: preview.batchKey, confirmed: true, operationId })
+      } : undefined);
+      check(false);
+      setReceipt(result);
+      void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
     } catch (failure) {
-      if (alive.current) setError(failure instanceof Error ? failure.message : t("通知结果待核，请查询原操作"));
+      check(false);
+      setError(failure instanceof Error ? failure.message : t("通知结果待核，请查询原操作"));
       throw failure;
-    } finally { if (alive.current) setBusy(false); }
+    }
   };
   return <RecordDetailStack>
     {blocked && <Alert type="warning" title={t("无法保留通知原操作")} />}
@@ -96,8 +59,8 @@ export function WaitlistBatchPanel({ client, scope, places }: Props) {
     <ListFilterBar>
       <ListFilterItem><Select aria-label={t("地点")} placeholder={t("请选择地点")} options={places} value={location} disabled={busy}
         onChange={value => { setLocation(value); setReceipt(undefined); setError(""); }} /></ListFilterItem>
-      <ListFilterItem kind="action"><ActionButton variant="secondary" label={t("预览通知范围")} pending={query.isFetching} disabled={!location || busy}
-        onAction={async () => { setReceipt(undefined); await query.refetch({ throwOnError: true }); }} /></ListFilterItem>
+      <ListFilterItem kind="action"><ActionButton variant="secondary" label={t("预览通知范围")} pending={query.isFetching} disabled={!location || busy || !!state.pending}
+        onAction={async () => { setReceipt(undefined); setError(""); await query.refetch({ throwOnError: true }); }} /></ListFilterItem>
     </ListFilterBar>
     {query.isError && <Alert type="error" title={query.error.message} />}
     {batch && <>
@@ -126,7 +89,11 @@ export function WaitlistStatisticsPanel({ client, scope, places, items }: Props 
   const valid = Date.parse(period.from) < Date.parse(period.before) && Date.parse(period.from) <= Date.parse(period.asOf)
     && Date.parse(period.asOf) <= Date.now() && Date.parse(period.before) - Date.parse(period.from) <= 366 * 86400000;
   const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "statistics", period], enabled: valid,
-    retry: false, queryFn: () => client.statistics(period) });
+    retry: false, gcTime: 0, queryFn: async () => {
+      const result = await client.statistics(period);
+      if (!samePeriod(result.period, period)) throw new Error(t("候补范围已变化"));
+      return result;
+    } });
   const data = valid && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   return <RecordDetailStack>
     <ListFilterBar>
@@ -136,11 +103,12 @@ export function WaitlistStatisticsPanel({ client, scope, places, items }: Props 
         }} /></ListFilterItem>
       <ListFilterItem width="date" label={t("截至时点")}><DatePicker showTime allowClear={false} aria-label={t("截至时点")} value={dayjs(period.asOf)}
         onChange={date => { if (date) setPeriod({ ...period, asOf: date.toISOString() }); }} /></ListFilterItem>
-      <Select aria-label={t("地点")} allowClear placeholder={t("全部地点")} value={period.locationId} options={places} onChange={locationId => setPeriod({ ...period, locationId })} />
-      <Select aria-label={t("商品")} allowClear placeholder={t("全部商品")} value={period.itemGroupId} options={items} onChange={itemGroupId => setPeriod({ ...period, itemGroupId })} />
-      <Button onClick={() => setPeriod({ ...period, asOf: new Date().toISOString() })}>{t("截至现在")}</Button>
+      <ListFilterItem><Select aria-label={t("地点")} allowClear placeholder={t("全部地点")} value={period.locationId} options={places} onChange={locationId => setPeriod({ ...period, locationId })} /></ListFilterItem>
+      <ListFilterItem><Select aria-label={t("商品")} allowClear placeholder={t("全部商品")} value={period.itemGroupId} options={items} onChange={itemGroupId => setPeriod({ ...period, itemGroupId })} /></ListFilterItem>
+      <ListFilterItem kind="action"><Button onClick={() => setPeriod({ ...period, asOf: new Date().toISOString() })}>{t("截至现在")}</Button></ListFilterItem>
     </ListFilterBar>
     <p>{t("登记区间")} · {Intl.DateTimeFormat().resolvedOptions().timeZone} · {t("含起不含止")}</p>
+    {valid && <WaitlistInsightPanel key={JSON.stringify([scope, period])} client={client} scope={scope} period={period} items={items} places={places} />}
     {!valid ? <Alert type="warning" title={t("请核对登记区间与截至时点")} /> :
       <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
         {data && <RecordDetailStack>
@@ -153,6 +121,7 @@ export function WaitlistStatisticsPanel({ client, scope, places, items }: Props 
             { key: "delivered", label: t("已送达"), value: data.delivered }, { key: "opened", label: t("已打开"), value: data.opened },
             { key: "quotes", label: t("报价"), value: data.quotes }, { key: "orders", label: t("成交订单"), value: data.orders },
             { key: "cancelledOrders", label: t("成交后撤单"), value: data.cancelledOrders },
+            { key: "instantSearches", label: t("当次找货查询"), value: data.instantSearches },
             { key: "instantQuotes", label: t("当次找货报价"), value: data.instantQuotes }, { key: "instantOrders", label: t("当次找货成交"), value: data.instantOrders }
           ]} />
           <Table rowKey="itemGroupId" dataSource={data.shortages} pagination={{ pageSize: 10 }} columns={[

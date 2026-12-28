@@ -25,6 +25,7 @@ const target = { intentId: id, expectedRevision: positive }, employee = { custom
 const command = (data: Record<string, SchemaObject>) => obj({ ...base, ...data, reason: { ...text, maxLength: 240 } }, [...Object.keys(base), ...Object.keys(data)]);
 const search = (extra: Record<string, SchemaObject>) => ({ oneOf: [obj({ ...target,...extra }),obj({ demand,...extra })] });
 const filters = { locationId: id, itemGroupId: id, from: at, before: at };
+const list = { ...filters, status: state, reason: status, page: { ...positive, maximum: 100000 }, pageSize: { ...positive, maximum: 100 } };
 const period = obj({ ...filters, asOf: at }, ["from","before","asOf"]);
 const observation = { observedAt: at, status, reasons: arrayOf(text),
   shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text }, ["lineId","itemGroupId","reason"])) };
@@ -36,6 +37,8 @@ const quote = obj({ quoteId: id, expiresAt: at, currency: values(...RENTAL_CURRE
 const receipt = obj({ state: values("committed"), operationId: op, action: values("register","revise","pause","resume","cancel","delegate","revoke","open","quote","order","notify"),
   intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count }, ["state","operationId","action"]);
 const control = { ...target, action: values("pause","resume","cancel") };
+const nullable = (shape: SchemaObject) => ({ ...shape, nullable: true });
+const grouped = { source: values("instant","intent"), currency: values(...RENTAL_CURRENCY_CODES), taxRate: number, quoted: number, ordered: nullable(number) };
 const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at };
 export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistOrderSource: { oneOf: [obj({ ...origin, source: values("instant") }), obj({ ...origin, source: values("intent"), intentId: id, revision: positive })] },
@@ -45,7 +48,7 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistRevoke: command({ delegationId: id }), WaitlistOpen: command({ opportunityId: id }), WaitlistPreview: obj({ locationId: id }),
   WaitlistNotify: command({ locationId: id, batchKey: { ...text, pattern: "^[a-f0-9]{64}$" } }), WaitlistPeriod: period,
   WaitlistQuoteInput: obj({ ...base, source: search({}), candidateId: id, observedAt: at }), WaitlistOrderInput: obj({ ...base, quoteId: id, quoteOperationId: op }),
-  WaitlistList: obj({ ...filters, status: state, reason: status, page: positive, pageSize: { ...positive, maximum: 50 } }, []),
+  WaitlistList: obj(list, []), WaitlistStaffList: obj({ ...list, customerId: id }, []),
   WaitlistMatch: obj({ ...observation, complete: bool, candidates: arrayOf(obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
     observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) }),
   WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt,obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
@@ -57,6 +60,12 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistDelegations: arrayOf(obj({ delegationId: id, employeeId: id, locationId: id, expiresAt: at, state: values("active","revoked","expired") })),
   WaitlistBatch: obj({ locationId: id, limit: positive, displayMinutes: positive, intervalMinutes: positive, batchKey: text,
     entries: arrayOf(obj({ intentId: id, revision: positive, eligible: bool, reason: text }, ["intentId","revision","eligible"])) }),
+  WaitlistInsight: obj({ period, timeZone: text,
+    groups: arrayOf(obj({ ...grouped, quotes: count, orders: count, cancelled: count, cancelledAmount: nullable(number) })),
+    demands: arrayOf(obj({ intentId: id, status: state, revision: positive, requestedAt: at, lastCheckedAt: nullable(at),
+      missingAt: nullable(at), recoveredAt: nullable(at), expectedAt: nullable(at), shortages: observation.shortages, lines: positive })),
+    trades: arrayOf(obj({ ...grouped, intentId: nullable(id), quoteId: id, kind: origin.kind, orderId: nullable(id), cancelled: bool,
+      gaps: arrayOf(text), assets: arrayOf(obj({ assetId: id, month: text, rent: number })), attributedCash: nullable(number) })) }),
   WaitlistStatistics: obj({ period, registered: count, converted: count, conversionRate: { ...number, nullable: true }, active: count, paused: count, cancelled: count,
     expired: count, cancelledOrders: count, opportunities: count, accepted: count, delivered: count, opened: count, quotes: count, orders: count,
     instantSearches: count, instantQuotes: count, instantOrders: count,
@@ -78,7 +87,7 @@ function common(personal: boolean) {
   return [route(personal,"intents/{intentId}","Detail","当前可见候补、修订和通知履历",undefined,"Detail"),
     route(personal,"orders/{orderId}/source","OrderSource","同时核原订单、候补与客户范围，按建单收据回查来源",undefined,"OrderSource"),
     route(personal,"operations/{operationId}","Original","只核原号，未知不重做",undefined,"Original"),
-    route(personal,"list","List","在客户及地点可见范围内查询候补","List","Page"),
+    route(personal,"list","List","在客户及地点可见范围内查询候补",staff + "List","Page"),
     route(personal,"search","Search","核对整单候选，不登记、不锁货",staff + "Search","Match"),
     route(personal,"register","Register","登记缺货需求，等价需求返回原编号",staff + "Register"),
     route(personal,"revise","Revise","按原修订更新需求或同意",staff + "Revise"),
@@ -94,5 +103,6 @@ export const WAITLIST_OPERATIONS: ContractOperation[] = [
   route(true,"order","Order","本人明确提交原报价并复核原建单结果","OrderInput"),
   route(false,"preview","Preview","按队列逐项核对当前供给与联系条件","Preview","Batch"),
   route(false,"notify","Notify","确认原预览批次并登记原通知任务，不表示送达","Notify"),
+  route(false,"insight","Insight","核对同范围的缺件、原样恢复、报价、成交与已归属资产经营金额","Period","Insight"),
   route(false,"statistics","Statistics","登记期及截至时点的需求、缺件与实际转单","Period","Statistics")
 ];

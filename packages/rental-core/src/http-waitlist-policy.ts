@@ -5,7 +5,7 @@ export function waitlistPermission(method: string, path: string): string | undef
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/waitlist\/(intents|operations)\/[^/]+$/u.test(path)) return WAITLIST_VIEW;
   if (method.toUpperCase() !== "POST") return;
   if (path === "/rental/v1/waitlist/list") return WAITLIST_VIEW;
-  if (path === "/rental/v1/waitlist/statistics") return WAITLIST_ANALYZE;
+  if (path === "/rental/v1/waitlist/statistics" || path === "/rental/v1/waitlist/insight") return WAITLIST_ANALYZE;
   if (/^\/rental\/v1\/waitlist\/(preview|notify)$/u.test(path)) return WAITLIST_NOTIFY;
   if (/^\/rental\/v1\/waitlist\/(register|revise|control|search)$/u.test(path)) return WAITLIST_MANAGE;
 }

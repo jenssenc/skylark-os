@@ -1,7 +1,7 @@
 /** 正式候补 SDK。会话、工作区、未决操作保留由原宿主负责；写请求不在刷新后自动重投。 */
 import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
   WaitlistDetail, WaitlistListQuery, WaitlistMatch, WaitlistOrderInput, WaitlistOrderSource, WaitlistOriginal, WaitlistPage, WaitlistPeriod,
-  WaitlistQuoteInput, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStatistics } from "../src/waitlist";
+  WaitlistQuoteInput, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery, WaitlistStatistics } from "../src/waitlist";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
 
@@ -9,7 +9,6 @@ type Transport = <T>(path: string, body?: object, key?: string) => Promise<T>;
 const id = encodeURIComponent;
 function common(call: Transport) {
   return {
-    list: (query: WaitlistListQuery = {}) => call<WaitlistPage>("/list", query),
     detail: (intentId: string) => call<WaitlistDetail>("/intents/" + id(intentId)),
     orderSource: (orderId: string) => call<WaitlistOrderSource>("/orders/" + id(orderId) + "/source"),
     original: (operationId: string) => call<WaitlistOriginal>("/operations/" + id(operationId))
@@ -18,6 +17,7 @@ function common(call: Transport) {
 function personal(call: Transport) {
   return {
     ...common(call),
+    list: (query: WaitlistListQuery = {}) => call<WaitlistPage>("/list", query),
     search: (input: WaitlistSearch) => call<WaitlistMatch>("/search", input),
     register: (input: WaitlistRegister) => call<WaitlistReceipt>("/register", input, input.operationId),
     revise: (input: WaitlistRevise) => call<WaitlistReceipt>("/revise", input, input.operationId),
@@ -43,12 +43,14 @@ export function createRentalStaffWaitlistApi({ request }: RentalStaffClientPorts
     { method: data ? "POST" : "GET", data, idempotencyKey, replayAfterRefresh: false });
   return {
     ...common(call),
+    list: (query: WaitlistStaffListQuery = {}) => call<WaitlistPage>("/list", query),
     search: (input: WaitlistSearch & WaitlistDelegated) => call<WaitlistMatch>("/search", input),
     register: (input: WaitlistRegister & WaitlistDelegated) => call<WaitlistReceipt>("/register", input, input.operationId),
     revise: (input: WaitlistRevise & WaitlistDelegated) => call<WaitlistReceipt>("/revise", input, input.operationId),
     control: (input: WaitlistControl & WaitlistDelegated) => call<WaitlistReceipt>("/control", input, input.operationId),
     preview: (locationId: string) => call<WaitlistBatch>("/preview", { locationId }),
     notify: (input: WaitlistCommand & { locationId: string; batchKey: string }) => call<WaitlistReceipt>("/notify", input, input.operationId),
+    insight: (period: WaitlistPeriod) => call<import("../src/waitlist").WaitlistInsight>("/insight", period),
     statistics: (period: WaitlistPeriod) => call<WaitlistStatistics>("/statistics", period)
   };
 }

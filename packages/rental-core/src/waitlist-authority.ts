@@ -76,11 +76,11 @@ export class WaitAuthority {
     };
     await check(); return check;
   }
-  run<T>(actor: WaitActor, work: (tx: WaitTx) => Promise<T>) {
+  run<T>(actor: WaitActor, work: (tx: WaitTx) => Promise<T>, isolationLevel: "ReadCommitted" | "RepeatableRead" = "ReadCommitted") {
     return this.db.$transaction(async tx => {
       const check = await this.enter(tx, actor);
       const result = await work(tx); await check(); return result;
-    }, { isolationLevel: "ReadCommitted", timeout: 15000 });
+    }, { isolationLevel, timeout: 15000 });
   }
   async customerIds(tx: WaitTx, actor: WaitActor) {
     return actor.client ? [actor.actorId] : this.customers.waitlistCustomerIds(tx, actor.tenantId, actor.workspaceId);

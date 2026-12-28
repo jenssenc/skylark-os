@@ -7,10 +7,12 @@ import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority"
 import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
 import { waitOrderProof } from "./postgres-waitlist-order";
-import type { WaitlistDetail, WaitlistListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPeriod, WaitlistStatistics } from "./waitlist";
+import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
+import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPeriod, WaitlistStatistics } from "./waitlist";
 
-export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor) {
-  const ids = await store.access.customerIds(tx, actor);
+export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor, customerId?: string) {
+  if (customerId) await store.access.visible(tx, actor, customerId, []);
+  const ids = customerId ? [customerId] : await store.access.customerIds(tx, actor);
   return sql`i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId}
     ${ids ? sql`AND i."customerId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))` : sql``}
     ${actor.locations ? sql`AND i.places <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}`;
@@ -37,8 +39,39 @@ function noticeView(row: Notice, current: WaitRow): WaitlistOpportunity {
     openedAt: row.openedAt?.toISOString(), acceptedAt: row.acceptedAt?.toISOString(), deliveredAt: row.deliveredAt?.toISOString(),
     reason: reason ?? (status === "failed" ? "channel_failed" : status === "unknown" ? "delivery_unknown" : undefined) };
 }
+async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: WaitlistPeriod) {
+  const scope = await waitFilter(store, tx, actor);
+  const at = new Date(period.asOf), from = new Date(period.from), end = new Date(period.before);
+  const locations = JSON.stringify(actor.locations), place = JSON.stringify([period.locationId]), item = JSON.stringify([period.itemGroupId]);
+  // 一条登记只取截至时点的最后一次修订。机会、报价和原订单先独立归集，避免多表乘积。
+  const base = sql`WITH cohort AS (
+    SELECT i.id, i."createdAt", i."customerId", r.snapshot, r.revision, CASE WHEN r.snapshot->>'status' IN ('active','paused') AND r.snapshot->>'expiresAt'<=${period.asOf}
+      THEN 'expired' ELSE r.snapshot->>'status' END AS status
+    FROM rental_waitlist_intents i CROSS JOIN LATERAL (SELECT revision,snapshot FROM rental_waitlist_revisions
+      WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${at} ORDER BY revision DESC LIMIT 1) r
+    WHERE ${scope} AND i."createdAt">=${from} AND i."createdAt"<${end} AND i."createdAt"<=${at}
+      ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}
+      ${period.locationId ? sql`AND r.snapshot->'places' @> CAST(${place} AS JSONB)` : sql``}
+      ${period.itemGroupId ? sql`AND r.snapshot->'items' @> CAST(${item} AS JSONB)` : sql``})`;
+  const instant = sql`SELECT i.id FROM rental_waitlist_observations i WHERE ${scope} AND i."intentId" IS NULL
+    AND i."observedAt">=${from} AND i."observedAt"<${end} AND i."observedAt"<=${at}
+    ${period.locationId ? sql`AND i.places @> CAST(${place} AS JSONB)` : sql``}
+    ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
+  return { at, base, instant, locations };
+}
 export class WaitRead {
-  constructor(private readonly store: WaitStore) {}
+  constructor(private readonly store: WaitStore, private readonly core: InsightCore) {}
+  insight(actor: WaitActor, period: WaitlistPeriod) {
+    if (actor.client || !orderPermission()) throw new ForbiddenException("联合核对需要原订单权限");
+    if (period.locationId) assertPlaces(actor, [period.locationId]);
+    return this.store.access.db.$transaction(async tx => {
+      const check = await this.store.access.enter(tx, actor);
+      const range = await cohort(this.store, tx, actor, period);
+      const result = await rentalInsight(tx, actor, period, range, this.core, visibleOrders, this.store.access.entitlement);
+      await check();
+      return result;
+    }, { isolationLevel: "RepeatableRead", timeout: 20000 });
+  }
   orderSource(actor: WaitActor, orderId: string): Promise<WaitlistOrderSource> {
     const missing = () => new NotFoundException("未找到可核对的候补成交来源");
     return this.store.access.run(actor, async tx => {
@@ -64,12 +97,12 @@ export class WaitRead {
       return { ...result, source: "intent" as const, intentId: proof.intentId, revision: proof.revision };
     });
   }
-  list(actor: WaitActor, q: WaitlistListQuery): Promise<WaitlistPage> {
+  list(actor: WaitActor, q: WaitlistStaffListQuery): Promise<WaitlistPage> {
     const { page = 1, pageSize = 20 } = q;
     if (q.locationId) assertPlaces(actor, [q.locationId]);
     if (q.from && q.before && q.from >= q.before) throw new BadRequestException("取还时间范围无效");
     return this.store.access.run(actor, async tx => {
-      const scope = await waitFilter(this.store, tx, actor);
+      const scope = await waitFilter(this.store, tx, actor, q.customerId);
       const where = sql`${scope}
         ${q.locationId ? sql`AND i.places @> CAST(${JSON.stringify([q.locationId])} AS JSONB)` : sql``}
         ${q.itemGroupId ? sql`AND i.items @> CAST(${JSON.stringify([q.itemGroupId])} AS JSONB)` : sql``}
@@ -92,8 +125,11 @@ export class WaitRead {
       const history = await tx.$queryRaw<Array<Omit<WaitlistDetail["history"][number], "occurredAt"> & { occurredAt: Date }>>(sql`
         SELECT revision,action,source,"occurredAt" FROM rental_waitlist_revisions WHERE ${where}
         ${actor.locations ? sql`AND snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``} ORDER BY revision DESC`);
-      const notices = await tx.$queryRaw<Notice[]>(sql`SELECT p.*,l.status FROM rental_waitlist_opportunities p
+      const notices = await tx.$queryRaw<Notice[]>(sql`SELECT p.id,p.revision,o."observedAt",p."expiresAt",p.reason,p."logId",
+        p."openedAt",p."acceptedAt",p."deliveredAt",l.status FROM rental_waitlist_opportunities p
         JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
+        JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
+          AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId"
         LEFT JOIN rental_notification_logs l ON l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
           AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."intentId"=${id}
@@ -110,19 +146,7 @@ export class WaitRead {
     if (actor.client || !orderPermission()) throw new ForbiddenException("转化统计需当前订单查看权限");
     if (period.locationId) assertPlaces(actor, [period.locationId]);
     return this.store.access.run(actor, async tx => {
-      const scope = await waitFilter(this.store, tx, actor);
-      const at = new Date(period.asOf), from = new Date(period.from), end = new Date(period.before);
-      const locations = JSON.stringify(actor.locations), place = JSON.stringify([period.locationId]), item = JSON.stringify([period.itemGroupId]);
-      // 一条登记只取截至时点的最后一次修订。机会、报价和原订单先独立归集，避免多表乘积。
-      const base = sql`WITH cohort AS (
-        SELECT i.id, r.revision, CASE WHEN r.snapshot->>'status' IN ('active','paused') AND r.snapshot->>'expiresAt'<=${period.asOf}
-          THEN 'expired' ELSE r.snapshot->>'status' END AS status
-        FROM rental_waitlist_intents i CROSS JOIN LATERAL (SELECT revision,snapshot FROM rental_waitlist_revisions
-          WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${at} ORDER BY revision DESC LIMIT 1) r
-        WHERE ${scope} AND i."createdAt">=${from} AND i."createdAt"<${end} AND i."createdAt"<=${at}
-          ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}
-          ${period.locationId ? sql`AND r.snapshot->'places' @> CAST(${place} AS JSONB)` : sql``}
-          ${period.itemGroupId ? sql`AND r.snapshot->'items' @> CAST(${item} AS JSONB)` : sql``})`;
+      const { at, base, instant, locations } = await cohort(this.store, tx, actor, period);
       const [counts] = await tx.$queryRaw<Pick<WaitlistStatistics,"registered"|"active"|"paused"|"cancelled"|"expired">[]>(sql`${base}
         SELECT COUNT(*)::int AS registered, COUNT(*) FILTER (WHERE status='active')::int AS active, COUNT(*) FILTER (WHERE status='paused')::int AS paused,
         COUNT(*) FILTER (WHERE status='expired')::int AS expired,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM cohort`);
@@ -132,10 +156,7 @@ export class WaitRead {
         FROM cohort c JOIN rental_waitlist_opportunities p ON p."intentId"=c.id AND p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
         JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId" AND r."intentId"=p."intentId" AND r.revision=p.revision
         WHERE p."observedAt"<=${at} ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}`);
-      const instant = sql`SELECT i.id FROM rental_waitlist_observations i WHERE ${scope} AND i."intentId" IS NULL
-        AND i."observedAt">=${from} AND i."observedAt"<${end} AND i."observedAt"<=${at}
-        ${period.locationId ? sql`AND i.places @> CAST(${place} AS JSONB)` : sql``}
-        ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
+      // 当次找货沿同一登记时间窗，独立计数。
       const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);
       const totals = await tx.$queryRaw<{ instant: boolean; orderId: string | null }[]>(sql`${base}
         SELECT s."intentId" IS NULL AS instant,CASE WHEN s."convertedAt"<=${at} THEN s."orderId" END AS "orderId"
@@ -159,6 +180,6 @@ export class WaitRead {
       return { period, ...counts, ...stages, converted, orders: converted, cancelledOrders, shortages, instantSearches: searches.n,
         quotes: totals.filter(x => !x.instant).length, instantQuotes: totals.filter(x => x.instant).length,
         instantOrders: totals.filter(x => x.instant && x.orderId).length, conversionRate: counts.registered ? converted / counts.registered : null };
-    });
+    }, "RepeatableRead");
   }
 }

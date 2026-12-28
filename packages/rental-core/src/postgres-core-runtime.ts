@@ -2127,13 +2127,13 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!tx) throw new ServiceUnavailableException("经营期间缺少原业务事务");
     return this.assetAccounting(tenantId).command(tx, tenantId, target, input);
   }
-  async orderAssetAccounting(tenantId: string, id: string) {
+  async orderAssetAccounting(tenantId: string, id: string, existingTx?: TTransaction) {
     const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
     const funding = this.funding;
     if (!this.factStore.orderAssetAccounting || !this.configStore.readReadinessConfiguration || !funding)
       throw new ServiceUnavailableException("经营核对的原订单、时区或资金来源未装配");
     const readZone = async () => {
-      const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId);
+      const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId, existingTx);
       const timeZone = config.businessSettings?.calendar.timeZone;
       if (!timeZone || !isValidTimeZone(timeZone) || config.tenantId !== tenantId || config.workspaceId !== workspaceId)
         throw new ConflictException("经营核对需要有效的营业时区");
@@ -2144,7 +2144,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const zone = await readZone();
     const snapshot = await this.factStore.orderAssetAccounting(tenantId, id, zone,
       async (tenant, workspace, order, tx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
-        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }));
+        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }), existingTx);
     if (zone !== await readZone()) throw new ConflictException("经营时区已变化，请重新核对");
     return snapshot;
   }

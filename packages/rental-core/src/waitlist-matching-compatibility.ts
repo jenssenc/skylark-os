@@ -15,8 +15,10 @@ function sameKit(original: RentalItemGroup, selected: RentalItemGroup) {
   for (const part of replacements) {
     const source = byId.get(part.itemGroupId);
     if (!source || source.quantity !== part.quantity) return false;
-    const root = source.optional ? required.find(row => row.substitutionGroup && row.substitutionGroup === source.substitutionGroup) : source;
-    if (!root || used.has(root.itemGroupId)) return false;
+    const roots = source.optional ? required.filter(row => row.substitutionGroup && row.substitutionGroup === source.substitutionGroup) : [source];
+    if (roots.length !== 1) return false;
+    const root = roots[0];
+    if (used.has(root.itemGroupId)) return false;
     used.add(root.itemGroupId);
   }
   return true;
@@ -28,16 +30,21 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   const fields = context.category.businessModel.assetFields;
   const camera = quote.capabilitySnapshot?.find(row => row.code === "camera_compatibility"
     && row.implementationVersion === CAMERA_COMPATIBILITY_RULESET_VERSION);
-  const equipment = buildCapabilityEquipment(groups, plan.request.lines.map(line => ({ itemGroupId: line.itemGroupId!,
-    quantity: line.quantity })), fields);
+  const equipment = buildCapabilityEquipment(groups, plan.selections, fields);
   const evidence = new Set<string>();
   const family = new Map<string, number[]>();
-  for (const [i, row] of plan.originals.entries()) {
+  const children = new Map<string, number[]>();
+  for (const [i, { original: row }] of plan.selections.entries()) {
     const indexes = family.get(row.lineId) ?? [];
     indexes.push(i);
     family.set(row.lineId, indexes);
+    if (row.parentLineId) {
+      const accessories = children.get(row.parentLineId) ?? [];
+      accessories.push(i);
+      children.set(row.parentLineId, accessories);
+    }
   }
-  for (const [index, original] of plan.originals.entries()) {
+  for (const [index, { original }] of plan.selections.entries()) {
     const line = equipment[index], selected = groups.get(line.itemGroupId), expected = groups.get(original.itemGroupId);
     if (!selected || !expected || selected.status !== "enabled" || expected.status !== "enabled"
       || selected.tenantId !== quote.tenantId || expected.tenantId !== quote.tenantId
@@ -51,34 +58,39 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
     }
     const changed = selected.id !== expected.id;
     if (changed && !original.alternativeItemGroupIds?.includes(selected.id)) return null;
-    const parents = original.parentLineId ? family.get(original.parentLineId) : undefined;
-    if (original.parentLineId && !parents) return null;
-    if (parents && (changed || parents.some(i => equipment[i].itemGroupId !== plan.originals[i].itemGroupId))) {
-      if (!camera || !line.attributes.role || line.attributes.role !== expected.attributes.role
+    // 整单中其他主件适配，并不能证明指定的父行适配。原样方案也须核实客户声明的附件关系。
+    if (original.parentLineId) {
+      const parents = family.get(original.parentLineId);
+      if (!parents || !camera || changed && (!line.attributes.role || line.attributes.role !== expected.attributes.role)
         || !parents.every(i => cameraAccessoryFits(camera.config, line, equipment[i]))) return null;
       evidence.add("已核对所选主件及附件适配关系");
     }
     if (!changed) continue;
+    const before = clientItemAttributes(context.category, expected.attributes);
+    const after = clientItemAttributes(context.category, selected.attributes);
+    const changedFields = Object.keys(before.attributes).filter(key => Object.hasOwn(after.attributes, key)
+      && before.attributes[key] !== after.attributes[key]);
+    const specs = changedFields.map(key => before.attributeLabels[key] + " " + before.attributes[key] + " → " + after.attributes[key]);
+    evidence.add([expected.name + " → " + selected.name, ...specs].join("，"));
     if (selected.inventoryMode === RentalInventoryMode.Bundle) {
       if (!sameKit(expected, selected)) return null;
       evidence.add("套装必需件逐项相同或属于原替代组");
       continue;
     }
-    if (parents) continue;
+    if (original.parentLineId) continue;
     // 定价组本身只说明计价关系。替代型号还须符合已发布的可分配范围和同类规格。
     const assignment = context.pricingGroups?.some(group => group.status === "enabled" && group.tenantId === quote.tenantId
       && (!original.pricingGroupId || original.pricingGroupId === group.id)
       && group.memberItemGroupIds.includes(expected.id) && group.memberItemGroupIds.includes(selected.id));
-    const dependents = plan.originals.flatMap((child, i) => child.parentLineId === original.lineId ? [equipment[i]] : []);
+    const dependents = children.get(original.lineId);
     const compatible = camera && line.attributes.role && line.attributes.role === expected.attributes.role
-      && (dependents.length ? dependents.every(child => cameraAccessoryFits(camera.config, child, line))
+      && (dependents ? dependents.every(i => cameraAccessoryFits(camera.config, equipment[i], line))
         : equipment.some(other => other !== line && cameraAccessoryFits(camera.config, line, other)));
     if (compatible) evidence.add("已按原摄影器材规则核对实际组合");
     else {
       if (!assignment) return null;
-      const publicFields = clientItemAttributes(context.category, expected.attributes).attributes;
-      const specs = Object.keys(publicFields).filter(key => key !== "brand" && key !== "model" && key !== "manufacturer");
-      if (!specs.length || !specs.every(key => selected.attributes[key] === publicFields[key])) return null;
+      const required = Object.keys(before.attributes).filter(key => key !== "brand" && key !== "model" && key !== "manufacturer");
+      if (!required.length || !required.every(key => after.attributes[key] === before.attributes[key])) return null;
       evidence.add("在原可分配型号范围内且公开规格一致");
     }
   }

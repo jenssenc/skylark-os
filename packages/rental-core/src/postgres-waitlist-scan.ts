@@ -33,6 +33,45 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
   }
 }
 
+/** 仅用变动使旧观察失效，不用变动推断恢复。递归 UNION 消除同池和循环，地点/组件始终在原空间。 */
+function supplyChanges({ tenantId, workspaceId }: WaitScope) {
+  return sql`related(id,item) AS (
+    SELECT id,jsonb_array_elements_text(items) FROM due
+    UNION SELECT p.id,b."componentItemGroupId" FROM related p JOIN rental_bundle_components b ON b."bundleItemGroupId"=p.item
+      JOIN rental_item_groups child ON child.id=b."componentItemGroupId" AND child."tenantId"=${tenantId} AND child."workspaceId"=${workspaceId}
+      WHERE NOT b.optional),
+  changed AS (SELECT DISTINCT d.id FROM due d JOIN related g ON d.id=g.id WHERE
+    EXISTS (SELECT 1 FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+      AND r."itemGroupId"=g.item AND d.places ? r."locationId" AND r."startAt"<d."endAt" AND r."endAt">d."startAt" AND r."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_item_groups m WHERE m."tenantId"=${tenantId} AND m."workspaceId"=${workspaceId}
+      AND m.id=g.item AND m."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_stock_balances s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
+      AND s."itemGroupId"=g.item AND d.places ? s."locationId" AND s."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_stock_dispositions s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
+      AND s."itemGroupId"=g.item AND d.places ? s."locationId" AND s."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=${tenantId} AND w."workspaceId"=${workspaceId}
+      AND w."itemGroupId"=g.item AND d.places ? w."locationId" AND w."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId}
+      AND a."itemGroupId"=g.item AND d.places ? a."locationId" AND (a."updatedAt">d."checkedAt"
+        OR EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=a."tenantId" AND c."workspaceId"=a."workspaceId"
+          AND c."assetId"=a.id AND c."updatedAt">d."checkedAt")
+        OR EXISTS (SELECT 1 FROM rental_asset_transfers t WHERE t."tenantId"=a."tenantId" AND t."workspaceId"=a."workspaceId"
+          AND t."assetId"=a.id AND t."updatedAt">d."checkedAt")))
+    OR EXISTS (SELECT 1 FROM rental_fulfillment_locations l WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+      AND d.places ? l.id AND l."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM jsonb_array_elements(d.fields->'demand'->'services') svc
+      JOIN rental_value_added_services v ON v.id=svc->>'serviceId' AND v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId}
+      WHERE v."updatedAt">d."checkedAt" OR EXISTS (SELECT 1 FROM rental_service_capacities k WHERE k."tenantId"=v."tenantId"
+        AND k."workspaceId"=v."workspaceId" AND k."serviceId"=v.id AND k."updatedAt">d."checkedAt")))`;
+}
+export async function waitSupplyUnchanged(tx: WaitTx, row: WaitRow, observedAt: Date) {
+  const [result] = await tx.$queryRaw<{ safe: boolean }[]>(sql`WITH RECURSIVE due AS (
+    SELECT id,items,places,fields,"startAt","endAt",${observedAt}::timestamp AS "checkedAt" FROM rental_waitlist_intents
+      WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision}),
+    ${supplyChanges(row)} SELECT NOT EXISTS (SELECT 1 FROM changed) AS safe FROM due`);
+  return result?.safe === true;
+}
+
 export async function scanWaitlist(access: WaitAuthority, tenantId: string, workspaceId: string) {
   if (!hasRentalBusinessTenantFence()) throw new ForbiddenException("缺少当前作业准入");
   try {
@@ -45,22 +84,13 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         ORDER BY "expiresAt",id LIMIT 50 FOR UPDATE SKIP LOCKED`);
       for (const row of expired) await expireWait(tx, row);
       // 分段轮转，有限窗口内按组件、地点和租期读取原变动，未观察到恢复仍按固定间隔复查。
-      await tx.$executeRaw(sql`WITH due AS MATERIALIZED (
-        SELECT id,items,places,"startAt","endAt","checkedAt" FROM rental_waitlist_intents
+      await tx.$executeRaw(sql`WITH RECURSIVE due AS MATERIALIZED (
+        SELECT id,items,places,fields,"startAt","endAt","checkedAt" FROM rental_waitlist_intents
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active'
           AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND "checkedAt" IS NOT NULL
           AND ("sweptAt" IS NULL OR "sweptAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '1 minute')
         ORDER BY "sweptAt" NULLS FIRST,id LIMIT 50 FOR UPDATE SKIP LOCKED),
-      pools AS (SELECT d.id, jsonb_array_elements_text(d.items) AS item FROM due d),
-      related AS (SELECT * FROM pools UNION SELECT p.id,b."componentItemGroupId" FROM pools p
-        JOIN rental_bundle_components b ON b."bundleItemGroupId"=p.item WHERE NOT b.optional),
-      changed AS (SELECT DISTINCT d.id FROM due d JOIN related g ON d.id=g.id WHERE
-        EXISTS (SELECT 1 FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
-          AND r."itemGroupId"=g.item AND d.places ? r."locationId" AND r."startAt"<d."endAt" AND r."endAt">d."startAt" AND r."updatedAt">d."checkedAt")
-        OR EXISTS (SELECT 1 FROM rental_stock_balances s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
-          AND s."itemGroupId"=g.item AND d.places ? s."locationId" AND s."updatedAt">d."checkedAt")
-        OR EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId}
-          AND a."itemGroupId"=g.item AND d.places ? a."locationId" AND a."updatedAt">d."checkedAt"))
+      ${supplyChanges({ tenantId, workspaceId })}
       UPDATE rental_waitlist_intents i SET "sweptAt"=(clock_timestamp() AT TIME ZONE 'UTC'),
         "checkedAt"=CASE WHEN d.id IN (SELECT id FROM changed) OR d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
           THEN NULL ELSE i."checkedAt" END FROM due d WHERE i.id=d.id AND i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}`);

@@ -3,9 +3,8 @@ import { ConflictException, NotFoundException, ServiceUnavailableException } fro
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { CompositionMemberSource } from "./fixed-compositions";
-import { bufferedRentalPeriod } from "./occupancy";
 import type { RentalRuleConfig } from "./contracts";
-import { readStockTimeline, type UtilizationHistory } from "./asset-utilization-history";
+import { readReservationTimeline, readStockTimeline, type UtilizationHistory } from "./asset-utilization-history";
 import { readUtilizationPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 
 const maxRows = 10000;
@@ -68,34 +67,33 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: maxRows + 1 });
   const balance = await tx.rentalStockBalance.findFirst({ where, select: { onHandQuantity: true, maintenanceQuantity: true, updatedAt: true } });
   readStockTimeline(history, locationId, bounded(entries), balance);
-  const pickups = await readUtilizationPossession(tx, scope, pool, history, []);
+  const { byReservation } = await readUtilizationPossession(tx, scope, pool, history, []);
   const reservations = await tx.rentalReservation.findMany({ where: { ...where, createdAt: { lt: new Date(history.end) },
     endAt: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } }, select: {
     id: true, createdAt: true, startAt: true, endAt: true, expiresAt: true, quantity: true, releasedQuantity: true, status: true,
     order: { select: { cancelledAt: true, actualRentalStartAt: true, ruleSnapshot: true } } },
     orderBy: { id: "asc" }, take: maxRows + 1 });
   for (const row of bounded(reservations)) {
-    const pickup = pickups.get(row.id), start = row.startAt.getTime(), created = row.createdAt.getTime();
+    const pickup = byReservation.get(row.id), start = row.startAt.getTime(), created = row.createdAt.getTime();
     const end = Math.min(row.endAt.getTime(), row.order.cancelledAt?.getTime() ?? Infinity,
       row.status === "EXPIRED" || row.status === "SOFT" ? row.expiresAt?.getTime() ?? Infinity : Infinity);
-    const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig;
-    const buffer = Date.parse(bufferedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), rule).startAt);
     const until = Math.min(end, pickup?.start ?? history.end, history.end);
-    if (row.quantity <= 0 || row.releasedQuantity > row.quantity || (pickup?.quantity ?? 0) > row.quantity) {
-      history.gap("source_conflict", Math.max(created, buffer), end, row.id);
+    if (row.quantity <= 0 || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity || (pickup?.quantity ?? 0) > row.quantity) {
+      history.gap("source_conflict", Math.max(created, start), end, row.id);
       continue;
     }
-    if (!pickup && (row.status === "FULFILLED" || row.status === "RELEASED" && row.order.actualRentalStartAt)) {
+    if (row.status === "FULFILLED" && (pickup?.quantity ?? 0) < row.quantity - row.releasedQuantity
+      || row.status === "RELEASED" && !pickup && row.order.actualRentalStartAt) {
       history.gap("pickup_missing", row.order.actualRentalStartAt?.getTime() ?? start, history.end, row.id);
       continue;
     }
-    if (row.releasedQuantity > (pickup?.quantity ?? 0) && !row.order.cancelledAt || row.status === "EXPIRED" && !row.expiresAt) {
-      history.gap("reservation_missing", Math.max(created, buffer), until, row.id);
+    if (row.releasedQuantity > (pickup?.quantity ?? 0) && !row.order.cancelledAt || row.status === "EXPIRED" && !row.expiresAt
+      || row.status === "CANCELLED" && !row.order.cancelledAt) {
+      history.gap("reservation_missing", created, until, row.id);
       continue;
     }
-    if (Math.max(buffer, created) < Math.min(start, until))
-      history.add("buffer", row.id, locationId, Math.max(buffer, created), Math.min(start, until), row.quantity);
-    if (Math.max(start, created) < until) history.add("reserved", row.id, locationId, Math.max(start, created), until, row.quantity);
+    readReservationTimeline(history, row.id, locationId, row.quantity, start, row.endAt.getTime(), created, until,
+      row.order.ruleSnapshot as unknown as RentalRuleConfig);
   }
   const returns = await tx.rentalStockDisposition.findMany({ where: { ...where, assetId: null, receivedAt: { lt: new Date(history.end) },
     bufferUntil: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } },

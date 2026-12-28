@@ -163,7 +163,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
   ...reviewed(ClientWaitlistController, [personalWait.register, personalWait.revise, personalWait.control, personalWait.delegate,
     personalWait.revoke, personalWait.open, personalWait.search, personalWait.quote, personalWait.order], "transactional-write",
     "本人签名原锁和 Core 权益参加意向、观察、报价和原建单事务；本人选择绑定原报价，收据与转化同事务"),
-  ...reviewed(RentalWaitlistController, [employeeWait.detail, employeeWait.list, employeeWait.original, employeeWait.statistics, employeeWait.orderSource], "buffered-read",
+  ...reviewed(RentalWaitlistController, [employeeWait.detail, employeeWait.list, employeeWait.original, employeeWait.statistics, employeeWait.insight, employeeWait.orderSource], "buffered-read",
     "按当前客户及地点范围过滤，订单单独按原权限检查，原操作号不授予代办"),
   ...reviewed(RentalWaitlistController, [employeeWait.search, employeeWait.register, employeeWait.revise, employeeWait.control,
     employeeWait.preview, employeeWait.notify], "transactional-write",

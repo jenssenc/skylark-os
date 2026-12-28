@@ -355,7 +355,8 @@ export function postgresCheckShape(clause: string): string | undefined {
   const rawTokens: Tok[] = [];
   const pat = /\s+|"((?:""|[^"])+)"|'((?:''|[^'])*)'|[0-9]+(?:\.[0-9]+)?|::|>=|<=|<>|!=|!~\*|!~|~\*|->>|->|#>>|#>|\|\||[()\[\],=<>+\-*/%~]|[A-Za-z_][A-Za-z0-9_]*/gy;
   let pos = 0;
-  const KWS = new Set(["AND", "OR", "NOT", "IS", "NULL", "IN", "BETWEEN", "TRUE", "FALSE", "CAST", "DISTINCT", "FROM", "ANY", "ALL", "ARRAY"]);
+  const KWS = new Set(["AND", "OR", "NOT", "IS", "NULL", "IN", "BETWEEN", "TRUE", "FALSE", "CAST", "DISTINCT", "FROM", "ANY", "ALL", "ARRAY",
+    "CASE", "WHEN", "THEN", "ELSE", "END"]);
   while (pos < text.length) {
     pat.lastIndex = pos;
     const m = pat.exec(text);
@@ -429,7 +430,9 @@ export function postgresCheckShape(clause: string): string | undefined {
       if (kw === "TRUE" || kw === "FALSE") return [negated ? `IS_NOT_${kw}` : `IS_${kw}`, left];
       if (kw === "DISTINCT") {
         if (take()?.val !== "FROM") throw new Error("check");
-        return [negated ? "IS_NOT_DISTINCT_FROM" : "IS_DISTINCT_FROM", left, parseConcat()];
+        // PG 17 将 IS NOT DISTINCT FROM 回读为 NOT (左值 IS DISTINCT FROM 右值)。
+        const distinct: Node = ["IS_DISTINCT_FROM", left, parseConcat()];
+        return negated ? ["NOT", distinct] : distinct;
       }
       throw new Error("check");
     }
@@ -525,6 +528,19 @@ export function postgresCheckShape(clause: string): string | undefined {
       const inner = parseExpr();
       if (take()?.val !== ")") throw new Error("check");
       return inner;
+    }
+    // 只接受分支、默认值齐全的搜索式 CASE。保留顺序与每段条件，避免把缺失或调换分支当成等价。
+    if (consume("kw", "CASE")) {
+      const branches: Node[] = [];
+      while (consume("kw", "WHEN")) {
+        const condition = parseExpr();
+        if (!consume("kw", "THEN")) throw new Error("check");
+        branches.push(["WHEN", condition, parseExpr()]);
+      }
+      if (!branches.length || !consume("kw", "ELSE")) throw new Error("check");
+      const fallback = parseExpr();
+      if (!consume("kw", "END")) throw new Error("check");
+      return ["CASE", ...branches, ["ELSE", fallback]];
     }
     if (t.kind === "kw" && t.val === "CAST") {
       take();

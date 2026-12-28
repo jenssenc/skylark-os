@@ -25,7 +25,7 @@ import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTrans
 const forbidden = () => new ForbiddenException("缺少资产、成本、原交易或经营期间的当前权限");
 const invalid = () => new ServiceUnavailableException("经营期间版本与原办理记录不一致");
 export function periodAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
-  target: AssetPeriodTarget, action?: AssetPeriodAction) {
+  target: Pick<AssetPeriodTarget,"kind">, action?: AssetPeriodAction) {
   const any = (codes: readonly string[]) => !!identity?.permissions?.some(code => code === "*" || codes.includes(code));
   if (!workspaceId || !identity?.userId || identity.isSaasAdmin || identity.tenantId !== tenantId || identity.workspaceId !== workspaceId
     || !["operator","staff"].includes(identity.audience ?? "") || !Array.isArray(identity.permissions)

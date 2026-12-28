@@ -74,7 +74,7 @@ export class RentalWaitlistController {
     return this.app.read.orderSource(waitActor(), parseWait(waitId, id));
   }
   @Post("list") @HttpCode(200) list(@Body() body: unknown) {
-    return this.app.read.list(waitActor(), parseWait(waitInputs.list, body));
+    return this.app.read.list(waitActor(), parseWait(waitInputs.staffList, body));
   }
   @Post("search") @HttpCode(200) search(@Body() body: unknown) {
     const input = parseWait(waitInputs.staffSearch, body);
@@ -97,6 +97,9 @@ export class RentalWaitlistController {
   }
   @Post("notify") @HttpCode(200) notify(@Req() req: Request, @Body() body: unknown) {
     return this.app.notifications.notify(waitActor(undefined, WAITLIST_NOTIFY), command(req, parseWait(waitInputs.notify, body)));
+  }
+  @Post("insight") @HttpCode(200) insight(@Body() body: unknown) {
+    return this.app.read.insight(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.statistics, body));
   }
   @Post("statistics") @HttpCode(200) statistics(@Body() body: unknown) {
     return this.app.read.statistics(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.statistics, body));

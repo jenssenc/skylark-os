@@ -33,6 +33,7 @@ import { TableRefreshProvider } from "@rental-os/platform-admin/ui";
 import { CarrierShipmentPanel } from "./CarrierShipmentPanel";
 import { FEE_REVIEW_STATUS_COLORS, FEE_REVIEW_TYPE_LABELS, feeReviewStatusText, feeReviewAmountCeiling, feeReviewAmountError, hasPendingFeeReview } from "./orderFeeReview";
 import { OrderDetailSummary, OrderMoney } from "./OrderDetailSummary";
+import { WaitlistOrderSource } from "./WaitlistOrderSource";
 import { OrderRentBasisPanel } from "./OrderRentBasisPanel";
 import { detailResourceLabels, detailChargeLabels, knownMoney } from "./orderDetailPresentation";
 import { OrderFundingPanel } from "./OrderFundingPanel";
@@ -1248,6 +1249,7 @@ function RentalOrderDetailContent() {
     action={servicePendingReference && <ActionButton label={t("读取原服务收据")} pending={recoverService.isPending} disabled={executeService.isPending}
       onAction={() => recoverService.mutateAsync({ reference: servicePendingReference, epoch: serviceEpoch })} />} />}
   <OrderQuickActionNotice orderId={id} ready={!order.isFetching && !order.isError} />
+  {!order.isFetching && !order.isError && detail.id === id && detail.customerType === "personal" && <WaitlistOrderSource orderId={id} />}
   {extensionOperation.blocked && canExtend && <Alert showIcon type="warning" title={t("无法读取原续租操作编号，已暂停新申请。")}/>}
   {extensionPending && <Alert showIcon type="warning" title={t("续租结果待核")}
     description={t("请先核对原续租申请")}

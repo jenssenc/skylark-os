@@ -32,10 +32,11 @@ async function checkInterval(tx: WaitTx, scope: WaitScope, locationId: string) {
   if (previous) throw new ConflictException("尚未到下一批通知时间");
 }
 export async function waitFrequency(tx: WaitTx, row: WaitRow, exclude?: string) {
+  // 同一意向换修订、同一需求取消再登记都沿用原频率；不因换键或改偏好重新取得发送额度。
   const after = new Date(Date.now() - Math.max(24, row.fields.consent?.intervalHours ?? 24) * 3600000);
   const [hit] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_waitlist_opportunities
     WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId} AND "customerId"=${row.customerId}
-      AND "demandKey"=${row.demandKey} AND ("queuedAt">${after} OR "dispatchedAt">${after})
+      AND ("intentId"=${row.id} OR "demandKey"=${row.demandKey}) AND ("queuedAt">${after} OR "dispatchedAt">${after})
       ${exclude ? sql`AND id<>${exclude}` : sql``} LIMIT 1`);
   return !hit;
 }
@@ -187,6 +188,7 @@ export class WaitNotifications {
         if (!op || !candidate || !current.available || op.previewSource !== previewSource(result, template) || op.expiresAt.getTime()<=Date.now()
           || !current.fields.consent?.sms || current.contactHash !== this.store.access.contactKey(actor, current.customerId, contact.phone)
           || !await waitFrequency(tx, current)) throw changed();
+        // 机会起点不随确认平移，实际发送依据单独定位到本次复查。
         const observation = await recordObservation(tx, matchInput(current), result, actorId, "preview");
         const expiresAt = new Date(Math.min(op.expiresAt.getTime(), Date.parse(candidate.expiresAt)));
         const groups = new Map(context.groups.map(g => [g.id, g.name]));
@@ -201,7 +203,7 @@ export class WaitNotifications {
           { businessObjectType: "waitlist", businessObjectId: op.id, idempotencyKey: waitEvent + ":" + op.id });
         if (!log || log.status !== "queued" || log.businessObjectId !== op.id || log.eventCode !== waitEvent || log.templateVersion !== template.version) throw changed();
         if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "logId"=${log.id},"queuedAt"=${new Date(log.createdAt)},
-          "approvedBy"=${actorId},"batchId"=${batchId},"observationId"=${observation},"observedAt"=${new Date(result.observedAt)},"expiresAt"=${expiresAt}
+          "approvedBy"=${actorId},"batchId"=${batchId},"observationId"=${observation},"expiresAt"=${expiresAt}
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${op.id} AND "logId" IS NULL
           AND (clock_timestamp() AT TIME ZONE 'UTC')<${expiresAt}`) !== 1) throw changed();
       }

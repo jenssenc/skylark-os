@@ -73,7 +73,7 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   target: Extract<AssetUtilizationTarget, { kind: "asset" }>, history: UtilizationHistory, access: Access, workVisible: boolean) {
   const { tenantId, workspaceId, locations } = scope, { assetId, locationId } = target;
   const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: assetId,
-    AND: [await access.assetWhere(assetId)] }, select: { status: true, locationId: true, itemGroupId: true,
+    AND: [await access.assetWhere(assetId)] }, select: { status: true, locationId: true, updatedAt: true,
     itemGroup: { select: { tenantId: true, workspaceId: true, unit: true, inventoryMode: true } } } });
   if (!asset || asset.itemGroup.tenantId !== tenantId || asset.itemGroup.workspaceId !== workspaceId
     || asset.itemGroup.inventoryMode !== "SERIALIZED" || locations && !locations.includes(asset.locationId))
@@ -90,6 +90,10 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     select: { id: true, source: true, sourceId: true, fromStatus: true, toStatus: true, createdAt: true },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
   if (states.length > 10000) throw new ServiceUnavailableException("单件状态历史超过读取上限");
+  const latest = states.at(-1);
+  if (latest && asset.updatedAt <= asOf && latest.toStatus !== asset.status) {
+    history.gap("status_missing", latest.createdAt.getTime(), history.end, latest.id);
+  }
   const exits = await tx.$queryRaw<{ exitId: string; assetHistoryId: string; handedOverAt: Date; recordedAt: Date }[]>(sql`
     SELECT "exitId","assetHistoryId","handedOverAt","recordedAt" FROM rental_asset_exit_dispositions
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND "recordedAt"<=${asOf} LIMIT 2`);
@@ -111,8 +115,10 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   const controls = await readAssetControls(tx, tenantId, workspaceId, [assetId]);
   for (const row of controls) {
     const period = assetControlPeriod(row);
-    if (!period || Date.parse(period.startAt) >= history.end || Date.parse(period.endAt) <= history.start) continue;
+    if (Date.parse(row.createdAt) >= history.end) continue;
     if (locations && !locations.includes(row.locationId)) throw denied();
+    sites.push({ sourceId: row.id, locationId: row.locationId, at: Date.parse(row.createdAt) });
+    if (!period) continue;
     history.add("control", row.id, row.locationId, Date.parse(period.startAt), Date.parse(period.endAt));
   }
   if (workVisible) {
@@ -121,14 +127,14 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
     if (works.length > 10000) throw new ServiceUnavailableException("养护历史超过读取上限");
     for (const work of works) {
-      if (work.status === "cancelled") continue;
-      const until = work.status === "completed" ? work.reviewedAt?.getTime() : history.end;
+      sites.push({ sourceId: work.id, locationId: work.locationId, at: work.createdAt.getTime() });
+      const until = work.status === "completed" || work.status === "cancelled" ? work.reviewedAt?.getTime() : history.end;
       if (until === undefined) history.gap("history_missing", work.createdAt.getTime(), history.end, work.id);
       else history.add("maintenance", work.id, work.locationId, work.createdAt.getTime(), until);
     }
   }
-  await readUtilizationPossession(tx, scope, target, history, sites);
+  const { pickupOrders } = await readUtilizationPossession(tx, scope, target, history, sites);
   readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
-    exit?.handedOverAt.getTime() ?? null, locationId);
+    exit?.handedOverAt.getTime() ?? null, locationId, pickupOrders);
   return asset.itemGroup.unit;
 }

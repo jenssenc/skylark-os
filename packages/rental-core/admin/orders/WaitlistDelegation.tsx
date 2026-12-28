@@ -1,0 +1,212 @@
+/** 客户选择来自原受权目录。仅在原委托的单地点内登记、变更或查货，选择报价与建单留给本人。 */
+import { useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { ActionButton, Alert, App, Button, Checkbox, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
+import type { RentalFulfillmentLocation, WaitlistDetail, WaitlistMatch, WaitlistReceipt } from "@rental-os/rental-core";
+import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
+import { createRentalMembershipApi } from "../membership/client";
+import { useRentalOrderContext } from "./page-context";
+import { useOrderEditor } from "./useOrderEditor";
+import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type DelegatedAction } from "./useWaitlistOperation";
+import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
+import { delegatedDemand, inputLine, newLine, WaitlistDemandFields, type DelegatedFields, type PickOption } from "./WaitlistDemandFields";
+
+type Props = {
+  scope: string; client: WaitlistClient; row?: WaitlistDetail; detail: boolean; go(intentId: string): void;
+  canManage: boolean; items: PickOption[]; places: RentalFulfillmentLocation[];
+};
+type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register">; original: WaitlistDetail };
+const active = (row: WaitlistDetail) => row.status === "active" || row.status === "paused";
+function singleLocation(row: WaitlistDetail) {
+  const demand = row.fields.demand, id = demand.fulfillmentLocationId;
+  return [demand, ...demand.alternativeLocations ?? []].every(place => place.fulfillmentLocationId === id && (!place.returnLocationId || place.returnLocationId === id))
+    && !demand.services?.some(service => service.serviceLocationId && service.serviceLocationId !== id);
+}
+
+export function WaitlistDelegation(props: Props) {
+  const { t } = useLocale(), { message } = App.useApp(), cache = useQueryClient();
+  const { client, scope, row, canManage, detail, go } = props;
+  const [edit, setEdit] = useState<Edit>();
+  const operation = useWaitlistOperation(scope, client, "manage");
+  const { busy, pending, blocked } = operation;
+  const current = useRef({ edit, row, canManage });
+  current.current = { edit, row, canManage };
+  const check = () => {
+    operation.check();
+    const live = current.current;
+    if (!edit || live.edit !== edit || !live.canManage || (edit.action !== "register" &&
+      (!live.row || live.row.intentId !== edit.original.intentId || live.row.revision !== edit.original.revision || !active(live.row))))
+      throw new Error(t("候补范围已变化"));
+  };
+  const complete = (receipt: WaitlistReceipt) => {
+    operation.check(false);
+    setEdit(undefined);
+    message.success(t(receipt.duplicate ? "已有相同候补，保留原排队时间" : "已登记本次办理"));
+    void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
+    void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "detail", receipt.intentId] });
+    if (receipt.intentId && row?.intentId !== receipt.intentId) go(receipt.intentId);
+  };
+  const recover = pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")} description={pending.operationId}
+    action={<ActionButton label={t("核对原操作")} disabled={blocked} pending={busy} onAction={async () => complete(await operation.run())} />} />;
+  const unchanged = edit?.action === "register" || edit && row && row.revision === edit.original.revision
+    && row.intentId === edit.original.intentId && active(row);
+  const mutable = row && active(row) && row.customerId;
+  const disabled = busy || blocked || !!pending;
+  if (!canManage) return recover || null;
+  return <>
+    {blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
+    {!edit && recover}
+    {!detail && <div><Button disabled={disabled} onClick={() => setEdit({ action: "register" })}>{t("受托登记")}</Button></div>}
+    {row && mutable && (singleLocation(row) ? <div>
+      <Button disabled={disabled} onClick={() => setEdit({ action: "revise", original: row })}>{t("受托修订")}</Button>
+      <Button disabled={disabled} onClick={() => setEdit({ action: row.status === "active" ? "pause" : "resume", original: row })}>
+        {t(row.status === "active" ? "暂停候补" : "恢复候补")}</Button>
+      <Button disabled={disabled} onClick={() => setEdit({ action: "cancel", original: row })}>{t("取消候补")}</Button>
+    </div> : <Alert type="info" title={t("跨地点需求请由客户本人办理")} />)}
+    {edit && unchanged && <Editor {...props} edit={edit} check={check} operation={operation} complete={complete} close={() => setEdit(undefined)}>{recover}</Editor>}
+    {edit && !unchanged && <Alert type="warning" title={t("候补范围已变化")} action={<Button onClick={() => setEdit(undefined)}>{t("关闭")}</Button>} />}
+  </>;
+}
+
+function Editor({ scope, edit, client, items, places, check, operation, close, complete, children }: Props & {
+  edit: Edit; check(): void; operation: ReturnType<typeof useWaitlistOperation>; close(): void;
+  complete(receipt: WaitlistReceipt): void; children: React.ReactNode;
+}) {
+  const { t, locale } = useLocale(), { modal, message } = App.useApp();
+  const { session, requestOriginal, api } = useRentalOrderContext();
+  const { action } = edit;
+  const row = edit.action === "register" ? undefined : edit.original;
+  const previous = row?.fields.demand, editing = action === "register" || action === "revise";
+  const [form] = Form.useForm<DelegatedFields>();
+  const [result, setResult] = useState<WaitlistMatch>();
+  const [searching, setSearching] = useState(false);
+  const [error, setError] = useState("");
+  const attempt = useRef(0);
+  const memberAccess = session.hasTenantMembershipPermission?.("rental-os:member:view") || session.hasTenantMembershipPermission?.("rental-os:member:manage");
+  const canBook = session.hasPermission("rental-os:order:create");
+  const members = useQuery({ queryKey: ["rental-core", "waitlist", scope, "member-options"], retry: false, gcTime: 0,
+    enabled: !row && (memberAccess || canBook), queryFn: async () => {
+      check();
+      const list = await (memberAccess ? createRentalMembershipApi(requestOriginal).personalOptions() : api.bookingMembers());
+      check();
+      return list.filter(item => item.membershipStatus === "active").map(item => ({ label: item.name + " · " + item.phoneMasked, value: item.customerId }));
+    } });
+  const customers = members.isSuccess && !members.isPlaceholderData && members.fetchStatus === "idle" ? members.data : [];
+  const customerId = Form.useWatch("customerId", form) ?? row?.customerId;
+  const place = Form.useWatch("fulfillmentLocationId", form);
+  const mode = Form.useWatch("fulfillmentMode", form);
+  const zone = previous?.timeZone ?? (places.find(p => p.id === place)?.timezone || DEFAULT_BUSINESS_TIME_ZONE);
+  const delivery = mode === "delivery" || mode === "onsite_delivery";
+  const addresses = useQuery({ queryKey: ["rental-core", "waitlist", scope, "addresses", customerId], retry: false, gcTime: 0,
+    enabled: editing && delivery && !!customerId && canBook, queryFn: async () => {
+      check();
+      const list = await api.bookingDeliveryAddresses(customerId!);
+      check();
+      return list.map(address => ({ value: address.id, label: [address.recipient, address.phoneMasked, address.city].join(" · ") }));
+    } });
+  const locations = addresses.isSuccess && !addresses.isPlaceholderData && addresses.fetchStatus === "idle" ? addresses.data : [];
+  const grant = (values: DelegatedFields) => {
+    check();
+    const id = row?.customerId ?? customers.find(customer => customer.value === values.customerId)?.value;
+    const delegationId = values.delegationId?.trim();
+    if (!id || !/^[A-Za-z0-9_.:-]{1,191}$/u.test(delegationId ?? "")) throw new Error(t("请核对客户及委托编号"));
+    return { customerId: id, delegationId };
+  };
+  const fields = (values: DelegatedFields) => {
+    if (previous && previous.fulfillmentLocationId !== values.fulfillmentLocationId || !isValidTimeZone(zone)) throw new Error(t("候补范围已变化"));
+    if (delivery && values.deliveryAddressId && values.deliveryAddressId !== previous?.deliveryAddressId && !locations.some(address => address.value === values.deliveryAddressId))
+      throw new Error(t("请核对本人收货地址"));
+    return delegatedDemand(values, zone, previous, t);
+  };
+  const handleError = (failure: unknown) => {
+    const status = waitlistResponseStatus(failure);
+    setResult(undefined);
+    if (status === 401 || status === 403 || status === 404) {
+      close();
+      message.error(t("请重新核对客户、委托与当前权限"));
+    } else setError(status === 409 ? t("候补条件或修订已变化，请重新核对") : failure instanceof Error ? failure.message : t("办理结果待核，请查询原操作"));
+  };
+  const disabled = !!operation.pending || operation.blocked || operation.busy || searching;
+  const editor = useOrderEditor({ form, identity: JSON.stringify([scope, action, row?.intentId, row?.revision]), disabled,
+    onError: handleError, onSave: async () => {
+      // Form.List 内未登记输入框的原行号、用量、计价组也必须带回。
+      const values = form.getFieldsValue(true);
+      if (!values.confirmed) throw new Error(t("请先确认委托和办理内容"));
+      const operationId = crypto.randomUUID();
+      const base = { ...grant(values), operationId, confirmed: true as const, reason: values.reason?.trim() || undefined };
+      const reference = edit.action === "register" ? { operationId, action: edit.action } : {
+        operationId, action: edit.action, intentId: edit.original.intentId, revision: edit.original.revision };
+      const request = editing ? fields(values) : undefined;
+      const version = attempt.current;
+      setError("");
+      const receipt = await operation.run({ reference, check: () => {
+        check();
+        if (version !== attempt.current) throw new Error(t("候补条件或修订已变化，请重新核对"));
+      }, send: () => {
+        if (edit.action === "register") return client.register({ ...base, fields: request! });
+        const target = { ...base, intentId: edit.original.intentId, expectedRevision: edit.original.revision };
+        if (edit.action === "revise") return client.revise({ ...target, fields: request! });
+        return client.control({ ...target, action: edit.action });
+      } });
+      complete(receipt);
+    } });
+  const saveForm = useMemo(() => ({ ...form, validateFields: editor.validate }), [form, editor.key]);
+  const search = async () => {
+    const token = ++attempt.current;
+    setResult(undefined); setError(""); setSearching(true);
+    try {
+      await editor.validate();
+      if (token !== attempt.current || !editor.isCurrent()) return;
+      const values = form.getFieldsValue(true);
+      const match = await client.search({ ...grant(values), demand: fields(values).demand });
+      check();
+      if (token === attempt.current && editor.isCurrent()) setResult(match);
+    } catch (failure) { if (token === attempt.current && editor.isCurrent()) handleError(failure); }
+    finally { if (editor.isCurrent()) setSearching(false); }
+  };
+  const dismiss = () => editor.dismiss(() => {
+    if (!editor.dirty) return close();
+    modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(close) });
+  });
+  const [initial] = useState(() => ({ ...previous, lines: previous?.lines.map(inputLine) ?? [newLine()], expiresAt: row?.fields.expiresAt }));
+  return <Drawer open title={t(delegatedActions[action])} onClose={dismiss} footer={
+    <SaveButton label={t(delegatedActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
+    <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
+    {children}
+    <RecordFacts items={[
+      { key: "staff", label: t("受托员工编号"), value: session.user?.id },
+      ...(row ? [{ key: "customer", label: t("客户编号"), value: row.customerId }, { key: "id", label: t("候补编号"), value: row.intentId },
+        { key: "revision", label: t("原修订"), value: row.revision }, { key: "place", label: t("委托地点"), value: previous?.fulfillmentLocationId }] : [])
+    ]} />
+    {error && <Alert type="error" title={error} />}
+    <Form layout="vertical" form={form} {...editor.formProps} initialValues={initial} disabled={disabled || editor.busy}
+      onValuesChange={(changed, values) => {
+        editor.formProps.onValuesChange?.(changed, values);
+        if ("confirmed" in changed) return;
+        attempt.current++;
+        setError(""); setResult(undefined); form.setFieldValue("confirmed", false);
+        if ("customerId" in changed) { form.setFieldValue("delegationId", undefined); form.setFieldValue("deliveryAddressId", undefined); }
+      }}>
+      {!row && <Form.Item name="customerId" label={t("个人会员")} rules={[{ required: true }]}>
+        <Select options={customers} showSearch={{ optionFilterProp: "label" }} loading={members.isFetching} />
+      </Form.Item>}
+      {!row && (!memberAccess && !canBook || members.isError) && <Alert type="warning" title={t("本人会员目录读取受限")} />}
+      <Form.Item name="delegationId" label={t("客户签发的委托编号")} rules={[{ required: true, whitespace: true }]}>
+        <Input autoComplete="off" maxLength={191} />
+      </Form.Item>
+      {editing && <WaitlistDemandFields items={items} places={places} initial={row?.fields} zone={zone} addresses={locations} />}
+      {editing && delivery && addresses.isError && <Alert type="warning" title={t("请核对本人收货地址")} />}
+      {editing && <ActionButton label={t("整单查货")} variant="secondary" pending={searching} disabled={disabled || editor.busy} onAction={search} />}
+      {result && <Alert type="info" title={t(result.complete ? "本次匹配" : "尚未查全")} description={<>
+        <p>{new Date(result.observedAt).toLocaleString(locale, { timeZone: zone })}</p>
+        {result.reasons.map(reason => <p key={reason}>{t(reason)}</p>)}
+        {result.shortages.map(line => <p key={line.lineId}>{line.lineId} · {t(line.reason)} · {line.missingQuantity ?? t("待核实")}</p>)}
+        {result.candidates.map(plan => <p key={plan.candidateId}>{t(planLabels[plan.kind])} · {plan.differences.map(diff => t(diff)).join(" · ")}</p>)}
+      </>} />}
+      <Form.Item name="reason" label={t("办理原因")}><Input.TextArea maxLength={240} /></Form.Item>
+      <Form.Item name="confirmed" valuePropName="checked"><Checkbox>{t("已核对客户委托、办理内容与地点")}</Checkbox></Form.Item>
+    </Form>
+  </Drawer>;
+}

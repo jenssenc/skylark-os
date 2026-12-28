@@ -756,8 +756,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         (tenant, order, client) => this.findOrder(tenant, order, client), tx, consume)
     });
   }
-  orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>) {
-    return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding, (tenant, order, tx) => this.findOrder(tenant, order, tx));
+  orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>, existingTx?: TTransaction) {
+    return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding, (tenant, order, tx) => this.findOrder(tenant, order, tx), existingTx);
   }
   confirmedOriginalRentCash(tenantId: string, id: string,
     funding: ReadOrderFunding<TTransaction>) {
