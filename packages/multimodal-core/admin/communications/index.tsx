@@ -3,9 +3,15 @@ import type { CoreAdminContribution } from "@rental-os/core-contracts";
 import { MessageDetailPage, MessagesPage, SubscriptionsPage } from "./messages";
 import { SupportCreatePage, SupportDetailPage, SupportListPage } from "./support";
 import { permit } from "./shared";
+import { OriginalTaskAttentionInbox } from "@rental-os/platform-admin/notifications";
+
+function MessagesInbox() {
+  return <OriginalTaskAttentionInbox coreId="multimodal"><MessagesPage /></OriginalTaskAttentionInbox>;
+}
+
 export function communicationPages(): CoreAdminContribution<ComponentType>["pages"] {
   return [
-    { id: "messages", path: "/messages", title: "业务消息", menu: { order: 20 }, permissions: permit("messages:read"), component: MessagesPage },
+    { id: "messages", path: "/messages", title: "业务消息", menu: { order: 20 }, workEntry: { kind: "notifications" }, permissions: permit("messages:read"), component: MessagesInbox },
     { id: "message-detail", path: "/messages/:recordId", title: "消息详情", parent: "messages", permissions: permit("messages:read"), component: MessageDetailPage },
     { id: "message-subscriptions", path: "/message-subscriptions", title: "消息订阅", parent: "messages", permissions: permit("messages:read"), component: SubscriptionsPage },
     { id: "support", path: "/support", title: "客服与投诉", menu: { order: 21 }, permissions: permit("support:read"), component: SupportListPage },
