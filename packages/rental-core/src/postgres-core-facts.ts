@@ -109,6 +109,8 @@ const JsonNull = objectEnumValues.instances.JsonNull as unknown as typeof Prisma
 /** 参与可用量计算的预占。表上直接带 startAt/endAt，因此不必回连订单。 */
 export interface ActiveReservationRow {
   source?: "asset_control";
+  /** 候补观察区分预计归还与已经实收，只标记尚未释放的履约份额。 */
+  awaitingReturn?: true;
   orderId?: string;
   assetIds?: string[];
   itemGroupId: string;
@@ -2009,6 +2011,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     }
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
+    if (purpose === "waitlist" && (reservations.some(row => row.quantity <= 0 || row.releasedQuantity < 0
+      || row.releasedQuantity > row.quantity || row.startAt >= row.endAt)
+      || stocks.some(row => row.maintenanceQuantity < 0 || row.maintenanceQuantity > row.onHandQuantity)))
+      throw new ServiceUnavailableException("候补库存数量或原占用时段需要核对");
     if (purpose === "waitlist" && assets.length) {
       // 不能凭预计验收时间发有货机会。先排除原实物限制，再合并同一资产的管控和调拨，避免重复扣减。
       const held = await client.$queryRaw<Array<{ id: string }>>(sql`SELECT a.id FROM rental_assets a
@@ -2027,6 +2033,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       throw new ForbiddenException('库存读取身份或范围变化');
     return { reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
       quantity: Math.max(0, row.quantity - row.releasedQuantity),
+      ...(purpose === "waitlist" && row.status === "FULFILLED" && row.releasedQuantity < row.quantity
+        ? { awaitingReturn: true as const } : {}),
       ...reservedRentalPeriod(iso(row.startAt), iso(row.endAt), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig, at) })), ...controls],
       assets: assets.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId, status: lower<RentalAssetStatus>(row.status) })),
       stocks: stocks.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,

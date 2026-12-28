@@ -2117,6 +2117,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
     }));
   }
+  assetReport(tenantId: string, query: unknown, exporting: boolean) {
+    return this.assetAccounting(tenantId).report(tenantId,query,exporting);
+  }
   assetPeriod(tenantId: string, target: AssetPeriodTarget, month: string, exporting: boolean, token?: string) {
     return this.assetAccounting(tenantId).read(tenantId, target, month, exporting, token);
   }
@@ -2571,9 +2574,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       const snapshot = await factStore.readAvailabilitySnapshot(tenantId, workspaceId, { locationId,
         itemGroupIds: groups.map(group => group.id) }, tx, "waitlist");
       const deficits: WaitlistDeficit[] = [];
-      const inventory = this.computeAvailability({ itemGroups: groups }, snapshot, { ...period, locationId,
-        lines: request.lines.map(line => ({ itemGroupId: line.itemGroupId!, quantity: line.quantity })) }, deficits);
-      return { inventory, deficits, services };
+      const demand = { ...period, locationId, lines: request.lines.map(line => ({ itemGroupId: line.itemGroupId!, quantity: line.quantity })) };
+      const inventory = this.computeAvailability({ itemGroups: groups }, snapshot, demand, deficits);
+      // 计划能履约的整单，可能仍依赖前一单按时归还。沿原快照只延续未交还的份额，不再叠加第二份预占。
+      if (inventory.available && snapshot.reservations.some(row => row.awaitingReturn
+        && (row.startAt > period.startAt || row.endAt < period.endAt))) {
+        const reservations = snapshot.reservations.map(row => row.awaitingReturn ? { ...row, ...period } : row);
+        const confirmed = this.computeAvailability({ itemGroups: groups }, { ...snapshot, reservations }, demand, deficits);
+        return { inventory: confirmed, deficits, services, pendingReturn: !confirmed.available };
+      }
+      return { inventory, deficits, services, pendingReturn: false };
     });
     if (binding !== requestFingerprint(getRequestIdentity()) || this.workspaceOf(tenantId) !== workspaceId)
       throw new ForbiddenException("候补观察期间身份或范围变化");

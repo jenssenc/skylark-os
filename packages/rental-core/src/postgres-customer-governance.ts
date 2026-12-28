@@ -252,13 +252,24 @@ export class CustomerOperationsService {
       await this.assertCustomerVisibleInRequestScope(tenantId, workspaceId, customerId, scope, userId, tx, { locations });
   }
 
-  /** 与客户列表同一过滤，分页和汇总之前即限制可见主档。 */
-  waitlistCustomerIds(tx: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">, tenantId: string, workspaceId: string) {
+  /** 候补原生查询在分页和汇总前沿 visibleCustomerIds 的主档/订单交集过滤，不把整个空间的客户号取出再回传。 */
+  waitlistCustomerScope(tenantId: string, workspaceId: string) {
     const actor = getRequestIdentity();
     if (!actor?.userId || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId || actor.isSaasAdmin
       || !["staff", "operator"].includes(actor.audience ?? "") || !actor.dataScope || !actor.locationScope
       || !actor.permissions?.some(code => code === "*" || code === "rental-os:member:view")) throw new ForbiddenException("缺少当前客户范围");
-    return this.visibleCustomerIds(tenantId, workspaceId, actor.dataScope, actor.userId, tx);
+    const { sql, empty } = prismaRuntime, locations = getRequestLocationIds(), own = actor.dataScope === "own";
+    if (locations === undefined && actor.dataScope === "all") return undefined;
+    if (locations === undefined && actor.dataScope === "organization") throw new ForbiddenException("组织客户范围缺少授权地点");
+    const places = JSON.stringify(locations);
+    // 地点受限时只认原订单，不能凭客户创建者猜地点。本人范围须同时满足原订单/工单关系。
+    return sql`SELECT o."customerId" FROM rental_orders o WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
+      AND o."customerId" IS NOT NULL
+      ${locations !== undefined ? sql`AND (CAST(${places} AS JSONB) ? o."fulfillmentLocationId" OR CAST(${places} AS JSONB) ? o."returnLocationId")` : empty}
+      ${own ? sql`AND (o."createdBy"=${actor.userId} OR EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=o."tenantId"
+        AND w."workspaceId"=o."workspaceId" AND w."orderId"=o.id AND (w."createdBy"=${actor.userId} OR w."assigneeId"=${actor.userId})))` : empty}
+      ${locations === undefined && (own || actor.dataScope === "store") ? sql`UNION ALL SELECT c.id FROM customer_profiles c
+        WHERE c."tenantId"=${tenantId} AND c."createdInWorkspaceId"=${workspaceId} ${own ? sql`AND c."createdByUserId"=${actor.userId}` : empty}` : empty}`;
   }
 
   /** 代办及队列沿客户资料的当前可见范围；不授予敏感附件或联系方式读取。 */

@@ -82,8 +82,8 @@ export class WaitAuthority {
       const result = await work(tx); await check(); return result;
     }, { isolationLevel, timeout: 15000 });
   }
-  async customerIds(tx: WaitTx, actor: WaitActor) {
-    return actor.client ? [actor.actorId] : this.customers.waitlistCustomerIds(tx, actor.tenantId, actor.workspaceId);
+  customerScope(actor: WaitActor) {
+    return actor.client ? sql`SELECT ${actor.actorId}::text` : this.customers.waitlistCustomerScope(actor.tenantId, actor.workspaceId);
   }
   async visible(tx: WaitTx, actor: WaitActor, customerId: string, ids: string[]) {
     assertPlaces(actor, ids);

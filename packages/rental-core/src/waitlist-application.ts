@@ -85,7 +85,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const row = await waitRow(tx, scope, entry.intentId, true);
         if (locations && waitLocations(row.fields.demand).some(place => !locations.includes(place))) return "authority_changed";
         await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,row.customerId,userId,user.dataScope,locations);
-        if (row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
+        if (row.orderBound || row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
           || !row.fields.consent?.sms || !row.checkedAt) return "intent_changed";
         const contact = await waitCustomer(tx, scope, row.customerId);
         if (!log.recipientEncrypted || input.secrets.decrypt(log.recipientEncrypted).recipient !== contact.phone.trim()

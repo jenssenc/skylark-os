@@ -4,7 +4,7 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
-import { expireWait, saveRevision, waitRow, type WaitRow } from "./postgres-waitlist";
+import { expireWait, saveRevision, waitOrderBound, waitRow, type WaitRow } from "./postgres-waitlist";
 import { waitOrderProof } from "./postgres-waitlist-order";
 import type { WaitAuthority, WaitScope, WaitTx } from "./waitlist-authority";
 
@@ -91,9 +91,9 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
       await lockRentalBusinessTenant(tx, tenantId);
       await access.entitlement(tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.waitlist);
       await reconcileWaitOrders(tx, { tenantId, workspaceId });
-      const expired = await tx.$queryRaw<WaitRow[]>(sql`SELECT * FROM rental_waitlist_intents WHERE "tenantId"=${tenantId}
+      const expired = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i WHERE "tenantId"=${tenantId}
         AND "workspaceId"=${workspaceId} AND status IN ('paused','active') AND "expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC')
-        ORDER BY "expiresAt",id LIMIT 50 FOR UPDATE SKIP LOCKED`);
+        AND NOT ${waitOrderBound} ORDER BY "expiresAt",id LIMIT 50 FOR UPDATE OF i SKIP LOCKED`);
       for (const row of expired) await expireWait(tx, row);
       // 分段轮转，有限窗口内按组件、地点和租期读取原变动，未观察到恢复仍按固定间隔复查。
       await tx.$executeRaw(sql`WITH RECURSIVE due AS MATERIALIZED (

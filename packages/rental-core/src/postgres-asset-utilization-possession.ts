@@ -50,6 +50,30 @@ function bounded<T>(rows: T[]) {
   return rows;
 }
 
+/** 换配、主动释放和部分取消均保留原分配的前后像。整单取消另有原事务的取消时点。 */
+async function releasedAssignments(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, rows: AllocationRow[]) {
+  const ids = rows.filter(row => row.assetId && row.status === "released").map(row => row.id);
+  const releases = new Map<string, number>();
+  if (!ids.length) return releases;
+  const transitions = await tx.$queryRaw<Array<{ id: string; at: string | null }>>(sql`
+    SELECT a.id,step->>'at' AS at FROM rental_allocations a
+    JOIN rental_orders o ON o.id=a."orderId" AND o."tenantId"=${scope.tenantId} AND o."workspaceId"=${scope.workspaceId}
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.assignment->'history')='array'
+      THEN o.assignment->'history' END) AS events(step)
+    WHERE a.id IN (${join(ids)}) AND a.status='released'
+      AND step->'after' @> jsonb_build_array(jsonb_build_object('id',a.id,'assetId',a."assetId",'status','released'))
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(step->'before')='array'
+        THEN step->'before' END) AS items(item) WHERE item->>'id'=a.id AND item->>'assetId'=a."assetId"
+        AND item->>'orderLineId'=a."orderLineId" AND item->>'status' IN ('pre_assigned','locked','allocated'))
+    LIMIT ${sourceLimit + 1}`);
+  const instant = z.string().datetime({ offset: true });
+  for (const row of bounded(transitions)) {
+    const time = instant.safeParse(row.at);
+    releases.set(row.id, !releases.has(row.id) && time.success ? Date.parse(time.data) : NaN);
+  }
+  return releases;
+}
+
 /** 同一订单的多条分配共用原承运里程碑，跟踪号、地址和文件内容不进入经营结果。 */
 async function carrierEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, rows: AllocationRow[], asOf: number) {
   const ids = [...new Set(rows.filter(row => row.fulfillmentMode === "carrier_shipping").map(row => row.orderId))];
@@ -109,7 +133,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
     JOIN rental_order_lines l ON l.id=a."orderLineId" AND l."orderId"=o.id
     LEFT JOIN rental_reservations r ON r."orderId"=o.id AND r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-      AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
+      AND r."orderLineId"=a."orderLineId" AND (r."itemGroupId"=a."itemGroupId" OR a.status='released' AND r.id=a.metadata->>'reservationId')
       AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
     LEFT JOIN rental_stock_dispositions d ON d."orderId"=o.id AND d."tenantId"=o."tenantId" AND d."workspaceId"=o."workspaceId"
       AND d."itemGroupId"=a."itemGroupId" AND d."assetId" IS NOT DISTINCT FROM a."assetId" AND d.quantity=a.quantity
@@ -125,7 +149,8 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       AND ${serialized ? sql`a."assetId"=${subject.assetId}` : sql`a."assetId" IS NULL AND a."itemGroupId"=${subject.itemGroupId}
         AND coalesce(r."locationId",o."fulfillmentLocationId")=${subject.locationId}`}
-      AND (a.status IN ('returned','picked_up','allocated','pre_assigned','locked') OR a.metadata->'pickupReceipt' IS NOT NULL)
+      AND (a.status IN ('returned','picked_up','allocated','pre_assigned','locked')
+        OR a.status='released' AND a."assetId" IS NOT NULL OR a.metadata->'pickupReceipt' IS NOT NULL)
       AND o."createdAt" < ${postgresUtc(new Date(history.end))}
     ORDER BY a.id LIMIT ${sourceLimit + 1}`);
   const orderIds = [...new Set(bounded(all).map(row => row.orderId))];
@@ -134,7 +159,8 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
   const rows = all.filter(row => visible.has(row.orderId) && (!scope.locations || scope.locations.includes(row.locationId)
     && (!row.arrival || scope.locations.includes(row.arrival))));
   if (rows.length !== all.length) history.gap("scope_limited");
-  const carrier = await carrierEvidence(tx, scope, rows, history.asOf);
+  const releases = await releasedAssignments(tx, scope, rows);
+  const carrier = await carrierEvidence(tx, scope, rows.filter(row => row.status !== "released"), history.asOf);
   const byId = new Map(rows.map(row => [row.id, row]));
   const totals = new Map<string, number>();
   const parsed = new Map(rows.map(row => [row.id, proof.safeParse(decodePossessionJson(row.metadata)).data]));
@@ -151,6 +177,22 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
   for (const row of rows) {
     const meta = parsed.get(row.id), pickup = meta?.pickupReceipt;
     const earliest = row.startAt.getTime();
+    if (row.status === "released") {
+      // 后续承运或交接属于新分配，不能续到原资产上。
+      const assigned = assignment.safeParse(decodePossessionJson(row.metadata)).data;
+      const release = releases.get(row.id) ?? row.cancelledAt?.getTime();
+      const from = assigned?.assignedAt && Date.parse(assigned.assignedAt);
+      if (!serialized || pickup || row.dispositionId || row.quantity !== 1 || assigned?.locationId && assigned.locationId !== row.locationId) {
+        history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
+      } else if (typeof from !== "number" || !row.reservationId || !row.reservedAt || release === undefined
+        || !Number.isFinite(release) || release < from || release > history.asOf || row.cancelledAt && release > row.cancelledAt.getTime()) {
+        history.gap("reservation_missing", row.reservedAt?.getTime(), row.endAt.getTime(), row.id);
+      } else {
+        readReservationTimeline(history, row.id, row.locationId, row.quantity, earliest, row.endAt.getTime(),
+          Math.max(from, row.reservedAt.getTime()), Math.min(release, row.expiresAt?.getTime() ?? Infinity), row.rule);
+      }
+      continue;
+    }
     const shipment = carrier.get(row.orderId);
     const awaitingPickup = ["pre_assigned", "locked", "allocated"].includes(row.status);
     if (shipment?.conflict || shipment?.received !== undefined && !shipment.events.some(event => event.type === "customer_handoff")

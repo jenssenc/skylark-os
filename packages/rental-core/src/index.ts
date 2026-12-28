@@ -17,6 +17,7 @@ export * from "./acquisition-cost-basis";
 export * from "./receipt-costs";
 export * from "./asset-accounting";
 export * from "./asset-accounting-period";
+export * from "./asset-accounting-report";
 export { RENTAL_REVENUE_VIEW, type OrderRentBasis, type RentBasisGroup, type RentBasisLine } from "./order-rent-basis";
 export { RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput, type RentConfirmationReceipt } from "./order-rent-confirmation";
 export { RENT_CASH_FINANCE_READ, type ConfirmedRentCash } from "./confirmed-rent-cash";

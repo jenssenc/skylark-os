@@ -8,7 +8,7 @@ import type { RentalBusinessNotifications } from "./business-runtime-ports";
 import type { RentalNotificationTemplateV1 } from "./contracts";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { waitFilter } from "./postgres-waitlist-read";
-import { requireActive, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
+import { requireActive, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
 import { assertPlaces, waitCustomer, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { recordObservation, matchInput, type WaitMatcher } from "./waitlist-trade";
@@ -114,7 +114,7 @@ export class WaitNotifications {
         LEFT JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
           AND p."intentId"=i.id AND p.revision=i.revision AND p.supply=i.supply AND p.reason IS NULL AND p."logId" IS NULL
           AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
-        WHERE ${scope} AND i.status='active'
+        WHERE ${scope} AND i.status='active' AND NOT ${waitOrderBound}
         AND i."locationId"=${locationId} AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
         AND (i."checkedAt" IS NULL OR p.id IS NOT NULL OR i."checkedAt"<${postgresUtc(new Date(Date.now() - policy.intervalMinutes * 60000))})
         ORDER BY CASE WHEN i."checkedAt" IS NULL OR p.id IS NOT NULL THEN 0 ELSE 1 END,i."queuedAt",i.id LIMIT ${policy.limit * 3}`);
@@ -153,7 +153,7 @@ export class WaitNotifications {
         SELECT i.*,p.id AS "opportunityId",p."previewSize",p."previewSource" FROM rental_waitlist_intents i
         JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId" AND p."intentId"=i.id
           AND p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey"
-        WHERE ${scope} AND i.status='active' AND i."locationId"=${locationId} AND p."previewKey"=${batchKey} AND p."previewBy"=${actorId}
+        WHERE ${scope} AND i.status='active' AND NOT ${waitOrderBound} AND i."locationId"=${locationId} AND p."previewKey"=${batchKey} AND p."previewBy"=${actorId}
           AND p."logId" IS NULL AND p.reason IS NULL AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
         ORDER BY i."queuedAt",i.id LIMIT ${policy.limit+1}`);
       if (!preview.length || preview.length > policy.limit || preview.some(p => p.previewSize !== preview.length)) throw changed();

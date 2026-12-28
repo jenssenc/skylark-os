@@ -1,6 +1,6 @@
 /** 数量库存只沿原地点流水积分。经营批次在册从原接收、拆并与交接取证，不能以同名批号分配订单。 */
 import { ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { CompositionMemberSource } from "./fixed-compositions";
 import type { RentalRuleConfig } from "./contracts";
@@ -63,6 +63,31 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
   history.gap("lot_untraced", activated, quantity ? end : from, lot.id);
 }
 
+/** 一次部分取消可释放套装中的多种组件。按原预占键取前后像，不能用父行的套数抵组件件数。 */
+async function stockCancellations(tx: Tx, { tenantId, workspaceId }: UtilizationSourceScope, ids: string[]) {
+  type Cancellation = { id: string; reservationId: string; at: Date | null; quantity: unknown; verified: boolean };
+  const result = new Map<string, Cancellation>();
+  if (!ids.length) return result;
+  const rows = await tx.$queryRaw<Cancellation[]>(sql`
+    SELECT c.id,r.id AS "reservationId",c."appliedAt" AS at,post->'releasedQuantity' AS quantity,
+      (prior->'quantity'=to_jsonb(r.quantity) AND post->'quantity'=to_jsonb(r.quantity)
+        AND prior->'releasedQuantity'='0'::jsonb AND c."appliedAt">=r."createdAt") AS verified
+    FROM rental_reservations r JOIN rental_order_changes c ON c."tenantId"=r."tenantId" AND c."workspaceId"=r."workspaceId"
+      AND c."orderId"=r."orderId" AND c.type='partial_line_cancel' AND c.status='applied'
+      AND c.request->'lineIds' @> jsonb_build_array(r."orderLineId")
+    LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c."beforeSnapshot"->'reservations')='array'
+      THEN c."beforeSnapshot"->'reservations' END) prior ON prior->>'id'=r.id
+    LEFT JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c."afterSnapshot"->'reservations')='array'
+      THEN c."afterSnapshot"->'reservations' END) post ON post->>'id'=r.id
+    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r.id IN (${join(ids)}) LIMIT ${maxRows + 1}`);
+  for (const row of bounded(rows)) {
+    // 正式变更只允许一次。重复修订或重复预占键都不能择一采用。
+    if (result.has(row.reservationId)) row.verified = false;
+    result.set(row.reservationId, row);
+  }
+  return result;
+}
+
 export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope, pool: UtilizationPool, history: UtilizationHistory) {
   const { tenantId, workspaceId } = scope, { itemGroupId, locationId } = pool;
   const where = { tenantId, workspaceId, itemGroupId, locationId };
@@ -92,29 +117,40 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   const reservations = await tx.rentalReservation.findMany({ where: { ...where, createdAt: { lt: new Date(history.end) },
     endAt: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } }, select: {
     id: true, createdAt: true, startAt: true, endAt: true, expiresAt: true, quantity: true, releasedQuantity: true, status: true,
+    orderLine: { select: { cancelledQuantity: true, orderId: true } }, orderId: true,
     order: { select: { cancelledAt: true, actualRentalStartAt: true, ruleSnapshot: true } } },
     orderBy: { id: "asc" }, take: maxRows + 1 });
-  for (const row of bounded(reservations)) {
+  const cancellations = await stockCancellations(tx, scope,
+    bounded(reservations).filter(row => row.orderLine.cancelledQuantity > 0).map(row => row.id));
+  for (const row of reservations) {
     const pickup = byReservation.get(row.id), start = row.startAt.getTime(), created = row.createdAt.getTime();
     const end = Math.min(row.endAt.getTime(), row.order.cancelledAt?.getTime() ?? Infinity,
       row.status === "EXPIRED" || row.status === "SOFT" ? row.expiresAt?.getTime() ?? Infinity : Infinity);
     const until = Math.min(end, pickup?.start ?? history.end, history.end);
-    if (row.quantity <= 0 || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity || (pickup?.quantity ?? 0) > row.quantity) {
-      history.gap("source_conflict", Math.max(created, start), end, row.id);
+    const change = cancellations.get(row.id), cancelled = change?.quantity ?? 0;
+    if (row.orderLine.orderId !== row.orderId || row.quantity <= 0 || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity
+      || typeof cancelled !== "number" || !Number.isSafeInteger(cancelled) || cancelled < 0 || cancelled > row.releasedQuantity
+      || change && (!change.verified || !change.at || change.at.getTime() > Math.min(history.asOf, pickup?.start ?? Infinity))
+      || (pickup?.quantity ?? 0) + cancelled > row.quantity) {
+      history.gap("source_conflict", created, history.end, row.id);
       continue;
     }
-    if (row.status === "FULFILLED" && (pickup?.quantity ?? 0) < row.quantity - row.releasedQuantity
-      || row.status === "RELEASED" && !pickup && row.order.actualRentalStartAt) {
-      history.gap("pickup_missing", row.order.actualRentalStartAt?.getTime() ?? start, history.end, row.id);
-      continue;
-    }
-    if (row.releasedQuantity > (pickup?.quantity ?? 0) && !row.order.cancelledAt || row.status === "EXPIRED" && !row.expiresAt
+    if (row.orderLine.cancelledQuantity && !change || row.status === "EXPIRED" && !row.expiresAt
       || row.status === "CANCELLED" && !row.order.cancelledAt) {
-      history.gap("reservation_missing", created, until, row.id);
+      history.gap("reservation_missing", created, end, row.id);
       continue;
     }
-    readReservationTimeline(history, row.id, locationId, row.quantity, start, row.endAt.getTime(), created, until,
-      row.order.ruleSnapshot as unknown as RentalRuleConfig);
+    const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig;
+    if (cancelled && change?.at) readReservationTimeline(history, change.id, locationId, cancelled, start, row.endAt.getTime(),
+      created, Math.min(until, change.at.getTime()), rule);
+    const kept = row.quantity - cancelled;
+    if (!kept) continue;
+    if ((row.status === "FULFILLED" || row.status === "RELEASED") && pickup?.quantity !== kept) {
+      history.gap("pickup_missing", row.order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
+      continue;
+    }
+    if (!pickup && row.releasedQuantity > cancelled) history.gap("reservation_missing", created, until, row.id);
+    else readReservationTimeline(history, row.id, locationId, kept, start, row.endAt.getTime(), created, until, rule);
   }
   const returns = await tx.rentalStockDisposition.findMany({ where: { ...where, assetId: null, receivedAt: { lt: new Date(history.end) },
     bufferUntil: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } },

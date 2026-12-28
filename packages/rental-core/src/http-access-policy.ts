@@ -426,7 +426,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "原订单锁内复核全部资产和预览版本，同一事务保存权重、尾差与本人原键"),
   ...reviewed(RentalCoreController, [core.confirmedOriginalRentCash, core.orderAssetAccounting, core.rentCashReconciliationReceipt], "buffered-read",
     "复用同一快照的原财务、订单、资产授权和已确认权重；只读可核的实收、实退"),
-  ...reviewed(RentalCoreController, [core.assetPeriod, core.exportAssetPeriod, core.assetPeriodReceipt], "buffered-read",
+  ...reviewed(RentalCoreController, [core.assetPeriod, core.exportAssetPeriod, core.assetPeriodReceipt, core.assetReport, core.exportAssetReport], "buffered-read",
     "期间原件按资产、财务、订单和成本权限交集读取，导出复核版本，操作查询核本人及原对象"),
   ...reviewed(RentalCoreController, [core.commandAssetPeriod], "transactional-write",
     "原幂等事务内锁定经营空间，核原件修订与实付余额，追加事件及关期快照，保留本人原键收据"),

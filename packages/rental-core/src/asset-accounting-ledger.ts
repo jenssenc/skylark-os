@@ -102,8 +102,10 @@ export function periodTotals(entries: AssetPeriodEntry[], withDepreciation: bool
   }
   // 已核贡献只合计已列原件。缺失项仍为 null，完整性另随快照返回。
   totals.contribution = totals.rent === null && totals.expense === null ? null : sumMoney([totals.rent ?? 0,-(totals.expense ?? 0)]);
-  totals.afterDepreciation = !withDepreciation || totals.contribution === null ? null
-    : sumMoney([totals.contribution, -(totals.depreciation ?? 0), -(totals.impairment ?? 0)]);
+  // 闲置月也承担已计提的折旧和减值。按原件逐项计算，避免跨月相加时漏掉无租金的月份。
+  const recognized = entries.filter(row => ["rent", "expense", "depreciation", "impairment"].includes(row.metric));
+  totals.afterDepreciation = withDepreciation && recognized.length
+    ? sumMoney(recognized.map(row => row.metric === "rent" ? row.amount : -row.amount)) : null;
   // 处置实收只单列并参与回本。资本性实付是投入，两者均不进入经营净现金贡献。
   const cash = entries.filter(row => ["received","refunded","voided","expensePaid"].includes(row.metric));
   totals.netCash = cash.length ? sumMoney(cash.map(row => row.metric === "received" ? row.amount : -row.amount)) : null;

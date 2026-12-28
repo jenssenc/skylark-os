@@ -920,6 +920,8 @@ function requiredPermissions(method: string, path: string) {
   if (path === "/rental/v1/work-order-assignees") return ["rental-core:maintenance:view"];
   if (path === "/rental/v1/work-order-creation-receipt") return ["rental-core:maintenance:view"];
   if (path === "/rental/v1/asset-schedule") return ["rental-core:asset:view", "rental-core:asset:manage"];
+  if (path === "/rental/v1/asset-accounting-report") return method === "GET" ? [ASSET_ACCOUNTING_VIEW] : [UNMATCHED_ROUTE_PERMISSION];
+  if (path === "/rental/v1/asset-accounting-report/export") return method === "GET" ? [ASSET_ACCOUNTING_EXPORT] : [UNMATCHED_ROUTE_PERMISSION];
   if (path === "/rental/v1/asset-utilization") return method === "GET" ? [ASSET_ACCOUNTING_VIEW] : [UNMATCHED_ROUTE_PERMISSION];
   if (path === "/rental/v1/work-order-assets") return ["rental-core:maintenance:manage"];
   if (path === "/rental/v1/work-orders" || path.startsWith("/rental/v1/work-orders/")) {

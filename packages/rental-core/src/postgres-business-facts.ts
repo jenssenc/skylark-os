@@ -759,7 +759,7 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
           if (field === 'consumedAt' || field === 'consumedOrderId') continue;
           const saved = existing[field as keyof typeof existing];
           const same = field === 'categoryCode' ? matchesRentalCategoryCode(saved, quote.categoryCode)
-            : value instanceof Decimal ? saved instanceof Decimal && value.equals(saved)
+            : Decimal.isDecimal(value) ? Decimal.isDecimal(saved) && value.equals(saved)
             : isDeepStrictEqual(value === DbNull ? null : value, saved)
               || saved === null && legacyEmptyLists.includes(field) && Array.isArray(value) && value.length === 0;
           if (!same) throw new ConflictException(existing.originalOperationKey ? '原操作报价依据不可改写' : '已有报价的业务依据不可改写');

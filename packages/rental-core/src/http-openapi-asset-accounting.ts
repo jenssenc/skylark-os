@@ -2,6 +2,7 @@
 import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_ACTIONS, ASSET_PERIOD_METRICS, ASSET_PERIOD_WRITES,
   type AssetPeriodView, type AssetPeriodAmounts, type AssetPeriodEntry } from "./asset-accounting-period";
 import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
+import { ASSET_REPORT_BASES, type AssetReport, type AssetReportRow } from "./asset-accounting-report";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { objectOf, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 
@@ -28,7 +29,19 @@ const entry = obj({ source: en("order","receipt","work_order","depreciation","di
 const fields: (keyof AssetPeriodAmounts)[] = [...ASSET_PERIOD_METRICS,"contribution","afterDepreciation","netCash"];
 const snapshot = obj({ version,observedAt: at,amounts: obj(Object.fromEntries(fields.map(key => [key,opt(amount)]))),entries: arr(entry),gaps: arr(str(200)) });
 const receipt = { action,target,operationId };
+const reportFields = { kind,fromMonth: month,throughMonth: month,basis: en(...ASSET_REPORT_BASES),
+  locationId: id,itemGroupId: id,targetId: id,gap: str(100) };
+const required = ["kind","fromMonth","throughMonth","basis"];
+const reportParameters = Object.entries(reportFields).map(([name,schema]) => ({ name,in: "query" as const,schema,required: required.includes(name) }));
+const amounts = obj(Object.fromEntries(fields.map(key => [key,opt(amount)])));
+const breakdown = { currency: en(...RENTAL_CURRENCY_CODES),taxBasis: en("tax_included","unspecified","mixed"),amounts };
 export const ASSET_PERIOD_SCHEMAS: Record<string,SchemaObject> = {
+  AssetReport: obj({ filter: objectOf(reportFields,required,false),startAt: at,endAt: at,observedAt: at,timeZone,previewToken,canExport: flag,
+    page: revision,pageSize: version,total: version,gaps: arr(obj({ code: str(200),count: revision })),
+    groups: arr(obj({ ...breakdown,targets: revision,periods: revision,incomplete: version })),
+    rows: arr(obj({ ...breakdown,target,label: str(300),locationId: id,itemGroupId: id,month,version: opt(version),gaps: arr(str(200)),
+      pending: version,observedAt: at } satisfies Record<keyof AssetReportRow,SchemaObject>))
+  } satisfies Record<keyof AssetReport,SchemaObject>),
   AssetPeriodCommand: { oneOf: [obj({ ...shared,action: en("policy"),...policy,evidence }),obj({ ...shared,action: en("close"),acknowledgePartial: flag }),
     obj({ ...shared,action: en("adjust"),adjustmentMonth: month }),obj({ ...shared,action: en("depreciation"),...dep }),
     obj({ ...shared,action: en("spend"),...proof }),obj({ ...shared,action: en("refund","reverse"),...proof,originalId: uuid })] },
@@ -52,6 +65,13 @@ const route = { name: "kind",in: "path" as const,required: true,schema: kind };
 const query = (name: string,schema: SchemaObject) => ({ name,in: "query" as const,required: true,schema });
 const read = { tag: "RentalCore",method: "get" as const,permissions: [ASSET_ACCOUNTING_VIEW],responseSchema: "AssetPeriodView" };
 export const ASSET_PERIOD_OPERATIONS: ContractOperation[] = [
+  { ...read,path: "/api/rental/v1/asset-accounting-report",operationId: "assetReport",responseSchema: "AssetReport",
+    summary: "按经营对象、月份、归属地点、型号和待核原因汇总，明细独立分页",
+    parameters: [...reportParameters,{ ...query("page",{ ...revision,maximum: 100000 }),required: false },
+      { ...query("pageSize",{ ...revision,maximum: 100 }),required: false }] },
+  { ...read,path: "/api/rental/v1/asset-accounting-report/export",operationId: "exportAssetReport",responseSchema: "AssetReport",
+    summary: "重核当前权限并导出同版经营汇总与全部筛选明细",permissions: [ASSET_ACCOUNTING_EXPORT],
+    parameters: [...reportParameters,query("previewToken",previewToken)] },
   { ...read,path,operationId: "assetPeriod",summary: "按原经营对象核对服务月、登记月、已结版和待核差额",parameters: [route,query("month",month)] },
   { ...read,path: path+"/export",operationId: "exportAssetPeriod",summary: "按同一范围和原预览版本导出已授权明细",permissions: [ASSET_ACCOUNTING_EXPORT],
     parameters: [route,query("month",month),query("previewToken",previewToken)] },

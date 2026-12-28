@@ -8,6 +8,7 @@ import type { RentalHttpApplications } from "./http-applications";
 import type { RentalQuoteSnapshotV1 } from "./contracts";
 import { demandSchema, parseWait, waitLocations } from "./waitlist-validation";
 import { compatibleWaitlistPlan } from "./waitlist-matching-compatibility";
+import { bufferedRentalPeriod } from "./occupancy";
 import type { WaitlistCandidate, WaitlistDemand, WaitlistLine, WaitlistMatch, WaitlistShortage } from "./waitlist";
 
 export interface WaitlistMatchInput {
@@ -157,7 +158,7 @@ export function waitlistPlans(demand: WaitlistDemand, observed: number) {
     variants.push({ selected, priced, substitutes });
   }
   const original = variants[0]?.substitutes.length === 0 ? variants.shift() : undefined;
-  const originalLimit = variants.length && windows.length * (variants.length + 1) > maxPlans ? firstRound : maxPlans;
+  const originalLimit = Math.max(firstRound, maxPlans - windows.length * variants.length);
   const originalWindows = original ? windows.slice(0, originalLimit) : [];
   if (original && originalWindows.length < windows.length) incomplete = true;
   // 备选优先核对原时点，再轮到其他日期和地点。返回顺序仍是原样、改期、换店、替代。
@@ -203,9 +204,16 @@ function shortageLines(plan: WaitlistPlan, deficits: WaitlistDeficit[]): Waitlis
 export function waitlistQuoteTerms(quote: RentalQuoteSnapshotV1) {
   const { currency, payableAmount, depositAmount, receivableAmount, preAuthAmount, taxRate, taxAmount, ruleVersion,
     priceVersionId, categoryVersionId, capabilitySnapshot, capabilityRequirementsSnapshot, inventoryBasis,
-    serviceSnapshots, request, deliveryAddressSnapshot } = quote;
+    serviceSnapshots, request, deliveryAddressSnapshot, membershipSnapshot, pricingContext } = quote;
+  const qualification = quote.ruleSnapshot.qualification;
+  const qualifications = qualification.required ? membershipSnapshot?.qualifications
+    .filter(row => qualification.documentTypes.includes(row.qualificationType))
+    .map(({ id, qualificationType, status, expiresAt, updatedAt }) => ({ id, qualificationType, status, expiresAt, updatedAt }))
+    .sort((a, b) => a.id < b.id ? -1 : a.id === b.id ? 0 : 1) : undefined;
   return requestFingerprint({ currency, payableAmount, depositAmount, receivableAmount, preAuthAmount, taxRate, taxAmount,
     ruleVersion, priceVersionId, categoryVersionId, capabilitySnapshot, capabilityRequirementsSnapshot, inventoryBasis,
+    qualifications, membershipPlan: membershipSnapshot?.personalPlan?.planVersionId,
+    policy: pricingContext?.marketing?.policyRevision, offer: pricingContext?.marketing?.selected,
     decisions: quote.capabilityDecisions?.map(({ id, at, ...terms }) => terms),
     rule: quote.ruleSnapshot, calendar: quote.calendarVersion, pricing: quote.pricingPlanVersion, amounts: quote.rentalLineAmounts,
     rental: quote.rentalAmount, fulfillment: quote.fulfillmentAmount, discounts: quote.appliedDiscountPlanIds,
@@ -308,8 +316,10 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           reasons.add("部分方案的规格、附件适配或品类能力依据不足");
           continue;
         }
-        const { inventory, deficits, services } = await core.readWaitlistSupply(tenantId, quote, verify);
-        if (inventory.locationId !== fulfillmentLocationId || inventory.lines.length !== plan.request.lines.length
+        const { inventory, deficits, services, pendingReturn } = await core.readWaitlistSupply(tenantId, quote, verify);
+        const period = bufferedRentalPeriod(plan.request.startAt, plan.request.endAt, quote.ruleSnapshot);
+        if (inventory.locationId !== fulfillmentLocationId || inventory.startAt !== period.startAt || inventory.endAt !== period.endAt
+          || inventory.lines.length !== plan.request.lines.length
           || inventory.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
             || row.requestedQuantity !== plan.request.lines[index].quantity || typeof row.available !== "boolean"
             || !Number.isSafeInteger(row.availableQuantity) || row.availableQuantity < 0
@@ -323,6 +333,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           reasons.add("所需服务或运力当前无法承接整单");
         }
         if (!inventory.available) {
+          if (pendingReturn) reasons.add("部分方案仍需等待实物归还，暂不能确认有货");
           if (!deficits.length) { unsupported = true; reasons.add("无法证明所选套装完整可用"); }
           // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
           if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));

@@ -30,9 +30,14 @@ export function viewIntent(row: WaitRow, staff = false): WaitlistIntent {
     expiresAt: row.expiresAt.toISOString(), reserved: false, lastObservation: row.observation ?? undefined,
     ...(staff ? { customerId: row.customerId } : { orderId: row.orderId ?? undefined }) };
 }
+// 原操作已绑定但意向尚未转化时，保留原修订给建单核对；不以超时、未见关联或换键放行。
+export const waitOrderBound = sql`EXISTS (SELECT 1 FROM rental_waitlist_selections linked
+  WHERE linked."tenantId"=i."tenantId" AND linked."workspaceId"=i."workspaceId" AND linked."intentId"=i.id
+    AND (linked."orderKey" IS NOT NULL OR linked."orderId" IS NOT NULL))`;
 export async function waitRow(tx: WaitTx, scope: WaitScope, id: string, write = false) {
-  const [row] = await tx.$queryRaw<WaitRow[]>(sql`SELECT * FROM rental_waitlist_intents WHERE "tenantId"=${scope.tenantId}
-    AND "workspaceId"=${scope.workspaceId} AND id=${id} ${write ? sql`FOR UPDATE` : sql``}`);
+  const [row] = await tx.$queryRaw<(WaitRow & { orderBound: boolean })[]>(sql`SELECT i.*,${waitOrderBound} AS "orderBound"
+    FROM rental_waitlist_intents i WHERE i."tenantId"=${scope.tenantId} AND i."workspaceId"=${scope.workspaceId}
+      AND i.id=${id} ${write ? sql`FOR UPDATE OF i` : sql``}`);
   if (!row) throw new NotFoundException("候补不存在");
   return row;
 }
@@ -118,6 +123,7 @@ export class WaitStore {
       if (prev && "intentId" in input) {
         if (prev.customerId !== customerId) throw new NotFoundException("候补不存在");
         await this.access.delegate(tx, actor, customerId, waitLocations(prev.fields.demand), grant);
+        if (prev.orderBound && !prev.orderId) throw new ConflictException("原建单关联待核对，请先查看原操作结果");
         if (prev.revision !== input.expectedRevision || !["active", "paused"].includes(effectiveStatus(prev))
           || action === "resume" && prev.status !== "paused" || action === "pause" && prev.status !== "active")
           throw new ConflictException("原候补状态或修订已变化");
@@ -142,8 +148,10 @@ export class WaitStore {
       if (expiresAt <= now) throw new BadRequestException("已超过最晚可办理时间");
       const evidence = { customerId, locations, ...(grant ? { delegationId: grant.delegationId } : {}) };
       if (changed) {
-        const [duplicate] = await tx.$queryRaw<WaitRow[]>(sql`SELECT * FROM rental_waitlist_intents
-          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND "activeKey"=${demandKey} FOR UPDATE`);
+        const [duplicate] = await tx.$queryRaw<(WaitRow & { orderBound: boolean })[]>(sql`SELECT i.*,${waitOrderBound} AS "orderBound"
+          FROM rental_waitlist_intents i WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
+          AND i."customerId"=${customerId} AND i."activeKey"=${demandKey} FOR UPDATE OF i`);
+        if (duplicate?.orderBound) throw new ConflictException("相同需求的原建单关联待核对");
         if (duplicate && effectiveStatus(duplicate, now) !== "expired") {
           if (prev) throw new ConflictException("已有相同有效候补，请核对原清单");
           return { ...evidence, receipt: { state: "committed", operationId, action, intentId: duplicate.id,

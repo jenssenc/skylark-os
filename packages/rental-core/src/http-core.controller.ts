@@ -733,6 +733,14 @@ export class RentalCoreController {
   @Get("stock-receiving-sources") stockReceivingSources(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.stockReceivingSources(req.user.tenantId, query);
   }
+  @Get("asset-accounting-report")
+  assetReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string,unknown>) {
+    return this.service.assetReport(req.user.tenantId,query,false);
+  }
+  @Get("asset-accounting-report/export")
+  exportAssetReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string,unknown>) {
+    return this.service.assetReport(req.user.tenantId,query,true);
+  }
   @Get("asset-accounting/:kind/:id")
   assetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
     @Query("month") month: string) {

@@ -26,7 +26,7 @@ export function verifyWaitConsumption(tx: object, key: string | null, quoteId: s
 }
 interface QuoteProof { request: unknown; originalInputHash: string; originalOperationKey: string }
 // 报价和建单共用同一来源链。当次找货也必须回到本人原观察，不能认领员工预览。
-const source = sql`FROM rental_waitlist_selections s
+const waitSelectionSource = sql`FROM rental_waitlist_selections s
   JOIN rental_waitlist_observations v ON v.id=s."observationId" AND v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
     AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
     AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'
@@ -36,6 +36,14 @@ const source = sql`FROM rental_waitlist_selections s
     AND q."sourceSnapshot"->>'audience'='client' AND q."sourceSnapshot"->'actor'->>'kind'='customer'
     AND q."sourceSnapshot"->'actor'->>'id'=s."customerId" AND q."sourceSnapshot"->>'workspaceId'=s."workspaceId"
     AND q."sourceSnapshot"->>'tenantId'=s."tenantId"`;
+// 统计保留未建单的报价，只有可核对的原消费、订单和原操作三者相符才可计入成交。
+export const waitOrderSource = sql`${waitSelectionSource}
+  LEFT JOIN rental_orders o ON o.id=q."consumedOrderId" AND o."quoteId"=s."quoteId" AND o."tenantId"=s."tenantId"
+    AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId" AND q."consumedAt" IS NOT NULL
+    AND (s."orderId" IS NULL OR s."orderId"=o.id)
+  LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId" AND r."orderId"=o.id
+    AND r.action='rental.order.create' AND r."idempotencyKey"=s."orderKey" AND r.status='succeeded'
+    AND r."requestHash"=s."orderRequest"->>'fingerprint' AND r.response->>'orderId'=o.id`;
 function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
   const reference = "waitlist:" + personalKey(scope, customerId, operationId);
   return proof.originalOperationKey === hash({ version: "client-quote-original-1", tenantId: scope.tenantId,
@@ -44,7 +52,7 @@ function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, 
 // 只比原持久化交易字段。后续过期、消费、取消均不重定价，也不让本人丢失历史报价收据。
 export async function waitQuoteProof(tx: WaitTx, actor: WaitActor, receipt: WaitlistReceipt, quote: WaitlistQuote) {
   const [row] = await tx.$queryRaw<QuoteProof[]>(sql`SELECT q.request,q."originalInputHash",q."originalOperationKey"
-    ${source}
+    ${waitSelectionSource}
     WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
       AND s."intentId" IS NOT DISTINCT FROM ${receipt.intentId ?? null}::text AND s.revision IS NOT DISTINCT FROM ${receipt.revision ?? null}::int
       AND s."quoteOperationId"=${receipt.operationId} AND q.id=${quote.quoteId}
@@ -63,14 +71,9 @@ export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: s
   // 订单显式保存原建单时刻；幂等收据的 createdAt 则可能取决于写入会话时区，只用来核键、状态和原结果。
   const [proof] = await tx.$queryRaw<OrderProof[]>(sql`SELECT s."quoteId",s."quoteOperationId",s."intentId",s.revision,
     r."orderId",o."createdAt",q.request,q."originalInputHash",q."originalOperationKey"
-    ${source}
-    JOIN rental_orders o ON o.id=q."consumedOrderId" AND o."quoteId"=s."quoteId" AND o."tenantId"=s."tenantId"
-      AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId"
-    JOIN rental_order_idempotency_records r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId" AND r."orderId"=o.id
-      AND r.action='rental.order.create' AND r."idempotencyKey"=s."orderKey" AND r.status='succeeded'
+    ${waitOrderSource}
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."customerId"=${customerId} AND s."orderOperationId"=${operationId}
-      AND s."orderKey"=${key} AND r."requestHash"=s."orderRequest"->>'fingerprint' AND r.response->>'orderId'=o.id
-      AND (s."orderId" IS NULL OR s."orderId"=o.id) AND q."consumedAt" IS NOT NULL`);
+      AND s."orderKey"=${key} AND r."orderId" IS NOT NULL`);
   if (!proof) return;
   const { quoteId, quoteOperationId, intentId, revision, orderId, createdAt } = proof;
   const expected = { action: "order", input: { operationId, quoteId, quoteOperationId, confirmed: true } };

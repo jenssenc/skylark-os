@@ -8,6 +8,8 @@ import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT, ASSET_DEPRECIATION_VIEW
   assetPeriodCommand, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand, type AssetPeriodTarget,
   type AssetPeriodReceipt } from "./asset-accounting-period";
 import { accountingSources, type AccountingSources, type AccountingScope } from "./postgres-asset-accounting-sources";
+import { parseReport, reportResult, reportRow, reportTargets } from "./postgres-asset-report";
+import type { AssetReportRow } from "./asset-accounting-report";
 import { recordPeriod, statement, type PeriodAccess, type PeriodEvent } from "./asset-accounting-statement";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
@@ -62,8 +64,7 @@ async function history(tx: RentalCoreFactTransaction, scope: AccountingScope): P
 export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransaction> {
   constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
     private readonly dependencies: AccountingSources<Tx>) {}
-  private async context(tx: Tx, tenantId: string, target: AssetPeriodTarget, action?: AssetPeriodAction) {
-    if (!assetPeriodTarget.safeParse(target).success) throw new BadRequestException("经营对象无效");
+  private async context(tx: Tx, tenantId: string, target: Pick<AssetPeriodTarget,"kind">, action?: AssetPeriodAction) {
     const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
     const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
     const dataScope = this.contacts.getRequestDataScope(), { actor, access } = periodAuthority(identity,tenantId,workspaceId,target,action);
@@ -77,6 +78,7 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     return { workspaceId, actor, access, locations, dataScope, current };
   }
   private async preview(tx: Tx, tenantId: string, target: AssetPeriodTarget, month: string, action?: AssetPeriodAction, exporting = false) {
+    if (!assetPeriodTarget.safeParse(target).success) throw new BadRequestException("经营对象无效");
     if (!periodMonth.safeParse(month).success) throw new BadRequestException("经营月份格式为 YYYY-MM");
     if (action) await lockRentalBusinessTenant(tx,tenantId);
     const { workspaceId,actor,access,locations,dataScope,current } = await this.context(tx,tenantId,target,action);
@@ -85,18 +87,50 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       const locked = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM business_workspaces WHERE "tenantId"=${tenantId} AND id=${workspaceId} FOR UPDATE`);
       if (locked.length !== 1) throw forbidden();
     }
-    const settings = await tx.$queryRaw<{ zone: string }[]>(sql`SELECT settings #>> '{calendar,timeZone}' AS zone
-      FROM rental_tenant_business_settings WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} ${action ? sql`FOR SHARE` : sql``}`);
-    const zone = settings[0]?.zone;
-    if (settings.length !== 1 || !zone || !isValidTimeZone(zone)) throw new ConflictException("经营核算需要明确有效的营业时区");
+    const zone = await this.timeZone(tx,tenantId,workspaceId,!!action);
     const scope: AccountingScope = { tenantId, workspaceId, actor, locations, own: dataScope === "own", target, zone };
-    const events = await history(tx,scope);
-    const facts = await accountingSources(tx,scope,this.dependencies,!!action);
-    if (events.some(row => row.currency !== facts.currency || row.zone !== zone))
-      throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
+    const { events, facts } = await this.inputs(tx,scope,!!action);
     const view = statement(scope, facts, events, month, new Date().toISOString(), access);
     await current();
     return { scope, current, facts, events, view };
+  }
+  private async timeZone(tx: Tx, tenantId: string, workspaceId: string, lock: boolean) {
+    const settings = await tx.$queryRaw<{ zone: string }[]>(sql`SELECT settings #>> '{calendar,timeZone}' AS zone
+      FROM rental_tenant_business_settings WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} ${lock ? sql`FOR SHARE` : sql``}`);
+    const zone = settings[0]?.zone;
+    if (settings.length !== 1 || !zone || !isValidTimeZone(zone)) throw new ConflictException("经营核算需要明确有效的营业时区");
+    return zone;
+  }
+  private async inputs(tx: Tx, scope: AccountingScope, lock: boolean) {
+    const events = await history(tx,scope);
+    const facts = await accountingSources(tx,scope,this.dependencies,lock);
+    if (events.some(row => row.currency !== facts.currency || row.zone !== scope.zone))
+      throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
+    return { events, facts };
+  }
+  report(tenantId: string, value: unknown, exporting: boolean) {
+    const input = parseReport(value,exporting);
+    return this.store.$transaction(async tx => {
+      const { workspaceId,actor,access,locations,dataScope,current } = await this.context(tx,tenantId,input.filter);
+      if (exporting && !access.exportable) throw forbidden();
+      const zone = await this.timeZone(tx,tenantId,workspaceId,false), observedAt = new Date().toISOString();
+      const scope = { tenantId,workspaceId,actor,locations,own: dataScope === "own",zone };
+      const targets = await reportTargets(tx,scope,input.filter);
+      if (targets.length * input.months.length > 1200) throw new ConflictException("一次最多核对一千二百个对象月，请缩小范围");
+      const rows: AssetReportRow[] = [], versions: string[] = [];
+      for (const target of targets) {
+        const subject = { ...scope,target };
+        // 同一对象只读取一次原交易，各月共享同一版来源。授权或原件不完整时不能继续拼总额。
+        const { events,facts } = await this.inputs(tx,subject,false);
+        for (const month of input.months) {
+          const view = statement(subject,facts,events,month,observedAt,access);
+          rows.push(reportRow(view,input.filter.basis));
+          versions.push(view.previewToken);
+        }
+      }
+      await current();
+      return reportResult(scope,input,rows,versions,access.exportable,observedAt);
+    }, { isolationLevel: "RepeatableRead" });
   }
   read(tenantId: string, target: AssetPeriodTarget, month: string, exporting: boolean, token?: string) {
     return this.store.$transaction(async tx => {
@@ -108,6 +142,7 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
   verifyReceipt(tenantId: string, receipt: Exclude<AssetPeriodReceipt,{ status: "unknown" }>) {
     return this.store.$transaction(async tx => {
       const { target,action,operationId } = receipt;
+      if (!assetPeriodTarget.safeParse(target).success) throw new BadRequestException("经营对象无效");
       const { workspaceId,actor,current } = await this.context(tx,tenantId,target,action);
       if (target.kind === "asset") await this.dependencies.profiles.accountingSource(tx,tenantId,target.id,false);
       else await this.dependencies.lots.exitSource(tx,tenantId,target.id,false);

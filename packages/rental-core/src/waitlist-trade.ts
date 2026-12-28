@@ -62,6 +62,7 @@ export class WaitTrade {
     if ("intentId" in source) {
       const row = await waitRow(tx, actor, source.intentId, lock);
       if (row.customerId !== customerId) throw new NotFoundException("候补不存在");
+      if (row.orderBound && !row.orderId) throw new ConflictException("原建单关联待核对，请查看原操作结果");
       requireActive(row, source.expectedRevision); input = matchInput(row);
     } else input = { tenantId, workspaceId, customerId, demand: source.demand };
     await this.store.access.demand(tx, actor, customerId, input.demand, grant);
@@ -155,10 +156,15 @@ export class WaitTrade {
         if (binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.idempotencyKey !== key
           || binding.request.quoteId !== quoteId || binding.request.customerType !== "personal" || binding.request.customerId !== customerId) throw conflict();
         const check = await this.store.access.enter(tx, actor);
-        const [selection] = await tx.$queryRaw<Selection[]>(sql`UPDATE rental_waitlist_selections SET "orderKey"=${key},
+        // 已持原客户锁。同一持续意向或同一当次观察只可成交一次；未补齐的原建单也占用这次选择。
+        const [selection] = await tx.$queryRaw<Selection[]>(sql`UPDATE rental_waitlist_selections s SET "orderKey"=${key},
           "orderOperationId"=${operationId},"orderRequest"=CAST(${JSON.stringify({ fingerprint: binding.requestFingerprint })} AS JSONB)
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND "quoteId"=${quoteId}
-          AND "quoteOperationId"=${quoteOperationId} AND "orderKey" IS NULL AND "orderId" IS NULL RETURNING *`);
+          AND "quoteOperationId"=${quoteOperationId} AND "orderKey" IS NULL AND "orderId" IS NULL
+          AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections linked WHERE linked."tenantId"=s."tenantId"
+            AND linked."workspaceId"=s."workspaceId" AND linked."customerId"=s."customerId"
+            AND (linked."intentId"=s."intentId" OR linked."observationId"=s."observationId")
+            AND (linked."orderKey" IS NOT NULL OR linked."orderId" IS NOT NULL)) RETURNING s.*`);
         if (!selection) throw conflict();
         bindWaitConsumption(tx, key, quoteId);
         const row = selection.intentId ? await waitRow(tx, actor, selection.intentId, true) : undefined;

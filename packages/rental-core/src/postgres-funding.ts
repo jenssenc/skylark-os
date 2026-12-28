@@ -240,8 +240,8 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       || (!identity.isPlatformAdmin && !identity.permissions?.some(permission => ['*', 'rental-os:finance:view', 'rental-os:finance:reconcile'].includes(permission))))
       throw new ForbiddenException('资金解释缺少当前财务读取身份');
     const amount = (value: unknown) => {
-      // Prisma Decimal/number only: NULL, undefined and strings are not zero.
-      if (typeof value !== 'number' && !(value instanceof Decimal)) throw new ConflictException('原资金金额缺失');
+      // 组合宿主生成的 Prisma 和 Core 可能各自加载 Decimal，按官方跨实例判定。空值、字符串仍拒绝。
+      if (typeof value !== 'number' && !Decimal.isDecimal(value)) throw new ConflictException('原资金金额缺失');
       const n = Number(value);
       if (!Number.isFinite(n) || n < 0 || n > 9999999999.99 || roundMoney(n) !== n) throw new ConflictException('原资金金额不可核实');
       return n;
