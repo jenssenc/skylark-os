@@ -109,7 +109,7 @@ function selectedCompilerOptions(ts, project, options, selection, readFile = ts.
   return selectClient(ts, project, options, selection, readFile).selected;
 }
 
-function selectClient(ts, project, options, selection, readFile, parsed) {
+function selectClient(ts, project, options, selection, readFile, buildProgram) {
   if (![...modes, 'platform-capabilities'].includes(selection?.mode) || !selection.client || !path.isAbsolute(selection.client)) throw Error('所选 Client 必须有明确模式与绝对声明路径');
   const client = slash(selection.client);
   const defaultClient = /(?:^|\/)node_modules(?:\/|$)|(?:^|\/)\.prisma(?:\/|$)/u.test(client);
@@ -129,8 +129,8 @@ function selectClient(ts, project, options, selection, readFile, parsed) {
   const pathsBase = options.baseUrl || options.pathsBasePath || projectRoot;
   const conflict = configured && (configured.length !== 1 || !samePath(path.resolve(pathsBase, configured[0]), client));
   const compilerOptions = { ...options, noEmitOnError: true, paths: { ...options.paths, '@prisma/client': [client] } };
-  // 仅正式单项目编译传入 parsed；静态选型和自定义宿主保持原来的即时预检。
-  const program = parsed && !conflict ? createProgram(ts, parsed, compilerOptions, ts.createCompilerHost(compilerOptions)) : undefined;
+  // 静态选型和打包器仍即时独立预检；配置冲突时不构造 Program，保留原报错顺序。
+  const program = buildProgram && !conflict ? buildProgram(compilerOptions) : undefined;
   const tree = clientDeclaration(ts, client, text, program?.getSourceFile(client));
   if (tree.parseDiagnostics.length) throw Error('所选 Client 声明语法无效');
   const prisma = tree.statements.find(node => ts.isModuleDeclaration(node) && node.name.text === 'Prisma');
@@ -197,6 +197,15 @@ function checkAndEmit(ts, parsed, options, program) {
   return { program, diagnostics, emitted, failed: diagnostics.length > 0 || Boolean(emitted?.emitSkipped) };
 }
 
+/** 正式 CLI 与协作宿主共用一次 Program。宿主负责根文件和读取边界，
+ * 选型后的配置同时用于 host 与 Program，声明校验通过后才诊断和发射。 */
+function compileSelectedProject(ts, parsed, input, createHost = options => ts.createCompilerHost(options)) {
+  const base = input.noEmit ? { ...parsed.options, noEmit: true, incremental: false, tsBuildInfoFile: undefined } : parsed.options;
+  const { selected, program } = selectClient(ts, input.project, base, input, ts.sys.readFile, options =>
+    createProgram(ts, parsed, options, createHost(options)));
+  return { selected, ...checkAndEmit(ts, parsed, selected.options, program) };
+}
+
 function compileProject(input) {
   // Resolve the installed compiler from this project's dependencies. No alternate
   // workspace, generated default Client, runtime import hook or source alias.
@@ -205,10 +214,8 @@ function compileProject(input) {
   const parsed = ts.getParsedCommandLineOfConfigFile(input.project, {}, { ...ts.sys,
     onUnRecoverableConfigFileDiagnostic: diagnostic => { throw Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); } });
   if (!parsed) throw Error('无法读取原项目 tsconfig');
-  const base = input.noEmit ? { ...parsed.options, noEmit: true, incremental: false, tsBuildInfoFile: undefined } : parsed.options;
-  const { selected, program } = selectClient(ts, input.project, base, input, ts.sys.readFile, parsed);
+  const { selected, diagnostics, failed } = compileSelectedProject(ts, parsed, input);
   const { options } = selected;
-  const { diagnostics, failed } = checkAndEmit(ts, parsed, options, program);
   if (diagnostics.length) console.error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
     getCanonicalFileName: name => name, getCurrentDirectory: ts.sys.getCurrentDirectory, getNewLine: () => ts.sys.newLine,
   }));
@@ -224,4 +231,4 @@ if (require.main === module) {
     else process.exitCode = compileProject(input);
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { parseArguments, selectedCompilerOptions, compileTypeScriptProgram, compileProject, prismaSchemaTokens, samePrismaSchema };
+module.exports = { parseArguments, selectedCompilerOptions, compileTypeScriptProgram, compileSelectedProject, compileProject, prismaSchemaTokens, samePrismaSchema };

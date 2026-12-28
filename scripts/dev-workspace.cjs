@@ -250,7 +250,7 @@ function sourceSnapshotSha256() {
 /** 同仓入口只编译已选择的静态适配叶。仍用原 Client 校验和 tsc 诊断/emit，
  * 未选模块也从编译读取中排除，意外的静态导入必须报错，不能从残留依赖补齐。 */
 function compileCollaboration(args) {
-  const { parseArguments, selectedCompilerOptions, compileTypeScriptProgram } = require('./build-selected-prisma.cjs');
+  const { parseArguments, compileSelectedProject } = require('./build-selected-prisma.cjs');
   const input = parseArguments(args), { project, mode } = input;
   const config = mode === 'rental' ? 'tsconfig.rental-collaboration.json'
     : mode === 'rental-ai' ? 'tsconfig.rental-collaboration-ai.json' : undefined;
@@ -279,14 +279,14 @@ function compileCollaboration(args) {
   const parsed = ts.getParsedCommandLineOfConfigFile(project, {}, { ...ts.sys,
     onUnRecoverableConfigFileDiagnostic: diagnostic => { throw Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); } });
   if (!parsed) throw Error('无法读取协作宿主原 tsconfig');
-  const selected = selectedCompilerOptions(ts, project, parsed.options, input);
-  const options = input.noEmit ? { ...selected.options, noEmit: true, incremental: false, tsBuildInfoFile: undefined } : selected.options;
-  const original = ts.createCompilerHost(options);
-  const host = { ...original, fileExists: file => !omitted.has(key(file)) && original.fileExists(file),
-    readFile: file => omitted.has(key(file)) ? undefined : original.readFile(file),
-    getSourceFile: (file, ...args) => omitted.has(key(file)) ? undefined : original.getSourceFile(file, ...args) };
   const fileNames = parsed.fileNames.filter(file => !omitted.has(key(file)));
-  const { program, diagnostics, failed } = compileTypeScriptProgram(ts, { ...parsed, fileNames }, options, host);
+  const { selected, program, diagnostics, failed } = compileSelectedProject(ts, { ...parsed, fileNames }, input, options => {
+    const original = ts.createCompilerHost(options);
+    return { ...original, fileExists: file => !omitted.has(key(file)) && original.fileExists(file),
+      readFile: file => omitted.has(key(file)) ? undefined : original.readFile(file),
+      getSourceFile: (file, ...args) => omitted.has(key(file)) ? undefined : original.getSourceFile(file, ...args) };
+  });
+  const { options } = selected;
   if (diagnostics.length) console.error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
     getCanonicalFileName: name => name, getCurrentDirectory: ts.sys.getCurrentDirectory, getNewLine: () => ts.sys.newLine,
   }));
