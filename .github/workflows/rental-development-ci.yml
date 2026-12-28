@@ -224,6 +224,9 @@ jobs:
           assert.ok(assets.has('dist/delegation/event-wakeup-bridge.js'));
           console.log('公共 AI 源码及独立组包核验通过', project.size, assets.size);
           NODE
+          # dev:prepare 已将选装声明对应的 schema 与本次同仓组合核对。知识用例沿这份 Client，只做内存类型检查。
+          AI_NATIVE_TEST_PRISMA_TYPES=apps/rental-api/generated/client-ai/index.d.ts \
+          AI_NATIVE_TEST_SCHEMA=apps/rental-api/generated/client-ai/schema.prisma \
           node --require ./tests/fixtures/ai-native/prisma-offline-preload.cjs --test --test-concurrency=2 \
             tests/ai-native-ain07-approval-consumption.test.cjs \
             tests/ai-native-tenant-config-authority.test.cjs \
@@ -237,6 +240,11 @@ jobs:
             tests/ai-native-events-contracts.test.cjs \
             tests/ai-native-automation-policy-request-bound.test.cjs \
             tests/ai-native-automation-request-bound.test.cjs \
+            tests/ai-native-knowledge-access.test.cjs \
+            tests/ai-native-knowledge-cache.test.cjs \
+            tests/ai-native-knowledge-flow.test.cjs \
+            tests/ai-native-knowledge-lifecycle.test.cjs \
+            tests/ai-native-knowledge-selection.test.cjs \
             tests/ai-native-knowledge-lane-b-context-package.test.cjs \
             tests/ai-native-knowledge-lane-b-file-runtime.test.cjs \
             tests/ai-native-knowledge-lane-b-formal-authorization.test.cjs \

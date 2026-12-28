@@ -22,6 +22,19 @@ function currentFeature(file) {
     throw new Error('Expected the current workspace export: ' + file);
   return source;
 }
+// 只接本树两个同名展示出口；公共实现是纯函数，不为它提供任何运行时依赖。
+function displayDependency(file, request) {
+  if (file !== 'formatters.ts' && file !== 'safe-display.ts') return;
+  if (request !== '@rental-os/ai-native-admin/' + file.slice(0, -3)) return;
+  const source = require.resolve(request);
+  if (source !== path.join(root, 'packages/ai-native-admin/src/ai-native', file))
+    throw new Error('Expected the current workspace display export: ' + file);
+  const exports = {};
+  const code = ts.transpileModule(fs.readFileSync(source, 'utf8'), { fileName: file,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  new Function('exports', 'require', code)(exports, name => { throw new Error('Unexpected display dependency: ' + name); });
+  return exports;
+}
 const loaded = new Map();
 function loadFeature(file) {
   if (loaded.has(file)) return loaded.get(file);
@@ -32,6 +45,8 @@ function loadFeature(file) {
   } }).outputText;
   const exports = {};
   new Function('exports', 'require', code)(exports, request => {
+    const display = displayDependency(file, request);
+    if (display) return display;
     if (request === 'react' || request === 'react/jsx-runtime') return require(request);
     if (request === '@rental-os/platform-admin/ui' || request === '@rental-os/platform-admin/locale')
       return require('./b05-ui-stub.cjs');
@@ -52,4 +67,4 @@ function loadFeature(file) {
   loaded.set(file, exports);
   return exports;
 }
-module.exports = { currentFeature, readArchivedFeature, loadFeature };
+module.exports = { currentFeature, readArchivedFeature, loadFeature, displayDependency };

@@ -16,6 +16,11 @@ function load(file, transform = source => source) {
   const exports = {};
   let definition;
   vm.runInNewContext(js, {exports, Component(value){definition=value;}, require(module){
+    if (file === 'packages/rental-legacy-ai-admin/src/ai-native/formatters.ts' && module === '@rental-os/ai-native-admin/formatters') {
+      const target = 'packages/ai-native-admin/src/ai-native/formatters.ts';
+      if (require.resolve(module) !== path.join(root, target)) throw new Error('Expected the current workspace formatter export');
+      return load(target);
+    }
     if (!module.startsWith('.')) throw new Error('unexpected runtime dependency');
     const extension = file.endsWith('.js') ? '.js' : '.ts';
     const relative=path.posix.join(path.posix.dirname(file),module+extension);

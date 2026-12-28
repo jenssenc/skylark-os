@@ -14,6 +14,9 @@ export { KnowledgeTextParser } from './runtime/knowledge/knowledge-text-parser';
 export { KnowledgeCache } from './runtime/knowledge/knowledge-cache';
 export { KnowledgeDocumentService } from './runtime/knowledge/knowledge-document.service';
 export { KnowledgePublicationService } from './runtime/knowledge/knowledge-publication.service';
+export { KnowledgeSourceService } from './runtime/knowledge/knowledge-source.service';
+export { KnowledgeRetrievalService } from './runtime/knowledge/knowledge-retrieval.service';
+export { KnowledgeGatewayContext } from './runtime/knowledge/knowledge-gateway-context';
 export { KnowledgeIndexCoordinator } from './runtime/knowledge/knowledge-index-coordinator';
 export { StructuredMemoryService } from './runtime/knowledge/structured-memory.service';
 export { authorizePublicKnowledgeReadOn, createPublicAiKnowledgeSourceReader, unselectedAiKnowledgeSources,

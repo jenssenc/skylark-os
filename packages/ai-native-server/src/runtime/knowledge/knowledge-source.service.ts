@@ -52,10 +52,13 @@ export class KnowledgeSourceService {
     }
   }
 
+  /** A host may restrict fact kinds before any authorization or content read. */
+  protected parseFact(value: unknown) { return parse(factSchema, value); }
+
   async resolve(context: AiExecutionContext, source: AiKnowledgeSourceDraft): Promise<AiKnowledgeSourceDraft> {
     try {
       if (source.kind === 'business_fact') {
-        source = { kind: 'business_fact', fact: parse(factSchema, source.fact) };
+        source = { kind: 'business_fact', fact: this.parseFact(source.fact) };
         const expected = fingerprint(source.fact);
         const grant = await authorize(this.documents.ports.authorization, context, { action: 'resolve_source', scope: source.fact.scope, fact: source.fact });
         const returned = await this.content.factReference(context, structuredClone(source.fact));

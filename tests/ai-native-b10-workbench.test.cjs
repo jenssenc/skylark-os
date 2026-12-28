@@ -158,6 +158,7 @@ function loadLifecycleSession(file = 'conversation-lifecycle-session.ts', import
     if (Object.hasOwn(imports, name)) return imports[name];
     if (isContract(name)) return loadRental(name);
     if (name === '@rental-os/shared' || name === '@rental-os/shared/ai-admin') return sharedSource();
+    if (file === 'formatters.ts' && name === '@rental-os/ai-native-admin/formatters') return sourceLoader.load(sourceLoader.resolveSource(selected, name, true));
     if (name.startsWith('@rental-os/rental-legacy-ai-admin/source/')) return sourceLoader.load(sourceLoader.resolveSource(selected, name, true));
     return workbenchDependency(name);
   } });

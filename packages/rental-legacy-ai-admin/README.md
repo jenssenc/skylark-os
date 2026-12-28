@@ -4,6 +4,7 @@
 
 ## 接入边界
 
+- 原 [formatters](src/ai-native/formatters.ts) 和 [safe-display](src/ai-native/safe-display.ts) 入口分别转出同版公共后台的数值与时间格式化、纯文本展示函数。未核实的金额或用量保持未知，展示过滤不改原文。
 - 原设置入口经 `@rental-os/ai-native-admin` 的 [settings-core](../ai-native-admin/src/settings-core.ts) 复用请求、草稿和预算会话，经 [settings-forms](../ai-native-admin/src/settings-forms.ts) 复用模型编辑、费率审核与额度核对。[settings-views](../ai-native-admin/src/settings-views.ts) 提供共用视图，[管理文案](src/ai-native/management-locale.ts) 只补工作台词条。Rental 继续提供自己的 React Context、权限、取消信号、经营空间存储键、样式和连接检测卡片，写入失应答按原操作核实。
 - `@rental-os/rental-legacy-ai-admin/workbench` 对应 [工作台出口](src/workbench.ts)，复用原任务列表、详情、表单、知识来源、记忆、取消和动态展示。
 - `@rental-os/rental-legacy-ai-admin/host` 对应 [宿主端口](src/host.tsx)，使用既有 `AdminRuntime`、当前主体和明确任务/模型控制端口；不创建会话、查询缓存、模型或第二条业务执行链。

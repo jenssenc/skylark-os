@@ -2,7 +2,7 @@
 // Explicit hook/lifecycle substitute, NOT a React DOM renderer or browser.
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm'), ts = require('typescript');
 const React = require('react');
-const {currentFeature} = require('./b04-render.cjs');
+const {currentFeature, displayDependency} = require('./b04-render.cjs');
 exports.mountFeature = function(name, props) {
  const slots = [], cleanups = [], effects = []; let index = 0;
  const hooks = {...React,
@@ -16,6 +16,8 @@ exports.mountFeature = function(name, props) {
   const output = ts.transpileModule(fs.readFileSync(resolved,'utf8'), {compilerOptions:{module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,target:ts.ScriptTarget.ES2022}}).outputText;
   const exports = {};
   vm.runInNewContext(output, {exports, require(request) {
+   const display = displayDependency(file, request);
+   if (display) return display;
    if (request === 'react') return hooks;
    if (request === 'react/jsx-runtime') return require(request);
    if (request === '@rental-os/platform-admin/ui') return ui;

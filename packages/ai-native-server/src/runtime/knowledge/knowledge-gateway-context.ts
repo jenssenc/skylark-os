@@ -66,10 +66,15 @@ export class KnowledgeGatewayContext {
       ], requiredFeatures: ['text'], optionalFeatures: [], maxOutputTokens: this.policy.maxOutputTokens };
   }
 
-  async generate(context: AiExecutionContext, value: unknown) {
+  /** Validate host-specific fact restrictions before recall or any Gateway work. */
+  protected parseInput(value: unknown): Input {
     const parsed = inputSchema.safeParse(value);
     if (!parsed.success) throw new KnowledgeError('invalid_input');
-    const input = parsed.data, scope = structuredClone(context);
+    return parsed.data;
+  }
+
+  async generate(context: AiExecutionContext, value: unknown) {
+    const input = this.parseInput(value), scope = structuredClone(context);
     try {
       const grant = await authorize(this.authorization, scope, { action: 'search', scope: scope.scope });
       const recall = await this.retrieval.recall(scope, { requestId: input.requestId, query: input.query, limit: input.limit });

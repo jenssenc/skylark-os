@@ -1,5 +1,7 @@
 # Zelo 公共 AI 后台
 
+纯展示可单独导入 [@rental-os/ai-native-admin/formatters](src/ai-native/formatters.ts) 和 [@rental-os/ai-native-admin/safe-display](src/ai-native/safe-display.ts)，均不加载 React 或设置页面。前者保留单位和未知状态，日期字符串须带时区。后者仅过滤展示文本，完整摘要用 `displayTextContent`，不改原文。
+
 [@rental-os/ai-native-admin/settings-core](src/settings-core.ts) 提供请求工厂、租户草稿、保存控制和预算会话，可独立于 React 使用；[@rental-os/ai-native-admin/settings-forms](src/settings-forms.ts) 复用底座表单的原操作引用和快照，提供模型配置、费率审核与额度核对。由每个宿主按当前身份和范围创建实例，传入权限检查及原存储键；共用实现不共享登录态或待核操作。
 
 复用设置页面时，从 [settings-views](src/settings-views.ts) 取额度、预算、费率和租户编辑视图，传入当前宿主的会话、请求、翻译和样式。租户卡片及能力读取由宿主选装，展示插槽不授予写权限。[management-locale](src/ai-native/management-locale.ts) 提供共用词条和语言回退；宿主只补本端文案。

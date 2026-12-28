@@ -7,6 +7,8 @@
   "description": "Zelo 公共 Agent 工作中心及平台与租户 AI 设置源码包",
   "exports": {
     "./host": "./src/host.tsx",
+    "./formatters": "./src/ai-native/formatters.ts",
+    "./safe-display": "./src/ai-native/safe-display.ts",
     "./work-center": "./src/public-work-center.tsx",
     "./model-change": "./src/tenant-model-settings/model-change.ts",
     "./settings-core": "./src/settings-core.ts",
