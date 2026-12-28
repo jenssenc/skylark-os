@@ -68,7 +68,12 @@ export function checkedAftercare(value: Extract<ClientOperationResult, { status:
     throw new ClientError("unavailable");
   const saved = single(kind, state, target === "record" ? targetId : undefined);
   const destination = actionId === "submit-transport-incident-draft" ? single("incident", "open") : saved;
-  const verified = { ...value, [key]: destination, ...(actionId === "supplement-transport-insurance"
-    ? { message: "本次保险补件已交给合同企业。请回到原异常核对本人补件、保险人回复和后续进度。" } : {}) };
+  const verified = { ...value, [key]: destination };
+  if (actionId === "supplement-transport-insurance")
+    return { ...verified, message: "本次保险补件已交给合同企业。请回到原异常核对本人补件、保险人回复和后续进度。" };
+  if (actionId === "submit-transport-claim")
+    return { ...verified, message: "索赔申请已记录。请查原索赔核对责任认定、赔付方案及费用，实际到账以收款回单为准。" };
+  if (actionId === "accept-transport-claim")
+    return { ...verified, message: "本版赔付方案已确认。请在原索赔中核对费用和核销进度，实际到账以收款回单为准。" };
   return verified;
 }
