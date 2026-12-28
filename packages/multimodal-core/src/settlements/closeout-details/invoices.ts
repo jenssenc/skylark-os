@@ -7,7 +7,7 @@ import { readInvoiceChargeIn, readInvoiceChargesIn } from "../../invoices/read-a
 import { readInvoiceDisputeQuotaIn } from "../../invoices/quota-read";
 import type { BusinessReference, CloseoutDetails } from "../contracts";
 import { ChargeSchema } from "../contracts";
-import { assertClaimChargeIdentity } from "../claim-finance/authority";
+import { assertClaimChargeIdentity, readClaimInvoiceReview } from "../claim-finance/authority";
 import { chargeAmounts, moneyCents, settlementConflict, signedMoney } from "../ledger";
 import type { CloseoutDetailsContext, CloseoutDetailsOptions } from "./ports";
 import { byId } from "./transport";
@@ -16,6 +16,7 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
   business: BusinessReference, options: CloseoutDetailsOptions<Native>) {
   const runner = options.invoiceRunner;
   const invoiceObligations: CloseoutDetails["invoiceObligations"] = [], facts: unknown[] = [], corrections: unknown[] = [];
+  const claimInvoices: NonNullable<CloseoutDetails["claimInvoices"]> = [];
   const current = await (async () => {
     try {
       const scoped = await runner.context(context.store, context.access, enterpriseId);
@@ -26,16 +27,26 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
       return undefined;
     }
   })();
-  if (!current) return { invoiceObligations, facts, reasons: ["当前岗位无票据读取权限，结单未列票据明细，义务状态沿原财务来源"], correctionVersion: undefined };
+  if (!current) return { invoiceObligations, facts, reasons: ["当前岗位无票据读取权限，结单未列票据明细，义务状态沿原财务来源"], correctionVersion: undefined, claimInvoices: undefined };
   const charges = byId(ChargeSchema.array().parse(await context.store.settlements.businessCharges(enterpriseId, business)));
   const reasons = new Set<string>();
   for (const charge of charges) {
     if (charge.tenantId !== context.access.tenantId || charge.enterpriseId !== enterpriseId
       || charge.business.kind !== business.kind || charge.business.id !== business.id) settlementConflict("票据结单范围混入其他原费用");
     if (charge.state === "void") continue;
-    // 理赔的复权与费用版本由原理赔结单参加者提供。缺独立票据依据时保留未知，不能推定运输票额。
-    if (assertClaimChargeIdentity(charge)) {
-      reasons.add("赔付与追偿的票据适用范围须按理赔依据另行核实");
+    // 原理赔参加者已复核原债务。财务适用性单列，不把赔付当采购或把追偿当销售。
+    const claim = assertClaimChargeIdentity(charge);
+    if (claim) {
+      if (charge.state !== "confirmed") continue;
+      const adjustments = byId(await context.store.settlements.adjustments(enterpriseId, charge.id));
+      if (adjustments.some(row => row.tenantId !== charge.tenantId || row.enterpriseId !== enterpriseId || row.chargeId !== charge.id))
+        return settlementConflict("理赔票据核对混入其他费用的调整");
+      const amounts = chargeAmounts(charge, adjustments), review = await readClaimInvoiceReview(context.store, charge);
+      if (review && requestFingerprint(review.amounts) !== requestFingerprint(amounts))
+        return settlementConflict("本次理赔票据判据与原费用价税不一致");
+      claimInvoices.push({ chargeId: charge.id, chargeRevision: charge.revision, claimId: claim.claimId, claimRevision: claim.claimRevision,
+        direction: claim.direction, amounts, review });
+      if (review?.applicability === "required") reasons.add("理赔仍有独立票据义务，须另核原凭据及办理结果");
       continue;
     }
     const read = await readInvoiceChargeIn(current, runner.sources, charge.id);
@@ -111,5 +122,6 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
     facts.push({ ...invoiceFacts, basis, adjustments, quota });
   }
   await runner.authorize(await runner.context(context.store, context.access, enterpriseId), "invoices:read");
-  return { invoiceObligations, facts, reasons: [...reasons], correctionVersion: business.kind === "service" ? requestFingerprint(corrections) : undefined };
+  return { invoiceObligations, facts, reasons: [...reasons], ...(claimInvoices.length ? { claimInvoices } : {}),
+    correctionVersion: business.kind === "service" ? requestFingerprint(corrections) : undefined };
 }

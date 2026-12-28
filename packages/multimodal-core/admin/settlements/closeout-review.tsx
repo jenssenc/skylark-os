@@ -19,7 +19,8 @@ export function CloseoutLines({ rows }: { rows?: CloseoutLineSummary[] }) {
     { title: "待收付", dataIndex: "outstanding", render: money }, { title: "超收付", dataIndex: "excess", render: money },
     { title: "票据义务（笔）", key: "invoices", render: (_, { invoices: v, kind }) => [
       v.redRequired && `须红冲 ${v.redRequired}`, v.outstanding && `${kind === "sales" || kind === "recovery" ? "待开" : "待收"} ${v.outstanding}`,
-      v.pending && `处理中 ${v.pending}`, v.unknown && `待核 ${v.unknown}`, v.balanced && `已核平 ${v.balanced}`
+      v.pending && `${kind === "compensation" || kind === "recovery" ? "须另核理赔票据" : "处理中"} ${v.pending}`, v.unknown && `待核 ${v.unknown}`, v.balanced && `已核平 ${v.balanced}`,
+      v.notApplicable && `已核不适用 ${v.notApplicable}`
     ].filter(Boolean).join(" · ") || "待费用确认" }
   ]} /></FormSection>;
 }

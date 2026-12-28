@@ -1,5 +1,6 @@
 /** 实际费用和收入确认；报价只作为原依据，确认费用、阶段履约和收入冲减分别留账。 */
 import { createHash } from "node:crypto";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
 import { BillingCalculatedLine, BillingTotals } from "../billing/contracts";
@@ -20,7 +21,7 @@ import { ChargePreparation } from "./charge-import/contracts";
 import { assertChargeDetailRead } from "./read-authority";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
 import { readSettlementScopeIn } from "./list-scope/service";
-import { assertClaimChargeAuthority, assertClaimChargeIdentity, claimParties } from "./claim-finance/authority";
+import { assertClaimChargeAuthority, assertClaimChargeIdentity, assertClaimInvoiceReviews, claimParties, readClaimInvoiceReview } from "./claim-finance/authority";
 import { statementChargeCapacity } from "./statement-amounts";
 import { assertChargeQuantityChangeIn, assertLatestFixedTotalRetentionIn, readChargeQuantityChangesIn, validRetainedFixedTotals } from "./charge-quantity-changes";
 import { assertChargeDue, chargeDueInstant, createChargeCollectionReaderIn, readChargeDue } from "./charge-due";
@@ -246,6 +247,42 @@ export class SettlementChargeService {
     Id.parse(id); const parsed = DecideCharge.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:confirm", `charge-${parsed.decision}:${id}`, parsed, async context => {
       const previous = await this.findForChange(context, id); this.runner.expected(previous, parsed.expectedRevision);
+      if (parsed.decision === "review_claim_invoice") {
+        const authorize = async () => {
+          const current = await this.runner.context(context.store, context.access, enterpriseId);
+          await this.runner.authorize(current, "settlements:confirm", true);
+          const permissions = current.access.invoicePermissions;
+          if (!permissions?.includes("invoices:read") || !permissions.includes("invoices:review"))
+            throw new MultimodalError("denied", "核定理赔票据适用性还须本企业的票据读取和审核权限");
+        };
+        await authorize();
+        const claim = assertClaimChargeIdentity(previous);
+        if (!claim || previous.state !== "confirmed" || !previous.confirmedAt || claim.claimRevision !== parsed.expectedClaimRevision)
+          return settlementConflict("请先核对本企业已确认的理赔债务和原费用修订");
+        const source = await this.source(context, previous.source), repository = context.store.settlements;
+        const trade = await repository.trade(previous.tradeId), adjustments = await repository.adjustments(enterpriseId, id);
+        if (previous.sourceFingerprint !== this.fingerprint(source) || source.tradeId !== previous.tradeId
+          || !trade || trade.tenantId !== previous.tenantId || trade.id !== previous.tradeId || trade.fingerprint !== tradeFingerprint(source)
+          || tradeFingerprint({ ...trade, tradeId: trade.id }) !== trade.fingerprint || adjustments.some(row => row.tenantId !== previous.tenantId
+            || row.enterpriseId !== enterpriseId || row.chargeId !== id)) return settlementConflict("理赔费用与原交易、价税或调整依据不一致");
+        const amounts = chargeAmounts(previous, adjustments);
+        if (requestFingerprint(amounts) !== requestFingerprint(parsed.amounts))
+          throw new MultimodalError("revision_conflict", "原理赔费用价税已变化，请重新核对");
+        const last = await readClaimInvoiceReview(context.store, previous);
+        if (last?.reference === parsed.reference && last.applicability === parsed.applicability && last.evidence === parsed.evidence)
+          return settlementConflict("本次依据已经核定，请查原费用和原操作");
+        const stamp = this.runner.stamp(context, previous);
+        const value = ChargeSchema.parse({ ...previous, ...stamp, claimInvoiceReviews: [...previous.claimInvoiceReviews ?? [], {
+          operationId: parsed.operationId, claimRevision: claim.claimRevision, chargeRevision: stamp.revision,
+          applicability: parsed.applicability, reference: parsed.reference, evidence: parsed.evidence, amounts,
+          actorId: stamp.updatedBy, recordedAt: stamp.updatedAt }] });
+        assertClaimInvoiceReviews(value);
+        await repository.saveCharge(value, previous.revision);
+        await context.access.revalidate?.();
+        await assertClaimChargeAuthority(context, this.runner.sources, value);
+        await authorize();
+        return { kind: "charge", value, adjustment: null, evidence: parsed.evidence };
+      }
       if (parsed.decision === "retain_fixed_total") {
         const repository = context.store.settlements, adjustments = await repository.adjustments(enterpriseId, id);
         await assertLatestFixedTotalRetentionIn(context, previous, adjustments, parsed.revisedFixedTotal);

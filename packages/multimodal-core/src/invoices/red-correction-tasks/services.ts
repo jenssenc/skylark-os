@@ -79,6 +79,14 @@ export function createInvoiceRedCorrectionServices(options: InvoiceRedCorrection
   const settlementChangedIn: NonNullable<SettlementSources["changedIn"]> = async (context, change) => {
     const result = decodeSettlementResult(change.receipt.settlement, context.access.tenantId, context.enterprise.id);
     if (!result) throw new MultimodalError("operation_conflict", "原账务动作缺少领域结果");
+    // 核定只记录理赔所需凭据，不能抵销已进入普通票据账的真实义务或在途占用。
+    if (result.kind === "charge" && result.value.claimInvoiceReviews?.at(-1)?.operationId === change.receipt.operationId) {
+      const current = await invoiceContext(context);
+      await options.invoiceRunner.authorize(current, "invoices:review", true);
+      const facts = await options.invoiceRunner.facts(current, result.value.id);
+      if (Object.values(facts).some(rows => rows.length))
+        throw new MultimodalError("state_conflict", "理赔费用已关联普通票据记录，请核实原票差异后再办理");
+    }
     if (result.kind === "closeout" && result.value.financialState === "settled") {
       await options.settlementRunner.authorize(context, change.permission, true);
       await invoiceRedCorrectionTasks.assertFinancialSettlementIn(await invoiceContext(context), result.value.business); return;

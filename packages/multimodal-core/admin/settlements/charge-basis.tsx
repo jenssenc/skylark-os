@@ -5,6 +5,10 @@ import type { Charge } from "../../src/settlements/contracts";
 import { roundingLabels, treatmentLabels, unitLabels } from "../billing/shared";
 import { at, directionLabels } from "./shared";
 
+export function claimInvoiceLabel(review?: { applicability: "required" | "not_applicable" } | null) {
+  return !review ? "适用性待核" : review.applicability === "required" ? "须另核理赔票据" : "已核不适用";
+}
+
 export function SettlementChargeBasis({ charge }: { charge: Charge }) {
   const line = charge.billing, snapshot = line.snapshot, input = line.measurements, pricing = charge.contractPricing;
   const revised = pricing?.kind === "fixed_total" ? pricing.revisedTotal : undefined;
@@ -18,6 +22,7 @@ export function SettlementChargeBasis({ charge }: { charge: Charge }) {
     { key: "end", label: "原仓储截止", value: input.storageEnd ? at(input.storageEnd) : null }
   ].filter(item => item.value !== null);
   const money = (value: string) => <DataTableMoney formatted={`CNY ${value}`} />;
+  const latest = charge.claimInvoiceReviews?.at(-1);
   return <>
     <RecordFacts items={[
       { key: "charge", label: "原收费项／科目", value: `${charge.chargeName} · ${charge.accountCode}` },
@@ -29,6 +34,12 @@ export function SettlementChargeBasis({ charge }: { charge: Charge }) {
       { key: "authority", label: "金额来源", value: revised ? "减量后双方确认的包干总价" : charge.amountAuthority === "verified_external" ? "已核准外部价税依据" : "原计费及优惠结果" },
       { key: "evidence", label: "原金额核定依据", value: charge.amountEvidence, wide: true },
       { key: "due", label: "原费用期限", value: charge.dueAt ? at(charge.dueAt) : "原费用未确定到期日" },
+      ...(charge.claim ? [
+        { key: "claim", label: charge.claim.direction === "customer_compensation" ? "客户赔付" : "供应商追偿",
+          value: `${charge.claim.claimId} · 修订 ${charge.claim.claimRevision}` },
+        { key: "claim-invoice", label: "理赔票据", value: charge.state === "confirmed"
+          ? claimInvoiceLabel(latest?.chargeRevision === charge.revision ? latest : null) : "费用确认后另核" }
+      ] : []),
       ...(pricing ? [
         { key: "contract-pricing", label: "合同价格性质", value: pricing.kind === "fixed_total" ? "固定包干" : "按首接实测净重计量" },
         { key: "accepted-quote", label: "原成交报价", value: `v${pricing.quoteVersion} · 修订${pricing.quoteRevision}` },
@@ -71,6 +82,14 @@ export function SettlementChargeBasis({ charge }: { charge: Charge }) {
     ]} />
     {!measurements.length && <Alert type="info" title="原费用没有数量或期间输入" description="固定金额与核准外部金额沿各自原依据，不将缺少计量解释为零。" />}
     {charge.amountAuthority === "verified_external" && <Alert type="info" title="本费用以原核准价税为准" description="收费和税务配置只说明本企业映射口径；不按当前规则重新计算已核准金额。" />}
+    {charge.claimInvoiceReviews?.length ? <Table rowKey="operationId" pagination={charge.claimInvoiceReviews.length > 10 ? { pageSize: 10 } : false}
+      dataSource={[...charge.claimInvoiceReviews].reverse()} columns={[
+        { title: "核定时间", dataIndex: "recordedAt", render: at }, { title: "费用修订", dataIndex: "chargeRevision" },
+        { title: "当次结论", key: "applicability", render: (_, row) => claimInvoiceLabel(row) },
+        { title: "未税额", dataIndex: ["amounts", "net"], render: money }, { title: "税额", dataIndex: ["amounts", "tax"], render: money },
+        { title: "含税额", dataIndex: ["amounts", "gross"], render: money }, { title: "税务依据编号", dataIndex: "reference" },
+        { title: "处理说明", dataIndex: "evidence" }, { title: "核定人", dataIndex: "actorId" }, { title: "原操作号", dataIndex: "operationId" }
+      ]} /> : null}
     {charge.retainedFixedTotals?.length ? <Table rowKey="operationId" pagination={charge.retainedFixedTotals.length > 10 ? { pageSize: 10 } : false}
       dataSource={charge.retainedFixedTotals} columns={[
         { title: "原减量合同版本", render: (_, item) => `第 ${item.revisedFixedTotal.quantityChange.orderRevision} 版` },

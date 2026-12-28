@@ -10,7 +10,7 @@ import type { SettlementContext, SettlementContextRunner } from "./context";
 import { activeRefund, chargeBalance, isNoReceivableCharge, moneyCents, movementBalance, settlementConflict, splitDirectCost } from "./ledger";
 import { paymentCloseoutFacts } from "./payment-orders/closeout";
 import { readCloseoutCostsIn } from "./closeout-costs";
-import { assertClaimMovementAuthority } from "./claim-finance/authority";
+import { assertClaimChargeIdentity, assertClaimMovementAuthority } from "./claim-finance/authority";
 import { assertCostReadIn, readCostHistoryIn } from "./cost-reversals/history";
 import { netAllocated, signedMoney } from "./ledger";
 import type { Charge, CloseoutLineSummary } from "./contracts";
@@ -19,10 +19,19 @@ import { readSettlementScopeIn } from "./list-scope/service";
 function lineSummary(charges: readonly Charge[], balances: Closeout["balances"], details: CloseoutDetails | null) {
   const amounts = new Map(balances.map(row => [row.chargeId, row]));
   const invoices = new Map<string, CloseoutDetails["invoiceObligations"][number]>();
+  const claims = new Map(details?.claimInvoices?.map(item => [item.chargeId, item]));
   const active = new Map(charges.filter(row => row.state !== "void").map(row => [row.id, row]));
+  if (claims.size !== (details?.claimInvoices?.length ?? 0)) settlementConflict("结单包含重复的理赔票据依据");
+  for (const item of claims.values()) {
+    const charge = active.get(item.chargeId), claim = charge && assertClaimChargeIdentity(charge);
+    if (!charge || charge.state !== "confirmed" || !claim || claim.claimId !== item.claimId || claim.direction !== item.direction
+      || claim.claimRevision !== item.claimRevision || charge.revision !== item.chargeRevision
+      || requestFingerprint(item.amounts) !== requestFingerprint(amounts.get(charge.id)?.amounts ?? null))
+      settlementConflict("理赔票据核定与本合同当前费用或价税不一致");
+  }
   for (const row of details?.invoiceObligations ?? []) {
     const charge = active.get(row.chargeId);
-    if (!charge || invoices.has(row.chargeId) || (charge.direction === "receivable" ? "outgoing" : "incoming") !== row.direction)
+    if (!charge || charge.source.kind === "claim" || invoices.has(row.chargeId) || (charge.direction === "receivable" ? "outgoing" : "incoming") !== row.direction)
       settlementConflict("结单票据义务与原费用方向不一致或重复");
     invoices.set(row.chargeId, row);
   }
@@ -35,7 +44,7 @@ function lineSummary(charges: readonly Charge[], balances: Closeout["balances"],
   }
   return [...groups].map(([kind, rows]): CloseoutLineSummary => {
     const count = { balanced: 0, outstanding: 0, pending: 0, redRequired: 0, unknown: 0 };
-    let confirmed = 0, gross = 0n, settled = 0n, outstanding = 0n, excess = 0n;
+    let confirmed = 0, notApplicable = 0, gross = 0n, settled = 0n, outstanding = 0n, excess = 0n;
     for (const row of rows) {
       if (row.state !== "confirmed") continue;
       const balance = amounts.get(row.id);
@@ -44,6 +53,13 @@ function lineSummary(charges: readonly Charge[], balances: Closeout["balances"],
       const left = BigInt(balance.outstandingGross.replace(".", ""));
       if (left > 0n) outstanding += left;
       else excess -= left;
+      if (row.source.kind === "claim") {
+        const review = claims.get(row.id)?.review;
+        if (review?.applicability === "not_applicable") notApplicable++;
+        else if (review) count.pending++;
+        else count.unknown++;
+        continue;
+      }
       const invoice = invoices.get(row.id);
       if (!invoice || invoice.remainingGross === null) count.unknown++;
       else if (invoice.state === "red_required") count.redRequired++;
@@ -54,7 +70,7 @@ function lineSummary(charges: readonly Charge[], balances: Closeout["balances"],
     }
     const amount = (value: bigint) => confirmed ? signedMoney(value) : null;
     return { kind, confirmed, draft: rows.filter(r => r.state === "draft").length, gross: amount(gross), settled: amount(settled),
-      outstanding: amount(outstanding), excess: amount(excess), invoices: count };
+      outstanding: amount(outstanding), excess: amount(excess), invoices: notApplicable ? { ...count, notApplicable } : count };
   });
 }
 
@@ -142,7 +158,14 @@ export class SettlementCloseoutService {
       || contractFees.business.kind !== business.kind || contractFees.business.id !== business.id)) settlementConflict("合同收费行与原结单业务不一致");
     if (!details) reasons.push("原数量、单证、异常、票据义务及附件明细尚未接入，结单资料不完整");
     if (details && details.sourceVersion !== source!.sourceVersion) settlementConflict("结单明细与原来源版本不一致");
-    if (!original!.financialSourceComplete) block("原合同全部费用、变更及迟来费用的适用范围尚待核实");
+    if (!original!.financialSourceComplete && !original!.pendingReview?.some(item => item.area === "scope")) {
+      // 项目汇总只取得阻断项。按合同分开提示各岗核实范围，不能从已入账行推定全部义务齐备。
+      if (business.kind === "transport") {
+        block("请核实运输合同的生效范围、变更和终止责任");
+        if (contractFees?.procurementRead !== "unavailable") block("请核实全部承运段的委托、改约与取消责任范围", null, "procurement");
+        block("请核实已核准附加费之外的迟来费用及截止依据", null, "additional");
+      } else block("原合同全部费用、变更及迟来费用的适用范围尚待核实");
+    }
     if (business.kind === "service") {
       if (!contractFees || contractFees.procurementRead !== "not_applicable" || !contractFees.rows.some(row => row.direction === "receivable" && row.state === "confirmed"))
         block("独立服务须按原合同核实收费行与委托范围", null, "sales");
@@ -175,11 +198,20 @@ export class SettlementCloseoutService {
     const charges = await repository.businessCharges(enterpriseId, business);
     const obligations = details?.invoiceObligations ?? [];
     const active = charges.filter(charge => charge.state !== "void");
-    const covered = active.length > 0 && active.length === obligations.length && active.every(charge => charge.state === "confirmed"
-      && obligations.some(row => row.chargeId === charge.id && row.direction === (charge.direction === "receivable" ? "outgoing" : "incoming")));
+    const claimInvoices = new Map(details?.claimInvoices?.map(item => [item.chargeId, item]));
+    for (const charge of active) {
+      if (charge.source.kind !== "claim" || charge.state !== "confirmed") continue;
+      const name = charge.direction === "payable" ? "客户赔付" : "供应商追偿";
+      if (!claimInvoices.get(charge.id)?.review)
+        block(`${name} ${charge.source.id} 的票据适用性待核，请沿原费用核实独立税务依据`, { kind: "charges", id: charge.id }, "invoice");
+    }
+    const covered = active.length > 0 && active.length === obligations.length + claimInvoices.size && active.every(charge => charge.state === "confirmed"
+      && (charge.source.kind === "claim" ? !!claimInvoices.get(charge.id)?.review
+        : obligations.some(row => row.chargeId === charge.id && row.direction === (charge.direction === "receivable" ? "outgoing" : "incoming"))));
     if (business.kind === "service" && !covered) block("独立服务的实际费用与票据义务未逐行核齐", null, "invoice");
     const unpaidInvoice = obligations.some(row => ["outstanding", "red_required", "request_pending", "delivery_pending", "dispute_pending", "difference_pending"].includes(row.state));
-    const invoicesComplete = unpaidInvoice ? false : !covered || obligations.some(row => row.state !== "balanced" || row.remainingGross !== "0.00") ? null
+    const claimInvoicePending = details?.claimInvoices?.some(row => row.review?.applicability === "required");
+    const invoicesComplete = unpaidInvoice || claimInvoicePending ? false : !covered || obligations.some(row => row.state !== "balanced" || row.remainingGross !== "0.00") ? null
       : business.kind === "service" && source.financialSourceComplete ? true : source.invoicesComplete;
     if (invoicesComplete === null) reasons.push("全部票据义务范围待核");
     if (invoicesComplete === false) {

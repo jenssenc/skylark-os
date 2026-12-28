@@ -1,6 +1,6 @@
 /** 已登记财务表单与命令映射；用户不能提供任意路径、动作或HTTP方法。 */
 import type { z } from "zod";
-import { AdjustCharge, AllocateDirectCost, AllocateMoney, CancelRefundDraft, ConfirmChargeDue, ConfirmRetainedFixedTotal, ConfirmStatement, CreateCloseout, DecideCharge, DisputeStatement,
+import { AdjustCharge, AllocateDirectCost, AllocateMoney, CancelRefundDraft, ConfirmChargeDue, ConfirmRetainedFixedTotal, ConfirmStatement, CreateCloseout, DecideCharge, DisputeStatement, ReviewClaimInvoice,
   PostChargeAdjustment, PrepareCharge, RecognizeRevenue, RecordRefundResult, RefreshCharge, ReverseAllocation, ReverseRevenue, SaveMoneyMovement, SaveRefund, SaveStatement,
   SetDeductibleTax, SettlementId, SubmitRefund, SubmitStatement, VerifyMoneyMovement, SaveReconciliationDraft, ReconciliationDraftView,
   type MoneyMovement, type SettlementPermission } from "../../src/settlements/contracts";
@@ -11,6 +11,7 @@ export const settlementForms = {
   "refresh-charge": { title: "刷新草稿依据", permission: "settlements:prepare", schema: RefreshCharge, path: "charges/:recordId/refresh", tab: "charges" },
   "decide-charge": { title: "确认实际费用", permission: "settlements:confirm", schema: DecideCharge, path: "charges/:recordId/decision", tab: "charges" },
   "confirm-charge-due": { title: "核实结算期限", permission: "settlements:confirm", schema: ConfirmChargeDue, path: "charges/:recordId/decision", tab: "charges" },
+  "review-claim-invoice": { title: "核定理赔票据适用性", permission: "settlements:confirm", schema: ReviewClaimInvoice, path: "charges/:recordId/decision", tab: "charges" },
   "retain-charge-total": { title: "核定减量后维持总价", permission: "settlements:confirm", schema: ConfirmRetainedFixedTotal, path: "charges/:recordId/decision", tab: "charges" },
   "adjust-charge": { title: "追加费用调整", permission: "settlements:confirm", schema: AdjustCharge, path: "charges/:recordId/adjustments", tab: "charges" },
   "post-charge-adjustment": { title: "确认费用差额入账", permission: "settlements:confirm", schema: PostChargeAdjustment, path: "charges/:recordId/adjustments", tab: "charges" },
