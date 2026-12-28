@@ -1,5 +1,6 @@
 /** 从原消息和原订单读口提取导航定位；详情仍由各业务路由核权。 */
 import { z } from "zod";
+import { uncollectedStatus } from "../transport/delivery-source";
 import { ClientError, type ClientItem, type ClientLifetime, type ClientPageData, type ClientPageRequest, type ClientScope } from "@rental-os/platform-client-contracts";
 import { createBookingsClientPort } from "@rental-os/multimodal-core/client-bookings";
 import { CUSTOMER_COMMUNICATION_ROUTES, createCustomerCommunicationClientRoutes } from "@rental-os/multimodal-core/client-communications";
@@ -147,7 +148,8 @@ export async function readCustomerMessageOrigins(http: OrdersClientRequest, requ
       const record = ExceptionLocator.parse(response), value = record.value;
       if (record.kind !== target.kind || value.id !== sourceId || value.revision < origin.source.revision || value.enterpriseId !== origin.enterpriseId
         || value.tenantId !== scope.principal.tenantId || value.customerUserId !== scope.principal.subjectId) throw new ClientError("unavailable");
-      const status = original.items.find(row => row.id === "state")?.status;
+      const status = record.kind === "delivery" && original.items.some(row => row.id === "non-collection")
+        ? uncollectedStatus : original.items.find(row => row.id === "state")?.status;
       const version = value.revision === origin.source.revision ? "原记录修订 " + value.revision
         : "消息引用修订 " + origin.source.revision + "，当前为修订 " + value.revision + "，请按最新记录核对";
       items.push({ id: "original-exception", title: target.title, detail: [version, status].filter(Boolean).join(" · "),

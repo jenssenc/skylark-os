@@ -1435,7 +1435,7 @@ export function MultimodalShipperWorkspace({
                         data-active={statusFilter === "all" ? "true" : undefined}
                         onClick={() => setStatusFilter("all")}
                       >
-                        全部状态（{businessItems.length}）
+                        全部状态（{currentShortId === "transport-exceptions" ? businessItems.filter(item => item.status).length : businessItems.length}）
                       </button>
                       {statusOptions.map(st => (
                         <button

@@ -1295,8 +1295,9 @@ export function ShipperRouteBody({
     items = facts;
   }
 
-  const filtered =
-    statusFilter === "all" ? items : items.filter(item => item.status === statusFilter);
+  // 签收与售后把合同导航和办理入口放在同一列表。筛选记录时仍须能回到原合同和未决事项。
+  const filtered = statusFilter === "all" ? items : items.filter(item => item.status === statusFilter
+    || shortRouteId === "transport-exceptions" && !item.status && item.destination);
   const staticFacts = filtered.filter(item => !item.destination);
   const linkedItems = filtered.filter(item => Boolean(item.destination));
 
