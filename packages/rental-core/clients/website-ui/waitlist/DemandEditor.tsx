@@ -1,0 +1,170 @@
+/** 预约仅带入同一会话下的选项。必须明确选择一次找货或保存，编辑不静默删掉附件和服务。 */
+import { useState, type FormEvent } from "react";
+import { clientGoalTimeOptions, RENTAL_CURRENCY_CODES, type ClientDeliveryAddressView } from "@rental-os/shared";
+import type { PublicCatalogResponse, WaitlistDetail, WaitlistDemand, WaitlistFields, WaitlistLine } from "@rental-os/rental-core/clients/website";
+import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
+import { useSite } from "../SiteContext";
+
+type Draft = Partial<WaitlistDemand>;
+type Place = NonNullable<WaitlistDemand["alternativeLocations"]>[number];
+const emptyLine = (): WaitlistLine => ({ lineId: crypto.randomUUID(), itemGroupId: "", quantity: 1 });
+export function wallTime(value: string | undefined, timeZone: string) {
+  if (!value) return "";
+  const format = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  const p = Object.fromEntries(format.formatToParts(new Date(value)).map(x => [x.type, x.value]));
+  return p.year + "-" + p.month + "-" + p.day + "T" + p.hour + ":" + p.minute + ":" + p.second;
+}
+export function readTime(value: string, timeZone: string, original?: string) {
+  if (original && wallTime(original, timeZone) === (value.length === 16 ? value + ":00" : value)) return original;
+  const times = clientGoalTimeOptions(value, timeZone);
+  if (times.length !== 1) throw new Error("time");
+  return times[0].value;
+}
+
+export function DemandEditor({ catalog, addresses, initial, detail, disabled, busy, onChange, onSearch, onSave }: {
+  catalog: PublicCatalogResponse; addresses: ClientDeliveryAddressView[]; initial?: Draft; detail?: WaitlistDetail;
+  disabled: boolean; busy: boolean; onChange(): void; onSearch(demand: WaitlistDemand): void; onSave(fields: WaitlistFields): void;
+}) {
+  const { language } = useSite(), en = language === "en";
+  const previous = detail?.fields;
+  const draft: Draft = previous?.demand ?? initial ?? {};
+  const zone = draft.timeZone ?? catalog.timeZone;
+  const [lines, setLines] = useState(() => draft.lines ?? [emptyLine()]);
+  const [places, setPlaces] = useState<Partial<Place>[]>(() => [draft, ...draft.alternativeLocations ?? []]);
+  const [sms, setSms] = useState(!!previous?.consent?.sms);
+  const [error, setError] = useState("");
+  const needsAddress = catalog.fulfillment.deliveryDestination === "customer_address" && places.some(place =>
+    place.fulfillmentMode && !place.fulfillmentMode.endsWith("pickup_return"));
+  const update = (line: WaitlistLine, patch: Partial<WaitlistLine>) => {
+    onChange();
+    setLines(rows => rows.map(item => item.lineId === line.lineId ? { ...item, ...patch } : item));
+  };
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const save = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") === "save";
+    if (busy || (save && disabled)) return;
+    const value = (name: string) => String(form.get(name) ?? "");
+    const time = (name: string, original?: string) => readTime(value(name), zone, original);
+    setError("");
+    try {
+      const startAt = time("startAt", draft.startAt), endAt = time("endAt", draft.endAt);
+      const earliestStartAt = value("earliest") ? time("earliest", draft.earliestStartAt) : undefined;
+      const latestStartAt = value("latest") ? time("latest", draft.latestStartAt) : undefined;
+      if (Date.parse(startAt) >= Date.parse(endAt) || Date.parse(earliestStartAt ?? startAt) > Date.parse(startAt)
+        || Date.parse(latestStartAt ?? startAt) < Date.parse(startAt) || Date.parse(latestStartAt ?? startAt) - Date.parse(earliestStartAt ?? startAt) > 90 * 86400000)
+        throw new Error("time");
+      const [primary, ...alternatives] = places.map(place => {
+        if (!place.fulfillmentMode || !place.fulfillmentLocationId) throw new Error("place");
+        return { fulfillmentMode: place.fulfillmentMode, fulfillmentLocationId: place.fulfillmentLocationId,
+          ...(place.returnLocationId && { returnLocationId: place.returnLocationId }) };
+      });
+      const currency = RENTAL_CURRENCY_CODES.find(code => code === value("currency"));
+      if (value("amount") && !currency) return setError(en ? "Select the budget currency." : "请选择预算币种。");
+      const budget = value("amount") && currency ? { amount: Number(value("amount")), currency } : undefined;
+      const demand: WaitlistDemand = { ...primary, startAt, endAt, timeZone: zone, lines, earliestStartAt, latestStartAt, budget,
+        alternativeLocations: alternatives.length ? alternatives : undefined, services: draft.services,
+        deliveryAddressId: needsAddress ? value("address") : undefined };
+      if (!save) return onSearch(demand);
+      const expiresAt = value("expires") ? time("expires", previous?.expiresAt) : undefined;
+      onSave({ demand, expiresAt, consent: { sms, ...(sms && value("hours") && { intervalHours: Number(value("hours")) }) } });
+    } catch { setError(en ? "Check your rental dates and local times. Flexible start must include your preferred start and span at most 90 days." : "请核对营业时区、取还时间和弹性区间。弹性区间须包含起租时间，最长 90 天。"); }
+  }
+  const clock = (name: string, label: string, iso?: string, required = false) => <label>{label}
+    <input type="datetime-local" step="1" name={name} required={required} defaultValue={wallTime(iso, zone)} /></label>;
+  return <form className="wait-form" onChange={() => { setError(""); onChange(); }} onSubmit={submit}>
+    <fieldset disabled={busy}>
+      <legend>{en ? "Required together" : "整单必需品"}</legend>
+      {lines.map((line, index) => {
+        const product = catalog.items.find(item => item.id === line.itemGroupId);
+        const children = lines.some(item => item.parentLineId === line.lineId);
+        const specs = Object.entries(product?.attributes ?? {}).filter(([, v]) => ["string", "number", "boolean"].includes(typeof v));
+        return <section className="wait-item" key={line.lineId}>
+          <div className="wait-grid">
+            <label>{en ? "Product" : "商品"} {index + 1}
+              <select required value={product?.id ?? ""} onChange={e => update(line, { itemGroupId: e.target.value, requirements: undefined,
+                alternativeItemGroupIds: undefined, pricingGroupId: undefined, pricingUnit: undefined, usageQuantity: undefined })}>
+                <option value="">{line.itemGroupId || (en ? "Select an item" : "请选择商品")}</option>
+                {catalog.items.map(item => <option value={item.id} key={item.id}>{item.name} · {item.code}</option>)}
+              </select>
+            </label>
+            <label>{en ? "Total units" : "总数量"}<input type="number" required min={1} max={100000} step={1} value={line.quantity || ""}
+              onChange={e => update(line, { quantity: Number(e.target.value) })} /></label>
+            {!children && lines.length > 1 && <label>{en ? "Required accessory for" : "必带附件所属商品"}
+              <select value={line.parentLineId ?? ""} onChange={e => update(line, { parentLineId: e.target.value || undefined })}>
+                <option value="">{en ? "Standalone" : "独立商品"}</option>
+                {lines.map((parent, i) => parent !== line && !parent.parentLineId && <option key={parent.lineId} value={parent.lineId}>
+                  {i + 1} · {catalog.items.find(item => item.id === parent.itemGroupId)?.name ?? parent.itemGroupId}</option>)}
+              </select></label>}
+          </div>
+          {product && <details><summary>{en ? "Required specifications and permitted alternatives" : "必需规格及允许替代的型号"}</summary>
+            {specs.map(([key, val]) => <label className="wait-check" key={key}><input type="checkbox" checked={line.requirements?.[key] === String(val)}
+              onChange={e => { const requirements = { ...line.requirements }; if (e.target.checked) requirements[key] = String(val); else delete requirements[key];
+                update(line, { requirements: Object.keys(requirements).length ? requirements : undefined }); }} />
+              {product.attributeLabels?.[key] ?? key} · {String(val)}</label>)}
+            <label>{en ? "Alternatives (up to 12)" : "允许的备选型号（最多 12 种）"}
+              <select multiple size={4} value={line.alternativeItemGroupIds ?? []} onChange={e => {
+                const options = Array.from(e.target.selectedOptions, item => item.value);
+                if (options.length <= 12) update(line, { alternativeItemGroupIds: options.length ? options : undefined });
+              }}>{catalog.items.filter(item => item.id !== product.id).map(item => <option value={item.id} key={item.id}>{item.name} · {item.code}</option>)}</select>
+            </label>
+          </details>}
+          {lines.length > 1 && !children && <button type="button" className="button button-outline" onClick={() => {
+            onChange(); setLines(lines.filter(item => item.lineId !== line.lineId));
+          }}>{en ? "Remove" : "移除商品"}</button>}
+        </section>;
+      })}
+      <button type="button" className="button button-outline" disabled={lines.length >= 100} onClick={() => { onChange(); setLines([...lines, emptyLine()]); }}>
+        {en ? "Add another item" : "添加商品或必带附件"}</button>
+      <h3>{en ? "Dates and locations" : "取还时间与地点"} · {zone}</h3>
+      <div className="wait-grid">
+        {clock("startAt", en ? "Start" : "起租时间", draft.startAt, true)}{clock("endAt", en ? "End" : "结束时间", draft.endAt, true)}
+        {clock("earliest", en ? "Earliest start" : "最早起租", draft.earliestStartAt)}{clock("latest", en ? "Latest start" : "最晚起租", draft.latestStartAt)}
+      </div>
+      {places.map((place, index) => {
+        const edit = (patch: Partial<Place>) => setPlaces(places.map((row, i) => index === i ? { ...row, ...patch } : row));
+        const pickup = place.fulfillmentMode?.endsWith("pickup_return");
+        return <div className="wait-grid" key={index}>
+          <label>{index ? (en ? "Alternative method" : "允许的备选方式") : (en ? "Fulfillment" : "履约方式")}
+            <select required value={place.fulfillmentMode ?? ""} onChange={e => edit({ fulfillmentMode: catalog.fulfillment.enabledModes.find(m => m === e.target.value),
+              fulfillmentLocationId: undefined, returnLocationId: undefined })}>
+              <option value="">—</option>{catalog.fulfillment.enabledModes.map(mode => <option key={mode} value={mode}>{originalBookingModeLabel(mode, en)}</option>)}
+            </select>
+          </label>
+          <label>{en ? "Location" : "履约地点"}<select required value={place.fulfillmentLocationId ?? ""} onChange={e => edit({ fulfillmentLocationId: e.target.value, returnLocationId: undefined })}>
+            <option value="">—</option>{catalog.locations.filter(item => !item.capabilities || item.capabilities.includes(pickup ? "pickup" : "delivery"))
+              .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select></label>
+          {pickup && <label>{en ? "Return" : "归还地点"}<select required value={place.returnLocationId ?? place.fulfillmentLocationId ?? ""}
+            onChange={e => edit({ returnLocationId: e.target.value })}>
+            <option value="">—</option>{catalog.locations.filter(item => (catalog.fulfillment.allowDifferentReturnLocation || item.id === place.fulfillmentLocationId)
+              && (!item.capabilities || item.capabilities.includes("return"))).map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+          </select></label>}
+          {!!index && <button type="button" className="button button-outline" onClick={() => { onChange(); setPlaces(places.filter((_, i) => i !== index)); }}>{en ? "Remove" : "移除"}</button>}
+        </div>;
+      })}
+      <button type="button" className="button button-outline" disabled={places.length >= 9} onClick={() => { onChange(); setPlaces([...places, {}]); }}>
+        {en ? "Allow another location or method" : "添加可接受的地点或方式"}</button>
+      {needsAddress && <label>{en ? "Delivery address" : "配送地址"}<select name="address" required defaultValue={draft.deliveryAddressId ?? ""}>
+        <option value="">—</option>{addresses.map(row => <option key={row.id} value={row.id}>{row.city} · {row.detail} · {row.phoneMasked}</option>)}
+      </select></label>}
+      <div className="wait-grid">
+        <label>{en ? "Preferred budget" : "偏好预算"}<input name="amount" type="number" min={0} step="0.01" defaultValue={draft.budget?.amount} /></label>
+        <label>{en ? "Currency" : "币种"}<select name="currency" defaultValue={draft.budget?.currency ?? ""}>
+          <option value="">—</option>{RENTAL_CURRENCY_CODES.map(code => <option key={code} value={code}>{code}</option>)}
+        </select></label>
+        {clock("expires", en ? "Wait until" : "候补截止时间", previous?.expiresAt)}
+      </div>
+      <label className="wait-check"><input type="checkbox" checked={sms} onChange={e => setSms(e.target.checked)} />
+        {en ? "Allow SMS alerts for this request" : "同意接收本次候补的到货短信"}</label>
+      {sms && <label>{en ? "Minimum hours between alerts" : "提醒最短间隔（小时）"}<input type="number" name="hours" min={24} max={8760} step={1} defaultValue={previous?.consent?.intervalHours} /></label>}
+      {error && <p role="alert">{error}</p>}
+      <div className="wait-actions">
+        {!detail && <button type="submit" value="search" className="button button-dark">{en ? "Check all items now" : "立即整单查货"}</button>}
+        <button type="submit" value="save" disabled={disabled} className="button button-outline">{detail ? (en ? "Save changes" : "保存修订") : (en ? "Join waitlist" : "登记候补")}</button>
+      </div>
+      <small>{en ? "A search does not reserve stock or register you. Changes to required items may reset your queue time." : "查货不会锁库存或自动登记。修改需求条件可能重新排队。"}</small>
+    </fieldset>
+  </form>;
+}

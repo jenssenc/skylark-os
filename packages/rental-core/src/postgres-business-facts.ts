@@ -1,10 +1,11 @@
 /** Rental报价、券、奖励/权益与通知的PostgreSQL事实仓储；宿主供给当前空间/可见范围和原事件。
  * 保存历史快照及原操作依据，复用调用方事务和金额精度；外部短信执行与批准由原服务负责。 */
 import { matchesRentalCategoryCode, rentalCategoryStorageCode } from "./category-identity";
+import { verifyWaitConsumption } from "./postgres-waitlist-order";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma, $Enums } from "@prisma/client";
-import { Decimal, sqltag as sql, raw, objectEnumValues, PrismaClientKnownRequestError } from "@prisma/client/runtime/library";
+import { Decimal, sqltag as sql, raw, objectEnumValues } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type {
   RentalCategoryCode,
@@ -130,6 +131,7 @@ export interface RentalBusinessFactStore<TTransaction extends RentalBusinessFact
   releaseCouponForOrder(tenantId: string, orderId: string, releasedAt: string, tx: TTransaction): Promise<void>;
   expireClaimedCoupons(tenantId: string, expiredAt: string): Promise<number>;
   voidClaimedCoupon(tenantId: string, couponId: string, reason: string, voidedAt: string, tx: TTransaction): Promise<boolean>;
+  checkWaitlistQuoteBasis?(tx: TTransaction, workspaceId: string, quote: RentalQuoteSnapshotV1, basis: RentalQuoteConfigurationBasis): Promise<void>;
   upsertQuote(quote: RentalQuoteSnapshotV1, expectedBinding?: { categoryVersionId: string; adoptionRevision: number },
     configurationBasis?: RentalQuoteConfigurationBasis): Promise<void>;
   saveQuoteForOriginalOperation?(quote: RentalQuoteSnapshotV1, original: RentalQuoteOriginalOperation,
@@ -396,6 +398,10 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
   ): Promise<boolean> {
     const timestamp = date(consumedAt);
     const workspaceId = await this.contacts.resolveWorkspaceId(tx, tenantId);
+    // 候补报价只能由原建单参加者在本事务绑定原键后消费；普通报价不存在这行。
+    const [source] = await tx.$queryRaw<{ key: string | null }[]>(sql`SELECT CASE WHEN "orderId" IS NULL THEN "orderKey" END AS key
+      FROM rental_waitlist_selections WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} FOR UPDATE`);
+    if (source) verifyWaitConsumption(tx, source.key, quoteId);
     const result = await tx.rentalQuote.updateMany({
       where: { id: quoteId, tenantId, workspaceId, consumedAt: null, expiresAt: { gte: timestamp } },
       data: { consumedAt: timestamp, consumedOrderId: orderId }
@@ -634,6 +640,10 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     return result.count === 1;
   }
 
+  async checkWaitlistQuoteBasis(tx: TTransaction, workspaceId: string, quote: RentalQuoteSnapshotV1, basis: RentalQuoteConfigurationBasis) {
+    await assertQuoteConfigurationBasis(tx, quote.tenantId, workspaceId, quote, basis, this.contacts.quoteConfigurationBasis);
+  }
+
   async upsertQuote(quote: RentalQuoteSnapshotV1, expectedBinding?: { categoryVersionId: string; adoptionRevision: number },
     configurationBasis?: RentalQuoteConfigurationBasis): Promise<void> {
     await this.persistQuote(structuredClone(quote), expectedBinding && { ...expectedBinding }, undefined, undefined,
@@ -766,6 +776,9 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
           if (!data.consumedAt || !Number.isFinite(data.consumedAt.getTime()) || !data.consumedOrderId?.trim()) {
             throw new ConflictException('报价消费需要完整的原时点和订单依据');
           }
+          if ((await client.$queryRaw<{ id: string }[]>(sql`SELECT "quoteId" AS id FROM rental_waitlist_selections
+            WHERE "tenantId"=${quote.tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quote.id}`)).length)
+            throw new ConflictException("候补报价不能通过历史快照补写消费");
           await client.rentalQuote.update({ where: { id: quote.id }, data: {
             consumedAt: data.consumedAt, consumedOrderId: data.consumedOrderId } });
         }
@@ -1098,9 +1111,7 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     const run = async (client: TTransaction): Promise<"inserted" | "duplicate"> => {
       await lockRentalBusinessTenant(client, log.tenantId);
       const workspaceId = await this.contacts.resolveWorkspaceId(client, log.tenantId);
-      try {
-        await client.rentalNotificationLog.create({
-          data: {
+      const data: Prisma.RentalNotificationLogCreateManyInput = {
             id: log.id,
             tenantId: log.tenantId,
             workspaceId,
@@ -1127,21 +1138,17 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
             idempotencyKey: log.idempotencyKey ?? null,
             sentAt: optionalDate(log.sentAt),
             createdAt: date(log.createdAt)
-          }
-        });
-      } catch (error) {
-        // 携带原业务幂等键的P2002沿既有重复通知路径返回duplicate，不覆盖原流水。
-        // 其他错误继续抛给调用方，不能把存储失败当作已成功通知。
-        // PostgreSQL 冲突探测使用 ON CONFLICT DO NOTHING / 显式查询，避免在事务内触发 25P02 中止态。
-        if (
-          log.idempotencyKey &&
-          error instanceof PrismaClientKnownRequestError &&
-          error.code === "P2002"
-        ) {
+      };
+      if (log.idempotencyKey) {
+        // 冲突不将调用方 PG 事务打入中止态；其他唯一键冲突不是既有业务通知。
+        const created = await client.rentalNotificationLog.createMany({ data: [data], skipDuplicates: true });
+        if (!created.count) {
+          const original = await client.rentalNotificationLog.findFirst({ where: { tenantId: log.tenantId, workspaceId,
+            idempotencyKey: log.idempotencyKey }, select: { id: true } });
+          if (!original) throw new ConflictException("原通知幂等记录无法核对");
           return "duplicate";
         }
-        throw error;
-      }
+      } else await client.rentalNotificationLog.create({ data });
       await this.contacts.events?.notification(client, { tenantId: log.tenantId, workspaceId }, log.id);
       return "inserted";
     };
@@ -1177,13 +1184,10 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       if (!scopedWorkspace) throw new ForbiddenException("短信限流空间不属于当前租户，拒绝访问");
       const scopedWorkspaceId = scopedWorkspace.id;
       const reserve = async (scopeKey: string, bucketStart: Date, limit: number) => {
-        try {
-          await client.rentalNotificationRateBucket.create({
-            data: { tenantId, workspaceId: scopedWorkspaceId, scopeKey, bucketStart }
-          });
-        } catch (error) {
-          if (!(error instanceof PrismaClientKnownRequestError && error.code === "P2002")) throw error;
-        }
+        // 同一批的多名收件人共享空间桶；已有桶走 ON CONFLICT，剩余额度仍由条件更新裁定。
+        await client.rentalNotificationRateBucket.createMany({
+          data: [{ tenantId, workspaceId: scopedWorkspaceId, scopeKey, bucketStart }], skipDuplicates: true
+        });
         const result = await client.rentalNotificationRateBucket.updateMany({
           where: { tenantId, workspaceId: scopedWorkspaceId, scopeKey, bucketStart, count: { lt: limit } },
           data: { count: { increment: 1 } }
@@ -1338,6 +1342,22 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
         current.attempts >= current.maxAttempts || !current.leaseUntil || current.leaseUntil.getTime() <= Date.now()) {
         throw new ConflictException("通知投递认领已变化，不能继续发送");
       }
+      if (current.businessObjectType === "waitlist" || current.eventCode === "waitlist.available") {
+        if (!this.contacts.waitlistDispatch) throw new ForbiddenException("候补提醒缺少发送前复核");
+        const denied = await this.contacts.waitlistDispatch(tx, current);
+        if (denied) {
+          const closed = await tx.rentalNotificationLog.updateMany({ where: { id, tenantId, workspaceId, revision: observed.revision },
+            data: { status: "failed", errorMessage: "候补机会已失效或发送依据不足", leaseUntil: null, nextAttemptAt: null,
+              maxAttempts: current.attempts, revision: { increment: 1 } } });
+          if (!closed.count) throw new ConflictException("原候补任务已变化");
+          await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=${denied}
+            WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "logId"=${id}`);
+          const ended = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
+          if (!ended) throw new ConflictException("原候补记录不可用");
+          await this.contacts.events?.notification(tx, { tenantId, workspaceId }, id);
+          return this.notificationDelivery(ended);
+        }
+      }
       // 沿原状态和操作键保留运输不确定性。先提交这个不可重发状态，再访问
       // 供应商；进程退出、响应丢失或随后两次结果写失败都不能把它重新排回队列。
       // 认领/准备不消耗 attempts，仍由明确的本次结果写入递增并释放租约。
@@ -1387,6 +1407,11 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       });
       if (result.count !== 1) return undefined;
       const row = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
+      if (row?.businessObjectType === "waitlist" && (row.sentAt || row.status === "delivered")) {
+        await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "acceptedAt"=COALESCE("acceptedAt",${row.sentAt}::timestamp),
+          "deliveredAt"=CASE WHEN ${row.status}='delivered' THEN COALESCE("deliveredAt",(clock_timestamp() AT TIME ZONE 'UTC')) ELSE "deliveredAt" END
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "logId"=${id} AND id=${row.businessObjectId}`);
+      }
       if (row) await this.contacts.events?.notification(tx, { tenantId, workspaceId }, id);
       return row ? this.toNotificationLog(row) : undefined;
     };

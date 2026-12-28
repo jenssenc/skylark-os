@@ -1,0 +1,134 @@
+/** 同一原事务内读取经营期间。权限、地点和原订单可见性随请求复核，只向经营台提供时间及来源键。 */
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import { isDeepStrictEqual } from "node:util";
+import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
+import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-fact-storage";
+import type { CompositionMemberSource } from "./fixed-compositions";
+import { assertAssetProfileAuthority } from "./postgres-asset-operating-profile";
+import { ASSET_ACCOUNTING_VIEW } from "./asset-accounting-period";
+import { AssetOperatingProfileEventSchema } from "./asset-operating-profile";
+import { assertLotAuthority } from "./postgres-operating-lots";
+import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
+import { readAssetControls } from "./postgres-asset-control-read";
+import { readAssetTransfers } from "./postgres-asset-transfer-read";
+import { assetControlPeriod } from "./asset-control-policy";
+import { calculateAssetUtilization, type AssetUtilizationTarget, type AssetUtilizationWindow } from "./asset-utilization";
+import { UtilizationHistory, readAssetTimeline, type AssetSiteChange } from "./asset-utilization-history";
+import { readUtilizationPossession, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { readStockUtilization, readLotUtilization } from "./postgres-asset-utilization-stock";
+
+interface Access {
+  assetWhere: (id: string) => Promise<Prisma.RentalAssetWhereInput>;
+  orderWhere: () => Prisma.RentalOrderWhereInput;
+  workWhere: () => Prisma.RentalWorkOrderWhereInput;
+  lot: (id: string) => Promise<CompositionMemberSource>;
+}
+const denied = () => new ForbiddenException("资产经营时间需要当前资产、地点和原订单读取范围");
+
+/** 查询和经营期间共用，tx 必须是原宿主已经进入的事务。调用者提供精确时区边界及观察时间。 */
+export async function readAssetUtilization<Tx extends RentalCoreFactTransaction>(tx: Tx, contacts: RentalCoreFactContacts<Tx>,
+  tenantId: string, target: AssetUtilizationTarget, window: AssetUtilizationWindow, access: Access) {
+  const identity = structuredClone(contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
+  const workspaceId = contacts.getRequestWorkspaceId(), locations = structuredClone(contacts.getRequestLocationIds());
+  const dataScope = contacts.getRequestDataScope(), orders = access.orderWhere();
+  const allowed = (code: string) => identity?.permissions?.some(item => item === code || item === "*");
+  if (!workspaceId || !tenantId || !identity?.userId || identity.tenantId !== tenantId || identity.workspaceId !== workspaceId
+    || identity.isSaasAdmin || !["staff", "operator"].includes(identity.audience ?? "") || !dataScope
+    || !Array.isArray(identity.permissions) || !allowed(ASSET_ACCOUNTING_VIEW) || !allowed("rental-os:order:view")
+    || !(allowed("rental-core:asset:view") || allowed("rental-core:asset:manage"))
+    || dataScope === "own" && target.kind === "stock" || locations && (!locations.length
+      || target.kind !== "lot" && target.locationId && !locations.includes(target.locationId))) throw denied();
+  const current = async () => {
+    if (identity.userId !== contacts.getRequestUserId() || !isDeepStrictEqual(identity, contacts.getRequestIdentity())
+      || dataScope !== contacts.getRequestDataScope() || !isDeepStrictEqual(orders, access.orderWhere())
+      || !isDeepStrictEqual(locations, contacts.getRequestLocationIds()) || contacts.getRequestWorkspaceId() !== workspaceId
+      || await contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw denied();
+  };
+  const scope = { tenantId, workspaceId, locations, orders };
+  if (target.kind === "asset") assertAssetProfileAuthority(identity, tenantId, workspaceId);
+  if (target.kind === "lot") assertLotAuthority(identity, tenantId, workspaceId);
+  await requireRentalIndustryEntitlement(contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+  await current();
+  const history = new UtilizationHistory(window);
+  if (history.asOf > Date.now()) throw new BadRequestException("不能在未来观察经营期间");
+  let unit: string;
+  if (target.kind === "asset") {
+    unit = await serialized(tx, scope, target, history, access,
+      !!(allowed("rental-core:maintenance:view") || allowed("rental-core:maintenance:manage")));
+  } else if (target.kind === "lot") {
+    const lot = await access.lot(target.lotId);
+    if (lot.id !== target.lotId || lot.kind !== "lot" || locations && !locations.includes(lot.locationId)) throw denied();
+    await readLotUtilization(tx, scope, lot, history);
+    unit = lot.unit;
+  } else unit = await readStockUtilization(tx, scope, target, history);
+  if (!unit) throw new ConflictException("经营对象缺少计量单位");
+  const result = calculateAssetUtilization(target, unit, window, history.facts, history.gaps);
+  await current();
+  return result;
+}
+
+async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope,
+  target: Extract<AssetUtilizationTarget, { kind: "asset" }>, history: UtilizationHistory, access: Access, workVisible: boolean) {
+  const { tenantId, workspaceId, locations } = scope, { assetId, locationId } = target;
+  const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: assetId,
+    AND: [await access.assetWhere(assetId)] }, select: { status: true, locationId: true, itemGroupId: true,
+    itemGroup: { select: { tenantId: true, workspaceId: true, unit: true, inventoryMode: true } } } });
+  if (!asset || asset.itemGroup.tenantId !== tenantId || asset.itemGroup.workspaceId !== workspaceId
+    || asset.itemGroup.inventoryMode !== "SERIALIZED" || locations && !locations.includes(asset.locationId))
+    throw new NotFoundException("单件资产不在当前范围");
+  const asOf = new Date(history.asOf);
+  const [revision] = await tx.$queryRaw<{ revision: number; body: unknown }[]>(sql`SELECT revision,body
+    FROM rental_asset_operating_profile_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+    AND "assetId"=${assetId} AND "createdAt"<=${asOf} ORDER BY revision DESC LIMIT 1`);
+  const profile = revision && AssetOperatingProfileEventSchema.safeParse(revision.body).data?.after;
+  if (revision && (!profile || profile.assetId !== assetId || profile.tenantId !== tenantId || profile.workspaceId !== workspaceId
+    || revision.revision !== profile.revision || Date.parse(profile.recordedAt) > history.asOf))
+    throw new ConflictException("资产启用依据与原修订不一致");
+  const states = await tx.rentalAssetStatusHistory.findMany({ where: { tenantId, workspaceId, assetId, createdAt: { lte: asOf } },
+    select: { id: true, source: true, sourceId: true, fromStatus: true, toStatus: true, createdAt: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
+  if (states.length > 10000) throw new ServiceUnavailableException("单件状态历史超过读取上限");
+  const exits = await tx.$queryRaw<{ exitId: string; assetHistoryId: string; handedOverAt: Date; recordedAt: Date }[]>(sql`
+    SELECT "exitId","assetHistoryId","handedOverAt","recordedAt" FROM rental_asset_exit_dispositions
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND "recordedAt"<=${asOf} LIMIT 2`);
+  const exit = exits[0];
+  if (exit && (exits.length > 1 || exit.handedOverAt > exit.recordedAt
+    || !states.some(row => row.id === exit.assetHistoryId && row.source === "disposition" && row.sourceId === exit.exitId
+      && row.toStatus === "DISABLED"))) history.gap("source_conflict");
+  const sites: AssetSiteChange[] = [];
+  const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [assetId]);
+  for (const row of transfers) {
+    const at = Date.parse(row.dispatchedAt);
+    if (at >= history.end) continue;
+    if (locations && (!locations.includes(row.fromLocationId) || !locations.includes(row.toLocationId))) throw denied();
+    const ended = row.endedAt ? Date.parse(row.endedAt) : history.end;
+    sites.push({ at, locationId: row.fromLocationId, sourceId: row.id });
+    if (row.endedAt) sites.push({ at: ended, locationId: row.status === "received" ? row.toLocationId : row.fromLocationId, sourceId: row.id });
+    history.add("transit", row.id, row.fromLocationId, at, ended);
+  }
+  const controls = await readAssetControls(tx, tenantId, workspaceId, [assetId]);
+  for (const row of controls) {
+    const period = assetControlPeriod(row);
+    if (!period || Date.parse(period.startAt) >= history.end || Date.parse(period.endAt) <= history.start) continue;
+    if (locations && !locations.includes(row.locationId)) throw denied();
+    history.add("control", row.id, row.locationId, Date.parse(period.startAt), Date.parse(period.endAt));
+  }
+  if (workVisible) {
+    const works = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, assetId, AND: [access.workWhere()],
+      createdAt: { lt: new Date(history.end) } }, select: { id: true, locationId: true, createdAt: true, status: true, reviewedAt: true },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
+    if (works.length > 10000) throw new ServiceUnavailableException("养护历史超过读取上限");
+    for (const work of works) {
+      if (work.status === "cancelled") continue;
+      const until = work.status === "completed" ? work.reviewedAt?.getTime() : history.end;
+      if (until === undefined) history.gap("history_missing", work.createdAt.getTime(), history.end, work.id);
+      else history.add("maintenance", work.id, work.locationId, work.createdAt.getTime(), until);
+    }
+  }
+  await readUtilizationPossession(tx, scope, target, history, sites);
+  readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
+    exit?.handedOverAt.getTime() ?? null, locationId);
+  return asset.itemGroup.unit;
+}

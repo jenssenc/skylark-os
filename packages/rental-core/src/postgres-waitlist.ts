@@ -1,0 +1,202 @@
+/** 需求行保留原内容，队列按当前可办理条件定位。锁、范围、快照和原收据均沿调用者事务。 */
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
+import { randomUUID } from "node:crypto";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import type { RentalIdempotentActionService } from "./postgres-idempotent-actions";
+import { requestFingerprint as hash } from "./postgres-idempotency";
+import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
+import { WAITLIST_NOTIFY } from "./waitlist";
+import { waitKey, waitOrderProof, waitQuoteProof } from "./postgres-waitlist-order";
+import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
+import type { WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation, WaitlistFields,
+  WaitlistIntent, WaitlistOriginal, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistStatus } from "./waitlist";
+
+export interface WaitRow extends WaitScope {
+  id: string; customerId: string; fields: WaitlistFields; status: WaitlistStatus; revision: number; locationId: string;
+  source: WaitlistIntent["source"]; contactHash: string | null; demandKey: string; orderId: string | null;
+  createdAt: Date; updatedAt: Date; queuedAt: Date; expiresAt: Date; available: boolean; supply: number;
+  checkedAt: Date | null; observation: WaitlistIntent["lastObservation"] | null;
+}
+export function effectiveStatus(row: WaitRow, now = new Date()) {
+  return ["active", "paused"].includes(row.status) && row.expiresAt <= now ? "expired" : row.status;
+}
+export function requireActive(row: WaitRow, revision: number) {
+  if (row.revision !== revision || effectiveStatus(row) !== "active") throw new ConflictException("候补已变化或失效，请读取最新清单");
+}
+export function viewIntent(row: WaitRow, staff = false): WaitlistIntent {
+  return { intentId: row.id, revision: row.revision, status: effectiveStatus(row), fields: row.fields, source: row.source,
+    createdAt: row.createdAt.toISOString(), queuedAt: row.queuedAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
+    expiresAt: row.expiresAt.toISOString(), reserved: false, lastObservation: row.observation ?? undefined,
+    ...(staff ? { customerId: row.customerId } : { orderId: row.orderId ?? undefined }) };
+}
+export async function waitRow(tx: WaitTx, scope: WaitScope, id: string, write = false) {
+  const [row] = await tx.$queryRaw<WaitRow[]>(sql`SELECT * FROM rental_waitlist_intents WHERE "tenantId"=${scope.tenantId}
+    AND "workspaceId"=${scope.workspaceId} AND id=${id} ${write ? sql`FOR UPDATE` : sql``}`);
+  if (!row) throw new NotFoundException("候补不存在");
+  return row;
+}
+export async function saveRevision(tx: WaitTx, row: WaitRow, event: { source: "personal" | "delegated" | "system";
+  action: string; actorId: string; operationId: string; delegationId?: string; reason?: string }) {
+  const { tenantId, workspaceId, id, revision } = row;
+  const snapshot = { ...viewIntent(row), places: waitLocations(row.fields.demand), items: waitItems(row.fields.demand) };
+  await tx.$executeRaw(sql`INSERT INTO rental_waitlist_revisions ("tenantId","workspaceId","intentId",revision,"actorId",source,
+    "delegationId","operationId",action,reason,"occurredAt",snapshot) VALUES (${tenantId},${workspaceId},${id},${revision},
+    ${event.actorId},${event.source},${event.delegationId ?? null},${event.operationId},${event.action},${event.reason ?? null},
+    ${row.updatedAt},CAST(${JSON.stringify(snapshot)} AS JSONB))`);
+  await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=COALESCE(reason,'intent_changed')
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${id} AND revision<${revision} AND "logId" IS NULL`);
+}
+export async function expireWait(tx: WaitTx, row: WaitRow) {
+  if (row.status === "expired" || effectiveStatus(row) !== "expired") return;
+  const [expired] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status='expired',"activeKey"=NULL,
+    revision=revision+1,"updatedAt"="expiresAt" WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId}
+    AND id=${row.id} AND revision=${row.revision} AND status IN ('active','paused') RETURNING *`);
+  if (expired) await saveRevision(tx, expired, { source: "system", actorId: "waitlist.expiry", action: "expire", operationId: row.id });
+}
+interface Recorded extends WaitScope {
+  actorId: string; customerId?: string; locations: string[]; delegationId?: string; requestHash: string; receipt: WaitlistReceipt;
+}
+export class WaitStore {
+  constructor(readonly access: WaitAuthority, private readonly actions: RentalIdempotentActionService<WaitTx>) {}
+  async original(tx: WaitTx, actor: WaitActor, operationId: string, request?: unknown): Promise<WaitlistOriginal> {
+    const record = await this.actions.readReceipt({ tenantId: actor.tenantId, action: "waitlist.command", key: waitKey(actor, operationId), orderId: null,
+      replay: value => this.verify(tx, actor, operationId, value, request) }, tx);
+    if (record) return record.receipt;
+    // 只有原报价、实际消费和建单收据共同证明时才回读结果；GET 不修复投影或再次下单。
+    const proof = actor.client && await waitOrderProof(tx, actor, actor.actorId, operationId, request);
+    return proof?.receipt ?? { state: "unknown", operationId, retryable: false };
+  }
+  private async verify(tx: WaitTx, actor: WaitActor, operationId: string, value: unknown, request?: unknown) {
+    const record = value as Recorded | undefined;
+    if (!record || record.tenantId !== actor.tenantId || record.workspaceId !== actor.workspaceId || record.actorId !== actor.actorId
+      || record.receipt?.state !== "committed" || record.receipt.operationId !== operationId || !Array.isArray(record.locations)) return undefined;
+    if (request !== undefined && record.requestHash !== hash(request)) throw new ConflictException("原候补操作已绑定其他请求");
+    assertPlaces(actor, record.locations);
+    if (!actor.client && record.receipt.action === "notify") waitActor(undefined, WAITLIST_NOTIFY);
+    if (record.receipt.action === "order" || record.receipt.action === "quote") {
+      if (!actor.client || actor.actorId !== record.customerId) return undefined;
+      if (record.receipt.action === "order") {
+        const original = await waitOrderProof(tx, actor, actor.actorId, operationId, request);
+        if (!original || hash(original.receipt) !== hash(record.receipt)) return undefined;
+      } else {
+        if (!record.receipt.quote || !await waitQuoteProof(tx, actor, record.receipt, record.receipt.quote)) return undefined;
+      }
+    }
+    if (record.customerId) {
+      await this.access.delegate(tx, actor, record.customerId, record.locations, record.delegationId ? {
+        customerId: record.customerId, delegationId: record.delegationId } : undefined);
+      if (record.receipt.intentId) {
+        const row = await waitRow(tx, actor, record.receipt.intentId);
+        await this.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
+        if (row.customerId !== record.customerId || row.revision < (record.receipt.revision ?? 1) - (record.receipt.action === "order" ? 1 : 0)) return undefined;
+        if (record.receipt.action === "order" && row.orderId && row.orderId !== record.receipt.orderId) return undefined;
+      }
+    }
+    return record;
+  }
+  async command(tx: WaitTx, actor: WaitActor, operationId: string, request: unknown, run: () => Promise<{
+    receipt: WaitlistReceipt; locations: string[]; customerId?: string; delegationId?: string }>) {
+    const key = waitKey(actor, operationId);
+    const { result } = await this.actions.executeInTransaction<Recorded>({ tenantId: actor.tenantId, action: "waitlist.command", key,
+      fallbackKey: key, request, replay: value => this.verify(tx, actor, operationId, value, request), run: async () => {
+        const value = await run();
+        return { tenantId: actor.tenantId, workspaceId: actor.workspaceId, actorId: actor.actorId, requestHash: hash(request), ...value };
+      } }, tx);
+    return result.receipt;
+  }
+  async change(actor: WaitActor, input: WaitlistRegister | WaitlistRevise | WaitlistControl, grant?: WaitlistDelegated) {
+    const customerId = actor.client ? actor.actorId : grant?.customerId;
+    if (!customerId) throw new ForbiddenException("须指定本人授权的代办客户");
+    const { tenantId, workspaceId, actorId } = actor, { operationId, reason } = input;
+    const source = actor.client ? "personal" : "delegated";
+    const action = "action" in input ? input.action : "intentId" in input ? "revise" : "register";
+    return this.access.run(actor, tx => this.command(tx, actor, operationId, { action, input }, async () => {
+      // 空队列也有稳定互斥点；不同设备或不同员工同刻登记，按客户串行判断有效重复。
+      await tx.$queryRaw(sql`SELECT id FROM customer_profiles WHERE "tenantId"=${tenantId} AND id=${customerId} FOR UPDATE`);
+      const prev = "intentId" in input ? await waitRow(tx, actor, input.intentId, true) : undefined;
+      if (prev && "intentId" in input) {
+        if (prev.customerId !== customerId) throw new NotFoundException("候补不存在");
+        await this.access.delegate(tx, actor, customerId, waitLocations(prev.fields.demand), grant);
+        if (prev.revision !== input.expectedRevision || !["active", "paused"].includes(effectiveStatus(prev))
+          || action === "resume" && prev.status !== "paused" || action === "pause" && prev.status !== "active")
+          throw new ConflictException("原候补状态或修订已变化");
+      }
+      const fields = "fields" in input ? structuredClone(input.fields) : prev!.fields;
+      const demand = fields.demand, demandKey = waitDemandKey(demand), locations = waitLocations(demand);
+      const changed = prev?.demandKey !== demandKey;
+      let contactHash = prev?.contactHash ?? null;
+      if ("fields" in input || action === "resume") {
+        const contact = await this.access.demand(tx, actor, customerId, demand, grant);
+        if (!actor.client && "fields" in input && fields.consent?.sms) throw new ForbiddenException("代办员工不能代客户同意提醒");
+        if ("fields" in input) {
+          if (!actor.client && !changed) fields.consent = prev?.fields.consent;
+          if (actor.client || changed) contactHash = fields.consent?.sms ? this.access.contactKey(actor, customerId, contact.phone) : null;
+        }
+      }
+      const now = new Date(), expiresAt = waitDeadline(fields);
+      if (expiresAt <= now) throw new BadRequestException("已超过最晚可办理时间");
+      const evidence = { customerId, locations, ...(grant ? { delegationId: grant.delegationId } : {}) };
+      if (changed) {
+        const [duplicate] = await tx.$queryRaw<WaitRow[]>(sql`SELECT * FROM rental_waitlist_intents
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND "activeKey"=${demandKey} FOR UPDATE`);
+        if (duplicate && effectiveStatus(duplicate, now) !== "expired") {
+          if (prev) throw new ConflictException("已有相同有效候补，请核对原清单");
+          return { ...evidence, receipt: { state: "committed", operationId, action, intentId: duplicate.id,
+            revision: duplicate.revision, status: duplicate.status, duplicate: true } };
+        }
+        if (duplicate) await expireWait(tx, duplicate);
+      }
+      const status = action === "cancel" ? "cancelled" : action === "pause" ? "paused" : action === "resume" ? "active" : prev?.status ?? "active";
+      const queuedAt = !prev || changed || action === "resume" ? now : prev.queuedAt;
+      const places = JSON.stringify(locations), items = JSON.stringify(waitItems(demand));
+      const startAt = new Date(demand.earliestStartAt ?? demand.startAt);
+      const endAt = new Date(Date.parse(demand.endAt) + Date.parse(demand.latestStartAt ?? demand.startAt) - Date.parse(demand.startAt));
+      const [row] = prev ? await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status=${status},revision=revision+1,
+        "updatedAt"=${now},"queuedAt"=${queuedAt},"expiresAt"=${expiresAt},"demandKey"=${demandKey},"activeKey"=${status === "cancelled" ? null : demandKey},
+        fields=CAST(${JSON.stringify(fields)} AS JSONB),"contactHash"=${contactHash},"locationId"=${demand.fulfillmentLocationId},
+        places=CAST(${places} AS JSONB),items=CAST(${items} AS JSONB),"startAt"=${startAt},"endAt"=${endAt},
+        available=CASE WHEN ${changed} THEN FALSE ELSE available END,observation=NULL,"checkedAt"=NULL,"sweptAt"=NULL
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${prev.id} AND revision=${prev.revision} RETURNING *`)
+        : await tx.$queryRaw<WaitRow[]>(sql`INSERT INTO rental_waitlist_intents
+          ("tenantId","workspaceId",id,"customerId","locationId","demandKey","activeKey",revision,status,source,"createdAt","updatedAt","queuedAt","expiresAt",fields,"contactHash",places,items,"startAt","endAt")
+          VALUES (${tenantId},${workspaceId},${randomUUID()},${customerId},${demand.fulfillmentLocationId},${demandKey},${demandKey},1,'active',${source},
+            ${now},${now},${now},${expiresAt},CAST(${JSON.stringify(fields)} AS JSONB),${contactHash},CAST(${places} AS JSONB),CAST(${items} AS JSONB),${startAt},${endAt}) RETURNING *`);
+      if (!row) throw new ConflictException("候补修订已变化");
+      await saveRevision(tx, row, { source, action, actorId, operationId, reason, delegationId: grant?.delegationId });
+      await this.access.delegate(tx, actor, customerId, locations, grant);
+      return { ...evidence, receipt: { state: "committed", action, operationId, intentId: row.id, revision: row.revision, status: row.status } };
+    }));
+  }
+  async grants(actor: WaitActor): Promise<WaitlistDelegation[]> {
+    if (!actor.client) throw new ForbiddenException();
+    return this.access.run(actor, async tx => {
+      const rows = await tx.$queryRaw<{id: string; employeeId: string; locationId: string; expiresAt: Date; revokedAt: Date | null}[]>(sql`
+        SELECT * FROM rental_waitlist_delegations WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+        AND "customerId"=${actor.actorId} ORDER BY "createdAt" DESC, id`);
+      return rows.map(g => ({ delegationId: g.id, employeeId: g.employeeId, locationId: g.locationId, expiresAt: g.expiresAt.toISOString(),
+        state: g.revokedAt ? "revoked" : g.expiresAt <= new Date() ? "expired" : "active" }));
+    });
+  }
+  grant(actor: WaitActor, input: WaitlistDelegate | (WaitlistCommand & { delegationId: string })) {
+    if (!actor.client) throw new ForbiddenException();
+    const { tenantId, workspaceId, actorId: customerId } = actor, { operationId } = input;
+    const action = "delegationId" in input ? "revoke" : "delegate";
+    return this.access.run(actor, tx => this.command(tx, actor, operationId, { action, input }, async () => {
+      if ("delegationId" in input) {
+        const [row] = await tx.$queryRaw<{ locationId: string }[]>(sql`UPDATE rental_waitlist_delegations
+          SET "revokedAt"=COALESCE("revokedAt",(clock_timestamp() AT TIME ZONE 'UTC')) WHERE "tenantId"=${tenantId}
+          AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND id=${input.delegationId} RETURNING "locationId"`);
+        if (!row) throw new NotFoundException("委托不存在");
+        return { customerId, locations: [row.locationId], receipt: { state: "committed", operationId, action, delegationId: input.delegationId } };
+      }
+      const { employeeId, locationId } = input, expires = new Date(input.expiresAt), now = new Date(), delegationId = randomUUID();
+      if (expires <= now || expires.getTime() - now.getTime() > 30 * 86400000) throw new BadRequestException("请选择未来30天内的委托截止");
+      if (!await tx.workspaceMember.findFirst({ where: { tenantId, workspaceId, userId: employeeId, isActive: true, user: { isActive: true, isSaasAdmin: false } } })
+        || !await tx.rentalFulfillmentLocation.findFirst({ where: { tenantId, workspaceId, id: locationId, status: "enabled" } }))
+        throw new NotFoundException("受托员工或地点不可用");
+      await tx.$executeRaw(sql`INSERT INTO rental_waitlist_delegations (id,"tenantId","workspaceId","customerId","employeeId","locationId","createdAt","expiresAt")
+        VALUES (${delegationId},${tenantId},${workspaceId},${customerId},${employeeId},${locationId},${now},${expires})`);
+      return { customerId, locations: [locationId], receipt: { state: "committed", operationId, action, delegationId } };
+    }));
+  }
+}

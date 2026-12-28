@@ -1,0 +1,87 @@
+/** 单件／真实经营批次的经营期间。服务归属、登记、实收实付分开。金额沿原币，空缺不能当零。 */
+import { z } from "zod";
+import { acquisitionMoney } from "./asset-acquisitions";
+import { assetProfileId } from "./asset-operating-profile";
+import { rentOperationId } from "./order-rent-confirmation";
+
+export const ASSET_ACCOUNTING_VIEW = "rental-core:asset:profit:view";
+export const ASSET_ACCOUNTING_EXPORT = "rental-core:asset:profit:export";
+export const ASSET_DEPRECIATION_VIEW = "rental-core:asset:depreciation:view";
+export const ASSET_PERIOD_WRITES = {
+  policy: "rental-core:asset:period:policy", close: "rental-core:asset:period:close",
+  adjust: "rental-core:asset:period:adjust", depreciation: "rental-core:asset:depreciation:manage",
+  spend: "rental-core:asset:cost:payment", refund: "rental-core:asset:cost:payment", reverse: "rental-core:asset:cost:payment"
+} as const;
+export const ASSET_PERIOD_ACTIONS = ["policy", "close", "adjust", "depreciation", "spend", "refund", "reverse"] as const;
+export const periodMonth = z.string().regex(/^[1-9][0-9]{3}-(0[1-9]|1[0-2])$/u);
+export const assetPeriodTarget = z.object({ kind: z.enum(["asset", "lot"]), id: assetProfileId }).strict();
+const note = (limit: number) => z.string().trim().min(1).max(limit);
+const instant = z.string().datetime({ offset: true });
+const ref = z.object({ kind: z.enum(["receipt", "work_order"]), id: assetProfileId,
+  revision: z.number().int().positive(), classification: z.enum(["capital", "expense"]) }).strict();
+const shared = z.object({ month: periodMonth, operationId: rentOperationId, previewToken: z.string().regex(/^[a-f0-9]{64}$/u),
+  confirmed: z.literal(true), reason: note(500) }).strict();
+const payment = shared.extend({ source: ref, occurredAt: instant, amount: acquisitionMoney.refine(n => n > 0),
+  reference: note(200), evidence: note(1000) });
+export const assetPeriodCommand = z.discriminatedUnion("action", [
+  shared.extend({ action: z.literal("policy"), closeEnabled: z.boolean(), allowPartial: z.boolean(), evidence: note(1000) }),
+  shared.extend({ action: z.literal("close"), acknowledgePartial: z.boolean() }),
+  shared.extend({ action: z.literal("adjust"), adjustmentMonth: periodMonth }),
+  shared.extend({ action: z.literal("depreciation"), method: z.literal("straight_line"), startDate: z.string().regex(/^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$/u),
+    months: z.number().int().min(1).max(600), residual: acquisitionMoney, impairment: acquisitionMoney, evidence: note(1000) }),
+  payment.extend({ action: z.literal("spend") }),
+  payment.extend({ action: z.literal("refund"), originalId: z.string().uuid() }),
+  payment.extend({ action: z.literal("reverse"), originalId: z.string().uuid() })
+]);
+export type AssetPeriodAction = typeof ASSET_PERIOD_ACTIONS[number];
+export type AssetPeriodCommand = z.infer<typeof assetPeriodCommand>;
+export type AssetPeriodTarget = z.infer<typeof assetPeriodTarget>;
+export type AssetCostReference = z.infer<typeof ref>;
+export type AssetPeriodReceipt = { status: "unknown" } | ({ target: AssetPeriodTarget; action: AssetPeriodAction; operationId: string } & (
+  { status: "committed"; revision: number; eventId: string } | { status: "rejected"; message: string }));
+export interface AssetPeriodCost extends AssetCostReference {
+  amount: number; serviceFrom: string; serviceTo: string; recordedAt: string;
+  paid: number | null; outstanding: number; taxBasis: "tax_included" | "unspecified";
+}
+export interface AssetDepreciationPolicy {
+  revision: number; startDate: string; months: number; method: "straight_line"; basis: number; residual: number;
+  impairment: number; before: number; recordedAt: string; evidence: string; timeZone: string;
+}
+export interface AssetDepreciation {
+  policies: AssetDepreciationPolicy[]; expense: number; impairment: number; accumulated: number; bookValue: number;
+  schedule: { month: string; days: number; calendarDays: number; expense: number; impairment: number; bookValue: number; revision: number }[];
+}
+export const ASSET_PERIOD_METRICS = ["rent", "expense", "capital", "depreciation", "impairment", "received", "refunded", "voided",
+  "expensePaid", "capitalPaid", "disposal"] as const;
+export type AssetPeriodMetric = typeof ASSET_PERIOD_METRICS[number];
+export interface AssetPeriodEntry {
+  source: "order" | "receipt" | "work_order" | "depreciation" | "disposal";
+  sourceId: string; key: string; revision: string; metric: AssetPeriodMetric;
+  amount: number; occurredAt: string; recordedAt: string; month: string; recordedMonth: string;
+}
+export type AssetPeriodAmounts = Record<AssetPeriodMetric, number | null> & {
+  contribution: number | null; afterDepreciation: number | null; netCash: number | null;
+};
+export interface AssetPayback {
+  status: "incomplete" | "not_applicable" | "uncovered" | "covered" | "uncovered_again";
+  firstCoveredAt: string | null; investment: number | null; netReturned: number | null; remaining: number | null;
+}
+export interface AssetPeriodSnapshot {
+  version: number; observedAt: string; amounts: AssetPeriodAmounts; entries: AssetPeriodEntry[]; gaps: string[];
+}
+/** GET /rental/v1/asset-accounting/{kind}/{id}?month=YYYY-MM。导出使用同路径 /export，传 month 与 previewToken。
+ * POST 同路径 /commands 传 AssetPeriodCommand。GET /operations/{operationId}?action=... 查本人原收据。 */
+export interface AssetPeriodView {
+  target: AssetPeriodTarget; label: string; itemGroupId: string; locationId: string; unit: string; quantity: number; currency: string;
+  month: string; timeZone: string; startAt: string; endAt: string; observedAt: string; activatedAt: string | null; exitedAt: string | null;
+  previewToken: string; revision: number; allowedActions: AssetPeriodAction[]; canExport: boolean;
+  policy: { closeEnabled: boolean; allowPartial: boolean; revision: number; timeZone: string } | null;
+  costs: AssetPeriodCost[];
+  payments: { id: string; action: "spend" | "refund" | "reverse"; originalId: string | null; source: AssetCostReference;
+    occurredAt: string; recordedAt: string; amount: number; reference: string; evidence: string }[];
+  depreciation: AssetDepreciation | null; payback: AssetPayback;
+  /** 当月原版、已入调整、实时预览分别阅读。同一份额只选一个口径。 */
+  closed: AssetPeriodSnapshot | null; adjusted: AssetPeriodSnapshot | null; current: AssetPeriodSnapshot;
+  adjustments: { month: string; adjustmentMonth: string; revision: number; recordedAt: string; entries: AssetPeriodEntry[] }[];
+  recorded: AssetPeriodEntry[]; pendingAdjustment: AssetPeriodEntry[];
+}

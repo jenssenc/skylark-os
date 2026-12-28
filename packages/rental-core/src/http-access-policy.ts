@@ -30,6 +30,7 @@ import { PaymentReconciliationController } from "./http-payment-reconciliation.c
 import { StaffOfflinePaymentController } from "./http-staff-payments.controller";
 import { FilesController } from "./http-files.controller";
 import { AcquisitionEvidenceController } from "./http-acquisition-evidence.controller";
+import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
@@ -83,6 +84,7 @@ const enterprise = EnterpriseWorkflowsController.prototype, merchant = Enterpris
 const handoff = EnterpriseRentalHandoffMerchantController.prototype;
 const files = FilesController.prototype, staffFiles = StaffUploadsController.prototype;
 const acquisitionFiles = AcquisitionEvidenceController.prototype;
+const personalWait = ClientWaitlistController.prototype, employeeWait = RentalWaitlistController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
@@ -156,6 +158,16 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
+  ...reviewed(ClientWaitlistController, [personalWait.detail, personalWait.list, personalWait.original, personalWait.grants, personalWait.orderSource], "buffered-read",
+    "原本人签名、会员、空间及候补权益在读取事务复验；原号只回读本人记录，不执行历史动作"),
+  ...reviewed(ClientWaitlistController, [personalWait.register, personalWait.revise, personalWait.control, personalWait.delegate,
+    personalWait.revoke, personalWait.open, personalWait.search, personalWait.quote, personalWait.order], "transactional-write",
+    "本人签名原锁和 Core 权益参加意向、观察、报价和原建单事务；本人选择绑定原报价，收据与转化同事务"),
+  ...reviewed(RentalWaitlistController, [employeeWait.detail, employeeWait.list, employeeWait.original, employeeWait.statistics, employeeWait.orderSource], "buffered-read",
+    "按当前客户及地点范围过滤，订单单独按原权限检查，原操作号不授予代办"),
+  ...reviewed(RentalWaitlistController, [employeeWait.search, employeeWait.register, employeeWait.revise, employeeWait.control,
+    employeeWait.preview, employeeWait.notify], "transactional-write",
+    "员工当前会话、Core 与订阅范围，代办另核本人委托；批次限原观察和同意，原通知记录提交后才可派发"),
   ...reviewed(AcquisitionEvidenceController, [acquisitionFiles.list, acquisitionFiles.observe], "buffered-read",
     "当前取得凭证及原修订范围同事务复验；普通读核ALC权益，本人原键仅观察冻结结果，不签发PUT"),
   ...reviewed(AcquisitionEvidenceController, [acquisitionFiles.create, acquisitionFiles.complete, acquisitionFiles.reconcile], "transactional-write",
@@ -414,6 +426,10 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "原订单锁内复核全部资产和预览版本，同一事务保存权重、尾差与本人原键"),
   ...reviewed(RentalCoreController, [core.confirmedOriginalRentCash, core.orderAssetAccounting, core.rentCashReconciliationReceipt], "buffered-read",
     "复用同一快照的原财务、订单、资产授权和已确认权重；只读可核的实收、实退"),
+  ...reviewed(RentalCoreController, [core.assetPeriod, core.exportAssetPeriod, core.assetPeriodReceipt], "buffered-read",
+    "期间原件按资产、财务、订单和成本权限交集读取，导出复核版本，操作查询核本人及原对象"),
+  ...reviewed(RentalCoreController, [core.commandAssetPeriod], "transactional-write",
+    "原幂等事务内锁定经营空间，核原件修订与实付余额，追加事件及关期快照，保留本人原键收据"),
   ...reviewed(RentalCoreController, [core.reconcileOriginalRentCash], "transactional-write",
     "原财务和已确认报价行在订单锁内核证据、余额与追加撤销；归属和原收据同事务"),
   ...reviewed(RentalCoreController, [core.commandReceiptCost, core.commandWorkOrderCost], "transactional-write",
@@ -422,8 +438,14 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "取得凭证只读当前独立权限、地点/本人及原资产范围；本人原键读取不初始化事实或扩大Core停用范围"),
   ...reviewed(RentalCoreController, [core.commandAssetAcquisition], "transactional-write",
     "原幂等事务与Tenant/空间/凭证/来源锁提交数量关联、CAS与追加履历；不写库存和资金，明确业务拒绝回滚保存点后留原收据"),
+  ...reviewed(RentalCoreController, [core.assetUtilization], "buffered-read",
+    "同一快照只读原履约、在册与经营期间，核权益、经营查看权、原对象及地点范围，返回前复核身份"),
   ...reviewed(RentalCoreController, [core.assetOperatingProfile, core.assetOperatingProfileReceipt, core.assetRentalLineage], "buffered-read",
     "经营档案沿当前资产范围、独立读取权限及同一快照，原键只读本人收据"),
+  ...reviewed(RentalCoreController, [core.assetExitSource, core.assetExits, core.assetExit, core.assetExitReceipt], "buffered-read",
+    "按原对象、两端地点和当前权限读取退出与交接，处置款和冲突入口单独核权，原收据只回本人原键"),
+  ...reviewed(RentalCoreController, [core.commandAssetExit], "transactional-write",
+    "审批和交接分开，原库存事务复核权益、权属、占用及保证金，按原修订和操作号留交接与处置收款凭证"),
   ...reviewed(RentalCoreController, [core.operatingLots, core.operatingLot, core.operatingLotReceipt], "buffered-read",
     "经营批次沿当前权益、独立读取权和地点/本人范围；原收据仅本人原键，未知不重发"),
   ...reviewed(RentalCoreController, [core.fixedCompositions, core.fixedComposition, core.fixedCompositionMember, core.fixedCompositionReceipt], "buffered-read",

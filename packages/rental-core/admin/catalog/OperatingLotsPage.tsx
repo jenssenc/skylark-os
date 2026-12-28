@@ -11,7 +11,7 @@ import { lotActionSchema, type OperatingLot, type OperatingLotView, type LotActi
 import { useOrderEditor } from "../orders/useOrderEditor";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { createLotRecovery } from "./operating-lot-operation";
-import { RENTAL_CATALOG_PAGES } from "./pages";
+import { assetExitLocation, assetPeriodLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
 type Values = Partial<RegisterLot & RestructureLot>;
 type Editor = { id: string; action: LotAction; revision: number; sequence: number; parents: OperatingLotView[]; timeZone: string };
@@ -111,6 +111,16 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
       {acquisitionId?<QueryState loading={acquisition.isLoading} error={acquisition.error} onRetry={()=>acquisition.refetch({throwOnError:true})}>{source&&<Button disabled={blocked||!canWrite()||source.record.status!=="confirmed"||acquisition.isFetching} onClick={openRegister}>{t("从此凭证接收登记批次")}</Button>}</QueryState>
         :<p>{t("请从已确认取得凭证进入经营批次登记。")}</p>}</>}
     {lotId&&<QueryState loading={detail.isLoading} error={detail.error} onRetry={refresh}>{data&&record&&<>{facts(record)}
+      {host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions) && <Button disabled={detail.isFetching} onClick={() => {
+        assertRead();
+        if (snapshot.current === record && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions))
+          host.navigate(resolveCorePageLocation(host.pages, assetPeriodLocation("lot", record.id)));
+      }}>{t("经营核对")}</Button>}
+      {host.canAccess("rental", RENTAL_CATALOG_PAGES.exits.permissions) && <Button disabled={detail.isFetching} onClick={() => {
+        assertRead();
+        if (snapshot.current === record && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.exits.permissions))
+          host.navigate(resolveCorePageLocation(host.pages, assetExitLocation()) + "?" + new URLSearchParams({ kind: "lot", targetId: record.id }));
+      }}>{t("资产退出")}</Button>}
       <ListSection title={t("原来源份额")}><Table rowKey="rootId" dataSource={record.portions} pagination={false} scroll={{x:600}} columns={[
         {title:t("原根批次"),dataIndex:"rootId"},{title:t("份额数量"),dataIndex:"quantity"},{title:t("根登记数量"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.quantity},
         {title:t("原接收流水"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.source.receiptId},

@@ -115,7 +115,8 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   }
 
 
-  async accounting(tenantId: string, orderId: string, timeZone: string, readFunding: ReadOrderFunding<Tx>, readOrder: ReadOrder<Tx>, existingTx?: Tx) {
+  async accounting(tenantId: string, orderId: string, timeZone: string, readFunding: ReadOrderFunding<Tx>, readOrder: ReadOrder<Tx>, existingTx?: Tx,
+    consume?: (cash: import("./confirmed-rent-cash").ConfirmedRentCash) => void) {
     const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
     if (!RENT_CASH_FINANCE_READ.some(scope.has) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
       throw scope.forbidden();
@@ -144,7 +145,9 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
           AND q."pricingContext"->>'timeZone'=${timeZone} AND rate.matches=1 AND l.n<=200
           AND rate.unit IN ('hour','day_24h','calendar_day','week','month','night','shift')`);
       scope.assertCurrent();
-      return projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)));
+      const projection = projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)));
+      consume?.(cash);
+      return projection;
     };
     return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
   }

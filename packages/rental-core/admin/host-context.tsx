@@ -260,6 +260,7 @@ export function createRentalAdminHost(options: RentalAdminHostOptions): RentalAd
         return result;
       };
       const catalog = createRentalCatalogPageContext({ ...workspace, requestImage: options.requestImage,
+        actorId: scopeKey ? workspaceSession.user?.id : undefined,
         operationScopeKey: scopeKey ? rentalOrderSessionScope(workspaceSession) : undefined });
       const tenant = { runtime, session, getSession: getTenantSession, queryScope: state.queryScope };
       const business = { ...tenant, session: workspaceSession, getSession: getWorkspaceSession };

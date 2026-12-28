@@ -12,6 +12,7 @@ export function createRentalHttpApplications(application: RentalApplication, inp
   const { database, primary, foundation, customers, integrations, client, enterprise } = application;
   return {
     rental: {
+      waitlist: application.waitlist,
       ...primary, database, allocation: application.workers.allocation, orderConfirmation: application.orderConfirmation,
       idempotent: foundation.idempotent, reports: integrations.reports, serviceCapacities: foundation.serviceCapacities,
       funding: foundation.funding, documents: integrations.documents, operationLogs: application.operationLog,

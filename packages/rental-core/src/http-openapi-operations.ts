@@ -5,7 +5,11 @@ import { RENTAL_EXCHANGE_INSPECTION_OPERATIONS } from "./http-openapi-rental-exc
 import { RENTAL_MARKETING_OPERATIONS } from "./http-openapi-marketing-schemas";
 import { RENTAL_INTEGRATION_LEDGER_HTTP_OPERATIONS } from "./http-openapi-integration-operations";
 import { RENTAL_ACQUISITION_OPERATIONS } from "./http-openapi-asset-acquisitions";
+import { WAITLIST_OPERATIONS } from "./http-openapi-waitlist";
 import { RENTAL_LOT_OPERATIONS } from "./http-openapi-operating-lots";
+import { RENTAL_EXIT_OPERATIONS } from "./http-openapi-asset-exit";
+import { ASSET_PERIOD_OPERATIONS } from "./http-openapi-asset-accounting";
+import { ASSET_UTILIZATION_OPERATION } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_OPERATIONS } from "./http-openapi-receipt-costs";
 import { ORDER_RENT_BASIS_OPERATION, ORDER_RENT_CONFIRMATION_OPERATIONS } from "./http-openapi-order-rent-basis";
 import { RENTAL_WORK_ORDER_COST_OPERATIONS } from "./http-openapi-work-order-costs";
@@ -1485,7 +1489,8 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
     operationId: "getTenantBootstrapPreview",
     summary: "Preview tenant bootstrap template",
     permissions: ["system:tenant:bootstrap", "system:tenant:manage"],
-    responseSchema: "TenantBootstrapPreview"
+    responseSchema: "TenantBootstrapPreview",
+    errorResponses: { 503: { description: "租赁部署不可用或尚未开放新业务准入", schema: objectSchema } }
   },
   {
     method: "post",
@@ -1495,7 +1500,8 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
     summary: "Bootstrap tenant",
     permissions: ["system:tenant:bootstrap", "system:tenant:manage"],
     requestSchema: "TenantBootstrapRequest",
-    responseSchema: "TenantBootstrapResult"
+    responseSchema: "TenantBootstrapResult",
+    errorResponses: { 503: { description: "租赁部署不可用或尚未开放新业务准入", schema: objectSchema } }
   },
   { method: "get", path: "/api/platform/tenant-bootstrap/category-options", tag: "Platform Rental Core", operationId: "getRentalCategoryOpeningOptions",
     summary: "Read bounded Core-owned options eligible for a new tenant or the specified existing tenant. Published and explicit builtin-demo sources are distinct; metadata does not authorize creation.",
@@ -1507,7 +1513,11 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
       ["categoryCode", "name", "recommended", "defaultWorkspaceName"], false) } }, ["structureVersion", "source", "truncated", "options"], false) },
   ...RENTAL_INTEGRATION_LEDGER_HTTP_OPERATIONS,
   ...RENTAL_ACQUISITION_OPERATIONS,
+  ...WAITLIST_OPERATIONS,
   ...RENTAL_LOT_OPERATIONS,
+  ...RENTAL_EXIT_OPERATIONS,
+  ...ASSET_PERIOD_OPERATIONS,
+  ASSET_UTILIZATION_OPERATION,
   ...RENTAL_RECEIPT_COST_OPERATIONS,
   ...RENTAL_WORK_ORDER_COST_OPERATIONS,
   ORDER_RENT_BASIS_OPERATION,

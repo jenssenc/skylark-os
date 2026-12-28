@@ -1,4 +1,6 @@
 import { CostAsOf } from "./CostAsOf";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
+import { AssetPeriodLink } from "./AssetPeriodLink";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { InputNumber } from "antd";
@@ -127,6 +129,9 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
       {target && <><p>{t("接收关联标识")} · {target.claimId}</p><p>{t("实收份额金额")} · {target.amount === null ? t("待核实") : money(target.amount, target.currency)}</p>
         <QueryState loading={query.isFetching || query.isLoading} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
           {view && <><p>{view.record ? t(statuses[view.record.status]) : t("尚未登记成本")}</p>{view.record && facts(view.record)}
+            {view.record?.status === "confirmed" && view.record.source.assetId && !editor && <AssetPeriodLink payments
+              assetId={view.record.source.assetId} month={businessDateKey(view.record.fields.serviceFrom, target.timeZone).slice(0, 7)}
+              check={() => check(target)} />}
             <CostAsOf key={JSON.stringify(key)} queryKey={key} id={target.claimId} timeZone={target.timeZone} render={facts}
               read={async (at, signal) => { check(target); const result = await api.receiptCostAt(target.claimId, at, { signal }); check(target); return result; }} />
             {RECEIPT_COST_ACTIONS.filter(action => allowed(target, view, action)).map(action =>

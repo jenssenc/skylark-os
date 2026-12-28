@@ -1,0 +1,101 @@
+/** 标准装配共用原认证、到期任务、报价、交易和通知；不创建独立队列或身份。 */
+import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import { CoreAccessError } from "@rental-os/core-host";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import type { RentalApplication } from "./application";
+import type { RentalBusinessFactContacts } from "./business-fact-storage";
+import { RENTAL_APPLICATION_JOB_DESCRIPTORS, type RentalApplicationWorkerAuthority } from "./application-participants";
+import { resolveUserBusinessLocationScope } from "./business-location-scope";
+import { RENTAL_CORE_ID } from "./core-identity";
+import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
+import { effectiveStatus, WaitStore, waitRow } from "./postgres-waitlist";
+import { WaitRead } from "./postgres-waitlist-read";
+import { scanWaitlist } from "./postgres-waitlist-scan";
+import { WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
+import { WaitTrade } from "./waitlist-trade";
+import { createWaitlistMatcher } from "./waitlist-matching";
+import { waitLocations } from "./waitlist-validation";
+import { WaitNotifications, waitEvent, waitFrequency } from "./waitlist-notifications";
+import { WAITLIST_NOTIFY, type WaitlistOriginal } from "./waitlist";
+import { canManageWorkspaceWideNotifications } from "./workbench";
+
+type Sources = Pick<RentalApplication, "database" | "primary" | "client" | "foundation" | "customers" | "authSource" | "integrations" | "secrets">;
+export interface WaitlistApplication {
+  store: Pick<WaitStore, "grants" | "grant" | "change">;
+  read: WaitRead;
+  trade: Pick<WaitTrade, "search" | "quote" | "order">;
+  notifications: Pick<WaitNotifications, "preview" | "notify" | "open">;
+  original(actor: WaitActor, key: string): Promise<WaitlistOriginal>;
+  scan(tenantId: string, workspaceId: string): Promise<void>;
+  dispatch: NonNullable<RentalBusinessFactContacts<WaitTx>["waitlistDispatch"]>;
+}
+export function createWaitlistApplication(input: Sources, entitlement: RentalIndustryEntitlement<WaitTx>,
+  authority: RentalApplicationWorkerAuthority<WaitTx>): WaitlistApplication {
+  const { primary, client, foundation, customers, integrations } = input;
+  const access = new WaitAuthority(input.database, client.auth, customers.customerOperations, entitlement, input.secrets);
+  const store = new WaitStore(access, foundation.idempotent);
+  const match = createWaitlistMatcher(primary.core, primary.business);
+  const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.notifications);
+  const scan = RENTAL_APPLICATION_JOB_DESCRIPTORS.find(job => job.id === "scan_waitlist");
+  return {
+    store, read: new WaitRead(store), trade: new WaitTrade(store, client.api, match), notifications,
+    original: (actor, key) => access.db.$transaction(async tx => {
+      const check = await access.enter(tx, actor, true);
+      const result = await store.original(tx, actor, key);
+      await check(); return result;
+    }, { isolationLevel: "ReadCommitted" }),
+    scan: (tenantId, workspaceId) => scanWaitlist(access, tenantId, workspaceId),
+    async dispatch(tx, log) {
+      // 原任务认领不代表仍具备新业务资格；原员工与作业的权限分别复验，绝不构造员工会话。
+      const { tenantId, workspaceId, businessObjectId: id } = log;
+      if (!scan || !id || log.eventCode !== waitEvent || log.businessObjectType !== "waitlist" || log.attempts !== 0
+        || log.idempotencyKey !== waitEvent + ":" + id) return "invalid_source";
+      const scope = { tenantId, workspaceId };
+      try {
+        await entitlement(tx, scope, RENTAL_INDUSTRY_FEATURES.waitlist);
+        // 原投递 fence 已按 retry_due_notifications 锁定同一工作区并复核配置。
+        // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
+        await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
+        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number }>>(sql`
+          SELECT p."intentId",p.revision,p."approvedBy",p.supply FROM rental_waitlist_opportunities p
+          JOIN rental_notification_templates t ON t."tenantId"=p."tenantId" AND t."workspaceId"=p."workspaceId"
+          JOIN rental_tenant_business_settings s ON s."tenantId"=p."tenantId" AND s."workspaceId"=p."workspaceId"
+          WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p.id=${id} AND p."logId"=${log.id}
+            AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
+            AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND t.id=${log.templateId} AND t.version=${log.templateVersion}
+            AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(t."providerTemplateCode")>0
+            AND s.settings->'notifications'->'enabledEvents' ? ${waitEvent} AND s.settings->'notifications'->'editableChannels' ? 'sms'
+          FOR SHARE OF t,s`);
+        if (!entry?.approvedBy) return "notice_unavailable";
+        const userId = entry.approvedBy;
+        const [assignment] = await tx.$queryRaw<{ state: string }[]>(sql`SELECT state FROM platform_member_core_assignments
+          WHERE tenant_id=${tenantId} AND core_id=${RENTAL_CORE_ID} AND user_id=${userId} FOR SHARE`);
+        const current = await input.authSource.resolveTrustedWorkspacePrincipal({ ...scope, userId }, tx);
+        const user = current?.user;
+        if (assignment?.state !== "assigned" || !user?.isActive || user.id !== userId || user.isSaasAdmin || user.mustChangePassword
+          || !user.dataScope || ![WAITLIST_NOTIFY, "rental-os:member:view", "system:integration:manage"].every(code => user.permissions.includes(code)
+            || user.permissions.includes("*"))) return "authority_changed";
+        const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope ?? { mode: "all", locationIds: [] }, tx);
+        const locations = permitted.mode === "selected" ? permitted.locationIds : undefined;
+        if (!canManageWorkspaceWideNotifications(user.dataScope, locations)) return "authority_changed";
+        const row = await waitRow(tx, scope, entry.intentId, true);
+        if (locations && waitLocations(row.fields.demand).some(place => !locations.includes(place))) return "authority_changed";
+        await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,row.customerId,userId,user.dataScope,locations);
+        if (row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
+          || !row.fields.consent?.sms || !row.checkedAt) return "intent_changed";
+        const contact = await waitCustomer(tx, scope, row.customerId);
+        if (!log.recipientEncrypted || input.secrets.decrypt(log.recipientEncrypted).recipient !== contact.phone.trim()
+          || access.contactKey(scope, row.customerId, contact.phone) !== row.contactHash) return "contact_changed";
+        if (!await waitFrequency(tx, row, id)) return "frequency_limited";
+        const won = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "dispatchedAt"=(clock_timestamp() AT TIME ZONE 'UTC')
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id} AND "logId"=${log.id} AND reason IS NULL
+            AND "dispatchedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);
+        return won === 1 ? undefined : "opportunity_expired";
+      } catch (error) {
+        if (error instanceof ForbiddenException || error instanceof NotFoundException
+          || error instanceof CoreAccessError && error.code === "denied") return "permission_unavailable";
+        throw error;
+      }
+    }
+  };
+}

@@ -1,0 +1,98 @@
+/** 与原 Guard 的封闭方法表对齐。客户端不接受员工、租户、空间或授权状态；操作号同时绑定请求头和正文。 */
+import { arrayOf, objectOf, clientOperation, ref, type SchemaObject, type ContractOperation } from "./http-openapi-contract";
+import { RENTAL_CURRENCY_CODES, RENTAL_PRICING_UNIT_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
+import { WAITLIST_STATUSES } from "./waitlist";
+import { waitlistPermission } from "./http-waitlist-policy";
+
+const text: SchemaObject = { type: "string" }, id = { ...text, minLength: 1, maxLength: 191, pattern: "^[A-Za-z0-9_.:-]+$" };
+const op = { ...text, pattern: "^[A-Za-z0-9_-]{1,128}$" }, at = { ...text, format: "date-time" };
+const bool = { type: "boolean" }, number = { type: "number" }, count = { type: "integer", minimum: 0 }, positive = { ...count, minimum: 1 };
+const values = (...list: string[]): SchemaObject => ({ ...text, enum: list });
+const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields)) => objectOf(fields, required, false);
+const state = values(...WAITLIST_STATUSES), status = values("available","shortage","unsupported","restricted","unavailable","incomplete");
+const place = { fulfillmentMode: values(...RENTAL_FULFILLMENT_MODES), fulfillmentLocationId: id, returnLocationId: id };
+const line = obj({ lineId: id, itemGroupId: id, quantity: { ...positive, maximum: 100000 }, parentLineId: id, pricingGroupId: id,
+  pricingUnit: values(...RENTAL_PRICING_UNIT_CODES), usageQuantity: number, alternativeItemGroupIds: { ...arrayOf(id), maxItems: 12 },
+  requirements: { type: "object", additionalProperties: text, maxProperties: 32 } }, ["lineId","itemGroupId","quantity"]);
+const service = obj({ serviceId: id, quantity: positive, scheduledStartAt: at, scheduledEndAt: at, serviceLocationId: id }, ["serviceId","quantity"]);
+const demand = obj({ ...place, lines: { ...arrayOf(line), minItems: 1, maxItems: 100 }, startAt: at, endAt: at, timeZone: text, earliestStartAt: at,
+  latestStartAt: at, alternativeLocations: { ...arrayOf(obj(place, ["fulfillmentLocationId","fulfillmentMode"])), maxItems: 8 }, deliveryAddressId: id,
+  services: { ...arrayOf(service), maxItems: 50 }, budget: obj({ amount: number, currency: values(...RENTAL_CURRENCY_CODES) }) },
+  ["fulfillmentMode","fulfillmentLocationId","lines","startAt","endAt","timeZone"]);
+const fields = obj({ demand, expiresAt: at, consent: obj({ sms: bool, intervalHours: { ...positive, minimum: 24, maximum: 8760 } }, ["sms"]) }, ["demand"]);
+const base = { operationId: op, confirmed: { ...bool, enum: [true] } };
+const target = { intentId: id, expectedRevision: positive }, employee = { customerId: id, delegationId: id };
+const command = (data: Record<string, SchemaObject>) => obj({ ...base, ...data, reason: { ...text, maxLength: 240 } }, [...Object.keys(base), ...Object.keys(data)]);
+const search = (extra: Record<string, SchemaObject>) => ({ oneOf: [obj({ ...target,...extra }),obj({ demand,...extra })] });
+const filters = { locationId: id, itemGroupId: id, from: at, before: at };
+const period = obj({ ...filters, asOf: at }, ["from","before","asOf"]);
+const observation = { observedAt: at, status, reasons: arrayOf(text),
+  shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text }, ["lineId","itemGroupId","reason"])) };
+const intent = { intentId: id, revision: positive, status: state, fields, createdAt: at, updatedAt: at, queuedAt: at, expiresAt: at,
+  source: values("personal","delegated"), reserved: { ...bool, enum: [false] } };
+const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation) };
+const quote = obj({ quoteId: id, expiresAt: at, currency: values(...RENTAL_CURRENCY_CODES), payableAmount: number, depositAmount: number,
+  receivableAmount: number, preAuthAmount: number, difference: number, comparedQuoteId: id }, ["quoteId","expiresAt","currency","payableAmount","depositAmount","receivableAmount","preAuthAmount"]);
+const receipt = obj({ state: values("committed"), operationId: op, action: values("register","revise","pause","resume","cancel","delegate","revoke","open","quote","order","notify"),
+  intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count }, ["state","operationId","action"]);
+const control = { ...target, action: values("pause","resume","cancel") };
+const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at };
+export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
+  WaitlistOrderSource: { oneOf: [obj({ ...origin, source: values("instant") }), obj({ ...origin, source: values("intent"), intentId: id, revision: positive })] },
+  WaitlistSearch: search({}), WaitlistStaffSearch: search(employee), WaitlistRegister: command({ fields }), WaitlistStaffRegister: command({ fields,...employee }),
+  WaitlistRevise: command({ fields,...target }), WaitlistStaffRevise: command({ fields,...target,...employee }), WaitlistControl: command(control),
+  WaitlistStaffControl: command({ ...control,...employee }), WaitlistDelegate: command({ employeeId: id, locationId: id, expiresAt: at }),
+  WaitlistRevoke: command({ delegationId: id }), WaitlistOpen: command({ opportunityId: id }), WaitlistPreview: obj({ locationId: id }),
+  WaitlistNotify: command({ locationId: id, batchKey: { ...text, pattern: "^[a-f0-9]{64}$" } }), WaitlistPeriod: period,
+  WaitlistQuoteInput: obj({ ...base, source: search({}), candidateId: id, observedAt: at }), WaitlistOrderInput: obj({ ...base, quoteId: id, quoteOperationId: op }),
+  WaitlistList: obj({ ...filters, status: state, reason: status, page: positive, pageSize: { ...positive, maximum: 50 } }, []),
+  WaitlistMatch: obj({ ...observation, complete: bool, candidates: arrayOf(obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
+    observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) }),
+  WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt,obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
+  WaitlistPage: obj({ items: arrayOf(obj(summary,Object.keys(intent))), total: count, page: positive, pageSize: positive }),
+  WaitlistDetail: obj({ ...summary, history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system") })),
+    opportunities: arrayOf(obj({ opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: text, acceptedAt: at, deliveredAt: at, openedAt: at,
+      status: values("pending","queued","accepted","delivered","failed","unknown","skipped") }, ["opportunityId","revision","observedAt","expiresAt","status"])) },
+    [...Object.keys(intent),"history","opportunities"]),
+  WaitlistDelegations: arrayOf(obj({ delegationId: id, employeeId: id, locationId: id, expiresAt: at, state: values("active","revoked","expired") })),
+  WaitlistBatch: obj({ locationId: id, limit: positive, displayMinutes: positive, intervalMinutes: positive, batchKey: text,
+    entries: arrayOf(obj({ intentId: id, revision: positive, eligible: bool, reason: text }, ["intentId","revision","eligible"])) }),
+  WaitlistStatistics: obj({ period, registered: count, converted: count, conversionRate: { ...number, nullable: true }, active: count, paused: count, cancelled: count,
+    expired: count, cancelledOrders: count, opportunities: count, accepted: count, delivered: count, opened: count, quotes: count, orders: count,
+    instantSearches: count, instantQuotes: count, instantOrders: count,
+    shortages: arrayOf(obj({ itemGroupId: id, intents: count, missingQuantity: { ...count, nullable: true } })) })
+};
+
+function route(personal: boolean, suffix: string, name: string, summary: string, body?: string, result = "Receipt"): ContractOperation {
+  const method = body ? "post" : "get", path = (personal ? "/client" : "/rental") + "/v1/waitlist/" + suffix;
+  const operationId = (personal ? "clientWaitlist" : "rentalWaitlist") + name;
+  const data = { responseSchema: "Waitlist" + result, ...(body ? { requestSchema: "Waitlist" + body } : {}),
+    ...(result === "Receipt" ? { parameters: [{ name: "Idempotency-Key", in: "header" as const, required: true, schema: op, description: "与正文 operationId 相同" }] } : {}) };
+  if (personal) return clientOperation(method, "/api" + path, operationId, summary, data);
+  const permission = waitlistPermission(method, path);
+  if (!permission) throw new Error("候补业务路由未登记权限");
+  return { method, path: "/api" + path, operationId, tag: "RentalCore", permissions: [permission], summary, ...data };
+}
+function common(personal: boolean) {
+  const staff = personal ? "" : "Staff";
+  return [route(personal,"intents/{intentId}","Detail","当前可见候补、修订和通知履历",undefined,"Detail"),
+    route(personal,"orders/{orderId}/source","OrderSource","同时核原订单、候补与客户范围，按建单收据回查来源",undefined,"OrderSource"),
+    route(personal,"operations/{operationId}","Original","只核原号，未知不重做",undefined,"Original"),
+    route(personal,"list","List","在客户及地点可见范围内查询候补","List","Page"),
+    route(personal,"search","Search","核对整单候选，不登记、不锁货",staff + "Search","Match"),
+    route(personal,"register","Register","登记缺货需求，等价需求返回原编号",staff + "Register"),
+    route(personal,"revise","Revise","按原修订更新需求或同意",staff + "Revise"),
+    route(personal,"control","Control","暂停、恢复或取消候补",staff + "Control")];
+}
+export const WAITLIST_OPERATIONS: ContractOperation[] = [
+  ...common(true), ...common(false),
+  route(true,"delegations","Delegations","本人候补委托及当前状态",undefined,"Delegations"),
+  route(true,"delegate","Delegate","本人授权指定员工及地点代办","Delegate"),
+  route(true,"revoke","Revoke","本人撤销候补委托","Revoke"),
+  route(true,"open","Open","本人查看原提醒并回到当前清单","Open"),
+  route(true,"quote","Quote","本人确认方案后取得正式报价","QuoteInput"),
+  route(true,"order","Order","本人明确提交原报价并复核原建单结果","OrderInput"),
+  route(false,"preview","Preview","按队列逐项核对当前供给与联系条件","Preview","Batch"),
+  route(false,"notify","Notify","确认原预览批次并登记原通知任务，不表示送达","Notify"),
+  route(false,"statistics","Statistics","登记期及截至时点的需求、缺件与实际转单","Period","Statistics")
+];

@@ -12,6 +12,7 @@ import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import type { ReceiptCostRecord, SerializedAcquisitionCost } from "./receipt-costs";
 import { readAssetRentalLineage } from "./postgres-asset-rental-lineage";
+import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { AssetRentalLineageQuerySchema, type RentalAssetRentalLineageQuery } from "./asset-rental-lineage";
 import { ASSET_PROFILE_READ_CODES, AssetOperatingProfileSchema, AssetOperatingProfileEventSchema,
   SaveAssetOperatingProfileSchema, assetProfileId, type RentalAssetOperatingProfile,
@@ -62,8 +63,32 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
   }
   /** 固定组合复用调用方事务的原成员读取权和资产范围；当前名称/地点明确为登记快照。 */
   async compositionSource(tx: Tx, tenantId: string, assetId: string, lock = false): Promise<import("./fixed-compositions").CompositionMemberSource> {
+    return (await this.memberSource(tx, tenantId, assetId, lock)).member;
+  }
+  async exitSource(tx: Tx, tenantId: string, assetId: string, lock: boolean): Promise<AssetExitSubject> {
+    const { member, profile } = await this.memberSource(tx, tenantId, assetId, lock);
+    const count = await exitedQuantity(tx, tenantId, profile.workspaceId, "asset", assetId);
+    // 原取得行已声明托管或租入时，经营档案不能单方面把它改成可出售的自购资产。
+    const registration = await readAssetRegistrationSource(tx, tenantId, profile.workspaceId, assetId);
+    const claims = registration.status === "recorded" ? await tx.$queryRaw<Array<{ source: string; status: string; quantity: number }>>(sql`
+      SELECT a.body->'fields'->>'source' AS source, a.status, c.quantity
+        FROM rental_asset_acquisition_claims c JOIN rental_asset_acquisitions a
+          ON a.id=c."acquisitionId" AND a."tenantId"=c."tenantId" AND a."workspaceId"=c."workspaceId"
+        WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${profile.workspaceId} AND c."sourceType"='asset_onboarding'
+          AND c."sourceId"=${registration.eventId} AND c.status='active' LIMIT 2`) : [];
+    const known = profile.source !== "unknown" && !!profile.sourceReference && profile.ownerKind !== "unknown"
+      && registration.status !== "conflict" && claims.length <= 1
+      && claims.every(row => row.status === "confirmed" && row.quantity === 1 && row.source === profile.source);
+    return { ended: count === 1, ownershipKnown: known,
+      source: { target: { kind: "asset", id: assetId, revision: profile.revision, locationId: member.locationId },
+        itemGroupId: member.itemGroupId, label: member.label, unit: member.unit, quantity: 1, exitedQuantity: count, remainingQuantity: 1 - count,
+        ownerKind: profile.ownerKind, ownerName: profile.ownerName, currency: profile.currency, effectiveFrom: profile.effectiveFrom,
+        sourceReference: profile.sourceReference, acquisitionSources: [profile.source],
+        requiresOwnerAuthorization: profile.ownerKind === "external" || profile.source === "entrusted" || profile.source === "leased" } };
+  }
+  private async memberSource(tx: Tx, tenantId: string, assetId: string, lock: boolean) {
     const scope=this.scope(tx,tenantId,assetId,false),identity=this.contacts.getRequestIdentity() as Partial<RequestIdentity>;
-    if(!identity.permissions?.some(code=>["rental-core:asset:view","rental-core:asset:manage","*"].includes(code)))throw new ForbiddenException("组合成员需要当前资产读取权限");
+    if(!identity.permissions?.some(code=>["rental-core:asset:view","rental-core:asset:manage","*"].includes(code)))throw new ForbiddenException("单件来源需要当前资产读取权限");
     await scope.current();
     if(lock)await tx.$queryRaw(sql`SELECT id FROM rental_assets WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${assetId} FOR UPDATE`);
     const asset=await this.asset(tx,tenantId,scope.workspaceId,assetId);
@@ -74,11 +99,11 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
     const group=await tx.rentalItemGroup.findFirst({where:{id:asset.itemGroupId,tenantId,workspaceId:scope.workspaceId},select:{unit:true}});
     if(!group?.unit)throw new ConflictException("单件成员计量单位缺失");
     await scope.current();
-    return {kind:"asset",id:assetId,revision:profile.revision,label:asset.assetNo,itemGroupId:asset.itemGroupId,locationId:asset.locationId,
-      unit:group.unit,quantity:1,effectiveFrom:profile.effectiveFrom,sourceRecordedAt:profile.recordedAt};
+    return {profile,member:{kind:"asset" as const,id:assetId,revision:profile.revision,label:asset.assetNo,itemGroupId:asset.itemGroupId,locationId:asset.locationId,
+      unit:group.unit,quantity:1,effectiveFrom:profile.effectiveFrom,sourceRecordedAt:profile.recordedAt}};
   }
-  acquisitionCost(tenantId: string, assetId: string, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>): Promise<SerializedAcquisitionCost> {
-    return this.store.$transaction(async tx => {
+  acquisitionCost(tenantId: string, assetId: string, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>, existingTx?: Tx): Promise<SerializedAcquisitionCost> {
+    const read = async (tx: Tx): Promise<SerializedAcquisitionCost> => {
       const scope = this.scope(tx, tenantId, assetId, false), { workspaceId } = scope;
       const current = async () => {
         await scope.current();
@@ -112,7 +137,11 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       return { assetId, registrationId, acquisitionId, claimId, status: "confirmed", acquisitionRevision: cost.source.acquisitionRevision,
         costRevision: cost.revision, recordedAt: cost.recordedAt, currency: cost.source.currency, amount: cost.source.amount,
         capital: allocation("capital"), expense: allocation("expense") };
-    }, { isolationLevel: "RepeatableRead" });
+    };
+    return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
+  }
+  accountingSource(tx: Tx, tenantId: string, assetId: string, lock: boolean) {
+    return this.memberSource(tx, tenantId, assetId, lock);
   }
   rentalLineage(tenantId: string, assetId: string, input: RentalAssetRentalLineageQuery, orderWhere: () => Prisma.RentalOrderWhereInput) {
     const query = AssetRentalLineageQuerySchema.safeParse(input);

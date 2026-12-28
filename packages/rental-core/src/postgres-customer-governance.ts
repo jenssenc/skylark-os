@@ -129,7 +129,8 @@ export class CustomerOperationsService {
     tenantId: string,
     workspaceId: string,
     scope: "all" | "organization" | "store" | "own",
-    userId?: string
+    userId?: string,
+    client: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder"> = this.prisma
   ): Promise<string[] | undefined> {
     const locationIds = getRequestLocationIds();
     if (scope === "all" && locationIds === undefined) return undefined;
@@ -153,7 +154,7 @@ export class CustomerOperationsService {
         { workOrders: { some: { OR: [{ createdBy: userId! }, { assigneeId: userId! }] } } }
       ] });
     }
-    const orderRows = await this.prisma.rentalOrder.findMany({
+    const orderRows = await client.rentalOrder.findMany({
       where: {
         tenantId,
         workspaceId,
@@ -167,7 +168,7 @@ export class CustomerOperationsService {
     // 无履约地点限制时，可见自己创建的客户主档；有地点限制时没有“客户所属地点”字段，
     // 因而只认该授权地点已有订单，不猜测新建客户属于哪一个地点。
     if (locationIds === undefined && (scope === "own" || scope === "store")) {
-      const created = await this.prisma.customerProfile.findMany({
+      const created = await client.customerProfile.findMany({
         where: {
           tenantId,
           createdInWorkspaceId: workspaceId,
@@ -186,14 +187,15 @@ export class CustomerOperationsService {
     customerId: string,
     scope: "all" | "organization" | "store" | "own",
     userId?: string,
-    tx?: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">
+    tx?: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">,
+    verifiedScope?: { locations: string[] | undefined }
   ) {
     const client = tx ?? this.prisma;
     const currentWorkspaceId = workspaceId;
     if (!currentWorkspaceId || (scope === "own" && !userId)) {
       throw new ForbiddenException("客户数据范围缺少已验证的账号或经营空间");
     }
-    const locationIds = getRequestLocationIds();
+    const locationIds = verifiedScope ? verifiedScope.locations : getRequestLocationIds();
     if (scope === "organization" && locationIds === undefined) {
       throw new ForbiddenException("组织客户范围未解析为授权履约地点，已拒绝访问");
     }
@@ -240,6 +242,37 @@ export class CustomerOperationsService {
       select: { id: true }
     });
     if (!profileVisible && !orderVisible) throw new NotFoundException("客户不存在或不在当前账号的数据范围内");
+  }
+
+  /** 仅供已按原工作区成员复权的发送任务重新核客户交集，不将作业 ALS 视为原员工。 */
+  async checkWaitlistDispatcher(tx: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">,
+    tenantId: string, workspaceId: string, customerId: string, userId: string, scope: "all" | "organization" | "store" | "own",
+    locations: string[] | undefined) {
+    if (scope !== "all" || locations !== undefined)
+      await this.assertCustomerVisibleInRequestScope(tenantId, workspaceId, customerId, scope, userId, tx, { locations });
+  }
+
+  /** 与客户列表同一过滤，分页和汇总之前即限制可见主档。 */
+  waitlistCustomerIds(tx: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">, tenantId: string, workspaceId: string) {
+    const actor = getRequestIdentity();
+    if (!actor?.userId || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId || actor.isSaasAdmin
+      || !["staff", "operator"].includes(actor.audience ?? "") || !actor.dataScope || !actor.locationScope
+      || !actor.permissions?.some(code => code === "*" || code === "rental-os:member:view")) throw new ForbiddenException("缺少当前客户范围");
+    return this.visibleCustomerIds(tenantId, workspaceId, actor.dataScope, actor.userId, tx);
+  }
+
+  /** 代办及队列沿客户资料的当前可见范围；不授予敏感附件或联系方式读取。 */
+  async assertWaitlistCustomerAccess(tx: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">,
+    tenantId: string, workspaceId: string, customerId: string) {
+    const actor = getRequestIdentity();
+    if (!actor?.userId || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId || actor.isSaasAdmin
+      || !["staff", "operator"].includes(actor.audience ?? "") || !actor.dataScope || !actor.locationScope
+      || (actor.dataScope === "organization" && actor.locationScope.mode !== "selected")
+      || !(actor.isPlatformAdmin || actor.permissions?.some(code => code === "*" || code === "rental-os:member:view"))) {
+      throw new ForbiddenException("无当前经营空间的客户查看权限");
+    }
+    if (actor.dataScope !== "all" || getRequestLocationIds() !== undefined)
+      await this.assertCustomerVisibleInRequestScope(tenantId, workspaceId, customerId, actor.dataScope, actor.userId, tx);
   }
 
   /** 附件不做脱敏投影，因此必须同时具备原资料查看和敏感资料权限。 */

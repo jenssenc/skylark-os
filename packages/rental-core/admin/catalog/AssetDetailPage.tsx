@@ -10,7 +10,7 @@ import { ActionButton, Alert, ArrowLeftOutlined, Button, DataTableStatus, DataTa
   RecordDetailStack, Table, Tabs } from "@rental-os/platform-admin/ui";
 import type { RentalAssetControl, RentalAssetStatusHistory, RentalWorkOrder, RentalWorkOrderType } from "@rental-os/rental-core";
 import type { RentalCatalogPageContext } from "./page-context";
-import { rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { assetExitLocation, assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { AssetOperatingProfilePanel } from "./AssetOperatingProfilePanel";
 import { rentalWorkOrderLocation } from "../work-orders/pages";
 
@@ -93,6 +93,15 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
       if (failure) throw failure.reason;
     } });
   const schedule = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.schedule.id };
+  const accounting = assetPeriodLocation("asset", assetId);
+  if (current && canOpen(assetExitLocation())) actions.push({ id: "asset-exits", kind: "open", label: { default: t("资产退出") },
+    permissions: RENTAL_CATALOG_PAGES.exits.permissions, open: () => {
+      assertRead();
+      if (visibleAsset.current && canOpen(assetExitLocation())) host.navigate(resolveCorePageLocation(host.pages, assetExitLocation())
+        + "?" + new URLSearchParams({ kind: "asset", targetId: assetId }));
+    } });
+  if (current && canOpen(accounting)) actions.push({ id: "asset-period", kind: "open", label: { default: t("经营核对") },
+    permissions: RENTAL_CATALOG_PAGES.period.permissions, open: () => navigate(accounting) });
   if (current && canOpen(schedule)) actions.push({ id: "asset-schedule", kind: "open", label: { default: t("查看排班") },
     permissions: RENTAL_CATALOG_PAGES.schedule.permissions, open: () => navigate(schedule, true) });
   if (current && canReadWork() && canOpen(rentalWorkOrderLocation())) actions.push({ id: "asset-maintenance", kind: "open",

@@ -6,6 +6,8 @@ import { z } from "zod";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
+import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { inheritedLotCost, legacyLotRanges, type OperatingLotCosts, type OperatingLotCostRow } from "./operating-lot-costs";
 import type { ReceiptCostRecord } from "./receipt-costs";
@@ -135,9 +137,9 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await scope.current(); return { record, roots: roots.map(({ claimOffset, ...publicRoot }) => publicRoot), history };
     }, { isolationLevel: "RepeatableRead" });
   }
-  async costs(tenantId: string, id: string, revision: number, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>): Promise<OperatingLotCosts> {
+  async costs(tenantId: string, id: string, revision: number, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>, existingTx?: Tx): Promise<OperatingLotCosts> {
     if (!Number.isSafeInteger(revision) || revision < 1 || revision > 2) throw new BadRequestException("经营批次修订无效");
-    return this.store.$transaction(async tx => {
+    const read = async (tx: Tx): Promise<OperatingLotCosts> => {
       const scope = this.scope(tx, tenantId);
       await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
       await scope.current();
@@ -205,7 +207,8 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await scope.current();
       return { lotId: lot.id, lotRevision: lot.revision, currency: lot.currency, unit: lot.unit,
         effectiveFrom: lot.effectiveFrom, effectiveTo: lot.effectiveTo, method: "root_quantity_transition_v1", rows };
-    }, { isolationLevel: "RepeatableRead" });
+    };
+    return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
   }
   async list(tenantId: string, after?: string, acquisitionId?: string): Promise<Omit<OperatingLotList,"timeZone">> {
     if (after && !uuid.safeParse(after).success || acquisitionId && !uuid.safeParse(acquisitionId).success) throw new BadRequestException("经营批次筛选无效");
@@ -222,14 +225,35 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await scope.current(); return { rows:records, after:after??null, nextAfter:rows.length>50?records.at(-1)!.id:null };
     },{isolationLevel:"RepeatableRead"});
   }
+  async exitSource(tx: Tx, tenantId: string, id: string, lock: boolean): Promise<AssetExitSubject> {
+    const scope = this.scope(tx, tenantId);
+    await scope.current();
+    const record = await this.load(tx, scope, id, lock);
+    if (!record) throw new NotFoundException("经营批次不在当前范围");
+    const roots = await this.roots(tx, scope, record);
+    await this.lineage(tx, scope, record);
+    const count = await exitedQuantity(tx, tenantId, scope.workspaceId, "lot", id);
+    const currency = RENTAL_CURRENCY_CODES.find(code => code === record.currency);
+    if (count > record.quantity || !currency) throw invalid();
+    await scope.current();
+    return { ended: record.effectiveTo !== null || count === record.quantity, ownershipKnown: record.owner.kind !== "unknown",
+      source: { target: { kind: "lot", id, revision: record.revision, locationId: record.locationId }, label: record.label,
+        itemGroupId: record.itemGroupId, unit: record.unit, quantity: record.quantity, exitedQuantity: count,
+        remainingQuantity: record.effectiveTo ? 0 : record.quantity - count, ownerKind: record.owner.kind, ownerName: record.owner.name,
+        sourceReference: record.evidenceReference, acquisitionSources: [...new Set(roots.map(root => root.source.source))].sort(),
+        currency: currency as RentalCurrency, effectiveFrom: record.effectiveFrom,
+        requiresOwnerAuthorization: record.owner.kind === "external" || roots.some(root => ["entrusted", "leased"].includes(root.source.source)) } };
+  }
   /** 不另开事务；固定组合须同时拥有批次读取权及该批次地点/本人范围。 */
   async compositionSource(tx:Tx,tenantId:string,id:string,active:boolean,lock=false):Promise<import("./fixed-compositions").CompositionMemberSource>{
     const scope=this.scope(tx,tenantId);await scope.current();const record=await this.load(tx,scope,id,lock);
     if(!record)throw new NotFoundException("组合批次成员不在当前范围");
     if(active&&record.effectiveTo!==null)throw new ConflictException("组合不能采用已结束的批次");
     await this.roots(tx,scope,record);await this.lineage(tx,scope,record);await scope.current();
+    const quantity = active ? record.quantity - await exitedQuantity(tx, tenantId, scope.workspaceId, "lot", id) : record.quantity;
+    if (quantity <= 0) throw new ConflictException("组合不能采用已全部处置的批次");
     return {kind:"lot",id,revision:record.revision,label:record.label,itemGroupId:record.itemGroupId,locationId:record.locationId,
-      unit:record.unit,quantity:record.quantity,effectiveFrom:record.effectiveFrom,sourceRecordedAt:record.recordedAt};
+      unit:record.unit,quantity,effectiveFrom:record.effectiveFrom,sourceRecordedAt:record.recordedAt};
   }
   private async persist(tx:Tx, before:OperatingLot|null, after:OperatingLot, event:Omit<OperatingLotEvent,"before"|"after">) {
     if(!OperatingLotSchema.safeParse(after).success)throw invalid();
@@ -279,6 +303,8 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     for(const ref of [...change.parents].sort((a,b)=>a.id.localeCompare(b.id))){const parent=await this.load(tx,scope,ref.id,true);
       if(!parent)throw new NotFoundException("原批次不在当前范围");
       if(parent.revision!==ref.revision||parent.effectiveTo!==null||Date.parse(parent.effectiveFrom)>Date.parse(now))throw new ConflictException("原批次已变化或已结束");
+      if (await exitedQuantity(tx, tenantId, scope.workspaceId, "lot", parent.id))
+        throw new ConflictException("原批次已有实际处置份额，不能按原登记全量拆并");
       await this.roots(tx,scope,parent);await this.lineage(tx,scope,parent);parents.push(parent);
     }
     const basis=parents[0],same=(row:OperatingLot)=>({itemGroupId:row.itemGroupId,locationId:row.locationId,unit:row.unit,currency:row.currency,owner:row.owner});

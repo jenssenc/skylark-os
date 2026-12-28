@@ -3,8 +3,19 @@ import { rentalLegacyPermission, rentalPagePermissions } from "@rental-os/rental
 import type { CorePageDescriptor, CorePageLocation } from "@rental-os/core-contracts";
 
 export const RENTAL_ORDER_CORE_ID = "rental";
+const waitlistRead = [{ resource: "waitlist", action: "view" }, { resource: "member", action: "view" }];
 
 export const RENTAL_ORDER_PAGES = {
+  waitlist: {
+    id: "waitlist", path: "/waitlist",
+    title: { default: "缺货候补", translations: { "en-US": "Waitlist" } },
+    permissions: waitlistRead,
+    menu: { group: { default: "租赁交易", translations: { "en-US": "Rentals" } }, order: 20 }
+  },
+  waitlistDetail: {
+    id: "waitlist-detail", path: "/waitlist/:intentId", parent: "waitlist",
+    title: { default: "候补详情", translations: { "en-US": "Waitlist details" } }, permissions: waitlistRead
+  },
   orders: {
     id: "orders",
     path: "/orders",

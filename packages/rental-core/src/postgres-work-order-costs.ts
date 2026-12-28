@@ -89,6 +89,12 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
     return { workspaceId, order, record, actor, current };
   }
 
+  async accountingSource(tx: Tx, tenantId: string, id: string) {
+    const ctx = await this.context(tx, tenantId, id, false);
+    await ctx.current();
+    return ctx.record?.status === "confirmed" ? ctx.record : null;
+  }
+
   async read(tenantId: string, id: string): Promise<WorkCostView> {
     return this.store.$transaction(async tx => {
       const ctx = await this.context(tx, tenantId, id, false);

@@ -8,6 +8,7 @@ import { useActiveRail } from "../hooks/useActiveRail";
 
 export type MemberSection =
   | "orders"
+  | "waitlist"
   | "profile"
   | "addresses"
   | "coupons"
@@ -25,7 +26,7 @@ export function MemberLayout({
   children: ReactNode;
 }) {
   const { href, t, isRemote, language } = useSite();
-  const { customerName, isAuthenticated, logout } = useAuth();
+  const { customerName, isAuthenticated, logout, session } = useAuth();
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   const rail = useActiveRail<HTMLElement>(`${active}:${language}`);
@@ -33,6 +34,9 @@ export function MemberLayout({
   const name = customerName || (en ? "Your account" : "我的账户");
   const links = [
     { id: "orders", label: t("orders"), to: "/orders", Icon: Receipt },
+    ...(isRemote && session?.customer.customerType === "personal" ? [
+      { id: "waitlist", label: en ? "My waitlist" : "我的候补", to: "/account?section=waitlist", Icon: Bell },
+    ] : []),
     {
       id: "profile",
       label: language === "en" ? "My profile" : "本人资料",

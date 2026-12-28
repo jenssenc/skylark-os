@@ -14,8 +14,8 @@ export interface RentalBusinessFactTransaction extends RentalQuoteCapabilityTran
   rentalRewardLedgerEntry: Pick<Prisma.TransactionClient["rentalRewardLedgerEntry"], "findMany" | "findUnique" | "create" | "update">;
   rentalBenefitAccount: Pick<Prisma.TransactionClient["rentalBenefitAccount"], "findMany" | "upsert">;
   rentalReferral: Pick<Prisma.TransactionClient["rentalReferral"], "findMany" | "upsert">;
-  rentalNotificationLog: Pick<Prisma.TransactionClient["rentalNotificationLog"], "findFirst" | "findMany" | "create" | "updateMany">;
-  rentalNotificationRateBucket: Pick<Prisma.TransactionClient["rentalNotificationRateBucket"], "create" | "updateMany">;
+  rentalNotificationLog: Pick<Prisma.TransactionClient["rentalNotificationLog"], "findFirst" | "findMany" | "create" | "createMany" | "updateMany">;
+  rentalNotificationRateBucket: Pick<Prisma.TransactionClient["rentalNotificationRateBucket"], "createMany" | "updateMany">;
 }
 
 /** 根数据源与调用方事务使用同一表视图，通知观察者存在时保留原事务提交方式。 */
@@ -27,6 +27,8 @@ export type RentalBusinessFactStorage<TTransaction extends RentalBusinessFactTra
 };
 
 export interface RentalBusinessFactContacts<TTransaction extends RentalBusinessFactTransaction> {
+  /** 只在原发送认领事务中执行。拒绝会关闭本条候补提醒，不触发新发送。 */
+  waitlistDispatch?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>): Promise<string | undefined>;
   resolveWorkspaceId(client: RentalBusinessFactTransaction, tenantId: string): PromiseLike<string>;
   /** 每次从原服务端身份生成，前后读取不缓存旧权限。 */
   orderVisibilityWhere(): Prisma.RentalOrderWhereInput;

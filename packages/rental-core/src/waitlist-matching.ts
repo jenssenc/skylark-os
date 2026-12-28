@@ -1,0 +1,288 @@
+/** 候补只枚举本人明确接受的完整方案。原报价、资格、实际容量由同仓运行服务核验。 */
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import { getRequestLocationIds } from "@rental-os/platform-server/request-identity";
+import { getRentalHumanRequestIdentity } from "./server-fact-context";
+import type { ClientCreateQuoteRequest } from "./client-contracts";
+import type { RentalHttpApplications } from "./http-applications";
+import type { RentalQuoteSnapshotV1 } from "./contracts";
+import { demandSchema, parseWait, waitLocations } from "./waitlist-validation";
+import { compatibleWaitlistPlan } from "./waitlist-matching-compatibility";
+import type { WaitlistCandidate, WaitlistDemand, WaitlistLine, WaitlistMatch, WaitlistShortage } from "./waitlist";
+
+export interface WaitlistMatchInput {
+  tenantId: string;
+  workspaceId: string;
+  customerId: string;
+  demand: WaitlistDemand;
+  intentId?: string;
+  revision?: number;
+  expiresAt?: string;
+}
+export interface WaitlistPlan {
+  kind: WaitlistCandidate["kind"];
+  request: ClientCreateQuoteRequest;
+  /** 按实际行保留原意向行。拆成两件不同型号也只是一个候选、一张原报价。 */
+  originals: WaitlistLine[];
+  differences: string[];
+}
+
+/** 每个库存池只报一次缺口，索引回指所有共用该池的实际报价行。 */
+export interface WaitlistDeficit { itemGroupId: string; missingQuantity: number; indexes: number[] }
+
+const iso = (time: number) => new Date(time).toISOString();
+const hour = 3_600_000;
+const maxPlans = 32;
+const maxDates = 9;
+
+function times(demand: WaitlistDemand, observed: number) {
+  const start = Date.parse(demand.startAt), end = Date.parse(demand.endAt);
+  const earliest = Date.parse(demand.earliestStartAt ?? demand.startAt);
+  const latest = Date.parse(demand.latestStartAt ?? demand.startAt);
+  const options = new Set<number>();
+  const offer = (time: number) => {
+    if (time >= earliest && time > observed && time <= latest && options.size < maxDates) options.add(time);
+  };
+  offer(start);
+  offer(earliest);
+  offer(latest);
+  const anchor = Math.max(start, start + Math.ceil((observed - start) / hour) * hour);
+  offer(anchor);
+  for (let offset = 1; offset <= maxDates; offset++) {
+    offer(anchor + hour * offset);
+    offer(anchor - hour * offset);
+  }
+  return { start, end, duration: end - start, flexible: earliest !== latest,
+    options: [...options].sort((a, b) => Math.abs(a - start) - Math.abs(b - start) || a - b) };
+}
+
+type Selection = { original: WaitlistLine; itemGroupId: string; quantity: number };
+function* selections(line: WaitlistLine): Generator<Selection[]> {
+  const { itemGroupId, quantity } = line;
+  yield [{ original: line, itemGroupId, quantity }];
+  const alternatives = [...new Set(line.alternativeItemGroupIds)].filter(id => id !== itemGroupId);
+  // 先让每个明确备选有机会参与，再尝试混合数量，避免大数量耗尽全部搜索预算。
+  for (const id of alternatives) yield [{ original: line, itemGroupId: id, quantity }];
+  for (let replaced = 1; replaced < quantity && alternatives.length; replaced++) {
+    for (const id of alternatives) yield [{ original: line, itemGroupId, quantity: quantity - replaced },
+      { original: line, itemGroupId: id, quantity: replaced }];
+  }
+}
+
+function* combinations(lines: WaitlistLine[], index = 0, prefix: Selection[] = []): Generator<Selection[]> {
+  if (index === lines.length) { yield prefix; return; }
+  for (const choice of selections(lines[index])) yield* combinations(lines, index + 1, [...prefix, ...choice]);
+}
+
+type Place = Pick<WaitlistDemand, "fulfillmentMode" | "fulfillmentLocationId" | "returnLocationId">;
+function placeKey(place: Place) {
+  return JSON.stringify([place.fulfillmentMode, place.fulfillmentLocationId, place.returnLocationId ?? place.fulfillmentLocationId]);
+}
+
+function searchWindows(demand: WaitlistDemand, starts: number[]) {
+  const windows = starts.map(start => ({ place: demand as Place, start, moved: false }));
+  const seen = new Set([placeKey(demand)]);
+  const alternatives = (demand.alternativeLocations ?? []).filter(place => {
+    const key = placeKey(place);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  // 同店改期优先，跨店按同一时点轮询，避免一家店的全部日期挤掉后续地点。
+  for (const start of starts) for (const place of alternatives) windows.push({ place, start, moved: true });
+  return windows;
+}
+
+/** 固定顺序先原样、改期、其它地点，再看替代。连续窗口只抽查有限时点，必须保留未查全标志。 */
+export function waitlistPlans(demand: WaitlistDemand, observed: number) {
+  const period = times(demand, observed);
+  const windows = searchWindows(demand, period.options);
+  const plans: WaitlistPlan[] = [];
+  let incomplete = period.flexible || demand.lines.some(row => row.quantity > 1 && (row.alternativeItemGroupIds?.length ?? 0) > 1);
+  let attempts = 0;
+  if (!period.options.length) return { plans, incomplete: false };
+  for (const selected of combinations(demand.lines)) {
+    const substitutes = selected.filter(row => row.itemGroupId !== row.original.itemGroupId);
+    for (const { place, start, moved } of windows) {
+      if (++attempts > maxPlans) return { plans, incomplete: true };
+      const { fulfillmentLocationId, fulfillmentMode, returnLocationId } = place;
+      const startAt = iso(start), endAt = iso(start + period.duration);
+      const differences: string[] = [];
+      if (start !== period.start) differences.push(`取还时间改为 ${startAt} 至 ${endAt}（UTC）`);
+      if (moved) differences.push(`履约 ${fulfillmentMode}，领取 ${fulfillmentLocationId}，归还 ${returnLocationId ?? fulfillmentLocationId}`);
+      for (const row of substitutes) differences.push(`行 ${row.original.lineId} 的 ${row.quantity} 件由 ${row.original.itemGroupId} 改为 ${row.itemGroupId}`);
+      const split = selected.length !== demand.lines.length;
+      // 用量、分组价格无法拆成两个独立收费依据，交原报价能力明确处理。
+      if (selected.length > 100 || split && selected.some(row => row.quantity !== row.original.quantity && (row.original.usageQuantity !== undefined || row.original.pricingGroupId))) {
+        incomplete = true;
+        continue;
+      }
+      const request: ClientCreateQuoteRequest = { startAt, endAt, fulfillmentLocationId, fulfillmentMode,
+        ...(returnLocationId ? { returnLocationId } : {}),
+        ...(demand.deliveryAddressId && ["delivery", "onsite_delivery"].includes(fulfillmentMode)
+          ? { deliveryAddressId: demand.deliveryAddressId } : {}),
+        ...(demand.services ? { services: structuredClone(demand.services) } : {}),
+        lines: selected.map(({ itemGroupId, quantity, original }) => ({ itemGroupId, quantity,
+          ...(original.pricingGroupId ? { pricingGroupId: original.pricingGroupId } : {}),
+          ...(original.pricingUnit ? { pricingUnit: original.pricingUnit } : {}),
+          ...(original.usageQuantity !== undefined ? { usageQuantity: original.usageQuantity } : {}) })) };
+      plans.push({ kind: substitutes.length ? "substitute" : moved ? "location" : start !== period.start ? "reschedule" : "original",
+        request, originals: selected.map(row => row.original), differences });
+    }
+  }
+  return { plans, incomplete };
+}
+
+type MatchCore = Pick<RentalHttpApplications["core"], "readBusinessContext" | "resolvePricingGroupQuotePreview" | "readWaitlistSupply">;
+type MatchBusiness = Pick<RentalHttpApplications["business"], "previewWaitlistQuote">;
+
+function shortageLines(plan: WaitlistPlan, deficits: WaitlistDeficit[]): WaitlistShortage[] {
+  return deficits.map(({ itemGroupId, missingQuantity, indexes }) => {
+    if (!itemGroupId || !Number.isSafeInteger(missingQuantity) || missingQuantity <= 0 || !indexes.length
+      || indexes.some(index => !Number.isInteger(index) || !plan.originals[index]))
+      throw new ServiceUnavailableException("候补缺件来源不完整");
+    const ids = [...new Set(indexes.map(index => plan.originals[index].lineId))];
+    return { lineId: ids[0], itemGroupId, missingQuantity,
+      reason: ids.length === 1 ? "必要库存不足" : "多行共用库存不足，涉及需求行 " + ids.join("、") };
+  });
+}
+
+/** 与正式重新报价比较稳定交易条件。报价号和本次观察时间不参与，地址只进入摘要。 */
+export function waitlistQuoteTerms(quote: RentalQuoteSnapshotV1) {
+  const { currency, payableAmount, depositAmount, receivableAmount, preAuthAmount, taxRate, taxAmount, ruleVersion,
+    priceVersionId, categoryVersionId, capabilitySnapshot, capabilityRequirementsSnapshot, inventoryBasis,
+    serviceSnapshots, request, deliveryAddressSnapshot } = quote;
+  return requestFingerprint({ currency, payableAmount, depositAmount, receivableAmount, preAuthAmount, taxRate, taxAmount,
+    ruleVersion, priceVersionId, categoryVersionId, capabilitySnapshot, capabilityRequirementsSnapshot, inventoryBasis,
+    serviceSnapshots, request, deliveryAddressSnapshot });
+}
+
+function unavailable(error: unknown) {
+  // 只折叠确切的依赖不可用，身份、委托或地点失权必须终止整次观察。
+  if (error instanceof HttpException) return error.getStatus() === 408 || error.getStatus() >= 500;
+  return error instanceof Error && "code" in error && ["P1001", "P1002", "P1008", "P1017", "P2024", "P2028", "P2034"].includes(String(error.code));
+}
+
+function candidateOf(input: WaitlistMatchInput, plan: WaitlistPlan, quote: RentalQuoteSnapshotV1,
+  observedAt: string, compatibility: string[]): WaitlistCandidate {
+  const { kind, request } = plan;
+  const expires = Math.min(Date.parse(quote.expiresAt), Date.parse(request.startAt), input.expiresAt ? Date.parse(input.expiresAt) : Infinity);
+  if (!(expires > Date.now())) throw new ServiceUnavailableException("候补试算依据已失效");
+  const terms = waitlistQuoteTerms(quote);
+  const candidateId = requestFingerprint({ input, kind, request, terms });
+  const qualification = quote.ruleSnapshot.qualification;
+  const differences = [...plan.differences, "试算应付 " + quote.payableAmount + " " + quote.currency,
+    "押金 " + quote.depositAmount + "，预授权 " + quote.preAuthAmount,
+    qualification.required ? "已核验所需资格，最低有效天数 " + qualification.minimumValidityDays : "当前规则无需额外资格"];
+  for (const service of quote.serviceSnapshots) differences.push(service.serviceName + "，" + service.serviceLocationId
+    + "，" + service.scheduledStartAt + " 至 " + service.scheduledEndAt);
+  const budget = input.demand.budget;
+  if (budget && budget.currency !== quote.currency) differences.push("预算币种不同，未换算");
+  else if (budget && quote.payableAmount > budget.amount) differences.push("试算超过偏好预算");
+  return { candidateId, kind, request, observedAt, expiresAt: iso(expires), differences,
+    basis: ["库存与周转已按整单复核，未锁货", "报价规则 " + quote.ruleVersion, "价格版本 " + (quote.priceVersion ?? quote.priceVersionId),
+      ...compatibility] };
+}
+
+/** 只在候补已核本人、受托或通知范围后调用。一次观察不保存报价，正式选择仍走原报价和建单。 */
+export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) {
+  return async (value: WaitlistMatchInput): Promise<WaitlistMatch> => {
+    const input = { ...value, demand: parseWait(demandSchema, value.demand) };
+    const { tenantId, workspaceId, customerId, demand } = input;
+    const identity = getRentalHumanRequestIdentity();
+    if (!identity?.userId || identity.isSaasAdmin || identity.tenantId !== tenantId || identity.workspaceId !== workspaceId
+      || !customerId || !["client", "operator", "staff"].includes(identity.audience ?? "")
+      || identity.audience === "client" && identity.userId !== customerId) throw new ForbiddenException("候补观察需要当前受权身份");
+    const binding = requestFingerprint(identity), observed = Date.now(), observedAt = iso(observed);
+    const assertCurrent = () => {
+      const current = getRentalHumanRequestIdentity();
+      if (!current || requestFingerprint(current) !== binding) throw new ForbiddenException("候补查货期间身份或范围变化");
+    };
+    const permitted = getRequestLocationIds();
+    if (permitted && waitLocations(demand).some(id => !permitted.includes(id))) throw new ForbiddenException("候补地点不在当前授权范围");
+    const { plans, incomplete } = waitlistPlans(demand, observed);
+    if (!plans.length || input.expiresAt && !(Date.parse(input.expiresAt) > observed))
+      return { observedAt, status: "unsupported", complete: true, candidates: [], shortages: [], reasons: ["已超过可办理时段"] };
+    const context = await core.readBusinessContext(tenantId).catch(error => {
+      if (!unavailable(error)) throw error;
+      return undefined;
+    });
+    assertCurrent();
+    if (!context?.categoryVersionId || context.categoryAdoptionRevision === undefined)
+      return { observedAt, status: "unavailable", complete: false, candidates: [], shortages: [], reasons: ["当前品类依据暂不可核实"] };
+    const groups = new Map(context.groups.map(group => [group.id, group]));
+    const places = new Set(context.locations.filter(row => row.status === "enabled").map(row => row.id));
+    const candidates: WaitlistCandidate[] = [], shortages: WaitlistShortage[] = [];
+    const reasons = new Set<string>();
+    let complete = !incomplete, failed = false, restricted = false, unsupported = false;
+    const limit = observed + 8000;
+    for (const plan of plans) {
+      assertCurrent();
+      if (Date.now() >= limit || candidates.length >= 8) { complete = false; break; }
+      const { fulfillmentLocationId, returnLocationId, fulfillmentMode } = plan.request;
+      if (!places.has(fulfillmentLocationId) || !places.has(returnLocationId ?? fulfillmentLocationId)
+        || !context.settings.fulfillment.enabledModes.includes(fulfillmentMode)) {
+        unsupported = true;
+        reasons.add("部分取还地点或履约方式当前不可用");
+        continue;
+      }
+      try {
+        const request = await core.resolvePricingGroupQuotePreview(tenantId, { ...plan.request, customerType: "personal",
+          customerId, bookingIdentity: { bookingIdentity: "personal" } }, "waitlist");
+        const { quote, verify } = await business.previewWaitlistQuote(tenantId, context, request);
+        if (quote.tenantId !== tenantId || quote.categoryVersionId !== context.categoryVersionId
+          || requestFingerprint(quote.request) !== requestFingerprint(request) || !quote.priceVersionId || !quote.ruleVersion
+          || !quote.currency || !(Date.parse(quote.expiresAt) > Date.now())
+          || ![quote.payableAmount, quote.depositAmount, quote.preAuthAmount, quote.receivableAmount].every(Number.isFinite)
+          || quote.serviceSnapshots.length !== (plan.request.services?.length ?? 0)
+          || quote.serviceSnapshots.some(row => row.workspaceId !== workspaceId || !places.has(row.serviceLocationId)))
+          throw new ServiceUnavailableException("试算与原清单或当前空间依据不一致");
+        const evidence = compatibleWaitlistPlan(context, groups, plan, quote);
+        if (!evidence) {
+          unsupported = true;
+          reasons.add("部分方案的规格、附件适配或品类能力依据不足");
+          continue;
+        }
+        const { inventory, deficits, services } = await core.readWaitlistSupply(tenantId, quote, verify);
+        if (inventory.locationId !== fulfillmentLocationId || inventory.lines.length !== plan.request.lines.length
+          || inventory.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
+            || row.requestedQuantity !== plan.request.lines[index].quantity)
+          || inventory.available !== inventory.lines.every(row => row.available) || inventory.available && deficits.length
+          || quote.serviceSnapshots.length && typeof services?.available !== "boolean"
+          || !(Date.parse(quote.expiresAt) > Date.now()) || Date.parse(plan.request.startAt) <= Date.now())
+          throw new ServiceUnavailableException("候补整单库存或服务观察已失效");
+        if (quote.serviceSnapshots.length && !services?.available) {
+          restricted = true;
+          reasons.add("所需服务或运力当前无法承接整单");
+        }
+        if (!inventory.available) {
+          if (!deficits.length) { unsupported = true; reasons.add("无法证明所选套装完整可用"); }
+          // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
+          if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));
+          continue;
+        }
+        if (!quote.serviceSnapshots.length || services?.available)
+          candidates.push(candidateOf(input, plan, quote, observedAt, evidence));
+      } catch (error) {
+        if (error instanceof BadRequestException || error instanceof NotFoundException) {
+          unsupported = true;
+          reasons.add("部分型号、地点、服务或租期不满足原报价条件");
+        } else if (error instanceof ConflictException) {
+          restricted = true;
+          reasons.add("资格、品类规则或原报价依据受限，请重新核对");
+        } else if (unavailable(error)) {
+          failed = true;
+          complete = false;
+          reasons.add("部分原库存、资格或报价资料暂不可核实");
+        } else throw error;
+      }
+    }
+    assertCurrent();
+    const valid = candidates.filter(row => Date.parse(row.expiresAt) > Date.now());
+    if (valid.length < candidates.length) { complete = false; reasons.add("部分方案已过期，请重新查货"); }
+    if (!complete) reasons.add("仅核对了部分方案，尚未查全");
+    const status = valid.length ? "available" : failed ? "unavailable" : !complete ? "incomplete"
+      : restricted ? "restricted" : unsupported ? "unsupported" : "shortage";
+    return { observedAt, status, complete, candidates: valid, shortages, reasons: [...reasons] };
+  };
+}

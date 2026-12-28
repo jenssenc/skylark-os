@@ -1,0 +1,246 @@
+/** 退出单沿当前主体、原资产/批次和两端地点授权。交接时在原库存事务重新核权、核冲突并落唯一实物凭证。 */
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { ASSET_EXIT_KINDS, AssetExitListQuerySchema, type AssetExitAction, type AssetExitCashEntry, type AssetExitConflict,
+  type AssetExitFields, type AssetExitKind, type AssetExitList, type AssetExitReceipt, type AssetExitRecord, type AssetExitView } from "./asset-exit";
+import { cashAction, exitAuthority, exitFundHistory, exitInvalid, makeCashEntry, nextExitStatus, parseExitCommand } from "./asset-exit-policy";
+import { ASSET_PROFILE_READ_CODES, assetProfileId } from "./asset-operating-profile";
+import { LOT_READ_CODES } from "./operating-lots";
+import { RentalInventoryMode } from "./contracts";
+import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
+import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
+import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
+import type { InventoryLockTarget } from "./postgres-core-facts";
+import type { AssetExitSubject } from "./postgres-asset-exit-facts";
+import { type ExitConflictReads, exitConflictMessage, inspectExitConflicts } from "./postgres-asset-exit-conflicts";
+import { loadExit, parseExitRow, exitHistory, persistExit, type ExitRow } from "./postgres-asset-exit-storage";
+
+interface ExitDependencies<Tx extends RentalCoreFactTransaction> extends ExitConflictReads<Tx> {
+  assetWhere(tx: Tx, tenantId: string, workspaceId: string, id: string): Promise<Prisma.RentalAssetWhereInput>;
+  subject(tx: Tx, tenantId: string, kind: AssetExitKind, id: string, lock: boolean): Promise<AssetExitSubject>;
+  lockInventory(tenantId: string, locationId: string, targets: InventoryLockTarget[], tx: Tx): Promise<void>;
+  dispose(tx: Tx, record: AssetExitRecord, actor: string): Promise<Pick<NonNullable<AssetExitRecord["disposition"]>, "sourceId" | "sourceType">>;
+}
+export type ExitReference = Pick<AssetExitFields, "target" | "targetLocationId">;
+const uuid = z.string().uuid();
+const locationsOf = (ref: ExitReference) => [...new Set([ref.target.locationId, ...(ref.targetLocationId ? [ref.targetLocationId] : [])])].sort();
+
+export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
+  constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
+    private readonly dependencies: ExitDependencies<Tx>) {}
+
+  private async scope(tx: Tx, tenantId: string, action?: AssetExitAction, receiptOnly = false) {
+    const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
+    const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
+    const dataScope = this.contacts.getRequestDataScope();
+    const access = exitAuthority(identity, tenantId, workspaceId, action);
+    const current = async () => {
+      if (await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId || !isDeepStrictEqual(identity, this.contacts.getRequestIdentity())
+        || this.contacts.getRequestUserId() !== access.actor || this.contacts.getRequestWorkspaceId() !== workspaceId
+        || this.contacts.getRequestDataScope() !== dataScope || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds()))
+        throw new ForbiddenException("资产退出身份或范围已变化");
+    };
+    const includes = (id: string) => locations === undefined || locations.includes(id);
+    const visible = (reference: ExitReference, createdBy?: string) => {
+      if (!locationsOf(reference).every(includes) || (createdBy && dataScope === "own" && access.actor !== createdBy))
+        throw new ForbiddenException("当前账号缺少退出单或两端地点权限");
+    };
+    const project = (record: AssetExitRecord): AssetExitRecord => ({ ...record,
+      fields: { ...record.fields, sale: access.seePrice ? record.fields.sale : null }, funds: access.seeCash ? record.funds : null });
+    await current();
+    if (!receiptOnly) await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    const canReadAsset = access.has(ASSET_PROFILE_READ_CODES) && access.has(["rental-core:asset:view", "rental-core:asset:manage"]);
+    return { ...access, tenantId, workspaceId, locations, dataScope, includes, current, visible, project, canReadAsset };
+  }
+
+  source(tenantId: string, kind: AssetExitKind, id: string) {
+    if (!ASSET_EXIT_KINDS.includes(kind) || !assetProfileId.safeParse(id).success) throw new BadRequestException("退出对象引用无效");
+    return this.store.$transaction(async tx => {
+      const scope = await this.scope(tx, tenantId);
+      // 已结束的对象仍可从原清单回查，剩余量为零，写入时另核终止原件。
+      const { source } = await this.dependencies.subject(tx, tenantId, kind, id, false);
+      await scope.current();
+      return source;
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
+  list(tenantId: string, value: unknown): Promise<Omit<AssetExitList, "timeZone">> {
+    const parsed = AssetExitListQuerySchema.safeParse(value);
+    if (!parsed.success) throw new BadRequestException("资产退出筛选无效");
+    const query = parsed.data;
+    return this.store.$transaction(async tx => {
+      const scope = await this.scope(tx, tenantId);
+      const { workspaceId, locations, actor, has, canReadAsset } = scope;
+      const own = scope.dataScope === "own";
+      const lots = has(LOT_READ_CODES);
+      // 翻页前收窄至原对象，尤其是调拨后资产的当前保管地点，不能用退出申请中的旧地点授权。
+      const allowed = (column: ReturnType<typeof sql>) => locations === undefined ? sql`TRUE`
+        : locations.length ? sql`${column} IN (${join(locations)})` : sql`FALSE`;
+      const rows = await tx.$queryRaw<Array<ExitRow & { verified: boolean }>>(sql`SELECT e.*,
+        EXISTS (SELECT 1 FROM rental_asset_exit_events v WHERE v."tenantId"=e."tenantId" AND v."workspaceId"=e."workspaceId"
+          AND v."exitId"=e.id AND v.revision=e.revision AND v.body->'after'=e.body) AS verified
+        FROM rental_asset_exits e
+        WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId}
+        AND ${allowed(sql`e."locationId"`)} AND (e."targetLocationId" IS NULL OR ${allowed(sql`e."targetLocationId"`)})
+        ${own ? sql`AND e."createdBy"=${actor}` : sql``}
+        AND ((${canReadAsset} AND e.kind='asset' AND EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=e."tenantId"
+          AND a."workspaceId"=e."workspaceId" AND a.id=e."targetId" AND ${allowed(sql`a."locationId"`)}
+          AND EXISTS (SELECT 1 FROM rental_asset_operating_profiles p WHERE p."tenantId"=a."tenantId"
+            AND p."workspaceId"=a."workspaceId" AND p."assetId"=a.id)
+          ${own ? sql`AND EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
+            AND w."assetId"=a.id AND (w."createdBy"=${actor} OR w."assigneeId"=${actor}))` : sql``}))
+          OR (${lots} AND e.kind='lot' AND EXISTS (SELECT 1 FROM rental_operating_lots l WHERE l."tenantId"=e."tenantId"
+            AND l."workspaceId"=e."workspaceId" AND l.id=e."targetId" AND ${allowed(sql`l."locationId"`)}
+            ${own ? sql`AND l."createdBy"=${actor}` : sql``})))
+        ${query.after ? sql`AND e.id>${query.after}` : sql``} ${query.kind ? sql`AND e.kind=${query.kind}` : sql``}
+        ${query.targetId ? sql`AND e."targetId"=${query.targetId}` : sql``} ${query.type ? sql`AND e.type=${query.type}` : sql``}
+        ${query.locationId ? sql`AND e."locationId"=${query.locationId}` : sql``} ${query.status ? sql`AND e.status=${query.status}` : sql``}
+        ORDER BY e.id LIMIT 51`);
+      const records = rows.slice(0, 50).map(row => {
+        if (!row.verified) throw exitInvalid();
+        const record = parseExitRow(row, tenantId, workspaceId);
+        scope.visible(record.fields, record.createdBy);
+        return scope.project(record);
+      });
+      await scope.current();
+      return { rows: records, after: query.after ?? null, nextAfter: rows.length > 50 ? records.at(-1)!.id : null };
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
+  read(tenantId: string, id: string): Promise<Omit<AssetExitView, "timeZone">> {
+    if (!uuid.safeParse(id).success) throw new BadRequestException("资产退出单标识无效");
+    return this.store.$transaction(async tx => {
+      const scope = await this.scope(tx, tenantId);
+      const record = await loadExit(tx, tenantId, scope.workspaceId, id);
+      if (!record) throw new NotFoundException("退出单不在当前经营空间");
+      scope.visible(record.fields, record.createdBy);
+      const { target } = record.fields;
+      const subject = await this.dependencies.subject(tx, tenantId, target.kind, target.id, false);
+      const { history, cash } = await exitHistory(tx, record);
+      const conflicts = ["disposed", "cancelled", "rejected"].includes(record.status) ? []
+        : await inspectExitConflicts(tx, this.dependencies, record, subject, scope, new Date().toISOString(), false);
+      // 历史冲突引用只在原对象此刻仍可导航时回显，办理时的读权不能延续给下一位查看者。
+      const visible = new Set(conflicts.map(row => `${row.resource}:${row.sourceId}`));
+      const events = history.filter(row => scope.seeCash || !cashAction(row.action)).map(row => {
+        const authorized = new Map<string, AssetExitConflict>();
+        for (const item of row.conflicts) {
+          const link = `${item.resource}:${item.sourceId}`;
+          if (item.sourceId && visible.has(link)) authorized.set(`${item.code}:${link}`, item);
+          else authorized.set(item.code, { code: item.code, resource: null, sourceId: null });
+        }
+        return { ...row, conflicts: [...authorized.values()] };
+      });
+      await scope.current();
+      return { record: scope.project(record), history: events, conflicts, cash: scope.seeCash && record.funds ? cash : null };
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
+  /** 只读本人原结果，即使权益关闭也必须重新通过对象、两端地点及当前动作权限。 */
+  verifyReceipt(tenantId: string, receipt: Exclude<AssetExitReceipt, { status: "unknown" }>, proposal: ExitReference | null) {
+    return this.store.$transaction(async tx => {
+      const scope = await this.scope(tx, tenantId, receipt.action, true);
+      const rejectedProposal = receipt.status === "rejected" && receipt.action === "propose";
+      const record = rejectedProposal ? null : await loadExit(tx, tenantId, scope.workspaceId, receipt.id);
+      const ref = rejectedProposal ? proposal : record?.fields;
+      if (!ref) return false;
+      scope.visible(ref, record?.createdBy);
+      if (rejectedProposal && ref.target.kind === "asset") {
+        // 缺经营档案本身可能是拒绝原因。仍要核当前单件、本人和地点范围，不能要求先补档才能读拒绝收据。
+        const where = await this.dependencies.assetWhere(tx, tenantId, scope.workspaceId, ref.target.id);
+        if (!scope.canReadAsset || !await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId: scope.workspaceId,
+          id: ref.target.id, AND: [where] }, select: { id: true } })) throw new ForbiddenException("退出申请的原资产已不可读取");
+      } else await this.dependencies.subject(tx, tenantId, ref.target.kind, ref.target.id, false);
+      if (receipt.status === "committed") {
+        if (!record) return false;
+        if (proposal && (!isDeepStrictEqual(proposal.target, record.fields.target)
+          || proposal.targetLocationId !== record.fields.targetLocationId)) return false;
+        const event = (await exitHistory(tx, record)).history[receipt.revision - 1];
+        if (!event || event.recordedBy !== scope.actor || event.operationId !== receipt.operationId || event.action !== receipt.action
+          || event.status !== receipt.exitStatus || event.revision !== receipt.revision) return false;
+      } else {
+        const events = await tx.$queryRaw<Array<{ exitId: string }>>(sql`SELECT "exitId" FROM rental_asset_exit_events
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId}
+            AND "recordedBy"=${scope.actor} AND "operationId"=${receipt.operationId} LIMIT 1`);
+        if (events.length) throw exitInvalid();
+      }
+      await scope.current();
+      return true;
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
+  async command(tx: Tx, tenantId: string, id: string, action: AssetExitAction, value: unknown, timeZone: string) {
+    if (!uuid.safeParse(id).success) throw new BadRequestException("资产退出单标识无效");
+    const input = parseExitCommand(action, value);
+    await lockRentalBusinessTenant(tx, tenantId);
+    const scope = await this.scope(tx, tenantId, action);
+    const { workspaceId, actor } = scope;
+    const spaces = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM business_workspaces
+      WHERE "tenantId"=${tenantId} AND id=${workspaceId} FOR UPDATE`);
+    if (spaces.length !== 1) throw new ForbiddenException("原经营空间已变化");
+    const before = await loadExit(tx, tenantId, workspaceId, id, true);
+    if (before) scope.visible(before.fields, before.createdBy);
+    const fields = "fields" in input ? input.fields : before?.fields;
+    if (!fields) throw new NotFoundException("退出单不在当前范围");
+    scope.visible(fields);
+    const { target } = fields;
+    const checking = action === "check" || action === "approve" || action === "dispose";
+    if (before && checking) {
+      const inventoryMode = target.kind === "asset" ? RentalInventoryMode.Serialized : RentalInventoryMode.Quantity;
+      await this.dependencies.lockInventory(tenantId, target.locationId, [{ itemGroupId: before.source.itemGroupId, inventoryMode }], tx);
+    }
+    const subject = await this.dependencies.subject(tx, tenantId, target.kind, target.id, true);
+    if ((before?.revision ?? 0) !== input.expectedRevision || (action === "propose") !== !before)
+      throw new ConflictException("退出单已存在或修订已变化，请核对原操作");
+    if (before && (action === "approve" || action === "reject") && before.createdBy === actor)
+      throw new ForbiddenException("处置审批须由申请人以外的授权人员独立复核");
+    if (!before && (subject.ended || !isDeepStrictEqual(subject.source.target, target)
+      || fields.quantity > subject.source.quantity - subject.source.exitedQuantity)) throw new ConflictException("原权属修订、地点或可退出数量已变化");
+    if (!before || checking) await readRentalFulfillmentAdmission(tx, tenantId, workspaceId,
+      locationsOf(fields).map(locationId => ({ locationId, capability: "storage" })));
+    const previous = before ? await exitHistory(tx, before) : { cash: [] };
+    const now = new Date().toISOString();
+    if (before && Date.parse(before.updatedAt) > Date.parse(now)) throw exitInvalid();
+    let conflicts: AssetExitConflict[] = [];
+    if (before && checking) {
+      const at = "handedOverAt" in input ? new Date(input.handedOverAt).toISOString() : now;
+      conflicts = await inspectExitConflicts(tx, this.dependencies, before, subject, scope, at, action === "dispose");
+      if (action !== "check" && conflicts.length) throw new ConflictException(exitConflictMessage(conflicts, action === "dispose"));
+    }
+    const status = nextExitStatus(before?.status, action, conflicts.length > 0);
+    const revision = input.expectedRevision + 1;
+    const record: AssetExitRecord = before ? { ...before, revision, status, updatedAt: now, recordedBy: actor }
+      : { tenantId, workspaceId, id, revision, status, fields, source: { ...subject.source, timeZone }, reason: input.reason,
+          createdAt: now, createdBy: actor, updatedAt: now, recordedBy: actor, approval: null, disposition: null, funds: null };
+    let payment: AssetExitCashEntry | null = null;
+    if ("validUntil" in input) {
+      if (Date.parse(input.validUntil) <= Date.now()) throw new ConflictException("审批有效期必须晚于当前时间");
+      record.approval = { approvedAt: now, approvedBy: actor, revision, validUntil: new Date(input.validUntil).toISOString(),
+        evidenceReference: input.evidenceReference };
+    } else if ("handedOverAt" in input) {
+      const approval = record.approval;
+      if (!approval || approval.revision !== input.approvalRevision || input.approvalRevision !== input.expectedRevision
+        || fields.quantity !== input.quantity || Date.parse(input.handedOverAt) < Date.parse(approval.approvedAt)
+        || Date.parse(input.handedOverAt) > Date.parse(now) || Date.now() >= Date.parse(approval.validUntil))
+        throw new ConflictException("实际交接数量、时点或批准修订与有效审批不符");
+      await scope.current();
+      const evidence = await this.dependencies.dispose(tx, record, actor);
+      if (Date.now() >= Date.parse(approval.validUntil)) throw new ConflictException("交接审批已到期，请重新申请");
+      record.disposition = { ...evidence, handedOverAt: new Date(input.handedOverAt).toISOString(), quantity: input.quantity,
+        revision, recordedAt: now, recordedBy: actor, evidenceReference: input.evidenceReference };
+      record.funds = exitFundHistory(record, []).get(revision) ?? null;
+    } else if (cashAction(action)) {
+      payment = makeCashEntry(action, input, record);
+      record.funds = exitFundHistory(record, [...previous.cash, payment]).get(revision) ?? null;
+    }
+    await scope.current();
+    await persistExit(tx, record, { action, operationId: input.operationId, reason: input.reason, revision, status,
+      timeZone, recordedAt: now, recordedBy: actor, conflicts }, payment);
+    await scope.current();
+    return { revision, status };
+  }
+}

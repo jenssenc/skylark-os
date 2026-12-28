@@ -4,6 +4,7 @@ import type { CoreRouteComponent } from "@rental-os/platform-admin/core";
 import { RentalOrderCreatePage } from "./RentalOrderCreatePage";
 import { RentalOrderDetailPage } from "./RentalOrderDetailPage";
 import { RentalOrdersPage } from "./RentalOrdersPage";
+import { RentalWaitlistPage } from "./WaitlistPage";
 import { RentalOrderPageContextProvider, type RentalOrderPageContext } from "./page-context";
 import { RENTAL_ORDER_CORE_ID, RENTAL_ORDER_PAGES } from "./pages";
 
@@ -48,7 +49,12 @@ export function createRentalOrdersAdminContribution(implementationVersion: strin
   const Detail: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
     <RentalOrderDetailPage />
   </RentalOrderPageContextProvider>;
+  const Waitlist: CoreRouteComponent = () => <RentalOrderPageContextProvider context={usePageContext()}>
+    <RentalWaitlistPage />
+  </RentalOrderPageContextProvider>;
   return { coreId: RENTAL_ORDER_CORE_ID, implementationVersion, pages: [
+    { ...RENTAL_ORDER_PAGES.waitlist, component: Waitlist },
+    { ...RENTAL_ORDER_PAGES.waitlistDetail, component: Waitlist },
     { ...RENTAL_ORDER_PAGES.orders, component: List },
     { ...RENTAL_ORDER_PAGES.orderCreate, component: Create },
     { ...RENTAL_ORDER_PAGES.orderDetail, component: Detail }

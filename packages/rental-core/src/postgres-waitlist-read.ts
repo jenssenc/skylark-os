@@ -1,0 +1,164 @@
+/** 当前身份决定可见交集，统计按原登记期与截止时的修订归类，不把后来的通知或撤单倒算进历史。 */
+import { BadRequestException, ForbiddenException, NotFoundException } from "@nestjs/common";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import { getRequestIdentity, getRequestLocationIds, getRequestDataScope, getRequestUserId } from "@rental-os/platform-server/request-identity";
+import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
+import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
+import { waitLocations } from "./waitlist-validation";
+import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
+import { waitOrderProof } from "./postgres-waitlist-order";
+import type { WaitlistDetail, WaitlistListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPeriod, WaitlistStatistics } from "./waitlist";
+
+export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor) {
+  const ids = await store.access.customerIds(tx, actor);
+  return sql`i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId}
+    ${ids ? sql`AND i."customerId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))` : sql``}
+    ${actor.locations ? sql`AND i.places <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}`;
+}
+function orderPermission() {
+  return getRequestIdentity()?.permissions?.some(code => code === "*" || code === "rental-os:order:view");
+}
+async function visibleOrders(tx: WaitTx, actor: WaitActor, ids: string[]) {
+  if (!ids.length || (!actor.client && !orderPermission())) return new Set<string>();
+  const orders = await tx.rentalOrder.findMany({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId, id: { in: ids },
+    ...(actor.client ? { customerId: actor.actorId } : requestRentalOrderVisibilityWhere({ getRequestLocationIds, getRequestDataScope, getRequestUserId })) }, select: { id: true } });
+  return new Set(orders.map(o => o.id));
+}
+interface Notice {
+  id: string; revision: number; observedAt: Date; expiresAt: Date; reason: string | null; logId: string | null;
+  openedAt: Date | null; acceptedAt: Date | null; deliveredAt: Date | null; status: string | null;
+}
+function noticeView(row: Notice, current: WaitRow): WaitlistOpportunity {
+  const reason = row.reason ?? (row.revision !== current.revision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined);
+  const status = !row.logId ? reason ? "skipped" : "pending" : row.status === "delivered" ? "delivered"
+    : row.status === "sent" || row.status === "delivery_pending" ? "accepted"
+    : row.status === "failed" || row.status === "delivery_failed" ? "failed" : row.status === "queued" ? "queued" : "unknown";
+  return { opportunityId: row.id, revision: row.revision, status, observedAt: row.observedAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
+    openedAt: row.openedAt?.toISOString(), acceptedAt: row.acceptedAt?.toISOString(), deliveredAt: row.deliveredAt?.toISOString(),
+    reason: reason ?? (status === "failed" ? "channel_failed" : status === "unknown" ? "delivery_unknown" : undefined) };
+}
+export class WaitRead {
+  constructor(private readonly store: WaitStore) {}
+  orderSource(actor: WaitActor, orderId: string): Promise<WaitlistOrderSource> {
+    const missing = () => new NotFoundException("未找到可核对的候补成交来源");
+    return this.store.access.run(actor, async tx => {
+      if (!(await visibleOrders(tx, actor, [orderId])).has(orderId)) throw missing();
+      // 投影中断也可沿原消费号定位；绝不按客户、日期或相似清单猜测来源。
+      const [source] = await tx.$queryRaw<Array<{ customerId: string; operationId: string; places: string[];
+        kind: WaitlistOrderSource["kind"]; observedAt: Date }>>(sql`SELECT s."customerId",s."orderOperationId" AS "operationId",
+          o.places,o."observedAt",s.candidate->>'kind' AS kind FROM rental_orders r
+        JOIN rental_waitlist_selections s ON s."tenantId"=r."tenantId" AND s."workspaceId"=r."workspaceId" AND s."quoteId"=r."quoteId"
+          AND s."customerId"=r."customerId" AND s."orderOperationId" IS NOT NULL
+        JOIN rental_waitlist_observations o ON o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId" AND o.id=s."observationId"
+          AND o."customerId"=s."customerId" AND o.source='personal' AND o."actorId"=s."customerId"
+        WHERE r."tenantId"=${actor.tenantId} AND r."workspaceId"=${actor.workspaceId} AND r.id=${orderId}`);
+      if (!source) throw missing();
+      await this.store.access.visible(tx, actor, source.customerId, source.places);
+      const proof = await waitOrderProof(tx, actor, source.customerId, source.operationId);
+      if (proof?.orderId !== orderId) throw missing();
+      const result = { orderId, kind: source.kind, observedAt: source.observedAt.toISOString() };
+      if (!proof.intentId) return { ...result, source: "instant" as const };
+      const row = await waitRow(tx, actor, proof.intentId);
+      if (!proof.revision || row.customerId !== source.customerId || row.orderId && row.orderId !== orderId) throw missing();
+      await this.store.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
+      return { ...result, source: "intent" as const, intentId: proof.intentId, revision: proof.revision };
+    });
+  }
+  list(actor: WaitActor, q: WaitlistListQuery): Promise<WaitlistPage> {
+    const { page = 1, pageSize = 20 } = q;
+    if (q.locationId) assertPlaces(actor, [q.locationId]);
+    if (q.from && q.before && q.from >= q.before) throw new BadRequestException("取还时间范围无效");
+    return this.store.access.run(actor, async tx => {
+      const scope = await waitFilter(this.store, tx, actor);
+      const where = sql`${scope}
+        ${q.locationId ? sql`AND i.places @> CAST(${JSON.stringify([q.locationId])} AS JSONB)` : sql``}
+        ${q.itemGroupId ? sql`AND i.items @> CAST(${JSON.stringify([q.itemGroupId])} AS JSONB)` : sql``}
+        ${q.from ? sql`AND i."endAt">${new Date(q.from)}` : sql``} ${q.before ? sql`AND i."startAt"<${new Date(q.before)}` : sql``}
+        ${q.status ? sql`AND CASE WHEN i.status IN ('active','paused') AND i."expiresAt"<=${new Date()} THEN 'expired' ELSE i.status END=${q.status}` : sql``}
+        ${q.reason ? sql`AND i.observation->>'status'=${q.reason}` : sql``}`;
+      const rows = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i WHERE ${where}
+        ORDER BY i."queuedAt",i.id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`);
+      const [count] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT COUNT(*)::int AS total FROM rental_waitlist_intents i WHERE ${where}`);
+      const orders = await visibleOrders(tx, actor, rows.flatMap(row => row.orderId ? [row.orderId] : []));
+      return { page, pageSize, total: count.total, items: rows.map(row => ({ ...viewIntent(row, !actor.client),
+        orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined })) };
+    });
+  }
+  detail(actor: WaitActor, id: string): Promise<WaitlistDetail> {
+    return this.store.access.run(actor, async tx => {
+      const row = await waitRow(tx, actor, id);
+      await this.store.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
+      const where = sql`"tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "intentId"=${id}`;
+      const history = await tx.$queryRaw<Array<Omit<WaitlistDetail["history"][number], "occurredAt"> & { occurredAt: Date }>>(sql`
+        SELECT revision,action,source,"occurredAt" FROM rental_waitlist_revisions WHERE ${where}
+        ${actor.locations ? sql`AND snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``} ORDER BY revision DESC`);
+      const notices = await tx.$queryRaw<Notice[]>(sql`SELECT p.*,l.status FROM rental_waitlist_opportunities p
+        JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
+        LEFT JOIN rental_notification_logs l ON l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
+          AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id
+        WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."intentId"=${id}
+        ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
+        ORDER BY p."observedAt" DESC,p.id`);
+      const [selection] = actor.client ? await tx.$queryRaw<{ quoteId: string }[]>(sql`SELECT "quoteId" FROM rental_waitlist_selections
+        WHERE ${where} AND "customerId"=${actor.actorId} AND (revision=${row.revision} OR "orderId"=${row.orderId}) ORDER BY "createdAt" DESC LIMIT 1`) : [];
+      const orders = await visibleOrders(tx, actor, row.orderId ? [row.orderId] : []);
+      return { ...viewIntent(row, !actor.client), quoteId: selection?.quoteId, orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined,
+        history: history.map(h => ({ ...h, occurredAt: h.occurredAt.toISOString() })), opportunities: notices.map(n => noticeView(n, row)) };
+    });
+  }
+  statistics(actor: WaitActor, period: WaitlistPeriod): Promise<WaitlistStatistics> {
+    if (actor.client || !orderPermission()) throw new ForbiddenException("转化统计需当前订单查看权限");
+    if (period.locationId) assertPlaces(actor, [period.locationId]);
+    return this.store.access.run(actor, async tx => {
+      const scope = await waitFilter(this.store, tx, actor);
+      const at = new Date(period.asOf), from = new Date(period.from), end = new Date(period.before);
+      const locations = JSON.stringify(actor.locations), place = JSON.stringify([period.locationId]), item = JSON.stringify([period.itemGroupId]);
+      // 一条登记只取截至时点的最后一次修订。机会、报价和原订单先独立归集，避免多表乘积。
+      const base = sql`WITH cohort AS (
+        SELECT i.id, r.revision, CASE WHEN r.snapshot->>'status' IN ('active','paused') AND r.snapshot->>'expiresAt'<=${period.asOf}
+          THEN 'expired' ELSE r.snapshot->>'status' END AS status
+        FROM rental_waitlist_intents i CROSS JOIN LATERAL (SELECT revision,snapshot FROM rental_waitlist_revisions
+          WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${at} ORDER BY revision DESC LIMIT 1) r
+        WHERE ${scope} AND i."createdAt">=${from} AND i."createdAt"<${end} AND i."createdAt"<=${at}
+          ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}
+          ${period.locationId ? sql`AND r.snapshot->'places' @> CAST(${place} AS JSONB)` : sql``}
+          ${period.itemGroupId ? sql`AND r.snapshot->'items' @> CAST(${item} AS JSONB)` : sql``})`;
+      const [counts] = await tx.$queryRaw<Pick<WaitlistStatistics,"registered"|"active"|"paused"|"cancelled"|"expired">[]>(sql`${base}
+        SELECT COUNT(*)::int AS registered, COUNT(*) FILTER (WHERE status='active')::int AS active, COUNT(*) FILTER (WHERE status='paused')::int AS paused,
+        COUNT(*) FILTER (WHERE status='expired')::int AS expired,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM cohort`);
+      const [stages] = await tx.$queryRaw<Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered">[]>(sql`${base}
+        SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${at})::int AS accepted,
+          COUNT(*) FILTER (WHERE p."deliveredAt"<=${at})::int AS delivered,COUNT(*) FILTER (WHERE p."openedAt"<=${at})::int AS opened
+        FROM cohort c JOIN rental_waitlist_opportunities p ON p."intentId"=c.id AND p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
+        JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId" AND r."intentId"=p."intentId" AND r.revision=p.revision
+        WHERE p."observedAt"<=${at} ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}`);
+      const instant = sql`SELECT i.id FROM rental_waitlist_observations i WHERE ${scope} AND i."intentId" IS NULL
+        AND i."observedAt">=${from} AND i."observedAt"<${end} AND i."observedAt"<=${at}
+        ${period.locationId ? sql`AND i.places @> CAST(${place} AS JSONB)` : sql``}
+        ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
+      const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);
+      const totals = await tx.$queryRaw<{ instant: boolean; orderId: string | null }[]>(sql`${base}
+        SELECT s."intentId" IS NULL AS instant,CASE WHEN s."convertedAt"<=${at} THEN s."orderId" END AS "orderId"
+        FROM rental_waitlist_selections s JOIN rental_waitlist_observations o ON o.id=s."observationId" AND o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId"
+        WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${at}
+          AND (s."intentId" IN (SELECT id FROM cohort) OR s."observationId" IN (${instant}))
+          ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}`);
+      const ids = totals.flatMap(x => x.orderId ? [x.orderId] : []);
+      const orders = await visibleOrders(tx, actor, ids);
+      if (orders.size !== ids.length) throw new ForbiddenException("当前订单范围不覆盖所选候补，请收窄统计范围");
+      const cancelledOrders = await tx.rentalOrder.count({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
+        id: { in: totals.flatMap(x => !x.instant && x.orderId ? [x.orderId] : []) }, cancelledAt: { lte: at } } });
+      const shortages = await tx.$queryRaw<WaitlistStatistics["shortages"]>(sql`${base}
+        SELECT part->>'itemGroupId' AS "itemGroupId",COUNT(DISTINCT c.id)::int AS intents,
+          CASE WHEN bool_and(part ? 'missingQuantity') THEN SUM((part->>'missingQuantity')::int)::int END AS "missingQuantity"
+        FROM cohort c CROSS JOIN LATERAL (SELECT result FROM rental_waitlist_observations WHERE "tenantId"=${actor.tenantId}
+          AND "workspaceId"=${actor.workspaceId} AND "intentId"=c.id AND revision=c.revision AND "observedAt"<=${at}
+          ORDER BY "observedAt" DESC,id LIMIT 1) observation CROSS JOIN LATERAL jsonb_array_elements(result->'shortages') AS part
+        WHERE c.status='active' GROUP BY part->>'itemGroupId' ORDER BY intents DESC, "itemGroupId"`);
+      const converted = totals.filter(x => !x.instant && x.orderId).length;
+      return { period, ...counts, ...stages, converted, orders: converted, cancelledOrders, shortages, instantSearches: searches.n,
+        quotes: totals.filter(x => !x.instant).length, instantQuotes: totals.filter(x => x.instant).length,
+        instantOrders: totals.filter(x => x.instant && x.orderId).length, conversionRate: counts.registered ? converted / counts.registered : null };
+    });
+  }
+}

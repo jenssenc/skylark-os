@@ -1,0 +1,103 @@
+/** 缺货成交。查货不登记、不锁货。候选只定位完整方案，必须经本人重新报价、确认并走原建单。 */
+import type { ClientCreateQuoteRequest } from "./client-contracts";
+import type { RentalCurrency, RentalFulfillmentMode, RentalPricingUnit } from "./contracts";
+
+export const WAITLIST_VIEW = "rental-core:waitlist:view";
+export const WAITLIST_MANAGE = "rental-core:waitlist:manage";
+export const WAITLIST_NOTIFY = "rental-core:waitlist:notify";
+export const WAITLIST_ANALYZE = "rental-core:waitlist:analyze";
+export const WAITLIST_STATUSES = ["active", "paused", "cancelled", "expired", "converted"] as const;
+export type WaitlistStatus = typeof WAITLIST_STATUSES[number];
+export interface WaitlistLine {
+  lineId: string; itemGroupId: string; quantity: number;
+  /** 附件也是必需行，指向同清单的主行；数量为实际总量。 */
+  parentLineId?: string; pricingGroupId?: string; pricingUnit?: RentalPricingUnit; usageQuantity?: number;
+  /** 不选即准确型号；列入备选仍需原兼容证据。 */
+  alternativeItemGroupIds?: string[];
+  requirements?: Record<string, string>;
+}
+export interface WaitlistDemand {
+  lines: WaitlistLine[]; startAt: string; endAt: string; timeZone: string;
+  earliestStartAt?: string; latestStartAt?: string;
+  fulfillmentMode: RentalFulfillmentMode; fulfillmentLocationId: string; returnLocationId?: string;
+  alternativeLocations?: Array<{ fulfillmentLocationId: string; returnLocationId?: string; fulfillmentMode: RentalFulfillmentMode }>;
+  deliveryAddressId?: string; services?: ClientCreateQuoteRequest["services"];
+  budget?: { amount: number; currency: RentalCurrency };
+}
+export interface WaitlistConsent { sms: boolean; intervalHours?: number }
+export interface WaitlistFields { demand: WaitlistDemand; expiresAt?: string; consent?: WaitlistConsent }
+export interface WaitlistCandidate {
+  candidateId: string; kind: "original" | "reschedule" | "location" | "substitute";
+  observedAt: string; expiresAt: string; request: ClientCreateQuoteRequest;
+  differences: string[]; basis: string[];
+}
+export interface WaitlistShortage { lineId: string; itemGroupId: string; missingQuantity?: number; reason: string }
+export interface WaitlistMatch {
+  observedAt: string; status: "available" | "shortage" | "unsupported" | "restricted" | "unavailable" | "incomplete";
+  complete: boolean; candidates: WaitlistCandidate[]; shortages: WaitlistShortage[]; reasons: string[];
+}
+export type WaitlistTarget = { intentId: string; expectedRevision: number };
+export type WaitlistSearch = WaitlistTarget | { demand: WaitlistDemand };
+export interface WaitlistQuoteInput {
+  operationId: string; source: WaitlistSearch; candidateId: string; observedAt: string; confirmed: true;
+}
+export interface WaitlistQuote {
+  quoteId: string; expiresAt: string; currency: RentalCurrency; payableAmount: number;
+  depositAmount: number; receivableAmount: number; preAuthAmount: number;
+  /** 本次应付减同需求、同税率同币种的原样正式报价；缺依据时两字段均缺省。 */
+  difference?: number; comparedQuoteId?: string;
+}
+export interface WaitlistOrderInput { operationId: string; quoteId: string; quoteOperationId: string; confirmed: true }
+/** 仅原订单及候补均可见时返回来源，不返回原操作键、委托号或历史地址。 */
+export type WaitlistOrderSource = { orderId: string; kind: WaitlistCandidate["kind"]; observedAt: string } & (
+  { source: "instant" } | { source: "intent"; intentId: string; revision: number });
+export interface WaitlistCommand { operationId: string; confirmed: true; reason?: string }
+export type WaitlistRegister = WaitlistCommand & { fields: WaitlistFields };
+export type WaitlistRevise = WaitlistRegister & WaitlistTarget;
+export type WaitlistControl = WaitlistCommand & WaitlistTarget & { action: "pause" | "resume" | "cancel" };
+/** 由本人发放，可提前撤销。员工只能代办候补，不可代同意、代下单。 */
+export interface WaitlistDelegate extends WaitlistCommand { employeeId: string; locationId: string; expiresAt: string }
+export interface WaitlistDelegation {
+  delegationId: string; employeeId: string; locationId: string; expiresAt: string; state: "active" | "revoked" | "expired";
+}
+export interface WaitlistDelegated { customerId: string; delegationId: string }
+export interface WaitlistOpportunity {
+  opportunityId: string; revision: number; observedAt: string; expiresAt: string;
+  status: "pending" | "queued" | "accepted" | "delivered" | "failed" | "unknown" | "skipped";
+  reason?: string; openedAt?: string; acceptedAt?: string; deliveredAt?: string;
+}
+export interface WaitlistIntent {
+  intentId: string; revision: number; status: WaitlistStatus; fields: WaitlistFields;
+  createdAt: string; updatedAt: string; queuedAt: string; expiresAt: string;
+  source: "personal" | "delegated"; reserved: false;
+  lastObservation?: Pick<WaitlistMatch, "observedAt" | "status" | "shortages" | "reasons">;
+  orderId?: string; quoteId?: string; customerId?: string;
+}
+export interface WaitlistDetail extends WaitlistIntent {
+  history: Array<{ revision: number; action: string; occurredAt: string; source: "personal" | "delegated" | "system" }>;
+  opportunities: WaitlistOpportunity[];
+}
+export interface WaitlistListQuery {
+  status?: WaitlistStatus; locationId?: string; itemGroupId?: string; from?: string; before?: string;
+  reason?: WaitlistMatch["status"]; page?: number; pageSize?: number;
+}
+export interface WaitlistPage { items: WaitlistIntent[]; page: number; pageSize: number; total: number }
+export type WaitlistAction = "register" | "revise" | "pause" | "resume" | "cancel" | "delegate" | "revoke" | "open" | "quote" | "order" | "notify";
+export interface WaitlistReceipt {
+  state: "committed"; operationId: string; action: WaitlistAction; intentId?: string; revision?: number;
+  status?: WaitlistStatus; delegationId?: string; quote?: WaitlistQuote; orderId?: string; duplicate?: boolean;
+  batchId?: string; opportunities?: number;
+}
+export type WaitlistOriginal = WaitlistReceipt | { state: "unknown"; operationId: string; retryable: false };
+export interface WaitlistPeriod { from: string; before: string; asOf: string; locationId?: string; itemGroupId?: string }
+export interface WaitlistStatistics {
+  period: WaitlistPeriod; registered: number; converted: number; conversionRate: number | null;
+  active: number; paused: number; cancelled: number; expired: number; cancelledOrders: number;
+  opportunities: number; accepted: number; delivered: number; opened: number; quotes: number; orders: number;
+  instantSearches: number; instantQuotes: number; instantOrders: number;
+  shortages: Array<{ itemGroupId: string; intents: number; missingQuantity: number | null }>;
+}
+export interface WaitlistBatch {
+  locationId: string; limit: number; displayMinutes: number; intervalMinutes: number; batchKey: string;
+  entries: Array<{ intentId: string; revision: number; eligible: boolean; reason?: string }>;
+}

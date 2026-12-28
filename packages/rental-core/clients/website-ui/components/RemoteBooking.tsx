@@ -1260,6 +1260,15 @@ function ManualRemoteBooking({
         />
       )}
       {!enterprise && quoteTimes && (
+        personalSelection && host && !quoteModeRef.current && <Link className="button button-outline"
+          to={href("/account?section=waitlist&view=new")} state={{ waitlistBooking: { identity: host.identity,
+            itemGroupId: product.id, quantity, startAt: quoteTimes.startAt, endAt: quoteTimes.endAt,
+            fulfillmentMode: personalSelection.fulfillmentMode, fulfillmentLocationId: personalSelection.fulfillmentLocationId,
+            returnLocationId: personalSelection.returnLocationId, deliveryAddressId: personalSelection.deliveryAddressId } }}>
+          {language === "en" ? "Find alternatives or join the waitlist" : "查找替代方案或登记候补"}
+        </Link>
+      )}
+      {!enterprise && quoteTimes && (
         <p>
           {language === "en" ? "Reservation draft times" : "预约草稿时间"} (
           {quoteTimes.timeZone})：

@@ -13,6 +13,7 @@ import type {
 } from "@rental-os/shared";
 import { Address, Bell, Plus, Ticket, Trash } from "../components/SiteIcon";
 import { MemberLayout, type MemberSection } from "../components/MemberLayout";
+import { PersonalWaitlist } from "../waitlist/PersonalWaitlist";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
@@ -758,7 +759,9 @@ export function AccountPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const active: MemberSection =
-    params.get("section") === "profile"
+    params.get("section") === "waitlist" && isRemote && session?.customer.customerType === "personal"
+      ? "waitlist"
+      : params.get("section") === "profile"
       ? "profile"
       : params.get("section") === "coupons"
         ? "coupons"
@@ -791,7 +794,7 @@ export function AccountPage() {
     <MemberLayout
       active={active}
       title={
-        active === "profile"
+        active === "waitlist" ? (language === "en" ? "My waitlist" : "我的候补") : active === "profile"
           ? language === "en"
             ? "My profile"
             : "本人资料"
@@ -803,7 +806,9 @@ export function AccountPage() {
       }
       description={t("accountSubtitle")}
     >
-      {active === "profile" ? (
+      {active === "waitlist" ? (
+        <PersonalWaitlist key={identity} />
+      ) : active === "profile" ? (
         <OwnProfile key={identity} demo={!isRemote} />
       ) : active === "addresses" ? (
         <AddressBook key={identity} demo={!isRemote} />

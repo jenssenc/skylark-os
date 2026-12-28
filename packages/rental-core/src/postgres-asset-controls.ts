@@ -11,6 +11,7 @@ import type { RentalWorkOrder } from "./contracts";
 import { RentalInventoryMode } from "./contracts";
 import type { ActiveReservationRow, InventoryLockTarget } from "./postgres-core-facts";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
 import { peakReservedQuantity } from "./occupancy";
 import { ASSET_CONTROL_READ_CODES, RENTAL_ASSET_CONTROL_DEFAULT_TYPES, type RentalAssetControl, type RentalAssetControlEvent, type RentalAssetControlType,
   type RentalAssetControlCommand, type CreateRentalAssetControlRequest, type EmergencyRentalAssetControlRequest,
@@ -154,6 +155,7 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     const currentAsset = await tx.rentalAsset.findFirst({ where: { id: asset.id, tenantId, workspaceId: scope.workspaceId } });
     if (!currentAsset || currentAsset.itemGroupId !== asset.itemGroupId || currentAsset.locationId !== asset.locationId)
       throw new ConflictException("管控车辆的型号或地点已变化");
+    await assertAssetsNotExited(tx, tenantId, scope.workspaceId, [asset.id]);
     const policy = (await this.types(tenantId, tx)).find(type => type.code === input.typeCode);
     if (!policy) throw new NotFoundException("管控类型不存在");
     const at = new Date().toISOString(), control = prepareAssetControl(input, policy, { id: `control_${randomUUID()}`,

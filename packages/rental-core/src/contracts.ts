@@ -5659,6 +5659,8 @@ export interface SaveRentalItemGroupRequest {
 }
 
 export interface RentalAsset {
+  /** 已完成的实物处置。审批、普通停用均不生成该投影。 */
+  exit?: { handedOverAt: string };
   /** 当前在途限制的最小投影；地点/原对象详情另走调拨双地点权限。 */
   transfer?: { status: "in_transit"; dispatchedAt: string; plannedArrivalAt?: string };
   id: string;

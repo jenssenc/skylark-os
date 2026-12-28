@@ -1,0 +1,103 @@
+/** 候补 HTTP 与持久化共用的输入约束。原行号用于解释，等价判定按带父子关系的需求树。 */
+import { BadRequestException } from "@nestjs/common";
+import { z } from "zod";
+import { requestFingerprint } from "./postgres-idempotency";
+import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, RENTAL_PRICING_UNIT_CODES } from "./contracts";
+import { WAITLIST_STATUSES, type WaitlistDemand, type WaitlistFields, type WaitlistLine } from "./waitlist";
+
+export const waitId = z.string().trim().min(1).max(191).regex(/^[A-Za-z0-9_.:-]+$/);
+export const operation = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const instant = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)))
+  .transform(value => new Date(value).toISOString());
+const quantity = z.number().int().positive().max(100000);
+const place = z.object({ fulfillmentMode: z.enum(RENTAL_FULFILLMENT_MODES), fulfillmentLocationId: waitId, returnLocationId: waitId.optional() }).strict();
+const line = z.object({ lineId: waitId, itemGroupId: waitId, quantity, parentLineId: waitId.optional(), pricingGroupId: waitId.optional(),
+  pricingUnit: z.enum(RENTAL_PRICING_UNIT_CODES).optional(), usageQuantity: z.number().finite().positive().max(10000000).optional(),
+  alternativeItemGroupIds: z.array(waitId).max(12).optional(),
+  requirements: z.record(z.string().trim().min(1).max(64).refine(k => !["__proto__", "constructor", "prototype"].includes(k)),
+    z.string().trim().min(1).max(128)).refine(v => Object.keys(v).length <= 32).optional() }).strict();
+const service = z.object({ serviceId: waitId, quantity, scheduledStartAt: instant.optional(), scheduledEndAt: instant.optional(),
+  serviceLocationId: waitId.optional() }).strict().refine(v => (!v.scheduledStartAt && !v.scheduledEndAt)
+    || !!v.scheduledStartAt && !!v.scheduledEndAt && v.scheduledStartAt < v.scheduledEndAt);
+export const demandSchema = place.extend({ lines: z.array(line).min(1).max(100), startAt: instant, endAt: instant,
+  earliestStartAt: instant.optional(), latestStartAt: instant.optional(),
+  timeZone: z.string().trim().min(1).max(80).refine(zone => {
+    try { new Intl.DateTimeFormat("en", { timeZone: zone }); return true; } catch { return false; }
+  }), alternativeLocations: z.array(place).max(8).optional(), deliveryAddressId: waitId.optional(),
+  services: z.array(service).max(50).optional(), budget: z.object({ amount: z.number().finite().nonnegative().max(9999999999.99)
+    .refine(n => Number(n.toFixed(2)) === n), currency: z.enum(["CNY", "HKD", "MOP", "TWD", "SGD", "USD", "EUR"]).refine(c => RENTAL_CURRENCY_CODES.includes(c)) }).strict().optional()
+}).strict().refine(d => {
+  const index = new Map(d.lines.map(l => [l.lineId, l]));
+  if (index.size !== d.lines.length || d.startAt >= d.endAt || (d.earliestStartAt ?? d.startAt) > d.startAt
+    || (d.latestStartAt ?? d.startAt) < d.startAt || Date.parse(d.latestStartAt ?? d.startAt) - Date.parse(d.earliestStartAt ?? d.startAt) > 90 * 86400000) return false;
+  return d.lines.every(item => {
+    const visited = new Set<string>(); let parent = item.parentLineId;
+    while (parent) {
+      if (visited.has(parent) || !index.has(parent)) return false;
+      visited.add(parent); parent = index.get(parent)?.parentLineId;
+    }
+    return true;
+  });
+}, "候补时间、弹性范围或附件归属无效");
+const fields = z.object({ demand: demandSchema, expiresAt: instant.optional(),
+  consent: z.object({ sms: z.boolean(), intervalHours: z.number().int().min(24).max(8760).optional() }).strict().optional() }).strict();
+const command = z.object({ operationId: operation, confirmed: z.literal(true), reason: z.string().trim().min(1).max(240).optional() }).strict();
+const target = z.object({ intentId: waitId, expectedRevision: z.number().int().positive().max(2147483646) }).strict();
+const search = z.union([target, z.object({ demand: demandSchema }).strict()]);
+const register = command.extend({ fields });
+const revise = register.extend(target.shape);
+const control = command.extend({ ...target.shape, action: z.enum(["pause", "resume", "cancel"]) });
+const delegated = { customerId: waitId, delegationId: waitId };
+export const waitInputs = {
+  search, register, revise, control,
+  staffSearch: z.union([target.extend(delegated), z.object({ ...delegated, demand: demandSchema }).strict()]),
+  staffRegister: register.extend(delegated), staffRevise: revise.extend(delegated), staffControl: control.extend(delegated),
+  delegate: command.extend({ employeeId: waitId, locationId: waitId, expiresAt: instant }),
+  revoke: command.extend({ delegationId: waitId }), open: command.extend({ opportunityId: waitId }),
+  quote: z.object({ operationId: operation, confirmed: z.literal(true), source: search, candidateId: waitId, observedAt: instant }).strict(),
+  order: z.object({ operationId: operation, confirmed: z.literal(true), quoteId: waitId, quoteOperationId: operation }).strict(),
+  list: z.object({ status: z.enum(WAITLIST_STATUSES).optional(), locationId: waitId.optional(), itemGroupId: waitId.optional(),
+    from: instant.optional(), before: instant.optional(), reason: z.enum(["available", "shortage", "unsupported", "restricted", "unavailable", "incomplete"]).optional(),
+    page: z.number().int().min(1).max(100000).optional(), pageSize: z.number().int().min(1).max(50).optional() }).strict(),
+  preview: z.object({ locationId: waitId }).strict(), notify: command.extend({ locationId: waitId, batchKey: z.string().regex(/^[a-f0-9]{64}$/) }),
+  statistics: z.object({ from: instant, before: instant, asOf: instant, locationId: waitId.optional(), itemGroupId: waitId.optional() }).strict()
+    .refine(p => p.from < p.before && p.from <= p.asOf && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000 && Date.parse(p.asOf) <= Date.now())
+};
+export function parseWait<S extends z.ZodTypeAny>(schema: S, value: unknown): z.output<S> {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new BadRequestException({ message: "候补条件无效", fields: parsed.error.issues.map(issue => issue.path.join(".")) });
+  return parsed.data;
+}
+export function waitDeadline({ demand, expiresAt }: WaitlistFields) {
+  return new Date(Math.min(Date.parse(demand.latestStartAt ?? demand.startAt), expiresAt ? Date.parse(expiresAt) : Infinity));
+}
+const distinct = (v: string[]) => [...new Set(v)].sort();
+export function waitLocations(d: WaitlistDemand) {
+  return distinct([...([d, ...d.alternativeLocations ?? []].flatMap(p => [p.fulfillmentLocationId, p.returnLocationId ?? p.fulfillmentLocationId])),
+    ...(d.services ?? []).flatMap(s => s.serviceLocationId ? [s.serviceLocationId] : [])]);
+}
+export function waitItems(d: WaitlistDemand) {
+  return distinct(d.lines.flatMap(l => [l.itemGroupId, ...l.alternativeItemGroupIds ?? []]));
+}
+export function waitDemandKey(d: WaitlistDemand) {
+  const shape = (row: WaitlistLine): string => {
+    const { lineId, parentLineId, quantity, alternativeItemGroupIds, requirements, ...attributes } = row;
+    const children = d.lines.filter(v => v.parentLineId === lineId);
+    return requestFingerprint({ attributes, requirements: requirements ?? {},
+      alternatives: distinct((alternativeItemGroupIds ?? []).filter(id => id !== row.itemGroupId)),
+      // 带子行、按用量或分组计价的行不可任意折合；保留每份套装的真实数量。
+      fixed: children.length || row.usageQuantity !== undefined || row.pricingGroupId ? [quantity, children.map(shape).sort()] : undefined,
+      childQuantity: parentLineId ? quantity : undefined });
+  };
+  const roots = new Map<string, number>();
+  for (const row of d.lines.filter(l => !l.parentLineId)) {
+    const key = shape(row); roots.set(key, (roots.get(key) ?? 0) + row.quantity);
+  }
+  const destination = (p: Pick<WaitlistDemand, "fulfillmentMode" | "fulfillmentLocationId" | "returnLocationId">) =>
+    requestFingerprint([p.fulfillmentMode, p.fulfillmentLocationId, p.returnLocationId ?? p.fulfillmentLocationId]);
+  const origin = destination(d);
+  return requestFingerprint({ lines: [...roots].sort(), origin, deliveryAddressId: d.deliveryAddressId,
+    alternatives: distinct((d.alternativeLocations ?? []).map(destination).filter(x => x !== origin)),
+    start: d.startAt, end: d.endAt, earliest: d.earliestStartAt ?? d.startAt, latest: d.latestStartAt ?? d.startAt,
+    budget: d.budget, services: (d.services ?? []).map(s => requestFingerprint(s)).sort() });
+}

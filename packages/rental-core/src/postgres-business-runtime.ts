@@ -27,7 +27,7 @@ import { snapshotInspectionTemplate } from "./inspection-template-snapshot";
 import { capabilityRequirementRoots, captureCapabilityRequirements, resolveCapabilityRequirements } from "./capability-conditions";
 import { readRentalCategoryCode } from "./category-identity";
 import { readRentalInventoryBasis, assertInventoryBasisContext } from "./quote-inventory-basis";
-import { captureQuoteConfigurationBasis } from "./quote-configuration";
+import { captureQuoteConfigurationBasis, type RentalQuoteConfigurationBasis } from "./quote-configuration";
 import { assertCapabilityHookRuntimeAvailable, CapabilityBlockedException, CapabilityHookRuntime, requiresCapabilityHookRuntime } from "./capability-runtime";
 import { CapabilityHookRepository } from "./capability-audit";
 import { WorkspaceCapabilityService } from "./workspace-capabilities";
@@ -5012,6 +5012,9 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     // 停用模板明确失败（需求 4.9 / NOTICE-01A 3）：查不到「启用」模板即拒绝。
     const template = state.notificationTemplates.find((item) => item.id === input.templateId && item.status === "enabled");
     if (!template) throw new NotFoundException("通知模板不存在或未启用");
+    const waitlist = template.eventCode === "waitlist.available";
+    if (waitlist && (!tx || options.businessObjectType !== "waitlist" || !options.businessObjectId || template.channel !== "sms"
+      || options.idempotencyKey !== "waitlist.available:" + options.businessObjectId)) throw new ForbiddenException("候补提醒只能沿原确认批次发送");
     const schemaKeys = new Set(Object.keys(template.variableSchema));
     // 未知变量必须明确失败：调用方多塞一个变量往往是拼错了变量名，
     // 静默丢弃会让「模板里 {{amuont}} 永远为空」这类错误查不出来。
@@ -5045,10 +5048,11 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const realSms = Boolean(smsRuntime && smsProviderConfigured);
     if (realSms && !this.secretBox) throw new ServiceUnavailableException("短信通知安全组件未就绪");
     const recipientFingerprint = realSms ? this.secretBox!.fingerprint(canonicalSmsRecipient(input.recipient)) : undefined;
-    const rateAt = realSms ? stamp() : undefined;
+    // 候补只在确认事务中入队，真正发送时由原认领链按当时的安全限额扣减一次。
+    const rateAt = realSms && !waitlist ? stamp() : undefined;
     const workspaceId = this.workspaceOf(tenantId);
-    if (realSms) {
-      const rate = await this.factStore.reserveSmsRate(tenantId, workspaceId, recipientFingerprint!, rateAt!, tx);
+    if (rateAt) {
+      const rate = await this.factStore.reserveSmsRate(tenantId, workspaceId, recipientFingerprint!, rateAt, tx);
       if (!rate.allowed) {
         throw new HttpException(`短信发送频率已达到安全上限，请于 ${rate.retryAt} 后重试`, HttpStatus.TOO_MANY_REQUESTS);
       }
@@ -5065,7 +5069,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       provider: realSms ? "sms_pending" : "simulation",
       attempts: realSms ? 0 : 1,
       nextAttemptAt: realSms ? timestamp : undefined,
-      maxAttempts: realSms ? 3 : undefined,
+      maxAttempts: realSms ? (waitlist ? 1 : 3) : undefined,
       businessObjectType: options.businessObjectType,
       businessObjectId: options.businessObjectId,
       idempotencyKey: options.idempotencyKey,
@@ -5076,12 +5080,12 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     try {
       outcome = await this.factStore.insertNotificationLog(log, tx, recipientEncrypted, recipientFingerprint);
     } catch (error) {
-      if (realSms) await this.factStore.releaseSmsRate(tenantId, workspaceId, recipientFingerprint!, rateAt!, tx);
+      if (rateAt && !tx) await this.factStore.releaseSmsRate(tenantId, workspaceId, recipientFingerprint!, rateAt);
       throw error;
     }
     // 唯一键撞了 → 说明这条业务事件已发过；不是错误，静默跳过不重复通知。
     if (outcome === "duplicate") {
-      if (realSms) await this.factStore.releaseSmsRate(tenantId, workspaceId, recipientFingerprint!, rateAt!, tx);
+      if (rateAt) await this.factStore.releaseSmsRate(tenantId, workspaceId, recipientFingerprint!, rateAt, tx);
       return undefined;
     }
     // 事务路径下不动缓存：回滚后内存里会留下库中不存在的幽灵通知记录。
@@ -5205,6 +5209,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (versionedDispatch) {
       current = await this.factStore.beginNotificationDispatch(tenantId, id, current.observation);
       observeConfirmed?.(current.log);
+      if ((current.log.businessObjectType === "waitlist" || current.log.eventCode === "waitlist.available") && current.log.status !== "delivery_uncertain") return current.log;
     }
     // 停机可能发生在 begin 提交与应答之间。此时保留原 uncertain，
     // 不开始运输，也不把停机当作供应商失败排回队列。
@@ -5944,8 +5949,23 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       admission: "not_checked" };
   }
 
+  /** 候补内部读口，沿原报价计算及能力判定。只向原库存观察传递本次配置依据。 */
+  async previewWaitlistQuote(tenantId: string, context: BusinessContext, input: RentalQuoteRequest) {
+    const source = currentQuoteSource(tenantId);
+    if (!source || !input.customerId || input.customerType !== "personal" || input.bookingIdentity?.bookingIdentity !== "personal"
+      || source.audience === "client" && source.actor.id !== input.customerId)
+      throw new ForbiddenException("候补试算缺少当前本人或代办范围");
+    const observation: { basis?: RentalQuoteConfigurationBasis } = {};
+    const quote = await this.quoteFromCurrentConfiguration(tenantId, context, input, observation);
+    const basis = observation.basis;
+    if (!basis || !this.factStore.checkWaitlistQuoteBasis || !quote.membershipSnapshot
+      || quote.membershipSnapshot.personalCustomerId !== input.customerId || !isDeepStrictEqual(source, currentQuoteSource(tenantId)))
+      throw new ServiceUnavailableException("候补试算缺少完整原报价依据");
+    return { quote, verify: (tx: TTransaction) => this.factStore.checkWaitlistQuoteBasis!(tx, source.workspaceId, quote, basis) };
+  }
+
   private async quoteFromCurrentConfiguration(tenantId: string, context: BusinessContext, input: RentalQuoteRequest,
-    mode: "commit" | "preview", preResolvedDeliveryAddress?: RentalDeliveryAddressSnapshot,
+    mode: "commit" | "preview" | { basis?: RentalQuoteConfigurationBasis }, preResolvedDeliveryAddress?: RentalDeliveryAddressSnapshot,
     original?: RentalQuoteOriginalOperation, beforePersist?: (native: TTransaction, quote: Readonly<RentalQuoteSnapshotV1>) => Promise<void>,
     transactionScope?: RentalQuoteTransactionScope<TTransaction>) {
     // Capture one caller intent before the first configuration/identity wait.
@@ -5989,7 +6009,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
 
   private async createQuoteFromConfiguration(tenantId: string, context: BusinessContext, input: RentalQuoteRequest,
     sourceSnapshot: ReturnType<typeof currentQuoteSource>, preResolvedDeliveryAddress?: RentalDeliveryAddressSnapshot,
-    original?: RentalQuoteOriginalOperation, beforePersist?: (native: TTransaction, quote: Readonly<RentalQuoteSnapshotV1>) => Promise<void>, mode: "commit" | "preview" = "commit",
+    original?: RentalQuoteOriginalOperation, beforePersist?: (native: TTransaction, quote: Readonly<RentalQuoteSnapshotV1>) => Promise<void>,
+    mode: "commit" | "preview" | { basis?: RentalQuoteConfigurationBasis } = "commit",
     transactionScope?: RentalQuoteTransactionScope<TTransaction>) {
     let categoryVersionId: string | undefined;
     let categoryAdoptionRevision: number | undefined;
@@ -6018,7 +6039,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     // 再等一个无关的保存动作来触发持久化。PostgreSQL 路径在报价前补落计划与首版，
     // 仍由 resolveSpaceRates 对所有后续报价执行不可变版本校验。
     if (this.prisma && ["postgres", "postgresql"].includes((process.env.PLATFORM_DATA_SOURCE ?? "postgres").toLowerCase()) && !state.configPersisted) {
-      if (mode === "preview") throw new ConflictException("经营配置尚未发布，试算不能初始化价格或配置");
+      if (mode !== "commit") throw new ConflictException("经营配置尚未发布，试算不能初始化价格或配置");
       // An original controlled operation's final participant authorizes quote
       // persistence only. Lazy configuration writes would happen before that
       // participant and outside its authority; retain them for the original
@@ -6040,14 +6061,12 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (new Date(input.startAt).getTime() >= new Date(input.endAt).getTime()) throw new BadRequestException("租赁结束时间必须晚于开始时间");
     if (!input.lines.length) throw new BadRequestException("报价至少需要一个商品");
     if (input.lines.some((line) => !line.itemGroupId)) throw new BadRequestException("报价行尚未解析到可承接库存的产品型号");
-    const membershipSnapshot = input.bookingIdentity
-      ? (() => {
-          if (!input.customerId || input.customerType !== "personal") {
-            throw new BadRequestException("新会员预约必须选择个人会员");
-          }
-          if (!this.memberships) throw new ConflictException("会员预约服务未就绪");
-          return this.memberships.resolveBookingIdentity(tenantId, this.workspaceOf(tenantId), input.customerId, input.bookingIdentity);
-        })()
+    // 先核会员再进入可能提前拒绝的地点、日历和报价分支，避免试算失败后留下无人接收的会员查询异常。
+    if (input.bookingIdentity && (!input.customerId || input.customerType !== "personal"))
+      throw new BadRequestException("新会员预约必须选择个人会员");
+    if (input.bookingIdentity && !this.memberships) throw new ConflictException("会员预约服务未就绪");
+    const resolvedMembership = input.bookingIdentity
+      ? await this.memberships!.resolveBookingIdentity(tenantId, this.workspaceOf(tenantId), input.customerId!, input.bookingIdentity)
       : undefined;
     if (new Set(input.lines.map((line) => line.pricingGroupId ?? line.itemGroupId)).size !== input.lines.length) throw new BadRequestException("同一定价分组在一次报价中只能出现一行");
     if (!context.settings.fulfillment.enabledModes.includes(input.fulfillmentMode)) throw new BadRequestException("当前租户未启用所选租赁履约方式");
@@ -6297,9 +6316,6 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       }
     }
 
-    // 会员身份与方案由会员域服务端解析；这里在真正计算权益之前等待结果，
-    // 不能让前端传进来的企业 id 或权益金额参与报价。
-    const resolvedMembership = membershipSnapshot ? await membershipSnapshot : undefined;
     if (resolvedMembership?.enterpriseContractAndPayer) {
       if (!this.corporateSettlement) throw new ConflictException("企业结算服务未就绪，无法核对该币种的账期准入");
       await this.corporateSettlement.assertQuoteCreditCurrency(tenantId, resolvedMembership, context.settings.pricing.currency);
@@ -6821,10 +6837,14 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     // Review P1-5：判定结果必须写进报价并返回，否则「需转接环」这类风险虽被发现，
     // 用户却无从知道要确认什么，下单侧也只能凭空重构一遍判断。
     if (mode === "commit") quote.capabilityDecisions = await this.runQuoteHook(tenantId, context, quote);
+    if (typeof mode === "object") {
+      mode.basis = configurationBasis;
+      quote.capabilityDecisions = await this.runQuoteHook(tenantId, context, quote, false);
+    }
     const expectedBinding = categoryVersionId && categoryAdoptionRevision !== undefined
       ? { categoryVersionId, adoptionRevision: categoryAdoptionRevision } : undefined;
     if (!isDeepStrictEqual(sourceSnapshot, currentQuoteSource(tenantId))) throw new ConflictException('报价期间创建身份或空间已变化');
-    if (mode === "preview") return quote;
+    if (mode !== "commit") return quote;
     let persisted = quote;
     if (original) {
       if (!this.factStore.saveQuoteForOriginalOperation) throw new ServiceUnavailableException('报价原操作持久化不可用');
@@ -6854,7 +6874,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
   private async runQuoteHook(
     tenantId: string,
     context: BusinessContext,
-    quote: RentalQuoteSnapshotV1
+    quote: RentalQuoteSnapshotV1,
+    recordRejection = true
   ): Promise<RentalCapabilityDecisionSnapshot[] | undefined> {
     if (!this.hooks && context.category.conditionalCapabilities?.length) throw new ServiceUnavailableException("条件能力执行模块不可用");
     const requirements = resolveCapabilityRequirements(context.category, quote.capabilityRequirementsSnapshot);
@@ -6901,7 +6922,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         idPrefix: quote.id
       });
     } catch (error) {
-      if (error instanceof CapabilityBlockedException) {
+      if (recordRejection && error instanceof CapabilityBlockedException) {
         // 只追加的拒绝审计，写在事务之外——报价并未生成，没有业务变更需要回滚。
         await this.hookAudits?.recordRejection(
           tenantId,

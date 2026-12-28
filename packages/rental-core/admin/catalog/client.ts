@@ -2,6 +2,9 @@
 import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admin/runtime";
 import type { FileUploadSessionSummary, FileDownloadUrlSummary } from "@rental-os/platform-contracts/files";
 import type {
+  AssetPeriodView, AssetPeriodTarget, AssetPeriodAction, AssetPeriodCommand, AssetPeriodReceipt,
+  AssetUtilizationQuery, AssetUtilizationView,
+  AssetExitKind, AssetExitSource, AssetExitList, AssetExitListQuery, AssetExitView, AssetExitAction, AssetExitCommand, AssetExitReceipt,
   SerializedAcquisitionCost, OperatingLotCosts, ReceiptCostView, ReceiptCostCommand, ReceiptCostAction, ReceiptCostReceipt,
   AcquisitionCostBasis, AcquisitionList, AcquisitionView, AcquisitionOptions, AcquisitionAction, AcquisitionReceipt, AcquisitionCommand, SaveAcquisition, LinkAcquisition, VoidAcquisitionLink,
   RentalAssetOperatingProfileView, SaveRentalAssetOperatingProfile, RentalAssetOperatingProfileReceipt,
@@ -43,7 +46,28 @@ export function createRentalCatalogApi(
   const orders = createRentalOrderApi(request);
   const locations = createRentalLocationApi(request);
   const workOrders = createRentalWorkOrderApi(request);
+  const periodPath = (target: AssetPeriodTarget) => "/rental/v1/asset-accounting/" + target.kind + "/" + encodeURIComponent(target.id);
+  const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
   return {
+    exitSource: (kind: AssetExitKind, id: string, options?: ReadOptions) =>
+      request<AssetExitSource>("/rental/v1/asset-exit-sources/" + kind + "/" + encodeURIComponent(id), options),
+    exits: (params: AssetExitListQuery, options?: ReadOptions) =>
+      request<AssetExitList>("/rental/v1/asset-exits", { params, ...options }),
+    exit: (id: string, options?: ReadOptions) => request<AssetExitView>(exitPath(id), options),
+    exitCommand: (id: string, action: AssetExitAction, data: AssetExitCommand) =>
+      request<AssetExitReceipt>(exitPath(id) + "/commands/" + action, { method: "post", data, retryAuthentication: false }),
+    exitReceipt: (id: string, action: AssetExitAction, operationId: string) =>
+      request<AssetExitReceipt>(exitPath(id) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
+    assetPeriod: (target: AssetPeriodTarget, month: string, options?: ReadOptions) =>
+      request<AssetPeriodView>(periodPath(target), { ...options, params: { month } }),
+    exportAssetPeriod: (target: AssetPeriodTarget, month: string, previewToken: string) =>
+      request<AssetPeriodView>(periodPath(target) + "/export", { params: { month, previewToken }, retryAuthentication: false }),
+    assetPeriodCommand: (target: AssetPeriodTarget, data: AssetPeriodCommand) =>
+      request<AssetPeriodReceipt>(periodPath(target) + "/commands", { method: "post", data, retryAuthentication: false }),
+    assetPeriodReceipt: (target: AssetPeriodTarget, action: AssetPeriodAction, operationId: string) =>
+      request<AssetPeriodReceipt>(periodPath(target) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
+    assetUtilization: (params: AssetUtilizationQuery, options?: ReadOptions) =>
+      request<AssetUtilizationView>("/rental/v1/asset-utilization", { ...options, params }),
     fixedCompositions: (params: { after?: string } = {}, options?: ReadOptions) => request<FixedCompositionList>("/rental/v1/fixed-compositions", { params, ...options }),
     fixedComposition: (id: string, options?: ReadOptions) => request<FixedCompositionView>(`/rental/v1/fixed-compositions/${encodeURIComponent(id)}`, options),
     fixedCompositionMember: (kind: "asset" | "lot", id: string, options?: ReadOptions) => request<CompositionMemberSource>(`/rental/v1/fixed-composition-members/${kind}/${encodeURIComponent(id)}`, options),

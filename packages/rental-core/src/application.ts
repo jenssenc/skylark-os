@@ -28,6 +28,7 @@ import { createRentalCategoryApplications, type RentalCategoryApplicationDepende
 import { assertPublishedRentalCategoryIdentities, rentalCategoryIdentityOptions,
   type RentalCategoryIdentityReader } from "./category-identity";
 import { createRentalIndustryEntitlement } from "./industry-entitlements";
+import { createWaitlistApplication, type WaitlistApplication } from "./waitlist-application";
 
 type Transaction = Prisma.TransactionClient;
 type IntegrationInput = RentalIntegrationFoundationDependencies;
@@ -78,6 +79,7 @@ export interface RentalApplication {
   readonly workers: ReturnType<typeof createRentalApplicationParticipants<Transaction>>;
   readonly orderConfirmation: RentalOrderConfirmationService<Transaction>;
   readonly client: ReturnType<typeof createRentalClientApplications>;
+  readonly waitlist: WaitlistApplication;
   readonly exchangePreview: RentalExchangePreviewService<Transaction>;
   readonly enterprise: ReturnType<typeof createRentalEnterpriseApplications>;
   readonly exchangeInspectionMedia: ReturnType<typeof createRentalExchangeInspectionMedia>;
@@ -131,9 +133,10 @@ export function createRentalApplication(input: {
     },
     labels: tenantId => rentalCategoryIdentityOptions(database, tenantId)
   });
+  const industryEntitlement = createRentalIndustryEntitlement<Transaction>(subscriptions);
   const foundation = createRentalDomainFoundation<Transaction>({ database, configuration, events: participants.events,
     receiptCommitted: input.receiptCommitted,
-    industryEntitlement: createRentalIndustryEntitlement<Transaction>(subscriptions) });
+    industryEntitlement, waitlistDispatch: (tx, log) => waitlist.dispatch(tx, log) });
   const workerAuthority = typeof input.workerAuthority === "function" ? input.workerAuthority(foundation) : input.workerAuthority;
   const officialCalendarSources = new OfficialCalendarSourceService(database);
   const auth = new RentalAuthService(authSource, configuration, foundation.capabilities,
@@ -153,10 +156,6 @@ export function createRentalApplication(input: {
     notifications: integrationFoundation.notifications, secrets,
     notificationDraftRetention: participants.notificationDraftRetention });
   const integrations = createRentalIntegrationApplications({ foundation: integrationFoundation, core: primary.core });
-  const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
-    idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
-    corporateSettlement: customers.corporateSettlement, payments: integrations.payments,
-    authority: workerAuthority, failureEvents: participants.allocationFailures });
   const orderConfirmation = new RentalOrderConfirmationService<Transaction>(database, primary.core, primary.business,
     foundation.coreFacts, foundation.businessFacts, foundation.receipts, foundation.capabilityHooks,
     customers.corporate, customers.customerOperations, foundation.serviceCapacities,
@@ -168,6 +167,12 @@ export function createRentalApplication(input: {
     payments: integrations.payments, files: integrations.files, documents: integrations.documents,
     failures: input.aiMode === "disabled" ? null : participants.failures!, secrets,
     wechatTransport: integrations.wechatTransport, operationLog });
+  const waitlist: WaitlistApplication = createWaitlistApplication({ database, primary, client, customers, integrations, foundation, authSource, secrets },
+    industryEntitlement, workerAuthority);
+  const workers = createRentalApplicationParticipants<Transaction>({ database, facts: foundation.coreFacts, ...primary,
+    idempotent: foundation.idempotent, serviceCapacities: foundation.serviceCapacities,
+    corporateSettlement: customers.corporateSettlement, payments: integrations.payments, scanWaitlist: waitlist.scan,
+    authority: workerAuthority, failureEvents: participants.allocationFailures });
   const exchangePreview = new RentalExchangePreviewService<Transaction>(primary.core, primary.business,
     workers.allocation, database, foundation.serviceCapacities);
   const enterprise = createRentalEnterpriseApplications({ database, customerApplications: customers,
@@ -181,7 +186,7 @@ export function createRentalApplication(input: {
   const aiSources = createRentalAiApplicationSources<Transaction>({ core: primary.core, memberships: customers.memberships,
     confirmation: orderConfirmation, quoteFacts: foundation.businessFacts, originalResults: foundation.idempotent });
   return Object.freeze({ database, configuration, foundation, authSource, auth, tenantAppearance, accountAppearance,
-    secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client,
+    secrets, operationLog, customers, primary, integrations, workers, orderConfirmation, client, waitlist,
     exchangePreview, enterprise, exchangeInspectionMedia, aiSources, subscriptions, officialCalendarSources, category,
     aiMode: input.aiMode, failureEvents: participants.failures });
 }

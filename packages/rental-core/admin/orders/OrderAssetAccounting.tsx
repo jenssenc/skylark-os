@@ -3,6 +3,8 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, RecordFacts, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { rentCashTargetKey, type AssetAccounting, type AssetAccountingIssue, type AssetAccountingLine } from "@rental-os/rental-core";
 import { OrderMoney } from "./OrderDetailSummary";
+import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
+import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { pendingAttribution, RentAssetLink } from "./RentAssetShares";
 import { detailChargeLabels } from "./orderDetailPresentation";
 import styles from "./OrderDetail.module.css";
@@ -17,6 +19,12 @@ const reasons: Record<string, string> = { ...issues, ...pendingAttribution };
 
 export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }) {
   const { t, locale } = useLocale();
+  const { getSession, session, runtime } = useRentalOrderContext();
+  const scope = rentalOrderSessionIdentity(session, runtime.currentSessionEpoch());
+  const check = () => {
+    if (scope !== rentalOrderSessionIdentity(getSession(), runtime.currentSessionEpoch()))
+      throw new DOMException(t("经营范围已变化"), "AbortError");
+  };
   const { currency, cash, timeZone } = snapshot;
   const time = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (value: string) => time.format(new Date(value));
@@ -44,7 +52,8 @@ export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }
           { title: t("服务月份"), dataIndex: "month" },
           { title: t("计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
           { title: t("舍入尾差"), render: (_, part) => money(part.roundingCent / 100) },
-          { title: t("已确认归属"), render: (_, part) => money(part.amount) }
+          { title: t("已确认归属"), render: (_, part) => money(part.amount) },
+          { title: t("操作"), render: (_, part) => <AssetPeriodLink assetId={asset.assetId} month={part.month} check={check} /> }
         ]} /> }} /> }} />;
   const months = (name: string, rows: AssetAccounting["serviceMonths"]) => <Table rowKey="month" dataSource={rows}
     pagination={{ pageSize: 12 }} columns={[

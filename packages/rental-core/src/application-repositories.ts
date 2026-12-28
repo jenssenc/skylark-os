@@ -41,6 +41,7 @@ export function createRentalApplicationRepositories<Tx extends RentalRepositoryT
   configuration: RentalSnapshotConfig;
   events?: RentalRepositoryEvents<Tx>;
   receiptCommitted?: RentalReceiptCommitted<Tx>;
+  waitlistDispatch?: RentalBusinessFactContacts<Tx>["waitlistDispatch"];
   industryEntitlement?: RentalIndustryEntitlement<Tx>;
 }) {
   if (!input.database || !input.configuration || typeof input.configuration.get !== "function") {
@@ -71,6 +72,7 @@ export function createRentalApplicationRepositories<Tx extends RentalRepositoryT
     ...(inspection ? { events: { inspection } } : {})
   });
   const businessFacts = new RentalBusinessFactRepository<Tx>(database, {
+    waitlistDispatch: input.waitlistDispatch,
     resolveWorkspaceId: resolveScopeWorkspaceId, orderVisibilityWhere,
     // 报价和核心使用同一配置仓储；不能另外构造带不同事件或配置来源的实例。
     quoteConfiguration: coreConfiguration,

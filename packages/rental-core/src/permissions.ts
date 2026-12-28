@@ -4,12 +4,15 @@ import type { CoreManifest, CorePageDescriptor } from "@rental-os/core-contracts
 import type { PermissionModule, SystemUserRow } from "@rental-os/platform-contracts";
 import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
+import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT, ASSET_DEPRECIATION_VIEW, ASSET_PERIOD_WRITES } from "./asset-accounting-period";
 import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import { LOT_READ_CODES } from "./operating-lots";
+import { WAITLIST_ANALYZE, WAITLIST_MANAGE, WAITLIST_NOTIFY, WAITLIST_VIEW } from "./waitlist";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
+import { ASSET_EXIT_APPROVE, ASSET_EXIT_CASH, ASSET_EXIT_DISPOSE, ASSET_EXIT_MANAGE, ASSET_EXIT_READ_CODES } from "./asset-exit";
 
 const legacyModules: PermissionModule[] = [
     {
@@ -17,13 +20,30 @@ const legacyModules: PermissionModule[] = [
       name: "Rental Core",
       children: [
         { code: "rental-core:catalog:view", name: "通用商品目录查看" },
+        { code: WAITLIST_VIEW, name: "缺货候补查看", description: "按当前客户及地点范围查看候补和原记录" },
+        { code: WAITLIST_MANAGE, name: "候补受托代办", description: "仅本人授权的地点与客户，不可代同意、报价或下单" },
+        { code: WAITLIST_NOTIFY, name: "候补批次通知", description: "另需外部接入权限，逐项核验当前同意、供给与频率" },
+        { code: WAITLIST_ANALYZE, name: "候补成交分析", description: "按实际登记与原订单可见范围核对转化" },
         { code: "rental-core:catalog:manage", name: "通用商品目录管理" },
         { code: "rental-core:asset:view", name: "通用资产库存查看" },
         { code: "rental-core:asset:manage", name: "通用资产库存管理" },
+        { code: ASSET_EXIT_READ_CODES[0], name: "资产退出查看", description: "按原资产或批次范围查看退出、冲突和实物来源" },
+        { code: ASSET_EXIT_MANAGE, name: "资产退出申请", description: "登记退出和拟售价格，核对冲突或撤销未处置申请" },
+        { code: ASSET_EXIT_APPROVE, name: "资产退出审批", description: "独立复核权属、处分依据、售价和审批期限" },
+        { code: ASSET_EXIT_DISPOSE, name: "资产实物处置", description: "同时具有库存管理权限时核实交接并结束对应实物的经营" },
+        { code: ASSET_EXIT_CASH, name: "处置款核验", description: "结合原财务权限核验处置实收、撤回和原款退款" },
         { code: "rental-core:asset:acquisition:view", name: "取得凭证查看", description: "受权地点及本人范围的来源方、金额和原接收关联" },
         { code: "rental-core:asset:acquisition:manage", name: "取得凭证录入", description: "草稿、提交核对、取消及原接收关联，不含确认、库存或资金" },
         { code: "rental-core:asset:cost:manage", name: "实收成本登记", description: "保存成本分类、服务期间与证据并提交核对" },
         { code: "rental-core:asset:cost:confirm", name: "实收成本确认", description: "退回、确认实收成本及追加更正" },
+        { code: ASSET_ACCOUNTING_VIEW, name: "资产经营收益查看", description: "在原订单、成本及资金范围内核对经营贡献和现金回本" },
+        { code: ASSET_ACCOUNTING_EXPORT, name: "资产经营明细导出" },
+        { code: ASSET_DEPRECIATION_VIEW, name: "管理折旧查看" },
+        { code: ASSET_PERIOD_WRITES.depreciation, name: "管理折旧政策登记" },
+        { code: ASSET_PERIOD_WRITES.policy, name: "资产关期政策管理" },
+        { code: ASSET_PERIOD_WRITES.close, name: "资产经营月结" },
+        { code: ASSET_PERIOD_WRITES.adjust, name: "已结期间差异调整" },
+        { code: ASSET_PERIOD_WRITES.spend, name: "资产支出核验", description: "登记原支出、凭证退回或冲回，不向外付款" },
         { code: RENTAL_REVENUE_VIEW, name: "资产收益查看", description: "按原订单范围读取租金、减免和收益归属依据" },
         { code: RENTAL_REVENUE_CONFIRM, name: "确认资产租金归集", description: "核对原费用和实际区间后冻结逐件分摊" },
         { code: "rental-core:asset:cost:view", name: "资产成本查看", description: "核实已确认凭证的原接收份额和金额依据" },
@@ -157,6 +177,10 @@ export const RENTAL_PAGE_ACCESS = {
   assets: workspace("rental-core:asset:view", "资产与库存"),
   "asset-schedule": workspace("rental-core:asset:view", "资产排班"),
   "asset-acquisitions": page("asset-acquisitions", "取得凭证", "workspace", ACQUISITION_READ_CODES),
+  "asset-accounting": workspace(ASSET_ACCOUNTING_VIEW, "资产经营"),
+  "asset-period": workspace(ASSET_ACCOUNTING_VIEW, "经营核对"),
+  "asset-exits": page("asset-exits", "资产退出", "workspace", ASSET_EXIT_READ_CODES),
+  "asset-exit-detail": page("asset-exit-detail", "退出单详情", "workspace", ASSET_EXIT_READ_CODES),
   "operating-lots": page("operating-lots", "经营批次", "workspace", LOT_READ_CODES),
   "fixed-compositions": page("fixed-compositions", "固定组合", "workspace", COMPOSITION_READ_CODES),
   "fixed-composition-detail": page("fixed-composition-detail", "固定组合详情", "workspace", COMPOSITION_READ_CODES),

@@ -51,6 +51,7 @@ import {
 import { readOrderInspectionBasisInput } from "./postgres-order-inspection-basis";
 import { readOriginalOrderRentBasis } from "./postgres-order-rent-basis";
 import { RentalOrderRentConfirmationRepository } from "./postgres-order-rent-confirmation";
+import { RentalAssetAccountingRepository } from "./postgres-asset-accounting";
 import { RentalExchangeRentAttributionRepository } from "./postgres-exchange-rent-attribution";
 import { RentalExtensionRentAttributionRepository } from "./postgres-extension-rent-attribution";
 import type { ConfirmRentInput } from "./order-rent-confirmation";
@@ -58,6 +59,11 @@ import type { ReadOrderFunding, ReadCorporateRentCash } from "./postgres-order-r
 import type { RentCashCommand, RentCashReceipt } from "./rent-cash-reconciliation";
 import { readAllocationPickupInput } from "./postgres-order-allocation-pickup";
 import { RentalOperatingLotRepository } from "./postgres-operating-lots";
+import { readAssetUtilization } from "./postgres-asset-utilization";
+import type { AssetUtilizationTarget, AssetUtilizationWindow } from "./asset-utilization";
+import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
+import { RentalAssetExitRepository } from "./postgres-asset-exit";
+import type { AssetExitRecord } from "./asset-exit";
 import { RentalWorkOrderCostRepository } from "./postgres-work-order-costs";
 import { RentalReceiptCostRepository } from "./postgres-receipt-costs";
 import type { ReceiptCostAction } from "./receipt-costs";
@@ -78,6 +84,7 @@ import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
 import { RentalAssetControlRepository } from "./postgres-asset-controls";
 import { readAssetControlReservations, readAssetControls, readWorkOrderControlSources } from "./postgres-asset-control-read";
+import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlRequest, ExtendRentalAssetControlRequest,
   RentalAssetControlCommand, SaveRentalAssetControlTypeRequest } from "./asset-controls";
 import { rentalOrderDueAt } from "./carrier-shipment";
@@ -334,8 +341,10 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   lockInventoryTargets(tenantId: string, locationId: string, targets: InventoryLockTarget[], tx: TTransaction): Promise<void>;
   activeReservations(tenantId: string, tx?: TTransaction): Promise<ActiveReservationRow[]>;
   readAssetSchedule?: RentalCoreFactRepository<TTransaction>["readAssetSchedule"];
+  assetUtilization?: RentalCoreFactRepository<TTransaction>["assetUtilization"];
   assetOperatingProfile?: RentalCoreFactRepository<TTransaction>["assetOperatingProfile"];
   operatingLot?: RentalCoreFactRepository<TTransaction>["operatingLot"];
+  assetExitRepository?: RentalCoreFactRepository<TTransaction>["assetExitRepository"];
   fixedComposition?: RentalCoreFactRepository<TTransaction>["fixedComposition"];
   fixedCompositionReceiptRevision?: RentalCoreFactRepository<TTransaction>["fixedCompositionReceiptRevision"];
   fixedCompositions?: RentalCoreFactRepository<TTransaction>["fixedCompositions"];
@@ -363,6 +372,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   confirmedOriginalRent?: RentalCoreFactRepository<TTransaction>["confirmedOriginalRent"];
   confirmedOriginalRentCash?: RentalCoreFactRepository<TTransaction>["confirmedOriginalRentCash"];
   orderAssetAccounting?: RentalCoreFactRepository<TTransaction>["orderAssetAccounting"];
+  assetAccountingRepository?: RentalCoreFactRepository<TTransaction>["assetAccountingRepository"];
   originalExchangeRentAdjustments?: RentalCoreFactRepository<TTransaction>["originalExchangeRentAdjustments"];
   confirmedExchangeRentAttributions?: RentalCoreFactRepository<TTransaction>["confirmedExchangeRentAttributions"];
   previewExchangeRentAttribution?: RentalCoreFactRepository<TTransaction>["previewExchangeRentAttribution"];
@@ -394,7 +404,9 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   assetControlConflicts?: RentalCoreFactRepository<TTransaction>["assetControlConflicts"];
   createAssetControl?: RentalCoreFactRepository<TTransaction>["createAssetControl"];
   changeAssetControl?: RentalCoreFactRepository<TTransaction>["changeAssetControl"];
-  readAvailabilitySnapshot?(tenantId: string, workspaceId: string, query: RentalAvailabilitySnapshotQuery, tx?: TTransaction): Promise<RentalAvailabilitySnapshot>;
+  readAvailabilitySnapshot?(tenantId: string, workspaceId: string, query: RentalAvailabilitySnapshotQuery, tx?: TTransaction,
+    purpose?: "waitlist"): Promise<RentalAvailabilitySnapshot>;
+  observeWaitlistSupply?: RentalCoreFactRepository<TTransaction>["observeWaitlistSupply"];
   /**
    * 对该地点下某商品组的资产行加排他锁，供配货使用。
    *
@@ -497,7 +509,7 @@ async function appendAssetStatusHistory(client: RentalFactTx, input: AssetStatus
   const fromStatus = input.fromStatus ? upper<$Enums.RentalAssetState>(input.fromStatus) : null;
   const toStatus = upper<$Enums.RentalAssetState>(input.toStatus);
   if (fromStatus === toStatus && !input.recordUnchanged) return;
-  await client.rentalAssetStatusHistory.create({
+  return client.rentalAssetStatusHistory.create({
     data: {
       id: randomUUID(),
       tenantId: input.tenantId,
@@ -631,9 +643,26 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   }
   private lotRepository() { return new RentalOperatingLotRepository(this.store, this.contacts,
     (tx, tenantId, id, revision, claimId) => this.acquisitionRepository().operatingLotSource(tx, tenantId, id, revision, claimId)); }
+  assetExitRepository() {
+    return new RentalAssetExitRepository(this.store, this.contacts, {
+      assetWhere: (tx, tenantId, workspaceId, id) => this.assetVisibilityWhere(tx, tenantId, workspaceId, id),
+      subject: (tx, tenantId, kind, id, lock) => kind === "asset" ? this.operatingProfileRepository().exitSource(tx, tenantId, id, lock)
+        : this.lotRepository().exitSource(tx, tenantId, id, lock),
+      lockInventory: (tenantId, locationId, targets, tx) => this.lockInventoryTargets(tenantId, locationId, targets, tx),
+      reservations: (tenantId, tx) => this.activeReservations(tenantId, tx),
+      orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts), workWhere: () => this.workOrderVisibilityWhere(),
+      dispositionWhere: () => this.stockDispositionVisibilityWhere(),
+      compositionAccess: (tx, tenantId, id) => this.compositionRepository().canReadReference(tx, tenantId, id),
+      dispose: (tx, record, actor) => this.disposeAsset(tx, record, actor)
+    });
+  }
   private compositionRepository() { return new RentalFixedCompositionRepository(this.store, this.contacts,
-    (tx, tenantId, kind, id, active, lock) => kind === "asset" ? this.operatingProfileRepository().compositionSource(tx, tenantId, id, lock)
-      : this.lotRepository().compositionSource(tx, tenantId, id, active, lock)); }
+    async (tx, tenantId, kind, id, active, lock) => {
+      if (kind === "lot") return this.lotRepository().compositionSource(tx, tenantId, id, active, lock);
+      const source = await this.operatingProfileRepository().compositionSource(tx, tenantId, id, lock);
+      if (active) await assertAssetsNotExited(tx, tenantId, await this.contacts.resolveWorkspaceId(tx, tenantId), [id]);
+      return source;
+    }); }
   fixedComposition(tenantId: string, id: string, allowMissing = false) { return this.compositionRepository().read(tenantId, id, allowMissing); }
   async fixedCompositionReceiptRevision(tenantId: string, id: string, allowMissing: boolean) { return (await this.compositionRepository().read(tenantId, id, allowMissing, true))?.record.revision ?? null; }
   fixedCompositions(tenantId: string, after?: string) { return this.compositionRepository().list(tenantId, after); }
@@ -720,6 +749,13 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     return this.exchangeRentAttribution(tenantId).verifyReceipt(tenantId, id, receipt);
   }
   confirmedOriginalRent(tenantId: string, id: string) { return this.rentConfirmation(tenantId).confirmed(tenantId, id); }
+  assetAccountingRepository(funding: ReadOrderFunding<TTransaction>) {
+    return new RentalAssetAccountingRepository(this.store, this.contacts, {
+      profiles: this.operatingProfileRepository(), lots: this.lotRepository(), receipts: this.receiptCosts(), works: this.workOrderCosts(),
+      order: (tx, tenantId, id, zone, consume) => this.rentConfirmation(tenantId).accounting(tenantId, id, zone, funding,
+        (tenant, order, client) => this.findOrder(tenant, order, client), tx, consume)
+    });
+  }
   orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>) {
     return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding, (tenant, order, tx) => this.findOrder(tenant, order, tx));
   }
@@ -758,6 +794,18 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     return readStockReceivingSources(this.store, this.contacts, tenantId, query, () => this.staffLocationWhere());
   }
   assetOperatingProfile(tenantId: string, assetId: string) { return this.operatingProfileRepository().read(tenantId, assetId); }
+  assetUtilization(tenantId: string, target: AssetUtilizationTarget, window: AssetUtilizationWindow,
+    timeZone: (tx: TTransaction) => Promise<string>, existingTx?: TTransaction) {
+    const read = async (tx: TTransaction) => {
+      const result = await readAssetUtilization(tx, this.contacts, tenantId, target, window, {
+        assetWhere: id => this.assetVisibilityWhere(tx, tenantId, this.contacts.getRequestWorkspaceId()!, id),
+        orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts), workWhere: () => this.workOrderVisibilityWhere(),
+        lot: id => this.lotRepository().compositionSource(tx, tenantId, id, false)
+      });
+      return { ...result, timeZone: await timeZone(tx) };
+    };
+    return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
+  }
   assetRentalLineage(tenantId: string, assetId: string, query: import("./asset-rental-lineage").RentalAssetRentalLineageQuery) {
     return this.operatingProfileRepository().rentalLineage(tenantId, assetId, query, () => this.requestOrderVisibilityWhere());
   }
@@ -1496,6 +1544,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       if (existingOrder) await this.lockOrder(order.tenantId, order.id, client);
       const currentAssetStatus = await this.lockAssetRows(client, order.tenantId, workspaceId,
         [...assetChanges.map(change => change.assetId), ...order.allocations.flatMap(allocation => allocation.assetId ? [allocation.assetId] : [])]);
+      await assertAssetsNotExited(client, order.tenantId, workspaceId, [...assetChanges.map(change => change.assetId),
+        ...order.allocations.flatMap(allocation => allocation.assetId && IN_USE_ALLOCATION_STATES.includes(allocation.status) ? [allocation.assetId] : [])]);
       if (existingOrder) {
         await client.rentalOrder.update({ where: { id: order.id }, data: orderData });
       } else {
@@ -1884,10 +1934,20 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     return [...reservations, ...await readAssetControlReservations(client, tenantId, workspaceId)];
   }
 
+  /** 按原权益和经营范围读取同一快照。候补不新增库存锁或预占。 */
+  observeWaitlistSupply<T>(tenantId: string, workspaceId: string, observe: (tx: TTransaction) => Promise<T>) {
+    return this.store.$transaction(async tx => {
+      await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.waitlist);
+      if (await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException("候补经营范围已变化");
+      return observe(tx);
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
   /** Availability needs complete facts, not a silently truncated inventory.
    * Read one requested location/dependency set, include a sentinel and refuse
    * overflow. The original expiry/buffer/overdue rules remain unchanged. */
-  async readAvailabilitySnapshot(tenantId: string, workspaceId: string, value: RentalAvailabilitySnapshotQuery, tx?: TTransaction): Promise<RentalAvailabilitySnapshot> {
+  async readAvailabilitySnapshot(tenantId: string, workspaceId: string, value: RentalAvailabilitySnapshotQuery, tx?: TTransaction,
+    purpose?: "waitlist"): Promise<RentalAvailabilitySnapshot> {
     if (tx !== undefined && (!tx || '$transaction' in tx)) throw new ServiceUnavailableException('库存事务读取不可用');
     const client = tx ?? this.store;
     const query = structuredClone(value), id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u;
@@ -1947,6 +2007,19 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     }
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
+    if (purpose === "waitlist" && assets.length) {
+      // 不能凭预计验收时间发有货机会。先排除原实物限制，再合并同一资产的管控和调拨，避免重复扣减。
+      const held = await client.$queryRaw<Array<{ id: string }>>(sql`SELECT a.id FROM rental_assets a
+        WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a.id IN (${join(assets.map(row => row.id))})
+        AND (a.status='inspection' OR EXISTS (SELECT 1 FROM rental_stock_dispositions d WHERE d."tenantId"=a."tenantId"
+          AND d."workspaceId"=a."workspaceId" AND d."assetId"=a.id AND d.status IN ('blocked','buffered'))
+          OR EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
+            AND w."assetId"=a.id AND w.status IN ('pending','in_progress','pending_review')
+            AND NOT EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=w."tenantId" AND c."workspaceId"=w."workspaceId"
+              AND c."assetId"=a.id AND c."workOrderId"=w.id)))`);
+      const excluded = new Set(held.map(row => row.id));
+      assets = assets.filter(row => !excluded.has(row.id));
+    }
     const controls = await readAssetControlReservations(client, tenantId, workspaceId, assets.map(row => row.id));
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
@@ -2056,7 +2129,12 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       orderBy: { createdAt: "desc" }
     });
     const transfers = await readAssetTransfers(client, tenantId, workspaceId, rows.map(row => row.id), true);
+    const exited = rows.length ? await client.$queryRaw<Array<{ assetId: string; handedOverAt: Date }>>(sql`
+      SELECT "assetId", "handedOverAt" FROM rental_asset_exit_dispositions WHERE "tenantId"=${tenantId}
+      AND "workspaceId"=${workspaceId} AND "assetId" IN (${join(rows.map(row => row.id))})`) : [];
+    const exits = new Map(exited.map(row => [row.assetId, { handedOverAt: iso(row.handedOverAt) }]));
     return rows.map((row) => ({
+      ...(exits.has(row.id) ? { exit: exits.get(row.id) } : {}),
       ...(() => { const transfer = transfers.find(value => value.assetId === row.id); return transfer ? {
         transfer: { status: "in_transit" as const, dispatchedAt: transfer.dispatchedAt, plannedArrivalAt: transfer.plannedArrivalAt }
       } : {}; })(),
@@ -2142,6 +2220,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         }
         if (existing) {
           const current = (await this.lockAssetRows(tx, asset.tenantId, workspaceId, [asset.id])).get(asset.id)!;
+          await assertAssetsNotExited(tx, asset.tenantId, workspaceId, [asset.id]);
           existing.status = current.status;
           if ((await readAssetTransfers(tx, asset.tenantId, workspaceId, [asset.id], true)).length)
             throw new ConflictException("车辆正在调拨，请先沿原调拨签收或确认返源，不能以资料维护改写在途事实");
@@ -2323,6 +2402,13 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
    * 直接抹掉。相同幂等键只回放第一次结果，业务参数变化则明确冲突。
    */
   async applyStockOperation(input: StockOperationInput): Promise<AppliedStockOperation> {
+    if (typeof input.idempotencyKey === "string" && input.idempotencyKey.startsWith("asset-exit:"))
+      throw new BadRequestException("资产退出流水只能由原退出单的实际交接生成");
+    return this.stockOperation(input);
+  }
+
+  /** 与退出单、修订、终止事实和原收据共用调用者事务，库存作业仍沿原准入和余额锁。 */
+  private async stockOperation(input: StockOperationInput, held?: TTransaction): Promise<AppliedStockOperation> {
     input = structuredClone(input);
     if (typeof input.idempotencyKey !== "string" || !input.idempotencyKey.trim() || input.idempotencyKey.length > 191) {
       throw new BadRequestException("库存作业缺少有效的原操作标识");
@@ -2342,7 +2428,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       sourceDocumentNo: sourceDocumentNo ?? null
     })).digest("hex");
 
-    return this.store.$transaction(async (tx) => {
+    const apply = async (tx: TTransaction): Promise<AppliedStockOperation> => {
       await lockRentalBusinessTenant(tx, input.tenantId);
       const workspaceId = await this.contacts.resolveWorkspaceId(tx, input.tenantId);
       // Serialize original-key reads before new-business admission. A previous
@@ -2479,7 +2565,35 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       }
       const balances = await this.stockBalanceResults(input.tenantId, input.itemGroupId, locationIds, tx);
       return { operationId, operationType: input.type, idempotent: false, entries, balances };
-    }, { isolationLevel: "ReadCommitted" });
+    };
+    return held ? apply(held) : this.store.$transaction(apply, { isolationLevel: "ReadCommitted" });
+  }
+
+  private async disposeAsset(tx: TTransaction, record: AssetExitRecord, actor: string) {
+    const { tenantId, workspaceId, fields, source, id } = record;
+    const { target } = fields;
+    const reason = `资产退出交接 ${id}`;
+    if (target.kind === "lot") {
+      const result = await this.stockOperation({ tenantId, operator: actor, type: fields.type === "scrap" ? "scrap" : "retire",
+        itemGroupId: source.itemGroupId, locationId: target.locationId, quantity: fields.quantity, reason,
+        batchNo: target.id, sourceDocumentNo: id, idempotencyKey: `asset-exit:${id}` }, tx);
+      if (result.idempotent || result.entries.length !== 1 || result.entries[0].quantityDelta !== -fields.quantity)
+        throw new ConflictException("退出对应的原库存流水重复或数量不符");
+      return { sourceType: "stock_ledger" as const, sourceId: result.entries[0].id };
+    }
+    const current = (await this.lockAssetRows(tx, tenantId, workspaceId, [target.id])).get(target.id)!;
+    await assertAssetsNotExited(tx, tenantId, workspaceId, [target.id]);
+    if (current.locationId !== target.locationId || !["AVAILABLE", "DISABLED"].includes(current.status))
+      throw new ConflictException("交接时资产状态或地点发生变化");
+    // DISABLED 是旧可租查询的兼容投影。终止身份由唯一交接原件及本条状态历史共同确定。
+    const changed = await tx.rentalAsset.updateMany({ where: { tenantId, workspaceId, id: target.id, itemGroupId: source.itemGroupId,
+      status: current.status, locationId: target.locationId }, data: { status: "DISABLED" } });
+    if (changed.count !== 1) throw new ConflictException("实际交接时原资产已变化");
+    const history = await appendAssetStatusHistory(tx, { tenantId, workspaceId, assetId: target.id, assetNo: current.assetNo,
+      fromStatus: lower<RentalAssetStatus>(current.status), toStatus: RentalAssetStatus.Disabled, source: "disposition",
+      sourceId: id, reason, operator: actor, recordUnchanged: true });
+    if (!history) throw new ConflictException("退出缺少原资产交接历史");
+    return { sourceType: "asset_history" as const, sourceId: history.id };
   }
 
   /** Current stock registration/operations only. Historical order consumption,
@@ -2692,6 +2806,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       throw new ConflictException("库存处置幂等来源与原记录不一致");
     }
     if (existing?.status === "restored" || existing?.status === "written_off") return toStockDisposition(existing);
+    if (disposition.assetId) await assertAssetsNotExited(client, disposition.tenantId, workspaceId, [disposition.assetId]);
     const row = await client.rentalStockDisposition.upsert({
       where: { workspaceId_dedupeKey: { workspaceId, dedupeKey: disposition.dedupeKey } },
       create: {
@@ -3143,6 +3258,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         [{ itemGroupId: workOrder.itemGroupId, inventoryMode: RentalInventoryMode.Serialized }], client);
     }
     const assets = await this.lockAssetRows(client, workOrder.tenantId, workspaceId, workOrder.assetId ? [workOrder.assetId] : []);
+    if (workOrder.assetId) await assertAssetsNotExited(client, workOrder.tenantId, workspaceId, [workOrder.assetId]);
     if (!workOrder.orderId && !workOrder.dispositionId && !control) {
       if (!workOrder.assetId || workOrder.quantity !== 1 || workOrder.status !== "pending"
         || workOrder.workspaceId !== workspaceId || workOrder.createdBy !== this.contacts.getRequestUserId()) {

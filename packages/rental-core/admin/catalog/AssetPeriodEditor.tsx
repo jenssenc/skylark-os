@@ -1,0 +1,115 @@
+/** 命令只绑定打开时的期间预览和原成本修订。实付退回与登记冲回均须选择原付款。 */
+import { useMemo } from "react";
+import dayjs from "dayjs";
+import { InputNumber } from "antd";
+import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { ActionButton, Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
+import { assetPeriodCommand, type AssetPeriodView, type AssetPeriodAction, type AssetPeriodCommand,
+  type AssetPeriodCost, type AssetCostReference } from "@rental-os/rental-core";
+import { businessDateBinding } from "../business-date";
+import { useOrderEditor } from "../orders/useOrderEditor";
+
+export const periodActions: Record<AssetPeriodAction, string> = {
+  policy: "设置关期规则", close: "确认关期", adjust: "登记跨期调整", depreciation: "登记折旧政策",
+  spend: "核验实付", refund: "核验支出退回", reverse: "冲回实付登记"
+};
+export type PeriodEdit = { view: AssetPeriodView } & (
+  { action: "spend"; cost: AssetPeriodCost } |
+  { action: "refund" | "reverse"; payment: AssetPeriodView["payments"][number] } |
+  { action: "policy" | "close" | "adjust" | "depreciation" }
+);
+
+type Fields = {
+  closeEnabled?: boolean; allowPartial?: boolean; acknowledgePartial?: boolean; adjustmentMonth?: string;
+  startDate?: string; months?: number; residual?: number; impairment?: number;
+  occurredAt?: string; amount?: number; reference?: string; evidence?: string; reason: string; confirmed: boolean;
+};
+
+export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: {
+  recover?(): Promise<void>;
+  edit: PeriodEdit; disabled: boolean; onClose(): void; submit(command: AssetPeriodCommand): Promise<void>;
+}) {
+  const { t } = useLocale(), { modal, message } = App.useApp();
+  const { action, view } = edit;
+  const [form] = Form.useForm<Fields>();
+  const payment = "payment" in edit ? edit.payment : undefined;
+  const cost = "cost" in edit ? edit.cost : undefined;
+  const ref = cost ?? payment?.source;
+  const source: AssetCostReference | undefined = ref && { id: ref.id, kind: ref.kind, revision: ref.revision, classification: ref.classification };
+  const editor = useOrderEditor({ form, identity: JSON.stringify([view.target, view.month, view.previewToken, action]), disabled,
+    onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
+    onSave: async values => {
+      const input = assetPeriodCommand.safeParse({ ...values, action, month: view.month, previewToken: view.previewToken,
+        operationId: crypto.randomUUID(), ...(source && { source }), ...(payment && { originalId: payment.id }),
+        ...(action === "depreciation" && { method: "straight_line" }) });
+      if (!input.success) throw new Error(t("请核对办理内容、营业时区及凭证"));
+      await submit(input.data);
+    } });
+  const saveForm = useMemo(() => ({ ...form, validateFields: editor.validate }), [form, editor.key]);
+  const required = [{ required: true }];
+  const check = [{ validator: async (_: unknown, value: boolean) => { if (value !== true) throw new Error(t("请确认本次办理")); } }];
+  const dismiss = () => editor.dismiss(() => {
+    if (!editor.dirty) return onClose();
+    modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(onClose) });
+  });
+  const initialValues = action === "policy" ? { closeEnabled: view.policy?.closeEnabled ?? false, allowPartial: view.policy?.allowPartial ?? false }
+    : action === "close" ? { acknowledgePartial: false } : {};
+  return <Drawer open title={t(periodActions[action])} onClose={dismiss} footer={
+    <SaveButton label={t(periodActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
+    <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
+    <RecordFacts items={[
+      { key: "label", label: t("经营对象"), value: view.label + " · " + view.target.id },
+      { key: "month", label: t("经营月份"), value: view.month + " · " + view.timeZone },
+      { key: "revision", label: t("修订"), value: view.revision },
+      ...(source ? [{ key: "source", label: t("成本来源"), value: source.id + " · " + t("修订") + " " + source.revision },
+        { key: "kind", label: t("分类"), value: t(source.classification === "capital" ? "资本化成本" : "日常费用") }] : []),
+      ...(cost ? [{ key: "outstanding", label: t("尚待核验"), value: cost.outstanding + " " + view.currency }] : []),
+      ...(payment ? [{ key: "origin", label: t("原付款"), value: payment.reference + " · " + payment.amount + " " + view.currency }] : [])
+    ]} />
+    {disabled && !editor.busy && <Alert type="warning" title={t("请先核对原操作或重新读取期间")}
+      action={recover && <ActionButton label={t("核对原操作")} onAction={recover} />} />}
+    <Form form={form} {...editor.formProps} disabled={disabled || editor.busy} layout="vertical" initialValues={initialValues}>
+      {source && <>
+        <p>{t(action === "reverse" ? "冲回更正实付记录，实际退回请使用支出退回。" : "按已发生的原资金凭证核验，登记不会发起支付。")}</p>
+        <Form.Item name="amount" label={t("金额") + " (" + view.currency + ")"} rules={required}>
+          <InputNumber precision={2} min={0.01} max={cost?.outstanding ?? payment?.amount} />
+        </Form.Item>
+        <Form.Item name="occurredAt" label={t("发生时间") + " (" + view.timeZone + ")"} rules={required} {...businessDateBinding(view.timeZone)}>
+          <DatePicker showTime needConfirm format="YYYY-MM-DD HH:mm:ss" showNow={false} />
+        </Form.Item>
+        <Form.Item name="reference" label={t("资金凭证编号")} rules={[{ required: true, whitespace: true }]}><Input maxLength={200} /></Form.Item>
+      </>}
+      {action === "policy" && <>
+        <Form.Item name="closeEnabled" valuePropName="checked"><Checkbox>{t("允许办理月结")}</Checkbox></Form.Item>
+        <Form.Item name="allowPartial" valuePropName="checked"><Checkbox>{t("允许明确接受缺口后关期")}</Checkbox></Form.Item>
+      </>}
+      {action === "close" && <>
+        <p>{t("关期将冻结本月预览，后续差异须登记到开放月份。")}</p>
+        {view.current.gaps.length > 0 && <Alert type="warning" title={t("待核缺口")} description={view.current.gaps.map(x => t(x)).join("、")} />}
+        <Form.Item name="acknowledgePartial" valuePropName="checked" hidden={!view.current.gaps.length} rules={view.current.gaps.length ? check : []}>
+          <Checkbox>{t("已核对并接受列出的缺口")}</Checkbox>
+        </Form.Item>
+      </>}
+      {action === "adjust" && <>
+        <p>{t("仅将列出的待调差额登记到开放月份，原关期版本继续保留。")}</p>
+        {view.pendingAdjustment.map(entry => <p key={entry.key}>{entry.sourceId} · {entry.amount} {view.currency}</p>)}
+        <Form.Item name="adjustmentMonth" label={t("调整月份")} rules={required} getValueFromEvent={(_, text) => text}
+          getValueProps={value => ({ value: value ? dayjs(value) : null })}><DatePicker picker="month" format="YYYY-MM" /></Form.Item>
+      </>}
+      {action === "depreciation" && <>
+        <p>{t("按直线法和实际日历计提，管理折旧单独列示。")}</p>
+        <Form.Item name="startDate" label={t("折旧起始日")} rules={required} getValueFromEvent={(_, text) => text}
+          getValueProps={value => ({ value: value ? dayjs(value) : null })}><DatePicker format="YYYY-MM-DD" /></Form.Item>
+        <Form.Item name="months" label={t("折旧月数")} rules={required}><InputNumber min={1} max={600} precision={0} /></Form.Item>
+        <Form.Item name="residual" label={t("预计残值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} /></Form.Item>
+        <Form.Item name="impairment" label={t("减值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} /></Form.Item>
+      </>}
+      {action !== "adjust" && action !== "close" && <Form.Item name="evidence" label={t("核对依据")} rules={[{ required: true, whitespace: true }]}>
+        <Input.TextArea maxLength={1000} rows={2} />
+      </Form.Item>}
+      <Form.Item name="reason" label={t("办理原因")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={500} rows={2} /></Form.Item>
+      <Form.Item name="confirmed" valuePropName="checked" rules={check}><Checkbox>{t("已核对本次内容与依据")}</Checkbox></Form.Item>
+    </Form>
+  </Drawer>;
+}

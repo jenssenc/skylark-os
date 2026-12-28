@@ -1,8 +1,10 @@
 /** 原 staff-api-policy 的单源规则；宿主只提供原 HTTP 常量，不从请求注册策略。 */
 import type { RentalGuardContracts } from "./auth-guard-contracts";
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
+import { waitlistPermission } from "./http-waitlist-policy";
 import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
+import { ASSET_ACCOUNTING_VIEW, ASSET_ACCOUNTING_EXPORT } from "./asset-accounting-period";
 import { RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
 export function createRentalStaffPolicy(contracts: Pick<RentalGuardContracts, "AI_STAFF_INSPECTION_HTTP_DRAFT" | "AI_INSPECTION_RECOGNITION_TASK_HTTP_DRAFT" | "AI_STAFF_INSPECTION_TASK_POLICY_HTTP_DRAFT" | "AI_AUTOMATION_REVIEW_GRANT_HTTP_DRAFT" | "AI_AUTOMATION_EVENT_TASK_HTTP_DRAFT" | "AI_AUTOMATION_PENDING_BATCH_HTTP_DRAFT" | "STAFF_UPLOAD_OBSERVATION_HTTP" | "AI_BUSINESS_OUTBOX_OBSERVATION_HTTP_DRAFT" | "AI_ENTRY_SCENE_CATALOG_HTTP" | "AI_REGISTERED_ENTRY_ACTION_HTTP" | "AI_REGISTERED_ENTRY_ACTION_CONTRACTS">) {
 const { AI_STAFF_INSPECTION_HTTP_DRAFT, AI_INSPECTION_RECOGNITION_TASK_HTTP_DRAFT, AI_STAFF_INSPECTION_TASK_POLICY_HTTP_DRAFT, AI_AUTOMATION_REVIEW_GRANT_HTTP_DRAFT, AI_AUTOMATION_EVENT_TASK_HTTP_DRAFT, AI_AUTOMATION_PENDING_BATCH_HTTP_DRAFT, STAFF_UPLOAD_OBSERVATION_HTTP, AI_BUSINESS_OUTBOX_OBSERVATION_HTTP_DRAFT, AI_ENTRY_SCENE_CATALOG_HTTP, AI_REGISTERED_ENTRY_ACTION_HTTP, AI_REGISTERED_ENTRY_ACTION_CONTRACTS } = contracts;
@@ -52,6 +54,7 @@ function isStaffAuthPath(path: string) {
 /** Closed allowlist: new operator routes are not automatically exposed through the staff facade. */
 function isStaffBusinessRouteAllowed(method: string, path: string) {
   const verb = method.toUpperCase();
+  if (path.startsWith("/rental/v1/waitlist/")) return !!waitlistPermission(verb, path);
   if (path.startsWith("/staff/v1/auth/")) return isStaffAuthPath(path);
   if (isHumanAutomationRoute(verb, path, 'staff')) return true;
   if (path === staffSceneCatalogPath) return verb === 'POST';
@@ -90,6 +93,8 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
     return verb === "GET";
   }
   if (path === "/rental/v1/stock-operations") return verb === "POST";
+  if (path === "/rental/v1/asset-utilization") return verb === "GET";
+  if (/^\/rental\/v1\/asset-accounting\/(?:asset|lot)\/[^/]+(?:\/export)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/asset-acquisitions\/[^/]+\/cost-basis$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/(?:receipt-costs|work-order-costs)\/[^/]+(?:\/confirmed-at|\/operations\/[^/]+)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/(?:receipt-costs|work-order-costs)\/[^/]+\/commands\/(?:save|submit)$/u.test(path)) return verb === "POST";
@@ -103,6 +108,9 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
   // 员工只办理取得资料与接收关联；金额核对/确认/更正留营运端独立权限。
   if (/^\/rental\/v1\/asset-acquisitions\/[^/]+\/commands\/(?:save|submit|cancel|link|void_link)$/u.test(path)) return verb === "POST";
   if (path === "/rental/v1/stock-receiving-sources") return verb === "GET";
+  if (/^\/rental\/v1\/asset-exits(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)
+    || /^\/rental\/v1\/asset-exit-sources\/(?:asset|lot)\/[^/]+$/u.test(path)) return verb === "GET";
+  if (/^\/rental\/v1\/asset-exits\/[^/]+\/commands\/(?:propose|check|cancel|approve|reject|dispose|receive|reverse|refund)$/u.test(path)) return verb === "POST";
   if (/^\/rental\/v1\/operating-lots(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/fixed-compositions(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)
     || /^\/rental\/v1\/fixed-composition-members\/(?:asset|lot)\/[^/]+$/u.test(path)) return verb === "GET";
@@ -132,7 +140,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
     if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/exchange-attributions(?:\/operations\/[^/]+|\/[^/]+\/preview)?$/u.test(path)) return verb === "GET";
     if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/exchange-attributions\/[^/]+\/confirm$/u.test(path)) return verb === "POST";
     if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/(?:confirm|cash\/commands)$/u.test(path)) return verb === "POST";
-    if (verb === "GET") return /^\/rental\/v1\/orders\/[^/]+\/(?:allocation-candidates|inspections|extensions|funding-events|internal-notes|original-rent-basis|original-rent-attribution(?:\/cash(?:\/operations\/[^/]+)?|\/operations\/[^/]+|\/exchange-adjustments)?)$/u.test(path);
+    if (verb === "GET") return /^\/rental\/v1\/orders\/[^/]+\/(?:allocation-candidates|inspections|extensions|funding-events|internal-notes|original-rent-basis|original-rent-attribution(?:\/accounting|\/cash(?:\/operations\/[^/]+)?|\/operations\/[^/]+|\/exchange-adjustments)?)$/u.test(path);
     return verb === "POST" && /^\/rental\/v1\/orders\/[^/]+\/(?:confirm|cancel|expire-pending|mark-pickup-overdue|no-show-notice|confirm-no-show|resume-pickup|allocate|assignments|operation-lock|inspections|handover\/(?:pickup|return)|partial-return|extensions|extensions\/preview|extensions\/[^/]+\/refund-review|inspections\/[^/]+\/(?:usage-correction|exceptions\/[^/]+\/(?:review|customer-response|re-review)))$/u.test(path);
   }
 
@@ -145,6 +153,8 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
 }
 
 function staffRoutePermissions(method: string, path: string, body?: unknown) {
+  const waitlist = waitlistPermission(method, path);
+  if (waitlist) return [waitlist];
   if (method.toUpperCase() === 'POST' && path === staffSceneCatalogPath) return ['rental-os:order:view'];
   if (path === staffUploadObservationPath) {
     const file = body && typeof body === 'object' ? (body as { file?: unknown }).file : undefined;
@@ -171,7 +181,9 @@ function staffRoutePermissions(method: string, path: string, body?: unknown) {
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution(?:\/operations\/[^/]+|\/exchange-adjustments)?$/u.test(path)) return [RENTAL_REVENUE_VIEW];
   if (method.toUpperCase() === "POST" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/confirm$/u.test(path)) return [RENTAL_REVENUE_CONFIRM];
   if (method.toUpperCase() === "POST" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/cash\/commands$/u.test(path)) return [RENT_CASH_RECONCILE];
-  if (method.toUpperCase() === "GET" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/cash(?:\/operations\/[^/]+)?$/u.test(path)) return [...RENT_CASH_FINANCE_READ];
+  if (method.toUpperCase() === "GET" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/(?:accounting|cash(?:\/operations\/[^/]+)?)$/u.test(path)) return [...RENT_CASH_FINANCE_READ];
+  if (method.toUpperCase() === "GET" && /^\/rental\/v1\/asset-accounting\/(?:asset|lot)\/[^/]+(?:\/export)?$/u.test(path))
+    return [path.endsWith("/export") ? ASSET_ACCOUNTING_EXPORT : ASSET_ACCOUNTING_VIEW];
   if (/^\/rental\/v1\/orders\/[^/]+\/internal-notes$/u.test(path)) return method.toUpperCase() === "GET" ? ["rental-os:order:view"] : ["rental-os:order:operate"];
   if (/^\/rental\/v1\/orders\/[^/]+\/operation-lock$/u.test(path) && method.toUpperCase() === "POST") {
     const action = body && typeof body === "object" ? String((body as { action?: unknown }).action ?? "") : "";

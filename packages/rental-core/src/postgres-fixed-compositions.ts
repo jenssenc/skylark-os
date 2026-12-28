@@ -74,6 +74,15 @@ export class RentalFixedCompositionRepository<Tx extends RentalCoreFactTransacti
     const sort=(rows:Interval[])=>[...rows].sort((a,b)=>a.revision-b.revision||a.kind.localeCompare(b.kind)||a.memberId.localeCompare(b.memberId));
     if(!isDeepStrictEqual(sort(members),sort(expected)))throw invalid();return events;
   }
+  async canReadReference(tx: Tx, tenantId: string, id: string) {
+    const scope = this.scope(tx, tenantId);
+    await scope.current();
+    const record = await this.load(tx, scope, id);
+    if (!record) return false;
+    await this.memberAccess(tx, tenantId, record);
+    await scope.current();
+    return true;
+  }
   async read(tenantId:string,id:string,allowMissing=false,receiptOnly=false):Promise<Omit<FixedCompositionView,"timeZone">|null>{
     return this.store.$transaction(async tx=>{const scope=this.scope(tx,tenantId);
       if(!receiptOnly)await requireRentalIndustryEntitlement(this.contacts.industryEntitlement,tx,scope,RENTAL_INDUSTRY_FEATURES.assetLifecycle);

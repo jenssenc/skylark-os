@@ -1,5 +1,7 @@
 /** 客户小程序业务客户端入口，宿主供给与调用链见同目录 README.md。 */
 export { createRentalMiniProgramAddressesApi } from "./addresses";
+export { createRentalMiniProgramWaitlistApi } from "../waitlist";
+export type * from "../../src/waitlist";
 export { createRentalMiniProgramCatalogApi } from "./catalog";
 export { createRentalMiniProgramEnterpriseApi } from "./enterprise";
 export { createRentalMiniProgramMerchantApi, type PublicServicesResponse } from "./merchant";

@@ -114,6 +114,10 @@ import { RentalReceiptCostApplication } from "./receipt-cost-application";
 import type { ReceiptCostAction } from "./receipt-costs";
 import { RentalAssetAcquisitionApplication } from "./asset-acquisition-application";
 import { RentalOperatingLotApplication } from "./operating-lot-application";
+import { RentalAssetExitApplication } from "./asset-exit-application";
+import { RentalAssetAccountingApplication } from "./asset-accounting-application";
+import type { AssetPeriodTarget, AssetPeriodAction } from "./asset-accounting-period";
+import type { AssetExitAction, AssetExitKind } from "./asset-exit";
 import { RentalFixedCompositionApplication } from "./fixed-composition-application";
 import type { CompositionAction, CompositionMemberRef } from "./fixed-compositions";
 import type { LotAction } from "./operating-lots";
@@ -714,6 +718,9 @@ export class RentalCoreController {
   @Get("asset-schedule") assetSchedule(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.readAssetSchedule(req.user.tenantId, query);
   }
+  @Get("asset-utilization") assetUtilization(@Req() req: AuthenticatedRequest, @Query() query: import("./asset-utilization").AssetUtilizationQuery) {
+    return this.service.assetUtilization(req.user.tenantId, query);
+  }
   @Get("assets/:id/status-history") assetStatusHistory(@Req() req: AuthenticatedRequest, @Param("id") id: string) { return this.service.listAssetStatusHistory(req.user.tenantId, id); }
   @Post("assets") saveAsset(@Req() req: AuthenticatedRequest, @Body() body: SaveRentalAssetDto) { return this.committed(req.user.tenantId, this.service.saveAsset(req.user.tenantId, body)); }
   @Put("assets/:id") updateAsset(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: SaveRentalAssetDto) { return this.committed(req.user.tenantId, this.service.saveAsset(req.user.tenantId, { ...body, id })); }
@@ -725,6 +732,47 @@ export class RentalCoreController {
   }
   @Get("stock-receiving-sources") stockReceivingSources(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.stockReceivingSources(req.user.tenantId, query);
+  }
+  @Get("asset-accounting/:kind/:id")
+  assetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Query("month") month: string) {
+    return this.service.assetPeriod(req.user.tenantId, { kind, id }, month, false);
+  }
+  @Get("asset-accounting/:kind/:id/export")
+  exportAssetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Query("month") month: string, @Query("previewToken") token: string) {
+    return this.service.assetPeriod(req.user.tenantId, { kind, id }, month, true, token);
+  }
+  @Post("asset-accounting/:kind/:id/commands")
+  commandAssetPeriod(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Body() input: unknown) {
+    return new RentalAssetAccountingApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, { kind, id }, input);
+  }
+  @Get("asset-accounting/:kind/:id/operations/:operationId")
+  assetPeriodReceipt(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetPeriodTarget["kind"], @Param("id") id: string,
+    @Query("action") action: AssetPeriodAction, @Param("operationId") operationId: string) {
+    return new RentalAssetAccountingApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, { kind, id }, action, operationId);
+  }
+  @Get("asset-exit-sources/:kind/:id")
+  assetExitSource(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetExitKind, @Param("id") id: string) {
+    return this.service.assetExitSource(req.user.tenantId, kind, id);
+  }
+  @Get("asset-exits")
+  assetExits(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetExits(req.user.tenantId, query);
+  }
+  @Get("asset-exits/:id")
+  assetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
+    return this.service.assetExit(req.user.tenantId, id);
+  }
+  @Post("asset-exits/:id/commands/:action")
+  commandAssetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("action") action: AssetExitAction, @Body() body: unknown) {
+    return new RentalAssetExitApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, id, action, body);
+  }
+  @Get("asset-exits/:id/operations/:operationId")
+  assetExitReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string,
+    @Query("action") action: AssetExitAction) {
+    return new RentalAssetExitApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, id, action, operationId);
   }
   @Get("operating-lots") operatingLots(@Req() req: AuthenticatedRequest, @Query("after") after?: string, @Query("acquisitionId") acquisitionId?: string) {
     return this.service.operatingLots(req.user.tenantId, after, acquisitionId);

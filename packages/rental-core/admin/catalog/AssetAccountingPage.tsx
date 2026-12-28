@@ -1,0 +1,217 @@
+/** 目录只提供当前可见的单件与真实批次。单个对象的经营月、关期与导出均取同一期间读口。 */
+import { useRef, useState } from "react";
+import { useParams, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import dayjs from "dayjs";
+import { resolveCorePageLocation } from "@rental-os/core-contracts";
+import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
+  RecordFacts, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
+import { ASSET_PERIOD_ACTIONS, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand,
+  type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView } from "@rental-os/rental-core";
+import { useAssetOperation } from "./useAssetOperation";
+import { assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import type { RentalCatalogPageContext } from "./page-context";
+import { AssetPeriodEditor, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
+import { AssetPeriodLedger } from "./AssetPeriodLedger";
+
+type PeriodRef = { target: AssetPeriodTarget; month: string; action: AssetPeriodAction; operationId: string };
+function parsePeriod(value: unknown) {
+  const ref = value as PeriodRef | undefined;
+  return ref && Object.keys(ref).length === 4 && assetPeriodTarget.safeParse(ref.target).success && periodMonth.safeParse(ref.month).success
+    && ASSET_PERIOD_ACTIONS.includes(ref.action) && typeof ref.operationId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.operationId) ? ref : null;
+}
+const same = (a: AssetPeriodTarget, b: AssetPeriodTarget) => a.kind === b.kind && a.id === b.id;
+
+export function AssetAccountingPage(context: RentalCatalogPageContext) {
+  const { kind, targetId } = useParams();
+  const [params, setParams] = useSearchParams();
+  const { t } = useLocale();
+  const month = periodMonth.safeParse(params.get("month")).data ?? dayjs().format("YYYY-MM");
+  const target = assetPeriodTarget.safeParse({ kind, id: targetId }).data;
+  if ((kind || targetId) && !target) return <CorePage title={t("资产经营")}><Alert type="warning" title={t("经营对象无效")} /></CorePage>;
+  const change = (patch: Record<string, string | undefined>) => {
+    const next = new URLSearchParams(params);
+    for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
+    setParams(next, { replace: true });
+  };
+  return <Accounting key={JSON.stringify([context.scopeKey, target, month])} context={context} month={month} target={target} params={params} change={change} />;
+}
+
+type Props = { context: RentalCatalogPageContext; month: string; target?: AssetPeriodTarget; params: URLSearchParams;
+  change(patch: Record<string, string | undefined>): void };
+function Accounting({ context, target, month, params, change }: Props) {
+  const host = useCorePageHost(), { t, locale } = useLocale();
+  const { api, scopeKey } = context;
+  const [editing, setEditing] = useState<PeriodEdit>();
+  const [denied, setDenied] = useState(false);
+  const [receipt, setReceipt] = useState<Exclude<AssetPeriodReceipt, { status: "unknown" }>>();
+  const mayRead = () => !!scopeKey && context.currentScopeKey() === scopeKey && host.canAccess("rental", RENTAL_CATALOG_PAGES.accounting.permissions);
+  const original = useAssetOperation<PeriodRef, AssetPeriodReceipt>(context, {
+    name: "asset-period", parse: parsePeriod, current: mayRead,
+    onDenied: () => { setDenied(true); setEditing(undefined); setReceipt(undefined); },
+    original: ref => api.assetPeriodReceipt(ref.target, ref.action, ref.operationId),
+    matches: (ref, result) => same(result.target, ref.target) && result.action === ref.action &&
+      (result.status === "committed" ? !!result.eventId && Number.isSafeInteger(result.revision) : result.status === "rejected" && !!result.message)
+  });
+  const query = useQuery({ queryKey: ["rental-core", "asset-period", scopeKey, target, month], enabled: !!target && mayRead(),
+    retry: false, refetchOnMount: "always", refetchOnWindowFocus: !editing, refetchOnReconnect: !editing,
+    gcTime: 0, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      if (!target) throw new Error(t("经营对象无效"));
+      const result = await api.assetPeriod(target, month, { signal });
+      if (!same(result.target, target) || result.month !== month || !mayRead() || signal.aborted) throw new Error(t("经营范围已变化"));
+      return result;
+    } });
+  const view = !denied && mayRead() && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const live = useRef({ view, editing });
+  live.current = { view, editing };
+  const check = (expected: AssetPeriodView | undefined) => {
+    original.check();
+    if (!expected || expected !== live.current.view) throw new Error(t("期间预览已变化，请重新核对"));
+  };
+  const pending = original.pending;
+  const disabled = original.blocked || !!pending || original.busy;
+  const can = (action: AssetPeriodAction) => !!view && view.allowedActions.includes(action);
+  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month) => {
+    original.check();
+    const next = new URLSearchParams(params);
+    next.set("month", selectedMonth);
+    next.delete("tab");
+    if (subject) next.set("type", subject.kind);
+    const page = subject ? assetPeriodLocation(subject.kind, subject.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.accounting.id };
+    host.navigate(resolveCorePageLocation(host.pages, page) + "?" + next.toString());
+  };
+  const refresh = async () => {
+    original.check();
+    if (target) await query.refetch({ throwOnError: true });
+    original.check();
+    setDenied(false);
+  };
+  const complete = async (result: Exclude<AssetPeriodReceipt, { status: "unknown" }>) => {
+    original.check();
+    setReceipt(result);
+    if (result.status === "rejected") throw new Error(t(result.message));
+    setEditing(undefined);
+    if (target && same(target, result.target)) void query.refetch();
+  };
+  const recover = async () => complete(await original.run());
+  const submit = async (command: AssetPeriodCommand) => {
+    if (!target || !editing || !view || !can(command.action)) throw new Error(t("期间预览已变化，请重新核对"));
+    const ref = { target, month, action: command.action, operationId: command.operationId };
+    setReceipt(undefined);
+    const response = await original.run({ ref, assertWrite: () => {
+      check(editing.view);
+      if (live.current.editing !== editing || command.action !== editing.action || command.previewToken !== editing.view.previewToken || command.month !== month)
+        throw new Error(t("期间预览已变化，请重新核对"));
+    }, send: () => api.assetPeriodCommand(target, command) });
+    await complete(response);
+  };
+  const download = async () => {
+    check(view);
+    if (!view?.canExport) throw new Error(t("经营导出受限"));
+    const data = await original.protect(() => api.exportAssetPeriod(view.target, month, view.previewToken));
+    check(view);
+    if (!data.canExport || !same(view.target, data.target) || data.month !== month || data.previewToken !== view.previewToken || data.revision !== view.revision)
+      throw new Error(t("期间预览已变化，请重新核对"));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = ["asset-accounting", view.target.kind, view.target.id, month].join("-") + ".json";
+      anchor.click();
+    } finally { URL.revokeObjectURL(url); }
+  };
+  const back = target?.kind === "asset" ? rentalAssetLocation(target.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id, params: { lotId: target?.id ?? "" } };
+  const backPermissions = target?.kind === "asset" ? RENTAL_CATALOG_PAGES.assetDetail.permissions : RENTAL_CATALOG_PAGES.operatingLotDetail.permissions;
+  const at = (date: string | null) => date && view ? new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" }).format(new Date(date)) : "—";
+  if (!mayRead() || denied) return <CorePage title={t("资产经营")}><Alert type="warning" title={t("经营读取受限")}
+    action={mayRead() && <ActionButton label={t("刷新")} onAction={refresh} />} /></CorePage>;
+  return <CorePage title={t(target ? "经营核对" : "资产经营")} summary={view?.label} actions={target ? [
+    { id: "list", label: { default: t("返回经营台") }, kind: "open", slot: "navigation", open: () => navigate() },
+    { id: "source", label: { default: t(target.kind === "lot" ? "经营批次详情" : "经营档案") }, kind: "navigate", permissions: backPermissions, to: back },
+    { id: "refresh", label: { default: t("刷新") }, kind: "command", slot: "tools", pending: query.isFetching, disabled: !!editing, execute: refresh },
+    ...(view?.canExport ? [{ id: "export", label: { default: t("导出经营核对") }, kind: "command" as const, execute: download, disabled: !!editing }] : [])
+  ] : []}>
+    <RecordDetailStack>
+      {original.blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
+      {pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")}
+        description={[t(periodActions[pending.action]), pending.target.id, pending.month, pending.operationId].join(" · ")}
+        action={<ActionButton label={t("核对原操作")} disabled={original.blocked} pending={original.busy} onAction={recover} />} />}
+      {receipt && <Alert type={receipt.status === "committed" ? "success" : "error"}
+        title={receipt.status === "committed" ? t("已核实原操作") : t(receipt.message)}
+        description={[receipt.target.id, t(periodActions[receipt.action]), receipt.operationId, ...(receipt.status === "committed" ? [receipt.eventId] : [])].join(" · ")} />}
+      <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
+        <DatePicker picker="month" disabled={!!editing || original.busy} value={dayjs(month)} allowClear={false} onChange={date => { if (date) change({ month: date.format("YYYY-MM") }); }} />
+      </ListFilterItem></ListFilterBar>
+      {!target ? <Directory context={context} params={params} change={change} navigate={navigate} /> :
+        <QueryState loading={query.isFetching || query.isPending} error={query.error} onRetry={refresh}>
+          {view && <RecordDetailStack>
+            <RecordFacts items={[
+              { key: "id", label: t(target.kind === "asset" ? "资产编号" : "经营批次"), value: view.target.id },
+              { key: "place", label: t("地点"), value: view.locationId }, { key: "product", label: t("商品"), value: view.itemGroupId },
+              { key: "count", label: t("数量"), value: view.quantity + " " + view.unit }, { key: "currency", label: t("币种"), value: view.currency },
+              { key: "window", label: t("经营期间"), value: at(view.startAt) + " — " + at(view.endAt) },
+              { key: "at", label: t("截至时点"), value: at(view.observedAt) }, { key: "zone", label: t("时区"), value: view.timeZone },
+              { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }
+            ]} />
+            <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} selectTab={tab => change({ tab })}
+              can={can} disabled={disabled} check={() => check(view)} open={edit => {
+              check(edit.view);
+              if (can(edit.action) && !disabled) setEditing(edit);
+            }} />
+          </RecordDetailStack>}
+        </QueryState>}
+      {editing && view && (editing.view.previewToken !== view.previewToken || !can(editing.action)
+        ? <Alert type="warning" title={t("期间预览已变化，请重新核对")} action={<Button onClick={() => setEditing(undefined)}>{t("放弃本次编辑")}</Button>} />
+        : <AssetPeriodEditor edit={editing} disabled={disabled || editing.view !== view} submit={submit}
+            recover={pending && !original.busy && !original.blocked ? recover : undefined} onClose={() => setEditing(undefined)} />)}
+    </RecordDetailStack>
+  </CorePage>;
+}
+
+function Directory({ context, params, change, navigate }: Pick<Props, "context" | "params" | "change"> & { navigate(target: AssetPeriodTarget): void }) {
+  const host = useCorePageHost(), { t } = useLocale();
+  const { api, scopeKey } = context;
+  const assets = host.canAccess("rental", RENTAL_CATALOG_PAGES.assets.permissions);
+  const lots = host.canAccess("rental", RENTAL_CATALOG_PAGES.operatingLots.permissions);
+  const kind = lots && (params.get("type") === "lot" || !assets) ? "lot" : "asset";
+  const after = kind === "lot" ? params.get("after") ?? undefined : undefined;
+  const query = useQuery({ queryKey: ["rental-core", "period-directory", scopeKey, kind, after], retry: false, enabled: assets || lots,
+    queryFn: async ({ signal }) => {
+      if (kind === "asset") {
+        const rows = await api.assets({ signal });
+        return { rows: rows.map(row => ({ id: row.id, name: row.assetNo, location: row.locationName, product: row.itemGroupName, quantity: row.serialNo })), next: null };
+      }
+      const page = await api.operatingLots({ after }, { signal });
+      return { rows: page.rows.map(row => ({ id: row.id, name: row.label, location: row.locationId, product: row.itemGroupId, quantity: row.quantity + " " + row.unit })), next: page.nextAfter };
+    } });
+  if (!assets && !lots) return <Alert type="warning" title={t("经营对象目录读取受限")} />;
+  const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const keyword = params.get("q") ?? "", location = params.get("place");
+  const rows = data?.rows.filter(row => (!location || location === row.location) && [row.id, row.name, row.product, row.quantity].some(value => value?.toLowerCase().includes(keyword.trim().toLowerCase())));
+  return <RecordDetailStack>
+    {assets && lots && <Tabs activeKey={kind} onChange={type => change({ type, after: undefined, q: undefined, place: undefined })}
+      items={[{ key: "asset", label: t("单件资产") }, { key: "lot", label: t("经营批次") }]} />}
+    <ListFilterBar>
+      <ListFilterItem width="search"><Input aria-label={t("查找经营对象")} placeholder={t(kind === "lot" ? "在本页查找批次或商品" : "查找资产、商品或序列号")}
+        allowClear value={keyword} onChange={event => change({ q: event.target.value })} /></ListFilterItem>
+      <ListFilterItem><Select allowClear aria-label={t("地点")} placeholder={t("全部地点")} value={location ?? undefined}
+        options={[...new Set(data?.rows.map(row => row.location))].map(value => ({ value, label: value }))} onChange={place => change({ place })} /></ListFilterItem>
+    </ListFilterBar>
+    <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+      <Table dataSource={rows} rowKey="id" loading={query.isFetching} onRefresh={() => query.refetch({ throwOnError: true })}
+        scroll={{ x: "max-content" }} pagination={kind === "lot" ? false : { pageSize: 20 }} columns={[
+          { title: t("经营对象"), render: (_, row) => <DataTableText primary={row.name} secondary={row.id} /> },
+          { title: t("商品"), dataIndex: "product" }, { title: t("地点"), dataIndex: "location" },
+          { title: t(kind === "lot" ? "登记数量" : "序列号"), dataIndex: "quantity" },
+          { title: t("操作"), render: (_, row) => <Button onClick={() => navigate({ kind, id: row.id })}>{t("经营核对")}</Button> }
+        ]} />
+      {kind === "lot" && <>
+        <Button disabled={!after} onClick={() => change({ after: undefined })}>{t("首页")}</Button>
+        <Button disabled={!data?.next} onClick={() => change({ after: data?.next ?? undefined })}>{t("下一页")}</Button>
+      </>}
+    </QueryState>
+  </RecordDetailStack>;
+}

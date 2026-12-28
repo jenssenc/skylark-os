@@ -15,6 +15,7 @@ import { EnterpriseReadController } from "./http-enterprise-read.controller";
 import { EnterpriseMerchantController } from "./http-enterprise-merchant.controller";
 import { EnterpriseRentalHandoffMerchantController } from "./http-enterprise-handoff-merchant.controller";
 import { ClientApiController } from "./http-client.controller";
+import { ClientWaitlistController, RentalWaitlistController } from "./http-waitlist.controller";
 import { ClientChannelProfileController, MiniProgramChannelController, WebsiteChannelProfileController } from "./http-channels.controller";
 import { MembershipController } from "./http-membership.controller";
 import { CustomerAvatarController } from "./http-customer-avatar.controller";
@@ -71,6 +72,7 @@ export interface RentalHttpRegistration
 
 // 同一原类供旧宿主、完整模块及接口资料消费；应用服务只有宿主供给的一份实例。
 export const RENTAL_HTTP_CONTROLLERS = [
+  ClientWaitlistController, RentalWaitlistController,
   StaffAuthController, CategoryGovernanceController, CategoryAdoptionPreparationController,
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
@@ -133,7 +135,7 @@ export {
   MembershipController, EnterpriseWorkflowsController, EnterpriseReadController, EnterpriseMerchantController,
   EnterpriseRentalHandoffMerchantController, CustomerAvatarController, RentalCoreController, RentalBusinessController,
   WorkspaceCapabilityController, FilesController, AssetControlEvidenceController, AcquisitionEvidenceController, StaffUploadsController, StaffOfflinePaymentController,
-  ClientApiController, MiniProgramChannelController, ClientChannelProfileController, WebsiteChannelProfileController,
+  ClientApiController, ClientWaitlistController, RentalWaitlistController, MiniProgramChannelController, ClientChannelProfileController, WebsiteChannelProfileController,
 };
 
 export { composeRentalHttpServiceGroups, RENTAL_HTTP_DEPENDENCY_TOKENS } from "./http-assembly";

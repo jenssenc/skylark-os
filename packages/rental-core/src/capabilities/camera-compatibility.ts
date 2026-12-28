@@ -82,6 +82,22 @@ function refMatches(ref: RentalCompatibilityEntityRef, line: RentalCapabilityEqu
   return Boolean(ref.field && ref.value) && str((line.attributes as Attr)[ref.field!]) === ref.value;
 }
 
+/** 候补的附件替换必须能正向证明与实际主件适配。不能把没有触发报价阻断当作存在适配依据。 */
+export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine): boolean {
+  const matches = relationsOf(config).filter(row => refMatches(row.source, accessory) && refMatches(row.target, parent));
+  if (matches.some(row => row.outcome !== "allow")) return false;
+  if (matches.some(row => row.relationType === "model_fit")) return true;
+  const body = parent.attributes, item = accessory.attributes;
+  if (item.role === "lens" && body.role === "body") {
+    const mount = str(body.mount), format = str(body.sensorFormat), covers = str(item.coversFormat);
+    return !!mount && !!format && !!covers && FORMAT_RANK[covers] >= FORMAT_RANK[format]
+      && (item.mount === mount || matches.some(row => row.relationType === "mount_adapter"));
+  }
+  return matches.some(row => row.relationType === "battery_support" || row.relationType === "storage_support"
+    || row.relationType === "port_support");
+}
+
 function related(
   relations: RentalCompatibilityRelation[],
   relationType: RentalCompatibilityRelation["relationType"],

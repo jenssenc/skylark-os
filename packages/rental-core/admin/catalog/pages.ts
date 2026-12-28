@@ -10,6 +10,28 @@ export const RENTAL_CATALOG_LEGACY_PERMISSIONS = {
 } as const;
 // 商品与资产组使用连续整数保留先后顺序；Core 页面合同不接受小数插位。
 export const RENTAL_CATALOG_PAGES = {
+  exits: {
+    id: "asset-exits", path: "/asset-exits",
+    title: { default: "资产退出", translations: { "en-US": "Asset exits" } },
+    permissions: rentalPagePermissions("asset-exits"),
+    menu: { group: RENTAL_WORK_ORDER_PAGES.workOrders.menu.group, order: 32 },
+  },
+  exitDetail: {
+    id: "asset-exit-detail", path: "/asset-exits/:exitId", parent: "asset-exits",
+    title: { default: "退出单详情", translations: { "en-US": "Asset exit details" } },
+    permissions: rentalPagePermissions("asset-exit-detail"),
+  },
+  accounting: {
+    id: "asset-accounting", path: "/asset-accounting",
+    title: { default: "资产经营", translations: { "en-US": "Asset performance" } },
+    permissions: rentalPagePermissions("asset-accounting"),
+    menu: { group: RENTAL_WORK_ORDER_PAGES.workOrders.menu.group, order: 31 },
+  },
+  period: {
+    id: "asset-period", path: "/asset-accounting/:kind/:targetId", parent: "asset-accounting",
+    title: { default: "经营核对", translations: { "en-US": "Period reconciliation" } },
+    permissions: rentalPagePermissions("asset-period"),
+  },
   catalog: {
     id: "item-groups",
     path: "/item-groups",
@@ -89,4 +111,13 @@ export function rentalAssetLocation(assetId?: string): CorePageLocation {
   return assetId
     ? { coreId: RENTAL_CATALOG_CORE_ID, pageId: RENTAL_CATALOG_PAGES.assetDetail.id, params: { assetId } }
     : { coreId: RENTAL_CATALOG_CORE_ID, pageId: RENTAL_CATALOG_PAGES.assets.id };
+}
+
+export function assetPeriodLocation(kind: "asset" | "lot", targetId: string): CorePageLocation {
+  return { coreId: RENTAL_CATALOG_CORE_ID, pageId: RENTAL_CATALOG_PAGES.period.id, params: { kind, targetId } };
+}
+
+export function assetExitLocation(exitId?: string): CorePageLocation {
+  return exitId ? { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.exitDetail.id, params: { exitId } }
+    : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.exits.id };
 }

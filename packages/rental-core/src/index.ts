@@ -1,11 +1,14 @@
 /** Rental正式领域出口；提供真实合同、常量与纯缺省函数，不初始化服务或注册业务权限。 */
 export * from "./core-identity";
+export * from "./waitlist";
 export * from "./contracts";
 export * from "./asset-schedule";
 export * from "./asset-controls";
 export * from "./asset-transfers";
+export * from "./asset-exit";
 export * from "./asset-operating-profile";
 export * from "./asset-rental-lineage";
+export * from "./asset-utilization";
 export * from "./operating-lots";
 export * from "./fixed-compositions";
 export * from "./asset-receiving-sources";
@@ -13,6 +16,7 @@ export * from "./asset-acquisitions";
 export * from "./acquisition-cost-basis";
 export * from "./receipt-costs";
 export * from "./asset-accounting";
+export * from "./asset-accounting-period";
 export { RENTAL_REVENUE_VIEW, type OrderRentBasis, type RentBasisGroup, type RentBasisLine } from "./order-rent-basis";
 export { RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput, type RentConfirmationReceipt } from "./order-rent-confirmation";
 export { RENT_CASH_FINANCE_READ, type ConfirmedRentCash } from "./confirmed-rent-cash";

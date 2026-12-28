@@ -1,0 +1,87 @@
+/** 只持久化本人、当前商户及空间下的动作与原键。失去应答须取原收据，不能重发。 */
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { WaitlistAction, WaitlistReceipt } from "@rental-os/rental-core/clients/website";
+import { websiteBrowser, websiteStorage } from "../host";
+import { AuthError, captureCustomerHostSession, waitlistApi } from "../data/authClient";
+
+export type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
+type PersonalAction = Exclude<WaitlistAction, "notify">;
+type Pending = { action: PersonalAction; operationId: string };
+const actions: PersonalAction[] = ["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "open", "quote", "order"];
+
+function restore(key: string): { blocked: boolean; pending?: Pending } {
+  try {
+    const raw = websiteStorage().getItem(key);
+    if (raw === null) return { blocked: !websiteBrowser.locks };
+    const ref: Pending = JSON.parse(raw);
+    if (Object.keys(ref).length === 2 && typeof ref.operationId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.operationId)
+      && actions.includes(ref.action)) return { blocked: !websiteBrowser.locks, pending: ref };
+  } catch { /* 损坏的原引用必须保留。 */ }
+  return { blocked: true };
+}
+
+export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt: WaitlistReceipt) => void, onDenied: () => void) {
+  const key = "rental:waitlist:personal:v1:" + owner.operationScope;
+  const current = useRef(false), locked = useRef(false);
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [, render] = useState(0);
+  useLayoutEffect(() => { current.current = true; return () => { current.current = false; }; }, []);
+  useEffect(() => {
+    const changed = (event: StorageEvent) => { if (!event.key || event.key === key) render(n => n + 1); };
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, [key]);
+  const assertCurrent = () => {
+    if (!current.current || !owner.current()) throw new DOMException("Customer session changed", "AbortError");
+  };
+  const state = restore(key);
+  const run = async (action?: PersonalAction, send?: (id: string) => Promise<WaitlistReceipt>) => {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy(true); setError("");
+    const failed = en ? "Check the original operation before continuing." : "请先核对原操作。";
+    try {
+      assertCurrent();
+      if (!websiteBrowser.locks || state.blocked) throw new Error(failed);
+      await websiteBrowser.locks.request(key, { ifAvailable: true }, async lock => {
+        assertCurrent();
+        const saved = restore(key);
+        if (!lock || saved.blocked || saved.pending?.operationId !== state.pending?.operationId || (action && saved.pending)) throw new Error(failed);
+        const ref = action ? { operationId: crypto.randomUUID(), action } : saved.pending;
+        if (!ref) throw new Error(failed);
+        const storage = websiteStorage(), encoded = JSON.stringify(ref);
+        if (action) storage.setItem(key, encoded);
+        const confirmKey = () => {
+          assertCurrent();
+          if (storage.getItem(key) !== encoded) throw new Error(failed);
+        };
+        confirmKey();
+        const request = send ? send(ref.operationId) : waitlistApi.original(ref.operationId);
+        const receipt = await request.catch(failure => {
+          confirmKey();
+          // 只接收首次派发时的明确业务拒绝。交易的读回冲突和原键查询失败仍需核对。
+          if (send && failure instanceof AuthError && [400, 422].includes(failure.status)) storage.removeItem(key);
+          if (send && failure instanceof AuthError && failure.status === 409 && action !== "quote" && action !== "order") storage.removeItem(key);
+          throw failure;
+        });
+        confirmKey();
+        if (receipt.state !== "committed" || receipt.operationId !== ref.operationId || receipt.action !== ref.action) throw new Error(failed);
+        const valid = receipt.action === "quote" ? receipt.quote?.quoteId : receipt.action === "order" ? receipt.orderId
+          : receipt.action === "delegate" || receipt.action === "revoke" ? receipt.delegationId : receipt.intentId;
+        if (!valid) throw new Error(failed);
+        storage.removeItem(key);
+        if (storage.getItem(key) !== null) throw new Error(failed);
+        onResult(receipt);
+      });
+    } catch (failure) {
+      if (current.current && owner.current()) {
+        if (failure instanceof AuthError && [401, 403].includes(failure.status)) onDenied();
+        setError(failure instanceof AuthError ? failure.message : failed);
+      }
+    } finally {
+      locked.current = false;
+      if (current.current) setBusy(false);
+    }
+  };
+  return { ...state, busy, error, run, disabled: busy || state.blocked || !!state.pending };
+}
