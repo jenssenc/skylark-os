@@ -1,6 +1,6 @@
 /** Rental 原 HTTP 操作单源。宿主挂载、当前权限、事务与原收据仍由原实现裁定。 */
 import { STAFF_UPLOAD_OBSERVATION_HTTP } from "@rental-os/shared";
-import { RENTAL_FULFILLMENT_MODES } from "./contracts";
+import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RENTAL_FULFILLMENT_MODES } from "./contracts";
 import { RENTAL_EXCHANGE_INSPECTION_OPERATIONS } from "./http-openapi-rental-exchange-inspection-preparation.schemas";
 import { RENTAL_MARKETING_OPERATIONS } from "./http-openapi-marketing-schemas";
 import { RENTAL_INTEGRATION_LEDGER_HTTP_OPERATIONS } from "./http-openapi-integration-operations";
@@ -796,6 +796,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
       queryParam("to", { type: "string", description: "原 DTO 接收 ISO8601 日期或时间，筛选起租时点早于 to 的订单。" }),
       queryParam("assignment", { type: "string", enum: ["pending", "partial", "unlocked", "locked", "issue"] }),
       queryParam("shipment", { type: "string", enum: ["all", "outbound", "return"], description: "只查有对应承运记录的订单，分页响应含本页寄送记录。" }),
+      queryParam("shipmentStatus", { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES], description: "随 shipment 筛选同方向同号运单的最新承运事件，按符合条件的订单分页。" }),
       queryParam("shipmentUpdatedFrom", { type: "string", format: "date-time", description: "同方向同运单号最近承运事件的起点（含），须含时区并与 shipment 及 shipmentUpdatedBefore 同用。" }),
       queryParam("shipmentUpdatedBefore", { type: "string", format: "date-time", description: "同方向同运单号最近承运事件的终点（不含），须含时区并晚于 shipmentUpdatedFrom。" }),
       queryParam("pendingFeeOnly", { oneOf: [{ type: "boolean" }, { type: "string" }], description: "原 DTO 将 true、字符串 true 或 1 转为 true，其余请求值转为 false。" }),

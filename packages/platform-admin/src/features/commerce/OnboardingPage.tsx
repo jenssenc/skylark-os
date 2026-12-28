@@ -1,9 +1,11 @@
 /** 自助开通仅消费匿名原入口。刷新只读原申请；恢复/邮箱凭证分别保管，密码不进入URL或持久存储。 */
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowRight, Building2, Check, CheckCircle2, MailCheck, ShieldCheck } from "lucide-react";
 import type { CommerceOnboardingResult, CommercePlanVersion, StartCommerceOnboardingRequest } from "@rental-os/platform-contracts/commerce";
 import { ActionButton, Alert, Button, Form, Input, PasswordStrength, SaveButton, Select } from "../../components/ui";
+import { UnsavedChangesGuard } from "../../components/UnsavedChangesGuard";
 import { LoginIllustration } from "../auth/LoginIllustration";
 import { createCommerceOnboardingClient, onboardingWasNotCreated, type OnboardingRecovery } from "./client";
 import { commerceAmount } from "./presentation";
@@ -15,6 +17,7 @@ import styles from "./Commerce.module.css";
 export interface CommerceOnboardingPageProps { apiBaseURL: string; brandName: string }
 type ApplicationValues = Omit<StartCommerceOnboardingRequest, "operationKey" | "recoverySecret">;
 type PasswordValues = { password: string; confirmation: string };
+const hasInput = (values: object) => Object.values(values).some(Boolean);
 const recoveryPattern = /^[A-Za-z0-9_-]{43}$/u;
 function restore(value: string | null): OnboardingRecovery | undefined {
   if (value === null) return undefined;
@@ -33,8 +36,14 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
   const api = useMemo(() => createCommerceOnboardingClient(apiBaseURL), [apiBaseURL]);
   const storageKey = `commerce-onboarding-v1:${apiBaseURL}`, tokenKey = `${storageKey}:email`, finishKey = `${storageKey}:finish`;
   const [application] = Form.useForm<ApplicationValues>(), [password] = Form.useForm<PasswordValues>(), [recoveryForm] = Form.useForm<OnboardingRecovery>();
+  const applicationDirty = Form.useWatch(hasInput, application);
+  const passwordDirty = Form.useWatch(hasInput, password);
+  const restoreDirty = Form.useWatch(hasInput, { form: recoveryForm, preserve: true });
   const [recovery, setRecovery] = useState<OnboardingRecovery>(), [result, setResult] = useState<CommerceOnboardingResult>();
-  const [availability, setAvailability] = useState<{ enabled: boolean; plans: (CommercePlanVersion | null)[]; minPasswordLength: number }>();
+  // 只缓存本页公开策略。原申请、邮箱凭证和密码均留在原恢复流程内。
+  const policy = useQuery({ queryKey: ["public-commerce-availability", apiBaseURL], queryFn: ({ signal }) => api.availability(signal),
+    gcTime: 0, retry: false, networkMode: "always", refetchOnWindowFocus: false, refetchOnReconnect: false, meta: { liveRefresh: false } });
+  const availability = policy.data;
   const [token, setToken] = useState("");
   const [ready, setReady] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState<string>();
   const [verifiedToken, setVerifiedToken] = useState<string>();
@@ -68,11 +77,8 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
       const original = sessionStorage.getItem(tokenKey) ?? "";
       if (original && !recoveryPattern.test(original)) throw new Error("commerce_verification_invalid");
       if (original) { sessionStorage.setItem(tokenKey, original); setToken(original); }
-      Promise.allSettled([api.availability(abort.signal), saved ? api.read(saved) : Promise.resolve(undefined)])
-        .then(async ([current, prior]) => { if (!abort.signal.aborted) {
-          if (current.status === "fulfilled") setAvailability(current.value); else setError(commerceError(current.reason, locale === "en-US"));
-          if (prior.status === "fulfilled") { if (prior.value && saved) await accepted(prior.value, saved, original); } else setError(commerceError(prior.reason, locale === "en-US"));
-        } })
+      const prior = saved ? api.read(saved) : Promise.resolve(undefined);
+      prior.then(async value => { if (!abort.signal.aborted && value && saved) await accepted(value, saved, original); })
         .catch(caught => { if (!abort.signal.aborted) setError(commerceError(caught, locale === "en-US")); })
         .finally(() => { if (!abort.signal.aborted) setReady(true); });
     } catch {
@@ -80,8 +86,8 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
     }
     return () => { mounted.current = false; abort.abort(); };
   }, [api, storageKey]);
+  const incoming = new URLSearchParams(location.hash.slice(1)).get("verify");
   useEffect(() => {
-    const incoming = new URLSearchParams(location.hash.slice(1)).get("verify");
     if (incoming === null) return;
     try {
       if (!recoveryPattern.test(incoming)) throw new Error("commerce_verification_invalid");
@@ -90,7 +96,7 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
     // A same-tab email navigation changes only the fragment. Consume it without
     // restarting the application read, submitting a command or exposing it in history.
     navigate({ pathname: location.pathname, search: location.search }, { replace: true });
-  }, [location.hash, location.pathname, location.search, tokenKey, navigate, password, locale]);
+  }, [incoming, location.pathname, location.search, tokenKey, navigate, password, locale]);
   useEffect(() => { document.title = `${text("自助开通", "Self-service onboarding")} · ${brandName}`; }, [brandName, locale]);
   const run = <T,>(work: () => Promise<T>, accept?: (value: T) => void | Promise<void>): Promise<T> => {
     if (running.current) return Promise.reject(new Error("commerce_onboarding_in_progress"));
@@ -121,7 +127,9 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
   }, ({ value, original }) => accepted(value, original));
   const read = () => run(async () => {
     const original = restore(localStorage.getItem(storageKey)); if (!original) throw new Error("commerce_original_missing");
-    return { value: await api.read(original), original };
+    // 策略读取失败时仍接受原申请结果，允许用户单独重读策略。
+    const [value] = await Promise.all([api.read(original), availability ? undefined : policy.refetch({ throwOnError: false })]);
+    return { value, original };
   }, ({ value, original }) => accepted(value, original));
   const finish = (values: PasswordValues) => run(async () => {
     if (!recovery || !token || finishUncertain) throw new Error("commerce_original_proof_required");
@@ -148,12 +156,15 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
   const stepIndex = result?.status === "completed" ? 4
     : (recovery && token && (verified || result?.status === "verified") && result?.status !== "expired") ? 3
     : (recovery || token) ? 2 : 1;
+  const dirty = (stepIndex === 1 && applicationDirty) || (stepIndex === 3 && passwordDirty)
+    || (stepIndex !== 4 && !recovery && restoreDirty);
   const steps = [
     { idx: 1, label: text("企业信息", "Organization"), desc: text("设置工作空间和管理员", "Create workspace & admin"), icon: Building2, tone: undefined as undefined | "violet" | "jade" },
     { idx: 2, label: text("邮箱验证", "Verify email"), desc: text("确认由你本人办理", "Confirm your identity"), icon: MailCheck, tone: "violet" as const },
     { idx: 3, label: text("设置密码", "Set password"), desc: text("使用新设置的密码登录", "Sign in with your new password"), icon: ShieldCheck, tone: "jade" as const },
   ];
   return <main className={styles.onboardingScreen}>
+    <UnsavedChangesGuard dirty={incoming === null && dirty} busy={incoming === null && busy} />
     <div className={styles.onboardingLeft}>
       <header className={styles.onboardingHeader}>
         <span className={loginStyles.mark}>{brandName}</span>
@@ -185,7 +196,7 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
               : text("验证邮箱后设置账号；中断后可继续原申请。", "Verify your email, then set up your account. Resume the original request after an interruption.")}</p>
           </div>
           {error && <Alert type="warning" title={error} />}
-          {!ready && <p role="status" className={styles.note}>{text("正在读取开通状态…", "Reading onboarding state…")}</p>}
+          {(!ready || policy.isPending && stepIndex !== 4) && <p role="status" className={styles.note}>{text("正在读取开通状态…", "Reading onboarding state…")}</p>}
           {result?.status === "completed" ? <>
             {result.tenantCode && <div className={styles.onboardingDoneFacts}>
               <div><span>{text("企业编码", "Tenant code")}</span><strong>{result.tenantCode}</strong></div>
@@ -194,6 +205,10 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>{text("前往企业登录", "Go to tenant sign-in")}<ArrowRight size={15} aria-hidden="true" /></span>
             </Button>
           </> : <>
+            {ready && !blocked && !availability && policy.isError && result?.status !== "expired" &&
+              <Alert type="warning" title={text("暂时无法读取试用套餐和密码要求。", "Trial plans and password requirements could not be loaded.")}
+                description={<ActionButton variant="secondary" label={text("重新读取开通条件", "Reload requirements")}
+                  disabled={busy} onAction={() => policy.refetch({ throwOnError: true })} />} />}
             {recovery && <>
               <p className={styles.note}>{text("已保留原申请。请勿清除本浏览器站点数据；恢复凭证不可分享给他人。", "The original request is retained. Keep this browser's site data; do not share its recovery credential.")}</p>
               <Button disabled={busy} aria-expanded={backupOpen} aria-controls="commerce-recovery-backup" onClick={() => setBackupOpen(value => !value)}>
@@ -205,17 +220,17 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
                 <p className={styles.note}>{text("请保存在你控制的安全位置。恢复仍须原邮箱验证，不会跳过验证或登录。", "Keep it in a secure place you control. Recovery still requires the original email verification; it does not bypass verification or sign-in.")}</p>
               </div>}
               {result && <p className={styles.note}>{result.status === "expired" ? text("原申请已到期，请联系经营者核对。", "The original request expired. Contact the operator.")
-                : verified || result.status === "verified" ? text("邮箱已验证，可完成原申请。", "Email verified. Complete the original request.")
+                : verified || result.status === "verified" ? text("邮箱已验证。", "Email verified.")
                 : result.delivery === "unknown" ? text("邮件投递结果待核，请查收原邮件，不自动重发。", "Mail delivery is unconfirmed. Check for the original message; it will not be resent automatically.")
                 : result.delivery === "failed" ? text("邮件明确失败，请联系经营者处理原申请。", "Mail failed. Contact the operator about this request.")
                 : text("请查收验证邮件并回到本浏览器继续。", "Check your verification email and continue in this browser.")}</p>}
               <div className={styles.actions}>
-                <ActionButton variant="secondary" label={text("读取原开通结果", "Read original onboarding result")} disabled={busy} onAction={read} />
+                <ActionButton variant="secondary" label={text("读取原开通结果", "Read original onboarding result")} disabled={!ready || busy} onAction={read} />
                 {result?.delivery === "queued" && result.status !== "expired" && <ActionButton variant="secondary" label={text("发送尚未派发的原邮件", "Send the undispatched original mail")} disabled={busy}
                   onAction={() => { const original = recovery; return run(() => api.dispatch(original), value => accepted(value, original)); }} />}
               </div>
             </>}
-            {token && !verified && result?.status !== "expired" && <ActionButton label={text("验证原邮件", "Verify original email")} disabled={busy}
+            {token && !verified && result?.status !== "expired" && <ActionButton label={text("验证原邮件", "Verify original email")} disabled={!ready || busy}
               onAction={() => { const originalEmail = token; return run(() => api.verify(originalEmail), () => { setVerifiedToken(originalEmail); }); }} />}
             {token && !recovery && <p className={styles.note}>{text("已打开原邮件。请回到提交申请的浏览器，或输入原恢复凭证。", "This is the original email link. Return to the browser used to apply, or restore the original recovery credential.")}</p>}
             {recovery && token && (verified || result?.status === "verified") && result?.status !== "expired" && availability && <Form form={password} layout="vertical"
@@ -231,9 +246,9 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
               ]} /></Form.Item>
               <Form.Item name="confirmation" label={text("确认密码", "Confirm password")} dependencies={["password"]} rules={[{ required: true },
                 { validator: (_, value) => value === password.getFieldValue("password") ? Promise.resolve() : Promise.reject(new Error(text("两次输入不一致", "Passwords do not match"))) }]}><Input.Password autoComplete="new-password" /></Form.Item>
-              <SaveButton form={password} label={text("完成原开通申请", "Complete original onboarding")} pending={busy} disabled={finishUncertain} onSave={finish} />
+              <SaveButton form={password} focusFirstError label={text("完成原开通申请", "Complete original onboarding")} pending={busy} disabled={finishUncertain} onSave={finish} />
             </Form>}
-            {ready && !recovery && !token && !blocked && (availability?.enabled && plans.length ? <Form form={application} layout="vertical" disabled={busy}
+            {ready && !recovery && !token && !blocked && availability && (availability.enabled && plans.length ? <Form form={application} layout="vertical" disabled={busy}
               onFinish={values => { void start(values).catch(() => undefined); }}>
               <Form.Item name="planVersionId" label={text("试用套餐版本", "Trial plan version")} rules={[{ required: true }]}><Select options={plans.map(plan => ({ value: plan.id,
                 label: `${plan.name} v${plan.version} · ${plan.policy.trialDays}${text("天试用", "-day trial")} · ${commerceAmount(plan.policy.price)}/${text("月", "month")}` }))} /></Form.Item>
@@ -245,14 +260,14 @@ export function CommerceOnboardingPage({ apiBaseURL, brandName }: CommerceOnboar
               <Form.Item name="tenantCode" label={text("企业编码", "Organization code")} extra={text("用于企业专属登录入口。", "Used for your dedicated sign-in URL.")} rules={[{ required: true, pattern: /^[a-z][a-z0-9-]{2,31}$/u },
                 { validator: (_, value: string) => value === "platform" ? Promise.reject(new Error(text("此编码为平台保留，请使用其他编码", "This code is reserved. Choose another code."))) : Promise.resolve() }]}><Input autoComplete="off" /></Form.Item>
               <p className={styles.footerHint} style={{ marginBottom: 14 }}><ShieldCheck size={14} aria-hidden="true" /><span>{text("试用到期不会自动扣款，也不自动宽限。完成后可明确选择付费办理。", "Trials do not charge automatically or add a grace period.")}</span></p>
-              <SaveButton form={application} label={text("创建申请并发送验证邮件", "Apply and send verification mail")} pending={busy} onSave={start} />
+              <SaveButton form={application} focusFirstError label={text("创建申请并发送验证邮件", "Apply and send verification mail")} pending={busy} onSave={start} />
             </Form> : <Alert type="info" title={text("当前未开放自助试用，请联系经营者办理。", "Self-service trials are unavailable. Contact the operator.")} />)}
-            {!recovery && <div className={styles.onboardingFooterRow}>
+            {ready && !recovery && <div className={styles.onboardingFooterRow}>
               <Button type="link" style={{ paddingInline: 0 }} disabled={busy} onClick={() => setRestoreOpen(value => !value)}>{text("恢复已有申请", "Restore existing request")}</Button>
               {restoreOpen && <Form form={recoveryForm} layout="vertical" disabled={busy} style={{ width: "100%", marginTop: 12 }}>
                 <Form.Item name="operationKey" label={text("原操作键", "Original operation key")} rules={[{ required: true, pattern: /^[A-Za-z0-9_-]{16,80}$/u }]}><Input autoComplete="off" /></Form.Item>
                 <Form.Item name="recoverySecret" label={text("原恢复凭证", "Original recovery credential")} rules={[{ required: true, pattern: recoveryPattern }]}><Input.Password autoComplete="off" /></Form.Item>
-                <SaveButton form={recoveryForm} label={text("读取并恢复原申请", "Read and restore original request")} onSave={value => run(async () => {
+                <SaveButton form={recoveryForm} focusFirstError label={text("读取并恢复原申请", "Read and restore original request")} onSave={value => run(async () => {
                   const prior = await api.read(value);
                   await withRecovery(() => {
                     const current = restore(localStorage.getItem(storageKey));

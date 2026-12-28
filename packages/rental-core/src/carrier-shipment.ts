@@ -46,12 +46,19 @@ export function shipmentBillingStage(events: readonly ShipmentPageEvent[], actua
   return carrierBillableWindow({ signedAt: signed[0].occurredAt, handoffAt: handoff[0].occurredAt }) ? "stopped" : undefined;
 }
 
-/** 输入为已获权当页、按发生时间倒序的承运记录。方向和日期只筛选运单，不截断整单计租依据。 */
+/** 与 queryOrders 的订单字段匹配一致。仅命中运单号时，同单其它号码不出现在结果中。 */
+function matchesOrder(order: RentalOrder, keyword: string) {
+  return [order.orderNo, order.customerName, order.payerSubjectCustomerId, order.membershipSnapshot?.corporateCustomerName]
+    .some(value => value?.includes(keyword)) || order.lines.some(line => line.itemGroupName.includes(keyword));
+}
+
+/** 对获权当页的倒序事件，先核整单计租，再按方向、号码、日期和最新状态投影。 */
 export function shipmentPageEvents(
   rows: readonly ShipmentPageEvent[],
   direction: NonNullable<RentalOrderListQuery["shipment"]>,
   window: RentalOrderPage["shipmentWindow"],
-  orders: readonly Pick<RentalOrder, "id" | "actualRentalStartAt">[]
+  orders: readonly RentalOrder[],
+  filters: Pick<RentalOrderListQuery, "shipmentStatus" | "keyword"> = {}
 ) {
   const byOrder = new Map<string, ShipmentPageEvent[]>();
   for (const event of rows) {
@@ -59,8 +66,11 @@ export function shipmentPageEvents(
     events.push(event);
     byOrder.set(event.orderId, events);
   }
+  const keyword = filters.keyword?.trim();
+  const trackingOnly = new Set<string>();
   const stages = new Map<string, ShipmentBillingStage>();
   for (const order of orders) {
+    if (keyword && !matchesOrder(order, keyword)) trackingOnly.add(order.id);
     stages.set(order.id, shipmentBillingStage(byOrder.get(order.id) ?? [], order.actualRentalStartAt));
   }
   const period = window && { from: Date.parse(window.from), before: Date.parse(window.before) };
@@ -72,9 +82,11 @@ export function shipmentPageEvents(
     if (!eventType) continue;
     const side = eventType === "customer_handoff" || eventType === "warehouse_received" ? "return" : "outbound";
     if (direction !== "all" && side !== direction) continue;
-    if (period) {
+    if (keyword && trackingOnly.has(orderId) && !trackingNumber.includes(keyword)) continue;
+    if (period || filters.shipmentStatus) {
       const key = JSON.stringify([orderId, side, trackingNumber]);
-      if (!matches.has(key)) matches.set(key, occurredAt.getTime() >= period.from && occurredAt.getTime() < period.before);
+      if (!matches.has(key)) matches.set(key, (!filters.shipmentStatus || eventType === filters.shipmentStatus)
+        && (!period || occurredAt.getTime() >= period.from && occurredAt.getTime() < period.before));
       if (!matches.get(key)) continue;
     }
     const billingStage = stages.get(orderId);

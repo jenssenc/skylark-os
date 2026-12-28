@@ -214,6 +214,7 @@ export function MultimodalList<Row extends object>({
   cardView,
   caption,
   emptyScene,
+  emptyText,
 }: {
   query: CoreListQuery<Row> & { isPlaceholderData?: boolean };
   queryKey: readonly unknown[];
@@ -225,9 +226,10 @@ export function MultimodalList<Row extends object>({
   rowKey: NonNullable<TableProps<Row>["rowKey"]>;
   controls?: ReactNode;
   rowSelection?: TableProps<Row>["rowSelection"];
-  cardView?: ListCard<Row> & { defaultView?: "list" | "cards" };
+  cardView?: ListCard<Row> & { defaultView?: "list" | "cards"; preferCardsOnPhone?: boolean };
   caption?: string;
   emptyScene?: EmptySceneKind;
+  emptyText?: string;
 }) {
   const { offset, limit, onChange } = pagination;
   const page = query.isPlaceholderData ? undefined : query.data;
@@ -257,6 +259,7 @@ export function MultimodalList<Row extends object>({
           sorting={false}
           caption={caption}
           emptyScene={emptyScene}
+          locale={emptyText ? { emptyText } : undefined}
           cardView={cardView}
           rowSelection={
             rowSelection

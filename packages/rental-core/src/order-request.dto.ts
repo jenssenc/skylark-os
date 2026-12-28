@@ -2,6 +2,7 @@
  * 时间/数量及嵌套Type/ValidateNested保留原校验；日期字符串、对象字段和客户端告知均不自授权。 */
 import {
   RENTAL_CAPABILITY_CODES,
+  RENTAL_CARRIER_SHIPMENT_EVENT_TYPES,
   RENTAL_FULFILLMENT_MODES,
   RENTAL_PRICING_UNIT_CODES,
   RENTAL_STOCK_OPERATION_TYPES,
@@ -1252,6 +1253,9 @@ export class ListRentalOrdersQueryDto implements RentalOrderListQuery {
 
   @IsOptional() @IsIn(["all", "outbound", "return"])
   shipment?: "all" | "outbound" | "return";
+
+  @IsOptional() @IsIn(RENTAL_CARRIER_SHIPMENT_EVENT_TYPES)
+  shipmentStatus?: RentalOrderListQuery["shipmentStatus"];
 
   @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
   shipmentUpdatedFrom?: string;

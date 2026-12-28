@@ -314,6 +314,25 @@ test('record screens discard local task snapshots at identity or related grant c
   assert.notEqual(Corporate().key, corporateAllowed, 'Company and employee drafts cannot survive a changed tenant membership grant.');
 });
 
+test('sibling fragments in the waybill toolbar keep separate field keys when navigation is split out', () => {
+  const { splitListControls } = load('packages/platform-admin/src/components/ui/ListFilterBar.tsx', {
+    '@/registry/components/popover/popover': {}, '../../app/designTokens': {}, '../../app/locale': {},
+    './Tabs': { Tabs: 'tabs' }, './Button': {}, './SearchField': {}, './Segmented': {}, './Select': {}, './ListFilters': {},
+  });
+  const element = React.createElement;
+  const { navigation, filters } = splitListControls(element(React.Fragment, null,
+    element(React.Fragment, null, element('tabs'), element('search')),
+    element(React.Fragment, null, element('mode'), element('status')),
+    element('dates')));
+  const fields = (nodes, parent = '') => React.Children.toArray(nodes).flatMap(node => {
+    const key = parent + node.key;
+    return node.type === React.Fragment ? fields(node.props.children, key + '/') : [{ type: node.type, key }];
+  });
+  assert.deepEqual(fields(navigation).map(field => field.type), ['tabs']);
+  assert.deepEqual(fields(filters).map(field => field.type), ['search', 'mode', 'status', 'dates']);
+  assert.equal(new Set(fields(filters).map(field => field.key)).size, 4);
+});
+
 test('compact filter rows reserve actions and keep reset access in the overflow panel', () => {
   const { planListFilters } = load('apps/admin/src/components/ui/listFilterLayout.ts', {});
   const geometry = { available: 342, category: 0, categoryMin: 0, search: 280, searchMin: 200, searchCompactMin: 96,

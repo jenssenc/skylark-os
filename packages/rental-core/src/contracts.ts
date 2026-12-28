@@ -6426,6 +6426,8 @@ export interface RentalOrderListQuery {
   updatedBefore?: string;
   /** 仅筛选有对应承运事件的寄送订单，按订单分页。 */
   shipment?: "all" | "outbound" | "return";
+  /** 仅匹配同订单、同方向、同运单号的最新承运事件。 */
+  shipmentStatus?: RentalCarrierShipmentEventType;
   /** 按同方向同运单号的最后一次承运事件筛选。随 shipment 成对传入含时区的完整时间戳，起点含、终点不含。 */
   shipmentUpdatedFrom?: string;
   shipmentUpdatedBefore?: string;
@@ -6456,6 +6458,8 @@ export interface RentalOrderPage {
   shipments?: Array<Pick<RentalCarrierShipmentEvent, "orderId" | "type" | "occurredAt" | "trackingNumber" | "carrierName" | "billingStage">>;
   /** 回显服务端实际使用的时间范围，供新页面识别尚未支持时间筛选的宿主。 */
   shipmentWindow?: { from: string; before: string };
+  /** 服务端已实际应用的履约状态。 */
+  shipmentStatus?: RentalCarrierShipmentEventType;
   items: RentalOrder[];
   page: number;
   pageSize: number;
@@ -6464,6 +6468,10 @@ export interface RentalOrderPage {
 }
 
 export interface RentalOrderListSummary {
+  /** 仅寄送查询返回。按运单跨页计数，保留除 shipmentStatus 外的全部筛选。 */
+  shipmentCounts?: Record<RentalCarrierShipmentEventType, number>;
+  /** 普通分页列表已筛选状态时，提供其余条件下各状态的跨页数量。 */
+  availableStatuses?: RentalOrderListSummary["statusBreakdown"];
   statusBreakdown: { status: RentalCoreOrderStatus; count: number }[];
   pendingFeeCount: number;
 }

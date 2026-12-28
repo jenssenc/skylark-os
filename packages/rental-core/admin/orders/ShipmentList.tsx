@@ -2,11 +2,12 @@
  * recorded milestone, never by the current order status or a predicted date. */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChartNoAxesCombined, ChevronDown, Package, PackageOpen } from "lucide-react";
+import { Package, PackageOpen } from "lucide-react";
 import dayjs, { type Dayjs } from "dayjs";
 import { CorePage } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, Button, CardFacts, DataTableLabel, DataTableStatus, DataTableText, DatePicker, Drawer, InfoPopover,
+import { InsightMetrics, ListOverview, OverviewFilter } from "@rental-os/platform-admin/insight-metrics";
+import { Alert, Button, CardFacts, DataTableLabel, DataTableStatus, DataTableText, DatePicker, Drawer,
   ListFilterItem, ListSection, PageEnter, QueryState, RecordFacts, SearchField, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import type { RentalCoreOrderStatus, RentalOrder, RentalOrderListQuery, RentalOrderPage } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
@@ -46,7 +47,8 @@ export function ShipmentList({ view }: { view: ReactNode }) {
   const result = orders.isError || orders.isPlaceholderData ? undefined : orders.data;
   // 旧宿主会忽略新参数，不能把未筛选的整页当成该时段的结果。
   const unsupported = result && (!result.shipments || (query.shipmentUpdatedFrom &&
-    (result.shipmentWindow?.from !== query.shipmentUpdatedFrom || result.shipmentWindow?.before !== query.shipmentUpdatedBefore)));
+    (result.shipmentWindow?.from !== query.shipmentUpdatedFrom || result.shipmentWindow?.before !== query.shipmentUpdatedBefore))
+    || (query.shipmentStatus && query.shipmentStatus !== result.shipmentStatus));
   const page = unsupported ? undefined : result;
   const rows = useMemo(() => visibleShipments(page), [page]);
   const selected = selection?.scope === scope ? rows.find(row => shipmentKey(row) === selection.key) : undefined;
@@ -88,16 +90,15 @@ export function ShipmentList({ view }: { view: ReactNode }) {
   const updatedAt = en ? "Updated at" : "更新时间";
   const period: [Dayjs, Dayjs] | null = query.shipmentUpdatedFrom && query.shipmentUpdatedBefore
     ? [dayjs(query.shipmentUpdatedFrom), dayjs(query.shipmentUpdatedBefore).subtract(1, "day")] : null;
-  const filtered = Boolean(query.keyword || query.shipment !== "all" || query.status || period);
+  const filtered = Boolean(query.keyword || query.shipment !== "all" || query.status || period || query.shipmentStatus);
   const clearFilters = () => {
     setInput("");
     setQuery(old => ({ shipment: "all", pageSize: old.pageSize, page: 1 }));
   };
   const search = (value: string) => setQuery(old => ({ ...old, keyword: value.trim() || undefined, page: 1 }));
-  const stateBadge = (event: Milestone) => <DataTableStatus variant="soft" tone={event.type === "customer_handoff" ? "active"
-    : event.type === "outbound_dispatched" ? "info" : "success"}>{labels[event.type]}</DataTableStatus>;
+  const stateBadge = (type: Milestone["type"]) => <DataTableStatus variant="soft" tone={type === "customer_handoff" ? "active"
+    : type === "outbound_dispatched" ? "info" : "success"}>{labels[type]}</DataTableStatus>;
   const title = en ? "Shipments" : "寄送运单";
-  const overview = en ? "Overview" : "数据概览";
   const searchField = <SearchField label={title} placeholder={en ? "Tracking no., order or customer" : "搜索运单号、订单号或客户"}
     style={narrow ? { width: "100%" } : undefined}
     value={input} onValueChange={value => { setInput(value); if (!value) search(""); }} onSearch={search} />;
@@ -105,7 +106,7 @@ export function ShipmentList({ view }: { view: ReactNode }) {
     { label: t("全部"), value: "all" }, { label: en ? "Outbound" : "寄出", value: "outbound" },
     { label: en ? "Return" : "退回", value: "return" }
   ]} onChange={next => {
-    if (next === "all" || next === "outbound" || next === "return") setQuery(old => ({ ...old, shipment: next, page: 1 }));
+    if (next === "all" || next === "outbound" || next === "return") setQuery(old => ({ ...old, shipment: next, shipmentStatus: undefined, page: 1 }));
   }} />;
   const status = <Select allowClear placeholder={t("全部状态")} aria-label={t("订单状态")} value={query.status}
     options={Object.entries(orderStatusLabels).map(([value, label]) => ({ value, label: t(label) }))}
@@ -120,14 +121,25 @@ export function ShipmentList({ view }: { view: ReactNode }) {
       shipmentUpdatedBefore: value?.[1]?.add(1, "day").startOf("day").toISOString()
     }))} />;
   const reset = (filtered || input) && <Button type="text" onClick={clearFilters}>{t("清除筛选")}</Button>;
-  return <PageEnter className={styles.page}><CorePage title={title} view={view} toolsPlacement="view" tools={
-    <InfoPopover title={overview} content={<RecordFacts layout="rows" items={[
-      { key: "orders", label: en ? "Matching orders" : "符合条件的订单", value: page?.total ?? "—" },
-      { key: "outbound", label: en ? "Outbound on this page" : "本页寄出", value: page ? rows.filter(row => !row.returning).length : "—" },
-      { key: "return", label: en ? "Returns on this page" : "本页退回", value: page ? rows.filter(row => row.returning).length : "—" }
-    ]} />}>
-      <Button type="text" aria-label={overview} icon={<ChartNoAxesCombined size={16} />}>{!narrow && overview}<ChevronDown size={14} /></Button>
-    </InfoPopover>}>
+  const metrics = <InsightMetrics items={[
+    { label: en ? "Matching orders" : "符合条件的订单", value: page?.total },
+    { label: en ? "Outbound on this page" : "本页寄出", value: page && rows.filter(row => !row.returning).length },
+    { label: en ? "Returns on this page" : "本页退回", value: page && rows.filter(row => row.returning).length }
+  ]} />;
+  const toggleStatus = (type: Milestone["type"]) => setQuery(old => ({ ...old, page: 1,
+    shipmentStatus: old.shipmentStatus === type ? undefined : type }));
+  return <PageEnter className={styles.page}><CorePage title={title} view={<ListOverview view={view} summary={metrics}>
+    {(Object.keys(labels) as Milestone["type"][]).map(type => {
+      const side = type === "customer_handoff" || type === "warehouse_received" ? "return" : "outbound";
+      if (query.shipment !== "all" && query.shipment !== side) return null;
+      return <OverviewFilter key={type} selected={query.shipmentStatus === type} onClick={() => toggleStatus(type)}
+        count={page?.summary?.shipmentCounts?.[type]}>{stateBadge(type)}</OverviewFilter>;
+    })}
+  </ListOverview>}>
+    {query.shipmentStatus && <div className={styles.feedback}><Button type="text" size="small"
+      onClick={() => query.shipmentStatus && toggleStatus(query.shipmentStatus)}>
+      {en ? "Clear milestone" : "清除履约状态"}{stateBadge(query.shipmentStatus)}
+    </Button></div>}
     <ListSection controls={!narrow && <>
       {searchField}{direction}
       <ListFilterItem label={t("订单状态")} active={!!query.status}>{status}</ListFilterItem>
@@ -135,7 +147,7 @@ export function ShipmentList({ view }: { view: ReactNode }) {
       {reset}
     </>}>
       {narrow && <>{searchField}{direction}</>}
-      {unsupported && <Alert type="warning" title={result?.shipments ? en ? "Date filtering is unavailable" : "当前服务暂不支持按运单更新日期查询"
+      {unsupported && <Alert type="warning" title={result?.shipments ? en ? "Shipment filters unavailable" : "当前服务暂不支持所选运单筛选条件"
         : en ? "Shipment data unavailable" : "当前服务未提供寄送记录"} />}
       <QueryState loading={orders.isPending} error={orders.error} onRetry={orders.refetch} hasData={Boolean(page)}>
           <Table<Shipment> caption={title} sorting={false} dataSource={rows} rowSelection={{}} initiallyHidden={["order"]}
@@ -148,7 +160,7 @@ export function ShipmentList({ view }: { view: ReactNode }) {
             cardView={{
               kind: "catalog", preferCardsOnPhone: true, title: row => row.event.trackingNumber,
               subtitle: row => row.event.carrierName + " · " + (row.returning ? en ? "Return" : "退回" : en ? "Outbound" : "寄出"),
-              status: row => stateBadge(row.event),
+              status: row => stateBadge(row.event.type),
               body: row => <CardFacts items={[
                 { label: en ? "Rental items" : "租赁商品", value: row.order.lines.map(line => line.itemGroupName).join("、") || "—" },
                 { label: en ? "Customer" : "客户", value: row.order.membershipSnapshot?.personalCustomerName ?? row.order.customerName },
@@ -175,7 +187,7 @@ export function ShipmentList({ view }: { view: ReactNode }) {
                 render: (_, { order }) => <DataTableText primary={order.lines.map(line => line.itemGroupName).join("、") || "—"}
                   secondary={order.membershipSnapshot?.personalCustomerName ?? order.customerName} /> },
               { title: en ? "Milestone" : "履约状态", key: "state", minWidth: 118,
-                render: (_, { event }) => stateBadge(event) },
+                render: (_, { event }) => stateBadge(event.type) },
               { title: billingLabel, key: "billing", minWidth: 98, render: (_, { event }) => billing(event) },
               { title: t("订单状态"), key: "order", minWidth: 102, render: (_, { order }) => t(orderStatusLabels[order.status] ?? order.status) },
               { title: updatedAt, key: "time", minWidth: 134,
@@ -196,7 +208,7 @@ export function ShipmentList({ view }: { view: ReactNode }) {
         transitionKey={shipmentKey(selected)} onRetry={() => events.refetch({ throwOnError: true })}>
         {latest ? <RecordFacts layout="rows" items={[
           { key: "tracking", label: t("运单号"), value: latest.trackingNumber },
-          { key: "state", label: en ? "Milestone" : "履约状态", value: stateBadge(latest) },
+          { key: "state", label: en ? "Milestone" : "履约状态", value: stateBadge(latest.type) },
           { key: "at", label: en ? "Recorded event" : "发生时间", value: dayjs(latest.occurredAt).format("YYYY-MM-DD HH:mm") },
           { key: "carrier", label: t("承运商"), value: latest.carrierName },
           { key: "direction", label: en ? "Direction" : "寄送方向", value: selected.returning ? en ? "Return" : "退回" : en ? "Outbound" : "寄出" },

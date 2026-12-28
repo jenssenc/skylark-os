@@ -37,6 +37,10 @@ import {
 } from "./http-openapi-contract";
 
 const timestampSchema: SchemaObject = { type: "string", format: "date-time" };
+const statusCountsSchema = arrayOf(objectOf({
+  status: { type: "string", enum: Object.values(RentalCoreOrderStatus) },
+  count: { type: "integer", minimum: 0 }
+}, ["status", "count"]));
 export const shipmentBillingStageSchema: SchemaObject = {
   type: "string", enum: ["awaiting_signature", "started", "stopped"],
   description: "整单承运凭证所示的未起租、计租中或已止租。依据不足或时间冲突时省略。"
@@ -538,10 +542,10 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     description: "原 RentalOrder 公开读取。金额和币种取原订单，关联快照保留历史版本与省略字段。配送电话与操作锁凭证沿原公开映射释放。"
   },
   RentalOrderListSummary: objectOf({
-    statusBreakdown: arrayOf(objectOf({
-      status: { type: "string", enum: Object.values(RentalCoreOrderStatus) },
-      count: { type: "integer", minimum: 0 }
-    }, ["status", "count"])),
+    shipmentCounts: objectOf(Object.fromEntries(RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.map(type =>
+      [type, { type: "integer", minimum: 0 }])), [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES]),
+    availableStatuses: { ...statusCountsSchema, description: "普通分页列表已选订单状态时，按其余筛选条件分组。" },
+    statusBreakdown: statusCountsSchema,
     pendingFeeCount: { type: "integer", minimum: 0 }
   } satisfies Record<keyof RentalOrderListSummary, SchemaObject>, ["statusBreakdown", "pendingFeeCount"]),
   RentalOrderPage: {
@@ -551,6 +555,7 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       pageSize: { type: "integer", minimum: 1, maximum: 200 },
       total: { type: "integer", minimum: 0 },
       summary: ref("RentalOrderListSummary"),
+      shipmentStatus: { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] },
       shipments: { type: "array", items: objectOf({
         orderId: stringSchema, type: { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] },
         occurredAt: { type: "string", format: "date-time" }, trackingNumber: stringSchema, carrierName: stringSchema,

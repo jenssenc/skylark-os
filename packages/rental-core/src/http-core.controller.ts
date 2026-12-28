@@ -1304,6 +1304,7 @@ export class RentalCoreController {
       throw new BadRequestException("请选择有效的订单更新日期范围");
     }
     const { shipmentUpdatedFrom: from, shipmentUpdatedBefore: before } = query;
+    if (query.shipmentStatus && !query.shipment) throw new BadRequestException("按运单履约状态查询须指定寄送方向");
     if (from !== undefined || before !== undefined) {
       if (!query.shipment || !from || !before || !(Date.parse(from) < Date.parse(before))) {
         throw new BadRequestException("请选择寄送方向和有效的运单更新日期范围");
@@ -1325,16 +1326,34 @@ export class RentalCoreController {
     const events = rows.map(({ evidenceFileAssetIds, ...event }) => ({
       ...event, hasEvidence: carrierEvidenceIds(evidenceFileAssetIds).some(id => id.trim().length > 0)
     }));
-    const shipments = shipmentPageEvents(events, query.shipment, shipmentWindow, result.items);
+    const shipments = shipmentPageEvents(events, query.shipment, shipmentWindow, result.items, query);
     // 订单分页与事件投影分次读取。并发签收可能令原命中的运单移出日期范围，不能交回一页空行和旧总数。
     const projected = new Set(shipments.map(event => event.orderId));
     const expected = Math.min(result.pageSize, Math.max(0, result.total - (result.page - 1) * result.pageSize));
     const summaryTotal = result.summary?.statusBreakdown.reduce((count, entry) => count + entry.count, 0);
+    const counts = result.summary?.shipmentCounts;
+    if (counts) {
+      const latest = new Map<string, typeof shipments[number]["type"]>();
+      for (const row of shipments) {
+        const returning = row.type === "customer_handoff" || row.type === "warehouse_received";
+        const key = JSON.stringify([row.orderId, returning, row.trackingNumber]);
+        if (!latest.has(key)) latest.set(key, row.type);
+      }
+      const pageCounts = { outbound_dispatched: 0, customer_signed: 0, customer_handoff: 0, warehouse_received: 0 };
+      for (const status of latest.values()) pageCounts[status]++;
+      const visibleTypes: readonly (keyof typeof pageCounts)[] = query.shipmentStatus ? [query.shipmentStatus] : RENTAL_CARRIER_SHIPMENT_EVENT_TYPES;
+      // 每个命中订单至少有一票。其余页的票数也必须足以覆盖尚未投影的订单。
+      const remaining = visibleTypes.reduce((sum, type) => sum + counts[type] - pageCounts[type], 0);
+      if (remaining < result.total - projected.size || visibleTypes.some(type => pageCounts[type] > counts[type]
+        || result.items.length === result.total && pageCounts[type] !== counts[type])) {
+        throw new ConflictException("寄送状态统计已变化，请重新读取当前筛选结果");
+      }
+    }
     if (result.items.length !== expected || (summaryTotal !== undefined && summaryTotal !== result.total)
       || result.items.some(order => !projected.has(order.id))) {
       throw new ConflictException("寄送记录已变化，请重新读取当前筛选结果");
     }
-    return { ...result, shipmentWindow, shipments };
+    return { ...result, shipmentWindow, shipments, shipmentStatus: query.shipmentStatus };
   }
   /**
    * DOC-PRINT-01：订单详情页与 APP 统一读取同一份服务端客户凭证快照。

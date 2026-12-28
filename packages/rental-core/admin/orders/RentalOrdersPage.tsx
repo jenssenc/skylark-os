@@ -6,7 +6,7 @@ import { rentalOrderCreateLocation } from "./pages";
 import { useRentalOrderContext, rentalOrderSessionIdentity } from "./page-context";
 import { InfoCircleOutlined, PlusOutlined } from "@rental-os/platform-admin/ui";
 import type { RentalCoreOrderStatus, RentalOrder, RentalOrderAssignmentFilter, RentalOrderListQuery } from "@rental-os/rental-core";
-import { formatRentalMoney, RENTAL_ORDER_LIST_DEFAULT_PAGE_SIZE } from "@rental-os/rental-core";
+import { formatRentalMoney, RentalCoreOrderStatus as OrderStatus, RENTAL_ORDER_LIST_DEFAULT_PAGE_SIZE } from "@rental-os/rental-core";
 import { useQuery } from "@tanstack/react-query";
 import { getCoreRowModel, useReactTable, type SortingState, type VisibilityState } from "@tanstack/react-table";
 import { Checkbox, EmptyScene } from "@rental-os/platform-admin/ui";
@@ -14,7 +14,7 @@ import { Alert, DataTable, ListTransferTools, ListSelectionBar, type ListExport,
 import dayjs, { type Dayjs } from "dayjs";
 import { useEffect, useMemo, useState } from "react";
 import { AnimatedNumber, LiveRefresh, useLiveRefresh } from "@rental-os/platform-admin/ui";
-import { InsightMetrics } from "@rental-os/platform-admin/insight-metrics";
+import { InsightMetrics, ListOverview, OverviewFilter } from "@rental-os/platform-admin/insight-metrics";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { isTransientRefreshError } from "@rental-os/platform-admin/runtime";
 import { ADMIN_TABLE_COLUMN_WIDTH } from "@rental-os/platform-admin/ui";
@@ -28,6 +28,7 @@ import { hasPendingFeeReview } from "./orderFeeReview";
 import styles from "./RentalOrdersPage.module.css";
 
 const statusLabels = orderStatusLabels;
+const overviewStatuses = [OrderStatus.ReadyForPickup, OrderStatus.Renting, OrderStatus.ReturnInspection, OrderStatus.Completed];
 const EMPTY_ORDERS: RentalOrder[] = [];
 const quickModes = ["carrier_shipping", "store_pickup_return", "delivery"] as const satisfies readonly RentalOrder["fulfillmentMode"][];
 // Order-specific narrative minimum; shared lists inherit the same natural layout.
@@ -147,9 +148,9 @@ function OrderList({ view }: { view: React.ReactNode }) {
   const pickupLabel = profile.data?.terminology.pickupLabel ?? "领取";
   const returnLabel = profile.data?.terminology.returnLabel ?? "归还";
   const columnLabels = useMemo<Record<string, string>>(() => ({
-    orderNo: t("订单"), createdAt: t("创建时间"), customerName: t("使用人 / 主体"), items: t(itemLabel),
+    orderNo: t("订单号"), createdAt: t("创建时间"), customerName: t("使用人 / 主体"), items: t(itemLabel),
     fulfillmentMode: t("履约方式"), startAt: t(`计划${pickupLabel}`), endAt: t(`计划${returnLabel}`),
-    status: t("状态"), payableAmount: t("应付"), allocations: t("实际资源 / 分配"),
+    status: t("订单状态"), payableAmount: t("应付金额"), allocations: t("实际资源 / 分配"),
     fulfillment: t("取还地点"), security: t("押金 / 预授权"), quoteNo: t("报价快照"), actions: t("操作"),
   }), [t, itemLabel, pickupLabel, returnLabel]);
   const columns = useMemo(() => [
@@ -202,9 +203,23 @@ function OrderList({ view }: { view: React.ReactNode }) {
     showTotal={count => t(count === 1 ? "共 1 单" : "共 {count} 单", { count })}
     onChange={(nextPage, nextSize) => { if (nextSize !== pageSize) { setPageSize(nextSize); setPage(1); } else setPage(nextPage); }} />;
   if (orders.isLoading) return <div className="route-loader"><LoadingState /></div>;
+  const statusCounts = !orders.isError && summary ? summary.availableStatuses ?? summary.statusBreakdown : undefined;
+  const counts = statusCounts && new Map(statusCounts.map(row => [row.status, row.count]));
+  const metrics = <InsightMetrics items={[
+    { label: t("订单"), value: !orders.isError && readable && orders.data ? total : undefined },
+    { label: locale === "en-US" ? "In progress" : "履约中", value: counts && summary?.statusBreakdown
+      .filter(row => ["reserved", "pickup_overdue", "ready_for_pickup", "renting", "return_inspection", "settling"].includes(row.status))
+      .reduce((sum, row) => sum + row.count, 0) },
+    { label: t("待裁定费用"), value: counts && summary?.pendingFeeCount }
+  ]} />;
   return <PageEnter className={styles.page}>
-    <CorePage title="租赁订单" view={view}
-      summary={<InsightMetrics items={[{ label: t("订单"), value: readable && orders.data ? total : undefined }, ...(summary ? [{ label: t("履约中"), value: summary.statusBreakdown.filter(row => ["reserved", "pickup_overdue", "ready_for_pickup", "renting", "return_inspection", "settling"].includes(row.status)).reduce((sum, row) => sum + row.count, 0) }, { label: t("待裁定费用"), value: summary.pendingFeeCount }] : [])]} />}
+    <CorePage title="租赁订单" view={<ListOverview view={view} summary={metrics}>
+      {overviewStatuses.map(value => <OverviewFilter key={value} selected={value === status}
+        count={counts && (summary?.availableStatuses || !status || status === value) ? counts.get(value) ?? 0 : undefined}
+        onClick={() => applyFilter(setStatus)(status === value ? undefined : value)}>
+        <OrderStatusBadge status={value} t={t} />
+      </OverviewFilter>)}
+    </ListOverview>}
       actions={canCreate ? [{ id: "create", kind: "navigate", label: { default: t("新建订单") }, emphasis: "primary",
         permissions: [{ resource: "order", action: "create" }], icon: <PlusOutlined />, to: rentalOrderCreateLocation() }] : []}>
       <div className={styles.filters} role="region" aria-label={t("订单筛选")}>

@@ -19,11 +19,13 @@ const sent = event("outbound_dispatched", "2026-01-01T00:00:00.000Z");
 const signed = event("customer_signed", start);
 const returned = event("customer_handoff", end);
 
-function fixture(events, actualRentalStartAt = start, total = 1) {
-  const order = { id: "order", fulfillmentMode: "carrier_shipping", actualRentalStartAt };
+function fixture(events, actualRentalStartAt = start, total = 1, shipmentCounts) {
+  const order = { id: "order", orderNo: "RC-123", lines: [{ itemGroupName: "摄影套装" }],
+    fulfillmentMode: "carrier_shipping", actualRentalStartAt };
   const service = {
     getOrder: async () => order,
-    queryOrders: async () => ({ items: [order], page: 1, pageSize: 10, total }),
+    queryOrders: async (_, filters) => ({ items: [order], page: 1, pageSize: filters.pageSize, total,
+      summary: { statusBreakdown: [{ status: "renting", count: total }], pendingFeeCount: 0, shipmentCounts } }),
     resolveWorkspaceId: () => "authorized"
   };
   const prisma = { rentalCarrierShipmentEvent: {
@@ -76,6 +78,39 @@ test("同号往返各按最新事件筛选，范围含起点不含终点，计�
   await assert.rejects(api.orders(request, { ...filter, shipmentUpdatedFrom: sent.occurredAt.toISOString(),
     shipmentUpdatedBefore: start }), { status: 409 });
   await assert.rejects(fixture([sent, signed], start, 2).orders(request, query), { status: 409 });
+});
+
+test("只命中寄出号码时隐藏退件，命中订单或商品时返回往返，计租始终核对整单", async () => {
+  const events = [sent, signed, { ...returned, trackingNumber: "return-only" }];
+  const counts = { outbound_dispatched: 0, customer_signed: 1, customer_handoff: 0, warehouse_received: 0 };
+  const outbound = await fixture(events, start, 1, counts).orders(request, { ...query, keyword: "same-" });
+  assert.deepEqual(outbound.shipments.map(item => item.type), ["customer_signed", "outbound_dispatched"]);
+  assert.ok(outbound.shipments.every(item => item.billingStage === "stopped"));
+  const both = fixture(events, start, 1, { ...counts, customer_handoff: 1 });
+  for (const keyword of ["RC-123", "摄影"]) {
+    assert.equal((await both.orders(request, { ...query, keyword })).shipments.length, 3);
+  }
+  await assert.rejects(both.orders(request, { ...query, keyword: "same-" }), { status: 409 });
+});
+
+test("按同号往返最新状态选取履约记录，保留其它可选状态的数量", async () => {
+  const counts = { outbound_dispatched: 0, customer_signed: 1, customer_handoff: 1, warehouse_received: 0 };
+  const api = fixture([sent, signed, returned], start, 1, counts);
+  const page = await api.orders(request, { ...query, shipmentStatus: "customer_signed" });
+  assert.equal(page.shipmentStatus, "customer_signed");
+  assert.deepEqual(page.shipments.map(item => item.type), ["customer_signed", "outbound_dispatched"]);
+  assert.equal(page.summary.shipmentCounts.customer_handoff, 1);
+  await assert.rejects(api.orders(request, { ...query, shipmentStatus: "outbound_dispatched" }), { status: 409 });
+  await assert.rejects(api.orders(request, { shipmentStatus: "customer_signed" }), { status: 400 });
+});
+
+test("跨页累计票数须能覆盖尚未投影的订单，其他状态的票数不能抵扣", async () => {
+  const counts = { outbound_dispatched: 0, customer_signed: 1, customer_handoff: 2, warehouse_received: 0 };
+  const filter = { ...query, pageSize: 1, shipmentStatus: "customer_signed" };
+  await assert.rejects(fixture([sent, signed], start, 2, counts).orders(request, filter), { status: 409 });
+  const page = await fixture([sent, signed], start, 2, { ...counts, customer_signed: 2 }).orders(request, filter);
+  assert.equal(page.total, 2);
+  assert.equal(page.summary.shipmentCounts.customer_signed, 2);
 });
 
 test("拒绝不完整日期、无方向、逆序和越出原履约地点的读取", async () => {
