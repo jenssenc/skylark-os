@@ -5,6 +5,7 @@
 const PREFIX = "rental-os-staff:";
 
 export const STORAGE_KEYS = {
+  waitlist: PREFIX + "waitlist-operation",
   session: `${PREFIX}session`,
   /** 上次登录的租户编码：只是输入便利，不含任何凭据。 */
   lastTenantCode: `${PREFIX}last-tenant-code`,
@@ -39,6 +40,16 @@ export function writeStorage(key: string, value: unknown): void {
   } catch {
     // 存储满或被禁用时不能让业务流程崩溃；内存态仍然有效。
   }
+}
+
+export function readRequiredStorage(key: string): unknown {
+  const value: unknown = wx.getStorageSync(key);
+  return value === "" || value == null ? undefined : value;
+}
+
+export function writeRequiredStorage(key: string, value: unknown): void {
+  wx.setStorageSync(key, value);
+  if (JSON.stringify(readRequiredStorage(key)) !== JSON.stringify(value)) throw new Error("无法保留原操作引用");
 }
 
 export function removeStorage(key: string): void {

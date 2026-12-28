@@ -20,7 +20,8 @@ function restore(key: string): { blocked: boolean; pending?: Pending } {
   return { blocked: true };
 }
 
-export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt: WaitlistReceipt) => void, onDenied: () => void) {
+export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt: WaitlistReceipt) => void,
+  onDenied: () => void, onRejected: () => void) {
   const key = "rental:waitlist:personal:v1:" + owner.operationScope;
   const current = useRef(false), locked = useRef(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
@@ -46,7 +47,8 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
       await websiteBrowser.locks.request(key, { ifAvailable: true }, async lock => {
         assertCurrent();
         const saved = restore(key);
-        if (!lock || saved.blocked || saved.pending?.operationId !== state.pending?.operationId || (action && saved.pending)) throw new Error(failed);
+        if (!lock || saved.blocked || saved.pending?.operationId !== state.pending?.operationId
+          || saved.pending?.action !== state.pending?.action || (action && saved.pending)) throw new Error(failed);
         const ref = action ? { operationId: crypto.randomUUID(), action } : saved.pending;
         if (!ref) throw new Error(failed);
         const storage = websiteStorage(), encoded = JSON.stringify(ref);
@@ -55,22 +57,39 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
           assertCurrent();
           if (storage.getItem(key) !== encoded) throw new Error(failed);
         };
+        const clear = () => {
+          confirmKey();
+          storage.removeItem(key);
+          if (storage.getItem(key) !== null) throw new Error(failed);
+        };
         confirmKey();
         const request = send ? send(ref.operationId) : waitlistApi.original(ref.operationId);
         const receipt = await request.catch(failure => {
           confirmKey();
-          // 只接收首次派发时的明确业务拒绝。交易的读回冲突和原键查询失败仍需核对。
-          if (send && failure instanceof AuthError && [400, 422].includes(failure.status)) storage.removeItem(key);
-          if (send && failure instanceof AuthError && failure.status === 409 && action !== "quote" && action !== "order") storage.removeItem(key);
+          if (!send || !(failure instanceof AuthError)) throw failure;
+          // 交易可能已进入原报价或建单事务。按原键读取业务裁定，不能只据 HTTP 状态解除占用。
+          if (action === "quote" || action === "order") {
+            if (failure.status === 422 || failure.status === 409) return waitlistApi.original(ref.operationId);
+          } else if ([400, 403, 404, 409, 422].includes(failure.status)) clear();
           throw failure;
         });
         confirmKey();
-        if (receipt.state !== "committed" || receipt.operationId !== ref.operationId || receipt.action !== ref.action) throw new Error(failed);
+        if (receipt.state === "unknown" || receipt.operationId !== ref.operationId || receipt.action !== ref.action) throw new Error(failed);
+        if (receipt.state === "rejected") {
+          if (receipt.retryable !== false || (receipt.action === "quote" ? receipt.reason !== "selection_changed" : receipt.reason !== "order_not_accepted"))
+            throw new Error(failed);
+          clear();
+          onRejected();
+          setError(receipt.action === "quote"
+            ? (en ? "This option changed. Check availability again." : "原方案已变化，报价未成立，请重新查货。")
+            : (en ? "The order was declined. Check availability and get a new quote." : "本次建单未成立，请重新查货并核对最新报价。"));
+          return;
+        }
+        if (receipt.state !== "committed") throw new Error(failed);
         const valid = receipt.action === "quote" ? receipt.quote?.quoteId : receipt.action === "order" ? receipt.orderId
           : receipt.action === "delegate" || receipt.action === "revoke" ? receipt.delegationId : receipt.intentId;
         if (!valid) throw new Error(failed);
-        storage.removeItem(key);
-        if (storage.getItem(key) !== null) throw new Error(failed);
+        clear();
         onResult(receipt);
       });
     } catch (failure) {
@@ -83,5 +102,5 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
       if (current.current) setBusy(false);
     }
   };
-  return { ...state, busy, error, run, disabled: busy || state.blocked || !!state.pending };
+  return { ...state, busy, error, run, clearError: () => setError(""), disabled: busy || state.blocked || !!state.pending };
 }

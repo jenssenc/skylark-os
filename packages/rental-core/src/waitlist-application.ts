@@ -1,6 +1,7 @@
 /** 标准装配共用原认证、到期任务、报价、交易和通知；不创建独立队列或身份。 */
 import { ForbiddenException, NotFoundException } from "@nestjs/common";
 import { CoreAccessError } from "@rental-os/core-host";
+import { MemberCoreAssignmentSchema } from "@rental-os/core-contracts";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalApplication } from "./application";
 import type { RentalBusinessFactContacts } from "./business-fact-storage";
@@ -9,14 +10,15 @@ import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { effectiveStatus, WaitStore, waitRow } from "./postgres-waitlist";
-import { WaitRead } from "./postgres-waitlist-read";
+import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
 import { WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { WaitTrade } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
-import { WaitNotifications, waitEvent, waitFrequency } from "./waitlist-notifications";
-import { WAITLIST_NOTIFY, type WaitlistOriginal } from "./waitlist";
+import { WaitNotifications, waitEvent, waitFrequency, previewSource } from "./waitlist-notifications";
+import { storedWaitPolicy } from "./waitlist-policy";
+import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistOriginal, type WaitlistMatch } from "./waitlist";
 import { canManageWorkspaceWideNotifications } from "./workbench";
 
 type Sources = Pick<RentalApplication, "database" | "primary" | "client" | "foundation" | "customers" | "authSource" | "integrations" | "secrets">;
@@ -41,7 +43,8 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
     store, read: new WaitRead(store, primary.core), trade: new WaitTrade(store, client.api, match), notifications,
     original: (actor, key) => access.db.$transaction(async tx => {
       const check = await access.enter(tx, actor, true);
-      const result = await store.original(tx, actor, key);
+      const original = await store.original(tx, actor, key);
+      const result = original.state === "committed" && original.action === "notify" ? await batchReceipt(store, tx, actor, original) : original;
       await check(); return result;
     }, { isolationLevel: "ReadCommitted" }),
     scan: (tenantId, workspaceId) => scanWaitlist(access, tenantId, workspaceId),
@@ -56,8 +59,11 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 原投递 fence 已按 retry_due_notifications 锁定同一工作区并复核配置。
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
-        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date }>>(sql`
-          SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt" FROM rental_waitlist_opportunities p
+        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date;
+          result: WaitlistMatch; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
+          variableSchema: Record<string,unknown> }>>(sql`
+          SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t."variableSchema",
+            s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
           JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
             AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
             AND o."observedAt">=p."observedAt" AND o."observedAt"<p."expiresAt" AND o."actorId"=p."approvedBy"
@@ -67,17 +73,24 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p.id=${id} AND p."logId"=${log.id}
             AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
             AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND t.id=${log.templateId} AND t.version=${log.templateVersion}
-            AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(t."providerTemplateCode")>0
+            AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(trim(t."providerTemplateCode"))>0
+            AND jsonb_typeof(t."variableSchema")='object' AND t."variableSchema" ?& ARRAY['items','period','observedAt','expiresAt','entry']
             AND s.settings->'notifications'->'enabledEvents' ? ${waitEvent} AND s.settings->'notifications'->'editableChannels' ? 'sms'
           FOR SHARE OF t,s`);
         if (!entry?.approvedBy) return "notice_unavailable";
+        const policy = storedWaitPolicy(entry.present ? entry.policy : undefined);
+        if (entry.previewSource !== previewSource(entry.result, { id: log.templateId, version: log.templateVersion,
+          providerTemplateCode: entry.providerTemplateCode }, policy)) return "notice_unavailable";
         const userId = entry.approvedBy;
-        const [assignment] = await tx.$queryRaw<{ state: string }[]>(sql`SELECT state FROM platform_member_core_assignments
+        const [assigned] = await tx.$queryRaw<{ state: string; revision: bigint; operationId: string }[]>(sql`
+          SELECT state,revision,operation_id AS "operationId" FROM platform_member_core_assignments
           WHERE tenant_id=${tenantId} AND core_id=${RENTAL_CORE_ID} AND user_id=${userId} FOR SHARE`);
+        const assignment = assigned && MemberCoreAssignmentSchema.safeParse({ ...assigned, revision: Number(assigned.revision),
+          tenantId, coreId: RENTAL_CORE_ID, userId });
         const current = await input.authSource.resolveTrustedWorkspacePrincipal({ ...scope, userId }, tx);
         const user = current?.user;
-        if (assignment?.state !== "assigned" || !user?.isActive || user.id !== userId || user.isSaasAdmin || user.mustChangePassword
-          || !user.dataScope || ![WAITLIST_NOTIFY, "rental-os:member:view", "system:integration:manage"].every(code => user.permissions.includes(code)
+        if (!assignment?.success || assignment.data.state !== "assigned" || !user?.isActive || user.id !== userId || user.isSaasAdmin || user.mustChangePassword
+          || !user.dataScope || ![WAITLIST_VIEW, WAITLIST_NOTIFY, "rental-os:member:view", "system:integration:manage"].every(code => user.permissions.includes(code)
             || user.permissions.includes("*"))) return "authority_changed";
         const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope ?? { mode: "all", locationIds: [] }, tx);
         const locations = permitted.mode === "selected" ? permitted.locationIds : undefined;
@@ -90,13 +103,14 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const contact = await waitCustomer(tx, scope, row.customerId);
         if (!log.recipientEncrypted || input.secrets.decrypt(log.recipientEncrypted).recipient !== contact.phone.trim()
           || access.contactKey(scope, row.customerId, contact.phone) !== row.contactHash) return "contact_changed";
-        if (!await waitFrequency(tx, row, id)) return "frequency_limited";
+        if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
         if (!await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";
         const won = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "dispatchedAt"=(clock_timestamp() AT TIME ZONE 'UTC')
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id} AND "logId"=${log.id} AND reason IS NULL
             AND "dispatchedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);
-        return won === 1 ? undefined : "opportunity_expired";
+        return won === 1 ? { providerTemplateCode: entry.providerTemplateCode, variableKeys: Object.keys(entry.variableSchema) }
+          : "opportunity_expired";
       } catch (error) {
         if (error instanceof ForbiddenException || error instanceof NotFoundException
           || error instanceof CoreAccessError && error.code === "denied") return "permission_unavailable";

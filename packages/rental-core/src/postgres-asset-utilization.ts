@@ -36,7 +36,8 @@ export async function readAssetUtilization<Tx extends RentalCoreFactTransaction>
   const dataScope = contacts.getRequestDataScope(), orders = access.orderWhere();
   const allowed = (code: string) => identity?.permissions?.some(item => item === code || item === "*");
   if (!workspaceId || !tenantId || !identity?.userId || identity.tenantId !== tenantId || identity.workspaceId !== workspaceId
-    || identity.isSaasAdmin || !["staff", "operator"].includes(identity.audience ?? "") || !dataScope
+    || identity.isSaasAdmin || !["staff", "operator"].includes(identity.audience ?? "") || !dataScope || identity.dataScope !== dataScope
+    || dataScope === "organization" && !locations?.length
     || !Array.isArray(identity.permissions) || !allowed(ASSET_ACCOUNTING_VIEW) || !allowed("rental-os:order:view")
     || !(allowed("rental-core:asset:view") || allowed("rental-core:asset:manage"))
     || dataScope === "own" && target.kind === "stock" || locations && (!locations.length
@@ -80,34 +81,43 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     || asset.itemGroup.inventoryMode !== "SERIALIZED" || locations && !locations.includes(asset.locationId))
     throw new NotFoundException("单件资产不在当前范围");
   const asOf = new Date(history.asOf);
+  // 本次可见的档案和修订须相符。记录晚于截至时点时，取当时已登记的最近修订，不能倒套后来的启用更正。
   const [revision] = await tx.$queryRaw<{ revision: number; body: unknown; createdAt: Date; linked: boolean }[]>(sql`
     SELECT e.revision,e.body,e."createdAt",
-      CASE WHEN e.revision=1 THEN e.body->'before'='null'::jsonb
-        ELSE e.body->'before'=previous.body->'after' AND previous."createdAt"<=e."createdAt" END AS linked
-    FROM rental_asset_operating_profile_events e
+      (CASE WHEN p."updatedAt"<=${postgresUtc(asOf)} THEN p.revision=e.revision AND p.body=e.body->'after' AND p."updatedAt"=e."createdAt"
+        ELSE p.revision>e.revision END AND CASE WHEN e.revision=1 THEN e.body->'before'='null'::jsonb
+        ELSE e.body->'before'=previous.body->'after' AND previous."createdAt"<=e."createdAt" END) AS linked
+    FROM rental_asset_operating_profiles p
+    LEFT JOIN LATERAL (SELECT revision,body,"createdAt","tenantId","workspaceId","assetId" FROM rental_asset_operating_profile_events
+      WHERE "tenantId"=p."tenantId" AND "workspaceId"=p."workspaceId" AND "assetId"=p."assetId"
+        AND "createdAt"<=${postgresUtc(asOf)} ORDER BY revision DESC LIMIT 1) e ON true
     LEFT JOIN rental_asset_operating_profile_events previous ON previous."tenantId"=e."tenantId"
       AND previous."workspaceId"=e."workspaceId" AND previous."assetId"=e."assetId" AND previous.revision=e.revision-1
-    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e."assetId"=${assetId}
-      AND e."createdAt"<=${postgresUtc(asOf)} ORDER BY e.revision DESC LIMIT 1`);
-  const profile = revision && AssetOperatingProfileEventSchema.safeParse(revision.body).data?.after;
+    WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."assetId"=${assetId}
+      AND (p."updatedAt"<=${postgresUtc(asOf)} OR e.revision IS NOT NULL)`);
+  const event = revision && AssetOperatingProfileEventSchema.safeParse(revision.body).data;
+  const profile = event?.after, before = event?.before;
   if (revision && (!profile || profile.assetId !== assetId || profile.tenantId !== tenantId || profile.workspaceId !== workspaceId
     || !revision.linked || revision.revision !== profile.revision || Date.parse(profile.recordedAt) !== revision.createdAt.getTime()
+    || profile.revision > 1 && (!before || before.revision !== profile.revision - 1 || before.assetId !== assetId
+      || before.tenantId !== tenantId || before.workspaceId !== workspaceId)
     || profile.activatedAt && Date.parse(profile.activatedAt) > revision.createdAt.getTime()))
     throw new ConflictException("资产启用依据与原修订不一致");
   const states = await tx.rentalAssetStatusHistory.findMany({ where: { tenantId, workspaceId, assetId, createdAt: { lte: asOf } },
-    select: { id: true, source: true, sourceId: true, fromStatus: true, toStatus: true, createdAt: true },
+    select: { id: true, source: true, sourceId: true, fromStatus: true, toStatus: true, createdAt: true, operator: true },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
   if (states.length > 10000) throw new ServiceUnavailableException("单件状态历史超过读取上限");
   const latest = states.at(-1);
   if (latest && asset.updatedAt <= asOf && latest.toStatus !== asset.status) {
     history.gap("status_missing", latest.createdAt.getTime(), history.end, latest.id);
   }
-  const exits = await tx.$queryRaw<{ exitId: string; assetHistoryId: string; handedOverAt: Date; recordedAt: Date }[]>(sql`
-    SELECT "exitId","assetHistoryId","handedOverAt","recordedAt" FROM rental_asset_exit_dispositions
+  const exits = await tx.$queryRaw<{ exitId: string; assetHistoryId: string; handedOverAt: Date; recordedAt: Date; recordedBy: string }[]>(sql`
+    SELECT "exitId","assetHistoryId","handedOverAt","recordedAt","recordedBy" FROM rental_asset_exit_dispositions
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND "recordedAt"<=${postgresUtc(asOf)} LIMIT 2`);
   const exit = exits[0];
   if (exit && (exits.length > 1 || exit.handedOverAt > exit.recordedAt
     || !states.some(row => row.id === exit.assetHistoryId && row.source === "disposition" && row.sourceId === exit.exitId
+      && row.operator === exit.recordedBy && (row.fromStatus === "AVAILABLE" || row.fromStatus === "DISABLED")
       && row.toStatus === "DISABLED"))) history.gap("source_conflict");
   const sites: AssetSiteChange[] = [];
   const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [assetId]);

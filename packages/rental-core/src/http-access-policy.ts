@@ -448,6 +448,8 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "审批和交接分开，原库存事务复核权益、权属、占用及保证金，按原修订和操作号留交接与处置收款凭证"),
   ...reviewed(RentalCoreController, [core.operatingLots, core.operatingLot, core.operatingLotReceipt], "buffered-read",
     "经营批次沿当前权益、独立读取权和地点/本人范围；原收据仅本人原键，未知不重发"),
+  ...reviewed(RentalCoreController, [core.fixedCompositionAccounting], "buffered-read",
+    "同一快照逐版核组合、原成员和资产期间的独立权限，只汇总受权且成员数量和生效区间可核的份额"),
   ...reviewed(RentalCoreController, [core.fixedCompositions, core.fixedComposition, core.fixedCompositionMember, core.fixedCompositionReceipt], "buffered-read",
     "固定组合与所有原成员分别核当前独立读权/权益/地点/本人；原键仅核本人结果，不增加停用善后许可"),
   ...reviewed(RentalCoreController, [core.commandFixedComposition], "transactional-write",

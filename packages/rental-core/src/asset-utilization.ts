@@ -67,7 +67,7 @@ const conflicts = new Set<AssetTimeGapReason>(["over_capacity", "ledger_conflict
 const iso = (at: number) => new Date(at).toISOString();
 const instant = (value: string) => {
   const time = Date.parse(value);
-  if (!Number.isFinite(time) || !/(?:Z|[+-]\d\d:\d\d)$/u.test(value)) throw new RangeError("经营时间须含明确时区");
+  if (!Number.isFinite(time) || !/(?:Z|[+-]\d\d:?\d\d)$/u.test(value)) throw new RangeError("经营时间须含明确时区");
   return time;
 };
 

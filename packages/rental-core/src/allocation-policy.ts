@@ -22,8 +22,10 @@ export interface AssignmentOccupancy {
   returnLocationId?: string;
   locationId?: string;
 }
+/** 候补尚无订单号和自己的占用，使用同一取还、周转及前后单衔接规则。 */
 export function allocationConflict(
-  order: RentalOrder,
+  order: Pick<RentalOrder, "startAt" | "endAt" | "effectiveEndAt" | "ruleSnapshot" | "fulfillmentLocationId"
+    | "returnLocationId" | "allocations"> & { id?: string },
   asset: { id: string; status: RentalAssetStatus; locationId: string },
   rows: AssignmentOccupancy[],
   clock = Date.now(),

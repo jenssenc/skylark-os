@@ -12,7 +12,7 @@ import { inventoryLabel } from "../../core/labels";
 import { cachedMerchant, findService } from "../../core/merchant";
 import { startingPriceParts } from "../../core/money";
 import { emptyState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
-import { contextVersion, currentServiceCode, isSignedIn, lastServiceCode } from "../../core/session";
+import { contextVersion, currentServiceCode, currentSession, isSignedIn, lastServiceCode } from "../../core/session";
 import { ROUTES, buildUrl, callPhone, confirmDialog, navigate, requireSignIn, toast } from "../../core/ui";
 
 /**
@@ -239,6 +239,13 @@ Page({
 
   onContact() {
     callPhone(this.data.store?.phone || this.data.servicePhone);
+  },
+
+  onWaitlist() {
+    if (!requireSignIn(buildUrl(ROUTES.item, { id: this.itemId, service: this.serviceCode }))) return;
+    if (currentSession()?.customer.customerType !== "personal") return toast("仅本人可办理个人候补");
+    if (currentServiceCode() !== this.serviceCode) return toast("请先切换到该商品的服务空间");
+    navigate(buildUrl(ROUTES.waitlist, { item: this.itemId, service: this.serviceCode, option: this.data.optionId || undefined }));
   },
 
   onReserve() {

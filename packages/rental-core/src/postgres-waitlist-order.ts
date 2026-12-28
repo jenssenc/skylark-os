@@ -44,10 +44,26 @@ export const waitOrderSource = sql`${waitSelectionSource}
   LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId" AND r."orderId"=o.id
     AND r.action='rental.order.create' AND r."idempotencyKey"=s."orderKey" AND r.status='succeeded'
     AND r."requestHash"=s."orderRequest"->>'fingerprint' AND r.response->>'orderId'=o.id`;
-function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
+function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
   const reference = "waitlist:" + personalKey(scope, customerId, operationId);
-  return proof.originalOperationKey === hash({ version: "client-quote-original-1", tenantId: scope.tenantId,
-    workspaceId: scope.workspaceId, customerId, customerType: "personal", reference }) && proof.originalInputHash === hash(proof.request);
+  return hash({ version: "client-quote-original-1", tenantId: scope.tenantId,
+    workspaceId: scope.workspaceId, customerId, customerType: "personal", reference });
+}
+function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
+  return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
+}
+/** 只在已持本人原提交锁时排除残留来源；任何一项存在都不能用业务拒绝覆盖未核定的结果。 */
+export async function waitTradeStarted(tx: WaitTx, actor: WaitActor, operationId: string) {
+  const { tenantId, workspaceId, actorId } = actor;
+  const [row] = await tx.$queryRaw<{ started: boolean }[]>(sql`SELECT EXISTS (
+    SELECT 1 FROM rental_waitlist_selections WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND "customerId"=${actorId} AND ("quoteOperationId"=${operationId} OR "orderOperationId"=${operationId})
+    UNION ALL SELECT 1 FROM rental_quotes WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND "originalOperationKey"=${quoteKey(actor, actorId, operationId)}
+    UNION ALL SELECT 1 FROM rental_order_idempotency_records WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND action='rental.order.create' AND "idempotencyKey"=${"waitlist:" + waitKey(actor, operationId)}
+  ) AS started`);
+  return row?.started !== false;
 }
 // 只比原持久化交易字段。后续过期、消费、取消均不重定价，也不让本人丢失历史报价收据。
 export async function waitQuoteProof(tx: WaitTx, actor: WaitActor, receipt: WaitlistReceipt, quote: WaitlistQuote) {

@@ -52,6 +52,7 @@ import { readOrderInspectionBasisInput } from "./postgres-order-inspection-basis
 import { readOriginalOrderRentBasis } from "./postgres-order-rent-basis";
 import { RentalOrderRentConfirmationRepository } from "./postgres-order-rent-confirmation";
 import { RentalAssetAccountingRepository } from "./postgres-asset-accounting";
+import type { AccountingSources } from "./postgres-asset-accounting-sources";
 import { RentalExchangeRentAttributionRepository } from "./postgres-exchange-rent-attribution";
 import { RentalExtensionRentAttributionRepository } from "./postgres-extension-rent-attribution";
 import type { ConfirmRentInput } from "./order-rent-confirmation";
@@ -84,6 +85,7 @@ import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
 import { RentalAssetControlRepository } from "./postgres-asset-controls";
 import { readAssetControlReservations, readAssetControls, readWorkOrderControlSources } from "./postgres-asset-control-read";
+import { readWaitlistCapacity, type WaitlistWindow } from "./postgres-waitlist-matching";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlRequest, ExtendRentalAssetControlRequest,
   RentalAssetControlCommand, SaveRentalAssetControlTypeRequest } from "./asset-controls";
@@ -124,6 +126,7 @@ export interface ActiveReservationRow {
  * allocation bodies, inventory reservation or initialization writes. */
 export interface RentalAvailabilitySnapshot {
   reservations: ActiveReservationRow[];
+  waitlistCapacity?: Awaited<ReturnType<typeof readWaitlistCapacity>>;
   assets: Array<Pick<RentalAsset, 'itemGroupId' | 'locationId' | 'status'>>;
   stocks: Array<Pick<RentalStockBalance, 'itemGroupId' | 'locationId' | 'onHandQuantity' | 'maintenanceQuantity'>>;
 }
@@ -349,6 +352,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   operatingLot?: RentalCoreFactRepository<TTransaction>["operatingLot"];
   assetExitRepository?: RentalCoreFactRepository<TTransaction>["assetExitRepository"];
   fixedComposition?: RentalCoreFactRepository<TTransaction>["fixedComposition"];
+  fixedCompositionAccounting?: RentalCoreFactRepository<TTransaction>["fixedCompositionAccounting"];
   fixedCompositionReceiptRevision?: RentalCoreFactRepository<TTransaction>["fixedCompositionReceiptRevision"];
   fixedCompositions?: RentalCoreFactRepository<TTransaction>["fixedCompositions"];
   fixedCompositionMember?: RentalCoreFactRepository<TTransaction>["fixedCompositionMember"];
@@ -408,7 +412,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   createAssetControl?: RentalCoreFactRepository<TTransaction>["createAssetControl"];
   changeAssetControl?: RentalCoreFactRepository<TTransaction>["changeAssetControl"];
   readAvailabilitySnapshot?(tenantId: string, workspaceId: string, query: RentalAvailabilitySnapshotQuery, tx?: TTransaction,
-    purpose?: "waitlist"): Promise<RentalAvailabilitySnapshot>;
+    waitlist?: WaitlistWindow): Promise<RentalAvailabilitySnapshot>;
   observeWaitlistSupply?: RentalCoreFactRepository<TTransaction>["observeWaitlistSupply"];
   /**
    * 对该地点下某商品组的资产行加排他锁，供配货使用。
@@ -668,6 +672,28 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       return source;
     }); }
   fixedComposition(tenantId: string, id: string, allowMissing = false) { return this.compositionRepository().read(tenantId, id, allowMissing); }
+  fixedCompositionAccounting(tenantId: string, id: string, query: unknown, funding: ReadOrderFunding<TTransaction>) {
+    const sources = this.assetAccountingSources(funding);
+    return this.compositionRepository().accounting(tenantId, id, query, tx => {
+      // 期间读取与组合修订共用同一个 RepeatableRead 事务。只保留该成员的原计租区间，避免二次查单。
+      const snapshot: RentalCoreFactStorage<TTransaction> = { ...tx, $transaction: read => read(tx) };
+      return async (target, month, observeOrder) => {
+        if (target.kind === "asset") {
+          const { profile } = await sources.profiles.accountingSource(tx, tenantId, target.id, false);
+          if (profile.currency === null) return null;
+        }
+        const periods = new RentalAssetAccountingRepository(snapshot, this.contacts, {
+          ...sources,
+          order: async (...args) => {
+            const order = await sources.order(...args);
+            observeOrder(order);
+            return order;
+          }
+        });
+        return periods.read(tenantId, target, month, false);
+      };
+    });
+  }
   async fixedCompositionReceiptRevision(tenantId: string, id: string, allowMissing: boolean) { return (await this.compositionRepository().read(tenantId, id, allowMissing, true))?.record.revision ?? null; }
   fixedCompositions(tenantId: string, after?: string) { return this.compositionRepository().list(tenantId, after); }
   fixedCompositionMember(tenantId: string, kind: import("./fixed-compositions").CompositionMemberRef["kind"], id: string) { return this.compositionRepository().member(tenantId, kind, id); }
@@ -753,12 +779,15 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     return this.exchangeRentAttribution(tenantId).verifyReceipt(tenantId, id, receipt);
   }
   confirmedOriginalRent(tenantId: string, id: string) { return this.rentConfirmation(tenantId).confirmed(tenantId, id); }
-  assetAccountingRepository(funding: ReadOrderFunding<TTransaction>) {
-    return new RentalAssetAccountingRepository(this.store, this.contacts, {
+  private assetAccountingSources(funding: ReadOrderFunding<TTransaction>): AccountingSources<TTransaction> {
+    return {
       profiles: this.operatingProfileRepository(), lots: this.lotRepository(), receipts: this.receiptCosts(), works: this.workOrderCosts(),
       order: (tx, tenantId, id, zone, consume) => this.rentConfirmation(tenantId).accounting(tenantId, id, zone, funding,
         (tenant, order, client) => this.findOrder(tenant, order, client), tx, consume)
-    });
+    };
+  }
+  assetAccountingRepository(funding: ReadOrderFunding<TTransaction>) {
+    return new RentalAssetAccountingRepository(this.store, this.contacts, this.assetAccountingSources(funding));
   }
   orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>, existingTx?: TTransaction) {
     return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding, (tenant, order, tx) => this.findOrder(tenant, order, tx), existingTx);
@@ -1951,7 +1980,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
    * Read one requested location/dependency set, include a sentinel and refuse
    * overflow. The original expiry/buffer/overdue rules remain unchanged. */
   async readAvailabilitySnapshot(tenantId: string, workspaceId: string, value: RentalAvailabilitySnapshotQuery, tx?: TTransaction,
-    purpose?: "waitlist"): Promise<RentalAvailabilitySnapshot> {
+    waitlist?: WaitlistWindow): Promise<RentalAvailabilitySnapshot> {
     if (tx !== undefined && (!tx || '$transaction' in tx)) throw new ServiceUnavailableException('库存事务读取不可用');
     const client = tx ?? this.store;
     const query = structuredClone(value), id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u;
@@ -2011,11 +2040,11 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     }
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
-    if (purpose === "waitlist" && (reservations.some(row => row.quantity <= 0 || row.releasedQuantity < 0
+    if (waitlist && (reservations.some(row => row.quantity <= 0 || row.releasedQuantity < 0
       || row.releasedQuantity > row.quantity || row.startAt >= row.endAt)
       || stocks.some(row => row.maintenanceQuantity < 0 || row.maintenanceQuantity > row.onHandQuantity)))
       throw new ServiceUnavailableException("候补库存数量或原占用时段需要核对");
-    if (purpose === "waitlist" && assets.length) {
+    if (waitlist && assets.length) {
       // 不能凭预计验收时间发有货机会。先排除原实物限制，再合并同一资产的管控和调拨，避免重复扣减。
       const held = await client.$queryRaw<Array<{ id: string }>>(sql`SELECT a.id FROM rental_assets a
         WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a.id IN (${join(assets.map(row => row.id))})
@@ -2024,16 +2053,19 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
           OR EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
             AND w."assetId"=a.id AND w.status IN ('pending','in_progress','pending_review')
             AND NOT EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=w."tenantId" AND c."workspaceId"=w."workspaceId"
-              AND c."assetId"=a.id AND c."workOrderId"=w.id)))`);
+              AND c."assetId"=a.id AND c."workOrderId"=w.id AND c.status='active')))`);
       const excluded = new Set(held.map(row => row.id));
       assets = assets.filter(row => !excluded.has(row.id));
     }
     const controls = await readAssetControlReservations(client, tenantId, workspaceId, assets.map(row => row.id));
+    const waitlistCapacity = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
+      assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId,
+        status: lower<RentalAssetStatus>(row.status) })), controls, at, AVAILABILITY_FACT_LIMIT);
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
-    return { reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
+    return { ...(waitlistCapacity && { waitlistCapacity }), reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
       quantity: Math.max(0, row.quantity - row.releasedQuantity),
-      ...(purpose === "waitlist" && row.status === "FULFILLED" && row.releasedQuantity < row.quantity
+      ...(waitlist && row.status === "FULFILLED" && row.releasedQuantity < row.quantity
         ? { awaitingReturn: true as const } : {}),
       ...reservedRentalPeriod(iso(row.startAt), iso(row.endAt), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig, at) })), ...controls],
       assets: assets.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId, status: lower<RentalAssetStatus>(row.status) })),

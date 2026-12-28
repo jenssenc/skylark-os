@@ -7,7 +7,10 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { assetPeriodCommand, type AssetPeriodView, type AssetPeriodAction, type AssetPeriodCommand,
   type AssetPeriodCost, type AssetCostReference } from "@rental-os/rental-core";
-import { businessDateBinding } from "../business-date";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
+import { businessDateBinding, businessInstantValid } from "../business-date";
+import { accountingGap, accountingMetrics } from "./asset-accounting-messages";
+import { OrderMoney } from "../orders/OrderDetailSummary";
 import { useOrderEditor } from "../orders/useOrderEditor";
 
 export const periodActions: Record<AssetPeriodAction, string> = {
@@ -30,11 +33,15 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
   recover?(): Promise<void>;
   edit: PeriodEdit; disabled: boolean; onClose(): void; submit(command: AssetPeriodCommand): Promise<void>;
 }) {
-  const { t } = useLocale(), { modal, message } = App.useApp();
+  const { t, locale } = useLocale(), { modal, message } = App.useApp();
   const { action, view } = edit;
   const [form] = Form.useForm<Fields>();
   const payment = "payment" in edit ? edit.payment : undefined;
   const cost = "cost" in edit ? edit.cost : undefined;
+  const corrections = payment ? view.payments.filter(entry => entry.originalId === payment.id) : [];
+  const currentMonth = businessDateKey(view.observedAt, view.timeZone).slice(0, 7);
+  const clock = new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" });
+  const at = (value: string) => clock.format(new Date(value));
   const ref = cost ?? payment?.source;
   const source: AssetCostReference | undefined = ref && { id: ref.id, kind: ref.kind, revision: ref.revision, classification: ref.classification };
   const editor = useOrderEditor({ form, identity: JSON.stringify([view.target, view.month, view.previewToken, action]), disabled,
@@ -54,7 +61,7 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
     modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(onClose) });
   });
   const initialValues = action === "policy" ? { closeEnabled: view.policy?.closeEnabled ?? false, allowPartial: view.policy?.allowPartial ?? false }
-    : action === "close" ? { acknowledgePartial: false } : {};
+    : action === "close" ? { acknowledgePartial: false } : action === "adjust" ? { adjustmentMonth: currentMonth } : {};
   return <Drawer open title={t(periodActions[action])} onClose={dismiss} footer={
     <SaveButton label={t(periodActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
@@ -64,18 +71,31 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
       { key: "revision", label: t("修订"), value: view.revision },
       ...(source ? [{ key: "source", label: t("成本来源"), value: source.id + " · " + t("修订") + " " + source.revision },
         { key: "kind", label: t("分类"), value: t(source.classification === "capital" ? "资本化成本" : "日常费用") }] : []),
-      ...(cost ? [{ key: "outstanding", label: t("尚待核验"), value: cost.outstanding + " " + view.currency }] : []),
-      ...(payment ? [{ key: "origin", label: t("原付款"), value: payment.reference + " · " + payment.amount + " " + view.currency }] : [])
+      ...(cost ? [{ key: "outstanding", label: t("尚待核验"), value: <OrderMoney value={cost.outstanding} currency={view.currency} /> }] : []),
+      ...(payment ? [{ key: "origin", label: t("原付款"), value: <>{payment.reference} · <OrderMoney value={payment.amount} currency={view.currency} /></> },
+        { key: "paid", label: t("原付款时间"), value: at(payment.occurredAt) }] : [])
     ]} />
+    {corrections.map(entry => <p key={entry.id}>{t(periodActions[entry.action])} · {entry.reference} · {at(entry.occurredAt)} · {" "}
+      <OrderMoney value={entry.amount} currency={view.currency} /></p>)}
     {disabled && !editor.busy && <Alert type="warning" title={t("请先核对原操作或重新读取期间")}
       action={recover && <ActionButton label={t("核对原操作")} onAction={recover} />} />}
-    <Form form={form} {...editor.formProps} disabled={disabled || editor.busy} layout="vertical" initialValues={initialValues}>
+    <Form form={form} {...editor.formProps} disabled={disabled || editor.busy} layout="vertical" initialValues={initialValues}
+      onValuesChange={(changed, values) => {
+        editor.formProps.onValuesChange?.(changed, values);
+        if (!("confirmed" in changed)) form.setFieldValue("confirmed", false);
+      }}>
       {source && <>
-        <p>{t(action === "reverse" ? "冲回更正实付记录，实际退回请使用支出退回。" : "按已发生的原资金凭证核验，登记不会发起支付。")}</p>
+        <p>{t(action === "reverse" ? "冲回须填写原付款扣除已退回金额后的全部余额。实际退回请使用支出退回。" : "按已发生的原资金凭证核验，登记不会发起支付。")}</p>
         <Form.Item name="amount" label={t("金额") + " (" + view.currency + ")"} rules={required}>
           <InputNumber precision={2} min={0.01} max={cost?.outstanding ?? payment?.amount} />
         </Form.Item>
-        <Form.Item name="occurredAt" label={t("发生时间") + " (" + view.timeZone + ")"} rules={required} {...businessDateBinding(view.timeZone)}>
+        <Form.Item name="occurredAt" label={t("发生时间") + " (" + view.timeZone + ")"} {...businessDateBinding(view.timeZone)}
+          rules={[...required, { validator: async (_, value?: string) => {
+            if (!value) return;
+            if (!businessInstantValid(value) || Date.parse(value) > Date.now()) throw new Error(t("请填写明确时区的已发生时间"));
+            if (businessDateKey(value, view.timeZone).slice(0, 7) !== view.month) throw new Error(t("请切换到资金发生月份后核验"));
+            if (payment && Date.parse(value) < Date.parse(payment.occurredAt)) throw new Error(t("不能早于原付款时间"));
+          } }]}>
           <DatePicker showTime needConfirm format="YYYY-MM-DD HH:mm:ss" showNow={false} />
         </Form.Item>
         <Form.Item name="reference" label={t("资金凭证编号")} rules={[{ required: true, whitespace: true }]}><Input maxLength={200} /></Form.Item>
@@ -86,16 +106,18 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
       </>}
       {action === "close" && <>
         <p>{t("关期将冻结本月预览，后续差异须登记到开放月份。")}</p>
-        {view.current.gaps.length > 0 && <Alert type="warning" title={t("待核缺口")} description={view.current.gaps.map(x => t(x)).join("、")} />}
+        {view.current.gaps.length > 0 && <Alert type="warning" title={t("待核缺口")} description={view.current.gaps.map(x => t(accountingGap(x))).join("、")} />}
         <Form.Item name="acknowledgePartial" valuePropName="checked" hidden={!view.current.gaps.length} rules={view.current.gaps.length ? check : []}>
           <Checkbox>{t("已核对并接受列出的缺口")}</Checkbox>
         </Form.Item>
       </>}
       {action === "adjust" && <>
         <p>{t("仅将列出的待调差额登记到开放月份，原关期版本继续保留。")}</p>
-        {view.pendingAdjustment.map(entry => <p key={entry.key}>{entry.sourceId} · {entry.amount} {view.currency}</p>)}
-        <Form.Item name="adjustmentMonth" label={t("调整月份")} rules={required} getValueFromEvent={(_, text) => text}
-          getValueProps={value => ({ value: value ? dayjs(value) : null })}><DatePicker picker="month" format="YYYY-MM" /></Form.Item>
+        {view.pendingAdjustment.map(entry => <p key={JSON.stringify([entry.source, entry.sourceId, entry.key, entry.metric, entry.month])}>
+          {t(accountingMetrics[entry.metric])} · {entry.sourceId} · {entry.month} · <OrderMoney value={entry.amount} currency={view.currency} />
+        </p>)}
+        <Form.Item name="adjustmentMonth" label={t("调整月份")} rules={required}
+          getValueProps={value => ({ value: dayjs(value) })}><DatePicker picker="month" format="YYYY-MM" disabled /></Form.Item>
       </>}
       {action === "depreciation" && <>
         <p>{t("按直线法和实际日历计提，管理折旧单独列示。")}</p>

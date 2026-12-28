@@ -10,6 +10,7 @@ import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "
 import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { clientQuoteCatalogTimeZone } from "../features/ai-native/client-quote-time";
 import { DemandEditor, readTime, wallTime } from "./DemandEditor";
+import { productSeed, validId } from "./entry";
 import { useWaitlistCommand, type Owner } from "./useWaitlistCommand";
 import "./waitlist.css";
 
@@ -19,7 +20,16 @@ const phases = { accepted: ["渠道已受理", "Accepted"], delivered: ["已送�
 const matches = { available: ["有可选方案", "Available options"], shortage: ["整单缺货", "Items out of stock"], unsupported: ["条件不支持", "Unsupported request"],
   restricted: ["资格受限", "Eligibility restricted"], unavailable: ["暂时无法核实", "Unable to check"], incomplete: ["未查全", "Partial check"] };
 const types = { original: ["原方案", "As requested"], reschedule: ["调整租期", "Different dates"], location: ["变更地点", "Other location"], substitute: ["替代型号", "Alternative product"] };
-const validId = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,190}$/.test(value);
+const historyActions: Record<string, [string, string]> = { register: ["登记", "Register"], revise: ["修订", "Revise"],
+  pause: ["暂停", "Pause"], resume: ["恢复", "Resume"], cancel: ["取消", "Cancel"], expire: ["到期", "Expired"], order: ["转单", "Ordered"] };
+const historyOrigins = { personal: ["本人", "Customer"], delegated: ["员工代办", "Staff"], system: ["系统", "System"] };
+const noticeReasons: Record<string, [string, string]> = {
+  intent_changed: ["候补条件已变化", "The request changed"], opportunity_expired: ["机会已过期", "Opportunity expired"],
+  not_consented: ["未开启到货短信", "SMS alerts off"], channel_unavailable: ["短信渠道或模板未就绪", "SMS channel unavailable"],
+  contact_changed: ["联系方式已变化", "Contact changed"], contact_unavailable: ["联系方式不可用", "Contact unavailable"],
+  frequency_limited: ["尚未达到提醒间隔", "Alert interval has not elapsed"], channel_failed: ["发送失败", "Delivery failed"],
+  delivery_unknown: ["送达结果待核", "Delivery pending verification"]
+};
 
 type Snapshot = { catalog: PublicCatalogResponse; addresses: ClientDeliveryAddressView[]; page?: WaitlistPage; detail?: WaitlistDetail; grants?: WaitlistDelegation[] };
 type Observation = { source: WaitlistSearch; result: WaitlistMatch };
@@ -36,11 +46,26 @@ function bookingSeed(input: unknown, owner: Owner, catalog: PublicCatalogRespons
 }
 
 export function PersonalWaitlist() {
-  const { tenantCode, language } = useSite(), { session } = useAuth();
+  const { tenantCode, language, href } = useSite(), { session, workspaces, switchWorkspace } = useAuth();
+  const [params] = useSearchParams();
+  const [switching, setSwitching] = useState(false), [failed, setFailed] = useState(false);
   const [ready, setReady] = useState(false);
   const location = useLocation();
   useEffect(() => { setReady(true); }, []);
   const owner = ready && captureCustomerHostSession();
+  const requested = params.get("item") && params.get("view") === "new" && params.get("service");
+  if (requested && requested !== session?.workspace?.workspaceCode) {
+    const workspace = workspaces.find(item => item.workspaceCode === requested);
+    return <div className="personal-waitlist">
+      {workspace && session?.customer.customerType === "personal" && <button type="button" className="button button-dark" disabled={!ready || switching}
+        onClick={() => {
+          setSwitching(true); setFailed(false);
+          void switchWorkspace(workspace.workspaceCode).catch(() => setFailed(true)).finally(() => setSwitching(false));
+        }}>{language === "en" ? "Switch service to continue" : "切换服务后继续找货"} · {workspace.workspaceName}</button>}
+      {(!workspace || failed) && <p role="alert">{language === "en" ? "This service is unavailable." : "当前账号暂时无法进入该服务。"}</p>}
+      <Link to={href("/products")}>{language === "en" ? "Back to products" : "返回商品目录"}</Link>
+    </div>;
+  }
   if (!owner || !owner.current() || owner.tenantCode !== tenantCode || owner.customerId !== session?.customer.customerId
     || owner.workspaceCode !== session.workspace?.workspaceCode) return <p role="status">{language === "en" ? "Sign in to a personal workspace." : "请以个人身份进入当前服务空间。"}</p>;
   return <Personal key={owner.identity + location.key} owner={owner} />;
@@ -50,14 +75,14 @@ function Personal({ owner }: { owner: Owner }) {
   const { language, href } = useSite(), en = language === "en", index = en ? 1 : 0;
   const [params] = useSearchParams(), navigate = useNavigate(), location = useLocation();
   const intentId = params.get("intentId"), opportunity = params.get("opportunityId"), view = params.get("view");
-  const grants = view === "grants", creating = view === "new", editing = view === "edit" && !!intentId;
+  const grants = !intentId && view === "grants", creating = !intentId && view === "new", editing = view === "edit" && !!intentId;
   const status = Object.keys(states).find(value => value === params.get("status")) as WaitlistStatus | undefined;
   const page = Math.max(1, Math.min(100000, Number.parseInt(params.get("page") ?? "1", 10) || 1));
   const [revision, update] = useState(0), [snapshot, setSnapshot] = useState<Snapshot>();
   const [observation, setObservation] = useState<Observation>(), [receipt, setReceipt] = useState<WaitlistReceipt>();
   const [error, setError] = useState(""), [reading, setReading] = useState(false), [searching, setSearching] = useState(false);
   const [original, setOriginal] = useState<RentalQuoteSnapshotV1>(), [confirmed, setConfirmed] = useState(false);
-  const [seed, setSeed] = useState<WaitlistDemand>();
+  const [seed, setSeed] = useState<Partial<WaitlistDemand>>();
   const searchId = useRef(0);
   const route = (patch: Record<string, string | undefined> = {}) => {
     const query = new URLSearchParams({ section: "waitlist" });
@@ -66,7 +91,7 @@ function Personal({ owner }: { owner: Owner }) {
   };
   const reset = () => { searchId.current++; setObservation(undefined); setReceipt(undefined); setOriginal(undefined); setConfirmed(false); setSearching(false); };
   const denied = () => { reset(); setSnapshot(undefined); };
-  const reload = () => { denied(); update(n => n + 1); };
+  const reload = () => { command.clearError(); denied(); update(n => n + 1); };
   const failure = (value: unknown) => {
     if (value instanceof AuthError && [401, 403].includes(value.status)) denied();
     setError(value instanceof AuthError ? value.message : en ? "Unable to verify this request." : "暂时无法核对，请重试。");
@@ -78,7 +103,7 @@ function Personal({ owner }: { owner: Owner }) {
       state: { duplicate: !!result.duplicate } });
     if (result.delegationId) { setSnapshot(undefined); update(n => n + 1); }
     setReceipt(result);
-  }, denied);
+  }, denied, reset);
   const loadFailed = en ? "Details are unavailable. Check the original request." : "暂时无法读取，请核对原清单。";
   useEffect(() => {
     let stale = false;
@@ -88,15 +113,18 @@ function Personal({ owner }: { owner: Owner }) {
       if (!current() || intentId && !validId(intentId)) throw new Error(loadFailed);
       const result = await Promise.all([sessionApi.catalog(),
         (creating || editing) ? sessionApi.addresses().catch(() => null) : null,
-        intentId ? waitlistApi.detail(intentId) : undefined,
+        intentId ? waitlistApi.detail(intentId, { page, pageSize: 10 }) : undefined,
         !creating && !grants && !intentId ? waitlistApi.list({ page, pageSize: 12, status }) : undefined,
-        grants ? waitlistApi.delegations() : undefined]);
+        grants ? waitlistApi.delegations({ page, pageSize: 10 }) : undefined]);
       if (!current()) return;
       const [catalog, address, detail, rows, delegations] = result;
-      if (intentId && detail?.intentId !== intentId || rows && rows.page !== page) throw new Error(loadFailed);
+      if (intentId && (detail?.intentId !== intentId || detail.page !== page || detail.pageSize !== 10)
+        || rows && (rows.page !== page || rows.pageSize !== 12)) throw new Error(loadFailed);
       clientQuoteCatalogTimeZone(catalog, { tenantCode: owner.tenantCode, serviceCode: owner.workspaceCode });
       const addresses: ClientDeliveryAddressView[] = Array.isArray(address?.items) ? address.items : [];
-      setSeed(creating ? bookingSeed(location.state?.waitlistBooking, owner, catalog) : undefined);
+      const initial = creating ? bookingSeed(location.state?.waitlistBooking, owner, catalog) ?? productSeed(params, catalog) : undefined;
+      if (creating && location.state?.waitlistBooking && !initial) throw new Error(loadFailed);
+      setSeed(initial);
       setSnapshot({ catalog, addresses, detail, page: rows, grants: delegations });
     }
     void read().catch(value => { if (current()) failure(value); }).finally(() => { if (current()) setReading(false); });
@@ -120,7 +148,7 @@ function Personal({ owner }: { owner: Owner }) {
   }, [quote]);
   const search = async (source: WaitlistSearch) => {
     if (!owner.current() || command.busy || searching) return;
-    reset(); setError(""); setSearching(true);
+    reset(); command.clearError(); setError(""); setSearching(true);
     const generation = searchId.current;
     try {
       const result = await waitlistApi.search(source);
@@ -148,10 +176,16 @@ function Personal({ owner }: { owner: Owner }) {
   };
   const active = detail?.status === "active", mutable = active || detail?.status === "paused";
   const plan = (request: WaitlistCandidate["request"] | RentalQuoteSnapshotV1["request"]) => <>
-    <strong>{request.lines.map(item => itemName(item.itemGroupId) + " × " + item.quantity).join(" · ")}</strong>
+    <strong>{request.lines.map(item => [itemName(item.itemGroupId) + " × " + item.quantity,
+      catalog?.pricingGroups.find(group => group.id === item.pricingGroupId)?.name ?? item.pricingGroupId,
+      item.usageQuantity, catalog?.pricingUnits.find(unit => unit.code === item.pricingUnit)?.label ?? item.pricingUnit
+    ].filter(value => value != null).join(" ")).join(" · ")}</strong>
     <p>{at(request.startAt)} — {at(request.endAt)} · {zone}</p>
     <p>{originalBookingModeLabel(request.fulfillmentMode, en)} · {placeName(request.fulfillmentLocationId)} → {placeName(request.returnLocationId ?? request.fulfillmentLocationId)}</p>
-    {request.services?.map((service, i) => <p key={i}>{catalog?.services.find(item => item.id === service.serviceId)?.name ?? service.serviceId} × {service.quantity}</p>)}
+    {request.services?.map((service, i) => <p key={i}>{catalog?.services.find(item => item.id === service.serviceId)?.name ?? service.serviceId} × {service.quantity}
+      {service.serviceLocationId && " · " + placeName(service.serviceLocationId)}
+      {service.scheduledStartAt && service.scheduledEndAt && " · " + at(service.scheduledStartAt) + " — " + at(service.scheduledEndAt)}
+    </p>)}
   </>;
   return <div className="personal-waitlist">
     <nav className="wait-actions">
@@ -200,9 +234,15 @@ function Personal({ owner }: { owner: Owner }) {
         <p>{detail.fields.consent?.sms ? (en ? "SMS enabled" : "已同意短信提醒") : (en ? "SMS off" : "未开启短信提醒")}
           {detail.fields.consent?.intervalHours && " · " + detail.fields.consent.intervalHours + (en ? " h" : " 小时")}</p>
         {detail.lastObservation && <p>{matches[detail.lastObservation.status][index]} · {at(detail.lastObservation.observedAt)} · {detail.lastObservation.reasons.join(" · ")}</p>}
+        {detail.lastObservation?.shortages.map((line, i) => <p key={i}>{itemName(line.itemGroupId)} · {line.reason} · {line.missingQuantity ?? (en ? "Pending" : "待核")}</p>)}
         <div className="wait-actions">
           {active && <button className="button button-dark" disabled={busy} onClick={() => void search({ intentId: detail.intentId, expectedRevision: detail.revision })}>{en ? "Check now" : "立即查货"}</button>}
           {mutable && <><Link className="button button-outline" to={route({ intentId: detail.intentId, view: "edit" })}>{en ? "Edit" : "编辑与提醒"}</Link>
+            {detail.fields.consent?.sms && <button className="button button-outline" disabled={disabled} onClick={() => {
+              if (!window.confirm(en ? "Stop SMS alerts and keep your place in the queue?" : "停止到货短信并保留原候补条件和排队时间？")) return;
+              void command.run("revise", operationId => waitlistApi.revise({ operationId, confirmed: true, intentId: detail.intentId,
+                expectedRevision: detail.revision, fields: { ...detail.fields, consent: { sms: false } } }));
+            }}>{en ? "Stop SMS alerts" : "停止到货短信"}</button>}
             <button className="button button-outline" disabled={disabled} onClick={() => changeState(active ? "pause" : "resume")}>{active ? (en ? "Pause" : "暂停") : (en ? "Resume" : "恢复")}</button>
             <button className="button button-outline" disabled={disabled} onClick={() => changeState("cancel")}>{en ? "Cancel" : "取消候补"}</button></>}
           {detail.orderId && <Link className="button button-dark" to={href("/orders/" + encodeURIComponent(detail.orderId))}>{en ? "Order details" : "查看原订单"}</Link>}
@@ -210,20 +250,27 @@ function Personal({ owner }: { owner: Owner }) {
       </section>
       {detail.opportunities.map(row => <section className="wait-item" key={row.opportunityId}>
         <strong>{phases[row.status][index]} · {at(row.observedAt)}</strong>
-        <span>{en ? "Opportunity ends" : "展示截止"} {at(row.expiresAt)} · {row.reason}</span>
+        <span>{en ? "Opportunity ends" : "展示截止"} {at(row.expiresAt)} · {en ? "Revision" : "修订"} {row.revision}</span>
+        {row.reason && <span>{noticeReasons[row.reason]?.[index] ?? row.reason}</span>}
         {row.acceptedAt && <span>{en ? "Accepted" : "受理"} {at(row.acceptedAt)}</span>}
         {row.deliveredAt && <span>{en ? "Delivered" : "送达"} {at(row.deliveredAt)}</span>}
         {row.openedAt && <span>{en ? "Opened" : "打开"} {at(row.openedAt)}</span>}
         {(row.acceptedAt || row.deliveredAt) && <button className="button button-outline" disabled={disabled} onClick={() => open(row.opportunityId)}>{en ? "Open latest" : "打开最新候补"}</button>}
       </section>)}
-      <details><summary>{en ? "History" : "修订履历"}</summary>{detail.history.map(row => <p key={row.revision}>{row.revision} · {row.action} · {row.source} · {at(row.occurredAt)}</p>)}</details>
+      <details open={page > 1}><summary>{en ? "History" : "修订履历"}</summary>{detail.history.map(row => <p key={row.revision}>
+        {row.revision} · {historyActions[row.action]?.[index] ?? row.action} · {historyOrigins[row.source][index]} · {at(row.occurredAt)}</p>)}</details>
+      {(page > 1 || detail.moreHistory || detail.moreOpportunities) && <nav className="wait-actions">
+        {page > 1 && <Link to={route({ intentId: detail.intentId, page: String(page - 1) })}>{en ? "Previous" : "上一页"}</Link>}
+        <span>{en ? "History page" : "履历页"} {page}</span>
+        {(detail.moreHistory || detail.moreOpportunities) && page < 100000 && <Link to={route({ intentId: detail.intentId, page: String(page + 1) })}>{en ? "Next" : "下一页"}</Link>}
+      </nav>}
     </>}
     {searching && <p role="status">{en ? "Checking all items…" : "正在核对整单…"}</p>}
     {observation && <section className="wait-item" aria-live="polite">
       <h3>{matches[observation.result.status][index]} · {at(observation.result.observedAt)}</h3>
       {!observation.result.complete && <p>{en ? "Only some options were checked." : "部分方案尚未查全。"}</p>}
       <p>{observation.result.reasons.join(" · ")}</p>
-      {observation.result.shortages.map(line => <p key={line.lineId}>{itemName(line.itemGroupId)} · {line.reason} {line.missingQuantity}</p>)}
+      {observation.result.shortages.map(line => <p key={line.lineId}>{itemName(line.itemGroupId)} · {line.reason} · {line.missingQuantity ?? (en ? "Pending" : "待核")}</p>)}
       {observation.result.candidates.map(candidate => <article className="wait-item" key={candidate.candidateId}>
         <h4>{types[candidate.kind][index]}</h4>{plan(candidate.request)}
         {candidate.differences.map((text, i) => <p key={i}>{text}</p>)}
@@ -236,13 +283,16 @@ function Personal({ owner }: { owner: Owner }) {
       {original && plan(original.request)}
       <p>{en ? "Valid until" : "有效至"} {at(quote.expiresAt)} · {zone}</p>
       {[[en ? "Rental" : "应收", quote.receivableAmount], [en ? "Payable" : "应付", quote.payableAmount], [en ? "Deposit" : "押金", quote.depositAmount],
-        [en ? "Preauthorization" : "预授权", quote.preAuthAmount], [en ? "Change" : "差额", quote.difference]].map(([name, amount]) => typeof amount === "number" &&
+        [en ? "Preauthorization" : "预授权", quote.preAuthAmount], [en ? "Change from quote " + quote.comparedQuoteId : "较原报价 " + quote.comparedQuoteId + " 的应付差额",
+          quote.comparedQuoteId ? quote.difference : undefined]].map(([name, amount]) => typeof amount === "number" &&
         <p key={name}>{name} · {formatRentalMoney(amount, quote.currency)} {quote.currency}</p>)}
       {Date.parse(quote.expiresAt) > Date.now() ? <>
         <label className="wait-check"><input type="checkbox" checked={confirmed} disabled={!original || disabled} onChange={event => setConfirmed(event.target.checked)} />
           {en ? "I confirm these items, dates and current charges." : "我已确认本次商品、取还安排和最新费用。"}</label>
         <button className="button button-dark" disabled={!original || disabled || !confirmed} onClick={() => {
-          if (Date.parse(quote.expiresAt) <= Date.now()) return reset();
+          if (!(Date.parse(quote.expiresAt) > Date.now())) {
+            reset(); setError(en ? "Quote expired. Check again." : "报价已过期，请重新查货。"); return;
+          }
           void command.run("order", operationId => waitlistApi.order({ operationId, confirmed: true, quoteId: quote.quoteId, quoteOperationId: receipt.operationId }));
         }}>{en ? "Confirm and place order" : "确认并下单"}</button></> : <p>{en ? "Quote expired. Check again." : "报价已过期，请重新查货。"}</p>}
       <button className="button button-outline" disabled={busy} onClick={reset}>{en ? "Back to request" : "返回原清单"}</button>
@@ -263,12 +313,17 @@ function Personal({ owner }: { owner: Owner }) {
           <label>{en ? "Expires" : "授权截止"} · {zone}<input type="datetime-local" required name="expiresAt" /></label>
         </div><button className="button button-dark">{en ? "Confirm authorization" : "确认授权"}</button>
       </fieldset></form>
+      {!snapshot.grants.length && <p>{en ? "No authorizations on this page." : "本页暂无委托。"}</p>}
       {snapshot.grants.map(grant => <section className="wait-item" key={grant.delegationId}>
         <strong>{grant.employeeId} · {placeName(grant.locationId)}</strong><span>{en ? "Authorization ID" : "委托编号"} · {grant.delegationId}</span>
         <span>{at(grant.expiresAt)} · {zone} · {en ? grant.state : ({ active: "有效", expired: "已过期", revoked: "已撤销" })[grant.state]}</span>
         {grant.state === "active" && <button className="button button-outline" disabled={disabled}
           onClick={() => void command.run("revoke", operationId => waitlistApi.revoke({ operationId, confirmed: true, delegationId: grant.delegationId }))}>{en ? "Revoke" : "撤销授权"}</button>}
       </section>)}
+      {(page > 1 || snapshot.grants.length === 10) && <nav className="wait-actions">
+        {page > 1 && <Link to={route({ view: "grants", page: String(page - 1) })}>{en ? "Previous" : "上一页"}</Link>}
+        {snapshot.grants.length === 10 && page < 100000 && <Link to={route({ view: "grants", page: String(page + 1) })}>{en ? "Next" : "下一页"}</Link>}
+      </nav>}
     </>}
   </div>;
 }

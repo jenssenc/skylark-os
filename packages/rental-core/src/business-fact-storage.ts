@@ -28,7 +28,9 @@ export type RentalBusinessFactStorage<TTransaction extends RentalBusinessFactTra
 
 export interface RentalBusinessFactContacts<TTransaction extends RentalBusinessFactTransaction> {
   /** 只在原发送认领事务中执行。拒绝会关闭本条候补提醒，不触发新发送。 */
-  waitlistDispatch?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>): Promise<string | undefined>;
+  waitlistDispatch?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>): Promise<string | {
+    providerTemplateCode: string; variableKeys: string[];
+  }>;
   resolveWorkspaceId(client: RentalBusinessFactTransaction, tenantId: string): PromiseLike<string>;
   /** 每次从原服务端身份生成，前后读取不缓存旧权限。 */
   orderVisibilityWhere(): Prisma.RentalOrderWhereInput;

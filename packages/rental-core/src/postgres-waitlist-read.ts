@@ -9,7 +9,7 @@ import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
 import { waitOrderProof, waitOrderSource } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
-import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistStatistics } from "./waitlist";
+import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
 
 export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor, customerId?: string) {
   if (customerId) await store.access.visible(tx, actor, customerId, []);
@@ -30,16 +30,42 @@ async function visibleOrders(tx: WaitTx, actor: WaitActor, ids: string[]) {
 }
 interface Notice {
   id: string; revision: number; observedAt: Date; expiresAt: Date; reason: string | null; logId: string | null;
+  dispatchedAt: Date | null; nextAttemptAt: Date | null;
   openedAt: Date | null; acceptedAt: Date | null; deliveredAt: Date | null; status: string | null;
 }
-function noticeView(row: Notice, current: WaitRow): WaitlistOpportunity {
-  const reason = row.reason ?? (row.revision !== current.revision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined);
-  const status = !row.logId ? reason ? "skipped" : "pending" : row.status === "delivered" ? "delivered"
+const noticeRows = sql`SELECT p.id,p.revision,p."intentId",o."observedAt",p."expiresAt",p.reason,p."logId",
+  p."openedAt",p."acceptedAt",p."deliveredAt",p."dispatchedAt",l.status,l."nextAttemptAt",i.revision AS "currentRevision"
+  FROM rental_waitlist_opportunities p
+  JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
+  JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
+    AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId"
+  JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId" AND i."workspaceId"=p."workspaceId" AND i.id=p."intentId" AND i."customerId"=p."customerId"
+  LEFT JOIN rental_notification_logs l ON l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
+    AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available' AND l.channel='sms'`;
+function noticeView(row: Notice, currentRevision: number): WaitlistOpportunity {
+  // 机会关闭不覆盖已开始的运输事实。未派发的限频等待仍在原队列，撤权/超期拦截不算渠道失败。
+  const invalid = row.reason ?? (row.revision !== currentRevision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined);
+  const deferred = row.status === "failed" && !!row.nextAttemptAt && !row.dispatchedAt;
+  const status = !row.logId ? invalid ? "skipped" : "pending" : row.status === "delivered" ? "delivered"
     : row.status === "sent" || row.status === "delivery_pending" ? "accepted"
-    : row.status === "failed" || row.status === "delivery_failed" ? "failed" : row.status === "queued" ? "queued" : "unknown";
+    : row.status === "queued" || deferred ? invalid ? "skipped" : "queued"
+    : row.status === "failed" && !row.dispatchedAt && row.reason ? "skipped"
+    : row.status === "failed" || row.status === "delivery_failed" ? "failed" : "unknown";
+  const reason = status === "skipped" ? invalid : deferred ? "frequency_limited" : undefined;
   return { opportunityId: row.id, revision: row.revision, status, observedAt: row.observedAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
     openedAt: row.openedAt?.toISOString(), acceptedAt: row.acceptedAt?.toISOString(), deliveredAt: row.deliveredAt?.toISOString(),
     reason: reason ?? (status === "failed" ? "channel_failed" : status === "unknown" ? "delivery_unknown" : undefined) };
+}
+/** 不在幂等收据内冻结运输状态。只认原批次本人确认的每个原任务，范围缩小后不返回残缺的成功清单。 */
+export async function batchReceipt(store: WaitStore, tx: WaitTx, actor: WaitActor, receipt: WaitlistReceipt): Promise<WaitlistReceipt> {
+  if (actor.client || receipt.action !== "notify" || !receipt.batchId || !receipt.opportunities) throw new ForbiddenException();
+  const scope = await waitFilter(store, tx, actor);
+  const rows = await tx.$queryRaw<Array<Notice & { intentId: string; currentRevision: number }>>(sql`${noticeRows}
+    WHERE ${scope} AND p."approvedBy"=${actor.actorId} AND p."batchId"=${receipt.batchId} AND p."logId" IS NOT NULL
+      ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
+    ORDER BY p."queuedAt",p.id LIMIT ${receipt.opportunities + 1}`);
+  if (rows.length !== receipt.opportunities) throw new ConflictException("候补批次范围或原通知依据不完整，请核对原批次");
+  return { ...receipt, notices: rows.map(row => ({ intentId: row.intentId, ...noticeView(row, row.currentRevision) })) };
 }
 async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: WaitlistPeriod) {
   const scope = await waitFilter(store, tx, actor);
@@ -128,13 +154,7 @@ export class WaitRead {
         SELECT revision,action,source,"occurredAt" FROM rental_waitlist_revisions WHERE ${where}
         ${actor.locations ? sql`AND snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
         ORDER BY revision DESC LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
-      const notices = await tx.$queryRaw<Notice[]>(sql`SELECT p.id,p.revision,o."observedAt",p."expiresAt",p.reason,p."logId",
-        p."openedAt",p."acceptedAt",p."deliveredAt",l.status FROM rental_waitlist_opportunities p
-        JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
-        JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
-          AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId"
-        LEFT JOIN rental_notification_logs l ON l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
-          AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id
+      const notices = await tx.$queryRaw<Notice[]>(sql`${noticeRows}
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."intentId"=${id}
         ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
         ORDER BY p."observedAt" DESC,p.id LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
@@ -144,7 +164,7 @@ export class WaitRead {
       return { ...viewIntent(row, !actor.client), quoteId: selection?.quoteId, orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined,
         page, pageSize, moreHistory: history.length > pageSize, moreOpportunities: notices.length > pageSize,
         history: history.slice(0,pageSize).map(h => ({ ...h, occurredAt: h.occurredAt.toISOString() })),
-        opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row)) };
+        opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row.revision)) };
     });
   }
   statistics(actor: WaitActor, period: WaitlistPeriod): Promise<WaitlistStatistics> {

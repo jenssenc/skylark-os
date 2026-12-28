@@ -7,6 +7,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table } from "@rental-os/platform-admin/ui";
 import type { WaitlistPeriod } from "@rental-os/rental-core";
 import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
+import { accountingGap } from "../catalog/asset-accounting-messages";
 import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
@@ -109,7 +110,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places }: {
             { title: t("原成交金额"), render: (_, row) => amount(row.ordered, row.currency) },
             { title: t("成交后撤单"), render: (_, row) => row.cancelled ? <DataTableStatus tone="warning" variant="soft">{t("已撤单")}</DataTableStatus> : "—" },
             { title: t("原单归属净现金"), render: (_, row) => amount(row.attributedCash, row.currency) },
-            { title: t("待核缺口"), render: (_, row) => row.gaps.map(reason => t(reason)).join(" · ") || "—" }
+            { title: t("待核缺口"), render: (_, row) => row.gaps.map(reason => t(accountingGap(reason))).join(" · ") || "—" }
           ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: assets }} />
         </ListSection>
       </RecordDetailStack>}

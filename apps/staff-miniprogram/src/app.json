@@ -25,6 +25,7 @@
     "pages/asset-new/index",
     "pages/customers/index",
     "pages/customer/index",
+    "pages/waitlist/index",
     "pages/customer-edit/index",
     "pages/password/index",
     "pages/history/index",

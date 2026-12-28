@@ -30,6 +30,7 @@ export const ROUTES = {
   assetNew: "/pages/asset-new/index",
   customers: "/pages/customers/index",
   customer: "/pages/customer/index",
+  waitlist: "/pages/waitlist/index",
   customerEdit: "/pages/customer-edit/index",
   password: "/pages/password/index",
   history: "/pages/history/index",

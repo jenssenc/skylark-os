@@ -5,6 +5,7 @@ import { buildCapabilityEquipment } from "./equipment";
 import { RentalInventoryMode, type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
 import type { RentalBusinessContext } from "./configuration-basis";
 import type { WaitlistPlan } from "./waitlist-matching";
+import type { WaitlistLine } from "./waitlist";
 
 function sameKit(original: RentalItemGroup, selected: RentalItemGroup) {
   const required = original.bundleComponents.filter(part => !part.optional);
@@ -22,6 +23,32 @@ function sameKit(original: RentalItemGroup, selected: RentalItemGroup) {
     used.add(root.itemGroupId);
   }
   return true;
+}
+
+/** 在展开数量、日期和地点之前排除目录已能确定的不适用型号。附件与主件仍须按实际选行共同核实。 */
+export function fitsWaitlistLine(context: RentalBusinessContext, groups: Map<string, RentalItemGroup>,
+  original: WaitlistLine, id: string) {
+  const selected = groups.get(id), expected = groups.get(original.itemGroupId);
+  if (!selected || !expected || selected.status !== "enabled" || expected.status !== "enabled"
+    || selected.tenantId !== context.profile.tenantId || expected.tenantId !== context.profile.tenantId
+    || selected.categoryCode !== context.category.code || selected.categoryCode !== expected.categoryCode || selected.unit !== expected.unit
+    || selected.inventoryMode !== expected.inventoryMode) return false;
+  if (selected.inventoryMode === RentalInventoryMode.Bundle) {
+    const required = selected.bundleComponents.filter(part => !part.optional);
+    if (!required.length || required.some(part => {
+      const component = groups.get(part.itemGroupId);
+      return !component || component.status !== "enabled" || component.tenantId !== selected.tenantId
+        || component.categoryCode !== selected.categoryCode || component.inventoryMode === RentalInventoryMode.Bundle;
+    })) return false;
+  }
+  if (original.pricingGroupId && !context.pricingGroups?.some(group => group.id === original.pricingGroupId
+    && group.status === "enabled" && group.tenantId === selected.tenantId && group.memberItemGroupIds.includes(id))) return false;
+  if (original.requirements) {
+    const { attributes } = clientItemAttributes(context.category, selected.attributes);
+    if (Object.entries(original.requirements).some(([key, value]) => !Object.hasOwn(attributes, key)
+      || String(attributes[key]) !== value)) return false;
+  }
+  return selected === expected || selected.inventoryMode !== RentalInventoryMode.Bundle || sameKit(expected, selected);
 }
 
 export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: Map<string, RentalItemGroup>,
@@ -46,16 +73,8 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   }
   for (const [index, { original }] of plan.selections.entries()) {
     const line = equipment[index], selected = groups.get(line.itemGroupId), expected = groups.get(original.itemGroupId);
-    if (!selected || !expected || selected.status !== "enabled" || expected.status !== "enabled"
-      || selected.tenantId !== quote.tenantId || expected.tenantId !== quote.tenantId
-      || selected.categoryCode !== expected.categoryCode || selected.unit !== expected.unit
-      || selected.inventoryMode !== expected.inventoryMode) return null;
-    if (original.requirements) {
-      const { attributes } = clientItemAttributes(context.category, selected.attributes);
-      if (Object.entries(original.requirements).some(([key, value]) => !Object.hasOwn(attributes, key)
-        || String(attributes[key]) !== value)) return null;
-      evidence.add("已按当前目录核对必要规格");
-    }
+    if (!selected || !expected || selected.tenantId !== quote.tenantId || !fitsWaitlistLine(context, groups, original, selected.id)) return null;
+    if (original.requirements && Object.keys(original.requirements).length) evidence.add("已按当前目录核对必要规格");
     const changed = selected.id !== expected.id;
     if (changed && !original.alternativeItemGroupIds?.includes(selected.id)) return null;
     // 整单中其他主件适配，并不能证明指定的父行适配。原样方案也须核实客户声明的附件关系。
@@ -73,7 +92,6 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
     const specs = changedFields.map(key => before.attributeLabels[key] + " " + before.attributes[key] + " → " + after.attributes[key]);
     evidence.add([expected.name + " → " + selected.name, ...specs].join("，"));
     if (selected.inventoryMode === RentalInventoryMode.Bundle) {
-      if (!sameKit(expected, selected)) return null;
       evidence.add("套装必需件逐项相同或属于原替代组");
       continue;
     }

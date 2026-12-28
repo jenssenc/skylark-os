@@ -5148,8 +5148,11 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     observeConfirmed?.(current.log);
     // 到期列表可能已过时。未知或已发送事实不能被后续模板/限频失败改回可重试状态。
     if (!["queued", "failed", "delivery_failed"].includes(current.log.status)) return current.log;
-    const template = this.state(tenantId, context).notificationTemplates.find((item) => item.id === current.log.templateId);
-    if (!template || template.channel !== "sms") return current.log;
+    const waitlist = current.log.businessObjectType === "waitlist" || current.log.eventCode === "waitlist.available";
+    // 候补只认原任务、密文和 begin 持锁读到的模板。另一实例的缓存缺行不是可无限跳过的证据。
+    const template = waitlist ? undefined : this.state(tenantId, context).notificationTemplates.find((item) => item.id === current.log.templateId);
+    if (!waitlist && (!template || template.channel !== "sms")) return current.log;
+    if (waitlist && (force || recipient !== undefined)) throw new ForbiddenException("候补提醒不可指定收件人或强制派发");
     let phone = recipient;
     if (!phone) {
       if (!current.recipientEncrypted || !this.secretBox) throw new ServiceUnavailableException("通知收件人密文不可用，无法重试");
@@ -5157,7 +5160,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       phone = decrypted.recipient;
     }
     if (!isSmsRecipient(phone)) throw new BadRequestException("通知收件人不是有效手机号");
-    if (!template.providerTemplateCode?.trim()) {
+    if (!waitlist && !template?.providerTemplateCode?.trim()) {
       const message = "短信模板未配置服务商模板编码";
       const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {
         observation: current.observation,
@@ -5173,7 +5176,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const versionedDispatch = typeof this.factStore.claimNotificationDeliveryForDispatch === "function"
       && typeof this.factStore.beginNotificationDispatch === "function";
     // 完整 PostgreSQL 装配必须提供原认领版本与运输前门禁；旧内存宿主保留原端口。
-    if (!versionedDispatch && this.hasAuthoritativeConfiguration()) {
+    if (!versionedDispatch && (waitlist || this.hasAuthoritativeConfiguration())) {
       throw new ServiceUnavailableException("通知事实仓储缺少当前投递权威接点");
     }
     dispatchSignal?.throwIfAborted();
@@ -5188,7 +5191,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       current = claimed;
       observeConfirmed?.(current.log);
     }
-    if (!rateReserved) {
+    if (waitlist || !rateReserved) {
       const rate = await this.factStore.reserveSmsRate(tenantId, this.workspaceOf(tenantId), this.secretBox!.fingerprint(canonicalSmsRecipient(phone)), now.toISOString());
       if (!rate.allowed) {
         const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {
@@ -5209,8 +5212,11 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (versionedDispatch) {
       current = await this.factStore.beginNotificationDispatch(tenantId, id, current.observation);
       observeConfirmed?.(current.log);
-      if ((current.log.businessObjectType === "waitlist" || current.log.eventCode === "waitlist.available") && current.log.status !== "delivery_uncertain") return current.log;
+      if (waitlist && current.log.status !== "delivery_uncertain") return current.log;
     }
+    const code = waitlist ? current.waitlistTemplate?.providerTemplateCode : template?.providerTemplateCode;
+    const variableKeys = waitlist ? current.waitlistTemplate?.variableKeys : template && Object.keys(template.variableSchema);
+    if (!code || !variableKeys) throw new ServiceUnavailableException("原短信投递缺少已核模板");
     // 停机可能发生在 begin 提交与应答之间。此时保留原 uncertain，
     // 不开始运输，也不把停机当作供应商失败排回队列。
     dispatchSignal?.throwIfAborted();
@@ -5220,9 +5226,9 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       sent = await this.notificationRuntime.sendNotificationSms(
         tenantId,
         phone,
-        template.providerTemplateCode,
+        code,
         current.log.variables,
-        Object.keys(template.variableSchema),
+        variableKeys,
         `notification:${id}`
       );
       if (!sent.configured || !sent.provider) throw new ServiceUnavailableException("短信平台尚未配置或未启用");
@@ -5234,7 +5240,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         provider: sent.provider,
         providerMessageId: sent.externalRequestId ?? null,
         errorMessage: null,
-        sentAt: now.toISOString(),
+        // 候补统计按原渠道确认受理的时点截止，不能回填为认领/限频等待之前的时刻。
+        sentAt: current.log.businessObjectType === "waitlist" ? stamp() : now.toISOString(),
         nextAttemptAt: null,
         countAttempt: true
       });
@@ -5424,6 +5431,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (current.log.channel !== "sms") throw new BadRequestException("只有真实短信通知支持重试");
     if (["sent", "delivery_pending", "delivered"].includes(current.log.status)) return current.log;
     if (current.log.status === "delivery_uncertain") throw new ConflictException("短信投递结果未知，请先查询服务商记录，不能直接重试");
+    if (current.log.businessObjectType === "waitlist" || current.log.eventCode === "waitlist.available")
+      throw new ConflictException("候补提醒只能按原批次核对，不支持人工重发");
     if (current.log.attempts >= current.maxAttempts) throw new ConflictException("该通知已达到最大重试次数");
     return this.deliverNotification(tenantId, context, id, undefined, true, rateReserved);
   }

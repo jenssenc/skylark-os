@@ -81,10 +81,15 @@ export class WaitTrade {
   }
   async quote(actor: WaitActor, input: WaitlistQuoteInput): Promise<WaitlistReceipt> {
     if (!actor.client) throw new ForbiddenException();
-    const { tenantId, workspaceId, actorId: customerId } = actor, { operationId, source } = input;
-    const request = { action: "quote", input };
-    const prior = await this.store.access.run(actor, tx => this.store.original(tx, actor, operationId, request));
+    const request = { action: "quote", input } as const;
+    const prior = await this.store.access.run(actor, tx => this.store.original(tx, actor, input.operationId, request));
     if (prior.state === "committed") return prior;
+    return this.createQuote(actor, request).catch(error => this.store.tradeRejected(actor, request, error));
+  }
+  private async createQuote(actor: WaitActor, request: { action: "quote"; input: WaitlistQuoteInput }): Promise<WaitlistReceipt> {
+    if (!actor.client) throw new ForbiddenException();
+    const { input } = request;
+    const { tenantId, workspaceId, actorId: customerId } = actor, { operationId, source } = input;
     const { original, candidate, observationId } = await this.store.access.run(actor, async tx => {
       const original = await this.source(tx, actor, source);
       const rows = await tx.$queryRaw<{ id: string; result: WaitlistMatch }[]>(sql`SELECT id,result FROM rental_waitlist_observations
@@ -98,7 +103,16 @@ export class WaitTrade {
       return { original, candidate, observationId: rows[0].id };
     });
     const current = await this.match(original);
-    if (!current.candidates.some(row => samePlan(candidate, row))) throw conflict();
+    if (!current.candidates.some(row => samePlan(candidate, row))) {
+      // 报价尚未发起。把复核实况留给本人和下一批次；只有查全且明确缺货才能关闭旧供给。
+      // 当次查询不再登记一笔：它没有持续意向，重复计数会抬高找货次数。
+      if (original.intentId) await this.store.access.run(actor, async tx => {
+        const active = await this.source(tx, actor, source, undefined, true);
+        if (hash(active) !== hash(original)) throw conflict();
+        await recordObservation(tx, active, current, customerId, "personal");
+      });
+      throw conflict();
+    }
     const preparation = await this.api.prepareQuoteForOriginalOperation(actor.client, candidate.request);
     const reference = "waitlist:" + waitKey(actor, operationId);
     const saved = await this.api.createQuoteForOriginalOperation(actor.client, candidate.request, reference, preparation, undefined,
@@ -143,7 +157,7 @@ export class WaitTrade {
   async order(actor: WaitActor, input: WaitlistOrderInput): Promise<WaitlistReceipt> {
     if (!actor.client) throw new ForbiddenException();
     const { tenantId, workspaceId, actorId: customerId } = actor, { quoteId, quoteOperationId, operationId } = input;
-    const request = { action: "order", input }, key = "waitlist:" + waitKey(actor, operationId);
+    const request = { action: "order", input } as const, key = "waitlist:" + waitKey(actor, operationId);
     const previous = await this.store.access.run(actor, async tx => {
       const receipt = await this.store.original(tx, actor, operationId, request);
       if (receipt.state === "committed") return receipt;
@@ -191,7 +205,8 @@ export class WaitTrade {
           await check();
         } };
       }
-    });
+    }).catch(error => this.store.tradeRejected(actor, request, error));
+    if ("state" in submitted) return submitted;
     const result = await this.store.access.run(actor, tx => this.store.original(tx, actor, operationId, request));
     if (result.state !== "committed" || result.orderId !== submitted.order.id) throw conflict();
     return result;

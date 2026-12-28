@@ -30,7 +30,7 @@ export function waitActor(client?: ClientRequestContext, permission = WAITLIST_V
   const permissions = current.permissions ?? [];
   if (!["operator", "staff"].includes(current.audience ?? "") || !current.dataScope || !current.locationScope
     || (current.dataScope === "organization" && current.locationScope.mode !== "selected")
-    || ![permission, "rental-os:member:view", ...(permission === WAITLIST_NOTIFY ? ["system:integration:manage"] : [])]
+    || ![WAITLIST_VIEW, permission, "rental-os:member:view", ...(permission === WAITLIST_NOTIFY ? ["system:integration:manage"] : [])]
       .every(code => permissions.includes(code) || permissions.includes("*")))
     throw new ForbiddenException("缺少候补操作或客户资料权限");
   const locations = getRequestLocationIds();

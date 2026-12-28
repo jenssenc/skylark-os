@@ -121,10 +121,13 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
   subject: { assetId: string } | UtilizationPool, history: UtilizationHistory, sites: AssetSiteChange[]) {
   const { tenantId, workspaceId } = scope;
   const serialized = "assetId" in subject;
+  // 换出前像只冻结一条 allocation，后像包含整行 allocations。换入后分批归还仍沿原领取键和原件数核对。
   const all = await tx.$queryRaw<AllocationRow[]>(sql`
     SELECT a.id,a."orderId",a."orderLineId",a."assetId",a.quantity,a.status,a."itemGroupId",
       CASE WHEN octet_length(a.metadata::text)<=16384 THEN a.metadata END AS metadata,
-      o."fulfillmentMode",o."actualRentalStartAt",coalesce(r."startAt",o."startAt") AS "startAt",
+      o."fulfillmentMode",o."actualRentalStartAt",
+      CASE WHEN outgoing.id IS NOT NULL AND incoming.id IS NULL THEN coalesce(o."actualRentalStartAt",o."startAt")
+        ELSE coalesce(r."startAt",o."startAt") END AS "startAt",
       coalesce(r."endAt",o."effectiveEndAt",o."endAt") AS "endAt",r."createdAt" AS "reservedAt",r."expiresAt",o."cancelledAt",
       jsonb_build_object('fulfillment',o."ruleSnapshot"->'fulfillment') AS rule,
       incoming."appliedAt" AS "exchangedInAt",outgoing."appliedAt" AS "exchangedOutAt",
@@ -141,11 +144,16 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     LEFT JOIN rental_order_changes incoming ON incoming.id=a.metadata #>> '{pickupReceipt,batchId}'
       AND incoming."orderId"=o.id AND incoming."tenantId"=o."tenantId" AND incoming."workspaceId"=o."workspaceId"
       AND incoming.type='post_pickup_exchange' AND incoming.status='applied' AND incoming.request->>'orderLineId'=a."orderLineId"
-      AND incoming."afterSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object('id',a.metadata #>> '{pickupReceipt,sourceAllocationId}'))
+      AND incoming."afterSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object(
+        'id',a.metadata #>> '{pickupReceipt,sourceAllocationId}','orderLineId',a."orderLineId",'itemGroupId',a."itemGroupId",
+        'status','picked_up','metadata',jsonb_build_object('reservationId',r.id,'pickupReceipt',a.metadata->'pickupReceipt')))
     LEFT JOIN rental_order_changes outgoing ON outgoing.id=a.metadata->>'exchangeId'
       AND outgoing."orderId"=o.id AND outgoing."tenantId"=o."tenantId" AND outgoing."workspaceId"=o."workspaceId"
       AND outgoing.type='post_pickup_exchange' AND outgoing.status='applied' AND outgoing.request->>'orderLineId'=a."orderLineId"
-      AND outgoing."beforeSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object('id',a.id))
+      AND outgoing.request->>'allocationId'=a.id AND outgoing."beforeSnapshot"->'allocation' @> jsonb_build_object(
+        'id',a.id,'orderLineId',a."orderLineId",'itemGroupId',a."itemGroupId",'quantity',a.quantity,'status','picked_up')
+      AND outgoing."afterSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object('id',a.id,'status','returned',
+        'metadata',jsonb_build_object('returnReceipt',a.metadata->'returnReceipt')))
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       AND ${serialized ? sql`a."assetId"=${subject.assetId}` : sql`a."assetId" IS NULL AND a."itemGroupId"=${subject.itemGroupId}
         AND coalesce(r."locationId",o."fulfillmentLocationId")=${subject.locationId}`}
@@ -164,7 +172,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
   const byId = new Map(rows.map(row => [row.id, row]));
   const totals = new Map<string, number>();
   const parsed = new Map(rows.map(row => [row.id, proof.safeParse(decodePossessionJson(row.metadata)).data]));
-  const byReservation = new Map<string, { quantity: number; start: number }>();
+  const byReservation = new Map<string, { quantity: number; returned: number; start: number; reservedStart: number; exchange: boolean }>();
   const pickupOrders = new Set<string>();
   if (byId.size !== rows.length) {
     history.gap("source_conflict");
@@ -251,7 +259,8 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     }
     const previous = byReservation.get(row.reservationId);
     byReservation.set(row.reservationId, { quantity: (previous?.quantity ?? 0) + row.quantity,
-      start: Math.min(start, previous?.start ?? start) });
+      returned: (previous?.returned ?? 0) + (row.status === "returned" ? row.quantity : 0),
+      start: Math.min(start, previous?.start ?? start), reservedStart: earliest, exchange: pickup.basis === "exchange" });
     pickupOrders.add(row.orderId);
     if (pickup.basis === "carrier_signature") {
       if (!shipment?.dispatched) history.gap("history_missing", row.reservedAt?.getTime(), start, row.id);
@@ -278,6 +287,8 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     }
     const until = possession.endAt ? Date.parse(possession.endAt) : history.end;
     history.add("rented", row.id, row.locationId, start, until, row.quantity);
+    // 客户交回的收据能结束出租，但缺少对应的实收处置，后续地点和周转状态仍然待核。
+    if (row.status === "returned" && !row.dispositionId) history.gap("return_missing", until, history.end, row.id);
     if (possession.status === "closed" && possession.endSource.kind === "carrier_handoff") {
       const warehouse = shipment?.received, restored = row.receivedAt?.getTime();
       if (warehouse !== undefined && (warehouse < until || restored !== undefined && warehouse > restored))

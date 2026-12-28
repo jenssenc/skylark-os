@@ -34,8 +34,14 @@ const intent = { intentId: id, revision: positive, status: state, fields, create
 const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation) };
 const quote = obj({ quoteId: id, expiresAt: at, currency: values(...RENTAL_CURRENCY_CODES), payableAmount: number, depositAmount: number,
   receivableAmount: number, preAuthAmount: number, difference: number, comparedQuoteId: id }, ["quoteId","expiresAt","currency","payableAmount","depositAmount","receivableAmount","preAuthAmount"]);
+const notice = { opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: text, acceptedAt: at, deliveredAt: at, openedAt: at,
+  status: values("pending","queued","accepted","delivered","failed","unknown","skipped") };
+const noticeFields = ["opportunityId","revision","observedAt","expiresAt","status"];
 const receipt = obj({ state: values("committed"), operationId: op, action: values("register","revise","pause","resume","cancel","delegate","revoke","open","quote","order","notify"),
-  intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count }, ["state","operationId","action"]);
+  intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count,
+  notices: arrayOf(obj({ ...notice, intentId: id }, [...noticeFields,"intentId"])) }, ["state","operationId","action"]);
+const rejection = (action: "quote" | "order") => ({ state: values("rejected"), operationId: op, action: values(action),
+  reason: values(action === "quote" ? "selection_changed" : "order_not_accepted"), retryable: { ...bool, enum: [false] } });
 const control = { ...target, action: values("pause","resume","cancel") };
 const nullable = (shape: SchemaObject) => ({ ...shape, nullable: true });
 const grouped = { source: values("instant","intent"), currency: values(...RENTAL_CURRENCY_CODES), taxRate: number, quoted: number, ordered: nullable(number) };
@@ -51,16 +57,18 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistList: obj(list, []), WaitlistStaffList: obj({ ...list, customerId: id }, []),
   WaitlistMatch: obj({ ...observation, complete: bool, candidates: arrayOf(obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
     observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) }),
-  WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt,obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
+  WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt, obj(rejection("quote")), obj(rejection("order")),
+    obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
   WaitlistPage: obj({ items: arrayOf(obj(summary,Object.keys(intent))), total: count, page: positive, pageSize: positive }),
   WaitlistDetail: obj({ ...summary, page: list.page, pageSize: list.pageSize, moreHistory: bool, moreOpportunities: bool,
     history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system") })),
-    opportunities: arrayOf(obj({ opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: text, acceptedAt: at, deliveredAt: at, openedAt: at,
-      status: values("pending","queued","accepted","delivered","failed","unknown","skipped") }, ["opportunityId","revision","observedAt","expiresAt","status"])) },
+    opportunities: arrayOf(obj(notice, noticeFields)) },
     [...Object.keys(intent),"page","pageSize","moreHistory","moreOpportunities","history","opportunities"]),
   WaitlistDelegations: arrayOf(obj({ delegationId: id, employeeId: id, locationId: id, expiresAt: at, state: values("active","revoked","expired") })),
-  WaitlistBatch: obj({ locationId: id, limit: positive, displayMinutes: positive, intervalMinutes: positive, batchKey: text,
-    entries: arrayOf(obj({ intentId: id, revision: positive, eligible: bool, reason: text }, ["intentId","revision","eligible"])) }),
+  WaitlistBatch: obj({ locationId: id, limit: positive, displayMinutes: positive, intervalMinutes: positive, intervalHours: positive,
+    retentionDays: positive, batchKey: text,
+    entries: arrayOf(obj({ intentId: id, revision: positive, eligible: bool, reason: text }, ["intentId","revision","eligible"])) },
+    ["locationId","limit","displayMinutes","intervalMinutes","intervalHours","batchKey","entries"]),
   WaitlistInsight: obj({ period, timeZone: text,
     groups: arrayOf(obj({ ...grouped, quotes: count, orders: count, cancelled: count, cancelledAmount: nullable(number) })),
     demands: arrayOf(obj({ intentId: id, status: state, revision: positive, requestedAt: at, lastCheckedAt: nullable(at),
@@ -81,7 +89,14 @@ function route(personal: boolean, suffix: string, name: string, summary: string,
       { name: "page", in: "query" as const, schema: { ...list.page, default: 1 } },
       { name: "pageSize", in: "query" as const, schema: { ...list.pageSize, default: 20 } }] } : {}),
     ...(result === "Receipt" ? { parameters: [{ name: "Idempotency-Key", in: "header" as const, required: true, schema: op, description: "与正文 operationId 相同" }] } : {}) };
-  if (personal) return clientOperation(method, "/api" + path, operationId, summary, data);
+  if (personal) {
+    const operation = clientOperation(method, "/api" + path, operationId, summary, data);
+    if (suffix === "quote" || suffix === "order") operation.errorResponses = {
+      "422": { description: "原操作已明确拒绝，按同号回读裁定后回原清单选择。", schema: obj({ ...rejection(suffix), message: text }) },
+      "409": { description: "交易或原操作依据冲突，只按原号核对；未确认结果不得重投。", schema: "RentalHttpErrorResponse" }
+    };
+    return operation;
+  }
   const permission = waitlistPermission(method, path);
   if (!permission) throw new Error("候补业务路由未登记权限");
   return { method, path: "/api" + path, operationId, tag: "RentalCore", permissions: [permission], summary, ...data };

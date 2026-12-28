@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { postgresUtc } from "./postgres-utc";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
@@ -257,12 +258,12 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
   }
   private async persist(tx:Tx, before:OperatingLot|null, after:OperatingLot, event:Omit<OperatingLotEvent,"before"|"after">) {
     if(!OperatingLotSchema.safeParse(after).success)throw invalid();
-    if(before){const count=await tx.$executeRaw(sql`UPDATE rental_operating_lots SET revision=${after.revision},"effectiveTo"=${new Date(after.effectiveTo!)},body=CAST(${JSON.stringify(after)} AS JSONB)
+    if(before){const count=await tx.$executeRaw(sql`UPDATE rental_operating_lots SET revision=${after.revision},"effectiveTo"=${postgresUtc(new Date(after.effectiveTo!))},body=CAST(${JSON.stringify(after)} AS JSONB)
       WHERE "tenantId"=${after.tenantId} AND "workspaceId"=${after.workspaceId} AND id=${after.id} AND revision=${before.revision} AND "effectiveTo" IS NULL`);
       if(count!==1)throw new ConflictException("经营批次已被其他操作拆分或合并");
     }else{
       await tx.$executeRaw(sql`INSERT INTO rental_operating_lots (id,"tenantId","workspaceId","itemGroupId","locationId",revision,quantity,"effectiveFrom","effectiveTo","createdBy",body)
-        VALUES (${after.id}, ${after.tenantId}, ${after.workspaceId}, ${after.itemGroupId}, ${after.locationId}, 1, ${after.quantity}, ${new Date(after.effectiveFrom)}, NULL, ${after.recordedBy}, CAST(${JSON.stringify(after)} AS JSONB))`);
+        VALUES (${after.id}, ${after.tenantId}, ${after.workspaceId}, ${after.itemGroupId}, ${after.locationId}, 1, ${after.quantity}, ${postgresUtc(new Date(after.effectiveFrom))}, NULL, ${after.recordedBy}, CAST(${JSON.stringify(after)} AS JSONB))`);
       for(const part of after.portions)await tx.$executeRaw(sql`INSERT INTO rental_operating_lot_portions ("tenantId","workspaceId","lotId","rootId",quantity)
         VALUES (${after.tenantId},${after.workspaceId},${after.id},${part.rootId},${part.quantity})`);
     }

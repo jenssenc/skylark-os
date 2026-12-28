@@ -3,7 +3,7 @@ import { InputNumber } from "antd";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DatePicker, Form, Input, ListSection, Select } from "@rental-os/platform-admin/ui";
 import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, type WaitlistFields, type WaitlistLine,
-  type WaitlistDemand, type RentalFulfillmentLocation } from "@rental-os/rental-core";
+  type WaitlistDemand, type RentalFulfillmentLocation, type RentalPricingGroup, type RentalValueAddedService } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
 
@@ -11,7 +11,7 @@ export type PickOption = { label: string; value: string };
 type Clock = "startAt" | "endAt" | "earliestStartAt" | "latestStartAt" | "expiresAt";
 const clocks: Record<Clock, string> = { startAt: "开始时间", endAt: "结束时间", earliestStartAt: "最早开始", latestStartAt: "最晚开始", expiresAt: "候补截止" };
 type InputLine = WaitlistLine & { specifications?: string };
-export type DelegatedFields = Pick<WaitlistDemand, "fulfillmentLocationId" | "fulfillmentMode" | "budget" | "deliveryAddressId">
+export type DelegatedFields = Pick<WaitlistDemand, "fulfillmentLocationId" | "fulfillmentMode" | "budget" | "deliveryAddressId" | "services">
   & Partial<Record<Clock, string>> & { lines: InputLine[]; delegationId: string; customerId: string; reason?: string; confirmed: boolean };
 export const newLine = (parentLineId?: string): InputLine => ({ lineId: crypto.randomUUID(), parentLineId, itemGroupId: "", quantity: 1 });
 export const inputLine = (row: WaitlistLine): InputLine => ({ ...row, specifications: Object.entries(row.requirements ?? {})
@@ -40,21 +40,31 @@ export function delegatedDemand(values: DelegatedFields, zone: string, previous:
     || Date.parse(latestStartAt ?? startAt) < Date.parse(startAt) || Date.parse(latestStartAt ?? startAt) - Date.parse(earliestStartAt ?? startAt) > 90 * 86400000)
     throw new Error(t("请核对必需品、租期和弹性范围"));
   if (budget?.amount != null && !budget.currency) throw new Error(t("请选择预算币种"));
-  const delivery = fulfillmentMode === "delivery" || fulfillmentMode === "onsite_delivery";
-  const demand: WaitlistDemand = { ...previous, fulfillmentLocationId, fulfillmentMode,
+  const delivery = [fulfillmentMode, ...(previous?.alternativeLocations ?? []).map(place => place.fulfillmentMode)]
+    .some(mode => mode === "delivery" || mode === "onsite_delivery");
+  const services = values.services?.map(service => {
+    const { scheduledStartAt: start, scheduledEndAt: end, serviceLocationId } = service;
+    if (serviceLocationId && serviceLocationId !== fulfillmentLocationId) throw new Error(t("跨地点需求请由客户本人办理"));
+    if ((start || end) && (!start || !end || !businessInstantValid(start) || !businessInstantValid(end) || Date.parse(start) >= Date.parse(end)))
+      throw new Error(t("请按先后顺序填写服务起止时间，或同时清空。"));
+    return service;
+  });
+  const demand: WaitlistDemand = { ...previous, fulfillmentLocationId, fulfillmentMode, services: services?.length ? services : undefined,
     deliveryAddressId: delivery ? values.deliveryAddressId : undefined, timeZone: zone,
     startAt, endAt, earliestStartAt, latestStartAt, budget: budget?.amount == null ? undefined : budget,
     lines: lines.map(line => demandLine(line, t("请按每行一个名称=要求填写规格，名称不可重复"))) };
   return { demand, expiresAt };
 }
 
-export function WaitlistDemandFields({ items, places, addresses, initial, zone }: {
+export function WaitlistDemandFields({ items, places, addresses, initial, zone, groups, services }: {
   items: PickOption[]; places: RentalFulfillmentLocation[]; addresses: PickOption[]; initial?: WaitlistFields; zone: string;
+  groups: RentalPricingGroup[]; services: RentalValueAddedService[];
 }) {
   const { t } = useLocale();
   const form = Form.useFormInstance<DelegatedFields>();
-  const lines: InputLine[] = Form.useWatch("lines", form) ?? [];
+  const lines: InputLine[] = Form.useWatch("lines", { form, preserve: true }) ?? [];
   const mode = Form.useWatch("fulfillmentMode", form);
+  const location = Form.useWatch("fulfillmentLocationId", form);
   const original = initial?.demand;
   const required = [{ required: true }];
   const labels = (id: string) => items.find(option => option.value === id)?.label ?? id;
@@ -65,7 +75,8 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone }
     <Form.Item name="fulfillmentMode" label={t("履约方式")} rules={required}>
       <Select options={RENTAL_FULFILLMENT_MODES.map(value => ({ value, label: t(detailFulfillmentLabels[value]) }))} />
     </Form.Item>
-    {(mode === "delivery" || mode === "onsite_delivery") && <Form.Item name="deliveryAddressId" label={t("收货地址")}>
+    {(mode === "delivery" || mode === "onsite_delivery" || original?.alternativeLocations?.some(place =>
+      place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery")) && <Form.Item name="deliveryAddressId" label={t("收货地址")}>
       <Select allowClear options={addresses} placeholder={t("请选择本人已保存的地址")} />
     </Form.Item>}
     {zone && <p>{t("营业时区")} · {zone}</p>}
@@ -79,11 +90,20 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone }
         const line = lines[name];
         const parent = line?.parentLineId && lines.find(row => row.lineId === line.parentLineId);
         const hasChildren = !!line && lines.some(row => row.parentLineId === line.lineId);
+        const fixedGroup = groups.find(group => group.id === line?.pricingGroupId);
+        const pricing = groups.filter(group => group.memberItemGroupIds.includes(line?.itemGroupId) || group === fixedGroup);
+        const products = fixedGroup ? items.filter(item => fixedGroup.memberItemGroupIds.includes(item.value)) : items;
         return <ListSection key={key} title={parent ? t("必带附件") + " · " + labels(parent.itemGroupId) : t("必需品") + " " + (name + 1)}>
           <Form.Item name={[name, "itemGroupId"]} label={t("商品")} rules={required}>
-            <Select showSearch={{ optionFilterProp: "label" }} options={items} disabled={!!line?.pricingGroupId || !!line?.pricingUnit || line?.usageQuantity != null} />
+            <Select showSearch={{ optionFilterProp: "label" }} options={products} placeholder={t("请选择准确型号")}
+              disabled={line?.pricingGroupId ? !fixedGroup : !!line?.itemGroupId && (!!line.pricingUnit || line.usageQuantity != null)} />
           </Form.Item>
           <Form.Item name={[name, "quantity"]} label={t("总数量")} rules={required}><InputNumber min={1} max={100000} precision={0} /></Form.Item>
+          {(pricing.length > 0 || line?.pricingGroupId) && <Form.Item name={[name, "pricingGroupId"]} label={t("租赁选项")}>
+            <Select allowClear={!!line?.itemGroupId} disabled={!pricing.length} options={pricing.map(group => ({ label: group.name, value: group.id }))} />
+          </Form.Item>}
+          {line?.pricingUnit && <p>{t("计价单位")} · {line.pricingUnit}</p>}
+          {line?.usageQuantity != null && <p>{t("使用量")} · {line.usageQuantity}</p>}
           <Form.Item name={[name, "alternativeItemGroupIds"]} label={t("可接受替代")}>
             <Select mode="multiple" maxCount={12} allowClear options={items.filter(option => option.value !== line?.itemGroupId)} />
           </Form.Item>
@@ -96,9 +116,27 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone }
       })}
       <Button disabled={fields.length >= 100} onClick={() => add(newLine())}>{t("添加必需品")}</Button>
     </>}</Form.List>
-    {original?.services?.map(service => <p key={JSON.stringify(service)}>{t("原增值服务")} · {service.serviceId} × {service.quantity}</p>)}
+    <Form.List name="services">{(fields, { add, remove }) => <>
+      {fields.map(({ name, key }) => <ListSection key={key} title={t("增值服务") + " " + (name + 1)}>
+        <Form.Item name={[name, "serviceId"]} label={t("增值服务")} rules={required}>
+          <Select disabled={!services.length} options={services.map(row => ({ label: row.name, value: row.id }))} />
+        </Form.Item>
+        <Form.Item name={[name, "quantity"]} label={t("数量")} rules={required}><InputNumber min={1} max={100000} precision={0} /></Form.Item>
+        <Form.Item name={[name, "serviceLocationId"]} label={t("服务地点")}>
+          <Select allowClear options={places.filter(row => row.id === location).map(row => ({ label: row.name, value: row.id }))} />
+        </Form.Item>
+        <Form.Item name={[name, "scheduledStartAt"]} label={t("服务开始")} {...businessDateBinding(zone, original?.services?.[name]?.scheduledStartAt)}>
+          <DatePicker showTime needConfirm format="YYYY-MM-DD HH:mm:ss" showNow={false} />
+        </Form.Item>
+        <Form.Item name={[name, "scheduledEndAt"]} label={t("服务结束")} {...businessDateBinding(zone, original?.services?.[name]?.scheduledEndAt)}>
+          <DatePicker showTime needConfirm format="YYYY-MM-DD HH:mm:ss" showNow={false} />
+        </Form.Item>
+        <Button onClick={() => remove(name)}>{t("移除")}</Button>
+      </ListSection>)}
+      {services.length > 0 && <Button disabled={!location || fields.length >= 50} onClick={() => add({ quantity: 1 })}>{t("添加增值服务")}</Button>}
+    </>}</Form.List>
     {original?.alternativeLocations?.map(place => <p key={JSON.stringify(place)}>{t("原备选方式")} · {t(detailFulfillmentLabels[place.fulfillmentMode])}</p>)}
-    <Form.Item name={["budget", "amount"]} label={t("预算上限")}><InputNumber min={0} max={9999999999.99} precision={2} /></Form.Item>
+    <Form.Item name={["budget", "amount"]} label={t("偏好预算")}><InputNumber min={0} max={9999999999.99} precision={2} /></Form.Item>
     <Form.Item name={["budget", "currency"]} label={t("预算币种")}><Select allowClear options={RENTAL_CURRENCY_CODES.map(value => ({ label: value, value }))} /></Form.Item>
     <Alert type="info" title={t("修改需求可能重新排队，短信提醒由客户本人确认")} />
   </>;

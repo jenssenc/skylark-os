@@ -113,6 +113,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
     || /^\/rental\/v1\/asset-exit-sources\/(?:asset|lot)\/[^/]+$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/asset-exits\/[^/]+\/commands\/(?:propose|check|cancel|approve|reject|dispose|receive|reverse|refund)$/u.test(path)) return verb === "POST";
   if (/^\/rental\/v1\/operating-lots(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)) return verb === "GET";
+  if (/^\/rental\/v1\/fixed-compositions\/[^/]+\/accounting$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/fixed-compositions(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)
     || /^\/rental\/v1\/fixed-composition-members\/(?:asset|lot)\/[^/]+$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/fixed-compositions\/[^/]+\/commands\/(?:register|revise|close)$/u.test(path)) return verb === "POST";
@@ -183,6 +184,7 @@ function staffRoutePermissions(method: string, path: string, body?: unknown) {
   if (method.toUpperCase() === "POST" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/confirm$/u.test(path)) return [RENTAL_REVENUE_CONFIRM];
   if (method.toUpperCase() === "POST" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/cash\/commands$/u.test(path)) return [RENT_CASH_RECONCILE];
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/(?:accounting|cash(?:\/operations\/[^/]+)?)$/u.test(path)) return [...RENT_CASH_FINANCE_READ];
+  if (method.toUpperCase() === "GET" && /^\/rental\/v1\/fixed-compositions\/[^/]+\/accounting$/u.test(path)) return [ASSET_ACCOUNTING_VIEW];
   if (method.toUpperCase() === "GET" && (path === "/rental/v1/asset-accounting-report" || path === "/rental/v1/asset-accounting-report/export"))
     return [path.endsWith("/export") ? ASSET_ACCOUNTING_EXPORT : ASSET_ACCOUNTING_VIEW];
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/asset-accounting\/(?:asset|lot)\/[^/]+(?:\/export)?$/u.test(path))

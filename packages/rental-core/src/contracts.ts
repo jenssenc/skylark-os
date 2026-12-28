@@ -2536,6 +2536,8 @@ export interface RentalDeliveryAddressDraft {
 }
 
 export interface TenantRentalBusinessSettings {
+  /** 经营空间的候补上限；独立于通知审批的事件、渠道，不启用提醒或替客户同意。 */
+  waitlist?: RentalWaitlistPolicy;
   tenantId: string;
   /** 经营空间资源排期；缺省不启用自动任务。 */
   allocation?: { autoPreassign: boolean; preassignDays: number; autoLock: boolean; lockMinutes: number; protectManual: boolean };
@@ -2619,6 +2621,15 @@ export interface TenantRentalBusinessSettings {
 }
 
 export interface SaveTenantRentalBusinessSettingsRequest extends Omit<TenantRentalBusinessSettings, "tenantId" | "categoryCode" | "configVersion" | "updatedAt" | "updatedBy"> {}
+
+export interface RentalWaitlistPolicy {
+  limit: number;
+  displayMinutes: number;
+  intervalMinutes: number;
+  intervalHours: number;
+  /** 只在保存新需求时计算，修改联系偏好或暂停恢复不延长原保留期。 */
+  retentionDays?: number;
+}
 
 export interface RentalCouponTemplate {
   id: string;

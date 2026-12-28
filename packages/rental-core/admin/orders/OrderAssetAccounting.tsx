@@ -1,7 +1,8 @@
 /** 金额及自然月均来自原单经营读口，同一笔租金的服务、登记和现金视图分别核对。 */
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, RecordFacts, Table, Tabs } from "@rental-os/platform-admin/ui";
-import { rentCashTargetKey, type AssetAccounting, type AssetAccountingIssue, type AssetAccountingLine } from "@rental-os/rental-core";
+import { rentCashTargetKey, type AssetAccounting, type AssetAccountingLine } from "@rental-os/rental-core";
+import { accountingIssues as issues } from "../catalog/asset-accounting-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
@@ -9,11 +10,6 @@ import { pendingAttribution, RentAssetLink } from "./RentAssetShares";
 import { detailChargeLabels } from "./orderDetailPresentation";
 import styles from "./OrderDetail.module.css";
 
-const issues: Record<AssetAccountingIssue, string> = {
-  original_missing: "原报价依据缺失", original_conflict: "原报价与费用不一致", line_unconfirmed: "租金行尚未确认",
-  period_unverified: "原计租区间待核", cash_unverified: "原资金凭证待核对", cash_unassigned: "存在待归属资金",
-  cash_conflict: "现金归属与原流水不一致", allocation_reversed: "原核销已冲销", fee_unlinked: "费用尚未关联原单行"
-};
 const movementLabels = { receipt: "订单实收", refund: "客户实退", allocation: "企业本单核销", reversal: "企业核销冲销" };
 const reasons: Record<string, string> = { ...issues, ...pendingAttribution };
 

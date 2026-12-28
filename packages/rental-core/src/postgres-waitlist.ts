@@ -1,5 +1,5 @@
 /** 需求行保留原内容，队列按当前可办理条件定位。锁、范围、快照和原收据均沿调用者事务。 */
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, UnprocessableEntityException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
@@ -7,10 +7,11 @@ import type { RentalIdempotentActionService } from "./postgres-idempotent-action
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { WAITLIST_NOTIFY } from "./waitlist";
-import { waitKey, waitOrderProof, waitQuoteProof } from "./postgres-waitlist-order";
+import { waitKey, waitOrderProof, waitQuoteProof, waitTradeStarted } from "./postgres-waitlist-order";
 import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
-import type { WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation, WaitlistFields,
-  WaitlistIntent, WaitlistOriginal, WaitlistPaging, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistStatus } from "./waitlist";
+import { readWaitPolicy } from "./waitlist-policy";
+import type { WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation, WaitlistFields, WaitlistOrderInput, WaitlistQuoteInput,
+  WaitlistIntent, WaitlistOriginal, WaitlistPaging, WaitlistReceipt, WaitlistRegister, WaitlistRejection, WaitlistRevise, WaitlistStatus } from "./waitlist";
 
 export interface WaitRow extends WaitScope {
   id: string; customerId: string; fields: WaitlistFields; status: WaitlistStatus; revision: number; locationId: string;
@@ -60,14 +61,21 @@ export async function expireWait(tx: WaitTx, row: WaitRow) {
   if (expired) await saveRevision(tx, expired, { source: "system", actorId: "waitlist.expiry", action: "expire", operationId: row.id });
 }
 interface Recorded extends WaitScope {
-  actorId: string; customerId?: string; locations: string[]; delegationId?: string; requestHash: string; receipt: WaitlistReceipt;
+  actorId: string; customerId?: string; locations: string[]; delegationId?: string; requestHash: string; receipt: WaitlistReceipt | WaitlistRejection;
+}
+function rejected(receipt: WaitlistRejection) {
+  return new UnprocessableEntityException({ ...receipt, message: receipt.action === "quote"
+    ? "本次报价未成立，请回原清单重新查货并确认" : "本次建单未成立，请回原清单核对库存和报价" });
 }
 export class WaitStore {
   constructor(readonly access: WaitAuthority, private readonly actions: RentalIdempotentActionService<WaitTx>) {}
   async original(tx: WaitTx, actor: WaitActor, operationId: string, request?: unknown): Promise<WaitlistOriginal> {
     const record = await this.actions.readReceipt({ tenantId: actor.tenantId, action: "waitlist.command", key: waitKey(actor, operationId), orderId: null,
       replay: value => this.verify(tx, actor, operationId, value, request) }, tx);
-    if (record) return record.receipt;
+    if (record) {
+      if (request !== undefined && record.receipt.state === "rejected") throw rejected(record.receipt);
+      return record.receipt;
+    }
     // 只有原报价、实际消费和建单收据共同证明时才回读结果；GET 不修复投影或再次下单。
     const proof = actor.client && await waitOrderProof(tx, actor, actor.actorId, operationId, request);
     return proof?.receipt ?? { state: "unknown", operationId, retryable: false };
@@ -75,9 +83,17 @@ export class WaitStore {
   private async verify(tx: WaitTx, actor: WaitActor, operationId: string, value: unknown, request?: unknown) {
     const record = value as Recorded | undefined;
     if (!record || record.tenantId !== actor.tenantId || record.workspaceId !== actor.workspaceId || record.actorId !== actor.actorId
-      || record.receipt?.state !== "committed" || record.receipt.operationId !== operationId || !Array.isArray(record.locations)) return undefined;
+      || !record.receipt || record.receipt.operationId !== operationId || !Array.isArray(record.locations)) return undefined;
     if (request !== undefined && record.requestHash !== hash(request)) throw new ConflictException("原候补操作已绑定其他请求");
     assertPlaces(actor, record.locations);
+    if (record.receipt.state === "rejected") {
+      const { action, reason, retryable } = record.receipt;
+      if (!actor.client || actor.actorId !== record.customerId || retryable !== false
+        || !(action === "quote" && reason === "selection_changed" || action === "order" && reason === "order_not_accepted")
+        || await waitTradeStarted(tx, actor, operationId)) return undefined;
+      return record;
+    }
+    if (record.receipt.state !== "committed") return undefined;
     if (!actor.client && record.receipt.action === "notify") waitActor(undefined, WAITLIST_NOTIFY);
     if (record.receipt.action === "order" || record.receipt.action === "quote") {
       if (!actor.client || actor.actorId !== record.customerId) return undefined;
@@ -108,7 +124,29 @@ export class WaitStore {
         const value = await run();
         return { tenantId: actor.tenantId, workspaceId: actor.workspaceId, actorId: actor.actorId, requestHash: hash(request), ...value };
       } }, tx);
+    // 同一原号已被明确拒绝时，本次并行到达的报价/订单必须连同原交易一起回滚。
+    if (result.receipt.state === "rejected") throw rejected(result.receipt);
     return result.receipt;
+  }
+  /** 仅处理原交易返回的业务拒绝。先退出原事务，再取与提交相同的本人排他锁；同号成功优先，
+   * 有部分交易依据时只待核。封存后，迟到参加者不能再用这个键提交。超时、撤权及底层故障不走此路径。 */
+  async tradeRejected(actor: WaitActor, request: { action: "quote"; input: WaitlistQuoteInput } | { action: "order"; input: WaitlistOrderInput },
+    error: unknown): Promise<WaitlistReceipt> {
+    if (!actor.client || !(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
+    const { tenantId, workspaceId, actorId } = actor, { operationId } = request.input, key = waitKey(actor, operationId);
+    const receipt = await this.access.run(actor, async tx => {
+      const existing = await this.original(tx, actor, operationId, request);
+      if (existing.state !== "unknown") return existing;
+      if (await waitTradeStarted(tx, actor, operationId)) throw new ConflictException("原交易关联待核对，请查询原操作");
+      const { result } = await this.actions.executeInTransaction<Recorded>({ tenantId, action: "waitlist.command", key,
+        fallbackKey: key, request, replay: value => this.verify(tx, actor, operationId, value, request),
+        run: async () => ({ tenantId, workspaceId, actorId, customerId: actorId, locations: [], requestHash: hash(request),
+          receipt: { state: "rejected", operationId, action: request.action, retryable: false,
+            reason: request.action === "quote" ? "selection_changed" : "order_not_accepted" } }) }, tx);
+      return result.receipt;
+    });
+    if (receipt.state === "rejected") throw rejected(receipt);
+    return receipt;
   }
   async change(actor: WaitActor, input: WaitlistRegister | WaitlistRevise | WaitlistControl, grant?: WaitlistDelegated) {
     const customerId = actor.client ? actor.actorId : grant?.customerId;
@@ -144,7 +182,10 @@ export class WaitStore {
           if (actor.client || changed) contactHash = fields.consent?.sms ? this.access.contactKey(actor, customerId, contact.phone) : null;
         }
       }
-      const now = new Date(), expiresAt = waitDeadline(fields);
+      const now = new Date();
+      const days = changed ? (await readWaitPolicy(tx, actor)).retentionDays : undefined;
+      const lifetime = days ? now.getTime() + days * 86400000 : Infinity;
+      const expiresAt = new Date(Math.min(waitDeadline(fields).getTime(), changed ? lifetime : prev!.expiresAt.getTime()));
       if (expiresAt <= now) throw new BadRequestException("已超过最晚可办理时间");
       const evidence = { customerId, locations, ...(grant ? { delegationId: grant.delegationId } : {}) };
       if (changed) {

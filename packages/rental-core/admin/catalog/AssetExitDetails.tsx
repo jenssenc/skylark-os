@@ -6,6 +6,7 @@ import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table } from "@rental-os/platform-admin/ui";
 import type { AssetExitConflict, AssetExitSource, AssetExitStatus, AssetExitView } from "@rental-os/rental-core";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { rentalOrderLocation } from "../orders/pages";
 import { rentalWorkOrderLocation } from "../work-orders/pages";
@@ -51,6 +52,11 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
   const { target, sale } = fields;
   const formatter = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (iso: string) => formatter.format(new Date(iso));
+  const period = (iso: string, tab: "recorded" | "investment") => {
+    const month = businessDateKey(iso, timeZone).slice(0, 7);
+    return link(assetPeriodLocation(target.kind, target.id), month, { month, type: target.kind, tab }) ?? month;
+  };
+  const money = (value: number) => <OrderMoney value={value} currency={funds?.currency} />;
   const targetPage: CorePageLocation = target.kind === "asset" ? rentalAssetLocation(target.id)
     : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id, params: { lotId: target.id } };
   function link(page: CorePageLocation, text: string, filter?: Record<string, string>) {
@@ -107,16 +113,21 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
     {funds && cash && <ListSection title={t("处置回款")} extra={control({ view, action: "receive" })}>
       <RecordFacts items={[
         { key: "state", label: t("收款状态"), value: t(funding[funds.status]) }, { key: "currency", label: t("币种"), value: funds.currency },
-        { key: "received", label: t("实收"), value: funds.received }, { key: "reversed", label: t("已撤回"), value: funds.reversed },
-        { key: "refunded", label: t("已退款"), value: funds.refunded }, { key: "net", label: t("净回款"), value: funds.netReceived },
-        { key: "remaining", label: t("待收金额"), value: funds.outstanding }
+        { key: "received", label: t("实收"), value: money(funds.received) }, { key: "reversed", label: t("已撤回"), value: money(funds.reversed) },
+        { key: "refunded", label: t("已退款"), value: money(funds.refunded) }, { key: "net", label: t("净回款"), value: money(funds.netReceived) },
+        { key: "remaining", label: t("待收金额"), value: money(funds.outstanding) }
       ]} />
       <Table dataSource={cash} rowKey="id" pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
         { title: t("动作"), render: (_, row) => t(exitActions[row.action]) },
         { title: t("资金凭证编号"), render: (_, row) => <DataTableText primary={row.receiptReference} secondary={row.id} /> },
-        { title: t("原收款"), render: (_, row) => row.originalReceiptId ?? "—" },
+        { title: t("原收款"), render: (_, row) => {
+          const source = cash.find(item => item.id === row.originalReceiptId && item.action === "receive");
+          return source ? <DataTableText primary={source.receiptReference} secondary={source.id} /> : row.originalReceiptId ?? "—";
+        } },
         { title: t("金额"), render: (_, row) => <OrderMoney value={row.amount} currency={row.currency} /> },
-        { title: t("发生时间"), render: (_, row) => at(row.occurredAt) }, { title: t("登记时间"), render: (_, row) => at(row.recordedAt) },
+        { title: t("资金发生月"), render: (_, row) => <>{period(row.occurredAt, "investment")}<br />{at(row.occurredAt)}</> },
+        { title: t("登记月份"), render: (_, row) => <>{period(row.recordedAt, "recorded")}<br />{at(row.recordedAt)}</> },
+        { title: t("原操作号"), dataIndex: "operationId" },
         { title: t("经办人"), dataIndex: "recordedBy" }, { title: t("核对依据"), dataIndex: "evidenceReference" },
         { title: t("操作"), render: (_, row) => row.action === "receive" && <>{control({ view, action: "refund", original: row })}{control({ view, action: "reverse", original: row })}</> }
       ]} />

@@ -15,6 +15,7 @@ import { createAssetProfileRecovery } from "./asset-profile-operation";
 import { RENTAL_CATALOG_PAGES } from "./pages";
 import { SerializedAcquisitionCostPanel } from "./SerializedAcquisitionCostPanel";
 import { AssetRentalLineagePanel } from "./AssetRentalLineagePanel";
+import { UtilizationSection } from "./UtilizationPanel";
 const sources = { purchased: "自购", entrusted: "托管", leased: "租入", other: "其他来源", unknown: "来源待核" };
 const owners = { tenant: "本租户", external: "外部所有权人", unknown: "权属待核" };
 type Values = RentalAssetOperatingProfileFields & { reason: string; confirmed?: boolean };
@@ -128,6 +129,8 @@ export function AssetOperatingProfilePanel(context: RentalCatalogPageContext & {
             if (!canReadCost() || snapshot.current !== data) throw new DOMException("Aborted", "AbortError");
           }}/>}
       <AssetRentalLineagePanel key={`${scopeKey}:${assetId}`} {...context} timeZone={data.timeZone} />
+      {!query.isFetching && <UtilizationSection context={context} subject={{ kind: "asset", id: assetId,
+        locationId: data.custody.locationId, timeZone: data.timeZone }} />}
       <ListSection title={t("经营档案修订履历")}><Table<RentalAssetOperatingProfileEvent> rowKey={row => row.after.revision}
         dataSource={data.history} pagination={{ pageSize: 10 }} locale={{ emptyText: t("暂无经营档案修订") }} columns={[
           { title: t("修订"), render: (_value, row) => row.after.revision }, { title: t("实际登记时间"), render: (_value, row) => format(row.after.recordedAt) },

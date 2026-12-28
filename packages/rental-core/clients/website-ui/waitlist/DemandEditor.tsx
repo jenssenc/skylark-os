@@ -7,6 +7,8 @@ import { useSite } from "../SiteContext";
 
 type Draft = Partial<WaitlistDemand>;
 type Place = NonNullable<WaitlistDemand["alternativeLocations"]>[number];
+type Service = NonNullable<WaitlistDemand["services"]>[number];
+const serviceRow = (service: Service) => ({ ...service, key: crypto.randomUUID() });
 const emptyLine = (): WaitlistLine => ({ lineId: crypto.randomUUID(), itemGroupId: "", quantity: 1 });
 export function wallTime(value: string | undefined, timeZone: string) {
   if (!value) return "";
@@ -31,11 +33,13 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
   const draft: Draft = previous?.demand ?? initial ?? {};
   const zone = draft.timeZone ?? catalog.timeZone;
   const [lines, setLines] = useState(() => draft.lines ?? [emptyLine()]);
+  const [services, setServices] = useState(() => (draft.services ?? []).map(serviceRow));
+  const serviceOptions = catalog.services.filter(item => item.enabled);
   const [places, setPlaces] = useState<Partial<Place>[]>(() => [draft, ...draft.alternativeLocations ?? []]);
   const [sms, setSms] = useState(!!previous?.consent?.sms);
   const [error, setError] = useState("");
   const needsAddress = catalog.fulfillment.deliveryDestination === "customer_address" && places.some(place =>
-    place.fulfillmentMode && !place.fulfillmentMode.endsWith("pickup_return"));
+    place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery");
   const update = (line: WaitlistLine, patch: Partial<WaitlistLine>) => {
     onChange();
     setLines(rows => rows.map(item => item.lineId === line.lineId ? { ...item, ...patch } : item));
@@ -63,13 +67,26 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
       const currency = RENTAL_CURRENCY_CODES.find(code => code === value("currency"));
       if (value("amount") && !currency) return setError(en ? "Select the budget currency." : "请选择预算币种。");
       const budget = value("amount") && currency ? { amount: Number(value("amount")), currency } : undefined;
+      const selections = services.map((row): Service => {
+        const start = row.key + "-start", end = row.key + "-end";
+        const scheduledStartAt = value(start) ? time(start, row.scheduledStartAt) : undefined;
+        const scheduledEndAt = value(end) ? time(end, row.scheduledEndAt) : undefined;
+        if ((scheduledStartAt || scheduledEndAt) && (!scheduledStartAt || !scheduledEndAt || Date.parse(scheduledStartAt) >= Date.parse(scheduledEndAt)))
+          throw new Error("service_time");
+        return { serviceId: row.serviceId, quantity: row.quantity, scheduledStartAt, scheduledEndAt, serviceLocationId: row.serviceLocationId };
+      });
       const demand: WaitlistDemand = { ...primary, startAt, endAt, timeZone: zone, lines, earliestStartAt, latestStartAt, budget,
-        alternativeLocations: alternatives.length ? alternatives : undefined, services: draft.services,
+        alternativeLocations: alternatives.length ? alternatives : undefined, services: selections.length ? selections : undefined,
         deliveryAddressId: needsAddress ? value("address") : undefined };
       if (!save) return onSearch(demand);
       const expiresAt = value("expires") ? time("expires", previous?.expiresAt) : undefined;
       onSave({ demand, expiresAt, consent: { sms, ...(sms && value("hours") && { intervalHours: Number(value("hours")) }) } });
-    } catch { setError(en ? "Check your rental dates and local times. Flexible start must include your preferred start and span at most 90 days." : "请核对营业时区、取还时间和弹性区间。弹性区间须包含起租时间，最长 90 天。"); }
+    } catch (failure) {
+      const serviceError = failure instanceof Error && failure.message === "service_time";
+      setError(serviceError
+        ? (en ? "Enter both service times in order or clear both." : "请按先后顺序填写服务起止时间，或同时清空。")
+        : (en ? "Check your rental dates and local times. Flexible start must include your preferred start and span at most 90 days." : "请核对营业时区、取还时间和弹性区间。弹性区间须包含起租时间，最长 90 天。"));
+    }
   }
   const clock = (name: string, label: string, iso?: string, required = false) => <label>{label}
     <input type="datetime-local" step="1" name={name} required={required} defaultValue={wallTime(iso, zone)} /></label>;
@@ -79,7 +96,10 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
       {lines.map((line, index) => {
         const product = catalog.items.find(item => item.id === line.itemGroupId);
         const children = lines.some(item => item.parentLineId === line.lineId);
-        const specs = Object.entries(product?.attributes ?? {}).filter(([, v]) => ["string", "number", "boolean"].includes(typeof v));
+        const specs = Object.entries({ ...product?.attributes, ...line.requirements }).filter(([key, v]) =>
+          ["string", "number", "boolean"].includes(typeof v) && key.trim() && key.length <= 64 && String(v).trim() && String(v).length <= 128
+          && !["__proto__", "constructor", "prototype"].includes(key));
+        const pricing = catalog.pricingGroups.filter(group => group.enabled && group.memberItemGroupIds.includes(line.itemGroupId));
         return <section className="wait-item" key={line.lineId}>
           <div className="wait-grid">
             <label>{en ? "Product" : "商品"} {index + 1}
@@ -91,6 +111,14 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
             </label>
             <label>{en ? "Total units" : "总数量"}<input type="number" required min={1} max={100000} step={1} value={line.quantity || ""}
               onChange={e => update(line, { quantity: Number(e.target.value) })} /></label>
+            {(pricing.length > 0 || line.pricingGroupId) && <label>{en ? "Rental option" : "租赁选项"}
+              <select value={line.pricingGroupId ?? ""} onChange={event => update(line, { pricingGroupId: event.target.value || undefined })}>
+                <option value="">{en ? "No preference" : "不指定"}</option>
+                {line.pricingGroupId && !pricing.some(group => group.id === line.pricingGroupId) &&
+                  <option disabled value={line.pricingGroupId}>{line.pricingGroupId} · {en ? "Check original" : "待核实"}</option>}
+                {pricing.map(group => <option value={group.id} key={group.id}>{group.name}</option>)}
+              </select></label>}
+            {(line.usageQuantity != null || line.pricingUnit) && <span>{line.usageQuantity} {catalog.pricingUnits.find(unit => unit.code === line.pricingUnit)?.label ?? line.pricingUnit}</span>}
             {!children && lines.length > 1 && <label>{en ? "Required accessory for" : "必带附件所属商品"}
               <select value={line.parentLineId ?? ""} onChange={e => update(line, { parentLineId: e.target.value || undefined })}>
                 <option value="">{en ? "Standalone" : "独立商品"}</option>
@@ -117,6 +145,35 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
       })}
       <button type="button" className="button button-outline" disabled={lines.length >= 100} onClick={() => { onChange(); setLines([...lines, emptyLine()]); }}>
         {en ? "Add another item" : "添加商品或必带附件"}</button>
+      {(services.length > 0 || serviceOptions.length > 0) && <>
+        <h3>{en ? "Required add-ons" : "随单增值服务"} · {zone}</h3>
+        {services.map(row => {
+          const edit = (patch: Partial<Service>) => setServices(rows => rows.map(item => item.key === row.key ? { ...item, ...patch } : item));
+          return <section key={row.key} className="wait-item">
+            <div className="wait-grid">
+              <label>{en ? "Service" : "增值服务"}<select required value={row.serviceId} onChange={e => edit({ serviceId: e.target.value })}>
+                <option value="">—</option>
+                {row.serviceId && !serviceOptions.some(service => service.id === row.serviceId) && <option value={row.serviceId} disabled>{row.serviceId} · {en ? "Unavailable" : "暂不可用"}</option>}
+                {serviceOptions.map(option => <option value={option.id} key={option.id}>{option.name}</option>)}
+              </select></label>
+              <label>{en ? "Quantity" : "服务数量"}<input type="number" min={1} max={100000} step={1} required value={row.quantity || ""} onChange={e => edit({ quantity: Number(e.target.value) })} /></label>
+              <label>{en ? "Service location" : "服务地点"}<select value={row.serviceLocationId ?? ""} onChange={e => edit({ serviceLocationId: e.target.value || undefined })}>
+                <option value="">{en ? "No preference" : "不指定"}</option>
+                {row.serviceLocationId && !catalog.locations.some(place => place.id === row.serviceLocationId) && <option disabled value={row.serviceLocationId}>{row.serviceLocationId}</option>}
+                {catalog.locations.map(place => <option key={place.id} value={place.id}>{place.name}</option>)}
+              </select></label>
+              {clock(row.key + "-start", en ? "Service starts" : "服务开始", row.scheduledStartAt)}
+              {clock(row.key + "-end", en ? "Service ends" : "服务结束", row.scheduledEndAt)}
+            </div>
+            <button type="button" className="button button-outline" onClick={() => {
+              onChange(); setServices(services.filter(item => item.key !== row.key));
+            }}>{en ? "Remove service" : "移除服务"}</button>
+          </section>;
+        })}
+        {serviceOptions.length > 0 && <button type="button" className="button button-outline" disabled={services.length >= 50} onClick={() => {
+          onChange(); setServices([...services, serviceRow({ serviceId: "", quantity: 1 })]);
+        }}>{en ? "Add a service" : "添加增值服务"}</button>}
+      </>}
       <h3>{en ? "Dates and locations" : "取还时间与地点"} · {zone}</h3>
       <div className="wait-grid">
         {clock("startAt", en ? "Start" : "起租时间", draft.startAt, true)}{clock("endAt", en ? "End" : "结束时间", draft.endAt, true)}

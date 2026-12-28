@@ -61,6 +61,8 @@ export interface RentalNotificationDeliveryRecord {
   log: RentalNotificationSendLogV1;
   /** 仅服务端重试使用的收件人密文，不进入 RentalNotificationSendLogV1。 */
   recipientEncrypted?: string;
+  /** 仅限本次 begin 复核通过的原模板；不进日志、缓存或接口。 */
+  waitlistTemplate?: { providerTemplateCode: string; variableKeys: string[] };
   maxAttempts: number;
   observation: RentalNotificationDeliveryObservation;
 }
@@ -1343,21 +1345,23 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
         current.attempts >= current.maxAttempts || !current.leaseUntil || current.leaseUntil.getTime() <= Date.now()) {
         throw new ConflictException("通知投递认领已变化，不能继续发送");
       }
+      let waitlistTemplate: RentalNotificationDeliveryRecord["waitlistTemplate"];
       if (current.businessObjectType === "waitlist" || current.eventCode === "waitlist.available") {
         if (!this.contacts.waitlistDispatch) throw new ForbiddenException("候补提醒缺少发送前复核");
-        const denied = await this.contacts.waitlistDispatch(tx, current);
-        if (denied) {
+        const decision = await this.contacts.waitlistDispatch(tx, current);
+        if (typeof decision === "string") {
           const closed = await tx.rentalNotificationLog.updateMany({ where: { id, tenantId, workspaceId, revision: observed.revision },
             data: { status: "failed", errorMessage: "候补机会已失效或发送依据不足", leaseUntil: null, nextAttemptAt: null,
               maxAttempts: current.attempts, revision: { increment: 1 } } });
           if (!closed.count) throw new ConflictException("原候补任务已变化");
-          await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=${denied}
+          await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=COALESCE(reason,${decision})
             WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "logId"=${id}`);
           const ended = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
           if (!ended) throw new ConflictException("原候补记录不可用");
           await this.contacts.events?.notification(tx, { tenantId, workspaceId }, id);
           return this.notificationDelivery(ended);
         }
+        waitlistTemplate = decision;
       }
       // 沿原状态和操作键保留运输不确定性。先提交这个不可重发状态，再访问
       // 供应商；进程退出、响应丢失或随后两次结果写失败都不能把它重新排回队列。
@@ -1372,7 +1376,9 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       if (result.count !== 1) throw new ConflictException("通知投递准备版本已变化，不能继续发送");
       const prepared = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
       if (!prepared) throw new ConflictException("通知投递准备结果不可用，禁止重新发送");
-      return this.notificationDelivery(prepared);
+      const delivery = this.notificationDelivery(prepared);
+      if (waitlistTemplate) delivery.waitlistTemplate = waitlistTemplate;
+      return delivery;
     }, { isolationLevel: "ReadCommitted" });
   }
 

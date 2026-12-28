@@ -4,18 +4,21 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, Checkbox, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
-import type { RentalFulfillmentLocation, WaitlistDetail, WaitlistMatch, WaitlistReceipt } from "@rental-os/rental-core";
+import type { RentalFulfillmentLocation, WaitlistDemand, WaitlistDetail, WaitlistMatch, WaitlistReceipt } from "@rental-os/rental-core";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { createRentalMembershipApi } from "../membership/client";
 import { useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
 import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type DelegatedAction } from "./useWaitlistOperation";
 import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
+import { waitlistMatchLabels, waitlistReason } from "./waitlist-messages";
+import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { delegatedDemand, inputLine, newLine, WaitlistDemandFields, type DelegatedFields, type PickOption } from "./WaitlistDemandFields";
 
 type Props = {
   scope: string; client: WaitlistClient; row?: WaitlistDetail; detail: boolean; go(intentId: string): void;
-  canManage: boolean; items: PickOption[]; places: RentalFulfillmentLocation[];
+  canManage: boolean; items: PickOption[]; places: RentalFulfillmentLocation[]; customerFilter?: string;
+  booking?: { demand: WaitlistDemand; dismiss(): void };
 };
 type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register">; original: WaitlistDetail };
 const active = (row: WaitlistDetail) => row.status === "active" || row.status === "paused";
@@ -28,7 +31,8 @@ function singleLocation(row: WaitlistDetail) {
 export function WaitlistDelegation(props: Props) {
   const { t } = useLocale(), { message } = App.useApp(), cache = useQueryClient();
   const { client, scope, row, canManage, detail, go } = props;
-  const [edit, setEdit] = useState<Edit>();
+  const [edit, setEdit] = useState<Edit | undefined>(() => props.booking ? { action: "register" } : undefined);
+  const close = () => { setEdit(undefined); props.booking?.dismiss(); };
   const operation = useWaitlistOperation(scope, client, "manage");
   const { busy, pending, blocked } = operation;
   const current = useRef({ edit, row, canManage });
@@ -42,7 +46,7 @@ export function WaitlistDelegation(props: Props) {
   };
   const complete = (receipt: WaitlistReceipt) => {
     operation.check(false);
-    setEdit(undefined);
+    close();
     message.success(t(receipt.duplicate ? "已有相同候补，保留原排队时间" : "已登记本次办理"));
     void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
     void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "detail", receipt.intentId] });
@@ -58,19 +62,19 @@ export function WaitlistDelegation(props: Props) {
   return <>
     {blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
     {!edit && recover}
-    {!detail && <div><Button disabled={disabled} onClick={() => setEdit({ action: "register" })}>{t("受托登记")}</Button></div>}
+    {!detail && !props.booking && <div><Button disabled={disabled} onClick={() => setEdit({ action: "register" })}>{t("受托登记")}</Button></div>}
     {row && mutable && (singleLocation(row) ? <div>
       <Button disabled={disabled} onClick={() => setEdit({ action: "revise", original: row })}>{t("受托修订")}</Button>
       <Button disabled={disabled} onClick={() => setEdit({ action: row.status === "active" ? "pause" : "resume", original: row })}>
         {t(row.status === "active" ? "暂停候补" : "恢复候补")}</Button>
       <Button disabled={disabled} onClick={() => setEdit({ action: "cancel", original: row })}>{t("取消候补")}</Button>
     </div> : <Alert type="info" title={t("跨地点需求请由客户本人办理")} />)}
-    {edit && unchanged && <Editor {...props} edit={edit} check={check} operation={operation} complete={complete} close={() => setEdit(undefined)}>{recover}</Editor>}
-    {edit && !unchanged && <Alert type="warning" title={t("候补范围已变化")} action={<Button onClick={() => setEdit(undefined)}>{t("关闭")}</Button>} />}
+    {edit && unchanged && <Editor {...props} edit={edit} check={check} operation={operation} complete={complete} close={close}>{recover}</Editor>}
+    {edit && !unchanged && <Alert type="warning" title={t("候补范围已变化")} action={<Button onClick={close}>{t("关闭")}</Button>} />}
   </>;
 }
 
-function Editor({ scope, edit, client, items, places, check, operation, close, complete, children }: Props & {
+function Editor({ scope, edit, client, items, places, check, operation, close, complete, children, customerFilter, booking }: Props & {
   edit: Edit; check(): void; operation: ReturnType<typeof useWaitlistOperation>; close(): void;
   complete(receipt: WaitlistReceipt): void; children: React.ReactNode;
 }) {
@@ -78,7 +82,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const { session, requestOriginal, api } = useRentalOrderContext();
   const { action } = edit;
   const row = edit.action === "register" ? undefined : edit.original;
-  const previous = row?.fields.demand, editing = action === "register" || action === "revise";
+  const previous = row?.fields.demand ?? booking?.demand, editing = action === "register" || action === "revise";
   const [form] = Form.useForm<DelegatedFields>();
   const [result, setResult] = useState<WaitlistMatch>();
   const [searching, setSearching] = useState(false);
@@ -93,12 +97,28 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       check();
       return list.filter(item => item.membershipStatus === "active").map(item => ({ label: item.name + " · " + item.phoneMasked, value: item.customerId }));
     } });
-  const customers = members.isSuccess && !members.isPlaceholderData && members.fetchStatus === "idle" ? members.data : [];
-  const customerId = Form.useWatch("customerId", form) ?? row?.customerId;
+  const customers = members.isSuccess && !members.isPlaceholderData && members.fetchStatus === "idle"
+    ? members.data.filter(member => !customerFilter || member.value === customerFilter) : [];
+  const selected = Form.useWatch("customerId", form);
+  const customerId = row?.customerId ?? customers.find(customer => customer.value === selected)?.value;
   const place = Form.useWatch("fulfillmentLocationId", form);
   const mode = Form.useWatch("fulfillmentMode", form);
-  const zone = previous?.timeZone ?? (places.find(p => p.id === place)?.timezone || DEFAULT_BUSINESS_TIME_ZONE);
-  const delivery = mode === "delivery" || mode === "onsite_delivery";
+  const selectedPlace = places.find(p => p.id === place);
+  const zone = previous?.timeZone ?? (selectedPlace ? selectedPlace.timezone || DEFAULT_BUSINESS_TIME_ZONE : "");
+  const delivery = mode === "delivery" || mode === "onsite_delivery" || previous?.alternativeLocations?.some(place =>
+    place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery") === true;
+  const pricing = useQuery({ queryKey: ["rental-core", "waitlist", scope, "pricing-groups"], retry: false, gcTime: 0,
+    enabled: editing && (canBook || session.hasPermission("rental-os:order:view") || session.hasPermission("rental-os:price:manage")),
+    queryFn: ({ signal }) => api.pricingGroups({ signal }) });
+  const services = useQuery({ queryKey: ["rental-core", "waitlist", scope, "services"], retry: false, gcTime: 0,
+    enabled: editing && session.hasPermission("rental-os:service:manage"), queryFn: ({ signal }) => api.valueAddedServices({ signal }) });
+  const groups = pricing.isSuccess && !pricing.isPlaceholderData ? pricing.data.filter(group => group.status === "enabled") : [];
+  const serviceOptions = services.isSuccess && !services.isPlaceholderData ? services.data.filter(service =>
+    service.status === "enabled" && service.customerScope !== "corporate" && (!service.applicableLocationIds.length || service.applicableLocationIds.includes(place))
+      && (!service.applicableFulfillmentModes.length || service.applicableFulfillmentModes.includes(mode))) : [];
+  const at = (value: string) => new Date(value).toLocaleString(locale, { timeZone: zone });
+  const product = (id?: string) => items.find(item => item.value === id)?.label ?? id;
+  const location = (id: string) => places.find(place => place.id === id)?.name ?? id;
   const addresses = useQuery({ queryKey: ["rental-core", "waitlist", scope, "addresses", customerId], retry: false, gcTime: 0,
     enabled: editing && delivery && !!customerId && canBook, queryFn: async () => {
       check();
@@ -115,7 +135,8 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
     return { customerId: id, delegationId };
   };
   const fields = (values: DelegatedFields) => {
-    if (previous && previous.fulfillmentLocationId !== values.fulfillmentLocationId || !isValidTimeZone(zone)) throw new Error(t("候补范围已变化"));
+    if (previous && previous.fulfillmentLocationId !== values.fulfillmentLocationId || !zone || !isValidTimeZone(zone)) throw new Error(t("候补范围已变化"));
+    if (values.lines?.some(line => line.pricingGroupId && !line.itemGroupId)) throw new Error(t("请在定价分组中明确选择每行的预约型号"));
     if (delivery && values.deliveryAddressId && values.deliveryAddressId !== previous?.deliveryAddressId && !locations.some(address => address.value === values.deliveryAddressId))
       throw new Error(t("请核对本人收货地址"));
     return delegatedDemand(values, zone, previous, t);
@@ -170,7 +191,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
     if (!editor.dirty) return close();
     modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(close) });
   });
-  const [initial] = useState(() => ({ ...previous, lines: previous?.lines.map(inputLine) ?? [newLine()], expiresAt: row?.fields.expiresAt }));
+  const [initial] = useState(() => ({ ...previous, customerId: customerFilter, lines: previous?.lines.map(inputLine) ?? [newLine()], expiresAt: row?.fields.expiresAt }));
   return <Drawer open title={t(delegatedActions[action])} onClose={dismiss} footer={
     <SaveButton label={t(delegatedActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
@@ -181,6 +202,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         { key: "revision", label: t("原修订"), value: row.revision }, { key: "place", label: t("委托地点"), value: previous?.fulfillmentLocationId }] : [])
     ]} />
     {error && <Alert type="error" title={error} />}
+    {booking && <Alert type="info" title={t("已带入本单租期、地点和清单。请核对准确型号，优惠及金额以客户本人新报价为准。")}/>}
     <Form layout="vertical" form={form} {...editor.formProps} initialValues={initial} disabled={disabled || editor.busy}
       onValuesChange={(changed, values) => {
         editor.formProps.onValuesChange?.(changed, values);
@@ -190,20 +212,34 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         if ("customerId" in changed) { form.setFieldValue("delegationId", undefined); form.setFieldValue("deliveryAddressId", undefined); }
       }}>
       {!row && <Form.Item name="customerId" label={t("个人会员")} rules={[{ required: true }]}>
-        <Select options={customers} showSearch={{ optionFilterProp: "label" }} loading={members.isFetching} />
+        <Select options={customers} disabled={!!customerFilter} showSearch={{ optionFilterProp: "label" }} loading={members.isFetching} />
       </Form.Item>}
-      {!row && (!memberAccess && !canBook || members.isError) && <Alert type="warning" title={t("本人会员目录读取受限")} />}
+      {!row && (!memberAccess && !canBook || members.isError || customerFilter && members.isSuccess && !customers.length)
+        && <Alert type="warning" title={t("本人会员目录读取受限")} />}
       <Form.Item name="delegationId" label={t("客户签发的委托编号")} rules={[{ required: true, whitespace: true }]}>
         <Input autoComplete="off" maxLength={191} />
       </Form.Item>
-      {editing && <WaitlistDemandFields items={items} places={places} initial={row?.fields} zone={zone} addresses={locations} />}
+      {editing && <WaitlistDemandFields items={items} places={places} initial={row?.fields ?? booking} zone={zone} addresses={locations}
+        groups={groups} services={serviceOptions} />}
       {editing && delivery && addresses.isError && <Alert type="warning" title={t("请核对本人收货地址")} />}
       {editing && <ActionButton label={t("整单查货")} variant="secondary" pending={searching} disabled={disabled || editor.busy} onAction={search} />}
-      {result && <Alert type="info" title={t(result.complete ? "本次匹配" : "尚未查全")} description={<>
-        <p>{new Date(result.observedAt).toLocaleString(locale, { timeZone: zone })}</p>
-        {result.reasons.map(reason => <p key={reason}>{t(reason)}</p>)}
-        {result.shortages.map(line => <p key={line.lineId}>{line.lineId} · {t(line.reason)} · {line.missingQuantity ?? t("待核实")}</p>)}
-        {result.candidates.map(plan => <p key={plan.candidateId}>{t(planLabels[plan.kind])} · {plan.differences.map(diff => t(diff)).join(" · ")}</p>)}
+      {result && <Alert type="info" title={t(waitlistMatchLabels[result.status])} description={<>
+        {!result.complete && <p>{t("尚未查全")}</p>}
+        <p>{at(result.observedAt)} · {zone} · {t("查货不锁货，须客户本人重新报价并确认下单。")}</p>
+        {result.reasons.map(reason => <p key={reason}>{t(waitlistReason(reason))}</p>)}
+        {result.shortages.map(line => <p key={line.lineId}>{product(line.itemGroupId)} · {t(line.reason)} · {t("缺件数量")} {line.missingQuantity ?? t("待核实")}</p>)}
+        {result.candidates.map(({ request, kind, candidateId, differences, expiresAt, basis }) => <section key={candidateId}>
+          <strong>{t(planLabels[kind])} · {t("有效期至")} {at(expiresAt)}</strong>
+          <p>{request.lines.map(line => [product(line.itemGroupId) + " × " + line.quantity,
+            groups.find(group => group.id === line.pricingGroupId)?.name ?? line.pricingGroupId, line.usageQuantity, line.pricingUnit]
+            .filter(value => value != null).join(" ")).join("、")}</p>
+          <p>{at(request.startAt)} — {at(request.endAt)} · {t(detailFulfillmentLabels[request.fulfillmentMode])}
+            {" · " + location(request.fulfillmentLocationId) + " → " + location(request.returnLocationId ?? request.fulfillmentLocationId)}</p>
+          {request.services?.map((service, i) => <p key={i}>{serviceOptions.find(item => item.id === service.serviceId)?.name ?? service.serviceId}
+            {" × " + service.quantity}{service.serviceLocationId && " · " + location(service.serviceLocationId)}
+            {service.scheduledStartAt && service.scheduledEndAt && " · " + at(service.scheduledStartAt) + " — " + at(service.scheduledEndAt)}</p>)}
+          <p>{[...differences, ...basis].map(text => t(text)).join(" · ")}</p>
+        </section>)}
       </>} />}
       <Form.Item name="reason" label={t("办理原因")}><Input.TextArea maxLength={240} /></Form.Item>
       <Form.Item name="confirmed" valuePropName="checked"><Checkbox>{t("已核对客户委托、办理内容与地点")}</Checkbox></Form.Item>

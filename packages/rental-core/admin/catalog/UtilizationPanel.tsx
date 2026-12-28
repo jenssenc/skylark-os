@@ -1,11 +1,12 @@
 /** 在册数量时间与库存快照独立。展示原始整数和重叠区间，不把未覆盖时间推作闲置。 */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import dayjs from "dayjs";
-import { QueryState } from "@rental-os/platform-admin/core";
+import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, DatePicker, ListSection, RecordDetailStack, RecordFacts, Segmented, Table } from "@rental-os/platform-admin/ui";
-import { ASSET_TIME_KINDS, type AssetPeriodView, type AssetTimeGapReason, type AssetUtilizationQuery } from "@rental-os/rental-core";
+import { Alert, Button, DatePicker, ListSection, RecordDetailStack, RecordFacts, Segmented, Table } from "@rental-os/platform-admin/ui";
+import { ASSET_TIME_KINDS, type AssetTimeGapReason, type AssetUtilizationQuery } from "@rental-os/rental-core";
+import { businessDateKey, businessInstantAt } from "@rental-os/rental-core/business-day";
+import { businessDateBinding, businessInstantValid } from "../business-date";
 import type { RentalCatalogPageContext } from "./page-context";
 
 const labels = { registered: "在册", rented: "实际出租", reserved: "预占", buffer: "周转缓冲", maintenance: "养护", control: "管控", transit: "在途", disabled: "停用", idle: "可证闲置" };
@@ -16,14 +17,44 @@ const issues: Record<AssetTimeGapReason, string> = {
   history_missing: "历史记录缺失", scope_limited: "范围受限", ledger_conflict: "库存流水冲突", source_conflict: "来源冲突",
   over_capacity: "超出在册数量", overlapping_rent: "出租区间重叠"
 };
-export function UtilizationPanel({ context, view }: { context: RentalCatalogPageContext; view: AssetPeriodView }) {
+type Subject = { timeZone: string; locationId: string } & (
+  { kind: "asset"; id: string } | { kind: "lot"; id: string; itemGroupId: string }
+);
+type Range = { startAt: string; endAt: string };
+
+// 原档案与批次可单独查经营时间。这里不读取财务期间，避免要求额外的成本、收支和退出权限。
+export function UtilizationSection({ context, subject, effectiveTo }: {
+  context: RentalCatalogPageContext; subject: Subject; effectiveTo?: string | null;
+}) {
+  const { t } = useLocale(), host = useCorePageHost();
+  const [range, setRange] = useState<Range>();
+  if (!host.canAccess("rental", [{ resource: "asset.profit", action: "view" }, { resource: "order", action: "view" }])) return null;
+  const toggle = () => {
+    if (range) return setRange(undefined);
+    const end = effectiveTo ? Math.min(Date.now(), Date.parse(effectiveTo)) : Date.now();
+    const month = businessDateKey(new Date(end - 1).toISOString(), subject.timeZone).slice(0, 7);
+    const start = businessInstantAt(month + "-01", 0, subject.timeZone);
+    setRange({ startAt: new Date(start).toISOString(), endAt: new Date(end).toISOString() });
+  };
+  return <ListSection title={t("历史利用率")} extra={<Button aria-expanded={!!range} onClick={toggle}>{t(range ? "收起" : "查看详情")}</Button>}>
+    {range && <UtilizationPanel context={context} subject={subject} initial={range} />}
+  </ListSection>;
+}
+
+export function UtilizationPanel({ context, subject, initial }: {
+  context: RentalCatalogPageContext; subject: Subject; initial: Range;
+}) {
   const { t, locale } = useLocale();
   const [mode, setMode] = useState("object");
-  const [range, setRange] = useState(() => ({ startAt: view.startAt, endAt: Date.parse(view.endAt) > Date.parse(view.observedAt) ? view.observedAt : view.endAt }));
-  const params: AssetUtilizationQuery = mode === "stock" ? { kind: "stock", itemGroupId: view.itemGroupId, locationId: view.locationId, ...range }
-    : view.target.kind === "lot" ? { kind: "lot", lotId: view.target.id, ...range }
-    : { kind: "asset", assetId: view.target.id, ...(mode === "location" && { locationId: view.locationId }), ...range };
-  const valid = Date.parse(range.startAt) < Date.parse(range.endAt) && Date.parse(range.endAt) <= Date.now();
+  const [range, setRange] = useState(initial);
+  const { timeZone, locationId } = subject;
+  const params: AssetUtilizationQuery = subject.kind === "asset"
+    ? { kind: "asset", assetId: subject.id, ...(mode === "location" && { locationId }), ...range }
+    : mode === "stock" ? { kind: "stock", itemGroupId: subject.itemGroupId, locationId, ...range }
+    : { kind: "lot", lotId: subject.id, ...range };
+  const start = businessDateBinding(timeZone, range.startAt), end = businessDateBinding(timeZone, range.endAt);
+  const valid = businessInstantValid(range.startAt) && businessInstantValid(range.endAt)
+    && Date.parse(range.startAt) < Date.parse(range.endAt) && Date.parse(range.endAt) <= Date.now();
   const query = useQuery({ queryKey: ["rental-core", "utilization", context.scopeKey, params], enabled: valid, retry: false, gcTime: 0,
     queryFn: async ({ signal }) => {
       const result = await context.api.assetUtilization(params, { signal });
@@ -31,21 +62,27 @@ export function UtilizationPanel({ context, view }: { context: RentalCatalogPage
       const matches = target.kind === "stock" ? params.kind === "stock" && target.itemGroupId === params.itemGroupId && target.locationId === params.locationId
         : target.kind === "lot" ? params.kind === "lot" && target.lotId === params.lotId
         : params.kind === "asset" && target.assetId === params.assetId && target.locationId === params.locationId;
-      if (!matches || Date.parse(result.window.startAt) !== Date.parse(range.startAt) || Date.parse(result.window.endAt) !== Date.parse(range.endAt))
+      if (!matches || signal.aborted || result.timeZone !== timeZone || context.currentScopeKey() !== context.scopeKey
+        || Date.parse(result.window.startAt) !== Date.parse(range.startAt) || Date.parse(result.window.endAt) !== Date.parse(range.endAt))
         throw new Error(t("经营范围已变化"));
       return result;
     } });
   const data = valid && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
-  const at = (time: string) => new Intl.DateTimeFormat(locale, { timeZone: data?.timeZone ?? view.timeZone, dateStyle: "medium", timeStyle: "medium" }).format(new Date(time));
+  const formatter = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
+  const at = (time: string) => formatter.format(new Date(time));
   const span = (row: { startAt: string; endAt: string }) => <>{at(row.startAt)}<br />{at(row.endAt)}</>;
   return <RecordDetailStack>
     <Segmented value={mode} onChange={value => setMode(String(value))} options={[
-      { value: "object", label: t(view.target.kind === "asset" ? "单件资产" : "经营批次") },
-      ...(view.target.kind === "asset" ? [{ value: "location", label: t("仅本地点") }] : [{ value: "stock", label: t("同地点商品库存池") }])
+      { value: "object", label: t(subject.kind === "asset" ? "单件资产" : "经营批次") },
+      ...(subject.kind === "asset" ? [{ value: "location", label: t("仅本地点") }] : [{ value: "stock", label: t("同地点商品库存池") }])
     ]} />
-    <DatePicker.RangePicker showTime allowClear={false} value={valid ? [dayjs(range.startAt), dayjs(range.endAt)] : null}
-      onChange={dates => { if (dates?.[0] && dates[1]) setRange({ startAt: dates[0].toISOString(), endAt: dates[1].toISOString() }); }} />
-    <p>{t("选择区间时区")} · {Intl.DateTimeFormat().resolvedOptions().timeZone} · {t("含起不含止")}</p>
+    <DatePicker.RangePicker showTime needConfirm showNow={false} allowClear={false} style={{ maxWidth: "100%" }}
+      value={[start.getValueProps(range.startAt).value, end.getValueProps(range.endAt).value]}
+      onChange={dates => {
+        const startAt = start.getValueFromEvent(dates?.[0]), endAt = end.getValueFromEvent(dates?.[1]);
+        if (startAt && endAt) setRange({ startAt, endAt });
+      }} />
+    <p>{t("选择区间时区")} · {timeZone} · {t("含起不含止")}{mode !== "object" && " · " + locationId}</p>
     {!valid ? <Alert type="warning" title={t("请选择已发生的时段")} /> : <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
       {data && <RecordDetailStack>
         <RecordFacts items={[
@@ -55,7 +92,7 @@ export function UtilizationPanel({ context, view }: { context: RentalCatalogPage
           { key: "utilization", label: t("在册利用率"), value: data.utilizationPercent == null ? t(data.status === "not_applicable" ? "不适用" : "待核实") : data.utilizationPercent + "%" },
           { key: "raw", label: t("原始比值"), value: data.rawPercent == null ? "—" : data.rawPercent + "%" }
         ]} />
-        {data.gaps.length > 0 && <ListSection title={t("待核缺口")}><Table dataSource={data.gaps} rowKey={row => JSON.stringify(row)} pagination={{ pageSize: 10 }} columns={[
+        {data.gaps.length > 0 && <ListSection title={t("待核缺口")}><Table dataSource={data.gaps} rowKey={row => JSON.stringify(row)} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
           { title: t("期间"), render: (_, row) => span(row) }, { title: t("原因"), render: (_, row) => t(issues[row.reason]) },
           { title: t("来源"), render: (_, row) => row.sourceId ?? "—" }
         ]} /></ListSection>}

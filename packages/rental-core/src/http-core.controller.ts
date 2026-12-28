@@ -790,6 +790,10 @@ export class RentalCoreController {
     return this.service.fixedCompositionMember(req.user.tenantId, kind, id);
   }
   @Get("fixed-compositions/:id") fixedComposition(@Req() req: AuthenticatedRequest, @Param("id") id: string) { return this.service.fixedComposition(req.user.tenantId, id); }
+  @Get("fixed-compositions/:id/accounting")
+  fixedCompositionAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingQuery) {
+    return this.service.fixedCompositionAccounting(req.user.tenantId, id, query);
+  }
   @Post("fixed-compositions/:id/commands/:action") commandFixedComposition(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("action") action: CompositionAction, @Body() body: unknown) {
     return new RentalFixedCompositionApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, id, action, body);
   }

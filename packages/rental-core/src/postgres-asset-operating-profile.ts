@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
 import { readAssetRegistrationSource } from "./postgres-asset-receiving-sources";
 import { ACQUISITION_COST_VIEW } from "./acquisition-cost-basis";
@@ -223,15 +224,16 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
     const { operationId, expectedRevision, reason, confirmed: _confirmed, ...fields } = input;
     const after: RentalAssetOperatingProfile = { ...fields, tenantId, workspaceId, assetId, revision: expectedRevision + 1,
       recordedAt, recordedBy: scope.actor };
+    const recordedTime = postgresUtc(new Date(recordedAt));
     await scope.current();
     if (before) {
-      const count = await tx.$executeRaw(sql`UPDATE rental_asset_operating_profiles SET revision=${after.revision},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${new Date(recordedAt)}
+      const count = await tx.$executeRaw(sql`UPDATE rental_asset_operating_profiles SET revision=${after.revision},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${recordedTime}
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND revision=${before.revision}`);
       if (count !== 1) throw new ConflictException("经营档案已被其他操作修订");
     } else await tx.$executeRaw(sql`INSERT INTO rental_asset_operating_profiles ("tenantId","workspaceId","assetId",revision,body,"updatedAt")
-      VALUES (${tenantId}, ${workspaceId}, ${assetId}, 1, CAST(${JSON.stringify(after)} AS JSONB), ${new Date(recordedAt)})`);
+      VALUES (${tenantId}, ${workspaceId}, ${assetId}, 1, CAST(${JSON.stringify(after)} AS JSONB), ${recordedTime})`);
     await tx.$executeRaw(sql`INSERT INTO rental_asset_operating_profile_events ("tenantId","workspaceId","assetId",revision,body,"createdAt")
-      VALUES (${tenantId}, ${workspaceId}, ${assetId}, ${after.revision}, CAST(${JSON.stringify({ operationId, reason, before, after })} AS JSONB), ${new Date(recordedAt)})`);
+      VALUES (${tenantId}, ${workspaceId}, ${assetId}, ${after.revision}, CAST(${JSON.stringify({ operationId, reason, before, after })} AS JSONB), ${recordedTime})`);
     await scope.current(); return after;
   }
 }

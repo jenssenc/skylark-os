@@ -1691,6 +1691,14 @@ Page({
     });
   },
 
+  onWaitlist() {
+    const cart = getCart();
+    if (!cart || cart.submission || this.data.submitting || this.aiMode || this.data.enterprisePending || this.data.enterpriseBusy) return;
+    if (currentSession()?.customer.customerType !== "personal" || cart.bookingIdentity?.bookingIdentity === "enterprise_employee")
+      return toast("仅本人可办理个人候补");
+    navigate(buildUrl(ROUTES.waitlist, { cart: cart.revision, service: cart.serviceCode }));
+  },
+
   onRequote() {
     if (!this.aiVisible || this.aiDisposed) return;
     if (this.enterpriseOperation || this.data.enterprisePending) { toast("原企业操作待核对，不能重新报价"); return; }

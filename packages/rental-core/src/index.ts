@@ -11,6 +11,7 @@ export * from "./asset-rental-lineage";
 export * from "./asset-utilization";
 export * from "./operating-lots";
 export * from "./fixed-compositions";
+export * from "./composition-accounting";
 export * from "./asset-receiving-sources";
 export * from "./asset-acquisitions";
 export * from "./acquisition-cost-basis";

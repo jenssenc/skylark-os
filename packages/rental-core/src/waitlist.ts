@@ -1,6 +1,6 @@
 /** 缺货成交。查货不登记、不锁货。候选只定位完整方案，必须经本人重新报价、确认并走原建单。 */
 import type { ClientCreateQuoteRequest } from "./client-contracts";
-import type { RentalCurrency, RentalFulfillmentMode, RentalPricingUnit } from "./contracts";
+import type { RentalCurrency, RentalFulfillmentMode, RentalPricingUnit, RentalWaitlistPolicy } from "./contracts";
 
 export const WAITLIST_VIEW = "rental-core:waitlist:view";
 export const WAITLIST_MANAGE = "rental-core:waitlist:manage";
@@ -92,8 +92,15 @@ export interface WaitlistReceipt {
   state: "committed"; operationId: string; action: WaitlistAction; intentId?: string; revision?: number;
   status?: WaitlistStatus; delegationId?: string; quote?: WaitlistQuote; orderId?: string; duplicate?: boolean;
   batchId?: string; opportunities?: number;
+  /** 批次提交只确认逐项入队；查同一原号时按当前授权回读各原任务的运输事实。 */
+  notices?: Array<WaitlistOpportunity & { intentId: string }>;
 }
-export type WaitlistOriginal = WaitlistReceipt | { state: "unknown"; operationId: string; retryable: false };
+/** 仅本人交易已在原账封存的明确拒绝允许回到清单另行选择。未找到收据始终为 unknown。 */
+export interface WaitlistRejection {
+  state: "rejected"; operationId: string; action: "quote" | "order"; retryable: false;
+  reason: "selection_changed" | "order_not_accepted";
+}
+export type WaitlistOriginal = WaitlistReceipt | WaitlistRejection | { state: "unknown"; operationId: string; retryable: false };
 export interface WaitlistPeriod { from: string; before: string; asOf: string; locationId?: string; itemGroupId?: string }
 /** 仅在候补、原订单和资产经营权限的交集内返回。金额按原单身份去重，缺件不承载整单金额。 */
 export interface WaitlistInsight {
@@ -115,7 +122,7 @@ export interface WaitlistStatistics {
   instantSearches: number; instantQuotes: number; instantOrders: number;
   shortages: Array<{ itemGroupId: string; intents: number; missingQuantity: number | null }>;
 }
-export interface WaitlistBatch {
-  locationId: string; limit: number; displayMinutes: number; intervalMinutes: number; batchKey: string;
+export interface WaitlistBatch extends RentalWaitlistPolicy {
+  locationId: string; batchKey: string;
   entries: Array<{ intentId: string; revision: number; eligible: boolean; reason?: string }>;
 }

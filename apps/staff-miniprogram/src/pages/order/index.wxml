@@ -18,6 +18,11 @@
     <view class="section order-heading">
       <view class="row row--between"><view class="title">#{{orderNo}}</view><status-tag label="{{status}}" tone="{{tone}}" small="{{true}}"></status-tag></view>
       <view class="order-heading__meta">下单时间：{{createdAt}}<text class="link small" bindtap="onCopy">复制订单号</text></view>
+      <view wx:if="{{sourceAvailable}}" class="mt-16">
+        <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
+        <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>
+        <button wx:if="{{sourceIntent}}" class="btn mt-8" bindtap="onOpenIntent">查看原候补</button>
+      </view>
     </view>
     <view wx:if="{{aiEntryActionsAvailable}}" class="section section--tight"><ai-entry-actions id="ai-entry-actions" order-id="{{id}}" context-key="{{aiEntryActionsContext}}" available="{{aiEntryActionsAvailable}}"></ai-entry-actions></view>
     <view wx:if="{{canReadInspectionTasks || aiInspectionTaskVisible}}" class="section section--tight"><view class="card order-info-card">

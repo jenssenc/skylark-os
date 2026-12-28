@@ -7,7 +7,7 @@ import type { ClientCreateQuoteRequest } from "./client-contracts";
 import type { RentalHttpApplications } from "./http-applications";
 import type { RentalQuoteSnapshotV1 } from "./contracts";
 import { demandSchema, parseWait, waitLocations } from "./waitlist-validation";
-import { compatibleWaitlistPlan } from "./waitlist-matching-compatibility";
+import { compatibleWaitlistPlan, fitsWaitlistLine } from "./waitlist-matching-compatibility";
 import { bufferedRentalPeriod } from "./occupancy";
 import type { WaitlistCandidate, WaitlistDemand, WaitlistLine, WaitlistMatch, WaitlistShortage } from "./waitlist";
 
@@ -59,8 +59,7 @@ function times(demand: WaitlistDemand, observed: number) {
 }
 
 type Selection = { original: WaitlistLine; itemGroupId: string; quantity: number };
-function* selections(line: WaitlistLine, models = [...new Set([line.itemGroupId, ...(line.alternativeItemGroupIds ?? [])])],
-  quantity = line.quantity): Generator<Selection[]> {
+function* selections(line: WaitlistLine, models: string[], quantity = line.quantity): Generator<Selection[]> {
   // 先整行选型。余量只分给还未使用的型号，递归深度取决于备选型号数，与件数无关。
   for (const itemGroupId of models) yield [{ original: line, itemGroupId, quantity }];
   // 一份用量或分组价格不能拆成两个独立收费依据。
@@ -100,10 +99,10 @@ function quoteLines(selected: Selection[]) {
 }
 
 /** 先给各行一次替换机会，再尝试多行同时换型。只向右扩展，避免同一组选择因替换顺序不同重复入队。 */
-function* combinations(lines: WaitlistLine[]): Generator<Selection[]> {
-  const choices = lines.map(line => {
+function* combinations(lines: WaitlistLine[], models: string[][]): Generator<Selection[]> {
+  const choices = lines.map((line, index) => {
     const options: Selection[][] = [];
-    for (const option of selections(line)) {
+    for (const option of selections(line, models[index])) {
       options.push(option);
       if (options.length > maxPlans) break;
     }
@@ -126,29 +125,35 @@ function placeKey(place: Place) {
   return JSON.stringify([place.fulfillmentMode, place.fulfillmentLocationId, place.returnLocationId ?? place.fulfillmentLocationId]);
 }
 
-function searchWindows(demand: WaitlistDemand, starts: number[]) {
-  const windows = starts.map(start => ({ place: demand as Place, start, moved: false }));
+function searchWindows(demand: WaitlistDemand, starts: number[], accepts?: (place: Place) => boolean) {
+  const original = !accepts || accepts(demand);
+  const windows = original ? starts.map(start => ({ place: demand as Place, start, moved: false })) : [];
   const seen = new Set([placeKey(demand)]);
   const alternatives = (demand.alternativeLocations ?? []).filter(place => {
     const key = placeKey(place);
     if (seen.has(key)) return false;
     seen.add(key);
-    return true;
+    return !accepts || accepts(place);
   });
   // 同店改期优先，跨店按同一时点轮询，避免一家店的全部日期挤掉后续地点。
+  const firstRound = windows.length + alternatives.length;
   for (const start of starts) for (const place of alternatives) windows.push({ place, start, moved: true });
-  return { windows, firstRound: starts.length + alternatives.length };
+  return { windows, firstRound };
 }
 
 /** 固定顺序先原样、改期、其它地点，再看替代。连续窗口只抽查有限时点，必须保留未查全标志。 */
-export function waitlistPlans(demand: WaitlistDemand, observed: number) {
+export function waitlistPlans(demand: WaitlistDemand, observed: number, fits?: (line: WaitlistLine, id: string) => boolean,
+  accepts?: (place: Place) => boolean) {
   const period = times(demand, observed);
-  const { windows, firstRound } = searchWindows(demand, period.options);
+  const { windows, firstRound } = searchWindows(demand, period.options, accepts);
   const plans: WaitlistPlan[] = [];
-  if (!period.options.length) return { plans, incomplete: false };
+  if (!windows.length) return { plans, incomplete: false };
+  const models = demand.lines.map(line => [...new Set([line.itemGroupId, ...line.alternativeItemGroupIds ?? []])]
+    .filter(id => !fits || fits(line, id)));
+  if (models.some(options => !options.length)) return { plans, incomplete: false };
   let incomplete = period.flexible;
   const variants = [];
-  for (const selected of combinations(demand.lines)) {
+  for (const selected of combinations(demand.lines, models)) {
     const priced = quoteLines(selected);
     if (!priced) {
       incomplete = true;
@@ -264,37 +269,51 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     };
     const permitted = getRequestLocationIds();
     if (permitted && waitLocations(demand).some(id => !permitted.includes(id))) throw new ForbiddenException("候补地点不在当前授权范围");
-    const { plans, incomplete } = waitlistPlans(demand, observed);
-    if (!plans.length && incomplete)
-      return { observedAt, status: "incomplete", complete: false, candidates: [], shortages: [], reasons: ["原报价无法合并部分计价行，尚未查全"] };
-    if (!plans.length || input.expiresAt && !(Date.parse(input.expiresAt) > observed))
+    if (Date.parse(demand.latestStartAt ?? demand.startAt) <= observed || input.expiresAt && !(Date.parse(input.expiresAt) > observed))
       return { observedAt, status: "unsupported", complete: true, candidates: [], shortages: [], reasons: ["已超过可办理时段"] };
     const context = await core.readBusinessContext(tenantId).catch(error => {
       if (!unavailable(error)) throw error;
       return undefined;
     });
     assertCurrent();
-    if (!context?.categoryVersionId || context.categoryAdoptionRevision === undefined)
+    if (!context?.categoryVersionId || context.categoryAdoptionRevision === undefined || context.profile.tenantId !== tenantId
+      || context.settings.tenantId !== tenantId)
       return { observedAt, status: "unavailable", complete: false, candidates: [], shortages: [], reasons: ["当前品类依据暂不可核实"] };
     const groups = new Map(context.groups.map(group => [group.id, group]));
-    const places = new Set(context.locations.filter(row => row.status === "enabled").map(row => row.id));
+    const places = new Map(context.locations.filter(row => row.tenantId === tenantId && row.status === "enabled").map(row => [row.id, row]));
+    const operators = new Map(context.operators.filter(row => row.tenantId === tenantId && row.status === "enabled").map(row => [row.id, row]));
     const candidates: WaitlistCandidate[] = [], shortages: WaitlistShortage[] = [];
     const reasons = new Set<string>();
-    let complete = !incomplete, failed = false, restricted = false, unsupported = false;
+    const { plans, incomplete } = waitlistPlans(demand, observed, (line, id) => {
+      if (fitsWaitlistLine(context, groups, line, id)) return true;
+      reasons.add("部分型号不满足原目录、计价分组、套装或必要规格条件");
+      return false;
+    }, ({ fulfillmentLocationId, returnLocationId, fulfillmentMode }) => {
+      // 目录已能排除的取还组合不占试算名额。留下的组合仍由原履约准入和报价事务裁定。
+      const pickup = places.get(fulfillmentLocationId), dropoff = places.get(returnLocationId ?? fulfillmentLocationId);
+      const operator = pickup?.operatorId && operators.get(pickup.operatorId);
+      const delivery = fulfillmentMode === "delivery" || fulfillmentMode === "onsite_delivery";
+      if (delivery && (context.category.businessModel.deliveryDestination === "customer_address") !== Boolean(demand.deliveryAddressId)) {
+        reasons.add("配送地址与当前品类的履约要求不符");
+        return false;
+      }
+      if (context.settings.fulfillment.enabledModes.includes(fulfillmentMode) && operator
+        && (fulfillmentMode !== "partner_pickup_return" || operator.type === "partner")
+        && pickup.capabilities.includes(delivery ? "delivery" : "pickup") && dropoff?.capabilities.includes("return")
+        && dropoff.operatorId && operators.has(dropoff.operatorId)) return true;
+      reasons.add("部分取还地点或履约方式当前不可用");
+      return false;
+    });
+    if (!plans.length && incomplete) reasons.add("原报价无法合并部分计价行，尚未查全");
+    let complete = !incomplete, failed = false, restricted = false, shortage = false;
     const limit = observed + 8000;
     for (const plan of plans) {
       assertCurrent();
       if (Date.now() >= limit || candidates.length >= 8) { complete = false; break; }
-      const { fulfillmentLocationId, returnLocationId, fulfillmentMode } = plan.request;
-      if (!places.has(fulfillmentLocationId) || !places.has(returnLocationId ?? fulfillmentLocationId)
-        || !context.settings.fulfillment.enabledModes.includes(fulfillmentMode)) {
-        unsupported = true;
-        reasons.add("部分取还地点或履约方式当前不可用");
-        continue;
-      }
+      const { fulfillmentLocationId } = plan.request;
       try {
         const request = await core.resolvePricingGroupQuotePreview(tenantId, { ...plan.request, customerType: "personal",
-          customerId, bookingIdentity: { bookingIdentity: "personal" } }, "waitlist");
+          customerId, bookingIdentity: { bookingIdentity: "personal" } }, context);
         const { quote, verify } = await business.previewWaitlistQuote(tenantId, context, request);
         if (quote.tenantId !== tenantId || quote.categoryVersionId !== context.categoryVersionId
           || requestFingerprint(quote.request) !== requestFingerprint(request) || !quote.priceVersionId || !quote.ruleVersion
@@ -312,7 +331,6 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           throw new ServiceUnavailableException("试算与原清单或当前空间依据不一致");
         const evidence = compatibleWaitlistPlan(context, groups, plan, quote);
         if (!evidence) {
-          unsupported = true;
           reasons.add("部分方案的规格、附件适配或品类能力依据不足");
           continue;
         }
@@ -334,7 +352,8 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         }
         if (!inventory.available) {
           if (pendingReturn) reasons.add("部分方案仍需等待实物归还，暂不能确认有货");
-          if (!deficits.length) { unsupported = true; reasons.add("无法证明所选套装完整可用"); }
+          if (!deficits.length) reasons.add("无法证明所选套装完整可用");
+          else if (!quote.serviceSnapshots.length || services?.available) shortage = true;
           // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
           if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));
           continue;
@@ -345,7 +364,6 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         }
       } catch (error) {
         if (error instanceof BadRequestException || error instanceof NotFoundException) {
-          unsupported = true;
           reasons.add("部分型号、地点、服务或租期不满足原报价条件");
         } else if (error instanceof ConflictException) {
           restricted = true;
@@ -362,7 +380,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     if (valid.length < candidates.length) { complete = false; reasons.add("部分方案已过期，请重新查货"); }
     if (!complete) reasons.add("仅核对了部分方案，尚未查全");
     const status = valid.length ? "available" : failed ? "unavailable" : !complete ? "incomplete"
-      : restricted ? "restricted" : unsupported ? "unsupported" : "shortage";
+      : shortage ? "shortage" : restricted ? "restricted" : "unsupported";
     return { observedAt, status, complete, candidates: valid, shortages, reasons: [...reasons] };
   };
 }

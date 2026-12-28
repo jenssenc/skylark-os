@@ -3,24 +3,50 @@ import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { QueryState } from "@rental-os/platform-admin/core";
-import { ActionButton, Alert, Button, ConfirmAction, DatePicker, ListFilterBar, ListFilterItem, RecordDetailStack,
+import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
   RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
 import dayjs from "dayjs";
 import type { WaitlistClient } from "./WaitlistOrderSource";
 import { samePeriod, WaitlistInsightPanel } from "./WaitlistInsightPanel";
-import type { WaitlistBatch, WaitlistPeriod, WaitlistReceipt } from "@rental-os/rental-core";
+import type { WaitlistBatch, WaitlistOpportunity, WaitlistPeriod, WaitlistReceipt } from "@rental-os/rental-core";
 import { useWaitlistOperation } from "./useWaitlistOperation";
+import { waitlistReason } from "./waitlist-messages";
 
 type Options = Array<{ value: string; label: string }>;
 type Props = { scope: string; client: WaitlistClient; places: Options };
 
-export function WaitlistBatchPanel({ client, scope, places }: Props) {
-  const { t } = useLocale(), cache = useQueryClient();
+const stages = { pending: "待处理", queued: "已排队", accepted: "渠道已受理", delivered: "已送达", failed: "发送失败",
+  unknown: "结果待核", skipped: "已跳过" };
+
+export function WaitlistNotices({ rows, at, open }: {
+  rows: Array<WaitlistOpportunity & { intentId?: string }>; at(value: string): string; open?(id: string): void;
+}) {
+  const { t } = useLocale();
+  const time = (value?: string) => value ? at(value) : "—";
+  return <Table rowKey="opportunityId" dataSource={rows} pagination={false} scroll={{ x: "max-content" }} columns={[
+    { title: t("机会编号"), render: (_, row) => <>{open && row.intentId &&
+      <Button type="link" onClick={() => open(row.intentId!)}>{row.intentId}</Button>}{row.opportunityId}</> },
+    { title: t("修订"), dataIndex: "revision" },
+    { title: t("状态"), render: (_, entry) => t(stages[entry.status]) },
+    { title: t("观察时间"), render: (_, entry) => at(entry.observedAt) }, { title: t("有效期至"), render: (_, entry) => at(entry.expiresAt) },
+    { title: t("受理时间"), render: (_, entry) => time(entry.acceptedAt) },
+    { title: t("送达时间"), render: (_, entry) => time(entry.deliveredAt) },
+    { title: t("打开时间"), render: (_, entry) => time(entry.openedAt) },
+    { title: t("原因"), render: (_, entry) => entry.reason ? t(waitlistReason(entry.reason)) : "—" }
+  ]} />;
+}
+
+export function WaitlistBatchPanel({ client, scope, places, open }: Props & { open(id: string): void }) {
+  const { t, locale } = useLocale(), cache = useQueryClient();
+  const [lookup, setLookup] = useState("");
+  const [reading, setReading] = useState(false);
+  const clock = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "medium" });
   const [location, setLocation] = useState<string>();
   const [error, setError] = useState("");
   const [receipt, setReceipt] = useState<WaitlistReceipt>();
   const state = useWaitlistOperation(scope, client, "notify");
-  const { busy, blocked, check } = state;
+  const { blocked, check } = state;
+  const busy = state.busy || reading;
   const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "preview", location], enabled: false,
     retry: false, gcTime: 0, meta: { liveRefresh: false }, queryFn: async () => {
       check();
@@ -30,8 +56,28 @@ export function WaitlistBatchPanel({ client, scope, places }: Props) {
       if (preview.locationId !== location) throw new Error(t("候补范围已变化"));
       return preview;
     } });
-  const batch = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" && !receipt && !error && !state.pending ? query.data : undefined;
+  const batch = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" && !receipt && !error && !state.pending && !reading ? query.data : undefined;
   const snapshot = useRef(batch); snapshot.current = batch;
+  const lookupBatch = async () => {
+    const key = lookup.trim();
+    if (busy || !/^[A-Za-z0-9_-]{1,128}$/u.test(key)) throw new Error(t("请核对通知原操作号"));
+    check();
+    const expected = receipt?.operationId === key ? receipt.batchId : undefined;
+    setReading(true); setReceipt(undefined); setError("");
+    try {
+      const original = await client.original(key);
+      check();
+      if (original.state !== "committed" || original.operationId !== key || original.action !== "notify" || !original.batchId
+        || (expected && original.batchId !== expected) || !original.notices?.length || original.notices.length !== original.opportunities
+        || new Set(original.notices.map(entry => entry.opportunityId)).size !== original.opportunities)
+        throw new Error(t("请核对通知原操作号"));
+      setReceipt(original);
+    } catch (failure) {
+      check();
+      setError(t("未能核对原批次，请按原操作号重查"));
+      throw failure;
+    } finally { setReading(false); }
+  };
   const perform = async (preview?: WaitlistBatch) => {
     setError("");
     try {
@@ -43,6 +89,7 @@ export function WaitlistBatchPanel({ client, scope, places }: Props) {
       } : undefined);
       check(false);
       setReceipt(result);
+      setLookup(result.operationId);
       void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
     } catch (failure) {
       check(false);
@@ -55,7 +102,17 @@ export function WaitlistBatchPanel({ client, scope, places }: Props) {
     {state.pending && <Alert type="warning" title={t("通知结果待核，请查询原操作")} description={state.pending.operationId}
       action={<ActionButton label={t("核对原操作")} disabled={blocked} pending={busy} onAction={() => perform()} />} />}
     {error && <Alert type="error" title={error} />}
-    {receipt && <Alert type="info" title={t("通知批次已登记，送达结果请查通知履历")} description={receipt.batchId + " · " + (receipt.opportunities ?? "—")} />}
+    <ListFilterBar>
+      <ListFilterItem label={t("通知原操作号")} width="search"><Input value={lookup} disabled={busy || !!state.pending}
+        maxLength={128} onChange={event => { setLookup(event.target.value); setReceipt(undefined); setError(""); }} /></ListFilterItem>
+      <ListFilterItem kind="action"><ActionButton variant="secondary" label={t("核对批次回执")} pending={reading}
+        disabled={!lookup.trim() || state.busy || !!state.pending} onAction={lookupBatch} /></ListFilterItem>
+    </ListFilterBar>
+    {receipt && <>
+      <Alert type="info" title={t("通知批次已登记，送达结果请查通知履历")} description={receipt.batchId + " · " + (receipt.opportunities ?? "—")} />
+      {receipt.notices && <><p>{t("通知履历")} · {clock.resolvedOptions().timeZone}</p>
+        <WaitlistNotices rows={receipt.notices} at={value => clock.format(new Date(value))} open={id => { check(); open(id); }} /></>}
+    </>}
     <ListFilterBar>
       <ListFilterItem><Select aria-label={t("地点")} placeholder={t("请选择地点")} options={places} value={location} disabled={busy}
         onChange={value => { setLocation(value); setReceipt(undefined); setError(""); }} /></ListFilterItem>
@@ -67,12 +124,15 @@ export function WaitlistBatchPanel({ client, scope, places }: Props) {
       <RecordFacts items={[
         { key: "limit", label: t("批次上限"), value: batch.limit },
         { key: "display", label: t("展示分钟数"), value: batch.displayMinutes },
-        { key: "interval", label: t("扫描间隔分钟数"), value: batch.intervalMinutes }
+        { key: "interval", label: t("扫描间隔分钟数"), value: batch.intervalMinutes },
+        { key: "hours", label: t("同一需求提醒间隔（小时）"), value: batch.intervalHours },
+        { key: "days", label: t("新需求保留天数"), value: batch.retentionDays ?? t("按原截止规则") }
       ]} />
       <Table dataSource={batch.entries} rowKey="intentId" scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
-        { title: t("候补编号"), dataIndex: "intentId" }, { title: t("修订"), dataIndex: "revision" },
+        { title: t("候补编号"), render: (_, row) => <Button type="link" onClick={() => { check(); open(row.intentId); }}>{row.intentId}</Button> },
+        { title: t("修订"), dataIndex: "revision" },
         { title: t("通知资格"), render: (_, row) => t(row.eligible ? "可通知" : "已跳过") },
-        { title: t("原因"), render: (_, row) => row.reason ? t(row.reason) : "—" }
+        { title: t("原因"), render: (_, row) => row.reason ? t(waitlistReason(row.reason)) : "—" }
       ]} />
       <ConfirmAction label={t("确认本批通知")} prompt={t("仅提醒本批仍符合条件的客户，继续吗？")}
         disabled={busy || blocked || !!state.pending || !batch.entries.some(row => row.eligible)} onConfirm={() => perform(batch)} />

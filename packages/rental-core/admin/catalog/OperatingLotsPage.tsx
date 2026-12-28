@@ -12,6 +12,7 @@ import { useOrderEditor } from "../orders/useOrderEditor";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { createLotRecovery } from "./operating-lot-operation";
 import { assetExitLocation, assetPeriodLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { UtilizationSection } from "./UtilizationPanel";
 import type { RentalCatalogPageContext } from "./page-context";
 type Values = Partial<RegisterLot & RestructureLot>;
 type Editor = { id: string; action: LotAction; revision: number; sequence: number; parents: OperatingLotView[]; timeZone: string };
@@ -121,6 +122,8 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
         if (snapshot.current === record && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.exits.permissions))
           host.navigate(resolveCorePageLocation(host.pages, assetExitLocation()) + "?" + new URLSearchParams({ kind: "lot", targetId: record.id }));
       }}>{t("资产退出")}</Button>}
+      {!detail.isFetching && <UtilizationSection context={context} effectiveTo={record.effectiveTo} subject={{ kind: "lot", id: record.id,
+        itemGroupId: record.itemGroupId, locationId: record.locationId, timeZone: data.timeZone }} />}
       <ListSection title={t("原来源份额")}><Table rowKey="rootId" dataSource={record.portions} pagination={false} scroll={{x:600}} columns={[
         {title:t("原根批次"),dataIndex:"rootId"},{title:t("份额数量"),dataIndex:"quantity"},{title:t("根登记数量"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.quantity},
         {title:t("原接收流水"),render:(_v,row)=>data.roots.find(root=>root.id===row.rootId)?.source.receiptId},

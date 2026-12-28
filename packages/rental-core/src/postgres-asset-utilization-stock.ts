@@ -4,7 +4,7 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { CompositionMemberSource } from "./fixed-compositions";
 import type { RentalRuleConfig } from "./contracts";
-import { readReservationTimeline, readStockTimeline, type StockHandover, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
+import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
 import { readUtilizationPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { postgresUtc } from "./postgres-utc";
 
@@ -19,7 +19,8 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId }: UtilizationSour
   pool: UtilizationPool, history: UtilizationHistory, lotId?: string) {
   const start = postgresUtc(new Date(history.start)), end = postgresUtc(new Date(history.end));
   const through = postgresUtc(new Date(history.asOf));
-  return bounded(await tx.$queryRaw<StockHandover[]>(sql`
+  type Handover = { id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
+  return bounded(await tx.$queryRaw<Handover[]>(sql`
     SELECT d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
       (l.id IS NOT NULL AND l."quantityDelta"=-d.quantity AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId"
         AND l."operationType" IN ('retire','scrap') AND l."entryKind"='single' AND d."handedOverAt"<=d."recordedAt"
@@ -63,6 +64,45 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
   history.gap("lot_untraced", activated, quantity ? end : from, lot.id);
 }
 
+/** 流水默认时间可能早于同事务中的验收。沿 returnStockTransfers / quarantinedReturnQuantities 的原预占键区分同批共享件。 */
+async function returnTimings(tx: Tx, { tenantId, workspaceId }: UtilizationSourceScope, ids: string[]) {
+  if (!ids.length) return [];
+  const rows = await tx.$queryRaw<StockTimeAdjustment[]>(sql`
+    SELECT l.id,l."createdAt" AS "postedAt",l."quantityDelta",l."maintenanceDelta",
+      CASE WHEN l."operationType"='maintenance_release' THEN d.restored ELSE d.received END AS at,
+      (d.received=d.latest AND CASE l."operationType"
+        WHEN 'return_transfer' THEN peer.id IS NOT NULL AND peer."locationId"<>l."locationId"
+          AND peer."quantityDelta"=-l."quantityDelta"::bigint AND l."maintenanceDelta"=0 AND peer."maintenanceDelta"=0
+          AND d.quantity=abs(l."quantityDelta"::bigint) AND d.quantity>0 AND (l."entryKind"='out')=(l."quantityDelta"<0)
+        WHEN 'maintenance_quarantine' THEN l."entryKind"='single' AND l."quantityDelta"=0 AND l."maintenanceDelta" BETWEEN 1 AND d.quantity
+        WHEN 'maintenance_release' THEN l."entryKind"='single' AND l."quantityDelta"=0 AND -l."maintenanceDelta"::bigint BETWEEN 1 AND d.quantity
+          AND l."idempotencyKey"='disposition:' || l."sourceDispositionId" || ':maintenance-release'
+          AND d.restored>=d.received ELSE false END) AS verified
+    FROM rental_stock_ledger_entries l LEFT JOIN rental_stock_ledger_entries peer ON l."operationType"='return_transfer'
+      AND peer."workspaceId"=l."workspaceId" AND peer."tenantId"=l."tenantId" AND peer."idempotencyKey"=l."idempotencyKey"
+      AND peer."entryKind"=CASE l."entryKind" WHEN 'out' THEN 'in' WHEN 'in' THEN 'out' END
+      AND peer."operationType"=l."operationType" AND peer."operationId"=l."operationId" AND peer."itemGroupId"=l."itemGroupId"
+      AND peer."sourceOrderId"=l."sourceOrderId" AND peer."batchNo"=l."batchNo"
+      AND peer."sourceInspectionId" IS NOT DISTINCT FROM l."sourceInspectionId"
+    LEFT JOIN rental_reservations r ON l."operationType" IN ('return_transfer','maintenance_quarantine')
+      AND r."tenantId"=l."tenantId" AND r."workspaceId"=l."workspaceId" AND r."orderId"=l."sourceOrderId"
+      AND r."itemGroupId"=l."itemGroupId" AND (l."operationType"<>'return_transfer'
+        OR r."locationId"=CASE WHEN l."entryKind"='out' THEN l."locationId" ELSE peer."locationId" END)
+      AND l."idempotencyKey"=(CASE l."operationType" WHEN 'return_transfer' THEN 'return-transfer:' ELSE 'return-quarantine:' END
+        || encode(sha256(convert_to(r."orderId" || ':' || l."batchNo" || ':' || r.id,'UTF8')), 'hex'))
+    CROSS JOIN LATERAL (
+      SELECT min("receivedAt") AS received,max("receivedAt") AS latest,max("restoredAt") AS restored,sum(quantity) AS quantity
+      FROM rental_stock_dispositions WHERE "tenantId"=l."tenantId" AND "workspaceId"=l."workspaceId"
+        AND "orderId"=l."sourceOrderId" AND "itemGroupId"=l."itemGroupId" AND "returnBatchKey"=l."batchNo" AND "assetId" IS NULL
+        AND "locationId"=CASE WHEN l."entryKind"='out' THEN peer."locationId" ELSE l."locationId" END
+        AND "inspectionId" IS NOT DISTINCT FROM l."sourceInspectionId"
+        AND CASE WHEN l."operationType"='maintenance_release' THEN id=l."sourceDispositionId" AND status='restored'
+          ELSE starts_with("dedupeKey",l."batchNo" || ':' || r.id || ':') END
+    ) d WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.id IN (${join(ids)})`);
+  if (rows.length !== ids.length) throw new ConflictException("归还与库存流水来源无法逐项对应");
+  return rows;
+}
+
 /** 一次部分取消可释放套装中的多种组件。按原预占键取前后像，不能用父行的套数抵组件件数。 */
 async function stockCancellations(tx: Tx, { tenantId, workspaceId }: UtilizationSourceScope, ids: string[]) {
   type Cancellation = { id: string; reservationId: string; at: Date | null; quantity: unknown; verified: boolean };
@@ -97,9 +137,9 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     throw new NotFoundException("当前范围内没有此数量库存型号或地点");
   // 同一条查询按地点流水索引取期初、窗内和期末后首批。保留边界毫秒的所有行，以便核对连续的前后像。
   const start = postgresUtc(new Date(history.start)), end = postgresUtc(new Date(history.end)), asOf = postgresUtc(new Date(history.asOf));
-  const entries = bounded(await tx.$queryRaw<StockTimeEntry[]>(sql`
+  const entries = bounded(await tx.$queryRaw<Array<StockTimeEntry & { operationType: string }>>(sql`
     WITH ledger AS NOT MATERIALIZED (
-      SELECT id,"createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta"
+      SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta"
       FROM rental_stock_ledger_entries
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "itemGroupId"=${itemGroupId}
         AND "locationId"=${locationId} AND "createdAt"<=${asOf}
@@ -112,7 +152,10 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   const balance = last && last.createdAt.getTime() < history.end ? await tx.rentalStockBalance.findFirst({ where,
     select: { onHandQuantity: true, maintenanceQuantity: true, updatedAt: true } }) : null;
   const exits = await stockHandovers(tx, scope, pool, history);
-  readStockTimeline(history, locationId, entries, balance, exits);
+  const timings = await returnTimings(tx, scope, entries.filter(row =>
+    ["return_transfer", "maintenance_quarantine", "maintenance_release"].includes(row.operationType)).map(row => row.id));
+  for (const exit of exits) timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
+  readStockTimeline(history, locationId, entries, balance, timings);
   const { byReservation } = await readUtilizationPossession(tx, scope, pool, history, []);
   const reservations = await tx.rentalReservation.findMany({ where: { ...where, createdAt: { lt: new Date(history.end) },
     endAt: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } }, select: {
@@ -120,14 +163,16 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     orderLine: { select: { cancelledQuantity: true, orderId: true } }, orderId: true,
     order: { select: { cancelledAt: true, actualRentalStartAt: true, ruleSnapshot: true } } },
     orderBy: { id: "asc" }, take: maxRows + 1 });
-  const cancellations = await stockCancellations(tx, scope,
-    bounded(reservations).filter(row => row.orderLine.cancelledQuantity > 0).map(row => row.id));
+  // 换入预占从实物交接时创建。稳定订单行上的早期取消量已经从换入件数扣除，只追到原预占。
+  const cancellations = await stockCancellations(tx, scope, bounded(reservations)
+    .filter(row => row.orderLine.cancelledQuantity > 0 && !byReservation.get(row.id)?.exchange).map(row => row.id));
   for (const row of reservations) {
-    const pickup = byReservation.get(row.id), start = row.startAt.getTime(), created = row.createdAt.getTime();
-    const end = Math.min(row.endAt.getTime(), row.order.cancelledAt?.getTime() ?? Infinity,
-      row.status === "EXPIRED" || row.status === "SOFT" ? row.expiresAt?.getTime() ?? Infinity : Infinity);
+    const pickup = byReservation.get(row.id), created = row.createdAt.getTime();
+    const start = pickup?.reservedStart ?? row.startAt.getTime();
+    // 超时任务最终写入 CANCELLED。原软预占在 expiresAt 已失效，扫描延迟不能延长占用。
+    const end = Math.min(row.endAt.getTime(), row.order.cancelledAt?.getTime() ?? Infinity, row.expiresAt?.getTime() ?? Infinity);
     const until = Math.min(end, pickup?.start ?? history.end, history.end);
-    const change = cancellations.get(row.id), cancelled = change?.quantity ?? 0;
+    const change = cancellations.get(row.id), cancelled = change ? change.quantity : 0;
     if (row.orderLine.orderId !== row.orderId || row.quantity <= 0 || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity
       || typeof cancelled !== "number" || !Number.isSafeInteger(cancelled) || cancelled < 0 || cancelled > row.releasedQuantity
       || change && (!change.verified || !change.at || change.at.getTime() > Math.min(history.asOf, pickup?.start ?? Infinity))
@@ -135,7 +180,7 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       history.gap("source_conflict", created, history.end, row.id);
       continue;
     }
-    if (row.orderLine.cancelledQuantity && !change || row.status === "EXPIRED" && !row.expiresAt
+    if (row.orderLine.cancelledQuantity && !pickup?.exchange && !change || (row.status === "EXPIRED" || row.status === "SOFT") && !row.expiresAt
       || row.status === "CANCELLED" && !row.order.cancelledAt) {
       history.gap("reservation_missing", created, end, row.id);
       continue;
@@ -145,6 +190,12 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       created, Math.min(until, change.at.getTime()), rule);
     const kept = row.quantity - cancelled;
     if (!kept) continue;
+    // 释放数同时包含起租前取消和各次真实归还。两种来源分别核对，不能用已释放量反推一次整单交接。
+    if (pickup && (pickup.returned + cancelled !== row.releasedQuantity
+      || row.status !== (pickup.returned === kept ? "RELEASED" : "FULFILLED"))) {
+      history.gap("source_conflict", pickup.start, history.end, row.id);
+      continue;
+    }
     if ((row.status === "FULFILLED" || row.status === "RELEASED") && pickup?.quantity !== kept) {
       history.gap("pickup_missing", row.order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
       continue;

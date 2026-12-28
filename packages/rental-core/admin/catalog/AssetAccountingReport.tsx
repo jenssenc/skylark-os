@@ -1,0 +1,225 @@
+/** 全范围金额和缺口来自同一次授权查询，翻页只切换对象月明细。导出重核原筛选和预览版本。 */
+import { useLayoutEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import dayjs from "dayjs";
+import { CoreList, useCorePageHost } from "@rental-os/platform-admin/core";
+import { useLocale } from "@rental-os/platform-admin/locale";
+import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem,
+  ListSection, RecordDetailStack, RecordFacts, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
+import { ASSET_REPORT_BASES, assetReportFilter, periodMonth, type AssetPeriodAmounts, type AssetPeriodTarget,
+  type AssetReport, type AssetReportFilter, type AssetReportRow } from "@rental-os/rental-core";
+import { OrderMoney } from "../orders/OrderDetailSummary";
+import type { RentalCatalogPageContext } from "./page-context";
+import { accountingGap, accountingMetrics, gapLabels, reportBases as bases, reportTaxes as taxes } from "./asset-accounting-messages";
+import { downloadAccounting } from "./accounting-export";
+
+type Patch = Record<string, string | undefined>;
+type ReportProps = {
+  context: RentalCatalogPageContext;
+  month: string;
+  params: URLSearchParams;
+  change(patch: Patch): void;
+  navigate(target: AssetPeriodTarget, month: string, tab: string): void;
+  check(): void;
+  protect<T>(request: () => Promise<T>): Promise<T>;
+};
+
+function matchesReport(data: AssetReport, filter: AssetReportFilter) {
+  const actual = data.filter;
+  return actual.kind === filter.kind && actual.fromMonth === filter.fromMonth && actual.throughMonth === filter.throughMonth
+    && actual.basis === filter.basis && actual.locationId === filter.locationId && actual.itemGroupId === filter.itemGroupId
+    && actual.targetId === filter.targetId && actual.gap === filter.gap && !!data.timeZone && !!data.previewToken
+    && data.rows.every(row => row.target.kind === filter.kind && row.month >= filter.fromMonth && row.month <= filter.throughMonth
+      && (!filter.targetId || row.target.id === filter.targetId) && (!filter.locationId || row.locationId === filter.locationId)
+      && (!filter.itemGroupId || row.itemGroupId === filter.itemGroupId)
+      && (!filter.gap || (filter.gap === "any" ? row.gaps.length > 0 : row.gaps.includes(filter.gap))));
+}
+
+function readScope(params: URLSearchParams, month: string) {
+  const kind = params.get("kind") ?? (params.get("type") === "lot" ? "lot" : "asset");
+  const fromMonth = params.get("fromMonth") ?? month;
+  const throughMonth = params.get("throughMonth") ?? month;
+  const basis = params.get("basis") ?? "current";
+  const page = Number(params.get("page") ?? 1), pageSize = Number(params.get("pageSize") ?? 20);
+  const locationId = params.get("locationId") ?? undefined, itemGroupId = params.get("itemGroupId") ?? undefined;
+  const targetId = params.get("targetId") ?? undefined, gap = params.get("gap") ?? undefined;
+  const parsed = assetReportFilter.safeParse({ kind, fromMonth, throughMonth, basis, locationId, itemGroupId, targetId, gap });
+  const validDates = periodMonth.safeParse(fromMonth).success && periodMonth.safeParse(throughMonth).success;
+  const validRange = validDates && throughMonth >= fromMonth && dayjs(throughMonth).diff(dayjs(fromMonth), "month") < 60;
+  const validPage = Number.isSafeInteger(page) && page >= 1 && page <= 100000 && Number.isSafeInteger(pageSize) && pageSize >= 1 && pageSize <= 100;
+  return { kind, basis, fromMonth, throughMonth, locationId, itemGroupId, targetId, gap, page, pageSize, validDates, validRange,
+    filter: validRange && validPage && parsed.success ? parsed.data : undefined };
+}
+
+export function AssetAccountingReport({ context, month, params, change, navigate, check, protect }: ReportProps) {
+  const { t, locale } = useLocale(), host = useCorePageHost(), compact = useCompactList();
+  const { api, scopeKey } = context;
+  const scope = readScope(params, month);
+  const { filter, page, pageSize, kind, basis, locationId, itemGroupId, targetId, gap, fromMonth, throughMonth } = scope;
+  const applied = params.get("read") === "1" && !!filter;
+  const update = (patch: Patch) => change({ page: undefined, read: undefined, ...patch });
+  const apply = (patch: Patch = {}) => update({ kind, basis, fromMonth, throughMonth, read: "1", ...patch });
+  const reset = () => update({ kind: "asset", fromMonth: month, throughMonth: month, basis: "current", gap: undefined,
+    locationId: undefined, itemGroupId: undefined, targetId: undefined, pageSize: undefined });
+  const has = (resource: string, action: string) => host.canAccess("rental", [{ resource, action }]);
+  const catalog = has("catalog", "view") || has("catalog", "manage") || has("order", "view") || has("order", "create");
+  const places = useQuery({ queryKey: ["rental-core", "report-locations", scopeKey], retry: false, gcTime: 0, enabled: has("station", "view"),
+    queryFn: ({ signal }) => api.locations({ signal }) });
+  const products = useQuery({ queryKey: ["rental-core", "report-products", scopeKey], retry: false, gcTime: 0, enabled: catalog,
+    queryFn: ({ signal }) => api.itemGroups({ signal }) });
+  const locations = places.isSuccess && !places.isPlaceholderData && has("station", "view") ? places.data : [];
+  const items = products.isSuccess && !products.isPlaceholderData && catalog ? products.data : [];
+  const place = (id: string) => locations.find(row => row.id === id)?.name ?? id;
+  const product = (id: string) => items.find(row => row.id === id)?.name ?? id;
+  const key = ["rental-core", "asset-report", scopeKey, filter, page, pageSize];
+  const query = useQuery({ queryKey: key, enabled: applied, retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      if (!filter) throw new Error(t("请核对经营汇总范围和版本"));
+      const value = await api.assetReport({ ...filter, page, pageSize }, { signal });
+      check();
+      if (signal.aborted || !matchesReport(value, filter) || value.page !== page || value.pageSize !== pageSize)
+        throw new Error(t("经营范围已变化"));
+      return value;
+    } });
+  const [expired, setExpired] = useState<AssetReport>();
+  const result = applied && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const data = result === expired ? undefined : result;
+  const current = useRef(data);
+  useLayoutEffect(() => {
+    current.current = data;
+    return () => { current.current = undefined; };
+  }, [data]);
+  const canExport = () => data && current.current === data && data.canExport && has("asset.profit", "export");
+  const download = async () => {
+    check();
+    if (!data || !filter || !canExport()) throw new Error(t("经营导出受限"));
+    try {
+      const full = await protect(() => api.exportAssetReport(filter, data.previewToken));
+      check();
+      if (!canExport() || !full.canExport || !matchesReport(full, filter) || full.previewToken !== data.previewToken
+        || full.timeZone !== data.timeZone || full.startAt !== data.startAt || full.endAt !== data.endAt
+        || full.total !== data.total || full.rows.length !== full.total) throw new Error(t("期间预览已变化，请重新核对"));
+      downloadAccounting(full);
+    } catch (failure) {
+      if (current.current === data) setExpired(data);
+      throw failure;
+    }
+  };
+  const open = (row: AssetReportRow, tab?: string) => {
+    check();
+    if (!data || current.current !== data || !data.rows.includes(row)) return;
+    navigate(row.target, row.month, tab ?? (data.filter.basis === "current" ? "preview" : data.filter.basis));
+  };
+  const at = (date: string) => new Date(date).toLocaleString(locale, { timeZone: data?.timeZone });
+  const gapOptions = new Set([...Object.keys(gapLabels), ...(data?.gaps.map(item => item.code) ?? [])]);
+  if (gap && gap !== "any") gapOptions.add(gap);
+  const issues = (row: AssetReportRow) => row.gaps.length ? row.gaps.map(code => t(accountingGap(code))).join("、") : t("完整");
+  const action = (row: AssetReportRow) => <Button onClick={() => open(row)}>{t("经营核对")}</Button>;
+  const pending = (row: AssetReportRow) => row.pending > 0
+    ? <Button type="link" onClick={() => open(row, "close")}>{t("待调差额")} · {row.pending}</Button> : "—";
+  return <RecordDetailStack>
+    <ListFilterBar>
+      <Segmented value={kind} onChange={value => update({ kind: String(value), targetId: undefined })}
+        options={[{ value: "asset", label: t("单件资产") }, { value: "lot", label: t("经营批次") }]} />
+      <ListFilterItem label={t("起止月份")} width="dateRange" priority>
+        <DatePicker.RangePicker picker="month" format="YYYY-MM" allowClear={false}
+          value={scope.validDates ? [dayjs(fromMonth), dayjs(throughMonth)] : null}
+          onChange={range => {
+            if (range?.[0] && range[1]) update({ fromMonth: range[0].format("YYYY-MM"), throughMonth: range[1].format("YYYY-MM") });
+          }} />
+      </ListFilterItem>
+      <ListFilterItem label={t("核对口径")}><Select aria-label={t("核对口径")} value={basis}
+        options={ASSET_REPORT_BASES.map(value => ({ value, label: t(bases[value]) }))} onChange={basis => update({ basis })} /></ListFilterItem>
+      <ListFilterItem label={t("待核原因")} active={!!gap} width="selectWide"><Select allowClear showSearch={{ optionFilterProp: "label" }}
+        aria-label={t("待核原因")} placeholder={t("全部完整度")} value={gap} onChange={gap => update({ gap })}
+        options={[{ value: "any", label: t("仅看待核") }, ...Array.from(gapOptions, value => ({ value, label: t(accountingGap(value)) }))]} /></ListFilterItem>
+      <ListFilterItem label={t("当前地点")} active={!!locationId}>{locations.length
+        ? <Select aria-label={t("当前地点")} value={locationId} showSearch={{ optionFilterProp: "label" }} allowClear placeholder={t("全部地点")}
+            options={locations.map(row => ({ value: row.id, label: row.name }))} onChange={locationId => update({ locationId })} />
+        : <Input allowClear value={locationId ?? ""} maxLength={191} aria-label={t("地点编号")} placeholder={t("地点编号")}
+            onChange={event => update({ locationId: event.target.value.trim() })} />}</ListFilterItem>
+      <ListFilterItem label={t("当前型号")} active={!!itemGroupId}>{items.length
+        ? <Select aria-label={t("当前型号")} value={itemGroupId} allowClear showSearch={{ optionFilterProp: "label" }} placeholder={t("全部型号")}
+            options={items.map(row => ({ value: row.id, label: row.name }))} onChange={itemGroupId => update({ itemGroupId })} />
+        : <Input allowClear value={itemGroupId ?? ""} maxLength={191} aria-label={t("型号编号")} placeholder={t("型号编号")}
+            onChange={event => update({ itemGroupId: event.target.value.trim() })} />}</ListFilterItem>
+      <ListFilterItem width="search" label={t("对象编号")} active={!!targetId}><Input aria-label={t("对象编号")} placeholder={t("对象编号")}
+        allowClear maxLength={191} value={targetId ?? ""} onChange={event => update({ targetId: event.target.value.trim() })} /></ListFilterItem>
+      <Button onClick={reset}>{t("清除筛选")}</Button>
+      {!applied && <Button type="primary" disabled={!filter} onClick={() => apply()}>{t("查询")}</Button>}
+    </ListFilterBar>
+    {!filter && <Alert type="warning" title={t(scope.validRange ? "请核对经营汇总范围和版本" : "起止月份须按顺序选择，最多60个月")} />}
+    {kind === "lot" && !targetId && <p className="muted">{t("仅汇总当前末级批次，已拆并的原批次请按编号单独查询。")}</p>}
+    {basis === "adjusted" && <p className="muted">{t("取最后一次调整版，无调整时取关期原版，未结月份列为待核。")}</p>}
+    {result && expired === result && <Alert type="warning" title={t("请重新读取汇总后再导出")} action={
+      <ActionButton label={t("刷新")} onAction={async () => { await query.refetch({ throwOnError: true }); setExpired(undefined); }} />} />}
+    {query.isError && applied && <p className="muted">{t("一次最多核对100个对象和1200个对象月，可按月份、地点、型号或对象编号缩小范围。")}</p>}
+    {data && <>
+      <ListSection title={t("全筛选汇总")} extra={data.canExport && has("asset.profit", "export") &&
+        <ActionButton variant="secondary" label={t("导出全部明细")} onAction={download} />}>
+        <RecordFacts items={[
+          { key: "months", label: t("经营期间"), value: data.filter.fromMonth + " — " + data.filter.throughMonth },
+          { key: "range", label: t("含起不含止"), value: at(data.startAt) + " — " + at(data.endAt) },
+          { key: "at", label: t("截至时点"), value: at(data.observedAt) + " · " + data.timeZone },
+          { key: "rows", label: t("对象月数"), value: data.total },
+          { key: "basis", label: t("核对口径"), value: t(bases[data.filter.basis]) },
+          { key: "kind", label: t("经营对象"), value: [t(kind === "lot" ? "经营批次" : "单件资产"), targetId].filter(Boolean).join(" · ") },
+          { key: "place", label: t("当前地点"), value: locationId ? place(locationId) : t("全部地点") },
+          { key: "product", label: t("当前型号"), value: itemGroupId ? product(itemGroupId) : t("全部型号") },
+          { key: "gap", label: t("待核原因"), value: gap ? t(gap === "any" ? "仅看待核" : accountingGap(gap)) : t("全部完整度") }
+        ]} />
+        {!!data.groups.length && <ReportGroups report={data} />}
+      </ListSection>
+      {!!data.gaps.length && <ListSection title={t("按待核原因筛选前的对象月数")}>
+        {data.gaps.map(item => <Button key={item.code} type="link" onClick={() => apply({ gap: item.code })}>
+          {t(accountingGap(item.code))} · {item.count}</Button>)}
+      </ListSection>}
+    </>}
+    {applied && <CoreList<AssetReportRow> queryKey={key} query={{ ...query, data }} rowKey={row => row.target.id + "/" + row.month}
+      pagination={{ offset: (page - 1) * pageSize, limit: pageSize, onChange: (offset, limit) => {
+        const size = Math.min(limit, 100);
+        change({ page: String(size === pageSize ? Math.floor(offset / size) + 1 : 1), pageSize: String(size) });
+      } }}
+      compactRow={compact ? row => <RecordFacts items={[
+        { key: "subject", label: t("经营对象"), value: row.label + " · " + row.target.id },
+        { key: "period", label: t("经营月份"), value: row.month + " · " + (row.version == null ? t("未关期") : t("版本") + " " + row.version) },
+        { key: "place", label: t("当前地点"), value: place(row.locationId) + " · " + product(row.itemGroupId) },
+        { key: "tax", label: t("税口径"), value: row.currency + " · " + t(taxes[row.taxBasis]) },
+        { key: "observed", label: t("截至时点"), value: at(row.observedAt) },
+        { key: "amount", label: t("经营贡献"), value: money(row.amounts.contribution, row.currency) },
+        { key: "gaps", label: t("待核原因"), value: issues(row) },
+        { key: "pending", label: t("待调差额"), value: pending(row) }, { key: "open", label: t("操作"), value: action(row) }
+      ]} /> : undefined}
+      columns={[
+        { title: t("经营对象"), render: (_, row) => <DataTableText primary={row.label} secondary={row.target.id} /> },
+        { title: t("经营月份"), render: (_, row) => <DataTableText primary={row.month} secondary={row.version == null ? t("未关期") : t("版本") + " " + row.version} /> },
+        { title: t("当前型号"), render: (_, row) => <DataTableText primary={product(row.itemGroupId)} secondary={place(row.locationId)} /> },
+        { title: t("税口径"), render: (_, row) => row.currency + " · " + t(taxes[row.taxBasis]) },
+        { title: t("归属租金"), render: (_, row) => money(row.amounts.rent, row.currency) },
+        { title: t("经营贡献"), render: (_, row) => money(row.amounts.contribution, row.currency) },
+        { title: t("经营净现金贡献"), render: (_, row) => money(row.amounts.netCash, row.currency) },
+        { title: t("待核原因"), render: (_, row) => issues(row) }, { title: t("待调差额"), render: (_, row) => pending(row) },
+        { title: t("截至时点"), render: (_, row) => at(row.observedAt) }, { title: t("操作"), render: (_, row) => action(row) }
+      ]} />}
+  </RecordDetailStack>;
+}
+
+function money(amount: number | null, currency: string) {
+  return amount == null ? "—" : <OrderMoney value={amount} currency={currency} />;
+}
+
+function ReportGroups({ report }: { report: AssetReport }) {
+  const { t } = useLocale();
+  return <Table dataSource={report.groups} rowKey={group => group.currency + "/" + group.taxBasis} pagination={false}
+    scroll={{ x: "max-content" }} columns={[
+      { title: t("币种"), dataIndex: "currency" }, { title: t("税口径"), render: (_, row) => t(taxes[row.taxBasis]) },
+      { title: t("对象数"), dataIndex: "targets" }, { title: t("对象月数"), dataIndex: "periods" },
+      { title: t("待核对象月数"), dataIndex: "incomplete" },
+      { title: t("归属租金"), render: (_, group) => money(group.amounts.rent, group.currency) },
+      { title: t("经营贡献"), render: (_, group) => money(group.amounts.contribution, group.currency) },
+      { title: t("折旧后贡献"), render: (_, group) => money(group.amounts.afterDepreciation, group.currency) },
+      { title: t("经营净现金贡献"), render: (_, group) => money(group.amounts.netCash, group.currency) }
+    ]} expandable={{ expandedRowRender: group => <RecordFacts items={Object.entries(accountingMetrics).map(([key, label]) => ({
+      key, label: t(label), value: money(group.amounts[key as keyof AssetPeriodAmounts], group.currency)
+    }))} /> }} />;
+}

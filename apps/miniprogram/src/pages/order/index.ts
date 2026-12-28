@@ -1,4 +1,5 @@
 import { themeBehavior } from "../../core/theme-behavior";
+import { captureWaitlist, waitlist } from "../../api/waitlist";
 import type { EnterpriseExchangeApprovalView, ClientCatalogResponse, ClientFeeItemView, ClientFulfillmentView, ClientOrderView, RentalFundingBalance, RentalOrderExtension } from "@rental-os/shared";
 import { cancelOrder, fetchFeeItems, fetchFulfillment, fetchFunding, fetchOrder, listExtensions, previewCancellation, respondToFee, readBookingHostCapabilities } from "../../api/orders";
 import { fetchEnterpriseOrderExchangeApprovals } from "../../api/enterprise";
@@ -36,6 +37,10 @@ import { captureClientEntryActionContext, createClientEntryActionApi, type Clien
  */
 interface OrderData {
   view: ViewState;
+  sourceAvailable: boolean;
+  sourceBusy: boolean;
+  sourceText: string;
+  sourceIntent: string;
   order?: ClientOrderView;
   funding?: RentalFundingBalance;
   fulfillment?: ClientFulfillmentView;
@@ -125,6 +130,7 @@ Page({
   behaviors: [themeBehavior],
   data: {
     view: loadingState(),
+    sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "",
     extensions: [],
     currency: "",
     timeZone: "Asia/Shanghai",
@@ -349,6 +355,7 @@ Page({
   onLoad(options: Record<string, string | undefined>) {
     this.aiFactsUnsubscribe?.();
     this.aiFactsUnsubscribe = sessionEvents.on(event => {
+      this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
       this.withdrawEntryActions();
       this.disposeClientTask();
       if (event.type === "refreshed") return;
@@ -374,6 +381,7 @@ Page({
   // Default-off lifecycle hooks are intentionally cleanup-only. They do not attach a host,
   // read AI data, or start polling until a server capability is wired in a later release.
   onHide() {
+    this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
     this.withdrawEntryActions();
     this.disposeClientTask();
     this.aiOrderFactsActive = false; this.loadVersion++; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
@@ -400,6 +408,7 @@ Page({
   },
 
   async load(): Promise<void> {
+    this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
     this.withdrawEntryActions();
     if (!this.orderId || !isSignedIn()) return;
     const token = ++this.loadVersion; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
@@ -432,6 +441,7 @@ Page({
       if (token !== this.loadVersion) return;
       if (!this.aiOrderFactsActive || order.id !== this.orderId) throw Error('原订单页面已变化');
       this.render(order, funding, fulfillment, extensions, fees, catalog);
+      this.setData({ sourceAvailable: currentSession()?.customer.customerType === "personal" });
       void this.loadExchangeProgress();
     } catch (error) {
       if (token !== this.loadVersion || isApiError(error, "STALE_CONTEXT")) return;
@@ -446,6 +456,31 @@ Page({
   },
 
   /** This reader cannot clear unknown command references or grant new spending. */
+  async onBookingSource() {
+    const version = this.loadVersion, id = this.orderId;
+    if (!this.data.sourceAvailable || this.data.sourceBusy || this.data.order?.id !== id) return;
+    let session: ReturnType<typeof captureWaitlist>;
+    try { session = captureWaitlist(); } catch { return toast("请以原账户重新进入订单"); }
+    const current = () => session.current() && version === this.loadVersion && this.data.sourceAvailable && this.data.order?.id === id;
+    this.setData({ sourceBusy: true, sourceText: "", sourceIntent: "" });
+    try {
+      const source = await waitlist.orderSource(id);
+      if (!current()) return;
+      const kind = { original: "原清单方案", location: "其他履约地点", reschedule: "改期方案", substitute: "替代型号" }[source.kind];
+      if (source.orderId !== id || !kind || !Number.isFinite(Date.parse(source.observedAt))
+        || !(source.source === "instant" || source.source === "intent" && source.revision > 0 && /^[a-zA-Z0-9_.:-]{1,191}$/.test(source.intentId)))
+        throw new Error("来源待核");
+      this.setData({ sourceText: [source.source === "instant" ? "当次找货" : "候补修订 " + source.revision, kind, source.observedAt].join(" · "),
+        sourceIntent: source.source === "intent" ? source.intentId : "" });
+    } catch { if (current()) this.setData({ sourceText: "暂未查到可核对的找货来源" }); }
+    finally { if (current()) this.setData({ sourceBusy: false }); }
+  },
+
+  onOpenIntent() {
+    if (this.data.sourceIntent && this.data.sourceAvailable && this.data.order?.id === this.orderId && currentSession()?.customer.customerType === "personal")
+      navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: currentServiceCode() }));
+  },
+
   async loadExchangeProgress(): Promise<void> {
     const orderId = this.orderId, customerId = currentSession()?.customer.customerId;
     const service = currentServiceCode(), version = contextVersion(), request = ++this.exchangeLoadVersion;

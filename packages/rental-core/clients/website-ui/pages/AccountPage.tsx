@@ -14,6 +14,7 @@ import type {
 import { Address, Bell, Plus, Ticket, Trash } from "../components/SiteIcon";
 import { MemberLayout, type MemberSection } from "../components/MemberLayout";
 import { PersonalWaitlist } from "../waitlist/PersonalWaitlist";
+import { waitlistLoginParams } from "../waitlist/entry";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
@@ -774,11 +775,12 @@ export function AccountPage() {
     currentWorkspace?.workspaceCode,
   ]);
   useEffect(() => {
-    if (isRemote && !isAuthenticated)
-      navigate(
-        href("/login?redirect=" + encodeURIComponent("/account?" + params)),
-        { replace: true },
-      );
+    if (isRemote && !isAuthenticated) {
+      const waitlist = params.get("section") === "waitlist";
+      const query = waitlist ? waitlistLoginParams(params, true) : new URLSearchParams();
+      query.set("redirect", waitlist ? "/account" : "/account?" + params);
+      navigate(href("/login?" + query), { replace: true });
+    }
   }, [isRemote, isAuthenticated, params]);
   if (isRemote && !isAuthenticated)
     return (
@@ -790,6 +792,11 @@ export function AccountPage() {
         </PageState>
       </div>
     );
+  if (params.get("section") === "waitlist" && isRemote && active !== "waitlist") return (
+    <PageState title={language === "en" ? "Sign in with a personal account to view this waitlist." : "请使用本人个人账号查看候补。"}>
+      <Link className="button button-outline" to={href("/account")}>{language === "en" ? "My account" : "个人中心"}</Link>
+    </PageState>
+  );
   return (
     <MemberLayout
       active={active}

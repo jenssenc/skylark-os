@@ -49,6 +49,11 @@
         <view class="muted mt-8">{{presentation.hint}}</view>
         <view wx:if="{{overdue}}" class="notice notice--danger mt-16">已超过约定{{returnActionLabel}}时间，请尽快{{returnActionLabel}}或申请续租；逾期费用以商户规则为准。</view>
         <view class="muted small mt-16">订单号 {{order.orderNo}}</view>
+        <view wx:if="{{sourceAvailable}}" class="mt-16">
+          <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
+          <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>
+          <button wx:if="{{sourceIntent}}" class="btn mt-8" bindtap="onOpenIntent">查看原候补</button>
+        </view>
       </view>
     </view>
 

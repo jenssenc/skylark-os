@@ -67,11 +67,12 @@ export interface StockTimeEntry {
   maintenanceDelta: number;
 }
 
-export interface StockHandover {
+export interface StockTimeAdjustment {
   id: string;
-  at: Date;
+  at: Date | null;
   postedAt: Date | null;
-  quantity: number;
+  quantityDelta: number;
+  maintenanceDelta: number;
   verified: boolean;
 }
 
@@ -103,36 +104,46 @@ function lastStockEntry(batch: StockTimeEntry[], previous?: StockTimeEntry) {
 
 /** 同一地点同一事务可同时有归还转入、隔离。只有前后像能唯一串起才决定该时刻的余额，不能按 UUID 猜顺序。 */
 export function readStockTimeline(history: UtilizationHistory, locationId: string, entries: readonly StockTimeEntry[],
-  balance: { onHandQuantity: number; maintenanceQuantity: number; updatedAt: Date } | null, exits: readonly StockHandover[] = []) {
+  balance: { onHandQuantity: number; maintenanceQuantity: number; updatedAt: Date } | null, adjustments: readonly StockTimeAdjustment[] = []) {
   if (!entries.length) {
     history.gap("ledger_missing");
     return;
   }
-  // 原流水的前后像必须按记账顺序核对。仅在计时区间内把退出量挪到实际交接点，登记时撤销调整，避免重复减量。
-  const changes: Array<{ at: number; delta: number }> = [];
-  for (const exit of exits) {
-    if (!exit.verified || !exit.postedAt || !Number.isSafeInteger(exit.quantity) || exit.quantity <= 0) {
-      history.gap("ledger_conflict", history.start, history.end, exit.id);
+  // 前后像按原流水顺序核对。实收、隔离或退出的实际时点和记账时点之间，只补一次有凭据的差量。
+  const changes: Array<{ at: number; stock: number; maintenance: number }> = [];
+  for (const { id, at, postedAt, quantityDelta, maintenanceDelta, verified } of adjustments) {
+    if (!verified || !at || !postedAt || !Number.isFinite(at.getTime()) || !Number.isFinite(postedAt.getTime())
+      || at.getTime() > history.asOf || postedAt.getTime() > history.asOf
+      || !Number.isSafeInteger(quantityDelta) || !Number.isSafeInteger(maintenanceDelta)) {
+      history.gap("ledger_conflict", history.start, history.end, id);
       continue;
     }
-    changes.push({ at: exit.at.getTime(), delta: -exit.quantity }, { at: exit.postedAt.getTime(), delta: exit.quantity });
+    if (at.getTime() === postedAt.getTime()) continue;
+    changes.push({ at: at.getTime(), stock: quantityDelta, maintenance: maintenanceDelta },
+      { at: postedAt.getTime(), stock: -quantityDelta, maintenance: -maintenanceDelta });
   }
   changes.sort((a, b) => a.at - b.at);
-  let offset = 0, adjustment = 0;
+  let offset = 0, stock = 0, maintenance = 0;
   let previous: StockTimeEntry | undefined;
   const emit = (entry: StockTimeEntry, until: number) => {
     const from = Math.max(entry.createdAt.getTime(), history.start);
     until = Math.min(history.end, until);
     if (from >= until) return;
     for (let cursor = from; cursor < until;) {
-      while (offset < changes.length && changes[offset].at <= cursor) adjustment += changes[offset++].delta;
+      while (offset < changes.length && changes[offset].at <= cursor) {
+        const change = changes[offset++];
+        stock += change.stock;
+        maintenance += change.maintenance;
+      }
       const next = Math.min(until, changes[offset]?.at ?? until);
-      const registered = entry.onHandAfter + adjustment;
-      if (registered < entry.maintenanceQuantity) history.gap("ledger_conflict", cursor, next, entry.id);
-      else history.add("registered", entry.id, locationId, cursor, next, registered);
+      const registered = entry.onHandAfter + stock, held = entry.maintenanceQuantity + maintenance;
+      if (held < 0 || registered < held) history.gap("ledger_conflict", cursor, next, entry.id);
+      else {
+        history.add("registered", entry.id, locationId, cursor, next, registered);
+        history.add("maintenance", entry.id, locationId, cursor, next, held);
+      }
       cursor = next;
     }
-    history.add("maintenance", entry.id, locationId, from, until, entry.maintenanceQuantity);
   };
   let unknownFrom = Math.min(entries[0].createdAt.getTime(), history.start);
   for (let i = 0; i < entries.length;) {

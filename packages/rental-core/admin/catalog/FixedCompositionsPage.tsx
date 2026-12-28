@@ -11,6 +11,7 @@ import { CompositionMemberRefSchema, compositionActionSchema, type CompositionAc
 import { useOrderEditor } from "../orders/useOrderEditor";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { createCompositionRecovery } from "./fixed-composition-operation";
+import { CompositionAccountingPanel } from "./CompositionAccountingPanel";
 import { RENTAL_CATALOG_PAGES } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
 type MemberInput={kind:"asset"|"lot";id:string;quantity:number};
@@ -95,6 +96,8 @@ function CompositionBody(context:RentalCatalogPageContext&{compositionId:string}
       <Button disabled={!rows.nextAfter||list.isFetching} onClick={()=>{assertRead();if(rowsRef.current===rows&&rows.nextAfter)setPages(p=>[...p,rows.nextAfter!]);}}>{t("下一页")}</Button>
     </>}</QueryState>:<QueryState loading={detail.isLoading} error={detail.error} onRetry={refresh}>{record&&data&&<>{facts(record)}
       <ListSection title={t("当前冻结成员")}>{memberTable(record)}</ListSection>
+      {!detail.isFetching && !detail.isPlaceholderData && host.canAccess("rental", RENTAL_CATALOG_PAGES.accounting.permissions) &&
+        <CompositionAccountingPanel key={record.revision} context={context} data={data} check={assertRead} refresh={refresh} />}
       {canWrite()&&record.status==="active"&&<><Button disabled={blocked||detail.isFetching||record.revision>=199} onClick={()=>open("revise")}>{t("重组成员")}</Button><Button disabled={blocked||detail.isFetching} onClick={()=>open("close")}>{t("结束组合")}</Button></>}
       <ListSection title={t("原成员区间履历")}><Table rowKey={row=>row.after.revision} dataSource={data.history} pagination={{pageSize:10}} scroll={{x:640}}
         columns={[{title:t("修订"),render:(_v,row)=>row.after.revision},{title:t("动作"),render:(_v,row)=>t(row.action==="register"?"登记固定组合":row.action==="revise"?"重组成员":"结束组合")},{title:t("办理原因"),dataIndex:"reason"},

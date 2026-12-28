@@ -2022,6 +2022,15 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!this.factStore.fixedComposition) throw new ServiceUnavailableException("固定组合事实未装配");
     return this.acquisitionRead(tenantId, () => this.factStore.fixedComposition!(tenantId, id, allowMissing));
   }
+  fixedCompositionAccounting(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccounting || !funding) throw new ServiceUnavailableException("固定组合经营期间或资金来源未装配");
+    return this.factStore.fixedCompositionAccounting(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
   fixedCompositionReceiptRevision(tenantId: string, id: string, allowMissing: boolean) {
     this.workspaceOf(tenantId); if (!this.factStore.fixedCompositionReceiptRevision) throw new ServiceUnavailableException("固定组合原操作未装配");
     return this.factStore.fixedCompositionReceiptRevision(tenantId, id, allowMissing);
@@ -2571,19 +2580,29 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       const services = serviceSnapshots.length ? await serviceCapacities!.readAvailabilityForQuote(tenantId, serviceSnapshots, tx) : undefined;
       if (!factStore.readAvailabilitySnapshot) throw new ServiceUnavailableException("候补库存读取未装配");
       const locationId = request.fulfillmentLocationId;
+      // 全部替代关系都已随报价复核。只有本次明确选用的型号和必需件参加库存占用。
+      const required = new Set(request.lines.map(line => line.itemGroupId!));
+      for (const group of groups) {
+        if (!required.has(group.id)) continue;
+        for (const part of group.bundleComponents) if (!part.optional) required.add(part.itemGroupId);
+      }
       const snapshot = await factStore.readAvailabilitySnapshot(tenantId, workspaceId, { locationId,
-        itemGroupIds: groups.map(group => group.id) }, tx, "waitlist");
+        itemGroupIds: [...required] }, tx, { startAt: request.startAt, endAt: request.endAt,
+        fulfillmentLocationId: locationId, returnLocationId: request.returnLocationId, ruleSnapshot: quote.ruleSnapshot });
+      if (!snapshot.waitlistCapacity) throw new ServiceUnavailableException("候补缺少连续配货依据");
       const deficits: WaitlistDeficit[] = [];
       const demand = { ...period, locationId, lines: request.lines.map(line => ({ itemGroupId: line.itemGroupId!, quantity: line.quantity })) };
-      const inventory = this.computeAvailability({ itemGroups: groups }, snapshot, demand, deficits);
-      // 计划能履约的整单，可能仍依赖前一单按时归还。沿原快照只延续未交还的份额，不再叠加第二份预占。
-      if (inventory.available && snapshot.reservations.some(row => row.awaitingReturn
-        && (row.startAt > period.startAt || row.endAt < period.endAt))) {
-        const reservations = snapshot.reservations.map(row => row.awaitingReturn ? { ...row, ...period } : row);
-        const confirmed = this.computeAvailability({ itemGroups: groups }, { ...snapshot, reservations }, demand, deficits);
-        return { inventory: confirmed, deficits, services, pendingReturn: !confirmed.available };
-      }
-      return { inventory, deficits, services, pendingReturn: false };
+      // 未实收的份额仍占用本次查询窗，连已有缺件的清单也须给出实物缺口。仅在不足时核对预计归还的影响。
+      const pending = snapshot.reservations.some(row => row.awaitingReturn
+        && (row.startAt > period.startAt || row.endAt < period.endAt));
+      const physical = pending ? { ...snapshot, reservations: snapshot.reservations.map(row =>
+        row.awaitingReturn ? { ...row, ...period } : row) } : snapshot;
+      const { confirmed, planned } = snapshot.waitlistCapacity;
+      const inventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, confirmed);
+      const pendingReturn = !inventory.available && (pending || deficits.some(({ itemGroupId }) =>
+        (planned.get(itemGroupId) ?? 0) > (confirmed.get(itemGroupId) ?? 0)))
+        && this.computeAvailability({ itemGroups: groups }, snapshot, demand, undefined, planned).available;
+      return { inventory, deficits, services, pendingReturn };
     });
     if (binding !== requestFingerprint(getRequestIdentity()) || this.workspaceOf(tenantId) !== workspaceId)
       throw new ForbiddenException("候补观察期间身份或范围变化");
@@ -6311,9 +6330,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * 再把当时成员范围固化，后续修改分组不影响已成立订单。
    */
   /** 只读试算只能走已配置的权威读取器，不能落入旧示例事实/配置初始化。 */
-  async resolvePricingGroupQuotePreview(tenantId: string, input: RentalQuoteRequest, purpose?: "waitlist"): Promise<RentalQuoteRequest> {
+  async resolvePricingGroupQuotePreview(tenantId: string, input: RentalQuoteRequest, waitlist?: BusinessContext): Promise<RentalQuoteRequest> {
     if (!this.configStore.loadWorkspaceSnapshot) throw new ServiceUnavailableException("营销试算缺少持久配置读取器");
-    return this.resolvePricingGroupQuoteInput(tenantId, structuredClone(input), true, purpose);
+    if (waitlist && (waitlist.profile.tenantId !== tenantId || waitlist.settings.tenantId !== tenantId
+      || !waitlist.categoryVersionId || waitlist.categoryAdoptionRevision === undefined))
+      throw new ConflictException("候补试算的经营配置依据已变化");
+    return this.resolvePricingGroupQuoteInput(tenantId, structuredClone(input), true, waitlist);
   }
 
   async resolvePricingGroupQuoteRequest(tenantId: string, input: RentalQuoteRequest): Promise<RentalQuoteRequest> {
@@ -6321,11 +6343,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   private async resolvePricingGroupQuoteInput(tenantId: string, input: RentalQuoteRequest, readOnly: boolean,
-    purpose?: "waitlist"): Promise<RentalQuoteRequest> {
-    const state = await this.factContext(tenantId, readOnly);
-    // 候补已经指定每行的准确型号。库存统一在报价依据复核时读取，避免先扫全仓或把分组缺货误当作配置冲突。
-    if (purpose && input.lines.some(line => !line.itemGroupId)) throw new BadRequestException("候补整单缺少实际型号");
-    const snapshot = purpose ? undefined : await this.loadInventorySnapshot(tenantId);
+    waitlist?: BusinessContext): Promise<RentalQuoteRequest> {
+    // 一个候补观察的各日期沿用同份已授权目录。每个方案仍在原库存事务内复核报价配置与实际供给。
+    if (waitlist && input.lines.some(line => !line.itemGroupId)) throw new BadRequestException("候补整单缺少实际型号");
+    const state = waitlist ? { itemGroups: waitlist.groups, pricingGroups: waitlist.pricingGroups ?? [],
+      businessSettings: waitlist.settings } : await this.factContext(tenantId, readOnly);
+    const snapshot = waitlist ? undefined : await this.loadInventorySnapshot(tenantId);
     type ResolvedLine = RentalQuoteRequest["lines"][number] & { itemGroupId: string };
     const resolved: Array<ResolvedLine | undefined> = new Array(input.lines.length);
     const choices: Array<{
@@ -7082,15 +7105,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   }
 
   private computeAvailability(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot,
-    input: RentalAvailabilityRequest, deficits?: WaitlistDeficit[]): RentalAvailabilityResult {
-    const capacities = new Map<string, number>();
-    const capacity = (group: RentalQuoteInventoryBasis["groups"][number]) => {
-      const cached = capacities.get(group.id);
-      if (cached !== undefined) return cached;
-      const value = this.availableQuantity(state, snapshot, group, input.locationId, input.startAt, input.endAt, new Set());
-      capacities.set(group.id, value);
-      return value;
-    };
+    input: RentalAvailabilityRequest, deficits?: WaitlistDeficit[], continuous?: ReadonlyMap<string, number>): RentalAvailabilityResult {
+    // 每次观察、每个地点及窗口单独计算，散租和多套共用的同一组件只核一次峰值。
+    const window = { capacities: new Map<string, number>(), continuous };
+    const capacity = (group: RentalQuoteInventoryBasis["groups"][number]) =>
+      this.availableQuantity(state, snapshot, group, input.locationId, input.startAt, input.endAt, new Set(), window);
     const lines = input.lines.map((line) => {
       if (!Number.isInteger(line.quantity) || line.quantity <= 0) throw new BadRequestException("租赁数量必须是正整数");
       const group = this.group(state, line.itemGroupId);
@@ -7129,23 +7148,35 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return { available: lines.every((line) => line.available), locationId: input.locationId, startAt: input.startAt, endAt: input.endAt, lines };
   }
 
-  private availableQuantity(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot, group: RentalQuoteInventoryBasis['groups'][number], locationId: string, startAt: string, endAt: string, visited: Set<string>): number {
+  private availableQuantity(state: { itemGroups: RentalQuoteInventoryBasis['groups'] }, snapshot: RentalAvailabilitySnapshot,
+    group: RentalQuoteInventoryBasis['groups'][number], locationId: string, startAt: string, endAt: string, visited: Set<string>,
+    window?: { capacities: Map<string, number>; continuous?: ReadonlyMap<string, number> }): number {
     if (visited.has(group.id)) throw new BadRequestException("检测到套装组成循环");
     if (group.status !== "enabled") return 0;
+    const cached = window?.capacities.get(group.id);
+    if (cached !== undefined) return cached;
+    let available: number;
     if (group.inventoryMode === RentalInventoryMode.Serialized) {
       const total = snapshot.assets.filter((row) => row.itemGroupId === group.id && row.locationId === locationId && ![RentalAssetStatus.Maintenance, RentalAssetStatus.Disabled].includes(row.status)).length;
-      return Math.max(0, total - this.reservedQuantity(snapshot.reservations, group.id, locationId, startAt, endAt));
-    }
-    if (group.inventoryMode === RentalInventoryMode.Quantity || group.inventoryMode === RentalInventoryMode.Consumable) {
+      available = Math.max(0, total - this.reservedQuantity(snapshot.reservations, group.id, locationId, startAt, endAt));
+      // 整池峰值与逐件连续性必须同时满足，直接相减会重复扣掉已分配预占。
+      if (window?.continuous) available = Math.min(available, window.continuous.get(group.id) ?? 0);
+    } else if (group.inventoryMode === RentalInventoryMode.Quantity || group.inventoryMode === RentalInventoryMode.Consumable) {
       const stock = snapshot.stocks.find((row) => row.itemGroupId === group.id && row.locationId === locationId);
       const reserved = group.inventoryMode === RentalInventoryMode.Consumable
         ? this.reservedQuantity(snapshot.reservations, group.id, locationId)
         : this.reservedQuantity(snapshot.reservations, group.id, locationId, startAt, endAt);
-      return Math.max(0, (stock?.onHandQuantity ?? 0) - (stock?.maintenanceQuantity ?? 0) - reserved);
+      available = Math.max(0, (stock?.onHandQuantity ?? 0) - (stock?.maintenanceQuantity ?? 0) - reserved);
+    } else {
+      const next = new Set(visited); next.add(group.id);
+      const capacities = group.bundleComponents.filter(row => !row.optional).map(component => {
+        const part = this.group(state, component.itemGroupId);
+        return Math.floor(this.availableQuantity(state, snapshot, part, locationId, startAt, endAt, next, window) / component.quantity);
+      });
+      available = capacities.length ? Math.min(...capacities) : 0;
     }
-    const next = new Set(visited); next.add(group.id);
-    const capacities = group.bundleComponents.filter((row) => !row.optional).map((component) => Math.floor(this.availableQuantity(state, snapshot, this.group(state, component.itemGroupId), locationId, startAt, endAt, next) / component.quantity));
-    return capacities.length ? Math.min(...capacities) : 0;
+    window?.capacities.set(group.id, available);
+    return available;
   }
   private resolveComponents(state: TenantRentalState, rows: SaveRentalItemGroupRequest["bundleComponents"], selfId?: string): RentalBundleComponent[] {
     return (rows ?? []).map((row) => {

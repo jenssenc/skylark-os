@@ -1,4 +1,4 @@
-/** 目录只提供当前可见的单件与真实批次。单个对象的经营月、关期与导出均取同一期间读口。 */
+/** 目录、全筛选汇总与经营月使用各自的受权读口。钻取原对象后保留汇总口径、筛选与页码。 */
 import { useRef, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -7,7 +7,7 @@ import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
-  RecordFacts, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
+  RecordFacts, Segmented, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { ASSET_PERIOD_ACTIONS, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand,
   type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView } from "@rental-os/rental-core";
 import { useAssetOperation } from "./useAssetOperation";
@@ -15,6 +15,8 @@ import { assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "
 import type { RentalCatalogPageContext } from "./page-context";
 import { AssetPeriodEditor, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
 import { AssetPeriodLedger } from "./AssetPeriodLedger";
+import { AssetAccountingReport } from "./AssetAccountingReport";
+import { downloadAccounting } from "./accounting-export";
 
 type PeriodRef = { target: AssetPeriodTarget; month: string; action: AssetPeriodAction; operationId: string };
 function parsePeriod(value: unknown) {
@@ -74,12 +76,14 @@ function Accounting({ context, target, month, params, change }: Props) {
   const pending = original.pending;
   const disabled = original.blocked || !!pending || original.busy;
   const can = (action: AssetPeriodAction) => !!view && view.allowedActions.includes(action);
-  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month) => {
+  const report = params.get("view") === "report";
+  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string) => {
     original.check();
     const next = new URLSearchParams(params);
     next.set("month", selectedMonth);
-    next.delete("tab");
-    if (subject) next.set("type", subject.kind);
+    if (tab) next.set("tab", tab);
+    else next.delete("tab");
+    if (subject && !report) next.set("type", subject.kind);
     const page = subject ? assetPeriodLocation(subject.kind, subject.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.accounting.id };
     host.navigate(resolveCorePageLocation(host.pages, page) + "?" + next.toString());
   };
@@ -115,13 +119,7 @@ function Accounting({ context, target, month, params, change }: Props) {
     check(view);
     if (!data.canExport || !same(view.target, data.target) || data.month !== month || data.previewToken !== view.previewToken || data.revision !== view.revision)
       throw new Error(t("期间预览已变化，请重新核对"));
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-    try {
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = ["asset-accounting", view.target.kind, view.target.id, month].join("-") + ".json";
-      anchor.click();
-    } finally { URL.revokeObjectURL(url); }
+    downloadAccounting(data);
   };
   const back = target?.kind === "asset" ? rentalAssetLocation(target.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id, params: { lotId: target?.id ?? "" } };
   const backPermissions = target?.kind === "asset" ? RENTAL_CATALOG_PAGES.assetDetail.permissions : RENTAL_CATALOG_PAGES.operatingLotDetail.permissions;
@@ -133,7 +131,8 @@ function Accounting({ context, target, month, params, change }: Props) {
     { id: "source", label: { default: t(target.kind === "lot" ? "经营批次详情" : "经营档案") }, kind: "navigate", permissions: backPermissions, to: back },
     { id: "refresh", label: { default: t("刷新") }, kind: "command", slot: "tools", pending: query.isFetching, disabled: !!editing, execute: refresh },
     ...(view?.canExport ? [{ id: "export", label: { default: t("导出经营核对") }, kind: "command" as const, execute: download, disabled: !!editing }] : [])
-  ] : []}>
+  ] : [{ id: "compositions", label: { default: t("固定组合") }, kind: "navigate",
+    permissions: RENTAL_CATALOG_PAGES.fixedCompositions.permissions, to: { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.fixedCompositions.id } }]}>
     <RecordDetailStack>
       {original.blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
       {pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")}
@@ -142,10 +141,15 @@ function Accounting({ context, target, month, params, change }: Props) {
       {receipt && <Alert type={receipt.status === "committed" ? "success" : "error"}
         title={receipt.status === "committed" ? t("已核实原操作") : t(receipt.message)}
         description={[receipt.target.id, t(periodActions[receipt.action]), receipt.operationId, ...(receipt.status === "committed" ? [receipt.eventId] : [])].join(" · ")} />}
-      <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
+      {!target && <Tabs activeKey={report ? "report" : "directory"} onChange={view => change({ view })}
+        items={[{ key: "directory", label: t("经营对象目录") }, { key: "report", label: t("期间汇总") }]} />}
+      {(target || !report) && <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
         <DatePicker picker="month" disabled={!!editing || original.busy} value={dayjs(month)} allowClear={false} onChange={date => { if (date) change({ month: date.format("YYYY-MM") }); }} />
-      </ListFilterItem></ListFilterBar>
-      {!target ? <Directory context={context} params={params} change={change} navigate={navigate} /> :
+      </ListFilterItem></ListFilterBar>}
+      {!target && !report && <Directory context={context} params={params} change={change} navigate={navigate} />}
+      {!target && report && <AssetAccountingReport context={context} month={month} params={params} change={change}
+        navigate={navigate} check={original.check} protect={original.protect} />}
+      {target &&
         <QueryState loading={query.isFetching || query.isPending} error={query.error} onRetry={refresh}>
           {view && <RecordDetailStack>
             <RecordFacts items={[
@@ -156,7 +160,7 @@ function Accounting({ context, target, month, params, change }: Props) {
               { key: "at", label: t("截至时点"), value: at(view.observedAt) }, { key: "zone", label: t("时区"), value: view.timeZone },
               { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }
             ]} />
-            <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} selectTab={tab => change({ tab })}
+            <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} selectTab={(tab, selected = month) => change({ tab, month: selected })}
               can={can} disabled={disabled} check={() => check(view)} open={edit => {
               check(edit.view);
               if (can(edit.action) && !disabled) setEditing(edit);
@@ -192,9 +196,9 @@ function Directory({ context, params, change, navigate }: Pick<Props, "context" 
   const keyword = params.get("q") ?? "", location = params.get("place");
   const rows = data?.rows.filter(row => (!location || location === row.location) && [row.id, row.name, row.product, row.quantity].some(value => value?.toLowerCase().includes(keyword.trim().toLowerCase())));
   return <RecordDetailStack>
-    {assets && lots && <Tabs activeKey={kind} onChange={type => change({ type, after: undefined, q: undefined, place: undefined })}
-      items={[{ key: "asset", label: t("单件资产") }, { key: "lot", label: t("经营批次") }]} />}
     <ListFilterBar>
+      {assets && lots && <Segmented value={kind} onChange={value => change({ type: String(value), after: undefined, q: undefined, place: undefined })}
+        options={[{ value: "asset", label: t("单件资产") }, { value: "lot", label: t("经营批次") }]} />}
       <ListFilterItem width="search"><Input aria-label={t("查找经营对象")} placeholder={t(kind === "lot" ? "在本页查找批次或商品" : "查找资产、商品或序列号")}
         allowClear value={keyword} onChange={event => change({ q: event.target.value })} /></ListFilterItem>
       <ListFilterItem><Select allowClear aria-label={t("地点")} placeholder={t("全部地点")} value={location ?? undefined}

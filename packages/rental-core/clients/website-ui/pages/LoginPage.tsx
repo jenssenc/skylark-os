@@ -8,6 +8,7 @@ import { useAuth } from "../AuthContext";
 import { authApi } from "../data/authClient";
 import { websiteTransientStorage } from "../host";
 import { useToast } from "../components/Toast";
+import { waitlistLoginParams } from "../waitlist/entry";
 import { safeDocumentHref } from "@rental-os/shared";
 import {
   parseEnterpriseRoute,
@@ -51,9 +52,10 @@ export function LoginPage() {
   const toast = useToast();
   const [params] = useSearchParams();
   const domainBound = enterpriseDomainBound;
-  const redirect =
+  const target =
     safeCustomerReturn(params.get("redirect"), tenantCode ?? "", domainBound) ??
     "/orders";
+  const redirect = target === "/account" && params.get("section") === "waitlist" ? "/account?" + waitlistLoginParams(params, false) : target;
   const returnToTarget = () => {
     if (parseEnterpriseRoute(redirect)) window.location.assign(redirect);
     else navigate(href(redirect), { replace: true });

@@ -12,7 +12,7 @@ import { ROUTES, buildUrl, callPhone, navigate, relaunch, toast } from "../../co
 
 Page({
   behaviors: [themeBehavior],
-  data: { view: loadingState() as ViewState, id: "", tab: "info", name: "", initial: "", phoneMasked: "", identityNoMasked: "", email: "", type: "", typeBadge: "", status: "", registeredAt: "", corporateName: "", address: "", canEdit: false, canCreateOrder: false, cooperationCount: 0, orders: [] as Array<{ id: string; orderNo: string; status: string }> },
+  data: { view: loadingState() as ViewState, id: "", tab: "info", name: "", initial: "", phoneMasked: "", identityNoMasked: "", email: "", type: "", typeBadge: "", status: "", registeredAt: "", corporateName: "", address: "", canEdit: false, canCreateOrder: false, canWaitlist: false, cooperationCount: 0, orders: [] as Array<{ id: string; orderNo: string; status: string }> },
   customer: undefined as SharedCustomerProfile | undefined,
   onLoad(query: Record<string, string>) { this.setData({ id: query.id ?? "" }); },
   onShow() { if (!isSignedIn()) { relaunch(ROUTES.login); return; } void this.load(); },
@@ -23,10 +23,16 @@ Page({
     try {
       const customer = await getCustomer(this.data.id);
       this.customer = customer;
+      this.setData({ canWaitlist: customer.id === this.data.id && customer.customerType === "personal" && customer.status === "active"
+        && can("rental-core:waitlist:manage") && can("rental-core:waitlist:view") && can("rental-os:member:view") });
       const orders = await listOrders().catch(() => []);
       const customerOrders = orders.filter((order) => order.customerId === customer.id);
       this.setData({ view: readyState(), name: customer.name, initial: initialOf(customer.name), phoneMasked: customer.phoneMasked || maskPhone(customer.phone), identityNoMasked: customer.identityNoMasked ?? "", email: customer.email ?? "", type: customer.customerType === "corporate" ? "企业客户" : "个人客户", typeBadge: customer.customerType === "corporate" ? "企业客户" : "普通客户", status: customer.status === "active" ? "正常" : "已停用", registeredAt: formatBusinessDate(customer.createdAt, cachedContext()?.locations[0]?.timezone ?? "Asia/Shanghai"), corporateName: customer.corporateName ?? "", address: customer.region ?? "", canEdit: canTenant(customer.customerType === "corporate" ? "rental-os:corporate:manage" : "rental-os:member:manage"), canCreateOrder: can("rental-os:order:create"), cooperationCount: customerOrders.length, orders: customerOrders.slice(0, 5).map((order) => ({ id: order.id, orderNo: order.orderNo, status: orderStatusLabel(order.status) })) });
     } catch (error) { this.setData({ view: errorState(error) }); }
+  },
+  onWaitlist() {
+    if (this.customer?.id === this.data.id && this.customer.customerType === "personal" && can("rental-core:waitlist:manage"))
+      navigate(buildUrl(ROUTES.waitlist, { id: this.data.id }));
   },
   onCall() {
     const phone = this.customer?.phone;
