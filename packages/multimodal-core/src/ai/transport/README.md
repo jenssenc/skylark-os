@@ -4,6 +4,8 @@
 
 ## 正式接点
 
+[普通宿主端口](native-ports.ts)只描述原事务里的授权复核、工具定位与草稿收据。选装入口用签名请求绑定的 Task 权威提供这些方法，常规宿主无需载入 AI SDK。原草稿和任务步骤共用同一读取合同，未找到收据不能推定未派发。
+
 `createTransportContribution(integration)`默认返回12项R0/R1工具、13项R2确认定义及`catalogue()`。T06、T08和T49分别在明确装配后增加一项R0/R1，全部启用时为15项。定义存在不等于当前发布。MM21从原Task/Run提供[ports.ts](ports.ts)的`authority.withCall({tool,version,input,limits}, work)`，回调供原`CorePrincipal/AiExecutionContext/services/signal/revalidate/release`。须绑定同Native当前身份、发布/权益/资源及唯一意图，调用前后复权，最终字段/用途/文件ACL仍由原release核定。`maxSourceRows`为1～50，timeout沿原Task限制。
 
 服务集合为原`orders/plans/waybills/containers/exceptions/safety/policies`，T08还明确消费原`billing/benefits`；不得用恒真或空成功补齐。R1传原operationId；不确定结果沿T24原收据读取，不换号自动重发。T10只建首稿/编辑已存草稿，原save的新版本会撤下旧正式报价并释放原券，因此该动作不作为R1。T11保存后仍是草稿，不预留。T45保存后仍须人工核定启用。

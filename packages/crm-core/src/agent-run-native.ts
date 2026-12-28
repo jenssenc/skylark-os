@@ -6,7 +6,7 @@ import type { PlatformPrincipalAuthority } from "@rental-os/platform-server/prin
 import { withAiTaskHeldPreparationDefinition, createPersistentAiTaskRunner, type AiTaskRunnerLease, type AiTaskRunnerPlan,
   type AiTaskPreparationDefinition, type AiTaskRunnerClaimInput } from "@rental-os/platform-server/ai-runtime";
 import type { createPublicTenantTaskAuthority } from "@rental-os/ai-native-server/public-tenant-task-authority";
-import { createPublicAiTaskMeasuredRunnerPorts } from "@rental-os/ai-native-server/task-measured-effects";
+import { createPublicAiTaskMeasuredRunnerPorts, type TaskRegisteredExecutor } from "@rental-os/ai-native-server/task-measured-effects";
 import { createPublicAiTaskTransitions, createPublicAiTaskRunnerOutcomePort } from "@rental-os/ai-native-server/task-transitions";
 import { createPublicAiTaskRunnerStepPorts, type AiTaskRunnerRepositoryCommandFactory } from "@rental-os/ai-native-server/task-steps";
 import { aiTaskRunPlanSchema, type TaskRunPlanAuthority } from "@rental-os/ai-native-server/task-runner-resources";
@@ -26,6 +26,9 @@ type Tx = Prisma.TransactionClient;
 type Authority = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>["bind"]>>;
 type Context = Awaited<ReturnType<Authority["principalOn"]>>;
 type Link = { request: CrmAgentResearchTaskRequest; scopeId: string; inputHash: string; runId: string };
+// 从实际执行器保留回答类型；命名接口避免声明展开为公共 AI 包的内部仓储路径。
+type ResearchAnswer = ReturnType<typeof createCrmAiResearchExecutor> extends TaskRegisteredExecutor<infer Answer> ? Answer : never;
+interface ResearchRunnerPorts extends ReturnType<typeof createPublicAiTaskMeasuredRunnerPorts<ResearchAnswer>> {}
 const denied = () => new AiTaskExecutionBudgetError("AI_ACCESS_DENIED");
 const transactionOptions = { isolationLevel: "ReadCommitted", maxWait: 2500, timeout: 5000 } as const;
 
@@ -103,7 +106,7 @@ export function createCrmAgentResearchRunPreparation(input: {
   const planAuthority: Parameters<typeof createPublicAiTaskMeasuredRunnerPorts>[0]['planAuthority'] = { authorize: proof, authorizePreparation: proof };
   const native = authority.measuredEffects(db, transactions, transactionOptions);
   const tools = createCrmAiResearchExecutor({ db, authority, transactions, principals: input.principals, research: input.research, clock });
-  const ports = createPublicAiTaskMeasuredRunnerPorts({ db, transactions, scopes: authority.resourceScopes, planAuthority,
+  const ports: ResearchRunnerPorts = createPublicAiTaskMeasuredRunnerPorts({ db, transactions, scopes: authority.resourceScopes, planAuthority,
     actions: native.actions, execution: native.execution, tools, wall: clock,
     nativeEffectReads: { authority: native.authority, tools: CRM_AI_RESEARCH_TOOLS.map(({ code, version }) => ({ code, version })) },
     toolCatalog: { async resolve(code, version) { return CRM_AI_RESEARCH_TOOLS.some(tool => tool.code === code && tool.version === version)

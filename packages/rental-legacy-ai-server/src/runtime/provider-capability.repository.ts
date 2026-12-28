@@ -31,8 +31,8 @@ export class PrismaProviderCapabilityEvidenceRepository implements ProviderCapab
       db?.aiProviderCapabilityEvidence?.findMany, db?.aiProviderCapabilityEvidence?.findUnique,
       db?.aiProviderCapabilityEvidence?.upsert].some(method => typeof method !== 'function')) throw new Error('AI_CAPABILITY_EVIDENCE_PRISMA_UNAVAILABLE');
   }
-  list(value: AiProviderProfileRecord) { return listCapabilityEvidence(this.db, value); }
-  async upsert(value: RecordCapabilityEvidenceInput) {
+  list(value: AiProviderProfileRecord): ReturnType<ProviderCapabilityEvidenceRepository['list']> { return listCapabilityEvidence(this.db, value); }
+  async upsert(value: RecordCapabilityEvidenceInput): ReturnType<ProviderCapabilityEvidenceRepository['upsert']> {
     const input = inputSchema.parse(structuredClone(value)), p = input.profile;
     if (!p.enabled || p.disabledAt) throw new Error('AI_CAPABILITY_PROFILE_CHANGED');
     const json = capabilityEvidenceDetails(input.details) ?? rentalPrismaNulls.DbNull;

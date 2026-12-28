@@ -2,6 +2,8 @@ import type { AiScopeRepository } from '../ai-scope.repository';
 import type { PrismaClient } from '@prisma/client';
 import type { SubscriptionService } from '@rental-os/platform-server/subscription';
 import { BudgetError, type BudgetQuotePort, type BudgetPolicyKey } from './budget.ports';
+// Pricing receipts also expose BudgetStatus in the inferred declaration.
+import type { BudgetPolicy, BudgetRecord, BudgetStatus } from './budget.ports';
 import type { AiUsageSettingsDraft } from '@rental-os/shared';
 import { z } from 'zod';
 import { aiPersistenceScopeColumns } from '../persistence-scope';
@@ -82,7 +84,7 @@ export function createPersistedGatewayBudget(input: {
   // Management consumers use the SAME service/repository/entitlement as the
   // financial lifecycle. These are internal server methods, not public DTOs
   // or a client-supplied scope ID. Platform policy remains platform-owned.
-  const readSettings = async (value: unknown) => {
+  const readSettings = async (value: unknown): Promise<BudgetPolicy | null> => {
     const parsed = selector.safeParse(value);
     if (!parsed.success) throw new BudgetError('INVALID');
     const current = await target(parsed.data);
@@ -207,7 +209,7 @@ export function createPersistedGatewayBudget(input: {
     /** A reserve/link acknowledgement can be lost before its reservation ID
      * reaches the host. Find only that original call's existing reservation;
      * no result here attests dispatch, usage or permission to reserve again. */
-    readCall: async (value: unknown) => {
+    readCall: async (value: unknown): Promise<BudgetRecord> => {
       const parsed = originalCallCommand.safeParse(structuredClone(value));
       if (!parsed.success) throw new BudgetError('INVALID');
       const before = structuredClone(await input.scopes.resolveCurrent());

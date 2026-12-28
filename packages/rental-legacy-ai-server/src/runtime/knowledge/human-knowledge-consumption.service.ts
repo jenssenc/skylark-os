@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { HumanKnowledgeService } from './human-knowledge.service';
 import { HumanKnowledgeInputService } from './human-knowledge-input.service';
-import type { KnowledgeClock } from './knowledge.ports';
+// Declaration emit needs the public name for readDocument().metadata.indexJob.
+import type { KnowledgeClock, KnowledgeIndexJob } from './knowledge.ports';
 import { KnowledgeError, requiredPort, unavailable } from './knowledge-errors';
 import { fingerprint, id, parse } from './knowledge-validation';
 

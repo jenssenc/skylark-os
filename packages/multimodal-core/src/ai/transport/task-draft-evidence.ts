@@ -14,19 +14,13 @@ import { MultimodalError } from "../../contracts";
 import { Id } from "../../enterprise-contracts";
 import { TRANSPORT_TOOL_DEFINITIONS, TransportDraftResult } from "./contracts";
 import type { OperatorTransportTaskPreparation } from "./task-plan";
+import type { TransportDraftStep as Step, TransportDraftEvidenceRequest, TransportDraftObservation, TransportDraftReader } from "./native-ports";
+export type { TransportDraftEvidenceRequest, TransportDraftObservation } from "./native-ports";
 
 type Tx = Parameters<PublicAccountTaskAuthority["actionOn"]>[0];
 type Db = ConstructorParameters<typeof TaskStepEvidenceAuthority>[0];
 type Model = { findFirst(query: object): Promise<unknown> };
-type Step = { id: string; scopeId: string; taskId: string; runId: string; actionId: string; inputRef: string | null; requestFingerprint: string; toolCode: string; toolVersion: string };
-export interface TransportDraftEvidenceRequest extends Step { input: unknown; operationId: string; enterpriseId: string; expectedRevision: number; recordId?: string }
-export type TransportDraftObservation = { status: "recorded"; result: z.infer<typeof TransportDraftResult>; fact: AiFactReference }
-  | { status: "unavailable" }
-  | { status: "not_dispatched"; operationId: string; fingerprint: string; witnessRef: string; witnessHash: string };
-export interface TransportDraftEvidenceSource {
-  /** 必须核当前Core企业／对象／字段权限与原命令、收据及不可变对象。not_dispatched只接受原持久未派发证据，缺收据不能产生它。 */
-  readDraftObservationIn(tx: Tx, context: AiExecutionContext, request: TransportDraftEvidenceRequest): Promise<TransportDraftObservation>;
-}
+export type TransportDraftEvidenceSource = TransportDraftReader<Tx>;
 const denied = (): never => { throw new MultimodalError("denied", "原草稿结果或任务证据当前不可用"); };
 const digest = z.string().regex(/^[0-9a-f]{64}$/), decimal = z.custom<{ toFixed(scale: number): string }>(value =>
   !!value && typeof (value as { toFixed?: unknown }).toFixed === "function");

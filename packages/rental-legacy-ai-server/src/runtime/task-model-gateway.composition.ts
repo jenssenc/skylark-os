@@ -32,6 +32,8 @@ import { PrismaTaskGatewayAudit } from './prisma-task-gateway-audit';
 import { PrismaGatewayAccountingFacts } from './budget/prisma-gateway-accounting-facts';
 import { PrismaGatewayInvocationBindings } from './budget/prisma-gateway-invocation-bindings';
 import { BudgetError } from './budget/budget.ports';
+// Keep inferred accountingRecovery receipts on the public BudgetRecord port.
+import type { BudgetRecord } from './budget/budget.ports';
 import { createNativeModelAdapters } from './native-model-adapters';
 import { isNativeModelProtocol, type NativeModelProtocol } from './native-model-protocols';
 import { AI_TOOL_DRAFT_VERSION, AI_SCENE_CODES, type AiOrderExplainRequestDraft } from '@rental-os/shared';

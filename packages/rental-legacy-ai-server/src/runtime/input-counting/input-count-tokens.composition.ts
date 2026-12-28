@@ -22,7 +22,7 @@ import { InputCountTokensAuthorizationSource, InputCountTokensCallPricing, Input
 import { CountingTaskModelInvocationPreparation, TaskCountingGateSource, TaskInputBoundPublisher } from './input-count-tokens.task-bound';
 import { InputCountTokensService, type CountTokensFrozenInputSource } from './input-count-tokens.service';
 import { PrismaCountTokensReceipts, countTokensReceiptDocumentHash, type CountTokensReceiptDb } from './input-count-tokens.receipt';
-import { countTokensSupport } from './count-tokens.protocol';
+import { countTokensSupport, type CountTokensSupport } from './count-tokens.protocol';
 import type { AiTaskModelInvocationPreparation } from '../runner/prisma-task-runner-resource.source';
 import type { NativeToolResultResolver } from '../model-input/native-tool-result.ports';
 import type { GatewayCapacityPort } from '../gateway-capacity.ports';
@@ -136,7 +136,7 @@ export function composeInputCountTokensService(input: InputCountTokensCompositio
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}), clock });
   const pricingEvidence = new CountTokensGatewayPricingEvidenceSource(input.db, input.priceDelegate, input.certifiedBounds);
   const responses = input.responsesCounting === true;
-  return Object.freeze({ service, pricingEvidence, authorization, budget, support: (protocol: string) => countTokensSupport(protocol, responses),
+  return Object.freeze({ service, pricingEvidence, authorization, budget, support: (protocol: string): CountTokensSupport => countTokensSupport(protocol, responses),
     admissionScene: input.sceneCode !== undefined ? countTokensAdmissionScene(input.sceneCode) : null });
 }
 function countTokensAdmissionScene(sceneCode: string) {

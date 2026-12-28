@@ -7,7 +7,7 @@ import type { AiUsageAssociationDraft } from '@rental-os/platform-contracts/ai-u
 import type { AiTaskTransactionBoundary } from '../../task-transactions';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { AiScopeRepository } from '../ai-scope.repository';
-import { BudgetError, isOriginalBudgetLifecycleAction, type BudgetAction, type BudgetAuthority, type BudgetGrant } from './budget.ports';
+import { BudgetError, isOriginalBudgetLifecycleAction, type BudgetAction, type BudgetAuthority, type BudgetGrant, type BudgetRecord } from './budget.ports';
 import { BudgetGatewayAdapter } from './budget-gateway-adapter';
 import { PersistedBudgetEvidenceAdapter } from './budget-dependency-adapters';
 import { BudgetService, createPublicBudgetLedger } from './public-budget-ledger';
@@ -77,7 +77,7 @@ export function createTenantGatewayAccounting(input: {
     return { binding, record };
   }
   const recovery = Object.freeze({
-    async readCall(value: string) {
+    async readCall(value: string): Promise<BudgetRecord> {
       const parsed = locator.safeParse(value);
       if (!parsed.success) throw new BudgetError('INVALID');
       const { context, scope } = await scopes.resolveCurrent(), caller = gatewayTenantBudgetPrincipal(context);
@@ -93,7 +93,7 @@ export function createTenantGatewayAccounting(input: {
         || identity((await scopes.resolveCurrent()).context) !== identity(context)) throw new BudgetError('FORBIDDEN');
       return record;
     },
-    async reconcile(reservationId: string) {
+    async reconcile(reservationId: string): Promise<BudgetRecord> {
       const { binding, record } = await original(reservationId);
       const evidenceRef = await facts.originalUsageReference(record.id);
       if (record.status === 'settled') {
@@ -105,7 +105,7 @@ export function createTenantGatewayAccounting(input: {
       return service.reconcile(record.id, binding.association, requestFingerprint({
         method: 'persisted-original-usage-reconcile-1', reservationId: record.id, evidenceRef, association: binding.association }), evidenceRef);
     },
-    async releaseUnsent(reservationId: string) {
+    async releaseUnsent(reservationId: string): Promise<BudgetRecord> {
       const { binding, record } = await original(reservationId);
       if (record.dispatched || !['reserved', 'released'].includes(record.status)
         || (await facts.readDispatch(record.id)).state !== 'not_dispatched') throw new BudgetError('PENDING_RECONCILIATION');

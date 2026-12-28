@@ -2,39 +2,9 @@
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import type { TaskRegisteredExecutor } from "@rental-os/ai-native-server/task-measured-effects";
-import type { MultimodalOrdersService } from "../../orders/service";
-import type { MultimodalTransportPlansService } from "../../transport-plans/service";
-import type { MultimodalWaybillsService } from "../../waybills/service";
-import type { MultimodalContainersService } from "../../handovers/containers/service";
-import type { MultimodalExceptionsService } from "../../exceptions/service";
-import type { MultimodalResourceSafetyService } from "../../resource-safety/service";
-import type { MultimodalCarrierPolicyService } from "../../optimization/policy-service";
-import type { MultimodalRouteSearchService } from "../../optimization/route-service";
-import type { MultimodalPlanEtaService } from "../../optimization/eta-service";
-import type { MultimodalCapacityObservationService } from "../../optimization/capacity-service";
-import type { MultimodalTransportEventDraftService } from "../../waybills/event-drafts/service";
-import type { CustomerOrderTransportService } from "../../orders/customer-transport/service";
-import type { MultimodalBillingService } from "../../billing/service";
-import type { MultimodalBenefitsService } from "../../benefits/service";
+import type { TransportCoreScope, TransportToolServices } from "./native-ports";
+export type { TransportCoreScope, TransportToolServices } from "./native-ports";
 import type { TransportConfirmedToolCode, TransportToolCode } from "./contracts";
-export interface TransportToolServices {
-  orders: MultimodalOrdersService; plans: MultimodalTransportPlansService; waybills: MultimodalWaybillsService; containers: MultimodalContainersService;
-  exceptions: MultimodalExceptionsService; safety: MultimodalResourceSafetyService;
-  /** 仅带入实际已接的原政策服务；缺失不表示停用，也不能补空成功。 */
-  policies?: MultimodalCarrierPolicyService;
-  routes?: Pick<MultimodalRouteSearchService, "preview">;
-  etas?: Pick<MultimodalPlanEtaService, "get">;
-  capacities?: Pick<MultimodalCapacityObservationService, "observe">;
-  eventDrafts?: Pick<MultimodalTransportEventDraftService, "save">;
-  customerTransport?: Pick<CustomerOrderTransportService, "read">;
-  /** 原企业计价与权益预览；两者须由当前 Task 的同一 Native 服务装配，不新建 HTTP 客户端。 */
-  billing?: Pick<MultimodalBillingService, "calculate">;
-  benefits?: Pick<MultimodalBenefitsService, "preview">;
-}
-/** 原executionAuthority在同Native供给的Core范围定位；只用于核对Task投影，不授业务读写权。 */
-export interface TransportCoreScope {
-  tenantId: string; userId: string; dataScope: "all" | "organization" | "own"; organizationId: string | null;
-}
 export interface TransportToolCall {
   principal: CorePrincipal; context: AiExecutionContext; services: TransportToolServices; signal: AbortSignal;
   coreScope?: TransportCoreScope;

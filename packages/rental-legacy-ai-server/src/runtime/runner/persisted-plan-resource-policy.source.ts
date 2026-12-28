@@ -1,5 +1,5 @@
 import type { TaskPersistenceRepository } from '../task-persistence.repository';
-import type { AiTaskExecutionLease, AiTaskExecutionPolicySource } from '../task-execution-budget.ports';
+import type { AiTaskExecutionLease, AiTaskExecutionPolicy, AiTaskExecutionPolicySource } from '../task-execution-budget.ports';
 import { AiTaskExecutionBudgetError } from '../task-execution-budget.ports';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import type { TaskRunPlanRepository } from './task-run-plan.repository';
@@ -18,12 +18,12 @@ export class PersistedPlanResourcePolicySource implements AiTaskExecutionPolicyS
     }
   }
 
-  async resolve(taskId: string, presented: AiTaskExecutionLease) {
+  async resolve(taskId: string, presented: AiTaskExecutionLease): Promise<AiTaskExecutionPolicy> {
     return this.read(taskId, presented, false);
   }
 
   /** Original resource bounds only, never a source for initialize/reserve. */
-  async resolveReconciliation(taskId: string, presented: AiTaskExecutionLease) {
+  async resolveReconciliation(taskId: string, presented: AiTaskExecutionLease): Promise<AiTaskExecutionPolicy> {
     return this.read(taskId, presented, true);
   }
 

@@ -10,6 +10,8 @@ import { withMultimodalNative } from "../../postgres";
 import type { MultimodalRepository } from "../../service";
 import { createTransportContribution, transportReadToolDefinitions, type TransportReadToolDefinition } from "./contribution";
 import type { TransportToolAuthority, TransportToolCall } from "./ports";
+import type { OperatorTransportTaskLocation } from "./native-ports";
+export type { OperatorTransportTaskLocation } from "./native-ports";
 
 const featuresSchema = z.object({ routeComparison: z.literal("operator_confirmed_contract").optional(),
   quotePreview: z.literal("operator_original_sources").optional(), etaTracking: z.literal("operator_saved_observation").optional(),
@@ -33,9 +35,6 @@ const stepSource = z.object({ scopeId: Id, task: z.object({ sceneCode: z.string(
 const inputSource = z.object({ id: Id, scopeId: Id, taskId: Id, runId: Id, toolCode: z.string(), toolVersion: z.string(), fingerprint: hash,
   expiresAt: z.date(), registrationRef: z.string().min(1), policyRevision: z.number().int().positive(), payload: z.unknown() }).strict();
 type Command = Parameters<NonNullable<Awaited<ReturnType<TaskRegisteredExecutor["resolve"]>>>["execute"]>[0];
-export type OperatorTransportTaskLocation = Pick<Command, "taskId" | "runId" | "stepId" | "actionId" | "inputRef" | "fingerprint"> & {
-  sceneCode: string; sceneVersion: string; registrationRef: string; policyRevision: number;
-};
 const denied = (): never => { throw new MultimodalError("denied", "当前承运Task、原输入、工具发布或同事务业务参加者已不可用"); };
 
 export type OperatorTransportTaskTool = TransportReadToolDefinition & { operation: "readonly" | "idempotent" };

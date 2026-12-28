@@ -10,7 +10,7 @@ export class ServiceModePricing implements BudgetQuotePort, GatewayActualUsagePr
     private readonly platformPricing: BudgetQuotePort & GatewayActualUsagePricing,
     private readonly clock?: () => Date) {}
   private byok(priceVersion: string) { return new PrismaGatewayCallPricing(this.db, this.scopes, priceVersion, this.clock, true); }
-  async quote(command: Readonly<BudgetReserveCommand>, grant: Readonly<BudgetGrant>) {
+  async quote(command: Readonly<BudgetReserveCommand>, grant: Readonly<BudgetGrant>): ReturnType<BudgetQuotePort['quote']> {
     if (command.association.config.serviceMode === 'tenant_managed') return this.byok(command.association.priceVersion).quote(command, grant);
     const quote = await this.platformPricing.quote(command, grant);
     if (command.association.scope.kind !== 'platform' && quote.quantity.unit !== 'money') throw new BudgetError('UNAVAILABLE');

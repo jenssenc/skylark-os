@@ -1,7 +1,7 @@
 /** 宿主在原Core事务供给当前主体、MM04与C06；同Native参加者不建立连接、事务或第二操作账。 */
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
-import type { KnowledgeModulePorts } from "@rental-os/ai-native-server/knowledge-persistence";
+import type { AiKnowledgeDocumentDraft, AiKnowledgeOwnerDraft } from "@rental-os/platform-contracts";
 import type { MultimodalSqlTransaction } from "../postgres";
 import type { ExecutionRequest, MultimodalAccess, MultimodalRepository } from "../service";
 import type { MultimodalPortalService } from "../portal/service";
@@ -20,10 +20,24 @@ export interface BindingRepository {
   candidates(categoryId: string, projection: KnowledgeBinding["projection"]): Promise<KnowledgeBinding[]>;
   save(value: KnowledgeBinding, expectedRevision: number): Promise<void>;
 }
+/** 只读原文档及其检索授权。原 C06 的完整服务由选装宿主提供。 */
+export interface BindingKnowledgePersistence {
+  readonly ports: object;
+  documents: { read(context: AiExecutionContext, id: string): Promise<{ document: AiKnowledgeDocumentDraft }> };
+  authorization: {
+    authorize(context: AiExecutionContext, request: { action: "search"; scope: AiExecutionContext["scope"];
+      document: AiKnowledgeDocumentDraft; aclRevision: number }): Promise<{
+        scope: AiExecutionContext["scope"]; actor: AiKnowledgeOwnerDraft; audience: AiExecutionContext["audience"]; accessKey: string;
+      } | null>;
+  };
+  isKnowledgeError(error: unknown): boolean;
+}
 export interface BindingKnowledge {
   /** 只能是宿主真实获权上下文；不得把tenant伪装成workspace。 */
   context: AiExecutionContext;
-  ports: KnowledgeModulePorts;
+  ports: object;
+  /** 选装宿主从同版本公共出口提供，普通宿主和旧接线缺配时不能启用知识绑定。 */
+  persistence?: BindingKnowledgePersistence;
   /** 从原导入/文件绑定记录核来源，不能以调用方输入、相同标题或人工备注充当导入证据。 */
   provenance?: { readIn(context: BindingContext, source: BindingSource, document: BindingDocument): Promise<{ revision: string } | null> };
 }

@@ -22,6 +22,8 @@ import { CrmAgentResearchTaskRequestSchema, CrmAgentResearchTaskLinkSchema, crmA
 type Tx = Prisma.TransactionClient;
 type BoundTenant = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>["bind"]>>;
 type Context = Awaited<ReturnType<BoundTenant["principalOn"]>>;
+// 任务声明沿用原准备工厂的返回类型，无需对外导出其内部端口。
+interface ResearchRunPreparation extends ReturnType<typeof createCrmAgentResearchRunPreparation> {}
 type Database = Pick<PrismaClient, "$transaction" | "aiScope" | "aiTask" | "aiRun" | "aiTaskActionPolicy" | "aiStep" | "aiTaskResultArtifact">;
 const denied = () => new AiTaskRepositoryError("AI_ACCESS_DENIED");
 const principal = (context: Context): CorePrincipal => {
@@ -198,7 +200,7 @@ export function createCrmAgentResearchTaskSource(input: { db: Database; transact
         const context = await authority.principalOn(tx), original = await readLinkOn(tx, context, request);
         await authority.principalOn(tx); authority.assertCurrent(); if (!original) throw denied(); return original.link;
       }, { isolationLevel: "ReadCommitted", maxWait: 2500, timeout: 5000 });
-      const runPreparation = selectedRun && runSource && runLimits ? createCrmAgentResearchRunPreparation({ db: selectedRun.db,
+      const runPreparation: ResearchRunPreparation | undefined = selectedRun && runSource && runLimits ? createCrmAgentResearchRunPreparation({ db: selectedRun.db,
         authority, transactions, goals: { researchRunSourceOn: runSource.bind(goals) }, audit,
         principals: selectedRun.principals, research: selectedRun.research, limits: runLimits, clock, executeResearch: selectedRun.executeResearch,
         async readTaskOn(tx, context, taskId) {

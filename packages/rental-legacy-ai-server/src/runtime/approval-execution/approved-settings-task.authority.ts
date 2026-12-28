@@ -48,6 +48,9 @@ export function settingsTransactionDb(db: PrismaService, tx: Prisma.TransactionC
   } });
 }
 
+// Keep the access shape tied to the public owner check when other participants emit their declarations.
+export interface SettingsTaskAccess extends ReturnType<typeof aiTaskAccessFromContext> {}
+
 export class ApprovedSettingsTaskAuthority {
   readonly clock: () => Date;
   constructor(readonly d: ApprovedSettingsApplicationDependencies) {
@@ -62,7 +65,7 @@ export class ApprovedSettingsTaskAuthority {
     const context = await taskAuthority.resolve(taskId, 'read_metadata');
     if (context.actor.kind !== 'user' || context.scope.kind !== 'workspace' ||
         (context.audience !== 'operator' && context.audience !== 'staff') || !('access' in context)) throw settingsDenied();
-    const access = aiTaskAccessFromContext(context, taskId, this.clock());
+    const access: SettingsTaskAccess = aiTaskAccessFromContext(context, taskId, this.clock());
     const task = await db.aiTask.findFirst({ where: access.where, include: { scope: true } });
     if (!task || task.id !== taskId || task.ownerId !== context.actor.userId || task.ownerKind !== 'USER' || task.archivedAt !== null ||
         task.audience !== context.audience.toUpperCase() || task.contractVersion !== AI_TASK_DRAFT_VERSION || !revision(task.revision) ||

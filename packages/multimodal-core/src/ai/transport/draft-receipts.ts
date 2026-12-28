@@ -2,7 +2,7 @@
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import type { AiFactReference } from "@rental-os/platform-contracts/ai-task";
-import type { PublicAccountTaskAuthority } from "@rental-os/ai-native-server/public-tenant-task-authority";
+import type { MultimodalSqlTransaction } from "../../postgres";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { z } from "zod";
 import { MultimodalError } from "../../contracts";
@@ -18,9 +18,8 @@ import type { MultimodalTransportPlansService } from "../../transport-plans/serv
 import type { MultimodalExceptionsService } from "../../exceptions/service";
 import { transportEventDraftOperationFingerprint, type MultimodalTransportEventDraftService } from "../../waybills/event-drafts/service";
 import { TRANSPORT_TOOL_DEFINITIONS, QuoteDraftInput, PlanProposalInput, IncidentDraftInput, TransportEventDraftInput, TransportDraftResult } from "./contracts";
-import type { TransportDraftEvidenceRequest, TransportDraftEvidenceSource, TransportDraftObservation } from "./task-draft-evidence";
+import type { TransportDraftEvidenceRequest, TransportDraftReader, TransportDraftObservation } from "./native-ports";
 
-type Tx = Parameters<PublicAccountTaskAuthority["actionOn"]>[0];
 export interface TransportDraftReceiptServices {
   orders: Pick<MultimodalOrdersService, "workflow">;
   plans: { workflow: MultimodalTransportPlansService["workflow"]; projects: Pick<MultimodalTransportPlansService["projects"], "workflow"> };
@@ -32,7 +31,7 @@ export interface TransportDraftReceiptCoreRead {
   /** 原宿主重读当前Task及Core权限／数据范围；不能用请求或Task地点列表构造业务授权。 */
   revalidate(): Promise<void>;
 }
-export interface TransportDraftReceiptReadScope {
+export interface TransportDraftReceiptReadScope<Tx extends MultimodalSqlTransaction = MultimodalSqlTransaction> {
   /** 原执行器在传入Native构建当前Core主体、access和services；不得另开事务、用管理员身份或扩大地点范围。 */
   withCoreReadIn<Result>(tx: Tx, context: AiExecutionContext, request: Readonly<TransportDraftEvidenceRequest>,
     work: (core: TransportDraftReceiptCoreRead) => Promise<Result>): Promise<Result>;
@@ -58,7 +57,7 @@ function current(core: TransportDraftReceiptCoreRead, context: AiExecutionContex
     || access.tenantId !== principal.tenantId || access.userId !== principal.subjectId || access.supervisionRead
     || typeof core.revalidate !== "function") return denied();
 }
-async function originalInput(tx: Tx, request: TransportDraftEvidenceRequest) {
+async function originalInput(tx: MultimodalSqlTransaction, request: TransportDraftEvidenceRequest) {
   const definition = TRANSPORT_TOOL_DEFINITIONS.find(tool => tool.code === request.toolCode && tool.version === request.toolVersion && tool.risk === "R1");
   if (!definition || !request.inputRef) return denied();
   const payload = definition.input.parse(request.input);
@@ -174,7 +173,7 @@ async function read(core: TransportDraftReceiptCoreRead, request: TransportDraft
   }
 }
 
-export function createTransportDraftReceiptSource(scope: TransportDraftReceiptReadScope): TransportDraftEvidenceSource {
+export function createTransportDraftReceiptSource<Tx extends MultimodalSqlTransaction>(scope: TransportDraftReceiptReadScope<Tx>): TransportDraftReader<Tx> {
   if (typeof scope?.withCoreReadIn !== "function") return denied();
   return Object.freeze({ async readDraftObservationIn(tx: Tx, context: AiExecutionContext, raw: TransportDraftEvidenceRequest): Promise<TransportDraftObservation> {
     // 原Step权威传入完整持久行；仅投影本读取合同，状态、关系等额外字段不成为另一份授权输入。
