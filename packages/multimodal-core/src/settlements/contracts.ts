@@ -251,7 +251,8 @@ export type Closeout = z.infer<typeof CloseoutSchema>;
 export const CloseoutFinancialBlocker = z.object({ reason: z.string(),
   area: z.enum(["scope", "sales", "procurement", "additional", "cost", "claim", "statement", "payment", "refund", "invoice"]).optional(),
   source: z.discriminatedUnion("kind", [
-    z.object({ kind: z.enum(["charges", "movements"]), id: SettlementId }).strict(),
+    z.object({ kind: z.enum(["charges", "movements", "payment-items", "allocation-reversals"]), id: SettlementId }).strict(),
+    z.object({ kind: z.literal("payment-allocations"), id: SettlementId, itemId: SettlementId.optional() }).strict(),
     z.object({ kind: z.literal("additional"), id: SettlementId, approvalId: SettlementId, version: Revision }).strict()
   ]).nullable() }).strict();
 export type CloseoutFinancialBlocker = z.infer<typeof CloseoutFinancialBlocker>;

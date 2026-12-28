@@ -15,6 +15,7 @@ import { AllocationReversalSchema, ConfirmPaymentOrder, DecideAllocationReversal
   PaymentAllocationDetail, PaymentAllocationPage, PaymentOrderDecision, PaymentOrderDetail, PaymentOrderPage, PrepareAllocationReversal,
   PreparePaymentAllocation, PreparePaymentOrder, RecordManualPaymentOutcome, SellerPaymentItemPage, SellerPaymentItemSchema, type PaymentAllocationPlan, type PaymentOrder } from "../../src/settlements/payment-orders/contracts";
 import { SettlementReceiptSchema } from "../../src/settlements/receipt-contracts";
+import { BusinessReference, CloseoutViewSchema } from "../../src/settlements/contracts";
 import { enterpriseOperationFailure, useEnterpriseOperation } from "../operations";
 import { at, destination, options, permit, SettlementDirectorySelect, settlementPath, useSettlementNavigation } from "./shared";
 import { paymentPreparationSource } from "./form-definition";
@@ -46,6 +47,15 @@ function usePaymentScope() {
   return { readable: Boolean(current()), current };
 }
 const mayCheckManual = (item: PaymentOrder["items"][number]) => mayLinkPaymentReceipt(item) && item.state !== "succeeded";
+function orderDecisions(order?: PaymentOrder): Record<string, string> {
+  if (!order) return {};
+  if (order.state === "prepared") return { cancel_prepared: "关闭未确认准备稿" };
+  if (order.channelStatus !== "ready" || !order.channel || !order.confirmation) return {};
+  if (order.state === "pending" && !order.dispatchOperationId) return { start: "固定渠道外发操作" };
+  if (order.dispatchOperationId && ["processing", "unknown"].includes(order.state) && order.items.some(item => item.state === "processing"))
+    return { unknown: "原渠道结果未知" };
+  return {};
+}
 const paymentSource = (enterpriseId: string, sourcePaymentItemId: string, kind: "charges" | "statements" | "movements", recordId: string) =>
   destination("settlement-payment-source", { enterpriseId, sourcePaymentItemId, kind, recordId });
 function paymentReceiptContinuation(input: unknown, scope: { tenantId: string; enterpriseId: string; action: Action; recordId: string; recoveredId?: string }):
@@ -157,14 +167,39 @@ function PaymentWorkspace() {
 export function SettlementPaymentDetailPage() {
   const { params, navigate } = useSettlementNavigation(), { enterpriseId, recordId } = params, kind = params.kind as Kind, { request, queryKey } = useCoreRequest();
   const scope = usePaymentScope();
-  const query = useQuery({ ...freshRead, enabled: scope.readable, queryKey: [...queryKey, "settlement-payment-detail", enterpriseId, kind, recordId],
-    queryFn: ({ signal }) => readRecord(request, scope, enterpriseId, kind, recordId, signal) });
+  const business = params.businessId ? BusinessReference.parse({ kind: params.businessKind, id: params.businessId }) : undefined;
+  const back = business ? destination("settlement-closeout-business", { enterpriseId, businessKind: business.kind, businessId: business.id })
+    : destination("settlement-payments", { enterpriseId });
+  const query = useQuery({ ...freshRead, enabled: scope.readable, queryKey: [...queryKey, "settlement-payment-detail", enterpriseId, kind, recordId, business, params.paymentTargetId],
+    queryFn: async ({ signal }) => {
+      // 子单属于当前卖方，分配项属于原计划。结单入口不能借总单或另一个合同进入办理。
+      if (business) {
+        const tenantId = scope.current();
+        const { current, financialReview } = CloseoutViewSchema.parse(await request(settlementPath(enterpriseId, "closeout"), { params: business, signal }));
+        signal.throwIfAborted();
+        if (!tenantId || scope.current() !== tenantId || current.tenantId !== tenantId || current.enterpriseId !== enterpriseId
+          || current.business.kind !== business.kind || current.business.id !== business.id
+          || !financialReview?.blockers.some(({ source }) => source?.kind === kind && source.id === recordId
+            && (source.kind === "payment-allocations" && source.itemId || source.id) === params.paymentTargetId))
+          throw new Error("原合同付款待办已变化，请返回原结单核实当前记录");
+      }
+      const result = await readRecord(request, scope, enterpriseId, kind, recordId, signal);
+      if (business && (result.kind === "payment-orders" || result.kind === "payment-items" && (result.data.item.contract.business.id !== business.id
+        || result.data.item.contract.business.kind !== business.kind) || result.kind === "payment-allocations" && recordId !== params.paymentTargetId
+        && !result.data.plan.items.some(item => item.id === params.paymentTargetId))) throw new Error("未取得结单所指的本方付款或分配项");
+      return result;
+    } });
   const view = scope.readable && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const blocked = !view;
   const observer = useFinanceObserver();
-  const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: "返回付款分配", slot: "navigation", to: destination("settlement-payments", { enterpriseId }) }];
+  const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: business ? "返回原结单" : "返回付款分配", slot: "navigation", to: back }];
   const action = (name: Action) => actions.push({ id: name, kind: "navigate", label: definitions[name].title, permissions: permit(definitions[name].permission), disabled: blocked, to: formTo(enterpriseId, name, recordId) });
-  if (view?.kind === "payment-orders") { if (view.data.order.state === "prepared") action("confirm"); action("payment"); if (view.data.order.dispatchOperationId) action("observe"); }
+  if (view?.kind === "payment-orders") {
+    const { order } = view.data;
+    if (order.state === "prepared" && order.channelStatus !== "not_connected") action("confirm");
+    if (Object.keys(orderDecisions(order)).length) action("payment");
+    if (order.dispatchOperationId) action("observe");
+  }
   if (view?.kind === "payment-items") {
     const { item } = view.data;
     if (mayLinkPaymentReceipt(item)) action("receipt");
@@ -189,7 +224,7 @@ export function SettlementPaymentDetailPage() {
     navigate(target.pageId, target.params);
   };
   const adjustedLines = ownItem?.adjustedReceipt?.lines.flatMap(line => line.capacity ? [{ ...line, capacity: line.capacity }] : []);
-  return <RecordDetailLayout title="付款与分配原记录" onBack={() => navigate("settlement-payments", { enterpriseId })} header={<CorePage actions={observer ? actions.filter(item => ["back","adjusted-receipt","source-funds"].includes(item.id)) : actions}>{null}</CorePage>}
+  return <RecordDetailLayout title="付款与分配原记录" onBack={() => navigate(back.pageId, back.params)} header={<CorePage actions={observer ? actions.filter(item => ["back","adjusted-receipt","source-funds"].includes(item.id)) : actions}>{null}</CorePage>}
     facts={view ? [{ key: "id", label: "原编号", value: recordId }, { key: "revision", label: "修订", value: recordValue(view).revision }, { key: "time", label: "来源更新", value: at(recordValue(view).updatedAt) }] : []}>
     {!scope.readable && <Alert type="warning" title="当前无权查看这笔付款记录" />}
     {scope.readable && query.fetchStatus === "paused" && <Alert type="warning" title="付款记录读取中断，恢复连接后请重新核对" />}
@@ -235,7 +270,8 @@ export function SettlementPaymentDetailPage() {
         { key: "refund", label: "未扣预收用途的余额", value: `${view.data.funding.availableForRefund} 元` }, { key: "auth", label: "企业授权", value: view.data.plan.authorization },
         { key: "funding", label: "退款出资与回退", value: view.data.plan.refundFunding }
       ]} /><Table rowKey="id" pagination={false} dataSource={view.data.plan.items} columns={[
-        { title: "受益项", dataIndex: "id" }, { title: "受益主体", key: "beneficiary", render: (_, item) => item.beneficiary.accountName },
+        { title: "受益项", dataIndex: "id", render: id => id === params.paymentTargetId ? <DataTableText primary="本次结单待核项" secondary={id} /> : id },
+        { title: "受益主体", key: "beneficiary", render: (_, item) => item.beneficiary.accountName },
         { title: "金额（元）", dataIndex: "amount" }, { title: "状态", dataIndex: "state", render: value => labels[value] }, { title: "条件", dataIndex: "condition" }
       ]} /><Table rowKey="id" pagination={false} dataSource={view.data.reversals} columns={[
         { title: "回退编号", dataIndex: "id" }, { title: "金额（元）", dataIndex: "amount" }, { title: "状态", dataIndex: "state", render: value => labels[value] },
@@ -273,7 +309,11 @@ function SettlementPaymentForm() {
   const stable = scope.readable && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
   const current = stable && query.data ? recordValue(query.data) : undefined;
   const seller = stable && query.data?.kind === "payment-items" ? query.data.data : undefined;
-  const closed = seller && (action === "receipt" && !mayLinkPaymentReceipt(seller.item) || action === "manual" && !mayCheckManual(seller.item));
+  const order = stable && query.data?.kind === "payment-orders" ? query.data.data.order : undefined;
+  const decisions = orderDecisions(order);
+  const closed = seller && (action === "receipt" && !mayLinkPaymentReceipt(seller.item) || action === "manual" && !mayCheckManual(seller.item))
+    || order && (action === "payment" && !Object.keys(decisions).length || action === "observe" && !order.dispatchOperationId
+      || action === "confirm" && (order.state !== "prepared" || order.channelStatus === "not_connected"));
   // 原输入始终对应首次稳定读取的修订；刷新只能揭示冲突，不能替换提交依据。
   useEffect(() => {
     if (validRoute && needs && stable && current && baseline === undefined) setBaseline(current.revision);
@@ -329,7 +369,7 @@ function SettlementPaymentForm() {
       {!scope.readable && <Alert type="warning" title="当前无权读取原付款记录" />}
       {needs && validRoute && scope.readable && <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>}
       {scope.readable && query.fetchStatus === "paused" && <Alert type="warning" title="付款记录读取中断，恢复连接后请重新核对" />}
-      {closed && !operation.unknown && !operation.receipt && <Alert type="warning" title="当前子单不能再办理此动作，请返回原记录核对付款和到账结果" />}
+      {closed && !operation.unknown && !operation.receipt && <Alert type="warning" title="当前记录不能再办理此动作，请返回原记录核对付款和到账结果" />}
       {changed && !operation.unknown && !operation.receipt && <Alert type="warning" title="原付款记录已有新修订"
         description={`本页仍保留修订${baseline}的输入；当前为修订${current!.revision}，请查看当前版本后重新办理。`} />}
       {scope.readable && operation.receipt && <Alert type={original ? "success" : "warning"}
@@ -340,7 +380,7 @@ function SettlementPaymentForm() {
       <FormSection title="办理内容">
         {action === "prepare" && <>{text("actualPayer", "实际付款人")}{text("channelId", "已核商户渠道编号，人工付款留空", false)}{date("expiresAt", "付款方案有效期")}</>}
         {action === "confirm" && <>{text("confirmationReference", "原付款人确认引用")}{text("payerName", "人工确认付款人，在线确认留空", false)}{date("confirmedAt", "付款人真实确认时间", false)}{text("payerEvidence", "原付款人确认凭据", false)}</>}
-        {action === "payment" && selection("decision", "办理动作", { start: "固定渠道外发操作", unknown: "原结果未知", cancel_prepared: "关闭未确认准备稿" })}
+        {action === "payment" && selection("decision", "办理动作", decisions)}
         {action === "observe" && text("resultReference", "原已核渠道事件引用")}
         {action === "receipt" && seller && !closed && can("settlements:allocate")
           && seller.item.debts.every(debt => debt.chargeId !== null) && <Form.Item name="debtHandling" label="到账核销方式"
@@ -403,6 +443,7 @@ export function settlementPaymentPages(): CoreAdminContribution<ComponentType>["
   return [
     { id: "settlement-payments", path: "/enterprises/:enterpriseId/payments", title: "付款与受益分配", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementPaymentsWorkspace },
     { id: "settlement-payment-detail", path: "/enterprises/:enterpriseId/payments/:kind/:recordId", title: "付款分配详情", parent: "settlement-payments", permissions: permit("settlements:read"), component: SettlementPaymentDetailPage },
+    { id: "settlement-closeout-payment", path: "/enterprises/:enterpriseId/financial-closeout/:businessKind/:businessId/payment/:kind/:recordId/:paymentTargetId", title: "结单付款与分配", parent: "settlement-closeout-business", permissions: permit("settlements:read"), component: SettlementPaymentDetailPage },
     { id: "settlement-payment-form", path: "/enterprises/:enterpriseId/payments/handle/:action/:recordId", title: "付款分配办理", parent: "settlement-payments", permissions: permit("settlements:read"), component: SettlementPaymentFormPage }
   ];
 }

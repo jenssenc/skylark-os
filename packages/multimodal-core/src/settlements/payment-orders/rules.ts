@@ -79,6 +79,8 @@ export function paymentOrderState(order: PaymentOrder): PaymentOrder["state"] {
   if (states.every(state => state === "closed" || state === "failed")) return "closed";
   if (states.includes("unknown")) return "unknown";
   if (states.some(state => state === "succeeded" || state === "processing")) return "processing";
+  // 人工核清唯一待核子单后，其余子单仍各自待付，不能继承总单原先的待核状态。
+  if (states.includes("pending")) return "pending";
   return order.state;
 }
 export function paymentDebtHeld(orders: PaymentOrder[], enterpriseId: string, businessId: string, chargeId: string | null,

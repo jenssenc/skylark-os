@@ -103,6 +103,8 @@ export function CloseoutChecklist({ report, review }: { report: Closeout; review
   </FormSection>;
 }
 const closeoutScope = (enterpriseId: string, business: Closeout["business"]) => ({ enterpriseId, businessKind: business.kind, businessId: business.id });
+const recordLabels = { charges: "查看原费用", movements: "查看原款项", additional: "查看原核准",
+  "payment-items": "查看本方子单", "payment-allocations": "核对原分配", "allocation-reversals": "核对原回退" };
 export function CloseoutSettlementReview({ review, enterpriseId, business, disabled }: { review?: FinancialReview; enterpriseId: string; business: Closeout["business"]; disabled?: boolean }) {
   const { can, navigate } = useSettlementNavigation();
   if (!review) return <Alert type="info" title="当前未取得财务结清核对结果" />;
@@ -120,8 +122,10 @@ export function CloseoutSettlementReview({ review, enterpriseId, business, disab
         const scope = closeoutScope(enterpriseId, business);
         if (row.source.kind === "additional") navigate("settlement-closeout-additional", { ...scope, basisId: row.source.id, approvalId: row.source.approvalId });
         else if (row.source.kind === "movements") navigate("settlement-closeout-movement", { ...scope, movementId: row.source.id });
-        else navigate("settlement-closeout-charge", { ...scope, recordId: row.source.id });
-      }}>{row.source.kind === "additional" ? "查看原核准" : row.source.kind === "charges" ? "查看原费用" : "查看原款项"}</Button> : "—" }
+        else if (row.source.kind === "charges") navigate("settlement-closeout-charge", { ...scope, recordId: row.source.id });
+        else navigate("settlement-closeout-payment", { ...scope, kind: row.source.kind, recordId: row.source.id,
+          paymentTargetId: row.source.kind === "payment-allocations" && row.source.itemId || row.source.id });
+      }}>{recordLabels[row.source.kind]}</Button> : "—" }
     ]} />}
     {!review.blockers.length && review.state !== "settled" && <Alert type="info" title="当前账务可提交正式结清确认" />}
   </FormSection>;

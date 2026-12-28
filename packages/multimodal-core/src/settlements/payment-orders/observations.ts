@@ -24,7 +24,7 @@ const conflict = (message: string): never => { throw new MultimodalError("state_
 const sourceKey = (fact: PaymentResultFact) => paymentFingerprint([fact.channelId, fact.eventId, fact.itemId]);
 
 /** 已派发资格只能来自原操作快照；当前配置或新构造的财务身份均不能替代。 */
-async function originalDispatchIn(store: ObservationStore, tenantId: string, order: PaymentOrder) {
+export async function originalDispatchIn(store: ObservationStore, tenantId: string, order: PaymentOrder) {
   if (order.tenantId !== tenantId || !order.dispatchOperationId || !order.confirmation || order.channelStatus !== "ready" || !order.channel)
     return denied("原付款尚无已确认的渠道派发资格");
   assertPaymentTotal(order);
