@@ -550,9 +550,11 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
   const { pages, preparationFor, agentTaskSources } = usePlatformApplication(), cores = useCoreSession();
   const runtime = useAdminRuntime(), session = useAdminSession();
   const Panel = preparationFor?.(skill);
-  const assignment = skill.tools?.some(tool => tool.effectLevel === "commit") && agentTaskSources?.find(source =>
+  const taskSource = agentTaskSources?.find(source =>
     source.coreId === skill.coreId && source.taskBinding?.presetId === skill.id
       && source.taskBinding.templateVersion === skill.configuration?.templateVersion);
+  const assignment = taskSource && skill.tools?.some(tool => tool.effectLevel === "commit");
+  const readTask = taskSource && skill.tools?.length === 1 && skill.tools[0].effectLevel === "read";
   const transfer = usePreparationPage(skill), lifetime = useOriginalTaskReadLifetime(runtime);
   const navigate = useNavigate(), { locale } = useLocale(), en = locale === "en-US";
   const [conflict, setConflict] = useState(false);
@@ -561,12 +563,12 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
   const back = assistantPath(role.id), key = agentCapabilityKey(skill);
   const current = () => role.skills.includes(skill) && directory.isCurrent(skill) && (!skill.configuration || !!Panel);
   const openOriginal = async (taskId: string) => {
-    if (!assignment || !assignment.taskBinding || !pages || !current() || !transfer.current()) throw Error("AI_SCOPE_CHANGED");
-    const { scene } = assignment.taskBinding;
-    const destination = await resolveAgentTaskDestination(assignment, { taskId, sceneCode: scene.code, sceneVersion: scene.version }, { pages, presets: [],
+    if (!taskSource?.taskBinding || !pages || !current() || !transfer.current()) throw Error("AI_SCOPE_CHANGED");
+    const { scene } = taskSource.taskBinding;
+    const destination = await resolveAgentTaskDestination(taskSource, { taskId, sceneCode: scene.code, sceneVersion: scene.version }, { pages, presets: [],
       isCapabilityCurrent: directory.isCurrent, canReadPage: cores.canReadPage, subjectId: session.user?.id,
       signal: runtime.currentSessionSignal(), current: () => transfer.current() && lifetime.current() && current()
-        && directory.matchesPageScope(skill, assignment.pageId) });
+        && directory.matchesPageScope(skill, taskSource.pageId) });
     navigate(destination());
   };
   const openPage = (pageId: string, params: Record<string, string>, reference?: unknown) => {
@@ -612,6 +614,7 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
     {Panel && skill.configuration && current() && <>
       <AgentCapabilityScope skill={skill} />
       <Panel configuration={skill.configuration} returned={transfer.returned} draft={workspace.contextDraft}
+        readTask={readTask ? { goal: value, openOriginal } : undefined}
         assignment={assignment ? { goal: value, openOriginal, startTurn(goal, fields) {
           if (!workspace.contextDraft || !current() || !transfer.current() || document.hidden || goal.length > 4000) return false;
           workspace.contextDraft.update(() => fields);
@@ -621,6 +624,7 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
         isCurrent={current} openPage={openPage} />
     </>}
     <p className="agent-desk-hint">{assignment ? en ? "Review the proposal in My tasks before any business action." : "交办后，在「我的任务」审阅方案并决定是否批准。"
+      : readTask ? en ? "Open the original task in My tasks. Confirm any changes on the business page." : "在「我的任务」查看原方案，业务变更需回原页面确认。"
       : Panel ? en ? "This skill checks records. Follow up manually on the business page." : "当前技能可核对业务资料。跟进待办由你在原业务页办理。"
       : en ? "Draft only. No model or task will run. Reopen this draft in My tasks until you refresh or sign out."
       : "这里只准备目标，不会调用模型或执行任务。离开后可从「我的任务」继续编辑，刷新或退出会清除草稿。"}</p>

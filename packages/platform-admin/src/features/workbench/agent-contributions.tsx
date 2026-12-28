@@ -28,6 +28,8 @@ export type AgentPreparationProps = {
   returned?: { reference: unknown; operationId?: string };
   isCurrent(): boolean;
   openPage(pageId: string, params: Record<string, string>, reference?: unknown): void;
+  /** 只读工具也可生成持久方案。这里只提供目标与原任务定位，办理仍由原 Core 裁定。 */
+  readTask?: { goal: string; openOriginal(taskId: string): Promise<void> };
   /** 仅为已匹配来源、写动作和收据读口的显式交办技能提供。 */
   assignment?: { goal: string; openOriginal(taskId: string): Promise<void>;
     /** 用户明确切换轮次时，一起替换目标与本次输入引用。 */

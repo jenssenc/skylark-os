@@ -45,6 +45,8 @@ export interface PlatformAgentTaskSource {
   taskBinding?: Readonly<{ presetId: string; templateVersion: string; scene: { code: string; version: string } }>;
   /** 本机只保留本人原交办号。原收据提供任务定位，打开前还须按原场景和成员查任务。 */
   assignmentReceipt?: {
+    /** 分步交办可在已登记的办理页核对尚无 Task 的原操作。 */
+    managePending?: true;
     pending(): string | undefined;
     subscribe(changed: () => void): () => void;
     read(operationId: string, signal: AbortSignal): Promise<{ operationId: string; taskId: string }>;
@@ -144,6 +146,7 @@ export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSour
       || source.resultWorkspace !== undefined && (source.resultWorkspace !== true || !agentTaskSourceIsInitiatorOnly(source))
       || source.assignmentReceipt !== undefined && (!source.assignmentReceipt || !agentTaskSourceIsInitiatorOnly(source)
         || !source.taskBinding?.scene?.code || !source.taskBinding.scene.version || !coreOriginalReadPage(pages, page)
+        || source.assignmentReceipt.managePending !== undefined && source.assignmentReceipt.managePending !== true
         || typeof source.assignmentReceipt.pending !== 'function' || typeof source.assignmentReceipt.subscribe !== 'function'
         || typeof source.assignmentReceipt.read !== 'function')
       || source.mandates !== undefined && (!source.mandates || !agentTaskSourceIsMine(source)

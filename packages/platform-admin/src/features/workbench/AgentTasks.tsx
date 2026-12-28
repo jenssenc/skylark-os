@@ -243,6 +243,8 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
   const canOfferOriginalRecord = originalPage !== undefined && !originalPage.path.includes(':') && cores.canReadPage(originalPage);
   const lookup = canOfferOriginalRecord && !assistant.role && visible.shown ? source.assignmentReceipt : undefined;
   const operation = useSyncExternalStore(lookup?.subscribe ?? noSubscription, lookup?.pending ?? noReceipt, noReceipt);
+  const canManagePending = () => lookup?.managePending && operation && lookup.pending() === operation
+    && originalPage !== page && cores.canAccess(source.coreId, page.definition.permissions);
   const unconfirmed = !!operation && operation === unconfirmedOperation;
   const open = async (row?: TaskRow, target?: 'original_record') => {
     const window = readyWindow();
@@ -317,7 +319,12 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
     {operation && <Alert type={unconfirmed ? 'warning' : 'info'} title={unconfirmed
       ? text('原交办结果仍待核对，请保留原交办号。', 'The assignment is still unconfirmed. Keep the original reference.')
       : text('本机保留了一笔交办记录', 'This device has an assignment reference')}
-      action={<ActionButton disabled={openingTask} label={text('核对并打开原任务', 'Check and open original task')} onAction={() => open()} />} />}
+      action={<>
+        <ActionButton disabled={openingTask} label={text('核对并打开原任务', 'Check and open original task')} onAction={() => open()} />
+        {canManagePending() && <Button disabled={openingTask} onClick={() => {
+          if (!opening.current && pageCurrent() && canManagePending()) navigate(page.path);
+        }}>{text('核对原登记', 'Check registration')}</Button>}
+      </>} />}
     {openError && <Alert type="warning" title={text('原任务当前无法打开，请重新读取', 'The original task could not be opened. Reload it.')}
       action={<Button disabled={busy} onClick={retry}>{text('重新读取', 'Reload')}</Button>} />}
     {view?.needsRecheck && !openError && <Alert type="warning"
