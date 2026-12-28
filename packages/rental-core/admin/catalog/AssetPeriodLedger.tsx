@@ -60,7 +60,8 @@ export function usePeriodSource(context: RentalCatalogPageContext, check: () => 
   };
 }
 
-export function AssetPeriodLedger({ context, view, can, check, open, disabled, tabKey, metricKey, selectTab }: {
+export function AssetPeriodLedger({ context, view, can, check, open, disabled, tabKey, metricKey, fromOrder, entryKey, selectTab }: {
+  fromOrder: string | null; entryKey: string | null;
   tabKey: string | null; metricKey: string | null; selectTab(tab: string, month?: string, metric?: Metric): void;
   context: RentalCatalogPageContext; view: AssetPeriodView; can(action: AssetPeriodAction): boolean;
   check(): void; open(edit: PeriodEdit): void; disabled: boolean;
@@ -152,11 +153,22 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       return row.key;
     } }
   ]} />;
-  const breakdown = (rows: AssetPeriodEntry[]) => <ListSection title={t("归属明细")} controls={
-    <Select allowClear aria-label={t("核算项")} placeholder={t("全部核算项")} value={metric}
-      options={Object.entries(metrics).map(([value, label]) => ({ value, label: t(label) }))} onChange={selectMetric} />}>
-    {entries(metric ? rows.filter(entry => relatedEntry(metric, entry)) : rows)}
-  </ListSection>;
+  const breakdown = (rows: AssetPeriodEntry[]) => {
+    // 参数只在当前获权的期间分录里做精确匹配。无匹配时不展示同月其他订单作为替代。
+    const scoped = metric ? rows.filter(entry => relatedEntry(metric, entry)) : rows;
+    const focused = fromOrder !== null && (tab === "preview" || tab === "recorded");
+    const shown = focused ? scoped.filter(row => row.source === "order" && row.sourceId === fromOrder
+      && (entryKey === null || row.key === entryKey)) : scoped;
+    return <ListSection title={t("归属明细")} controls={
+      <Select allowClear aria-label={t("核算项")} placeholder={t("全部核算项")} value={metric}
+        options={Object.entries(metrics).map(([value, label]) => ({ value, label: t(label) }))} onChange={selectMetric} />}>
+      {focused && <Alert type={shown.length ? "info" : "warning"}
+        title={t(shown.length ? "已定位原订单分录" : "本月未查到对应分录，请核对原订单和经营月份。")}
+        description={t("汇总与导出涵盖整月。")}
+        action={<Button onClick={() => selectMetric(metric)}>{t("清除订单定位")}</Button>} />}
+      {entries(shown)}
+    </ListSection>;
+  };
   const summary = (snapshot: AssetPeriodSnapshot) => <RecordDetailStack>
     <RecordFacts items={[
       { key: "version", label: t("版本"), value: snapshot.version }, { key: "at", label: t("截至时点"), value: at(snapshot.observedAt) },

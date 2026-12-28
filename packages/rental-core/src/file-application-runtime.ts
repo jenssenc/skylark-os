@@ -14,7 +14,7 @@ import { PlatformOperationLogService, type OperationLogInput } from "@rental-os/
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import type { TenantIntegrationService, TenantIntegrationRuntimeConfig } from "@rental-os/platform-server/tenant-integration";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
-import { fileStorageLocationHash } from "@rental-os/platform-contracts/file-content-binding";
+import { fileStorageLocationHash, frozenFileContentHash } from "@rental-os/platform-contracts/file-content-binding";
 import { isConversationDraftFile, type CompleteFileUploadRequest, type CreateFileUploadSessionRequest, type FileUploadCleanupSummary,
   type FileDownloadUrlSummary, type FileUploadSessionSummary } from "@rental-os/platform-contracts/files";
 import { RentalFileBusinessReferences } from "./file-access";
@@ -99,6 +99,30 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
   private readonly operationLog?: Pick<PlatformOperationLogService, "record">;
   private readonly knowledgeFiles?: RentalKnowledgeFileParticipant<Revision>;
   private readonly fileAccess?: Pick<RentalFileBusinessAccessService, "authorityKey" | "assertRead">;
+
+  /** 在资金事务的订单锁内检查凭证。原文件权限、上传完成状态与订单范围缺一不可。 */
+  async assertOfflinePaymentProof(tx: Prisma.TransactionClient, tenantId: string, workspaceId: string, orderId: string, fileId: string) {
+    if (!this.fileAccess) throw new ServiceUnavailableException("线下凭证读取授权未配置");
+    const [file] = await tx.$queryRaw<Array<{ id: string; businessType: string; businessId: string; uploadScene: string;
+      metadata: Prisma.JsonValue; storageProvider: string; storageKey: string; checksum: string | null; tenantId: string }>>(prismaRuntime.sql`
+      SELECT f.id, f."businessType", f."businessId", f."uploadScene", f.metadata, f."storageProvider", f."storageKey", f.checksum, f."tenantId"
+      FROM "FileAsset" f JOIN file_upload_sessions s ON s."fileAssetId"=f.id AND s."tenantId"=f."tenantId"
+        AND s.status='completed' AND s."completedAt" IS NOT NULL AND s.provider=f."storageProvider"
+      WHERE f.id=${fileId} AND f."tenantId"=${tenantId} AND f."businessModule"='rental-core' AND f."businessType"='rental_order'
+        AND f."businessId"=${orderId} AND f."uploadScene"='offline-payment-proof' AND f.status='active' FOR SHARE OF f, s
+    `);
+    if (!file || !file.metadata || typeof file.metadata !== "object" || Array.isArray(file.metadata)
+      || file.metadata.workspaceId !== workspaceId) throw new ConflictException("须提供本订单同空间已完成的线下凭证");
+    await this.fileAccess.assertRead(tenantId, file, false, tx);
+    if (file.storageProvider !== "local_mock") {
+      if (!frozenFileContentHash(file)) throw new ConflictException("凭证缺少原文件内容核验结果");
+    } else if (process.env.NODE_ENV === "production" || file.metadata.uploadMode !== "simulation"
+      || !(await tx.$queryRaw<unknown[]>(prismaRuntime.sql`
+        SELECT id FROM business_workspaces WHERE id=${workspaceId} AND "tenantId"=${tenantId} AND "runMode"='development' FOR SHARE
+      `)).length) {
+      throw new ConflictException("模拟附件不能用于正式空间的资金凭证");
+    }
+  }
 
   private readonly files: FileStorageRepository;
   private readonly fileReferences: RentalFileBusinessReferences;

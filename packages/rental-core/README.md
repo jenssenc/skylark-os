@@ -45,7 +45,7 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 | **定价、营销与服务容量** | 时间/用量/阶梯/封顶多策略计价、价格版本与冻结快照、优惠方案、优惠券、增值服务与营业日历 | [定价与营销前端](admin/commercial/README.md) · [计价策略](src/pricing.ts) |
 | **报价、订单与履约交接** | 报价试算与不可变快照、订单确认与商户委托、资源配货与改配、交付/归还/续租/换货工作流、养护工单 | [订单前端](admin/orders/README.md) · [养护工单](admin/work-orders/README.md) |
 | **会员体系与企业客户** | 租户共享客户主档、个人会员方案与激励、注册/资质审核、企业授信/月结回款、企业门户与行政交接审批 | [会员管理前端](admin/membership/README.md) · [企业门户 SDK](clients/enterprise-portal/README.md) |
-| **财务结算与支付对账** | 订单账单、押金与预授权、员工线下收款登记/确认、第三方支付/退款回调、批量对账与差异核销 | [支付对账前端](admin/payment-reconciliation/README.md) · [支付运行](src/postgres-payment-runtime.ts) |
+| **财务结算与支付对账** | 订单账单、押金与预授权、员工线下收款登记及确认、凭证核实后的线下退款、第三方支付与退款回调、批量对账与差异核销 | [支付对账前端](admin/payment-reconciliation/README.md) · [支付运行](src/postgres-payment-runtime.ts) |
 | **品类、规则与渠道治理** | 经营空间品类版本采用、空间能力治理、开业配置检查、履约地点管理、租户官网与微信小程序渠道配置 | [品类与规则治理](admin/governance/README.md) · [渠道配置](admin/channels/README.md) · [开业配置](admin/setup/README.md) |
 | **经营工作台与多端 SDK** | 经营概览、报表分析与 CSV 导出；随包提供租户官网、企业客户门户、客户与员工微信小程序四端消费 SDK | [经营工作台](admin/operations/README.md) · [客户端目录](#阅读路线) |
 | **可选 AI Native 与 MCP** | 不装 AI 即可完整运行全部业务；选装后复用 Zelo 统一 Model Gateway、审批链、原收据核对与受控 MCP | [AI 业务源](src/application-ai-sources.ts) · [AI 工作台前端](admin/assistant/README.md) |
@@ -53,6 +53,8 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 ### 资产经营和缺货候补
 
 资产经营与候补按租户订阅、经营空间和岗位分别开通。启用前由宿主按[数据计划](src/data.ts)顺序应用 PostgreSQL 17 的追加迁移，保留原有入库、订单和资金记录。可先核对以下入口。
+
+- 提前归还批准核减后，先在订单核对应付和待退。已经在线下退回租金时，具有订单结算和相应文件读权的后台人员在「费用与资金」选择原线下收款、原方式和本单已上传的退款凭证，按实退金额登记。[原资金服务](src/postgres-funding.ts)核对每笔剩余额、已核准应退和在途退款后入账，系统不会发起转账。退押与抵扣分别处理。断线先核对原流水及原操作键，同笔重复确认不增加流水。正式空间要求已核验文件内容，开发空间的模拟附件仅用于隔离演练。
 
 - [资产经营](admin/catalog/AssetAccountingPage.tsx)按单件或经营批次选择经营月份。[期间服务](src/postgres-asset-accounting.ts)核对原接收、工单、租金、实付和处置，分列服务期、登记期和现金。先核对原成本分类，再凭实际付款行登记支出。月结保留当时明细，迟到更正登记到开放期间。导出另核权限和预览版本。数量库存缺少逐批履约时请从明细核对待归属金额。
 - 拆并后从后继批次核对[原付款份额](src/postgres-operating-lot-handover.ts)。每行沿用原事件，金额只列本批份额，原批次及原额另列。实际退回按对应份额的余额登记，只承接部分时不能冲回整笔原支出。无法逐笔确定去向时保留原批次待核，原批次已结束时仅供追溯。

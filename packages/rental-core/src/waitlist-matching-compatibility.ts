@@ -3,33 +3,42 @@ import { clientItemAttributes } from "./category-client-projection";
 import { cameraAccessoryFits, cameraAccessoryNeedsUnit, CAMERA_COMPATIBILITY_RULESET_VERSION,
   evaluateCameraCompatibility } from "./capabilities/camera-compatibility";
 import { buildCapabilityEquipment } from "./equipment";
-import { RentalInventoryMode, type RentalCapabilityConfig, type RentalCapabilityEquipmentLine,
+import { RentalInventoryMode, type RentalBundleComponent, type RentalCapabilityConfig, type RentalCapabilityEquipmentLine,
   type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
 import type { RentalBusinessContext } from "./configuration-basis";
 import type { WaitlistPlan } from "./waitlist-matching";
 import type { WaitlistLine } from "./waitlist";
 
-function sameKit(original: RentalItemGroup, selected: RentalItemGroup) {
+/** 原套装的每个必需位置只能被覆盖一次。与原换件入口一致，备选件按替代组配置的每套用量核对。 */
+function kitChanges(original: RentalItemGroup, selected: RentalItemGroup) {
   const required = original.bundleComponents.filter(part => !part.optional);
   const replacements = selected.bundleComponents.filter(part => !part.optional);
-  if (!required.length || replacements.length !== required.length) return false;
+  if (!required.length || replacements.length !== required.length) return;
   const byId = new Map(original.bundleComponents.map(part => [part.itemGroupId, part]));
+  if (byId.size !== original.bundleComponents.length) return;
+  const defaults = new Map<string, RentalBundleComponent>();
+  for (const part of required) {
+    if (!Number.isSafeInteger(part.quantity) || part.quantity <= 0) return;
+    if (!part.substitutionGroup) continue;
+    if (defaults.has(part.substitutionGroup)) return;
+    defaults.set(part.substitutionGroup, part);
+  }
   const used = new Set<string>();
+  const changes: Array<{ from: RentalBundleComponent; to: RentalBundleComponent }> = [];
   for (const part of replacements) {
     const source = byId.get(part.itemGroupId);
-    if (!source || source.quantity !== part.quantity) return false;
-    const roots = source.optional ? required.filter(row => row.substitutionGroup && row.substitutionGroup === source.substitutionGroup) : [source];
-    if (roots.length !== 1) return false;
-    const root = roots[0];
-    if (used.has(root.itemGroupId) || root.quantity !== part.quantity) return false;
+    if (!source || source.quantity !== part.quantity) return;
+    const root = source.optional ? source.substitutionGroup && defaults.get(source.substitutionGroup) : source;
+    if (!root || used.has(root.itemGroupId)) return;
     used.add(root.itemGroupId);
+    if (source.optional) changes.push({ from: root, to: part });
   }
-  return true;
+  return changes;
 }
 
 /** 在展开数量、日期和地点之前排除目录已能确定的不适用型号。附件与主件仍须按实际选行共同核实。 */
 export function fitsWaitlistLine(context: RentalBusinessContext, groups: Map<string, RentalItemGroup>,
-  original: WaitlistLine, id: string) {
+  original: WaitlistLine, id: string, evidence?: Set<string>) {
   const selected = groups.get(id), expected = groups.get(original.itemGroupId);
   if (!selected || !expected || selected.status !== "enabled" || expected.status !== "enabled"
     || selected.tenantId !== context.profile.tenantId || expected.tenantId !== context.profile.tenantId
@@ -39,7 +48,8 @@ export function fitsWaitlistLine(context: RentalBusinessContext, groups: Map<str
     const required = selected.bundleComponents.filter(part => !part.optional);
     if (!required.length || required.some(part => {
       const component = groups.get(part.itemGroupId);
-      return !component || component.status !== "enabled" || component.tenantId !== selected.tenantId
+      return !component || !Number.isSafeInteger(part.quantity) || part.quantity <= 0
+        || component.status !== "enabled" || component.tenantId !== selected.tenantId
         || component.categoryCode !== selected.categoryCode || component.inventoryMode === RentalInventoryMode.Bundle;
     })) return false;
   }
@@ -50,7 +60,17 @@ export function fitsWaitlistLine(context: RentalBusinessContext, groups: Map<str
     if (Object.entries(original.requirements).some(([key, value]) => !Object.hasOwn(attributes, key)
       || String(attributes[key]) !== value)) return false;
   }
-  return selected === expected || selected.inventoryMode !== RentalInventoryMode.Bundle || sameKit(expected, selected);
+  if (selected === expected || selected.inventoryMode !== RentalInventoryMode.Bundle) return true;
+  const changes = kitChanges(expected, selected);
+  if (!changes) return false;
+  for (const { from, to } of changes) {
+    const before = groups.get(from.itemGroupId), after = groups.get(to.itemGroupId);
+    if (!before || !after || before.tenantId !== expected.tenantId || before.categoryCode !== expected.categoryCode
+      || before.inventoryMode === RentalInventoryMode.Bundle) return false;
+    const name = before.status === "enabled" ? before.name : "原必需件";
+    evidence?.add(`行 ${original.lineId} 每套${name} ×${from.quantity} → ${after.name} ×${to.quantity}`);
+  }
+  return true;
 }
 
 interface Unit { id: string; itemGroupId: string; attributes: Record<string, unknown> }
@@ -179,7 +199,7 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   }
   for (const [index, { original }] of plan.selections.entries()) {
     const line = equipment[index], selected = groups.get(line.itemGroupId), expected = groups.get(original.itemGroupId);
-    if (!selected || !expected || selected.tenantId !== quote.tenantId || !fitsWaitlistLine(context, groups, original, selected.id)) return null;
+    if (!selected || !expected || selected.tenantId !== quote.tenantId || !fitsWaitlistLine(context, groups, original, selected.id, evidence)) return null;
     if (original.requirements && Object.keys(original.requirements).length) evidence.add("已按当前目录核对必要规格");
     const changed = selected.id !== expected.id;
     if (changed && !original.alternativeItemGroupIds?.includes(selected.id)) return null;

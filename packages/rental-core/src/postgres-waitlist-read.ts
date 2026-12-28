@@ -9,7 +9,7 @@ import { assertQuoteReadAccess } from "./server-quote-access";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitNoticeSource, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
-import { originalQuote, waitConversionRevision, waitConversionSource, waitOrderProof } from "./postgres-waitlist-order";
+import { originalQuote, waitConversionSource, waitIntentConverted, waitIntentSource, waitOrderProof } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_NOTICE_REASONS } from "./waitlist";
 import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
@@ -100,9 +100,10 @@ async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, insta
     SELECT s."intentId" IS NULL AS instant,s."quoteId",CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId",
       CASE WHEN v.id IS NULL OR q.id IS NULL OR q."originalOperationKey" IS NULL OR q."originalInputHash" IS NULL THEN FALSE
         WHEN s."convertedAt"<=${postgresUtc(at)} THEN r."orderId"=s."orderId" AND o."createdAt"<=${postgresUtc(at)}
-        AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitConversionRevision}))
+        AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitIntentConverted}))
         ELSE s."orderId" IS NOT NULL OR q."consumedAt" IS NULL OR q."consumedAt">${postgresUtc(at)} END AS verified
     ${waitConversionSource}
+    ${waitIntentSource}
     LEFT JOIN cohort c ON c.id=s."intentId" AND c."customerId"=s."customerId"
     WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
       AND (c.id IS NOT NULL OR s."observationId" IN (${instant}))

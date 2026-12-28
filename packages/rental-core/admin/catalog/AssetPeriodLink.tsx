@@ -18,13 +18,13 @@ export function rentSubject({ assetId, lotId }: RentSubject): AssetPeriodTarget 
 }
 
 type PeriodLinkProps = { month: string; check(): void } & ({ assetId: string } | { subject: RentSubject }) & (
-  | { payments: true; basis?: never; metric?: never }
-  | { payments?: false; basis?: "current" | "recorded"; metric?: AssetPeriodMetric }
+  | { payments: true; basis?: never; metric?: never; origin?: never }
+  | { payments?: false; basis?: "current" | "recorded"; metric?: AssetPeriodMetric; origin?: { orderId: string; key?: string } }
 );
 
 export function AssetPeriodLink(props: PeriodLinkProps) {
   const { t } = useLocale(), host = useCorePageHost();
-  const { month, payments, basis, metric, check } = props;
+  const { month, payments, basis, metric, origin, check } = props;
   const subject = rentSubject("subject" in props ? props.subject : props);
   const monthLabel = basis ? month : null;
   if (!subject) return monthLabel;
@@ -41,6 +41,10 @@ export function AssetPeriodLink(props: PeriodLinkProps) {
     if (!canRead()) return;
     const params = new URLSearchParams({ month, type: subject.kind, tab });
     if (metric) params.set("metric", metric);
+    if (origin) {
+      params.set("fromOrder", origin.orderId);
+      if (origin.key) params.set("entry", origin.key);
+    }
     host.navigate(resolveCorePageLocation(host.pages, target) + "?" + params.toString());
   }}>{monthLabel ?? label}</Button>;
 }

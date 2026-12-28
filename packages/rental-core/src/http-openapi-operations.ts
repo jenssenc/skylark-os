@@ -1250,7 +1250,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "post", path: "/api/rental/v1/orders/{orderId}/funding-events/refund", tag: "RentalBusiness", operationId: "refundRentalOrderFundingV1",
-    summary: "沿原余额与待退额度办理押金或租金演练退款，带 offlineDeposit 时按原实收方式与凭证确认线下押金退还。",
+    summary: "按原实收与凭证确认已线下退回的租金或押金。无凭证参数仅限原演练订单，均不发起外部划款。",
     permissions: ["rental-os:order:settle"], authRequired: true, requestSchema: "RentalFundingAmountRequest", responseSchema: "RentalFundingEvent", successStatus: 201,
     errorResponses: {
       "400": { description: "原 DTO 或方式校验失败，或线下处置缺少 deposit 款项及当前操作人。", schema: "RentalHttpErrorResponse" },

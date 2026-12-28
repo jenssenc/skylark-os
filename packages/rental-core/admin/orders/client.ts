@@ -66,6 +66,7 @@ import type {
   UpdateRentalServiceOccurrenceRequest
 } from "@rental-os/rental-core";
 import type { FileDownloadUrlSummary, FileUploadSessionSummary } from "@rental-os/platform-contracts";
+import type { CreateFileUploadSessionRequest, FileAssetSummary } from "@rental-os/platform-contracts/files";
 import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admin/runtime";
 import { createRentalWorkOrderApi } from "../work-orders/client";
 
@@ -78,6 +79,7 @@ function readOptions(options?: ReadOptions): ReadOptions | undefined {
 
 export function createRentalOrderApi(request: AdminRuntime["request"]) {
   const { workOrders, stockDispositions } = createRentalWorkOrderApi(request);
+  const paymentProof = (businessId: string) => ({ businessModule: "rental-core", businessType: "rental_order", businessId, uploadScene: "offline-payment-proof" });
   return {
     workOrders,
     stockDispositions,
@@ -145,6 +147,13 @@ orderPage: (params: RentalOrderListQuery = {}, options?: ReadOptions) => request
     request<{ id: string; mimeType: string }>(`/files/rental-orders/${id}/carrier-evidence/upload-sessions/${sessionId}/complete`, { method: "post", data: {} }),
     carrierEvidenceDownloadUrl: (id: string, fileAssetId: string, options?: ReadOptions) => request<FileDownloadUrlSummary>(`/files/rental-orders/${id}/carrier-evidence/${fileAssetId}/download-url`, readOptions(options)),
     revealOrderDeliveryAddress: (id: string, options?: ReadOptions) => request<RentalDeliveryAddressSnapshot>(`/rental/v1/orders/${id}/delivery-address/reveal`, readOptions(options)),
+    offlinePaymentProofs: (id: string, options?: ReadOptions) => request<FileAssetSummary[]>("/files", {
+      ...readOptions(options), params: { ...paymentProof(id), status: "active", limit: 200 }
+    }),
+    createOfflinePaymentProof: (id: string, file: Pick<CreateFileUploadSessionRequest, "fileName" | "mimeType" | "sizeBytes" | "idempotencyKey">) =>
+      request<FileUploadSessionSummary>("/files/upload-sessions", { method: "post", data: { ...file, ...paymentProof(id) }, retryAuthentication: false }),
+    completeOfflinePaymentProof: (sessionId: string, checksum: string) => request<FileAssetSummary>(
+      "/files/upload-sessions/" + encodeURIComponent(sessionId) + "/complete", { method: "post", data: { checksum }, retryAuthentication: false }),
     fundingEvents: (id: string, options?: ReadOptions) => request<RentalFundingBalance>(`/rental/v1/orders/${id}/funding-events`, readOptions(options)),
     initiateFunding: (id: string, data: InitiateRentalFundingRequest) => request<RentalFundingEvent>(`/rental/v1/orders/${id}/funding-events/initiate`, { method: "post", data }),
     appendFunding: (id: string, data: RentalFundingAmountRequest) => request<RentalFundingEvent>(`/rental/v1/orders/${id}/funding-events/append`, { method: "post", data }),

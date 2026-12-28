@@ -14,7 +14,7 @@ import styles from "./OrderDetail.module.css";
 const movementLabels = { receipt: "订单实收", refund: "客户实退", allocation: "企业本单核销", reversal: "企业核销冲销" };
 type LineAsset = AssetAccountingLine["assets"][number];
 
-// 同一报价行可追加多次核减。核减编码沿用期间分录的身份，不占用原行的现金目标。
+// 原行和核减共用报价行号。核减编码沿用期间分录的身份，不占用原行的现金目标。
 function accountingLineKey(line: AssetAccountingLine) {
   return line.reductionCode ? JSON.stringify(["reduction", line.reductionCode, line.quoteLine]) : rentCashTargetKey(line);
 }
@@ -33,11 +33,13 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
   const time = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (value: string) => Number.isFinite(Date.parse(value)) ? time.format(new Date(value)) : t("待核实");
   // 晚登记的原收付可跨经营月。按经营日历定位对应口径，金额直接使用逐件归属结果。
-  const cashDate = (asset: LineAsset, part: AssetCashPortion, basis: "current" | "recorded") => {
+  const cashDate = (line: AssetAccountingLine, asset: LineAsset, part: AssetCashPortion, basis: "current" | "recorded") => {
     const instant = basis === "recorded" ? part.recordedAt : part.occurredAt;
     if (!Number.isFinite(Date.parse(instant))) return t("待核实");
+    // 按原分录键定位，不能用金额或发生时间猜测同单的多笔实收。
+    const key = JSON.stringify([accountingLineKey(line), part.eventId, part.allocationId ?? part.eventId, part.reversalId]);
     return <><AssetPeriodLink subject={asset} month={businessDateKey(instant, timeZone).slice(0, 7)} check={check}
-      metric={part.metric} basis={basis} /><br />{at(instant)}</>;
+      metric={part.metric} basis={basis} origin={{ orderId: snapshot.orderId, key }} /><br />{at(instant)}</>;
   };
   const money = (amount: number | null | undefined) => amount == null ? t("待核实") : <OrderMoney value={amount} currency={currency} />;
   const source = (line: AssetAccountingLine) => {
@@ -70,12 +72,13 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
           { title: t(rentSubject(asset)?.kind === "lot" ? "计租内数量加权小时" : "计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
           { title: t("舍入尾差"), render: (_, part) => money(part.roundingCent / 100) },
           { title: t("已确认归属"), render: (_, part) => money(part.amount) },
-          { title: t("操作"), render: (_, part) => <AssetPeriodLink subject={asset} month={part.month} metric="rent" check={check} /> }
+          { title: t("操作"), render: (_, part) => <AssetPeriodLink subject={asset} month={part.month} metric="rent" check={check}
+            origin={{ orderId: snapshot.orderId, key: accountingLineKey(line) }} /> }
         ]} />}
         {!line.reductionCode && (asset.cashEntries?.length ? <Table<AssetCashPortion> rowKey={part => JSON.stringify([part.eventId, part.allocationId, part.reversalId])}
           dataSource={asset.cashEntries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
-            { title: t("资金发生月"), render: (_, part) => cashDate(asset, part, "current") },
-            { title: t("登记月份"), render: (_, part) => cashDate(asset, part, "recorded") },
+            { title: t("资金发生月"), render: (_, part) => cashDate(line, asset, part, "current") },
+            { title: t("登记月份"), render: (_, part) => cashDate(line, asset, part, "recorded") },
             { title: t("资金来源"), render: (_, part) => t(accountingMetrics[part.metric]) },
             { title: t("已确认归属"), render: (_, part) => money(part.amount) },
             { title: t("原资金流水号"), dataIndex: "eventId" },

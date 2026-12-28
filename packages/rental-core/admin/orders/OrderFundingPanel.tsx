@@ -45,6 +45,7 @@ export function OrderFundingPanel({ order, funding, loading, error, refresh, dep
         { title: t("方式"), dataIndex: "paymentMethod", render: value => value ? t(methods[value as RentalOfflinePaymentMethod]) : "—" },
         { title: t("金额"), dataIndex: "amount", align: "right", render: value => <OrderMoney value={value} currency={order.currency} /> },
         { title: t("事件后余额"), dataIndex: "balanceAfter", align: "right", render: value => <OrderMoney value={value} currency={order.currency} /> },
+        { title: t("原资金流水号"), dataIndex: "id", render: id => <span className={styles.location}>{id}</span> },
         { title: t("原因"), dataIndex: "reason" },
         { title: t("来源"), dataIndex: "provider", render: value => t(({ mock: "模拟", offline: "线下确认", alipay: "支付宝", wechat_pay: "微信支付", stripe: "Stripe" } as Record<string, string>)[String(value)] ?? "待核对") },
         { title: t("状态"), render: (_, row) => row.action === "fail" ? <span>{t("失败")} · {row.failureCode ?? "—"}</span> : t(row.provider === "mock" ? "模拟记录" : "已记录") },

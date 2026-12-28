@@ -179,6 +179,7 @@ export function readStockTimeline(history: UtilizationHistory, locationId: strin
 }
 
 export interface AssetSiteChange { at: number; locationId: string; sourceId: string; fromLocationId?: string }
+interface CurrentAsset { updatedAt: Date; locationId: string; status: string }
 export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: string | null; toStatus: string; source: string; sourceId: string | null }
 export interface AssetOrderEvidence { reservationOrders: ReadonlySet<string>; pickupOrders: ReadonlySet<string> }
 
@@ -210,10 +211,11 @@ function assetTransitions(rows: readonly AssetStateEntry[]) {
 }
 
 /** 两次观察之间换店，只有签收或实收记录能证明归属切换的时点。同毫秒的调出、签收以后者为准。 */
-function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start: number, until: number) {
+function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start: number, until: number, current?: CurrentAsset) {
   sites.sort((a, b) => a.at - b.at);
   const timeline: Array<{ at: number; locationId: string | null }> = [];
-  for (let i = 0; i < sites.length && sites[i].at < until;) {
+  // 终点交接只校验左侧来源，右侧的新地点不进入本期时长。
+  for (let i = 0; i < sites.length && sites[i].at <= until;) {
     const first = i, at = sites[i++].at;
     while (i < sites.length && sites[i].at === at) i++;
     const observations = sites.slice(first, i);
@@ -228,13 +230,17 @@ function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start
     if (previous && (conflict || previous.locationId !== (fromLocationId ?? locationId))) previous.locationId = null;
     timeline.push({ at, locationId: conflict ? null : locationId });
   }
+  // 资料维护也可能改保管地点。当前投影只能揭示断链，不能充当历史交接，更不能覆盖已核实的早期地点。
+  const last = timeline.at(-1);
+  if (last && current && current.updatedAt.getTime() >= last.at && current.updatedAt.getTime() <= until
+    && current.locationId !== last.locationId) last.locationId = null;
   return timeline;
 }
 
 /** 地点只从交接、调拨、签收等原时点向后延续。仅全空间读取可以在地点未知时核实单件的在册时间。 */
 export function readAssetTimeline(history: UtilizationHistory, states: readonly AssetStateEntry[], sites: AssetSiteChange[],
   activatedAt: number | null, exitedAt: number | null, locations: ReadonlySet<string> | undefined, orders: AssetOrderEvidence,
-  currentStatus?: string) {
+  current?: CurrentAsset) {
   const until = Math.min(history.end, exitedAt ?? history.end);
   if (activatedAt === null) {
     history.gap("activation_missing", history.start, until);
@@ -251,7 +257,7 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
     return;
   }
   history.gap("status_missing", start, Math.min(until, first.createdAt.getTime()));
-  const timeline = assetSites(history, sites, start, until);
+  const timeline = assetSites(history, sites, start, until, current);
   let site = 0;
   for (const [i, transition] of transitions.entries()) {
     const state = transition.last, next = transitions[i + 1];
@@ -261,7 +267,7 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
       history.gap("source_conflict", from, to);
       continue;
     }
-    if (next?.first && next.first.fromStatus !== state.toStatus || !next && currentStatus && currentStatus !== state.toStatus)
+    if (next?.first && next.first.fromStatus !== state.toStatus || !next && current && current.status !== state.toStatus)
       history.gap("status_missing", from, to, state.id);
     // 提前配货就写入 RESERVED。起租、准备缓冲与提前释放只按该单原预占计时，不能把整个状态段再算一次。
     if (state.toStatus === "RESERVED" && (state.source !== "order" || !state.sourceId || !orders.reservationOrders.has(state.sourceId)))

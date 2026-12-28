@@ -5,8 +5,9 @@ import { postgresUtc } from "./postgres-utc";
 import { rentalDueJobIntervalMs } from "./postgres-due-jobs";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
-import { expireWait, saveRevision, waitOrderBound, waitRow, type WaitRow } from "./postgres-waitlist";
-import { waitOrderProof, waitOrderSource } from "./postgres-waitlist-order";
+import { expireWait, saveRevision, waitOrderBound, waitRevisionSnapshot, waitRow, type WaitRow } from "./postgres-waitlist";
+import { requestFingerprint } from "./postgres-idempotency";
+import { waitIntentSource, waitOrderProof, waitOrderSource } from "./postgres-waitlist-order";
 import type { WaitAuthority, WaitScope, WaitTx } from "./waitlist-authority";
 
 /** 正常交易与转化同提交。只修有完整旧来源、订单消费和原交易收据的投影；不从最新订单认领来源。 */
@@ -17,8 +18,7 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
   const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string; quoteId: string }>>(sql`WITH candidates AS MATERIALIZED (
     SELECT s."quoteId",s."createdAt"
     ${waitOrderSource}
-    LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
-      AND i.id=s."intentId" AND i."customerId"=s."customerId"
+    ${waitIntentSource}
     LEFT JOIN rental_waitlist_revisions h ON h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId"
       AND h."intentId"=s."intentId" AND h.revision=s.revision+1
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderKey" IS NOT NULL AND s."orderOperationId" IS NOT NULL
@@ -29,7 +29,7 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
           AND (s."convertedAt" IS NULL OR s."convertedAt"=i."updatedAt")
           AND (h.revision IS NULL OR (s."orderId" IS NULL AND h."operationId"=s."orderOperationId" AND h.action='order'
             AND h."actorId"=s."customerId" AND h."occurredAt"=i."updatedAt" AND h.snapshot->>'orderId'=r."orderId" AND h.snapshot->>'status'='converted')))
-        OR (h.revision IS NULL AND i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision
+        OR (i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision
           AND i."updatedAt"<=o."createdAt" AND i."expiresAt">o."createdAt"))
     ), batch AS (
       SELECT "quoteId" FROM candidates ORDER BY "createdAt","quoteId" LIMIT 20
@@ -43,23 +43,36 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
     if (!proof?.observedReceipt.associationPending || proof.quoteId !== expected) continue;
     const { quoteId, intentId, revision, key, orderId, createdAt } = proof;
     const row = intentId ? await waitRow(tx, scope, intentId, true) : undefined;
-    // 有且仅有一侧已记录转化时，沿该时刻补另一侧，不把作业时间或更早的订单准备时间倒填进原修订。
-    const at = proof.convertedAt ?? (row?.orderId ? row.updatedAt : createdAt);
+    // 选择、意向、历史可能只缺其中一处。锁住意向后再读下一修订；已有历史必须与原号和整份快照一致。
+    const [history] = row && revision ? await tx.$queryRaw<{ revision: number; occurredAt: Date; original: boolean; snapshot: unknown }[]>(sql`
+      SELECT revision,"occurredAt",snapshot,action='order' AND source IN ('personal','system') AND "delegationId" IS NULL
+        AND "operationId"=${operationId} AND "actorId"=${customerId} AS original FROM rental_waitlist_revisions
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND revision>${revision}
+      ORDER BY revision DESC LIMIT 1 FOR SHARE`) : [];
+    const at = proof.convertedAt ?? history?.occurredAt ?? (row?.orderId ? row.updatedAt : createdAt);
     if (at < createdAt || row && (row.customerId !== customerId || !revision || row.expiresAt <= at || (row.orderId
       ? row.orderId !== orderId || row.status !== "converted" || row.revision !== revision+1 || row.updatedAt.getTime() !== at.getTime()
       : row.revision !== revision || row.status !== "active" || row.updatedAt > createdAt))) continue;
+    if (history && (!row || !revision || !history.original || history.revision !== revision + 1 || history.occurredAt.getTime() !== at.getTime()
+      || requestFingerprint(history.snapshot) !== requestFingerprint(waitRevisionSnapshot({ ...row, revision: revision + 1,
+        status: "converted", updatedAt: at, orderId })))) continue;
+    // 补关联不能按扫描顺序替两个有消费依据的来源选赢家。另一把原键未核定，也不能抢先占用同一意向或观察。
+    const [ambiguous] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT linked."quoteId" AS id FROM rental_waitlist_selections s
+      JOIN rental_waitlist_selections linked ON linked."tenantId"=s."tenantId" AND linked."workspaceId"=s."workspaceId"
+        AND linked."quoteId"<>s."quoteId" AND (linked."orderId" IS NOT NULL OR linked."orderKey" IS NOT NULL)
+        AND (linked."intentId"=s."intentId" OR linked."observationId"=s."observationId" OR linked."orderId"=${orderId})
+      WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."quoteId"=${quoteId}
+      UNION ALL SELECT id FROM rental_waitlist_intents WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND "orderId"=${orderId} AND id IS DISTINCT FROM ${intentId}::text LIMIT 1`);
+    if (ambiguous) continue;
     await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(at)},"convertedIntent"="intentId"
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL`);
     if (row && !row.orderId) {
       const [converted] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET "orderId"=${orderId},"activeKey"=NULL,
         status='converted',revision=revision+1,"updatedAt"=${postgresUtc(at)} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
         AND id=${intentId} AND revision=${revision} AND status='active' RETURNING *`);
-      await saveRevision(tx, converted, { actorId: customerId, source: "system", operationId, action: "order" });
-    } else if (row) {
-      const [history] = await tx.$queryRaw<{ revision: number }[]>(sql`SELECT revision FROM rental_waitlist_revisions
-        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND revision=${row.revision}`);
-      if (!history) await saveRevision(tx, row, { actorId: customerId, source: "system", operationId, action: "order" });
-    }
+      if (!history) await saveRevision(tx, converted, { actorId: customerId, source: "system", operationId, action: "order" });
+    } else if (row && !history) await saveRevision(tx, row, { actorId: customerId, source: "system", operationId, action: "order" });
   }
 }
 

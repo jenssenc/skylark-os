@@ -2,6 +2,8 @@
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { RENTAL_HTTP_BUSINESS, RENTAL_HTTP_CORE, RENTAL_HTTP_IDEMPOTENT, RENTAL_HTTP_FUNDING, RENTAL_HTTP_OFFICIAL_CALENDAR_SOURCES, RENTAL_HTTP_SERVICE_CAPACITIES, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpBusinessContext, rentalHttpIdempotencyKey as explicitIdempotencyKey } from "./http-context";
+import { RENTAL_FILES_STORAGE, type RentalFileStorageHttpApplication } from "./http-file-applications";
+import { Optional, ServiceUnavailableException } from "@nestjs/common";
 import { Inject, BadRequestException, Body, Controller, Delete, ForbiddenException, Get, HttpCode, NotFoundException, Param, Post, Put, Query, Req } from "@nestjs/common";
 import type {
   RentalCouponTemplate,
@@ -71,7 +73,8 @@ export class RentalBusinessController {
     @Inject(RENTAL_HTTP_IDEMPOTENT) private readonly idempotent: RentalHttpApplications["idempotent"],
     @Inject(RENTAL_HTTP_FUNDING) private readonly funding: RentalHttpApplications["funding"],
     @Inject(RENTAL_HTTP_OFFICIAL_CALENDAR_SOURCES) private readonly officialSources: RentalHttpApplications["officialCalendarSources"],
-    @Inject(RENTAL_HTTP_SERVICE_CAPACITIES) private readonly serviceCapacities: RentalHttpApplications["serviceCapacities"]
+    @Inject(RENTAL_HTTP_SERVICE_CAPACITIES) private readonly serviceCapacities: RentalHttpApplications["serviceCapacities"],
+    @Optional() @Inject(RENTAL_FILES_STORAGE) private readonly proofFiles?: RentalFileStorageHttpApplication
   ) {}
 
   private async context(tenantId: string): Promise<BusinessContext> {
@@ -364,22 +367,35 @@ export class RentalBusinessController {
   // 资金事实入口：模拟仍受演练门约束；线下退押/抵扣须显式原实收与凭证。
   @Get("orders/:orderId/funding-events") fundingEvents(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string) { return this.funding.listEvents(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId); }
   @Post("orders/:orderId/funding-events/initiate") @HttpCode(201) async initiateFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: InitiateRentalFundingDto) { return this.committed(req.user.tenantId, await this.funding.recordEvent(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId, { instrument: body.instrument, action: "initiate", idempotencyKey: body.idempotencyKey, reason: body.reason, paymentMethod: parseRentalOfflinePaymentMethod(body.paymentMethod) }, req.user.displayName)); }
-  @Post("orders/:orderId/funding-events/append") @HttpCode(201) async appendFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: RentalFundingAmountDto) { return this.committed(req.user.tenantId, await this.funding.recordEvent(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId, { instrument: body.instrument, action: "append", amount: body.amount, idempotencyKey: body.idempotencyKey, reason: body.reason, paymentMethod: parseRentalOfflinePaymentMethod(body.paymentMethod) }, req.user.displayName)); }
+  @Post("orders/:orderId/funding-events/append") @HttpCode(201) async appendFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: RentalFundingAmountDto) {
+    if (body.offlineDeposit || body.offlineRentalRefund) throw new BadRequestException("线下处置凭证不能用于追加收款");
+    return this.committed(req.user.tenantId, await this.funding.recordEvent(req.user.tenantId, this.core.resolveWorkspaceId(req.user.tenantId), orderId, {
+      instrument: body.instrument, action: "append", amount: body.amount, idempotencyKey: body.idempotencyKey,
+      reason: body.reason, paymentMethod: parseRentalOfflinePaymentMethod(body.paymentMethod) }, req.user.displayName));
+  }
   @Post("orders/:orderId/funding-events/capture") @HttpCode(201) async captureFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: RentalFundingAmountDto) {
-    return this.depositDisposition(req, orderId, body, "capture");
+    return this.fundingDisposition(req, orderId, body, "capture");
   }
   @Post("orders/:orderId/funding-events/refund") @HttpCode(201) async refundFunding(@Req() req: AuthenticatedRequest, @Param("orderId") orderId: string, @Body() body: RentalFundingAmountDto) {
-    return this.depositDisposition(req, orderId, body, "refund");
+    return this.fundingDisposition(req, orderId, body, "refund");
   }
-  private async depositDisposition(req: AuthenticatedRequest, orderId: string, body: RentalFundingAmountDto, action: "refund" | "capture") {
+  private async fundingDisposition(req: AuthenticatedRequest, orderId: string, body: RentalFundingAmountDto, action: "refund" | "capture") {
     const tenantId = req.user.tenantId, workspaceId = this.core.resolveWorkspaceId(tenantId);
-    if (body.offlineDeposit) {
-      if (body.instrument !== "deposit" || !req.user.id) throw new BadRequestException("线下处置必须绑定押金及当前操作人");
+    const proof = body.offlineRentalRefund ?? body.offlineDeposit;
+    if (proof) {
+      const instrument = body.offlineRentalRefund ? "rental" : "deposit";
+      if (body.offlineDeposit && body.offlineRentalRefund || body.instrument !== instrument || !req.user.id
+        || instrument === "rental" && action !== "refund" || Array.isArray(proof))
+        throw new BadRequestException("线下处置必须与原款项和动作一致");
       await this.core.getOrder(tenantId, orderId);
-      const result = await this.funding.recordOfflineDepositDisposition(tenantId, workspaceId, orderId, {
-        ...body, ...body.offlineDeposit, action,
+      const result = await this.funding.recordOfflineDisposition(tenantId, workspaceId, orderId, {
+        instrument, action, amount: body.amount, reason: body.reason, idempotencyKey: body.idempotencyKey,
+        sourceEventId: proof.sourceEventId, evidenceFileAssetId: proof.evidenceFileAssetId,
         paymentMethod: action === "refund" ? parseRentalOfflinePaymentMethod(body.paymentMethod) : undefined
-      }, { id: req.user.id, name: req.user.displayName });
+      }, { id: req.user.id, name: req.user.displayName }, async tx => {
+        if (!this.proofFiles?.assertOfflinePaymentProof) throw new ServiceUnavailableException("当前宿主无法核验线下凭证");
+        await this.proofFiles.assertOfflinePaymentProof(tx, tenantId, workspaceId, orderId, proof.evidenceFileAssetId);
+      });
       return this.committed(tenantId, result);
     }
     return this.committed(tenantId, await this.funding.recordEvent(tenantId, workspaceId, orderId, {

@@ -27,12 +27,15 @@ export function verifyWaitConsumption(tx: object, key: string | null, quoteId: s
 }
 interface QuoteProof { request: unknown; originalInputHash: string; originalOperationKey: string }
 // 报价和建单共用同一来源链。当次找货也必须回到本人原观察，不能认领员工预览。
+// JSONB 包含关系允许字段子集，且不区分数组顺序或重复项；来源核对必须整份候选相等。
 function selectionSource(join: ReturnType<typeof sql>) {
   return sql`FROM rental_waitlist_selections s
   ${join} rental_waitlist_observations v ON v.id=s."observationId" AND v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
     AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
     AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'
-    AND v.result->>'status'='available' AND v.result->'candidates' @> jsonb_build_array(s.candidate)
+    AND v.result->>'status'='available' AND v.result->>'observedAt'=s.candidate->>'observedAt'
+    AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.result->'candidates')='array'
+      THEN v.result->'candidates' ELSE '[]'::jsonb END) AS choices(plan) WHERE choices.plan=s.candidate)
   ${join} rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
     AND q.request->>'customerId'=s."customerId" AND q.request->>'customerType'='personal'
     AND q."sourceSnapshot"->>'audience'='client' AND q."sourceSnapshot"->'actor'->>'kind'='customer'
@@ -108,10 +111,14 @@ interface OrderProof extends QuoteProof {
   quoteId: string; quoteOperationId: string; intentId: string | null; revision: number | null;
   orderId: string; createdAt: Date; convertedAt: Date | null; linked: boolean;
 }
-// 只认同一建单号对应的那一次修订。当前行就算已有订单号，也不能替代原修订和发生时间。
-export const waitConversionRevision = sql`EXISTS (SELECT 1 FROM rental_waitlist_revisions h
+// 原号和汇总共用关联判定。不能只凭成交历史把尚待修复的当前意向算成已关联。
+export const waitIntentSource = sql`LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
+  AND i.id=s."intentId" AND i."customerId"=s."customerId"`;
+export const waitIntentConverted = sql`i."orderId"=s."orderId" AND i.status='converted'
+  AND i.revision=s.revision+1 AND i."updatedAt"=s."convertedAt" AND EXISTS (SELECT 1 FROM rental_waitlist_revisions h
   WHERE h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId" AND h."intentId"=s."intentId"
     AND h.revision=s.revision+1 AND h.action='order' AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId"
+    AND h.source IN ('personal','system') AND h."delegationId" IS NULL
     AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId")`;
 export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: string, operationId: string, request?: unknown) {
   const { tenantId, workspaceId } = scope;
@@ -119,11 +126,9 @@ export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: s
   // 订单显式保存原建单时刻；幂等收据的 createdAt 则可能取决于写入会话时区，只用来核键、状态和原结果。
   const [proof] = await tx.$queryRaw<OrderProof[]>(sql`SELECT s."quoteId",s."quoteOperationId",s."intentId",s.revision,
     r."orderId",o."createdAt",s."convertedAt",q.request,q."originalInputHash",q."originalOperationKey",
-    s."orderId" IS NOT NULL AND (s."intentId" IS NULL OR (i."orderId"=o.id AND i.status='converted'
-      AND i.revision=s.revision+1 AND i."updatedAt"=s."convertedAt" AND ${waitConversionRevision})) AS linked
+    s."orderId" IS NOT NULL AND (s."intentId" IS NULL OR (${waitIntentConverted})) AS linked
     ${waitOrderSource}
-    LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
-      AND i.id=s."intentId" AND i."customerId"=s."customerId"
+    ${waitIntentSource}
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."customerId"=${customerId} AND s."orderOperationId"=${operationId}
       AND (s."intentId" IS NULL OR (i.id IS NOT NULL AND (i."orderId" IS NULL OR i."orderId"=o.id)))
       AND s."orderKey"=${key} AND r."orderId" IS NOT NULL`);

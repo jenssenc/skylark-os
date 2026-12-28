@@ -49,11 +49,14 @@ export async function waitRow(tx: WaitTx, scope: WaitScope, id: string, write = 
   if (!row) throw new NotFoundException("候补不存在");
   return row;
 }
+export function waitRevisionSnapshot(row: WaitRow) {
+  // 修订记录办理时刻的状态。即使落历史前跨过截止，原号也必须能核对到同一修订。
+  return { ...viewIntent(row, false, row.updatedAt), places: waitLocations(row.fields.demand), items: waitItems(row.fields.demand) };
+}
 export async function saveRevision(tx: WaitTx, row: WaitRow, event: { source: "personal" | "delegated" | "system";
   action: string; actorId: string; operationId: string; delegationId?: string; reason?: string }) {
   const { tenantId, workspaceId, id, revision } = row;
-  // 修订记录办理时刻的状态。即使落历史前跨过截止，原号也必须能核对到同一修订。
-  const snapshot = { ...viewIntent(row, false, row.updatedAt), places: waitLocations(row.fields.demand), items: waitItems(row.fields.demand) };
+  const snapshot = waitRevisionSnapshot(row);
   await tx.$executeRaw(sql`INSERT INTO rental_waitlist_revisions ("tenantId","workspaceId","intentId",revision,"actorId",source,
     "delegationId","operationId",action,reason,"occurredAt",snapshot) VALUES (${tenantId},${workspaceId},${id},${revision},
     ${event.actorId},${event.source},${event.delegationId ?? null},${event.operationId},${event.action},${event.reason ?? null},

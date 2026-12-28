@@ -67,8 +67,7 @@ export async function readAssetUtilization<Tx extends RentalCoreFactTransaction>
   if (history.asOf > Date.now()) throw new BadRequestException("不能在未来观察经营期间");
   let unit: string;
   if (target.kind === "asset") {
-    unit = await serialized(tx, scope, target, history, access,
-      !!(allowed("rental-core:maintenance:view") || allowed("rental-core:maintenance:manage")));
+    unit = await serialized(tx, scope, target, history, access, !!allowed("rental-core:maintenance:view"));
   } else if (target.kind === "lot") {
     const lot = await access.lot(target.lotId);
     if (lot.id !== target.lotId || lot.kind !== "lot" || locations && !locations.includes(lot.locationId)) throw denied();
@@ -142,6 +141,7 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     && (retired[0].fromStatus === "AVAILABLE" || retired[0].fromStatus === "DISABLED");
   if (!provenExit && (exit || retired.length)) history.gap("source_conflict");
   const sites: AssetSiteChange[] = [];
+  if (provenExit) sites.push({ at: exit.handedOverAt.getTime(), locationId: exit.locationId, sourceId: exit.assetHistoryId });
   const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [assetId]);
   for (const row of transfers) {
     const at = Date.parse(row.dispatchedAt);
@@ -166,30 +166,43 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     if (!period) continue;
     history.add("control", row.id, row.locationId, Date.parse(period.startAt), Date.parse(period.endAt));
   }
-  if (workVisible) {
-    const works = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, assetId, AND: [access.workWhere()],
-      createdAt: { lt: new Date(history.end) } }, select: { id: true, locationId: true, createdAt: true, status: true,
-        startedAt: true, reviewedAt: true },
-      orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
-    if (works.length > 10000) throw new ServiceUnavailableException("养护历史超过读取上限");
-    for (const work of works) {
-      sites.push({ sourceId: work.id, locationId: work.locationId, at: work.createdAt.getTime() });
-      // 管控可提前开工单，待处理不代表实物已开始养护。隔离起点由原状态历史单独提供。
-      if (!work.startedAt) {
-        if (work.status !== "pending" && work.status !== "cancelled")
-          history.gap("history_missing", work.createdAt.getTime(), work.reviewedAt?.getTime(), work.id);
-        continue;
-      }
-      if (work.startedAt.getTime() >= history.end) continue;
-      const until = work.status === "completed" || work.status === "cancelled" ? work.reviewedAt?.getTime() : history.end;
-      if (until === undefined) history.gap("history_missing", work.startedAt.getTime(), history.end, work.id);
-      else history.add("maintenance", work.id, work.locationId, work.startedAt.getTime(), until);
-    }
-  }
+  await readMaintenance(tx, scope, assetId, history, sites, workVisible ? access.workWhere() : undefined);
   const orders = await readUtilizationPossession(tx, scope, { assetId, reservedAt }, history, sites);
   // 未点选历史门店时仍受成员的地点范围限制。今天的保管地点不能证明过去的归属。
   const selected = locationId ? [locationId] : locations;
   readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
-    provenExit ? exit.handedOverAt.getTime() : null, selected && new Set(selected), orders, asset.updatedAt <= asOf ? asset.status : undefined);
+    provenExit ? exit.handedOverAt.getTime() : null, selected && new Set(selected), orders, asset.updatedAt <= asOf ? asset : undefined);
   return asset.itemGroup.unit;
+}
+
+async function readMaintenance(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: UtilizationSourceScope,
+  assetId: string, history: UtilizationHistory, sites: AssetSiteChange[], visibility?: Prisma.RentalWorkOrderWhereInput) {
+  const scope = { tenantId, workspaceId, assetId, createdAt: { lt: new Date(history.end) } };
+  const works = visibility ? await tx.rentalWorkOrder.findMany({ where: { ...scope, AND: [visibility] },
+    select: { id: true, locationId: true, createdAt: true, status: true, startedAt: true, reviewedAt: true },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 }) : [];
+  if (works.length > 10000) throw new ServiceUnavailableException("养护历史超过读取上限");
+  if (!visibility || Object.keys(visibility).length) {
+    // 对已授权的单件只查覆盖是否完整。受限工单不返回原键、地点或时间，也不能把隐去的养护当作闲置。
+    const hidden = await tx.rentalWorkOrder.findFirst({ where: { ...scope,
+      ...(works.length && { id: { notIn: works.map(work => work.id) } }),
+      AND: [
+        { OR: [{ startedAt: { lt: new Date(history.end) } }, { startedAt: null, status: { notIn: ["pending", "cancelled"] } }] },
+        { OR: [{ status: { notIn: ["completed", "cancelled"] } }, { reviewedAt: null }, { reviewedAt: { gt: new Date(history.start) } }] }
+      ] }, select: { assetId: true } });
+    if (hidden) history.gap("scope_limited");
+  }
+  for (const work of works) {
+    sites.push({ sourceId: work.id, locationId: work.locationId, at: work.createdAt.getTime() });
+    // 管控可提前开工单，待处理不代表实物已开始养护。隔离起点由原状态历史单独提供。
+    if (!work.startedAt) {
+      if (work.status !== "pending" && work.status !== "cancelled")
+        history.gap("history_missing", work.createdAt.getTime(), work.reviewedAt?.getTime(), work.id);
+      continue;
+    }
+    if (work.startedAt.getTime() >= history.end) continue;
+    const until = work.status === "completed" || work.status === "cancelled" ? work.reviewedAt?.getTime() : history.end;
+    if (until === undefined) history.gap("history_missing", work.startedAt.getTime(), history.end, work.id);
+    else history.add("maintenance", work.id, work.locationId, work.startedAt.getTime(), until);
+  }
 }

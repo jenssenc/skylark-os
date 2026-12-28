@@ -681,7 +681,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   RentalFundingAmountRequest: {
     ...objectOf({
       instrument: { type: "string", enum: ["rental", "deposit", "preauthorization"] },
-      amount: { type: "number", minimum: 0.01, description: "原 DTO 接受不小于 0.01 的数字。模拟动作沿原金额工具及存储精度，原线下押金处置另要求金额精确到分。" },
+      amount: { type: "number", minimum: 0.01, description: "线下处置要求金额精确到分，模拟动作沿原金额工具及存储精度。" },
       idempotencyKey: { type: "string", minLength: 1, pattern: "\\S" },
       reason: { type: "string", minLength: 1, pattern: "\\S" },
       paymentMethod: { type: "string", enum: ["offline_cash", "offline_transfer", null], nullable: true, description: "追加或退款时省略或 null 采用 offline_cash，抵扣时原 Controller 采用 undefined。" },
@@ -691,10 +691,18 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
           evidenceFileAssetId: { type: "string", minLength: 1, maxLength: 191 }
         }, ["sourceEventId", "evidenceFileAssetId"]),
         nullable: true,
-        description: "仅原线下实收押金的退款或抵扣，绑定本订单原 offline 收款事件和同空间已完成的线下凭证。省略或 null 时沿原模拟入口，退款方式须匹配原实收方式。"
+        description: "仅原线下实收押金的退款或抵扣，绑定本订单原 offline 收款事件和同空间已完成的线下凭证。退款方式须匹配原实收方式。"
+      },
+      offlineRentalRefund: {
+        ...objectOf({
+          sourceEventId: { type: "string", minLength: 1, maxLength: 191 },
+          evidenceFileAssetId: { type: "string", minLength: 1, maxLength: 191 }
+        }, ["sourceEventId", "evidenceFileAssetId"]),
+        nullable: true,
+        description: "只适用于 rental 的 refund，与 offlineDeposit 互斥。结算人员按原方式确认已退租金，须有原线下实收事件和独立的本单退款凭证。只记账，不发起转账。"
       }
     } satisfies Record<keyof RentalFundingAmountRequest, SchemaObject>, ["instrument", "amount", "idempotencyKey", "reason"]),
-    description: "原 RentalFundingAmountDto。追加、抵扣和退款分别沿原款项动作矩阵、余额与待收待退门禁。线下实收押金处置保存原凭证与资金事件的同事务收据。",
+    description: "追加、抵扣和退款分别核对原款项、余额与待收待退。线下处置同事务保存原凭证与资金事件。无凭证参数时仅供允许模拟的订单演练。",
     example: { instrument: "deposit", amount: 10, idempotencyKey: "funding-amount-example", reason: "原订单押金动作演练" }
   },
   RentalFundingReleaseRequest: {

@@ -4287,6 +4287,8 @@ export interface RentalFundingAmountRequest {
   paymentMethod?: RentalOfflinePaymentMethod;
   /** 仅线下实收押金退还/抵扣：原实收事件和已完成、绑定本订单的凭证。 */
   offlineDeposit?: { sourceEventId: string; evidenceFileAssetId: string };
+  /** 结算人员核实已完成的线下租金退款。沿原收款方式与本单退款凭证入账，不发起划款。 */
+  offlineRentalRefund?: { sourceEventId: string; evidenceFileAssetId: string };
 }
 
 /** MKT-02D：将已批准的增值服务退款写入模拟资金流水并闭合该服务发生项。 */

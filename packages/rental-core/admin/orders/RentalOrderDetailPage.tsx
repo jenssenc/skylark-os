@@ -37,6 +37,7 @@ import { WaitlistOrderSource } from "./WaitlistOrderSource";
 import { OrderRentBasisPanel } from "./OrderRentBasisPanel";
 import { detailResourceLabels, detailChargeLabels, knownMoney } from "./orderDetailPresentation";
 import { OrderFundingPanel } from "./OrderFundingPanel";
+import { OfflineFundingActions } from "./OfflineFundingActions";
 import detailStyles from "./OrderDetail.module.css";
 import { serviceOccurrenceNetAmount, serviceOccurrenceOriginText } from "./orderServiceOccurrence";
 import { createRentalServiceExecutionReferences, type ServiceExecutionReference } from "./service-execution-reference";
@@ -90,8 +91,8 @@ type ServiceExecutionCommand = { reference: ServiceExecutionReference; epoch: nu
 type FundingOperation = {
   instrument: RentalFundingInstrument;
   action: RentalFundingAction;
-  realDeposit?: boolean;
 };
+type SimulatedFundingValues = { amount?: number; reason: string; failureCode?: string; paymentMethod?: RentalOfflinePaymentMethod };
 
 type ExceptionReviewValues = { decision: "approved" | "rejected"; approvedChargeAmount?: number; waiverDecision?: "covered" | "excluded"; liability?: "customer" | "normal_wear" | "lessor" | "third_party" | "undetermined"; incidentAt?: string; incidentBasis?: string; waiverOccurrenceId?: string; reason: string };
 
@@ -276,7 +277,7 @@ function RentalOrderDetailContent() {
   const [noShowForm] = Form.useForm<{ reason: string }>();
   const [substitutionForm] = Form.useForm<{ toItemGroupId: string }>();
   const [partialReturnForm] = Form.useForm<{ items: Array<{ allocationId: string; quantity: number }> }>();
-  const [fundingForm] = Form.useForm<{ amount?: number; reason: string; failureCode?: string; paymentMethod?: RentalOfflinePaymentMethod; sourceEventId?: string; evidenceFileAssetId?: string; confirmed?: boolean }>();
+  const [fundingForm] = Form.useForm<SimulatedFundingValues>();
   const [exceptionReviewForm] = Form.useForm<ExceptionReviewValues>();
   const [exceptionCustomerResponseForm] = Form.useForm<RecordRentalInspectionExceptionCustomerResponseRequest>();
   const [exceptionAdjustmentForm] = Form.useForm<AdjustRentalInspectionExceptionRequest>();
@@ -370,7 +371,9 @@ function RentalOrderDetailContent() {
   const funding = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "order", id, "funding", queryScope], enabled: Boolean(id) && canViewFunding,
     queryFn: async ({ signal }) => {
       const result = await rentalCoreApi.fundingEvents(id, { signal });
-      if (signal.aborted || result.orderId !== id) throw new Error(t("订单范围已变化"));
+      if (signal.aborted || result.orderId !== id || result.events.some(row => row.orderId !== id
+        || row.tenantId !== context.session.tenant?.tenantId || row.workspaceId !== context.session.currentWorkspaceId))
+        throw new Error(t("订单范围已变化"));
       return result;
     } });
   const fundingBalance = canViewFunding && funding.isSuccess && !funding.isPlaceholderData ? funding.data : undefined;
@@ -557,21 +560,10 @@ function RentalOrderDetailContent() {
     }
   };
   const fundingAction = useMutation({
-    mutationFn: async (values: { amount?: number; reason: string; failureCode?: string; paymentMethod?: RentalOfflinePaymentMethod; sourceEventId?: string; evidenceFileAssetId?: string; confirmed?: boolean }) => {
+    mutationFn: async (values: SimulatedFundingValues) => {
       const operation = fundingOperation!;
-      if (operation.realDeposit) {
-        if (!values.confirmed || !values.sourceEventId || !values.evidenceFileAssetId) throw new Error(t("须确认实际线下处置并填写原实收和凭证"));
-        const input = { instrument: "deposit" as const, amount: Number(values.amount), reason: values.reason,
-          paymentMethod: operation.action === "refund" ? values.paymentMethod : undefined,
-          offlineDeposit: { sourceEventId: values.sourceEventId, evidenceFileAssetId: values.evidenceFileAssetId } };
-        const scope = currentServiceExecutionScope(), epoch = currentSessionEpoch();
-        const reference = await retainReturnOperation(serviceReferenceStorage(), scope, id, "deposit", { ...input, action: operation.action });
-        if (!serviceCommandIsCurrent(reference, epoch)) throw new Error(t("登录或订单范围已变化"));
-        const result = operation.action === "capture" ? await rentalCoreApi.captureFunding(id, { ...input, idempotencyKey: reference.key })
-          : await rentalCoreApi.refundFunding(id, { ...input, idempotencyKey: reference.key });
-        clearReturnOperation(serviceReferenceStorage(), reference);
-        return result;
-      }
+      if (!context.getSession().hasPermission("rental-os:order:settle") || funding.isFetching || !fundingBalance?.simulationAllowed)
+        throw new Error(t("当前操作不可用"));
       const idempotencyKey = crypto.randomUUID();
       if (operation.action === "initiate") return rentalCoreApi.initiateFunding(id, { instrument: operation.instrument, idempotencyKey, reason: values.reason, paymentMethod: values.paymentMethod });
       if (operation.action === "release") return rentalCoreApi.releaseFunding(id, { idempotencyKey, reason: values.reason });
@@ -582,11 +574,10 @@ function RentalOrderDetailContent() {
       return rentalCoreApi.refundFunding(id, request);
     },
     onSuccess: async () => {
-      const realDeposit = fundingOperation?.realDeposit;
       setFundingOperation(undefined);
       fundingForm.resetFields();
       await queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "funding"] });
-      message.success(t(realDeposit ? "线下押金处置及原凭证已记录" : "模拟资金事件已记录"));
+      message.success(t("模拟资金事件已记录"));
     },
     onError: () => message.error(t("操作失败，请检查当前余额、动作顺序和订单范围"))
   });
@@ -1049,8 +1040,8 @@ function RentalOrderDetailContent() {
     }
   });
   const fundingEditor = useOrderEditor({ form: fundingForm,
-    identity: fundingOperation ? JSON.stringify([id, fundingOperation.instrument, fundingOperation.action, fundingOperation.realDeposit]) : undefined,
-    disabled: !canSettleFunding, onSave: values => fundingAction.mutateAsync(values) });
+    identity: fundingOperation ? JSON.stringify([id, fundingOperation.instrument, fundingOperation.action]) : undefined,
+    disabled: !canSettleFunding || funding.isFetching || !fundingBalance?.simulationAllowed, onSave: values => fundingAction.mutateAsync(values) });
   const exceptionReviewEditor = useOrderEditor({ form: exceptionReviewForm,
     identity: exceptionReview ? JSON.stringify([id, exceptionReview.inspectionId, exceptionReview.exceptionIndex]) : undefined,
     disabled: !canReviewFees, onSave: values => reviewException.mutateAsync(values) });
@@ -1454,13 +1445,17 @@ function RentalOrderDetailContent() {
         ]} /> : <span style={{ color: "var(--text-secondary)" }}>{t("当前订单没有需要人工裁定的费用事项。")}</span>}
       </ListSection>}
 {canViewFunding ? <OrderFundingPanel order={detail} funding={fundingBalance} loading={funding.isFetching} error={funding.isError} refresh={() => funding.refetch()} depositRequirement={depositRequirement} preauthorizationRequirement={preauthorizationRequirement} actions={{
- rental: <>{canSettleFunding && fundingBalance?.simulationAllowed === true && <Space wrap>
+          rental: <>
+            {canSettleFunding && fundingBalance?.balanceBasis === "real" && <OfflineFundingActions order={detail} account="rental"
+              funding={fundingBalance} loading={funding.isFetching || order.isFetching} refresh={refresh} />}
+            {canSettleFunding && fundingBalance?.simulationAllowed === true && <Space wrap>
             {fundingBalance.rental.balance + fundingBalance.rental.pendingExtensionAmount > 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "append" })}>{t("登记模拟收款／补款")}</Button>}
             {fundingBalance.rental.balance < 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "refund" })}>{t("办理模拟退款")}</Button>}
-          </Space>}</>, deposit: <>{canSettleFunding && fundingBalance?.balanceBasis === "real" && fundingBalance.deposit.balance > 0 && fundingBalance.events.some(row => row.instrument === "deposit" && row.provider === "offline" && ["initiate", "append"].includes(row.action)) && <Space>
-              <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "refund", realDeposit: true })}>{t("确认线下退押")}</Button>
-              <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "capture", realDeposit: true })}>{t("确认押金抵扣")}</Button>
-            </Space>}{canSettleFunding && fundingBalance?.simulationAllowed === true && <>{depositRequirement > 0 && !fundingBalance?.deposit.collected && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "initiate" })}>{t("模拟收取押金")}</Button>}
+          </Space>}</>,
+          deposit: <>
+            {canSettleFunding && fundingBalance?.balanceBasis === "real" && <OfflineFundingActions order={detail} account="deposit"
+              funding={fundingBalance} loading={funding.isFetching || order.isFetching} refresh={refresh} />}
+            {canSettleFunding && fundingBalance?.simulationAllowed === true && <>{depositRequirement > 0 && !fundingBalance.deposit.collected && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "initiate" })}>{t("模拟收取押金")}</Button>}
 {(fundingBalance?.deposit.collected ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "append" })}>{t("追加押金")}</Button>}
 {(fundingBalance?.deposit.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "capture" })}>{t("押金抵扣")}</Button>}
 {(fundingBalance?.deposit.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "refund" })}>{t("押金退款")}</Button>}
@@ -1940,16 +1935,11 @@ function RentalOrderDetailContent() {
     </Modal>
     <Modal title={t("替换套装组成")} open={Boolean(substitution)} onCancel={() => substitutionEditor.dismiss(() => setSubstitution(undefined))} onConfirm={substitutionEditor.confirm} confirmLoading={substitutionEditor.busy || substitute.isPending} destroyOnHidden cancelButtonProps={{ disabled: substitutionEditor.busy }} closable={!substitutionEditor.busy}><Form form={substitutionForm} disabled={substitutionEditor.busy} layout="vertical" {...substitutionEditor.formProps}><Form.Item label={t("当前组成")}><Input disabled value={groups.data?.find((group) => group.id === substitution?.fromItemGroupId)?.name} /></Form.Item><Form.Item name="toItemGroupId" label={t("替代商品")} rules={[{ required: true }]}><Select options={substitutionOptions} placeholder={t("选择同一替代组的候选商品")} /></Form.Item></Form></Modal>
     <Modal presentation="side" title={detail?.ruleSnapshot?.fulfillment?.returnInspectionRequired ? t("部分归还检查") : t("部分归还")} open={partialReturnOpen} onCancel={() => partialReturnEditor.dismiss(() => setPartialReturnOpen(false))} onConfirm={partialReturnEditor.confirm} confirmLoading={partialReturnEditor.busy || partialReturn.isPending} destroyOnHidden cancelButtonProps={{ disabled: partialReturnEditor.busy }} closable={!partialReturnEditor.busy}><Form form={partialReturnForm} disabled={partialReturnEditor.busy} layout="vertical" {...partialReturnEditor.formProps}><Alert type="info" showIcon title={detail?.ruleSnapshot?.fulfillment?.returnInspectionRequired ? t("选择本批归还项后，下一步填写归还检查。") : t("本批实物会直接释放；最后一批仍须使用整单归还。")} style={{ marginBottom: 16 }} /><Form.List name="items">{(fields, { add, remove }) => <Space orientation="vertical" style={{ width: "100%" }}>{fields.map((field) => <Space key={field.key} align="start" wrap style={{ width: "100%" }}><Form.Item name={[field.name, "allocationId"]} rules={[{ required: true }]} style={{ flex: "1 1 220px", minWidth: 0, maxWidth: "100%" }}><Select style={{ width: "min(100%, var(--rental-control-width-wide))" }} placeholder={t("选择待归还资产或数量项")} options={detail?.allocations.filter((allocation) => allocation.status === "picked_up").map((allocation) => ({ value: allocation.id, label: allocation.assetNo ?? `${groups.data?.find((group) => group.id === allocation.itemGroupId)?.name ?? t("数量库存")} · ${t("剩余")} ${allocation.quantity}` }))} /></Form.Item><Form.Item name={[field.name, "quantity"]} rules={[{ required: true }]}><InputNumber min={1} precision={0} style={{ width: "min(100%, var(--rental-control-width-compact))" }} /></Form.Item><Button type="text" danger aria-label={t("移除归还项")} icon={<MinusCircleOutlined />} onClick={() => remove(field.name)} /></Space>)}<Button type="dashed" icon={<PlusOutlined />} onClick={() => add({ quantity: 1 })}>{t("增加归还项")}</Button></Space>}</Form.List></Form></Modal>
-    <Modal title={fundingOperation ? `${t(FUNDING_ACTION_LABELS[fundingOperation.action])}${t(FUNDING_INSTRUMENT_LABELS[fundingOperation.instrument])}（${t(fundingOperation.realDeposit ? "线下实款确认" : "模拟")}）` : t("模拟资金操作")} open={Boolean(fundingOperation)} onCancel={() => fundingEditor.dismiss(() => { setFundingOperation(undefined); fundingForm.resetFields(); })} onConfirm={fundingEditor.confirm} confirmLoading={fundingEditor.busy || fundingAction.isPending} destroyOnHidden cancelButtonProps={{ disabled: fundingEditor.busy }} closable={!fundingEditor.busy}>
-      <Alert type="warning" showIcon title={t(fundingOperation?.realDeposit ? "仅在实际完成线下退押或核准抵扣后登记，须提供原实收和凭证；本入口不会代发线上退款。" : "本操作仅写入模拟资金流水，不会发起真实扣款或冻结。")} style={{ marginBottom: 16 }} />
+    <Modal title={fundingOperation ? `${t(FUNDING_ACTION_LABELS[fundingOperation.action])}${t(FUNDING_INSTRUMENT_LABELS[fundingOperation.instrument])}（${t("模拟")}）` : t("模拟资金操作")} open={Boolean(fundingOperation && canSettleFunding && fundingBalance?.simulationAllowed)} onCancel={() => fundingEditor.dismiss(() => { setFundingOperation(undefined); fundingForm.resetFields(); })} onConfirm={fundingEditor.confirm} confirmLoading={fundingEditor.busy || fundingAction.isPending} destroyOnHidden cancelButtonProps={{ disabled: fundingEditor.busy }} closable={!fundingEditor.busy}>
+      <Alert type="warning" showIcon title={t("本操作仅写入模拟资金流水，不会发起真实扣款或冻结。")} style={{ marginBottom: 16 }} />
       <Form form={fundingForm} disabled={fundingEditor.busy} layout="vertical" {...fundingEditor.formProps}>
         {fundingOperation && !["initiate", "release", "fail"].includes(fundingOperation.action) && <Form.Item name="amount" label={t("金额")} rules={[{ required: true }]}><InputNumber min={0.01} precision={2} prefix={symbol} style={{ width: "100%" }} /></Form.Item>}
         {fundingOperation && !["capture", "release"].includes(fundingOperation.action) && <Form.Item name="paymentMethod" label={t("收退款方式")} rules={[{ required: true, message: t("请选择收退款方式") }]}><Select options={offlinePaymentMethods.map((value) => ({ value, label: t(OFFLINE_PAYMENT_METHOD_LABELS[value]) }))} /></Form.Item>}
-        {fundingOperation?.realDeposit && <>
-          <Form.Item name="sourceEventId" label={t("原线下押金实收")} rules={[{ required: true }]}><Select options={(fundingBalance?.events ?? []).filter(row => row.instrument === "deposit" && row.provider === "offline" && ["initiate", "append"].includes(row.action)).map(row => ({ value: row.id, label: `${row.at} · ${money(row.amount)} · ${row.id}` }))} /></Form.Item>
-          <Form.Item name="evidenceFileAssetId" label={t("已完成的本单线下凭证引用")} rules={[{ required: true }]}><Input /></Form.Item>
-          <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认实际线下处置")); } }]}><Checkbox>{t("已核实实际退押或批准的应收抵扣，并核对本单凭证")}</Checkbox></Form.Item>
-        </>}
         {fundingOperation?.action === "fail" && <Form.Item name="failureCode" label={t("失败原因码")} rules={[{ required: true }]}><Input placeholder={t("例如 provider_timeout")} /></Form.Item>}
         <Form.Item name="reason" label={t("操作原因")} rules={[{ required: true }]}><Input.TextArea rows={3} /></Form.Item>
       </Form>

@@ -37,6 +37,7 @@ const hour = 3_600_000;
 const maxPlans = 32;
 const maxDates = 9;
 const maxQuoteGroups = 100;
+const preference = { original: 0, reschedule: 1, location: 2, substitute: 3 } as const;
 
 function times(demand: WaitlistDemand, observed: number) {
   const start = Date.parse(demand.startAt), end = Date.parse(demand.endAt);
@@ -327,11 +328,18 @@ function matchesPlan(request: RentalQuoteSnapshotV1["request"], plan: ClientCrea
 type MatchCore = Pick<RentalHttpApplications["core"], "readBusinessContext" | "resolvePricingGroupQuotePreview" | "readWaitlistSupply">;
 type MatchBusiness = Pick<RentalHttpApplications["business"], "previewWaitlistQuote">;
 
-function shortageLines(plan: WaitlistPlan, deficits: WaitlistDeficit[]): WaitlistShortage[] {
+/** 缺件必须指向实际不足的报价行或其必需件。每个池只准出现一次，避免重复计量或覆盖缺口。 */
+function shortageLines(plan: WaitlistPlan, deficits: WaitlistDeficit[], groups: ReadonlyMap<string, RentalItemGroup>): WaitlistShortage[] {
+  const seen = new Set<string>();
   return deficits.map(({ itemGroupId, missingQuantity, indexes }) => {
-    if (!itemGroupId || !Number.isSafeInteger(missingQuantity) || missingQuantity <= 0 || !indexes.length
-      || indexes.some(index => !Number.isInteger(index) || !plan.sourceLines[index]?.length))
+    if (!itemGroupId || seen.has(itemGroupId) || !Number.isSafeInteger(missingQuantity) || missingQuantity <= 0 || !indexes.length
+      || indexes.some(index => {
+        const selected = plan.request.lines[index]?.itemGroupId;
+        if (!Number.isInteger(index) || !selected || !plan.sourceLines[index]?.length) return true;
+        return selected !== itemGroupId && !groups.get(selected)?.bundleComponents.some(part => !part.optional && part.itemGroupId === itemGroupId);
+      }))
       throw new ServiceUnavailableException("候补缺件来源不完整");
+    seen.add(itemGroupId);
     const ids = [...new Set(indexes.flatMap(index => plan.sourceLines[index]))];
     return { lineId: ids[0], itemGroupId, missingQuantity,
       reason: ids.length === 1 ? "必要库存不足" : "多行共用库存不足，涉及需求行 " + ids.join("、") };
@@ -416,6 +424,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     const places = new Map(context.locations.filter(row => row.tenantId === tenantId && row.status === "enabled").map(row => [row.id, row]));
     const operators = new Map(context.operators.filter(row => row.tenantId === tenantId && row.status === "enabled").map(row => [row.id, row]));
     const candidates: WaitlistCandidate[] = [], shortages: WaitlistShortage[] = [];
+    const withinBudget = new Set<string>();
     const reasons = new Set<string>();
     const alternatives = new Map<string, string[]>();
     const guided = new Set<WaitlistPlan>();
@@ -506,11 +515,12 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           continue;
         }
         if (!inventory.available) {
+          const missing = shortageLines(plan, deficits, groups);
           if (pendingReturn) reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
           if (!deficits.length) reasons.add("无法证明所选套装完整可用");
           else if (!quote.serviceSnapshots.length || services?.available) shortage = true;
           // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
-          if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));
+          if (plan.kind === "original") shortages.push(...missing);
           if (incomplete && (!quote.serviceSnapshots.length || services?.available))
             prioritizeShortfall(plans, position, demand, deficits, groups, alternatives, guided);
           continue;
@@ -524,6 +534,8 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           if (equipment === "verified") evidence.basis.push("已核实整套器材存在连续可排且兼容的实物组合");
           const candidate = candidateOf(input, plan, quote, observedAt, evidence.basis);
           if (!candidates.some(row => row.candidateId === candidate.candidateId)) candidates.push(candidate);
+          if (demand.budget?.currency === quote.currency && quote.payableAmount <= demand.budget.amount)
+            withinBudget.add(candidate.candidateId);
         }
       } catch (error) {
         if (error instanceof BadRequestException || error instanceof NotFoundException) {
@@ -540,6 +552,9 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     }
     assertCurrent();
     const valid = candidates.filter(row => Date.parse(row.expiresAt) > Date.now());
+    // 仅在同类、已经整单复核的候选之间优先展示符合预算的方案。同档沿用日期和地点的稳定次序。
+    if (withinBudget.size) valid.sort((a, b) => preference[a.kind] - preference[b.kind]
+      || Number(withinBudget.has(b.candidateId)) - Number(withinBudget.has(a.candidateId)));
     if (valid.length < candidates.length) { complete = false; reasons.add("部分方案已过期，请重新查货"); }
     if (!complete) reasons.add("仅核对了部分方案，尚未查全");
     const status = valid.length ? "available" : failed ? "unavailable" : !complete ? "incomplete"

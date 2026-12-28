@@ -948,7 +948,7 @@ export class InitiateRentalFundingDto implements InitiateRentalFundingRequest {
   paymentMethod?: (typeof OFFLINE_PAYMENT_METHODS)[number];
 }
 
-/** 追加、抵扣/转扣、退款：都带金额与幂等键。 */
+/** 退租金与处置押金共用原收据及订单文件引用。 */
 export class OfflineDepositEvidenceDto {
   @IsString() @IsNotEmpty() @MaxLength(191) sourceEventId!: string;
   @IsString() @IsNotEmpty() @MaxLength(191) evidenceFileAssetId!: string;
@@ -957,6 +957,8 @@ export class OfflineDepositEvidenceDto {
 export class RentalFundingAmountDto implements RentalFundingAmountRequest {
   @IsOptional() @ValidateNested() @Type(() => OfflineDepositEvidenceDto)
   offlineDeposit?: OfflineDepositEvidenceDto;
+  @IsOptional() @ValidateNested() @Type(() => OfflineDepositEvidenceDto)
+  offlineRentalRefund?: OfflineDepositEvidenceDto;
   @IsIn(FUNDING_INSTRUMENTS)
   instrument!: (typeof FUNDING_INSTRUMENTS)[number];
 
