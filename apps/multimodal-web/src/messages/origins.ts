@@ -1,7 +1,7 @@
 /** 从原消息和原订单读口提取导航定位；详情仍由各业务路由核权。 */
 import { z } from "zod";
 import { uncollectedStatus } from "../transport/delivery-source";
-import { ClientError, type ClientItem, type ClientLifetime, type ClientPageData, type ClientPageRequest, type ClientScope } from "@rental-os/platform-client-contracts";
+import { ClientError, type ClientItem, type ClientLifetime, type ClientPageData, type ClientPageRequest, type ClientRoute, type ClientScope } from "@rental-os/platform-client-contracts";
 import { createBookingsClientPort } from "@rental-os/multimodal-core/client-bookings";
 import { CUSTOMER_COMMUNICATION_ROUTES, createCustomerCommunicationClientRoutes } from "@rental-os/multimodal-core/client-communications";
 import { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
@@ -20,6 +20,8 @@ const BookingLocator = z.object({ id: Id, tenantId: z.string(), requesterUserId:
   railwayRequest: z.object({ bookingId: Id, revision: Revision, orderId: Id }).optional() });
 const ExceptionLocator = z.object({ kind: z.string(), value: z.object({ id: Id, revision: Revision, tenantId: z.string(),
   enterpriseId: Id, customerUserId: z.string(), orderId: Id }) });
+// 消息进入的是当前原件，不能混用索赔引用的历史保单、批次或其他来源参数。
+const MessageEntry = z.object({ messageOriginId: Id, kind: z.string(), id: Id, orderId: Id }).strict();
 const OrderLocator = z.object({ kind: z.literal("order"), value: z.object({ id: Id, kind: z.enum(["transport", "service"]), tenantId: z.string(),
   enterpriseId: Id, customerId: Id, customerUserId: z.string(), revision: Revision }) });
 const direct = {
@@ -37,6 +39,7 @@ const exceptionOrigins = {
   exception_emergency: { kind: "emergency", title: "查看原应急保全" }
 } as const;
 const needsOrder = new Set(["handover", "pickup_handover", "commission", "plan", "reverse_plan", "project_plan"]);
+const exceptionTarget = (kind: string) => Object.hasOwn(exceptionOrigins, kind) ? exceptionOrigins[kind as keyof typeof exceptionOrigins] : undefined;
 
 async function observePage(http: OrdersClientRequest, observedPath: string, load: (reader: OrdersClientRequest) => Promise<ClientPageData>) {
   let response: unknown, count = 0;
@@ -104,8 +107,7 @@ async function bookingOrigins(http: OrdersClientRequest, source: { id: string; r
   return items;
 }
 
-export async function readCustomerMessageOrigins(http: OrdersClientRequest, request: ClientPageRequest, page: ClientPageData, scope: ClientScope,
-  lifetime: ClientLifetime): Promise<ClientItem[]> {
+async function readMessage(http: OrdersClientRequest, request: ClientPageRequest, scope: ClientScope, lifetime: ClientLifetime) {
   lifetime.assertCurrent();
   if (scope.principal.audience !== "client") throw new ClientError("denied");
   const id = Id.parse(request.params.id);
@@ -116,7 +118,44 @@ export async function readCustomerMessageOrigins(http: OrdersClientRequest, requ
   });
   lifetime.assertCurrent();
   const origin = MessageLocator.parse(message.response);
-  if (origin.id !== id || !page.actionBasis || page.actionBasis !== message.page.actionBasis) throw new ClientError("stale");
+  if (origin.id !== id || !message.page.actionBasis) throw new ClientError("unavailable");
+  return { ...message, origin };
+}
+
+function exceptionReference(origin: z.infer<typeof MessageLocator>, response: unknown, scope: ClientScope) {
+  const { source } = origin, { kind, value } = ExceptionLocator.parse(response);
+  if (exceptionTarget(source.kind)?.kind !== kind
+    || value.id !== source.id || value.revision < source.revision || value.enterpriseId !== origin.enterpriseId
+    || value.tenantId !== scope.principal.tenantId || value.customerUserId !== scope.principal.subjectId) throw new ClientError("unavailable");
+  const version = value.revision === source.revision ? "原记录修订 " + value.revision
+    : "消息引用修订 " + source.revision + "，当前为修订 " + value.revision + "，请按最新记录核对";
+  return { value, version };
+}
+
+// 原通知打开后，收件记录可能已被清除或撤回。只对从消息打开的详情核对来源，普通详情和原收据不依赖收件箱。
+export function withMessageReturn(http: OrdersClientRequest, load: ClientRoute["load"],
+  loadFrom: (reader: OrdersClientRequest) => ClientRoute["load"]): ClientRoute["load"] {
+  return async (request, scope, lifetime) => {
+    if (request.params.messageOriginId === undefined) return load(request, scope, lifetime);
+    const { messageOriginId: id, kind, orderId, id: sourceId } = MessageEntry.parse(request.params);
+    const { origin } = await readMessage(http, { params: { id }, search: "" }, scope, lifetime);
+    const { source } = origin;
+    if (origin.state === "withdrawn" || origin.state === "expired" || source.id !== sourceId
+      || exceptionTarget(source.kind)?.kind !== kind) throw new ClientError("unavailable");
+    const { response, page } = await observePage(http, `/my/transport/exceptions/${kind}/${source.id}`,
+      reader => loadFrom(reader)({ params: { kind, id: source.id, orderId }, search: "" }, scope, lifetime));
+    lifetime.assertCurrent();
+    const { value, version } = exceptionReference(origin, response, scope);
+    if (value.orderId !== orderId) throw new ClientError("unavailable");
+    return { ...page, items: [{ id: "return-to-message", title: "返回原消息", detail: version,
+      destination: { routeId: CUSTOMER_COMMUNICATION_ROUTES.message, params: { id } } }, ...page.items] };
+  };
+}
+
+export async function readCustomerMessageOrigins(http: OrdersClientRequest, request: ClientPageRequest, page: ClientPageData, scope: ClientScope,
+  lifetime: ClientLifetime): Promise<ClientItem[]> {
+  const message = await readMessage(http, request, scope, lifetime), { origin } = message;
+  if (page.actionBasis !== message.page.actionBasis) throw new ClientError("stale");
   if (origin.state === "withdrawn" || origin.state === "expired") return [];
   const { kind, id: sourceId } = origin.source;
   if (kind === "waybill") return waybillOrigins(http, message.response, scope, lifetime);
@@ -137,23 +176,19 @@ export async function readCustomerMessageOrigins(http: OrdersClientRequest, requ
       return [{ id: "original-cooperation-unavailable", title: "暂时无法打开原合作申请", detail: "请从我的合作申请核对当前状态。" }];
     }
   }
-  if (Object.hasOwn(exceptionOrigins, kind)) {
-    const target = exceptionOrigins[kind as keyof typeof exceptionOrigins];
+  const target = exceptionTarget(kind);
+  if (target) {
     const params = { kind: target.kind, id: sourceId };
     const items: ClientItem[] = [];
     try {
       const { response, page: original } = await observePage(http, `/my/transport/exceptions/${target.kind}/${sourceId}`,
         reader => createExceptionsClientPort(reader).record({ params, search: "" }, scope, lifetime));
       lifetime.assertCurrent();
-      const record = ExceptionLocator.parse(response), value = record.value;
-      if (record.kind !== target.kind || value.id !== sourceId || value.revision < origin.source.revision || value.enterpriseId !== origin.enterpriseId
-        || value.tenantId !== scope.principal.tenantId || value.customerUserId !== scope.principal.subjectId) throw new ClientError("unavailable");
-      const status = record.kind === "delivery" && original.items.some(row => row.id === "non-collection")
+      const { value, version } = exceptionReference(origin, response, scope);
+      const status = target.kind === "delivery" && original.items.some(row => row.id === "non-collection")
         ? uncollectedStatus : original.items.find(row => row.id === "state")?.status;
-      const version = value.revision === origin.source.revision ? "原记录修订 " + value.revision
-        : "消息引用修订 " + origin.source.revision + "，当前为修订 " + value.revision + "，请按最新记录核对";
       items.push({ id: "original-exception", title: target.title, detail: [version, status].filter(Boolean).join(" · "),
-        destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.record, params: { ...params, orderId: value.orderId } } });
+        destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.record, params: { ...params, orderId: value.orderId, messageOriginId: origin.id } } });
       // 原合同号来自已核权的异常记录；再次读原订单，不能用消息正文或实际办理企业代替合同关系。
       const { orderId } = value;
       const order = await observePage(http, `/my/transport/records/order/${orderId}`,
