@@ -105,6 +105,7 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
         ...(!directService ? ["须核实独立服务合同生效、固定收费范围及其变更"] : []),
         ...(!accepted ? ["独立服务须逐行取得客户验收回执后核清费用范围"] : [])];
     return { tenantId: access.tenantId, enterpriseId, business,
+      ...(business.kind === "service" ? { serviceScopeReasons: [...reasons] } : {}),
       fulfillmentComplete: service?.fulfillmentComplete ?? facts.fulfillment?.fulfillmentComplete ?? null,
       // 验收回执只证明服务交付。合同应备单证没有完整目录，逐份列出且保留待核。
       documentsComplete: null, invoicesComplete: null, financialSourceComplete: directService && accepted,
