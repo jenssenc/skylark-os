@@ -3,6 +3,8 @@ export * from "./core-identity";
 export * from "./contracts";
 export * from "./asset-schedule";
 export * from "./asset-controls";
+export * from "./preventive-maintenance";
+export * from "./preventive-maintenance-policy";
 export * from "./asset-transfers";
 export * from "./asset-operating-profile";
 export * from "./asset-rental-lineage";

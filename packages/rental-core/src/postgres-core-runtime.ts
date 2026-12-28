@@ -2268,6 +2268,103 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return this.factStore.changeAssetControl(tenantId, id, action, input, tx);
   }
 
+  private async readPreventiveMaintenanceTimeZone(tenantId: string, workspaceId: string) {
+    if (!this.configStore.readReadinessConfiguration) return DEFAULT_BUSINESS_TIME_ZONE;
+    const configuration = await this.configStore.readReadinessConfiguration(tenantId, workspaceId);
+    const timeZone = configuration.businessSettings?.calendar.timeZone ?? DEFAULT_BUSINESS_TIME_ZONE;
+    return isValidTimeZone(timeZone) ? timeZone : DEFAULT_BUSINESS_TIME_ZONE;
+  }
+  preventiveMaintenanceOverview(tenantId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.preventiveMaintenanceOverview) throw new ServiceUnavailableException("预防性养护持久读取未装配");
+    return this.factStore.preventiveMaintenanceOverview(tenantId, (t, w) => this.readPreventiveMaintenanceTimeZone(t, w));
+  }
+  previewPreventiveMaintenanceActivation(tenantId: string, planId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.previewPreventiveMaintenanceActivation) throw new ServiceUnavailableException("预防性养护预览未装配");
+    return this.factStore.previewPreventiveMaintenanceActivation(tenantId, planId);
+  }
+  preventiveMaintenancePlanHistory(tenantId: string, planId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.preventiveMaintenancePlanHistory) throw new ServiceUnavailableException("预防性养护履历未装配");
+    return this.factStore.preventiveMaintenancePlanHistory(tenantId, planId);
+  }
+  preventiveMaintenanceObligationHistory(tenantId: string, obligationId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.preventiveMaintenanceObligationHistory) throw new ServiceUnavailableException("预防性养护待办履历未装配");
+    return this.factStore.preventiveMaintenanceObligationHistory(tenantId, obligationId);
+  }
+  verifyPreventiveMaintenanceReceiptScope(tenantId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.verifyPreventiveMaintenanceReceiptScope) throw new ServiceUnavailableException("预防性养护收据范围未装配");
+    return this.factStore.verifyPreventiveMaintenanceReceiptScope(tenantId);
+  }
+  savePreventiveMaintenancePlanDraft(tenantId: string, planId: string | undefined, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.savePreventiveMaintenancePlanDraft || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.savePreventiveMaintenancePlanDraft(tenantId, planId, input, tx);
+  }
+  adoptLegacyPreventiveMaintenancePlan(tenantId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.adoptLegacyPreventiveMaintenancePlan || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.adoptLegacyPreventiveMaintenancePlan(tenantId, input, tx);
+  }
+  changePreventiveMaintenancePlanState(tenantId: string, planId: string, action: "publish" | "pause" | "resume" | "retire", input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.changePreventiveMaintenancePlanState || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.changePreventiveMaintenancePlanState(tenantId, planId, action, input, tx);
+  }
+  verifyPreventiveMaintenanceBaseline(tenantId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.verifyPreventiveMaintenanceBaseline || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.verifyPreventiveMaintenanceBaseline(tenantId, input, tx);
+  }
+  scanPreventiveMaintenanceObligations(tenantId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.scanPreventiveMaintenanceObligations || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.scanPreventiveMaintenanceObligations(tenantId, input, tx, (t, w) => this.readPreventiveMaintenanceTimeZone(t, w));
+  }
+  schedulePreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.schedulePreventiveMaintenanceObligation || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.schedulePreventiveMaintenanceObligation(tenantId, obligationId, input, tx);
+  }
+  deferPreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.deferPreventiveMaintenanceObligation || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.deferPreventiveMaintenanceObligation(tenantId, obligationId, input, tx);
+  }
+  recordPreventiveMaintenanceExecution(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.recordPreventiveMaintenanceExecution || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.recordPreventiveMaintenanceExecution(tenantId, obligationId, input, tx);
+  }
+  acceptPreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.acceptPreventiveMaintenanceObligation || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.acceptPreventiveMaintenanceObligation(tenantId, obligationId, input, tx);
+  }
+  cancelPreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.cancelPreventiveMaintenanceObligation || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.cancelPreventiveMaintenanceObligation(tenantId, obligationId, input, tx);
+  }
+  recordPreventiveMaintenanceReadingAdjustment(tenantId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.recordPreventiveMaintenanceReadingAdjustment || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.recordPreventiveMaintenanceReadingAdjustment(tenantId, input, tx);
+  }
+  resolvePreventiveMaintenanceReadingReview(tenantId: string, adjustmentId: string, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.resolvePreventiveMaintenanceReadingReview || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.resolvePreventiveMaintenanceReadingReview(tenantId, adjustmentId, input, tx);
+  }
+  savePreventiveMaintenanceContractor(tenantId: string, contractorId: string | undefined, input: unknown, tx: TTransaction) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.savePreventiveMaintenanceContractor || !tx) throw new ServiceUnavailableException("预防性养护事务未装配");
+    return this.factStore.savePreventiveMaintenanceContractor(tenantId, contractorId, input, tx);
+  }
+
   async listWorkOrderAssets(tenantId: string): Promise<import("./contracts").RentalWorkOrderAsset[]> {
     this.workspaceOf(tenantId);
     return (await this.factStore.listAssets(tenantId))

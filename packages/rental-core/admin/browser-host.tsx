@@ -58,6 +58,12 @@ export function createRentalBrowserAdminHost(options: RentalBrowserAdminHostOpti
         viewOrders: auth.hasPermission("rental-os:order:view"),
         restore: auth.hasPermission("rental-core:maintenance:review") || auth.hasPermission("rental-core:asset:manage"),
       },
+      preventiveMaintenancePermissions: {
+        planManage: auth.hasPermission("rental-core:maintenance:plan:manage"),
+        workManage: auth.hasPermission("rental-core:maintenance:manage"),
+        workReview: auth.hasPermission("rental-core:maintenance:review"),
+        emergency: auth.hasPermission("rental-core:asset:control:emergency"),
+      },
       categoryGovernancePreviewEnabled: options.categoryGovernancePreviewEnabled,
     };
   };

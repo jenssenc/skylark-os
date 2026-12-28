@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { CoreDataContractSchema, type CoreDataContract } from "@rental-os/core-contracts";
 import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
 
-export const RENTAL_DATA_VERSION = "0.2.0";
-// PostgreSQL 17 洁净基线版本，由物理结构与完整迁移收据核定。
+export const RENTAL_DATA_VERSION = "0.2.1";
+// PostgreSQL 17 洁净基线及前向增量版本，由物理结构与完整迁移收据核定。
 export const RENTAL_DATA_READABLE = { minInclusive: "0.2.0", maxExclusive: "0.3.0" } as const;
 /** 与本版数据计划一起发行；宿主从同一固定包取模型，不回读作者工作区。 */
 export const RENTAL_PRISMA_SCHEMA = {
@@ -19,6 +19,11 @@ export const RENTAL_DATA_MIGRATIONS = [{
   file: "prisma/migrations/20261219000000_pg_rental_initial/migration.sql",
   name: "20261219000000_pg_rental_initial",
   sha256: "ba367a7a49c15b151b0a771a06f51b88f7be0b61b6776370a207b84dee79283d"
+}, {
+  id: "rental.20261229000000-pg-preventive-maintenance",
+  file: "prisma/migrations/20261229000000_pg_rental_preventive_maintenance/migration.sql",
+  name: "20261229000000_pg_rental_preventive_maintenance",
+  sha256: "040b419f64befe3af609e52ce3b45521216cea4f0edd5e04be0e2ad6863498b3"
 }] as const;
 
 export interface RentalMigrationArtifact {

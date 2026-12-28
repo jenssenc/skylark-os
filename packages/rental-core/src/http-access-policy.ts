@@ -31,6 +31,7 @@ import { StaffOfflinePaymentController } from "./http-staff-payments.controller"
 import { FilesController } from "./http-files.controller";
 import { AcquisitionEvidenceController } from "./http-acquisition-evidence.controller";
 import { AssetControlEvidenceController } from "./http-asset-control-evidence.controller";
+import { PreventiveMaintenanceController } from "./http-preventive-maintenance.controller";
 import { StaffUploadsController } from "./http-staff-uploads.controller";
 import { PaymentWebhookController } from "./http-payment-webhook.controller";
 import { isRentalPaymentCallbackRoute } from "./application-payment-callback-access";
@@ -84,6 +85,7 @@ const handoff = EnterpriseRentalHandoffMerchantController.prototype;
 const files = FilesController.prototype, staffFiles = StaffUploadsController.prototype;
 const acquisitionFiles = AcquisitionEvidenceController.prototype;
 const controlFiles = AssetControlEvidenceController.prototype;
+const pm = PreventiveMaintenanceController.prototype;
 const staffAuth = StaffAuthController.prototype, authExtensions = RentalAuthExtensionsController.prototype;
 const webhook = PaymentWebhookController.prototype;
 // PCH-R04 history/closeout is a closed original-handler list. In particular confirm,
@@ -168,6 +170,13 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "管控附件真实参加者复核当前管控权限、对象、空间及地点；公共文件原会话/冻结/激活保留原键、内容摘要与同事务追加审计"),
   ...reviewed(AssetControlEvidenceController, [controlFiles.download], "audited-read",
     "公共下载引用保留原文件快照、当前主体/Core/管控资产范围和同事务审计；解除不删除历史附件"),
+  ...reviewed(PreventiveMaintenanceController, [pm.overview, pm.activationPreview, pm.planHistory, pm.obligationHistory, pm.readReceipt], "buffered-read",
+    "预防性养护同事务复验当前主体、空间、地点与PRO权益；原操作收据回读独立校验本人与对象范围"),
+  ...reviewed(PreventiveMaintenanceController, [pm.createPlanDraft, pm.updatePlanDraft, pm.adoptLegacyPlan,
+    pm.publishPlan, pm.pausePlan, pm.resumePlan, pm.retirePlan, pm.verifyBaseline, pm.scanObligations,
+    pm.scheduleObligation, pm.deferObligation, pm.recordExecution, pm.acceptObligation, pm.cancelObligation,
+    pm.recordReadingAdjustment, pm.resolveReadingReview, pm.createContractor, pm.updateContractor], "transactional-write",
+    "预防性养护在原Tenant→Workspace锁与幂等事务中提交计划、基线、唯一周期待办、工单/管控排程及验收；强制安全项与多源限制保留"),
   ...reviewed(ClientApiController, [client.contributionContext], "buffered-read",
     "original current client Auth/Guard identity only, minimal session projection and read-only same-identity recheck; no business grant")
     .map(item => ({ ...item, review: { ...item.review, ingress: "platform-identity" as const } })),

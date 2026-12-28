@@ -26,6 +26,7 @@ import { RENTAL_ASSET_PROFILE_SCHEMAS } from "./http-openapi-asset-operating-pro
 import { RENTAL_RECEIVING_SOURCE_SCHEMAS } from "./http-openapi-asset-receiving-sources";
 import { RENTAL_ASSET_TRANSFER_SCHEMAS } from "./http-openapi-asset-transfers";
 import { RENTAL_ASSET_CONTROL_SCHEMAS } from "./http-openapi-asset-controls";
+import { RENTAL_PREVENTIVE_MAINTENANCE_SCHEMAS } from "./http-openapi-preventive-maintenance";
 import { RENTAL_ORDER_DOCUMENT_COMPONENT_SCHEMAS } from "./http-openapi-rental-order-document-schemas";
 import { RENTAL_PAYMENT_COMPONENT_SCHEMAS } from "./http-openapi-rental-payment-schemas";
 import { RENTAL_MARKETING_SCHEMAS } from "./http-openapi-marketing-schemas";
@@ -51,6 +52,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...RENTAL_RECEIVING_SOURCE_SCHEMAS,
   ...RENTAL_ASSET_TRANSFER_SCHEMAS,
   ...RENTAL_ASSET_CONTROL_SCHEMAS,
+  ...RENTAL_PREVENTIVE_MAINTENANCE_SCHEMAS,
   RentalClientContributionContext: objectOf({ audience: { type: "string", enum: ["client", "staff"] },
     tenantId: stringSchema, subjectId: stringSchema, workspaceId: stringSchema, sessionRevision: stringSchema,
     authorizationRevision: stringSchema, displayName: stringSchema, tenantName: stringSchema,

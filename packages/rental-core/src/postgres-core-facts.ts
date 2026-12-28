@@ -73,6 +73,7 @@ import { readStockReceivingSources } from "./postgres-asset-receiving-sources";
 import type { RentalStockReceivingSourcesQuery } from "./asset-receiving-sources";
 import { RentalAssetAcquisitionRepository } from "./postgres-asset-acquisitions";
 import type { AcquisitionAction } from "./asset-acquisitions";
+import { RentalPreventiveMaintenanceRepository } from "./postgres-preventive-maintenance";
 import { RentalAssetTransferRepository } from "./postgres-asset-transfers";
 import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import type { DispatchRentalAssetTransferRequest, RentalAssetTransferCommand } from "./asset-transfers";
@@ -393,6 +394,24 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   assetControlConflicts?: RentalCoreFactRepository<TTransaction>["assetControlConflicts"];
   createAssetControl?: RentalCoreFactRepository<TTransaction>["createAssetControl"];
   changeAssetControl?: RentalCoreFactRepository<TTransaction>["changeAssetControl"];
+  preventiveMaintenanceOverview?: RentalCoreFactRepository<TTransaction>["preventiveMaintenanceOverview"];
+  previewPreventiveMaintenanceActivation?: RentalCoreFactRepository<TTransaction>["previewPreventiveMaintenanceActivation"];
+  preventiveMaintenancePlanHistory?: RentalCoreFactRepository<TTransaction>["preventiveMaintenancePlanHistory"];
+  preventiveMaintenanceObligationHistory?: RentalCoreFactRepository<TTransaction>["preventiveMaintenanceObligationHistory"];
+  verifyPreventiveMaintenanceReceiptScope?: RentalCoreFactRepository<TTransaction>["verifyPreventiveMaintenanceReceiptScope"];
+  savePreventiveMaintenancePlanDraft?: RentalCoreFactRepository<TTransaction>["savePreventiveMaintenancePlanDraft"];
+  adoptLegacyPreventiveMaintenancePlan?: RentalCoreFactRepository<TTransaction>["adoptLegacyPreventiveMaintenancePlan"];
+  changePreventiveMaintenancePlanState?: RentalCoreFactRepository<TTransaction>["changePreventiveMaintenancePlanState"];
+  verifyPreventiveMaintenanceBaseline?: RentalCoreFactRepository<TTransaction>["verifyPreventiveMaintenanceBaseline"];
+  scanPreventiveMaintenanceObligations?: RentalCoreFactRepository<TTransaction>["scanPreventiveMaintenanceObligations"];
+  schedulePreventiveMaintenanceObligation?: RentalCoreFactRepository<TTransaction>["schedulePreventiveMaintenanceObligation"];
+  deferPreventiveMaintenanceObligation?: RentalCoreFactRepository<TTransaction>["deferPreventiveMaintenanceObligation"];
+  recordPreventiveMaintenanceExecution?: RentalCoreFactRepository<TTransaction>["recordPreventiveMaintenanceExecution"];
+  acceptPreventiveMaintenanceObligation?: RentalCoreFactRepository<TTransaction>["acceptPreventiveMaintenanceObligation"];
+  cancelPreventiveMaintenanceObligation?: RentalCoreFactRepository<TTransaction>["cancelPreventiveMaintenanceObligation"];
+  recordPreventiveMaintenanceReadingAdjustment?: RentalCoreFactRepository<TTransaction>["recordPreventiveMaintenanceReadingAdjustment"];
+  resolvePreventiveMaintenanceReadingReview?: RentalCoreFactRepository<TTransaction>["resolvePreventiveMaintenanceReadingReview"];
+  savePreventiveMaintenanceContractor?: RentalCoreFactRepository<TTransaction>["savePreventiveMaintenanceContractor"];
   readAvailabilitySnapshot?(tenantId: string, workspaceId: string, query: RentalAvailabilitySnapshotQuery, tx?: TTransaction): Promise<RentalAvailabilitySnapshot>;
   /**
    * 对该地点下某商品组的资产行加排他锁，供配货使用。
@@ -798,6 +817,76 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   }
   changeAssetControl(tenantId: string, id: string, action: "extend" | "cancel" | "release", input: RentalAssetControlCommand | ExtendRentalAssetControlRequest, tx: TTransaction) {
     return this.controlRepository().change(tenantId, id, action, input, tx);
+  }
+
+  private preventiveMaintenanceRepository(readTimeZone?: (tenantId: string, workspaceId: string, tx: TTransaction) => Promise<string>) {
+    const locationWhere = (): Prisma.RentalFulfillmentLocationWhereInput => {
+      const ids = this.contacts.getRequestLocationIds();
+      return ids === undefined ? {} : { id: { in: ids.length ? ids : ["__no_authorized_location__"] } };
+    };
+    return new RentalPreventiveMaintenanceRepository(this.store, this.contacts, {
+      assetWhere: (tx, tenantId, workspaceId, assetId) => this.assetVisibilityWhere(tx, tenantId, workspaceId, assetId),
+      workOrderWhere: () => this.workOrderVisibilityWhere(),
+      locationWhere,
+      assignees: (tenantId, locationId, tx) => this.listWorkOrderAssignees(tenantId, locationId, tx),
+      createWork: (work, tx, controlId) => this.upsertWorkOrder(work, tx, controlId),
+      createControl: (tenantId, input, emergency, tx) => this.controlRepository().create(tenantId, input, emergency, tx),
+      readTimeZone: readTimeZone ?? (async () => "Asia/Shanghai"),
+    });
+  }
+  preventiveMaintenanceOverview(tenantId: string, readTimeZone?: (tenantId: string, workspaceId: string, tx: TTransaction) => Promise<string>) {
+    return this.preventiveMaintenanceRepository(readTimeZone).overview(tenantId);
+  }
+  previewPreventiveMaintenanceActivation(tenantId: string, planId: string) {
+    return this.preventiveMaintenanceRepository().previewActivation(tenantId, planId);
+  }
+  preventiveMaintenancePlanHistory(tenantId: string, planId: string) {
+    return this.preventiveMaintenanceRepository().planHistory(tenantId, planId);
+  }
+  preventiveMaintenanceObligationHistory(tenantId: string, obligationId: string) {
+    return this.preventiveMaintenanceRepository().obligationHistory(tenantId, obligationId);
+  }
+  verifyPreventiveMaintenanceReceiptScope(tenantId: string) {
+    return this.preventiveMaintenanceRepository().verifyReceiptScope(tenantId);
+  }
+  savePreventiveMaintenancePlanDraft(tenantId: string, planId: string | undefined, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().savePlanDraft(tenantId, planId, input, tx);
+  }
+  adoptLegacyPreventiveMaintenancePlan(tenantId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().adoptLegacyPlan(tenantId, input, tx);
+  }
+  changePreventiveMaintenancePlanState(tenantId: string, planId: string, action: "publish" | "pause" | "resume" | "retire", input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().changePlanState(tenantId, planId, action, input, tx);
+  }
+  verifyPreventiveMaintenanceBaseline(tenantId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().verifyBaseline(tenantId, input, tx);
+  }
+  scanPreventiveMaintenanceObligations(tenantId: string, input: unknown, tx: TTransaction, readTimeZone?: (tenantId: string, workspaceId: string, tx: TTransaction) => Promise<string>) {
+    return this.preventiveMaintenanceRepository(readTimeZone).scanAndGenerateObligations(tenantId, input, tx);
+  }
+  schedulePreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().scheduleObligation(tenantId, obligationId, input, tx);
+  }
+  deferPreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().deferObligation(tenantId, obligationId, input, tx);
+  }
+  recordPreventiveMaintenanceExecution(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().recordExecution(tenantId, obligationId, input, tx);
+  }
+  acceptPreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().acceptObligation(tenantId, obligationId, input, tx);
+  }
+  cancelPreventiveMaintenanceObligation(tenantId: string, obligationId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().cancelObligation(tenantId, obligationId, input, tx);
+  }
+  recordPreventiveMaintenanceReadingAdjustment(tenantId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().recordReadingAdjustment(tenantId, input, tx);
+  }
+  resolvePreventiveMaintenanceReadingReview(tenantId: string, adjustmentId: string, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().resolveReadingReview(tenantId, adjustmentId, input, tx);
+  }
+  savePreventiveMaintenanceContractor(tenantId: string, contractorId: string | undefined, input: unknown, tx: TTransaction) {
+    return this.preventiveMaintenanceRepository().saveContractor(tenantId, contractorId, input, tx);
   }
 
   /** Separate frozen inspection reference transport, with the same original

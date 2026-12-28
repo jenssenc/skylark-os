@@ -1055,6 +1055,26 @@
       "types": "./admin/work-orders/pages.ts",
       "default": "./admin/work-orders/pages.ts"
     },
+    "./admin/preventive-maintenance": {
+      "types": "./admin/preventive-maintenance/index.tsx",
+      "default": "./admin/preventive-maintenance/index.tsx"
+    },
+    "./admin/preventive-maintenance/client": {
+      "types": "./admin/preventive-maintenance/client.ts",
+      "default": "./admin/preventive-maintenance/client.ts"
+    },
+    "./admin/preventive-maintenance/pages": {
+      "types": "./admin/preventive-maintenance/pages.ts",
+      "default": "./admin/preventive-maintenance/pages.ts"
+    },
+    "./preventive-maintenance": {
+      "types": "./dist/preventive-maintenance.d.ts",
+      "default": "./dist/preventive-maintenance.js"
+    },
+    "./preventive-maintenance-policy": {
+      "types": "./dist/preventive-maintenance-policy.d.ts",
+      "default": "./dist/preventive-maintenance-policy.js"
+    },
     "./channel-contracts": {
       "types": "./dist/channel-contracts.d.ts",
       "default": "./dist/channel-contracts.js"

@@ -40,6 +40,10 @@ import type { OrderQuickAction } from "./orders/orderQuickActions";
 import { createRentalWorkOrderApi } from "./work-orders/client";
 import type { RentalWorkOrderPageContext } from "./work-orders/page-context";
 import { rentalWorkOrderLocation } from "./work-orders/pages";
+import { createRentalPreventiveMaintenanceApi } from "./preventive-maintenance/client";
+import type { RentalPreventiveMaintenancePageContext } from "./preventive-maintenance/page-context";
+import { rentalPreventiveMaintenanceLocation } from "./preventive-maintenance/pages";
+import { RENTAL_CATALOG_CORE_ID, RENTAL_CATALOG_PAGES, rentalAssetLocation } from "./catalog/pages";
 import {
   createRentalCapabilityPageContext,
   type RentalCapabilityPageContext,
@@ -93,6 +97,7 @@ export interface RentalAdminHostState {
   /** 复用宿主原列表身份，租户级会员及渠道也须有独立的当前查询范围。 */
   queryScope: string;
   workOrderPermissions: RentalWorkOrderPageContext["permissions"];
+  preventiveMaintenancePermissions?: RentalPreventiveMaintenancePageContext["permissions"];
   categoryGovernancePreviewEnabled: boolean;
   governanceNavigationTarget?: RentalGovernancePageContext["navigationTarget"];
 }
@@ -124,6 +129,7 @@ export interface RentalAdminHost {
 interface RentalAdminHostValue {
   order: Omit<RentalOrderPageContext, "api" | "navigation">;
   workOrder: Omit<RentalWorkOrderPageContext, "openOrder">;
+  preventiveMaintenance: Pick<RentalPreventiveMaintenancePageContext, "api" | "scopeKey" | "currentScopeKey" | "permissions">;
   capability: RentalCapabilityPageContext;
   location: RentalLocationPageContext;
   catalog: RentalCatalogPageContext;
@@ -197,6 +203,10 @@ export function createRentalAdminHost(options: RentalAdminHostOptions): RentalAd
       state.workOrderPermissions.review,
       state.workOrderPermissions.viewOrders,
       state.workOrderPermissions.restore,
+      state.preventiveMaintenancePermissions?.planManage,
+      state.preventiveMaintenancePermissions?.workManage,
+      state.preventiveMaintenancePermissions?.workReview,
+      state.preventiveMaintenancePermissions?.emergency,
       state.categoryGovernancePreviewEnabled,
       state.governanceNavigationTarget?.key,
       state.governanceNavigationTarget?.tab,
@@ -278,6 +288,17 @@ export function createRentalAdminHost(options: RentalAdminHostOptions): RentalAd
           currentScopeKey,
           operationScopeKey: scopeKey ? rentalOrderSessionScope(workspaceSession) : undefined,
           permissions: state.workOrderPermissions,
+        },
+        preventiveMaintenance: {
+          api: createRentalPreventiveMaintenanceApi(scopedRequest),
+          scopeKey,
+          currentScopeKey,
+          permissions: state.preventiveMaintenancePermissions ?? {
+            planManage: workspaceSession.hasPermission("rental-core:maintenance:plan:manage"),
+            workManage: workspaceSession.hasPermission("rental-core:maintenance:manage"),
+            workReview: workspaceSession.hasPermission("rental-core:maintenance:review"),
+            emergency: workspaceSession.hasPermission("rental-core:asset:control:emergency"),
+          },
         },
         capability: createRentalCapabilityPageContext({ ...workspace, refreshSession: options.refreshSession }),
         location: createRentalLocationPageContext({
@@ -370,11 +391,42 @@ export function createRentalAdminHost(options: RentalAdminHostOptions): RentalAd
     }), [context, navigate]);
   }
 
+  function usePreventiveMaintenanceContext(): RentalPreventiveMaintenancePageContext {
+    const context = useHostContext();
+    const host = useCorePageHost();
+    const navigate = useRegisteredNavigation(context);
+    return useMemo(() => ({
+      ...context.preventiveMaintenance,
+      openWorkOrder: (workOrderId: string) => navigate(rentalWorkOrderLocation(workOrderId)),
+      openAsset: (assetId: string) => navigate(rentalAssetLocation(assetId)),
+      openControls: (assetId?: string) => {
+        const scope = context.preventiveMaintenance;
+        if (!scope.scopeKey || scope.currentScopeKey() !== scope.scopeKey) {
+          throw new DOMException("Rental 页面或经营范围已变化", "AbortError");
+        }
+        const location: CorePageLocation = {
+          coreId: RENTAL_CATALOG_CORE_ID,
+          pageId: RENTAL_CATALOG_PAGES.controls.id,
+        };
+        const target = host.pages.get(corePageKey(location.coreId, location.pageId));
+        if (!target || !host.canAccess(host.page.coreId, host.page.definition.permissions)
+          || !host.canAccess(target.coreId, target.definition.permissions)) {
+          throw new Error("当前人工管控页面目标不可用");
+        }
+        const path = resolveCorePageLocation(host.pages, location);
+        host.navigate(assetId ? `${path}?assetId=${encodeURIComponent(assetId)}` : path);
+      },
+      openPlan: (planId: string) => navigate(rentalPreventiveMaintenanceLocation(planId)),
+      openCenter: () => navigate(rentalPreventiveMaintenanceLocation()),
+    }), [context, host, navigate]);
+  }
+
   return {
     Provider,
     contexts: {
       useOrderContext,
       useWorkOrderContext,
+      usePreventiveMaintenanceContext,
       useCapabilityContext: () => useHostContext().capability,
       useLocationContext: () => useHostContext().location,
       useCatalogContext: () => useHostContext().catalog,

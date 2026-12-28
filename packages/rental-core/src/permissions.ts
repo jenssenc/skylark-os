@@ -10,6 +10,7 @@ import { LOT_READ_CODES } from "./operating-lots";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
+import { PM_PLAN_READ_CODES } from "./preventive-maintenance";
 
 const legacyModules: PermissionModule[] = [
     {
@@ -42,6 +43,8 @@ const legacyModules: PermissionModule[] = [
         { code: "rental-core:maintenance:view", name: "养护工单查看", description: "查看归还处置和养护工单" },
         { code: "rental-core:maintenance:manage", name: "养护工单处理", description: "创建、派工、开始和提交养护工单" },
         { code: "rental-core:maintenance:review", name: "养护工单验收", description: "审核养护结果并恢复库存可用状态" },
+        { code: "rental-core:maintenance:plan:view", name: "预防性养护查看", description: "查看养护计划、周期待办、日程分组、基线与外协档案" },
+        { code: "rental-core:maintenance:plan:manage", name: "预防性养护计划与排程", description: "维护养护计划草稿与发布、核定初始基线、排程及商业延期，不含验收或紧急停租" },
         { code: "rental-core:capability:view", name: "经营空间能力查看" },
         { code: "rental-core:capability:manage", name: "经营空间能力治理" },
         // CAM-01A：确认能力给出的风险提示（如需转接环的器材组合）才能带风险下单。
@@ -150,6 +153,8 @@ export const RENTAL_PAGE_ACCESS = {
   "order-create": workspace("rental-os:order:create", "新建订单"),
   "work-orders": workspace("rental-core:maintenance:view", "养护工单"),
   "work-order-detail": workspace("rental-core:maintenance:view", "养护工单详情"),
+  "preventive-maintenance": page("preventive-maintenance", "预防性养护中心", "workspace", PM_PLAN_READ_CODES),
+  "preventive-maintenance-plan-detail": page("preventive-maintenance-plan-detail", "养护计划详情", "workspace", PM_PLAN_READ_CODES),
   capabilities: { ...workspace("rental-core:capability:view", "经营空间能力"),
     anyOf: ["rental-core:capability:view", "rental-core:capability:manage"] },
   locations: workspace("rental-os:station:view", "履约地点"),

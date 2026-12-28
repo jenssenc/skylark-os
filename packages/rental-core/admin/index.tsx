@@ -4,6 +4,10 @@ import type { CoreAdminContribution, CoreAdminPage } from "@rental-os/core-contr
 import type { CoreRouteComponent } from "@rental-os/platform-admin/core";
 import { createRentalOrdersAdminContribution, type RentalOrderPageContext } from "./orders";
 import { createRentalWorkOrdersAdminContribution, type RentalWorkOrderPageContext } from "./work-orders";
+import {
+  createRentalPreventiveMaintenanceAdminContribution,
+  type RentalPreventiveMaintenancePageContext,
+} from "./preventive-maintenance";
 import { createRentalCapabilitiesAdminContribution, type RentalCapabilityPageContext } from "./capabilities";
 import { createRentalLocationsAdminContribution, type RentalLocationPageContext } from "./locations";
 import { createRentalCatalogAdminContribution, type RentalCatalogPageContext } from "./catalog";
@@ -28,6 +32,7 @@ export type { RentalShellOptions } from "./browser-shell";
 export interface RentalAdminContexts {
   useOrderContext: () => RentalOrderPageContext;
   useWorkOrderContext: () => RentalWorkOrderPageContext;
+  usePreventiveMaintenanceContext: () => RentalPreventiveMaintenancePageContext;
   useCapabilityContext: () => RentalCapabilityPageContext;
   useLocationContext: () => RentalLocationPageContext;
   useCatalogContext: () => RentalCatalogPageContext;
@@ -44,6 +49,10 @@ export function createRentalAdminContribution(implementationVersion: string,
   contexts: RentalAdminContexts, additionalPages: readonly CoreAdminPage<CoreRouteComponent>[] = []): CoreAdminContribution<CoreRouteComponent> {
   const orders = createRentalOrdersAdminContribution(implementationVersion, contexts.useOrderContext);
   const workOrders = createRentalWorkOrdersAdminContribution(implementationVersion, contexts.useWorkOrderContext);
+  const preventiveMaintenance = createRentalPreventiveMaintenanceAdminContribution(
+    implementationVersion,
+    contexts.usePreventiveMaintenanceContext,
+  );
   const capabilities = createRentalCapabilitiesAdminContribution(implementationVersion, contexts.useCapabilityContext);
   const locations = createRentalLocationsAdminContribution(implementationVersion, contexts.useLocationContext);
   const catalog = createRentalCatalogAdminContribution(implementationVersion, contexts.useCatalogContext);
@@ -55,7 +64,7 @@ export function createRentalAdminContribution(implementationVersion: string,
   const setup = createRentalSetupAdminContribution(implementationVersion, contexts.useSetupContext);
   const paymentReconciliation = createRentalPaymentReconciliationAdminContribution(implementationVersion, contexts.usePaymentReconciliationContext);
   return { coreId: orders.coreId, implementationVersion,
-    pages: [...catalog.pages, ...orders.pages, ...workOrders.pages, ...capabilities.pages, ...locations.pages, ...commercial.pages, ...governance.pages, ...membership.pages, ...operations.pages, ...channels.pages, ...setup.pages, ...paymentReconciliation.pages, ...additionalPages] };
+    pages: [...catalog.pages, ...orders.pages, ...workOrders.pages, ...preventiveMaintenance.pages, ...capabilities.pages, ...locations.pages, ...commercial.pages, ...governance.pages, ...membership.pages, ...operations.pages, ...channels.pages, ...setup.pages, ...paymentReconciliation.pages, ...additionalPages] };
 }
 
 export { rentalPublicManagement, RentalOperationsAccountPage, OriginalRentalOperationsAccountPage, RentalTenantManagementPage, RentalOperatorInvitations } from "./access";
