@@ -50,7 +50,7 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
       ON v.tenant_id=e.tenant_id AND v.id=e.id AND v.revision=e.revision WHERE e.tenant_id=${this.tenantId} AND e.order_id=${orderId} AND e.kind=${kind} ORDER BY e.id`);
     return rows.map(row => this.decode(row).value as ExceptionRecordOf<K>);
   }
-  async page(query: OperatorExceptionsQuery, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }) {
+  async page(query: OperatorExceptionsQuery & { claimIncidentId?: string }, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }) {
     // 货主的申请主体是显式 JSON null。保留 JSONB 比较，缺字段的历史记录不能匹配本人草稿。
     const ownDraft = drafts ? sql`(v."body" #>> '{value,createdBy}') = ${drafts.userId}
       AND (v."body" #> '{value,requesterEnterpriseId}') = CAST(${JSON.stringify(drafts.enterpriseId)} AS JSONB)` : sql`FALSE`;
@@ -59,6 +59,7 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
       WHERE e.tenant_id=${this.tenantId} AND e.order_id=${query.orderId}
       ${query.kind ? sql`AND e.kind=${query.kind}` : empty} ${query.state ? sql`AND e.state=${query.state}` : empty}
       ${query.waybillId ? sql`AND e.waybill_id=${query.waybillId}` : empty}
+      ${query.claimIncidentId ? sql`AND e."kind" = 'claim' AND e."incident_id" = ${query.claimIncidentId}` : empty}
       ${query.policySearch ? sql`AND e."kind"='policy' AND (
         strpos(lower(v."body" #>> '{value,policyNumber}'), lower(${query.policySearch})) > 0
         OR strpos(lower(v."body" #>> '{value,insurer,legalName}'), lower(${query.policySearch})) > 0

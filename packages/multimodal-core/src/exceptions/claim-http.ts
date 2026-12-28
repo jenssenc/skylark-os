@@ -3,13 +3,14 @@ import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { ExceptionAction, ExceptionsReceiptSchema, type ExceptionPermission } from "./contracts";
 import { ClaimFinanceStatusSchema, ClaimPreparationQuery, ClaimPreparationSchema, OperatorClaimPreparation, DecideTransportClaim, OfferTransportClaim, ReferencedClaimPolicyQuery, ReferencedClaimPolicyRecord,
-  RegisterClaimDecision, SubmitSupplierRecovery, SubmitTransportClaim } from "./claim-contracts";
+  IncidentClaimsPage, IncidentClaimsQuery, RegisterClaimDecision, SubmitSupplierRecovery, SubmitTransportClaim } from "./claim-contracts";
 import type { MultimodalExceptionsService } from "./service";
 const enterprise = z.object({ enterpriseId: z.string().uuid() }).strict(), id = z.object({ id: z.string().uuid() }).strict(), owned = enterprise.extend(id.shape);
 type Endpoint<Response extends z.ZodTypeAny> = { method: "GET" | "POST"; path: string; purpose: "business"; startsNewBusiness: false;
   permission: ExceptionPermission | "orders:self"; summary: string; response: Response; audience?: "client" };
 type Write<Body extends z.ZodTypeAny> = Endpoint<typeof ExceptionsReceiptSchema> & { body: Body };
 export interface TransportClaimsHttp {
+  exceptionsIncidentClaims: Endpoint<typeof IncidentClaimsPage> & { params: typeof owned; query: typeof IncidentClaimsQuery };
   exceptionsClaimPreparation: Endpoint<typeof OperatorClaimPreparation> & { params: typeof owned; query: typeof ClaimPreparationQuery };
   exceptionsClaimFinance: Endpoint<typeof ClaimFinanceStatusSchema> & { params: typeof owned };
   exceptionsClaimSubmit: Write<typeof SubmitTransportClaim> & { params: typeof enterprise };
@@ -29,6 +30,8 @@ const read = { method: "GET", purpose: "business", startsNewBusiness: false, per
   write = { ...read, method: "POST", permission: "exceptions:manage", response: ExceptionsReceiptSchema } as const,
   customer = { permission: "orders:self", audience: "client" } as const;
 export const TRANSPORT_CLAIMS_HTTP: TransportClaimsHttp = {
+  exceptionsIncidentClaims: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/claims", params: owned,
+    query: IncidentClaimsQuery, response: IncidentClaimsPage, summary: "逐笔核对本合同异常的客户赔付、供应商追偿和原费用核销进度" },
   exceptionsClaimPreparation: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/claim-preparation", params: owned,
     query: ClaimPreparationQuery, response: OperatorClaimPreparation, summary: "核对本异常货物、保单、原申请与可追偿委托" },
   exceptionsClaimFinance: { ...read, path: "enterprises/:enterpriseId/transport-claims/:id/finance", params: owned, response: ClaimFinanceStatusSchema, summary: "读取原赔付或追偿费用连接状态" },
@@ -50,6 +53,10 @@ type Handler = (principal: CorePrincipal, params?: unknown, input?: unknown) => 
 export type TransportClaimsHandlers = { [K in keyof TransportClaimsHttp]: Handler };
 export function createTransportClaimsHandlers(service: MultimodalExceptionsService): TransportClaimsHandlers {
   return {
+    exceptionsIncidentClaims: (principal, params, input) => {
+      const p = owned.parse(params);
+      return service.claims.incidentProgress(principal, p.enterpriseId, p.id, input);
+    },
     exceptionsClaimPreparation: (principal, params, query) => { const p = owned.parse(params); return service.claims.preparation(principal, p.enterpriseId, p.id, query); },
     exceptionsClaimFinance: (principal, params) => { const p = owned.parse(params); return service.claims.finance(principal, p.enterpriseId, p.id); },
     exceptionsClaimSubmit: (principal, params, input) => service.claims.submit(principal, enterprise.parse(params).enterpriseId, input),

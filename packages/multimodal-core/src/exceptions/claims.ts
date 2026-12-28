@@ -6,7 +6,7 @@ import type { CargoLine, Commission } from "../transport-plans/contracts";
 import { expectPlanRevision } from "../transport-plans/context";
 import { planConflict, positive, quantity, sumQuantity } from "../transport-plans/rules";
 import { ExceptionAction, type Incident } from "./contracts";
-import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, ClaimPreparationQuery, ClaimPreparationSchema, ClaimRequestFields, DecideTransportClaim, OfferTransportClaim, OperatorClaimPreparation, RegisterClaimDecision,
+import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, ClaimPreparationQuery, ClaimPreparationSchema, ClaimRequestFields, DecideTransportClaim, IncidentClaimsPage, IncidentClaimsQuery, OfferTransportClaim, OperatorClaimPreparation, RegisterClaimDecision,
   ReferencedClaimPolicyQuery, ReferencedClaimPolicyRecord, SubmitSupplierRecovery, SubmitTransportClaim, TransportClaimSchema, type ClaimFeeBasis, type TransportClaim } from "./claim-contracts";
 import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import type { ExceptionsContext } from "./ports";
@@ -274,15 +274,51 @@ export class TransportClaims {
       amount: value.offer.amount, currency: value.offer.currency, dueAt: value.offer.dueAt, confirmedAt: value.decision.signedAt,
       incidentId: value.incidentId, commissionId: value.commissionId, evidence: value.decision.evidence });
   }
+  /** 同一异常可有多起报案。只按原合同和异常查索赔，不将各案定损合计成已付金额。 */
+  incidentProgress(principal: CorePrincipal, enterpriseId: string, incidentId: string, input: unknown) {
+    const { orderId, expectedRevision, offset, limit } = IncidentClaimsQuery.parse(input);
+    const { workflow } = this;
+    return workflow.execution.run({ principal, permission: "exceptions:read", purpose: "business", write: false, startsNewBusiness: false }, async (store, access) => {
+      const context = workflow.context(principal, { store, access });
+      workflow.require(context, "exceptions:read");
+      if (access.supervisionRead || access.operationsRead || access.globalRead) return exceptionDenied("异常赔付与追偿仅供合同责任企业核对");
+      const incident = await workflow.get(context, "incident", incidentId);
+      if (incident.orderId !== orderId || incident.enterpriseId !== enterpriseId) return exceptionDenied("原异常与责任企业或合同不符");
+      await workflow.assertReadIn(context, { kind: "incident", value: incident }, enterpriseId);
+      expectPlanRevision(incident, expectedRevision);
+      const page = await store.exceptions.page({ orderId, kind: "claim", claimIncidentId: incident.id, offset, limit }, undefined,
+        { userId: access.userId, enterpriseId });
+      const rows = [];
+      for (const record of page.rows) {
+        if (record.kind !== "claim" || record.value.incidentId !== incident.id || record.value.orderId !== orderId
+          || record.value.enterpriseId !== enterpriseId) return exceptionDenied("索赔与当前异常范围不符");
+        await workflow.assertReadIn(context, record, enterpriseId);
+        const claim = record.value;
+        const finance = claim.state === "confirmed" ? await this.financeIn(context, claim) : null;
+        rows.push({ id: claim.id, revision: claim.revision, direction: claim.direction, state: claim.state, policy: claim.policy,
+          counterparty: claim.counterparty.legalName, requestedAmount: claim.requestedAmount, currency: claim.currency,
+          relatedClaimId: claim.relatedClaimId, offerAmount: claim.offer?.amount ?? null, dueAt: claim.offer?.dueAt ?? null, finance });
+      }
+      return IncidentClaimsPage.parse({ enterpriseId, orderId, incidentId: incident.id, incidentRevision: incident.revision, rows, total: page.total });
+    });
+  }
+  private async financeIn(context: ExceptionsContext, value: TransportClaim) {
+    const { id, revision: claimRevision, enterpriseId } = value;
+    if (value.state !== "confirmed") return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision, status: "not_ready", charges: [],
+      evidence: "尚未取得双方确认的金额方案，没有据此确认费用。" });
+    const { claimFinance } = this.workflow.dependencies;
+    if (!claimFinance) return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision, status: "not_connected", charges: [],
+      evidence: "原赔付/追偿费用参加者未接通；业务金额确认不表示已入账、已赔付或已收回。" });
+    const basis = await this.feeBasisIn(context, enterpriseId, id, claimRevision);
+    const status = ClaimFinanceStatusSchema.parse(await claimFinance.readIn(context, basis, "progress"));
+    if (status.claimId !== id || status.claimRevision !== claimRevision) planConflict("原费用观察不是本次精确索赔版本");
+    return status;
+  }
   finance(principal: CorePrincipal, enterpriseId: string | null, id: string) {
     return this.workflow.execution.run({ principal, permission: enterpriseId ? "exceptions:read" : "orders:self", purpose: "business" }, async (store, access) => {
       const context = this.workflow.context(principal, { store, access }), value = await this.workflow.get(context, "claim", id);
       await this.workflow.assertReadIn(context, { kind: "claim", value }, enterpriseId ?? undefined);
-      if (value.state !== "confirmed") return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision: value.revision, status: "not_ready", charges: [], evidence: "尚未取得双方确认的金额方案，没有据此确认费用。" });
-      if (!this.workflow.dependencies.claimFinance) return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision: value.revision, status: "not_connected", charges: [], evidence: "原赔付/追偿费用参加者未接通；业务金额确认不表示已入账、已赔付或已收回。" });
-      const basis = await this.feeBasisIn(context, value.enterpriseId, id, value.revision);
-      const status = ClaimFinanceStatusSchema.parse(await this.workflow.dependencies.claimFinance.readIn(context, basis, "progress"));
-      if (status.claimId !== id || status.claimRevision !== value.revision) planConflict("原费用观察不是本次精确索赔版本"); return status;
+      return this.financeIn(context, value);
     });
   }
 }

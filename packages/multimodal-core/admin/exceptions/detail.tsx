@@ -17,7 +17,7 @@ import { InsuranceCasePreparation, insuranceCasePending, insuranceReplyLabels } 
 import { insuranceCommand, InsuranceFields, InsuranceHistory } from "./insurance-cases";
 import { OfferTransportClaim, RegisterClaimDecision } from "../../src/exceptions/claim-contracts";
 import { ClaimEditor } from "./claims";
-import { ClaimFinancePanel } from "./claim-finance";
+import { ClaimFinancePanel, IncidentClaims } from "./claim-finance";
 import { deliveredUnpackingAdminActions } from "../handovers/delivered-unpacking";
 import { claimAccountingAction } from "../settlements/claim-accounting";
 import { CloseEmergency, RegisterEmergencyDecision } from "../../src/exceptions/emergency-contracts";
@@ -410,6 +410,8 @@ function Detail() {
           ? `已核封志及外观：${box.received.evidence}` : "待获权收货人验封"}</p>)}
         <Alert type="info" title="按原清单签收" description="箱内未逐件实测；用箱归还按独立实物凭据办理。" />
       </ListSection>}
+      {owner && record?.kind === "incident" && <IncidentClaims key={recordId + record.value.revision} incident={record.value}
+        policy={caseId ? cases?.[0]?.policy : undefined} blocked={linkBlocked} />}
       {owner && record?.kind === "incident" && cases?.map(item =>
         <InsuranceHistory key={item.id + record.value.revision} incident={record.value} item={item} blocked={linkBlocked} focused={!!caseId} />)}
       {owner && record?.kind === "claim" && record.value.policy && <ReferencedPolicy key={record.value.revision} source={record.value}

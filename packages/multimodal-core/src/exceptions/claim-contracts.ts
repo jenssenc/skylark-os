@@ -55,3 +55,18 @@ export const OperatorClaimPreparation = ClaimPreparationSchema.extend({
 export const ClaimFinanceStatusSchema = z.object({ claimId: Id, claimRevision: Revision, status: z.enum(["not_ready", "not_connected", "available"]),
   charges: z.array(z.object({ id: Id, revision: Revision, state: z.string().min(1).max(32), amount: BillingMoney, currency: z.literal("CNY") }).strict()), evidence: Evidence }).strict();
 export type ClaimFinanceStatus = z.infer<typeof ClaimFinanceStatusSchema>;
+
+/** 合同责任企业按异常核账。保险人定损、客户赔付、供应商追偿各自保留原依据。 */
+export const IncidentClaimsQuery = z.object({
+  orderId: Id, expectedRevision: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  offset: z.coerce.number().int().min(0).max(1000000).default(0), limit: z.coerce.number().int().min(1).max(100).default(20)
+}).strict();
+const incidentClaim = TransportClaimSchema.pick({ id: true, revision: true, direction: true, state: true, policy: true,
+  requestedAmount: true, currency: true, relatedClaimId: true }).extend({
+  counterparty: title, offerAmount: BillingMoney.nullable(), dueAt: At.nullable(), finance: ClaimFinanceStatusSchema.nullable()
+});
+export type IncidentClaim = z.infer<typeof incidentClaim>;
+export const IncidentClaimsPage = z.object({
+  enterpriseId: Id, orderId: Id, incidentId: Id, incidentRevision: Revision,
+  rows: z.array(incidentClaim).max(100), total: z.number().int().nonnegative()
+}).strict();
