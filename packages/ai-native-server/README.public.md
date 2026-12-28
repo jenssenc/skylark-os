@@ -38,6 +38,7 @@
 - `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
+- `task-transitions` 的 `taskTransitionProjection` 只依据宿主读取的事实计算修订、租约条件、原计量查询和事件字段。它不持有数据库连接，也不授予执行权。宿主须在原事务内加锁，重新核对当前权限，检查实际更新行数并写入原事件。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
 - `gateway-admission` 提供租户级原调用的 `admission` 和 `dispatch` 参加者。使用同一严格 Task 事务边界和当次 `identities`，新建与领取须先绑定原 Invocation、当前主体、配置及期限；只有原令牌可以记录其终态。实际发送仍需原 Gateway 的路由、单账和末次授权。
 - `public-tenant-gateway` 将已发布文本步骤的原输入、当前路由及预算接入 C03 和原单账。向 `createPublicTenantTaskGateway` 提供同一次已绑定的 `public-tenant-task-authority`、同一个 Task 边界、进程共享容量门、当前预算动作／权益判断、正式连接和注册协议适配器。将 `invocations`、`tools` 和 `dispatchEvidence` 交给原 Runner 测量。`recovery` 只按原调用读账，或按原已证明的未发／用量办理释放与结清。
@@ -46,6 +47,7 @@
 - `public-tenant-task-authority` 用原签名请求、原主体锁和已保存的 Task action policy 提供当前动作与同事务复核。宿主必须固定实际权限、已发布场景和对象来源，注入真实 `assertTaskAction`、`assertReference` 和数据观察，并在请求结束关闭请求绑定。此入口不登记 HTTP 或任何默认场景。
 - `collaboration-plan` 提供续租模板版本、有限计划校验和稳定键。原租户 Task 权威在同一 Native 核 Task 关系并观察会话授权来源。`collaboration-persistence` 在原 Task 创建事务登记协作与单次委托，计划修改与派发登记共用修订锁；失应答按原修订/摘要读取，取消保留原 Task/账，重新认证续接先核原效果及 Gateway 结清。请求 bound 对象不可交给 worker。使用前须装配数据 `0.3.1`／SDK `0.3.2`、后台原会话复权、原 Core 来源、模板政策和根子预算；迁移与类型通过不表示运行链已接通。
 - `collaboration-resource-budget`／`collaboration-model-budget` 在原资源／Gateway账事务内核根总限额和专业合计限额，后者小于总额以保留负责人份额。工厂绑定同一数据库与严格事务，从原不可变输入读有限政策；凭证分别传 Runner 资源工厂与 tenant Gateway 的 `collaborationBudget`。未装配的续租场景拒绝准入；unknown保原占用，原结清不因耗尽停止。不新增模型费用流水，真实并发与调度接线另行验证。
+- `work-center/contract` 只校验请求和返回值，不注册页面或路由。写入响应不符合契约时保留 `AI_RESULT_UNKNOWN`，须按原操作号核对。宿主仍须核对象、权限和原收据。
 - `public-ai-work-center` 将 `PublicAiWorkCenterModule.register` 接到选装宿主原 `PlatformServerModule` 和 Client。用 `withPublicAiWorkCenterHttpAccess` 和 `createPublicAiWorkCenterOpenApi` 登记同源权限与接口。公共租户须有完整数据范围、`system:params:manage`、在期 `ai.native.use` 订阅权益和已保存的 BYOK 配置。租户显式允许文本检测并发布有期限的计划政策，再通过会话创建、受理、Task 创建和显式启动执行原文本挑战。公共结果只返回原诊断结论。保存、启动或派发失应答时按原定位读取，`reconcile` 只采用原 Run 和效果证据。
 - `runtime/budget/public-budget-ledger` 供正式 Gateway 接入原预算账本。新预占和派发需要同一个 Task 事务边界；平台预算、费率和额度 HTTP 本身只管理原政策及人工操作收据。
 - `runtime/original-result-reads` 和 `runtime/original-task-recovery-read` 只观察真实原结果；租约、审批、原账和发布字段仍由原权威核对。缺当前授权或原证据时不可用。

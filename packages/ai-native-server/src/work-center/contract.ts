@@ -4,7 +4,12 @@ import Ajv from 'ajv';
 import addFormats from 'ajv-formats';
 import { AI_PUBLIC_WORK_CENTER_OPERATIONS, AI_PUBLIC_WORK_CENTER_SCHEMAS, type AiPublicWorkCenterOperation } from '@rental-os/platform-contracts/ai-work-center';
 import { AiTaskRepositoryError } from '../task-errors';
-import { WorkCenterUnknownError } from './scene';
+
+// An invalid write response cannot tell the caller whether the original action committed.
+export class WorkCenterUnknownError extends Error {
+  readonly code = 'AI_RESULT_UNKNOWN';
+  constructor() { super('AI_RESULT_UNKNOWN'); }
+}
 
 const prefix = 'urn:zelo:public-work-center:';
 const ajv = new Ajv({ strict: true, coerceTypes: false, useDefaults: false, removeAdditional: false });

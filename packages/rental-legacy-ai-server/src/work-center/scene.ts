@@ -34,10 +34,7 @@ export const entryPermission = (operation: AiTaskRepositoryOperation) =>
 export const denied = () => new AiTaskRepositoryError('AI_ACCESS_DENIED');
 export const unavailable = () => new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
 export const conflict = () => new AiTaskRepositoryError('AI_REVISION_CONFLICT');
-export class WorkCenterUnknownError extends Error {
-  readonly code = 'AI_RESULT_UNKNOWN';
-  constructor() { super('AI_RESULT_UNKNOWN'); }
-}
+export { WorkCenterUnknownError } from './contract';
 export type BoundAuthority = Awaited<ReturnType<ReturnType<typeof createPublicTenantTaskAuthority>['bind']>>;
 export type Tx = Prisma.TransactionClient;
 export const inputRequest = Object.freeze({ sceneCode: SCENE, input: Object.freeze({ capability: 'text' as const }) });

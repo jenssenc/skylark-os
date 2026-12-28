@@ -14,6 +14,8 @@
 
 原请求工厂继续装配业务权限、任务仓储、模型财务账、正文保留和业务失败出箱。传输、响应限制与模型目录查询沿用公共 Gateway。订阅读取、预算错误类、审批消费、任务事件投影和知识存储使用[同版公共 AI 包](../ai-native-server/README.md)。[知识入口](src/knowledge-persistence.ts)保留独立的 Nest 注入标识。[来源解析](src/runtime/knowledge/knowledge-source.service.ts)和[检索前的输入检查](src/runtime/knowledge/knowledge-gateway-context.ts)均限定原六类业务事实，声明类型不授予读取权限。原事务内的删除、来源权限及文件绑定仍由宿主提供。导入和构造不会启动 Worker、清理任务、模型请求或数据库连接。
 
+[工作台校验](src/work-center/contract.ts)复用同版公共 `work-center/contract`。操作注册和权限检查由当前宿主负责。任务输入、派发证据和执行结果仅引用 `task-measured-effects` 的类型，不引入另一套执行器。
+
 通用任务 Runner 已由[公共服务出口](../platform-server/src/ai-runtime/README.md)持有。本包的原 Runner 路径转接同一类和端口；其他 Core 可从公共出口供给自己的受控业务与存储参加者，无需加载 Rental 场景。完整请求工厂、所选数据、Gateway与业务适配继续按下面的实际宿主范围装配。
 
 明确保存报价的 Task 完成已通过[公共原输入交付接点](../ai-native-server/README.md#原输入交付的-core-接入)办理；[Rental适配](src/runtime/scenes/saved-quote-completion.ts)只提供原报价权限、输入和回答谱系及旧事件兼容读取。事务边界和 Task 错误类从公共正式出口再导出，保证参加者及 `instanceof` 的同一身份；Task／Run CAS、原计量和新完成见证不复制到业务包。原读口不回填旧事件或重发报价，真实数据库验收仍按宿主办理。

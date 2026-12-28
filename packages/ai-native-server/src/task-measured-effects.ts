@@ -12,6 +12,7 @@ import type { GatewayDispatchEvidenceSource } from './runtime/budget/gateway-dis
 import type { TaskInputReader } from './runtime/task-input/task-input-context.ports';
 
 export type { TaskRegisteredExecutor, AiTaskExecutionAuthorization };
+export type { TaskInputContext, TaskInputReader } from './runtime/task-input/task-input-context.ports';
 export type { GatewayDispatchEvidenceSource, BudgetEvidenceBinding } from './runtime/budget/gateway-dispatch-evidence.ports';
 export type { AiTaskRunnerObservedResult } from './runtime/runner/task-observed-result';
 

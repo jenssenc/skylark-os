@@ -20,7 +20,7 @@ export { AI_TASK_TRANSITIONS_DRAFT, type AiTaskTransitionStateDraft, evaluateAiT
   from './runtime/task-transition-draft';
 export { aiTaskConfirmationEventSchema, confirmationContinuationSchema, aiTaskResumedConfirmationSchema }
   from './runtime/runner/task-confirmation-event';
-export { AiTaskTransitionResultUnknownError } from './runtime/task-transition-commit';
+export { AiTaskTransitionResultUnknownError, taskTransitionProjection } from './runtime/task-transition-commit';
 export { completeOriginalInputDeliveryIn, readOriginalInputDeliveryCompletion } from './runtime/task-original-input-delivery';
 export type { AiTaskOriginalInputDelivery, AiTaskOriginalInputDeliveryVerifier } from './runtime/task-original-input-delivery';
 type BoundAuthority = PublicAccountTaskAuthority;
