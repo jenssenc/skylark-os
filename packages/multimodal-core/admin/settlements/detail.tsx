@@ -17,6 +17,8 @@ import { actionDestination, paymentPreparationDestination, settlementForms, sett
 import { enterpriseOperationFailure } from "../operations";
 import { prepaidCarryoverListAction, prepaidSurplusAction } from "./prepaid-balances";
 import { statementDisputeAction } from "./statement-disputes";
+import { SellerPaymentItemSchema } from "../../src/settlements/payment-orders/contracts";
+import { matchesReceipt, paymentTarget } from "./payment-receipt";
 import { statementReplacementAction } from "./statement-replacement";
 import { statementPaymentAction } from "./statement-payment";
 import { paymentStatementAction } from "./payment-statement";
@@ -46,24 +48,37 @@ export function SettlementDetailPage() {
   return <SettlementDetail key={JSON.stringify([queryKey, params])} />;
 }
 function SettlementDetail() {
-  const { params, navigate, can } = useSettlementNavigation(), { enterpriseId, sourceStatementId } = params, { request, queryKey } = useCoreRequest();
+  const { params, navigate, can } = useSettlementNavigation(), { enterpriseId, sourceStatementId, sourcePaymentItemId } = params, { request, queryKey } = useCoreRequest();
   const recordId = params.movementId ?? params.recordId;
   const kind = params.movementId ? "movements" : sourceStatementId || params.businessId ? "charges" : params.kind;
   const session = useCoreSession(), tenantId = session.data?.tenantId;
   const mayRead = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read");
   const readable = mayRead();
   const invoiceReadable = can("invoices:read");
-  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId, invoiceReadable],
+  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId, sourcePaymentItemId, invoiceReadable],
     enabled: readable, gcTime: 0, refetchOnMount: "always", retry: false, queryFn: async ({ signal }) => {
-    if (!mayRead()) throw new Error("请先取得当前原账的读取权限");
+    if (!tenantId || !mayRead()) throw new Error("请先取得当前原账的读取权限");
     if (!["charges", "movements", "refunds", "statements", "reconciliations"].includes(kind)) throw new Error("账务详情类型无效");
-    const result = await request(settlementPath(enterpriseId, `${kind}/${recordId}`), { signal });
+    const result = await request(settlementPath(enterpriseId, `${kind}/${encodeURIComponent(recordId)}`), { signal });
     const detail: Detail = kind === "charges" ? { kind, data: ChargeDetailSchema.parse(result) } : kind === "movements" ? { kind, data: MovementDetailSchema.parse(result) }
       : kind === "refunds" ? { kind, data: RefundSchema.parse(result) } : kind === "reconciliations" ? { kind, data: ReconciliationDraftView.parse(result) }
         : { kind: "statements", data: StatementSchema.parse(result) };
     const original = detail.kind === "charges" ? detail.data.charge : detail.kind === "movements" ? detail.data.movement
       : detail.kind === "reconciliations" ? detail.data.draft : detail.data;
     if (original.tenantId !== tenantId || original.enterpriseId !== enterpriseId || original.id !== recordId) throw new Error("账务详情与原企业或记录不一致");
+    if (sourcePaymentItemId) {
+      // 总单拥有方可能是另一企业。按本方子单重读冻结映射，不借总单扩大其他卖方的读权。
+      const originalItem = SellerPaymentItemSchema.parse(await request(settlementPath(enterpriseId, `payment-items/${encodeURIComponent(sourcePaymentItemId)}`), { signal }));
+      const item = paymentTarget(originalItem, tenantId, enterpriseId);
+      const linked = detail.kind === "charges" ? detail.data.charge.direction === "receivable" && detail.data.charge.counterpartyId === item.customerId
+        && detail.data.charge.business.kind === item.contract.business.kind && detail.data.charge.business.id === item.contract.business.id
+        && item.debts.filter(line => line.chargeId === recordId).length === 1
+        : detail.kind === "movements" ? item.receiptMovementId === recordId && item.settlementRecordedAt === detail.data.movement.verifiedAt && matchesReceipt(detail.data.movement, item)
+        : detail.kind === "statements" && detail.data.direction === "receivable" && detail.data.counterpartyId === item.customerId
+          && item.debts.some(line => line.statementId === recordId) && item.debts.filter(line => line.statementId === recordId)
+            .every(debt => debt.chargeId && detail.data.lines.some(line => line.chargeId === debt.chargeId));
+      if (originalItem.id !== sourcePaymentItemId || !linked) throw new Error("当前付款子单与原账不一致，请返回原子单重新读取");
+    }
     if (sourceStatementId) {
       const bill = StatementSchema.parse(await request(settlementPath(enterpriseId, `statements/${encodeURIComponent(sourceStatementId)}`), { signal }));
       const snapshots = bill.chargeSnapshots.filter(row => row.chargeId === recordId);
@@ -108,11 +123,12 @@ function SettlementDetail() {
     if (!relationReady || !linked || !session.isCurrent("multimodal") || !can("settlements:read")) throw new Error("请先读取当前原账及其核销关联");
     navigate("settlement-detail", { enterpriseId, kind: target, recordId: id });
   };
-  const back = params.businessId ? destination("settlement-closeout-business", { enterpriseId, businessKind: params.businessKind, businessId: params.businessId })
+  const back = sourcePaymentItemId ? destination("settlement-payment-detail", { enterpriseId, kind: "payment-items", recordId: sourcePaymentItemId })
+    : params.businessId ? destination("settlement-closeout-business", { enterpriseId, businessKind: params.businessKind, businessId: params.businessId })
     : sourceStatementId ? destination("settlement-detail", { enterpriseId, kind: "statements", recordId: sourceStatementId })
     : destination("settlements-enterprise", { enterpriseId });
   const observer = useFinanceObserver();
-  const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: params.businessId ? "返回原结单" : sourceStatementId ? "返回原账单" : "返回财务", slot: "navigation", to: back },
+  const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: sourcePaymentItemId ? "返回原付款子单" : params.businessId ? "返回原结单" : sourceStatementId ? "返回原账单" : "返回财务", slot: "navigation", to: back },
     { id: "refresh", kind: "command", label: "刷新原账", slot: "tools", intent: "refresh", disabled: !readable || query.isFetching, execute: () => query.refetch({ throwOnError: true }) }];
   const action = (id: SettlementFormKind, target = recordId) => actions.push({ id, kind: "navigate", label: settlementForms[id].title, permissions: permit(settlementForms[id].permission), disabled: blocked, to: actionDestination(enterpriseId, id, target) });
   const go = (id: SettlementFormKind, target: string) => navigate("settlement-form", { enterpriseId, action: id, recordId: target });

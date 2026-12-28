@@ -124,7 +124,12 @@ export async function assertSettlementReceiptAuthority(context: SettlementContex
       if (!access.operationsRead && !access.supervisionRead && result.value.items.some(item => item.enterpriseId !== enterprise.id)) return;
       for (const item of result.value.items) await business(item.contract.business, { counterpartyId: item.customerId, direction: "receivable" }, item.enterpriseId);
       return;
-    case "payment_item": await business(result.value.item.contract.business, { counterpartyId: result.value.item.customerId, direction: "receivable" }); return;
+    case "payment_item": {
+      const { item } = scoped(result.value, result.value.item.id);
+      if (item.enterpriseId !== enterprise.id || item.merchant.enterpriseId !== enterprise.id || item.contract.tenantId !== access.tenantId
+        || item.contract.enterpriseId !== enterprise.id || item.contract.customerId !== item.customerId) return deny();
+      return business(item.contract.business, { counterpartyId: item.customerId, direction: "receivable" });
+    }
     case "payment_allocation": await plan(result.value); return;
     case "allocation_reversal": {
       const original = scoped(await repository.paymentOrders.plan(enterprise.id, result.value.planId), result.value.planId);
