@@ -1,5 +1,4 @@
 /** 只按原合同查询执行事实。运输进度、轨迹和签收各自复核，合同履约由原结论裁定。 */
-import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ListSection, QueryState, useCoreRequest, useCoreSession, useOriginalTaskReadExpiry,
   ORIGINAL_TASK_DETAIL_READ_WINDOW_MS } from "@rental-os/platform-admin/core";
@@ -17,6 +16,7 @@ import { planStates, planUnit } from "./transport-plans/shared";
 import { useEnterpriseWorkAccess } from "./directory-shared";
 import { waybillStates } from "./waybills/shared";
 import { at, modeLabels, useTransportNavigation } from "./transport-resources/shared";
+import { freightPageSize as limit, type FreightProgressPosition } from "./freight-source";
 
 const sections = [
   { value: "fulfillment", label: "履约及异常", permission: "exceptions:read" },
@@ -29,7 +29,6 @@ const sections = [
 ] as const;
 const quality = { reported: "已上报", verified: "已核实", suspect: "存疑", invalid: "无效" };
 const events = { position: "定位", station_event: "站点事件", manual: "人工记录" };
-const limit = 10;
 type Section = typeof sections[number]["value"];
 
 function checkPage(rows: readonly { id: string }[], total: number, offset: number) {
@@ -37,14 +36,15 @@ function checkPage(rows: readonly { id: string }[], total: number, offset: numbe
     || new Set(rows.map(row => row.id)).size !== rows.length) throw Error("AI_REVISION_CONFLICT");
 }
 
-export function FreightProgress({ request: input, openBusiness, current }: { request: FreightRequest;
-  openBusiness(pageId: string, params: Record<string, string>): void; current(): boolean }) {
+export function FreightProgress({ request: input, openBusiness, current, position, onPosition }: { request: FreightRequest;
+  position?: FreightProgressPosition; onPosition(position: FreightProgressPosition): void;
+  openBusiness(pageId: string, params: Record<string, string>, position: FreightProgressPosition): void; current(): boolean }) {
   const { enterpriseId, query: { orderId } } = input;
   const session = useCoreSession(), { request, queryKey } = useCoreRequest(), { can } = useTransportNavigation();
   const dispatch = useEnterpriseWorkAccess(enterpriseId, "dispatch");
   const choices = sections.filter(item => can(item.permission) && (item.value !== "eta" || can("waybills:read") && can("plans:read") && can("orders:read")));
-  const [selection, setSelection] = useState<Section>(), [offset, setOffset] = useState(0);
-  const selected = selection ? choices.find(item => item.value === selection) : choices[0];
+  const offset = position?.offset ?? 0;
+  const selected = position ? choices.find(item => item.value === position.section) : choices[0];
   const tenant = session.data?.tenantId;
   const active = () => !!selected && !!tenant && current() && session.isCurrent("multimodal") && can(selected.permission);
   const path = "/enterprises/" + enterpriseId;
@@ -90,12 +90,20 @@ export function FreightProgress({ request: input, openBusiness, current }: { req
         return { section, rows, total: result.total, until } as const;
       }
       if (section === "waybills") {
-        const result = WaybillsPage.parse(await request(path + "/transport-execution", { signal, params: { ...params, kind: "waybill" } }));
+        const result = WaybillsPage.parse(await request(path + "/transport-execution", {
+          signal, params: { ...params, kind: "waybill", summary: "dispatch" },
+        }));
+        const summaries = new Map(result.dispatch?.map(item => [item.waybillId, item]));
+        if (result.dispatch && (summaries.size !== result.dispatch.length || summaries.size !== result.rows.length))
+          throw Error("AI_REVISION_CONFLICT");
         const rows = result.rows.map(row => {
           if (row.kind !== "waybill" || row.value.orderId !== orderId || row.value.tenantId !== tenant
             || row.value.enterpriseId !== enterpriseId || row.value.state === "deleted"
             || row.value.operatorEnterpriseId !== enterpriseId && row.value.state === "draft") throw Error("AI_SCOPE_CHANGED");
-          return row.value;
+          const summary = summaries.get(row.value.id);
+          if (result.dispatch && (summary?.revision !== row.value.revision || summary.segmentId !== row.value.segmentId))
+            throw Error("AI_REVISION_CONFLICT");
+          return { ...row.value, summary };
         });
         checkPage(rows, result.total, offset);
         return { section, rows, total: result.total, until } as const;
@@ -114,12 +122,12 @@ export function FreightProgress({ request: input, openBusiness, current }: { req
   const visible = () => active() && performance.now() < until && page.isSuccess && !page.isFetching && !page.isPlaceholderData;
   const data = visible() && page.data?.section === selected?.value ? page.data : undefined;
   const open = (id: string, params: Record<string, string>) => {
-    if (!visible()) throw Error("AI_SCOPE_CHANGED");
-    openBusiness(id, { enterpriseId, ...params });
+    if (!visible() || !selected) throw Error("AI_SCOPE_CHANGED");
+    openBusiness(id, { enterpriseId, ...params }, { section: selected.value, offset });
   };
   if (!choices.length) return <Alert type="info" title="当前没有可读取的履约记录权限" />;
   return <ListSection title="原合同执行进度" extra={<Select aria-label="执行记录" value={selected?.value} options={choices}
-    onChange={(value: Section) => { setOffset(0); setSelection(value); }} />}>
+    onChange={(section: Section) => onPosition({ section, offset: 0 })} />}>
     {!selected && <Alert type="info" title="执行记录读取权限已变更，请重新选择" />}
     <QueryState loading={page.isFetching} error={page.error} onRetry={() => page.refetch({ throwOnError: true })}>
       {(data?.section === "plan" || data?.section === "commission") && <>
@@ -178,7 +186,8 @@ export function FreightProgress({ request: input, openBusiness, current }: { req
       </>}
       {data?.section === "waybills" && <Table rowKey="id" pagination={false} dataSource={data.rows} columns={[
         { title: "原运单", key: "bill", render: (_, row) => <Button onClick={() => open("waybills-detail", { kind: "waybill", recordId: row.id })}>{row.number}</Button> },
-        { title: "运输方式", key: "mode", render: (_, row) => modeLabels[row.mode] },
+        { title: "运输段", key: "segment", render: (_, row) => <>{row.summary?.segmentTitle ?? "运输段待核"} · {modeLabels[row.mode]}</> },
+        { title: "承运企业", key: "operator", render: (_, row) => row.summary?.operatorName ?? "待核对" },
         { title: "依据", key: "basis", render: (_, row) => row.reverseExecution ? "逆向执行"
           : row.commissionId && can("plans:read") ? <Button onClick={() => open("transport-plans-detail",
             { kind: "commission", recordId: row.commissionId! })}>原委托 v{row.commissionVersion}</Button> : row.commissionId ? "分段委托" : "项目直签" },
@@ -200,8 +209,10 @@ export function FreightProgress({ request: input, openBusiness, current }: { req
         { title: "原记录", key: "open", render: (_, row) => <Button onClick={() => open("exceptions-detail", { kind: "delivery", recordId: row.id })}>查看签收</Button> },
       ]} />}
       {data && (offset > 0 || data.total > limit) && <>
-        <Button disabled={!offset} onClick={() => setOffset(offset - limit)}>上一页</Button>
-        <Button disabled={offset + limit >= data.total} onClick={() => setOffset(offset + limit)}>下一页</Button>
+        <Button disabled={!offset} onClick={() => onPosition({ section: data.section, offset: offset - limit })}>上一页</Button>
+        <span>第 {offset / limit + 1} 页 · 共 {data.total} 条</span>
+        <Button disabled={offset + limit >= data.total || offset >= 1000000}
+          onClick={() => onPosition({ section: data.section, offset: offset + limit })}>下一页</Button>
       </>}
     </QueryState>
   </ListSection>;

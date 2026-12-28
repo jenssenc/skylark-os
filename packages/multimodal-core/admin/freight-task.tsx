@@ -18,7 +18,7 @@ import { transportUnit } from "./waybills/shared";
 import { useFreightOperation } from "./freight-journal";
 import { FreightProgress } from "./freight-progress";
 import { FreightRegistration } from "./freight-preparation";
-import { freightAttention, freightFocus } from "./freight-source";
+import { freightAttention, freightFocus, freightReturnPosition, type FreightProgressPosition } from "./freight-source";
 
 export function freightTaskPages(): CoreAdminContribution<ComponentType>["pages"] {
   const permissions = permit("optimization:read");
@@ -72,6 +72,7 @@ function TaskRecord({ taskId, route, current }: { taskId: string; route: Route; 
   const original = host.page.definition.purpose === "original_read";
   const [busy, setBusy] = useState(false), [unknown, setUnknown] = useState(false);
   const [view, setView] = useState<{ stage: string; tab: AgentWorkspaceAttention }>();
+  const [position, setPosition] = useState<FreightProgressPosition>();
   const [selected, setSelected] = useState(() => route.search.get("candidate") ?? undefined);
   const inFlight = useRef(false);
   const query = useQuery({ queryKey: [...queryKey, "freight-record", taskId, route.search.toString()], retry: false,
@@ -88,7 +89,7 @@ function TaskRecord({ taskId, route, current }: { taskId: string; route: Route; 
       }
       const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, Date.parse(result.visibleUntil) - Date.parse(result.checkedAt));
       if (until <= performance.now()) throw Error("AI_SCOPE_CHANGED");
-      return { result, until };
+      return { result, until, returnTo: freightReturnPosition(route.search) };
     } });
   const until = query.data?.until ?? Infinity;
   const valid = () => current() && performance.now() < until && !query.error && !query.isFetching && !query.isPlaceholderData;
@@ -121,12 +122,14 @@ function TaskRecord({ taskId, route, current }: { taskId: string; route: Route; 
   };
   const executable = task?.next === "start" || task?.next === "continue";
   const stage = JSON.stringify([taskId, task?.taskRevision, task?.runRevision, task?.resultId]);
-  const preferred: AgentWorkspaceAttention = task?.comparison ? "results" : "plan";
+  const returnTo = query.data?.returnTo;
+  const preferred: AgentWorkspaceAttention = !original && returnTo ? returnTo === "routes" ? "plan" : "activity"
+    : task?.comparison ? "results" : "plan";
   const candidate = task?.comparison?.page.rows.find(row => row.key === selected) ?? task?.comparison?.page.rows[0];
-  const presentation = task?.resultId && task.comparison ? { freightResult: { taskId, resultId: task.resultId,
-    taskRevision: task.taskRevision, candidateKey: candidate?.key } } : undefined;
-  const openBusiness = (pageId: string, params: Record<string, string>) => {
-    if (!valid() || original || !task || changed || !route.openTakeover(pageId, params, presentation)) throw Error("AI_SCOPE_CHANGED");
+  const presentation = (target: typeof returnTo) => task?.resultId && task.comparison ? { freightResult: { taskId, resultId: task.resultId,
+    taskRevision: task.taskRevision, candidateKey: candidate?.key, returnTo: target } } : undefined;
+  const openBusiness = (pageId: string, params: Record<string, string>, target: FreightProgressPosition | "routes" = "routes") => {
+    if (!valid() || original || !task || changed || !route.openTakeover(pageId, params, presentation(target))) throw Error("AI_SCOPE_CHANGED");
   };
   return <CorePage>
     <ActionButton label="核对原任务" variant="secondary" disabled={busy || query.isFetching} onAction={refresh} />
@@ -156,7 +159,7 @@ function TaskRecord({ taskId, route, current }: { taskId: string; route: Route; 
       ]} /> : <Alert type="warning" title="合同修订已变化，原方案仅供核对" />}
       {task.cargo && !task.currentBasis && <Alert type="warning" title="原运输条件或企业设置已变化，请在原业务页核对" />}
       {original && route.openManagement && <ActionButton label={executable ? "进入办理并核对运行条件" : "打开原办理与履约进度"}
-        onAction={async () => { if (valid()) route.openManagement?.(presentation); }} />}
+        onAction={async () => { if (valid()) route.openManagement?.(presentation(returnTo)); }} />}
       {!original && executable && task.currentBasis && <ConfirmAction label={task.next === "continue" ? "继续原线路比较" : "比较线路"}
         disabled={unknown} prompt="按原合同版本查询线路和费用依据？"
         onConfirm={() => advance("freightExecute")} />}
@@ -174,7 +177,8 @@ function TaskRecord({ taskId, route, current }: { taskId: string; route: Route; 
             { key: "result", label: "原结果号", value: task.resultId ?? "尚未核实" },
           ]} /></ListSection><ResourceUsage task={task} />
             {!original && <OriginalRoutes task={task} openBusiness={openBusiness} current={valid} candidate={candidate} />}</>,
-          activity: !original && <FreightProgress request={task.request} openBusiness={openBusiness} current={valid} />,
+          activity: !original && <FreightProgress request={task.request} openBusiness={openBusiness} current={valid}
+            position={position ?? (returnTo === "routes" ? undefined : returnTo)} onPosition={setPosition} />,
         }} />
       </>}
     </QueryState>
@@ -231,22 +235,30 @@ function OriginalRoutes({ task, openBusiness, current, candidate }: { task: Frei
   const session = useCoreSession();
   const operation = useFreightOperation<RouteSearchReceipt>(`route:${resultId}`, current);
   const path = "/enterprises/" + enterpriseId + "/route-search";
-  const read = useQuery({ queryKey: [...queryKey, "freight-observation", task.taskId, resultId], gcTime: 0,
-    enabled: !!comparison && !!resultId && can("operations:read"), retry: false, meta: { liveRefresh: false },
+  const canRead = !!comparison && !!resultId && can("operations:read");
+  const read = useQuery({ queryKey: [...queryKey, "freight-observation", task.taskId, resultId, task.taskRevision], gcTime: 0,
+    enabled: canRead, retry: false, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
+      if (!canRead || !current()) throw Error("AI_SCOPE_CHANGED");
       const lookup = RouteSearchReceiptLookup.parse(await request("/operations/" + resultId, { signal }));
+      if (!current() || signal.aborted) throw Error("AI_SCOPE_CHANGED");
       if (lookup.status === "unavailable") return null;
       const { receipt } = lookup;
       if (receipt.operationId !== resultId || receipt.enterpriseId !== enterpriseId || receipt.tenantId !== session.data?.tenantId)
         throw Error("AI_SCOPE_CHANGED");
       const original = RouteSearchObservation.parse(await request(path + "/" + receipt.routeSearchId, { signal }));
-      if (!current() || original.createdBy !== session.data?.subjectId || original.id !== receipt.routeSearchId
+      if (!current() || signal.aborted || original.createdBy !== session.data?.subjectId || original.id !== receipt.routeSearchId
         || original.tenantId !== receipt.tenantId || original.enterpriseId !== enterpriseId
-        || original.revision !== receipt.revision || original.preview.orderId !== orderId || original.preview.basisHash !== comparison?.basisHash
+        || original.preview.tenantId !== receipt.tenantId || original.preview.enterpriseId !== enterpriseId
+        || original.revision !== receipt.revision || original.preview.orderId !== orderId || original.preview.basisHash !== comparison.basisHash
+        || original.preview.projectId !== comparison.projectId || original.evidence !== query.evidence
+        || JSON.stringify(original.preview.request) !== JSON.stringify(query)
+        || original.preview.candidates.length !== comparison.page.total
+        || comparison.page.rows.some((row, index) => row.key !== original.preview.candidates[index]?.key)
         || original.preview.orderRevision !== query.expectedOrderRevision) throw Error("AI_REVISION_CONFLICT");
-      return receipt.routeSearchId;
+      return { id: receipt.routeSearchId, candidates: original.preview.candidates.map(row => row.key) };
     } });
-  const saved = read.isFetching || read.error ? undefined : read.data;
+  const saved = !canRead || read.isFetching || read.isPlaceholderData || read.error ? undefined : read.data;
   // 已核对同一成员、操作、不可变观察和原合同修订后，才能撤下跨页未决号。
   useLayoutEffect(() => {
     if (saved && resultId && !operation.busy && operation.pending?.operationId === resultId && current())
@@ -264,7 +276,7 @@ function OriginalRoutes({ task, openBusiness, current, candidate }: { task: Frei
       if (!current() || receipt.operationId !== resultId || receipt.enterpriseId !== enterpriseId || receipt.tenantId !== session.data?.tenantId)
         throw Error("AI_RESULT_UNKNOWN");
       const checked = await read.refetch({ throwOnError: true });
-      if (checked.data !== receipt.routeSearchId) throw Error("AI_RESULT_UNKNOWN");
+      if (checked.data?.id !== receipt.routeSearchId) throw Error("AI_RESULT_UNKNOWN");
       return receipt;
     });
   };
@@ -280,13 +292,14 @@ function OriginalRoutes({ task, openBusiness, current, candidate }: { task: Frei
         action={<ActionButton label="核对原收据" onAction={() => read.refetch({ throwOnError: true })} />} />}
       {saved === null && task.currentBasis && can("optimization:manage") && !operation.pending && <ConfirmAction disabled={operation.busy || operation.blocked}
         label="保存原线路观察" prompt="按当前来源重新核对并保存此方案？计划采用和派单须另行确认。" onConfirm={save} />}
-      {saved && <Button onClick={() => navigate("route-search-detail", { routeSearchId: saved })}>查看原观察并选择计划</Button>}
+      {saved && <Button onClick={() => navigate("route-search-detail", { routeSearchId: saved.id })}>查看原观察并选择计划</Button>}
       {saved && task.currentBasis && candidate?.state === "eligible" && can("optimization:adopt") && can("plans:manage") &&
-        <Button onClick={() => navigate("route-plan-prepare", { routeSearchId: saved, candidateKey: candidate.key })}>
+        <Button onClick={() => navigate("route-plan-prepare", { routeSearchId: saved.id, candidateKey: candidate.key })}>
           按所选第 {candidate.rank} 名方案准备计划草稿
         </Button>}
     </QueryState>}
   </ListSection>
-  {saved && can("plans:read") && <RoutePlanAssociations enterpriseId={enterpriseId} routeSearchId={saved}
+  {saved && comparison && can("plans:read") && <RoutePlanAssociations enterpriseId={enterpriseId} routeSearchId={saved.id}
+    source={{ orderId, projectId: comparison.projectId, candidates: saved.candidates, selection: candidate?.key }}
     openPlan={routePlanId => navigate("route-plan-detail", { routePlanId })} />}</>;
 }

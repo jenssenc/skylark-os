@@ -28,9 +28,27 @@ export function createFreightPreparation(): PlatformAgentContribution {
 }
 
 const root = "/cores/multimodal/";
+export const freightPageSize = 10;
+const progressPosition = z.object({
+  section: z.enum(["fulfillment", "plan", "commission", "waybills", "tracking", "eta", "delivery"]),
+  offset: z.number().int().min(0).max(1000000).multipleOf(freightPageSize),
+}).strict().refine(value => value.section !== "fulfillment" || value.offset === 0);
+export type FreightProgressPosition = z.infer<typeof progressPosition>;
+const returnTo = z.union([z.literal("routes"), progressPosition]);
+
+/** 只恢复页签和列表位置，记录与办理资格须沿原合同重新读取。 */
+export function freightReturnPosition(search: URLSearchParams) {
+  const sections = search.getAll("freightSection"), offsets = search.getAll("offset");
+  if (!sections.length && !offsets.length) return;
+  if (sections.length !== 1 || !search.has("resultId")) throw Error("AI_INVALID_INPUT");
+  if (sections[0] === "routes" && !offsets.length) return "routes" as const;
+  if (offsets.length !== 1 || !/^(0|[1-9][0-9]{0,6})$/.test(offsets[0])) throw Error("AI_INVALID_INPUT");
+  return progressPosition.parse({ section: sections[0], offset: Number(offsets[0]) });
+}
+
 const returnSelection = z.object({ freightResult: z.object({ taskId: FreightObservation.shape.taskId,
   taskRevision: FreightObservation.shape.taskRevision, resultId: FreightObservation.shape.resultId.unwrap(),
-  candidateKey: RouteCandidate.shape.key.optional() }).strict() }).strip();
+  candidateKey: RouteCandidate.shape.key.optional(), returnTo: returnTo.optional() }).strict() }).strip();
 function selectionForTask(state: unknown, taskId: string) {
   const parsed = returnSelection.safeParse(state);
   if (parsed.success && parsed.data.freightResult.taskId === taskId) return parsed.data;
@@ -121,6 +139,8 @@ export function createFreightTaskSources(runtime: AdminRuntime): readonly Source
       if (!record) return;
       const pairs: [string, string][] = [["resultId", record.resultId], ["revision", String(record.taskRevision)]];
       if (record.candidateKey) pairs.push(["candidate", record.candidateKey]);
+      if (record.returnTo === "routes") pairs.push(["freightSection", "routes"]);
+      else if (record.returnTo) pairs.push(["freightSection", record.returnTo.section], ["offset", String(record.returnTo.offset)]);
       return pairs;
     },
     async workspace(taskId, signal, current) {

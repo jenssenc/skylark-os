@@ -1,7 +1,7 @@
 /** 普通路线采用沿原计划保存/确认；两步各自保留原操作定位，不在客户端重算或直接生效。 */
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
-import { Alert, Button, CorePage, Form, ListSection, QueryState, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+import { Alert, Button, CorePage, Form, ListSection, QueryState, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { RecordFacts } from "@rental-os/platform-admin/ui";
 import { PlansReceiptSchema } from "../../src/transport-plans/contracts";
 import { ProjectPlansReceiptSchema } from "../../src/transport-plans/project-contracts";
@@ -55,17 +55,34 @@ function Preparation() {
       {link.receipt && <Button onClick={() => navigate("route-plan-detail", { enterpriseId, routePlanId: link.receipt!.routePlanId })}>查看计划并继续确认</Button>}
     </CorePage></Form>;
 }
-export function RoutePlanAssociations({ enterpriseId, routeSearchId, openPlan }: {
+export function RoutePlanAssociations({ enterpriseId, routeSearchId, openPlan, source }: {
   enterpriseId: string; routeSearchId: string; openPlan?(routePlanId: string): void;
+  source?: { orderId: string; projectId: string | null; candidates: readonly string[]; selection?: string };
 }) {
+  const session = useCoreSession();
   const { request, queryKey } = useCoreRequest(), { navigate } = useOptimizationNavigation();
-  const query = useQuery({ queryKey: [...queryKey, "route-plan-links", enterpriseId, routeSearchId], queryFn: async ({ signal }) => {
-    const rows = RoutePlanLinks.parse(await request(`/enterprises/${enterpriseId}/route-search/${routeSearchId}/plan-links`, { signal }));
-    if (rows.some(row => row.enterpriseId !== enterpriseId || row.routeSearchId !== routeSearchId)) throw Error("原观察与计划关联范围不符");
-    return rows;
-  } });
+  const query = useQuery({
+    queryKey: [...queryKey, "route-plan-links", enterpriseId, routeSearchId, source?.orderId, source?.projectId],
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const rows = RoutePlanLinks.parse(await request(`/enterprises/${enterpriseId}/route-search/${routeSearchId}/plan-links`, { signal }));
+      const candidates = source && new Set(source.candidates);
+      if (signal.aborted || !session.isCurrent("multimodal") || new Set(rows.map(row => row.id)).size !== rows.length
+        || rows.some(row => row.tenantId !== session.data?.tenantId || row.enterpriseId !== enterpriseId || row.routeSearchId !== routeSearchId
+          || (row.state === "adopted") !== !!row.result || (row.planKind === "project") !== !!row.projectId
+          || source && (row.orderId !== source.orderId || row.projectId !== source.projectId || !candidates?.has(row.candidateKey))))
+        throw Error("原观察与计划关联范围不符");
+      return rows;
+    },
+  });
   const open = openPlan ?? (routePlanId => navigate("route-plan-detail", { enterpriseId, routePlanId }));
-  return <ListSection title="原计划与采用"><QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{!query.error && query.data && <Table rowKey="id" dataSource={query.data} pagination={{ pageSize: 10 }} columns={[
+  const links = !query.isFetching && !query.isPlaceholderData && !query.error && session.isCurrent("multimodal") && query.data;
+  return <ListSection title="原计划与采用"><QueryState loading={query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {links && <Table rowKey="id" dataSource={links} pagination={{ pageSize: 10 }} columns={[
+    ...(source ? [{ title: "关联方案", key: "candidate", render: (_: unknown, row: RoutePlanLink) =>
+      row.candidateKey === source.selection ? "当前方案" : "其他方案" }] : []),
+    { title: "原计划", key: "plan", render: (_, row) => <>{row.planKind === "project" ? "项目共同计划" : "合同计划"} · {row.planId}</> },
+    { title: "确认修订", key: "revision", render: (_, row) => row.result?.revision ?? "尚未核实" },
     { title: "状态", key: "state", render: (_, row) => row.state === "adopted" ? "已核实际采用" : "已关联草稿，待原确认" }, { title: "选择时间", key: "at", render: (_, row) => at(row.selectedAt) },
     { title: "采用时间", key: "adopted", render: (_, row) => at(row.result?.confirmedAt) }, { title: "操作", key: "actions", render: (_, row) => <Button onClick={() => open(row.id)}>查看原计划</Button> }
   ]} />}</QueryState></ListSection>;
