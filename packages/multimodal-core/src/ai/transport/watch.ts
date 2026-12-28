@@ -1,8 +1,7 @@
 /** 运输助手沿公共委托服务巡检签收和异常。轮次只登记当时的摘要，重读时须用原合同复权。 */
-import type { Prisma, PrismaClient } from "@prisma/client";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint as hash } from "@rental-os/platform-contracts/request-fingerprint";
-import { createReadMandates, type ReadWatchHost } from "@rental-os/ai-native-server/delegation";
+import { createReadMandates, type ReadMandateOptions, type ReadWatchFact, type ReadWatchHost } from "@rental-os/ai-native-server/delegation";
 import { createAiTaskTransactionBoundary } from "@rental-os/ai-native-server/task-transactions";
 import { PrismaSubscriptionBudgetReader } from "@rental-os/ai-native-server/task-persistence";
 import { AiTaskRepositoryError } from "@rental-os/ai-native-server/task-errors";
@@ -11,7 +10,9 @@ import type { composeMultimodalPlatformHost } from "../../platform-host";
 import { freightCheck, freightWatchHttp as routes, fulfillmentLabel, parseFreightTarget, watchCapability, watchLimits, watchPermissions,
   watchPreset, watchTrigger, type FreightWatchSource } from "./watch-contracts";
 
-type Tx = Prisma.TransactionClient;
+// 事务和数据库类型随宿主选装的公共委托服务，独立 Core 不依赖默认生成的 Client。
+type MandateOptions = ReadMandateOptions<AbortSignal, ReadWatchFact>;
+type Tx = Parameters<MandateOptions["assertDataAvailable"]>[0];
 type Core = Pick<ReturnType<typeof composeMultimodalPlatformHost<Tx>>, "principals" | "freightWatchIn">;
 type Owner = Awaited<ReturnType<Core["freightWatchIn"]>>;
 type Observation = Awaited<ReturnType<Owner["observe"]>>;
@@ -38,7 +39,7 @@ export function freightWatchSummary(fact: Fact | undefined, resultHash: string) 
 }
 
 export function createFreightWatch(input: {
-  db: PrismaClient;
+  db: MandateOptions["db"];
   core: Core;
   enabled: boolean;
   lock: ReadWatchHost<Fact>["lock"];
