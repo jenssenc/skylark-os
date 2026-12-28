@@ -8,6 +8,7 @@ import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilt
   ListSection, RecordDetailStack, RecordFacts, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { ASSET_REPORT_BASES, assetReportFilter, periodMonth, type AssetPeriodAmounts, type AssetPeriodTarget,
   type AssetReport, type AssetReportFilter, type AssetReportRow } from "@rental-os/rental-core";
+import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import type { RentalCatalogPageContext } from "./page-context";
 import { accountingGap, accountingMetrics, gapLabels, reportBases as bases, reportTaxes as taxes } from "./asset-accounting-messages";
@@ -28,7 +29,9 @@ function matchesReport(data: AssetReport, filter: AssetReportFilter) {
   const actual = data.filter;
   return actual.kind === filter.kind && actual.fromMonth === filter.fromMonth && actual.throughMonth === filter.throughMonth
     && actual.basis === filter.basis && actual.locationId === filter.locationId && actual.itemGroupId === filter.itemGroupId
-    && actual.targetId === filter.targetId && actual.gap === filter.gap && !!data.timeZone && !!data.previewToken
+    && actual.targetId === filter.targetId && actual.gap === filter.gap && isValidTimeZone(data.timeZone) && !!data.previewToken
+    && Date.parse(data.startAt) < Date.parse(data.endAt) && Number.isFinite(Date.parse(data.observedAt))
+    && new Set(data.rows.map(row => row.target.id + "/" + row.month)).size === data.rows.length
     && data.rows.every(row => row.target.kind === filter.kind && row.month >= filter.fromMonth && row.month <= filter.throughMonth
       && (!filter.targetId || row.target.id === filter.targetId) && (!filter.locationId || row.locationId === filter.locationId)
       && (!filter.itemGroupId || row.itemGroupId === filter.itemGroupId)
@@ -64,8 +67,10 @@ export function AssetAccountingReport({ context, month, params, change, navigate
   const has = (resource: string, action: string) => host.canAccess("rental", [{ resource, action }]);
   const catalog = has("catalog", "view") || has("catalog", "manage") || has("order", "view") || has("order", "create");
   const places = useQuery({ queryKey: ["rental-core", "report-locations", scopeKey], retry: false, gcTime: 0, enabled: has("station", "view"),
+    refetchInterval: false,
     queryFn: ({ signal }) => api.locations({ signal }) });
   const products = useQuery({ queryKey: ["rental-core", "report-products", scopeKey], retry: false, gcTime: 0, enabled: catalog,
+    refetchInterval: false,
     queryFn: ({ signal }) => api.itemGroups({ signal }) });
   const locations = places.isSuccess && !places.isPlaceholderData && has("station", "view") ? places.data : [];
   const items = products.isSuccess && !products.isPlaceholderData && catalog ? products.data : [];

@@ -12,7 +12,8 @@ export const accountingMetrics: Record<keyof AssetPeriodAmounts, string> = {
 export const accountingIssues: Record<AssetAccountingIssue, string> = {
   original_missing: "原报价依据缺失", original_conflict: "原报价与费用不一致", line_unconfirmed: "租金行尚未确认",
   period_unverified: "原计租区间待核", cash_unverified: "原资金凭证待核对", cash_unassigned: "存在待归属资金",
-  cash_conflict: "现金归属与原流水不一致", allocation_reversed: "原核销已冲销", fee_unlinked: "费用尚未关联原单行"
+  cash_conflict: "现金归属与原流水不一致", allocation_reversed: "原核销已冲销", fee_unlinked: "费用尚未关联原单行",
+  cash_timing_unknown: "资金发生时间待核"
 };
 export const lotHandoverGaps = {
   lot_restructured: "原批次已拆并，仅供追溯",
@@ -28,7 +29,7 @@ export const gapLabels: Record<string, string> = {
   acquisition_registration_missing: "缺少取得登记", acquisition_registration_conflict: "取得登记存在冲突",
   acquisition_unlinked: "取得登记尚未关联接收单", work_cost_pending: "养护成本待确认", lot_order_unlinked: "批次尚未关联原订单",
   partial_exit: "部分数量已退出", payment_conflict: "实付与成本不符", payment_incomplete: "实付核验未完成",
-  payment_source_changed: "原付款成本来源已变化", cash_timing_unknown: "资金发生时间待核",
+  payment_source_changed: "原付款成本来源已变化",
   depreciation_missing: "折旧政策待登记", depreciation_cost_changed: "折旧成本依据已变化"
 };
 export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? gapLabels[code] : code;
@@ -144,6 +145,8 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "实付核验未完成": "Payment verification incomplete",
   "原付款成本来源已变化": "The cost underlying the payment changed",
   "资金发生时间待核": "Cash movement time pending verification",
+  "现金归属记录号": "Cash attribution entry ID",
+  "原核销冲销流水号": "Original allocation reversal ID",
   "折旧政策待登记": "Depreciation policy pending",
   "折旧成本依据已变化": "The depreciation cost basis changed",
   "实际出租": "In use",

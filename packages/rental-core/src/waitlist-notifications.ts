@@ -9,11 +9,11 @@ import type { RentalNotificationTemplateV1, RentalWaitlistPolicy } from "./contr
 import { readWaitPolicy } from "./waitlist-policy";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { batchReceipt, waitFilter } from "./postgres-waitlist-read";
-import { effectiveStatus, requireActive, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
+import { effectiveStatus, requireActive, waitNoticeSource, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
 import { assertPlaces, waitCustomer, waitCustomerSource, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { recordObservation, matchInput, type WaitMatcher } from "./waitlist-trade";
-import { WAITLIST_NOTIFY, type WaitlistCommand, type WaitlistBatch, type WaitlistMatch } from "./waitlist";
+import { WAITLIST_NOTIFY, type WaitlistCandidate, type WaitlistCommand, type WaitlistBatch, type WaitlistMatch } from "./waitlist";
 
 export const waitEvent = "waitlist.available";
 /** 仅定位已公开的服务，不能用链接代替登录和当前空间校验。旧入口和超出短信变量上限的代码由本人选服务。 */
@@ -22,6 +22,28 @@ export function waitNoticeEntry(id: string, serviceCode?: string) {
   if (!serviceCode || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,190}$/u.test(serviceCode)) return path;
   const route = path + "&service=" + encodeURIComponent(serviceCode);
   return route.length <= 191 ? route : path;
+}
+/** 入队与实际派发使用同一投影。只取同空间的在售商品名，不从模板变量反推商品或租期。 */
+export async function waitSmsVariables(tx: WaitTx, { tenantId, workspaceId }: WaitScope, candidate: WaitlistCandidate,
+  opportunityId: string, expiresAt: Date, serviceCode?: string) {
+  const { lines, startAt, endAt } = candidate.request;
+  if (!lines.length || expiresAt.getTime() > Date.parse(candidate.expiresAt)) return;
+  const ids = [...new Set(lines.flatMap(line => line.itemGroupId ? [line.itemGroupId] : []))];
+  const groups = await tx.rentalItemGroup.findMany({ where: { tenantId, workspaceId, status: "enabled", id: { in: ids } },
+    select: { id: true, name: true } });
+  const names = new Map(groups.map(g => [g.id, g.name]));
+  const parts: string[] = [];
+  for (const line of lines) {
+    const name = line.itemGroupId && names.get(line.itemGroupId);
+    if (!name) return;
+    parts.push(name + "×" + line.quantity);
+  }
+  // 原短信单变量限 191 字符。长清单只给明确标识的摘要，不能把前几项显示成整单。
+  const full = parts.join("、");
+  const items = full.length <= 191 ? full : Array.from(parts[0]).slice(0, 76).join("")
+    + "…（共" + parts.length + "行，完整清单见本人候补）";
+  return { items, period: startAt + " 至 " + endAt, observedAt: candidate.observedAt,
+    expiresAt: expiresAt.toISOString(), entry: waitNoticeEntry(opportunityId, serviceCode) };
 }
 const labels = ["items", "period", "observedAt", "expiresAt", "entry"];
 /** 按位置传值的短信渠道必须遵循原模板正文顺序，JSONB 对象的字段顺序不是模板顺序。 */
@@ -61,13 +83,13 @@ export async function waitFrequency(tx: WaitTx, row: WaitRow, policy: RentalWait
       ${exclude ? sql`AND id<>${exclude}` : sql``} LIMIT 1`);
   return !hit;
 }
-function selected(result: WaitlistMatch) {
+export function waitNoticeCandidate(result: WaitlistMatch) {
   return result.status === "available" ? result.candidates.find(c => Date.parse(c.expiresAt)>Date.now()) : undefined;
 }
 /** 价格只追加。确认复查前读取原空间序号上界，派发时只核所选租期，不解析展示文案或重算价格。 */
 export async function waitPriceCurrent(tx: WaitTx, { tenantId, workspaceId }: WaitScope,
   result: WaitlistMatch & { priceSequence?: number }) {
-  const start = selected(result)?.request.startAt;
+  const start = waitNoticeCandidate(result)?.request.startAt;
   if (!start || !result.priceSequence || !Number.isSafeInteger(result.priceSequence)) return false;
   const version = await tx.rentalPriceVersion.findFirst({ where: { tenantId, workspaceId, effectiveFrom: { lte: new Date(start) } },
     orderBy: [{ effectiveFrom: "desc" }, { sequence: "desc" }], select: { sequence: true } });
@@ -75,7 +97,7 @@ export async function waitPriceCurrent(tx: WaitTx, { tenantId, workspaceId }: Wa
 }
 export function previewSource(result: WaitlistMatch, template: Pick<RentalNotificationTemplateV1, "id" | "version" | "providerTemplateCode">,
   policy: RentalWaitlistPolicy) {
-  const candidate = selected(result);
+  const candidate = waitNoticeCandidate(result);
   return candidate && hash([candidate.candidateId, candidate.basis, template.id, template.version, template.providerTemplateCode, policy]);
 }
 export class WaitNotifications {
@@ -106,7 +128,7 @@ export class WaitNotifications {
       // 逐项查货在事务外进行。已过期、暂停或改过条件的单项不能写回旧观察，也不应挡住后续合格者。
       if (current.customerId !== row.customerId) throw changed();
       if (current.orderBound || current.revision !== row.revision || effectiveStatus(current) !== "active") return { reason: "intent_changed" };
-      const observed = new Date(result.observedAt), choice = selected(result);
+      const observed = new Date(result.observedAt), choice = waitNoticeCandidate(result);
       if (current.checkedAt && current.checkedAt > observed || current.observation && current.observation.observedAt > result.observedAt)
         return { reason: "unavailable" };
       const observation = await recordObservation(tx, matchInput(current), result, actorId, "preview");
@@ -283,7 +305,7 @@ export class WaitNotifications {
         const [op] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities WHERE "tenantId"=${tenantId}
           AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND id=${row.opportunityId} AND "previewKey"=${batchKey}
           AND "previewBy"=${actorId} AND "logId" IS NULL AND reason IS NULL AND supply=${current.supply} FOR UPDATE`);
-        const candidate = selected(result), contact = await waitCustomer(tx, actor, current.customerId);
+        const candidate = waitNoticeCandidate(result), contact = await waitCustomer(tx, actor, current.customerId);
         const observed = new Date(result.observedAt);
         if (!op || !candidate || current.orderBound || !current.available || current.supply !== row.supply
           || op.revision !== current.revision || op.previewSize !== verified.length || op.observedAt > observed
@@ -299,19 +321,9 @@ export class WaitNotifications {
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${current.id} AND revision=${current.revision}`);
         const expiresAt = new Date(Math.min(op.expiresAt.getTime(), Date.parse(candidate.expiresAt), op.observedAt.getTime() + policy.displayMinutes * 60000));
         if (expiresAt.getTime() <= Date.now()) throw changed();
-        const groups = new Map(context.groups.map(g => [g.id, g.name]));
-        const lines = candidate.request.lines.map(l => {
-          const name = l.itemGroupId && groups.get(l.itemGroupId);
-          if (!name) throw changed();
-          return name + "×" + l.quantity;
-        });
-        // 原短信单变量限 191 字符。长清单只给明确标识的摘要，不能把前几项显示成整单。
-        const full = lines.join("、");
-        const items = full.length <= 191 ? full : Array.from(lines[0]).slice(0, 76).join("")
-          + "…（共" + lines.length + "行，完整清单见本人候补）";
-        const log = await this.business.sendNotification(tenantId, context, { templateId: template.id, recipient: contact.phone,
-          variables: { items, period: candidate.request.startAt + " 至 " + candidate.request.endAt,
-            observedAt: result.observedAt, expiresAt: expiresAt.toISOString(), entry: waitNoticeEntry(op.id, contact.serviceCode) } }, tx,
+        const variables = await waitSmsVariables(tx, actor, candidate, op.id, expiresAt, contact.serviceCode);
+        if (!variables || variables.observedAt !== result.observedAt) throw changed();
+        const log = await this.business.sendNotification(tenantId, context, { templateId: template.id, recipient: contact.phone, variables }, tx,
           { businessObjectType: "waitlist", businessObjectId: op.id, idempotencyKey: waitEvent + ":" + op.id });
         if (!log || log.status !== "queued" || log.businessObjectId !== op.id || log.eventCode !== waitEvent || log.templateVersion !== template.version) throw changed();
         if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "logId"=${log.id},"queuedAt"=(clock_timestamp() AT TIME ZONE 'UTC'),
@@ -331,8 +343,7 @@ export class WaitNotifications {
       const receipt = await this.store.original(tx, actor, operationId, request);
       if (receipt.state === "committed") return { receipt };
       const [op] = await tx.$queryRaw<{ intentId: string; logId: string }[]>(sql`SELECT p."intentId",p."logId" FROM rental_waitlist_opportunities p
-        JOIN rental_notification_logs n ON n."tenantId"=p."tenantId" AND n."workspaceId"=p."workspaceId" AND n.id=p."logId"
-          AND n."businessObjectId"=p.id AND n."businessObjectType"='waitlist' AND n.channel='sms' AND n."eventCode"=${waitEvent}
+        JOIN rental_notification_logs l ON ${waitNoticeSource}
         WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
           AND p."dispatchedAt" IS NOT NULL`);
       if (!op) throw new NotFoundException("未找到本人提醒");
@@ -358,10 +369,12 @@ export class WaitNotifications {
           await recordObservation(tx, demand, observation, actorId, "personal");
       }
       // 旧消息仍可定位最新状态，但不能办理旧修订或恢复过期机会。只记本人实际打开，不推断送达。
-      if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "openedAt"=COALESCE("openedAt",(clock_timestamp() AT TIME ZONE 'UTC'))
-        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${actorId} AND id=${opportunityId}
-          AND "intentId"=${row.id} AND "logId"=${op.logId} AND "dispatchedAt" IS NOT NULL`) !== 1) throw new NotFoundException("提醒来源不可用");
-      return { customerId: actorId, locations: waitLocations(row.fields.demand), receipt: { state: "committed", action: "open",
+      if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "openedAt"=COALESCE(p."openedAt",(clock_timestamp() AT TIME ZONE 'UTC'))
+        FROM rental_notification_logs l WHERE ${waitNoticeSource}
+          AND p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
+          AND p."intentId"=${row.id} AND p."logId"=${op.logId} AND p."dispatchedAt" IS NOT NULL`) !== 1) throw new NotFoundException("提醒来源不可用");
+      return { customerId: actorId, locations: waitLocations(row.fields.demand), opened: { opportunityId, logId: op.logId },
+        receipt: { state: "committed", action: "open",
         operationId, intentId: row.id, revision: row.revision, status } };
     }));
   }

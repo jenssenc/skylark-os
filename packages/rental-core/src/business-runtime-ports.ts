@@ -50,3 +50,8 @@ export interface RentalBusinessSecretBox {
   decrypt(value: string): Record<string, string>;
   fingerprint(value: string): string;
 }
+
+/** 发送、草稿和候补复核共用原短信限频口径，不能把同一号码按显示格式分桶。 */
+export function canonicalSmsRecipient(value: string): string {
+  return String(value ?? "").trim().replace(/[\- ]/gu, "").replace(/^\+86/u, "");
+}

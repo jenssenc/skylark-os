@@ -8,7 +8,7 @@ import { paymentMethodLabel } from "../../core/labels";
 import { cachedMerchant } from "../../core/merchant";
 import { formatMoney } from "../../core/money";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
-import { contextVersion, currentServiceCode, currentSession, sessionEvents } from "../../core/session";
+import { contextVersion, currentService, currentServiceCode, sessionEvents } from "../../core/session";
 import { forgetIntent, jsapiEnabled, launchPayment, obtainIntent, offlineMethods, rememberedIntent, rentalDue, verifyPayment, verifyWithRetries } from "../../core/payment";
 import { themeBehavior } from "../../core/theme-behavior";
 import { ROUTES, buildUrl, callPhone, confirmDialog, navigate, redirect, requireSignIn } from "../../core/ui";
@@ -152,7 +152,6 @@ Page({
       return;
     }
     if (!this.current()) return this.withdraw();
-    const session = currentSession();
     try {
       const [order, funding, capabilities] = await Promise.all([
         fetchOrder(this.orderId),
@@ -162,7 +161,7 @@ Page({
       if (!this.current()) return;
       if (order.id !== this.orderId || funding.orderId !== this.orderId) return this.withdraw();
       const currency = order.currency ?? "";
-      const serviceName = session?.services.find(row => row.code === this.serviceCode)?.name || this.serviceCode;
+      const serviceName = currentService()?.name || this.serviceCode;
       this.setData({ order, currency, serviceName, view: readyState() });
       const due = this.applyFunding(funding, currency);
       if ("error" in capabilities) {

@@ -178,8 +178,9 @@ export function readStockTimeline(history: UtilizationHistory, locationId: strin
   } else emit(previous, history.end);
 }
 
-export interface AssetSiteChange { at: number; locationId: string; sourceId: string }
+export interface AssetSiteChange { at: number; locationId: string; sourceId: string; fromLocationId?: string }
 export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: string | null; toStatus: string; source: string; sourceId: string | null }
+export interface AssetOrderEvidence { reservationOrders: ReadonlySet<string>; pickupOrders: ReadonlySet<string> }
 
 /** 同一事务可能写入多条同毫秒事件。顺序只由前后状态推导，分叉或断链的这段时间留待核。 */
 function assetTransitions(rows: readonly AssetStateEntry[]) {
@@ -208,9 +209,31 @@ function assetTransitions(rows: readonly AssetStateEntry[]) {
   return transitions;
 }
 
-/** 地点只从冻结的交接、调拨、签收等原时点向后延续。全空间单件在地点未知时仍能核实在册时间。 */
+/** 两次观察之间换店，只有签收或实收记录能证明归属切换的时点。同毫秒的调出、签收以后者为准。 */
+function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start: number, until: number) {
+  sites.sort((a, b) => a.at - b.at);
+  const timeline: Array<{ at: number; locationId: string | null }> = [];
+  for (let i = 0; i < sites.length && sites[i].at < until;) {
+    const first = i, at = sites[i++].at;
+    while (i < sites.length && sites[i].at === at) i++;
+    const observations = sites.slice(first, i);
+    const handover = observations.find(row => row.fromLocationId && row.fromLocationId !== row.locationId);
+    const { locationId, fromLocationId, sourceId } = handover ?? observations[0];
+    const conflict = observations.some(row => {
+      if (row.locationId !== locationId) return row.sourceId !== sourceId || row.locationId !== fromLocationId;
+      return row.fromLocationId !== undefined && row.fromLocationId !== locationId && row.fromLocationId !== fromLocationId;
+    });
+    if (conflict) history.gap("source_conflict", Math.max(start, at), Math.min(until, sites[i]?.at ?? until), sourceId);
+    const previous = timeline.at(-1);
+    if (previous && (conflict || previous.locationId !== (fromLocationId ?? locationId))) previous.locationId = null;
+    timeline.push({ at, locationId: conflict ? null : locationId });
+  }
+  return timeline;
+}
+
+/** 地点只从交接、调拨、签收等原时点向后延续。仅全空间读取可以在地点未知时核实单件的在册时间。 */
 export function readAssetTimeline(history: UtilizationHistory, states: readonly AssetStateEntry[], sites: AssetSiteChange[],
-  activatedAt: number | null, exitedAt: number | null, locationId: string | undefined, pickupOrders: ReadonlySet<string>,
+  activatedAt: number | null, exitedAt: number | null, locations: ReadonlySet<string> | undefined, orders: AssetOrderEvidence,
   currentStatus?: string) {
   const until = Math.min(history.end, exitedAt ?? history.end);
   if (activatedAt === null) {
@@ -228,17 +251,7 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
     return;
   }
   history.gap("status_missing", start, Math.min(until, first.createdAt.getTime()));
-  sites.sort((a, b) => a.at - b.at);
-  const ambiguous = new Set<number>();
-  for (let i = 1; i < sites.length; i++) {
-    if (sites[i].at === sites[i - 1].at && sites[i].locationId !== sites[i - 1].locationId) {
-      ambiguous.add(sites[i].at);
-      let end = i + 1;
-      while (end < sites.length && sites[end].at === sites[i].at) end++;
-      history.gap("source_conflict", Math.max(start, sites[i].at), Math.min(until, sites[end]?.at ?? until), sites[i].sourceId);
-      i = end - 1;
-    }
-  }
+  const timeline = assetSites(history, sites, start, until);
   let site = 0;
   for (const [i, transition] of transitions.entries()) {
     const state = transition.last, next = transitions[i + 1];
@@ -250,19 +263,21 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
     }
     if (next?.first && next.first.fromStatus !== state.toStatus || !next && currentStatus && currentStatus !== state.toStatus)
       history.gap("status_missing", from, to, state.id);
-    if (state.toStatus === "RENTED" && (state.source !== "order" || !state.sourceId || !pickupOrders.has(state.sourceId)))
+    // 提前配货就写入 RESERVED。起租、准备缓冲与提前释放只按该单原预占计时，不能把整个状态段再算一次。
+    if (state.toStatus === "RESERVED" && (state.source !== "order" || !state.sourceId || !orders.reservationOrders.has(state.sourceId)))
+      history.gap("reservation_missing", from, to, state.id);
+    if (state.toStatus === "RENTED" && (state.source !== "order" || !state.sourceId || !orders.pickupOrders.has(state.sourceId)))
       history.gap("pickup_missing", from, to, state.id);
     for (let at = from; at < to;) {
-      while (site < sites.length && sites[site].at <= at) site++;
-      const end = Math.min(to, sites[site]?.at ?? to), last = sites[site - 1];
-      const known = last && !ambiguous.has(last.at) ? last.locationId : null;
-      if (locationId && !known) history.gap("location_missing", at, end);
-      if (!locationId || locationId === known) {
+      while (site < timeline.length && timeline[site].at <= at) site++;
+      const end = Math.min(to, timeline[site]?.at ?? to);
+      const known = timeline[site - 1]?.locationId ?? null;
+      if (locations && !known) history.gap("location_missing", at, end);
+      else if (!locations || known && locations.has(known)) {
         history.add("registered", state.id, known, at, end);
         switch (state.toStatus) {
           case "MAINTENANCE": case "INSPECTION": history.add("maintenance", state.id, known, at, end); break;
           case "DISABLED": history.add("disabled", state.id, known, at, end); break;
-          case "RESERVED": history.add("reserved", state.id, known, at, end); break;
         }
       }
       at = end;

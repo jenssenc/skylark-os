@@ -2,7 +2,7 @@
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, RecordFacts, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { rentCashTargetKey, type AssetAccounting, type AssetAccountingLine } from "@rental-os/rental-core";
-import { accountingIssues as issues } from "../catalog/asset-accounting-messages";
+import { accountingIssues as issues, accountingMetrics } from "../catalog/asset-accounting-messages";
 import { OrderMoney } from "./OrderDetailSummary";
 import { AssetPeriodLink, rentSubject } from "../catalog/AssetPeriodLink";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
@@ -44,14 +44,26 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
         { title: t("实退归属"), render: (_, asset) => money(asset.cash?.refunded) },
         { title: t("核销冲销归属"), render: (_, asset) => money(asset.cash?.voided) },
         { title: t("净实收归属"), render: (_, asset) => money(asset.cash?.net) }
-      ]} expandable={{ rowExpandable: asset => asset.months.length > 0, expandedRowRender: asset =>
+      ]} expandable={{ rowExpandable: asset => asset.months.length > 0 || Boolean(asset.cashEntries?.length), expandedRowRender: asset => <>
+        {asset.months.length > 0 &&
         <Table rowKey="month" dataSource={asset.months} pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("服务月份"), dataIndex: "month" },
           { title: t(rentSubject(asset)?.kind === "lot" ? "计租内数量加权小时" : "计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
           { title: t("舍入尾差"), render: (_, part) => money(part.roundingCent / 100) },
           { title: t("已确认归属"), render: (_, part) => money(part.amount) },
           { title: t("操作"), render: (_, part) => <AssetPeriodLink subject={asset} month={part.month} check={check} /> }
-        ]} /> }} /> }} />;
+        ]} />}
+        {asset.cashEntries?.length ? <Table rowKey={part => JSON.stringify([part.eventId, part.allocationId, part.reversalId])}
+          dataSource={asset.cashEntries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+            { title: t("发生时间"), render: (_, part) => at(part.occurredAt) },
+            { title: t("资金来源"), render: (_, part) => t(accountingMetrics[part.metric]) },
+            { title: t("已确认归属"), render: (_, part) => money(part.amount) },
+            { title: t("原资金流水号"), dataIndex: "eventId" },
+            { title: t("现金归属记录号"), render: (_, part) => part.allocationId ?? "—" },
+            { title: t("原核销冲销流水号"), render: (_, part) => part.reversalId ?? "—" },
+            { title: t("登记时间"), render: (_, part) => at(part.recordedAt) }
+          ]} /> : asset.cash && asset.cashEntries == null && <Alert type="warning" title={t(issues.cash_timing_unknown)} />}
+      </> }} /> }} />;
   const months = (name: string, rows: AssetAccounting["serviceMonths"]) => <Table rowKey="month" dataSource={rows}
     pagination={{ pageSize: 12 }} columns={[
       { title: t(name), dataIndex: "month" }, { title: t("确认租金金额"), render: (_, row) => money(row.amount) }

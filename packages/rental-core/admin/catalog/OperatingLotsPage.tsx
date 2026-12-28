@@ -9,7 +9,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, Checkbox, DatePicker, Drawer, Form, Input, ListSection, RecordDetailStack, RecordFacts, SaveButton, Select, Table } from "@rental-os/platform-admin/ui";
 import { lotActionSchema, periodMonth, type OperatingLot, type OperatingLotView, type LotAction, type RegisterLot, type RestructureLot } from "@rental-os/rental-core";
 import { useOrderEditor } from "../orders/useOrderEditor";
-import { businessDateKey } from "@rental-os/rental-core/business-day";
+import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { createLotRecovery } from "./operating-lot-operation";
 import { assetExitLocation, assetPeriodLocation, RENTAL_CATALOG_PAGES } from "./pages";
@@ -40,20 +40,49 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
   },[api,context.operationScopeKey,currentScopeKey,scopeKey]);
   useEffect(()=>{const fn=(event:StorageEvent)=>{if(event.key===recovery.key||event.key===null)redraw(n=>n+1);};window.addEventListener("storage",fn);return()=>window.removeEventListener("storage",fn);},[recovery]);
   const operation=recovery.read(),blocked=Boolean(operation.pending||operation.blocked||operation.unavailable);
-  const list=useQuery({queryKey:["rental-core","operating-lots",scopeKey,after,acquisitionId],enabled:canRead()&&!lotId,retry:false,queryFn:async({signal})=>{
-    assertRead();const value=await api.operatingLots({after,acquisitionId:acquisitionId||undefined},{signal});assertRead();if(signal.aborted||value.after!==(after??null))throw new DOMException("Aborted","AbortError");return value;}});
-  const detail=useQuery({queryKey:["rental-core","operating-lot",scopeKey,lotId],enabled:canRead()&&Boolean(lotId),retry:false,queryFn:async({signal})=>{
-    assertRead();const value=await api.operatingLot(lotId,{signal});assertRead();if(signal.aborted)throw new DOMException("Aborted","AbortError");
-    if(value.record.id!==lotId)throw new Error(t("经营批次与当前对象不一致"));return value;}});
-  const acquisition=useQuery({queryKey:["rental-core","acquisition",scopeKey,acquisitionId],enabled:canWrite()&&Boolean(acquisitionId)&&!lotId&&host.canAccess("rental",RENTAL_CATALOG_PAGES.acquisitions.permissions),retry:false,queryFn:async({signal})=>{
-    assertRead();const value=await api.acquisition(acquisitionId,{signal});assertRead();if(signal.aborted||value.record.id!==acquisitionId)throw new DOMException("Aborted","AbortError");return value;}});
-  const data=canRead()&&!detail.isError?detail.data:undefined,rows=canRead()&&!list.isError?list.data:undefined,record=data?.record;
-  const source=canRead()&&!acquisition.isError?acquisition.data:undefined,timeZone=data?.timeZone??rows?.timeZone??source?.timeZone;
+  const read = { gcTime: 0, retry: false, refetchInterval: false, refetchOnMount: "always",
+    refetchOnWindowFocus: !editor, refetchOnReconnect: !editor } as const;
+  const list = useQuery({ ...read, queryKey: ["rental-core", "operating-lots", scopeKey, after, acquisitionId],
+    enabled: canRead() && !lotId,
+    queryFn: async ({ signal }) => {
+      assertRead();
+      const value = await api.operatingLots({ after, acquisitionId: acquisitionId || undefined }, { signal });
+      assertRead();
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (value.after !== (after ?? null) || !isValidTimeZone(value.timeZone)) throw new Error(t("经营批次与当前对象不一致"));
+      return value;
+    } });
+  const detail = useQuery({ ...read, queryKey: ["rental-core", "operating-lot", scopeKey, lotId],
+    enabled: canRead() && !!lotId,
+    queryFn: async ({ signal }) => {
+      assertRead();
+      const value = await api.operatingLot(lotId, { signal });
+      assertRead();
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (value.record.id !== lotId || !isValidTimeZone(value.timeZone)) throw new Error(t("经营批次与当前对象不一致"));
+      return value;
+    } });
+  const canReadSource = () => canWrite() && !!acquisitionId && !lotId && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitions.permissions);
+  const acquisition = useQuery({ ...read, queryKey: ["rental-core", "acquisition", scopeKey, acquisitionId], enabled: canReadSource(),
+    queryFn: async ({ signal }) => {
+      assertWrite();
+      if (!canReadSource()) throw new Error(t("经营批次操作受限"));
+      const value = await api.acquisition(acquisitionId, { signal });
+      assertRead();
+      if (signal.aborted || !canReadSource()) throw new DOMException("Aborted", "AbortError");
+      if (value.record.id !== acquisitionId || !isValidTimeZone(value.timeZone)) throw new Error(t("取得凭证与当前对象不一致"));
+      return value;
+    } });
+  const data = canRead() && detail.isSuccess && !detail.isPlaceholderData ? detail.data : undefined;
+  const rows = canRead() && list.isSuccess && !list.isPlaceholderData ? list.data : undefined;
+  const record = data?.record;
+  const source = canReadSource() && acquisition.isSuccess && !acquisition.isPlaceholderData ? acquisition.data : undefined;
+  const timeZone = data?.timeZone ?? rows?.timeZone ?? source?.timeZone;
   const snapshot=useRef(record);snapshot.current=detail.isFetching?undefined:record;
   const canReadCost = () => canRead() && live.current.host.canAccess("rental", [{resource:"asset.cost",action:"view"}])
     && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitions.permissions);
   const costs = useQuery({ queryKey: ["rental-core","operating-lot-costs",scopeKey,lotId,record?.revision],
-    enabled: canReadCost() && Boolean(record) && !detail.isFetching, retry:false, staleTime:0, refetchOnMount:"always",
+    ...read, enabled: canReadCost() && Boolean(record) && !detail.isFetching, staleTime:0,
     queryFn: async ({signal}) => {
       const current = () => { assertRead(); if (!record || snapshot.current !== record || !canReadCost()) throw new DOMException("Aborted","AbortError"); };
       current();
@@ -89,7 +118,16 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
     if (payments) search.set("tab", "payments");
     live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, assetPeriodLocation("lot", id)) + "?" + search);
   };
-  const refresh=async()=>{assertRead();preparation.current++;setPrepared(undefined);const result=await Promise.allSettled([(lotId?detail:list).refetch({throwOnError:true}),...(source?[acquisition.refetch({throwOnError:true})]:[])]);assertRead();const failed=result.find((r):r is PromiseRejectedResult=>r.status==="rejected");if(failed)throw failed.reason;};
+  const refresh = async () => {
+    assertRead();
+    preparation.current++;
+    setPrepared(undefined);
+    const result = await Promise.allSettled([(lotId ? detail : list).refetch({ throwOnError: true }),
+      ...(canReadSource() ? [acquisition.refetch({ throwOnError: true })] : [])]);
+    assertRead();
+    const failed = result.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    if (failed) throw failed.reason;
+  };
   const openRegister=()=>{assertWrite();if(blocked||!source||sourceSnapshot.current!==source||source.record.status!=="confirmed"||!timeZone)return;
     form.resetFields();form.setFieldsValue({quantity:1,owner:{kind:"unknown",name:null},acquisitionId,acquisitionRevision:source.record.revision});setEditor({id:crypto.randomUUID(),action:"register",revision:0,parents:[],timeZone,sequence:++sequence.current});};
   const prepare=async()=>{assertWrite();if(!record||snapshot.current!==record||record.effectiveTo!==null||preparing)return;
@@ -129,8 +167,11 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
       {title:t("批次名称"),dataIndex:"label"},{title:t("登记数量"),render:(_v,row)=>`${row.quantity} ${row.unit}`},{title:t("经营生效时间"),render:(_v,row)=>format(row.effectiveFrom)},
       {title:t("状态"),render:(_v,row)=>t(row.effectiveTo?"已拆并结束":"有效经营批次")},{title:t("操作"),render:(_v,row)=><Button disabled={list.isFetching} onClick={()=>{assertRead();if(listSnapshot.current===rows&&rows.rows.includes(row))navigate(row.id);}}>{t("查看详情")}</Button>}]}/>
       <Button disabled={pages.length<2||list.isFetching} onClick={()=>{assertRead();setPages(p=>p.slice(0,-1));}}>{t("上一页")}</Button><Button disabled={!rows.nextAfter||list.isFetching} onClick={()=>{assertRead();if(listSnapshot.current===rows&&rows.nextAfter)setPages(p=>[...p,rows.nextAfter!]);}}>{t("下一页")}</Button></>}</QueryState>
-      {acquisitionId?<QueryState loading={acquisition.isLoading} error={acquisition.error} onRetry={()=>acquisition.refetch({throwOnError:true})}>{source&&<Button disabled={blocked||!canWrite()||source.record.status!=="confirmed"||acquisition.isFetching} onClick={openRegister}>{t("从此凭证接收登记批次")}</Button>}</QueryState>
-        :<p>{t("请从已确认取得凭证进入经营批次登记。")}</p>}</>}
+      {canReadSource() && <QueryState loading={acquisition.isLoading} error={acquisition.error} onRetry={refresh}>
+        {source && <Button disabled={blocked || source.record.status !== "confirmed" || acquisition.isFetching}
+          onClick={openRegister}>{t("从此凭证接收登记批次")}</Button>}
+      </QueryState>}
+      {canWrite() && !acquisitionId && <p>{t("请从已确认取得凭证进入经营批次登记。")}</p>}</>}
     {lotId&&<QueryState loading={detail.isLoading} error={detail.error} onRetry={refresh}>{data&&record&&<>{facts(record)}
       {record.effectiveTo && <Alert type="info" title={t("原批次已拆并，仅供追溯")} />}
       {canReadPeriod() && <Button disabled={detail.isFetching} onClick={() => openPeriod(record.id)}>

@@ -20,6 +20,8 @@ export function AcquisitionCostBasisPanel({ record, claimId, scopeKey, api, asse
   const { t, locale } = useLocale();
   const query = useQuery({
     queryKey: ["rental-core", "acquisition-cost-basis", scopeKey, record.id, record.revision],
+    refetchInterval: false,
+    gcTime: 0,
     retry: false,
     staleTime: 0,
     refetchOnMount: "always",

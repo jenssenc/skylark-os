@@ -55,7 +55,7 @@ function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
   return hash({ version: "client-quote-original-1", tenantId: scope.tenantId,
     workspaceId: scope.workspaceId, customerId, customerType: "personal", reference });
 }
-function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
+export function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
   return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
 }
 /** 只比较同一修订（或同一次临时观察）的原样正式报价。回读时只核原比较号，不能改用后来的报价。 */
@@ -130,8 +130,10 @@ export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: s
   if (!proof) return;
   const { quoteId, quoteOperationId, intentId, revision, orderId, createdAt } = proof;
   const expected = { action: "order", input: { operationId, quoteId, quoteOperationId, confirmed: true } };
-  if (!originalQuote(proof, scope, customerId, quoteOperationId) || request !== undefined && hash(request) !== hash(expected))
-    throw new ConflictException("原建单或原报价依据不符");
+  // 查证缺失只表示不能认领这笔成交；同轮补扫仍可核别的原单。提交和同键重放仍须明确拒绝。
+  const verified = originalQuote(proof, scope, customerId, quoteOperationId);
+  if (request !== undefined && (!verified || hash(request) !== hash(expected))) throw new ConflictException("原建单或原报价依据不符");
+  if (!verified) return;
   const receipt: WaitlistReceipt = { state: "committed", action: "order", operationId, orderId,
     ...(intentId && revision ? { intentId, revision: revision + 1, status: "converted" } : {}) };
   // 参加者在同一事务内先核原单、后写关联与收据。独立回读只报告已提交事实，不能预报下一修订。

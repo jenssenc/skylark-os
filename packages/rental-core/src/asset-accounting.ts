@@ -7,6 +7,16 @@ export interface AssetAccountingCash {
   voided: number;
   net: number;
 }
+/** 冲销引用原核销，两笔保留各自的发生时间。 */
+export interface AssetCashPortion {
+  eventId: string;
+  allocationId: string | null;
+  reversalId: string | null;
+  metric: "received" | "refunded" | "voided";
+  occurredAt: string;
+  recordedAt: string;
+  amount: number;
+}
 export interface AssetAccountingMonth {
   /** 经营空间日历的 YYYY-MM，跨期原份额按实际计租交集分配。 */
   month: string;
@@ -30,11 +40,13 @@ export interface AssetAccountingLine {
     months: AssetAccountingMonth[];
     /** null 表示没有可证明的归属，不能用本单总回款填充。 */
     cash: AssetAccountingCash | null;
+    /** 总额已核但逐笔时间依据不足时仍为 null。 */
+    cashEntries: AssetCashPortion[] | null;
   }[];
 }
 export const ASSET_ACCOUNTING_ISSUES = ["original_missing", "original_conflict", "line_unconfirmed",
   "period_unverified", "cash_unverified", "cash_unassigned", "cash_conflict", "allocation_reversed",
-  "fee_unlinked"] as const;
+  "fee_unlinked", "cash_timing_unknown"] as const;
 export type AssetAccountingIssue = typeof ASSET_ACCOUNTING_ISSUES[number];
 
 /** GET /api/rental/v1/orders/{id}/original-rent-attribution/accounting */

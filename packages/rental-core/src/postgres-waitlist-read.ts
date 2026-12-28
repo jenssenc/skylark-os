@@ -4,10 +4,12 @@ import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import { getRequestIdentity, getRequestLocationIds, getRequestDataScope, getRequestUserId } from "@rental-os/platform-server/request-identity";
 import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
+import type { RentalBusinessFactStore } from "./postgres-business-facts";
+import { assertQuoteReadAccess } from "./server-quote-access";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
-import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
-import { waitConversionRevision, waitConversionSource, waitOrderProof } from "./postgres-waitlist-order";
+import { WaitStore, waitNoticeSource, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
+import { originalQuote, waitConversionRevision, waitConversionSource, waitOrderProof } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_NOTICE_REASONS } from "./waitlist";
 import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
@@ -41,9 +43,12 @@ const noticeRows = sql`SELECT p.id,p.revision,p."intentId",o."observedAt",p."exp
   JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
     AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId"
   JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId" AND i."workspaceId"=p."workspaceId" AND i.id=p."intentId" AND i."customerId"=p."customerId"
-  LEFT JOIN rental_notification_logs l ON l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
-    AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available' AND l.channel='sms'`;
+  LEFT JOIN rental_notification_logs l ON ${waitNoticeSource}`;
 function noticeView(row: Notice, currentRevision: number): WaitlistOpportunity {
+  if (row.logId && !row.status || (!row.logId || !row.dispatchedAt) && (row.openedAt || row.acceptedAt || row.deliveredAt)) {
+    return { opportunityId: row.id, revision: row.revision, observedAt: row.observedAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
+      status: "unknown", reason: "invalid_source" };
+  }
   // 机会关闭不覆盖已开始的运输事实。未派发的限频等待仍在原队列，撤权/超期拦截不算渠道失败。
   const invalid = row.reason !== null ? WAITLIST_NOTICE_REASONS.find(code => code === row.reason) ?? "notice_unavailable"
     : row.revision !== currentRevision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined;
@@ -107,7 +112,50 @@ async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, insta
   return totals;
 }
 export class WaitRead {
-  constructor(private readonly store: WaitStore, private readonly core: InsightCore) {}
+  constructor(private readonly store: WaitStore, private readonly core: InsightCore,
+    private readonly quotes: Pick<RentalBusinessFactStore<WaitTx>, "findQuote">) {}
+
+  /** 查原单不等待补扫。只读这一意向绑定的唯一操作，未核实的订单号不回传，也不补写转单状态。 */
+  private async visibleOrder(tx: WaitTx, actor: WaitActor, row: WaitRow & { orderBound: boolean }) {
+    if (!row.orderBound || !actor.client && !orderPermission()) return;
+    const keys = await tx.$queryRaw<{ operationId: string | null }[]>(sql`SELECT "orderOperationId" AS "operationId"
+      FROM rental_waitlist_selections WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+        AND "customerId"=${row.customerId} AND "intentId"=${row.id} AND ("orderKey" IS NOT NULL OR "orderId" IS NOT NULL) LIMIT 2`);
+    if (keys.length !== 1 || !keys[0].operationId) return;
+    const proof = await waitOrderProof(tx, actor, row.customerId, keys[0].operationId);
+    if (!proof || proof.intentId !== row.id || !proof.revision || (row.orderId
+      ? row.orderId !== proof.orderId || row.revision !== proof.revision + 1 || row.status !== "converted"
+      : row.revision !== proof.revision || row.status !== "active")) return;
+    if (!(await visibleOrders(tx, actor, [proof.orderId])).has(proof.orderId)) return;
+    return { orderId: proof.orderId, associationPending: proof.observedReceipt.associationPending };
+  }
+
+  /** 客户看本人报价；后台沿原报价读权核定。员工端没有单独的报价详情读口，代办不授予该权限。 */
+  private async visibleQuote(tx: WaitTx, actor: WaitActor, row: WaitRow & { orderBound: boolean }, orderId?: string):
+    Promise<Pick<WaitlistDetail, "quoteId" | "quoteStage" | "quoteExpiresAt"> | undefined> {
+    const identity = getRequestIdentity();
+    if (!actor.client && (identity?.audience !== "operator" || identity.staffApi || !orderPermission() || identity.dataScope === "own")) return;
+    if ((row.orderId || row.orderBound) && !orderId) return;
+    // 先定位最新选择，后验原观察和报价。缺证时不能退回较旧一笔，也不能显示为从未报价。
+    const [selection] = await tx.$queryRaw<Array<{ quoteId: string; quoteOperationId: string; valid: boolean; expired: boolean;
+      originalOperationKey: string | null; originalInputHash: string | null }>>(sql`
+      SELECT s."quoteId",s."quoteOperationId",q."originalOperationKey",q."originalInputHash",
+        v.id IS NOT NULL AND q.id IS NOT NULL
+          AND ${orderId ? sql`o.id=${orderId} AND r."orderId"=${orderId}` : sql`s."orderKey" IS NULL AND q."consumedAt" IS NULL`} AS valid,
+        q."expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired ${waitConversionSource}
+      WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${row.customerId}
+        AND s."intentId"=${row.id} AND ${orderId ? sql`s."orderKey" IS NOT NULL` : sql`s.revision=${row.revision}`}
+      ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1`);
+    if (!selection) return orderId ? undefined : { quoteStage: "not_quoted" };
+    const { originalOperationKey, originalInputHash, quoteOperationId } = selection;
+    if (!selection.valid || !originalOperationKey || !originalInputHash) return;
+    const quote = await this.quotes.findQuote(actor.tenantId, selection.quoteId, tx);
+    if (!quote || quote.id !== selection.quoteId || quote.request.customerId !== row.customerId || quote.consumedOrderId !== orderId
+      || !originalQuote({ originalOperationKey, originalInputHash, request: quote.request }, actor, row.customerId, quoteOperationId)) return;
+    try { assertQuoteReadAccess(quote); }
+    catch (error) { if (error instanceof ForbiddenException) return; throw error; }
+    return { quoteId: quote.id, quoteExpiresAt: quote.expiresAt, quoteStage: orderId ? "consumed" : selection.expired ? "expired" : "unconsumed" };
+  }
   insight(actor: WaitActor, period: WaitlistPeriod) {
     if (actor.client || !orderPermission()) throw new ForbiddenException("联合核对需要原订单权限");
     if (period.locationId) assertPlaces(actor, [period.locationId]);
@@ -182,14 +230,13 @@ export class WaitRead {
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."intentId"=${id}
         ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
         ORDER BY p."observedAt" DESC,p.id LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
-      const [selection] = actor.client ? await tx.$queryRaw<{ quoteId: string }[]>(sql`SELECT "quoteId" FROM rental_waitlist_selections
-        WHERE ${where} AND "customerId"=${actor.actorId} AND (revision=${row.revision} OR "orderId"=${row.orderId}) ORDER BY "createdAt" DESC LIMIT 1`) : [];
-      const orders = await visibleOrders(tx, actor, row.orderId ? [row.orderId] : []);
-      return { ...viewIntent(row, !actor.client), quoteId: selection?.quoteId, orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined,
+      const order = await this.visibleOrder(tx, actor, row);
+      return { ...viewIntent(row, !actor.client), ...await this.visibleQuote(tx, actor, row, order?.orderId),
+        orderId: order?.orderId, associationPending: order?.associationPending,
         page, pageSize, moreHistory: history.length > pageSize, moreOpportunities: notices.length > pageSize,
         history: history.slice(0,pageSize).map(h => ({ ...h, occurredAt: h.occurredAt.toISOString() })),
         opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row.revision)) };
-    });
+    }, "RepeatableRead");
   }
   statistics(actor: WaitActor, period: WaitlistPeriod): Promise<WaitlistStatistics> {
     if (actor.client || !orderPermission()) throw new ForbiddenException("转化统计需当前订单查看权限");
@@ -200,12 +247,18 @@ export class WaitRead {
       const [counts] = await tx.$queryRaw<Pick<WaitlistStatistics,"registered"|"active"|"paused"|"cancelled"|"expired">[]>(sql`${base}
         SELECT COUNT(*)::int AS registered, COUNT(*) FILTER (WHERE status='active')::int AS active, COUNT(*) FILTER (WHERE status='paused')::int AS paused,
         COUNT(*) FILTER (WHERE status='expired')::int AS expired,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM cohort`);
-      const [stages] = await tx.$queryRaw<Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered">[]>(sql`${base}
+      const [stages] = await tx.$queryRaw<(Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered"> & { incomplete: boolean })[]>(sql`${base}
         SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${postgresUtc(at)})::int AS accepted,
+          COALESCE(bool_or(p."customerId"<>c."customerId" OR
+            (p."queuedAt"<=${postgresUtc(at)} AND l.id IS NULL) OR
+            (LEAST(p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt")<=${postgresUtc(at)} AND
+              (l.id IS NULL OR p."dispatchedAt" IS NULL OR p."dispatchedAt">${postgresUtc(at)}))),false) AS incomplete,
           COUNT(*) FILTER (WHERE p."deliveredAt"<=${postgresUtc(at)})::int AS delivered,COUNT(*) FILTER (WHERE p."openedAt"<=${postgresUtc(at)})::int AS opened
         FROM cohort c JOIN rental_waitlist_opportunities p ON p."intentId"=c.id AND p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
+        LEFT JOIN rental_notification_logs l ON ${waitNoticeSource}
         JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId" AND r."intentId"=p."intentId" AND r.revision=p.revision
         WHERE p."observedAt"<=${postgresUtc(at)} ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}`);
+      if (stages.incomplete) throw new ConflictException("候补通知来源不完整，请核对原任务");
       // 当次找货沿同一登记时间窗，独立计数。
       const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);
       // 沿原订单权限逐号复验；只取窄投影，超出同步核对范围时不能拿截断的订单计算转化率。
@@ -229,7 +282,8 @@ export class WaitRead {
       const converted = totals.filter(x => !x.instant && x.orderId).length;
       if (converted + counts.active + counts.paused + counts.cancelled + counts.expired !== counts.registered)
         throw new ConflictException("候补修订和实际订单的转化记录尚未对齐，请先核对原单");
-      return { period, ...counts, ...stages, converted, orders: converted, cancelledOrders, shortages, instantSearches: searches.n,
+      const { opportunities, accepted, delivered, opened } = stages;
+      return { period, ...counts, opportunities, accepted, delivered, opened, converted, orders: converted, cancelledOrders, shortages, instantSearches: searches.n,
         quotes: totals.filter(x => !x.instant).length, instantQuotes: totals.filter(x => x.instant).length,
         instantOrders: totals.filter(x => x.instant && x.orderId).length, conversionRate: counts.registered ? converted / counts.registered : null };
     }, "RepeatableRead");

@@ -52,13 +52,14 @@
       <block wx:elif="{{detail}}">
         <view class="card"><text>{{summary}}</text>
           <view wx:if="{{readOnly}}" class="note">{{detail.intentId}}</view>
-          <view wx:elif="{{!single}}" class="note">原清单跨地点，请由客户本人办理。</view>
-          <view class="actions" wx:elif="{{detail.status === 'active' || detail.status === 'paused'}}">
+          <view wx:elif="{{editable && !single}}" class="note">原清单跨地点，请由客户本人办理。</view>
+          <view class="actions" wx:elif="{{editable}}">
             <button class="btn" wx:if="{{detail.status === 'active'}}" bindtap="search" disabled="{{busy}}">整单查货</button>
             <button class="btn" bindtap="onEdit" disabled="{{busy || pending}}">修订</button>
             <button class="btn" data-action="{{detail.status === 'paused' ? 'resume' : 'pause'}}" bindtap="onSave" disabled="{{busy || pending}}">{{detail.status === 'paused' ? '恢复' : '暂停'}}</button>
             <button class="btn" data-action="cancel" bindtap="onSave" disabled="{{busy || pending}}">取消候补</button>
           </view>
+          <button wx:if="{{detail.associationPending && order}}" class="btn" data-page="{{detail.page}}" bindtap="onHistory" disabled="{{busy}}">刷新候补</button>
           <button class="btn" wx:if="{{order && customer}}" bindtap="onOrder">查看原订单</button>
         </view>
         <view class="card"><view class="strong">修订与通知履历</view>

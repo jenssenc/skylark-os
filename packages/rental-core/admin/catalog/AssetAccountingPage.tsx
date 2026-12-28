@@ -226,6 +226,7 @@ function Directory({ context, params, change, navigate }: Pick<Props, "context" 
   const kind = lots && (params.get("type") === "lot" || !assets) ? "lot" : "asset";
   const after = kind === "lot" ? params.get("after") ?? undefined : undefined;
   const query = useQuery({ queryKey: ["rental-core", "period-directory", scopeKey, kind, after], retry: false, enabled: assets || lots,
+    refetchInterval: false, gcTime: 0,
     queryFn: async ({ signal }) => {
       if (kind === "asset") {
         const rows = await api.assets({ signal });

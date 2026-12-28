@@ -39,10 +39,16 @@ type WorkspaceRole = Pick<Prisma.RoleGetPayload<object>,
 type WorkspaceMember = Pick<Prisma.WorkspaceMemberGetPayload<object>, "dataScope" | "locationScope">
   & { role: WorkspaceRole | null };
 
+// 不在每次复验中装载整行权限和角色的菜单、文案等无关字段。权限列表仍逐次完整读取。
+const memberProjection = { dataScope: true, locationScope: true, role: { select: {
+  id: true, name: true, isActive: true, fixedAllPermissions: true, scope: true, dataScope: true, buttonPermissions: true,
+  permissions: { select: { permission: { select: { code: true } } }, orderBy: { permissionId: "asc" } }
+} } } as const;
+
 interface WorkspaceMemberReader {
   findFirst(input: {
     where: { userId: string; workspaceId: string; isActive: true; workspace: { status: "ACTIVE" } };
-    include: { role: { include: { permissions: { include: { permission: true } } } } };
+    select: typeof memberProjection;
   }): PromiseLike<WorkspaceMember | null>;
 }
 
@@ -82,6 +88,7 @@ export type RentalWorkspaceAccessTransaction = RentalWorkspacePrincipalTransacti
 
 export interface RentalWorkspacePrincipalParticipants<Transaction extends RentalWorkspacePrincipalTransaction> {
   findUserById(userId: string, transaction?: Transaction): PromiseLike<SystemUserRow | undefined>;
+  readSessionAccount?(userId: string, transaction: Transaction): PromiseLike<SystemUserRow | undefined>;
   projectWorkspace(row: WorkspaceRow): BusinessWorkspace;
   projectRoleScope(scope: WorkspaceRole["scope"]): RoleScope;
   projectDataScope(scope: WorkspaceRole["dataScope"]): SystemDataScope;
@@ -129,7 +136,7 @@ export class RentalWorkspacePrincipalRepository<Transaction extends RentalWorksp
         isActive: true,
         workspace: { status: ("ACTIVE" as const) }
       },
-        include: { role: { include: { permissions: { include: { permission: true } } } } }
+      select: memberProjection
     });
     // 会话已经明确要求某个空间时，成员关系失效不能退回租户级账号。
     // 否则撤销成员后，旧 refresh/access session 会重新获得 base 用户权限。
@@ -240,7 +247,10 @@ export class RentalWorkspacePrincipalRepository<Transaction extends RentalWorksp
     }, select: { audience: true, currentWorkspaceId: true } });
     if (!session || session.audience !== expected.audience) throw new UnauthorizedException("原会话已撤销、到期或受众不一致");
     if (session.currentWorkspaceId !== expected.workspaceId) throw new ConflictException("原会话经营空间已变化，操作未执行");
-    const base = await this.native.findUserById(expected.userId, tx);
+    // 显式选装的读取仍在持锁的原事务逐次复权。未命中或查询失败禁止回退其他数据源。
+    const base = this.native.readSessionAccount
+      ? await this.native.readSessionAccount(expected.userId, tx)
+      : await this.native.findUserById(expected.userId, tx);
     if (!base || base.id !== expected.userId || base.tenantId !== expected.tenantId || !base.isActive || base.mustChangePassword)
       throw new UnauthorizedException("账号或租户已停用或需要重新验证");
     const scoped = expected.workspaceId === null ? undefined

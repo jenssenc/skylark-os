@@ -51,7 +51,9 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
     live.current.assertTarget(original);
   };
   const key = ["rental-core", "receipt-cost", scopeKey, target?.claimId, target?.acquisitionRevision];
+  const [form] = Form.useForm<Values>(), [editing, setEditing] = useState<{ target: CostTarget; view: ReceiptCostView; action: ReceiptCostAction; serial: number }>();
   const query = useQuery({ queryKey: key, enabled: Boolean(target), retry: false, staleTime: 0, refetchOnMount: "always",
+    refetchInterval: false, gcTime: 0, refetchOnWindowFocus: !editing, refetchOnReconnect: !editing,
     queryFn: async ({ signal }) => {
       if (!target) throw new DOMException("Aborted", "AbortError");
       check(target);
@@ -63,7 +65,6 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
     } });
   const view = target && !query.isFetching && !query.isError ? query.data : undefined;
   const snapshot = useRef(view); snapshot.current = view;
-  const [form] = Form.useForm<Values>(), [editing, setEditing] = useState<{ target: CostTarget; view: ReceiptCostView; action: ReceiptCostAction; serial: number }>();
   const serial = useRef(0);
   const editor = editing && editing.target === target && editing.view === view ? editing : undefined;
   const blocked = Boolean(pending.pending || pending.blocked || pending.unavailable);
@@ -127,6 +128,7 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
         setEditing(undefined); await refresh(); }} />} />}
     <Drawer open={Boolean(target)} onClose={() => edit.dismiss(() => { setEditing(undefined); onClose(); })} title={t("实收取得成本")}>
       {target && <><p>{t("接收关联标识")} · {target.claimId}</p><p>{t("实收份额金额")} · {target.amount === null ? t("待核实") : money(target.amount, target.currency)}</p>
+        {!editor && <ActionButton label={t("刷新记录")} onAction={refresh} pending={query.isFetching} />}
         <QueryState loading={query.isFetching || query.isLoading} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
           {view && <><p>{view.record ? t(statuses[view.record.status]) : t("尚未登记成本")}</p>{view.record && facts(view.record)}
             {view.record?.status === "confirmed" && view.record.source.assetId && !editor && <AssetPeriodLink payments

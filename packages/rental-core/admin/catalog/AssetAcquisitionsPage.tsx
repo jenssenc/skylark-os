@@ -53,19 +53,22 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
   useEffect(() => { const listener = (event: StorageEvent) => { if (event.key === recovery.key || event.key === null) redraw(value => value + 1); };
     window.addEventListener("storage", listener); return () => window.removeEventListener("storage", listener); }, [recovery]);
   const operation = recovery.read(), blocked = Boolean(operation.pending || operation.blocked || operation.unavailable);
-  const list = useQuery({ queryKey: ["rental-core", "acquisitions", scopeKey, offset, sourceType, sourceId], enabled: canRead() && !acquisitionId, retry: false,
+  // 凭证、接收和实付均绑定本次打开的修订。后台轮询会中断选源和成本核验，改由进入、刷新及原命令失效触发。
+  const read = { retry: false, gcTime: 0, refetchInterval: false, refetchOnMount: "always" } as const;
+  const list = useQuery({ ...read, queryKey: ["rental-core", "acquisitions", scopeKey, offset, sourceType, sourceId], enabled: canRead() && !acquisitionId,
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitions({ offset, sourceType, sourceId }, { signal }); assertRead();
       if (signal.aborted || value.offset !== offset) throw new DOMException("Aborted", "AbortError"); return value; } });
-  const detail = useQuery({ queryKey: ["rental-core", "acquisition", scopeKey, acquisitionId], enabled: canRead() && Boolean(acquisitionId), retry: false,
+  const detail = useQuery({ ...read, queryKey: ["rental-core", "acquisition", scopeKey, acquisitionId], enabled: canRead() && Boolean(acquisitionId),
+    refetchOnWindowFocus: !editor && !costTarget, refetchOnReconnect: !editor && !costTarget,
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisition(acquisitionId, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (value.record.id !== acquisitionId || value.history.some(row => row.after.id !== acquisitionId)) throw new Error(t("取得凭证与当前对象不一致")); return value; } });
-  const optionsQuery = useQuery({ queryKey: ["rental-core", "acquisition-options", scopeKey], enabled: canRead(), retry: false,
+  const optionsQuery = useQuery({ ...read, queryKey: ["rental-core", "acquisition-options", scopeKey], enabled: canRead(),
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitionOptions({}, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return value; } });
   const rows = canRead() && !list.isError ? list.data : undefined, data = canRead() && !detail.isError ? detail.data : undefined;
   const options = canRead() && !optionsQuery.isError ? optionsQuery.data : undefined, record = data?.record;
-  const evidence = useQuery({ queryKey: ["rental-core", "acquisition-evidence", scopeKey, acquisitionId], enabled: canRead() && Boolean(record), retry: false,
+  const evidence = useQuery({ ...read, queryKey: ["rental-core", "acquisition-evidence", scopeKey, acquisitionId], enabled: canRead() && Boolean(record),
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitionEvidence(acquisitionId, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return value; } });
   const snapshot = useRef(record); snapshot.current = detail.isFetching ? undefined : record;
@@ -84,8 +87,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
   const currentCostTarget = costTarget && snapshot.current === record && record && record.id === costTarget.acquisitionId
     && record.revision === costTarget.acquisitionRevision && timeZone === costTarget.timeZone ? costTarget : undefined;
   const lineId = Form.useWatch("lineId", form), line = record?.fields.lines.find(row => row.id === lineId);
-  const sources = useQuery({ queryKey: ["rental-core", "acquisition-sources", scopeKey, line?.itemGroupId, line?.locationId, sourceOffset],
-    enabled: canRead() && editor?.action === "link" && Boolean(line), retry: false,
+  const sources = useQuery({ ...read, queryKey: ["rental-core", "acquisition-sources", scopeKey, line?.itemGroupId, line?.locationId, sourceOffset],
+    enabled: canRead() && editor?.action === "link" && Boolean(line),
     queryFn: async ({ signal }) => { assertRead(); const value = await api.acquisitionOptions({ itemGroupId: line!.itemGroupId, locationId: line!.locationId, sourceOffset }, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (value.sources.some(row => row.itemGroupId !== line!.itemGroupId || row.locationId !== line!.locationId)) throw new Error(t("原接收来源与当前行不一致")); return value; } });
@@ -101,9 +104,13 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
     live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target));
   };
   const refresh = async () => {
-    assertRead(); const results = await Promise.allSettled([(acquisitionId ? detail : list).refetch({ throwOnError: true }), optionsQuery.refetch({ throwOnError: true }),
-      ...["acquisitions", "acquisition", "acquisition-options", "acquisition-sources"].map(key => queryClient.invalidateQueries({ queryKey: ["rental-core", key],
-        predicate: query => query.queryKey.includes(scopeKey), refetchType: "none" }))]);
+    assertRead();
+    const results = await Promise.allSettled([
+      (acquisitionId ? detail : list).refetch({ throwOnError: true }), optionsQuery.refetch({ throwOnError: true }),
+      ...["acquisitions", "acquisition", "acquisition-options", "acquisition-sources"].map(key => queryClient.invalidateQueries({
+        queryKey: ["rental-core", key, scopeKey], refetchType: "none" })),
+      queryClient.invalidateQueries({ queryKey: ["rental-core", "acquisition-evidence", scopeKey, acquisitionId] })
+    ]);
     assertRead(); const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected"); if (failure) throw failure.reason;
   };
   const open = (action: AcquisitionAction, linkId?: string) => {

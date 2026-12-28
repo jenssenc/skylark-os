@@ -39,6 +39,7 @@ export class RentalPostgresAuthenticationRepository extends PlatformAuthenticati
     super(database, sessionExtension);
     this.workspacePrincipals = new RentalWorkspacePrincipalRepository<RentalWorkspaceAccessTransaction>(database, {
       findUserById: (userId, transaction) => this.findUserById(userId, transaction),
+      readSessionAccount: (userId, transaction) => this.findUserByIdInPostgresTransaction(userId, transaction),
       projectWorkspace: row => this.toWorkspace(row),
       projectRoleScope: scope => this.toSharedRoleScope(scope),
       projectDataScope: scope => this.toSharedDataScope(scope)

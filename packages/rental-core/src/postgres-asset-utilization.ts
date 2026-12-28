@@ -90,6 +90,9 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   if (!asset || asset.itemGroup.tenantId !== tenantId || asset.itemGroup.workspaceId !== workspaceId
     || asset.itemGroup.inventoryMode !== "SERIALIZED" || locations && !locations.includes(asset.locationId))
     throw new NotFoundException("单件资产不在当前范围");
+  if (locationId && locationId !== asset.locationId && !await tx.rentalFulfillmentLocation.findFirst({
+    where: { id: locationId, tenantId, workspaceId }, select: { id: true }
+  })) throw new NotFoundException("当前经营空间内没有此历史地点");
   const asOf = new Date(history.asOf);
   // 本次可见的档案和修订须相符。记录晚于截至时点时，取当时已登记的最近修订，不能倒套后来的启用更正。
   const [revision] = await tx.$queryRaw<{ revision: number; body: unknown; createdAt: Date; linked: boolean }[]>(sql`
@@ -146,7 +149,8 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     if (locations && (!locations.includes(row.fromLocationId) || !locations.includes(row.toLocationId))) throw denied();
     const ended = row.endedAt ? Date.parse(row.endedAt) : history.end;
     sites.push({ at, locationId: row.fromLocationId, sourceId: row.id });
-    if (row.endedAt) sites.push({ at: ended, locationId: row.status === "received" ? row.toLocationId : row.fromLocationId, sourceId: row.id });
+    if (row.endedAt) sites.push({ at: ended, fromLocationId: row.fromLocationId,
+      locationId: row.status === "received" ? row.toLocationId : row.fromLocationId, sourceId: row.id });
     history.add("transit", row.id, row.fromLocationId, at, ended);
   }
   const controls = await readAssetControls(tx, tenantId, workspaceId, [assetId]);
@@ -182,8 +186,10 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       else history.add("maintenance", work.id, work.locationId, work.startedAt.getTime(), until);
     }
   }
-  const { pickupOrders } = await readUtilizationPossession(tx, scope, { assetId, reservedAt }, history, sites);
+  const orders = await readUtilizationPossession(tx, scope, { assetId, reservedAt }, history, sites);
+  // 未点选历史门店时仍受成员的地点范围限制。今天的保管地点不能证明过去的归属。
+  const selected = locationId ? [locationId] : locations;
   readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
-    provenExit ? exit.handedOverAt.getTime() : null, locationId, pickupOrders, asset.updatedAt <= asOf ? asset.status : undefined);
+    provenExit ? exit.handedOverAt.getTime() : null, selected && new Set(selected), orders, asset.updatedAt <= asOf ? asset.status : undefined);
   return asset.itemGroup.unit;
 }

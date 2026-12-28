@@ -6,6 +6,7 @@ import type { RentalOrder } from "./contracts";
 import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
 import type { OrderRentBasis } from "./order-rent-basis";
 import { apportionAssetRent } from "./order-asset-rent";
+import { assetCashPortions, cashPartsByLine } from "./asset-cash-portions";
 import { rentCashTargetKey } from "./rent-cash-reconciliation";
 import { sumMoney } from "./money";
 
@@ -107,8 +108,12 @@ export function projectOrderAccounting(order: RentalOrder, original: OrderRentBa
     if (cash.status === "attributed") assetsByLine.set(rentCashTargetKey(cash), cash.assets);
     else for (const row of cash.reconciliation?.lines ?? []) assetsByLine.set(rentCashTargetKey(row), row.assets);
   }
+  const parts = cashPartsByLine(cash);
   const lines = bases.map(row => {
-    const cashAssets = new Map(assetsByLine.get(rentCashTargetKey(row))?.map(asset => [asset.assetId, asset]));
+    const key = rentCashTargetKey(row);
+    const cashAssets = new Map(assetsByLine.get(key)?.map(asset => [asset.assetId, asset]));
+    const timed = assetCashPortions(row, cashAssets, parts.get(key) ?? []);
+    if (cashAssets.size && !timed) issues.add("cash_timing_unknown");
     const item = order.lines.find(line => line.id === row.orderLineId);
     const pricing = order.calendarSnapshot?.filter(day => day.itemGroupId === item?.itemGroupId) ?? [];
     // 逐日取价仅代表计价依据。跨期存在阶梯或分时差异时不可套用均价。
@@ -118,7 +123,8 @@ export function projectOrderAccounting(order: RentalOrder, original: OrderRentBa
       const portions = assetServiceMonths(asset, row, timeZone, uniform);
       if (!portions.length) issues.add("period_unverified");
       const assigned = cashAssets.get(asset.assetId);
-      return { assetId: asset.assetId, assetNo: asset.assetNo, amount: asset.amount, months: portions, cash: assigned ? cashTotal([assigned]) : null };
+      return { assetId: asset.assetId, assetNo: asset.assetNo, amount: asset.amount, months: portions,
+        cash: assigned ? cashTotal([assigned]) : null, cashEntries: timed?.get(asset.assetId)?.rows ?? null };
     });
     return { quoteLine: row.quoteLine, orderLineId: row.orderLineId, ...(row.target ? { target: row.target } : {}),
       recordedAt: row.recordedAt, recordedMonth: monthOf(row.recordedAt, timeZone), feeStartAt: row.feeStartAt,

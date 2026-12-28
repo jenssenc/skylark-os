@@ -1,11 +1,13 @@
 /** 标准装配共用原认证、到期任务、报价、交易和通知；不创建独立队列或身份。 */
 import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import { isDeepStrictEqual } from "node:util";
 import { CoreAccessError } from "@rental-os/core-host";
 import { MemberCoreAssignmentSchema } from "@rental-os/core-contracts";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalApplication } from "./application";
 import type { RentalBusinessFactContacts } from "./business-fact-storage";
+import { canonicalSmsRecipient } from "./business-runtime-ports";
 import { RENTAL_APPLICATION_JOB_DESCRIPTORS, type RentalApplicationWorkerAuthority } from "./application-participants";
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { RENTAL_CORE_ID } from "./core-identity";
@@ -17,7 +19,8 @@ import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type Wai
 import { WaitTrade } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
-import { WaitNotifications, waitEvent, waitFrequency, waitNoticeEntry, waitPriceCurrent, waitSmsKeys, previewSource } from "./waitlist-notifications";
+import { WaitNotifications, waitEvent, waitFrequency, waitNoticeCandidate, waitNoticeEntry, waitPriceCurrent, waitSmsKeys,
+  waitSmsVariables, previewSource } from "./waitlist-notifications";
 import { storedWaitPolicy } from "./waitlist-policy";
 import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistOriginal, type WaitlistMatch } from "./waitlist";
 import { canManageWorkspaceWideNotifications } from "./workbench";
@@ -41,7 +44,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
   const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.notifications);
   const scan = RENTAL_APPLICATION_JOB_DESCRIPTORS.find(job => job.id === "scan_waitlist");
   return {
-    store, read: new WaitRead(store, primary.core), trade: new WaitTrade(store, client.api, match), notifications,
+    store, read: new WaitRead(store, primary.core, foundation.businessFacts), trade: new WaitTrade(store, client.api, match), notifications,
     original: (actor, key) => access.db.$transaction(async tx => {
       const check = await access.enter(tx, actor, true);
       const original = await store.original(tx, actor, key);
@@ -60,10 +63,10 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 原投递 fence 已按 retry_due_notifications 锁定同一工作区并复核配置。
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
-        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date;
+        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date;
           result: WaitlistMatch & { priceSequence?: number }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
-          SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
+          SELECT p."intentId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
           JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
             AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
@@ -119,12 +122,20 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         }
         const contact = await waitCustomer(tx, scope, row.customerId);
         if (!contact.phone) return "contact_unavailable";
-        const variables = log.variables;
-        if (!variables || typeof variables !== "object" || Array.isArray(variables)
-          || (variables.entry !== waitNoticeEntry(id, contact.serviceCode) && variables.entry !== waitNoticeEntry(id))
-          || variables.observedAt !== entry.result.observedAt) return "invalid_source";
-        if (!log.recipientEncrypted || input.secrets.decrypt(log.recipientEncrypted).recipient !== contact.phone.trim()
-          || access.contactKey(scope, row.customerId, contact.phone) !== row.contactHash) return "contact_changed";
+        const variables = log.variables, candidate = waitNoticeCandidate(entry.result);
+        if (!candidate || candidate.observedAt !== entry.result.observedAt || !variables
+          || typeof variables !== "object" || Array.isArray(variables)) return "invalid_source";
+        // 旧消息的纯定位入口仍可核验；不得借本次派发改写服务、清单、观察或截止。
+        const service = variables.entry === waitNoticeEntry(id) ? undefined : contact.serviceCode;
+        const expected = await waitSmsVariables(tx, scope, candidate, id, entry.expiresAt, service);
+        if (!expected || !isDeepStrictEqual(variables, expected)) return "invalid_source";
+        if (!log.recipientEncrypted || !log.recipientFingerprint) return "contact_unavailable";
+        let recipient: string;
+        try { recipient = input.secrets.decrypt(log.recipientEncrypted).recipient; }
+        catch { return "contact_unavailable"; }
+        if (recipient !== contact.phone.trim() || access.contactKey(scope, row.customerId, contact.phone) !== row.contactHash)
+          return "contact_changed";
+        if (input.secrets.fingerprint(canonicalSmsRecipient(recipient)) !== log.recipientFingerprint) return "invalid_source";
         if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
         if (!await waitPriceCurrent(tx, scope, entry.result) || !await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";

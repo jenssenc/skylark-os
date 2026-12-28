@@ -6,6 +6,7 @@ export { RentalNotificationDraftUnknownError } from "./notification-draft";
 export type { RentalNotificationDraftInput, RentalNotificationDraftOriginal, RentalNotificationDraftObservation } from "./notification-draft";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
 import { canManageWorkspaceWideNotifications } from "./workbench";
+import { canonicalSmsRecipient } from "./business-runtime-ports";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { isNotificationDraftCacheLog, isVerifiedNotificationDraftCacheLog, readNotificationDraftCacheLog, stripNotificationDraftCacheBody } from "./notification-log-cache";
 import type { RentalBusinessRuntimeTransaction, RentalBusinessRuntimeStorage, RentalBusinessMemberships, RentalBusinessNotifications, RentalBusinessSecretBox, RentalBusinessCorporateSettlement } from "./business-runtime-ports";
@@ -310,11 +311,6 @@ function isSmsRecipient(value: string): boolean {
   const normalized = String(value ?? "").trim();
   return /^\+?[0-9][0-9\- ]{5,24}$/u.test(normalized);
 }
-
-function canonicalSmsRecipient(value: string): string {
-  return String(value ?? "").trim().replace(/[\- ]/gu, "").replace(/^\+86/u, "");
-}
-
 
 /**
  * 配送类履约方式。这些方式的时点要按营业时段里的 `delivery` 判定（需求 4.5.1 把
@@ -5153,13 +5149,16 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const template = waitlist ? undefined : this.state(tenantId, context).notificationTemplates.find((item) => item.id === current.log.templateId);
     if (!waitlist && (!template || template.channel !== "sms")) return current.log;
     if (waitlist && (force || recipient !== undefined)) throw new ForbiddenException("候补提醒不可指定收件人或强制派发");
-    let phone = recipient;
-    if (!phone) {
+    // 候补由 begin 核原密文、本人和限频指纹。不能在认领之前因一笔坏记录阻断整批，
+    // 也不能用认领前读取的收件人发送后来版本的任务。
+    let phone = recipient ?? "";
+    if (waitlist && !this.secretBox) throw new ServiceUnavailableException("候补短信安全组件未就绪");
+    if (!waitlist && !phone) {
       if (!current.recipientEncrypted || !this.secretBox) throw new ServiceUnavailableException("通知收件人密文不可用，无法重试");
       const decrypted = this.secretBox.decrypt(current.recipientEncrypted);
       phone = decrypted.recipient;
     }
-    if (!isSmsRecipient(phone)) throw new BadRequestException("通知收件人不是有效手机号");
+    if (!waitlist && !isSmsRecipient(phone)) throw new BadRequestException("通知收件人不是有效手机号");
     if (!waitlist && !template?.providerTemplateCode?.trim()) {
       const message = "短信模板未配置服务商模板编码";
       const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {
@@ -5218,6 +5217,11 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const code = waitlist ? current.waitlistTemplate?.providerTemplateCode : template?.providerTemplateCode;
     const variableKeys = waitlist ? current.waitlistTemplate?.variableKeys : template && Object.keys(template.variableSchema);
     if (!code || !variableKeys) throw new ServiceUnavailableException("原短信投递缺少已核模板");
+    if (waitlist) {
+      if (!current.recipientEncrypted || !this.secretBox) throw new ServiceUnavailableException("缺少原候补短信收件依据");
+      phone = this.secretBox.decrypt(current.recipientEncrypted).recipient;
+      if (!isSmsRecipient(phone)) throw new BadRequestException("原候补短信收件人无效");
+    }
     // 停机可能发生在 begin 提交与应答之间。此时保留原 uncertain，
     // 不开始运输，也不把停机当作供应商失败排回队列。
     dispatchSignal?.throwIfAborted();

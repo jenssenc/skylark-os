@@ -38,6 +38,10 @@ function intentReceipt(row: WaitRow) {
 export const waitOrderBound = sql`EXISTS (SELECT 1 FROM rental_waitlist_selections linked
   WHERE linked."tenantId"=i."tenantId" AND linked."workspaceId"=i."workspaceId" AND linked."intentId"=i.id
     AND (linked."orderKey" IS NOT NULL OR linked."orderId" IS NOT NULL))`;
+// 机会 p 只认原任务 l。外键保证同一空间，不足以证明渠道、业务事件和去重键也属于这次机会。
+export const waitNoticeSource = sql`l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
+  AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available'
+  AND l.channel='sms' AND l."idempotencyKey"=l."eventCode"||':'||p.id`;
 export async function waitRow(tx: WaitTx, scope: WaitScope, id: string, write = false) {
   const [row] = await tx.$queryRaw<(WaitRow & { orderBound: boolean })[]>(sql`SELECT i.*,${waitOrderBound} AS "orderBound"
     FROM rental_waitlist_intents i WHERE i."tenantId"=${scope.tenantId} AND i."workspaceId"=${scope.workspaceId}
@@ -65,6 +69,7 @@ export async function expireWait(tx: WaitTx, row: WaitRow) {
 }
 interface Recorded extends WaitScope {
   actorId: string; customerId?: string; locations: string[]; delegationId?: string; requestHash: string; receipt: WaitlistReceipt | WaitlistRejection;
+  opened?: { opportunityId: string; logId: string };
 }
 function rejected(receipt: WaitlistRejection) {
   return new UnprocessableEntityException({ ...receipt, message: receipt.action === "quote"
@@ -134,6 +139,16 @@ export class WaitStore {
           AND id=${record.receipt.delegationId} AND "locationId"=${record.locations[0]}`);
       if (!grant || action === "revoke" && !grant.revokedAt) return undefined;
     }
+    // 新收据在内部保留原消息引用，不向客户透出通知任务号。旧收据仍只回放原有意向定位。
+    if (action === "open" && record.opened !== undefined) {
+      if (!record.receipt.intentId || !record.opened?.opportunityId || !record.opened.logId) return undefined;
+      const [opened] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT p.id FROM rental_waitlist_opportunities p
+        JOIN rental_notification_logs l ON ${waitNoticeSource}
+        WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."customerId"=${actor.actorId}
+          AND p."intentId"=${record.receipt.intentId} AND p.id=${record.opened.opportunityId} AND l.id=${record.opened.logId}
+          AND p."dispatchedAt" IS NOT NULL AND p."openedAt" IS NOT NULL`);
+      if (!opened) return undefined;
+    }
     let orderReceipt: WaitlistReceipt | undefined;
     if (record.receipt.action === "order" || record.receipt.action === "quote") {
       if (!actor.client || actor.actorId !== record.customerId) return undefined;
@@ -158,7 +173,7 @@ export class WaitStore {
     return orderReceipt ? { ...record, receipt: orderReceipt } : record;
   }
   async command(tx: WaitTx, actor: WaitActor, operationId: string, request: { action: string; input: unknown }, run: () => Promise<{
-    receipt: WaitlistReceipt; locations: string[]; customerId?: string; delegationId?: string }>) {
+    receipt: WaitlistReceipt; locations: string[]; customerId?: string; delegationId?: string; opened?: Recorded["opened"] }>) {
     const key = waitKey(actor, operationId);
     const { result } = await this.actions.executeInTransaction<Recorded>({ tenantId: actor.tenantId, action: "waitlist.command", key,
       fallbackKey: key, request, replay: value => this.verify(tx, actor, operationId, value, request), run: async () => {

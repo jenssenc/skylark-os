@@ -97,6 +97,7 @@ export function createRentalOrderApi(request: AdminRuntime["request"]) {
       ...readOptions(options), params: { customerId }
     }),
     createQuote: (data: RentalQuoteRequest) => request<RentalQuoteSnapshotV1>("/rental/v1/quotes", { method: "post", data }),
+    quoteDetail: (id: string, options?: ReadOptions) => request<RentalQuoteSnapshotV1>(`/rental/v1/quotes/${encodeURIComponent(id)}`, readOptions(options)),
     createOrder: (data: CreateRentalOrderRequest) => request<RentalOrder>("/rental/v1/orders", { method: "post", data }),
     itemGroups: (options?: ReadOptions) => request<RentalItemGroup[]>("/rental/v1/item-groups", readOptions(options)),
     pricingGroups: (options?: ReadOptions) => request<RentalPricingGroup[]>("/rental/v1/pricing-groups", readOptions(options)),

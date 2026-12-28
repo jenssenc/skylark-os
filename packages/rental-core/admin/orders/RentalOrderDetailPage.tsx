@@ -377,7 +377,11 @@ function RentalOrderDetailContent() {
   const inspections = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "inspections", queryScope], queryFn: ({ signal }) => rentalCoreApi.inspections(id, { signal }), enabled: Boolean(id) });
   const extensions = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "extensions", queryScope], queryFn: ({ signal }) => rentalCoreApi.orderExtensions(id, { signal }), enabled: Boolean(id) });
   const changes = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "changes", queryScope], queryFn: ({ signal }) => rentalCoreApi.orderChanges(id, { signal }), enabled: Boolean(id) });
-  const refresh = async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "orders"] })]); };
+  // 原订单前缀已经覆盖资金、报价归属、检查、续租和变更。重复失效子键会中止刚发出的读取。
+  const refreshRecord = () => queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id] });
+  const refresh = async () => {
+    await Promise.all([refreshRecord(), queryClient.invalidateQueries({ queryKey: ["rental-core", "orders"] })]);
+  };
   useEffect(() => {
     // Modal 挂载后再清空表单，避免在 Form 尚未连接时 resetFields 产生运行时告警。
     if (inspection) {
@@ -494,7 +498,7 @@ function RentalOrderDetailContent() {
     onError: (error: Error) => message.error(error.message || t("恢复领取失败，请检查资产与库存是否仍可用"))
   });
   const handover = useMutation({ mutationFn: async (stage: "pickup" | "return") => { const token = operationToken ?? (await rentalCoreApi.operationLock(id, "acquire")).token; setOperationToken(token); return rentalCoreApi.handoverOrder(id, stage, token); }, onSuccess: async () => { setOperationToken(undefined); await refresh(); message.success(t("交接已完成")); }, onError: () => message.error(t("当前规则要求检查，或订单状态不允许直接交接")) });
-  const settle = useMutation({ mutationFn: () => rentalCoreApi.settleOrder(id), onSuccess: async () => { await refresh(); await queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "funding"] }); message.success(t("订单已结算并关闭")); }, onError: () => message.error(t("结算失败，请先处理全部押金和预授权余额")) });
+  const settle = useMutation({ mutationFn: () => rentalCoreApi.settleOrder(id), onSuccess: async () => { await refresh(); message.success(t("订单已结算并关闭")); }, onError: () => message.error(t("结算失败，请先处理全部押金和预授权余额")) });
   const substitute = useMutation({ mutationFn: (values: { toItemGroupId: string }) => rentalCoreApi.substituteBundleComponent(id, { ...substitution!, toItemGroupId: values.toItemGroupId }), onSuccess: async () => { setSubstitution(undefined); substitutionForm.resetFields(); await refresh(); message.success(t("套装组成已替换并重新预占")); }, onError: () => message.error(t("替换失败，请检查替代组、订单状态和候选库存")) });
   // Clear only after the original server receipt; a lost response keeps the
   // same batch across manual retries, modal close and page reload.
@@ -530,7 +534,9 @@ function RentalOrderDetailContent() {
     onSuccess: async () => {
       const wasPartialReturn = Boolean(inspectionReturnItems?.length);
       inspectionForm.resetFields(); setInspection(undefined); setInspectionReturnItems(undefined); setCarrierEvidenceFiles([]); setOperationToken(undefined);
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "inspections"] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "work-orders", id] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "stock-dispositions", id] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "carrier-shipment", id] })]);
+      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "work-orders", id] }),
+        queryClient.invalidateQueries({ queryKey: ["rental-core", "stock-dispositions", id] }),
+        queryClient.invalidateQueries({ queryKey: ["rental-core", "carrier-shipment", id] })]);
       message.success(wasPartialReturn ? t("本批归还检查已保存，剩余项目继续在租") : t("检查记录已保存；异常建议须由结算人员审核后才计费"));
     },
     onError: (error: Error) => message.error(error.message || t("检查提交失败"))
@@ -586,7 +592,6 @@ function RentalOrderDetailContent() {
   });
   const refreshExtensions = async () => { await Promise.all([refresh(),
     queryClient.invalidateQueries({ queryKey: ["rental-core", "asset-schedule"] })]); };
-  const refreshChanges = async () => { await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "changes"] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "funding"] })]); };
   /**
    * 费用裁定。落账口径由服务端决定，这里只提交结论：
    * 已知建议额不能超额；待核定必须显式输入并受原快照上限约束，原因必填。
@@ -602,7 +607,7 @@ function RentalOrderDetailContent() {
     onSuccess: async (_data, values) => {
       setFeeReview(undefined);
       feeReviewForm.resetFields();
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "funding"] })]);
+      await refresh();
       // ORDER-CLOSE-02：批准只代表核定金额，不等于实际收退款；驳回也必须明确显示为驳回，
       // 不能复用“批准”文案让操作员误以为已经产生资金事件。
       message.success(t(values.decision === "approved"
@@ -735,7 +740,7 @@ function RentalOrderDetailContent() {
     onSuccess: async () => {
       setExceptionReview(undefined);
       exceptionReviewForm.resetFields();
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "inspections"] })]);
+      await refresh();
       message.success(t("检查异常已审核"));
     },
     onError: () => message.error(t("审核失败，请检查订单状态或该异常是否已处理"))
@@ -771,7 +776,7 @@ function RentalOrderDetailContent() {
       setPartialCancelOpen(false);
       setPartialCancelPreview(undefined);
       partialCancelForm.resetFields();
-      await Promise.all([refresh(), refreshChanges()]);
+      await refresh();
       message.success(t("订单部分取消已生效，资源与差额记录已更新"));
     },
     onError: (error: Error) => message.error(error.message || t("部分取消失败，请刷新订单后重试"))
@@ -847,8 +852,7 @@ function RentalOrderDetailContent() {
       setPostPickupExchangePreview(undefined);
       setExchangeTarget(undefined);
       postPickupExchangeForm.resetFields();
-      await Promise.all([refreshChanges(), queryClient.invalidateQueries({ queryKey: ["rental-core", "templates", id] }),
-        queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "inspections"] })]);
+      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "templates", id] })]);
       message.success(t("换货已生效：新商品已锁定，原商品按所选方式处理，差额进入订单结算"));
     },
     onError: async (error: Error) => {
@@ -862,7 +866,7 @@ function RentalOrderDetailContent() {
     onSuccess: async () => {
       setExceptionCustomerResponse(undefined);
       exceptionCustomerResponseForm.resetFields();
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "inspections"] })]);
+      await refresh();
       message.success(t("客户确认/申诉记录已保存"));
     },
     onError: (error: Error) => message.error(error.message || t("客户确认/申诉记录失败，请刷新后重试"))
@@ -878,7 +882,7 @@ function RentalOrderDetailContent() {
     onSuccess: async () => {
       setExceptionAdjustment(undefined);
       exceptionAdjustmentForm.resetFields();
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "inspections"] })]);
+      await refresh();
       message.success(t("申诉金额已复核，等待客户重新确认"));
     },
     onError: (error: Error) => message.error(error.message || t("申诉金额复核失败，请刷新后重试"))
@@ -999,7 +1003,7 @@ function RentalOrderDetailContent() {
     onSuccess: async () => {
       setServiceRefund(undefined);
       serviceRefundForm.resetFields();
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "funding"] })]);
+      await refresh();
       message.success(t("服务退款已登记，服务发生项已闭环"));
     },
     onError: (error: Error) => message.error(error.message || t("服务退款失败，请检查已批准金额和资金余额"))
@@ -1184,6 +1188,14 @@ function RentalOrderDetailContent() {
   const pageActions: CoreAdminPageAction<Record<string, unknown>>[] = [{
     id: "back", kind: "navigate", slot: "navigation", label: { default: t("返回列表") },
     icon: <ArrowLeftOutlined />, to: rentalOrderLocation()
+  }, {
+    id: "refresh", kind: "command", slot: "tools", intent: "refresh", label: { default: t("刷新记录") },
+    pending: order.isFetching || funding.isFetching,
+    execute: async () => {
+      if (queryScope !== rentalOrderSessionIdentity(context.getSession(), currentSessionEpoch())) return;
+      await Promise.all([refreshRecord(), ...["work-orders", "stock-dispositions", "carrier-shipment", "templates"].map(key =>
+        queryClient.invalidateQueries({ queryKey: ["rental-core", key, id, queryScope] }))]);
+    }
   }];
   if (detail?.status === RentalCoreOrderStatus.Draft && canOperate) {
     pageActions.push({
@@ -1247,7 +1259,7 @@ function RentalOrderDetailContent() {
     });
   }
 
-  return <TableRefreshProvider onRefresh={() => order.refetch()} busy={order.isFetching}>
+  return <TableRefreshProvider onRefresh={refreshRecord} busy={order.isFetching}>
     <CorePage title={detail?.orderNo ?? t("订单详情")} actions={pageActions}>
     <QueryState loading={order.isLoading} error={order.error}>{detail && <div className={detailStyles.stack}>
   <OrderDetailSummary CustomerPreview={context.components.CustomerPreview} order={detail} funding={fundingBalance} fundingState={!canViewFunding ? "restricted" : funding.isError ? "error" : fundingBalance ? "ready" : "loading"} pickupLabel={profile.data?.terminology.pickupLabel} deliveryAddress={detail.deliveryAddressSnapshot ? ((() => {

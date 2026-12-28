@@ -15,6 +15,18 @@ const noticeLabels = {
 export const waitlistReason = (code: string) => Object.hasOwn(noticeLabels, code) ? noticeLabels[code as keyof typeof noticeLabels] : code;
 
 export const rentalWaitlistMessages: AdminMessages = {
+  "本次修订尚未报价": "No quote for this revision yet",
+  "已报价，尚未用于下单": "Quoted, no order placed with this quote",
+  "报价已过期": "Quote expired",
+  "报价已用于下单": "Quote used for an order",
+  "报价阶段": "Quote status",
+  "报价有效至": "Quote valid until",
+  "订单已成立，候补关联待补齐": "Order placed, waitlist link pending",
+  "请核对原订单和原操作，刷新后查看关联进度。": "Check the original order and operation. Refresh to check the link status.",
+  "查看原报价": "View original quote",
+  "收起原报价": "Hide original quote",
+  "原报价与候补不符，请刷新候补核对": "The original quote no longer matches. Refresh the waitlist request.",
+  "应收含押金": "Total due including deposit",
   "客户提醒间隔（小时）": "Customer alert interval (hours)",
   "请重新选择已启用的履约方式和计价单位": "Choose an enabled fulfillment method and pricing unit.",
   "请核对计价单位，按使用量计价时须填写正数用量": "Check the pricing unit and enter a positive amount for usage pricing.",

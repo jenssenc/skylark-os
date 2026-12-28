@@ -1,8 +1,8 @@
 import { themeBehavior } from "../../core/theme-behavior";
 import type { MyOrderIndex } from "@rental-os/shared";
 import { fetchMyOrders, fetchOrder } from "../../api/orders";
-import { CartLocked, addLine, clearCart, getCart } from "../../core/cart";
-import { cachedCatalog, loadCatalog } from "../../core/catalogStore";
+import { CartLocked, addLine, cartLocked, clearCart, getCart } from "../../core/cart";
+import { cachedCatalog, loadCatalog, pricingOptionsFor } from "../../core/catalogStore";
 import { serverNow } from "../../core/clock";
 import { describeError } from "../../core/errors";
 import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
@@ -159,7 +159,7 @@ Page({
   toRow(item: MyOrderIndex): OrderRow {
     if (item.tenantCode !== currentSession()?.tenantCode || !item.orderId || !item.workspaceCode) throw new Error("本人订单与当前商户不一致");
     const serviceZone = zoneOf(item.workspaceCode);
-    const zone = serviceZone ?? zoneOf(currentServiceCode()) ?? "Asia/Shanghai";
+    const zone = serviceZone ?? "UTC";
     const presentation = presentOrder({ status: item.status, startAt: item.startAt, endAt: item.endAt, effectiveEndAt: item.effectiveEndAt, currency: item.currency, now: serverNow() });
     const summary = item.itemSummary;
     const previous = this.data.rows.find((row) => row.orderId === item.orderId);
@@ -280,33 +280,42 @@ Page({
     if (!row) return;
     this.busy = true;
     try {
+      if (cartLocked()) throw new CartLocked();
       const current = await this.enterOrderService(row);
       if (!current?.()) return;
-      const [order, catalog] = await Promise.all([fetchOrder(id), loadCatalog(row.serviceCode, false)]);
+      const [order, catalog] = await Promise.all([fetchOrder(id), loadCatalog(row.serviceCode, true)]);
       if (!current() || order.id !== id || catalog.tenantCode !== currentSession()?.tenantCode || catalog.workspace.workspaceCode !== row.serviceCode) return;
-      const existing = getCart();
-      if (existing && existing.lines.length > 0) {
-        const replace = await confirmDialog({ title: "再次下单", content: "本次租赁清单里已有设备，是否清空后按该订单重新选择？", confirmText: "清空并重选", cancelText: "取消", danger: true });
-        if (!replace || !current() || getCart()?.revision !== existing.revision) return;
-        clearCart();
-      }
-      let added = 0;
+      // 先核对整单，不能用旧选项套用新型号，也不能清掉提交结果待核的清单。
       const skipped: string[] = [];
-      for (const line of order.lines) {
+      const available = order.lines.flatMap(line => {
         const item = catalog.items.find((candidate) => candidate.id === line.itemGroupId);
-        const option = line.pricingGroupId ? catalog.pricingGroups.find((group) => group.id === line.pricingGroupId && group.enabled) : undefined;
-        if (!item || (line.pricingGroupId && !option)) {
+        const option = line.pricingGroupId ? pricingOptionsFor(catalog, line.itemGroupId).find(group => group.id === line.pricingGroupId) : undefined;
+        if (!item || (line.pricingGroupId && !option) || !Number.isSafeInteger(line.quantity) || line.quantity <= 0) {
           skipped.push(line.itemGroupName);
-          continue;
+          return [];
         }
-        addLine(row.serviceCode, row.serviceName, { itemGroupId: item.id, itemName: item.name, pricingGroupId: option?.id, pricingGroupName: option?.name, inventoryMode: item.inventoryMode, imageSource: item.images?.[0]?.url ?? "" }, line.quantity);
-        added += 1;
-      }
-      if (!added) {
-        toast("该订单中的设备已下架，无法再次下单", { duration: 3000 });
+        return [{ item, option, quantity: line.quantity }];
+      });
+      if (!available.length) {
+        toast("原设备或租赁选项已不可用，请重新选择", { duration: 3000 });
         return;
       }
-      if (skipped.length) toast(`${skipped.join("、")} 已下架，未加入`, { duration: 3000 });
+      const existing = getCart();
+      if (existing?.submission) throw new CartLocked();
+      const replacing = !!existing?.lines.length;
+      if (replacing || skipped.length) {
+        const content = [skipped.length ? skipped.join("、") + " 的原选择已不可用。只加入其余设备？" : "",
+          replacing ? "确认后将清空本次租赁清单，改用原订单中可用的选择。" : ""].join("");
+        const confirmed = await confirmDialog({ title: "再次下单", content, confirmText: replacing ? "清空并重选" : "仅加可用项", cancelText: "取消", danger: replacing });
+        if (!confirmed || !current()) return;
+        if (cartLocked()) throw new CartLocked();
+        if (getCart() !== existing) return toast("清单已变化，请重新核对");
+        if (replacing) clearCart();
+      }
+      for (const { item, option, quantity } of available) {
+        addLine(row.serviceCode, row.serviceName, { itemGroupId: item.id, itemName: item.name, pricingGroupId: option?.id,
+          pricingGroupName: option?.name, inventoryMode: item.inventoryMode, imageSource: item.images?.[0]?.url ?? "" }, quantity);
+      }
       navigate(ROUTES.checkout);
     } catch (error) {
       toast(error instanceof CartLocked ? error.message : describeError(error).message, { duration: 3000 });

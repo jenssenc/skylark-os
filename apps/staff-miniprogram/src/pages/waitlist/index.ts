@@ -16,6 +16,9 @@ import { buildUrl, confirmDialog, navigate, requireSignIn, ROUTES, toast } from 
 type Pick = WechatMiniprogram.PickerChange;
 type Tap = WechatMiniprogram.TouchEvent;
 const statuses = { active: "等待中", paused: "已暂停", converted: "已转单", expired: "已到期", cancelled: "已取消" };
+function editable(row: WaitlistDetail) {
+  return !row.associationPending && !row.orderId && (row.status === "active" || row.status === "paused");
+}
 const matches = { available: "有可选方案", incomplete: "尚未查全", shortage: "整单缺货", unsupported: "条件不支持", restricted: "资格受限", unavailable: "暂时无法核对" };
 const plans = { original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" };
 const stages = { accepted: "渠道已受理", delivered: "已送达", skipped: "已跳过", pending: "待处理", queued: "已排队", failed: "发送失败", unknown: "结果待核" };
@@ -43,7 +46,7 @@ const fresh = () => ({
   editing: false, place: "", placeName: "", mode: "", modeName: "", zone: "", clocks: [] as ReturnType<typeof clocks>,
   lines: [] as WaitlistLine[], descriptions: [] as string[], specs: [] as Specification[][], budget: "", currency: "",
   customerAddress: false, retained: "",
-  detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>, order: "", single: false
+  detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>, order: "", single: false, editable: false
 });
 Page({
   behaviors: [themeBehavior], data: { ...fresh(), currencies },
@@ -171,8 +174,10 @@ Page({
       const single = (!d.returnLocationId || d.returnLocationId === d.fulfillmentLocationId)
         && !d.alternativeLocations?.some(p => p.fulfillmentLocationId !== d.fulfillmentLocationId || p.returnLocationId && p.returnLocationId !== d.fulfillmentLocationId)
         && !d.services?.some(item => item.serviceLocationId && item.serviceLocationId !== d.fulfillmentLocationId);
-      this.setData({ detail: row, single, order: can("rental-os:order:view") ? row.orderId ?? "" : "",
+      const order = can("rental-os:order:view") ? row.orderId ?? "" : "";
+      this.setData({ detail: row, single, order, editable: editable(row),
         summary: [statuses[row.status] + " · 修订 " + row.revision, this.location(d.fulfillmentLocationId) + " → " + this.location(d.returnLocationId ?? d.fulfillmentLocationId),
+          order && row.associationPending && "订单已成立，候补关联待补齐，请核对原订单。",
           fulfillmentModeLabel(d.fulfillmentMode), at(d.startAt) + " 至 " + at(d.endAt) + " · " + d.timeZone, "截止 " + at(row.expiresAt),
           ...d.lines.map(line => this.describe(line, d.lines)), d.budget && "预算 " + d.budget.amount + " " + d.budget.currency,
           "入队 " + at(row.queuedAt), row.fields.consent?.sms ? "本人已同意提醒" : "未开启提醒",
@@ -197,7 +202,7 @@ Page({
   onEdit() {
     if (this.data.busy || this.data.readOnly || !mayDelegate()) return;
     const row = this.data.detail, d = row?.fields.demand;
-    if (row && (!this.data.single || !["active", "paused"].includes(row.status))) return;
+    if (row && (!this.data.single || !editable(row))) return;
     const place = this.data.places.find(p => p.id === d?.fulfillmentLocationId);
     const zone = d?.timeZone ?? place?.zone ?? "", lines = d ? d.lines.map(item => ({ ...item })) : [];
     if (row && (!zone || !zoneSupported(zone))) return toast("原营业时区不可用");
@@ -304,7 +309,8 @@ Page({
   },
   async search() {
     const version = this.generation, row = this.data.detail;
-    if (this.data.busy || !this.current(version)) return;
+    if (this.data.busy || !this.current(version) || this.data.readOnly || !mayDelegate()) return;
+    if (row && (!this.data.single || !editable(row)) || !this.data.editing && row?.status !== "active") return;
     this.setData({ busy: true, error: "", match: "" });
     try {
       const source = this.data.editing ? { demand: this.fields().demand } : { intentId: row!.intentId, expectedRevision: row!.revision };
@@ -350,7 +356,8 @@ Page({
   onRecover() { void this.operate(); },
   async onSave(event: Tap) {
     const action = String(event.currentTarget.dataset.action), row = this.data.detail, version = this.generation;
-    if (this.data.busy || this.data.pending) return;
+    if (this.data.busy || this.data.pending || this.data.readOnly || !mayDelegate() || !this.current(version)) return;
+    if (row && (!this.data.single || !editable(row))) return;
     try {
       const grant = this.grant();
       if (action === "save") {

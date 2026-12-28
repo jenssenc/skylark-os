@@ -150,7 +150,10 @@ ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = object({
     target: cashTarget, recordedAt: instant, recordedMonth: monthKey, feeStartAt: instant, feeEndAt: instant, amount: signedAmount,
     assets: { type: "array", maxItems: 400, items: object({ assetId: id, assetNo: { ...id, nullable: true }, amount: signedAmount,
       months: { type: "array", maxItems: 600, items: object({ month: monthKey, amount: signedAmount, weightMillis: count,
-        roundingCent: { type: "integer", enum: [-1, 0, 1] } }) }, cash: { ...accountingCash, nullable: true } }) }
+        roundingCent: { type: "integer", enum: [-1, 0, 1] } }) }, cash: { ...accountingCash, nullable: true },
+      cashEntries: { type: "array", nullable: true, items: object({ eventId: id, allocationId: { ...id, nullable: true },
+        reversalId: { ...id, nullable: true }, metric: { type: "string", enum: ["received", "refunded", "voided"] },
+        amount, occurredAt: instant, recordedAt: instant }) } }) }
   }) },
   serviceMonths: monthlyAmounts, recordedMonths: monthlyAmounts,
   cash: { ...object({ source: accountingCash, attributed: accountingCash, unassigned: accountingCash,

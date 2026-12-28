@@ -81,7 +81,6 @@ export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zo
 export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id: string, gaps: Set<string>) {
   const entries: AssetPeriodEntry[] = [], zone = order.timeZone;
   for (const issue of order.issues) if (issue !== "allocation_reversed") gaps.add(issue);
-  const reversed = new Set(cash.reconciliation?.entries.flatMap(item => item.kind === "reverse" ? [item.allocationId] : []));
   const sources = new Map(cash.sources.map(item => [item.id, item]));
   let found = false;
   for (const line of order.lines) {
@@ -92,25 +91,17 @@ export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id
     for (const slice of asset.months) entries.push(periodEntry(zone, "order", order.orderId, key, line.recordedAt, "rent", slice.amount,
       new Date(Math.max(Date.parse(line.feeStartAt), Date.parse(periodInstant(slice.month,zone)))).toISOString(), line.recordedAt, slice.month));
     if (!asset.cash) { if (!order.cash || order.cash.source.collected || order.cash.source.refunded) gaps.add("cash_unassigned"); continue; }
-    const allocated = cash.status === "attributed" ? cash.sources.map(event => ({ event, amount: event.amount, id: event.id, recordedAt: event.at }))
-      : (cash.reconciliation?.entries ?? []).flatMap(item => {
-        if (item.kind !== "allocate" || reversed.has(item.id) || rentCashTargetKey(item) !== key) return [];
-        const event = sources.get(item.eventId);
-        return event ? [{ event, amount: item.amount, id: item.id, recordedAt: item.recordedAt }] : [];
-      });
-    for (const [metric, total] of [["received",asset.cash.collected],["refunded",asset.cash.refunded],["voided",asset.cash.voided]] as const) {
-      if (!total) continue;
-      const events = allocated.filter(({event}) => metric === "voided" ? !!event.reversal : (event.action === "refund") === (metric === "refunded"));
-      if (!events.length || events.length > 1 && sumMoney(events.map(row=>row.amount)) !== total) {
-        gaps.add("cash_timing_unknown"); continue;
-      }
-      for (const row of events) {
-        const { event } = row, change = metric === "voided" ? event.reversal : undefined;
-        const amount = events.length === 1 ? total : row.amount;
-        if (amount > row.amount) throw new ConflictException("逐件归属超出原收付");
-        entries.push(periodEntry(zone, "order", order.orderId, JSON.stringify([key,event.id,row.id,change?.id]), row.recordedAt,
-          metric, amount, change?.at ?? event.at, change?.at ?? row.recordedAt));
-      }
+    if (!asset.cashEntries) { gaps.add("cash_timing_unknown"); continue; }
+    for (const part of asset.cashEntries) {
+      const event = sources.get(part.eventId);
+      if (!event || part.amount > event.amount) throw new ConflictException("逐件归属超出原收付");
+      // 沿用已关期来源键。冲销的原分配修订不随冲销时点改变。
+      const original = part.reversalId ? asset.cashEntries.find(row => row.metric === "received"
+        && row.eventId === part.eventId && row.allocationId === part.allocationId) : part;
+      if (!original || original.amount !== part.amount) throw new ConflictException("企业冲销份额与原核销不一致");
+      entries.push(periodEntry(zone, "order", order.orderId,
+        JSON.stringify([key,event.id,part.allocationId ?? event.id,part.reversalId]), original.recordedAt,
+        part.metric, part.amount, part.occurredAt, part.recordedAt));
     }
   }
   if (!found && !order.issues.length) gaps.add("line_unconfirmed");

@@ -2,6 +2,7 @@
 import { ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
+import { rentalDueJobIntervalMs } from "./postgres-due-jobs";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { expireWait, saveRevision, waitOrderBound, waitRow, type WaitRow } from "./postgres-waitlist";
@@ -11,15 +12,17 @@ import type { WaitAuthority, WaitScope, WaitTx } from "./waitlist-authority";
 /** 正常交易与转化同提交。只修有完整旧来源、订单消费和原交易收据的投影；不从最新订单认领来源。 */
 async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
   const { tenantId, workspaceId } = scope;
-  // 先筛出已有原单消费和成功收据、仍能安全补关联的记录，再限制每轮件数。
-  // 证据不全的旧键继续待核，不能反复占满修复额度，也不据此重新建单。
-  const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string }>>(sql`SELECT s."customerId",s."orderOperationId" AS "operationId"
+  // 原报价请求摘要还需逐笔在应用层核定。按数据库时钟轮转待核页，避免头部缺证永久堵住后续记录。
+  // 先取本轮原键，再锁选择行；不锁跳过的页，不改变客户排队时间或给旧键补造新状态。
+  const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string; quoteId: string }>>(sql`WITH candidates AS MATERIALIZED (
+    SELECT s."quoteId",s."createdAt"
     ${waitOrderSource}
     LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
       AND i.id=s."intentId" AND i."customerId"=s."customerId"
     LEFT JOIN rental_waitlist_revisions h ON h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId"
       AND h."intentId"=s."intentId" AND h.revision=s.revision+1
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderKey" IS NOT NULL AND s."orderOperationId" IS NOT NULL
+      AND q."originalOperationKey" IS NOT NULL AND q."originalInputHash" IS NOT NULL
       AND r."orderId" IS NOT NULL AND (
         (s."orderId" IS NULL AND s."intentId" IS NULL)
         OR (i."orderId"=r."orderId" AND i.status='converted' AND i.revision=s.revision+1 AND i."updatedAt">=o."createdAt"
@@ -28,10 +31,16 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
             AND h."actorId"=s."customerId" AND h."occurredAt"=i."updatedAt" AND h.snapshot->>'orderId'=r."orderId" AND h.snapshot->>'status'='converted')))
         OR (h.revision IS NULL AND i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision
           AND i."updatedAt"<=o."createdAt" AND i."expiresAt">o."createdAt"))
-    ORDER BY s."createdAt",s."quoteId" LIMIT 20 FOR UPDATE OF s SKIP LOCKED`);
-  for (const { customerId, operationId } of pending) {
+    ), batch AS (
+      SELECT "quoteId" FROM candidates ORDER BY "createdAt","quoteId" LIMIT 20
+      OFFSET (SELECT (floor(extract(epoch FROM statement_timestamp()) * 1000 / ${rentalDueJobIntervalMs()}::numeric)::bigint
+        % GREATEST(1,(count(*)+19)/20))*20 FROM candidates)
+    ) SELECT s."customerId",s."orderOperationId" AS "operationId",s."quoteId" FROM rental_waitlist_selections s
+      JOIN batch b ON b."quoteId"=s."quoteId" WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
+      ORDER BY s."createdAt",s."quoteId" FOR UPDATE OF s SKIP LOCKED`);
+  for (const { customerId, operationId, quoteId: expected } of pending) {
     const proof = await waitOrderProof(tx, scope, customerId, operationId);
-    if (!proof) continue;
+    if (!proof?.observedReceipt.associationPending || proof.quoteId !== expected) continue;
     const { quoteId, intentId, revision, key, orderId, createdAt } = proof;
     const row = intentId ? await waitRow(tx, scope, intentId, true) : undefined;
     // 有且仅有一侧已记录转化时，沿该时刻补另一侧，不把作业时间或更早的订单准备时间倒填进原修订。

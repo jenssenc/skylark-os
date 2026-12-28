@@ -50,6 +50,7 @@ async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number
   sources: Map<string, CompositionMemberSource | null>, readLot: LotSourceReader) {
   for (const part of shares) {
     if (!sources.has(part.lotId)) {
+      if (sources.size >= limit) throw overflow();
       try {
         sources.set(part.lotId, await readLot(part.lotId));
       } catch (error) {
@@ -61,7 +62,9 @@ async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number
     if (!source) return "scope_limited";
     if (source.kind !== "lot" || source.id !== part.lotId || source.revision < part.lotRevision
       || source.itemGroupId !== lot.itemGroupId || source.locationId !== lot.locationId || source.unit !== lot.unit
-      || recorded < Date.parse(source.sourceRecordedAt)) return "source_conflict";
+      || recorded < Date.parse(source.sourceRecordedAt)
+      || part.slices.some(slice => Date.parse(slice.pickedUpAt) < Date.parse(source.effectiveFrom)
+        || Date.parse(slice.returnedAt) > recorded)) return "source_conflict";
   }
 }
 
@@ -72,10 +75,17 @@ export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot:
   const from = Date.parse(lot.effectiveFrom);
   const portions = new Map<string, Portion>();
   const mapping = { portions, from, until };
+  // 归属必须在实收后确认。窗前已确认的旧单、截至时点之后才登记的份额不参与本次权限缺口和读取上限。
+  // 非标准时点仍交原合同复核，避免异常原件既不计量也不留缺口。
+  const start = new Date(Math.max(from, history.start));
   const matches = await tx.$queryRaw<RentKey[]>(sql`SELECT r."orderId",r."quoteLine" FROM rental_confirmed_rent r
     JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
     WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND o."createdAt"<${postgresUtc(new Date(until))}
       AND r.body->>'method'=${LOT_RENT_METHOD} AND r.body->'assets' @> jsonb_build_array(jsonb_build_object('lotId',${lot.id}::text))
+      AND CASE WHEN (r.body->>'recordedAt') ~ 'Z$' AND pg_input_is_valid(r.body->>'recordedAt','timestamp with time zone')
+        THEN (r.body->>'recordedAt')::timestamptz > ${start}::timestamptz
+          AND (r.body->>'recordedAt')::timestamptz <= ${new Date(history.asOf)}::timestamptz
+        ELSE true END
     ORDER BY r."orderId",r."quoteLine" LIMIT ${limit + 1}`);
   if (!matches.length) return mapping;
   if (matches.length > limit) throw overflow();
@@ -89,19 +99,26 @@ export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot:
   const seen = new Set<string>();
   // 仅在本次读取的事务内复用已核的批次。
   const sources = new Map<string, CompositionMemberSource | null>([[lot.id, lot]]);
-  // 一笔原确认正文上限 256 KiB。按原主键分批，避免多行订单超过单次读取量或反复扫描整份归集。
+  // 一笔原确认正文上限 256 KiB。报价行序号绑定原型号和件数，订单收费行再绑定原订单行。
+  // 原价单或库存快照失配时保留归集正文，仅标记本次交接的窗口。
   const batchSize = 64;
   for (let offset = 0; offset < keys.length; offset += batchSize) {
     const batch = keys.slice(offset, offset + batchSize);
     const records = await tx.$queryRaw<FrozenRent[]>(sql`SELECT r."orderId",r."quoteLine",
       CASE WHEN jsonb_typeof(o."chargeLines")='array' AND octet_length(o."chargeLines"::text)<=1048576 THEN
         jsonb_path_query_array(o."chargeLines", '$[*] ? (@.type == "rental")')->(r."quoteLine"-1)->>'originalOrderLineId'
-      END AS "originalLineId", l.quantity AS "lineQuantity",
+      END AS "originalLineId", CASE WHEN q.id IS NOT NULL THEN l.quantity END AS "lineQuantity",
       CASE WHEN octet_length(r.body::text)<=262144 THEN r.body END AS body
       FROM rental_confirmed_rent r JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId"
         AND o.id=r."orderId"
       LEFT JOIN rental_order_lines l ON l."orderId"=o.id AND l.id=r.body->>'orderLineId'
         AND l."inventoryMode"='quantity' AND l."itemGroupId"=${lot.itemGroupId} AND l."cancelledQuantity"=0
+      LEFT JOIN rental_quotes q ON q.id=o."quoteId" AND q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
+        AND q.request->'lines'->(r."quoteLine"-1) @> jsonb_build_object('itemGroupId',l."itemGroupId",'quantity',l.quantity)
+        AND q."inventoryBasis"->>'version'='rental-quote-inventory-1'
+        AND q."inventoryBasis"->>'tenantId'=o."tenantId" AND q."inventoryBasis"->>'workspaceId'=o."workspaceId"
+        AND q."inventoryBasis"->'groups' @> jsonb_build_array(jsonb_build_object(
+          'id',l."itemGroupId",'tenantId',o."tenantId",'inventoryMode','quantity'))
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
         AND (r."orderId",r."quoteLine") IN (${join(batch.map(row => sql`(${row.orderId},${row.quoteLine})`))})
       ORDER BY r."orderId",r."quoteLine"`);
@@ -110,7 +127,7 @@ export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot:
       const record = confirmedRentSchema.safeParse(decodePossessionJson(row.body)).data;
       const order = visible.get(row.orderId);
       if (!order || record?.method !== LOT_RENT_METHOD || record.orderId !== order.id || record.quoteLine !== row.quoteLine
-        || record.quoteId !== order.quoteId || record.currency !== order.currency || record.orderLineId !== row.originalLineId) {
+        || record.quoteId !== order.quoteId || record.currency !== order.currency) {
         history.gap("source_conflict", from, until, lot.id);
         continue;
       }
@@ -124,7 +141,7 @@ export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot:
       if (!share.slices.some(slice => Date.parse(slice.pickedUpAt) < until && Date.parse(slice.returnedAt) > history.start)) continue;
       const issue = await lotSourceIssue(record.assets, recorded, lot, sources, readLot);
       const { totals, quantity } = allocationTotals(record.assets);
-      if (issue || quantity !== row.lineQuantity) {
+      if (issue || record.orderLineId !== row.originalLineId || quantity !== row.lineQuantity) {
         for (const slice of share.slices) history.gap(issue ?? "source_conflict",
           Math.max(from, Date.parse(slice.pickedUpAt)), Math.min(until, Date.parse(slice.returnedAt)), lot.id);
         continue;

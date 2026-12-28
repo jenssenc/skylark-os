@@ -17,7 +17,7 @@ import { cachedMerchant } from "../../core/merchant";
 import { formatMoney } from "../../core/money";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
 import { presentOrder, type OrderPresentation } from "../../core/status";
-import { contextVersion, currentSession, currentServiceCode, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
+import { contextVersion, currentSession, currentService, currentServiceCode, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
 import { formatBusinessDateTime, zoneLabel } from "../../core/time";
 import { ROUTES, buildUrl, callPhone, navigate, requireSignIn, toast } from "../../core/ui";
 import { zoneOf, ensureCurrentZone } from "../../core/zones";
@@ -463,8 +463,7 @@ Page({
       }
       this.serviceCode = service;
       this.render(order, funding, fulfillment, extensions, fees, catalog);
-      this.setData({ sourceAvailable: currentSession()?.customer.customerType === "personal",
-        serviceName: session.services.find(row => row.code === service)?.name || service });
+      this.setData({ sourceAvailable: currentSession()?.customer.customerType === "personal", serviceName: currentService()?.name || service });
       void this.loadExchangeProgress();
     } catch (error) {
       if (token !== this.loadVersion || isApiError(error, "STALE_CONTEXT")) return;

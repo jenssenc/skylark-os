@@ -219,6 +219,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
   const totals = new Map<string, number>();
   const parsed = new Map(rows.map(row => [row.id, proof.safeParse(decodePossessionJson(row.metadata)).data]));
   const byReservation = new Map<string, { quantity: number; returned: number; start: number; reservedStart: number; exchange: boolean }>();
+  const reservationOrders = new Set<string>();
   const pickupOrders = new Set<string>();
   for (const row of rows) {
     const source = parsed.get(row.id)?.pickupReceipt.sourceAllocationId;
@@ -262,6 +263,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
         || !Number.isFinite(release) || release < from || release > history.asOf || row.cancelledAt && release > row.cancelledAt.getTime()) {
         history.gap("reservation_missing", row.reservedAt?.getTime(), row.endAt.getTime(), row.id);
       } else {
+        reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.id, row.locationId, row.quantity, earliest, row.endAt.getTime(),
           Math.max(from, row.reservedAt.getTime()), Math.min(release, row.expiresAt?.getTime() ?? Infinity), row.rule);
       }
@@ -284,6 +286,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       outbound(history, row, shipment, sites);
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
       if (serialized && from !== undefined && Number.isFinite(from)) {
+        reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.reservationId, row.locationId, row.quantity, earliest, row.endAt.getTime(),
           Math.max(from, row.reservedAt.getTime()),
           Math.min(row.expiresAt?.getTime() ?? history.end, row.cancelledAt?.getTime() ?? history.end), row.rule);
@@ -343,8 +346,11 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       const assigned = !meta.assignedAt || meta.assignedAt === pickup.recordedAt && orderHold !== undefined
         ? orderHold : Date.parse(meta.assignedAt);
       if (assigned === undefined || !Number.isFinite(assigned)) history.gap("reservation_missing", row.reservedAt.getTime(), start, row.id);
-      else readReservationTimeline(history, row.reservationId, row.locationId, 1, earliest, row.endAt.getTime(),
-        Math.max(row.reservedAt.getTime(), assigned), start, row.rule);
+      else {
+        reservationOrders.add(row.orderId);
+        readReservationTimeline(history, row.reservationId, row.locationId, 1, earliest, row.endAt.getTime(),
+          Math.max(row.reservedAt.getTime(), assigned), start, row.rule);
+      }
     }
     // 在观察时已知的后续领取可证明本窗中的预占，但不能把领取前的时间计为实际出租。
     if (start >= history.end) continue;
@@ -393,12 +399,13 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     }
     if (serialized) {
       sites.push({ sourceId: row.id, locationId: row.locationId, at: start });
-      if (row.receivedAt && row.arrival) sites.push({ sourceId: row.id, locationId: row.arrival, at: row.receivedAt.getTime() });
+      if (row.receivedAt && row.arrival) sites.push({ sourceId: row.id, fromLocationId: row.locationId,
+        locationId: row.arrival, at: row.receivedAt.getTime() });
     }
     if (serialized && row.dispositionId && row.receivedAt && row.bufferUntil && row.arrival) {
       history.add("buffer", row.dispositionId, row.arrival,
         row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
     }
   }
-  return { byReservation, pickupOrders };
+  return { byReservation, reservationOrders, pickupOrders };
 }

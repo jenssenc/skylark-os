@@ -45,6 +45,7 @@ export function AssetOperatingProfilePanel(context: RentalCatalogPageContext & {
     window.addEventListener("storage", listener); return () => window.removeEventListener("storage", listener); }, [recovery]);
   const operation = recovery.read(), blocked = Boolean(operation.pending || operation.blocked || operation.unavailable);
   const query = useQuery({ queryKey: ["rental-core", "asset-detail", scopeKey, assetId, "operating-profile"], enabled: canRead(), retry: false,
+    refetchInterval: false, gcTime: 0, refetchOnWindowFocus: !editor, refetchOnReconnect: !editor,
     queryFn: async ({ signal }) => { assertRead(); const value = await api.assetOperatingProfile(assetId, { signal }); assertRead();
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (value.assetId !== assetId || value.profile && value.profile.assetId !== assetId

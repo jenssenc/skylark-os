@@ -83,6 +83,11 @@ export interface WaitlistIntent {
 /** 原清单修订、通知履历和本人委托均按页读取，默认 20 条，上限 100 条。 */
 export interface WaitlistPaging { page?: number; pageSize?: number }
 export interface WaitlistDetail extends WaitlistIntent {
+  /** 已有可核实原单，关联仍待补齐。status/revision 只描述已落账的意向，不能重复下单。 */
+  associationPending?: true;
+  /** 仅本修订的最新正式报价或已转订单的原价单。无读权或缺证时省略，未消费不表示可以重提订单。 */
+  quoteStage?: "not_quoted" | "unconsumed" | "expired" | "consumed";
+  quoteExpiresAt?: string;
   page: number; pageSize: number; moreHistory: boolean; moreOpportunities: boolean;
   history: Array<{ revision: number; action: string; occurredAt: string; source: "personal" | "delegated" | "system" }>;
   opportunities: WaitlistOpportunity[];

@@ -9,7 +9,7 @@ import { confirmDialog, toast } from "./ui";
 const flow = createRentalMiniProgramServiceFlow({
   cart: { cartLineCount, cartLocked, clearCart, getCart },
   async switchServiceApi(code) {
-    const owner = currentSession(), principal = principalVersion(), revision = getCart()?.revision;
+    const owner = currentSession(), principal = principalVersion(), cart = getCart();
     if (!owner || cartLocked()) throw new Error("请先核对本人和原租赁清单");
     const response = await switchServiceApi(code);
     const next = currentSession();
@@ -17,15 +17,15 @@ const flow = createRentalMiniProgramServiceFlow({
     if (principalVersion() !== principal || next?.tenantCode !== owner.tenantCode || next.customer.customerId !== owner.customer.customerId
       || next.customer.customerType !== owner.customer.customerType || next.serviceCode !== code
       || (response.workspace ? response.workspace.workspaceCode !== code : !response.workspaces.some(row => row.workspaceCode === code))
-      || cartLocked() || getCart()?.revision !== revision) throw new Error("本人、服务或清单已变化，请重新核对");
+      || cartLocked() || getCart() !== cart) throw new Error("本人、服务或清单已变化，请重新核对");
     return response;
   },
   bumpContext, currentServiceCode, isSignedIn, lastServiceCode,
   lastServiceStorageKey: STORAGE_KEYS.lastService,
   writeStorage, toast,
   async confirmDialog(options) {
-    const context = contextVersion(), revision = getCart()?.revision;
-    return await confirmDialog(options) && context === contextVersion() && revision === getCart()?.revision && !cartLocked();
+    const context = contextVersion(), cart = getCart();
+    return await confirmDialog(options) && context === contextVersion() && getCart() === cart && !cartLocked();
   },
 });
 

@@ -22,7 +22,8 @@ type Props = {
   booking?: { demand: WaitlistDemand; dismiss(): void };
 };
 type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register">; original: WaitlistDetail };
-const active = (row: WaitlistDetail) => row.status === "active" || row.status === "paused";
+// 订单可能先于候补转单修订落账，旧的等待状态不能继续用于代办。
+const active = (row: WaitlistDetail) => !row.orderId && !row.associationPending && (row.status === "active" || row.status === "paused");
 function singleLocation(row: WaitlistDetail) {
   const demand = row.fields.demand, id = demand.fulfillmentLocationId;
   return [demand, ...demand.alternativeLocations ?? []].every(place => place.fulfillmentLocationId === id && (!place.returnLocationId || place.returnLocationId === id))

@@ -15,6 +15,7 @@ export function SerializedAcquisitionCostPanel({ api, scopeKey, assetId, registr
 }) {
   const { t, locale } = useLocale();
   const query = useQuery({ queryKey: ["rental-core","asset-detail",scopeKey,assetId,"acquisition-cost",registrationId], retry:false,
+    refetchInterval: false, gcTime: 0,
     staleTime:0, refetchOnMount:"always", queryFn: async ({signal}) => {
       assertCurrent(); const value = await api.serializedAcquisitionCost(assetId, {signal}); assertCurrent();
       if (signal.aborted || value.assetId !== assetId) throw new DOMException("Aborted","AbortError");

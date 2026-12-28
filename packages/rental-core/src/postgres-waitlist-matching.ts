@@ -28,24 +28,35 @@ async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "$queryRaw"
   // 同批核实客户签收、交寄和仓库验收的先后关系。只投影凭据是否存在，不读取运单号和附件内容。
   type Event = { orderId: string; type: RentalCarrierShipmentEventType; occurredAt: Date; actualRentalStartAt: Date | null;
     hasEvidence: boolean };
-  const rows = await tx.$queryRaw<Event[]>(sql`
-    SELECT e."orderId",e.type,e."occurredAt",o."actualRentalStartAt",
-      (jsonb_typeof(e."evidenceFileAssetIds")='array' AND jsonb_typeof(e."evidenceFileAssetIds"->0)='string'
-        AND btrim(e."evidenceFileAssetIds"->>0)<>'') AS "hasEvidence"
-    FROM rental_carrier_shipment_events e JOIN rental_orders o ON o.id=e."orderId"
+  type WithoutEvent = { orderId: string; type: null; actualRentalStartAt: Date | null };
+  const rows = await tx.$queryRaw<Array<Event | WithoutEvent>>(sql`
+    SELECT o.id AS "orderId",e.type,e."occurredAt",o."actualRentalStartAt",
+      EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e."evidenceFileAssetIds")='array'
+        THEN e."evidenceFileAssetIds" END) AS proof(value)
+        WHERE jsonb_typeof(proof.value)='string' AND proof.value #>> '{}' ~ '[^[:space:]]') AS "hasEvidence"
+    FROM rental_orders o LEFT JOIN rental_carrier_shipment_events e ON o.id=e."orderId"
       AND o."tenantId"=e."tenantId" AND o."workspaceId"=e."workspaceId"
-    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e."orderId" IN (${join(orders)})
       AND e.type IN (${join([...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES])})
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id IN (${join(orders)})
+      AND o."fulfillmentMode"='carrier_shipping'
     LIMIT ${orders.length * RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.length + 1}`);
-  const byOrder = new Map<string, typeof rows>();
+  const byOrder = new Map<string, Event[]>();
   for (const row of rows) {
+    // 未发出的预约可以没有里程碑。原单已起租却缺整条交接链时，不能据此放回可交付池。
+    if (row.type === null) {
+      if (row.actualRentalStartAt) throw new ServiceUnavailableException("承运实际起租缺少原签收依据");
+      byOrder.set(row.orderId, []);
+      continue;
+    }
     const events = byOrder.get(row.orderId) ?? [];
     if (!row.hasEvidence || row.occurredAt > now) throw new ServiceUnavailableException("承运交接时间或凭据无法核对");
     if (events.some(event => event.type === row.type)) throw new ServiceUnavailableException("承运出入库依据重复");
     events.push(row);
     byOrder.set(row.orderId, events);
   }
+  if (byOrder.size !== orders.length) throw new ServiceUnavailableException("承运原单与库存范围不一致");
   for (const [id, events] of byOrder) {
+    if (!events.length) continue;
     const sent = events.find(event => event.type === "outbound_dispatched");
     const signed = events.find(event => event.type === "customer_signed")?.occurredAt;
     const handoff = events.find(event => event.type === "customer_handoff")?.occurredAt;
