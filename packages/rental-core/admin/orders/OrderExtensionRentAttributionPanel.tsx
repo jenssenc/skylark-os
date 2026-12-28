@@ -104,7 +104,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
     if (fresh?.id === order.id && fresh.updatedAt === order.updatedAt) {
       const results = await Promise.allSettled([sources.refetch({ throwOnError: true }), records.refetch({ throwOnError: true }),
         chosen ? preview.refetch({ throwOnError: true }) : Promise.resolve(),
-        client.invalidateQueries({ queryKey: ["rental-core", "order", order.id, "rent-cash", scopeKey] })]);
+        client.invalidateQueries({ queryKey: ["rental-core", "order", order.id, "funding", "confirmed-rent-cash", scopeKey] })]);
       const failed = results.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
     }

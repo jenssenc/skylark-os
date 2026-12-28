@@ -1,6 +1,7 @@
 /** Rental 订单及直接配货、资金、检查和单据请求复用宿主唯一 HTTP，业务裁定与原键沿服务端契约。 */
 import type {
   AdjustRentalInspectionExceptionRequest,
+  AssetAccounting,
   BookingMemberOption,
   CustomerMembershipBookingOption,
   CustomerProfileAddress,
@@ -131,6 +132,8 @@ orderPage: (params: RentalOrderListQuery = {}, options?: ReadOptions) => request
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/extension-attributions/${encodeURIComponent(extensionId)}/preview`, readOptions(options)),
     confirmedOriginalRentCash: (id: string, options?: ReadOptions) => request<ConfirmedRentCash>(
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/cash`, readOptions(options)),
+    orderAssetAccounting: (id: string, options?: ReadOptions) => request<AssetAccounting>(
+      `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/accounting`, readOptions(options)),
     carrierShipmentEvents: (id: string, options?: ReadOptions) => request<RentalCarrierShipmentEvent[]>(`/rental/v1/orders/${id}/carrier-shipment/events`, readOptions(options)),
     createCarrierShipmentEvent: (id: string, data: CreateRentalCarrierShipmentEventRequest, idempotencyKey: string) => request<RentalCarrierShipmentEvent>(
     `/rental/v1/orders/${id}/carrier-shipment/events`, { method: "post", data, headers: { "Idempotency-Key": idempotencyKey } }

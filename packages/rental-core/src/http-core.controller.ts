@@ -1432,6 +1432,10 @@ export class RentalCoreController {
   @Get("orders/:id/original-rent-attribution/extension-attributions/operations/:operationId")
   extensionRentAttributionReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string) {
     return new RentalExtensionRentAttributionApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, id, operationId);
+  @Get("orders/:id/original-rent-attribution/accounting")
+  orderAssetAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
+    return this.service.orderAssetAccounting(req.user.tenantId, id);
+  }
   }
   @Get("orders/:id/original-rent-attribution/exchange-adjustments")
   originalExchangeRentAdjustments(@Req() req: AuthenticatedRequest, @Param("id") id: string) {

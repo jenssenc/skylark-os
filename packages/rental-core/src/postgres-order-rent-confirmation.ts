@@ -12,6 +12,7 @@ import { orderRentScope, readOriginalOrderRentBasis } from "./postgres-order-ren
 import { confirmedRentSchema, RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput } from "./order-rent-confirmation";
 import { confirmedRentCash, RENT_CASH_FINANCE_READ, type OrderFundingCashSource } from "./confirmed-rent-cash";
 import { readRentCashBases } from "./postgres-rent-cash-basis";
+import { projectOrderAccounting } from "./asset-accounting-projection";
 import { reflectCorporateCashReversals } from "./rent-cash-corporate-reversals";
 import type { CorporateRentCash } from "./confirmed-rent-cash";
 export type ReadCorporateRentCash<Tx> = (tenantId: string, workspaceId: string, orderId: string, tx: Tx, order: RentalOrder) => Promise<CorporateRentCash | undefined>;
@@ -113,6 +114,40 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     }, { isolationLevel: "RepeatableRead" });
   }
 
+
+  async accounting(tenantId: string, orderId: string, timeZone: string, readFunding: ReadOrderFunding<Tx>, readOrder: ReadOrder<Tx>, existingTx?: Tx) {
+    const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
+    if (!RENT_CASH_FINANCE_READ.some(scope.has) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
+      throw scope.forbidden();
+    const read = async (tx: Tx) => {
+      // 费用、资产和企业核销必须来自同一一致性视图。不能用部分可见行反算其他地点的金额。
+      if (!existingTx) await this.lockOrder(tenantId, orderId, tx);
+      const quote = await readOriginalOrderRentBasis(this.store, this.contacts, tenantId, orderId, this.orderWhere, this.assetWhere, tx);
+      const { originals, bases, complete } = await this.cashBases(tx, tenantId, workspaceId, orderId);
+      if (!complete || quote.assetAttributions.some(row => row.status === "pending" && row.reason === "asset_scope_unavailable"))
+        throw scope.forbidden();
+      const order = await readOrder(tenantId, orderId, tx);
+      if (!order || order.tenantId !== tenantId || order.id !== orderId || order.updatedAt !== quote.orderUpdatedAt
+        || order.quoteId !== quote.quoteId || !hasOriginalRentalCurrency(order.currency, quote.currency))
+        throw new ConflictException("订单与原始费用版本不一致，无法汇总");
+      const cash = await this.cashSnapshot(tx, tenantId, workspaceId, orderId, originals, bases, readFunding, async () => order);
+      const duration = await tx.$queryRaw<{ line: number }[]>(sql`
+        SELECT l.n::int AS line FROM rental_quotes q
+        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(q.request->'lines')='array'
+          THEN q.request->'lines' ELSE '[]'::jsonb END) WITH ORDINALITY l(body,n)
+        CROSS JOIN LATERAL (SELECT count(*) AS matches, min(r.body->>'unit') AS unit
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(q."rateSnapshot")='array'
+            THEN q."rateSnapshot" ELSE '[]'::jsonb END) r(body)
+          WHERE coalesce(r.body->>'pricingGroupId',r.body->>'itemGroupId') = coalesce(l.body->>'pricingGroupId',l.body->>'itemGroupId')
+            AND (l.body->>'pricingUnit' IS NULL OR r.body->>'unit' = l.body->>'pricingUnit')) rate
+        WHERE q.id=${quote.quoteId} AND q."tenantId"=${tenantId} AND q."workspaceId"=${workspaceId}
+          AND q."pricingContext"->>'timeZone'=${timeZone} AND rate.matches=1 AND l.n<=200
+          AND rate.unit IN ('hour','day_24h','calendar_day','week','month','night','shift')`);
+      scope.assertCurrent();
+      return projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)));
+    };
+    return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });
+  }
 
   async exchangeAdjustments(tenantId: string, orderId: string, readOrder: ReadOrder<Tx>): Promise<OrderExchangeRentAdjustments> {
     const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;

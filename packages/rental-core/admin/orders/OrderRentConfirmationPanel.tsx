@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RENTAL_REVENUE_CONFIRM, RENTAL_REVENUE_VIEW, type ConfirmedRent, type OrderRentBasis,
   type RentConfirmationReceipt } from "@rental-os/rental-core";
@@ -7,6 +7,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, Input, ListSection, Modal, Select, Table } from "@rental-os/platform-admin/ui";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
+import { RentAssetShares } from "./RentAssetShares";
 
 type Reference = { orderId: string; quoteLine: number; operationId: string; previewToken: string };
 
@@ -50,11 +51,15 @@ export function OrderRentConfirmationPanel({ orderId, scopeKey, basis, refreshBa
   };
   const available = Boolean(journalKey && storage && globalThis.navigator?.locks);
   const pending = canRead && available ? read() : undefined;
-  const rows = canRead && !query.isFetching && !query.isError ? query.data : undefined;
+  const rows = canRead && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const completed = new Set(rows?.map(row => row.quoteLine) ?? []);
   const options = Object.entries(basis?.previewTokens ?? {}).filter(([line]) => !completed.has(Number(line)));
   const selectedToken = options.find(([line]) => Number(line) === chosenLine)?.[1];
   const preview = basis?.assetAttributions.find(row => row.quoteLine === target?.line);
+  const validPreview = !!target && preview?.status === "preview" && basis?.previewTokens[target.line] === target.token
+    && !!rows && !completed.has(target.line);
+  const liveTarget = useRef(target);
+  liveTarget.current = validPreview && canConfirm ? target : undefined;
   const complete = (reference: Reference, result: RentConfirmationReceipt) => {
     assertCurrent();
     if (result.status === "unknown" || result.orderId !== reference.orderId || result.operationId !== reference.operationId
@@ -79,8 +84,8 @@ export function OrderRentConfirmationPanel({ orderId, scopeKey, basis, refreshBa
             `${originalPath}/operations/${encodeURIComponent(state.pending.operationId)}`));
           return;
         }
-        if (!canConfirm || state.pending || !target || !reason.trim() || !rows
-          || basis?.previewTokens[target.line] !== target.token || completed.has(target.line)) return;
+        if (!canConfirm || state.pending || !target || !reason.trim() || liveTarget.current !== target)
+          throw new Error(t("原分摊依据已变化，请重新选择报价行"));
         const ref = { orderId, quoteLine: target.line, previewToken: target.token, operationId: crypto.randomUUID() };
         references.retain(storage, journalKey, ref);
         changed(value => value + 1);
@@ -106,11 +111,10 @@ export function OrderRentConfirmationPanel({ orderId, scopeKey, basis, refreshBa
       {rows && <Table<ConfirmedRent> rowKey="quoteLine" dataSource={rows} pagination={false} scroll={{ x: 520 }} columns={[
         { title: t("报价行"), dataIndex: "quoteLine" },
         { title: t("原始净租金"), render: (_, row) => <OrderMoney value={row.amount} currency={row.currency} /> },
+        { title: t("原关联订单行"), dataIndex: "orderLineId" },
+        { title: t("登记时间"), dataIndex: "recordedAt" },
         { title: t("确认原因"), dataIndex: "reason" }
-      ]} expandable={{ expandedRowRender: row => <Table rowKey="assetId" dataSource={row.assets} pagination={false} columns={[
-        { title: t("资产编号"), render: (_, asset) => asset.assetNo ?? asset.assetId },
-        { title: t("已确认归属"), render: (_, asset) => <OrderMoney value={asset.amount} currency={row.currency} /> }
-      ]} /> }} />}
+      ]} expandable={{ expandedRowRender: row => <RentAssetShares record={row} currency={row.currency} /> }} />}
     </QueryState>
     {canConfirm && rows && options.length > 0 && <>
       <Select aria-label={t("选择报价行")} placeholder={t("选择报价行")} value={chosenLine} onChange={setChosenLine}
@@ -121,10 +125,14 @@ export function OrderRentConfirmationPanel({ orderId, scopeKey, basis, refreshBa
       </Button>
     </>}
     <Modal open={Boolean(target)} title={t("确认原租金逐件分摊")} onCancel={() => { if (!busy) setTarget(undefined); }}
-      onConfirm={() => run(false)} confirmLoading={busy} okButtonProps={{ disabled: !reason.trim() || Boolean(pending?.pending) }}
+      onConfirm={() => run(false)} confirmLoading={busy} okButtonProps={{ disabled: !validPreview || !canConfirm || !reason.trim() || Boolean(pending?.pending || pending?.blocked) }}
       cancelButtonProps={{ disabled: busy }} closable={!busy}>
       <p>{t("确认后保存该报价行的资产区间、金额和尾差。")}</p>
-      {preview?.status === "preview" && <p>{t("报价行")} {preview.quoteLine} · <OrderMoney value={preview.amount} currency={basis?.currency} /></p>}
+      {validPreview && preview?.status === "preview" && basis ? <>
+        <p>{t("报价行")} {preview.quoteLine} · <OrderMoney value={preview.amount} currency={basis.currency} /></p>
+        <RentAssetShares record={preview} currency={basis.currency} preview />
+      </> : <Alert type="warning" title={t("原分摊依据已变化，请重新选择报价行")} />}
+      {notice && <p role="status">{notice}</p>}
       <label>{t("确认原因")}<Input.TextArea value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={busy} /></label>
     </Modal>
   </ListSection>;

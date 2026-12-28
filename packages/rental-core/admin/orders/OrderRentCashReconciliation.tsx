@@ -2,7 +2,8 @@
 import { useRef, useState } from "react";
 import { RENT_CASH_RECONCILE, rentCashTargetKey, type RentCashTarget, type ConfirmedRentCash, type RentCashCommand, type RentCashReceipt } from "@rental-os/rental-core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, Button, Input, Modal, Select, Table } from "@rental-os/platform-admin/ui";
+import { Alert, Button, Input, Modal, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
+import { RentAssetLink } from "./RentAssetShares";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 
@@ -34,14 +35,17 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
   });
   const pending = available ? read() : undefined;
   const sheet = cash?.reconciliation;
-  const options = sheet?.events.filter(row => row.remaining > 0) ?? [];
+  const options = sheet?.events.filter(row => !row.reversal && row.remaining > 0) ?? [];
   const reversed = new Set(sheet?.entries.flatMap(row => row.kind === "reverse" ? [row.allocationId] : []));
   const source = options.find(row => row.id === eventId);
   const line = sheet?.lines.find(row => rentCashTargetKey(row) === targetKey);
   const value = /^\d{1,10}(?:\.\d{1,2})?$/u.test(amount.trim()) ? Number(amount) : 0;
   const limit = source && line ? Math.min(source.remaining, source.action === "refund" ? line.refundable : line.collectable) : 0;
-  const valid = Boolean(dialog && dialog.basis === cash && reason.trim() && (dialog.target.kind === "reverse"
-    || (eventId && line && value > 0 && value <= limit && evidence.trim())));
+  const reverseId = dialog?.target.kind === "reverse" ? dialog.target.allocationId : undefined;
+  const original = sheet?.entries.find(entry => entry.kind === "allocate" && entry.id === reverseId);
+  const valid = Boolean(dialog && dialog.basis === cash && canWrite && reason.trim() && (dialog.target.kind === "reverse"
+    ? sheet?.canReverse && original && !reversed.has(original.id)
+    : sheet?.canAllocate && source && line && value > 0 && value <= limit && evidence.trim()));
   const targetLabel = (row: { quoteLine: number; target?: RentCashTarget }) =>
     `${t(row.target?.kind === "exchange" ? "换货租金" : row.target?.kind === "extension" ? "续租租金" : "原报价租金")}${row.target ? ` ${row.target.id}` : ""} · ${t("报价行")} ${row.quoteLine}`;
 
@@ -87,7 +91,8 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
         complete(ref, await context.requestOriginal<RentCashReceipt>(`${path}/commands`, { method: "post", data }));
       });
       setDialog(undefined);
-      await refresh();
+      try { await refresh(); }
+      catch { setNotice(previous => previous + " · " + t("最新明细读取失败，请刷新记录")); }
     } catch (error) { setNotice(error instanceof Error ? error.message : t("原资金归属结果待核，请查询原操作")); }
     finally { setBusy(false); rerender(v => v + 1); }
   };
@@ -96,7 +101,7 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
     setEventId(undefined); setTargetKey(undefined); setAmount(""); setEvidence(""); setReason("");
     setDialog({ target, basis: cash });
   };
-  const money = (value: number) => <OrderMoney value={value} currency={cash?.currency} />;
+  const money = (value?: number) => <OrderMoney value={value} currency={cash?.currency} />;
   return <>
     {notice && <p role="status">{notice}</p>}
     {pending?.pending && <Button loading={busy} onClick={() => void run(true)}>{t("核对原资金归属操作")}</Button>}
@@ -113,13 +118,13 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
         { title: t("确认租金金额"), render: (_, row) => money(row.amount) },
         { title: t("实收归属"), render: (_, row) => money(row.collected) },
         { title: t("实退归属"), render: (_, row) => money(row.refunded) },
-        { title: t("核销冲销归属"), render: (_, row) => money(row.voided ?? 0) }
+        { title: t("核销冲销归属"), render: (_, row) => money(row.voided) }
       ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: row =>
         <Table rowKey="assetId" dataSource={row.assets} pagination={false} scroll={{ x: 440 }} columns={[
-          { title: t("资产编号"), render: (_, asset) => asset.assetNo ?? asset.assetId },
+          { title: t("资产编号"), render: (_, asset) => <RentAssetLink asset={asset} /> },
           { title: t("实收归属"), render: (_, asset) => money(asset.collected) },
           { title: t("实退归属"), render: (_, asset) => money(asset.refunded) },
-          { title: t("核销冲销归属"), render: (_, asset) => money(asset.voided ?? 0) },
+          { title: t("核销冲销归属"), render: (_, asset) => money(asset.voided) },
           { title: t("净实收归属"), render: (_, asset) => money(asset.net) }
         ]} /> }} />
       {sheet.entries.length > 0 && <details><summary>{t("现金归属履历")}</summary>
@@ -143,8 +148,9 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
       closable={!busy} onCancel={() => { if (!busy) setDialog(undefined); }} onConfirm={() => run(false)}
       confirmLoading={busy} okButtonProps={{ disabled: !valid || Boolean(pending?.pending || pending?.blocked) }}
       cancelButtonProps={{ disabled: busy }}>
-      {dialog.basis !== cash && <Alert type="warning" title={t("资金归属依据已变化，请刷新原订单")} />}
-      {dialog.target.kind === "allocate" ? <>
+      {notice && <p role="status">{notice}</p>}
+      {dialog.basis !== cash ? <Alert type="warning" title={t("资金归属依据已变化，请刷新原订单")} />
+        : dialog.target.kind === "allocate" ? <>
         <p><Select aria-label={t("原资金流水号")} placeholder={t("原资金流水号")} value={eventId} onChange={setEventId}
           disabled={busy} options={options.map(row => ({ value: row.id,
             label: `${row.origin ? `${t("企业本单核销")} ${row.origin.allocationId}` : row.id} · ${t(row.action === "refund" ? "实退" : "实收")} · ${row.remaining.toFixed(2)} ${cash?.currency}` }))} /></p>
@@ -155,7 +161,15 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
         {source && line && <p>{t("本次可归属金额")} {money(limit)}</p>}
         <label>{t("金额")}<Input inputMode="decimal" value={amount} onChange={event => setAmount(event.target.value)} maxLength={13} disabled={busy} /></label>
         <label>{t("凭证依据")}<Input value={evidence} onChange={event => setEvidence(event.target.value)} maxLength={191} disabled={busy} /></label>
-      </> : <p>{t("本次只撤销现金归属，保留原流水和办理记录。")}</p>}
+      </> : original && <>
+        <RecordFacts items={[
+          { key: "original", label: t("归属记录号"), value: original.id },
+          { key: "event", label: t("原资金流水号"), value: original.origin?.allocationId ?? original.eventId },
+          { key: "line", label: t("租金来源"), value: targetLabel(original) },
+          { key: "amount", label: t("本次撤销金额"), value: money(original.amount) }
+        ]} />
+        <p>{t("本次只撤销现金归属，保留原流水和办理记录。")}</p>
+      </>}
       <label>{t("确认原因")}<Input.TextArea value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={busy} /></label>
     </Modal>}
   </>;

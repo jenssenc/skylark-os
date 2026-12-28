@@ -412,7 +412,7 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "只读原费用或确认事实，核当前订单及全部资产范围；本人收据恢复不扩大 Core 停用范围"),
   ...reviewed(RentalCoreController, [core.confirmOriginalRent, core.confirmExchangeRentAttribution, core.confirmExtensionRentAttribution], "transactional-write",
     "原订单锁内复核全部资产和预览版本，同一事务保存权重、尾差与本人原键"),
-  ...reviewed(RentalCoreController, [core.confirmedOriginalRentCash, core.rentCashReconciliationReceipt], "buffered-read",
+  ...reviewed(RentalCoreController, [core.confirmedOriginalRentCash, core.orderAssetAccounting, core.rentCashReconciliationReceipt], "buffered-read",
     "复用同一快照的原财务、订单、资产授权和已确认权重；只读可核的实收、实退"),
   ...reviewed(RentalCoreController, [core.reconcileOriginalRentCash], "transactional-write",
     "原财务和已确认报价行在订单锁内核证据、余额与追加撤销；归属和原收据同事务"),

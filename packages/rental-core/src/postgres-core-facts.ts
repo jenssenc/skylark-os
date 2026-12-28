@@ -367,6 +367,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   previewExchangeRentAttribution?: RentalCoreFactRepository<TTransaction>["previewExchangeRentAttribution"];
   confirmExchangeRentAttribution?: RentalCoreFactRepository<TTransaction>["confirmExchangeRentAttribution"];
   verifyExchangeRentReceipt?: RentalCoreFactRepository<TTransaction>["verifyExchangeRentReceipt"];
+  orderAssetAccounting?: RentalCoreFactRepository<TTransaction>["orderAssetAccounting"];
   originalExtensionRentSources?: RentalCoreFactRepository<TTransaction>["originalExtensionRentSources"];
   confirmedExtensionRentAttributions?: RentalCoreFactRepository<TTransaction>["confirmedExtensionRentAttributions"];
   previewExtensionRentAttribution?: RentalCoreFactRepository<TTransaction>["previewExtensionRentAttribution"];
@@ -742,6 +743,9 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   workOrderCostRevision(tenantId: string, id: string, original: boolean, receiptRevision?: number) { return this.workOrderCosts().revision(tenantId, id, original, receiptRevision); }
   commandWorkOrderCost(tenantId: string, id: string, action: ReceiptCostAction, input: unknown, tx: TTransaction) {
     return this.workOrderCosts().command(tenantId, id, action, input, tx);
+  orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>) {
+    return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding, (tenant, order, tx) => this.findOrder(tenant, order, tx));
+  }
   }
   acquisitionCostBasis(tenantId: string, id: string, revision: number) {
     return this.acquisitionRepository().costBasis(tenantId, id, revision);

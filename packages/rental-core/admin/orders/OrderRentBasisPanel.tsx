@@ -8,25 +8,16 @@ import { useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import styles from "./OrderDetail.module.css";
 import { OrderRentConfirmationPanel } from "./OrderRentConfirmationPanel";
+import { pendingAttribution, RentAssetShares } from "./RentAssetShares";
 import { OrderRentCashPanel } from "./OrderRentCashPanel";
 import { OrderExchangeRentAdjustmentsPanel } from "./OrderExchangeRentAdjustmentsPanel";
 import { OrderExtensionRentAttributionPanel } from "./OrderExtensionRentAttributionPanel";
-
-const pendingAttribution: Record<string, string> = {
-  line_unlinked: "原订单行关联待核",
-  net_unresolved: "原行净租金待核",
-  resource_unmapped: "原资源缺少可核对的单件归属",
-  fulfillment_pending: "实际履约区间尚未结束",
-  term_unverified: "原费用期间待核",
-  allocation_unverified: "原分配、换货或交接记录待核",
-  asset_scope_unavailable: "当前无法核齐参与资产的授权范围"
-};
 
 export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
   order: RentalOrder; scopeKey: string; refreshOrder(): Promise<RentalOrder | undefined>;
 }) {
   const { api, session } = useRentalOrderContext();
-  const { t, locale } = useLocale();
+  const { t } = useLocale();
   const allowed = session.hasPermission("rental-os:order:view") && session.hasPermission(RENTAL_REVENUE_VIEW);
   const query = useQuery({
     queryKey: ["rental-core", "order", order.id, "original-rent-basis", scopeKey, order.updatedAt],
@@ -41,7 +32,7 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
     }
   });
   if (!allowed) return null;
-  const basis = query.isFetching || query.isError ? undefined : query.data;
+  const basis = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const money = (amount: number | null) => amount === null
     ? t("待归集") : <OrderMoney value={amount} currency={basis?.currency} />;
 
@@ -67,13 +58,7 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
                 const attribution = basis.assetAttributions?.find(item => item.quoteLine === line.quoteLine);
                 if (!attribution) return null;
                 if (attribution.status === "pending") return <p role="status">{t(pendingAttribution[attribution.reason] ?? "待归集")}</p>;
-                return <Table rowKey="assetId" dataSource={attribution.assets} pagination={false} scroll={{ x: 450 }} columns={[
-                  { title: t("资产编号"), render: (_, share) => share.assetNo ?? share.assetId },
-                  { title: t("计租内实际持有小时"), render: (_, share) =>
-                    new Intl.NumberFormat(locale, { maximumFractionDigits: 6 }).format(share.weightMillis / 3_600_000) },
-                  { title: t("净租金试算"), render: (_, share) => money(share.amount) },
-                  { title: t("舍入尾差"), render: (_, share) => share.roundingCent ? money(0.01) : "—" }
-                ]} />;
+                return <RentAssetShares record={attribution} currency={basis.currency} preview />;
               }
             }} columns={[
               { title: t("报价行"), dataIndex: "quoteLine" },
