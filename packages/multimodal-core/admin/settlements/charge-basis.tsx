@@ -9,7 +9,7 @@ export function claimInvoiceLabel(review?: { applicability: "required" | "not_ap
   return !review ? "适用性待核" : review.applicability === "required" ? "须另核理赔票据" : "已核不适用";
 }
 
-export function SettlementChargeBasis({ charge }: { charge: Charge }) {
+export function SettlementChargeBasis({ charge, invoiceReadable }: { charge: Charge; invoiceReadable: boolean }) {
   const line = charge.billing, snapshot = line.snapshot, input = line.measurements, pricing = charge.contractPricing;
   const revised = pricing?.kind === "fixed_total" ? pricing.revisedTotal : undefined;
   const measurements = [
@@ -22,7 +22,7 @@ export function SettlementChargeBasis({ charge }: { charge: Charge }) {
     { key: "end", label: "原仓储截止", value: input.storageEnd ? at(input.storageEnd) : null }
   ].filter(item => item.value !== null);
   const money = (value: string) => <DataTableMoney formatted={`CNY ${value}`} />;
-  const latest = charge.claimInvoiceReviews?.at(-1);
+  const reviews = invoiceReadable ? charge.claimInvoiceReviews : undefined, latest = reviews?.at(-1);
   return <>
     <RecordFacts items={[
       { key: "charge", label: "原收费项／科目", value: `${charge.chargeName} · ${charge.accountCode}` },
@@ -37,7 +37,7 @@ export function SettlementChargeBasis({ charge }: { charge: Charge }) {
       ...(charge.claim ? [
         { key: "claim", label: charge.claim.direction === "customer_compensation" ? "客户赔付" : "供应商追偿",
           value: `${charge.claim.claimId} · 修订 ${charge.claim.claimRevision}` },
-        { key: "claim-invoice", label: "理赔票据", value: charge.state === "confirmed"
+        { key: "claim-invoice", label: "理赔票据", value: !invoiceReadable ? "当前无票据读取权限" : charge.state === "confirmed"
           ? claimInvoiceLabel(latest?.chargeRevision === charge.revision ? latest : null) : "费用确认后另核" }
       ] : []),
       ...(pricing ? [
@@ -82,8 +82,8 @@ export function SettlementChargeBasis({ charge }: { charge: Charge }) {
     ]} />
     {!measurements.length && <Alert type="info" title="原费用没有数量或期间输入" description="固定金额与核准外部金额沿各自原依据，不将缺少计量解释为零。" />}
     {charge.amountAuthority === "verified_external" && <Alert type="info" title="本费用以原核准价税为准" description="收费和税务配置只说明本企业映射口径；不按当前规则重新计算已核准金额。" />}
-    {charge.claimInvoiceReviews?.length ? <Table rowKey="operationId" pagination={charge.claimInvoiceReviews.length > 10 ? { pageSize: 10 } : false}
-      dataSource={[...charge.claimInvoiceReviews].reverse()} columns={[
+    {reviews?.length ? <Table rowKey="operationId" pagination={reviews.length > 10 ? { pageSize: 10 } : false}
+      dataSource={[...reviews].reverse()} columns={[
         { title: "核定时间", dataIndex: "recordedAt", render: at }, { title: "费用修订", dataIndex: "chargeRevision" },
         { title: "当次结论", key: "applicability", render: (_, row) => claimInvoiceLabel(row) },
         { title: "未税额", dataIndex: ["amounts", "net"], render: money }, { title: "税额", dataIndex: ["amounts", "tax"], render: money },

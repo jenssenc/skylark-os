@@ -4,10 +4,21 @@ import { MultimodalError } from "../../contracts";
 import { ClaimFeeBasisSchema, type ClaimFeeBasis } from "../../exceptions/claim-contracts";
 import { LegalPartySnapshot, type Charge, type MoneyMovement } from "../contracts";
 import type { SettlementContext } from "../context";
-import type { SettlementFeeFact, SettlementSources, SettlementStore } from "../ports";
+import type { SettlementAccess, SettlementFeeFact, SettlementSources, SettlementStore } from "../ports";
 import { requireBalancedAmounts, settlementConflict } from "../ledger";
 
 export const CLAIM_FEE_LINE = "claim";
+
+/** 已经核过企业、原理赔和账务读权。原票据明细还须票据读权，独立运营沿原企业范围只读。 */
+export function canReadClaimInvoiceReviews(access: SettlementAccess) {
+  return access.operationsRead || access.invoicePermissions?.includes("invoices:read");
+}
+
+export function withoutClaimInvoiceReviews(charge: Charge): Charge {
+  const { claimInvoiceReviews: _reviews, ...financial } = charge;
+  return financial;
+}
+
 export function claimParties(basis: ClaimFeeBasis) {
   const compensation = basis.direction === "customer_compensation";
   if (basis.settlementDirection !== (compensation ? "payable" : "receivable")) settlementConflict("理赔债务方向与原确认不一致");

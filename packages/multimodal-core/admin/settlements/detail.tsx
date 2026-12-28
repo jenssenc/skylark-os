@@ -52,7 +52,8 @@ function SettlementDetail() {
   const session = useCoreSession(), tenantId = session.data?.tenantId;
   const mayRead = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read");
   const readable = mayRead();
-  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId],
+  const invoiceReadable = can("invoices:read");
+  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId, invoiceReadable],
     enabled: readable, gcTime: 0, refetchOnMount: "always", retry: false, queryFn: async ({ signal }) => {
     if (!mayRead()) throw new Error("请先取得当前原账的读取权限");
     if (!["charges", "movements", "refunds", "statements", "reconciliations"].includes(kind)) throw new Error("账务详情类型无效");
@@ -124,7 +125,8 @@ function SettlementDetail() {
   if (value?.kind === "charges") {
     const additional = additionalChargeFromChargeAction(enterpriseId, value.data.charge);
     if (additional) actions.push({ ...additional, disabled: blocked, slot: "tools" });
-    if (value.data.charge.enterpriseId === enterpriseId && value.data.charge.id === recordId && value.data.charge.direction === "receivable") actions.push({
+    if (value.data.charge.enterpriseId === enterpriseId && value.data.charge.id === recordId && value.data.charge.direction === "receivable"
+      && value.data.charge.source.kind !== "claim") actions.push({
       ...prepaidCarryoverListAction(value.data.charge.enterpriseId, value.data.charge.counterpartyId, value.data.charge.business), disabled: blocked, slot: "tools" });
     if (value.data.charge.state === "draft") action("decide-charge");
     if (value.data.charge.state !== "confirmed") action("refresh-charge");
@@ -137,7 +139,7 @@ function SettlementDetail() {
         actions.push({ id: "movement-from-claim", kind: "navigate", label: value.data.charge.direction === "payable" ? "登记本笔客户赔付" : "登记本笔供应商追偿收款",
           permissions: permit("settlements:money"), disabled: blocked,
           to: settlementSourceDestination(enterpriseId, "movement-from-claim", value.data.charge.id) });
-        if (can("invoices:read") && can("invoices:review")) action("review-claim-invoice");
+        if (invoiceReadable && can("invoices:review")) action("review-claim-invoice");
       }
       if (value.data.charge.source.kind !== "claim" && !value.data.charge.claim && can("settlements:read")
         && session.isCurrent("multimodal") && value.data.charge.tenantId === session.data?.tenantId
@@ -168,7 +170,7 @@ function SettlementDetail() {
       if (incoming) actions.push({ ...incoming, disabled: blocked, slot: "tools" });
       const stageApproval = revenueStageApprovalAction(enterpriseId, value.data.charge);
       if (stageApproval) actions.push({ ...stageApproval, disabled: blocked, slot: "tools" });
-      if (value.data.charge.direction === "receivable") action("recognize-revenue"); else action("deductible-tax");
+      if (value.data.charge.source.kind !== "claim") action(value.data.charge.direction === "receivable" ? "recognize-revenue" : "deductible-tax");
     }
   } else if (value?.kind === "movements") {
     const original = value.data.movement;
@@ -259,7 +261,7 @@ function SettlementDetail() {
           { key: "cost-tax", label: "已核可抵扣税额", value: value.data.charge.deductibleTax === null ? "税务依据待齐" : money(value.data.charge.deductibleTax) },
           { key: "amount-source", label: "金额依据", value: value.data.charge.amountEvidence, wide: true }
         ]} /></ListSection>
-        <ListSection title="原计费与核准依据"><SettlementChargeBasis charge={value.data.charge} /></ListSection>
+        <ListSection title="原计费与核准依据"><SettlementChargeBasis charge={value.data.charge} invoiceReadable={invoiceReadable} /></ListSection>
         {value.data.charge.direction === "payable" && value.data.charge.state === "confirmed" && value.data.charge.enterpriseId === enterpriseId
           && value.data.charge.id === recordId && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle"
           && <PayableInvoiceTrace charge={value.data.charge} />}
@@ -519,6 +521,7 @@ function SettlementCloseout() {
   const mayRead = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read") && (!params.projectId || can("plans:read"));
   const readable = mayRead();
   const locator = BusinessReference.safeParse({ kind: params.projectId ? "transport" : params.businessKind, id: params.businessId });
+  const invoiceReadable = can("invoices:read");
   const initialBusiness = locator.success ? locator.data : undefined;
   const [scope, setScope] = useState<z.infer<typeof BusinessReference> | undefined>(initialBusiness);
   const [comparedId, setComparedId] = useState<string | null>();
@@ -526,11 +529,11 @@ function SettlementCloseout() {
   const selectionChanged = Boolean(scope && (selectedKind !== scope.kind || selectedId !== scope.id));
   const currentDownload = useRef<AbortController | null>(null), [downloadError, setDownloadError] = useState<unknown>(), [downloading, setDownloading] = useState(false);
   useEffect(() => {
-    if (!readable) { setDownloading(false); setDownloadError(undefined); }
+    setDownloading(false); setDownloadError(undefined);
     return () => { currentDownload.current?.abort(); currentDownload.current = null; };
-  }, [readable]);
+  }, [readable, invoiceReadable]);
   const query = useQuery({ retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
-    queryKey: [...queryKey, "settlement-closeout", enterpriseId, scope, params.projectId, params.businessId], enabled: readable && Boolean(scope), queryFn: async ({ signal }) => {
+    queryKey: [...queryKey, "settlement-closeout", enterpriseId, scope, params.projectId, params.businessId, invoiceReadable], enabled: readable && Boolean(scope), queryFn: async ({ signal }) => {
     if (!scope || !mayRead()) throw new Error("请先选定当前可读的结单业务");
     let orderRevision: number | undefined;
     if (params.projectId) {
