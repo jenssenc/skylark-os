@@ -3,7 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Form, QueryState, useCoreRequest, useCoreSession } from "@rental-os/platform-admin/core";
 import { RecordFacts } from "@rental-os/platform-admin/ui";
 import { BillingTotals } from "../../src/billing/contracts";
-import { InvoiceId, RedInvoiceQuotaSchema } from "../../src/invoices/contracts";
+import { compare, fromMoney } from "../../src/billing/decimal";
+import { InvoiceId, RedInvoiceQuotaSchema, type InvoiceRequest } from "../../src/invoices/contracts";
 import { InvoiceQuotaReadSchema } from "../../src/invoices/quota-read-contracts";
 import { invoicePath, useInvoiceNavigation } from "./shared";
 
@@ -17,14 +18,19 @@ export function invoiceRequestQuota(input: unknown, target: { kind: "blue" | "re
   if (value.allocationId !== target.id) throw new Error("红冲额度与原蓝票分配不一致");
   return { kind: "red" as const, value };
 }
-export function invoiceRequestFullBalance(quota: ReturnType<typeof invoiceRequestQuota>) {
+export function withinSplitApproval(approved: InvoiceRequest, chargeId: string, amounts: BillingTotals) {
+  const limit = approved.lines.find(line => line.chargeId === chargeId)?.amounts;
+  return limit && (["net", "tax", "gross"] as const).every(field => compare(fromMoney(amounts[field]), fromMoney(limit[field])) <= 0);
+}
+export function invoiceRequestFullBalance(quota: ReturnType<typeof invoiceRequestQuota>, splitApproval?: InvoiceRequest) {
   const available = BillingTotals.safeParse(quota.value.available);
   if (!available.success || available.data.gross === "0.00") return undefined;
   if (quota.kind === "blue" && (quota.value.frozen || !quota.value.dispute || quota.value.dispute.availableGross !== available.data.gross)) return undefined;
+  if (splitApproval && (quota.kind !== "blue" || !withinSplitApproval(splitApproval, quota.value.chargeId, available.data))) return undefined;
   return available.data;
 }
-export function InvoiceRequestLineQuota({ enterpriseId, line, disabled, onAmounts }: {
-  enterpriseId: string; line: number; disabled: boolean; onAmounts(value: BillingTotals): void;
+export function InvoiceRequestLineQuota({ enterpriseId, line, splitApproval, disabled, onAmounts }: {
+  enterpriseId: string; line: number; splitApproval?: InvoiceRequest; disabled: boolean; onAmounts(value: BillingTotals): void;
 }) {
   const form = Form.useFormInstance(), colour = Form.useWatch("colour", form), chargeId = Form.useWatch(["lines", line, "chargeId"], form),
     originalAllocationId = Form.useWatch(["lines", line, "originalAllocationId"], form);
@@ -41,9 +47,15 @@ export function InvoiceRequestLineQuota({ enterpriseId, line, disabled, onAmount
       return invoiceRequestQuota(raw, { kind, id });
     } });
   const ready = allowed && valid && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
-  const quota = ready ? query.data : undefined, full = quota ? invoiceRequestFullBalance(quota) : undefined;
+  const quota = ready ? query.data : undefined, full = quota ? invoiceRequestFullBalance(quota, splitApproval) : undefined;
+  const limit = splitApproval?.lines.find(item => item.chargeId === chargeId)?.amounts;
   if (!allowed || !valid) return null;
   return <>
+    {limit && <RecordFacts items={[
+      { key: "splitNet", label: "本行分票未税上限", value: `CNY ${limit.net}` },
+      { key: "splitTax", label: "本行分票税额上限", value: `CNY ${limit.tax}` },
+      { key: "splitGross", label: "本行分票含税上限", value: `CNY ${limit.gross}` }
+    ]} />}
     <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
       {quota && <RecordFacts items={[
         { key: "net", label: "原余额未税额", value: `CNY ${quota.value.available.net}` },

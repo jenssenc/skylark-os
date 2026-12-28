@@ -1,7 +1,10 @@
 /** 核不可变分票关系与原逐费用价税守恒；读取旧结果不按当前配置重新计税或重做审批。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { InvoiceRequest } from "../contracts";
-import { invoiceConflict, sameInvoiceAmounts, sumInvoiceAmounts } from "../ledger";
+import { invoiceConflict, sameInvoiceAmounts, sumInvoiceAmounts, withinInvoiceAmounts } from "../ledger";
+import { matchingHeader } from "../matching";
+import type { InvoiceContext } from "../context";
+import type { InvoiceRequestSplitRepository } from "./ports";
 import { StoredInvoiceRequestSplitReceipt, InvoiceRequestSplitReceipt, type StoredInvoiceRequestSplitReceipt as StoredReceipt } from "./contracts";
 
 const same = (left: unknown, right: unknown) => requestFingerprint(left) === requestFingerprint(right);
@@ -46,6 +49,46 @@ export function assertStoredInvoiceRequestSplit(input: unknown): StoredReceipt {
     invoiceConflict("分票收据、原审批、当前替代及办理人或企业范围不一致");
   return receipt;
 }
+export async function assertSplitLinks(repository: InvoiceRequestSplitRepository, receipt: StoredReceipt) {
+  const links = await repository.links(receipt.enterpriseId, receipt.operationId);
+  if (links.length !== receipt.children.length || links.some((link, index) => link.parentRequestId !== receipt.parentRequestId
+    || link.childRequestId !== receipt.children[index].id || link.ordinal !== index + 1)) invoiceConflict("分票原关联缺失或与不可变收据不一致");
+}
+
+/** 退回会释放占用，但子申请号仍属于拆分时的审批。只约束新办理，不阻断旧结果核实和撤回。 */
+export async function assertSplitChildScopeIn(context: InvoiceContext, value: InvoiceRequest) {
+  // 子申请在同一事务完成保存、提交、批准后才建立关联，首个持久版本为第 3 版。
+  if (value.revision < 3) return;
+  const repository = context.store.invoiceRequestSplits;
+  if (!repository || repository.tenantId !== context.access.tenantId || value.tenantId !== context.access.tenantId
+    || value.enterpriseId !== context.enterprise.id) return invoiceConflict("无法核对本企业原分票范围");
+  const operationId = await repository.childOperation(value.enterpriseId, value.id);
+  if (!operationId) return;
+  const original = await repository.operation(operationId);
+  if (original.status !== "recorded" || original.receipt.operationId !== operationId || original.receipt.tenantId !== value.tenantId
+    || original.receipt.enterpriseId !== value.enterpriseId) return invoiceConflict("子申请缺少原分票收据");
+  const receipt = assertStoredInvoiceRequestSplit(original.receipt);
+  await assertSplitLinks(repository, receipt);
+  const approved = receipt.children.find(child => child.id === value.id);
+  if (!approved || value.purpose !== "business" || value.colour !== "blue" || value.counterpartyId !== approved.counterpartyId
+    || !matchingHeader(value.header, approved.header) || value.header.seller.taxpayerIdentity !== approved.header.seller.taxpayerIdentity
+    || value.header.buyer.taxpayerIdentity !== approved.header.buyer.taxpayerIdentity || value.header.mergeBasis !== approved.header.mergeBasis
+    || value.header.agencyEvidence !== approved.header.agencyEvidence || !same(value.reissue ?? null, approved.reissue ?? null))
+    return invoiceConflict("分票子申请须保留原蓝票类型、销购双方、币种、渠道和重开来源，请核对原分票记录");
+  const limits = new Map(approved.lines.map(line => [line.chargeId, line]));
+  for (const line of value.lines) {
+    const limit = limits.get(line.chargeId);
+    if (!limit?.basis || !line.basis || line.rawOriginal || line.originalAllocationId || !withinInvoiceAmounts(line.amounts, limit.amounts))
+      return invoiceConflict("请按本张子申请原核准的费用及逐行未税额、税额和含税额上限重新准备，不能挪用其他分票额度");
+    // 允许用再次确认的可开额度重审，不允许借依据换版替换原服务或计税方式。
+    const basis = line.basis, prior = limit.basis;
+    if (basis.tradeId !== prior.tradeId || !same(basis.business, prior.business) || basis.serviceName !== prior.serviceName
+      || basis.unit !== prior.unit || basis.quantity !== prior.quantity || !same(basis.tax, prior.tax) || basis.priceBasis !== prior.priceBasis)
+      invoiceConflict("本张分票的原业务、服务、计量或计税依据已变化，请回原费用核实后另行申请");
+    limits.delete(line.chargeId);
+  }
+}
+
 export function publicInvoiceRequestSplit(input: StoredReceipt): InvoiceRequestSplitReceipt {
   const receipt = assertStoredInvoiceRequestSplit(input);
   return InvoiceRequestSplitReceipt.parse({ operationId: receipt.operationId, enterpriseId: receipt.enterpriseId,

@@ -1,5 +1,5 @@
 /** 薄分票控制器沿原主体、错误映射和no-store；金额、身份及原Native由原服务核实。 */
-import { Body, Controller, Get, Header, HttpCode, Inject, Param, Post } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Inject, Param, Post, Query } from "@nestjs/common";
 import { MULTIMODAL_HTTP_PRINCIPAL, invokeMultimodalHttp, type MultimodalHttpPrincipalSource } from "../../subdomains/http-runtime";
 import { INVOICE_REQUEST_SPLIT_HTTP as HTTP, createInvoiceRequestSplitHttpHandlers } from "./http";
 import type { InvoiceRequestSplitService } from "./service";
@@ -16,8 +16,8 @@ export class InvoiceRequestSplitController {
   split(@Param() params: unknown, @Body() body: unknown) { return invokeMultimodalHttp(this.principal,
     who => createInvoiceRequestSplitHttpHandlers(this.service).commitInvoiceRequestSplit(who, params, body)); }
   @Get(HTTP.invoiceRequestSplitFamily.path) @Header("Cache-Control", "no-store")
-  family(@Param() params: unknown) { return invokeMultimodalHttp(this.principal,
-    who => createInvoiceRequestSplitHttpHandlers(this.service).invoiceRequestSplitFamily(who, params)); }
+  family(@Param() params: unknown, @Query() query: unknown) { return invokeMultimodalHttp(this.principal,
+    who => createInvoiceRequestSplitHttpHandlers(this.service).invoiceRequestSplitFamily(who, params, query)); }
   @Get(HTTP.invoiceRequestSplitReceipt.path) @Header("Cache-Control", "no-store")
   receipt(@Param() params: unknown) { return invokeMultimodalHttp(this.principal,
     who => createInvoiceRequestSplitHttpHandlers(this.service).invoiceRequestSplitReceipt(who, params)); }

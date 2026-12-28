@@ -42,6 +42,7 @@ export const InvoiceRequestSplitFamilyLookup = z.discriminatedUnion("status", [
   z.object({ status: z.literal("recorded"), family: InvoiceRequestSplitFamily }).strict()
 ]);
 export type InvoiceRequestSplitFamilyLookup = z.infer<typeof InvoiceRequestSplitFamilyLookup>;
+export const InvoiceRequestSplitQuery = z.object({ relation: z.enum(["children", "origin"]).optional() }).strict();
 const CustomerRequest = z.object({ id: InvoiceId, revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER), state: InvoiceRequestSchema.shape.state,
   approvedAmounts: BillingTotals, currentAmounts: BillingTotals, documentId: InvoiceId.nullable(), sourceUpdatedAt: z.string().datetime() }).strict();
 export const CustomerInvoiceRequestSplitFamily = z.object({ enterpriseId: InvoiceId, customerId: InvoiceId,

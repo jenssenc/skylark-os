@@ -12,6 +12,8 @@
 
 确认完成后，各子申请独立沿已有真实发票登记与匹配转换占用。拆分和审核不表示已开具、验真、交付或入账；一个子申请仍只关联一张原真实票。原申请及整体收据保留拆分时审核金额，后续子申请更正、开具或匹配不重写该历史。
 
+退回只释放本张的在途占用。修订子申请、重新提交和审核、准备外发或再分票时，[原申请服务](../requests.ts)从同一事务按企业和子申请号核对[原收据与逐行上限](integrity.ts)。保留业务蓝票、销购双方、票种、币种、渠道与重开来源，只能选原分给本张的费用，原服务、计量和计税方式不变。各行未税额、税额和含税额分别受原分票和当前额度约束。外发后的核实及原收据回读仍沿原操作办理。
+
 ## 原号与同 Native
 
 `createInvoiceRequestSplitServices` 接受原 `execution`、`visibleEnterprise`、`invoiceSources`、`quotaSources`、可选 `clock` 和必需 `afterSplitIn`。工厂复用原申请服务及来源，私有写围栏只接受本次真实 operator 的审核写调用；`multimodalNative` 必须来自原仓储登记，不能传根客户端或另起事务。
@@ -38,7 +40,7 @@
 | --- | --- | --- |
 | POST `enterprises/:enterpriseId/invoices/requests/:requestId/split/prepare` | `invoices:read` | 只读准备 |
 | POST `enterprises/:enterpriseId/invoices/requests/:requestId/split` | `invoices:review` | 人工整体确认，领域另核 prepare 和财务岗位 |
-| GET `enterprises/:enterpriseId/invoices/requests/:requestId/split` | `invoices:read` | 原关系与当前申请 |
+| GET `enterprises/:enterpriseId/invoices/requests/:requestId/split` | `invoices:read` | 默认或 `relation=children` 查本次拆分，`relation=origin` 从子申请回查直接来源。两者均逐笔核整组原审批与当前读权 |
 | GET `enterprises/:enterpriseId/invoices/request-splits/operations/:operationId` | `invoices:read` | 原办理人的不可变收据 |
 | GET `enterprises/:enterpriseId/customers/:customerId/invoices/requests/:requestId/split` | `invoices:self` | 本人关系投影 |
 

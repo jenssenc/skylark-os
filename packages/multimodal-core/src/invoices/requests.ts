@@ -10,6 +10,7 @@ import type { InvoiceCorrectionService } from "./corrections";
 import { assertInvoiceQuota, invoiceConflict, invoiceQuota, redInvoiceQuota, sameInvoiceAmounts, sumInvoiceAmounts, validateInvoiceAmounts } from "./ledger";
 import { assertBlueAllocationScope, assertInvoiceOriginalResolved } from "./matching";
 import { assertInvoiceRequestOriginalScope } from "./documents";
+import { assertSplitChildScopeIn } from "./request-splits/integrity";
 import { readSettlementScopeIn } from "../settlements/list-scope/service";
 import { assertStatementDisputeInvoiceCapacityIn } from "../settlements/statement-disputes/invoice-changes";
 import { readInvoiceChargeIn } from "./read-authority";
@@ -123,6 +124,7 @@ export class InvoiceRequestService {
       || !sameInvoiceAmounts(sumInvoiceAmounts(value.lines.map(line => line.amounts)), value.amounts))
       invoiceConflict("原申请企业或逐行价税合计不符，须回原记录核实");
     if (await hasInvoiceExternalFactIn(context, value)) invoiceConflict("原申请已有官方引用、外发或真实票据依据，请沿原操作核实结果");
+    await assertSplitChildScopeIn(context, value);
     if (value.purpose === "correction") await this.corrections.revalidate(context, value);
     else {
       if (value.reissue) await this.reissueIn(context, value.reissue, value.colour, value.lines, value);
@@ -140,6 +142,7 @@ export class InvoiceRequestService {
       const previous = parsed.id ? await this.find(context, parsed.id) : undefined; this.runner.expected(previous, parsed.expectedRevision);
       if (previous?.purpose === "correction") invoiceConflict("原票纠错申请须沿原纠错入口办理");
       if (previous && !["draft", "returned"].includes(previous.state)) invoiceConflict("只有未外发草稿或退回申请可以重新准备");
+      if (previous && context.access.principal?.audience === "operator") await this.runner.assertResultAccess(context, { kind: "request", value: previous });
       if (previous && await hasInvoiceExternalFactIn(context, previous)) invoiceConflict("原申请已保存官方引用或真实票据依据，须先核对原结果，不能改作新申请");
       const origin = parsed.reissue ?? previous?.reissue;
       const reissue = origin ? await this.reissueIn(context, origin, parsed.colour, parsed.lines, previous) : undefined;
@@ -147,6 +150,7 @@ export class InvoiceRequestService {
       const value = InvoiceRequestSchema.parse({ ...this.runner.stamp(context, previous), colour: parsed.colour, counterpartyId: lines[0].basis!.counterpartyId,
         header: lines[0].basis!.header, lines, amounts: sumInvoiceAmounts(lines.map(line => line.amounts)), state: "draft", redConfirmation: null,
         externalOperationId: null, externalReference: null, resultEvidence: null, documentId: null, evidence: parsed.evidence, ...(reissue ? { reissue } : {}) });
+      if (previous) await assertSplitChildScopeIn(context, value);
       await context.store.invoices.saveRequest(value, parsed.expectedRevision); return { kind: "request" as const, value };
   }
   decide(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {

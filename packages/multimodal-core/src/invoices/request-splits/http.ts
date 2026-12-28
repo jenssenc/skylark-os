@@ -4,7 +4,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { SubdomainHttpRoute } from "../../subdomains/contracts";
 import { InvoiceId } from "../contracts";
 import { CommitInvoiceRequestSplit, PrepareInvoiceRequestSplit, InvoiceRequestSplitPreparation, InvoiceRequestSplitReceipt,
-  InvoiceRequestSplitLookup, InvoiceRequestSplitFamilyLookup, CustomerInvoiceRequestSplitLookup } from "./contracts";
+  InvoiceRequestSplitLookup, InvoiceRequestSplitFamilyLookup, InvoiceRequestSplitQuery, CustomerInvoiceRequestSplitLookup } from "./contracts";
 import type { InvoiceRequestSplitService } from "./service";
 
 const enterprise = z.object({ enterpriseId: InvoiceId }).strict(), parent = enterprise.extend({ requestId: InvoiceId }).strict(),
@@ -18,7 +18,7 @@ export const INVOICE_REQUEST_SPLIT_HTTP = {
     permission: "invoices:review", summary: "人工整体拆分未外发审批并原子转换到子申请占用", params: parent,
     body: CommitInvoiceRequestSplit, response: InvoiceRequestSplitReceipt },
   invoiceRequestSplitFamily: { ...base, method: "GET", path: "enterprises/:enterpriseId/invoices/requests/:requestId/split",
-    permission: "invoices:read", summary: "读取原分票关系、不可变审批与当前子申请", params: parent, response: InvoiceRequestSplitFamilyLookup },
+    permission: "invoices:read", summary: "读取原分票关系，指定 origin 时从子申请回查上一次拆分", params: parent, query: InvoiceRequestSplitQuery, response: InvoiceRequestSplitFamilyLookup },
   invoiceRequestSplitReceipt: { ...base, purpose: "original_receipt", method: "GET", path: "enterprises/:enterpriseId/invoices/request-splits/operations/:operationId",
     permission: "invoices:read", summary: "仅回读本人原分票收据，不再生成子申请", params: enterprise.extend({ operationId: InvoiceId }).strict(), response: InvoiceRequestSplitLookup },
   customerInvoiceRequestSplitFamily: { ...base, audience: "client", method: "GET", path: "enterprises/:enterpriseId/customers/:customerId/invoices/requests/:requestId/split",
@@ -30,8 +30,8 @@ export function createInvoiceRequestSplitHttpHandlers(service: InvoiceRequestSpl
       return service.prepare(principal, value.enterpriseId, value.requestId, PrepareInvoiceRequestSplit.parse(body)); },
     commitInvoiceRequestSplit(principal: CorePrincipal, params: unknown, body: unknown) { const value = parent.parse(params);
       return service.split(principal, value.enterpriseId, value.requestId, CommitInvoiceRequestSplit.parse(body)); },
-    invoiceRequestSplitFamily(principal: CorePrincipal, params: unknown) { const value = parent.parse(params);
-      return service.family(principal, value.enterpriseId, value.requestId); },
+    invoiceRequestSplitFamily(principal: CorePrincipal, params: unknown, query: unknown = {}) { const value = parent.parse(params);
+      return service.family(principal, value.enterpriseId, value.requestId, InvoiceRequestSplitQuery.parse(query).relation); },
     invoiceRequestSplitReceipt(principal: CorePrincipal, params: unknown) { const value = INVOICE_REQUEST_SPLIT_HTTP.invoiceRequestSplitReceipt.params.parse(params);
       return service.originalReceipt(principal, value.enterpriseId, value.operationId); },
     customerInvoiceRequestSplitFamily(principal: CorePrincipal, params: unknown) { const value = customer.parse(params);
