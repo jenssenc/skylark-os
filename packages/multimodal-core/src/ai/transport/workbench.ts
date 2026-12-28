@@ -116,6 +116,7 @@ export function createFreightWorkbench(input: Options & {
     const session = await requests.bind(request, signal, assignment?.configuration);
     try {
       if (action === "freightQuery") return await session.list(freightHttp.freightQuery.body.parse(value));
+      if (action === "freightLocator") return await session.locate(freightHttp.freightLocator.body.parse(value).operationId);
       if (assignment) {
         const { request: command, operationId } = assignment;
         await session.prepare({ operationId, actions: [{ toolCode: freightTool.code, toolVersion: freightTool.version,

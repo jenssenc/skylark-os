@@ -132,6 +132,8 @@ class FreightController {
   watchReceipt(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchReceipt", request, body); }
   @Post(HTTP.freightQuery.path) @HttpCode(200) @Header("Cache-Control", "no-store")
   freightQuery(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightQuery", request, body); }
+  @Post(HTTP.freightLocator.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightLocator(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightLocator", request, body); }
   @Post(HTTP.freightPrepare.path) @HttpCode(200) @Header("Cache-Control", "no-store")
   freightPrepare(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightPrepare", request, body); }
   @Post(HTTP.freightReceipt.path) @HttpCode(200) @Header("Cache-Control", "no-store")

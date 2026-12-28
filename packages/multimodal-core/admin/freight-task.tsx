@@ -2,6 +2,7 @@
 import { useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
+import { bindAiTaskMetadataWindow, type AiTaskStatusDraft } from "@rental-os/platform-contracts";
 import { useAdminRuntime } from "@rental-os/platform-admin/runtime";
 import { CorePage, DataTableText, ListSection, QueryState, Table, useCorePageHost, useCoreRequest, useCoreSession,
   OriginalTaskWorkspace, type AgentWorkspaceAttention,
@@ -18,7 +19,7 @@ import { transportUnit } from "./waybills/shared";
 import { useFreightOperation } from "./freight-journal";
 import { FreightProgress } from "./freight-progress";
 import { FreightRegistration } from "./freight-preparation";
-import { freightAttention, freightFocus, freightReturnPosition, type FreightProgressPosition } from "./freight-source";
+import { freightAttention, freightFocus, freightMetadata, freightReturnPosition, type FreightProgressPosition } from "./freight-source";
 
 export function freightTaskPages(): CoreAdminContribution<ComponentType>["pages"] {
   const permissions = permit("optimization:read");
@@ -35,8 +36,46 @@ function FreightTask() {
   if (!route.search.size && host.page.definition.id === "freight-task") return lifetime.visible
     ? <CorePage><FreightRegistration key={host.lifetimeKey + lifetime.revision} current={lifetime.current} /></CorePage> : null;
   if (!taskId) return <CorePage><Alert type="info" title="请从「我的任务」打开运输安排" /></CorePage>;
-  return lifetime.visible ? <TaskRecord key={JSON.stringify([host.lifetimeKey, lifetime.revision, route.search.toString()])}
-    taskId={taskId} route={route} current={lifetime.current} /> : null;
+  if (!lifetime.visible) return null;
+  const key = JSON.stringify([host.lifetimeKey, lifetime.revision, route.search.toString()]);
+  if (host.page.definition.purpose === "original_read" && !route.openManagement)
+    return <CorePage><TaskSummary key={key} taskId={taskId} current={lifetime.current} /></CorePage>;
+  return <TaskRecord key={key} taskId={taskId} route={route} current={lifetime.current} />;
+}
+
+const stateLabels: Record<AiTaskStatusDraft, string> = {
+  queued: "已登记", running: "运行中", waiting_input: "等待补充", waiting_confirmation: "等待确认",
+  waiting_external: "等待外部核对", cancel_requested: "取消已请求", cancelled: "已取消",
+  succeeded: "已完成", partially_succeeded: "部分完成", failed: "失败",
+};
+
+/** 停新或原方案不可读时，只按本人任务列表的授权与展示期限核对状态。 */
+function TaskSummary({ taskId, current }: { taskId: string; current(): boolean }) {
+  const { request, queryKey } = useCoreRequest(), host = useCorePageHost();
+  const record = useOriginalTaskReadRecorder(host.page.coreId, host.page.definition.id);
+  const query = useQuery({ queryKey: [...queryKey, "freight-status", taskId], retry: false,
+    gcTime: 0, refetchOnWindowFocus: false, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      const started = performance.now(), filter = { taskIds: [taskId], limit: 1 };
+      const page = freightMetadata(await request("/" + freightHttp.freightQuery.path, { signal, method: "post", data: filter }), filter);
+      const [row] = bindAiTaskMetadataWindow(page, started, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS).records;
+      if (!row || page.nextCursor !== null || row.until <= performance.now() || signal.aborted || !current()) throw Error("AI_SCOPE_CHANGED");
+      return row;
+    } });
+  const until = query.data?.until ?? Infinity;
+  const valid = () => current() && performance.now() < until && !query.error && !query.isFetching && !query.isPlaceholderData;
+  const task = valid() ? query.data?.task : undefined;
+  useOriginalTaskReadExpiry(until, () => { if (current() && !query.error) void query.refetch(); });
+  useLayoutEffect(() => { if (task) record(task.taskId, valid); }, [task, record, until]);
+  return <QueryState loading={query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {task && <ListSection title="原运输任务">
+      <Alert type="info" title="当前仅能核对任务状态。线路方案和实际采用情况需在原业务中核实。" />
+      <RecordFacts items={[
+        { key: "task", label: "任务号", value: task.taskId }, { key: "status", label: "任务状态", value: stateLabels[task.status] },
+        { key: "revision", label: "任务修订", value: task.revision }, { key: "time", label: "更新时间", value: at(task.updatedAt) },
+      ]} />
+    </ListSection>}
+  </QueryState>;
 }
 
 type Route = ReturnType<typeof useOriginalTaskRoute>;
@@ -134,6 +173,7 @@ function TaskRecord({ taskId, route, current }: { taskId: string; route: Route; 
   return <CorePage>
     <ActionButton label="核对原任务" variant="secondary" disabled={busy || query.isFetching} onAction={refresh} />
     {unknown && <Alert type="warning" title="本次运行应答未核清，请先核对原任务" />}
+    {query.error && !busy && !query.isFetching && <TaskSummary taskId={taskId} current={current} />}
     {changed && <Alert type="info" title="原待处理事项已变化，请核对最新任务进度" action={<Button onClick={() => {
       if (valid()) host.navigate(host.page.path + "?" + new URLSearchParams({ taskId }));
     }}>查看当前任务</Button>} />}

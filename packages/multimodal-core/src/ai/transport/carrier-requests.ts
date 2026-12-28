@@ -869,6 +869,26 @@ export function createOperatorTransportTaskRequests(input: {
       return result(taskId).catch(() => { throw new TransportTaskOutcomeUnknown(); });
     }
 
+    // 停新后仅用原交办号找任务。共享承运场景的其他工具不属于工作台，定位仍须通过原读取策略。
+    async function locate(operationId: string) {
+      if (!input.workbench) throw denied();
+      return inTx(undefined, async tx => {
+        const who = await owner(tx, await authority.principalOn(tx));
+        if (!hasEffectivePermission(who.subject.permissions, freightReadPermission)) throw denied();
+        const original = await tx.aiTaskOriginalRequest.findFirst({
+          where: { ...who.fields, requestKey: operationId, status: "STORED", erasedAt: null, creationClosedAt: null, creationCloseKey: null },
+          select: { id: true, revision: true, contentHash: true },
+        });
+        const found = original && await tx.aiTask.findFirst({ where: { ...who.fields, inputRef: original.id,
+          inputRevision: original.revision, inputHash: original.contentHash, creationKey: creationKey(original.id), archivedAt: null,
+          actionPolicies: { some: { operation: "read_metadata", requiredPermissions: { array_contains: [freightReadPermission] } } },
+        }, select: { id: true } });
+        if (found) await authority.readActionOn(tx, found.id, "read_metadata");
+        else await authority.principalOn(tx);
+        return { operationId, taskId: found?.id ?? null };
+      });
+    }
+
     async function list(query: AiTaskMetadataQueryDraft) {
       if (query.relation || query.initiatorId && query.initiatorId !== actor.userId) throw denied();
       if (query.sceneCode && query.sceneCode !== scene.code)
@@ -897,7 +917,7 @@ export function createOperatorTransportTaskRequests(input: {
         return view;
       });
     }
-    return Object.freeze({ prepare, observeInput, creation, closePrepared, cancel, execute, recover, result, list, readOn, close: authority.close });
+    return Object.freeze({ prepare, observeInput, creation, closePrepared, cancel, execute, recover, result, locate, list, readOn, close: authority.close });
   }
 
   return Object.freeze({

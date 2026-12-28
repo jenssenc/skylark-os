@@ -68,6 +68,12 @@ export function freightFocus({ taskRevision, original }: Pick<Parameters<NonNull
   return ["freightRun", JSON.stringify([taskRevision, original.kind, original.id, original.revision])] as const;
 }
 
+export function freightMetadata(response: unknown, filter: AiTaskMetadataQueryDraft) {
+  if (!isAiTaskMetadataPage(response, filter) || !response.readValidity || response.items.some(task =>
+    task.sceneCode !== scene.code || task.sceneVersion !== scene.version)) throw Error("AI_RESOURCE_UNAVAILABLE");
+  return response;
+}
+
 export function createFreightTaskSources(runtime: AdminRuntime): readonly Source[] {
   const journal = freightJournal(runtime);
   const list: Source["list"] = async (filter, request, current) => {
@@ -75,9 +81,7 @@ export function createFreightTaskSources(runtime: AdminRuntime): readonly Source
     if (!current() || signal.aborted || filter.relation || !isAiTaskMetadataQuery(filter)) throw Error("AI_SCOPE_CHANGED");
     const response = await runtime.request(root + freightHttp.freightQuery.path, { method: "post", data: filter, signal });
     if (signal.aborted || !current()) throw Error("AI_SCOPE_CHANGED");
-    if (!isAiTaskMetadataPage(response, filter) || !response.readValidity || response.items.some(task =>
-      task.sceneCode !== scene.code || task.sceneVersion !== scene.version)) throw Error("AI_RESOURCE_UNAVAILABLE");
-    return response;
+    return freightMetadata(response, filter);
   };
   const observe = async (query: AiTaskMetadataQueryDraft, request: AbortSignal, current: () => boolean) => {
     const signal = AbortSignal.any([request, runtime.currentSessionSignal()]);
@@ -153,9 +157,9 @@ export function createFreightTaskSources(runtime: AdminRuntime): readonly Source
       const signal = AbortSignal.any([request, runtime.currentSessionSignal()]), key = journal.key();
       const current = () => !!key && key === journal.key() && operationId === journal.pending() && !signal.aborted;
       if (!current()) throw Error("AI_SCOPE_CHANGED");
-      const receipt = freightHttp.freightReceipt.response.parse(await runtime.request(root + freightHttp.freightReceipt.path,
-        { method: "post", data: { operationId }, signal }));
-      if (!current() || receipt.operationId !== operationId || receipt.state !== "created" || !receipt.taskId) throw Error("AI_RESULT_UNKNOWN");
+      const { path, response } = freightHttp.freightLocator;
+      const receipt = response.parse(await runtime.request(root + path, { method: "post", data: { operationId }, signal }));
+      if (!current() || receipt.operationId !== operationId || !receipt.taskId) throw Error("AI_RESULT_UNKNOWN");
       return { operationId, taskId: receipt.taskId };
     } },
     readDeliveries: async (signal, current) => (await readPage({}, signal, current)).page,

@@ -76,6 +76,8 @@ export type FreightPolicyOutcome = z.infer<typeof policyOutcome>;
 export type FreightPolicy = z.infer<typeof policy>;
 export const freightHttp = {
   freightQuery: { ...read, purpose: "original_receipt", path: "agent/transport/query", summary: "查询本人承运任务", body: FreightQuery, response: FreightPage },
+  freightLocator: { ...read, purpose: "original_receipt", path: "agent/transport/locator", summary: "按本人原交办号定位已创建的运输任务",
+    body: operation, response: operation.extend({ taskId: Id.nullable() }) },
   freightPrepare: { ...read, startsNewBusiness: true, path: "agent/transport/prepare", summary: "登记本次运输目标", body: create, response: receipt },
   freightReceipt: { ...read, path: "agent/transport/receipt", summary: "按原交办号查回运输任务", body: operation, response: receipt },
   freightCreate: { ...read, startsNewBusiness: true, path: "agent/transport/create", summary: "按原请求创建运输任务", body: operation, response: receipt },
