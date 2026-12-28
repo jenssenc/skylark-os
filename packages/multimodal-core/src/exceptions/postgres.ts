@@ -10,6 +10,7 @@ import { MultimodalError } from "../contracts";
 import type { MultimodalSqlTransaction } from "../postgres";
 import { ExceptionRecordSchema, ExceptionsReceiptSchema, type ExceptionRecord, type ExceptionRecordKind, type ExceptionRecordOf, type OperatorExceptionsQuery } from "./contracts";
 import type { ExceptionsRepository, IncidentPageQuery, StoredExceptionsReceipt } from "./ports";
+import type { InsuranceCaseQuery } from "./insurance-case-contracts";
 import { OrderDocumentSchema } from "../orders/contracts";
 import { effectiveOrderAllocations, remainingDeliveryObligations } from "../orders/contract-obligations";
 import { PlanRecordSchema, PlansReceiptSchema } from "../transport-plans/contracts";
@@ -58,6 +59,12 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
       WHERE e.tenant_id=${this.tenantId} AND e.order_id=${query.orderId}
       ${query.kind ? sql`AND e.kind=${query.kind}` : empty} ${query.state ? sql`AND e.state=${query.state}` : empty}
       ${query.waybillId ? sql`AND e.waybill_id=${query.waybillId}` : empty}
+      ${query.policySearch ? sql`AND e."kind"='policy' AND (
+        strpos(lower(v."body" #>> '{value,policyNumber}'), lower(${query.policySearch})) > 0
+        OR strpos(lower(v."body" #>> '{value,insurer,legalName}'), lower(${query.policySearch})) > 0
+        OR strpos(lower(v."body" #>> '{value,insuranceType}'), lower(${query.policySearch})) > 0
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements(v."body" #> '{value,plan,segments}') AS parts(segment)
+          WHERE strpos(lower(segment->>'title'), lower(${query.policySearch})) > 0))` : empty}
       AND (e.kind<>'emergency_plan' OR e.operator_enterprise_id=${drafts?.enterpriseId ?? null})
       AND (e."kind" <> 'incident_draft' OR (${ownDraft}))
       AND (e."kind" <> 'change_request' OR jsonb_typeof(v."body" #> '{value,submittedAt}') = 'string' OR (${ownDraft}))
@@ -95,6 +102,50 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
       return record.value;
     });
     return { rows: incidents, total: Number(rows[0].total) };
+  }
+  /** 同一异常可能有多份报案。先按案件匹配，再计数分页，跨合同共享不允许用险种探查保单原件。 */
+  async insuranceCases(enterpriseId: string, query: InsuranceCaseQuery, evaluatedAt: string) {
+    const deadline = query.deadline === "unstated" ? sql`"dueAt" IS NULL`
+      : query.deadline === "overdue" ? sql`"dueAt" < CAST(${evaluatedAt} AS TIMESTAMPTZ)`
+      : sql`"dueAt" >= CAST(${evaluatedAt} AS TIMESTAMPTZ)`;
+    const rows = await this.tx.$queryRaw<Array<Indexed & { caseId: string; total: number }>>(sql`
+      WITH cases AS (
+        SELECT ${columns}, item->>'id' AS "caseId", item,
+          CAST(item #>> '{report,reportedAt}' AS TIMESTAMPTZ) AS "reportedAt",
+          COALESCE(item #>> '{replies,-1,reply,kind}', 'reported') AS "progress",
+          CAST(item #>> '{replies,-1,reply,dueAt}' AS TIMESTAMPTZ) AS "dueAt"
+        FROM "multimodal_exception_records" e
+        JOIN "multimodal_exception_versions" v USING ("tenant_id", "id", "kind", "revision")
+        CROSS JOIN LATERAL jsonb_array_elements(v."body" #> '{value,insuranceCases}') AS entry(item)
+        WHERE e."tenant_id"=${this.tenantId} AND e."enterprise_id"=${enterpriseId}
+          AND e."order_id"=${query.orderId} AND e."kind"='incident'
+      ), visible AS (
+        SELECT * FROM cases WHERE TRUE
+          ${query.progress ? sql`AND "progress"=${query.progress}` : empty}
+          ${query.deadline ? sql`AND "progress"='materials_requested' AND ${deadline}` : empty}
+          ${query.search ? sql`AND (
+            strpos(lower(item #>> '{report,caseNumber}'), lower(${query.search})) > 0
+            OR strpos(lower(item #>> '{policy,policyNumber}'), lower(${query.search})) > 0
+            OR strpos(lower(item #>> '{policy,insurer}'), lower(${query.search})) > 0
+            OR strpos(lower(item #>> '{policy,segmentTitle}'), lower(${query.search})) > 0
+            OR EXISTS (
+              SELECT 1 FROM "multimodal_exception_versions" p
+              WHERE p."tenant_id"=${this.tenantId} AND p."kind"='policy' AND p."id"=item #>> '{policy,id}'
+                AND p."revision"=CAST(item #>> '{policy,revision}' AS BIGINT)
+                AND p."body" #>> '{value,orderId}'=${query.orderId} AND p."body" #>> '{value,enterpriseId}'=${enterpriseId}
+                AND strpos(lower(p."body" #>> '{value,insuranceType}'), lower(${query.search})) > 0
+            ))` : empty}
+      )
+      SELECT page.*, totals.total FROM (SELECT COUNT(*)::int AS total FROM visible) totals LEFT JOIN
+        (SELECT * FROM visible ORDER BY "reportedAt" DESC, "caseId" DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE
+      ORDER BY page."reportedAt" DESC, page."caseId" DESC`);
+    if (!rows.length) throw new Error("保险案件分页缺少原总数");
+    const matches = rows.filter(row => row.id).map(row => {
+      const record = this.decode(row);
+      if (record.kind !== "incident") throw new Error("保险案件缺少原异常");
+      return { incident: record.value, caseId: row.caseId };
+    });
+    return { rows: matches, total: rows[0].total };
   }
   async policies(orderId: string, projectId: string | null) {
     const rows = await this.tx.$queryRaw<Indexed[]>(sql`SELECT ${columns} FROM "multimodal_exception_records" e JOIN "multimodal_exception_versions" v

@@ -32,6 +32,23 @@ export const RecordInsuranceReply = command.extend({ caseId: Id, documentReferen
 export type InsuranceReply = z.infer<typeof InsuranceReply>;
 export const insuranceReplyLabels = { accepted: "已受理", materials_requested: "要求补件", assessed: "已定损", approved: "已核准", declined: "拒赔" } as const;
 
+const progress = z.enum(["reported", "accepted", "materials_requested", "assessed", "approved", "declined"]);
+export const InsuranceCaseQuery = z.object({
+  orderId: Id, search: title.optional().describe("报案号、保单号、保险人、承保段或本合同险种"),
+  progress: progress.optional(), deadline: z.enum(["overdue", "upcoming", "unstated"]).optional().describe("保险人最新回复要求补件时的原件期限"),
+  offset: z.coerce.number().int().min(0).max(1000000).default(0), limit: z.coerce.number().int().min(1).max(100).default(20)
+}).strict();
+export type InsuranceCaseQuery = z.infer<typeof InsuranceCaseQuery>;
+const insuranceCaseRow = z.object({
+  id: Id, incidentId: Id, incidentRevision: Revision, caseNumber: title, policy, reportedAt: At, location: title, loss: Evidence,
+  cargo: z.array(line).min(1).max(100), local: source.shape.local.unwrap().omit({ claimInstructions: true }).nullable(),
+  progress, dueAt: At.nullable(), amount: BillingMoney.nullable(), supplementCount: z.number().int().nonnegative()
+}).strict();
+export type InsuranceCaseRow = z.infer<typeof insuranceCaseRow>;
+export const InsuranceCasePage = z.object({
+  enterpriseId: Id, orderId: Id, evaluatedAt: At, rows: z.array(insuranceCaseRow).max(100), total: z.number().int().nonnegative()
+}).strict();
+
 const stamp = { operationId: Id, revision: Revision, userId: PlatformId, at: At, evidence: Evidence };
 const report = z.object({ ...stamp, caseNumber: title, reportedAt: At, location: title, loss: Evidence }).strict();
 const supplement = z.object({ ...stamp, source: z.enum(["customer", "enterprise"]), material: Evidence }).strict();

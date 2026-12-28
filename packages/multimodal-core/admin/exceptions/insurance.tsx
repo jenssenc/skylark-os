@@ -12,11 +12,11 @@ import { transportUnit } from "../waybills/shared";
 import type { Waybill } from "../../src/waybills/contracts";
 type Values = Record<string, unknown>;
 
-type ReferenceProps = { blocked: boolean } & ({ source: TransportClaim; item?: never } | { source: Incident; item: InsuranceCase });
+type ReferenceProps = { blocked: boolean; initiallyExpanded?: boolean } & ({ source: TransportClaim; item?: never } | { source: Incident; item: InsuranceCase });
 
 /** 打开时重新核对当前权限。收起即卸载，重新展开不展示上一次读取的原件。 */
 export function ReferencedPolicy(props: ReferenceProps) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(props.initiallyExpanded ?? false);
   const session = useCoreSession(), { can } = useExceptionsNavigation();
   if (!session.isCurrent("multimodal") || session.data?.tenantId !== props.source.tenantId || !can("exceptions:read")) return null;
   const reference = props.item ? props.item.policy : props.source.policy;

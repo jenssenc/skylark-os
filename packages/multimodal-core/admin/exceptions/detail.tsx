@@ -13,7 +13,7 @@ import { DeliveryReceiptFileField } from "./delivery-receipt-file";
 import { RespondTransportChange, SubmitTransportChange } from "../../src/exceptions/change-contracts";
 import { CancelInsurancePolicy, VerifyInsurancePolicy } from "../../src/exceptions/insurance-contracts";
 import { InsuranceEditor, ReferencedPolicy } from "./insurance";
-import { InsuranceCasePreparation, insuranceCasePending } from "../../src/exceptions/insurance-case-contracts";
+import { InsuranceCasePreparation, insuranceCasePending, insuranceReplyLabels } from "../../src/exceptions/insurance-case-contracts";
 import { insuranceCommand, InsuranceFields, InsuranceHistory } from "./insurance-cases";
 import { OfferTransportClaim, RegisterClaimDecision } from "../../src/exceptions/claim-contracts";
 import { ClaimEditor } from "./claims";
@@ -28,17 +28,27 @@ import { supportsDispositionReplacement } from "./disposition-replacement";
 import { dateField, destination, dispositionKinds, ExceptionFacts, exceptionMoney, exceptionMoneyField, ExceptionsFeedback, exceptionState, noteField, options, permit, quantityField, ReferenceSelect,
   textField, useExceptionAccess, useExceptionOperation, useExceptionsNavigation } from "./shared";
 type Values = Record<string, unknown>;
-export function ExceptionDetailPage() { const { params } = useExceptionsNavigation(); return params.kind === "incident_draft" ? <IncidentDraftDetailPage /> : <Detail key={`${params.enterpriseId}:${params.kind}:${params.recordId}`} />; }
+export function ExceptionDetailPage() {
+  const { params } = useExceptionsNavigation();
+  return params.kind === "incident_draft" ? <IncidentDraftDetailPage />
+    : <Detail key={JSON.stringify([params.enterpriseId, params.kind, params.recordId, params.orderId, params.caseId])} />;
+}
 function Detail() {
-  const { params, can: permitted, navigate } = useExceptionsNavigation(), { enterpriseId, kind, recordId } = params, { request, queryKey } = useCoreRequest(), session = useCoreSession(), [form] = Form.useForm<Values>();
+  const { params, can: permitted, navigate } = useExceptionsNavigation(), { enterpriseId, recordId, caseId } = params;
+  const kind = caseId ? "incident" : params.kind, title = caseId ? "保险案件" : "签收与异常办理";
+  const { request, queryKey } = useCoreRequest(), session = useCoreSession(), [form] = Form.useForm<Values>();
   const can = useExceptionAccess(enterpriseId, permitted);
   const [attachmentActivity, setAttachmentActivity] = useState<AttachmentActivity>({ dirty: false, busy: false });
   const [feeActivity, setFeeActivity] = useState({ dirty: false, busy: false });
   const [action, setAction] = useState<string>(), operation = useExceptionOperation(recordId, enterpriseId), dispositionKind = Form.useWatch("dispositionKind", form) as string | undefined;
   const recorded = operation.receipt?.records.find(item => item.kind === kind && item.id === recordId);
-  const query = useQuery({ queryKey: [...queryKey, "exception-detail", enterpriseId, kind, recordId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+  const query = useQuery({ queryKey: [...queryKey, "exception-detail", enterpriseId, kind, recordId, params.orderId, caseId],
+    refetchOnMount: "always", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const record = ExceptionRecordSchema.parse(await request(`/enterprises/${enterpriseId}/transport-exceptions/${kind}/${recordId}`, { signal }));
     if (record.kind !== kind || record.value.id !== recordId) throw new Error("原签收异常对象不符");
+    if (caseId && (record.kind !== "incident" || record.value.orderId !== params.orderId || record.value.enterpriseId !== enterpriseId
+      || record.value.insuranceCases?.filter(item => item.id === caseId).length !== 1))
+      throw new Error("当前合同和异常下没有可读的这起报案，请从保险案件列表重新选择");
     if (recorded && record.value.revision < recorded.revision) throw new Error("原记录尚未更新到收据版本，请重新读取");
     return record;
   } });
@@ -47,7 +57,7 @@ function Detail() {
     if (recorded) void refetch();
   }, [recorded, refetch]);
   const waiting = Boolean(recorded && query.data && query.data.value.revision < recorded.revision);
-  const record = query.error || query.isPlaceholderData || waiting ? undefined : query.data;
+  const record = query.error || query.isPlaceholderData || waiting || (caseId && !query.isFetchedAfterMount) ? undefined : query.data;
   const value = record?.value, owner = value?.enterpriseId === enterpriseId;
   const preparation = useQuery({ queryKey: [...queryKey, "exception-signing", enterpriseId, recordId, value?.revision], enabled: record?.kind === "delivery", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const result = DeliveryPreparationSchema.parse(await request(`/enterprises/${enterpriseId}/transport-deliveries/${recordId}/preparation`, { signal }));
@@ -89,10 +99,13 @@ function Detail() {
         throw new Error("保险报案依据与本次异常不符，请重新读取原记录");
       return result;
     } });
-  const pendingInsurance = record?.kind === "incident" && record.value.insuranceCases?.some(insuranceCasePending);
+  const cases = record?.kind === "incident" ? record.value.insuranceCases?.filter(item => !caseId || item.id === caseId) : undefined;
+  const pendingInsurance = cases?.some(insuranceCasePending);
+  const lastReply = cases?.[0]?.replies.at(-1)?.reply;
+  const status = caseId && cases?.length ? (lastReply ? insuranceReplyLabels[lastReply.kind] : "已报案") : record && exceptionState(record);
   if (owner && record?.kind === "incident" && record.value.state === "open") {
     if (can("exceptions:manage")) {
-      available.insuranceReport = "登记保险报案";
+      if (!caseId) available.insuranceReport = "登记保险报案";
       if (pendingInsurance) available.insuranceSupplement = "补交保险材料";
     }
     if (pendingInsurance && can("exceptions:confirm")) available.insuranceReply = "登记保险人回复与定损";
@@ -152,7 +165,7 @@ function Detail() {
     if (record?.kind === "authority" && record.value.state === "active") available.revoke = "撤销收货授权";
     if (record?.kind === "incident" && record.value.state === "open") {
       available.propose = "提出数量处置待客户确认";
-      if (!pendingInsurance) available.resolve = "核实办结异常";
+      if (!record.value.insuranceCases?.some(insuranceCasePending)) available.resolve = "核实办结异常";
     }
     if (record?.kind === "disposition" && record.value.state === "proposed") available.dispositionWithdraw = "撤回未确认处置提案";
     if (record?.kind === "disposition" && record.value.state === "accepted" && !["origin_return", "confirmed_return"].includes(record.value.kind)
@@ -160,6 +173,8 @@ function Detail() {
   }
   if (supervisionEnabled && supervision.data?.canRequest && can("exceptions:manage")) available.supervisionRequest = "转主管接续";
   if (supervisionEnabled && supervision.data?.canTakeOver && can("exceptions:confirm")) available.supervisionTake = "接手或记录主管跟进";
+  // 案件入口固定当前报案。整起异常的处置仍回原异常办理。
+  const actionOptions = options(available).filter(item => !caseId || item.value === "insuranceReply" || item.value === "insuranceSupplement");
   const permission = ["supervisionRequest", "cancel", "nonCollection", "proxyRecord", "verifyPickup", "changeSubmit", "changeWithdraw", "changeRefresh",
     "policyEdit", "policyWithdraw", "insuranceReport", "insuranceSupplement", "claimSubmit", "claimRecovery", "claimWithdraw", "emergencyRecord", "emergencyPlanEdit"]
     .includes(action ?? "") ? "exceptions:manage" : "exceptions:confirm";
@@ -176,7 +191,7 @@ function Detail() {
     if (unavailable || attachmentActivity.busy || !record || !value || !action || !available[action]) throw new Error("当前原对象不可办理");
     const base = { operationId: crypto.randomUUID(), expectedRevision: value.revision, evidence: values.evidence }, prefix = `/enterprises/${enterpriseId}`;
     if (record.kind === "incident" && ["insuranceReport", "insuranceSupplement", "insuranceReply"].includes(action)) {
-      const command = insuranceCommand(action, record.value, base, values, insurance.data);
+      const command = insuranceCommand(action, record.value, base, caseId ? { ...values, caseId } : values, insurance.data);
       return operation.execute(command.path, command.body);
     }
     if (record.kind === "emergency_plan" && ["emergencyPlanActivate", "emergencyPlanRetire"].includes(action))
@@ -270,6 +285,8 @@ function Detail() {
     label: "原交出短少", permissions: permit("handovers:read"), disabled: editor.dirty || editor.busy || operation.busy || operation.unknown,
     to: destination("exceptions-pickup-shortages", { enterpriseId, orderId: value.orderId, handoverId: shortage.handoverId }) });
   const linkBlocked = query.isFetching || editor.dirty || editor.busy || operation.busy || operation.unknown || attachmentActivity.dirty || attachmentActivity.busy;
+  if (caseId && owner && record?.kind === "incident") actions.push({ id: "incident", kind: "navigate", label: "查看原异常",
+    permissions: permit("exceptions:read"), disabled: linkBlocked, to: destination("exceptions-detail", { enterpriseId, kind, recordId }) });
   if (owner && record?.kind === "incident" && can("exceptions:read")) {
     const submitted = operation.receipt?.action === "propose_disposition"
       ? operation.receipt.records.find(item => item.kind === "disposition")?.id : undefined;
@@ -381,20 +398,20 @@ function Detail() {
   return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown || attachmentActivity.dirty || feeActivity.dirty}
       busy={editor.busy || operation.busy || attachmentActivity.busy || feeActivity.busy} />
-    <RecordDetailLayout title="签收与异常办理" status={record ? exceptionState(record) : undefined}
+    <RecordDetailLayout title={title} status={status}
       onBack={() => value ? navigate("exceptions-order", { enterpriseId, orderId: value.orderId, side: owner ? "owner" : "supplier" }) : navigate("exceptions-enterprise", { enterpriseId })}
-      header={<CorePage<Values> title="签收与异常办理" actions={actions}>{null}</CorePage>}>
+      header={<CorePage<Values> title={title} actions={actions}>{null}</CorePage>}>
       <ExceptionsFeedback operation={operation} error={editor.error} />
       <QueryState loading={query.isPending || query.isPlaceholderData || (waiting && !query.error)} error={query.error} onRetry={() => refetch({ throwOnError: true })}>
-        {record && <ExceptionFacts record={record} lines={record.kind === "delivery" ? preparation.data?.lines : disposition.data?.lines} />}
+        {record && !caseId && <ExceptionFacts record={record} lines={record.kind === "delivery" ? preparation.data?.lines : disposition.data?.lines} />}
       </QueryState>
       {record?.kind === "delivery" && record.value.wholeBoxTransfer && <ListSection title="未开箱整箱签收">
         {record.value.wholeBoxTransfer.boxes.map(box => <p key={box.container.id}>{box.sent.registry} {box.sent.identifier} · {box.containerType} · {box.positionIds.length} 条原在箱清单 · {box.received
           ? `已核封志及外观：${box.received.evidence}` : "待获权收货人验封"}</p>)}
         <Alert type="info" title="按原清单签收" description="箱内未逐件实测；用箱归还按独立实物凭据办理。" />
       </ListSection>}
-      {owner && record?.kind === "incident" && record.value.insuranceCases?.map(item =>
-        <InsuranceHistory key={item.id + record.value.revision} incident={record.value} item={item} blocked={linkBlocked} />)}
+      {owner && record?.kind === "incident" && cases?.map(item =>
+        <InsuranceHistory key={item.id + record.value.revision} incident={record.value} item={item} blocked={linkBlocked} focused={!!caseId} />)}
       {owner && record?.kind === "claim" && record.value.policy && <ReferencedPolicy key={record.value.revision} source={record.value}
         blocked={linkBlocked || feeActivity.dirty || feeActivity.busy} />}
       {owner && record?.kind === "claim" && <ClaimFinancePanel key={recordId + record.value.revision} claim={record.value}
@@ -402,12 +419,12 @@ function Detail() {
       {record?.kind === "delivery" && <QueryState loading={preparation.isPending} error={preparation.error} onRetry={() => preparation.refetch({ throwOnError: true })}>{null}</QueryState>}
       {record?.kind === "disposition" && <QueryState loading={disposition.isPending} error={disposition.error} onRetry={() => disposition.refetch({ throwOnError: true })}>{null}</QueryState>}
       {supervisionEnabled && !source && <QueryState loading={supervision.isPending} error={supervision.error} onRetry={() => supervision.refetch({ throwOnError: true })}>{null}</QueryState>}
-      {!operation.receipt && Object.keys(available).length > 0 && <ListSection title="本次办理">
-        <Select aria-label="签收异常办理动作" value={action} options={options(available)} disabled={operation.busy || operation.unknown || editor.busy || editor.dirty || attachmentActivity.busy || attachmentActivity.dirty || query.isFetching}
+      {!operation.receipt && actionOptions.length > 0 && <ListSection title="本次办理">
+        <Select aria-label="签收异常办理动作" value={action} options={actionOptions} disabled={operation.busy || operation.unknown || editor.busy || editor.dirty || attachmentActivity.busy || attachmentActivity.dirty || query.isFetching}
           onChange={next => { setAction(next); form.resetFields(); editor.markClean(); }} />
         {source && <QueryState loading={source.isPending} error={source.error} onRetry={() => source.refetch({ throwOnError: true })}>{null}</QueryState>}
         {record?.kind === "incident" && action && available[action] && ["insuranceReport", "insuranceSupplement", "insuranceReply"].includes(action) &&
-          <InsuranceFields form={form} action={action} incident={record.value} disabled={disabled}
+          <InsuranceFields form={form} action={action} incident={record.value} disabled={disabled} fixedCaseId={caseId}
             data={insurance.error || insurance.isPlaceholderData ? undefined : insurance.data} />}
         {action === "emergencyClose" && dateField(["completedAt"], "保全措施实际完成时间", disabled)}
         {action === "emergencyDecision" && <><Form.Item name="decision" label="原客户决定" rules={[{ required: true }]}><Select disabled={disabled} options={options({ confirm: "确认原保全事实", dispute: "对保全事实有争议" })} /></Form.Item>

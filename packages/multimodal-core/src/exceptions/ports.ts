@@ -7,6 +7,7 @@ import type { WaybillsWorkflow } from "../waybills/context";
 import type { MultimodalTransportPlansService } from "../transport-plans/service";
 import type { Delivery, DeliveryProxy, DeliveryProxyDocumentStatus, Disposition, ExceptionPermission, ExceptionRecord, ExceptionRecordKind, ExceptionRecordOf, OperatorExceptionsQuery, ExceptionsReceipt } from "./contracts";
 import type { InsurancePolicy } from "./insurance-contracts";
+import type { InsuranceCaseQuery } from "./insurance-case-contracts";
 import type { ClaimFeeBasis, ClaimFinanceStatus } from "./claim-contracts";
 export type ExceptionsStore = HandoversStore & { exceptions: ExceptionsRepository };
 export type ExceptionsAccess = HandoversAccess & { exceptionPermissions: readonly ExceptionPermission[] };
@@ -25,6 +26,8 @@ export interface ExceptionsRepository {
   version<K extends ExceptionRecordKind>(kind: K, id: string, revision: number): Promise<ExceptionRecordOf<K> | undefined>;
   records<K extends ExceptionRecordKind>(orderId: string, kind: K): Promise<ExceptionRecordOf<K>[]>;
   policies(orderId: string, projectId: string | null): Promise<InsurancePolicy[]>;
+  insuranceCases(enterpriseId: string, query: InsuranceCaseQuery, evaluatedAt: string):
+    Promise<{ rows: { incident: ExceptionRecordOf<"incident">; caseId: string }[]; total: number }>;
   operationsIncidents?(enterpriseId: string, query: IncidentPageQuery):
     Promise<{ rows: ExceptionRecordOf<"incident">[]; total: number }>;
   page(query: OperatorExceptionsQuery, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }): Promise<{ rows: ExceptionRecord[]; total: number }>;
