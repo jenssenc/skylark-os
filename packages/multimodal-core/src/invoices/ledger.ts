@@ -2,9 +2,9 @@
 import type { BillingTotals } from "../billing/contracts";
 import { compare, decimal, exact, standardTaxAmounts } from "../billing/decimal";
 import { moneyCents, positiveMoney, requireBalancedAmounts, requirePositiveAmount, settlementConflict, signedMoney } from "../settlements/ledger";
-import { InvoiceQuotaSchema, RedInvoiceQuotaSchema, type InvoiceAllocation, type InvoiceBasis, type InvoiceBook, type InvoiceObservation, type InvoiceRequest } from "./contracts";
+import { invoiceHeld, InvoiceQuotaSchema, RedInvoiceQuotaSchema, type InvoiceAllocation, type InvoiceBasis, type InvoiceBook, type InvoiceObservation, type InvoiceRequest } from "./contracts";
+export { invoiceHeld };
 export const invoiceConflict = settlementConflict;
-export const invoiceHeld = (value: InvoiceRequest) => ["approved", "issuing", "unknown"].includes(value.state);
 export const amountFields = ["net", "tax", "gross"] as const;
 export function sumInvoiceAmounts(values: BillingTotals[]): BillingTotals {
   for (const value of values) requireBalancedAmounts(value);

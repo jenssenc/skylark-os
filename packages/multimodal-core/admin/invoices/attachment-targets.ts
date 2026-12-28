@@ -17,19 +17,21 @@ export function validInvoiceAttachmentOrigin(origin: InvoiceAttachmentOrigin) {
     && origin.chargeIds.every(id => InvoiceId.safeParse(id).success);
 }
 export async function loadInvoiceAttachmentTargets(origin: InvoiceAttachmentOrigin,
-  request: (path: string, options: { signal: AbortSignal }) => Promise<unknown>, signal: AbortSignal): Promise<InvoiceFileTarget[]> {
-  if (!validInvoiceAttachmentOrigin(origin)) throw new Error("请先填写真实原申请或费用关联");
+  request: (path: string, options: { signal: AbortSignal }) => Promise<unknown>, signal: AbortSignal, tenantId: string): Promise<InvoiceFileTarget[]> {
+  if (!tenantId || !validInvoiceAttachmentOrigin(origin)) throw new Error("请先填写真实原申请或费用关联");
   const enterprise = encodeURIComponent(origin.enterpriseId), targets: InvoiceFileTarget[] = [], chargeIds = new Set(origin.chargeIds);
   if (origin.bookId) targets.push({ scene: "invoice_book", id: origin.bookId, enterpriseId: origin.enterpriseId });
   if (origin.requestId) {
     const original = InvoiceRequestSchema.parse(await request(`/enterprises/${enterprise}/invoices/requests/${encodeURIComponent(origin.requestId)}`, { signal }));
-    if (original.id !== origin.requestId || original.enterpriseId !== origin.enterpriseId) throw new Error("附件原申请与当前企业不一致");
+    signal.throwIfAborted();
+    if (original.tenantId !== tenantId || original.id !== origin.requestId || original.enterpriseId !== origin.enterpriseId) throw new Error("附件原申请与当前企业不一致");
     original.lines.forEach(line => chargeIds.add(line.chargeId));
     targets.push({ scene: "invoice_request", id: original.id, enterpriseId: origin.enterpriseId });
   }
   const charges = await Promise.all([...chargeIds].map(async id => {
     const { charge } = ChargeDetailSchema.parse(await request(`/enterprises/${enterprise}/settlements/charges/${encodeURIComponent(id)}`, { signal }));
-    if (charge.id !== id || charge.enterpriseId !== origin.enterpriseId) throw new Error("附件原费用与当前企业不一致");
+    signal.throwIfAborted();
+    if (charge.tenantId !== tenantId || charge.id !== id || charge.enterpriseId !== origin.enterpriseId) throw new Error("附件原费用与当前企业不一致");
     return charge;
   }));
   signal.throwIfAborted();
