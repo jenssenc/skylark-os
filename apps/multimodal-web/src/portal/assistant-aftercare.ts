@@ -1,6 +1,8 @@
 /** 只按货主用词排列当前页已提供的入口。编号和版本均沿用原链接，不从问题抽取或生成办理参数。 */
-import type { ClientDestination, ClientItem } from "@rental-os/platform-client-contracts";
+import type { ClientDestination, ClientItem, ClientPageData } from "@rental-os/platform-client-contracts";
 import { EXCEPTIONS_CLIENT_ROUTES as routes } from "@rental-os/multimodal-core/client-exceptions";
+import { claimAmountSummary } from "../transport/claim-origins";
+import { deliveryLineSummary } from "../transport/delivery-source";
 
 const topics = [
   ["claim", /索赔|理赔|赔偿|赔付|赔款/],
@@ -27,13 +29,29 @@ export function aftercareContract(destination: ClientDestination) {
 }
 
 // 签收凭证、身份证明和附件只在原业务中复核，助手仅列原状态、数量和进度。
-const summary = /^(?:state|source|category|proposal|amount|responsible|offer|finance|coverage|period|verification|cancel|due|decision|close|follow-up-summary|delivery-payment-check|delivery-offer-time|claim-origin-version|claim-original-policy|(?:line|affected|claim-line|claim-charge|cargo)-.+)$/u;
+const summary = /^(?:state|source|responsible|finance|coverage|period|follow-up-summary|delivery-payment-check|delivery-offer-time|claim-origin-version|claim-original-policy|(?:affected|claim-line|claim-charge|cargo)-.+)$/u;
 const insuranceCase = /^insurance-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
-export function aftercareSummary(destination: ClientDestination, item: ClientItem): ClientItem[] {
-  if (local(destination.routeId) !== routes.record || summary.test(item.id)) return [item];
+export function aftercareSummary(destination: ClientDestination, item: ClientItem, page: ClientPageData): ClientItem[] {
+  const route = local(destination.routeId), kind = destination.params?.kind;
+  const heading = { id: item.id, title: item.title, status: item.status };
+  if (route === routes.insuranceCoverage) return item.id.startsWith("warning-") ? [item] : [heading];
+  if (route !== routes.record || summary.test(item.id)) return [item];
+  if (kind === "delivery" && /^line-[0-9]+$/u.test(item.id)) return [deliveryLineSummary(page, item)];
+  if (kind === "claim" && (item.id === "amount" || item.id === "offer")) return claimAmountSummary(page, item);
+  if (kind === "disposition" && /^amount-[0-9]+$/u.test(item.id)) return [item];
+  if (kind === "disposition" && item.id === "proposal" || kind === "incident" && item.id === "category"
+    || kind === "emergency" && ["scenario", "due", "decision", "close"].includes(item.id)) return [heading];
   // 报案详情含保单号、出险地点和货物明细，助手只列报案标题和保险人进度。
-  if (destination.params?.kind !== "incident" || !insuranceCase.test(item.id) || !item.status) return [];
-  return [{ id: item.id, title: item.title, status: item.status }];
+  if (kind !== "incident" || !insuranceCase.test(item.id) || !item.status) return [];
+  return [heading];
+}
+
+export function aftercareLinks(destination: ClientDestination, links: ClientItem[]) {
+  if (local(destination.routeId) !== routes.insuranceCoverage) return links;
+  // 覆盖明细及原链接标题都含保单号。按本次读取顺序区分多份保单，保留正式目标和引用修订。
+  let number = 0;
+  return links.map(item => item.id.startsWith("insurance-coverage-policy-")
+    ? { ...item, title: "查看原保单 " + ++number } : item);
 }
 
 export function prioritizeAftercare(rows: ClientItem[], kinds: readonly string[]) {

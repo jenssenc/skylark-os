@@ -4,6 +4,8 @@
 
 [签收与售后核对](../portal/assistant-records.tsx)只沿已选合同当次返回的链接读取批次、异常、退回处置、索赔、应急及保险。报案、保险补件和定损沿原异常核对。助手显示报案标题和最新公开回复的标题，出险地点、保单号和补件材料留在原异常页。补件提示以同次返回的本人办理入口为准。关键词用于排列入口，不能指定合同或生成办理参数。返回上一级会重新读取，明细失权时清除候选。结果不明时可定位到[本机待核操作](../portal/pending-operations.tsx)，由本人选择原号核对。
 
+[售后摘要](../portal/assistant-aftercare.ts)按本批原位置列实收、拒收、短少和破损，纸签代录单独标明待核。客户申请与企业方案分别显示原金额，处置显示本次货量。签收凭据、协商材料、原保单号和保全证据只在原业务页展示。
+
 以下是待装配的通用助手适配器。[index.ts](index.ts) 可消费 Core 的六个 `multimodal.customer-assistant-*` ClientRoute，返回原 `ClientContribution` 与当前会话 `ClientAccessPort`。合并到宿主原同一 Core contribution 和 access 分派；不再创建 Runtime、会话、HTTP或聊天 Shell。
 
 Core 浏览器出口候选为 [customer-assistant/client.ts](../../../../packages/multimodal-core/ai/customer-assistant/client.ts)。正式包出口和根装配由中心负责，当前没有跨包深层源码 import。原 Task/批准/业务依赖、预填编辑与公共客户端路由前缀冲突详见 [模块说明](../../../../packages/multimodal-core/ai/customer-assistant/README.md)。

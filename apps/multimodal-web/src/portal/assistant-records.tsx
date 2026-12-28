@@ -5,7 +5,7 @@ import { Button } from "@/registry/components/button/button";
 import { Input } from "@/registry/components/input/input";
 import { CustomerTaskContext, WorkspaceTracking } from "../transport/task-panel";
 import { benefitOwners } from "../profile/benefit-owners";
-import { aftercareContract, aftercareSummary, prioritizeAftercare } from "./assistant-aftercare";
+import { aftercareContract, aftercareLinks, aftercareSummary, prioritizeAftercare } from "./assistant-aftercare";
 
 export interface Workspace {
   view: ClientView;
@@ -96,8 +96,8 @@ function OriginalDetail({ workspace, item, kinds, follow, onDenied }: DetailProp
   if (!result) return <ReadStatus failed={result === null} refresh={refresh} />;
   const { page, readAt } = result;
   const orderId = local(destination.routeId) === "transport-order" ? destination.params?.id : aftercareContract(destination);
-  const facts = page.items.flatMap(row => row.destination ? [] : aftercareSummary(destination, row));
-  const links = page.items.filter(row => row.destination && find(view, row.destination.routeId));
+  const facts = page.items.flatMap(row => row.destination ? [] : aftercareSummary(destination, row, page));
+  const links = aftercareLinks(destination, page.items.filter(row => row.destination && find(view, row.destination.routeId)));
   const related = orderId ? prioritizeAftercare(links, kinds) : links;
   return <section className="mm-guide-detail" aria-label="核对原记录">
     <div><strong>{page.title}</strong> · {readAt} 读取{page.description && <p>{page.description}</p>}</div>

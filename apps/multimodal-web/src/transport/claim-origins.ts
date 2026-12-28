@@ -13,6 +13,8 @@ const base = { id: Id, tenantId: z.string(), enterpriseId: Id, orderId: Id, cust
 // 原客户端先解码整份记录及同修订的费用。仅提取客户赔付及原货物行，不读取内部追偿。
 const Location = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("claim"), value: z.object({ ...base, direction: z.literal("customer_compensation"),
+    requestedAmount: z.string(), currency: z.literal("CNY"),
+    offer: z.object({ amount: z.string(), currency: z.literal("CNY"), dueAt: z.string().datetime() }).nullable(),
     state: z.enum(["submitted", "offered", "confirmed", "rejected", "withdrawn"]), operatorEnterpriseId: Id,
     counterparty: z.object({ directoryPartyId: Id.nullable() }), closeEvidence: z.string().nullable(),
     cargo: z.array(z.object({ lineId: Id, quantity: z.string(), unit: z.string() })).min(1),
@@ -24,12 +26,23 @@ const fees = z.object({ claimId: Id, claimRevision: Revision, status: z.enum(["n
 const chargeState: Readonly<Record<string, string>> = { draft: "草稿", confirmed: "费用已确认", void: "已作废" };
 const original = Symbol("claim-original");
 type Original = { id: string; orderId: string; revision: number; state: string };
+type Amounts = Pick<Extract<z.infer<typeof Location>, { kind: "claim" }>["value"], "requestedAmount" | "currency" | "offer">;
+
+// 申请理由、协商证据留在原记录，金额和期限直接取同一修订的客户投影。
+export function claimAmountSummary(page: ClientPageData & { [original]?: Original & Amounts }, item: ClientItem): ClientItem[] {
+  const source = page[original];
+  if (!source) return [];
+  const { requestedAmount, currency, offer } = source;
+  const detail = item.id === "amount" ? requestedAmount + " " + currency : offer
+    ? offer.amount + " " + offer.currency + " · 拟结算期限 " + offer.dueAt : "尚未提出";
+  return [{ id: item.id, title: item.title, detail }];
+}
 
 // 决定页和详情分别经客户端核权。只有两次读取的是同一修订，才把原申请行带入决定前复看。
 export function claimReviewItems(record: ClientPageData & { [original]?: Original }, basis: Original) {
   const source = record[original];
   if (!source || source.id !== basis.id || source.orderId !== basis.orderId) throw new ClientError("unavailable");
-  if (source.revision !== basis.revision || source.state !== basis.state) throw new ClientError("stale");
+  if (source.revision !== basis.revision || source.state !== basis.state) throw new ClientError("unavailable");
   return record.items.filter(item => item.id.startsWith("claim-line-") || item.id === "claim-original-incident");
 }
 
@@ -84,8 +97,8 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
         const { page, source } = await read("claim", request, scope, lifetime);
         if (source.kind !== "claim") throw new ClientError("unavailable");
         const claim = source.value;
-        const { id, orderId, revision, state } = claim;
-        return { ...page, [original]: { id, orderId, revision, state }, items: [...page.items,
+        const { id, orderId, revision, state, requestedAmount, currency, offer } = claim;
+        return { ...page, [original]: { id, orderId, revision, state, requestedAmount, currency, offer }, items: [...page.items,
           { id: "claim-original-incident", title: "查看所关联异常的当前记录", detail: `本索赔引用异常修订 ${claim.incidentRevision}。`,
             destination: { routeId: routes.record, params: { kind: "incident", id: claim.incidentId, orderId: claim.orderId,
               claimOriginId: claim.id, claimOriginRevision: String(claim.revision) } } },
