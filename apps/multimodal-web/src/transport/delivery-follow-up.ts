@@ -15,23 +15,52 @@ const base = { id: Id, tenantId: z.string(), enterpriseId: Id, operatorEnterpris
 const ids = (maximum: number) => z.array(Id).max(maximum).refine(values => new Set(values).size === values.length);
 const insuranceProgress = z.array(z.object({ id: Id, canSupplement: z.boolean(),
   replies: z.array(z.object({ revision: Revision })) }));
+const pickupSource = z.object({ orderId: Id, projectId: Id.nullable(), lines: z.array(z.object({
+  positionId: Id, deliveryId: Id.optional(), deliveryRevision: Revision.optional(), deliveryMovementId: Id.optional(),
+  uncollectedOrigin: z.object({ incidentId: Id, closedDeliveryId: Id, closedDeliveryRevision: Revision, waybillId: Id }).optional()
+})) });
 // 完整业务对象仍由原客户端解码；这里只保留建立和复核导航所需的原引用。
 const Location = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("delivery"), value: z.object({ ...base, waybillId: Id, incidentIds: ids(300) }) }),
+  z.object({ kind: z.literal("delivery"), value: z.object({ ...base, waybillId: Id, incidentIds: ids(300), state: z.string(),
+    nonCollectionIncidentId: Id.optional(), deliveredPositionIds: ids(100), movementId: Id.nullable() }) }),
   z.object({ kind: z.literal("incident"), value: z.object({ ...base, deliveryId: Id.nullable(), waybillId: Id.nullable(),
     occurredAt: z.string().datetime(), resolutionIds: ids(1000), affected: affectedPositions, insuranceProgress: insuranceProgress.optional() }) }),
-  z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id }) }),
+  z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id, kind: z.string(), state: z.string(),
+    reversePickupDispositionId: Id.optional(), reverseArrangement: z.object({ source: pickupSource }).optional() }) }),
   z.object({ kind: z.literal("emergency"), value: z.object({ ...base, incidentId: Id, incidentRevision: Revision, waybillId: Id.nullable(),
     decision: z.object({ decision: z.enum(["confirm", "dispute"]), signedAt: z.string().datetime(),
       method: z.enum(["customer_platform", "external_customer_document"]) }).nullable(), closedAt: z.string().datetime().nullable() }) })
 ]);
 type Location = z.infer<typeof Location>;
+// 未提货是结束待签时的独立引用，不在签收后生成的差异清单里。逆向接回也可能来自多批交付。
+function pickupDeliveries(value: Extract<Location, { kind: "disposition" }>["value"]) {
+  const source = value.reverseArrangement?.source;
+  if (!source) return [];
+  if (source.orderId !== value.orderId || source.projectId !== (value.projectId ?? null)) throw new ClientError("unavailable");
+  return source.lines.map(line => {
+    const origin = line.uncollectedOrigin;
+    if (value.kind === "reverse_uncollected" && origin?.incidentId === value.incidentId)
+      return { id: origin.closedDeliveryId, revision: origin.closedDeliveryRevision, uncollected: origin };
+    if (value.kind === "reverse_delivery" && !origin && line.deliveryId && line.deliveryRevision && line.deliveryMovementId)
+      return { id: line.deliveryId, revision: line.deliveryRevision, position: line.positionId, movement: line.deliveryMovementId };
+    throw new ClientError("unavailable");
+  });
+}
 function related(left: Location, right: Location): boolean {
   const a = left.value, b = right.value;
   if (a.tenantId !== b.tenantId || a.enterpriseId !== b.enterpriseId || a.orderId !== b.orderId
     || a.customerUserId !== b.customerUserId || a.projectId !== b.projectId) return false;
-  if (left.kind === "delivery" && right.kind === "incident") return left.value.incidentIds.includes(b.id)
+  if (left.kind === "delivery" && right.kind === "incident") return (left.value.incidentIds.includes(b.id) || left.value.nonCollectionIncidentId === b.id)
     && right.value.deliveryId === a.id && right.value.waybillId === left.value.waybillId && a.operatorEnterpriseId === b.operatorEnterpriseId;
+  if (left.kind === "disposition" && right.kind === "delivery") {
+    const batch = right.value, refs = pickupDeliveries(left.value).filter(row => row.id === batch.id);
+    return refs.length > 0 && refs.every(row => row.revision === batch.revision && (row.uncollected
+      ? batch.state === "cancelled" && batch.nonCollectionIncidentId === row.uncollected.incidentId && batch.waybillId === row.uncollected.waybillId
+      : batch.state === "confirmed" && batch.movementId === row.movement && batch.deliveredPositionIds.includes(row.position)));
+  }
+  if (left.kind === "disposition" && right.kind === "disposition") return left.value.kind === "confirmed_return"
+    && left.value.reversePickupDispositionId === b.id && left.value.incidentId === right.value.incidentId
+    && ["reverse_delivery", "reverse_uncollected"].includes(right.value.kind) && right.value.state === "executed";
   if (left.kind === "incident" && right.kind === "disposition") return left.value.resolutionIds.includes(b.id) && right.value.incidentId === a.id;
   // 保全可由责任企业或实际承运企业登记。以原合同、同一运单和保全登记时的异常引用为准。
   if (left.kind === "incident" && right.kind === "emergency") return right.value.incidentId === a.id
@@ -95,6 +124,13 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
       if (offset && offset >= references.length) throw new ClientError("stale");
       const items: ClientItem[] = [];
       let original = page.items;
+      if (source.kind === "delivery") {
+        const uncollected = source.value.nonCollectionIncidentId;
+        if (uncollected) original = page.items.map(item => item.id === "non-collection"
+          ? { ...item, destination: entry("incident", uncollected, item.title).destination } : item);
+        if (before?.kind === "disposition") items.push({ id: "return-disposition", title: "重新核对本次退运处置",
+          destination: { routeId, params: { kind: "disposition", id: before.value.id, orderId: source.value.orderId } } });
+      }
       if (source.kind === "emergency") {
         const { decision, closedAt, incidentId, incidentRevision, orderId } = source.value;
         const note = decision ? (decision.decision === "confirm" ? "确认保全事实" : "提出争议") + " · "
@@ -147,7 +183,18 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
           })];
       }
       if (source.kind === "incident" && source.value.deliveryId) items.push(entry("delivery", source.value.deliveryId, "返回原交付批次与签收"));
-      if (source.kind === "disposition") items.push(entry("incident", source.value.incidentId, "返回原异常及处理依据"));
+      if (source.kind === "disposition") {
+        const value = source.value;
+        items.push(entry("incident", value.incidentId, "返回原异常及处理依据"));
+        if (value.reversePickupDispositionId) items.push(entry("disposition", value.reversePickupDispositionId, "核对原退运接回处置"));
+        const batches = new Map(pickupDeliveries(value).map(row => [row.id, row]));
+        for (const batch of batches.values()) items.push({
+          ...entry("delivery", batch.id, batch.uncollected ? "核对退运前的未提货批次" : "核对退运前的原签收批次"),
+          detail: "批次号 " + batch.id + " · 引用修订 " + batch.revision });
+        items.push({ id: "disposition-fulfillment", title: "核对本合同净交付、退回与未决事项",
+          destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.fulfillment, params: { id: value.orderId } } },
+          { id: "disposition-order", title: "返回本运输合同", destination: { routeId: "transport-order", params: { id: value.orderId } } });
+      }
       if (references.length) {
         const incident = source.kind === "delivery";
         items.push({ id: "follow-up-summary", title: incident ? "本批关联差异事项" : "本事项的原处置方案",
