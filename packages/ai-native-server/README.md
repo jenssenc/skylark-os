@@ -80,6 +80,7 @@
 - `public-platform-finance` 在同一宿主上显式登记原八条 SaaS 财务路由。向 `PublicPlatformFinanceModule.register` 提供同一个 `PlatformServerModule` 和数据库模块，工厂返回 `{ db, profileId, assertDataAvailable }`。`profileId` 由服务器固定选择，`assertDataAvailable` 使用同一个所选数据能力的原账与结构观察。用 `withPublicPlatformFinanceHttpAccess(existingHttpAccess)` 登记原 Guard 政策，并用 `createPlatformFinanceOpenApi(existingDocument)` 合并同版文档。
 - `model-configuration` 供宿主接原租户和平台配置服务，写入依赖真实的当前事务参加者。
 - `task-persistence` 复用原 Task/Run 仓储和结果读取。宿主注入当前动作权限、原输入和独立收据权威，使用与原预算账相同的 `createAiTaskTransactionBoundary()`。新建和领取受当次事务约束；原结果继续由宿主按来源和字段权限投影，读取不会启动任务。
+- 保留独立任务策略的宿主可以复用 [Runner 回执适配](src/runtime/runner/ai-task-runner.repository-adapter.ts)、[资源预占与结清](src/runtime/runner/persistent-task-runner-resource-gate.ts)和[原计量读取](src/runtime/runner/prisma-task-resource-recovery.source.ts)。分别由 `task-steps` 与 `task-runner-resources` 导出。宿主仍须传入当前授权、原仓储和原账，恢复租约只允许核对已发生的计时。
 - `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。
 
@@ -117,6 +118,7 @@
 
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
+- `gateway-admission` 的 [AiScopeRepository](src/runtime/ai-scope.repository.ts) 只解析当前主体的规范作用域和所选配置范围。宿主提供当次身份与权限，不缓存上一次授权。
 - `gateway-admission` 提供租户级原调用的 `admission` 和 `dispatch` 参加者。使用同一严格 Task 事务边界和当次 `identities`，新建与领取须先绑定原 Invocation、当前主体、配置及期限；只有原令牌可以记录其终态。实际发送仍需原 Gateway 的路由、单账和末次授权。
 - `public-tenant-gateway` 将已发布文本步骤的原输入、当前路由及预算接入 C03 和原单账。向 `createPublicTenantTaskGateway` 提供同一次已绑定的 `public-tenant-task-authority`、同一个 Task 边界、进程共享容量门、当前预算动作／权益判断、正式连接和注册协议适配器。将 `invocations`、`tools` 和 `dispatchEvidence` 交给原 Runner 测量。`recovery` 只按原调用读账，或按原已证明的未发／用量办理释放与结清。
   - [平台托管](src/runtime/budget/public-tenant-gateway-accounting.ts)要求租户已经采纳有效的金额费率。[价格读取](src/runtime/budget/prisma-gateway-price-store.ts)沿 `platform-rate:<原价格记录 ID>` 比对原平台审核的场景、模型配置、价格版本、计费维度、有效期和来源摘要。调用过程不能代替租户采纳价格。

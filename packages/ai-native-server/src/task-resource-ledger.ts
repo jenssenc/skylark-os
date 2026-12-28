@@ -4,11 +4,17 @@ import { isStrictAiTaskTransactionBoundary } from './task-transactions';
 import { AiTaskExecutionBudgetError, type AiTaskExecutionPolicySource } from './runtime/task-execution-budget.ports';
 import { TaskExecutionBudgetRepository } from './runtime/runner/task-execution-budget.repository';
 
-export { AiTaskExecutionBudgetError, AiTaskExecutionPreReservationLimitError } from './runtime/task-execution-budget.ports';
+export { AiTaskExecutionBudgetError, AiTaskExecutionPreReservationLimitError, isRecoveryTimeLease } from './runtime/task-execution-budget.ports';
 export type { AiTaskExecutionBudgetPort, AiTaskExecutionLease, AiTaskExecutionChargeRequest,
   AiTaskExecutionEvidenceSource, AiTaskExecutionPolicySource, AiTaskExecutionChargeEvidence,
+  AiTaskExecutionBudgetSnapshot, AiTaskExecutionChargeReceipt, AiTaskExecutionChargeTarget,
+  AiTaskExecutionCounters, AiTaskExecutionMutation, AiTaskExecutionResource,
   AiTaskExecutionPolicy, AiTaskExecutionSettlementRequest } from './runtime/task-execution-budget.ports';
 export type { AiTaskExecutionScopeSource } from './runtime/runner/task-execution-budget.repository';
+
+/** Counter evidence is scoped to the original Step. A matching ID is not a dispatch grant. */
+export { taskModelCountChargeId, isTaskModelCountCharge, taskStepChargesValid, reconcileTaskModelCountCharge }
+  from './runtime/runner/task-model-count-charge';
 
 type Repository = ConstructorParameters<typeof TaskExecutionBudgetRepository>;
 type Boundary = import('./task-transactions').AiTaskTransactionBoundary<import('@prisma/client').Prisma.TransactionClient>;

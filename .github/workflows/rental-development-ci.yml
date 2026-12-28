@@ -258,6 +258,7 @@ jobs:
             tests/ai-native-platform-model-config.test.cjs \
             tests/ai-native-c01-budget.test.cjs \
             tests/ai-native-c02-budget.test.cjs \
+            tests/ai-native-execution-budget-repository.test.cjs \
             tests/ai-native-task-money-limit.test.cjs \
             tests/ai-native-retention-pages.test.cjs \
             tests/ai-native-b03-composition-factory.test.cjs \
@@ -266,6 +267,7 @@ jobs:
             tests/ai-native-composition.test.cjs \
             tests/ai-native-confirmation-checkpoint.test.cjs \
             tests/ai-native-gateway-budget-composition.test.cjs \
+            tests/ai-native-gateway-accounting-facts.test.cjs \
             tests/ai-native-profile-storage-integration.test.cjs \
             tests/ai-native-provider-profile.test.cjs \
             tests/ai-native-scope-resolution.test.cjs \

@@ -20,7 +20,9 @@ export { aiStepActionId, AiStepOriginalRegistrationUnavailableError, AiStepRegis
 export { AiStepTransitionResultUnknownError, type AiStepTransitionCommand, type AiStepTransitionAuthority,
   type AiStepTransitionGrant } from './runtime/task-step-transition.repository';
 export { TaskStepEvidenceAuthority } from './runtime/runner/task-step-evidence.authority';
-export type { AiTaskRunnerRepositoryCommandFactory } from './runtime/runner/ai-task-runner.repository-adapter';
+/** Existing hosts bind their own registration, transition and confirmation repositories. */
+export { createAiTaskRunnerRepositoryPorts, type AiTaskRunnerRepositoryCommandFactory,
+  type AiTaskRunnerConfirmationCheckpointPort, type AiTaskRunnerRepositoryAdapters } from './runtime/runner/ai-task-runner.repository-adapter';
 
 export function createPublicAiTaskSteps(input: {
   db: Pick<PrismaClient, '$transaction'>;

@@ -21,12 +21,18 @@ function freshReservation(receipt: AiTaskExecutionMutation | null | undefined, r
     && receipt.charge.status === 'reserved' && receipt.charge.actualAmount === null;
 }
 
+// Each host owns its transaction and clock. Only the methods used by this
+// gate (including the preparation handoff) have to share a contract.
+type Preparation = Pick<import('./prisma-task-run-preparation').PrismaTaskRunPreparation,
+  'begin' | 'complete' | 'handoff' | 'abandon'>;
+type Overhead = Pick<import('./prisma-task-run-overhead').PrismaTaskRunOverhead,
+  'begin' | 'beginFromPreparation' | 'rotate' | 'remaining' | 'complete' | 'completeAfterRelease' | 'abandon'>;
+
 export class PersistentTaskRunnerResourceGate implements AiTaskRunnerResourcePort {
   readonly preparation?: import('@rental-os/platform-server/ai-runtime').AiTaskPreparationResources;
   readonly overhead?: import('@rental-os/platform-server/ai-runtime').AiTaskRunnerOverheadPort;
   constructor(private readonly budget: AiTaskExecutionBudgetPort, private readonly source: AiTaskRunnerResourceEvidenceSource,
-    preparation?: import('./prisma-task-run-preparation').PrismaTaskRunPreparation,
-    overhead?: import('./prisma-task-run-overhead').PrismaTaskRunOverhead) {
+    preparation?: Preparation, overhead?: Overhead) {
     if (overhead) this.overhead = {
       includesEffectInterval: true,
       opensBudget: true,

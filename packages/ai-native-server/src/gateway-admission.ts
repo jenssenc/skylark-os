@@ -10,6 +10,7 @@ import { PrismaAdmissionPersistenceRepository } from './runtime/invocation-admis
 
 /** The host supplies the original transaction boundary and chooses its existing
  * audience. Preparation evidence alone cannot authorize admission or dispatch. */
+export { AiScopeRepository, AiScopeResolutionError, type AiCurrentScopeAuthority } from './runtime/ai-scope.repository';
 export { PrismaAdmissionPersistenceRepository } from './runtime/invocation-admission-persistence.repository';
 export { gatewayPreparationLogId, gatewayPreparationReceipt } from './runtime/gateway-preparation-audit';
 

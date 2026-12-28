@@ -2,9 +2,9 @@ import type { AiTaskTransactionBoundary } from '../../task-transactions';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
-import type { AiTaskRunnerRecoveryLease } from '@rental-os/platform-server/ai-runtime';
+import type { AiTaskExecutionScopeSource } from '@rental-os/ai-native-server/task-resource-ledger';
 import {
-  AiTaskExecutionBudgetError, AiTaskExecutionPreReservationLimitError, type AiTaskExecutionBudgetPort, type AiTaskExecutionBudgetSnapshot,
+  AiTaskExecutionBudgetError, AiTaskExecutionPreReservationLimitError, isRecoveryTimeLease, type AiTaskExecutionBudgetPort, type AiTaskExecutionBudgetSnapshot,
   type AiTaskExecutionChargeEvidence, type AiTaskExecutionChargeReceipt, type AiTaskExecutionChargeRequest,
   type AiTaskExecutionCounters, type AiTaskExecutionLease,
   type AiTaskExecutionPolicy, type AiTaskExecutionResource, type AiTaskExecutionSettlementRequest, type AiTaskExecutionEvidenceSource, type AiTaskExecutionPolicySource,
@@ -13,11 +13,7 @@ import {
 type Db = PrismaClient;
 type Tx = Parameters<Parameters<PrismaClient['$transaction']>[0]>[0];
 
-export interface AiTaskExecutionScopeSource {
-  /** `settle` observes an existing charge. `recovery_time` requires a current
-   * original recovery grant for the supplied generation, even with work stopped. */
-  resolve(taskId: string, lease: AiTaskExecutionLease, operation: 'read' | 'write' | 'settle' | 'settle_released_run' | 'recovery_time', transaction?: Tx): Promise<{ scopeId: string; bindingKey: string; taskWhere: Prisma.AiTaskWhereInput }>;
-}
+export type { AiTaskExecutionScopeSource };
 
 const resources: Record<AiTaskExecutionResource, { max: string; reserved: string; consumed: string; enum: import('@prisma/client').AiTaskExecutionResource }> = {
   steps: { max: 'maxSteps', reserved: 'reservedSteps', consumed: 'consumedSteps', enum: 'STEPS' },
@@ -45,10 +41,7 @@ function validateResource(resource: AiTaskExecutionResource, amount: bigint) {
   if (!resources[resource] || !positive(amount) || !counter(amount)) throw new AiTaskExecutionBudgetError('AI_INVALID_INPUT');
 }
 
-export function isRecoveryTimeLease(lease: AiTaskExecutionLease): lease is AiTaskRunnerRecoveryLease {
-  const receipt = lease as Partial<AiTaskRunnerRecoveryLease>;
-  return receipt.purpose === 'recovery_only' && typeof receipt.expiresAt === 'string' && Number.isFinite(Date.parse(receipt.expiresAt));
-}
+export { isRecoveryTimeLease };
 
 /**
  * Durable task-resource accounting. This is intentionally a repository/port

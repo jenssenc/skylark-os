@@ -16,6 +16,10 @@ import { originalTaskMetadataObservation, type TaskPersistenceRepository } from 
 import { originalTaskRunEvidenceObservation } from './runtime/runner/task-run-evidence.repository';
 
 export { aiTaskRunPlanSchema, aiTaskRunnerLimitsSchema } from './runtime/runner/task-run-plan.repository';
+/** A host using its own plan/ledger still supplies live scope, lease and evidence checks. */
+export { PersistentTaskRunnerResourceGate, type AiTaskRunnerResourceEvidenceSource }
+  from './runtime/runner/persistent-task-runner-resource-gate';
+export { PrismaTaskResourceRecoverySource } from './runtime/runner/prisma-task-resource-recovery.source';
 export type { TaskRunPlanAuthority, AiTaskControlResourceOrigin, AiTaskToolResourceCatalog, AiTaskModelInvocationPreparation };
 
 export function createPublicAiTaskRunnerResources(input: {

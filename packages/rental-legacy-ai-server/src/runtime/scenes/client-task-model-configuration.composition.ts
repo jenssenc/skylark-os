@@ -1,7 +1,7 @@
 import { createTaskProviderDispatchCheck } from '../task-provider-dispatch';
 import type { SecretBox } from '@rental-os/platform-server/secret-box';
 import type { PrismaClient } from '@prisma/client';
-import { AiScopeRepository } from '../ai-scope.repository';
+import type { AiScopeRepository } from '../ai-scope.repository';
 import { gatewayBudgetPrincipal } from '../budget/gateway-budget-principal';
 import { ModelGatewayError, modelAdapterSupportsCapabilities } from '../model-gateway.ports';
 import { createPersistedTenantModelConfiguration, createScopeBoundTenantModelConnection } from '../tenant-model-config.composition';
@@ -111,9 +111,7 @@ export async function composeClientTaskModelConfiguration(input: AiClientTaskDep
   // A queued/paused task can build an inert assembly for startup/input handling.
   // This neither reads a model/credential nor permits invocation before RUNNING.
   await authorization.authority.resolve(taskId, 'read_metadata');
-  const scopes = new AiScopeRepository(dependencies.db, {
-    resolve: () => authorization.execution.authorize(taskId)
-  }, clock);
+  const scopes = authorization.execution.scopesForTask(taskId);
   const configuration = createPersistedTenantModelConfiguration({ db: dependencies.db, secrets,
     authorize: async (value, action) => {
       const expected = structuredClone(value);

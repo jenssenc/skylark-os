@@ -1,4 +1,5 @@
 import type { AiTaskTransactionBoundary } from '../task-transactions';
+import { AiStepOriginalRegistrationUnavailableError, AiStepRegistrationCommitUnknownError } from '@rental-os/ai-native-server/task-steps';
 import { randomUUID } from "node:crypto";
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import type { Prisma, PrismaClient } from "@prisma/client";
@@ -50,20 +51,8 @@ type Step = Prisma.AiStepGetPayload<{ select: typeof stepSelect }>;
 const conflict = () => new AiTaskRepositoryError("AI_REVISION_CONFLICT");
 const denied = () => new AiTaskRepositoryError("AI_ACCESS_DENIED");
 
-/** A trusted frozen plan/input has no registration to observe yet. This is
- * never an insertion grant or proof that an external action can be retried. */
-export class AiStepOriginalRegistrationUnavailableError extends AiTaskRepositoryError {
-  constructor() { super('AI_RESOURCE_UNAVAILABLE'); }
-}
-
-/** The original registration may be durable. Neither retry nor lease cleanup
- * may infer rollback from the missing transaction acknowledgement. */
-export class AiStepRegistrationCommitUnknownError extends Error {
-  readonly code = 'AI_RESULT_UNKNOWN' as const;
-  readonly retryable = false;
-  readonly nextAction = 'reconcile' as const;
-  constructor() { super('AI_RESULT_UNKNOWN'); }
-}
+/** The common Runner distinguishes an absent original from a lost commit acknowledgement. */
+export { AiStepOriginalRegistrationUnavailableError, AiStepRegistrationCommitUnknownError };
 
 /** Creates PENDING/NONE metadata, never a business action or a dispatch permit. */
 export class TaskStepRegistrationRepository {
