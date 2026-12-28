@@ -12,7 +12,7 @@ import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import type { ExceptionsContext } from "./ports";
 import type { InsurancePolicy } from "./insurance-contracts";
 
-function claimPolicy(order: Order, policy: InsurancePolicy) {
+export function claimPolicy(order: Order, policy: InsurancePolicy) {
   if (policy.tenantId !== order.tenantId || policy.customerUserId !== order.customerUserId || !policy.verification
     || !["documented", "cancelled"].includes(policy.state)) return false;
   if (policy.orderId === order.id) return policy.enterpriseId === order.enterpriseId;
@@ -28,7 +28,7 @@ function recoveryCommission(order: Order, value: Commission): value is Commissio
     && value.projectScope?.projectId === order.projectScope?.projectId && value.projectScope?.scopeId === order.projectScope?.scopeId;
 }
 
-function intersectCargo(lines: CargoLine[], source: CargoLine[]): CargoLine[] {
+export function intersectCargo(lines: CargoLine[], source: CargoLine[]): CargoLine[] {
   return lines.flatMap(({ lineId, unit, quantity }) => {
     const other = source.find(line => line.lineId === lineId && line.unit === unit);
     if (!other) return [];
@@ -38,7 +38,7 @@ function intersectCargo(lines: CargoLine[], source: CargoLine[]): CargoLine[] {
 }
 
 /** 分仓、分批可能在同一货物行留下多个位置。只合计原异常逐位置的数量，未逐行登记时沿原合同核量。 */
-function claimScope(order: Order, incident: Incident) {
+export function claimScope(order: Order, incident: Incident) {
   const payload = order.payload;
   if (payload.kind !== "transport" || incident.orderId !== order.id || incident.tenantId !== order.tenantId
     || incident.enterpriseId !== order.enterpriseId || incident.customerUserId !== order.customerUserId

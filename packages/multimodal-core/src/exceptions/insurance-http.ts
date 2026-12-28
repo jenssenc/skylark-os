@@ -1,8 +1,9 @@
-/** 普通保险登记只调用原异常服务；核验/撤保须企业当前confirm权限，客户只能登记或撤回本人草稿。 */
+/** 保单和保险案件共用原异常服务。保险人回复限合同企业确认岗登记，客户沿本人异常补件。 */
 import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { ExceptionAction, ExceptionsReceiptSchema, type ExceptionPermission } from "./contracts";
 import { CancelInsurancePolicy, InsuranceCoverageQuery, InsuranceCoverageSchema, InsuranceOptionsSchema, SaveInsurancePolicy, VerifyInsurancePolicy } from "./insurance-contracts";
+import { InsuranceCasePreparation, RecordInsuranceReply, ReportInsuranceCase, SupplementInsuranceCase } from "./insurance-case-contracts";
 import type { MultimodalExceptionsService } from "./service";
 const enterprise = z.object({ enterpriseId: z.string().uuid() }).strict(), id = z.object({ id: z.string().uuid() }).strict(), owned = enterprise.extend(id.shape),
   options = z.object({ orderId: z.string().uuid(), scope: z.enum(["contract", "project"]).default("contract") }).strict();
@@ -10,6 +11,11 @@ type Endpoint<Response extends z.ZodTypeAny> = { method: "GET" | "POST"; path: s
   permission: ExceptionPermission | "orders:self"; summary: string; response: Response; audience?: "client" };
 type Write<Body extends z.ZodTypeAny> = Endpoint<typeof ExceptionsReceiptSchema> & { body: Body };
 export interface TransportInsuranceHttp {
+  exceptionsInsuranceCasePreparation: Endpoint<typeof InsuranceCasePreparation> & { params: typeof owned };
+  exceptionsInsuranceReport: Write<typeof ReportInsuranceCase> & { params: typeof owned };
+  exceptionsInsuranceSupplement: Write<typeof SupplementInsuranceCase> & { params: typeof owned };
+  exceptionsInsuranceReply: Write<typeof RecordInsuranceReply> & { params: typeof owned };
+  customerInsuranceSupplement: Write<typeof SupplementInsuranceCase> & { params: typeof id };
   exceptionsInsuranceOptions: Endpoint<typeof InsuranceOptionsSchema> & { params: typeof enterprise; query: typeof options };
   exceptionsInsuranceCoverage: Endpoint<typeof InsuranceCoverageSchema> & { params: typeof enterprise; query: typeof InsuranceCoverageQuery };
   exceptionsInsuranceSave: Write<typeof SaveInsurancePolicy> & { params: typeof enterprise };
@@ -25,6 +31,16 @@ const read = { method: "GET", purpose: "business", startsNewBusiness: false, per
   write = { ...read, method: "POST", permission: "exceptions:manage", response: ExceptionsReceiptSchema } as const,
   customer = { permission: "orders:self", audience: "client" } as const;
 export const TRANSPORT_INSURANCE_HTTP: TransportInsuranceHttp = {
+  exceptionsInsuranceCasePreparation: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/insurance-options", params: owned,
+    response: InsuranceCasePreparation, summary: "核对原异常的已核保单、运输段和可报案货量" },
+  exceptionsInsuranceReport: { ...write, path: "enterprises/:enterpriseId/transport-incidents/:id/insurance-cases", params: owned,
+    body: ReportInsuranceCase, summary: "按保险人报案号登记原异常报案" },
+  exceptionsInsuranceSupplement: { ...write, path: "enterprises/:enterpriseId/transport-incidents/:id/insurance-cases/supplement", params: owned,
+    body: SupplementInsuranceCase, summary: "合同责任企业补充报案材料" },
+  exceptionsInsuranceReply: { ...write, path: "enterprises/:enterpriseId/transport-incidents/:id/insurance-cases/reply", params: owned,
+    permission: "exceptions:confirm", body: RecordInsuranceReply, summary: "登记保险人受理、补件要求、定损、核准或拒赔原件" },
+  customerInsuranceSupplement: { ...write, ...customer, path: "my/transport/incidents/:id/insurance-cases/supplement", params: id,
+    body: SupplementInsuranceCase, summary: "本人向原合同企业补充保险案件材料" },
   exceptionsInsuranceOptions: { ...read, path: "enterprises/:enterpriseId/transport-insurance/options", params: enterprise, query: options, response: InsuranceOptionsSchema, summary: "本合同真实保险登记范围" },
   exceptionsInsuranceCoverage: { ...read, path: "enterprises/:enterpriseId/transport-insurance/coverage", params: enterprise, query: InsuranceCoverageQuery, response: InsuranceCoverageSchema, summary: "本合同逐段逐货物保险覆盖证据" },
   exceptionsInsuranceSave: { ...write, path: "enterprises/:enterpriseId/transport-insurance", params: enterprise, body: SaveInsurancePolicy, summary: "登记本合同原保单草稿" },
@@ -40,6 +56,19 @@ type Handler = (principal: CorePrincipal, params?: unknown, input?: unknown) => 
 export type TransportInsuranceHandlers = { [K in keyof TransportInsuranceHttp]: Handler };
 export function createTransportInsuranceHandlers(service: MultimodalExceptionsService): TransportInsuranceHandlers {
   return {
+    exceptionsInsuranceCasePreparation: (principal, params) => {
+      const p = owned.parse(params); return service.insuranceCases.preparation(principal, p.enterpriseId, p.id);
+    },
+    exceptionsInsuranceReport: (principal, params, input) => {
+      const p = owned.parse(params); return service.insuranceCases.report(principal, p.enterpriseId, p.id, input);
+    },
+    exceptionsInsuranceSupplement: (principal, params, input) => {
+      const p = owned.parse(params); return service.insuranceCases.supplement(principal, p.enterpriseId, p.id, input);
+    },
+    exceptionsInsuranceReply: (principal, params, input) => {
+      const p = owned.parse(params); return service.insuranceCases.reply(principal, p.enterpriseId, p.id, input);
+    },
+    customerInsuranceSupplement: (principal, params, input) => service.insuranceCases.supplement(principal, null, id.parse(params).id, input),
     exceptionsInsuranceOptions: (principal, params, input) => { const q = options.parse(input); return service.insurance.options(principal, enterprise.parse(params).enterpriseId, q.orderId, q.scope); },
     exceptionsInsuranceCoverage: (principal, params, input) => service.insurance.coverage(principal, enterprise.parse(params).enterpriseId, input),
     exceptionsInsuranceSave: (principal, params, input) => service.insurance.save(principal, enterprise.parse(params).enterpriseId, input),

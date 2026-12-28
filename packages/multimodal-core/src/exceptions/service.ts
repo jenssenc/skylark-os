@@ -18,6 +18,7 @@ import { IncidentTransactions } from "./incidents";
 import { contractFulfillmentBalances } from "./fulfillment";
 import { TransportChangeRequests } from "./changes";
 import { TransportInsurance } from "./insurance";
+import { customerInsuranceProgress, TransportInsuranceCases } from "./insurance-cases";
 import { TransportClaims } from "./claims";
 import { TransportEmergencyResponse } from "./emergency";
 import { IncidentDraftTransactions } from "./incident-drafts";
@@ -30,10 +31,16 @@ import { ReverseReturnExecution } from "./reverse-return-execution";
 const operatorReadQuery = OperatorExceptionsQuery.refine(query => !query.waybillId || query.kind === "delivery",
   { path: ["waybillId"], message: "原运单筛选仅用于签收查询" });
 
-/** 主管接续和交出方内部冻结、操作号只供合同责任企业回查。 */
-function projectExceptionRecord(record: ExceptionRecord, enterpriseId: string | null, supervisionRead?: boolean): ExceptionRecord {
-  if (record.kind !== "incident" || enterpriseId === record.value.enterpriseId && !supervisionRead) return record;
-  const { supervision: _internal, pickupShortage: _source, ...value } = record.value;
+/** 保险人凭证仅限合同企业。本人按原合同核对公开回复，受托方只读原段异常。 */
+function projectExceptionRecord(record: ExceptionRecord, enterpriseId: string | null, access: ExceptionsContext["access"]): ExceptionRecord {
+  if (record.kind !== "incident") return record;
+  const { insuranceCases, insuranceProgress: _projection, ...original } = record.value;
+  if (enterpriseId === original.enterpriseId && !access.supervisionRead) {
+    return access.globalRead || access.operationsRead ? { kind: "incident", value: original } : record;
+  }
+  const { supervision: _internal, pickupShortage: _source, ...value } = original;
+  if (enterpriseId === null && insuranceCases?.length)
+    return { kind: "incident", value: { ...value, insuranceProgress: insuranceCases.map(customerInsuranceProgress) } };
   return { kind: "incident", value };
 }
 
@@ -41,6 +48,7 @@ export class MultimodalExceptionsService {
   readonly workflow: ExceptionsWorkflow; readonly cargo: ExceptionCargoTransactions; readonly deliveries: DeliveryTransactions; readonly incidents: IncidentTransactions;
   readonly changes: TransportChangeRequests;
   readonly insurance: TransportInsurance;
+  readonly insuranceCases: TransportInsuranceCases;
   readonly claims: TransportClaims;
   readonly emergency: TransportEmergencyResponse;
   readonly incidentDrafts: IncidentDraftTransactions;
@@ -59,6 +67,7 @@ export class MultimodalExceptionsService {
     this.originReturns = new OriginCargoReturns(this.workflow, this.cargo);
     this.deliveries = new DeliveryTransactions(this.workflow, this.cargo); this.incidents = new IncidentTransactions(this.workflow, this.cargo, this.reverseArrangements);
     this.insurance = new TransportInsurance(this.workflow);
+    this.insuranceCases = new TransportInsuranceCases(this.workflow);
     this.claims = new TransportClaims(this.workflow);
     this.emergency = new TransportEmergencyResponse(this.workflow);
     this.incidentDrafts = new IncidentDraftTransactions(this.workflow, this.incidents);
@@ -89,14 +98,14 @@ export class MultimodalExceptionsService {
           || record.value.operatorEnterpriseId !== source.waybill.operatorEnterpriseId)) exceptionDenied("签收分页包含本运单以外的原记录");
         await this.assertReadIn(context, record, enterpriseId ?? undefined);
       }
-      return { ...page, rows: page.rows.map(record => projectExceptionRecord(record, enterpriseId, access.supervisionRead)) };
+      return { ...page, rows: page.rows.map(record => projectExceptionRecord(record, enterpriseId, access)) };
     });
   }
   get(principal: CorePrincipal, enterpriseId: string | null, kindInput: unknown, id: string): Promise<ExceptionRecord> {
     const kind = ExceptionRecordKind.parse(kindInput), permission = enterpriseId ? "exceptions:read" : "orders:self";
     return this.workflow.execution.run({ principal, permission, purpose: "business" }, async (store, access) => {
       const context = this.workflow.context(principal, { store, access }), value = await this.workflow.get(context, kind, id), record = { kind, value } as ExceptionRecord;
-      await this.assertReadIn(context, record, enterpriseId ?? undefined); return projectExceptionRecord(record, enterpriseId, access.supervisionRead);
+      await this.assertReadIn(context, record, enterpriseId ?? undefined); return projectExceptionRecord(record, enterpriseId, access);
     });
   }
   deliveryOptions(principal: CorePrincipal, enterpriseId: string, orderId: string, waybillId?: string) {

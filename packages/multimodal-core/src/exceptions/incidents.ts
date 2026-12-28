@@ -14,6 +14,7 @@ import type { ReverseTransportArrangements } from "./reverse-arrangements";
 import { assertOriginReturnIn } from "./origin-return-source";
 import { dispositionReplacementIn } from "./disposition-supersession";
 import { NonCollectionSupervision } from "./non-collection-supervision";
+import { insuranceCasePending } from "./insurance-case-contracts";
 import { PickupShortages } from "./contracts";
 import { pickupShortagesIn } from "./pickup-shortage";
 import { uncollectedCustodian, uncollectedCustodyWorkIn, uncollectedReportIn } from "./uncollected-reverse-source";
@@ -322,6 +323,7 @@ export class IncidentTransactions {
       const previous = await this.workflow.get(context, "incident", id), order = await this.workflow.order(context, previous.orderId); expectPlanRevision(previous, command.expectedRevision);
       await this.workflow.owner(context, order, enterpriseId, "exceptions:confirm", true);
       if (previous.state !== "open") planConflict("异常已经办结");
+      if (previous.insuranceCases?.some(insuranceCasePending)) planConflict("保险报案仍待核准或拒赔原件，不能先办结异常");
       const facts = await this.cargo.facts(context, order), dispositions = (await context.store.exceptions.records(order.id, "disposition")).filter(value => value.incidentId === previous.id);
       const claims = (await context.store.exceptions.records(order.id, "claim")).filter(value => value.incidentId === previous.id);
       if (claims.some(value => ["submitted", "offered"].includes(value.state))) planConflict("原异常仍有待核或待对方确认索赔，不能先办结");

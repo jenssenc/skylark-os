@@ -7,6 +7,7 @@ import { ContractDeliveryMethod, DeliveryPaymentCheck } from "../orders/contract
 import { TransportChangeCommissionCancellation } from "./change-commission-contracts";
 import { TransportChangeRequestSchema, type TransportChangeRequest } from "./change-contracts";
 import { InsurancePolicySchema, type InsurancePolicy } from "./insurance-contracts";
+import { InsuranceCaseSchema, InsuranceProgressSchema } from "./insurance-case-contracts";
 import { TransportClaimSchema, type TransportClaim } from "./claim-contracts";
 import { EmergencyPlanSchema, TransportEmergencySchema, type EmergencyPlan, type TransportEmergency } from "./emergency-contracts";
 import { ReverseTransportArrangementInput, ReverseTransportArrangementSchema } from "./reverse-arrangement-contracts";
@@ -133,6 +134,7 @@ export const RequestNonCollectionSupervision = TakeNonCollectionSupervision.exte
 export const IncidentSchema = z.object({ ...stamp, state: z.enum(["open", "resolved"]), category: IncidentKind,
   deliveryId: Id.nullable(), waybillId: Id.nullable(), occurredAt: At, description: Evidence, evidence: Evidence,
   nonCollection: DeliveryNonCollection.optional(), supervision: NonCollectionSupervisionRecord.optional(),
+  insuranceCases: z.array(InsuranceCaseSchema).optional(), insuranceProgress: z.array(InsuranceProgressSchema).optional(),
   pickupShortage: PickupShortageSource.extend({ originalHoldId: Id, reportOperationId: Id }).strict().optional(),
   affected: z.array(IncidentAffected).max(100), resolutionIds: z.array(Id).max(1000),
   resolvedAt: At.nullable(), resolutionEvidence: Evidence.nullable(), liability: z.literal("undetermined") }).strict();
@@ -214,7 +216,8 @@ export const ExceptionsPage = z.object({ rows: z.array(ExceptionRecordSchema), t
 export const ExceptionsReceiptSchema = z.object({ operationId: Id, tenantId: PlatformId, enterpriseId: Id, actorEnterpriseId: Id.nullable(),
   orderId: Id, requesterUserId: PlatformId, incidentId: Id.optional(), action: z.enum(["grant_authority", "revoke_authority", "offer_delivery", "issue_delivery_release", "verify_delivery_pickup", "confirm_delivery", "cancel_delivery", "record_delivery_proxy", "verify_delivery_proxy",
     "report_incident", "request_non_collection_supervision", "take_non_collection_supervision", "save_incident_draft", "submit_incident_draft", "withdraw_incident_draft", "propose_disposition", "withdraw_disposition", "decide_disposition", "execute_disposition", "execute_uncollected_unload", "confirm_origin_return", "handover_reverse_return", "confirm_reverse_return", "resolve_incident", "save_change_request", "submit_change_request", "withdraw_change_request", "respond_change_request", "offer_change_agreement", "decide_change_agreement", "apply_change_contract", "apply_change_commissions", "respond_reverse_custody",
-    "save_policy", "verify_policy", "cancel_policy", "withdraw_policy", "submit_claim", "offer_claim", "decide_claim", "withdraw_claim", "reject_claim",
+    "save_policy", "verify_policy", "cancel_policy", "withdraw_policy", "report_insurance_case", "supplement_insurance_case", "record_insurance_reply",
+    "submit_claim", "offer_claim", "decide_claim", "withdraw_claim", "reject_claim",
     "save_emergency_plan", "activate_emergency_plan", "retire_emergency_plan", "record_emergency", "decide_emergency", "close_emergency"]),
   contractAdjustment: ContractAdjustmentResultReference.optional(),
   commissionCancellations: z.array(TransportChangeCommissionCancellation).min(1).max(100).optional(),

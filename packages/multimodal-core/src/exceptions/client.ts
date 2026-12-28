@@ -17,6 +17,7 @@ import { clientOriginReturnLines, clientActualLines, clientSealedDelivery, Excep
 import { DecideTransportChangeAgreement, SaveTransportChange, SubmitTransportChange, TransportChangeCommissionsStatus, TRANSPORT_CHANGE_LABELS, transportChangeLabel } from "./change-contracts";
 import { reversePlanProposalViewItems } from "./reverse-plan-proposal-view";
 import { InsuranceCoverageSchema, InsuranceOptionsSchema, SaveInsurancePolicy } from "./insurance-contracts";
+import { insuranceReplyLabels, SupplementInsuranceCase, type InsuranceProgressSchema } from "./insurance-case-contracts";
 import { ClaimFinanceStatusSchema, ClaimPreparationSchema, DecideTransportClaim, SubmitTransportClaim } from "./claim-contracts";
 import { DecideEmergency, EMERGENCY_MEASURES, EMERGENCY_SCENARIOS } from "./emergency-contracts";
 
@@ -25,9 +26,11 @@ export const EXCEPTIONS_CLIENT_ROUTES = { home: "transport-exception-orders", wo
   reverseReturn: "transport-reverse-return-confirm", originReturn: "transport-origin-return-confirm", confirm: "transport-delivery-confirm", proxyVerify: "transport-delivery-proxy-verify", decide: "transport-disposition-decide", changeDraft: "transport-change-draft", changeSubmit: "transport-change-submit", changeWithdraw: "transport-change-withdraw",
   changeAgreement: "transport-change-agreement",
   insuranceDraft: "transport-insurance-draft", insuranceCoverage: "transport-insurance-coverage", insuranceWithdraw: "transport-insurance-withdraw",
+  insuranceSupplement: "transport-insurance-supplement",
   claimSubmit: "transport-claim-submit", claimDecide: "transport-claim-decide", claimWithdraw: "transport-claim-withdraw", emergencyDecide: "transport-emergency-decide",
   incidentDraft: "transport-incident-draft", incidentEdit: "transport-incident-draft-edit", incidentSubmit: "transport-incident-draft-submit", incidentWithdraw: "transport-incident-draft-withdraw" } as const;
 export interface ExceptionsClientPort {
+  insuranceSupplement: ClientRoute["load"]; prepareInsuranceSupplement: ClientAction["prepare"];
   home: ClientRoute["load"]; workspace: ClientRoute["load"]; record: ClientRoute["load"]; fulfillment: ClientRoute["load"];
   report: ClientRoute["load"]; authority: ClientRoute["load"]; revoke: ClientRoute["load"]; confirm: ClientRoute["load"]; decide: ClientRoute["load"];
   prepareReport: ClientAction["prepare"]; prepareAuthority: ClientAction["prepare"]; prepareRevoke: ClientAction["prepare"];
@@ -66,6 +69,7 @@ const actions = {
   "withdraw-transport-claim": { route: routes.claimWithdraw, action: "withdraw_claim", orderTarget: false },
   "save-transport-insurance": { route: routes.insuranceDraft, action: "save_policy", orderTarget: true },
   "withdraw-transport-insurance": { route: routes.insuranceWithdraw, action: "withdraw_policy", orderTarget: false },
+  "supplement-transport-insurance": { route: routes.insuranceSupplement, action: "supplement_insurance_case", orderTarget: false },
   "save-transport-change": { route: routes.changeDraft, action: "save_change_request", orderTarget: true },
   "submit-transport-change": { route: routes.changeSubmit, action: "submit_change_request", orderTarget: false },
   "refresh-transport-change": { route: routes.changeSubmit, action: "save_change_request", orderTarget: false },
@@ -86,6 +90,7 @@ const actions = {
 type ActionId = keyof typeof actions;
 function current(scope: ClientScope, lifetime: ClientLifetime) { lifetime.assertCurrent(); if (scope.principal.audience !== "client") throw new ClientError("denied"); }
 function verifyRecord(record: ExceptionRecord, scope: ClientScope) {
+  if (record.kind === "incident" && record.value.insuranceCases !== undefined) throw new ClientError("unavailable");
   if (record.kind === "emergency_plan" || record.kind === "change_request" && record.value.operatorEnterpriseId !== record.value.enterpriseId
     || record.kind === "incident_draft" && (record.value.createdBy !== scope.principal.subjectId || record.value.requesterEnterpriseId !== null)
     || record.value.tenantId !== scope.principal.tenantId || record.value.customerUserId !== scope.principal.subjectId) throw new ClientError("unavailable"); return record;
@@ -107,6 +112,19 @@ function recordState(record: ExceptionRecord) {
     : record.kind === "emergency" ? ({ pending_confirmation: "待您后补确认", confirmed: "已确认，待企业核结", disputed: "已登记争议，待核实", closed: "保全已核结" }[record.value.state])
     : record.kind === "policy" && record.value.state === "cancelled" ? "已登记撤保生效" : states[record.value.state];
 }
+function insuranceItems(item: z.infer<typeof InsuranceProgressSchema>): ClientItem[] {
+  const rows: ClientItem[] = [{ id: "insurance-" + item.id, title: item.insurer + " · 报案号 " + item.caseNumber,
+    detail: [item.policyNumber, item.segmentTitle, item.location, item.reportedAt,
+      ...item.cargo.map(line => line.title + " " + line.quantity + projectCargoUnit(line.unit))].join(" · ") }];
+  for (const step of [...item.materials, ...item.replies].sort((a, b) => a.revision - b.revision)) {
+    const id = item.id + "-" + step.revision;
+    if ("material" in step) rows.push({ id, title: "本人已向合同企业补件 · " + step.at, detail: step.material + " · " + step.evidence });
+    else rows.push({ id, title: "保险人" + insuranceReplyLabels[step.kind] + " · " + step.respondedAt,
+      detail: [step.summary, step.dueAt && "补件截止 " + step.dueAt, step.amount && step.amount + " 元，到账以实际收款凭证为准。"].filter(Boolean).join(" · ") });
+  }
+  return rows;
+}
+
 function recordItems(record: ExceptionRecord, lines?: DeliveryPreparation["lines"]): ClientItem[] {
   const items: ClientItem[] = [{ id: "state", title: kinds[record.kind], status: recordState(record), detail: `原修订 ${record.value.revision} · ${record.value.updatedAt}` }];
   if (record.kind === "emergency") {
@@ -202,6 +220,7 @@ function recordItems(record: ExceptionRecord, lines?: DeliveryPreparation["lines
     const facts = record.value.nonCollection, labels = DELIVERY_NON_COLLECTION_LABELS;
     items.push({ id: "category", title: facts ? labels.reason[facts.reason] : categories[record.value.category], detail: `${record.value.occurredAt} · ${record.value.description}` },
       { id: "evidence", title: "原证据", detail: record.value.evidence }, { id: "resolution", title: "处理结果", detail: record.value.resolutionEvidence ?? "尚未办结；责任待原调查认定" });
+    for (const item of record.value.insuranceProgress ?? []) items.push(...insuranceItems(item));
     if (facts) items.push({ id: "non-collection-facts", title: "本批到达、等待与联系",
       detail: `到达 ${facts.arrivedAt}，开始等待 ${facts.waitingSince}；${labels.contactOutcome[facts.contactOutcome]}，${labels.cargoCondition[facts.cargoCondition]}。登记时货物仍由原承运方保管。` });
   }
@@ -355,7 +374,14 @@ export function createExceptionsClientPort(http: OrdersClientRequest, navigation
           detail: `原办理：${row.originalState === "cancel_pending" ? "待对方确认" : "已取消"}。${row.note}` });
       }
     }
-    if (value.kind === "incident") items.push({ id: "submit-claim", title: "向本合同责任企业提出索赔", destination: { routeId: routes.claimSubmit, params: { id: value.value.id } } });
+    if (value.kind === "incident") {
+      for (const item of value.value.insuranceProgress ?? []) {
+        if (value.value.state === "open" && item.canSupplement) items.push({ id: "supplement-" + item.id,
+          title: "向合同企业补件 · " + item.caseNumber,
+          destination: { routeId: routes.insuranceSupplement, params: { id: value.value.id, caseId: item.id } } });
+      }
+      items.push({ id: "submit-claim", title: "向本合同责任企业提出索赔", destination: { routeId: routes.claimSubmit, params: { id: value.value.id } } });
+    }
     if (value.kind === "incident_draft") {
       if (value.value.state === "draft") items.push(
         { id: "edit-draft", title: "编辑材料并刷新当前来源", destination: { routeId: routes.incidentEdit, params: { id: value.value.id } } },
@@ -624,6 +650,23 @@ export function createExceptionsClientPort(http: OrdersClientRequest, navigation
       return { path: `/my/transport/claims/${basis.id}/decide`, body: DecideTransportClaim.parse({ operationId, expectedRevision: basis.revision, decision: "reject", evidence: fields.evidence }) }; }),
     prepareClaimWithdraw: prepare("withdraw-transport-claim", (request, fields, operationId) => { const basis = exceptionClientBasis(request, "claim");
       return { path: `/my/transport/claims/${basis.id}/withdraw`, body: ExceptionAction.parse({ operationId, expectedRevision: basis.revision, evidence: fields.evidence }) }; }),
+    insuranceSupplement: async (request, scope, lifetime) => {
+      const record = await get(request, scope, lifetime, "incident"), caseId = Id.parse(request.params.caseId);
+      if (record.kind !== "incident" || record.value.state !== "open") throw new ClientError("unavailable");
+      const item = record.value.insuranceProgress?.find(row => row.id === caseId);
+      if (!item?.canSupplement) throw new ClientError("unavailable");
+      const value = record.value;
+      return { title: "向合同企业补交保险材料", description: "材料交给本合同责任企业，保险人受理进度以原回复为准。",
+        items: insuranceItems(item), emptyText: "请回到原异常核对报案。",
+        actionBasis: JSON.stringify(ExceptionClientBasis.parse({ id: value.id, kind: "incident", orderId: value.orderId,
+          revision: value.revision, state: value.state, insuranceCaseId: item.id })) };
+    },
+    prepareInsuranceSupplement: prepare("supplement-transport-insurance", (request, fields, operationId) => {
+      const basis = exceptionClientBasis(request, "incident", "open");
+      if (!basis.insuranceCaseId || basis.insuranceCaseId !== request.params.caseId) throw new ClientError("unavailable");
+      return { path: "/my/transport/incidents/" + basis.id + "/insurance-cases/supplement", body: SupplementInsuranceCase.parse({
+        operationId, caseId: basis.insuranceCaseId, expectedRevision: basis.revision, material: fields.material, evidence: fields.evidence }) };
+    }),
     insuranceWithdraw: recordForm("policy", "draft"),
     insuranceDraft: async (request, scope, lifetime) => {
       const id = Id.parse(request.params.id), insuranceScope = z.enum(["contract", "project"]).parse(request.params.scope ?? "contract"), original = await order(id, scope, lifetime),

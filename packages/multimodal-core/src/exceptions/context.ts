@@ -21,6 +21,7 @@ import { assertDispositionDecisionReceiptIn } from "./disposition-supersession";
 
 import { assertReverseCustodyReceiptIn } from "./reverse-custody-facts";
 import { assertNonCollectionSupervisionReceiptIn } from "./non-collection-supervision";
+import { assertInsuranceCaseReceiptIn } from "./insurance-cases";
 import { uncollectedCustodian, uncollectedReportIn } from "./uncollected-reverse-source";
 
 export function exceptionDenied(message: string): never { throw new MultimodalError("denied", message); }
@@ -261,6 +262,7 @@ export class ExceptionsWorkflow {
     await assertReverseReturnReceiptIn(context, receipt);
     await assertReverseCustodyReceiptIn(context, receipt);
     await assertNonCollectionSupervisionReceiptIn(context, receipt);
+    await assertInsuranceCaseReceiptIn(context, order, receipt);
     if (receipt.action === "report_incident" && receipt.records.length > 1) {
       const [report, close] = receipt.records, repo = context.store.exceptions;
       if (receipt.records.length !== 2 || report.kind !== "incident" || report.revision !== 1 || close.kind !== "delivery")
