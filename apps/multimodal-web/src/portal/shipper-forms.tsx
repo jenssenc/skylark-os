@@ -5,7 +5,8 @@ import { isoToLocalInput, localInputToIso } from "./shipping-time";
 import { AmountFields } from "../finance/amount-fields";
 import { AftercareFields } from "../transport/aftercare-fields";
 import { returning } from "../transport/aftercare-input";
-import { authorityChoices } from "../transport/delivery-review";
+import { authorityChoices, needsMeasurement } from "../transport/delivery-review";
+import { deliveryActualInputBasis, deliveryActualInputRows } from "../transport/delivery-actual-input";
 import { deliverySource } from "../transport/delivery-source";
 import { Fragment, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { MapPin, Plus, Trash2 } from "lucide-react";
@@ -87,7 +88,7 @@ function cleanFieldLabel(raw: string, required?: boolean): string {
     .replace(/（班期支持时填写）/gu, "")
     .replace(/（新建必填）/gu, "")
     .trim();
-  return required ? cleaned : `${cleaned}${cleaned.includes("选填") ? "" : "（选填）"}`;
+  return required || cleaned.includes("必填") || cleaned.includes("选填") ? cleaned : cleaned + "（选填）";
 }
 
 function DateTimeField({
@@ -1012,6 +1013,9 @@ export function ShipperStructuredFields({
   }
 
   // 7. 通用字段智能升级（日期时间选择器、枚举下拉框、多列紧凑编排）
+  const batch = action.id === "confirm-transport-delivery" && deliveryActualInputBasis(context.request, context.page);
+  const actual = batch && !batch.wholeBoxTransfer && deliveryActualInputRows(draft.actualLines ?? "", batch.lines.length);
+  const measured = !!actual && needsMeasurement(actual);
   return (
     <div style={{ display: "grid", gap: 14 }}>
       {fields.map(field => {
@@ -1081,7 +1085,7 @@ export function ShipperStructuredFields({
         }
         if ((confirm || returned) && field.name === "weightUnit") {
           return <div key={field.name}>
-            <Select label={returned ? "收回计量重量单位" : "本批计量重量单位（有实收或计量时必填）"} required={returned} placeholder="按原凭证选择"
+            <Select label={returned ? "收回计量重量单位" : "本批计量重量单位（有实收或计量时必填）"} required={returned || measured} placeholder="按原凭证选择"
               value={draft.weightUnit ?? ""} disabled={disabled || busy} onValueChange={weightUnit => onUpdate({ weightUnit })}
               options={[{ value: "kg", label: "千克（kg）" }, { value: "tonne", label: "吨（t）" }]} />
             {draft.weightUnit && <Button type="button" size="sm" variant="ghost" disabled={disabled || busy}
@@ -1101,7 +1105,7 @@ export function ShipperStructuredFields({
         }
 
         if (DATETIME_FIELD_NAMES.has(field.name)) {
-          const required = field.required || (change && field.name === "requestedArrivalAt");
+          const required = field.required || (change && field.name === "requestedArrivalAt") || (measured && field.name === "measuredAt");
           return (
             <DateTimeField
               key={field.name}
@@ -1169,6 +1173,7 @@ export function ShipperStructuredFields({
         }
 
         const required = field.required || (action.id === "progress-cooperation" && field.name === "completionEvidence" && draft.state === "completed")
+          || (measured && ["measurementSource", "measurementReference", "measurementEvidence"].includes(field.name))
           || (action.id === "save-recurring-template" && !context.request.params.id && ["title", "batchCount"].includes(field.name))
           || (action.id === "grant-receipt-authority" && field.name.startsWith("pickup"));
         const niceLabel = cleanFieldLabel(field.label[locale], required);

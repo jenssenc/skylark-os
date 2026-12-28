@@ -5,6 +5,12 @@ import { EXCEPTIONS_CLIENT_ROUTES as routes } from "@rental-os/multimodal-core/c
 import { TRANSPORT_CLIENT_ROUTES } from "../transport";
 
 const id = z.string().uuid();
+const parent = {
+  delivery: { targets: ["incident"], label: "重新核对原交付批次" },
+  incident: { targets: ["delivery", "disposition", "emergency"], label: "重新核对原异常与处置" },
+  disposition: { targets: ["incident"], label: "重新核对原处置方案" },
+  emergency: { targets: ["incident"], label: "重新核对原保全与后补决定" }
+};
 const forms = new Map<string, [string, string]>([
   [routes.claimSubmit, ["incident", "核对原异常"]],
   [routes.insuranceSupplement, ["incident", "从原异常核对保险进度与本人补件"]],
@@ -30,6 +36,12 @@ export function aftercareRecovery(source: ClientDestination | undefined, registe
   const form = forms.get(route);
   if (form && id.safeParse(params.id).success) offer(form[1], routes.record, { id: params.id, kind: form[0] });
   if (route === routes.record) {
+    // 关联页引用的是进入时的修订。换版后只返回来源重读，不能去掉修订直接打开下游记录。
+    const kind = params.followUpKind;
+    if (Object.hasOwn(parent, kind) && id.safeParse(params.followUpId).success && id.safeParse(params.orderId).success) {
+      const from = parent[kind as keyof typeof parent];
+      if (from.targets.includes(params.kind)) offer(from.label, routes.record, { kind, id: params.followUpId, orderId: params.orderId });
+    }
     const claim = params.kind === "incident" ? params.claimOriginId : params.kind === "policy" ? params.policyClaimId : undefined;
     if (claim && id.safeParse(claim).success) offer("重新核对原索赔", routes.record, { kind: "claim", id: claim });
     if (params.kind === "policy" && id.safeParse(params.insuranceOriginOrderId).success)

@@ -148,10 +148,10 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
       action("transport-delivery-confirm", "confirm-transport-delivery", text("确认本批实际签收与差异", "Confirm actual receipt and discrepancies"), [
         field("actualLines", "逐行填写：序号｜实收｜拒收｜短少｜实收中破损｜实测净重｜实测体积｜本行货况依据。每行一条，数量0须明填；未测净重或体积填-。", "One line each: number | received | refused | shortage | damaged received | measured net weight | volume m3 | cargo evidence. Enter explicit zeroes; use - for unmeasured dimensions.", true, true, 18000),
         field("weightUnit", "计量重量单位（kg／tonne，有实收必填）", "Measured weight unit: kg / tonne", false),
-        field("measuredAt", "实际计量时间（含时区，有实收必填）", "Measurement time with timezone", false),
-        field("measurementSource", "本批计量来源（有实收必填）", "Measurement source", false, false, 160),
-        field("measurementReference", "本批原计量凭证号（有实收必填）", "Original measurement reference", false, false, 160),
-        field("measurementEvidence", "本批计量凭证（有实收必填）", "Measurement evidence", false, true),
+        field("measuredAt", "实际计量时间（有实收或计量时必填）", "Measurement time with timezone", false),
+        field("measurementSource", "本批计量来源（有实收或计量时必填）", "Measurement source", false, false, 160),
+        field("measurementReference", "本批原计量凭证号（有实收或计量时必填）", "Original measurement reference", false, false, 160),
+        field("measurementEvidence", "本批计量凭证（有实收或计量时必填）", "Measurement evidence", false, true),
         field("signedAt", "实际签收时间（含时区）", "Actual signing time with timezone"),
         field("signatureEvidence", "本次签收依据", "Receipt evidence", true, true), field("identityEvidence", "本人收货身份依据", "Recipient identity evidence", true, true), evidence
       ], port.prepareConfirm, port)
