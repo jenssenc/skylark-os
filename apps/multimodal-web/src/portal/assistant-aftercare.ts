@@ -4,7 +4,7 @@ import { EXCEPTIONS_CLIENT_ROUTES as routes } from "@rental-os/multimodal-core/c
 
 const topics = [
   ["claim", /索赔|理赔|赔偿|赔付|赔款/],
-  ["incident", /异常|短少|少收|少了|少到|货损|破损|丢失|差异|拒收|索赔|理赔|赔偿/],
+  ["incident", /异常|短少|少收|少了|少到|货损|破损|丢失|差异|拒收|索赔|理赔|赔偿|报案|定损|拒赔|保险.*(?:补件|回复|进度|核准|受理)/],
   ["disposition", /退运|退还|退回|收回|处置|拒收/],
   ["emergency", /应急|保全|后补确认/],
   ["policy", /保单|保险|承保|撤保/],
@@ -28,8 +28,12 @@ export function aftercareContract(destination: ClientDestination) {
 
 // 签收凭证、身份证明和附件只在原业务中复核，助手仅列原状态、数量和进度。
 const summary = /^(?:state|source|category|proposal|amount|responsible|offer|finance|coverage|period|verification|cancel|due|decision|close|follow-up-summary|delivery-payment-check|delivery-offer-time|claim-origin-version|claim-original-policy|(?:line|affected|claim-line|claim-charge|cargo)-.+)$/u;
-export function aftercareSummary(destination: ClientDestination, item: ClientItem) {
-  return local(destination.routeId) !== routes.record || summary.test(item.id);
+const insuranceCase = /^insurance-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+export function aftercareSummary(destination: ClientDestination, item: ClientItem): ClientItem[] {
+  if (local(destination.routeId) !== routes.record || summary.test(item.id)) return [item];
+  // 报案详情含保单号、出险地点和货物明细，助手只列报案标题和保险人进度。
+  if (destination.params?.kind !== "incident" || !insuranceCase.test(item.id) || !item.status) return [];
+  return [{ id: item.id, title: item.title, status: item.status }];
 }
 
 export function prioritizeAftercare(rows: ClientItem[], kinds: readonly string[]) {
