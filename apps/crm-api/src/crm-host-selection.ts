@@ -42,6 +42,8 @@ export type CrmHttpFactory<Host> = Pick<ModuleMetadata, "imports"> & Pick<Factor
 };
 export interface CrmHostSelection {
   setup: RentalHostCoreSetup<CrmBinding>;
+  /** 使用已核 CRM 包的事实端口，沿宿主原 Client 和原事务接线。 */
+  bindPlatformData(database: RentalHostCoreContext["database"]): RentalHostCoreContext["database"];
   connect(binding: CrmBinding, input: {
     database: RentalHostCoreContext["database"];
     identities: RentalHostCoreContext["users"];
@@ -53,8 +55,9 @@ export interface CrmHostSelection {
 }
 export type PrepareCrmHost = (lock: CoreDeploymentLock, handoff?: () => AutomationEventHandoff<Tx>) => CrmHostSelection;
 
-export function prepareSelectedCrmHost(lock: CoreDeploymentLock, handoff?: Parameters<PrepareCrmHost>[1]) {
+export function prepareSelectedCrmHost(lock: CoreDeploymentLock, handoff?: Parameters<PrepareCrmHost>[1], prepare?: PrepareCrmHost) {
   if (!lock.cores.some(({ manifest }) => manifest.id === "crm")) return undefined;
+  if (prepare) return prepare(lock, handoff);
   const { prepareCrmHost }: { prepareCrmHost: PrepareCrmHost } = require("./crm-collaboration-core");
   return prepareCrmHost(lock, handoff);
 }
