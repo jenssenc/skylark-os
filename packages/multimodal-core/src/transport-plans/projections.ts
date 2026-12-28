@@ -3,10 +3,19 @@ import { z } from "zod";
 import { BillingMoney, BillingTotals } from "../billing/contracts";
 import { CommissionSchema, type Commission } from "./contracts";
 
-export const SupplierCommission = CommissionSchema.omit({ pricingLines: true, calculation: true }).extend({
+export const SupplierCommission: z.ZodObject<Omit<typeof CommissionSchema.shape, "pricingLines" | "calculation"> & {
+  agreedPrice: z.ZodNullable<z.ZodObject<{
+    currency: z.ZodLiteral<"CNY">; totals: typeof BillingTotals;
+    lines: z.ZodArray<z.ZodObject<{
+      lineId: z.ZodString; title: z.ZodString; net: typeof BillingMoney; tax: typeof BillingMoney; gross: typeof BillingMoney;
+    }, "strict">>;
+  }, "strict">>;
+}, "strict"> = CommissionSchema.omit({ pricingLines: true, calculation: true }).extend({
   agreedPrice: z.object({ currency: z.literal("CNY"), lines: z.array(z.object({ lineId: z.string(), title: z.string(), net: BillingMoney, tax: BillingMoney, gross: BillingMoney }).strict()), totals: BillingTotals }).strict().nullable()
 }).strict();
-export const SupplierCommissionPage = z.object({ rows: z.array(SupplierCommission), total: z.number().int().min(0) }).strict();
+export const SupplierCommissionPage: z.ZodObject<{
+  rows: z.ZodArray<typeof SupplierCommission>; total: z.ZodNumber;
+}, "strict"> = z.object({ rows: z.array(SupplierCommission), total: z.number().int().min(0) }).strict();
 export function supplierCommission(value: Commission): z.infer<typeof SupplierCommission> {
   const { pricingLines: _pricing, calculation, ...shared } = value;
   const agreedPrice = calculation?.status === "ready" && calculation.totals ? { currency: "CNY" as const,

@@ -1,9 +1,11 @@
 /** 原事务内冻结付款债务和逐商户结果；原收款/核销另行核实，外部发送由中心MM14提交后调度。 */
 import { createHash, randomUUID } from "node:crypto";
+import type { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../../contracts";
 import type { MoneyMovement } from "../contracts";
 import type { SettlementContext, SettlementContextRunner } from "../context";
+import type { SettlementReceipt } from "../receipt-contracts";
 import type { SettlementMoneyService } from "../money";
 import { chargeAmounts, moneyCents, netAllocated, positiveMoney, requirePositiveAmount, settlementConflict } from "../ledger";
 import { customerFinanceSource } from "../customer-source";
@@ -31,12 +33,12 @@ export class SettlementPaymentOrderService {
     if (order.items.every(item => item.enterpriseId === context.enterprise.id)) return;
     if (!await this.sources.authorizeOrder?.(context.store, context.access, order)) throw new MultimodalError("denied", "缺少该跨企业客户总单的当前付款范围授权");
   }
-  async find(context: SettlementContext, id: string) {
+  async find(context: SettlementContext, id: string): Promise<PaymentOrder> {
     const value = await context.store.settlements.paymentOrders.order(context.enterprise.id, Id.parse(id));
     if (!value) throw new MultimodalError("not_found", "付款总单不存在或不可见");
     await this.authorizeOrder(context, value); return value;
   }
-  page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  page(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<{ rows: PaymentOrder[]; total: number }> {
     const query = PaymentQuery.parse(input);
     return this.runner.read(principal, enterpriseId, async context => {
       const page = await context.store.settlements.paymentOrders.orders(enterpriseId, query);
@@ -44,7 +46,7 @@ export class SettlementPaymentOrderService {
       for (const order of page.rows) await this.authorizeOrder(context, order); return page;
     });
   }
-  get(principal: CorePrincipal, enterpriseId: string, id: string) {
+  get(principal: CorePrincipal, enterpriseId: string, id: string): Promise<z.infer<typeof PaymentOrderDetail>> {
     return this.runner.read(principal, enterpriseId, async context => {
       const order = await this.find(context, id), knownItems = order.items.filter(item => ["succeeded", "failed", "closed"].includes(item.state)).length;
       return PaymentOrderDetail.parse({ order, observations: await context.store.settlements.paymentOrders.observations(enterpriseId, id), knownItems, unresolvedItems: order.items.length - knownItems });
@@ -173,7 +175,7 @@ export class SettlementPaymentOrderService {
     }
     return output;
   }
-  prepare(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  prepare(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = PreparePaymentOrder.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:prepare", "payment-order-prepare", parsed, context => this.prepareIn(context, parsed));
   }
@@ -218,7 +220,7 @@ export class SettlementPaymentOrderService {
       assertPaymentTotal(value); await this.authorizeOrder(context, value);
       await context.store.settlements.paymentOrders.saveOrder(value, 0); return { kind: "payment_order", value };
   }
-  confirm(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  confirm(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = ConfirmPaymentOrder.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-order-confirm:${id}`, parsed, context => this.confirmIn(context, id, parsed));
   }
@@ -259,7 +261,7 @@ export class SettlementPaymentOrderService {
         evidence: parsed.externalConfirmation ? `${parsed.evidence}\n付款人确认：${parsed.externalConfirmation.payerName}；${parsed.externalConfirmation.evidence}` : parsed.evidence });
       await context.store.settlements.paymentOrders.saveOrder(value, previous.revision); return { kind: "payment_order", value };
   }
-  decide(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  decide(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = PaymentOrderDecision.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-order-${parsed.decision}:${id}`, parsed, async context => {
       const previous = await this.find(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -280,7 +282,7 @@ export class SettlementPaymentOrderService {
       await context.store.settlements.paymentOrders.saveOrder(value, previous.revision); return { kind: "payment_order", value };
     });
   }
-  observe(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  observe(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = ObservePaymentResult.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-order-result:${id}`, parsed, context => this.observeIn(context, id, parsed));
   }
@@ -300,14 +302,14 @@ export class SettlementPaymentOrderService {
   observeVerifiedIn(context: VerifiedPaymentObservationContext, evidenceId: string) {
     return applyVerifiedPaymentObservationIn(context, evidenceId, this.runner.clock);
   }
-  linkReceipt(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  linkReceipt(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = LinkPaymentReceipt.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-order-receipt:${id}`, parsed, async context => {
       const previous = await this.find(context, id);
       return { kind: "payment_order", value: await this.linkReceiptIn(context, previous, parsed) };
     });
   }
-  recordManualOutcome(principal: CorePrincipal, enterpriseId: string, itemId: string, input: unknown) {
+  recordManualOutcome(principal: CorePrincipal, enterpriseId: string, itemId: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(itemId); const parsed = RecordManualPaymentOutcome.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-item-manual:${itemId}`, parsed, async context => {
       const repository = context.store.settlements.paymentOrders, previous = await repository.itemOrder(enterpriseId, itemId);
@@ -324,7 +326,7 @@ export class SettlementPaymentOrderService {
       await repository.saveOrder(value, previous.revision); return { kind: "payment_item", value: this.sellerProjection(value, itemId, enterpriseId) };
     });
   }
-  linkSellerReceipt(principal: CorePrincipal, enterpriseId: string, itemId: string, input: unknown) {
+  linkSellerReceipt(principal: CorePrincipal, enterpriseId: string, itemId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = LinkPaymentReceipt.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-item-receipt:${itemId}`, parsed, async context => {
       if (parsed.itemId !== Id.parse(itemId)) settlementConflict("原付款子单定位不符");
@@ -334,7 +336,7 @@ export class SettlementPaymentOrderService {
     });
   }
   private async applyLimitedDebtsIn(context: SettlementContext, order: PaymentOrder, item: PaymentItem,
-    parsed: import("zod").z.infer<typeof LinkPaymentReceipt>, limit: "reduction" | "uncontested"): Promise<NonNullable<PaymentItem["adjustedReceipt"]>> {
+    parsed: z.infer<typeof LinkPaymentReceipt>, limit: "reduction" | "uncontested"): Promise<NonNullable<PaymentItem["adjustedReceipt"]>> {
     const confirmation = order.confirmation;
     if (item.receiptMovementId || item.debtApplied || !confirmation || confirmation.fingerprint !== paymentConfirmationFingerprint(order))
       return settlementConflict("按当前额度核销只能办理尚未关联银行收款的原已确认付款方案");
@@ -378,7 +380,7 @@ export class SettlementPaymentOrderService {
     return { lines, allocatedAmount: positiveMoney(applied), unallocatedAtLink: positiveMoney(moneyCents(movement.amount) - applied), evidence: parsed.evidence,
       ...(limit === "uncontested" ? { basis: "uncontested" as const } : {}) };
   }
-  private async linkReceiptIn(context: SettlementContext, previous: PaymentOrder, parsed: import("zod").z.infer<typeof LinkPaymentReceipt>) {
+  private async linkReceiptIn(context: SettlementContext, previous: PaymentOrder, parsed: z.infer<typeof LinkPaymentReceipt>) {
       if (parsed.applyAfterReduction && parsed.applyUncontested) return settlementConflict("请选择一种当前到账核销方式");
       const repo = context.store.settlements, enterpriseId = context.enterprise.id; this.runner.expected(previous, parsed.expectedRevision);
       const item = previous.items.find(item => item.id === parsed.itemId);

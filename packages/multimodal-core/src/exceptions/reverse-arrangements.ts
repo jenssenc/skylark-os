@@ -169,7 +169,7 @@ export class ReverseTransportArrangements {
     }
   }
   /** 准备、提案和实际退回共用原数量来源；只读核对不等于客户批准或实际签署。 */
-  async returnBasisIn(context: ExceptionsContext, pickupId: string, waybillId: string) {
+  async returnBasisIn(context: ExceptionsContext, pickupId: string, waybillId: string): ReturnType<ReverseTransportArrangements["returnBasisFactsIn"]> {
     const pickup = await this.workflow.get(context, "disposition", pickupId);
     await this.workflow.assertReadIn(context, { kind: "disposition", value: pickup }, pickup.enterpriseId);
     return this.returnBasisFactsIn(context, pickupId, waybillId);
@@ -234,11 +234,11 @@ export class ReverseTransportArrangements {
     related.clear(); for (const id of lineage.keys()) related.add(id);
     return { pickup, arrangement, receiver, scope, order, facts, related };
   }
-  async assertReturnProposalIn(context: ExceptionsContext, disposition: Disposition) {
+  async assertReturnProposalIn(context: ExceptionsContext, disposition: Disposition): ReturnType<ReverseTransportArrangements["returnBasisFactsIn"]> {
     await this.workflow.assertReadIn(context, { kind: "disposition", value: disposition }, disposition.enterpriseId);
     return this.assertReturnProposalFactsIn(context, disposition);
   }
-  async assertReturnProposalFactsIn(context: ExceptionsContext, disposition: Disposition) {
+  async assertReturnProposalFactsIn(context: ExceptionsContext, disposition: Disposition): ReturnType<ReverseTransportArrangements["returnBasisFactsIn"]> {
     if (!disposition.reversePickupDispositionId || !disposition.reversePlanId || !disposition.reverseWaybillId || !disposition.node)
       planConflict("退回提案须有原实际接回、逆向计划、已到达运单和最终接收节点");
     const basis = await this.returnBasisFactsIn(context, disposition.reversePickupDispositionId!, disposition.reverseWaybillId!),

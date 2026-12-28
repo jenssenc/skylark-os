@@ -32,7 +32,11 @@ export const ProcurementReceivableRecord = z.object({
 }).strict();
 export type ProcurementReceivableRecord = z.infer<typeof ProcurementReceivableRecord>;
 export const ProcurementReceivablePublicRecord = ProcurementReceivableRecord.omit({ tenantId: true });
-export const ProcurementReceivablePreparation = z.object({
+export const ProcurementReceivablePreparation: z.ZodObject<{
+  enterpriseId: typeof SettlementId; mappingId: typeof SettlementId; basis: typeof ProcurementReceivableSource;
+  mapping: typeof PricingSnapshotSchema; sourceFingerprint: typeof Fingerprint; expectedVersion: z.ZodNumber;
+  latest: z.ZodNullable<typeof ProcurementReceivablePublicRecord>; existingChargeId: z.ZodNullable<typeof SettlementId>;
+}, "strict"> = z.object({
   enterpriseId: SettlementId, mappingId: SettlementId, basis: ProcurementReceivableSource, mapping: PricingSnapshotSchema,
   sourceFingerprint: Fingerprint, expectedVersion: z.number().int().min(0),
   latest: ProcurementReceivablePublicRecord.nullable(), existingChargeId: SettlementId.nullable()
@@ -41,19 +45,31 @@ export type ProcurementReceivablePreparation = z.infer<typeof ProcurementReceiva
 export const ProcurementReceivableHistoryQuery = z.object({
   offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20)
 }).strict();
-export const ProcurementReceivableHistory = z.object({
+export const ProcurementReceivableHistory: z.ZodObject<{
+  enterpriseId: typeof SettlementId; mappingId: typeof SettlementId; source: typeof ProcurementReceivableSource.shape.source;
+  rows: z.ZodArray<typeof ProcurementReceivablePublicRecord>; total: z.ZodNumber;
+}, "strict"> = z.object({
   enterpriseId: SettlementId, mappingId: SettlementId, source: ProcurementReceivableSource.shape.source,
   rows: z.array(ProcurementReceivablePublicRecord).max(100), total: z.number().int().min(0)
 }).strict();
-export const ProcurementReceivableReceipt = z.object({
+export const ProcurementReceivableReceipt: z.ZodObject<{
+  operationId: typeof SettlementId; enterpriseId: typeof SettlementId; value: typeof ProcurementReceivablePublicRecord;
+}, "strict"> = z.object({
   operationId: SettlementId, enterpriseId: SettlementId, value: ProcurementReceivablePublicRecord
 }).strict();
 export type ProcurementReceivableReceipt = z.infer<typeof ProcurementReceivableReceipt>;
-export const ProcurementReceivableReceiptLookup = z.discriminatedUnion("status", [
+export const ProcurementReceivableReceiptLookup: z.ZodDiscriminatedUnion<"status", [
+  z.ZodObject<{ status: z.ZodLiteral<"absent"> }, "strict">,
+  z.ZodObject<{ status: z.ZodLiteral<"recorded">; receipt: typeof ProcurementReceivableReceipt }, "strict">
+]> = z.discriminatedUnion("status", [
   z.object({ status: z.literal("absent") }).strict(),
   z.object({ status: z.literal("recorded"), receipt: ProcurementReceivableReceipt }).strict()
 ]);
-export const StoredProcurementReceivableReceipt = z.object({
+export const StoredProcurementReceivableReceipt: z.ZodObject<{
+  operationId: typeof SettlementId; tenantId: typeof PlatformId; enterpriseId: typeof SettlementId;
+  actorId: typeof PlatformId; audience: z.ZodLiteral<"operator">; fingerprint: typeof Fingerprint;
+  enterprise: typeof EnterpriseSchema; value: typeof ProcurementReceivableRecord;
+}, "strict"> = z.object({
   operationId: SettlementId, tenantId: PlatformId, enterpriseId: SettlementId, actorId: PlatformId,
   audience: z.literal("operator"), fingerprint: Fingerprint, enterprise: EnterpriseSchema, value: ProcurementReceivableRecord
 }).strict();

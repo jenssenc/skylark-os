@@ -1,5 +1,6 @@
 /** 实际费用和收入确认；报价只作为原依据，确认费用、阶段履约和收入冲减分别留账。 */
 import { createHash } from "node:crypto";
+import type { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
 import { BillingCalculatedLine, BillingTotals } from "../billing/contracts";
@@ -12,6 +13,7 @@ import { FinancialProjectSnapshot } from "./contracts";
 import { BusinessReference, ChargeAdjustmentCommand, ChargeAdjustmentSchema, ChargeDetailSchema, ChargeSchema, DecideCharge, FeeSourceReference, LegalPartySnapshot, PrepareCharge, RecognizeRevenue, RefreshCharge, ReverseRevenue,
   ChargeDueSchema, RevenueRecognitionSchema, SetDeductibleTax, SettlementQuery, TradeLinkSchema, type Charge } from "./contracts";
 import type { SettlementContext, SettlementContextRunner } from "./context";
+import type { SettlementReceipt } from "./receipt-contracts";
 import { chargeAmounts, chargeBalance, isNoReceivableCharge, moneyCents, requireBalancedAmounts, requirePositiveAmount, revenueNet, settlementConflict } from "./ledger";
 import type { SettlementAdjustmentFact, SettlementFeeFact } from "./ports";
 import { ChargePreparation } from "./charge-import/contracts";
@@ -38,11 +40,11 @@ export function tradeFingerprint(source: Pick<SettlementFeeFact, "tradeId" | "se
 
 export class SettlementChargeService {
   constructor(private readonly runner: SettlementContextRunner) {}
-  page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  page(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<{ rows: Charge[]; total: number }> {
     const query = SettlementQuery.parse(input); return this.runner.read(principal, enterpriseId, async context =>
       context.store.settlements.charges(enterpriseId, query, await readSettlementScopeIn(context, this.runner.sources)));
   }
-  async find(context: SettlementContext, id: string) {
+  async find(context: SettlementContext, id: string): Promise<Charge> {
     Id.parse(id); const value = await context.store.settlements.charge(context.enterprise.id, id);
     if (!value) throw new MultimodalError("not_found", "费用不存在或不可见"); return value;
   }
@@ -52,7 +54,7 @@ export class SettlementChargeService {
     await assertSettlementReceiptAuthority(context, this.runner.sources, { kind: "charge", value, adjustment: null, evidence: value.evidence });
     return value;
   }
-  async detailIn(context: SettlementContext, id: string) {
+  async detailIn(context: SettlementContext, id: string): Promise<z.infer<typeof ChargeDetailSchema>> {
     const charge = await this.find(context, id), repository = context.store.settlements;
     const adjustments = await repository.adjustments(context.enterprise.id, id), revenues = await repository.revenues(context.enterprise.id, id),
       allocations = await repository.allocations(context.enterprise.id, { chargeId: id });
@@ -68,7 +70,7 @@ export class SettlementChargeService {
     const collection = await reader.review(detail.charge, detail.balance, detail.due?.dueAt ?? detail.charge.dueAt);
     return ChargeDetailSchema.parse({ ...detail, collection });
   }
-  get(principal: CorePrincipal, enterpriseId: string, id: string) {
+  get(principal: CorePrincipal, enterpriseId: string, id: string): Promise<z.infer<typeof ChargeDetailSchema>> {
     return this.runner.read(principal, enterpriseId, async context => {
       const detail = await this.observedDetailIn(context, id);
       const quantityChanges = await readChargeQuantityChangesIn(context, detail.charge, detail.adjustments);
@@ -171,7 +173,7 @@ export class SettlementChargeService {
       seller: source.seller, buyer: source.buyer, source: source.source, currency: "CNY", amounts: source.amounts, fingerprint,
       evidence: source.evidence, createdAt: this.runner.clock().toISOString() }));
   }
-  prepare(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  prepare(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = PrepareCharge.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:prepare", "charge-prepare", parsed, context => this.prepareIn(context, parsed));
   }
@@ -210,7 +212,7 @@ export class SettlementChargeService {
     if (!["active", "suspended"].includes(current.enterprise.state)) settlementConflict("企业尚未开通，不能准备实际费用");
     return result;
   }
-  refresh(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  refresh(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = RefreshCharge.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:prepare", `charge-refresh:${id}`, parsed, async context => {
       const previous = await this.findForChange(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -226,7 +228,7 @@ export class SettlementChargeService {
       await context.store.settlements.saveCharge(value, previous.revision); return { kind: "charge", value, adjustment: null, evidence: parsed.evidence };
     });
   }
-  decide(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  decide(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = DecideCharge.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:confirm", `charge-${parsed.decision}:${id}`, parsed, async context => {
       const previous = await this.findForChange(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -288,7 +290,7 @@ export class SettlementChargeService {
       return result;
     });
   }
-  adjust(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  adjust(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = ChargeAdjustmentCommand.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:confirm", `charge-adjust:${id}`, parsed, async context => {
       const previous = await this.findForChange(context, id), recorded = "basis" in parsed ? parsed : undefined;
@@ -339,7 +341,7 @@ export class SettlementChargeService {
       return { kind: "charge", value, adjustment, evidence: parsed.evidence };
     });
   }
-  setDeductibleTax(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
+  setDeductibleTax(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown): Promise<SettlementReceipt> {
     Id.parse(id); const parsed = SetDeductibleTax.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:confirm", `cost-tax:${id}`, parsed, async context => {
       const previous = await this.findForChange(context, id); this.runner.expected(previous, parsed.expectedRevision);
@@ -362,7 +364,7 @@ export class SettlementChargeService {
       return { kind: "charge", value, adjustment: null, evidence: parsed.evidence, ...(deductionBasis ? { deductionBasis } : {}) };
     });
   }
-  recognize(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  recognize(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = RecognizeRevenue.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:revenue", "revenue-recognize", parsed, async context => {
       const charge = await this.findForChange(context, parsed.chargeId); requirePositiveAmount(parsed.amountNet);
@@ -391,7 +393,7 @@ export class SettlementChargeService {
       await context.store.settlements.appendRevenue(value); return { kind: "revenue", value };
     });
   }
-  reverseRevenue(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+  reverseRevenue(principal: CorePrincipal, enterpriseId: string, input: unknown): Promise<SettlementReceipt> {
     const parsed = ReverseRevenue.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:revenue", "revenue-reverse", parsed, async context => {
       const original = await context.store.settlements.revenue(enterpriseId, parsed.originalId); requirePositiveAmount(parsed.amountNet);

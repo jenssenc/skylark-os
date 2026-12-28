@@ -14,7 +14,11 @@ export const CustomerQuoteLine = z.object({ lineId: z.string(), title: z.string(
   contractPricing: QuoteSchema.shape.lines.element.shape.contractPricing }).strict();
 const CustomerQuoteComparisonLine = CustomerQuoteLine.pick({ lineId: true, title: true, unit: true, quantity: true, original: true, discount: true, payable: true })
   .extend({ pricingKind: z.enum(["fixed_total", "measured", "reference_estimate"]).nullable(), dueAt: PaymentMilestone.shape.dueAt }).strict();
-const PreviousPublishedQuote = QuoteSchema.pick({ id: true, version: true, validUntil: true, planSummary: true, promisedArrivalAt: true })
+const PreviousPublishedQuote: z.ZodObject<Pick<typeof QuoteSchema.shape,
+  "id" | "version" | "validUntil" | "planSummary" | "promisedArrivalAt"> & {
+  totals: typeof BillingTotals; paymentMode: typeof ContractTerms.shape.paymentMode;
+  paymentMilestones: z.ZodArray<typeof PaymentMilestone>; lines: z.ZodArray<typeof CustomerQuoteComparisonLine>;
+}, "strict"> = QuoteSchema.pick({ id: true, version: true, validUntil: true, planSummary: true, promisedArrivalAt: true })
   .extend({ totals: BillingTotals, paymentMode: ContractTerms.shape.paymentMode, paymentMilestones: z.array(PaymentMilestone).min(1).max(20),
     lines: z.array(CustomerQuoteComparisonLine).max(100) }).strict();
 export const CustomerQuoteSchema: z.ZodObject<Pick<typeof QuoteSchema.shape,

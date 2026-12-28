@@ -41,7 +41,12 @@ export const AdditionalChargeRecord = z.object({ id: SettlementId, basisId: Sett
   operationId: SettlementId, confirmedBy: PlatformId, confirmedAt: At, evidence: Evidence }).strict();
 export type AdditionalChargeRecord = z.infer<typeof AdditionalChargeRecord>;
 export const AdditionalChargePublicRecord = AdditionalChargeRecord.omit({ tenantId: true });
-export const AdditionalChargePreparation = z.object({ enterpriseId: SettlementId, basisId: SettlementId,
+export const AdditionalChargePreparation: z.ZodObject<{
+  enterpriseId: typeof SettlementId; basisId: typeof SettlementId; basis: typeof AdditionalChargeContract;
+  source: typeof FeeSourceReference; mapping: typeof PricingSnapshotSchema; details: typeof AdditionalChargeDetails;
+  expectedVersion: z.ZodNumber; sourceFingerprint: typeof Fingerprint;
+  latest: z.ZodNullable<typeof AdditionalChargePublicRecord>; existingChargeId: z.ZodNullable<typeof SettlementId>;
+}, "strict"> = z.object({ enterpriseId: SettlementId, basisId: SettlementId,
   basis: AdditionalChargeContract, source: FeeSourceReference, mapping: PricingSnapshotSchema, details: AdditionalChargeDetails,
   expectedVersion: z.number().int().min(0), sourceFingerprint: Fingerprint,
   latest: AdditionalChargePublicRecord.nullable(), existingChargeId: SettlementId.nullable() }).strict();
@@ -50,19 +55,37 @@ export const AdditionalChargeHistoryQuery = z.object({ offset: z.number().int().
   limit: z.number().int().min(1).max(100).default(20) }).strict();
 export const AdditionalChargeListQuery = AdditionalChargeHistoryQuery.extend({ sourceKind: AdditionalChargeOrigin.shape.kind,
   sourceId: SettlementId, direction: SettlementDirection, counterpartyId: SettlementId }).strict();
-export const AdditionalChargeList = z.object({ enterpriseId: SettlementId, origin: AdditionalChargeOrigin, business: BusinessReference,
+export const AdditionalChargeList: z.ZodObject<{
+  enterpriseId: typeof SettlementId; origin: typeof AdditionalChargeOrigin; business: typeof BusinessReference;
+  direction: typeof SettlementDirection; counterpartyId: typeof SettlementId; total: z.ZodNumber;
+  rows: z.ZodArray<z.ZodObject<{
+    value: typeof AdditionalChargePublicRecord;
+    charge: z.ZodNullable<z.ZodObject<Pick<typeof ChargeSchema.shape, "id" | "revision" | "state">, "strict">>;
+  }, "strict">>;
+}, "strict"> = z.object({ enterpriseId: SettlementId, origin: AdditionalChargeOrigin, business: BusinessReference,
   direction: SettlementDirection, counterpartyId: SettlementId, total: z.number().int().min(0),
   rows: z.array(z.object({ value: AdditionalChargePublicRecord,
     charge: ChargeSchema.pick({ id: true, revision: true, state: true }).nullable() }).strict()).max(100) }).strict();
-export const AdditionalChargeHistory = z.object({ enterpriseId: SettlementId, basisId: SettlementId,
+export const AdditionalChargeHistory: z.ZodObject<{
+  enterpriseId: typeof SettlementId; basisId: typeof SettlementId; rows: z.ZodArray<typeof AdditionalChargePublicRecord>; total: z.ZodNumber;
+}, "strict"> = z.object({ enterpriseId: SettlementId, basisId: SettlementId,
   rows: z.array(AdditionalChargePublicRecord).max(100), total: z.number().int().min(0) }).strict();
-export const AdditionalChargeReceipt = z.object({ operationId: SettlementId, enterpriseId: SettlementId, value: AdditionalChargePublicRecord }).strict();
+export const AdditionalChargeReceipt: z.ZodObject<{
+  operationId: typeof SettlementId; enterpriseId: typeof SettlementId; value: typeof AdditionalChargePublicRecord;
+}, "strict"> = z.object({ operationId: SettlementId, enterpriseId: SettlementId, value: AdditionalChargePublicRecord }).strict();
 export type AdditionalChargeReceipt = z.infer<typeof AdditionalChargeReceipt>;
-export const AdditionalChargeReceiptLookup = z.discriminatedUnion("status", [
+export const AdditionalChargeReceiptLookup: z.ZodDiscriminatedUnion<"status", [
+  z.ZodObject<{ status: z.ZodLiteral<"absent"> }, "strict">,
+  z.ZodObject<{ status: z.ZodLiteral<"recorded">; receipt: typeof AdditionalChargeReceipt }, "strict">
+]> = z.discriminatedUnion("status", [
   z.object({ status: z.literal("absent") }).strict(),
   z.object({ status: z.literal("recorded"), receipt: AdditionalChargeReceipt }).strict()
 ]);
-export const StoredAdditionalChargeReceipt = z.object({ operationId: SettlementId, tenantId: PlatformId, enterpriseId: SettlementId,
+export const StoredAdditionalChargeReceipt: z.ZodObject<{
+  operationId: typeof SettlementId; tenantId: typeof PlatformId; enterpriseId: typeof SettlementId;
+  actorId: typeof PlatformId; audience: z.ZodLiteral<"operator">; fingerprint: typeof Fingerprint;
+  enterprise: typeof EnterpriseSchema; value: typeof AdditionalChargeRecord;
+}, "strict"> = z.object({ operationId: SettlementId, tenantId: PlatformId, enterpriseId: SettlementId,
   actorId: PlatformId, audience: z.literal("operator"), fingerprint: Fingerprint, enterprise: EnterpriseSchema, value: AdditionalChargeRecord }).strict();
 export type StoredAdditionalChargeReceipt = z.infer<typeof StoredAdditionalChargeReceipt>;
 export function additionalChargeProjection(input: AdditionalChargeRecord) {

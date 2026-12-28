@@ -154,7 +154,9 @@ export const InvoiceQuery = z.object({ offset: z.number().int().min(0).max(10000
 export type InvoiceQuery = z.infer<typeof InvoiceQuery>;
 export const InvoiceBookQuery = InvoiceQuery.extend({ requestId: InvoiceId.optional(), chargeTrace: z.literal("current").optional() }).strict();
 export type InvoiceBookQuery = z.infer<typeof InvoiceBookQuery>;
-export const InvoiceRequestPage = z.object({ rows: z.array(InvoiceRequestSchema), total: z.number().int().min(0) }).strict();
+export const InvoiceRequestPage: z.ZodObject<{
+  rows: z.ZodArray<typeof InvoiceRequestSchema>; total: z.ZodNumber;
+}, "strict"> = z.object({ rows: z.array(InvoiceRequestSchema), total: z.number().int().min(0) }).strict();
 export const InvoiceRequestExportSchema = z.object({ title: z.literal("开票申请资料"), fileName: z.string(), mediaType: z.literal("application/json"), content: z.string(),
   externalOperationId: InvoiceId.nullable(), usage: z.object({ kind: z.enum(["issue_preparation", "original_review"]),
     requestRevision: InvoiceRequestSchema.shape.revision, exportedAt: z.string().datetime() }).strict().optional() }).strict();
@@ -165,11 +167,28 @@ export type InvoiceBookChargeTrace = z.infer<typeof InvoiceBookChargeTrace>;
 export const InvoiceBookPage = z.object({ rows: z.array(InvoiceBookSchema), total: z.number().int().min(0),
   chargeTrace: z.object({ chargeId: InvoiceId, rows: z.array(InvoiceBookChargeTrace).max(100) }).strict().optional() }).strict();
 export const InvoiceObservationPage = z.object({ rows: z.array(InvoiceObservationSchema), total: z.number().int().min(0) }).strict();
-export const InvoiceDetailSchema = z.object({ book: InvoiceBookSchema, document: InvoiceDocumentSchema, matches: z.array(InvoiceMatchSchema), events: z.array(InvoiceEventSchema),
+export const InvoiceDetailSchema: z.ZodObject<{
+  book: typeof InvoiceBookSchema; document: typeof InvoiceDocumentSchema; matches: z.ZodArray<typeof InvoiceMatchSchema>;
+  events: z.ZodArray<typeof InvoiceEventSchema>; corrections: z.ZodArray<typeof InvoiceCorrectionSchema>;
+  observations: z.ZodArray<typeof InvoiceObservationSchema>; transcriptions: z.ZodDefault<z.ZodArray<typeof InvoiceTranscriptionSchema>>;
+  originalDocument: z.ZodOptional<typeof InvoiceDocumentSchema>; reissue: z.ZodOptional<typeof InvoiceReissueSource>;
+  legallyVoided: z.ZodBoolean; automaticVerification: z.ZodLiteral<"not_connected">; automaticIssuing: z.ZodLiteral<"not_connected">;
+}, "strict"> = z.object({ book: InvoiceBookSchema, document: InvoiceDocumentSchema, matches: z.array(InvoiceMatchSchema), events: z.array(InvoiceEventSchema),
   corrections: z.array(InvoiceCorrectionSchema), observations: z.array(InvoiceObservationSchema), transcriptions: z.array(InvoiceTranscriptionSchema).default([]),
   originalDocument: InvoiceDocumentSchema.optional(), reissue: InvoiceReissueSource.optional(), legallyVoided: z.boolean(),
   automaticVerification: z.literal("not_connected"), automaticIssuing: z.literal("not_connected") }).strict();
-export const InvoiceResultSchema = z.discriminatedUnion("kind", [
+export const InvoiceResultSchema: z.ZodDiscriminatedUnion<"kind", [
+  z.ZodObject<{ kind: z.ZodLiteral<"basis">; value: typeof VerifiedInvoiceBasisSchema }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"request">; value: typeof InvoiceRequestSchema }, "strict">,
+  z.ZodObject<{
+    kind: z.ZodLiteral<"book">; value: typeof InvoiceBookSchema; document: typeof InvoiceDocumentSchema;
+    match: z.ZodNullable<typeof InvoiceMatchSchema>;
+    relatedMatches: z.ZodOptional<z.ZodArray<z.ZodObject<{ book: typeof InvoiceBookSchema; match: typeof InvoiceMatchSchema }, "strict">>>;
+  }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"event">; value: typeof InvoiceEventSchema; book: typeof InvoiceBookSchema }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"correction">; value: typeof InvoiceCorrectionSchema; blue: typeof InvoiceBookSchema; red: typeof InvoiceBookSchema }, "strict">,
+  z.ZodObject<{ kind: z.ZodLiteral<"observation">; value: typeof InvoiceObservationSchema }, "strict">
+]> = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("basis"), value: VerifiedInvoiceBasisSchema }).strict(),
   z.object({ kind: z.literal("request"), value: InvoiceRequestSchema }).strict(),
   z.object({ kind: z.literal("book"), value: InvoiceBookSchema, document: InvoiceDocumentSchema, match: InvoiceMatchSchema.nullable(),

@@ -2,5 +2,7 @@
 import { z } from "zod";
 import { EnterpriseSchema, Id } from "../enterprise-contracts";
 import { ReportingResultSchema } from "./contracts";
-export const ReportingReceiptSchema = z.object({ operationId: Id, enterprise: EnterpriseSchema, reporting: ReportingResultSchema }).strict();
+export const ReportingReceiptSchema: z.ZodObject<{
+  operationId: typeof Id; enterprise: typeof EnterpriseSchema; reporting: typeof ReportingResultSchema;
+}, "strict"> = z.object({ operationId: Id, enterprise: EnterpriseSchema, reporting: ReportingResultSchema }).strict();
 export type ReportingReceipt = z.infer<typeof ReportingReceiptSchema>;
