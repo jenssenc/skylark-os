@@ -326,7 +326,7 @@ async function main() {
       const transactions = [...new Set(f.state.events.filter(event => event.sql?.endsWith('FOR UPDATE')).map(event => event.owner))];
       for (const owner of transactions) {
         const events = f.state.events.filter(event => event.owner === owner && event.sql).map(event => event.sql);
-        assert.match(events[0], /^SELECT id FROM "Tenant" WHERE id=\? FOR UPDATE$/u);
+        assert.equal(events[0], 'SELECT id FROM "Tenant" WHERE id=? FOR UPDATE');
         assert(events.findIndex(sql => sql.includes('platform_core_access_locks')) > events.findIndex(sql => sql.includes('client_auth_sessions')));
         assert(events.findIndex(sql => sql.includes('FROM "rental_orders"') || sql.includes('FROM rental_orders')) > events.findIndex(sql => sql.includes('platform_core_access_locks')));
       }

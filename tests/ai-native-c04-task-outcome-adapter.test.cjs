@@ -1,6 +1,7 @@
 'use strict';
 const { loadRental } = require('./fixtures/ai-native/rental-workspace-source.cjs');
 const test = require('node:test'), assert = require('node:assert/strict');
+require('./fixtures/ai-native/contract-consumer.cjs').blockNetwork(test);
 
 const { createAiTaskRunnerOutcomePort } = loadRental('@rental-os/rental-legacy-ai-server/runtime/runner/ai-task-runner-outcome-adapter');
 

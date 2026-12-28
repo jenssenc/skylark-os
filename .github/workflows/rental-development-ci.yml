@@ -214,8 +214,13 @@ jobs:
           const emitted = new Map(outputs.map(file => [file, fs.readFileSync(root + 'dist/' + file)]));
           const assets = assemblePublicAiPackage('server', project, emitted, ts);
           assert.deepEqual(JSON.parse(assets.get('package.json')), require('./' + root + 'package.json'));
-          const internal = /cross-core-candidate-link|goal-delivery-coordinator|plan-graph-replan|prisma-commit-operation/;
+          const internal = /cross-core-candidate-link|goal-delivery-coordinator|prisma-commit-operation/;
           for (const files of [project, assets]) assert.deepEqual([...files.keys()].filter(file => internal.test(file)), []);
+          // CRM 与 Rental 分别消费计划校验和局部重规划，源码与发行包须同时提供这两个入口。
+          assert.ok(project.has('src/runtime/plan-graph-replan.ts'));
+          for (const suffix of ['js', 'd.ts']) assert.ok(assets.has('dist/runtime/plan-graph-replan.' + suffix));
+          const plan = require('@rental-os/ai-native-server/runtime/plan-graph-replan');
+          for (const name of ['validatePlanGraphGuardrails', 'preparePartialReplan']) assert.equal(typeof plan[name], 'function', name);
           const delegation = require('@rental-os/ai-native-server/delegation');
           // 只检查既有宿主依赖的合同。导出事件桥不会自动启用巡检。
           for (const name of ['createDelegationMandateService', 'createPrismaDelegationMandateStore',

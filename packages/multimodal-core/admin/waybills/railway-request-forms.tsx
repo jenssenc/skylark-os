@@ -10,23 +10,16 @@ import { compare, decimal } from "../../src/billing/decimal";
 import { WaybillDocumentsProjection, WaybillRecordSchema, type Waybill, type WaybillReceipt } from "../../src/waybills/contracts";
 import type { z } from "zod";
 import { Id } from "../../src/enterprise-contracts";
-import { dateField, noteField, options, quantityField, textField, unitLabels, useWaybillsNavigation, waybillStates } from "./shared";
-import { railwayCargoUnitLabels } from "./railway-request-facts";
+import { dateField, GoodsPositionField, noteField, options, quantityField, selectedGoodsPosition, textField, unitLabels, useWaybillsNavigation, waybillStates } from "./shared";
 import { RailwayTrackingList } from "./railway-tracking";
 
 type View = z.infer<typeof RailwayRequestView>;
 type Goods = View["goodsOptions"];
 
-function assertRailwayGoodsRevision(rows: Goods, positionId: string, revision: unknown) {
-  const matches = rows.filter(row => row.positionId === positionId);
-  if (matches.length !== 1 || matches[0].revision !== revision)
-    throw new Error("原实存版本已变化，请清除该位置后重新选择并核对数量");
-}
-
 /** 创建与到场更正都保留选择时的原位置修订；刷新不能把旧数量自动套到新实存。 */
 export function railwayGoodsLines(rows: Goods, input: unknown) {
   const lines = RecordRailArrival.shape.lines.parse(input);
-  for (const line of lines) assertRailwayGoodsRevision(rows, line.positionId, line.expectedRevision);
+  for (const line of lines) selectedGoodsPosition(rows, line.positionId, line.expectedRevision);
   return lines;
 }
 
@@ -45,33 +38,9 @@ export function readRailwayRequestAfterReceipt(input: unknown, receipt: WaybillR
   return view;
 }
 
-function RailwayGoodsPosition({ rows, disabled, index, id, value, onChange }: {
-  rows: Goods; disabled: boolean; index: number; id?: string; value?: string; onChange?: (value: string) => void;
-}) {
-  const form = Form.useFormInstance();
-  return <Select<string> id={id} value={value} allowClear disabled={disabled} options={rows
-    .filter(row => !/^0(?:\.0+)?$/.test(row.available)).map(row => ({ value: row.positionId,
-      label: `${row.title} · 原批次 ${row.batchId} · 修订 ${row.revision} · 可用 ${row.available} ${railwayCargoUnitLabels[row.unit]}` }))}
-    onChange={next => {
-      if (disabled) return;
-      const selected = rows.find(row => row.positionId === next);
-      if (next && (!selected || /^0(?:\.0+)?$/.test(selected.available))) return;
-      const previousRevision = form.getFieldValue(["lines", index, "expectedRevision"]);
-      onChange?.(next);
-      form.setFieldValue(["lines", index, "expectedRevision"], selected?.revision);
-      // 同位置换修订也须重新核量；选择时固定版本，保存时不重新赋当前版本。
-      if (next !== value || previousRevision !== selected?.revision) form.setFieldValue(["lines", index, "quantity"], null);
-    }} />;
-}
-
 export function RailwayGoodsFields({ rows, disabled }: { rows: Goods; disabled: boolean }) {
-  const form = Form.useFormInstance();
   return <Form.List name="lines">{(fields, { add, remove }) => <>{fields.map(field => <FormSection key={field.key} title={`到场货物 ${field.name + 1}`}>
-    <Form.Item name={[field.name, "positionId"]} label="原起点实存" rules={[{ required: true }, { validator: async (_, value) => {
-      if (value) assertRailwayGoodsRevision(rows, value, form.getFieldValue(["lines", field.name, "expectedRevision"]));
-    } }]}>
-      <RailwayGoodsPosition rows={rows} disabled={disabled} index={field.name} /></Form.Item>
-    <Form.Item name={[field.name, "expectedRevision"]} hidden><Input /></Form.Item>
+    <GoodsPositionField rows={rows} list="lines" index={field.name} disabled={disabled} />
     {quantityField([field.name, "quantity"], "本次核对量", disabled)}<Button disabled={disabled} onClick={() => remove(field.name)}>移除此行</Button>
   </FormSection>)}<Button disabled={disabled || fields.length >= 100 || !rows.length} onClick={() => add({ positionId: undefined, quantity: null })}>添加原货物位置</Button></>}</Form.List>;
 }

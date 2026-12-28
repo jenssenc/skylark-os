@@ -30,7 +30,7 @@ export interface CloseoutDetailsOptions<Native extends object> {
 export interface CloseoutDetailsParticipant {
   assertReadIn: NonNullable<SettlementSources["closeoutDetailsRead"]>;
   readIn(context: SettlementContext, business: BusinessReference): Promise<{
-    details: CloseoutDetails; reasons: string[];
+    details: CloseoutDetails; reasons: string[]; correctionVersion?: string;
   } | undefined>;
   wrapCloseoutSource(original: SettlementSources["closeout"]): SettlementSources["closeout"];
 }

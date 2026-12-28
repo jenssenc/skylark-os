@@ -2,6 +2,7 @@
  * 当前身份、经营空间、对象可见性及敏感资料释放由原 Guard 和 Core 读取入口裁定。 */
 import type {
   CustomerOrderSubjectSnapshot,
+  ManageRentalAllocationRequest,
   RentalAllocation,
   RentalAssignmentState,
   RentalCapabilityDecisionSnapshot,
@@ -36,8 +37,27 @@ import {
 } from "./http-openapi-contract";
 
 const timestampSchema: SchemaObject = { type: "string", format: "date-time" };
+const statusCountsSchema = arrayOf(objectOf({
+  status: { type: "string", enum: Object.values(RentalCoreOrderStatus) },
+  count: { type: "integer", minimum: 0 }
+}, ["status", "count"]));
+export const shipmentBillingStageSchema: SchemaObject = {
+  type: "string", enum: ["awaiting_signature", "started", "stopped"],
+  description: "整单承运凭证所示的未起租、计租中或已止租。依据不足或时间冲突时省略。"
+};
 
 export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
+  ManageRentalAllocationRequest: objectOf({
+    submissionId: { type: "string", format: "uuid", description: "可选的 v4 UUID，随原分配历史返回，仅供核对。" },
+    expectedPeriod: objectOf({ startAt: timestampSchema, endAt: timestampSchema }, ["startAt", "endAt"]),
+    action: { type: "string", enum: ["preassign", "lock", "unlock", "release", "reassign"] },
+    expectedRevision: { type: "integer", minimum: 0 },
+    selections: { ...arrayOf(objectOf({
+      reservationId: { type: "string", minLength: 1 }, itemGroupId: { type: "string", minLength: 1 },
+      assetIds: arrayOf(stringSchema), quantity: { type: "integer", minimum: 1, maximum: 10000 }
+    }, ["reservationId"])), minItems: 1 },
+    allocationIds: { ...arrayOf(stringSchema), minItems: 1 }, reason: stringSchema
+  } satisfies Record<keyof ManageRentalAllocationRequest, SchemaObject>, ["action", "expectedRevision"]),
   RentalOrderLine: objectOf({
     id: stringSchema,
     pricingGroupId: stringSchema,
@@ -116,6 +136,8 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
         at: stringSchema,
         actor: stringSchema,
         action: stringSchema,
+        submissionId: { type: "string", format: "uuid" },
+        expectedRevision: { type: "integer", minimum: 0 },
         reason: stringSchema,
         before: arrayOf("RentalOrderAllocation"),
         after: arrayOf("RentalOrderAllocation")
@@ -520,10 +542,10 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     description: "原 RentalOrder 公开读取。金额和币种取原订单，关联快照保留历史版本与省略字段。配送电话与操作锁凭证沿原公开映射释放。"
   },
   RentalOrderListSummary: objectOf({
-    statusBreakdown: arrayOf(objectOf({
-      status: { type: "string", enum: Object.values(RentalCoreOrderStatus) },
-      count: { type: "integer", minimum: 0 }
-    }, ["status", "count"])),
+    shipmentCounts: objectOf(Object.fromEntries(RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.map(type =>
+      [type, { type: "integer", minimum: 0 }])), [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES]),
+    availableStatuses: { ...statusCountsSchema, description: "普通分页列表已选订单状态时，按其余筛选条件分组。" },
+    statusBreakdown: statusCountsSchema,
     pendingFeeCount: { type: "integer", minimum: 0 }
   } satisfies Record<keyof RentalOrderListSummary, SchemaObject>, ["statusBreakdown", "pendingFeeCount"]),
   RentalOrderPage: {
@@ -533,10 +555,13 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       pageSize: { type: "integer", minimum: 1, maximum: 200 },
       total: { type: "integer", minimum: 0 },
       summary: ref("RentalOrderListSummary"),
+      shipmentStatus: { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] },
       shipments: { type: "array", items: objectOf({
         orderId: stringSchema, type: { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] },
-        occurredAt: { type: "string", format: "date-time" }, trackingNumber: stringSchema, carrierName: stringSchema
-      }, ["orderId", "type", "occurredAt", "trackingNumber", "carrierName"]) }
+        occurredAt: { type: "string", format: "date-time" }, trackingNumber: stringSchema, carrierName: stringSchema,
+        billingStage: shipmentBillingStageSchema
+      }, ["orderId", "type", "occurredAt", "trackingNumber", "carrierName"]) },
+      shipmentWindow: objectOf({ from: { type: "string", format: "date-time" }, before: { type: "string", format: "date-time" } }, ["from", "before"])
     } satisfies Record<keyof RentalOrderPage, SchemaObject>, ["items", "page", "pageSize", "total"]),
     description: "提供 page 或 pageSize 时的原分页响应。摘要按同一筛选集合计算，历史调用方可省略 summary。",
     example: { items: [], page: 1, pageSize: 20, total: 0, summary: { statusBreakdown: [], pendingFeeCount: 0 } }

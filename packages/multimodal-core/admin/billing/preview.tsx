@@ -8,7 +8,7 @@ import { DataTableMoney, DatePicker, FormSection, RecordFacts } from "@rental-os
 import { CalculateBilling, PricingRuleSchema, type BillingCalculation } from "../../src/billing/contracts";
 import { MULTIMODAL_BILLING_HTTP as HTTP } from "../../src/billing/http";
 import { columnRole, StatusPill, TabularText } from "../list-ui";
-import { billingPath, destination, permit, unitLabels, useBillingNavigation } from "./shared";
+import { at, billingPath, destination, directionLabels, permit, roundingLabels, taxRate, unitLabels, useBillingNavigation } from "./shared";
 type Values = { quantity?: string; weightTonnes?: string; actualWeightKg?: string; volumeCubicMetres?: string; distanceKm?: string;
   storagePeriod?: [Dayjs | null, Dayjs | null]; evidence: string };
 export function BillingPreviewPage() {
@@ -17,7 +17,7 @@ export function BillingPreviewPage() {
 }
 function BillingPreviewForm() {
   const { params, can } = useBillingNavigation(), { enterpriseId, recordId } = params, { request, queryKey } = useCoreRequest(), session = useCoreSession();
-  const readable = Boolean(session.data?.tenantId) && can("billing:read"), calculable = readable && can("billing:calculate");
+  const readable = session.isCurrent("multimodal") && Boolean(session.data?.tenantId) && can("billing:read"), calculable = readable && can("billing:calculate");
   const fromList = useCorePageHost().page.definition.id === "billing-list-preview";
   const [form] = Form.useForm<Values>(), [saved, setSaved] = useState<{ revision: number; value: BillingCalculation }>();
   const generation = useRef(0), lifetime = useRef(new AbortController());
@@ -35,11 +35,15 @@ function BillingPreviewForm() {
   const current = readable && rule.isSuccess && !rule.isPlaceholderData && !rule.isFetching && rule.fetchStatus === "idle" && !rule.error ? rule.data : undefined;
   const basis = current?.state === "published" && current.snapshot ? current : undefined;
   const live = useRef({ calculable, tenantId: session.data?.tenantId, basis }); live.current = { calculable, tenantId: session.data?.tenantId, basis };
+  useEffect(() => {
+    // 刷新、断线和失权须废弃旧响应，即使随后重读到相同的规则修订。
+    if (!calculable || !basis) { ++generation.current; setSaved(undefined); }
+  }, [calculable, basis]);
   const editor = useCoreForm({ form, permissions: permit("billing:calculate"), disabled: !basis || !calculable,
     onSave: async values => {
       setSaved(undefined);
       if (!basis || !calculable) throw new Error("请先读取当前计费规则及试算权限");
-      const opening = generation.current, signal = lifetime.current.signal;
+      const opening = ++generation.current, signal = lifetime.current.signal;
       const assertCurrent = () => {
         signal.throwIfAborted();
         if (opening !== generation.current || !live.current.calculable || live.current.tenantId !== basis.tenantId
@@ -56,11 +60,14 @@ function BillingPreviewForm() {
       const line = value.lines[0];
       if (value.tenantId !== basis.tenantId || value.enterpriseId !== enterpriseId || value.direction !== body.direction || value.lines.length !== 1
         || !line || line.lineId !== body.lines[0].lineId || line.ruleId !== recordId
-        || JSON.stringify(line.measurements) !== JSON.stringify(body.lines[0].measurements) || JSON.stringify(line.snapshot) !== JSON.stringify(basis.snapshot))
+        || JSON.stringify(line.measurements) !== JSON.stringify(body.lines[0].measurements) || JSON.stringify(line.snapshot) !== JSON.stringify(basis.snapshot)
+        || (line.status === "ready" ? value.status !== "ready" || line.unit !== basis.unit || JSON.stringify(value.totals) !== JSON.stringify(line.amounts)
+          : value.status !== "incomplete" || value.totals !== null) || JSON.stringify(value.knownTotals) !== JSON.stringify(value.totals))
         throw new Error("返回的费用与本次企业、计费版本或输入依据不一致，请重新核对规则");
       setSaved({ revision: basis.revision, value }); return value;
     } });
   const unit = basis?.unit, result = calculable && basis && !editor.busy && !editor.error && saved?.revision === basis.revision ? saved.value : undefined;
+  const output = result?.lines[0], snapshot = output?.snapshot;
   const field = (name: keyof Values, label: string) => <Form.Item name={name} label={label} extra="未知留空，实际为零时填写0。"
     rules={[{ pattern: /^(0|[1-9]\d{0,11})(\.\d{1,6})?$/, message: "填写非负十进制数" }]}><Input inputMode="decimal" disabled={editor.busy} /></Form.Item>;
   return <>
@@ -86,6 +93,20 @@ function BillingPreviewForm() {
       </FormSection>}
       </Form>
       {result && <ListSection title="试算结果"><Alert type={result.status === "ready" ? "success" : "warning"} title={result.status === "ready" ? "费用试算完成" : "费用依据待齐，暂不能确定总额"} />
+        {snapshot && <RecordFacts items={[
+          { key: "seller", label: "销售方", value: snapshot.seller.legalName },
+          { key: "rule", label: "计费依据", value: `${directionLabels[result.direction]} · ${snapshot.rule.name} v${snapshot.ruleVersion}` },
+          { key: "time", label: "试算时间", value: at(result.calculatedAt) },
+          { key: "tax", label: "税务依据", value: `${snapshot.tax.taxCategory} · ${taxRate(snapshot.tax)} · v${snapshot.tax.version}` },
+          { key: "basis", label: "费用到分", value: `${snapshot.rule.priceBasis === "inclusive" ? "含税价" : "未税价"} · ${roundingLabels[snapshot.rule.amountRounding]}` },
+          { key: "rounding", label: "计税处理", value: snapshot.tax.treatment === "standard"
+            ? `${snapshot.rule.priceBasis === "inclusive" ? "反算未税额" : "计算税额"} · ${roundingLabels[snapshot.tax.rounding]}到分` : taxRate(snapshot.tax) },
+          ...(snapshot.rule.unit !== "fixed" ? [{ key: "measure", label: "计量步长", value: `${snapshot.rule.quantityIncrement} ${unitLabels[snapshot.rule.unit]} · ${roundingLabels[snapshot.rule.quantityRounding]}` }] : []),
+          ...(snapshot.rule.volumetricKgPerCubicMetre !== null ? [{ key: "volume", label: "每立方米折合", value: `${snapshot.rule.volumetricKgPerCubicMetre} 千克，与实际重量取较大值` }] : []),
+          ...(snapshot.rule.minimumAmount !== null ? [{ key: "minimum", label: "约定最低收费", value: `${snapshot.rule.minimumAmount} 元` }] : []),
+          ...(snapshot.rule.storage ? [{ key: "storage", label: "仓储计费", value: `免费 ${snapshot.rule.storage.freeHours} 小时，剩余时长按天${roundingLabels[snapshot.rule.storage.dayRounding]}` }] : []),
+          ...(output?.status === "ready" && output.chargeableDays !== null ? [{ key: "days", label: "扣除免费期后计费天数", value: output.chargeableDays }] : [])
+        ]} />}
         {result.totals && <RecordFacts items={[{ key: "net", label: "未税金额", value: <DataTableMoney formatted={`CNY ${result.totals.net}`} /> },
           { key: "tax", label: "税额", value: <DataTableMoney formatted={`CNY ${result.totals.tax}`} /> },
           { key: "gross", label: "含税金额", value: <DataTableMoney formatted={`CNY ${result.totals.gross}`} /> }]} />}

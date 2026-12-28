@@ -33,9 +33,12 @@ export function withCustomerOrderSignature(factory: OrdersFactory): OrdersFactor
       const originalOrder = order;
       const signatures: ClientItem[] = (["customer", "enterprise"] as const).map(party => {
         const value = originalOrder.signatures.find(signature => signature.party === party), title = party === "customer" ? "客户签署凭证" : "签约企业签署凭证";
+        const terms = originalOrder.acceptedQuote?.terms;
+        const required = party === "customer" ? terms?.customerSignatureRequired : terms?.enterpriseSignatureRequired;
         return value ? { id: `order-signature-${party}`, title, status: "已登记",
           detail: `${value.signedBy}；实际签署 ${value.signedAt}；${value.method === "paper" ? "纸签凭证" : "外部电子签凭证"}；登记时间 ${value.registeredAt}；${value.evidence}` }
-          : { id: `order-signature-${party}`, title, status: "尚未登记", detail: "请按原合同核对真实签署凭证。" };
+          : { id: `order-signature-${party}`, title, status: required === false ? "本合同无此签署要求" : "尚未登记",
+            detail: required === false ? "如已有真实签署凭证，可按原合同登记。" : "请按原合同核对真实签署凭证。" };
       });
       // 只收起原服务已不允许重复登记的动作；是否可写仍由原本人权限、当前版本和服务端决定。
       const mayRegister = order.state === "customer_confirmed" && order.acceptedQuote !== null && !order.signatures.some(value => value.party === "customer");

@@ -37,6 +37,7 @@
     "./runtime/budget/public-budget-ledger": { "types": "./dist/runtime/budget/public-budget-ledger.d.ts", "default": "./dist/runtime/budget/public-budget-ledger.js" },
     "./runtime/original-result-reads": { "types": "./dist/runtime/original-result-reads.d.ts", "default": "./dist/runtime/original-result-reads.js" },
     "./runtime/original-task-recovery-read": { "types": "./dist/runtime/original-task-recovery-read.d.ts", "default": "./dist/runtime/original-task-recovery-read.js" },
+    "./runtime/plan-graph-replan": { "types": "./dist/runtime/plan-graph-replan.d.ts", "default": "./dist/runtime/plan-graph-replan.js" },
     "./approval-persistence": { "types": "./dist/approval-persistence.d.ts", "default": "./dist/approval-persistence.js" },
     "./knowledge-persistence": { "types": "./dist/knowledge-persistence.d.ts", "default": "./dist/knowledge-persistence.js" },
     "./collaboration-plan": { "types": "./dist/collaboration-plan.d.ts", "default": "./dist/collaboration-plan.js" },
@@ -80,6 +81,7 @@
     "runtime/budget/public-budget-ledger": ["dist/runtime/budget/public-budget-ledger.d.ts"],
     "runtime/original-result-reads": ["dist/runtime/original-result-reads.d.ts"],
     "runtime/original-task-recovery-read": ["dist/runtime/original-task-recovery-read.d.ts"],
+    "runtime/plan-graph-replan": ["dist/runtime/plan-graph-replan.d.ts"],
     "approval-persistence": ["dist/approval-persistence.d.ts"],
     "knowledge-persistence": ["dist/knowledge-persistence.d.ts"],
     "collaboration-plan": ["dist/collaboration-plan.d.ts"],
@@ -93,6 +95,7 @@
     "delegation": ["dist/delegation.d.ts"]
   } },
   "dependencies": {
+    "@rental-os/core-contracts": "0.1.0",
     "@rental-os/platform-contracts": "0.1.0",
     "@rental-os/platform-server": "0.1.0",
     "@nestjs/common": "^10.4.15",

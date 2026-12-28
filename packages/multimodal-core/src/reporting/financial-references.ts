@@ -7,8 +7,11 @@ import { invoiceBookDocumentSource, invoiceBookMatchAt } from "../invoices/docum
 import { assertInvoiceReceiptAuthority } from "../invoices/read-authority";
 import type { SettlementContextRunner } from "../settlements/context";
 import { assertCostReadIn } from "../settlements/cost-reversals/history";
+import { directCostBasisLabels, directCostCategoryLabels } from "../settlements/direct-cost-basis/contracts";
+import type { DirectCostBasisService } from "../settlements/direct-cost-basis/service";
 import { assertSettlementReceiptAuthority } from "../settlements/receipt-authority";
 import type { ReportingSources } from "./ports";
+import { submittedStatement } from "./receivables";
 
 // 同一账簿可在报表截止后重新匹配或更正票面，原版取两个来源均已生效的时点。
 export function invoiceReportVersion(match: InvoiceMatch, source: Awaited<ReturnType<typeof invoiceBookDocumentSource>>["source"]) {
@@ -16,7 +19,8 @@ export function invoiceReportVersion(match: InvoiceMatch, source: Awaited<Return
   return String(at) + "." + requestFingerprint({ matchId: match.id, revision: match.revision, source });
 }
 
-export function createFinancialReferenceReader(settlements: SettlementContextRunner, invoices: InvoiceContextRunner): ReportingSources["reference"] {
+export function createFinancialReferenceReader(settlements: SettlementContextRunner, invoices: InvoiceContextRunner,
+  costs: Pick<DirectCostBasisService, "postingTaxIn">): ReportingSources["reference"] {
   return async (store, access, reference) => {
     const { enterpriseId, id, version, kind } = reference;
     if (!access.principal || access.principal.audience !== "operator" || access.principal.tenantId !== access.tenantId
@@ -64,14 +68,42 @@ export function createFinancialReferenceReader(settlements: SettlementContextRun
         const value = await repository.cost(enterpriseId, id);
         if (!value || !matches(value)) return;
         await assertCostReadIn(context, settlements, value);
-        return detail({ 成本类别: value.category, 原成本金额: value.amount, 分摊依据: value.basis, 分摊业务数: String(value.allocations.length),
-          税务口径: value.taxStatus === "estimated" ? "暂估" : "已核实", 发生时间: value.occurredAt });
+        const zero = value.amount === "0.00" && value.replacesId;
+        const tax = zero ? undefined : await costs.postingTaxIn(store, access, value);
+        return detail({ 成本类别: directCostCategoryLabels[value.category], 原成本金额: value.amount, 币种: "CNY",
+          分摊依据: directCostBasisLabels[value.basis], 分摊业务数: String(value.allocations.length), 发生时间: value.occurredAt,
+          税务口径: zero ? "原成本已归零" : value.taxStatus === "estimated" ? "按含税额暂估" : "已核实",
+          ...(tax ? { 原核准版本: String(tax.version), 整笔含税金额: tax.grossAmount, 整笔进项税额: tax.inputTax,
+            整笔可抵扣税额: tax.deductibleTax, 整笔不可抵扣税额: tax.nonDeductibleTax }
+            : { 原税务依据: zero ? "按归零前原成本查阅" : "原版未留存税额明细" }) });
       }
       case "revenue": {
         const value = await repository.revenue(enterpriseId, id);
         if (!value || !matches(value)) return;
         await assertSettlementReceiptAuthority(context, settlements.sources, { kind, value });
-        return detail({ 原费用: value.chargeId, 类型: value.kind === "reverse" ? "冲回" : "确认", 未税金额: value.amountNet, 确认时间: value.recognizedAt });
+        return detail({ 原费用: value.chargeId, 类型: value.kind === "reverse" ? "冲回" : "确认", 未税金额: value.amountNet, 确认时间: value.recognizedAt,
+          原收入确认: value.originalId ?? value.id, 履约节点: value.performanceId, 归属依据: value.evidence,
+          地区净额: value.regions?.map(line => line.region + " " + line.amountNet + " CNY").join("、") ?? "未归属" });
+      }
+      case "movement": {
+        const movement = await repository.movement(enterpriseId, id);
+        if (!movement || !matches(movement) || movement.kind !== "receipt" || movement.claim || movement.state !== "confirmed") return;
+        await assertSettlementReceiptAuthority(context, settlements.sources, { kind, value: movement, evidence: movement.voucherEvidence });
+        return detail({ 客户: movement.counterpartyId, 原合同: movement.business?.id ?? null, 已确认收款: movement.amount,
+          币种: movement.currency, 到账时间: movement.occurredAt, 核实时间: movement.verifiedAt });
+      }
+      case "statement": {
+        const current = await repository.statement(enterpriseId, id);
+        if (!current || current.tenantId !== access.tenantId || current.enterpriseId !== enterpriseId || current.id !== id
+          || current.direction !== "receivable" || current.state === "draft") return;
+        const submitted = await repository.statementSubmissions?.(enterpriseId, [id]);
+        const operationId = submitted?.get(id);
+        if (!operationId) return;
+        const value = await submittedStatement(store, current, operationId);
+        if (!matches(value)) return;
+        await assertSettlementReceiptAuthority(context, settlements.sources, { kind, value, evidence: value.evidence });
+        return detail({ 往来方: value.counterpartyId, 原提交时间: value.updatedAt, 原账单含税额: value.amount, 币种: value.currency,
+          替代原单: value.replacesId, ...Object.fromEntries(value.lines.map(line => ["费用 " + line.chargeId, line.amount + " 元"])) });
       }
       case "allocation": {
         const value = await repository.allocation(enterpriseId, id);

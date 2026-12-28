@@ -2,11 +2,13 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
-import { Alert, Button, CorePage, QueryState, useCorePageHost, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+import { Alert, Button, CorePage, DataTableText, QueryState, useCorePageHost, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
 import styles from "./list-ui.module.css";
-import { columnRole, RowAction, shortAt } from "./list-ui";
-import { supervisionStateLabels } from "./reporting/shared";
+import { columnRole, RowAction, ShortCode, shortAt } from "./list-ui";
+import { replyDeadline, sourceNames, supervisionFilters, supervisionStateLabels } from "./reporting/shared";
+import { useMultimodalListState } from "./transport-resources/shared";
+import type { SupervisionFilters } from "../src/reporting/contracts";
 import { SupervisionInbox } from "../src/enterprise-workspace/contracts";
 import { MULTIMODAL_HTTP as HTTP } from "@rental-os/multimodal-core/http";
 import { EnterprisePage } from "@rental-os/multimodal-core/contracts";
@@ -78,7 +80,25 @@ export function workplaceCount(kind: Kind, input: unknown, enterpriseId: string,
   return page.total;
 }
 
-function BusinessCount({kind, workplace}: {kind: Kind; workplace: Workplace}) {
+// 每张卡都要独立复权并读取原列表。按页面限制并发，给登录和用户主动办理留出连接。
+function createOverviewQueue() {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return async (signal: AbortSignal, read: () => Promise<number>) => {
+    if (active < 2) active++;
+    else await new Promise<void>(resume => waiting.push(resume));
+    try {
+      signal.throwIfAborted();
+      return await read();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+function BusinessCount({kind, workplace, enqueue}: {kind: Kind; workplace: Workplace; enqueue: ReturnType<typeof createOverviewQueue>}) {
   const { enterpriseId, membershipRevision } = workplace;
   const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), session = useCoreSession();
   const [label, resource, path, pageId] = lists[kind];
@@ -86,13 +106,13 @@ function BusinessCount({kind, workplace}: {kind: Kind; workplace: Workplace}) {
   const canRead = !!page && host.canAccess("multimodal", page.definition.permissions)
     && session.canAccess("multimodal", [{resource,action:"read"}]);
   const query = useQuery({queryKey:[...queryKey,"workplace-overview",enterpriseId,membershipRevision,kind],
-    gcTime:0, refetchOnMount:"always", enabled:canRead, meta:{ liveRefresh:false }, queryFn: async ({signal}) => {
+    gcTime:0, refetchOnMount:"always", enabled:canRead, meta:{ liveRefresh:false }, queryFn: ({signal}) => enqueue(signal, async () => {
       const params = kind === "members" ? undefined : {offset:0,limit:1,
         ...(["inquiry","quote","order","waybill","customer","commission","handover"].includes(kind) ? {kind} : {})};
       const raw = await request("/enterprises/" + enterpriseId + "/" + path, {signal,params});
       if (!session.data || !session.isCurrent("multimodal")) throw mismatch();
       return workplaceCount(kind, raw, enterpriseId, session.data.tenantId);
-    }});
+    })});
   if (!canRead) return null;
   const open = () => {
     if (!page || !session.isCurrent("multimodal") || !host.canAccess("multimodal",page.definition.permissions)) return;
@@ -113,6 +133,7 @@ function BusinessCount({kind, workplace}: {kind: Kind; workplace: Workplace}) {
 }
 export function BusinessOverview({workplace}: {workplace: Workplace}) {
   const session = useCoreSession(),host=useCorePageHost();
+  const [enqueue] = useState(createOverviewQueue);
   const available=(pageId:string)=>{
     const page=host.pages.get(corePageKey("multimodal",pageId));
     return page && host.canAccess("multimodal",page.definition.permissions);
@@ -136,7 +157,7 @@ export function BusinessOverview({workplace}: {workplace: Workplace}) {
   if(areas.includes("messages"))enter("messages","本人消息",{});
   if(state==="active" && (role==="administrator" || role==="business"))enter("customer-create","新增客户或核对官网申请");
   return <CorePage title="本企业业务" actions={actions}><EnterpriseGuide workplace={workplace}/><ListSection title="当前可见记录">
-    {kinds.length ? <div className={styles.overviewGrid}>{kinds.map(kind => <BusinessCount key={kind} kind={kind} workplace={workplace} />)}</div>
+    {kinds.length ? <div className={styles.overviewGrid}>{kinds.map(kind => <BusinessCount key={kind} kind={kind} workplace={workplace} enqueue={enqueue} />)}</div>
       : <Alert type="info" title={actions.length ? "请从上方入口进入已授权业务" : "当前岗位暂无可读业务，请联系企业管理员核对岗位与权限"}/>}
   </ListSection></CorePage>;
 }
@@ -155,34 +176,40 @@ export function PlatformOverview() {
 type CaseRow = SupervisionInbox["rows"][number];
 function GovernmentOverview() {
   const host=useCorePageHost(),session=useCoreSession(),{request,queryKey}=useCoreRequest();
-  const [{state,offset},filter]=useState<{state?:CaseRow["state"];offset:number}>({offset:0});
+  const [filters, filter] = useMultimodalListState<SupervisionFilters & { offset: number }>(queryKey, "supervision-inbox", { timing: "all", offset: 0 });
+  const { state, offset } = filters;
   const limit=20, detail=host.pages.get(corePageKey("multimodal","reporting-governance"));
-  const query=useQuery({queryKey:[...queryKey,"supervision-inbox",state,offset],gcTime:0,retry:false,
+  const query=useQuery({queryKey:[...queryKey,"supervision-inbox","progress",filters],gcTime:0,retry:false,
     refetchOnMount:"always",meta:{liveRefresh:false},queryFn:async({signal})=>{
       const result=SupervisionInbox.parse(await request("/enterprise-workspaces/supervision",{
-        params:{offset,limit,...(state?{state}:{})},signal}));
+        params:{ ...filters, limit, include: "progress", includeMetric: "true" },signal}));
       if(!session.isCurrent("multimodal") || result.tenantId!==session.data?.tenantId || result.userId!==session.data.subjectId
         || result.total!==(state?result.counts[state]:Object.values(result.counts).reduce((n,v)=>n+v,0))
-        || result.rows.some(row=>state && row.state!==state)
+        || result.rows.some(row => !row.progress || state && row.state !== state
+          || filters.sourceKind && row.progress.sourceKind !== filters.sourceKind
+          || filters.metricId && row.metric?.metricId !== filters.metricId
+          || filters.from && Date.parse(row.progress.issuedAt) < Date.parse(filters.from)
+          || filters.until && Date.parse(row.progress.issuedAt) >= Date.parse(filters.until))
         || result.rows.length!==Math.max(0,Math.min(limit,result.total-offset)))throw mismatch();
       return result;
     }});
   const data=query.isSuccess && query.isFetchedAfterMount && !query.isFetching && !query.isPlaceholderData ? query.data : undefined;
   return <CorePage title="监管工作台" summary="按当前获权的企业和业务范围统计。打开事项可核对原要求、企业说明和监管意见。"
     actions={[{id:"reports",kind:"navigate",label:"统计与监管",to:{coreId:"multimodal",pageId:"reporting"}}]}>
-    <ListSection title="监管说明事项" controls={<>
-      <Button disabled={!state || query.isFetching} onClick={()=>filter({offset:0})}>全部</Button>
-      {(["awaiting_review","awaiting_reply","closed"] as const).map(value=>
-        <Button key={value} disabled={state===value || query.isFetching} onClick={()=>filter({state:value,offset:0})}>
-          {supervisionStateLabels[value]}{data?" · "+data.counts[value]:""}</Button>)}
-    </>}>
+    <ListSection title="监管说明事项" controls={supervisionFilters(filters, next => filter({ ...next, offset: 0 }), data?.counts)}>
       <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={()=>query.refetch({throwOnError:true})}>
         {data && <Table<CaseRow> caption="可查监管事项" rowKey={r=>r.enterpriseId+":"+r.id} dataSource={data.rows}
-          pagination={{current:offset/limit+1,pageSize:limit,total:data.total,showSizeChanger:false,onChange:p=>filter({state,offset:(p-1)*limit})}}
+          pagination={{current:offset/limit+1,pageSize:limit,total:data.total,showSizeChanger:false,onChange:p=>filter({ ...filters, offset:(p-1)*limit })}}
           columns={[
-            {title:"责任企业",...columnRole.primary(186),render:(_,r)=>r.legalName},
-            {title:"说明要求",...columnRole.text(260),render:(_,r)=>r.question},
-            {title:"当前状态",...columnRole.compact(118),render:(_,r)=>supervisionStateLabels[r.state]},
+            {title:"责任企业",...columnRole.primary(186),render:(_,r)=><DataTableText primary={r.legalName}
+              secondary={r.progress && sourceNames[r.progress.sourceKind]} />},
+            {title:"说明要求",...columnRole.text(260),render:(_,r)=><DataTableText primary={r.question} secondary={<ShortCode value={r.id} />} />},
+            {title:"核查指标",...columnRole.text(152),render:(_,r)=>r.metric?.label ?? "原事项未关联"},
+            {title:"当前状态",...columnRole.compact(118),render:(_,r)=><DataTableText primary={supervisionStateLabels[r.state]}
+              secondary={r.progress && "第 " + r.progress.round + " 轮"} />},
+            {title:"首次签发",...columnRole.dateTime(148),render:(_,r)=>shortAt(r.progress?.issuedAt)},
+            {title:"回复期限",...columnRole.dateTime(168),render:(_,r)=>replyDeadline(r.schedule)},
+            {title:"最近答复",...columnRole.dateTime(148),render:(_,r)=>shortAt(r.progress?.lastReplyAt, "尚未答复")},
             {title:"最近办理",...columnRole.compact(164),render:(_,r)=>shortAt(r.updatedAt)},
             {title:"操作",...columnRole.actions(88),render:(_,r)=>detail && host.canAccess("multimodal",detail.definition.permissions)?
               <RowAction onClick={()=>{

@@ -11,7 +11,7 @@ export const MULTIMODAL_PICKUP_HANDOVERS_HTTP = {
     params: target, response: PickupHandoverSuccessors, summary: "原保管企业读取本方可交出的后继受托范围" },
   pickupHandoverPreparation: { ...common, method: "GET", permission: "handovers:read", path: "enterprises/:enterpriseId/pickup-handover-preparation/:id",
     params: target, query: PickupHandoverPreparationQuery, response: PickupHandoverPreparation, summary: "从原已接受运输委托读取节点可交出量" },
-  pickupHandoversSave: { ...write, permission: "handovers:manage", path: "enterprises/:enterpriseId/pickup-handovers", params: enterprise, body: SavePickupHandover, summary: "保存原接回或后继节点交接草稿" },
+  pickupHandoversSave: { ...write, permission: "handovers:manage", path: "enterprises/:enterpriseId/pickup-handovers", params: enterprise, body: SavePickupHandover, summary: "保存项目委托或逆向接回的节点交接草稿" },
   pickupHandoversSubmit: { ...write, permission: "handovers:manage", path: "enterprises/:enterpriseId/pickup-handovers/:id/submit", params: target, body: HandoverAction, summary: "提交并冻结原节点待交量" },
   pickupHandoversConfirm: { ...write, permission: "handovers:confirm", path: "enterprises/:enterpriseId/pickup-handovers/:id/confirm", params: target, body: ConfirmPickupHandover, summary: "原受托方异人实签接管节点货物" },
   pickupHandoversReject: { ...write, permission: "handovers:confirm", path: "enterprises/:enterpriseId/pickup-handovers/:id/reject", params: target, body: HandoverAction, summary: "原受托方拒绝尚未实收的节点交接" },

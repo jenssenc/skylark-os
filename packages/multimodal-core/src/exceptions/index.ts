@@ -13,6 +13,7 @@ export * from "./change-contract-execution";
 export * from "./change-commission-contracts";
 export * from "./change-commission-execution";
 export * from "./insurance-contracts";
+export * from "./insurance-case-contracts";
 export * from "./insurance";
 export * from "./claim-contracts";
 export * from "./claims";

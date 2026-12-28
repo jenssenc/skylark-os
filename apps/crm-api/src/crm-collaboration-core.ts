@@ -16,10 +16,13 @@ import type { createCrmServiceCollaboration } from "@rental-os/crm-core/collabor
 import type { CrmBinding, CrmHostConnection, CrmHostSelection, CrmHttpFactory, PrepareCrmHost } from "./crm-host-selection";
 
 type Tx = Parameters<NonNullable<RentalHostCoreContext["deploymentForTransaction"]>>[0];
+type RenewalTasks = NonNullable<CrmHttpApplication["renewalTasks"]> & {
+  watch?: { onApplicationBootstrap(): void; onModuleDestroy(): Promise<void> };
+};
 class BoundCrmHost implements CrmBinding {
   readonly coreId = "crm";
   renewalReview?: CrmHttpApplication["renewalReview"];
-  renewalTasks?: CrmHttpApplication["renewalTasks"];
+  renewalTasks?: RenewalTasks;
   constructor(readonly host: CrmPlatformHost<Tx>) {}
 }
 
@@ -27,7 +30,10 @@ type AgentBinding = {
   contribution: CoreAiContribution;
   authorize(tx: Tx, principal: CorePrincipal): Promise<{ revalidate(): Promise<void> }>;
   tasks?(mapping: NonNullable<CrmHostConnection["renewalReads"]>,
-    cipher: NonNullable<Parameters<CrmHostSelection["connect"]>[2]>): CrmHttpApplication["renewalTasks"];
+    cipher: NonNullable<Parameters<CrmHostSelection["connect"]>[2]>,
+    source: ReturnType<typeof rentalCollaboration.createRentalServiceCompletion>,
+    definition: Parameters<typeof import("@rental-os/crm-core/collaboration").createCrmRenewalMappingReader<Tx>>[0]["definition"]
+  ): RenewalTasks;
 };
 export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Parameters<PrepareCrmHost>[1],
   bindAgent?: (context: RentalHostCoreContext, host: CrmPlatformHost<Tx>, manifest: CoreManifest) => AgentBinding
@@ -99,16 +105,16 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
       // Revalidate the complete original window before handing it to a consumer.
       const renewalReads = mapping && {
         async readOn(...args: Parameters<NonNullable<typeof mapping>["readOn"]>) {
-          const [tx, actor, customerId] = args;
+          const [tx, actor, customerId, lookup] = args;
           const principal = structuredClone(actor);
-          const snapshot = await mapping.readOn(tx, principal, customerId);
+          const snapshot = await mapping.readOn(tx, principal, customerId, lookup);
           return mapping.revalidateOn(tx, principal, snapshot);
         },
         revalidateOn: mapping.revalidateOn
       };
       if (renewalReads && typeof collaboration.projectCrmRenewalReview === "function") {
         const requireRead = memberContext?.requireAgentRead, selectedAgent = agent;
-        if (aiCipher && selectedAgent?.tasks) bound.renewalTasks = selectedAgent.tasks(renewalReads, aiCipher);
+        if (aiCipher && selectedAgent?.tasks) bound.renewalTasks = selectedAgent.tasks(renewalReads, aiCipher, input.source, connection.definition);
         const review: NonNullable<typeof reviewOn> = async (tx, principal, customerId, query) => {
           if (principal.audience !== "operator") throw new ForbiddenException("当前主体无法读取续租依据");
           const member = { ...principal, audience: principal.audience };
@@ -122,7 +128,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
             lease = await selectedAgent.authorize(tx, member);
             await requireRead(tx, { ...query.configuration, presetId: preset.presetId }, core.CRM_RENEWAL_READ);
           }
-          const observation = await renewalReads.readOn(tx, member, customerId);
+          const observation = await renewalReads.readOn(tx, member, customerId, review.selection?.locatedOrder ?? review.locatedOrder);
           await lease?.revalidate();
           return collaboration.projectCrmRenewalReview(observation, customerId, review);
         };
@@ -135,7 +141,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
         events: [automation.eventRetention],
         executions: [automation.executionRetention, outreachAutomation.executionRetention, segmentAutomation.executionRetention]
       } : undefined;
-      return { ...connection, services: connection.services, renewalReads, automation: jobs };
+      return { ...connection, services: connection.services, renewalReads, automation: jobs, renewalWatch: bound.renewalTasks?.watch };
     },
     openapi: { manifest: fixed.manifest, contribution: core.createCrmOpenApi() },
     serviceOpenapi: { coreId: "crm", operation: "service.recorded", schema: coreOpenApiSchema(collaboration.CrmServiceRecordedReadSchema) },

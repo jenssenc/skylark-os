@@ -81,6 +81,11 @@ export function createOperatorTransportTaskRunner(input: Omit<Executor, "databas
       signal?.throwIfAborted(); const prepare = await preparation.prepare(fixed.taskId, fixed.runId, measured.plans);
       return runner.runPrepared(fixed, prepare, signal);
     });
+  }, continueOriginal(command: AiTaskRunnerInput, signal?: AbortSignal) {
+    // 已发布的计划保留首版 Task 修订。沿原计划、计量和步骤登记继续，避免按新修订重复准备。
+    const fixed = structuredClone(command);
+    if (fixed.recovery || fixed.expectedFencingToken === "0") return denied();
+    return transactions.withAiTaskTransactionAuthority(authority.transaction, () => runner.run(fixed, signal));
   }, recover(command: AiTaskRunnerInput, signal?: AbortSignal) {
     const fixed = structuredClone(command);
     if (fixed.recovery !== true) return denied();

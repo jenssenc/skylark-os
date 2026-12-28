@@ -159,7 +159,7 @@ export function CustomerEventWorkItems(props: CustomerEventWorkItemsProps) {
           <p>{view.state === "waiting_assignment" ? text.waitingDetail : text.emptyDetail}</p>
           {props.openOrigin ? <button type="button" disabled={disabled} onClick={event => {
             event.stopPropagation(); void controls.run(props.openOrigin!);
-          }}>{text.origin}</button> : <p role="status">{text.noNavigation}</p>}
+          }}>{text.origin}</button> : view.state === "waiting_assignment" && <p role="status">{text.noNavigation}</p>}
         </> : <ul className="zc-items">{view.value?.items.map(item => {
           const navigate = props.navigation?.quote, itemHeading = `${heading}-${item.key}`;
           const businessLabels: Readonly<Record<string, string>> = quoteStates[locale];

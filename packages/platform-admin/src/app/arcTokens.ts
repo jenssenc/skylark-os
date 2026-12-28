@@ -284,6 +284,12 @@ export function applyArcThemeTokens(root: HTMLElement, dark: boolean, tenantColo
     "--text-muted": palette.subdued, "--border": palette.border,
     "--border-subtle": palette.subtleBorder, "--border-strong": palette.strongBorder,
     "--ux-body": palette.body, "--ux-sidebar": palette.sidebar,
+    // Artwork can keep a dark or light face independently of the surrounding page theme.
+    "--rental-art-dark-ink": ADMIN_NEUTRAL_COLORS.light.foreground,
+    "--rental-art-dark-surface": ADMIN_NEUTRAL_COLORS.dark.muted,
+    "--rental-art-light-border": ADMIN_NEUTRAL_COLORS.light.strongBorder,
+    "--rental-art-light-ink": ADMIN_NEUTRAL_COLORS.dark.body,
+    "--rental-art-muted-ink": ADMIN_NEUTRAL_COLORS.dark.secondary,
     "--ux-hover": palette.hover, "--ux-selected": palette.selected, "--ux-head": palette.head,
     "--ux-blue": dark ? "#88B4FF" : "#2563EB", "--ux-blue-soft": dark ? "#233C65" : "#E7EFFF",
     "--ux-jade": dark ? "#64DFBE" : "#087762", "--ux-violet": dark ? "#BFAAFF" : "#7049CD",

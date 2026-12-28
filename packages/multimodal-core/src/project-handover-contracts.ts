@@ -13,13 +13,14 @@ export const ProjectHandoverPreparation = z.object({ waybillId: Id, waybillRevis
     receiverLegalName: z.string(), receiverCommissionId: Id.nullable(), receiverExecution: ProjectExecutionReference,
     locationCode: z.string(), from: z.string().datetime(), until: z.string().datetime() }).strict()) }).strict();
 export const StationTaskPositionsQuery = ProjectHandoverQuery.extend({ expectedStayRevision: TransportRevision,
-  process: StationProcess.exclude(["rework"]) }).strict();
+  process: StationProcess }).strict();
 /** 实存量只用于选原位置；领用、冻结和工序累计余量仍由原保存/排程服务计算。 */
 export const StationTaskPositions = z.object({ stayId: Id, stayRevision: TransportRevision, node: TransportReference,
   projectTransfer: ProjectTransferSnapshot.optional(), process: StationTaskPositionsQuery.shape.process, arrived: z.boolean(),
   offset: z.number().int().min(0), limit: z.number().int().min(1).max(100), total: z.number().int().min(0),
   positions: z.array(z.object({ id: Id, revision: TransportRevision, lineId: Id, title: z.string(),
-    quantity: TransportQuantity, unit: CargoQuantityUnit }).strict()).max(100) }).strict();
+    quantity: TransportQuantity, unit: CargoQuantityUnit, rework: z.object({ batchId: Id, qualityId: Id,
+      isolated: TransportQuantity, remaining: TransportQuantity }).strict().optional() }).strict()).max(100) }).strict();
 export const MULTIMODAL_PROJECT_HANDOVER_HTTP = {
   projectHandoverPreparation: { method: "GET", path: "enterprises/:enterpriseId/project-handover-preparation/:id", permission: "handovers:read",
     purpose: "business", startsNewBusiness: false, summary: "交出方读取本项目运单的真实接收预留和可交位置", params: ProjectHandoverParams, query: ProjectHandoverQuery, response: ProjectHandoverPreparation },

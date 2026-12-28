@@ -2,35 +2,68 @@
 import type { AgentContinuousMandatesSource } from "@rental-os/platform-admin/core";
 import type { AdminRuntime } from "@rental-os/platform-admin/runtime";
 import {
-  CRM_FOLLOWUP_PRESET,
-  CrmRenewalMandateCreationLookupSchema,
-  CrmRenewalMandateTriggerSchema,
+  CRM_RENEWAL_PRESET, CRM_RENEWAL_WATCH_PURPOSE, CRM_RENEWAL_WATCH_TRIGGERS,
+  CrmCustomerPageSchema,
   CrmCreateRenewalMandateReceiptSchema,
   CrmCreateRenewalMandateSchema,
+  CrmRenewalMandateCreationLookupSchema,
   CrmRenewalMandateOutcomeSchema,
   CrmRenewalMandatePageSchema,
   CrmRenewalMandateQuerySchema,
+  CrmRenewalWakeupReceiptSchema,
+  CrmRenewalWakeupPageSchema,
+  CrmRenewalWakeupQuerySchema,
   CrmRenewalMandateTransitionSchema
 } from "@rental-os/crm-core/contracts";
 
 export function createCrmRenewalMandatesSource(runtime: AdminRuntime): AgentContinuousMandatesSource {
   const base = "/cores/crm/agent/mandates";
+  const query = async (input: ReturnType<typeof CrmRenewalMandateQuerySchema.parse>, signal: AbortSignal) => {
+    const data = CrmRenewalMandateQuerySchema.parse(input);
+    const response = await runtime.request(base + "/query", { method: "post", data, signal });
+    const { watchPolicy, items, ...result } = CrmRenewalMandatePageSchema.parse(response);
+    // 旧宿主只有占位计数。新宿主在同次观察中读取原任务占用，停用巡检不等于没有占用。
+    const observed = result.checkedAt !== undefined && result.watchEnabled !== undefined;
+    const page = { ...result, items: items.map(item => ({ ...item, occupancyObserved: observed })) };
+    if (!watchPolicy) {
+      if (page.watchEnabled) throw Error("AI_RESOURCE_UNAVAILABLE");
+      return page;
+    }
+    const { schedule, settlement, periodCalls } = watchPolicy.limits;
+    const triggerKinds = CRM_RENEWAL_WATCH_TRIGGERS.filter(item => item.kind === "schedule" ? schedule : settlement)
+      .map(item => item.kind);
+    return { ...page, watchLimits: { triggerKinds, periodCalls } };
+  };
   return {
-    creationForm: {
-      preset: CRM_FOLLOWUP_PRESET,
-      title: ["到期客户续租跟进", "Renewal follow-up"],
-      purpose: ["核对本人负责客户的关联订单，准备续租跟进建议。创建待办须由本人审批。",
-        "Review linked orders for my customers and prepare renewal suggestions. I must approve each new task."],
-      boundary: ["只登记跟进草稿的授权范围。请填写已配置的计划或事件。登记成功不代表已接通触发器，创建 CRM 待办仍需逐条审批。",
-        "Use a configured schedule or event. Registration permits draft preparation only. It does not connect a trigger or approve CRM tasks."],
-      eventCoreIds: CrmRenewalMandateTriggerSchema.options.flatMap(({ shape }) => "coreId" in shape ? shape.coreId.options : []),
+    readWatch: {
+      preset: CRM_RENEWAL_PRESET,
+      targetPage: { pageId: "customer-tasks", objectType: "customer", parameter: "customerId" },
+      title: ["客户续租巡检", "Renewal watch"],
+      purpose: CRM_RENEWAL_WATCH_PURPOSE,
+      targetLabel: ["本人负责的客户", "Customers I own"],
+      triggers: [
+        { value: CRM_RENEWAL_WATCH_TRIGGERS[0], label: ["周一至周五 09:00（北京时间）", "Mon–Fri at 09:00 (China time)"] },
+        { value: CRM_RENEWAL_WATCH_TRIGGERS[1], label: ["关联租赁订单结算后", "When a linked rental order settles"] },
+      ],
+      async targets({ search, offset, signal }) {
+        const session = runtime.getSession();
+        const limit = 20;
+        if (!session.sessionVerified || !session.user || !session.tenant) throw Error("AI_SCOPE_CHANGED");
+        const page = CrmCustomerPageSchema.parse(await runtime.request("/cores/crm/customers/query", {
+          method: "post", data: { search: search.trim() || undefined, offset, limit }, signal,
+        }));
+        if (signal.aborted || runtime.getSession() !== session || page.rows.length > limit
+          || page.rows.some(row => row.tenantId !== session.tenant?.tenantId)) throw Error("AI_SCOPE_CHANGED");
+        const items = page.rows.filter(row => row.ownerId === session.user?.id && !row.archived && !row.mergedIntoId)
+          .map(row => ({ label: row.name + " · " + row.id, objectId: row.id, revision: String(row.revision) }));
+        return { items, nextOffset: offset + limit < page.total ? offset + limit : null };
+      },
     },
-    async list({ statusFilter, cursor, signal }) {
-      const payload = CrmRenewalMandateQuerySchema.parse({ statusFilter, ...(cursor ? { cursor } : {}) });
-      const response = await runtime.request(base + "/query", { method: "post", data: payload, signal });
-      const page = CrmRenewalMandatePageSchema.parse(response);
-      // This host reads the wakeup journal, but has no live slot reader.
-      return { ...page, items: page.items.map(item => ({ ...item, occupancyObserved: false })) };
+    list({ statusFilter, cursor, signal }) {
+      return query({ statusFilter, cursor }, signal);
+    },
+    readMandate({ mandateId, signal }) {
+      return query({ statusFilter: "all", mandateId }, signal);
     },
     async create({ signal, ...command }) {
       const checked = CrmCreateRenewalMandateSchema.safeParse(command);
@@ -57,6 +90,17 @@ export function createCrmRenewalMandatesSource(runtime: AdminRuntime): AgentCont
         retryAuthentication: false,
       });
       return CrmRenewalMandateOutcomeSchema.parse(response);
+    },
+    async listWakeups({ mandateId, signal, ...input }) {
+      const data = CrmRenewalWakeupQuerySchema.parse(input);
+      const response = await runtime.request(base + "/" + encodeURIComponent(mandateId) + "/wakeups/query", {
+        method: "post", data, signal,
+      });
+      return CrmRenewalWakeupPageSchema.parse(response);
+    },
+    async readWakeup({ mandateId, eventKey, signal }) {
+      const response = await runtime.request(base + "/" + encodeURIComponent(mandateId) + "/wakeups/" + encodeURIComponent(eventKey), { signal });
+      return CrmRenewalWakeupReceiptSchema.parse(response);
     },
     async reconcileOperation({ mandateId, operationId, signal }) {
       const response = await runtime.request(

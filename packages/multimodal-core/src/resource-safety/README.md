@@ -19,19 +19,26 @@
 
 所有写入均CAS追加版本并在同一原事务保存原收据及审计。执行事实确认后不可覆盖编辑；配置后继草稿保留原生效指针。只有从未生效、未被引用的草稿可删除；已使用对象停用且保留历史。
 
+[检查编辑页](../../admin/resource-safety/editor.tsx)和[交接检验](../handovers/README.md)共用[原标准与样本录入](../../admin/resource-safety/fields.tsx)。安全分页的 `versionScope=active` 读取生效指针，按 `standardPurpose` 区分资源与货检，搜索、计数及分页使用同一版本。维护列表默认读取最新修订。版本历史可按 `revision` 精确回查，同时指定生效范围时，已被替换或停用的版本返回空页。
+
+检查按当前计划引用的原标准取样，后继草稿不会顶替生效版。项目只带入编码和单位，允许登记实际单位与缺样，录入后改选依据须先移除样本组。保存只写草稿，登记时由原服务复核并计算结论。
+
+[维修草稿](../../admin/resource-safety/editor.tsx)选定对象后只列本对象已登记的不合格检查，切换对象时清除原选择。[复核页](../../admin/resource-safety/detail.tsx)只列同一对象在实际完修时刻及以后通过的检查。原安全分页以 `targetId`、`targetKind`、`inspectionOutcome` 和 `performedFrom` 在统计总数和取页前筛选，时间比较采用实际检查时刻。保存与复核仍由[业务服务](service.ts)核对原版本、对象、检查结论和办理时序。
+
 ## 直接消费者
 
 - MM07／17：`readiness`读取当前原资源、检查、维修和限制后返回eligible/blocked/needs_review及依据版本，现沿同一`readinessIn(store,access,resourceId,input)`当前授权方法。已核任务／资源关系的原调度参加者可调用[assessResourceSafetyIn](readiness.ts)，显式提供同事务仓储、可信tenant/enterprise及明确资源版本，复用同一检查与司机规则，不再开启嵌套执行。该评估只返回安全门槛、不授予资源使用权；资源已替换／撤回直接阻断，缺来源确认待核。此读结果不是可调度授权；正式占用仍须在同一个原调度事务核资格、容量和当前关系。当前安全状态不能追溯证明过去时段安全。
 - 缺陷不因另一份无关检查通过而消失。维修必须开始→登记完成→引用同对象、完成之后实际通过的检查→有权复核。计划结束、预计维修截止或客户端离线均不解除限制。原检查计划停用也不能清掉旧失败事实。
 - 司机规则没有内置监管数值；维护者提供有依据的原规则。滚动24小时工作／驾驶和任务前连续休息分别核对，原记录不完整或未经核实则needs_review，不能把缺失时段计为零工时。连续休息可由首尾相接的多条已核实际记录共同证明；工作、时间缺口或未核记录会中断连续区间，重叠记录仍须核清。
 - MM08：`validateInspectionStandard`及`evaluateInspection`按原货类标准、单位、数值阈值、必检项目和有效样本数给出判断。`requiresCargoIsolation`只说明须由MM08在原货物事务应用隔离，不能据此宣称已隔离或已机械剔除。
-- 原运输影响接口为可选同事务参加者`transportImpacts.forResource(resourceId,access)`。尚未装配时返回明确not_connected，不返回伪造空清单。接入方必须逐运单当前复权，不能泄漏其他企业任务。
+- [安全核对页](../../admin/resource-safety/index.tsx)按当前运输资源所属企业打开原运单。安全资料与运单各自核权，缺运单读权时仍可核对资源安全。查询列出当前占用关联的在办运单，与拟用时间窗的可调度判定分别读取。
+- [运输影响查询](../waybills/facts.ts)经同事务参加者 `transportImpacts.forResource(resourceId, access, assertRead)` 核对所占资源的原版本，再调用[原运单读取规则](../waybills/service.ts)逐趟、逐单检查。缺查询或读取参加者返回 `not_connected`，任一原关系不符时整次查询失败。
 
-## 仍需接线与核收
+## 安全资料与在办作业
 
-中心权限与仓储装配、统一收据和HTTP／菜单由专项负责人接入。MM07真实在途影响、正式占用重核、MM08货物隔离及设备任务冲突尚未集成；设备记录和培训可保存不等于这些验收已经通过。现有安全核对入口针对运输资源／公共节点，设备级任务准入需与MM08同事务接点一并核收。
+[安全详情](../../admin/resource-safety/detail.tsx)从本企业设备、培训或以设备为对象的检查、维修、限制记录进入[原交接分页](../handovers/service.ts)。查询按设备或培训记录号匹配本经营企业的已排程、已接单、作业中和已暂停任务，逐项核对当前交接与安全资料读权。设备换版或停用后仍可查原任务采用的版本。[交接仓储](../handovers/postgres.ts)在分页和计数前应用同一筛选。
 
-采用已有TypeScript的noEmit检查与同源OpenAPI转换检查；不启动宿主、不连接业务数据库、不执行迁移。原有包prelint/prebuild可能重建共享依赖，执行前须审阅。完整业务验收仍需要中心装配后的原宿主和真实持久行为证据。
+[场站作业](../handovers/station-tasks.ts)在排程、开工和复工时按[原安全事实](../handovers/station-safety.ts)重核设备及培训。运输资源的[在途影响](../waybills/facts.ts)另按实际运力占用和运单读取权核对。查询结果供责任人办理，停用或维修本身不会改派或取消作业。
 
 ## 原材料填入待核检查草稿
 

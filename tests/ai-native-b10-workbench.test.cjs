@@ -140,7 +140,8 @@ function conversationApi(inputs) {
     runtime: { request() { throw Error('Unexpected runtime request'); } } };
   return createAiConversationsApi({ session, aiHost: { runtime: session.runtime, getSession: session.useAuthStore.getState } });
 }
-const isContract = name => name === '@rental-os/core-contracts/ai' || name === '@rental-os/platform-contracts'
+const isContract = name => name === '@rental-os/rental-core/ai-task-results'
+  || name === '@rental-os/core-contracts/ai' || name === '@rental-os/platform-contracts'
   || name.startsWith('@rental-os/platform-contracts/');
 function workbenchDependency(name) {
   if (['./conversation-read-errors', './review-draft-lifetime', './workbench-display-host'].includes(name)) {
@@ -157,7 +158,8 @@ function loadLifecycleSession(file = 'conversation-lifecycle-session.ts', import
   vm.runInNewContext(output, { exports, AbortController, AbortSignal, structuredClone, TextEncoder, Uint8Array, crypto: require('node:crypto').webcrypto, require(name) {
     if (Object.hasOwn(imports, name)) return imports[name];
     if (isContract(name)) return loadRental(name);
-    if (name === '@rental-os/shared' || name === '@rental-os/shared/ai-admin') return sharedSource();
+    if (name === '@rental-os/shared/ai-admin') return sourceLoader.load(path.join(root, 'packages/shared/src/ai-admin.ts'));
+    if (name === '@rental-os/shared') return sharedSource();
     if (file === 'formatters.ts' && name === '@rental-os/ai-native-admin/formatters') return sourceLoader.load(sourceLoader.resolveSource(selected, name, true));
     if (name.startsWith('@rental-os/rental-legacy-ai-admin/source/')) return sourceLoader.load(sourceLoader.resolveSource(selected, name, true));
     return workbenchDependency(name);
@@ -470,7 +472,8 @@ async function checkHistoryAuthority(guard, shared, action) {
   assert.ok(shared.AI_TASK_CENTER_HISTORY_READ_OPERATIONS.includes(action));
   assert.deepEqual(Array.from(guard.requiredPermissions('POST', url)), []);
   assert.deepEqual(Array.from(guard.requiredPermissions('GET', url)), [guard.UNMATCHED_ROUTE_PERMISSION]);
-  assert.deepEqual(Array.from(guard.requiredPermissions('POST', base + routes.continue)), Array.from(shared.AI_TASK_CENTER_ENTRY_PERMISSIONS));
+  for (const write of ['decision', 'continue'])
+    assert.deepEqual(Array.from(guard.requiredPermissions('POST', base + routes[write])), Array.from(shared.AI_TASK_CENTER_ENTRY_PERMISSIONS));
   const anonymous = new guard.Guard({ resolveAccessContext: async () => null });
   await assert.rejects(anonymous.canActivate({ switchToHttp: () => ({ getRequest: () => ({ url, method: 'POST', headers: {} }) }) }),
     error => error.getStatus?.() === 401);
@@ -1016,8 +1019,8 @@ test('actual operator workspace wires original reads and retracts native control
   assert.ok(readButton(mobile.props.extra)); assert.equal(mobile.props.destroyOnHidden, true);
   assert.ok(!nodes(mobile).some(node => node.type === 'header'), 'drawer title and actions appear only once');
   let mountedKey;
-  const render = (visible = true) => {
-    cursor = 0; const content = native.NativeOperatorWorkspace({ visible });
+  const render = (visible = true, tabbed = false) => {
+    cursor = 0; const content = native.NativeOperatorWorkspace({ visible, tabbed });
     if (mountedKey !== content.key) {
       for (const [index, cleanup] of cleaners) if (index >= cursor) { cleanup?.(); cleaners.delete(index); }
       slots.length = cursor; mountedKey = content.key;
@@ -1028,11 +1031,13 @@ test('actual operator workspace wires original reads and retracts native control
   let original = result(render()); const journalIdentity = original.props.identity;
   assert.equal(original.props.current(), true); assert.equal(original.props.autoRead, true);
   assert.equal(original.props.conversationId, frame.conversationId);
-  // The current workspace retains its editor on collapse. Presentation and
-  // actions must stop immediately, including controls held by the previous render.
+  // An independent panel closes its readers. In the tabbed workspace the
+  // editor stays mounted, but a hidden presentation cannot read or act.
   const cancel = tree => nodes(tree).find(node => node.type === cancellation && node.props.taskId === 'task-a');
   const previous = cancel(render()); assert.equal(previous.props.current(), true);
-  const hidden = render(false); assert.equal(previous.props.current(), false);
+  assert.equal(result(render(false)), undefined); assert.equal(previous.props.current(), false);
+  render(); assert.equal(original.props.current(), false, 'reopening cannot restore a closed consumer');
+  const hidden = render(false, true);
   assert.equal(result(hidden).props.presentationVisible, false); assert.equal(result(hidden).props.autoRead, false);
   assert.equal(cancel(hidden).props.current(), false);
   render(); assert.equal(reads, 1);
@@ -1044,17 +1049,15 @@ test('actual operator workspace wires original reads and retracts native control
   for (const change of [() => { permitted = false; }, () => { document.hidden = true; },
     () => { identity = 'tenant-a:space-b:owner-a'; }, () => { identity = 'tenant-a:space-a:owner-b'; }, () => { epoch++; }]) {
     original = result(render()); change(); assert.equal(original.props.current(), false);
-    assert.equal(result(render()), undefined);
-    // Revocation while a stale consumer is hidden is owned by OperatorContext.
-    operator.retract(); render();
+    original.props.onAccessDenied(); assert.equal(result(render()), undefined);
     permitted = true; document.hidden = false; identity = operator.identity; epoch = 1;
     assert.equal(result(render()), undefined, 'authority recovery does not restore withdrawn material');
-    operator.active.native = frame; render(); assert.equal(original.props.current(), false);
+    operator.active.native = { ...frame }; render(); assert.equal(original.props.current(), false);
   }
   original = result(render()); assert.equal(original.props.identity, journalIdentity);
   original.props.onAccessDenied(); assert.equal(result(render()), undefined);
   assert.equal(original.props.current(), false);
-  operator.active.native = frame; original = result(render());
+  operator.active.native = { ...frame }; original = result(render());
   assert.equal(reads, 1, 'layout, selection and authority changes never invoke the manual reader');
   cleaners.forEach(cleanup => cleanup?.()); assert.equal(original.props.current(), false);
 });

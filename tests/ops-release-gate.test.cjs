@@ -34,7 +34,8 @@ function packReceipt(files, context) {
 }
 
 function preparedFixture({ platformSha = "a".repeat(40), rentalSha = "b".repeat(40), profile = "host", projected = "a".repeat(64),
-  dataVersion = "0.1.0", publicSql = "SELECT 0;", sql = "SELECT 1;", aiSql, aiSchema, aiCollaboration = true, collaborationSql, extra = false, ai = false, aiRelease = "0.1.1", aiDataVersion,
+  dataVersion = "0.1.0", publicSql = "SELECT 0;", sql = "SELECT 1;", aiSql, aiSchema, extra = false, ai = false, aiRelease = "0.1.1", aiDataVersion,
+  aiCollaboration = aiRelease === "0.3.2", collaborationSql,
   mcp = false, mcpData = true, mcpRelease = "0.1.0", mcpDataVersion, provider = "postgresql", migrationProvider = provider } = {}) {
   const platformSource = { repository: "https://github.com/JinPen-G/Zelo", commit: platformSha };
   const rentalSource = { repository: "https://github.com/JinPen-G/nativark-rental-core", commit: rentalSha };
@@ -80,9 +81,9 @@ function preparedFixture({ platformSha = "a".repeat(40), rentalSha = "b".repeat(
     capabilities.push(release);
   }
   if (ai) {
-    const root = "packages/ai-native-data/", legacy = aiRelease === "0.1.1", postgres = aiRelease === "0.3.0";
-    const data = { version: aiDataVersion ?? (legacy ? "0.1.0" : postgres ? "0.3.0" : "0.2.0"),
-      readable: postgres ? { minInclusive: "0.3.0", maxExclusive: "0.4.0" } : readable, migrations: [] };
+    const root = "packages/ai-native-data/", legacy = aiRelease === "0.1.1", postgres = aiRelease === "0.3.0" || aiRelease === "0.3.2";
+    const data = { version: aiDataVersion ?? (legacy ? "0.1.0" : postgres ? aiRelease : "0.2.0"),
+      readable: postgres ? { minInclusive: aiRelease, maxExclusive: "0.4.0" } : readable, migrations: [] };
     const release = { id: "ai-native", source: platformSource, sha256: "3".repeat(64), version: aiRelease, data,
       prerequisites: { platform: postgres ? { minInclusive: "0.2.0", maxExclusive: "0.3.0" }
         : aiRelease === "0.2.0" ? { minInclusive: "0.1.8", maxExclusive: "0.1.10" } : readable, cores: [] } };
@@ -93,6 +94,8 @@ function preparedFixture({ platformSha = "a".repeat(40), rentalSha = "b".repeat(
     const originalSql = aiSql ?? (postgres ? fs.readFileSync(path.join(ROOT, root, original), "utf8") : "SELECT 3;");
     addMigration({ owner: "ai-native", ...release }, data, id, original, `platform-capability.${id}`, originalSql, root);
     if (postgres && aiCollaboration) {
+      const models = "prisma-public/collaboration.prisma";
+      files.set(root + models, fs.readFileSync(path.join(ROOT, root, models)));
       const file = "prisma-public/20261220000000-pg-collaboration.sql", id = "ai-native.20261220000000-pg-collaboration";
       addMigration({ owner: "ai-native", ...release }, data, id, file, 'platform-capability.' + id,
         collaborationSql ?? fs.readFileSync(path.join(ROOT, root, file), "utf8"), root);
@@ -178,15 +181,15 @@ function changeCapability(files, edit) {
 }
 
 function verifyPostgresCapabilities() {
-  const nativeAi = () => preparedFixture({ ai: true, aiRelease: "0.3.0" });
+  const nativeAi = () => preparedFixture({ ai: true, aiRelease: "0.3.2" });
   const current = verifyFixture(nativeAi());
   for (const mismatch of [{ aiCollaboration: false }, { collaborationSql: "SELECT 1;" }]) {
-    assert.throws(() => verifyFixture(preparedFixture({ ai: true, aiRelease: "0.3.0", ...mismatch })),
+    assert.throws(() => verifyFixture(preparedFixture({ ai: true, aiRelease: "0.3.2", ...mismatch })),
       /公共 AI 数据包的新装迁移/u, "新 schema 不能缺少协作迁移或重签协作 SQL");
   }
   assert.throws(() => verifyFixture(changeCapability(nativeAi(), items => items[0].data.migrations.reverse())),
     /公共 AI 数据包的新装迁移/u, "同版迁移不可乱序");
-  assert.equal(current.migrations.data["ai-native"].version, "0.3.0");
+  assert.equal(current.migrations.data["ai-native"].version, "0.3.2");
   assert.deepEqual(current.migrations.entries.filter(item => item.owner === "ai-native").map(item => item.id),
     ["ai-native.20261219000000-pg-initial", "ai-native.20261220000000-pg-collaboration"]);
   const mixed = verifyFixture(preparedFixture({ ai: true }));
@@ -216,7 +219,7 @@ function verifyPostgresCapabilities() {
   })), /MCP 数据包公共数据前置/u);
   assert.equal(verifyFixture(preparedFixture({ ai: true, mcp: true, mcpRelease: "0.1.6" })).migrations.data.mcp.version, "0.2.0",
     "旧发行保留原前置范围，不能借当前包范围放宽");
-  ok("PG 能力离线材料：公共 AI 0.3.0 的固定基线和协作迁移及 MCP 0.2.0 原五迁移；旧版、错前置和重签 SQL 拒绝");
+  ok("PG 能力离线材料：公共 AI 0.3.0 固定基线、0.3.2 协作迁移及 MCP 0.2.0 原五迁移；旧版、错前置和重签 SQL 拒绝");
 }
 
 function fixedBuildFixture(edit = () => {}, { ai = false } = {}) {

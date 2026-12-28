@@ -2,7 +2,7 @@
 
 [租赁结算事件](src/collaboration-services.ts)经公共服务的 `readAutomationEventRecord` 读取信封和指纹，`lockServiceOwnerFacts` 在同一事务锁定负责人身份事实。组合时须配套提供这两个出口。订单、地点、字段和原收据仍交[租赁协作参加者](src/collaboration.ts)核实。
 
-[寄送运单](admin/orders/ShipmentList.tsx)沿订单页切换。分页读取 GET /rental/v1/orders 时可传 shipment=all、outbound 或 return，按订单分页并返回本页已获权订单对应的承运事件摘要。搜索可匹配当前方向的运单号。同一订单可有寄出和退回两行，合计按订单数显示。未传参数时沿原响应，缺少摘要提示服务未提供。详情、证据和所有办理均回原订单。
+[寄送运单](admin/orders/ShipmentList.tsx)沿订单页切换。分页读取 GET /rental/v1/orders 时可传 shipment=all、outbound 或 return，按订单分页并返回本页已获权订单对应的承运事件摘要。搜索可匹配当前方向的运单号。同一订单可有寄出和退回两行，合计按订单数显示。可成对传入 shipmentUpdatedFrom（含）和 shipmentUpdatedBefore（不含），按同方向同运单号最新承运事件的发生时间筛选，响应中 shipmentWindow 回显该范围。billingStage 依据整单签收、交寄凭证标记计租阶段。详情回读原订单的承运事件，办理仍在原订单进行。
 
 同仓初始来源为原 `Zelo-rental-core` 已合提交 `0dc7ec61e7f3bd758f873c6eb75ad14a89f25853`。本包继续纳入原行业扩展固定 `f732e8d301bdc718b423d1c4c4fa4a2d13d294c9` 的资产来源、成本及原租金/现金归属成果，保留当前跨 Core 收据交接、会话装配和三行业模板。当前 PostgreSQL 17 数据为 `0.2.0` 的独立空 schema 初始基线；原 `0.1.16` 的十六份迁移属于历史分期，旧发行、七份既有 SQL 与新增九份 SQL 的原字节和身份保留。新开发在本仓 `packages/rental-core` 提交。
 
@@ -35,6 +35,8 @@
 
 该工厂可显式注入原租户 `tenantPrincipals`，供返回的只读 `memberObject` 核普通成员当前会话；缺失时拒绝读取，不使用工厂的自动化管理 `principals` 替代。`RENTAL_MEMBER_ORDER_PROJECTION_V1` 提供状态、完成时间、原起止时间、实际租赁起点、当前生效结束时间和承运归还时点，沿原空间成员、订单权限、地点/dataScope读取，空值原样保留，不推导费用或续租资格。成员当前引用使用订单 `updatedAt`，原完成事件仍使用 `completedAt`。CRM续租消费者只读取显式映射中的订单，每次送模或交接前重核双方读权与原来源摘要；该服务接点本身不授予后台执行权。
 
+同一出口的 `rentalMemberOrderReturn` 从已核权的 V1 投影读取当前约定归还时间，沿用生效续租时间和承运签收后的归还规则。草稿、已进入还租检查或结算、已完成、已取消和爽约的订单不计入待归还提醒。状态或时间依据缺失时返回待核对。
+
 该实例的 `services` 提供 `CoreServiceIdentityAuthority`、有限 `ServiceHttpOperation[]` 与出站 `WebhookConnector`，消费固定 Zelo `59c911cc9ec7adcfd8c06cb673cb3361b116c672` 后的正式合同。仅登记 `rental / order.settled / v1`，范围必须显式选订单，字段仅 `orderId/completedAt`；管理者与负责人均须当前受权，实际读取重核原经营空间、地点、数据范围、Core及原成功收据。`POST /api/integrations/services/rental/order.settled/v1` 的同源输入见 `RentalServiceCompletionReadSchema`（eventId、objectId、fields、purpose）。服务主体不转换为人类或自动化委托，原报价/资金入口明确拒绝它。`rental.completion@1` 只提供出站事实，不接收入站租赁写操作；凭据、期限、占用、签名、派发与原运输结果仍归宿主唯一服务身份/Webhook运行器。默认宿主未选装这些模块，不因返回参加者就开放路由或外发。
 
 Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离业务数据，通过正式品类能力体系天然支持 **摄影器材、露营装备、车辆载具、工程设备** 等多品类租赁场景，并支持**无 AI 常规模式**与**选装受控 AI Native / MCP 模式**两种装配形态：
@@ -57,6 +59,8 @@ Rental Core 按租户与经营空间（`rental-workspace`）双层边界隔离�
 [租赁岗位定义](admin/assistant/definitions.ts)和[原会话工厂](admin/assistant/index.tsx)通过[底座登记规范](../platform-admin/README.md#agent-contributions-v1)接入。销售、运输与工单由各自来源登记，租赁不替它们提供执行权。原租赁聊天沿[模型读取适配](admin/assistant/ai-operator/conversation-models.ts)使用公共模型选择逻辑，保留原准入和业务收据复核。
 
 ### 标准 Agent 工作能力
+
+对话和任务中心都通过 [ai-task-results](src/ai-task-results.ts) 选择原快照中唯一的模型结果引用。只有这三个场景中已成功或已失败的模型步骤可以提供定位。结果正文仍按原 Run、步骤和当前读权核对，未知结果只能沿原操作查询。
 
 `@rental-os/rental-core/ai` 的 [createRentalStandardAiContribution](src/ai.ts) 提供订单查询、开业检查和租赁方案准备三个有版本的工作模板。模板复用原 `order_explanation`、`opening_diagnosis`、`quote_clarification` 场景及准确工具版本。订单查询和开业检查保留读取／分析；租赁方案准备还声明原报价保存、原报价结果读取、经审批建单和原订单结果读取，仍由现有服务和审批流程执行，选择模板本身不产生业务动作。
 

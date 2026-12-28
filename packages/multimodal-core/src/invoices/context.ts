@@ -1,6 +1,7 @@
 /** 票据共用原身份事务和MM02财务成员，逐费用复核事实与主体；政府读取不授票据办理权。 */
 import { createHash, randomUUID } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
+import type { Party } from "../directory-contracts";
 import { Id, MultimodalError, type Enterprise } from "../contracts";
 import { chargeAmounts } from "../settlements/ledger";
 import { InvoiceBasisSchema, type InvoicePermission, type InvoiceResult, type InvoiceDocument } from "./contracts";
@@ -12,13 +13,31 @@ import { assertInvoiceRequestOriginalScope } from "./documents";
 import { assertInvoiceReceiptAuthority } from "./read-authority";
 import { readVerifiedInvoiceBasis } from "./basis";
 export interface InvoiceContext { store: InvoiceStore; access: InvoiceAccess; enterprise: Enterprise; write?: boolean }
+export type InvoiceCustomerContext = InvoiceContext & { customer: Party; memberRevision: number };
+
+/** 本人申请、已有草稿和分票关系共用同一任职版本。读历史收据不据此授予新办理权。 */
+export async function invoiceCustomerContextIn(store: InvoiceStore, access: InvoiceAccess, enterpriseId: string, customerId: string,
+  finance = false): Promise<InvoiceCustomerContext> {
+  Id.parse(enterpriseId); Id.parse(customerId);
+  if (!access.invoicePermissions?.includes("invoices:self")) throw new MultimodalError("denied", "缺少当前客户票据权限");
+  const enterprise = await store.find(enterpriseId), customer = await store.directory.party(enterpriseId, customerId);
+  if (!enterprise || enterprise.id !== enterpriseId || enterprise.tenantId !== access.tenantId
+    || !customer || customer.id !== customerId || customer.tenantId !== access.tenantId || customer.enterpriseId !== enterpriseId
+    || customer.kind !== "customer" || customer.state === "deleted") throw new MultimodalError("not_found", "当前客户票据资料不存在或不可见");
+  const matches = (await store.directory.customerMembers(enterpriseId, customerId)).filter(value => value.userId === access.userId);
+  const member = matches.length === 1 && matches[0].enterpriseId === enterpriseId && matches[0].partyId === customerId
+    && matches[0].active ? matches[0] : undefined;
+  if (!member || finance && !["administrator", "finance"].includes(member.role)) throw new MultimodalError("denied", "当前客户成员或发票办理岗位未授权");
+  return { store, access, enterprise, customer, memberRevision: member.revision };
+}
+
 export class InvoiceContextRunner {
   constructor(readonly execution: InvoiceExecution, private readonly visible: InvoiceEnterpriseReader,
     readonly sources: Partial<InvoiceSources>, readonly clock: () => Date) {}
   async context(store: InvoiceStore, access: InvoiceAccess, enterpriseId: string): Promise<InvoiceContext> {
     Id.parse(enterpriseId); if (access.operationsRead) assertOperationsEnterprises(access, [enterpriseId]);
     const enterprise = access.operationsRead ? await store.find(enterpriseId) : await this.visible(store, enterpriseId, access);
-    if (!enterprise || enterprise.tenantId !== access.tenantId) throw new MultimodalError("not_found", "企业不存在或不可见"); return { store, access, enterprise };
+    if (!enterprise || enterprise.id !== enterpriseId || enterprise.tenantId !== access.tenantId) throw new MultimodalError("not_found", "企业不存在或不可见"); return { store, access, enterprise };
   }
   async authorize(context: InvoiceContext, permission: InvoicePermission, write = false) {
     if (context.access.operationsRead) {
@@ -28,7 +47,8 @@ export class InvoiceContextRunner {
     if (!context.access.invoicePermissions?.includes(permission) || !context.access.invoicePermissions.includes("invoices:read")) throw new MultimodalError("denied", "缺少当前票据业务权限");
     if (write && context.access.supervisionRead) throw new MultimodalError("denied", "政府监管身份不能代企业办理票据");
     if (!write && context.access.supervisionRead) return;
-    const member = (await context.store.members(context.enterprise.id)).find(value => value.userId === context.access.userId && value.active);
+    const members = (await context.store.members(context.enterprise.id)).filter(value => value.userId === context.access.userId);
+    const member = members.length === 1 && members[0].enterpriseId === context.enterprise.id && members[0].active ? members[0] : undefined;
     if (!member || !["administrator", "finance"].includes(member.role)) throw new MultimodalError("denied", "只有本企业当前财务岗位可以办理票据");
   }
   read<Result>(principal: CorePrincipal, enterpriseId: string, work: (context: InvoiceContext) => Promise<Result>) {
@@ -59,6 +79,7 @@ export class InvoiceContextRunner {
       const stored = { ...receipt, actorId: access.userId, fingerprint };
       await store.saveReceipt(stored);
       await this.sources.changes?.afterIn(context, { permission, action, receipt: stored, previousChargeIds });
+      await this.authorize(await this.context(store, access, enterpriseId), permission, true);
       return receipt;
     });
   }
@@ -74,7 +95,8 @@ export class InvoiceContextRunner {
   async charge(context: InvoiceContext, chargeId: string) {
     Id.parse(chargeId);
     const charge = await context.store.settlements.charge(context.enterprise.id, chargeId);
-    if (!charge || charge.state !== "confirmed" || charge.tenantId !== context.access.tenantId) invoiceConflict("开票须关联本企业已确认实际费用");
+    if (!charge || charge.id !== chargeId || charge.enterpriseId !== context.enterprise.id || charge.state !== "confirmed"
+      || charge.tenantId !== context.access.tenantId) invoiceConflict("开票须关联本企业已确认实际费用");
     return charge!;
   }
   async basis(context: InvoiceContext, chargeId: string) {
@@ -91,7 +113,8 @@ export class InvoiceContextRunner {
       invoiceConflict("开票依据与当前实际费用修订不符");
     const own = basis.direction === "outgoing" ? basis.header.seller : basis.header.buyer, other = basis.direction === "outgoing" ? basis.header.buyer : basis.header.seller;
     const party = await context.store.directory.party(context.enterprise.id, basis.counterpartyId);
-    if (!party || party.state === "deleted") invoiceConflict("开票对方不属于原主体目录");
+    if (!party || party.id !== basis.counterpartyId || party.tenantId !== context.access.tenantId
+      || party.enterpriseId !== context.enterprise.id || party.state === "deleted") invoiceConflict("开票对方不属于原主体目录");
     if (!basis.header.agencyEvidence && (own.legalName !== context.enterprise.legalName || own.taxId !== context.enterprise.creditCode
       || other.legalName !== party!.legalName || other.kind !== party!.entityKind || other.taxId !== party!.registrationCode)) invoiceConflict("销购税务资料与实际法律主体不符，特殊代理须有核实依据");
     return basis;

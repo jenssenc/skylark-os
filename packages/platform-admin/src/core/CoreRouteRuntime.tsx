@@ -1,5 +1,5 @@
 /** 已登记Core路由运行时：消费原会话、真实范围与就绪；沿原Router和页头运行，不重建后台外壳。 */
-import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { matchPath, useLocation, useNavigate, useParams } from "react-router-dom";
 import { CoreScopeReferenceSchema, coreOriginalReadPage, corePageText, matchesCoreScope, resolveCorePageLocation,
   type CoreRegisteredPage, type CoreScopeReference } from "@rental-os/core-contracts";
@@ -18,35 +18,12 @@ import type { CoreRouteComponent, CoreRouteOptions } from "./CoreRoutes";
 import { useCoreSession } from "./useCoreSession";
 import { useMemberCoreScope } from "./useCoreScope";
 import { OriginalTaskReadVisitContext } from "./useOriginalTaskReadRecorder";
-import { WorkspaceHeaderActiveContext } from "../components/workspace/WorkspaceHeaderContext";
+import { useCoreViewLifetime } from "./useCoreViewLifetime";
 
 const OriginalTaskAttentionRoute = lazyAdminPage(() => import("./OriginalTaskAttentionRoute").then(m => m.OriginalTaskAttentionRoute));
 type Pages = ReadonlyMap<string, CoreRegisteredPage<CoreRouteComponent>>;
 
-const readDocumentVisibility = () => !document.hidden;
 const unavailableContainerSnapshot = '{"state":"unavailable"}';
-function subscribeDocumentVisibility(change: () => void) {
-  document.addEventListener("visibilitychange", change);
-  return () => document.removeEventListener("visibilitychange", change);
-}
-
-function useCoreRouteLifetime(key: string) {
-  const workspaceActive = useContext(WorkspaceHeaderActiveContext);
-  const visible = useSyncExternalStore(subscribeDocumentVisibility, readDocumentVisibility, () => true);
-  const [visibilityEpoch, setVisibilityEpoch] = useState(0);
-  const active = workspaceActive && visible;
-  const lifetime = useMemo(() => ({ active, live: true }), [active, key, visibilityEpoch]);
-  const current = useRef(lifetime);
-  current.current = lifetime;
-  useLayoutEffect(() => {
-    lifetime.live = true;
-    const invalidate = () => { lifetime.live = false; setVisibilityEpoch(value => value + 1); };
-    document.addEventListener("visibilitychange", invalidate);
-    return () => { lifetime.live = false; document.removeEventListener("visibilitychange", invalidate); };
-  }, [lifetime]);
-  return { active, visibilityEpoch,
-    isCurrent: useCallback(() => current.current === lifetime && lifetime.active && lifetime.live, [lifetime]) };
-}
 
 function isRegisteredCoreDestination(pages: Pages, target: string): boolean {
   const [pathname] = target.split(/[?#]/u, 1);
@@ -63,7 +40,7 @@ function isRegisteredCoreDestination(pages: Pages, target: string): boolean {
 
 export function CoreAliasRoute({ page, pages, canRedirect }: { page: CoreRegisteredPage<CoreRouteComponent>; pages: Pages; canRedirect?: () => boolean }) {
   const matched = useParams(), location = useLocation(), navigate = useNavigate();
-  const { isCurrent } = useCoreRouteLifetime(JSON.stringify([location.key, page.key]));
+  const { isCurrent } = useCoreViewLifetime(JSON.stringify([location.key, page.key]));
   const params = Object.fromEntries([...page.path.matchAll(/:([a-z][a-zA-Z0-9]*)/g)]
     .map(match => [match[1], matched[match[1]]])) as Record<string, string>;
   const path = resolveCorePageLocation(pages, { coreId: page.coreId, pageId: page.definition.id, params });
@@ -179,7 +156,7 @@ function OriginalReadCoreRoute({ page, pages, options, session, containerSnapsho
   const granted = session.data?.cores.find(entry => entry.core.id === page.coreId);
   const lifetimeKey = JSON.stringify([epoch, session.data?.tenantId, session.data?.subjectId, page.key,
     granted, containerSnapshot, params, location.key]);
-  const { active, isCurrent, visibilityEpoch } = useCoreRouteLifetime(lifetimeKey);
+  const { active, isCurrent, visibilityEpoch } = useCoreViewLifetime(lifetimeKey);
   const mayRead = () => {
     try { return isCurrent() && runtime.currentSessionEpoch() === epoch && pages.get(page.key) === page
       && readContainer() === containerSnapshot && session.canReadPage(page); } catch { return false; }
@@ -220,7 +197,7 @@ function ScopedCoreRoute({ page, pages, options, container, session, pageCurrent
   const binding = scope.data?.status === "bound" ? scope.data.binding : undefined;
   const lifetimeKey = JSON.stringify([currentSessionEpoch(), context.tenantId, context.subjectId, page.coreId,
     granted.grant.revision, granted.assignment.revision, granted.admission, granted.permissions, params, binding?.bindingId, binding?.revision]);
-  const { isCurrent } = useCoreRouteLifetime(JSON.stringify([lifetimeKey, location.key]));
+  const { isCurrent } = useCoreViewLifetime(JSON.stringify([lifetimeKey, location.key]));
   const Page = page.definition.component;
   const configuration = page.definition.purpose === "configuration";
   const permitted = (coreId: string, permissions: CoreRegisteredPage<unknown>["definition"]["permissions"]) => {

@@ -1,5 +1,6 @@
 /** 官网交付入口沿原合同及原签收读取，复用正式明细、办理和收据；不把运单到达当作实收。 */
 import { z } from "zod";
+import { batchFacts, deliverySource } from "./delivery-source";
 import { ClientError, type ClientItem, type ClientRoute } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES, ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
@@ -10,6 +11,8 @@ const routes = { workspace: "transport-exceptions", record: "transport-exception
   authority: "transport-receipt-authority" } satisfies
   Pick<typeof EXCEPTIONS_CLIENT_ROUTES, "workspace" | "record" | "fulfillment" | "authority">;
 const Id = z.string().uuid();
+const pendingEntry = (id: string): ClientItem => ({ id: "delivery-pending-" + id, title: "核对待签批次、履约数量与未决事项",
+  detail: "查放行、本人签收、纸签核验，以及待处理的异常、索赔和退回处置。", destination: { routeId: routes.fulfillment, params: { id } } });
 const deliveryEntry = (orderId: string): ClientItem => ({ id: "original-delivery-batches", title: "查看本合同分批交付与签收",
   destination: { routeId: routes.workspace, params: { id: orderId, kind: "delivery" } } });
 
@@ -19,7 +22,8 @@ export function orderWithDeliveryEntry(load: ClientRoute["load"]): ClientRoute["
     // 原订单仅在同次本人运输投影中提供该入口；独立服务不引入运输签收。
     const orderId = request.params.id;
     if (!page.items.some(item => item.destination?.routeId === routes.workspace && item.destination.params?.id === orderId)) return page;
-    return { ...page, items: [deliveryEntry(Id.parse(orderId)), ...page.items] };
+    const pending = page.items.find(item => item.destination?.routeId === routes.fulfillment && item.destination.params?.id === orderId);
+    return { ...page, items: [...(pending ? [{ ...pendingEntry(orderId), id: pending.id }] : []), deliveryEntry(Id.parse(orderId)), ...page.items.filter(item => item !== pending)] };
   };
 }
 
@@ -37,23 +41,41 @@ export function trackingWithDeliveryEntry(load: ClientRoute["load"], orderRoute:
 
 export function deliveryRecordWithBatchReturn(load: ClientRoute["load"]): ClientRoute["load"] {
   return async (request, scope, lifetime) => {
-    const page = await load(request, scope, lifetime); lifetime.assertCurrent();
+    const page = await load(request, scope, lifetime).catch(error => {
+      // 原引用换版也会返回 stale。页面仍存活时须显示重查入口，不能当作已离开的会话静默丢弃。
+      lifetime.assertCurrent();
+      if (error instanceof ClientError && error.code === "stale") throw new ClientError("unavailable");
+      throw error;
+    });
+    lifetime.assertCurrent();
+    if (request.params.orderId !== undefined) {
+      const orderId = Id.parse(request.params.orderId), returns = page.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
+      if (returns.length !== 1 || returns[0].destination?.params?.id !== orderId) throw new ClientError("unavailable");
+    }
     if (request.params.kind !== "delivery") return page;
     const missingAuthority = page.items.filter(item => item.id === "no-authority"),
       originalOrder = page.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
-    if (missingAuthority.length && (missingAuthority.length !== 1 || originalOrder.length !== 1)) throw new ClientError("unavailable");
+    const source = deliverySource(page);
+    if (!source || originalOrder.length !== 1 || originalOrder[0].destination?.params?.id !== source.delivery.orderId
+      || source.delivery.id !== request.params.id || missingAuthority.length > 1) throw new ClientError("unavailable");
+    const { id, orderId } = source.delivery;
     // 缺授权标记和合同定位均来自原批次读取；不从请求参数推测合同，也不在此授予签收权。
     const authorityEntry: ClientItem | undefined = missingAuthority.length ? { id: "delivery-authority", title: "办理本合同收货授权",
-      destination: { routeId: routes.authority, params: { id: Id.parse(originalOrder[0].destination?.params?.id) } } } : undefined;
-    return { ...page, items: page.items.flatMap(item => item.id === "back" && item.destination?.routeId === routes.workspace
-      ? [{ ...deliveryEntry(Id.parse(item.destination.params?.id)), id: item.id, title: "返回本合同分批交付与签收" }]
-      : item.id === "no-authority" && authorityEntry ? [item, authorityEntry] : [item]) };
+      destination: { routeId: routes.authority, params: { id: orderId, deliveryId: id } } } : undefined;
+    const items = page.items.filter(item => item !== originalOrder[0]).map(item => {
+      if (!item.destination || !["transport-delivery-confirm", "transport-delivery-proxy-verify"].includes(item.destination.routeId)) return item;
+      if (item.destination.params?.id !== id) throw new ClientError("unavailable");
+      return { ...item, destination: { ...item.destination, params: { ...item.destination.params, orderId } } };
+    });
+    return { ...page, items: [...batchFacts(source), ...items, ...(authorityEntry ? [authorityEntry] : []), pendingEntry(orderId),
+      { ...deliveryEntry(orderId), id: "back", title: "返回本合同分批交付与签收" },
+      { id: "delivery-order", title: "返回原运输订单", destination: { routeId: "transport-order", params: { id: orderId } } }] };
   };
 }
 
-// 只是已由原 workspace 解码及复权的分页中，页面需要的两个来源字段。
+// 原 workspace 已完整解码并复权，只取本页标识批次所需的字段。
 const BatchPresentation = z.object({ rows: z.array(z.object({ kind: z.literal("delivery"),
-  value: z.object({ id: Id, waybillId: Id, occurredAt: z.string().datetime() }) })).max(20), total: z.number().int().nonnegative() });
+  value: z.object({ id: Id, waybillId: Id, occurredAt: z.string().datetime(), state: z.string() }) })).max(20), total: z.number().int().nonnegative() });
 const PendingDeliveryPresentation = z.object({ pendingDeliveryIds: z.array(Id) });
 
 /** 复用原端口的合同分页和履约读取；不增加查询或改变原动作、准入及收据。 */
@@ -72,8 +94,38 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
     args[2].assertCurrent();
     return { page, raw };
   };
-  return { ...port, async workspace(request, scope, lifetime) {
-    if (request.params.kind !== "delivery") return port.workspace(request, scope, lifetime);
+  return { ...port, async home(request, scope, lifetime) {
+    const page = await port.home(request, scope, lifetime);
+    lifetime.assertCurrent();
+    return { ...page, items: page.items.flatMap(item => item.destination?.routeId === routes.workspace && item.destination.params?.id === item.id
+      ? [{ ...pendingEntry(Id.parse(item.id)), title: item.title + " · 待签、纸签与未决事项", detail: item.detail },
+        { ...item, title: item.title + " · 全部签收与售后" }] : [item]) };
+  }, async workspace(request, scope, lifetime) {
+    if (request.params.kind !== "delivery") {
+      const page = await port.workspace(request, scope, lifetime);
+      lifetime.assertCurrent();
+      const { kind } = request.params, orderId = Id.parse(request.params.id);
+      const category = kind && page.items.find(item => item.id === "kind-" + kind && item.destination?.routeId === routes.workspace
+        && item.destination.params?.id === orderId && item.destination.params.kind === kind);
+      if (kind && !category) throw new ClientError("unavailable");
+      // 原列表混合办理入口、分类与业务记录。分类下优先展示本次读到的记录，空页也保留回原合同的路径。
+      const records: ClientItem[] = [], links: ClientItem[] = [], pages: ClientItem[] = [];
+      for (const item of page.items) {
+        const target = item.destination;
+        if (target?.routeId === routes.record) {
+          if (!target.params?.kind || target.params.id !== item.id || kind && kind !== target.params.kind) throw new ClientError("unavailable");
+          records.push({ ...item, title: item.title + " · " + item.id.slice(-8),
+            destination: { ...target, params: { ...target.params, orderId } } });
+        } else if (item.id === "previous" || item.id === "next") pages.push(item);
+        else if (!kind || !item.id.startsWith("kind-")) links.push(item);
+      }
+      const name = category ? category.title.replace(/^查看/u, "") : "签收与售后";
+      const emptyText = pages.length ? "本页没有相关记录，请返回上一页核对。" : "本合同暂无" + name + "记录。";
+      return { ...page, title: "本合同" + name, emptyText, description: "合同号 " + orderId,
+        items: [...(records.length ? records : [{ id: "aftercare-empty", title: emptyText }]), ...pages,
+          ...(kind ? [{ id: "all-aftercare", title: "查看本合同全部签收与售后", destination: { routeId: routes.workspace, params: { id: orderId } } }] : []),
+          { id: "aftercare-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }, ...links] };
+    }
     const orderId = Id.parse(request.params.id), { page, raw } = await pageWithSource("workspace", orderId, request, scope, lifetime);
 
     const batches = BatchPresentation.parse(raw), visible = new Map(page.items.map(item => [item.id, item]));
@@ -86,14 +138,17 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
       listed.add(value.id);
       const group = groups.get(value.waybillId) ?? groups.size + 1;
       groups.set(value.waybillId, group);
-      return { ...item, title: `交付批次 · ${value.occurredAt}`, detail: `本页运单组 ${group}` };
+      const label = value.state === "offered" ? "待签批次" : value.state === "proxy_pending_verify" ? "纸签待核"
+        : value.state === "proxy_disputed" ? "纸签争议" : "交付批次";
+      return { ...item, title: label + " · " + value.id.slice(-8), detail: "本页运单组 " + group + " · " + new Date(value.occurredAt).toLocaleString("zh-CN"),
+        destination: { ...target, params: { ...target.params, orderId } } };
     });
     const emptyText = batches.total ? "当前页没有交付批次。" : "暂未读到本合同的交付批次。";
     return { ...page, title: "本合同分批交付与签收", emptyText,
       description: "打开具体批次可核对货物、签收结果及当前可办理事项。",
       items: [...(rows.length ? rows : [{ id: "delivery-empty", title: emptyText }]),
         ...page.items.filter(item => item.id === "previous" || item.id === "next"),
-        { id: "delivery-fulfillment", title: "查看本合同履约数量", destination: { routeId: routes.fulfillment, params: { id: orderId } } },
+        pendingEntry(orderId),
         { id: "delivery-exceptions", title: "查看合同签收与其他异常", destination: { routeId: routes.workspace, params: { id: orderId } } },
         { id: "delivery-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }
       ] };
@@ -101,10 +156,26 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
     const orderId = Id.parse(request.params.id), { page, raw } = await pageWithSource("fulfillment", orderId, request, scope, lifetime);
     const { pendingDeliveryIds } = PendingDeliveryPresentation.parse(raw);
     if (new Set(pendingDeliveryIds).size !== pendingDeliveryIds.length) throw new ClientError("unavailable");
-    const pending = pendingDeliveryIds.slice(0, 20).map((id, index): ClientItem => ({ id: `pending-delivery-${id}`,
-      title: `核对待处理交付批次 ${index + 1}`, destination: { routeId: routes.record, params: { id, kind: "delivery" } } }));
-    const all = deliveryEntry(orderId);
-    return { ...page, items: [...page.items.flatMap(item => item.id === "pending" ? [item, ...pending] : [item]),
-      pendingDeliveryIds.length > pending.length ? { ...all, title: "查看全部交付批次与签收记录" } : all] };
+    const pending = pendingBatches(orderId, pendingDeliveryIds, request.params);
+    return { ...page, items: [...(pending.length ? pending : [{ id: "no-pending-batches", title: "当前没有待签或纸签待核批次", detail: "请按下方履约数量核对仍未交付的货物。" }]), deliveryEntry(orderId),
+      { id: "delivery-order", title: "返回原运输订单", destination: { routeId: orderRoute, params: { id: orderId } } }, ...page.items] };
   } };
+}
+
+// 按最近一次读到的原批次翻页。锚点已签或移除时回到现有列表，不把旧序号套给下一批。
+export function pendingBatches(orderId: string, ids: readonly string[], params: Readonly<Record<string, string>>): ClientItem[] {
+  const cursor = Id.optional().parse(params.deliveryAfter), index = cursor ? ids.indexOf(cursor) : -1;
+  if (!ids.length) return [];
+  const changed = cursor && (index < 0 || index + 1 >= ids.length);
+  const start = changed ? 0 : index + 1, size = 20;
+  const pager = (offset: number, title: string): ClientItem => ({ id: "delivery-page-" + offset, title,
+    destination: { routeId: routes.fulfillment, params: { id: orderId, ...(offset ? { deliveryAfter: ids[offset - 1] } : {}) } } });
+  return [
+    ...(changed ? [{ id: "delivery-list-changed", title: "待签批次已变化，已从当前第一批重新显示。" }] : []),
+    ...ids.slice(start, start + size).map((id, offset) => ({ id: "pending-delivery-" + id, title: "待核交付 · " + id.slice(-8),
+      detail: "第 " + (start + offset + 1) + " 批，共 " + ids.length + " 批。打开核对授权、放行和实收。",
+      destination: { routeId: routes.record, params: { kind: "delivery", id, orderId } } })),
+    ...(start ? [pager(Math.max(0, start - size), "上一页待签批次")] : []),
+    ...(start + size < ids.length ? [pager(start + size, "下一页待签批次")] : [])
+  ];
 }

@@ -10,7 +10,8 @@ const { parseEnv } = require("node:util");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const PUBLIC_FIELDS = {
-  admin: ["VITE_API_BASE_URL", "VITE_SHOW_ACCOUNT_SHORTCUTS", "VITE_RENTAL_CATEGORY_GOVERNANCE_PREVIEW"],
+  admin: ["VITE_API_BASE_URL", "VITE_SHOW_ACCOUNT_SHORTCUTS", "VITE_RENTAL_CATEGORY_GOVERNANCE_PREVIEW",
+    "VITE_FEDERATION_ENABLED", "VITE_EXTERNAL_INTEGRATIONS_ENABLED"],
   tenantWebsite: ["VITE_API_BASE", "VITE_BASE_DOMAIN", "VITE_DEFAULT_TENANT"],
   enterprisePortal: ["VITE_ENTERPRISE_PUBLIC_HOSTS"]
 };
@@ -161,8 +162,12 @@ function apiProxyTarget(env) {
 function publicEnvironmentDefinitions(application, env) {
   const fields = PUBLIC_FIELDS[application];
   if (!fields) throw new Error("Unknown public configuration application");
-  return Object.fromEntries(fields.filter(name => env[name] !== undefined)
+  const definitions = Object.fromEntries(fields.filter(name => env[name] !== undefined)
     .map(name => [`import.meta.env.${name}`, JSON.stringify(env[name])]));
+  if (application === "admin" && env.NODE_ENV === "development" && env.ZELO_SOURCE_DEVELOPMENT === "1") {
+    definitions["import.meta.env.VITE_EXTERNAL_INTEGRATIONS_ENABLED"] = JSON.stringify(env.ZELO_DEV_EXTERNAL_INTEGRATIONS === "1" ? "true" : "false");
+  }
+  return definitions;
 }
 
 module.exports = {

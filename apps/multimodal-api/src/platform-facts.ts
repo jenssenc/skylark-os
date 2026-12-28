@@ -15,6 +15,7 @@ const specifications = {
   "communications.report_jobs.records.1": 2,
   "communications.report_jobs.records.2": 1,
   "communications.report_jobs.records.3": 6,
+  "communications.report_jobs.schedule": 4,
   "communications.work_items.postgres.1": 2,
   "identity.permission_target": 2,
   "employee.organization_unit": 2,
@@ -150,12 +151,19 @@ function readNativeFact<Result>(native: MultimodalSqlTransaction, fact: ReadFact
       case "communications.platform.1": return native.$queryRaw<Result>(sql`SELECT envelope FROM "automation_events" WHERE "tenantId"=${values[0]} AND id=${values[1]}`);
       case "communications.report_jobs.records.1": return native.$queryRaw<Result>(sql`SELECT * FROM "automation_rules" WHERE "tenantId"=${values[0]} AND id=${values[1]} FOR UPDATE`);
       case "communications.report_jobs.records.2": return native.$queryRaw<Result>(sql`SELECT paused FROM "automation_tenants" WHERE "tenantId"=${values[0]}`);
+      case "communications.report_jobs.schedule": return native.$queryRaw<Result>(sql`
+        SELECT r.enabled,t.paused,v."definitionHash" FROM "automation_rules" r
+        JOIN "automation_tenants" t ON t."tenantId"=r."tenantId"
+        JOIN "automation_rule_versions" v ON v."tenantId"=r."tenantId" AND v."ruleId"=r.id AND v.version=r."publishedVersion"
+        WHERE r."tenantId"=${values[0]} AND r.id=${values[1]} AND r."publishedVersion"=${values[2]}
+          AND r."createdBy"=${values[3]} AND v."delegateUserId"=${values[3]}
+          AND v.definition #>> '{action,coreId}'='multimodal' AND v.definition #>> '{action,id}'='report.subscription.generate'`);
       case "communications.report_jobs.records.3": return native.$queryRaw<Result>(sql`
     SELECT v.definition,v."definitionHash" FROM "automation_executions" e
     JOIN "automation_rule_versions" v ON v."tenantId"=e."tenantId" AND v."ruleId"=e."ruleId" AND v.version=e."ruleVersion"
     JOIN "AsyncJob" j ON j."tenantId"=e."tenantId" AND j.id=e.id
     WHERE e."tenantId"=${values[0]} AND e.id<>${values[1]}
-      AND e."scheduledFor"=${values[2]} AND e."dispatchedAt" IS NOT NULL AND j."jobType"='automation.execute'
+      AND e."scheduledFor"=(CAST(${values[2]} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') AND e."dispatchedAt" IS NOT NULL AND j."jobType"='automation.execute'
       AND v."delegateUserId"=${values[3]}
       AND COALESCE((v.definition #>> '{action,coreId}'), jsonb_typeof((v.definition #> '{action,coreId}')))='multimodal'
       AND COALESCE((v.definition #>> '{action,id}'), jsonb_typeof((v.definition #> '{action,id}')))='report.subscription.generate'

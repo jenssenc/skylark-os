@@ -3,10 +3,12 @@ import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
-import { AI_EXECUTION_CONTEXT_SCHEMAS, AI_GATEWAY_DRAFT_SCHEMAS, validateAiLeafSchemaValue,
+import { AI_EXECUTION_CONTEXT_SCHEMAS, AI_GATEWAY_DRAFT_SCHEMAS, AI_GATEWAY_MODEL_OBSERVATION_VERSION,
+  isAiGatewayModelObservation, validateAiLeafSchemaValue,
   type AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import type { AiCollaborationPlan, AiCollaborationPlanNode } from '@rental-os/platform-contracts/ai-collaboration';
 import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
+import { isGatewayConfig, isGatewayIntent, prepareGatewayTextIntent } from '@rental-os/platform-server/ai-gateway';
 import { bindAiBodyStorageTransaction, type AiTaskResultSourceAuthority } from '@rental-os/ai-native-server/task-persistence';
 import { taskModelInputBindingSchema, taskModelIdentity, type AiTenantModelSourceAuthority } from '@rental-os/ai-native-server/public-tenant-gateway';
 import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '@rental-os/ai-native-server/task-transactions';
@@ -14,9 +16,10 @@ import { AiTaskRepositoryError } from '@rental-os/ai-native-server/task-errors';
 import { createPrismaGuiFenceStore } from '@rental-os/ai-native-server/runtime/gui-takeover-fence';
 import { aiPersistenceScopeColumns, aiStepActionId } from '@rental-os/ai-native-server/task-steps';
 import { projectCrmRenewalReview } from '@rental-os/crm-core/collaboration';
-import { CrmRevisionSchema, CrmRenewalQuerySchema, CRM_FOLLOWUP_PRESET, type CrmRenewalResultSchema } from '@rental-os/crm-core/contracts';
+import { CrmRevisionSchema, CrmRenewalQuerySchema, CRM_FOLLOWUP_PRESET, CRM_RENEWAL_SCENE, type CrmRenewalResultSchema } from '@rental-os/crm-core/contracts';
 import { prepareCrmRenewalAiAction, CrmRenewalAiActionSchema, CRM_RENEWAL_AI_TOOL, type CrmRenewalAiAction } from './renewal-task';
-import { createCrmRenewalSources } from './renewal-sources';
+import { createCrmRenewalSources, projectRenewalExcerpts } from './renewal-sources';
+import { readRenewalDraftsOn, verifyRenewalDraft } from './renewal-drafts';
 
 type Tx = Prisma.TransactionClient;
 type Principal = { tenantId: string; subjectId: string; audience: 'operator' };
@@ -32,6 +35,10 @@ export const CrmRenewalSourceManifestSchema = z.object({ contractVersion: z.lite
   inputRevision: z.number().int().min(1).max(4294967294), goalHash: digest,
   sources: z.unknown(), parents: z.array(parentSchema).max(6) }).strict();
 export type CrmRenewalSourceManifest = z.infer<typeof CrmRenewalSourceManifestSchema>;
+export function renewalFollowupSourcesHash(resultId: string, contentHash: string, source: CrmRenewalSourceManifest,
+  assignment: z.infer<typeof configuration>) {
+  return hash({ resultId, contentHash, manifestHash: hash(source), assignment });
+}
 type SourceSnapshot = Awaited<ReturnType<ReturnType<typeof createCrmRenewalSources>['readOn']>>;
 type Analyses = z.infer<typeof CrmRenewalResultSchema>['analyses'];
 const denied = () => new AiTaskRepositoryError('AI_ACCESS_DENIED');
@@ -142,7 +149,26 @@ export function createCrmRenewalInputParticipant(input: {
       || payload.status !== 'completed' || payload.evidence !== 'live' || !object(payload.usage) || payload.usage.kind !== 'reported'
       || !object(payload.actual) || payload.actual.tenantId !== action.manifest.tenantId
       || hash(payload.actual) !== hash(action.body.configuration) || typeof payload.text !== 'string' || !payload.text.trim()) throw denied();
-    return { manifest: action.manifest, contentHash: result.contentHash, text: payload.text, generatedAt: result.createdAt.toISOString() };
+    // 只从同一成功步骤和原网关调用投影模型。配置、凭证引用和路由参数留在服务端。
+    const invocation = await db.aiGatewayInvocation.findUnique({ where: { scopeId_stepId: { scopeId, stepId: step.id } } });
+    const intent = action.body.intent;
+    if (!invocation || invocation.taskId !== taskId || invocation.runId !== step.runId || invocation.actionId !== step.actionId
+      || invocation.actorId !== run.actorId || invocation.stepFingerprint !== step.requestFingerprint
+      || invocation.intentHash !== step.requestFingerprint || action.body.mode !== 'invoke'
+      || invocation.sceneCode !== CRM_RENEWAL_SCENE.code || invocation.mode !== action.body.mode
+      || !isGatewayIntent(intent) || intent.requestId !== invocation.callId || payload.requestId !== invocation.callId
+      || invocation.priceVersion !== action.body.priceVersion || invocation.maxOutputTokens !== intent.maxOutputTokens
+      || prepareGatewayTextIntent(intent, { sceneCode: invocation.sceneCode, maxOutputTokens: invocation.maxOutputTokens },
+        action.body.mode).intentHash !== invocation.intentHash
+      || invocation.configurationHash !== hash(payload.actual) || hash(invocation.configuration) !== invocation.configurationHash
+      || payload.actual.serviceMode !== 'tenant_managed') throw denied();
+    const actualModel = { observationVersion: AI_GATEWAY_MODEL_OBSERVATION_VERSION, source: 'original_gateway_result',
+      consumption: 'not_inferred_from_configuration', state: 'observed', selectedBy: 'organization',
+      invocationId: invocation.id, callId: invocation.callId, runId: step.runId, stepId: step.id,
+      serviceMode: payload.actual.serviceMode, billingSource: 'provider_direct', model: payload.actual.model,
+      configRevision: payload.actual.configRevision, resultStatus: payload.status, evidence: payload.evidence };
+    if (!isAiGatewayModelObservation(actualModel)) throw denied();
+    return { manifest: action.manifest, contentHash: result.contentHash, text: payload.text, generatedAt: result.createdAt.toISOString(), actualModel };
   }
   async function original(native: Tx, parent: z.infer<typeof parentSchema>, owner: CrmRenewalSourceManifest) {
     const db = reader(native), action = await modelResult(native, owner.scopeId, parent.taskId, parent.resultId);
@@ -168,7 +194,8 @@ export function createCrmRenewalInputParticipant(input: {
     let visibleUntil = readUntil;
     if (!object(value.sources)) throw denied();
     // Entire server snapshot is inherited. Model citations never enter this decision.
-    const snapshot = await sources.revalidateOn(native, principal(value), value.sources as unknown as SourceSnapshot);
+    const snapshot = await sources.revalidateOn(native, principal(value), value.sources as unknown as SourceSnapshot,
+      until => { visibleUntil = Math.min(visibleUntil, until); });
     const analyses: Analyses = [];
     for (const parent of value.parents) {
       const prior = await original(native, parent, value);
@@ -177,7 +204,7 @@ export function createCrmRenewalInputParticipant(input: {
       const { role, roleVersion, generation } = verified.node;
       if (role === 'coordinator' || verified.node.nodeId !== parent.nodeId) throw denied();
       analyses.push({ role, roleVersion, generation, resultId: parent.resultId, planRevision: prior.manifest.planRevision,
-        generatedAt: prior.generatedAt, text: prior.text });
+        generatedAt: prior.generatedAt, text: prior.text, actualModel: prior.actualModel });
     }
     path.delete(key);
     await current(native, taskId, value, purpose);
@@ -187,11 +214,11 @@ export function createCrmRenewalInputParticipant(input: {
   }
   /** 审阅与执行共用同一份服务端依据。从表单仅接收 CRM 支持的待办字段。 */
   async function prepareFollowupOn(native: Tx, request: { scopeId: string; taskId: string; resultId: string;
-    command: Omit<CrmRenewalAiAction['command'], 'operationId'> }) {
-    const { scopeId, taskId, resultId, command } = structuredClone(request);
+    draft?: CrmRenewalAiAction['draft']; command: Omit<CrmRenewalAiAction['command'], 'operationId'> }) {
+    const { scopeId, taskId, resultId, draft, command } = structuredClone(request);
     if (![scopeId, taskId, resultId].every(key => id.max(36).safeParse(key).success)) throw denied();
     const context = await input.currentOn(native, taskId, 'work');
-    const { manifest: basis, contentHash, text: recommendation } = await modelResult(native, scopeId, taskId, resultId);
+    const { manifest: basis, contentHash, text: recommendation, actualModel } = await modelResult(native, scopeId, taskId, resultId);
     if (context.actor.kind !== 'user' || context.actor.userId !== basis.ownerId || context.audience !== 'operator'
       || context.scope.kind !== 'tenant' || context.scope.tenantId !== basis.tenantId
       || basis.collaborationId !== taskId || basis.nodeId !== 'coordinator:1') throw denied();
@@ -205,12 +232,12 @@ export function createCrmRenewalInputParticipant(input: {
     if (assignment.templateVersion !== CRM_FOLLOWUP_PRESET.templateVersion) throw denied();
     const prepared = prepareCrmRenewalAiAction({ contractVersion: 'crm-renewal-task-action-v1', tenantId: basis.tenantId,
       ownerId: basis.ownerId, collaborationId: taskId, planRevision: basis.planRevision, planHash: basis.planHash,
-      goalHash: basis.goalHash, sourcesHash: hash({ resultId, contentHash, manifestHash: hash(basis), assignment }),
-      resultId, customerId, customerRevision: revision, command });
-    return { ...prepared, review: { customerName: objects.target.fields.name, recommendation, analyses,
+      goalHash: basis.goalHash, sourcesHash: renewalFollowupSourcesHash(resultId, contentHash, basis, assignment),
+      resultId, customerId, customerRevision: revision, ...(draft && { draft }), command });
+    return { ...prepared, contentHash, review: { customerName: objects.target.fields.name, recommendation, analyses, actualModel,
       visibleUntil: new Date(readUntil).toISOString(),
       orders: projectCrmRenewalReview(objects, customerId, { expectedRevision }), selection: orderSelection,
-      knowledge: documents.selection.map(({ documentId, documentVersion, chunkId }) => ({ documentId, documentVersion, chunkId })) } };
+      knowledge: projectRenewalExcerpts(documents) } };
   }
   /** 人工审批沿原负责人已冻结动作追到计量成果，不能据此派发新节点。 */
   async function assertReviewInputOn(tx: Tx, scopeId: string, taskId: string, source: { inputHash: string; inputRevision: number }) {
@@ -226,13 +253,25 @@ export function createCrmRenewalInputParticipant(input: {
   async function revalidateSourcesOn(native: Tx, action: Readonly<CrmRenewalAiAction>, scopeId: string) {
     const { operationId: _, ...command } = action.command;
     if (!action.resultId) throw denied();
-    const latest = await prepareFollowupOn(native, { scopeId, taskId: action.collaborationId, resultId: action.resultId, command });
+    const { collaborationId: taskId, resultId, draft } = action;
+    const latest = await prepareFollowupOn(native, { scopeId, taskId, resultId, command, draft });
     if (latest.fingerprint !== hash(action)) throw conflict();
+    const [saved] = await readRenewalDraftsOn(reader(native), { scopeId, taskId, resultId, ownerId: action.ownerId,
+      runId: latest.review.actualModel.runId, contentHash: latest.contentHash });
+    verifyRenewalDraft(saved, { draft, command }, 'frozen');
   }
   const resultSources: AiTaskResultSourceAuthority = { async revalidateOn(native, request) {
     if (request.sceneCode !== 'crm-customer-renewal' || request.sceneVersion !== '1'
       || request.actorKind !== 'USER' || request.audience !== 'OPERATOR') throw denied();
     const result = request.result;
+    if (result.status === 'succeeded') {
+      const original = await modelResult(native, request.scopeId, request.taskId, result.resultId);
+      if (original.manifest.ownerId !== request.actorId || original.contentHash !== result.contentHash
+        || original.actualModel.state !== 'observed' || original.actualModel.runId !== result.runId
+        || original.actualModel.stepId !== result.stepId) throw denied();
+      await validate(native, request.taskId, original.manifest, 'read');
+      return;
+    }
     const step = await reader(native).aiStep.findFirst({ where: { scopeId: request.scopeId, taskId: request.taskId, id: result.stepId } });
     if (!step || !step.inputRef || step.scopeId !== request.scopeId || step.taskId !== request.taskId || step.runId !== result.runId
       || step.resultRef !== result.resultId || step.actionId !== result.actionId) throw denied();
@@ -247,13 +286,32 @@ export function createCrmRenewalInputParticipant(input: {
     await validate(native, step.taskId, stored.manifest, 'work');
   } };
   return Object.freeze({ resultSources, modelSources, prepareFollowupOn, revalidateSourcesOn, assertReviewInputOn,
+    /** 原账只比较已登记的输入、成员和派发。这里的封存内容不可向用户返回或再次发给模型。 */
+    async readSettlementOn(tx: Tx, scopeId: string, taskId: string, runId: string, registrationRef: string, maxOutputTokens: number) {
+      const step = await reader(tx).aiStep.findFirst({ where: { scopeId, taskId, runId, sequence: 1 } });
+      if (!step?.inputRef || step.toolCode !== AI_TEXT_MODEL_STEP_CODE || step.toolVersion !== AI_TOOL_DRAFT_VERSION) throw denied();
+      const stored = await readAction(tx, { scopeId, taskId, runId, inputRef: step.inputRef, fingerprint: step.requestFingerprint });
+      const { row, body, manifest } = stored;
+      const { node, readUntil } = await location(tx, taskId, manifest, 'read');
+      const context = await current(tx, taskId, manifest, 'read');
+      if (manifest.scopeId !== scopeId || row.registrationRef !== registrationRef || body.mode !== 'invoke'
+        || body.identityHash !== taskModelIdentity(context) || !isGatewayIntent(body.intent) || !isGatewayConfig(body.configuration)
+        || body.configuration.serviceMode !== 'tenant_managed' || body.configuration.tenantId !== manifest.tenantId
+        || step.actionId !== aiStepActionId(aiPersistenceScopeColumns(context.scope), taskId, registrationRef)
+        || !object(manifest.sources) || !digest.safeParse(manifest.sources.hash).success) throw denied();
+      const { hash: sourceHash, ...snapshot } = manifest.sources;
+      const { intentHash } = prepareGatewayTextIntent(body.intent, { sceneCode: CRM_RENEWAL_SCENE.code, maxOutputTokens }, 'invoke');
+      if (sourceHash !== hash(snapshot) || intentHash !== step.requestFingerprint || readUntil <= clock().getTime()) throw denied();
+      return { manifest, sourceHash, node, readUntil, intentHash, inputHash: hash(body), inputId: row.id };
+    },
     async readAnalysisOn(tx: Tx, scopeId: string, taskId: string) {
       const [step, extra] = await reader(tx).aiStep.findMany({ where: { scopeId, taskId,
         toolCode: AI_TEXT_MODEL_STEP_CODE, toolVersion: AI_TOOL_DRAFT_VERSION }, take: 2 });
       if (!step?.resultRef || extra || step.sequence !== 1) throw denied();
       const result = await modelResult(tx, scopeId, taskId, step.resultRef);
-      const { analyses, snapshot, readUntil } = await validate(tx, taskId, result.manifest, 'read');
-      return { ...result, resultId: step.resultRef, analyses, readUntil, knowledge: snapshot.documents.selection };
+      const { node, analyses, snapshot, readUntil } = await validate(tx, taskId, result.manifest, 'read');
+      return { ...result, node, resultId: step.resultRef, runId: step.runId, stepId: step.id,
+        analyses, readUntil, knowledge: snapshot.documents.selection };
     },
     /** Called only by savePlan's original held preparation. Atomic with that Run plan. */
     async publishOn(native: Tx, command: { scopeId: string; taskId: string; runId: string; registrationRef: string;

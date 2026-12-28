@@ -1,6 +1,8 @@
 /** Both hosts derive the same Task/Run CAS and event from their own locked facts.
  * Only the internal adapters below touch a transaction; projections cannot commit. */
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
+import { randomUUID } from 'node:crypto';
+import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import type { Prisma, AiTaskStatus } from '@prisma/client';
 import { z } from 'zod';
 import { AI_TASK_DRAFT_VERSION, AI_TASK_STATUSES_DRAFT, AI_TASK_TRANSITION_REASONS_DRAFT, type AiTaskEventDraft,
@@ -38,6 +40,41 @@ export class AiTaskTransitionResultUnknownError extends Error {
 }
 
 export type TaskTransitionCommand = z.infer<typeof taskTransitionCommandSchema>;
+
+// 租约到期只允许收回持有权。调用方须在同一事务核清步骤、用量和收据，失败时一并回滚。
+export async function retireExpiredLease(tx: Prisma.TransactionClient, run: Pick<Prisma.AiRunGetPayload<{}>, 'id' | 'scopeId'
+  | 'taskId' | 'revision' | 'status' | 'leaseOwnerId' | 'leaseExpiresAt' | 'fencingToken'>, now: Date) {
+  if (!run.leaseOwnerId || !run.leaseExpiresAt || run.leaseExpiresAt > now) throw conflict();
+  const retired = await tx.aiRun.updateMany({ where: { scopeId: run.scopeId, taskId: run.taskId, id: run.id,
+    revision: run.revision, status: run.status, leaseOwnerId: run.leaseOwnerId, leaseExpiresAt: run.leaseExpiresAt,
+    fencingToken: run.fencingToken }, data: { leaseOwnerId: null, leaseExpiresAt: null, revision: { increment: 1 } } });
+  if (retired.count !== 1) throw conflict();
+}
+
+/** Only for an owner-controlled transition under the Task lock. Acquire and release
+ * the sole idle Run inside this transaction, never hand its lease to an executor. */
+export async function holdIdleTaskRun(tx: Prisma.TransactionClient, scopeId: string, taskId: string, ownerId: string,
+  status: 'QUEUED' | 'RUNNING', until: Date): Promise<AiTaskRunnerLease> {
+  const [run, extra] = await tx.aiRun.findMany({ where: { scopeId, taskId }, take: 2 });
+  if (!run || extra || run.sequence !== 1 || run.actorKind !== 'USER' || run.actorId !== ownerId
+    || run.status !== status || run.leaseOwnerId || run.leaseExpiresAt || run.endedAt
+    || (run.status === 'RUNNING') !== !!run.startedAt) throw conflict();
+  const holderId = randomUUID();
+  const acquired = await tx.aiRun.updateMany({ where: { scopeId, taskId, id: run.id, status: run.status,
+    revision: run.revision, fencingToken: run.fencingToken, leaseOwnerId: null, leaseExpiresAt: null },
+    data: { leaseOwnerId: holderId, leaseExpiresAt: until, revision: { increment: 1 }, fencingToken: { increment: 1 } } });
+  if (acquired.count !== 1) throw conflict();
+  return { taskId, runId: run.id, holderId, revision: run.revision + 1, expiresAt: until.toISOString(),
+    fencingToken: run.fencingToken.plus(1).toFixed(0) };
+}
+
+export async function releaseIdleTaskRun(tx: Prisma.TransactionClient, scopeId: string, lease: AiTaskRunnerLease, revision: number, now: Date) {
+  const released = await tx.aiRun.updateMany({ where: { scopeId, taskId: lease.taskId, id: lease.runId, revision,
+    leaseOwnerId: lease.holderId, leaseExpiresAt: { gt: now }, fencingToken: lease.fencingToken },
+    data: { leaseOwnerId: null, leaseExpiresAt: null, revision: { increment: 1 } } });
+  if (released.count !== 1) throw conflict();
+}
+
 type Access = Awaited<ReturnType<TaskPersistenceRepository['resolveAccess']>>;
 type Task = Prisma.AiTaskGetPayload<{ select: typeof taskTransitionSelect }>;
 type Step = Prisma.AiStepGetPayload<{ select: typeof stepSelect }>;

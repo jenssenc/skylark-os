@@ -292,3 +292,13 @@ import { Button } from "@rental-os/platform-admin/ui";
 每次读取先撤下旧核验。核验发生网络、超时、限流或服务端临时故障时，只有重新读取并完成前后授权核对的当前计划可以保留，界面同时报告核验失败；不会让失败按钮显示成功。拒绝、版本冲突、无效材料和失权撤下整组，失权还通知父级；重读不能复活旧授权。当前目标条件与历史 Run 分开显示，成功读取、Step 成功或条件满足均不代表未声明业务已履约或财务账已结清。
 
 `AgentGoalVerificationSummary` 也可用于原成果页，调用方继续负责响应的当前身份、Task 水位、显示生命周期和失效撤回。摘要验证公共合同，只展示读到的证据，不额外读取、不创建 Task、不批准或派发动作。
+
+登记的 `verification-summary` 视图可直接显示原任务状态，包括部分完成、已请求停止和等待外部结果。逐项条件保留未达成、结果待核、依据变化和暂不可读的差别。业务核验和用量结清分别来自原业务凭据与用量记录。
+
+## 原任务的结构化成果
+
+服务端在 `@rental-os/core-contracts/ai` 的 `parseCoreAiContribution` 中沿用 `artifactRenderers`。每项声明 `{ kind, view, schema, pageId? }`，`kind` 在本 Core 唯一，`schema.parse` 从本 Core 原读口校验并投影出[显示字段](artifacts/artifact-view-schemas.ts)。`view` 使用合同允许的 `scheme-comparison`、`structured-draft`、`approval-diff`、`execution-receipt` 或 `verification-summary`。服务端无需导入后台代码。
+
+后台从 `@rental-os/platform-admin/core` 使用 [AgentRegisteredStructuredArtifactView](artifacts/AgentStructuredArtifactViews.tsx)，传入原声明 `registration`、`artifact={{ kind, payload }}` 和 `binding={{ coreId, taskId, artifactId, revision, current }}`。有原运行时传 `runId`。由原读口的 `current()` 复核对象、字段、任务和版本，可用 `signal` 立即撤下，`deadline` 采用 `performance.now()` 的本地到期时刻。隐藏、失权、过期或操作失败后，宿主须重新读取并用新的读取代次挂载，不能复用旧投影。
+
+草稿和审批分别用原草稿、原提案的编号与修订作为 `artifactId` 和 `revision`。收据须属于同一任务。五个单独视图只呈现已获权材料。业务操作只在登记入口通过 `callbacks` 提供，原记录只读页只提供到原读页的收据详情入口。跳转只接受已登记且当前可读的同 Core `pageId`，宿主继续校验原对象和路由参数。决定绑定提案、修订和载荷摘要，结果未知只按业务原键核对。服务端继续核验原权限、版本和幂等键。

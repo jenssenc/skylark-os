@@ -5,7 +5,8 @@ export interface StatementDisputeClientPort { load: ClientRoute["load"]; loadDec
 export function statementDisputeClientRoutes(port: StatementDisputeClientPort): ClientContribution["routes"] {
   const review = "finance-statement-line-review", decision = "finance-statement-line-decision";
   return [financeRoute(review, financeText("账单认可与异议", "Statement review"), port.load),
-    financeRoute(decision, financeText("逐行反馈账单", "Review statement lines"), port.loadDecision, [
+    financeRoute(decision, financeText("逐行反馈账单", "Review statement lines"), async (...args) => ({ ...await port.loadDecision(...args),
+      description: "请逐笔填写认可金额和本行说明。金额保留两位小数，完全异议填 0.00。反馈后可回原账单查看答复及往返记录。" }), [
       financeAction(decision, "decide-statement-lines", financeText("保存本次认可与异议", "Save this review"), [
         financeField("lines", "逐行认可金额与说明", "Line number, accepted amount and explanation", "textarea", 420000),
         financeField("evidence", "本次反馈依据", "Evidence for this review", "textarea", 2000)

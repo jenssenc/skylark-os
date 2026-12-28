@@ -17,7 +17,7 @@ import { BillingEditorPage, billingRecordSchema } from "./editor";
 import { BillingDecision } from "./decision";
 import { BillingPreviewPage } from "./preview";
 import { at, billingPath, BillingStatus, categoryLabels, destination, directionLabels, kindLabels, options, permit,
-  roundingLabels, stateLabels, treatmentLabels, unitLabels, useBillingNavigation, type BillingKind } from "./shared";
+  roundingLabels, stateLabels, taxRate, treatmentLabels, unitLabels, useBillingNavigation, type BillingKind } from "./shared";
 import {
   CardDividerRow,
   CardMetaList,
@@ -33,15 +33,6 @@ import {
   TabularText,
 } from "../list-ui";
 type RecordValue = ChargeDefinition | TaxProfile | PricingRule;
-
-// 税率原值允许六位小数。按字符串移动小数点，避免把小税率展示为 0%。
-function taxRate(profile: TaxProfile): string {
-  if (profile.rate === null) return profile.treatment === "standard" ? "待核实" : treatmentLabels[profile.treatment];
-  const [whole, decimals = ""] = profile.rate.split(".");
-  const percent = (whole + decimals.padEnd(2, "0").slice(0, 2)).replace(/^0+(?=\d)/, "");
-  const fraction = decimals.slice(2).replace(/0+$/, "");
-  return percent + (fraction ? "." + fraction : "") + "%";
-}
 
 function hasPublishedBasis(row: RecordValue) {
   return "snapshot" in row && row.state === "published" && row.snapshot !== null;

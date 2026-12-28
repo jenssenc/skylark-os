@@ -1350,6 +1350,10 @@
       "types": "./dist/core-identity.d.ts",
       "default": "./dist/core-identity.js"
     },
+    "./ai-task-results": {
+      "types": "./dist/ai-task-results.d.ts",
+      "default": "./dist/ai-task-results.js"
+    },
     "./ai": {
       "types": "./dist/ai.d.ts",
       "default": "./dist/ai.js"
@@ -3516,6 +3520,9 @@
       ],
       "core-identity": [
         "dist/core-identity.d.ts"
+      ],
+      "ai-task-results": [
+        "dist/ai-task-results.d.ts"
       ],
       "ai": [
         "dist/ai.d.ts"

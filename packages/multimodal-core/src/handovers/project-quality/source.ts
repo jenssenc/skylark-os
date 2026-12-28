@@ -7,6 +7,9 @@ import { planConflict } from "../../transport-plans/rules";
 import type { HandoversWorkflow } from "../context";
 import { handoverDenied } from "../context";
 import type { HandoversContext } from "../ports";
+import { isReverseHandoverExecution } from "../execution-contracts";
+import { assertPickupHandoverConfirmationIn, assertPickupHandoverCorrectionRequestIn } from "../pickup-history";
+import { assertProjectPickupReadIn } from "../project-pickup-context";
 
 export interface ProjectInspectionFacts {
   positions: ProjectPosition[]; movements: ProjectMovement[]; reservations: ProjectReservation[]; holds: ProjectHold[];
@@ -19,16 +22,42 @@ export async function projectInspectionFactsIn(workflow: HandoversWorkflow, cont
   if (project.tenantId !== context.access.tenantId || !project.contractIds.includes(order.id)) handoverDenied("原检验合同不属于该项目");
   const facts: ProjectInspectionFacts = { positions: await repository.records(project.id, "position"), movements: await repository.records(project.id, "movement"),
     reservations: await repository.records(project.id, "reservation"), holds: await repository.records(project.id, "hold") };
-  projectCargoBalances(project, facts.positions, facts.movements, facts.reservations, facts.holds); return { project, facts };
+  projectCargoBalances(project, facts.positions, facts.movements, facts.reservations, facts.holds);
+  const handovers = await context.store.handovers.projectRecords(project.id, "handover");
+  return { project, facts, handovers };
 }
-export async function projectInspectionSourceIn(workflow: HandoversWorkflow, context: HandoversContext, enterpriseId: string, order: Order, positionId: string) {
-  const { project, facts } = await projectInspectionFactsIn(workflow, context, order), position = facts.positions.find(value => value.id === positionId);
+
+// 节点交出在制单之前发生，方式取原受托段。逐行核双签和实收移动，不能由委托或实存反推交接。
+async function pickupInspectionIn(workflow: HandoversWorkflow, context: HandoversContext, position: ProjectPosition,
+  incoming: ProjectMovement[], movements: ProjectMovement[]) {
+  const transfers = incoming.filter(row => row.movementType === "handover" && row.source.kind === "handover" && !row.reversedMovementId);
+  const movement = transfers[0];
+  if (transfers.length !== 1 || movements.some(row => row.reversedMovementId === movement.id))
+    planConflict("项目检验须有唯一且未冲回的节点实收移动");
+  const pickup = await context.store.handovers.get("pickup_handover", movement.source.id);
+  const line = movement.to.find(row => row.positionId === position.id);
+  if (!pickup || isReverseHandoverExecution(pickup.receiverExecution) || !["confirmed", "correction_requested"].includes(pickup.state)
+    || pickup.receiverEnterpriseId !== position.custodianEnterpriseId || pickup.orderId !== position.contractId
+    || pickup.receiverExecution.projectId !== position.projectId || pickup.receiverExecution.flowId !== position.receivingFlowId
+    || pickup.receiverExecution.basis.kind !== "commission" || pickup.receiverExecution.basis.id !== position.receivingCommissionId
+    || position.location.kind !== "node" || !sameNode(pickup.node, position.location.node)
+    || !line || line.batchId !== position.batchId || line.lineId !== position.lineId || line.unit !== position.unit)
+    planConflict("项目检验缺少本次节点实收的合同、受托批次或保管位置依据");
+  await assertPickupHandoverConfirmationIn(context, pickup, [movement]);
+  if (pickup.state === "correction_requested") await assertPickupHandoverCorrectionRequestIn(context, pickup);
+  const { receiver } = await assertProjectPickupReadIn(workflow, context, pickup);
+  return { pickup, mode: receiver.segment.mode };
+}
+
+export async function projectInspectionSourceIn(workflow: HandoversWorkflow, context: HandoversContext, enterpriseId: string, order: Order,
+  positionId: string, snapshot?: Awaited<ReturnType<typeof projectInspectionFactsIn>>) {
+  const { project, facts, handovers } = snapshot ?? await projectInspectionFactsIn(workflow, context, order);
+  const position = facts.positions.find(value => value.id === positionId);
   if (!position || position.tenantId !== context.access.tenantId || position.projectId !== project.id || position.contractId !== order.id
     || position.custodianEnterpriseId !== enterpriseId || position.location.kind !== "node") handoverDenied("项目检验须沿本合同、本企业实际保管的节点货物");
   const incoming = facts.movements.filter(value => value.to.some(line => line.positionId === position.id));
   if (!incoming.length || incoming.some(value => !Number.isFinite(Date.parse(value.occurredAt)))) planConflict("项目检验位置缺少原实际接收时间及货物移动");
-  const receivedAt = new Date(Math.max(...incoming.map(value => Date.parse(value.occurredAt)))).toISOString(), modes = new Set<PlanSegment["mode"]>(),
-    handovers = await context.store.handovers.projectRecords(project.id, "handover");
+  const receivedAt = new Date(Math.max(...incoming.map(value => Date.parse(value.occurredAt)))).toISOString(), modes = new Set<PlanSegment["mode"]>();
   const received = handovers.find(value => ["confirmed", "correction_requested"].includes(value.state) && value.receiverEnterpriseId === enterpriseId
     && value.destinationPositionIds.includes(position.id) && sameNode(value.node, position.location.kind === "node" ? position.location.node : value.node)
     && (value.reverseTransfer?.receiver.orderId ?? value.projectTransfer?.receiver.orderId) === order.id);
@@ -50,8 +79,10 @@ export async function projectInspectionSourceIn(workflow: HandoversWorkflow, con
       || JSON.stringify(waybill.projectExecution) !== JSON.stringify(historical.projectTransfer?.source)
       || JSON.stringify(waybill.reverseExecution) !== JSON.stringify(historical.reverseTransfer?.source)) planConflict("项目检验原入站运单准确历史与真实交接不符");
     modes.add(waybill.mode);
+  } else if (position.receivingFlowId || position.receivingCommissionId) {
+    const { pickup, mode } = await pickupInspectionIn(workflow, context, position, incoming, facts.movements);
+    return { project, facts, position, modes: [mode], receivedAt, handover: pickup };
   } else {
-    if (position.receivingFlowId || position.receivingCommissionId) planConflict("项目已接收位置缺少本份原交接依据，不能按普通首接检验");
     for (const movement of incoming.filter(value => value.movementType === "unload" && value.source.kind === "waybill")) {
       const waybill = await context.store.waybills.version("waybill", movement.source.id, movement.source.revision);
       if (!waybill || waybill.tenantId !== project.tenantId || waybill.orderId !== order.id || waybill.operatorEnterpriseId !== enterpriseId)
@@ -77,5 +108,14 @@ export async function projectInspectionSourceIn(workflow: HandoversWorkflow, con
     }
   }
   if (!modes.size) planConflict("原项目接收或确认路径未提供本位置适用的运输方式");
-  return { project, facts, position, modes: [...modes], receivedAt };
+  return { project, facts, position, modes: [...modes], receivedAt, handover: received };
+}
+
+/** 同张节点交接可同时冻结交出短少和实收破损。只允许检验后者在本接收位置的原隔离。 */
+export function isReceivedHold(source: Awaited<ReturnType<typeof projectInspectionSourceIn>>, hold: ProjectHold) {
+  const { position, handover } = source;
+  return !!handover && hold.tenantId === position.tenantId && hold.projectId === position.projectId
+    && hold.contractId === position.contractId && hold.responsibleEnterpriseId === position.custodianEnterpriseId
+    && hold.positionId === position.id && hold.lineId === position.lineId && hold.unit === position.unit
+    && hold.state === "frozen" && hold.sourceId === handover.id && handover.holdIds.includes(hold.id);
 }

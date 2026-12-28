@@ -6,7 +6,7 @@ import { ConfirmDelivery, DecideDisposition, DeliveryOptionsSchema, DeliveryPrep
   ExceptionsQuery, ExceptionsReceiptLookup, ExceptionsReceiptSchema, ExecuteDisposition, FulfillmentStatusSchema, GrantReceiptAuthority, IssueDeliveryRelease,
   OfferDelivery, OperatorExceptionsQuery, ProposeDisposition, RecordDeliveryProxy, ReportIncident, ReportOperatorIncident, VerifyDeliveryPickup, VerifyDeliveryProxy, type ExceptionPermission, type ExceptionsReceipt } from "./contracts";
 import { NonCollectionSupervisionPreparation, RequestNonCollectionSupervision, TakeNonCollectionSupervision } from "./contracts";
-import { UncollectedCustodyWork } from "./contracts";
+import { PickupShortages, UncollectedCustodyWork } from "./contracts";
 import type { MultimodalExceptionsService } from "./service";
 import { TRANSPORT_CHANGES_HTTP, createTransportChangesHandlers, type TransportChangesHttp } from "./change-http";
 import { TRANSPORT_INSURANCE_HTTP, createTransportInsuranceHandlers, type TransportInsuranceHttp } from "./insurance-http";
@@ -43,6 +43,7 @@ interface ExceptionsHttp extends TransportChangesHttp, TransportInsuranceHttp, T
   exceptionsDeliveryProxyObserve: Endpoint<typeof DeliveryProxyObservation> & { params: typeof owned; body: typeof VerifyDeliveryProxy };
   exceptionsCancelDelivery: Write<typeof ExceptionAction> & { params: typeof owned };
   exceptionsReport: Write<typeof ReportOperatorIncident> & { params: typeof enterprise };
+  exceptionsPickupShortages: Endpoint<typeof PickupShortages> & { params: typeof owned };
   exceptionsNonCollectionSupervision: Endpoint<typeof NonCollectionSupervisionPreparation> & { params: typeof owned };
   exceptionsRequestNonCollectionSupervision: Write<typeof RequestNonCollectionSupervision> & { params: typeof owned };
   exceptionsTakeNonCollectionSupervision: Write<typeof TakeNonCollectionSupervision> & { params: typeof owned };
@@ -102,7 +103,8 @@ export const MULTIMODAL_EXCEPTIONS_HTTP: ExceptionsHttp = {
   exceptionsVerifyDeliveryProxy: { ...confirm, path: "enterprises/:enterpriseId/transport-deliveries/:id/proxy-verification/decide", params: owned, body: VerifyDeliveryProxy, summary: "上游异体核验纸签或退回补证，禁止同企业自审" },
   exceptionsDeliveryProxyObserve: { ...read, method: "POST", purpose: "original_receipt", path: "enterprises/:enterpriseId/transport-deliveries/:id/proxy-verification/observe", params: owned, body: VerifyDeliveryProxy, response: DeliveryProxyObservation, summary: "按原命令及历史收据只读核对纸签核验结果" },
   exceptionsCancelDelivery: { ...manage, path: "enterprises/:enterpriseId/transport-deliveries/:id/cancel", params: owned, body: ExceptionAction, summary: "撤回尚未签收原批次" },
-  exceptionsReport: { ...manage, path: "enterprises/:enterpriseId/transport-incidents", params: enterprise, body: ReportOperatorIncident, summary: "报告本方运输异常或登记本批未提货" },
+  exceptionsPickupShortages: { ...read, path: "enterprises/:enterpriseId/pickup-handovers/:id/shortages", params: owned, response: PickupShortages, summary: "核对本企业项目交出短少与逐行异常去向" },
+  exceptionsReport: { ...manage, path: "enterprises/:enterpriseId/transport-incidents", params: enterprise, body: ReportOperatorIncident, summary: "报告本方运输异常、转办交出短少或登记本批未提货" },
   exceptionsNonCollectionSupervision: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/supervision", params: owned, response: NonCollectionSupervisionPreparation, summary: "读取当前未提货主管待办的办理依据" },
   exceptionsRequestNonCollectionSupervision: { ...manage, path: "enterprises/:enterpriseId/transport-incidents/:id/supervision/request", params: owned, body: RequestNonCollectionSupervision, summary: "原合同责任企业登记待主管接续" },
   exceptionsTakeNonCollectionSupervision: { ...confirm, path: "enterprises/:enterpriseId/transport-incidents/:id/supervision/take", params: owned, body: TakeNonCollectionSupervision, summary: "当前企业管理员接手或登记跟进" },
@@ -157,6 +159,7 @@ export function createExceptionsHttpHandlers(service: MultimodalExceptionsServic
     exceptionsDeliveryPreparation: (principal, params) => { const value = owned.parse(params); return service.deliveryPreparation(principal, value.enterpriseId, value.id); },
     exceptionsDispositionPreparation: (principal, params) => { const value = owned.parse(params); return service.dispositionPreparation(principal, value.enterpriseId, value.id); },
     exceptionsDispositionOptions: (principal, params) => { const value = owned.parse(params); return service.dispositionOptions(principal, value.enterpriseId, value.id); },
+    exceptionsPickupShortages: (principal, params) => { const value = owned.parse(params); return service.incidents.pickupShortages(principal, value.enterpriseId, value.id); },
     exceptionsReverseReturnPreparation: (principal, params, input) => { const value = owned.parse(params); return service.reverseReturns.preparation(principal, value.enterpriseId, value.id, query(input)); },
     exceptionsFulfillment: (principal, params, input) => service.fulfillment(principal, enterprise.parse(params).enterpriseId, order.parse(input).orderId),
     exceptionsAuthorityGrant: create(service.deliveries.grantAuthority.bind(service.deliveries)), exceptionsAuthorityRevoke: action(service.deliveries.revokeAuthority.bind(service.deliveries)),

@@ -9,7 +9,7 @@ import { useServerFormSync } from "../../app/useServerFormSync";
 import { PageHeading } from "../../components/PageHeading";
 import { QueryState } from "../../components/QueryState";
 import { WorkspacePageActions } from "../../components/workspace/WorkspaceHeader";
-import { App, Button, ConfirmAction, DataTableStatus, Drawer, Form, Input, Result, SaveButton, SearchField, Select, Table } from "../../components/ui";
+import { App, Button, ConfirmAction, DataTableStatus, Drawer, Form, Input, Modal, Result, SaveButton, SearchField, Select, Table } from "../../components/ui";
 import { PlusOutlined } from "../../components/ui/icons";
 import { UnsavedChangesGuard } from "../../components/UnsavedChangesGuard";
 import { formSnapshotFingerprint } from "../../forms";
@@ -89,6 +89,7 @@ export function OrganizationsPage({ embedded = false, onSaved }: { embedded?: bo
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [open, setOpen] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
   const [editing, setEditing] = useState<OrganizationSummary>();
   const [dirty, setDirty] = useState(false);
   const formId = useId();
@@ -139,6 +140,7 @@ export function OrganizationsPage({ embedded = false, onSaved }: { embedded?: bo
   });
   useEffect(() => {
     if (!open && !save.isPending) {
+      setDiscardOpen(false);
       setEditing(undefined);
       setDirty(false);
     }
@@ -171,6 +173,12 @@ export function OrganizationsPage({ embedded = false, onSaved }: { embedded?: bo
     setDirty(false);
     save.reset();
     setOpen(true);
+  }
+
+  function closeEditor() {
+    if (pending.current || save.isPending || discardOpen) return;
+    if (dirty) setDiscardOpen(true);
+    else setOpen(false);
   }
 
   function toggleExpand(id: string) {
@@ -313,7 +321,7 @@ export function OrganizationsPage({ embedded = false, onSaved }: { embedded?: bo
       destroyOnHidden
       keyboard={!save.isPending}
       maskClosable={!save.isPending}
-      onClose={() => { if (!save.isPending) setOpen(false); }}
+      onClose={closeEditor}
       footer={<div className={styles.drawerFooter}>
         {dirty ? <ConfirmAction tone="neutral" label={en ? "Cancel" : "取消"}
           prompt={en ? "Discard unsaved edits?" : "放弃未保存的修改？"}
@@ -322,7 +330,7 @@ export function OrganizationsPage({ embedded = false, onSaved }: { embedded?: bo
         <SaveButton label={t("保存")} form={form} formId={formId} pending={save.isPending} disabled={!canWrite || !source} onSave={submit} />
       </div>}
     >
-      <Form id={formId} form={form} layout="vertical" disabled={!canWrite || save.isPending}
+      <Form id={formId} form={form} layout="vertical" disabled={!canWrite || save.isPending || discardOpen}
         onValuesChange={() => setDirty(formSnapshotFingerprint(form.getFieldsValue(true)) !== baseline.current)}
         onFinish={values => { void submit(values).catch(() => undefined); }}>
         <Form.Item name="tenantId" hidden><Input /></Form.Item>
@@ -350,5 +358,10 @@ export function OrganizationsPage({ embedded = false, onSaved }: { embedded?: bo
       </Form>
       <UnsavedChangesGuard dirty={open && dirty} busy={save.isPending} />
     </Drawer>
+    <Modal open={open && discardOpen} destroyOnHidden title={en ? "Discard unsaved organization changes?" : "放弃未保存的组织修改？"}
+      onCancel={() => setDiscardOpen(false)} onOk={() => { if (!pending.current) setOpen(false); }}
+      okButtonProps={{ danger: true, disabled: save.isPending }} okText={t("放弃修改")} cancelText={t("继续编辑")}>
+      {editing?.name ?? t("新增组织")}
+    </Modal>
   </>;
 }

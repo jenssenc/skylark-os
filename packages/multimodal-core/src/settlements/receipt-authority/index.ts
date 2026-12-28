@@ -7,6 +7,7 @@ import type { SettlementBusinessRelation, SettlementSources } from "../ports";
 import type { PaymentAllocationPlan } from "../payment-orders/contracts";
 import { assertClaimChargeAuthority, assertClaimMovementAuthority } from "../claim-finance/authority";
 import { assertChargeDue } from "../charge-due";
+import { readSettlementScopeIn } from "../list-scope/service";
 
 export async function assertSettlementReceiptAuthority(context: SettlementContext, sources: Partial<SettlementSources>, result: SettlementResult) {
   const { store, access, enterprise } = context, repository = store.settlements;
@@ -136,6 +137,38 @@ export async function assertSettlementReceiptAuthority(context: SettlementContex
       }
       return;
     }
-    case "closeout": return; // 原上下文已有原业务、全部费用及公共附件ACL核对。
+    case "closeout": {
+      // 旧报告沿原金额展示。当前业务权限只用于核对原费用、合付款和本合同的关系。
+      const report = result.value, ids = new Set(report.balances.map(row => row.chargeId));
+      if (ids.size !== report.balances.length || new Set(report.movements.map(row => row.movementId)).size !== report.movements.length) deny();
+      const claims = report.details?.claimInvoices ?? [];
+      if (new Set(claims.map(row => row.chargeId)).size !== claims.length || claims.some(row => !ids.has(row.chargeId)
+        || requestFingerprint(report.balances.find(item => item.chargeId === row.chargeId)?.amounts ?? null) !== requestFingerprint(row.amounts))) deny();
+      for (const id of ids) {
+        const current = await charge(id);
+        if (current.business.kind !== report.business.kind || current.business.id !== report.business.id) deny();
+      }
+      let unboundAllowed: boolean | undefined;
+      for (const { movementId } of report.movements) {
+        const original = await movement(movementId);
+        if (original.business?.kind === report.business.kind && original.business.id === report.business.id) continue;
+        if (original.claim) deny();
+        if (!original.business) {
+          unboundAllowed ??= (await readSettlementScopeIn(context, sources)).allowUnboundMoney;
+          if (!unboundAllowed) deny();
+        }
+        // 正反核销均追加保留。后续反核销不抹去原报告当时的依据。
+        const lines = await repository.allocations(enterprise.id, { movementId });
+        const related = lines.filter(line => line.kind === "allocate" && ids.has(line.chargeId));
+        if (!related.length) deny();
+        for (const line of related) {
+          const debt = await charge(line.chargeId);
+          if (line.movementId !== movementId || line.tenantId !== access.tenantId || line.enterpriseId !== enterprise.id
+            || debt.source.kind === "claim" || debt.counterpartyId !== original.counterpartyId
+            || debt.direction !== (original.kind === "receipt" ? "receivable" : "payable")) deny();
+        }
+      }
+      return;
+    }
   }
 }

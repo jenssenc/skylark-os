@@ -64,10 +64,10 @@ function Source({ enterpriseId, waybillId, handoverId }: { enterpriseId: string;
   if (operation.unknown) actions.push({ id: "recover", kind: "command", label: "核对原交出草稿", execute: async () => { await operation.reconcile(); editor.markClean(); } });
   else if (allowed && !operation.receipt) actions.push({ id: "save", kind: "command", label: "保存过驳交出草稿", emphasis: "primary", permissions: permit("handovers:manage"),
     disabled: disabled || !target || attachments.busy, pending: editor.busy, execute: async () => editor.submit(await form.validateFields()) });
-  return <Form form={form} layout="vertical" disabled={locked || editor.busy} onValuesChange={editor.formProps.onValuesChange}>
+  return <CorePage title="直接过驳交出" actions={actions}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown || attachments.dirty} busy={editor.busy || operation.busy || attachments.busy} />
-    <CorePage title="直接过驳交出" actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={locked || editor.busy} onValuesChange={editor.formProps.onValuesChange}>
       {!operation.receipt && <QueryState loading={choices.isPending || Boolean(handoverId && record.isPending)} error={choices.error || record.error}
         onRetry={async () => { if (record.error) await record.refetch({ throwOnError: true }); await choices.refetch({ throwOnError: true }); }}>
         {basis && <><FormSection title="原承运衔接" description={`上段实际到达 ${at(basis.source.arrivedAt)}`}>
@@ -85,8 +85,8 @@ function Source({ enterpriseId, waybillId, handoverId }: { enterpriseId: string;
             busy={attachments.busy} onDirty={dirty} activity={attachments.change} />} />}
         {dateField(["occurredAt"], "实际交出时间", disabled)}{noteField(["evidence"], "交出依据", disabled)}</>}
       </QueryState>}
-    </CorePage>
-  </Form>;
+    </Form>
+  </CorePage>;
 }
 
 export function DirectTransferLoadPage() {
@@ -167,10 +167,10 @@ function Load({ enterpriseId, waybillId }: { enterpriseId: string; waybillId: st
   const trip = operation.receipt?.records.find(row => row.kind === "trip");
   if (trip) actions.push({ id: "trip", kind: "navigate", label: "继续办理原趟次发运", permissions: permit("waybills:read"),
     to: destination("waybills-detail", { enterpriseId, kind: "trip", recordId: trip.id }) });
-  return <Form form={form} layout="vertical" disabled={locked || editor.busy} onValuesChange={editor.formProps.onValuesChange}>
+  return <CorePage title="直接过驳实收与装载" actions={actions}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown || attachments.dirty} busy={editor.busy || operation.busy || attachments.busy} />
-    <CorePage title="直接过驳实收与装载" actions={actions}>
-      <WaybillFeedback operation={operation} error={editor.error} />
+    <WaybillFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={locked || editor.busy} onValuesChange={editor.formProps.onValuesChange}>
       {enabled && <QueryState loading={pending.isPending || billQuery.isPending} error={pending.error || billQuery.error}
         onRetry={async () => { await Promise.all([pending.refetch({ throwOnError: true }), billQuery.refetch({ throwOnError: true })]); }}>
         {!ready ? <Alert type="info" title="暂无完整可确认的同版本过驳交出" description="请先由实际交出方在上段运单提交交接；整箱需等下段运单所列全部原箱的交出到齐。" /> : bill && source && <>
@@ -217,6 +217,6 @@ function Load({ enterpriseId, waybillId }: { enterpriseId: string; waybillId: st
           <OccurrenceFields disabled={disabled} />{dateField(["occurrence", "occurredAt"], "实际接收与装载时间", disabled)}{noteField(["evidence"], "双方交接与本次装载依据", disabled)}
         </>}
       </QueryState>}
-    </CorePage>
-  </Form>;
+    </Form>
+  </CorePage>;
 }

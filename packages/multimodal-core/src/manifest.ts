@@ -37,10 +37,10 @@ const paymentModules = ["closeout", "observations", "binding", "allocations", "c
 const settlementsModules = ["claim-finance/authority", "claim-finance/index", "order-charge-pricing", "charge-quantity-changes", "closeout-reduction-review", "charge-history", "statement-amounts", "closeout-costs", "closeout-obligations", "closeout-details/index", "closeout-details/invoices", "closeout-details/ports", "closeout-details/service-contract", "closeout-details/service", "closeout-details/transport", "delegated-closure/index", "delegated-closure/ports", "delegated-closure/refunds", "delegated-closure/service", "closeout-refunds/ports", "closeout-refunds/postgres", "closeout-refunds/service", "closeout-cost-bases/ports", "closeout-cost-bases/postgres", "closeout-cost-bases/service", "closeout-claims/ports", "closeout-claims/service", "list-scope/contracts", "list-scope/service", "list-scope/postgres", "read-authority/index", "receipt-authority/index", "charge-import/contracts", "charge-import/service", "charge-import/http", "charge-import/index", "customer-source", "charges", "client", "client-shared", "closeout", "context", "contracts", "customer", "customer-contracts", "customer-http", "http", "index", "ledger", "money", "postgres", "openapi", "payments", "ports", "receipt-contracts", "receipts", "reconciliation", "service", "service-performance", "service-fulfillment", "statements"].map(name => `settlements/${name}`);
 const invoicesModules = ["external-import/contracts", "external-import/http", "external-import/index", "external-import/preparation", "external-import/service", "read-authority", "list-scope", "submissions", "submission-contracts", "customer-maintenance-http", "basis", "basis-scope", "client", "context", "contracts", "corrected-match", "corrections", "customer", "customer-contracts", "customer-http", "documents", "http", "index", "ledger", "matching", "postgres", "ports", "receipts", "registry", "requests", "service", "transcriptions"].map(name => `invoices/${name}`);
 const publishingParticipantModules = ["contracts", "ports", "service", "events", "client", "consumers", "http", "index", "postgres", "portal", "approval", "approved-call", "notice-recipients"].map(name => `communications/publishing/${name}`);
-const reportingModules = ["freight-publications", "transport-facts", "trip-capacity", "statistics-scope", "granularity", "subscriptions", "aggregates", "contracts", "finance", "governance", "http", "index", "postgres", "ports", "receipts", "references", "rules", "service", "sources", "time-window"].map(name => `reporting/${name}`);
+const reportingModules = ["freight-publications", "transport-facts", "trip-capacity", "trip-performance", "statistics-scope", "granularity", "subscriptions", "aggregates", "contracts", "finance", "governance", "http", "index", "postgres", "ports", "receipts", "references", "rules", "service", "sources", "time-window"].map(name => `reporting/${name}`);
 const operationsModules = ["access", "contracts", "enterprise-directory", "finance", "http", "index", "service"].map(name => `reporting/operations/${name}`);
 const operationsCaseModules = ["contracts", "http", "index", "postgres", "ports", "receipts", "service"].map(name => `reporting/operations-cases/${name}`);
-const governanceModules = ["contracts", "ports", "authority", "participant", "index"].map(name => `communications/governance-intake/${name}`);
+const governanceModules = ["contracts", "ports", "authority", "participant", "reports", "index"].map(name => `communications/governance-intake/${name}`);
 const checkpointExtensionModules = [
   ...["forecast-bookings", "forecast-capacity-source", "forecast-numbers", "forecast-outcome", "forecast-postgres",
     "forecast-railway", "forecast-rules", "forecast-service", "forecast-source-postgres", "forecast-sources",
@@ -65,7 +65,8 @@ const checkpointExtensionModules = [
   "portal/account-applications/organization-client", "portal/account-applications/organization-contracts",
   "portal/account-applications/organization-members", "portal/account-applications/postgres",
   "portal/account-applications/registration", "portal/account-applications/service", "portal/account-applications/services",
-  "reporting/financial-pages", "reporting/financial-references", "reporting/route-adoptions", "reporting/list-scope", "reporting/receipt-contracts",
+  "reporting/financial-pages", "reporting/financial-references", "reporting/period-review", "reporting/receivables", "reporting/route-adoptions", "reporting/list-scope", "reporting/receipt-contracts",
+  "reporting/history", "reporting/station-activity", "reporting/reply-work", "reporting/supervision-events",
   "reporting/supervision-submissions/contracts", "reporting/supervision-submissions/ports", "reporting/supervision-submissions/postgres",
   "settlements/charge-due", "settlements/cost-periods/contracts", "settlements/cost-periods/integrity",
   "settlements/cost-periods/operations", "settlements/cost-periods/ports", "settlements/cost-periods/postgres", "settlements/cost-periods/reporting",
@@ -73,7 +74,10 @@ const checkpointExtensionModules = [
 ];
 const checkpointExtensionAdminAssets = [
   "admin/customer-applications.tsx", "admin/invoices/payable-trace.tsx", "admin/member-stations.tsx",
-  "admin/reporting/period-import.ts", "admin/settlements/allocation-correction.tsx", "admin/settlements/cost-periods.tsx",
+  "admin/reporting/period-import.ts", "admin/reporting/period-history.tsx", "admin/reporting/financial-dashboard.tsx",
+  "admin/reporting/station-activity.tsx", "admin/reporting/operations-records.tsx",
+  "admin/reporting/operations-assignees.tsx", "admin/reporting/reply-work.tsx", "admin/reporting/reply-correction.tsx",
+  "admin/settlements/allocation-correction.tsx", "admin/settlements/cost-periods.tsx",
   "admin/settlements/deductible-evidence.tsx", "admin/settlements/movement-select.tsx", "admin/settlements/movement-verification.tsx",
   "admin/settlements/payment-charge.tsx", "admin/settlements/payment-movement.tsx", "admin/settlements/payment-receipt.tsx",
   "admin/settlements/payment-statement.tsx", "admin/settlements/revenue-reversal.tsx", "admin/settlements/statement-review.tsx",
@@ -94,7 +98,7 @@ export function createMultimodalManifest(source: CoreManifest["source"]): CoreMa
     name: "多式联运", description: "市级多式联运平台的企业入驻、运输与财务业务Core", author: "Zelo contributors", source, license: "MIT",
     compatibility: { platform: { minInclusive: "0.3.0", maxExclusive: "0.4.0" }, contract: { minInclusive: "0.1.1", maxExclusive: "0.2.0" } },
     runtime: { node: { minInclusive: "22.12.0", maxExclusive: "25.0.0" } },
-    entries: { server: "dist/index.js", admin: "admin/index.tsx", openapi: "openapi.json" },
+    entries: { server: "dist/index.js", admin: "admin/index.tsx", openapi: "openapi.json", ai: "dist/ai.js" },
     permissions: [
       ...MULTIMODAL_SUBDOMAIN_PERMISSIONS,
       ...CARRIER_PERMISSIONS.map(permission => { const [resource, action] = permission.split(":"); return { resource, action, name: ({ read: "读取获权承运商连接及原结果", manage: "维护本企业承运商连接和映射", operate: "核验启停及切换本企业接口主办" } as Record<string, string>)[action] }; }),
@@ -164,17 +168,22 @@ export function createMultimodalManifest(source: CoreManifest["source"]): CoreMa
       ...["index", "shared", "pages"].map(name => `admin/communications/drafts/${name}.tsx`), "admin/communications/delivery/index.tsx",
       ...smsDeliveryModules.flatMap(name => [`src/${name}.ts`, `dist/${name}.js`, `dist/${name}.d.ts`]),
       "admin/settlements/payments.tsx", "src/communications/publishing/README.md",
-      ...["index", "shared", "notifications", "reports", "news", "controls", "deliveries", "history", "plan", "receipt"].map(name => `admin/communications/publishing/${name}.tsx`),"src/portal/README.md", "admin/portal/README.md", "admin/handovers/README.md",
+      ...["index", "shared", "notifications", "reports", "news", "controls", "deliveries", "history", "plan", "receipt", "calendar"].map(name => `admin/communications/publishing/${name}.tsx`),"src/portal/README.md", "admin/portal/README.md", "admin/handovers/README.md",
       ...["channel", "index", "shared", "records", "fields", "editor"].map(name => `admin/portal/${name}.tsx`),
       ...["index", "editor", "detail", "actions", "choices", "fields", "facts", "shared", "project-receiving", "project-facts", "project-task"].map(name => `admin/handovers/${name}.tsx`),
       ...["project-selection", "project-sending"].map(name => `admin/handovers/${name}.ts`),
       "admin/settlements/claim-movement.tsx", "admin/settlements/claim-movement-source.ts", "admin/settlements/statement-payment.tsx",
       "src/customer-profile/README.md", ...["index", "shared", "addresses"].map(name => `admin/customer-profile/${name}.tsx`),"src/handovers/containers/README.md","admin/settlements/detail.tsx", "admin/settlements/form-definition.ts", "admin/settlements/form.tsx", "admin/settlements/charge-basis.tsx", "admin/settlements/statement-replacement.ts", "admin/settlements/commission-source.tsx", "admin/settlements/commission-selection.ts", "admin/settlements/charge-origin.ts", "admin/settlements/charge-origin-picker.tsx", "admin/invoices/request-line-quota.tsx", "admin/invoices/request-review.tsx", "admin/invoices/charge-flow.ts", "admin/invoices/statement-request.ts", "admin/invoices/request-registration.ts", "admin/invoices/payable-registration.ts", "admin/invoices/statement-registration.ts", "admin/invoices/match-line.tsx", "admin/invoices/red-match-allocation.tsx", "admin/invoices/red-request.ts", "admin/invoices/red-request-line.tsx", "admin/invoices/red-registration.tsx", "admin/invoices/corrected-match-line.tsx", "admin/invoices/correction-request-source.ts", "admin/invoices/correction-request-line.tsx", "admin/invoices/correction-red-select.tsx", "admin/settlements/charge-source.tsx", "admin/settlements/charge-select.tsx", "admin/settlements/source-selection.ts", "admin/settlements/closeout-review.tsx", "admin/settlements/index.tsx", "admin/settlements/shared.tsx", "src/invoices/README.md", "src/settlements/README.md", "src/settlements/payment-orders/README.md", "src/settlements/closeout-details/README.md", "src/orders/README.md", "src/transport-plans/README.md", "src/waybills/README.md", "src/invoices/external-import/README.md", "src/settlements/list-scope/README.md", "src/settlements/read-authority/README.md", "src/settlements/receipt-authority/README.md", "admin/invoices/external-import.tsx", "admin/invoices/external-import-csv.ts", "admin/invoices/external-import-save.ts", "admin/invoices/basis.tsx", "admin/invoices/detail.tsx", "admin/invoices/form.tsx", "admin/invoices/index.tsx", "admin/invoices/shared.tsx", "admin/reporting/charts.tsx", "admin/reporting/governance.tsx", "admin/reporting/index.tsx", "admin/reporting/period.tsx", "admin/reporting/reference.tsx", "admin/reporting/shared.tsx", "admin/reporting/view.tsx", "admin/reporting/workspace.tsx",
       "package.json", "admin/agent-preview.ts", "admin/operations.ts", "admin/members.tsx", "admin/directory.tsx", "admin/directory-form.tsx", "admin/directory-shared.tsx",
+      "admin/freight-source.ts", "admin/freight-journal.ts", "admin/freight-preparation.tsx", "admin/freight-task.tsx",
+      "admin/freight-policy.tsx", "admin/freight-progress.tsx", "admin/freight-watch.tsx",
+      ...["ai", "ai/transport/carrier-publication", "ai/transport/carrier-requests", "ai/transport/workbench-contracts", "ai/transport/workbench",
+        "ai/transport/watch-contracts", "ai/transport/watch"]
+        .flatMap(name => [`src/${name}.ts`, `dist/${name}.js`, `dist/${name}.d.ts`]),
       ...["index", "editor", "detail", "fields", "shared"].map(name => `admin/transport-resources/${name}.tsx`), "admin/transport-resources/operation.ts",
       ...["index", "editor", "decision", "preview", "shared"].map(name => `admin/billing/${name}.tsx`),
       ...["index", "editor", "detail", "fields", "inspection-materials", "shared"].map(name => `admin/resource-safety/${name}.tsx`),
-      ...["index", "messages", "support", "shared", "work-items"].map(name => `admin/communications/${name}.tsx`),
+      ...["index", "messages", "support", "governance-progress", "governance-reports", "shared", "work-items"].map(name => `admin/communications/${name}.tsx`),
       "admin/assistant/enterprise-guide.tsx", "admin/assistant/enterprise-review.tsx", "admin/assistant/event-work-items.tsx", "admin/assistant/event-work-items-view.ts",
       ...["index", "editor", "actions", "shared"].map(name => `admin/benefits/${name}.tsx`),
       ...["index", "editor", "detail", "shared", "measurement-tolerances"].map(name => `admin/orders/${name}.tsx`),

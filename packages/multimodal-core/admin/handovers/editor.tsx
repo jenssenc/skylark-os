@@ -123,7 +123,8 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
       }
     }
     if (kind === "task" && (!stay.data || stay.error || stay.isFetching)) throw new Error("须先读取原存储任务");
-    if (kind === "task" && stay.data?.projectTransfer && current.process === "rework") throw new Error("项目检验及原隔离来源尚未接通，不能准备项目返工");
+    if (kind === "task" && current.process === "rework" && stay.data?.projectTransfer && (!current.qualityId || stay.data.state !== "received"))
+      throw new Error("请选择本次实收存储对应的原检验隔离");
     return operation.execute(`/${contract.path.replace(":enterpriseId", enterpriseId)}`, contract.body.parse({ ...fields, operationId: crypto.randomUUID(), expectedRevision: isNew ? 0 : basisRevision, ...(isNew ? {} : { id }) }));
   } });
   const disabled = unavailable || editor.busy;
@@ -179,9 +180,10 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
       const result = await record.refetch({ throwOnError: true }); if (!result.data) throw new Error("未取得当前草稿"); form.resetFields(); populate(result.data);
     } });
   const sourceError = waybill.error || station.error || stay.error;
-  return <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || attachments.dirty || operation.unknown} busy={editor.busy || attachments.busy || operation.busy} />
-    <CorePage<Values> title={isNew ? createLabels[kind] : `修改${kinds[kind]}`} actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+  return <CorePage<Values> title={isNew ? createLabels[kind] : `修改${kinds[kind]}`} actions={actions}>
+    <UnsavedChangesGuard dirty={editor.dirty || attachments.dirty || operation.unknown} busy={editor.busy || attachments.busy || operation.busy} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}>
       {!canEdit && !operation.unknown && !operation.receipt && <QueryState loading={work.pending} error={work.error} onRetry={work.retry}>
         <Alert type="warning" title="当前企业或岗位不能保存这份资料" />
       </QueryState>}
@@ -215,7 +217,7 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
         <Form.Item name="mode" label="运输方式" rules={[{ required: true }]}><Select options={options(modeLabels)} disabled={disabled} /></Form.Item>
         <Form.Item name="standard" label="原货物检验标准版本" rules={[{ required: true }]}><QualityStandardSelect enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>
         {dateField(["performedAt"], "实际检验时间", disabled)}{textField(["performedBy"], "实际检验人", 160, disabled)}{textField(["previousQualityId"], "原检验（复检时填写）", 36, disabled, false)}{textField(["sourceHoldId"], "原隔离来源（解除该隔离时填写）", 36, disabled, false)}
-      </FormSection><ObservationFields disabled={disabled} /></>}
+      </FormSection><ObservationFields source="standard" enterpriseId={enterpriseId} disabled={disabled} /></>}
       {kind === "station" && <><FormSection title="场站经营档案">{textField(["title"], "经营场站名称", 160, disabled)}<Form.Item name="node" label="已发布公共节点版本" rules={[{ required: true }]}><ReferenceSelect kind="node" label="公共节点" disabled={disabled} /></Form.Item>
         {textField(["contact"], "业务联系人", 160, disabled)}{noteField(["operatingEvidence"], "经营与使用依据", disabled)}</FormSection><StationFields disabled={disabled} /></>}
       {kind === "stay" && <><FormSection title="到站与存储安排"><Form.Item name="stationId" label="本企业已启用场站" rules={[{ required: true }]}><HandoverChoice enterpriseId={enterpriseId} kind="station" state="active" disabled={disabled || !isNew} /></Form.Item>
@@ -229,11 +231,14 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
             <p>同一只箱分属多张已到达运单时，各票沿同一场站、货位、时间和整箱容量分别预留，实收时一并确认。</p></>}
         {dateField(["from"], "预留开始", disabled)}{dateField(["until"], "预计离库", disabled)}{textField(["locationCode"], "存储区域或货位", 160, disabled)}</FormSection><FormSection title="分维度预留"><CapacityFields name={["reservedCapacity"]} disabled={disabled} /></FormSection></>}
       {kind === "task" && <><FormSection title="存储与工序"><Form.Item name="stayId" label="存储预留" rules={[{ required: true }]}><HandoverChoice enterpriseId={enterpriseId} kind="stay" disabled={disabled || !isNew || !!source} onChange={() => form.setFieldsValue({ predecessorIds: [], outboundWaybillId: null, qualityId: null, lines: [] })} /></Form.Item>
-        <Form.Item name="process" label="作业工序" rules={[{ required: true }]}><Select disabled={disabled} options={options(processes)} onChange={() => { form.setFieldValue("outboundWaybillId", null); form.setFieldValue("qualityId", null); }} /></Form.Item>
-        <Form.Item name="unit" label="原货物单位" rules={[{ required: true }]}><Select disabled={disabled} options={cargoUnitOptions} /></Form.Item>
+        <Form.Item name="process" label="作业工序" rules={[{ required: true }]}><Select disabled={disabled} options={options(processes)} onChange={next => {
+          form.setFieldsValue({ outboundWaybillId: null, qualityId: null });
+          if (stay.data?.projectTransfer && (next === "rework" || process === "rework")) form.setFieldsValue({ lines: [], unit: undefined });
+        }} /></Form.Item>
+        <Form.Item name="unit" label="原货物单位" rules={[{ required: true }]}><Select disabled={disabled || Boolean(process === "rework" && stay.data?.projectTransfer)} options={cargoUnitOptions} /></Form.Item>
         {process === "load" && <Form.Item name="outboundWaybillId" label="本企业下一段已分派运单" rules={[{ required: true }]}>{stay.data?.projectTransfer
           ? <ProjectOutboundChoice enterpriseId={enterpriseId} stay={stay.data} disabled={disabled} /> : <WaybillRecordChoice enterpriseId={enterpriseId} kind="waybill" state="planned" disabled={disabled} />}</Form.Item>}
-        {process === "rework" && <Form.Item name="qualityId" label="原未通过检验" rules={[{ required: true }]}><HandoverChoice enterpriseId={enterpriseId} kind="quality" state="recorded" orderId={stay.data?.orderId} disabled={disabled} /></Form.Item>}
+        {process === "rework" && stay.data && !stay.data.projectTransfer && <Form.Item name="qualityId" label="原未通过检验" rules={[{ required: true }]}><HandoverChoice enterpriseId={enterpriseId} kind="quality" state="recorded" orderId={stay.data.orderId} disabled={disabled} /></Form.Item>}
         {dateField(["from"], "排程开始", disabled)}{dateField(["until"], "排程结束", disabled)}<Form.Item name="priority" label="优先级" rules={[{ required: true }]}><Select disabled={disabled} options={[1, 2, 3, 4, 5].map(value => ({ value, label: String(value) }))} /></Form.Item>
       </FormSection>{stay.data?.projectTransfer && !stay.error ? <ProjectTaskCargoFields key={`${stay.data.id}:${stay.data.revision}:${process}`} enterpriseId={enterpriseId} stay={stay.data} process={process} disabled={disabled || stay.isFetching}
         onPosition={adoptPosition} /> : <CargoFields disabled={disabled} />}<StaffingFields enterpriseId={enterpriseId} disabled={disabled} />
@@ -243,5 +248,6 @@ function Editor({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
           <Button disabled={disabled} onClick={() => remove(item.name)}>移除前序</Button></FormSection>)}<Button disabled={disabled || !stay.data || stay.isFetching || Boolean(stay.error) || fields.length >= 100} onClick={() => add(null)}>添加前序</Button></>}</Form.List></FormSection></>}
       <FormSection title="办理依据">{noteField(["evidence"], "真实依据与说明", disabled)}</FormSection>
       </QueryState>
-    </CorePage></Form>;
+    </Form>
+  </CorePage>;
 }

@@ -55,13 +55,18 @@ export function canUseCorePage(context: CoreSessionContext, coreId: string, perm
 /** 独立原记录读页只放开已确认的停新状态。目录不是对象读权，原服务端读口仍须逐次核对
  * 当前绑定/数据范围和精确权限；缺授权、撤权或unknown均拒绝，不能将此函数用于执行。 */
 export function canReadCorePage(context: CoreSessionContext, page: CoreRegisteredPage<unknown>): boolean {
-  const entry = context.cores.find(item => item.core.id === page.coreId);
   return Boolean(page.definition.purpose === "original_read" && !page.definition.originalReadPage && !page.definition.workEntry
-    && entry && entry.grant.state === "enabled" && entry.assignment.state === "assigned"
+    && canReadCoreOriginal(context, page.coreId, page.definition.permissions));
+}
+
+/** 原记录页与显式登记的委托收据共用成员准入。停新期间仍须由原服务区分核对与新派发。 */
+export function canReadCoreOriginal(context: CoreSessionContext, coreId: string, permissions: readonly { resource: string; action: string }[]): boolean {
+  const entry = context.cores.find(item => item.core.id === coreId);
+  return Boolean(entry && entry.grant.state === "enabled" && entry.assignment.state === "assigned"
     && entry.grant.tenantId === context.tenantId && entry.assignment.tenantId === context.tenantId
-    && entry.assignment.userId === context.subjectId && entry.grant.coreId === page.coreId && entry.assignment.coreId === page.coreId
-    && entry.admission.coreId === page.coreId && (entry.admission.state === "accepting" || entry.admission.state === "stopped")
-    && page.definition.permissions.every(permission => entry.permissions.includes(`${page.coreId}:${permission.resource}:${permission.action}`)));
+    && entry.assignment.userId === context.subjectId && entry.grant.coreId === coreId && entry.assignment.coreId === coreId
+    && entry.admission.coreId === coreId && (entry.admission.state === "accepting" || entry.admission.state === "stopped")
+    && permissions.every(permission => entry.permissions.includes(`${coreId}:${permission.resource}:${permission.action}`)));
 }
 
 export function createCoreSessionOpenApi(): CoreOpenApiContribution {

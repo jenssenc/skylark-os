@@ -121,7 +121,8 @@ async function runCustomerTaskOn<Tx extends PlatformCoreTransaction, T>(input: C
       throw new CrmError("denied", "客户待办必须加入原Native事务");
     request = structuredClone(request);
     const lease = await input.authorize(tx, request), mutation = request.action !== "read";
-    const currentId = request.purpose === "original_receipt" ? await resolveCrmCustomerId(tx, lease.tenantId, request.customerId) : request.customerId;
+    const followOrigin = !mutation && (request.purpose === "original_receipt" || request.resolveCreationCustomer);
+    const currentId = followOrigin ? await resolveCrmCustomerId(tx, lease.tenantId, request.customerId) : request.customerId;
     if (!currentId) throw new CrmError("not_found", "原待办关联的最终客户不可读");
     if (lease.userId !== request.principal.subjectId || lease.tenantId !== request.principal.tenantId)
       throw new CrmError("denied", "待办当前主体不一致");
@@ -148,7 +149,11 @@ export function createPostgresCrmCustomerTaskExecution<Tx extends PlatformCoreTr
 
 /** 仅供服务端批准/原收据参加者使用；工厂不创建事务，句柄随回调关闭，不能交给worker保存。 */
 export function createPostgresCrmCustomerTaskParticipant<Tx extends PlatformCoreTransaction>(input: CrmCustomerTaskPostgresAuthority<Tx>) {
-  return Object.freeze({ async join<T>(tx: Tx,
+  // 原任务草稿没有待办编号。沿同一事务的本人客户、成员和待办读取权核实并在交付前复验。
+  function readForCustomer<T>(tx: Tx, principal: CrmCustomerTaskRequest["principal"], customerId: string, read: () => Promise<T>) {
+    return runCustomerTaskOn(input, tx, { principal, customerId, action: "read", purpose: "business", includeArchived: false }, () => read());
+  }
+  return Object.freeze({ readForCustomer, async join<T>(tx: Tx,
     work: (tasks: Pick<CrmCustomerTaskService, "create" | "receipt" | "creationReceipt" | "verifyAssignment" | "verifyCreation">) => Promise<T>): Promise<T> {
     if (!tx || "$transaction" in tx || typeof tx.$queryRaw !== "function" || typeof tx.$executeRaw !== "function")
       throw new CrmError("denied", "客户待办必须加入原Native事务");

@@ -2,6 +2,7 @@
 import { createClientRuntime, createClientView, type ClientAccessPort, type ClientContribution,
   type ClientOperationStore, type ClientSessionPort } from "@rental-os/platform-client-contracts";
 import { CustomerWebsite } from "@rental-os/platform-client-web/customer";
+import { PendingSource } from "./portal/pending-operations";
 import type { ClientShellProps } from "@rental-os/platform-client-web/customer";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 import { createQuoteNegotiationClientPort } from "@rental-os/multimodal-core/client-quote-negotiation";
@@ -12,6 +13,9 @@ import { transportTrackingClientRoutes } from "./transport/tracking";
 import { transportClientRoutes, TRANSPORT_CLIENT_ROUTES } from "./transport";
 import { createCustomerDeliveryProgressPort } from "./transport/delivery-progress";
 import { withCustomerDeliveryActualField } from "./transport/delivery-actual-field";
+import { withCustomerDemandShareField } from "./transport/demand-share-field";
+import { withCustomerDemandLineField } from "./transport/demand-lines-field";
+import { withCustomerRecurringField } from "./transport/recurring-field";
 import { bookingClientRoutes } from "./transport/bookings";
 import { createCustomerAftercareClientPort, withCustomerAftercareResults } from "./transport/customer-aftercare";
 import { exceptionsClientRoutes } from "./transport/exceptions";
@@ -19,11 +23,12 @@ import { deliveryReceiptFileDestination } from "./transport/receipt-file";
 import { customerEvaluationHistoryDestination } from "@rental-os/multimodal-core/client-service-evaluations";
 import { withCustomerEvaluationFields, withCustomerEvaluationResult } from "./messages/service-evaluation";
 import { createCustomerBusinessRoutes, namespaceMultimodalWebsite, type InvoiceClientFiles } from "./client-business";
-import { ATTACHMENT_CLIENT_ROUTES, attachmentClientRoutes } from "./attachments/routes";
+import { ATTACHMENT_CLIENT_ROUTES, attachmentClientRoutes, cooperationFiles } from "./attachments/routes";
 import { createCustomerAttachmentSlots } from "./attachments/assembly";
 import type { CustomerAttachmentServices } from "./attachments/runtime";
 import { createPortalClientPort } from "@rental-os/multimodal-core/client-portal";
-import { createCustomerCommunicationClientRoutes, type CustomerSupportNavigation } from "@rental-os/multimodal-core/client-communications";
+import { websiteCommunicationRoutes } from "./messages/inbox-settings";
+import { type CustomerSupportNavigation } from "@rental-os/multimodal-core/client-communications";
 import { suggestionRewardDestination } from "@rental-os/multimodal-core/client-benefits";
 import { createCustomerMessagesConsumer } from "./messages/customer";
 import { createMessagesPublishingContribution } from "./messages";
@@ -55,12 +60,12 @@ export function createMultimodalCustomerContribution(http: OrdersClientRequest, 
     return { routeId: fileId ? ATTACHMENT_CLIENT_ROUTES.file : ATTACHMENT_CLIENT_ROUTES.list, params };
   };
   return { coreId: "multimodal", version: "0.1.0", audience: "client", routes: [
-    ...createCustomerMessagesConsumer(createCustomerCommunicationClientRoutes(http, supportNavigation), session).contribution.routes,
-    ...createMessagesPublishingContribution(http).routes,
-    ...portalClientRoutes(createPortalClientPort(http)),
     ...createCustomerProfileContribution(http, session, { verification: attachments?.verification }).routes,
+    ...createCustomerMessagesConsumer(websiteCommunicationRoutes(http, supportNavigation), session).contribution.routes,
+    ...createMessagesPublishingContribution(http).routes,
+    ...portalClientRoutes({ ...createPortalClientPort(http), ...(attachments ? { cooperation: cooperationFiles(http) } : {}) }),
     ...(attachments ? attachmentClientRoutes(attachments, attachments.bridge) : []),
-    ...transportClientRoutes({ ...orders, quote: withQuoteNegotiationEntry(orders.quote) }), quoteNegotiationClientRoute(createQuoteNegotiationClientPort(http)),
+    ...transportClientRoutes({ ...orders, quote: withQuoteNegotiationEntry(orders.quote) }), quoteNegotiationClientRoute(createQuoteNegotiationClientPort(http), orders.quote, http),
     ...transportTrackingClientRoutes(createCustomerWaybillTrackingPort(http)), ...bookingClientRoutes(bookings),
     ...exceptionsClientRoutes(createCustomerDeliveryProgressPort(http, createCustomerAftercareClientPort, TRANSPORT_CLIENT_ROUTES.order,
       { evaluationHistory: customerEvaluationHistoryDestination, unpacking: deliveredUnpackingDestination,
@@ -98,8 +103,10 @@ export function createMultimodalWebsite(input: {
     renderPageSupplement = withCustomerAftercareResults(input.messageWorkItems, renderPageSupplement);
   }
   if (input.transportTasks) renderPageSupplement = withCustomerTransportTaskPanel(input.transportTasks, renderPageSupplement, input.projectTransportTasks, input.projectExplanationTasks);
+  const transportFields = withCustomerRecurringField(withCustomerDemandShareField(withCustomerDemandLineField(
+    withCustomerDeliveryActualField(attachmentSlots.renderActionField))));
   const slots: Pick<ClientShellProps, "renderActionField" | "renderPageSupplement"> = { ...attachmentSlots,
-    renderActionField: withCustomerEvaluationFields(withCustomerDeliveryActualField(attachmentSlots.renderActionField)),
+    renderActionField: withCustomerEvaluationFields(transportFields),
     renderPageSupplement: withCustomerEvaluationResult(renderPageSupplement) };
   const ClientCenter = () => {
     const channel = useWebsiteChannel();
@@ -107,6 +114,7 @@ export function createMultimodalWebsite(input: {
   };
   const applicantTransport = input.messageWorkItems ? { http: input.messageWorkItems, session: input.session } : undefined;
   const Website = () => (
+    <PendingSource.Provider value={registered.operations}>
     <CustomerTaskContext.Provider value={input.transportTasks}>
     <MultimodalDualZoneWebsite
       tenantCode={input.tenantCode}
@@ -117,6 +125,7 @@ export function createMultimodalWebsite(input: {
       clientSlots={slots}
     />
     </CustomerTaskContext.Provider>
+    </PendingSource.Provider>
   );
   return { Website, ClientCenter, view, dispose: () => { view.dispose(); runtime.dispose(); } };
 }

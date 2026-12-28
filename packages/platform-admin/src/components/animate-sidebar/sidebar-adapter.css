@@ -65,6 +65,7 @@
   border-radius: var(--rental-ui-radius-container);
 }
 .rental-sidebar-colors[data-mobile="true"] {
+  border-color: var(--rental-shell-border);
   border-start-end-radius: var(--rental-ui-radius-container);
   border-end-end-radius: var(--rental-ui-radius-container);
 }
@@ -160,14 +161,6 @@
 
 /* Two independent controls share the top row; long names surrender width first. */
 .rental-sidebar-top-row { position: relative; display: flex; align-items: center; gap: var(--space-1); height: var(--rental-shell-top-row-height); min-width: 0; flex-shrink: 0; }
-:root:has(.app-frame-stage[data-tenant-console]) .rental-sidebar-colors .rental-sidebar-top-row::after {
-  content: "";
-  position: absolute;
-  inset-inline: calc(-1 * var(--space-2));
-  inset-block-end: 0;
-  border-block-end: 1px solid var(--rental-shell-border);
-  pointer-events: none;
-}
 /* The header rule sits within the shared 52px track. */
 .app-frame-stage[data-tenant-console][data-reference-sidebar] .native-workspace-context.workspace-header {
   box-shadow: inset 0 -1px var(--rental-shell-border);

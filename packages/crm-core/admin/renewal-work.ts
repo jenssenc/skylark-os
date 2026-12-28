@@ -1,15 +1,46 @@
 /** 工作台只投影本人原任务和已核实的事项种类。分页锚点属于原列表，
  * 不能由过滤后的待处理记录拼出。正文和业务操作始终留在原任务。 */
-import { CRM_RENEWAL_SCENE, CrmIdSchema, CrmRenewalObservationSchema } from "@rental-os/crm-core/contracts";
+import { CRM_CORE_ID, CRM_RENEWAL_ATTENTION_KINDS, CRM_RENEWAL_SCENE, CrmIdSchema, CrmRenewalObservationSchema,
+  CrmRenewalAssignmentLookupSchema, CrmRenewalAssignmentSchema } from "@rental-os/crm-core/contracts";
 import { AI_TASK_ATTENTION_PAGE_SIZE, AI_TASK_DELIVERY_WINDOW, isAiTaskMetadataQuery, projectAiTaskPreviewMetadata,
   type AiTaskAttentionSource, type AiTaskDeliverySource, type AiTaskMetadataQueryDraft } from "@rental-os/platform-contracts";
 import type { PlatformAgentTaskSource } from "@rental-os/platform-admin/application";
 import type { AdminRuntime } from "@rental-os/platform-admin/runtime";
+import { readSettingsReference } from "@rental-os/platform-admin/forms";
 
 type Readers = AiTaskAttentionSource & AiTaskDeliverySource & Required<Pick<PlatformAgentTaskSource,
-  "readFilteredAttention" | "deliveryNavigation">>;
+  "readFilteredAttention" | "deliveryNavigation" | "assignmentReceipt">>;
 type Delivery = NonNullable<PlatformAgentTaskSource["deliveryNavigation"]>;
 type Filter = Parameters<Readers["readFilteredAttention"]>[0];
+
+const reference = CrmRenewalAssignmentSchema.pick({ operationId: true });
+const storage = () => { try { return window.localStorage; } catch { return undefined; } };
+
+/** 技能页与停新后的任务页共用原操作号。浏览器只能提示查收，服务端独立核对当前成员与原任务。 */
+export function renewalAssignmentJournal(runtime: AdminRuntime) {
+  const keyForMember = () => {
+    const { tenant, user, sessionVerified } = runtime.getSession();
+    if (!sessionVerified || !tenant?.tenantId || !user?.id || user.isSaasAdmin || user.mustChangePassword) return;
+    return JSON.stringify(["core-operation", tenant.tenantId, user.id, CRM_CORE_ID, "renewal-assignment"]);
+  };
+  const status = () => readSettingsReference(storage(), keyForMember() ?? "", value => reference.safeParse(value).data ?? null);
+  const pending = () => status().pending?.operationId;
+  const subscribe = (changed: () => void) => {
+    const onStorage = (event: StorageEvent) => { if (!event.key || event.key === keyForMember()) changed(); };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  };
+  const read = async (operationId: string, signal: AbortSignal) => {
+    const key = keyForMember();
+    const live = () => !!key && !signal.aborted && keyForMember() === key && pending() === operationId;
+    if (!live()) throw Error("AI_SCOPE_CHANGED");
+    const result = CrmRenewalAssignmentLookupSchema.parse(await runtime.request(
+      "/cores/crm/agent/renewals/operations/" + encodeURIComponent(operationId) + "/receipt", { signal }));
+    if (!live() || result.state !== "registered" || result.receipt.operationId !== operationId) throw Error("AI_RESULT_UNKNOWN");
+    return result.receipt;
+  };
+  return { keyForMember, status, storage, receipt: { pending, subscribe, read } };
+}
 
 export function renewalWork(runtime: AdminRuntime, list: PlatformAgentTaskSource["list"]): Readers {
   async function observe(query: AiTaskMetadataQueryDraft, request: AbortSignal, current: () => boolean) {
@@ -23,6 +54,7 @@ export function renewalWork(runtime: AdminRuntime, list: PlatformAgentTaskSource
       const id = CrmIdSchema.parse(task.taskId);
       const row = CrmRenewalObservationSchema.parse(await runtime.request("/cores/crm/agent/renewals/" + encodeURIComponent(id) + "/observation", { signal }));
       if (id !== row.taskId || row.status !== task.status || row.revision !== task.revision || row.visibleUntil <= row.checkedAt
+        || row.deliveries.includes("original_saved_output") !== (row.savedDraftRevision !== undefined)
         || new Set(row.deliveries).size !== row.deliveries.length) throw Error("AI_REVISION_CONFLICT");
       return { task, row };
     }));
@@ -57,13 +89,17 @@ export function renewalWork(runtime: AdminRuntime, list: PlatformAgentTaskSource
     const { items, readValidity, nextCursor, incomplete } = await observe({ ...query, limit: AI_TASK_DELIVERY_WINDOW }, signal, current);
     const entries = items.flatMap(({ task, row }) => row.deliveries.length ? [{ task,
       observations: row.deliveries.map(kind => ({ kind, observedAt: row.checkedAt })) }] : []);
-    // 每个原协作只允许一份汇总分析和一笔创建收据。待核状态仅允许进入原任务核对。
-    const locations = entries.flatMap(({ task, observations }) => observations.flatMap(({ kind }) => kind === "unresolved" ? []
-      : [{ taskId: task.taskId, kind, query: [["delivery", kind], ["revision", String(task.revision)]] as const }]));
+    // 草稿另行追加版本，任务修订可能不变。只携带版号，正文始终从原任务重新核权读取。
+    const locations = items.flatMap(({ task, row }) => row.deliveries.flatMap(kind => {
+      if (kind === "unresolved") return [];
+      const query: [string, string][] = [["delivery", kind], ["revision", String(task.revision)]];
+      if (kind === "original_saved_output") query.push(["draftRevision", String(row.savedDraftRevision)]);
+      return [{ taskId: task.taskId, kind, query }];
+    }));
     return { locations, nextCursor, page: { items: entries, incomplete, hasMore: nextCursor !== null,
       readValidity: readValidity && { ...readValidity, items: readValidity.items.filter((_, index) => items[index].row.deliveries.length) } } };
   };
-  return { attentionKinds: ["input", "approval", "exception"],
+  return { attentionKinds: CRM_RENEWAL_ATTENTION_KINDS, assignmentReceipt: renewalAssignmentJournal(runtime).receipt,
     readAttention: ({ taskId, cursor }, signal, current) => pending(cursor ? { cursor } : {}, signal, current, taskId),
     readFilteredAttention: pending,
     readDeliveries: async (signal, current) => (await deliveries({}, signal, current)).page,
@@ -75,7 +111,9 @@ export function renewalWork(runtime: AdminRuntime, list: PlatformAgentTaskSource
         const page = await observe({ taskIds: [task.taskId], limit: 1 }, signal, current);
         const item = page.items[0];
         if (!item || item.task.taskId !== location.taskId || item.task.status !== task.status || item.task.revision !== task.revision
-          || !item.row.deliveries.some(kind => kind === location.kind)) throw Error("AI_REVISION_CONFLICT");
+          || !item.row.deliveries.some(kind => kind === location.kind)
+          || location.kind === "original_saved_output" && location.query.find(([key]) => key === "draftRevision")?.[1]
+            !== String(item.row.savedDraftRevision)) throw Error("AI_REVISION_CONFLICT");
       },
     } };
 }

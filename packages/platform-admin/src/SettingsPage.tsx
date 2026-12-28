@@ -17,7 +17,7 @@ import { UnsavedChangesGuard } from "./core";
 import { useLocale } from "./app/locale";
 import { formSnapshotFingerprint, notifyFormSaved } from "./forms";
 import { usePlatformApplication } from "./application-context";
-import { canManagePublicResource } from "./application-access";
+import { canManagePublicResource, canReadTenantSetup } from "./application-access";
 import { canReadOrganizations, PLATFORM_SETTINGS_ROUTES } from "./features/platform-settings/platformSettingsAccess";
 
 const THEME_COLOR_NAMES: Record<string, [string, string]> = {
@@ -410,6 +410,14 @@ export function TenantProfilePage({ federationAvailable = false }: { federationA
             <span className={styles.navCopy}>
               <strong>{en ? "Organizations" : "组织管理"}</strong>
               <small>{en ? "Maintain centers, stores and fulfillment sites" : "维护运营中心、门店与履约点"}</small>
+            </span>
+            <ChevronRight size={16} className={styles.navArrow} aria-hidden="true" />
+          </Link>}
+          {canReadTenantSetup(user) && <Link to="/settings/tenant-setup" className={styles.navItem}>
+            <span className="uxd-symbol" data-tone="jade" aria-hidden="true"><ShieldCheck size={18} /></span>
+            <span className={styles.navCopy}>
+              <strong>{en ? "Setup checklist" : "启用清单"}</strong>
+              <small>{en ? "Check business readiness and member access" : "核对业务准备与成员岗位分配"}</small>
             </span>
             <ChevronRight size={16} className={styles.navArrow} aria-hidden="true" />
           </Link>}

@@ -64,10 +64,15 @@ export class PostgresHandoversRepository implements HandoversRepository {
     return rows[0] ? this.decode(rows[0]).value as HandoverRecordOf<Kind> : undefined;
   }
   async page(enterpriseId: string, query: HandoversQuery) {
+    const safetyRef = query.stationSafetyId ? JSON.stringify([{ id: query.stationSafetyId }]) : undefined;
     const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint }>>(sql`WITH visible AS (SELECT ${columns},c.updated_at AS "updatedAt"
       FROM "multimodal_handover_records" c JOIN "multimodal_handover_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision
       WHERE c.tenant_id=${this.tenantId} AND c.kind=${query.kind}
         AND (c.operator_enterprise_id=${enterpriseId} OR c.state<>'draft' AND (c.enterprise_id=${enterpriseId} OR c.receiver_enterprise_id=${enterpriseId}))
+        ${safetyRef ? sql`AND c.kind='task' AND c.operator_enterprise_id=${enterpriseId}
+          AND c.state IN ('scheduled','accepted','running','paused')
+          AND ((v.body #> '{value,equipment}') @> CAST(${safetyRef} AS JSONB)
+            OR (v.body #> '{value,training}') @> CAST(${safetyRef} AS JSONB))` : empty}
         ${query.receiverCommissionId ? sql`AND (
           (c.kind IN ('handover','stay') AND COALESCE((v.body #>> '{value,receiverCommissionId}'), jsonb_typeof((v.body #> '{value,receiverCommissionId}')))=${query.receiverCommissionId}
             AND (c.kind='handover' AND c.receiver_enterprise_id=${enterpriseId} OR c.kind='stay' AND c.operator_enterprise_id=${enterpriseId}))

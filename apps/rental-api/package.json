@@ -158,7 +158,7 @@
     "@rental-os/rental-legacy-ai-server": "0.1.0",
     "@rental-os/mcp-server": "0.1.7",
     "@rental-os/rental-mcp-host": "0.1.0",
-    "@rental-os/public-ai-data": "0.2.25"
+    "@rental-os/public-ai-data": "0.3.3"
   },
   "peerDependenciesMeta": {
     "@rental-os/rental-legacy-ai-server": {

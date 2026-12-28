@@ -7,7 +7,11 @@ if (require.main === module) {
   // 本机开发只放宽浏览器返回地址；四平台固定出站仍沿公共HTTPS/DNS规则。
   const localBrowserOrigin = publicOrigin && process.env.NODE_ENV === "development"
     && publicOrigin === `http://127.0.0.1:${process.env.REACT_ADMIN_PORT}` ? publicOrigin : undefined;
+  // 仅本机源码组合可显式选装。固定部署仍通过独立的外部接入启动入口选择。
+  const localExternal = process.env.NODE_ENV === "development" && process.env.ZELO_SOURCE_DEVELOPMENT === "1"
+    && process.env.ZELO_DEV_EXTERNAL_INTEGRATIONS === "1";
   bootstrapRentalComposition("disabled", lock => rentalCrmCollaborationModule(lock, {
+    ...(localExternal ? { externalIntegrations: {} } : {}),
     ...(publicOrigin ? { federation: { publicOrigin, localBrowserOrigin } } : {})
   })).catch(() => {
     console.error("Rental多Core协作宿主启动失败；请核固定包、部署锁与已授权运行配置。");

@@ -84,10 +84,10 @@ function ReturnEditor() {
       execute: () => form.validateFields().then(editor.submit) });
   else actions.push({ id: "refresh", kind: "command", label: "重读实到运单", intent: "refresh", disabled: blocked || editor.dirty,
     execute: () => query.refetch({ throwOnError: true }) });
-  return <Form form={form} layout="vertical" disabled={disabled} onValuesChange={editor.formProps.onValuesChange} onFinish={editor.formProps.onFinish}>
+  return <CorePage<Values> title="准备最终退回" summary="货主接受方案、保管企业交出、货主实收确认分别办理。" actions={actions}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage<Values> title="准备最终退回" summary="货主接受方案、保管企业交出、货主实收确认分别办理。" actions={actions}>
-      <ExceptionsFeedback operation={operation} error={editor.error} />
+    <ExceptionsFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={disabled} onValuesChange={editor.formProps.onValuesChange} onFinish={editor.formProps.onFinish}>
       {!can("exceptions:read") && <Alert type="info" title="需要原异常读取权限" />}
       {!selected && !operation.unknown && !operation.receipt && <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
         {query.data && <ListSection title="已到达的最终逆向运单"><Table rowKey="waybillId" dataSource={query.data.rows} pagination={false} columns={[
@@ -120,6 +120,6 @@ function ReturnEditor() {
         </FormSection>)}
         <ListSection title="本次提案依据">{noteField(["reason"], "退回事由", disabled)}{noteField(["evidence"], "方案依据", disabled)}</ListSection>
       </>}
-    </CorePage>
-  </Form>;
+    </Form>
+  </CorePage>;
 }

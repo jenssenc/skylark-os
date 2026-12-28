@@ -1235,7 +1235,7 @@ async function buildRentalHostCandidate({ repo, repository, commit, coreRepo, co
   if (freshAi) {
     for (const name of ['platform-server', 'core-host', 'platform-core-host', 'ai-native-data']) build.compile(`packages/${name}/tsconfig.json`);
     publicAi = compilePublicAiData(build, workspace, repo);
-    if (standardAi && !['0.2.22:0.2.2', '0.2.24:0.2.3'].includes(`${publicAi.release.version}:${publicAi.release.data.version}`))
+    if (standardAi && !['0.2.22:0.2.2', '0.2.24:0.2.3', '0.3.0:0.3.0', '0.3.2:0.3.2'].includes(`${publicAi.release.version}:${publicAi.release.data.version}`))
       throw Error('标准能力候选必须选择含会话版本和模板绑定的完整公共AI数据');
     if (releaseInput && publicAi.archive.sha256 !== releaseInput.artifacts.aiDataSha256) throw Error('正式数据包在编译阶段发生变化');
     const data = publicAi.data;

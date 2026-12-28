@@ -10,7 +10,7 @@ import { ModelText } from '@rental-os/rental-legacy-ai-admin/source/ai-native/Mo
 import { formatTimestamp } from '@rental-os/rental-legacy-ai-admin/source/ai-native/formatters';
 import { useAiManagementLocale } from '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale';
 import { safeDisplayText } from '@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display';
-import { taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults, taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
 import { validateTaskRuntimeObservation } from '../../task-center/TaskUsageObservation';
 import { TaskModelSummary } from '../ai-operator/TaskModelSummary';
@@ -159,7 +159,11 @@ export function ConversationModelRecord({ identity, conversationId, turn, snapsh
   const models = snapshot.steps.filter(step => step.kind === 'model');
   const failed = models.filter(step => step.status === 'failed' || step.status === 'unknown');
   const saved = new Map<string, SavedResult>();
-  for (const step of models) if (step.resultId) {
+  // The result port takes Task + result, without a run. A second registration
+  // anywhere in the Task makes even a run-specific selection ambiguous.
+  const registered = taskCenterModelResults(snapshot);
+  const withheld = registered.length < models.filter(step => step.resultId).length;
+  for (const step of registered) {
     const record = { runId: step.runId, resultId: step.resultId };
     const key = resultKey(record);
     if (key !== currentResultKey) saved.set(key, record);
@@ -182,13 +186,14 @@ export function ConversationModelRecord({ identity, conversationId, turn, snapsh
     const latest = validateTaskCenterSnapshot(await aiTaskCenterApi.snapshot(taskId, signal), taskId); check();
     if (taskCenterSnapshotKey(latest) !== basis) throw Error('AI_REVISION_CONFLICT');
   };
-  const recoveryStep = (reference: RecoveryModelResult) => models.filter(step => step.kind === 'model' && step.runId === reference.runId
-    && step.stepId === reference.stepId && step.revision === reference.stepRevision && step.status === 'unknown' && step.resultId === undefined);
+  const recoveryStep = (reference: RecoveryModelResult) => snapshot.steps.some(step => step.resultId === reference.resultId) ? []
+    : models.filter(step => step.runId === reference.runId && step.stepId === reference.stepId
+      && step.revision === reference.stepRevision && step.status === 'unknown' && step.resultId === undefined);
   const loadResult = async (reference: SavedResult, signal: AbortSignal, recovery?: RecoveryModelResult): Promise<Result> => {
     const key = resultKey(reference);
     if (!taskId || !active() || (recovery ? recoveryStep(recovery).length !== 1 : !saved.has(key))) throw Error('AI_SCOPE_CHANGED');
-    const steps = recovery ? recoveryStep(recovery) : models.filter(step => step.kind === 'model'
-      && step.runId === reference.runId && step.resultId === reference.resultId);
+    const steps = recovery ? recoveryStep(recovery) : registered.filter(step =>
+      step.runId === reference.runId && step.resultId === reference.resultId);
     if (steps.length !== 1) throw Error('AI_RESOURCE_UNAVAILABLE');
     const value = await aiTaskCenterApi.result(taskId, reference.resultId, signal);
     if (!value || value.contractVersion !== AI_TASK_DRAFT_VERSION || value.taskId !== taskId || value.sceneCode !== turn.capabilityCode
@@ -272,11 +277,13 @@ export function ConversationModelRecord({ identity, conversationId, turn, snapsh
     return () => cancelAnimationFrame(frame);
   }, [resultFocus, material, presentationVisible]);
 
-  if (!visible || !presentationVisible || !matchesTurn || (!saved.size && !failed.length)) return null;
+  if (!visible || !presentationVisible || !matchesTurn || (!saved.size && !failed.length && !withheld)) return null;
   const resultLabel = label('已登记的模型结果', 'Registered model results');
   const preserveInteraction = () => { navigationIntent.current++; setFaultDestination(null); };
   return <section aria-label={label('原模型记录', 'Original model records')}
     onPointerDownCapture={preserveInteraction} onKeyDownCapture={preserveInteraction} onFocusCapture={preserveInteraction}>
+    {withheld && <p className="operator-caption" role="status">{label('部分结果无法对应到唯一的已结束步骤，请核对原任务。',
+      'Some results could not be matched to a single finished step. Check the original task.')}</p>}
     {saved.size > 0 && <div className="panel-toolbar" aria-busy={results.busy}>
       <Select aria-label={resultLabel} placeholder={resultLabel} value={selected ? selectionKey : undefined} disabled={results.busy}
         options={[...saved].map(([value, record]) => ({ value, label: safeDisplayText(record.resultId, 191) }))}

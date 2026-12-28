@@ -4,6 +4,7 @@
  * non-mixed calls/tokens/money quotas before dispatch. Preserves read-only original
  * receipt reconciliation for in-flight/unknown operations even after pause/revoke. */
 import { z } from 'zod';
+import { isValidCrossCoreObjectRefDraft } from '@rental-os/platform-contracts/ai-candidate-link';
 import {
   AI_DELEGATION_MANDATE_LIMITS,
   AI_DELEGATION_MANDATE_VERSION,
@@ -53,6 +54,7 @@ export interface DelegationMandateStore<Tx> {
     scope: AiDelegationMandateDraft['scope']; coreId: string; after?: string; limit: number;
     preset?: AiDelegationMandateDraft['presetRef'];
     statuses: readonly AiDelegationMandateDraft['status'][];
+    effectiveAt?: string;
   }): Promise<readonly string[]>;
   findOperationIn(tx: Tx, tenantId: string, operationId: string): Promise<DelegationOperationRecord | null>;
   saveOperationIn(tx: Tx, record: DelegationOperationRecord): Promise<void>;
@@ -62,8 +64,14 @@ export interface DelegationMandateStore<Tx> {
 }
 
 export interface DelegationBudgetUsageSnapshot {
+  /** Only the trusted ledger for a read with no model path can attest to zero-token work. */
+  readWithoutModel?: true;
   /** Missing fields or `available: false` MUST fail closed, never coerce to zero. */
   available: boolean;
+  /** A host may narrow the original period limit in this transaction. Used calls stay on the original ledger. */
+  effectivePeriodCalls?: number;
+  /** The owning ledger defines calendar boundaries. Never carry a balance past its exclusive end. */
+  period?: Readonly<{ start: string; end: string }>;
   periodCallsUsed?: number;
   periodInputTokensUsed?: number;
   periodOutputTokensUsed?: number;
@@ -124,7 +132,9 @@ export type DelegationMutationResult =
     };
 
 export type DelegationDispatchAuthorizationResult =
-  | { allowed: true; mandate: AiDelegationMandateDraft; remainingPeriodCalls: number }
+  | { allowed: true; mandate: AiDelegationMandateDraft; remainingPeriodCalls: number;
+      budgetPeriod?: Readonly<{ start: string; end: string }>;
+      wakeupLimit: Readonly<AiDelegationQuotaSliceDraft> }
   | {
       allowed: false;
       reason:
@@ -155,6 +165,7 @@ const createCommandSchema = z.object({
   operationId: idSchema,
   mandateId: idSchema,
   scope: z.custom<CreateAiDelegationMandateCommandDraft['scope']>(value => isValidDelegationScopeDraft(value)),
+  target: z.custom<NonNullable<CreateAiDelegationMandateCommandDraft['target']>>(value => isValidCrossCoreObjectRefDraft(value)).optional(),
   title: z.string().trim().min(1).max(AI_DELEGATION_MANDATE_LIMITS.maxTitleLength),
   purpose: z.string().trim().min(1).max(AI_DELEGATION_MANDATE_LIMITS.maxPurposeLength),
   principal: z.object({
@@ -198,6 +209,8 @@ const transitionCommandSchema = z.object({
   reason: z.string().trim().min(1).max(AI_DELEGATION_MANDATE_LIMITS.maxReasonLength)
 }).strict();
 
+const observedPeriod = z.object({ start: isoTimeSchema, end: isoTimeSchema }).strict();
+
 function observedUsage(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -239,7 +252,8 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     const parsed = createCommandSchema.safeParse(rawCommand);
     if (!parsed.success) return { status: 'rejected', reason: 'invalid_command' };
     const cmd = parsed.data;
-    if (cmd.scope.tenantId !== actor.tenantId || Date.parse(cmd.validFrom) >= Date.parse(cmd.expiresAt)
+    if (cmd.scope.tenantId !== actor.tenantId || cmd.target && cmd.target.tenantId !== actor.tenantId
+      || Date.parse(cmd.validFrom) >= Date.parse(cmd.expiresAt)
       || !quotaWithinPeriodBounds(cmd.budget.perWakeup, cmd.budget.period)) {
       return { status: 'rejected', reason: 'invalid_command' };
     }
@@ -264,11 +278,13 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       if (existingMandate) return { status: 'rejected', reason: 'already_exists' };
 
       const now = ports.clock();
+      if (!(Date.parse(now) < Date.parse(cmd.expiresAt))) return { status: 'rejected', reason: 'invalid_command' };
       const mandate: AiDelegationMandateDraft = {
         contractVersion: AI_DELEGATION_MANDATE_VERSION,
         mandateId: cmd.mandateId,
         tenantId: actor.tenantId,
         scope: structuredClone(cmd.scope),
+        ...(cmd.target ? { target: structuredClone(cmd.target) } : {}),
         revision: 1,
         title: cmd.title,
         purpose: cmd.purpose,
@@ -281,7 +297,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
         concurrency: structuredClone(cmd.concurrency),
         validFrom: cmd.validFrom,
         expiresAt: cmd.expiresAt,
-        status: Date.parse(now) >= Date.parse(cmd.expiresAt) ? 'expired' : 'active',
+        status: 'active',
         pauseReason: null,
         revokedAt: null,
         createdAt: now,
@@ -291,6 +307,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       if (!validateAiDelegationMandateDraft(mandate)) return { status: 'rejected', reason: 'invalid_command' };
       const live = await ports.authority.verifyLivePrincipalIn(tx, { mandate, requiredCapabilities: mandate.allowedCapabilities, now });
       if (!live.allowed || !live.tenantActive) return { status: 'rejected', reason: 'unauthorized' };
+      if (!(Date.parse(ports.clock()) < Date.parse(mandate.expiresAt))) return { status: 'rejected', reason: 'invalid_command' };
       await ports.store.insertMandateIn(tx, mandate);
       await ports.store.saveOperationIn(tx, { tenantId: actor.tenantId, subjectId: actor.subjectId, audience: actor.audience,
         action: 'create', operationId: cmd.operationId, requestHash, mandate });
@@ -330,11 +347,14 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       };
       if (current.revision !== cmd.expectedRevision) return refuse('revision_conflict');
 
-      const now = ports.clock();
-      const isExpiredNow = Date.parse(now) >= Date.parse(current.expiresAt);
-      if (current.status === 'revoked' || current.status === 'expired' || (isExpiredNow && cmd.action === 'resume')) {
+      let now = ports.clock();
+      // 自然到期只投影终态，原头可能仍为 active 或 paused。旧页迟到的停止命令
+      // 也不能改写到期结论。此前已办操作仍在上方按原键返回当时的结果。
+      if (current.status === 'revoked' || current.status === 'expired'
+        || Date.parse(now) >= Date.parse(current.expiresAt)) {
         return refuse('terminal_mandate_immutable');
       }
+      if (!(Date.parse(now) >= Date.parse(current.updatedAt))) throw Error('AI_RESOURCE_UNAVAILABLE');
 
       let nextStatus: AiDelegationMandateDraft['status'] = current.status;
       let nextPauseReason = current.pauseReason;
@@ -349,6 +369,11 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
         const live = await ports.authority.verifyLivePrincipalIn(tx, { mandate: current,
           requiredCapabilities: current.allowedCapabilities, now });
         if (!live.allowed || !live.tenantActive) return { status: 'rejected', reason: 'unauthorized' };
+        // 等待复权期间发生的事件仍属于暂停区间。恢复从核准时刻起生效。
+        const verifiedAt = ports.clock();
+        if (!(Date.parse(verifiedAt) >= Date.parse(now))) throw Error('AI_RESOURCE_UNAVAILABLE');
+        if (Date.parse(verifiedAt) >= Date.parse(current.expiresAt)) return refuse('terminal_mandate_immutable');
+        now = verifiedAt;
         nextStatus = 'active';
         nextPauseReason = null;
       } else {
@@ -384,7 +409,8 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
   }): Promise<DelegationDispatchAuthorizationResult> {
     const mandate = await ports.store.lockMandateIn(tx, input.tenantId, input.mandateId);
     if (!mandate) return { allowed: false, reason: 'mandate_not_found' };
-    if (!matchesMandate(mandate, input.tenantId, input.mandateId)) {
+    if (!matchesMandate(mandate, input.tenantId, input.mandateId)
+      || !quotaWithinPeriodBounds(mandate.budget.perWakeup, mandate.budget.period)) {
       return { allowed: false, reason: 'mandate_invalid' };
     }
     if (mandate.status === 'paused') return { allowed: false, reason: 'mandate_paused' };
@@ -393,7 +419,8 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
 
     const now = ports.clock();
     const nowMs = Date.parse(now);
-    if (Number.isNaN(nowMs) || nowMs < Date.parse(mandate.validFrom)) return { allowed: false, reason: 'mandate_not_yet_valid' };
+    if (!(nowMs >= Math.max(Date.parse(mandate.validFrom), Date.parse(mandate.updatedAt))))
+      return { allowed: false, reason: 'mandate_not_yet_valid' };
     if (nowMs >= Date.parse(mandate.expiresAt)) return { allowed: false, reason: 'mandate_expired' };
 
     const allowedKeys = new Set(mandate.allowedCapabilities.map(c => `${c.id}@${c.version}`));
@@ -406,6 +433,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
 
     const live = await ports.authority.verifyLivePrincipalIn(tx, { mandate, requiredCapabilities: requested, now });
     if (!live.allowed) return { allowed: false, reason: live.reason };
+    if (!live.tenantActive) return { allowed: false, reason: 'tenant_inactive' };
 
     const usage = await ports.budgetUsage.readPeriodUsageIn(tx, { mandate, now });
     if (usage.available !== true || !observedUsage(usage.periodCallsUsed)
@@ -413,24 +441,47 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       || !observedUsage(usage.periodOutputTokensUsed)) {
       return { allowed: false, reason: 'budget_unavailable' };
     }
-    const period = mandate.budget.period;
-    if (usage.periodCallsUsed >= period.maxCalls) return { allowed: false, reason: 'budget_calls_exhausted' };
-    if (usage.periodInputTokensUsed >= period.maxInputTokens || usage.periodOutputTokensUsed >= period.maxOutputTokens) {
+    // 授权和用量核对可能等待锁。核算时刻与返回时刻必须同属当前委托和原账周期。
+    const checkedAt = Date.parse(ports.clock());
+    if (!(checkedAt >= nowMs)) return { allowed: false, reason: 'authority_unavailable' };
+    if (checkedAt >= Date.parse(mandate.expiresAt)) return { allowed: false, reason: 'mandate_expired' };
+    const budgetPeriod = usage.period === undefined ? undefined : observedPeriod.safeParse(usage.period);
+    if (budgetPeriod && (!budgetPeriod.success || !(Date.parse(budgetPeriod.data.start) <= nowMs
+      && checkedAt < Date.parse(budgetPeriod.data.end)))) return { allowed: false, reason: 'budget_unavailable' };
+    const { period, perWakeup } = mandate.budget;
+    const ceiling = usage.effectivePeriodCalls === undefined ? period.maxCalls : usage.effectivePeriodCalls;
+    if (!observedUsage(ceiling)) return { allowed: false, reason: 'budget_unavailable' };
+    const remainingPeriodCalls = Math.min(period.maxCalls, ceiling) - usage.periodCallsUsed;
+    if (remainingPeriodCalls <= 0) return { allowed: false, reason: 'budget_calls_exhausted' };
+    // The last round of a period may have only a fraction of the normal allowance.
+    // Preserve the original mandate for audit and pass the narrower bounds separately.
+    const wakeupLimit: AiDelegationQuotaSliceDraft = {
+      maxCalls: Math.min(perWakeup.maxCalls, remainingPeriodCalls),
+      maxInputTokens: Math.min(perWakeup.maxInputTokens, period.maxInputTokens - usage.periodInputTokensUsed),
+      maxOutputTokens: Math.min(perWakeup.maxOutputTokens, period.maxOutputTokens - usage.periodOutputTokensUsed),
+    };
+    const noModel = usage.readWithoutModel === true && mandate.autonomyBoundary === 'read'
+      && period.maxInputTokens === 0 && period.maxOutputTokens === 0
+      && usage.periodInputTokensUsed === 0 && usage.periodOutputTokensUsed === 0;
+    if (!noModel && (wakeupLimit.maxInputTokens <= 0 || wakeupLimit.maxOutputTokens <= 0)) {
       return { allowed: false, reason: 'budget_tokens_exhausted' };
     }
     if (period.maxMoneyMinorUnits !== undefined) {
       if (!observedUsage(usage.periodMoneyMinorUnitsUsed) || usage.currencyCode !== period.currencyCode) {
         return { allowed: false, reason: 'budget_unavailable' };
       }
-      if (usage.periodMoneyMinorUnitsUsed >= period.maxMoneyMinorUnits) {
-        return { allowed: false, reason: 'budget_money_exhausted' };
-      }
+      wakeupLimit.currencyCode = period.currencyCode;
+      wakeupLimit.maxMoneyMinorUnits = Math.min(perWakeup.maxMoneyMinorUnits ?? period.maxMoneyMinorUnits,
+        period.maxMoneyMinorUnits - usage.periodMoneyMinorUnitsUsed);
+      if (wakeupLimit.maxMoneyMinorUnits <= 0) return { allowed: false, reason: 'budget_money_exhausted' };
     }
 
     return {
       allowed: true,
       mandate: structuredClone(mandate),
-      remainingPeriodCalls: period.maxCalls - usage.periodCallsUsed
+      remainingPeriodCalls,
+      ...(budgetPeriod && { budgetPeriod: Object.freeze(budgetPeriod.data) }),
+      wakeupLimit: Object.freeze(wakeupLimit)
     };
   }
 
@@ -476,12 +527,13 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
    * original may remain readable. Listing cannot make a mandate dispatchable. */
   async function listOwnedMandates(actor: Readonly<DelegationManagementActor>, raw: unknown) {
     const input = z.object({
-      scope: createCommandSchema.shape.scope, coreId: coreIdSchema,
+      scope: createCommandSchema.shape.scope, coreId: coreIdSchema, mandateId: idSchema.optional(),
       statusFilter: z.enum(['all', 'active_waiting', 'paused', 'ended']).default('all'),
       limit: z.number().int().min(1).max(20).default(10), preset: createCommandSchema.shape.presetRef.optional(),
       cursor: z.object({ id: idSchema, revision: z.number().int().positive(), binding: hashSchema }).strict().optional()
     }).strict().parse(raw);
-    const { cursor, ...query } = input;
+    const { cursor, mandateId, ...query } = input;
+    if (mandateId && (cursor || query.statusFilter !== 'all')) throw Error('AI_INVALID_INPUT');
     const identity = z.object({ tenantId: idSchema, subjectId: idSchema, audience: z.enum(['operator','staff']) }).parse(actor);
     if (query.scope.tenantId !== identity.tenantId || query.scope.kind === 'container' && query.scope.coreId !== query.coreId
       || query.preset && query.preset.coreId !== query.coreId) throw Error('AI_ACCESS_DENIED');
@@ -489,11 +541,11 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     if (cursor && cursor.binding !== binding) throw Error('AI_INVALID_INPUT');
     // Apply filters before taking a page. The UI must never deduce an empty
     // bucket from an unfiltered page containing only different statuses.
+    const effectiveAt = new Date(ports.clock()).toISOString();
     const statuses: AiDelegationMandateDraft['status'][] = query.statusFilter === 'active_waiting' ? ['active']
       : query.statusFilter === 'paused' ? ['paused'] : query.statusFilter === 'ended' ? ['revoked', 'expired']
       : ['active', 'paused', 'revoked', 'expired'];
     return ports.store.withTransaction(async tx => {
-      if (!ports.store.findOwnedIn) throw Error('AI_RESOURCE_UNAVAILABLE');
       const read = async (id: string) => {
         const access = await authorizeMandateReceiptReadIn(tx, { actor: identity, mandateId: id });
         if (!access.allowed) throw Error('AI_ACCESS_DENIED');
@@ -501,10 +553,16 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
         if (m.principal.userId !== identity.subjectId || m.principal.audience !== identity.audience
           || requestFingerprint(m.scope) !== requestFingerprint(query.scope) || m.presetRef.coreId !== query.coreId
           || query.preset && requestFingerprint(m.presetRef) !== requestFingerprint(query.preset)) throw Error('AI_ACCESS_DENIED');
-        return m;
+        // Expiry is a time projection, not a synthetic revision of the signed head or its receipts.
+        return m.status !== 'revoked' && Date.parse(m.expiresAt) <= Date.parse(effectiveAt)
+          ? { ...m, status: 'expired' as const } : m;
       };
+      // A receipt identifies one original even after it has left the current page
+      // or changed status. It never replaces the live owner and scope checks above.
+      if (mandateId) return { items: [await read(mandateId)], next: null };
+      if (!ports.store.findOwnedIn) throw Error('AI_RESOURCE_UNAVAILABLE');
       if (cursor && (await read(cursor.id)).revision !== cursor.revision) throw Error('AI_REVISION_CONFLICT');
-      const ids = await ports.store.findOwnedIn(tx, identity, { ...query, statuses, after: cursor?.id, limit: query.limit + 1 });
+      const ids = await ports.store.findOwnedIn(tx, identity, { ...query, statuses, effectiveAt, after: cursor?.id, limit: query.limit + 1 });
       if (ids.length > query.limit + 1 || new Set(ids).size !== ids.length
         || ids.some(id => id === cursor?.id || !idSchema.safeParse(id).success)) throw Error('AI_RESOURCE_UNAVAILABLE');
       const items: AiDelegationMandateDraft[] = [];

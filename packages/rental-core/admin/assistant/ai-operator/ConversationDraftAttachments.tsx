@@ -1,7 +1,7 @@
 /** Original draft upload controls and retained receipt recovery. Local edits
  * stay with their task draft. Downloads recheck the same completed receipt;
  * signed links belong only to the visible instance. */
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { AI_TASK_ATTACHMENT_LIMIT, type AiConversationFileDownloadObservationDraft } from '@rental-os/platform-contracts/ai-original-result';
 import { ActionButton, Alert, Button, FileUpload } from '@rental-os/platform-admin/ui';
 import { useAiManagementLocale } from '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale';
@@ -11,7 +11,7 @@ import { canUploadDraftAttachment, draftAttachmentMaxBytes, draftAttachmentNeeds
 import { useOperator } from './OperatorContext';
 
 const observations: Record<NonNullable<DraftAttachment['observed']>, [string, string]> = {
-  completed: ['原上传已确认，等待绑定和读取', 'Original upload confirmed, awaiting binding and reading'],
+  completed: ['原上传已确认，仅保存在草稿中', 'Upload confirmed, held in the draft only'],
   pending_upload: ['原文件会话等待上传', 'The original file session is awaiting upload'],
   upload_unavailable: ['原上传暂不可继续，已保留上传记录', 'This upload cannot continue right now. Its reference is retained'],
   freeze_pending: ['原文件正在冻结，待确认完成', 'Original file freeze needs confirmation'],
@@ -25,6 +25,8 @@ function attachmentStatus(item: DraftAttachment, action?: DraftAttachmentAction 
   if (action === 'check') return ['正在核对原上传', 'Checking the original upload'];
   if (action === 'recover' || action === 'upload' && item.attempt === 'complete') return ['正在确认原文件', 'Confirming the original file'];
   if (action === 'upload') return item.attempt === 'put' ? ['正在上传文件', 'Uploading the file'] : ['正在准备原上传', 'Preparing the original upload'];
+  if (item.observed === 'pending_upload' && item.attempt !== 'begin')
+    return ['已尝试上传，尚未取得完成回执。请稍后核对原上传。', 'Upload attempted. Check the original receipt again later.'];
   if (item.observed) return observations[item.observed];
   return item.attempt ? ['附件状态待核对', 'File status needs verification'] : ['已选择，待上传', 'Selected, awaiting upload'];
 }
@@ -37,6 +39,7 @@ export function ConversationDraftAttachments() {
   const [download, setDownload] = useState<{ owner: typeof owner; item: DraftAttachment;
     receipt: AiConversationFileDownloadObservationDraft | null; feedback?: 'retry' | 'expired' } | null>(null);
   const mounted = useRef(false), request = useRef<object | null>(null);
+  const liveDownload = useRef<typeof download>(null);
   const scope = useRef({ owner, operator }); scope.current = { owner, operator };
   const canPrepare = operator.canPrepareDraftFiles();
   const currentPicker = canPrepare && picker?.owner === owner ? picker : null;
@@ -48,6 +51,7 @@ export function ConversationDraftAttachments() {
   const shownDownload = download?.owner === owner && operator.current() && operator.canDownloadDraftFile(download.item) ? download : null;
   const currentDownload = shownDownload?.receipt && operator.canOpenDraftFileDownload(shownDownload.item, shownDownload.receipt)
     ? { item: shownDownload.item, receipt: shownDownload.receipt } : null;
+  useLayoutEffect(() => { liveDownload.current = currentDownload ? shownDownload : null; }, [shownDownload, Boolean(currentDownload)]);
   const pickerId = useId();
   const ownsFile = (item: DraftAttachment) => mounted.current && scope.current.owner === owner
     && scope.current.operator.current() && scope.current.operator.canDownloadDraftFile(item);
@@ -60,7 +64,7 @@ export function ConversationDraftAttachments() {
     request.current = null;
     setDownload(null);
     const hide = () => {
-      if (document.hidden) { request.current = null; pickerRef.current = null; setDownload(null); setPicker(null); }
+      if (document.hidden) { request.current = null; pickerRef.current = null; liveDownload.current = null; setDownload(null); setPicker(null); }
     };
     document.addEventListener('visibilitychange', hide);
     return () => { mounted.current = false; request.current = null; document.removeEventListener('visibilitychange', hide); };
@@ -78,6 +82,7 @@ export function ConversationDraftAttachments() {
     if (!ownsFile(item) || request.current || !scope.current.operator.canEditDraftFiles()) throw Error('AI_SCOPE_CHANGED');
     const pending = {};
     request.current = pending;
+    liveDownload.current = null;
     setDownload(null);
     const selected = () => request.current === pending && ownsFile(item);
     try {
@@ -91,13 +96,28 @@ export function ConversationDraftAttachments() {
       throw error;
     } finally { if (request.current === pending) request.current = null; }
   };
+  const followDownload = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!currentDownload || !download || liveDownload.current !== download) { event.preventDefault(); return; }
+    liveDownload.current = null;
+    if (!ownsFile(currentDownload.item) || !scope.current.operator.canOpenDraftFileDownload(currentDownload.item, currentDownload.receipt)) {
+      event.preventDefault();
+      forgetDownload(download, Date.parse(currentDownload.receipt.expiresAt) <= Date.now());
+    } else {
+      // Let the browser follow the authorized link before removing it.
+      setTimeout(() => forgetDownload(download), 0);
+    }
+  };
   if (!operator.draftFilesEnabled || !operator.current()) return null;
   const items = operator.draftFiles?.items ?? [], editable = operator.canEditDraftFiles();
   if (!items.length && !canPrepare) return null;
-  const retained = items.length > 0 && !canPrepare && !operator.draftFileWork && !operator.active.running;
+  const available = operator.draftFilesAvailable;
+  const retained = available && items.length > 0 && !canPrepare && !operator.draftFileWork && !operator.active.running;
   const canReadOriginal = Boolean(operator.active.native || operator.active.hasOriginal || operator.draftFiles?.scope);
   const labelSelect = label('选择草稿附件', 'Choose draft files');
   return <section aria-label={label('草稿附件', 'Draft files')}>
+    {!available && <Alert type="warning" title={label('附件服务暂不可用', 'File service unavailable')}
+      description={label('可移除本地选择和已核实的附件。上传结果未确定时，请等服务恢复后核对原上传。',
+        'You can remove local selections and verified files. Check unresolved uploads when the service is available again.')} />}
     {retained && <Alert type="info" title={label('草稿附件已保留', 'Draft files retained')}
       description={label('先核对原对话和上传状态，再继续处理这些附件。',
         'Check the original conversation and upload status before continuing with these files.')}
@@ -107,14 +127,14 @@ export function ConversationDraftAttachments() {
         label={label('核对附件所属对话', 'Check the files’ original conversation')}
         successLabel={label('已读取原对话', 'Original conversation read')}
         onAction={() => operator.readOriginal()} /> : undefined} />}
-    <Button htmlType="button" size="small" variant="outlined" disabled={!canPrepare || items.length >= AI_TASK_ATTACHMENT_LIMIT}
+    {available && <Button htmlType="button" size="small" variant="outlined" disabled={!canPrepare || items.length >= AI_TASK_ATTACHMENT_LIMIT}
       aria-expanded={Boolean(currentPicker?.open)} aria-controls={currentPicker?.open ? pickerId : undefined}
       onClick={() => {
         pickerRef.current = null;
         setPicker(currentPicker?.open ? null : { owner, open: true });
       }}>
       {labelSelect}
-    </Button>
+    </Button>}
     {currentPicker?.open && <div id={pickerId}><FileUpload value={[]} disabled={!canPrepare} multiple maxSize={draftAttachmentMaxBytes}
       label={labelSelect} description={label(`原草稿最多 ${AI_TASK_ATTACHMENT_LIMIT} 个文件。单个文件上限 20 MiB。`,
         `Up to ${AI_TASK_ATTACHMENT_LIMIT} files per draft. Each file is limited to 20 MiB.`)} onChange={files => {
@@ -132,33 +152,39 @@ export function ConversationDraftAttachments() {
           }
           const message = error instanceof Error && error.message === 'AI_DRAFT_FILE_LIMIT'
             ? label('此次选择超过原草稿文件上限。', 'This selection exceeds the draft file limit.')
+            : error instanceof Error && error.message === 'AI_DRAFT_FILE_TYPE'
+            ? label('文件类型无效或不受支持。请移除 HTML、SVG 或脚本文件后重新选择。',
+              'Invalid or unsupported file type. Remove HTML, SVG or script files and choose again.')
             : label('请选择有明确类型的非空文件，并核对文件名和大小。', 'Choose nonempty files with a known type, and check their names and sizes.');
           setPicker(previous => previous === currentPicker ? { ...currentPicker, error: message } : previous);
         }
       }} /></div>}
     {currentPicker?.error && <p role="alert" className="operator-caption">{currentPicker.error}</p>}
     {items.length > 0 && <>
-      <p className="operator-caption">{label('当前只支持准备草稿附件。发送文字前请从草稿移除文件。',
-        'You can prepare draft files here. Remove the files before sending the text.')}</p>
-      <ul>{items.map(item => {
+      <p className="operator-caption">{label('当前会话仅支持草稿上传和核对，模型无法读取附件。发送文字前请移除附件，原文件仍保留。',
+        'Files stay in the draft and are unavailable to the model. Remove them before sending text. Uploaded originals are retained.')}</p>
+      <ul>{items.map((item, index) => {
         const busy = operator.draftFileWork === item.uploadKey;
-        const uploadAllowed = canUploadDraftAttachment(item);
+        const hidden = item.withheld || !available && item.attempt;
+        const uploadAllowed = available && canUploadDraftAttachment(item);
         const needsReconciliation = draftAttachmentNeedsReconciliation(item);
         const removalHint = `${pickerId}-${item.uploadKey}-removal`;
         const feedback = shownDownload?.item === item ? shownDownload.feedback : undefined;
         const downloadHint = `${pickerId}-${item.uploadKey}-download`;
         return <li key={item.uploadKey} style={{ overflowWrap: 'anywhere' }}>
-          <strong>{safeDisplayText(item.fileName, 180)}</strong>
-          <p className="operator-caption">{new Intl.NumberFormat(locale).format(item.sizeBytes)} B · {safeDisplayText(item.mimeType, 127)}</p>
+          {hidden ? <strong>{label('附件', 'File')} {index + 1}</strong> : <>
+            <strong>{safeDisplayText(item.fileName, 180)}</strong>
+            <p className="operator-caption">{new Intl.NumberFormat(locale).format(item.sizeBytes)} B · {safeDisplayText(item.mimeType, 127)}</p>
+          </>}
           <p className="operator-caption" role="status">{label(...attachmentStatus(item, busy ? operator.draftFileAction : undefined))}</p>
           <div className="panel-toolbar">
             {(uploadAllowed || busy && operator.draftFileAction === 'upload') && <ActionButton type="button" variant="secondary" disabled={!canPrepare}
               label={item.attempt ? label('继续原上传', 'Continue the original upload') : label('上传文件', 'Upload file')}
               successLabel={label('原上传已确认', 'Original upload confirmed')} onAction={() => operator.actOnDraftFile(item.uploadKey, 'upload')} />}
-            {item.attempt && <ActionButton type="button" variant="secondary" disabled={!canPrepare}
+            {available && item.attempt && <ActionButton type="button" variant="secondary" disabled={!operator.canCheckDraftFile(item)}
               label={label('核对原上传', 'Check the original upload')} successLabel={label('已读取原上传状态', 'Original upload status read')}
               onAction={() => operator.actOnDraftFile(item.uploadKey, 'check')} />}
-            {(item.observed === 'freeze_pending' || busy && operator.draftFileAction === 'recover') && <ActionButton type="button" variant="secondary" disabled={!canPrepare}
+            {available && (item.observed === 'freeze_pending' || busy && operator.draftFileAction === 'recover') && <ActionButton type="button" variant="secondary" disabled={!canPrepare}
               label={label('确认原文件冻结', 'Confirm the original file freeze')}
               successLabel={label('原上传已确认', 'Original upload confirmed')} onAction={() => operator.actOnDraftFile(item.uploadKey, 'recover')} />}
             {operator.canDownloadDraftFile(item) && <ActionButton type="button" variant="secondary" disabled={!editable}
@@ -168,16 +194,9 @@ export function ConversationDraftAttachments() {
               successLabel={label('下载链接已就绪', 'Download link ready')}
               onAction={() => readDownload(item)} />}
             {currentDownload?.item === item && <a href={currentDownload.receipt.downloadUrl} download={item.fileName}
-              target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => {
-                if (!download) { event.preventDefault(); return; }
-                if (!ownsFile(item) || !scope.current.operator.canOpenDraftFileDownload(item, currentDownload.receipt)) {
-                  event.preventDefault();
-                  forgetDownload(download, Date.parse(currentDownload.receipt.expiresAt) <= Date.now());
-                } else {
-                  // Let the browser follow the authorized link before removing it.
-                  setTimeout(() => forgetDownload(download), 0);
-                }
-              }}>{label('下载原附件', 'Download original attachment')}</a>}
+              target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={followDownload}
+              onAuxClick={event => { if (event.button === 1) followDownload(event); }}>
+              {label('下载原附件', 'Download original attachment')}</a>}
             <Button htmlType="button" size="small" variant="outlined" disabled={!operator.canRemoveDraftFile(item)}
               aria-describedby={needsReconciliation ? removalHint : undefined}
               onClick={() => operator.removeDraftFile(item)}>{label('从草稿移除', 'Remove from draft')}</Button>

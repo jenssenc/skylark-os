@@ -32,10 +32,10 @@ import { formatTimestamp } from '@rental-os/rental-legacy-ai-admin/source/ai-nat
 import { safeDisplayText } from "@rental-os/rental-legacy-ai-admin/source/ai-native/safe-display";
 import { useAiManagementLocale } from "@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale";
 import type { QuoteAnswerReference } from './conversation-quote-confirmation-session';
-import { conversationReadAccessDenied, conversationReceiptUnavailable, conversationResultRefusalNeedsProof } from './conversation-read-errors';
+import { conversationModelConflict, conversationReadAccessDenied, conversationReceiptUnavailable, conversationResultRefusalNeedsProof } from './conversation-read-errors';
 import { withdrawReviewDrafts } from './review-draft-lifetime';
 import type { QuoteWorkbenchDestination, RememberQuoteGuiDeparture } from './quote-workbench-return';
-import { taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults, taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
 import styles from "@rental-os/rental-legacy-ai-admin/source/ai-native/AiManagement.module.css";
 
@@ -111,6 +111,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
   const liveHost = useRef<ReturnType<typeof createConversationWorkbenchHost> | null>(null);
   const reviewRequested = useRef(onReviewRequested); reviewRequested.current = onReviewRequested;
   const request = useRef<AbortController | null>(null), generation = useRef(0), mounted = useRef(false);
+  const verifiedReads = useRef(0);
   const renderGeneration = generation.current;
   const scope = useRef({ owner, basisKey, current, canRetainDraft, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed });
   scope.current = { owner, basisKey, current, canRetainDraft, onAccessDenied, onResultChange, onAnswerReceipt, onAdmissionChanged, onTaskVerificationUnavailable, newWorkAllowed };
@@ -269,9 +270,13 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     if (control && (value.status !== 'observed' || value.result.runId !== control.runId
       || value.result.resultId !== control.resultId || value.lineage.kind !== 'model_control'
       || value.result.status !== 'available')) throw Error('AI_REVISION_CONFLICT');
-    if (taskSnapshot && !control && turn.task) {
+    // History does not pass a snapshot. Verify recorded calls there too.
+    // A control can create a successor, so only ordinary reads are pinned to the pane's basis.
+    const verifyCall = value.status === 'observed' && (readOnly || value.result.model?.state === 'observed');
+    if (turn.task && (verifyCall || taskSnapshot && !control)) {
       const after = validateTaskCenterSnapshot(await aiTaskCenterApi.snapshot(turn.task.taskId, abort), turn.task.taskId); check();
-      if (taskCenterSnapshotKey(after) !== basisKey) throw Error('AI_REVISION_CONFLICT');
+      if ((!control && taskSnapshot && taskCenterSnapshotKey(after) !== basisKey) || conversationModelConflict(value, after))
+        throw Error('AI_REVISION_CONFLICT');
     }
     return value;
   };
@@ -279,6 +284,7 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     if (!active() || !readVisible.current || request.current || generation.current !== renderGeneration) throw Error('AI_SCOPE_CHANGED');
     if (control && control.taskId !== turn.task?.taskId) throw Error('AI_RESOURCE_UNAVAILABLE');
     const controller = new AbortController(); request.current = controller;
+    const before = verifiedReads.current;
     const recheckedUnavailable = presentation.current.unavailableScope;
     const abort = controlSignal ? AbortSignal.any([controller.signal, controlSignal]) : controller.signal;
     // Keep the display instance and its unsubmitted candidate while the
@@ -287,10 +293,13 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     const ownsRead = () => active() && scope.current.basisKey === basisKey && generation.current === renderGeneration && request.current === controller;
     const reading = () => ownsRead() && readVisible.current && !abort.aborted && presentation.current.unavailableScope === recheckedUnavailable;
     try {
-      const value = await loadOriginalResult(control, abort, () => {
+      const check = () => {
         if (!reading()) throw Error(readVisible.current ? 'AI_SCOPE_CHANGED' : 'AI_OBSERVATION_HIDDEN');
-      });
+      };
+      const value = await loadOriginalResult(control, abort, check);
+      check();
       const result = value.status === 'observed' && value.result.status === 'available' ? value.result : null;
+      verifiedReads.current++;
       publish({ owner, basisKey, result: value, display: result ? { taskId: result.taskId, runId: result.runId, resultId: result.resultId } : null,
         busy: false, error: false, recheckedUnavailable });
       scope.current.onResultChange?.(value, control ? undefined : taskSnapshot);
@@ -298,9 +307,10 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
       if (result && presentation.current.visible) host?.port.activate();
     } catch (failure) {
       const report = reading();
-      // An explicit original result or Task refusal still applies after the
-      // pane suspends its read. A cancelled local read has no such authority.
-      const originalRefusal = !control && originalMember() && conversationReadAccessDenied(failure, false);
+      // Hiding the pane does not void a refusal. A later verified read of this
+      // turn supersedes it. Other turns still retire their own parked drafts.
+      const originalRefusal = !control && originalMember() && conversationReadAccessDenied(failure, false)
+        && (scope.current.owner !== owner || verifiedReads.current === before);
       if (failure instanceof ConversationModelResultRefusal && ownsResultRead(controller, renderGeneration)) {
         withdrawModelPresentation(true);
         scope.current.onResultChange?.(null, taskSnapshot);
@@ -345,11 +355,10 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
   const sources = available?.sources.length ? available : null;
   const withdrawObservedResult = (source: AiTaskModelObservationDraft) => {
     const observed = latest.current.result;
-    // A source refusal can outlast the pane. It still applies to this exact
-    // result and Task basis, without withdrawing a newer result's authority.
+    // A refusal can outlast the pane. A separate reread can return the same
+    // identifiers, so only withdraw the observation that supplied the source.
     if (!active() || liveHost.current !== host || scope.current.basisKey !== basisKey
-      || observed && (observed.status !== 'observed' || observed.result.taskId !== source.taskId
-        || observed.result.runId !== source.runId || observed.result.resultId !== source.resultId)) return false;
+      || observed?.status !== 'observed' || observed.result !== source) return false;
     request.current?.abort(); request.current = null;
     withdrawModelPresentation(true);
     scope.current.onResultChange?.(null, taskSnapshot);
@@ -457,8 +466,8 @@ export const ConversationResult = forwardRef(function ConversationResult({ ident
     {result && showResult && <>
       {!embedded && <p className={styles.help}>{t('模型文本不证明业务已完成；本次只读，不启动模型或业务。')}</p>}
       {result.status === 'observed' && <TaskModelSummary result={result.result} details={readOnly} />}
-      {onOpenPlan && result.status === 'observed' && (!taskSnapshot || taskSnapshot.steps.some(step => step.kind === 'model'
-        && step.runId === result.result.runId && step.resultId === result.result.resultId)) && <Button size="small" variant="outlined" onClick={event => {
+      {onOpenPlan && result.status === 'observed' && (!taskSnapshot || taskCenterModelResults(taskSnapshot).some(step =>
+        step.runId === result.result.runId && step.resultId === result.result.resultId)) && <Button size="small" variant="outlined" onClick={event => {
         if (displaying() && resultReadCurrent(latest.current) && !latest.current.busy && latest.current.result === result)
           onOpenPlan(result.result, event.currentTarget);
       }}>{locale === 'en-US' ? 'View original plan step' : '查看原计划步骤'}</Button>}

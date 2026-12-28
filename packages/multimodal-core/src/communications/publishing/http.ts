@@ -1,8 +1,9 @@
 /** 原Guard注册的固定普通业务路由；无C05批准入口、任意URL或作业执行入口。 */
 import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
+import { ReportCalendarQuery, ReportScheduleCheck, ReportScheduleQuery, ReportVersionPage, ReportVersionQuery } from "./contracts";
 import { ChangeReportSubscription, NotificationDraft, NotificationControl, NotificationControlPage, NotificationControlQuery, NotificationPage, NotificationQuery, NotificationVersionPage, NotificationVersionQuery, NoticeCategoryCatalog, NoticeCategoryQuery, NoticeRecipientPage, NoticeRecipientQuery, PreviewView, PublishingCatalog, PublishingReceipt,
-  PublishingReceiptLookup, ReportDeliveryQuery, ReportDeliveryPage, ReportSubscriptionPage, ReportSubscriptionControl, ReportSubscriptionControlPage, ReportSubscriptionPreview, ReportSubscriptionCatalog, NewsSubscriptionControl, NewsSubscriptionView, SaveNewsSubscription,
+  PublishingReceiptLookup, ReportCalendar, ReportDeliveryQuery, ReportDeliveryPage, ReportSubscriptionPage, ReportSubscriptionControl, ReportSubscriptionControlPage, ReportSubscriptionPreview, ReportSubscriptionCatalog, NewsSubscriptionControl, NewsSubscriptionView, SaveNewsSubscription,
   ReviewNotification, SaveNotificationDraft, SaveReportSubscription, SendNotification, WithdrawNotification } from "./contracts";
 import type { MultimodalPublishingService } from "./service";
 const business = { purpose: "business", startsNewBusiness: false } as const;
@@ -22,6 +23,9 @@ export const MULTIMODAL_PUBLISHING_HTTP = {
   notificationSend: { ...business, method: "POST", path: "notifications/send", permission: "notifications:publish", startsNewBusiness: true, summary: "人工确认投递已审核通知到原站内收件箱", body: SendNotification, response: PublishingReceipt as typeof PublishingReceipt },
   notificationWithdraw: { ...business, method: "POST", path: "notifications/:recordId/withdraw", permission: "notifications:publish", summary: "撤回有效内容或删除未投递草稿，保留原证据", params: record, body: WithdrawNotification, response: PublishingReceipt as typeof PublishingReceipt },
   reportSubscriptions: { ...business, method: "GET", path: "report-subscriptions", permission: "messages:read", summary: "读取本人获权周期报告订阅", response: ReportSubscriptionPage as typeof ReportSubscriptionPage },
+  reportCalendar: { ...business, method: "GET", path: "report-subscription-calendar", permission: "messages:read", summary: "核对本人报告计划、按期投递和最近生成时间", query: ReportCalendarQuery, response: ReportCalendar as typeof ReportCalendar },
+  reportScheduleCheck: { ...business, method: "GET", path: "report-subscription-controls/:recordId/schedule", permission: "messages:read", summary: "核对本人当前报告计划与未生效原因", params: record, query: ReportScheduleQuery, response: ReportScheduleCheck as typeof ReportScheduleCheck },
+  reportVersions: { ...business, method: "GET", path: "report-subscriptions/:recordId/versions", permission: "messages:read", summary: "按已读版本回查本人订阅历次设置和原确认", params: record, query: ReportVersionQuery, response: ReportVersionPage as typeof ReportVersionPage },
   reportSubscriptionControls: { ...business, method: "GET", path: "report-subscription-controls", permission: "messages:read", summary: "读取本人已存订阅设置，不读取报告正文或原筛选", response: ReportSubscriptionControlPage as typeof ReportSubscriptionControlPage },
   reportSubscriptionControl: { ...business, method: "GET", path: "report-subscription-controls/:recordId", permission: "messages:read", summary: "读取本人订阅状态及原暂停摘要，不授予报告权", params: record, response: ReportSubscriptionControl as typeof ReportSubscriptionControl },
   reportSubscriptionCatalog: { ...business, method: "GET", path: "report-subscription-catalog", permission: "messages:read", summary: "读取本人获权报告企业与类型", response: ReportSubscriptionCatalog as typeof ReportSubscriptionCatalog },
@@ -57,6 +61,9 @@ export function createPublishingHttpHandlers(service: MultimodalPublishingServic
     notificationSend: (principal: CorePrincipal, input: unknown) => service.sendNotificationManually(principal, input),
     notificationWithdraw: (principal: CorePrincipal, params: unknown, input: unknown) => service.withdrawNotification(principal, id(params), input),
     reportSubscriptions: (principal: CorePrincipal) => service.reportSubscriptions(principal),
+    reportCalendar: (principal: CorePrincipal, query?: unknown) => service.reportCalendar(principal, query),
+    reportScheduleCheck: (principal: CorePrincipal, params: unknown, query: unknown) => service.reportScheduleCheck(principal, id(params), paging(query)),
+    reportVersions: (principal: CorePrincipal, params: unknown, query: unknown) => service.reportVersions(principal, id(params), paging(query)),
     reportSubscriptionControls: (principal: CorePrincipal) => service.reportSubscriptionControls(principal),
     reportSubscriptionControl: (principal: CorePrincipal, params: unknown) => service.reportSubscriptionControl(principal, id(params)),
     reportSubscriptionCatalog: (principal: CorePrincipal) => service.reportSubscriptionCatalog(principal),

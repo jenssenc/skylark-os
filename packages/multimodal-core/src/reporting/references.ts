@@ -1,7 +1,8 @@
 /** 报告、普通监管和确认参加者共用精确版本下钻；期间资料读本域，其他业务仍由原来源逐次复权。 */
 import { MultimodalError } from "../contracts";
-import { PeriodDataSchema, ReportingReferenceDetail, type ReportReference } from "./contracts";
+import { PeriodDataSchema, ReportingReferenceDetail, sameReportReference, type ReportReference } from "./contracts";
 import type { ReportingContext, ReportingSources } from "./ports";
+import { requireInternalPerformance } from "./trip-performance";
 
 export function canReadPeriod({ access }: ReportingContext) {
   return access.settlementPermissions?.includes("settlements:read") || (!access.supervisionRead && !access.operationsRead
@@ -12,9 +13,15 @@ export function requirePeriodAccess(context: ReportingContext) {
   if (!canReadPeriod(context)) throw new MultimodalError("denied", "当前岗位未获准查阅期间财务资料");
 }
 
+export type ReferencePurpose = "detail" | "supervision_case" | "supervision_reply";
+
 export async function readReportingReferenceIn(context: ReportingContext, sources: Partial<ReportingSources>, reference: ReportReference,
-  purpose: "detail" | "supervision_case" = "detail") {
+  purpose: ReferencePurpose = "detail") {
   if (reference.enterpriseId !== context.enterprise.id) throw new MultimodalError("state_conflict", "下钻须沿目标企业当前授权范围");
+  // 企业可查本方考核，但监管方无法接收个人绩效，引用后会导致整轮答复无法复核。
+  if (purpose === "supervision_reply" && reference.kind === "performance")
+    throw new MultimodalError("denied", "企业内部绩效不能作为对外答复的更正依据");
+  if (reference.kind === "performance") requireInternalPerformance(context.access);
   // 已确认期间不可覆盖，更正另建ID；历史报告和监管事项都必须保留原确认金额。
   if (reference.kind === "period") {
     const { access } = context;
@@ -28,8 +35,9 @@ export async function readReportingReferenceIn(context: ReportingContext, source
     if (value.tenantId !== context.access.tenantId || value.enterpriseId !== context.enterprise.id || value.id !== reference.id)
       throw new MultimodalError("state_conflict", "原期间资料越出当前企业范围");
     if (String(value.revision) !== reference.version) throw new MultimodalError("not_found", "原期间资料版本不可见，不能以当前版本替代");
+    if ((identityOnly || purpose === "supervision_reply") && (value.state !== "confirmed" || !value.confirmedAt))
+      throw new MultimodalError("denied", "监管说明须引用已确认的期间");
     if (identityOnly) {
-      if (value.state !== "confirmed" || !value.confirmedAt) throw new MultimodalError("denied", "监管说明须引用已确认的期间");
       return ReportingReferenceDetail.parse({ tenantId: value.tenantId, enterpriseId: value.enterpriseId, reference,
         sourceVersion: reference.version, fields: [], attachments: [], notes: [] });
     }
@@ -46,9 +54,7 @@ export async function readReportingReferenceIn(context: ReportingContext, source
   if (!sources.reference) throw new MultimodalError("state_conflict", "原业务明细与附件范围尚未接入");
   const fact = await sources.reference(context.store, context.access, reference);
   if (!fact) throw new MultimodalError("not_found", "原业务明细或版本不存在或不可见");
-  if (fact.tenantId !== context.access.tenantId || fact.enterpriseId !== reference.enterpriseId
-    || fact.reference.enterpriseId !== reference.enterpriseId || fact.reference.kind !== reference.kind
-    || fact.reference.id !== reference.id || fact.reference.version !== reference.version)
+  if (fact.tenantId !== context.access.tenantId || fact.enterpriseId !== reference.enterpriseId || !sameReportReference(fact.reference, reference))
     throw new MultimodalError("state_conflict", "原业务来源返回了其他企业、对象或版本");
   return ReportingReferenceDetail.parse({ ...fact, notes: await context.store.reporting.notes(context.enterprise.id, reference) });
 }

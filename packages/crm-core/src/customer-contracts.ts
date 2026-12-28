@@ -23,8 +23,12 @@ export type CrmCustomer = z.infer<typeof CrmCustomerSchema>;
 // 续租准备只接受原版本和用户明确勾选的来源。日期字段由用户指定，不推定续租资格或应还日。
 const renewalHash = z.string().regex(/^[a-f0-9]{64}$(?![\s\S])/);
 const renewalTime = z.string().datetime({ precision: 3 });
+export const CrmRenewalOrderLookupSchema = z.object({
+  workspaceId: z.string().min(1).max(191), orderId: z.string().min(1).max(191),
+}).strict();
 export const CrmRenewalSelectionSchema = z.object({
   observationHash: renewalHash,
+  locatedOrder: CrmRenewalOrderLookupSchema.optional(),
   orders: z.array(renewalHash).min(1).max(10),
   timeField: z.enum(["endAt", "effectiveEndAt", "carrierRentalDueAt"]),
   from: renewalTime, until: renewalTime,
@@ -32,10 +36,11 @@ export const CrmRenewalSelectionSchema = z.object({
 export type CrmRenewalSelection = z.infer<typeof CrmRenewalSelectionSchema>;
 export const CrmRenewalQuerySchema = z.object({
   expectedRevision: CrmRevisionSchema, selection: CrmRenewalSelectionSchema.optional(),
+  locatedOrder: CrmRenewalOrderLookupSchema.optional(),
   // 仅用作销售助手当前授权的版本前提，不接收会话身份、角色或工具。
   configuration: CoreAiConversationBindingSchema.pick({ templateVersion: true, templateDigest: true, configurationRevision: true }).optional(),
 }).strict();
-export const CrmRenewalCheckSchema = CrmRenewalQuerySchema.required({ selection: true });
+export const CrmRenewalCheckSchema = CrmRenewalQuerySchema.omit({ locatedOrder: true }).required({ selection: true });
 export type CrmRenewalCheck = z.infer<typeof CrmRenewalCheckSchema>;
 export const CrmRenewalReferenceSchema = CrmRenewalCheckSchema.omit({ configuration: true }).extend({
   customerId: CrmIdSchema, operationId: CrmIdSchema.optional(),

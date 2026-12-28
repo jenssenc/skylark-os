@@ -20,6 +20,14 @@ export class PublishingReadController {
   notificationControls(@Query() query: unknown) { return invokeMultimodalHttp(this.principal, who => createPublishingReadHttpHandlers(this.service.publishing).notificationControls(who, query)); }
   @Get(HTTP.notificationControl.path) @Header("Cache-Control", "no-store")
   notificationControl(@Param() params: unknown) { return invokeMultimodalHttp(this.principal, who => createPublishingReadHttpHandlers(this.service.publishing).notificationControl(who, params)); }
+  @Get(HTTP.reportCalendar.path) @Header("Cache-Control", "no-store")
+  reportCalendar(@Query() query: unknown) { return invokeMultimodalHttp(this.principal, who => createPublishingReadHttpHandlers(this.service.publishing).reportCalendar(who, query)); }
+  @Get(HTTP.reportScheduleCheck.path) @Header("Cache-Control", "no-store")
+  reportScheduleCheck(@Param() params: unknown, @Query() query: unknown) {
+    return invokeMultimodalHttp(this.principal, who => createPublishingReadHttpHandlers(this.service.publishing).reportScheduleCheck(who, params, query));
+  }
+  @Get(HTTP.reportVersions.path) @Header("Cache-Control", "no-store")
+  reportVersions(@Param() params: unknown, @Query() query: unknown) { return invokeMultimodalHttp(this.principal, who => createPublishingReadHttpHandlers(this.service.publishing).reportVersions(who, params, query)); }
   @Get(HTTP.reportSubscriptionControls.path) @Header("Cache-Control", "no-store")
   reportSubscriptionControls() { return invokeMultimodalHttp(this.principal, who => createPublishingReadHttpHandlers(this.service.publishing).reportSubscriptionControls(who)); }
   @Get(HTTP.reportSubscriptionControl.path) @Header("Cache-Control", "no-store")

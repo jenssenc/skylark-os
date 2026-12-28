@@ -16,10 +16,12 @@ import { assertContractAdjustmentResultIn, assertReturnedDeliveryTerminationRece
 import { assertChangeCommissionCancellationIn } from "./change-commission-results";
 import { assertReverseReturnReceiptIn } from "./reverse-return-receipts";
 import { assertOriginReturnReceiptIn } from "./origin-return-receipts";
+import { assertPickupShortageReceiptIn } from "./pickup-shortage";
 import { assertDispositionDecisionReceiptIn } from "./disposition-supersession";
 
 import { assertReverseCustodyReceiptIn } from "./reverse-custody-facts";
 import { assertNonCollectionSupervisionReceiptIn } from "./non-collection-supervision";
+import { assertInsuranceCaseReceiptIn } from "./insurance-cases";
 import { uncollectedCustodian, uncollectedReportIn } from "./uncollected-reverse-source";
 
 export function exceptionDenied(message: string): never { throw new MultimodalError("denied", message); }
@@ -260,6 +262,7 @@ export class ExceptionsWorkflow {
     await assertReverseReturnReceiptIn(context, receipt);
     await assertReverseCustodyReceiptIn(context, receipt);
     await assertNonCollectionSupervisionReceiptIn(context, receipt);
+    await assertInsuranceCaseReceiptIn(context, order, receipt);
     if (receipt.action === "report_incident" && receipt.records.length > 1) {
       const [report, close] = receipt.records, repo = context.store.exceptions;
       if (receipt.records.length !== 2 || report.kind !== "incident" || report.revision !== 1 || close.kind !== "delivery")
@@ -310,6 +313,8 @@ export class ExceptionsWorkflow {
       if (!saved || saved.state !== reference.state || saved.orderId !== order.id || saved.enterpriseId !== order.enterpriseId || saved.tenantId !== order.tenantId
         || saved.projectId !== order.projectScope?.projectId)
         exceptionDenied("原操作缺少相符的历史业务版本");
+      if (receipt.action === "report_incident" && "pickupShortage" in saved && saved.pickupShortage)
+        await assertPickupShortageReceiptIn(context, saved, receipt);
       if (["claim", "emergency"].includes(reference.kind) && (!receipt.incidentId || !("incidentId" in saved) || saved.incidentId !== receipt.incidentId)) exceptionDenied("原办理收据与异常来源不符");
       if ("resultWaybillRevision" in saved && saved.resultWaybillRevision !== undefined) {
         if (reference.kind !== "delivery" || !["confirm_delivery", "verify_delivery_proxy"].includes(receipt.action)
@@ -393,7 +398,19 @@ export class ExceptionsWorkflow {
     if (prior.status === "recorded") return prior.receipt;
     const receipt = await work(context);
     await context.store.exceptions.saveReceipt({ ...receipt, actorId: context.access.userId,
-      fingerprint: this.fingerprint(context.principal, actorEnterpriseId, permission, action, target, input) }); return receipt;
+      fingerprint: this.fingerprint(context.principal, actorEnterpriseId, permission, action, target, input) });
+    // 实退只终止交付义务。普通减量须在本次收据可回查后核原成交优惠，原号重放已在上方返回。
+    if (receipt.action === "apply_change_contract" && !receipt.contractAdjustment?.returnedDelivery) {
+      const result = receipt.contractAdjustment;
+      if (!result) return planConflict("原合同调整收据缺少实施结果");
+      const order = await context.store.orders.version("order", result.orderId, result.orderRevision);
+      if (!order) return planConflict("无法核对减量后的原合同权益");
+      if (order.benefitReservation) {
+        if (!this.dependencies.reductionBenefits) return planConflict("原成交优惠返还尚未接通，无法实施合同减量");
+        await this.dependencies.reductionBenefits.afterReceiptIn(context, receipt);
+      }
+    }
+    return receipt;
   }
   private fingerprint(principal: CorePrincipal, actorEnterpriseId: string | null, permission: ExceptionPermission | "orders:self",
     action: ExceptionsReceipt["action"], target: string | null, input: { operationId: string }) {

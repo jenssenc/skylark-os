@@ -2,6 +2,7 @@
 import { ClientError, type ClientAction, type ClientActionField, type ClientContribution, type ClientOperationReference, type ClientRoute, type ClientText } from "@rental-os/platform-client-contracts";
 import { DEMAND_DRAFT_LINES, DEMAND_SHARE_SPLIT, ORDER_RECURRING, ORDER_REPEAT_ACTIONS, ORDER_REPEAT_ROUTE } from "@rental-os/multimodal-core/client-orders";
 import { orderWithDeliveryEntry } from "./delivery-progress";
+import { aftercareAction } from "./aftercare-result";
 export const TRANSPORT_CLIENT_ROUTES = { demands: "transport-demands", demand: "transport-demand", transportDraft: "transport-draft", serviceDraft: "service-draft",
   demandLines: DEMAND_DRAFT_LINES.route, demandShare: DEMAND_SHARE_SPLIT.route,
   quotes: "transport-quotes", quote: "transport-quote", orders: "transport-orders", order: "transport-order", repeatOrder: ORDER_REPEAT_ROUTE, delivery: "service-delivery", recurring: ORDER_RECURRING.route,
@@ -33,7 +34,12 @@ const draftLineField = field(DEMAND_DRAFT_LINES.field, "本需求的明细", "Re
 const same = (left: ClientOperationReference, right: ClientOperationReference) => left.coreId === right.coreId && left.routeId === right.routeId && left.actionId === right.actionId
   && left.operationKey === right.operationKey && left.targetId === right.targetId;
 export function action(routeId: string, id: string, label: ClientText, fields: readonly ClientActionField[], prepare: ClientAction["prepare"], port: Pick<MultimodalTransportClientPort, "readReceipt">): ClientAction {
-  return { id, label, fields, ...(routeId === TRANSPORT_CLIENT_ROUTES.projectConfirm ? { pendingScope: "route-target" as const } : {}), prepare: async (request, values, scope, lifetime) => {
+  // 同一对象有方向相反的决定。提交结果未知时，不允许从另一动作发起撤回或争议。
+  // 项目协调入口的 id 是份额，原动作目标是项目，不能标为 route-target。待核保护按原项目处理。
+  const exclusive = aftercareAction(id) || routeId === TRANSPORT_CLIENT_ROUTES.projectConfirm || routeId === TRANSPORT_CLIENT_ROUTES.demand
+    || routeId === TRANSPORT_CLIENT_ROUTES.delivery || routeId === "transport-delivery-confirm"
+    || routeId === "transport-delivery-proxy-verify" || routeId === "transport-receipt-authority" || routeId === "transport-receipt-revoke";
+  return { id, label, fields, ...(exclusive ? { pendingScope: "route-target" as const } : {}), prepare: async (request, values, scope, lifetime) => {
     lifetime.assertCurrent();
     if (scope.principal.audience !== "client") throw new ClientError("denied");
     const prepared = await prepare(request, values, scope, lifetime); lifetime.assertCurrent();

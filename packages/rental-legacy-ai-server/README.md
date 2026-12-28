@@ -76,6 +76,8 @@
 
 `file-read` 可在会话修订推进、被占用、归档或 Core 已确认停新时按原上传键或上传会话查询。读取同时核原会话修订、受理键及当前本人、空间和 Core 权限。未过期但当前不能续传时，回执为 `upload_unavailable`，保留原定位并省略上传地址。只有仍空闲的准确原草稿且 Core 接收新工作时，原上传流程才可续签地址。`file-history` 在已确认停新时也可读取原受理中的附件资料。
 
+在原对话的[草稿附件](../rental-core/admin/assistant/ai-operator/ConversationDraftAttachments.tsx)中选择「核对原上传」可直接查询原修订的回执。新上传在浏览器保留所选字节的 SHA-256，完成和恢复时交给原文件服务核对。回执摘要不一致时保留原定位，停止交付下载链接。
+
 标准会话宿主只有在发布配置的 `conversations.draftFiles` 明确为 `true` 时才装配原租户文件集成和原操作日志。Rental 单 Core 和组合后台从[实际 API 的原会话能力读取](../../apps/rental-api/src/ai-assistant-host.ts)发现这些文件入口。读取核当前企业成员、经营空间和 Core 状态。上传与下载仍需原组织配置和当前资源权限；下载审计成功后才可交付链接。带附件的模型发送另需原场景材料读取与目的地授权。
 
 Rental 营运工作空间的[原步骤开始](src/runtime/task-step-transition.repository.ts)、[原工具调用开始](src/runtime/runner/task-run-evidence.repository.ts)、[模型预算派发](src/runtime/budget/prisma-budget-ledger.repository.ts)与[明确接管操作](src/runtime/task-center-control-fence.ts)共用原 Task 事务锁。[审批建单](src/runtime/prisma-approval-consumption.repository.ts)、[通知设置](src/runtime/approval-execution/prisma-approved-settings.participant.ts)和[普通会员姓名修改](src/runtime/approval-execution/prisma-approved-profile.participant.ts)在各自的原业务事务中检查同一围栏，再写入业务对象及收据。已暂停、已接管或已取消的 Task 不派发这些新动作；原有收据与已在途结果仍沿原权限、原操作键查询和结清。浏览器接管命令仍需其余宿主接点和真实并发核验后开放。
@@ -105,6 +107,8 @@ Rental 营运工作空间的[原步骤开始](src/runtime/task-step-transition.r
 [标准会话的目标与版本图](src/runtime/core-conversation-goal-plan.ts)由原计划输入权威在同一所选数据库和 Task 事务中产生，存入原 Run 的计划 JSON。根 Task 的目标绑定只指向准确原输入；目标正文、金额或模型答案不会复制成新的计划事实。冻结范围、资源来源、能力／工具版本、Core 检查点和强制审批与原计划逐项核同，新 Run 不取得新的累计额度。既有未扩展计划不回填，已有计划不改写。
 
 当前生产者仅支持原成功父 Run 的人工补充、模型修订及业务阶段继续。保留节点须关联准确原 Step 和完整结果 Artifact，核原 actionId、输入指纹、内容摘要及计量；只有 resultRef 或成功状态不足以通过。已完成／unknown 节点的结构冻结由公共合同校验，失败或未知父运行不能通过本入口重派。任意局部重规划及整目标人工接管尚不由此生产者提供；完成条件由下述原证据读口核验，图和模板声明不代表已批准或已交付。
+
+在[原对话计划](src/runtime/core-conversation-goal-plan.ts)发布新的只读分析轮次时，人工补充和模型修订会按当前 Core 能力清单、历次已核实成果和首轮资源账复核新计划。已有报价和建单步骤沿原业务检查点办理。已保存计划按原版读取。
 
 报价原输入可明确选择 `saved_quote`（保存报价）或 `approved_order`（经审批建单），选择与原请求摘要一同冻结，修订不能省略或扩大已有选择。前者声明原报价保存条件，后者另外声明原审批建单条件；缺少选择的历史请求继续原业务流程，目标条件保持待澄清，不从模型文字推断。计划观察保留根 Run 的 `goalSpec`，未发布后继运行计划时仍可展示原目标与交付条件，不把当前 Run 的空计划解释为目标丢失。
 

@@ -4,7 +4,18 @@ import type { AiTaskExecutionLease, AiTaskExecutionPolicy, AiTaskExecutionPolicy
 import { AiTaskExecutionBudgetError } from '../task-execution-budget.ports';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { consumeOriginalTaskRunPlanObservation, consumeOriginalTaskRunAccountingObservation, type TaskRunPlanRepository } from './task-run-plan.repository';
-import type { AiTaskRunnerTaskMetadata } from '@rental-os/platform-server/ai-runtime';
+import type { AiTaskRunnerPlan, AiTaskRunnerTaskMetadata } from '@rental-os/platform-server/ai-runtime';
+
+/** Preparation, execution and historical reads use the same immutable resource origin.
+ * Lease changes and ordinary task revisions never renew the limits. */
+export function savedPlanResourcePolicy(taskId: string, plan: Pick<AiTaskRunnerPlan, 'runId' | 'steps' | 'limits'>): AiTaskExecutionPolicy {
+  const { maxSteps, maxCalls, maxTotalMs, maxOutputBytes } = plan.limits;
+  if ([maxSteps, maxCalls, maxTotalMs, maxOutputBytes].some(value => !Number.isSafeInteger(value) || value <= 0))
+    throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
+  const stable = { version: 'saved-plan-resource-1', taskId, runId: plan.runId, steps: plan.steps, limits: plan.limits };
+  return { version: stable.version, fingerprint: requestFingerprint(stable), limits: {
+    steps: BigInt(maxSteps), calls: BigInt(maxCalls), active_ms: BigInt(maxTotalMs), output_bytes: BigInt(maxOutputBytes) } };
+}
 
 /** New reservations require today's execution policy. Original accounting
  * reads the immutable saved bounds under current task/lease authorization.
@@ -76,14 +87,7 @@ export class PersistedPlanResourcePolicySource implements AiTaskExecutionPolicyS
         observedLease, reconciliation, reconciliation, native));
       if (current.taskId !== taskId || current.runId !== lease.runId) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const plan = grouped?.origin ?? (this.plans.resourceOrigin ? await this.plans.resourceOrigin(current, observedLease, reconciliation, native) : current);
-      const bounds = [plan.limits.maxSteps, plan.limits.maxCalls, plan.limits.maxTotalMs, plan.limits.maxOutputBytes];
-      if (bounds.some(value => !Number.isSafeInteger(value) || value <= 0)) throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
-      const limits = { steps: BigInt(bounds[0]), calls: BigInt(bounds[1]), active_ms: BigInt(bounds[2]), output_bytes: BigInt(bounds[3]) };
-      const stable = { version: 'saved-plan-resource-1', taskId, runId: plan.runId,
-        steps: plan.steps, limits: plan.limits };
-      // Task revision and holder change during normal progress/recovery; they are
-      // separately fenced, not reasons to reset durable resource counters.
-      return { version: stable.version, fingerprint: requestFingerprint(stable), limits };
+      return savedPlanResourcePolicy(taskId, plan);
     };
     // Preparation -> metadata -> plan/origin retain their original order.
     // The selected work group owns its entry/exit authority; all other checks

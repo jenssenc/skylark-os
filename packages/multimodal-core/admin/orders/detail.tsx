@@ -7,7 +7,7 @@ import { modeLabels, useMultimodalListState } from "../transport-resources/share
 import { transportUnit, waybillStates } from "../waybills/shared";
 import { ListFilterItem, SearchField, Segmented } from "@rental-os/platform-admin/ui";
 import { useQuery } from "@tanstack/react-query";
-import { DataTableText, Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+import { DataTableText, Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard, useAgentPreparationReturn, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { RecordDetailLayout, type DataTableStatusTone } from "@rental-os/platform-admin/ui";
 import { OrderDocumentSchema, OrderRecordKind, OrdersPage, ReceiveInquiry, RegisterSignature, ReviewQuote, SubmitQuote, SubmitServiceDelivery } from "../../src/orders/contracts";
 import { ConfirmTrunkFormation, TrunkFormationPreview } from "../../src/orders/trunk-formation-contracts";
@@ -103,6 +103,7 @@ function ContractWaybills({ enterpriseId, orderId, projectId, locked }: { enterp
 }
 
 function OrderDetail() {
+  const preparation = useAgentPreparationReturn();
   const { params, can, navigate } = useOrdersNavigation(), { enterpriseId, sourceQuoteId, recordId } = params, kind = sourceQuoteId ? "inquiry" : params.kind, { request, queryKey } = useCoreRequest();
   const [form] = Form.useForm<Values>(), [action, setAction] = useState<string>(), operation = useOrderOperation(recordId, enterpriseId);
   const query = useQuery({ queryKey: [...queryKey, "orders-detail", enterpriseId, kind, recordId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
@@ -202,6 +203,14 @@ function OrderDetail() {
     id: "source", kind: "navigate", label: "查看原询价", permissions: permit("orders:read"), disabled: editor.dirty || editor.busy || operation.unknown,
     to: destination("orders-quote-inquiry", { enterpriseId, sourceQuoteId: recordId, recordId: document.value.inquiryId })
   });
+  // 整券返还后，当前券可能已用于另一份报价。只从本单保留的原占用进入。
+  const reservation = document?.kind === "order" || document?.kind === "quote" ? document.value.benefitReservation : null;
+  if (reservation && reservation.enterpriseId === enterpriseId && query.fetchStatus === "idle" && can("benefits:read")
+    && (kind === "order" ? reservation.orderId === recordId : reservation.quoteId === recordId)) {
+    actions.push({ id: "benefit-history", kind: "navigate", label: "优惠分摊与返还", permissions: permit("benefits:read"),
+      disabled: editor.busy || editor.dirty || operation.unknown || operation.busy,
+      to: destination("benefits-reservation", { enterpriseId, recordId: reservation.id }) });
+  }
   if (document?.kind === "order" && document.value.kind === "transport" && !query.error) {
     const disabled = query.isFetching || editor.busy || editor.dirty || operation.unknown || operation.busy;
     if (can("settlements:read")) actions.push({ id: "contract-closeout", kind: "navigate", label: "结单核对", permissions: permit("settlements:read"), disabled,
@@ -236,6 +245,8 @@ function OrderDetail() {
     <RecordDetailLayout title={title} status={value && <StatusPill tone={orderTone(value.state)}>{document && orderStatus(document)}</StatusPill>} onBack={() => navigate(back.pageId, back.params)}
       header={<CorePage<Values> title={title} actions={actions}>{null}</CorePage>}>
       <OrderOperationFeedback operation={operation} error={editor.error} />
+      {preparation?.presetId === "freight-plan" && kind === "order" &&
+        <Button disabled={editor.busy || operation.busy || operation.unknown} onClick={() => preparation.back()}>返回运输助手核对合同</Button>}
       {document?.kind === "order" && document.value.kind === "transport" && can("waybills:read") &&
         <ContractWaybills key={document.value.id} enterpriseId={enterpriseId} orderId={document.value.id} projectId={document.value.projectScope?.projectId} locked={editor.dirty || editor.busy || operation.unknown} />}
       <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>

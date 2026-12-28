@@ -1,6 +1,29 @@
 /** Read failures never grant authority. Withdraw the whole current surface for
  * original access/scope refusals, including adapters without an HTTP status. */
+import type { AiConversationTaskResultDraft, AiTaskSnapshotDraft } from '@rental-os/shared';
+import { taskCenterModelResults } from '@rental-os/rental-core/ai-task-results';
+
 const interruptedReads = new WeakSet<object>();
+
+/** A run may contain multiple model calls. The conversation contract checks
+ * the run, while only the Task snapshot can corroborate its step and result. */
+export function conversationModelConflict(value: AiConversationTaskResultDraft, snapshot: AiTaskSnapshotDraft) {
+  if (value.status !== 'observed') return false;
+  const { taskId, runId, resultId, model, status } = value.result;
+  if (taskId !== snapshot.taskId || value.turn.capabilityCode !== snapshot.sceneCode
+    || value.turn.capabilityVersion !== snapshot.sceneVersion) return true;
+  const registered = snapshot.steps.some(step => step.resultId === resultId);
+  // Older replies can lack both model metadata and a persisted step link.
+  // An explicit conflicting link still invalidates a legacy reply.
+  if (model?.state !== 'observed') return registered && !taskCenterModelResults(snapshot).some(step =>
+    step.resultId === resultId && step.runId === runId);
+  // An unresolved step can be queried by its original recovery reference
+  // before the Task publishes a terminal result id.
+  if (status === 'unknown' && !registered)
+    return !snapshot.steps.some(step => step.kind === 'model' && step.status === 'unknown' && !step.resultId
+      && step.stepId === model.stepId && step.runId === runId);
+  return !taskCenterModelResults(snapshot).some(step => step.resultId === resultId && step.runId === runId && step.stepId === model.stepId);
+}
 
 /** Keep the original error code, but distinguish a local presentation lifetime
  * ending from an authority refusal when the pane has already reopened. */

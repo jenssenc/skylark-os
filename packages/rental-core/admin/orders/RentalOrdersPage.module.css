@@ -1,4 +1,18 @@
 .page { min-width: 0; }
+.shipmentFilters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--rental-list-control-width-date);
+  gap: var(--space-2);
+  align-items: center;
+  width: 100cqi;
+}
+.shipmentFilters:not([data-expanded]) {
+  --rental-control-width-date-range: var(--rental-list-control-width-date);
+}
+.shipmentFilters[data-expanded] {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.shipmentFilters[data-expanded] > :nth-child(2) { grid-area: 2 / 1 / 3 / -1; }
 .page [data-column-layout="content"] .orderLink { white-space: nowrap; overflow-wrap: normal; }
 .page [data-column-layout="content"] .statusStack { min-width: max-content; }
 .page:has([data-list-selection-bar]) { padding-block-end: calc(var(--rental-list-bulk-bar-height, var(--rental-control-height-large)) + var(--space-8)); }

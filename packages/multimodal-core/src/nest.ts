@@ -6,6 +6,9 @@ import { Req, HttpException, type ExecutionContext, Body, Controller, Get, Heade
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { RAW_HTTP_RESPONSE } from "@rental-os/platform-server/request-id";
 import { MULTIMODAL_HTTP as HTTP } from "./http";
+import type { FreightAction } from "./ai/transport/workbench-contracts";
+import { freightWatchHttp, type FreightWatchAction } from "./ai/transport/watch-contracts";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { MultimodalService } from "./service";
 import { createCarrierHttpHandlers } from "./integrations/carriers/http";
 import { createCarrierSourceHttpHandlers } from "./integrations/carrier-sources/http";
@@ -59,6 +62,102 @@ class WebsiteChannelController {
 export function isWebsiteChannelRead(context: ExecutionContext) {
   return context.getClass() === WebsiteChannelController && context.getHandler() === WebsiteChannelController.prototype.read
     && context.switchToHttp().getRequest<{ method: string }>().method === "GET";
+}
+
+type FreightRequest = IncomingMessage & { res?: ServerResponse };
+const isWatch = (action: FreightAction | FreightWatchAction): action is FreightWatchAction => Object.hasOwn(freightWatchHttp, action);
+
+/** 普通宿主缺少原任务来源时关闭入口。中断只撤销本次等待，已登记的动作沿原键核对。 */
+@Controller("cores/multimodal")
+class FreightController {
+  constructor(@Inject(applicationToken) private readonly application: MultimodalHttpApplication) {}
+
+  private async consume(action: FreightAction | FreightWatchAction, request: FreightRequest, raw: unknown) {
+    const { freight, httpPrincipals } = this.application;
+    if (!freight) throw new HttpException("当前宿主未启用运输助手", 503);
+    const cancellation = new AbortController(), abort = () => cancellation.abort();
+    if (request.aborted) abort();
+    request.once("aborted", abort);
+    request.res?.once("close", abort);
+    try {
+      return await invokeMultimodalHttp(httpPrincipals, async principal => {
+        if (principal.audience !== "operator") throw new HttpException("当前身份不可用", 403);
+        const route = HTTP[action], command = route.body.parse(raw);
+        const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(60000)]);
+        if (isWatch(action)) {
+          if (!freight.watch) throw new HttpException("当前宿主未装配运输巡检", 503);
+          const result = await freight.watch.consume(action, command, signal);
+          signal.throwIfAborted();
+          return route.response.parse(result);
+        }
+        const response = await freight.consume(action, request, command, signal)
+          .catch(error => {
+            if ((action === "freightPrepare" || action === "freightPolicyChange") && error instanceof Error
+              && "code" in error && error.code !== "AI_RESULT_UNKNOWN" && typeof error.code === "string"
+              && ["AI_ACCESS_DENIED", "AI_REVISION_CONFLICT", "AI_INVALID_INPUT", "denied", "revision_conflict", "state_conflict"].includes(error.code))
+              throw new HttpException({ code: "freight_rejected", message: "登记被拒绝，请核对合同、技能配置和当前权限" }, 409);
+            throw error;
+          });
+        return route.response.parse(response);
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      if (code === "AI_ACCESS_DENIED") throw new HttpException({ code, message: "当前成员或运输资料权限已变化" }, 403);
+      if (code === "AI_INVALID_INPUT") throw new HttpException({ code, message: "请核对合同和运输条件" }, 400);
+      if (code === "AI_REVISION_CONFLICT" || code === "AI_RESULT_UNKNOWN")
+        throw new HttpException({ code, message: "请按原操作号或任务核对结果", retryable: false }, 409);
+      throw new HttpException({ code: "AI_RESOURCE_UNAVAILABLE", message: "运输任务暂不可用" }, 503);
+    } finally {
+      request.removeListener("aborted", abort);
+      request.res?.removeListener("close", abort);
+    }
+  }
+
+  @Post(HTTP.watchTargets.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchTargets(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchTargets", request, body); }
+  @Post(HTTP.watchQuery.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchQuery(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchQuery", request, body); }
+  @Post(HTTP.watchCreate.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchCreate(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchCreate", request, body); }
+  @Post(HTTP.watchCreation.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchCreation(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchCreation", request, body); }
+  @Post(HTTP.watchTransition.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchTransition(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchTransition", request, body); }
+  @Post(HTTP.watchOperation.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchOperation(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchOperation", request, body); }
+  @Post(HTTP.watchHistory.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchHistory(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchHistory", request, body); }
+  @Post(HTTP.watchReceipt.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchReceipt(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchReceipt", request, body); }
+  @Post(HTTP.freightQuery.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightQuery(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightQuery", request, body); }
+  @Post(HTTP.freightPrepare.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightPrepare(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightPrepare", request, body); }
+  @Post(HTTP.freightReceipt.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightReceipt(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightReceipt", request, body); }
+  @Post(HTTP.freightCreate.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightCreate(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightCreate", request, body); }
+  @Post(HTTP.freightClose.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightClose(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightClose", request, body); }
+  @Post(HTTP.freightCancel.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightCancel(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightCancel", request, body); }
+  @Post(HTTP.freightExecute.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightExecute(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightExecute", request, body); }
+  @Post(HTTP.freightRecover.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightRecover(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightRecover", request, body); }
+  @Post(HTTP.freightResult.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightResult(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightResult", request, body); }
+  @Post(HTTP.freightObservation.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightObservation(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightObservation", request, body); }
+  @Post(HTTP.freightPolicy.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightPolicy(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightPolicy", request, body); }
+  @Post(HTTP.freightPolicyChange.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightPolicyChange(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightPolicyChange", request, body); }
+  @Post(HTTP.freightPolicyReceipt.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightPolicyReceipt(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightPolicyReceipt", request, body); }
+  @Post(HTTP.freightPolicyClose.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  freightPolicyClose(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightPolicyClose", request, body); }
 }
 
 @Controller("cores/multimodal")
@@ -145,6 +244,13 @@ export class MultimodalController {
   operationsCaseDraft(@Param() params: unknown) { return this.invoke(who => {
     const p = HTTP.operationsCaseDraft.params.parse(params); return this.service.operationsCases.detail(who, p.enterpriseId, p.id);
   }); }
+  operationsCaseAssignees(params: unknown, query: Record<string, unknown>): ReturnType<MultimodalService["operationsCases"]["assignees"]>;
+  @Get(HTTP.operationsCaseAssignees.path) @Header("Cache-Control", "no-store")
+  operationsCaseAssignees(@Param() params: unknown, @Query() query: Record<string, unknown>) {
+    const number = (value: unknown) => typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+    return this.invoke(who => this.service.operationsCases.assignees(who, HTTP.operationsCaseAssignees.params.parse(params).enterpriseId, { ...query,
+      ...(query.offset !== undefined ? { offset: number(query.offset) } : {}), ...(query.limit !== undefined ? { limit: number(query.limit) } : {}) }));
+  }
   saveOperationsCaseDraft(body: unknown): ReturnType<MultimodalService["operationsCases"]["save"]>;
   @Post(HTTP.saveOperationsCaseDraft.path) @HttpCode(200)
   saveOperationsCaseDraft(@Body() body: unknown) { return this.invoke(who => this.service.operationsCases.save(who, body)); }
@@ -398,6 +504,15 @@ export class MultimodalController {
   messageChange(body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["messageChange"]>;
   @Post(HTTP.messageChange.path) @HttpCode(200)
   messageChange(@Body() body: unknown) { return this.invoke(who => this.communications.messageChange(who, body)); }
+  reportInbox(params: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["reportInbox"]>;
+  @Get(HTTP.reportInbox.path) @Header("Cache-Control", "no-store")
+  reportInbox(@Param() params: unknown) { return this.invoke(who => this.communications.reportInbox(who, params)); }
+  reportRedeliveries(params: unknown, query: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["reportRedeliveries"]>;
+  @Get(HTTP.reportRedeliveries.path) @Header("Cache-Control", "no-store")
+  reportRedeliveries(@Param() params: unknown, @Query() query: unknown) { return this.invoke(who => this.communications.reportRedeliveries(who, params, query)); }
+  reportRedeliver(params: unknown, body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["reportRedeliver"]>;
+  @Post(HTTP.reportRedeliver.path) @HttpCode(200)
+  reportRedeliver(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.communications.reportRedeliver(who, params, body)); }
   messageSubscribe(body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["messageSubscribe"]>;
   @Post(HTTP.messageSubscribe.path) @HttpCode(200)
   messageSubscribe(@Body() body: unknown) { return this.invoke(who => this.communications.messageSubscribe(who, body)); }
@@ -407,6 +522,11 @@ export class MultimodalController {
   supportDetail(params: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["supportDetail"]>;
   @Get(HTTP.supportDetail.path) @Header("Cache-Control", "no-store")
   supportDetail(@Param() params: unknown) { return this.invoke(who => this.communications.supportDetail(who, params)); }
+  supportGovernanceReports(params: unknown, query: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["supportGovernanceReports"]>;
+  @Get(HTTP.supportGovernanceReports.path) @Header("Cache-Control", "no-store")
+  supportGovernanceReports(@Param() params: unknown, @Query() query: unknown) {
+    return this.invoke(who => this.communications.supportGovernanceReports(who, params, query));
+  }
   supportCreate(body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["supportCreate"]>;
   @Post(HTTP.supportCreate.path) @HttpCode(200)
   supportCreate(@Body() body: unknown) { return this.invoke(who => this.communications.supportCreate(who, body)); }
@@ -416,6 +536,11 @@ export class MultimodalController {
   supportAction(params: unknown, body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["supportAction"]>;
   @Post(HTTP.supportAction.path) @HttpCode(200)
   supportAction(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.communications.supportAction(who, params, body)); }
+  supportGovernanceReview(params: unknown, body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["supportGovernanceReview"]>;
+  @Post(HTTP.supportGovernanceReview.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  supportGovernanceReview(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => this.communications.supportGovernanceReview(who, params, body));
+  }
   supportAssign(params: unknown, body: unknown): ReturnType<ReturnType<typeof createCommunicationHttpHandlers>["supportAssign"]>;
   @Post(HTTP.supportAssign.path) @HttpCode(200)
   supportAssign(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.communications.supportAssign(who, params, body)); }
@@ -499,6 +624,11 @@ export class MultimodalController {
   benefitRewards(params: unknown, query: Record<string, unknown>): ReturnType<MultimodalService["benefits"]["rewards"]>;
   @Get(HTTP.benefitRewards.path) @Header("Cache-Control", "no-store")
   benefitRewards(@Param() params: unknown, @Query() query: Record<string, unknown>) { return this.invoke(who => this.service.benefits.rewards(who, HTTP.benefitRewards.params.parse(params).enterpriseId, this.paging(query))); }
+  benefitRewardCandidates(params: unknown, query: Record<string, unknown>): ReturnType<MultimodalService["benefits"]["rewardCandidates"]>;
+  @Get(HTTP.benefitRewardCandidates.path) @Header("Cache-Control", "no-store")
+  benefitRewardCandidates(@Param() params: unknown, @Query() query: Record<string, unknown>) {
+    return this.invoke(who => this.service.benefits.rewardCandidates(who, HTTP.benefitRewardCandidates.params.parse(params).enterpriseId, this.paging(query)));
+  }
   awardBenefitSuggestion(params: unknown, body: unknown): ReturnType<MultimodalService["benefits"]["awardSuggestion"]>;
   @Post(HTTP.awardBenefitSuggestion.path) @HttpCode(200)
   awardBenefitSuggestion(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.service.benefits.awardSuggestion(who, HTTP.awardBenefitSuggestion.params.parse(params).enterpriseId, body)); }
@@ -1069,9 +1199,15 @@ export class MultimodalController {
   supervisionCases(params: unknown, query: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Get(HTTP.supervisionCases.path) @Header("Cache-Control", "no-store")
   supervisionCases(@Param() params: unknown, @Query() query: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "supervisionCases", who, params, undefined, query)); }
-  supervisionCase(params: unknown): ReturnType<typeof invokeFinanceHttp>;
+  supervisionCase(params: unknown, query?: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Get(HTTP.supervisionCase.path) @Header("Cache-Control", "no-store")
-  supervisionCase(@Param() params: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "supervisionCase", who, params, undefined, undefined)); }
+  supervisionCase(@Param() params: unknown, @Query() query: unknown = {}) { return this.invoke(who => invokeFinanceHttp(this.service, "supervisionCase", who, params, undefined, query)); }
+  @Post(HTTP.remindSupervisionCase.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  remindSupervisionCase(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "remindSupervisionCase", who, params, body, undefined)); }
+  @Get(HTTP.supervisionReplyDesk.path) @Header("Cache-Control", "no-store")
+  supervisionReplyDesk(@Param() params: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "supervisionReplyDesk", who, params, undefined, undefined)); }
+  @Post(HTTP.changeSupervisionReply.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  changeSupervisionReply(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "changeSupervisionReply", who, params, body, undefined)); }
   openSupervisionCase(params: unknown, body: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Post(HTTP.openSupervisionCase.path) @HttpCode(200)
   openSupervisionCase(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "openSupervisionCase", who, params, body, undefined)); }
@@ -1114,6 +1250,12 @@ export class MultimodalController {
   savePeriodData(params: unknown, body: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Post(HTTP.savePeriodData.path) @HttpCode(200)
   savePeriodData(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "savePeriodData", who, params, body, undefined)); }
+  returnPeriodData(params: unknown, body: unknown): ReturnType<typeof invokeFinanceHttp>;
+  @Post(HTTP.returnPeriodData.path) @HttpCode(200)
+  returnPeriodData(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "returnPeriodData", who, params, body, undefined)); }
+  reviewPeriodData(params: unknown): ReturnType<typeof invokeFinanceHttp>;
+  @Get(HTTP.reviewPeriodData.path) @Header("Cache-Control", "no-store")
+  reviewPeriodData(@Param() params: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "reviewPeriodData", who, params, undefined, undefined)); }
   confirmPeriodData(params: unknown, body: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Post(HTTP.confirmPeriodData.path) @HttpCode(200)
   confirmPeriodData(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "confirmPeriodData", who, params, body, undefined)); }
@@ -1229,6 +1371,11 @@ export class MultimodalController {
   confirmInvoiceBasis(params: unknown, body: unknown): ReturnType<typeof invokeFinanceHttp>;
   @Post(HTTP.confirmInvoiceBasis.path) @HttpCode(200)
   confirmInvoiceBasis(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => invokeFinanceHttp(this.service, "confirmInvoiceBasis", who, params, body, undefined)); }
+  selfQuoteBenefits(params: unknown, body: unknown): ReturnType<MultimodalService["benefits"]["selfQuoteBenefits"]>;
+  @Post(HTTP.selfQuoteBenefits.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  selfQuoteBenefits(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => this.service.benefits.selfQuoteBenefits(who, params, body));
+  }
   selfBenefitOffers(params: unknown, query: Record<string, unknown>): ReturnType<MultimodalService["benefits"]["selfOffers"]>;
   @Get(HTTP.selfBenefitOffers.path) @Header("Cache-Control", "no-store")
   selfBenefitOffers(@Param() params: unknown, @Query() query: Record<string, unknown>) { return this.invoke(who => { const p = HTTP.selfBenefitOffers.params.parse(params); return this.service.benefits.selfOffers(who, p.enterpriseId, p.customerId, this.paging(query)); }); }
@@ -1653,7 +1800,7 @@ export class MultimodalController {
 @Module({})
 export class MultimodalHttpModule {
   static registerFactory(options: { imports?: ModuleMetadata["imports"] } & Pick<FactoryProvider<MultimodalHttpApplication>, "inject" | "useFactory">): DynamicModule {
-    return { module: MultimodalHttpModule, imports: options.imports ?? [], controllers: [MultimodalController, WebsiteChannelController, ...MULTIMODAL_SUBDOMAIN_CONTROLLERS], providers: [
+    return { module: MultimodalHttpModule, imports: options.imports ?? [], controllers: [MultimodalController, WebsiteChannelController, FreightController, ...MULTIMODAL_SUBDOMAIN_CONTROLLERS], providers: [
       { provide: applicationToken, inject: options.inject ?? [], useFactory: options.useFactory },
       { provide: MultimodalService, inject: [applicationToken], useFactory: (application: MultimodalHttpApplication) => application.service },
       { provide: MULTIMODAL_HTTP_SERVICE, useExisting: MultimodalService },

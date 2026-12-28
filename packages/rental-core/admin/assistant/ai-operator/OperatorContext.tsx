@@ -17,6 +17,7 @@ import { useLocation } from "../host";
 import { OPERATOR_CAPABILITIES, type OperatorArtifact, type OperatorCapability } from './capabilities';
 import type { CoreAiConversationPreset } from '@rental-os/core-contracts/ai';
 import { NativeOperatorSession, canShowNativeLiveText, nativeResultText as renderNativeResult, nativeResultModel as renderNativeModel, nativeAgentRun,
+  ConversationAdmissionModelRejectedError, NativeModelPreflightError,
   OriginalConversationLocationMismatch, type NativeAdmissionReference, type NativeFrame, type NativeLiveText, type NativeScene, type NativeSend } from './native-session';
 import { useAiManagementLocale } from "@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale";
 import type { LiveVisibleObservationSession, VisibleSourceReference } from "@rental-os/rental-legacy-ai-admin/source/ai-native/visible-observation-session";
@@ -28,7 +29,7 @@ import { isTransientRefreshError } from '@rental-os/platform-admin/runtime';
 import { useConversationModels } from './conversation-models';
 import { RENTAL_STANDARD_AI_SCENES, type RentalStandardAiPresetId } from '@rental-os/rental-core/ai';
 import { useNativeTaskObservation } from './task-observation';
-import { conversationReadAccessDenied } from '../ai-native/conversation-read-errors';
+import { conversationReadAccessDenied, conversationReceiptUnavailable } from '../ai-native/conversation-read-errors';
 import { addDraftAttachments, canUploadDraftAttachment, draftAttachmentNeedsReconciliation, operateDraftAttachment, readDraftAttachments, writeDraftAttachments,
   type DraftAttachment, type DraftAttachmentAction, type DraftAttachments } from '../ai-native/conversation-draft-attachments';
 import { emptyTaskGuiControlView, TaskGuiControlSession } from '../ai-native/task-gui-control-session';
@@ -68,6 +69,13 @@ function originalReplyKey(chatId: string, frame: NativeFrame | null | undefined)
 
 function workbenchLocation(binding: OperatorWorkbenchBinding | undefined) {
   return binding ? JSON.stringify([binding.conversationId, binding.admissionKey, binding.taskId]) : null;
+}
+
+// 随页对话绑定外壳核实过的这次访问。其余入口仍按原路由判断。
+function matchesOperatorEntry(binding: OperatorWorkbenchBinding | undefined, route: { pathname: string; routeKey: string }, operatorPath: string) {
+  if (!binding) return route.pathname === operatorPath;
+  return binding.businessPageKey === undefined ? route.pathname === '/agent'
+    : !!route.routeKey && route.routeKey === binding.businessPageKey;
 }
 
 function frameMatchesWorkbench(frame: NativeFrame, binding: OperatorWorkbenchBinding | undefined) {
@@ -118,6 +126,7 @@ function rentalGoalFields(value: ReturnType<ContextDraft['read']>, scene: Native
 export interface OperatorWorkbenchBinding {
   capability: OperatorCapability;
   preset: CoreAiConversationPreset;
+  businessPageKey?: string;
   conversationId?: string;
   admissionKey?: string; taskId?: string;
   current(): boolean;
@@ -202,6 +211,7 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
   const localGoalFields = { orderId: localOrderId, orderQuestion: localQuestion, openingSections: localOpeningSections, quoteDeliverable: active.quoteDeliverable };
   const goalFields = sharedDraft ? rentalGoalFields(sharedDraft.read(), scene) : localGoalFields;
   const { orderId, orderQuestion, openingSections, quoteDeliverable } = goalFields;
+  const visible = matchesOperatorEntry(workbench, refs.current, APP_ROUTES.aiOperator.path) && (view === 'chat' || view === 'home');
   const entryAllowed = workbench ? workbench.current() : canAccessRoute(APP_ROUTES.aiOperator);
   const capabilityAllowed = permitted.some(item => item.id === capability.id);
   const current = () => {
@@ -210,8 +220,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     const selectedPath = OPERATOR_CAPABILITIES.find(item => item.id === selected?.capabilityId)?.route;
     const selectedRoute = Object.values(APP_ROUTES).find(route => route.path === selectedPath);
     const standard = workbenchRef.current;
-    const routeAllowed = standard ? refs.current.pathname === '/agent' && standard.current()
-      : refs.current.pathname === APP_ROUTES.aiOperator.path && canAccessRoute(APP_ROUTES.aiOperator) && !!selectedRoute && canAccessRoute(selectedRoute);
+    const routeAllowed = matchesOperatorEntry(standard, refs.current, APP_ROUTES.aiOperator.path) && (standard ? standard.current()
+      : canAccessRoute(APP_ROUTES.aiOperator) && !!selectedRoute && canAccessRoute(selectedRoute));
     return alive.current && !document.hidden && (refs.current.view === 'chat' || refs.current.view === 'home') && routeAllowed
       && !!now.token && now.sessionVerified && !!now.user && !now.user.isSaasAdmin && !!now.tenant?.tenantId && !!now.currentWorkspaceId
       && owner === consoleOwner(now, currentSessionEpoch());
@@ -466,6 +476,13 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     location: selectedLocation, routeKey: location.key, presentation: sharedDraft?.presentation,
     locationVerified: !workbench?.conversationId || matchesWorkbenchLocation(workbench.conversationId, workbench.admissionKey, workbench.taskId),
     busy: active.running, current });
+  // A refusal recovered by reading the original key has no live send observer.
+  // Invalidate the choice on entry, without clearing a later explicit selection.
+  useLayoutEffect(() => {
+    if (!active.native?.admissionRejection || !models.required || !frameMatchesWorkbench(active.native, workbenchRef.current)) return;
+    models.requireReselection();
+    if (!active.running) void models.read().catch(() => undefined);
+  }, [activeId, active.native?.conversationId, active.native?.admissionRejection]);
   function finishReply(reply: RunningReply) {
     if (runningReply.current !== reply) return;
     runningReply.current = null;
@@ -508,16 +525,30 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     });
   }
   const ownsDraftFileLocation = () => refs.current.draftFileLocation === draftFileLocation && current();
-  const canEditDraftFiles = () => {
+  // 上传入口可能在草稿恢复时暂不可用。仍可移除本地选择和已结上传，不能丢弃失联原键。
+  const canManageLocalFiles = () => {
     const binding = workbenchRef.current;
-    return Boolean(aiConversationDraftFilesApi && binding?.contextDraft && binding.beginDraftHandoff && scene && enabled
+    return Boolean(binding?.contextDraft && binding.beginDraftHandoff && scene && enabled
       && ownsDraftFileLocation() && !binding.admissionKey && !binding.taskId && !request.current);
   };
+  const canEditDraftFiles = () => Boolean(aiConversationDraftFilesApi && canManageLocalFiles());
   const canPrepareDraftFiles = () => {
+    if (!canEditDraftFiles() || !scene) return false;
     const frame = native.frame(activeId), conversationId = workbenchRef.current?.conversationId;
-    return canEditDraftFiles() && !(!conversationId && scene && pendingSubmissions(scene).length)
-      && (frame ? frame.readyForNext === true && !frame.taskRead && !frame.requestedAdmissionKey
-      && (!conversationId || frame.conversationId === conversationId) : !conversationId);
+    const scope = readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.scope;
+    // 返回新目标时，上一会话的组件可能尚未切走。不能让它替新草稿准备上传。
+    if (!conversationId) {
+      try { return !scope && !frame && !native.hasOriginal(activeId) && !pendingSubmissions(scene).length; }
+      catch { return false; }
+    }
+    return frame?.conversationId === conversationId && frame.readyForNext === true && !frame.taskRead && !frame.requestedAdmissionKey
+      && frame.observation?.status === 'active' && frame.observation.currentTurn === null
+      && (!scope || scope.conversationId === conversationId && scope.expectedRevision === frame.observation.revision);
+  };
+  const canCheckDraftFile = (item: DraftAttachment) => {
+    const binding = workbenchRef.current, draft = readDraftAttachments(binding?.contextDraft?.read(), scene);
+    return Boolean(canEditDraftFiles() && item.attempt && draft?.scope && draft.items.includes(item)
+      && draft.scope.conversationId === (binding?.conversationId ?? native.frame(activeId)?.conversationId));
   };
   const draftClearReason = (): 'unavailable' | 'busy' | 'unknown' | null => {
     if (!sharedDraft || !scene || !enabled || !current() || refs.current.activeId !== activeId
@@ -554,7 +585,7 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     if (!canPrepareDraftFiles()) throw Error('AI_SCOPE_CHANGED');
     updateDraftFiles(draft => ({ ...draft, items: addDraftAttachments(draft.items, files, id) }));
   };
-  const canRemoveDraftFile = (item: DraftAttachment) => canEditDraftFiles() && !draftAttachmentNeedsReconciliation(item)
+  const canRemoveDraftFile = (item: DraftAttachment) => canManageLocalFiles() && !draftAttachmentNeedsReconciliation(item)
     && Boolean(readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.items.includes(item));
   const removeDraftFile = (item: DraftAttachment) => {
     if (!canRemoveDraftFile(item)) return;
@@ -597,9 +628,9 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       if (!selected() || !canOpenDraftFileDownload(item, receipt)) throw Error('AI_SCOPE_CHANGED');
       return receipt;
     } catch (error) {
-      if (selected() && conversationReadAccessDenied(error, false)) {
+      if (selected() && conversationReceiptUnavailable(error)) {
         updateDraftFiles(draft => ({ ...draft, items: draft.items.map(file => file === item
-          ? { ...file, observed: undefined, reference: undefined } : file) }));
+          ? { ...file, observed: undefined, reference: undefined, withheld: true } : file) }));
       }
       throw Error(taskReadLabel('无法获取当前附件的下载链接。', 'A download link could not be retrieved for this attachment.'));
     } finally { finish(); }
@@ -608,23 +639,28 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     const draftContext = workbenchRef.current?.contextDraft, api = aiConversationDraftFilesApi;
     const originalDraft = readDraftAttachments(draftContext?.read(), scene);
     const item = originalDraft?.items.find(file => file.uploadKey === uploadKey);
-    if (!api || !scene || !originalDraft || !item || !canPrepareDraftFiles()
-      || (action === 'upload' ? !canUploadDraftAttachment(item) : !originalDraft.scope)) throw Error('AI_SCOPE_CHANGED');
-    if (originalDraft.scope && native.frame(activeId)?.conversationId !== originalDraft.scope.conversationId)
-      throw Error(taskReadLabel('请先读取草稿所属的原对话。', 'Read the conversation that holds this draft first.'));
+    if (!api || !scene || !originalDraft || !item) throw Error('AI_SCOPE_CHANGED');
+    const checkOnly = action === 'check';
+    const allowed = checkOnly ? canCheckDraftFile(item) : canPrepareDraftFiles()
+      && (action === 'upload' ? canUploadDraftAttachment(item) : !!originalDraft.scope);
+    if (!allowed) throw Error('AI_SCOPE_CHANGED');
     const { signal, selected, finish } = beginDraftFileWork(uploadKey, action);
-    const tracked = trackDraft(activeId, signal);
+    const tracked = checkOnly ? undefined : trackDraft(activeId, signal);
     try {
-      if (!workbenchRef.current?.conversationId && !tracked) throw Error('AI_SCOPE_CHANGED');
-      const original = await native.prepareFileDraft(activeId, scene, signal, () => {
-        if (!selected() || !draftContext) throw Error('AI_SCOPE_CHANGED');
-        draftContext.update(value => ({ ...value, scene, originalSubmissionChatId: activeId }));
-        if (submissionChatId(draftContext.read(), scene) !== activeId) throw Error('AI_SCOPE_CHANGED');
-      });
-      if (!selected()) throw Error('AI_SCOPE_CHANGED');
-      const scope = originalDraft.scope ?? { draftVersion: original.draftVersion, conversationId: original.conversationId,
-        admissionKey: id(), expectedRevision: original.revision };
-      if (scope.conversationId !== original.conversationId || scope.expectedRevision !== original.revision) throw Error('AI_REVISION_CONFLICT');
+      // 已推进的会话仍可按原草稿修订查回执。核对不准备新会话，也不迁移输入。
+      let scope = originalDraft.scope;
+      if (!checkOnly) {
+        if (!workbenchRef.current?.conversationId && !tracked) throw Error('AI_SCOPE_CHANGED');
+        const original = await native.prepareFileDraft(activeId, scene, signal, () => {
+          if (!selected() || !draftContext) throw Error('AI_SCOPE_CHANGED');
+          draftContext.update(value => ({ ...value, scene, originalSubmissionChatId: activeId }));
+          if (submissionChatId(draftContext.read(), scene) !== activeId) throw Error('AI_SCOPE_CHANGED');
+        });
+        scope ??= { draftVersion: original.draftVersion, conversationId: original.conversationId,
+          admissionKey: id(), expectedRevision: original.revision };
+        if (scope.conversationId !== original.conversationId || scope.expectedRevision !== original.revision) throw Error('AI_REVISION_CONFLICT');
+      }
+      if (!selected() || !scope) throw Error('AI_SCOPE_CHANGED');
       await operateDraftAttachment({ api, action, scope, item, signal, update: (previous, value) => {
         if (!selected()) throw Error('AI_SCOPE_CHANGED');
         updateDraftFiles(draft => {
@@ -635,8 +671,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       if (selected()) setNotice('');
     } catch (error) {
       if (selected() && conversationReadAccessDenied(error, false)) {
-        updateDraftFiles(draft => ({ ...draft, items: draft.items.map(file => file.uploadKey === uploadKey
-          ? { ...file, observed: undefined, reference: undefined } : file) }));
+        updateDraftFiles(draft => ({ ...draft, items: draft.items.map(file => file.uploadKey === uploadKey && file.attempt
+          ? { ...file, observed: undefined, reference: undefined, withheld: true } : file) }));
         setNotice(taskReadLabel('当前无法读取此草稿附件。权限恢复后可核对原上传。', 'This draft file cannot be read. Check the original upload after access returns.'));
       }
       throw Error(taskReadLabel('附件状态尚未确认。请核对原上传。', 'The file status is unverified. Check its original upload.'));
@@ -680,13 +716,11 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     document.addEventListener('visibilitychange', hide);
     return () => { alive.current = false; cancel(); native.retract(); objectUrls.current.forEach(url => URL.revokeObjectURL(url)); document.removeEventListener('visibilitychange', hide); };
   }, [native]);
-  const visiblePath = workbench ? '/agent' : APP_ROUTES.aiOperator.path;
-  const wasVisible = useRef(location.pathname === visiblePath && (view === 'chat' || view === 'home'));
+  const wasVisible = useRef(visible);
   useEffect(() => {
-    const visible = location.pathname === visiblePath && (view === 'chat' || view === 'home');
     if (wasVisible.current && !visible) withdraw('返回聊天后，请读取原对话。');
     wasVisible.current = visible;
-  }, [location.pathname, view, native]);
+  }, [visible, native]);
   useEffect(() => {
     if (!entryAllowed || !capabilityAllowed) withdraw('当前权限或来源已变化，请重新核对原请求。');
   }, [entryAllowed, capabilityAllowed, native]);
@@ -741,7 +775,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
           adoptTaskDraft(chatId, frame, tracked.apply);
         if (!workbench?.conversationId && !frame.turn && frame.readyForNext) tracked.createdConversationId = frame.conversationId;
       }
-      showOriginalReply(chatId, frame); settleStoppedReply(chatId, frame); setNotice('');
+      showOriginalReply(chatId, frame); settleStoppedReply(chatId, frame);
+      setNotice(frame.admissionRejection ? nativeResultText(frame) : '');
       return frame;
     } catch (error) {
       if (selected()) {
@@ -827,7 +862,8 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     setDetails(previous => ({ ...previous, [chatId]: { ...previous[chatId], capabilityId: item.id, native: frame, hasOriginal: true, running: false, step: 0 } }));
     lastConversation.current.set(item.id, chatId); setActiveId(chatId); setView('chat');
     settleStoppedReply(chatId, frame);
-    setNotice(emptyInitial ? taskReadLabel('原会话已核对。确认目标后可手动发送。', 'The original conversation was verified. Review the goal before sending.') : '');
+    setNotice(frame.admissionRejection ? nativeResultText(frame)
+      : emptyInitial ? taskReadLabel('原会话已核对。确认目标后可手动发送。', 'The original conversation was verified. Review the goal before sending.') : '');
   }
   async function recoverPendingSubmission(chatId?: string) {
     const workbench = workbenchRef.current;
@@ -906,7 +942,11 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
     if (request.current) return blocked('request', '请等待当前原请求完成，输入仍保留。', 'Wait for the current original request. Your input is retained.');
     if (!workbenchRef.current?.conversationId && scene && pendingSubmissions(scene).length)
       return blocked('submission', '请先核对上次提交，输入和草稿条件仍保留。', 'Check the previous submission first. Your input and draft conditions are retained.');
-    if (readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.items.length)
+    const files = readDraftAttachments(workbenchRef.current?.contextDraft?.read(), scene)?.items;
+    if (files?.some(draftAttachmentNeedsReconciliation)) return blocked('files',
+      '上传结果仍待核对。请先核对原上传，再移除附件并发送文字。',
+      'Check the original upload before removing the files and sending text.');
+    if (files?.length)
       return blocked('files', '当前会话尚未开放随消息提交附件。发送文字前请从草稿移除文件。',
         'This conversation cannot submit attachments with a message yet. Remove the files before sending the text.');
     if (models.required && !models.canSend()) return blocked('model', '请刷新模型列表并选择当前获准的模型或组织策略。消息仍保留在输入框。',
@@ -1029,7 +1069,23 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       if (resultCurrent()) settleDraft?.(draftAtSend);
     } catch (error) {
       const frame = native.frame(targetId), originalAdmission = started?.admission;
-      if (!selectedReply() || !originalReplyUncertain(error)) throw error;
+      if (!selectedReply()) throw error;
+      if (error instanceof NativeModelPreflightError) {
+        const message = error.reason === 'changed'
+          ? taskReadLabel('模型选择已失效，消息未提交。请刷新后重新选择，输入已保留。', 'Your model selection expired. Refresh and choose again. Your message was not submitted.')
+          : error.reason === 'denied'
+            ? taskReadLabel('无权读取此会话的模型目录，消息未提交。', 'You cannot read this conversation’s model list. Your message was not submitted.')
+            : error.reason === 'unavailable'
+              ? taskReadLabel('模型服务当前不可用，消息未提交。请在模型列表中核对原因。', 'Model service is unavailable. Check the model list. Your message was not submitted.')
+              : taskReadLabel('发送前无法核实模型目录，消息未提交。请刷新模型列表。', 'The model list could not be verified. Refresh it. Your message was not submitted.');
+        setNotice(message); yield { type: 'pending' as const, message }; return;
+      }
+      if (error instanceof ConversationAdmissionModelRejectedError && frame?.admissionRejection
+        && reply.admission?.conversationId === frame.conversationId && reply.admission.admissionKey === error.observation.admissionKey) {
+        const message = nativeResultText(frame);
+        setNotice(message); yield { type: 'pending' as const, message }; return;
+      }
+      if (!originalReplyUncertain(error)) throw error;
       if (!originalAdmission && workbenchRef.current && !workbenchRef.current.conversationId && pendingSubmissions(scene).some(row => row.chatId === targetId)) {
         const message = taskReadLabel('上次提交待核对，输入仍保留。', 'The previous submission needs verification. Your input is retained.');
         setNotice(message); yield { type: 'pending' as const, message }; return;
@@ -1185,9 +1241,10 @@ function useOperatorState(workbench?: OperatorWorkbenchBinding) {
       && active.native.turn.admissionKey === stoppedReply.admission.admissionKey,
     readingOriginal, originalLocationUnavailable: unavailableLocation?.routeKey === location.key && unavailableLocation.location === selectedLocation,
     pendingSubmissionCount: workbench && !workbench.conversationId && scene ? pendingSubmissions(scene).length : 0, recoverPendingSubmission,
-    draftFilesEnabled: Boolean(aiConversationDraftFilesApi && sharedDraft),
+    draftFilesEnabled: Boolean(sharedDraft && (aiConversationDraftFilesApi || draftFiles?.items.length)),
+    draftFilesAvailable: Boolean(aiConversationDraftFilesApi),
     draftFileLocation, draftFiles, draftFileWork: draftFileWork?.uploadKey, draftFileAction: draftFileWork?.action,
-    canEditDraftFiles, canPrepareDraftFiles, canRemoveDraftFile, addDraftFiles, removeDraftFile, actOnDraftFile,
+    canEditDraftFiles, canPrepareDraftFiles, canCheckDraftFile, canRemoveDraftFile, addDraftFiles, removeDraftFile, actOnDraftFile,
     canDownloadDraftFile, canOpenDraftFileDownload, readDraftFileDownload, orderSearchDraft, draftClearReason, clearGoalDraft,
     retract: () => withdraw('当前权限或来源已变化，请重新核对原请求。', true), canSend, sendBlocker, sendAvailable: (text: string) => sendBlocker(text) === null, history, historyPage: historyPage?.scene === scene ? historyPage : null, openNative, readOriginal, matchesWorkbenchLocation, identity, current, notice, orderId, setOrderId, orderQuestion, setOrderQuestion, openingSections, setOpeningSections, native,
     sharedGoalDraft: Boolean(sharedDraft),
@@ -1221,6 +1278,7 @@ function ScopedOperatorProvider({ children, workbench }: { children: ReactNode; 
 }
 export function OperatorProvider({ children, workbench }: { children: ReactNode; workbench?: OperatorWorkbenchBinding }) {
   const { currentSessionEpoch, useAuthStore } = useRentalAssistant();
- const auth = useAuthStore(); return <ScopedOperatorProvider key={JSON.stringify([consoleOwner(auth, currentSessionEpoch()), workbench?.preset])}
+  const auth = useAuthStore();
+  return <ScopedOperatorProvider key={JSON.stringify([consoleOwner(auth, currentSessionEpoch()), workbench?.preset, workbench?.businessPageKey])}
     workbench={workbench}>{children}</ScopedOperatorProvider>; }
 export function useOperator() { const value = useContext(OperatorContext); if (!value) throw Error('OperatorProvider required'); return value; }

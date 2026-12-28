@@ -539,8 +539,8 @@ export class PlatformIdentityRepository {
     return result.count === 1;
   }
 
-  async revokeUserSessions(userId: string) {
-    await this.prisma.authSession.updateMany({
+  async revokeUserSessions(userId: string, transaction: Pick<PlatformAuthTransaction, "authSession"> = this.prisma) {
+    await transaction.authSession.updateMany({
       where: { userId, revokedAt: null },
       data: { revokedAt: new Date() },
     });

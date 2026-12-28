@@ -4,12 +4,49 @@ import type { Order } from "../orders/contracts";
 import type { CargoLine, PlanSegment } from "../transport-plans/contracts";
 import { compare, decimal, exact, fromMoney } from "../billing/decimal";
 import { expectPlanRevision } from "../transport-plans/context";
-import { planConflict, positive } from "../transport-plans/rules";
+import { planConflict, positive, segmentCargo } from "../transport-plans/rules";
+import { contractSegmentCargo } from "../transport-plans/project-rules";
 import { ExceptionAction } from "./contracts";
 import { CancelInsurancePolicy, InsuranceCoverageQuery, InsuranceCoverageSchema, InsuranceOptionsSchema, InsurancePolicySchema, PolicyFields,
   SaveInsurancePolicy, VerifyInsurancePolicy, type InsuranceCoverage, type InsuranceOptions, type InsurancePolicy } from "./insurance-contracts";
 import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import type { ExceptionsContext } from "./ports";
+
+type CoverageRow = { segment: PlanSegment; cargo: CargoLine[]; fromAt: string; untilAt: string };
+
+function coversSegment(policy: InsurancePolicy, segment: PlanSegment) {
+  return policy.plan.segments.some(value => value.id === segment.id && value.mode === segment.mode
+    && value.from.id === segment.from.id && value.from.version === segment.from.version
+    && value.to.id === segment.to.id && value.to.version === segment.to.version);
+}
+
+/** 一份保单需同时覆盖本行货量与期间。不能拼接多份不足的登记或泄露未匹配的保单原件。 */
+function coverageForLine(row: CoverageRow, line: CargoLine, title: string, policies: InsurancePolicy[], warnings: string[]) {
+  const matches: InsuranceCoverage["segments"][number]["cargo"][number]["policies"] = [];
+  const gaps = new Set<string>();
+  for (const policy of policies) {
+    const insured = policy.cargo.find(value => value.lineId === line.lineId && value.unit === line.unit);
+    if (!insured) continue;
+    if (policy.cancellation && Date.parse(policy.cancellation.effectiveAt) <= Date.parse(row.untilAt)) {
+      gaps.add("撤保已在运输结束前或结束时生效");
+      continue;
+    }
+    const sufficient = compare(decimal(insured.quantity), decimal(line.quantity)) >= 0;
+    const fullPeriod = Date.parse(policy.validFrom) <= Date.parse(row.fromAt) && Date.parse(policy.validUntil) >= Date.parse(row.untilAt);
+    if (!sufficient) gaps.add("保单货量不足");
+    if (!fullPeriod) gaps.add("保险期间未覆盖完整运输时段");
+    if (!sufficient || !fullPeriod) continue;
+    matches.push({ id: policy.id, revision: policy.revision, policyNumber: policy.policyNumber, insurer: policy.insurer.legalName,
+      scope: policy.scope, status: policy.verification ? "documented_scope" : "pending_verification",
+      deductible: policy.deductible, exclusions: policy.exclusions });
+  }
+  if (!matches.length) {
+    const reason = gaps.size ? [...gaps].join("、") : "未取得该段及货物的相符保单";
+    warnings.push(`${row.segment.title} · ${title} 的保险未落实。${reason}。`);
+  }
+  const status = matches.some(value => value.status === "documented_scope") ? "documented_scope" : matches.length ? "pending_verification" : "uncovered";
+  return { lineId: line.lineId, unit: line.unit, quantity: line.quantity, title, status, policies: matches };
+}
 
 export class TransportInsurance {
   constructor(readonly workflow: ExceptionsWorkflow) {}
@@ -17,29 +54,45 @@ export class TransportInsurance {
     if (enterpriseId === null) await this.workflow.customer(context, order, write);
     else await this.workflow.owner(context, order, enterpriseId, write ? "exceptions:manage" : "exceptions:read", write);
   }
-  private async basisIn(context: ExceptionsContext, order: Order, scope: InsurancePolicy["scope"]): Promise<InsuranceOptions> {
+  private async basisIn(context: ExceptionsContext, order: Order, scope: InsurancePolicy["scope"]) {
     const project = await this.workflow.project(context, order);
     if (order.payload.kind !== "transport") return planConflict("保单须对应真实运输货物");
     if (scope === "project" && !project) planConflict("旧合同不能伪造共同项目保单");
-    const current = project ? await context.store.transportPlans.projects.records(project.id, "plan") : await context.store.transportPlans.records(order.id, "plan"),
-      plans = current.filter(value => value.state === "confirmed").map(value => ({ kind: project ? "project" as const : "contract" as const,
-        id: value.id, revision: value.revision, version: value.version, segments: value.segments.filter(segment => scope === "project"
-          || !order.projectScope || order.projectScope.service.category === "full_transport" || segment.id === order.projectScope.service.segmentId) }))
-        .filter(value => value.segments.length), cargo = scope === "project" && project ? project.cargo : order.allocations.map(value => {
-          const original = order.payload.kind === "transport" ? order.payload.cargo.find(line => line.lineId === value.lineId) : undefined;
-          if (!original) return planConflict("合同约定货物分配缺少原口径"); return { ...value, unit: original.unit };
-        });
-    return InsuranceOptionsSchema.parse({ orderId: order.id, orderRevision: order.revision, projectId: project?.id ?? null,
-      scopes: project && context.principal.audience === "client" && project.requesterUserId === context.access.userId ? ["contract", "project"] : ["contract"],
+    const requester = project && context.principal.audience === "client" && project.requesterUserId === context.access.userId;
+    if (scope === "project" && !requester) exceptionDenied("项目统一保单须由原项目货主办理");
+    const current = project ? await context.store.transportPlans.projects.records(project.id, "plan") : await context.store.transportPlans.records(order.id, "plan");
+    const plans: InsuranceOptions["plans"] = [], rows: CoverageRow[] = [];
+    for (const plan of current) {
+      if (plan.state !== "confirmed") continue;
+      const segments: PlanSegment[] = [];
+      for (const segment of plan.segments) {
+        const service = order.projectScope?.service;
+        if (scope === "contract" && service && service.category !== "full_transport" && service.segmentId !== segment.id) continue;
+        // 同一运输段可由几份直签合同分担，只核本合同绑定的批次流。
+        const cargo = "bindings" in plan && scope === "contract" ? contractSegmentCargo(plan, order.id, segment.id) : segmentCargo(plan, segment.id);
+        if (!cargo.length) continue;
+        segments.push(segment);
+        rows.push({ segment, cargo, fromAt: segment.departureFrom, untilAt: segment.arrivalUntil });
+      }
+      if (segments.length) plans.push({ kind: project ? "project" : "contract", id: plan.id, revision: plan.revision, version: plan.version, segments });
+    }
+    const cargo = scope === "project" && project ? project.cargo : order.allocations.map(value => {
+      const original = order.payload.kind === "transport" ? order.payload.cargo.find(line => line.lineId === value.lineId) : undefined;
+      if (!original) return planConflict("合同约定货物分配缺少原口径");
+      return { ...value, unit: original.unit };
+    });
+    const options = InsuranceOptionsSchema.parse({ orderId: order.id, orderRevision: order.revision, projectId: project?.id ?? null,
+      scopes: requester ? ["contract", "project"] : ["contract"],
       plans, cargo: cargo.map(value => ({ lineId: value.lineId, unit: value.unit, quantity: value.quantity,
         title: order.payload.kind === "transport" ? order.payload.cargo.find(line => line.lineId === value.lineId)?.title ?? value.lineId : value.lineId })) });
+    return { options, rows };
   }
   options(principal: CorePrincipal, enterpriseId: string | null, orderId: string, scope: InsurancePolicy["scope"] = "contract") {
     return this.workflow.execution.run({ principal, permission: enterpriseId ? "exceptions:read" : "orders:self", purpose: "business" }, async (store, access) => {
       const context = this.workflow.context(principal, { store, access }), order = await this.workflow.order(context, orderId);
       await this.authority(context, order, enterpriseId);
       if (scope === "project" && enterpriseId !== null) exceptionDenied("企业本合同入口不取得全项目投保资料，项目统一保单由货主登记");
-      return this.basisIn(context, order, scope);
+      return (await this.basisIn(context, order, scope)).options;
     });
   }
   private fields(fields: InsurancePolicy | ReturnType<typeof SaveInsurancePolicy.parse>) {
@@ -55,7 +108,7 @@ export class TransportInsurance {
       const previous = command.id ? await this.workflow.get(context, "policy", command.id) : undefined; expectPlanRevision(previous, command.expectedRevision);
       if (previous && (previous.orderId !== order.id || previous.state !== "draft" || previous.sourceEnterpriseId !== enterpriseId
         || previous.createdBy !== context.access.userId || previous.scope !== command.scope)) exceptionDenied("仅原登记人可编辑原范围保单草稿");
-      const options = await this.basisIn(context, order, command.scope);
+      const { options } = await this.basisIn(context, order, command.scope);
       if (!options.scopes.includes(command.scope) || command.shareCoverageWithProject !== (command.scope === "project"))
         exceptionDenied("项目统一保单须由货主明确同意向项目各合同方共享最小覆盖信息；协调授权不代替此同意");
       const plan = options.plans.find(value => value.id === command.planId); expectPlanRevision(plan, command.expectedPlanRevision);
@@ -127,34 +180,31 @@ export class TransportInsurance {
   /** 调用者先复权原合同；跨合同仅返回货主已共享的覆盖摘要，不给保额、被保险人或原件。 */
   async coverageIn(context: ExceptionsContext, order: Order, waybillId?: string): Promise<InsuranceCoverage> {
     this.workflow.context(context.principal, context);
-    const options = await this.basisIn(context, order, "contract"), rows: Array<{ segment: PlanSegment; cargo: CargoLine[]; fromAt: string; untilAt: string }> = [];
+    const { options, rows: planned } = await this.basisIn(context, order, "contract");
+    let rows = planned;
+    const evaluatedAt = this.workflow.clock().toISOString(), warnings: string[] = [];
     if (waybillId) {
-      const scope = await this.workflow.waybill(context, waybillId), segment = scope.plan.segments.find(value => value.id === scope.waybill.segmentId);
-      if (scope.order.id !== order.id || !segment) planConflict("保险核对运单须属于本合同真实计划段");
-      rows.push({ segment, cargo: scope.waybill.cargo, fromAt: scope.waybill.departedAt ?? segment.departureFrom, untilAt: scope.waybill.arrivedAt ?? segment.arrivalUntil });
-    } else for (const plan of options.plans) for (const segment of plan.segments) rows.push({ segment, cargo: options.cargo, fromAt: segment.departureFrom, untilAt: segment.arrivalUntil });
-    const policies = await context.store.exceptions.policies(order.id, options.projectId), warnings: string[] = [];
+      const scope = await this.workflow.waybill(context, waybillId), { waybill, segment } = scope;
+      if (scope.order.id !== order.id || segment.id !== waybill.segmentId) planConflict("保险核对运单须属于本合同真实计划段");
+      // 迟到的在途运单至少核至当前时刻，不能把计划终点当成已经到达。
+      const overdue = waybill.departedAt && !waybill.arrivedAt && Date.parse(evaluatedAt) > Date.parse(segment.arrivalUntil);
+      if (overdue) warnings.push("本运单已过计划到达时间，保险期间暂核至本次查询时刻。实际到达后请重新核对。");
+      rows = [{ segment, cargo: waybill.cargo, fromAt: waybill.departedAt ?? segment.departureFrom,
+        untilAt: waybill.arrivedAt ?? (overdue ? evaluatedAt : segment.arrivalUntil) }];
+    }
+    const policies = (await context.store.exceptions.policies(order.id, options.projectId)).filter(policy =>
+      policy.tenantId === context.access.tenantId && policy.customerUserId === order.customerUserId && policy.state !== "withdrawn"
+      && (policy.scope === "contract" ? policy.orderId === order.id
+        : options.projectId !== null && policy.projectId === options.projectId && policy.shareCoverageWithProject));
     if (!rows.length) warnings.push("尚无可核对的已确认运输计划，不能判断保险覆盖。");
-    const segments = rows.map(({ segment, cargo, fromAt, untilAt }) => ({ segmentId: segment.id, title: segment.title, fromAt, untilAt,
-      cargo: cargo.map(line => {
-        const matches: InsuranceCoverage["segments"][number]["cargo"][number]["policies"] = [];
-        for (const policy of policies) {
-          if (policy.tenantId !== context.access.tenantId || policy.customerUserId !== order.customerUserId || policy.state === "withdrawn") continue;
-          if (policy.scope === "contract" ? policy.orderId !== order.id : !options.projectId || policy.projectId !== options.projectId || !policy.shareCoverageWithProject) continue;
-          const covered = policy.plan.segments.find(value => value.id === segment.id), insured = policy.cargo.find(value => value.lineId === line.lineId && value.unit === line.unit);
-          if (!covered || !insured || covered.mode !== segment.mode || covered.from.id !== segment.from.id || covered.from.version !== segment.from.version
-            || covered.to.id !== segment.to.id || covered.to.version !== segment.to.version || compare(decimal(insured.quantity), decimal(line.quantity)) < 0
-            || Date.parse(policy.validFrom) > Date.parse(fromAt) || Date.parse(policy.validUntil) < Date.parse(untilAt)
-            || policy.cancellation && Date.parse(policy.cancellation.effectiveAt) <= Date.parse(untilAt)) continue;
-          matches.push({ id: policy.id, revision: policy.revision, policyNumber: policy.policyNumber, insurer: policy.insurer.legalName, scope: policy.scope,
-            status: policy.verification ? "documented_scope" : "pending_verification", deductible: policy.deductible, exclusions: policy.exclusions });
-        }
-        return { lineId: line.lineId, unit: line.unit, quantity: line.quantity, title: options.cargo.find(value => value.lineId === line.lineId)?.title ?? line.lineId,
-          status: matches.some(value => value.status === "documented_scope") ? "documented_scope" : matches.length ? "pending_verification" : "uncovered", policies: matches };
-      }) }));
-    if (segments.some(segment => segment.cargo.some(line => line.status === "uncovered"))) warnings.push("部分运输段或货物未取得足额且覆盖完整运输期间的保单证据。");
+    const titles = new Map(options.cargo.map(line => [line.lineId, line.title]));
+    const segments = rows.map(row => {
+      const eligible = policies.filter(policy => coversSegment(policy, row.segment));
+      return { segmentId: row.segment.id, title: row.segment.title, fromAt: row.fromAt, untilAt: row.untilAt,
+        cargo: row.cargo.map(line => coverageForLine(row, line, titles.get(line.lineId) ?? line.lineId, eligible, warnings)) };
+    });
     if (segments.some(segment => segment.cargo.some(line => line.status === "pending_verification"))) warnings.push("部分保单仍待核验保险人原件，登记不代表承保成立。");
     warnings.push("保险人接口未连接；覆盖仅按原件、货物和期间核对，免赔与除外仍以原条款及实际理赔核定为准。");
-    return InsuranceCoverageSchema.parse({ orderId: order.id, projectId: options.projectId, evaluatedAt: this.workflow.clock().toISOString(), externalConnection: "not_connected", segments, warnings });
+    return InsuranceCoverageSchema.parse({ orderId: order.id, projectId: options.projectId, evaluatedAt, externalConnection: "not_connected", segments, warnings });
   }
 }

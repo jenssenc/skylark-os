@@ -14,8 +14,9 @@ function harness() {
   const auth = new AuthService({ getAuthSession: async () => state.session ? { id: 'session-a', userId: state.user.id, audience: 'operator', currentWorkspaceId: state.workspace } : undefined,
     findUserById: async () => state.user, findWorkspaceScopedUser: async () => state.member ? state.user : undefined, listUserWorkspaces: async () => [] },
     { get: key => key === 'AUTH_TOKEN_SECRET' ? 'synthetic-list-secret' : undefined });
-  const expires = Math.floor(Date.now() / 1000) + 600;
-  const credentials = { current: async () => ({ requestId: 'list-request', audience: 'operator', authorization: `Bearer ${auth.signAccessToken({ sub: state.user.id, tid: state.user.tenantId, sid: 'session-a', wid: 'workspace-a', aud: 'operator', exp: expires })}` }) };
+  const token = auth.signAccessToken({ sub: state.user.id, tid: state.user.tenantId, sid: 'session-a', aud: 'operator',
+    wid: state.workspace, exp: Math.floor(Date.now() / 1000) + 600 });
+  const credentials = { current: async () => ({ requestId: 'list-request', audience: 'operator', authorization: 'Bearer ' + token }) };
   const scope = { id: 'scope-a', ...aiPersistenceScopeColumns({ kind: 'workspace', tenantId: 'tenant-a', workspaceId: 'workspace-a' }) };
   const db = {
     aiScope: { findFirst: async ({ where }) => Object.entries(where).every(([key, value]) => scope[key] === value) ? structuredClone(scope) : null },

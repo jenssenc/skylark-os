@@ -280,7 +280,7 @@ async function main() {
   assert.equal(groups, 10); completed = true;
   console.log(`client current session lease: ${groups} groups passed`);
 }
-module.exports = { fixture, sessionServices, signed, secret };
+module.exports = { fixture, sessionServices, sessionFixture: loader => fixture(sessionServices(loader)), signed, secret };
 if (require.main === module) {
   process.once("beforeExit", () => assert.ok(completed, "租约测试不能留下未结束的等待"));
   main().catch(error => { console.error(error); process.exitCode = 1; });

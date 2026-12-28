@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { FreshRentalAiSelection } from "./ai-fresh-selection";
+import { matchesRentalPublicAiRelease } from "./ai-data-extension";
 import { ActivatedRentalAiSelection } from "./ai-activation-selection";
 import { rentalDeploymentPackageRoot } from "./deployment-package";
 import { isDeepStrictEqual } from "node:util";
@@ -130,8 +131,8 @@ export function prepareRentalStandardConversations(lock: CoreDeploymentLock, pre
   configuration: Pick<ConfigService, "get">) {
   const rental = lock.cores.find(item => item.manifest.id === "rental")?.manifest;
   const ai = lock.dataCapabilities?.find(item => item.id === "ai-native");
-  if (!rental || !(ai?.version === "0.2.22" && ai.data.version === "0.2.2"
-    || ai?.version === "0.2.24" && ai.data.version === "0.2.3"))
+  if (!rental || !ai || !(ai.version === "0.2.22" && ai.data.version === "0.2.2"
+    || ai.version === "0.2.24" && ai.data.version === "0.2.3" || matchesRentalPublicAiRelease(ai)))
     throw new Error("标准能力对话须选择完整公共会话绑定数据");
   const entry = rental.entries.ai;
   if (!entry || relative(resolve(realpathSync(rentalDeploymentPackageRoot()), entry),

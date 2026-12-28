@@ -2,6 +2,7 @@
  * 时间/数量及嵌套Type/ValidateNested保留原校验；日期字符串、对象字段和客户端告知均不自授权。 */
 import {
   RENTAL_CAPABILITY_CODES,
+  RENTAL_CARRIER_SHIPMENT_EVENT_TYPES,
   RENTAL_FULFILLMENT_MODES,
   RENTAL_PRICING_UNIT_CODES,
   RENTAL_STOCK_OPERATION_TYPES,
@@ -66,6 +67,8 @@ import {
   IsEnum,
   IsIn,
   IsISO8601,
+  IsUUID,
+  IsRFC3339,
   IsNotEmpty,
   IsNumber,
   IsObject,
@@ -87,7 +90,15 @@ export class RentalAllocationSelectionInputDto {
   @IsOptional() @IsArray() @IsString({ each: true }) assetIds?: string[];
   @IsOptional() @IsInt() @Min(1) @Max(10000) quantity?: number;
 }
+class RentalAllocationPeriodDto {
+  @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true }) startAt!: string;
+  @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true }) endAt!: string;
+}
+
 export class ManageRentalAllocationDto implements ManageRentalAllocationRequest {
+  @ValidateIf((_, value) => value !== undefined) @IsUUID("4") submissionId?: string;
+  @ValidateIf((_, value) => value !== undefined) @IsObject() @ValidateNested() @Type(() => RentalAllocationPeriodDto)
+  expectedPeriod?: RentalAllocationPeriodDto;
   @IsIn(["preassign", "lock", "unlock", "release", "reassign"]) action!: "preassign" | "lock" | "unlock" | "release" | "reassign";
   @IsInt() @Min(0) expectedRevision!: number;
   @IsOptional() @IsArray() @ArrayNotEmpty() @ValidateNested({ each: true }) @Type(() => RentalAllocationSelectionInputDto) selections?: RentalAllocationSelectionInputDto[];
@@ -1231,8 +1242,26 @@ export class UpdateRentalServiceOccurrenceDto implements UpdateRentalServiceOccu
  * 每个成员都带装饰器：whitelist 会剥离没装饰器的字段，`validate-dto-coverage.cjs` 会挡。
  */
 export class ListRentalOrdersQueryDto implements RentalOrderListQuery {
+  @IsOptional() @IsIn(RENTAL_FULFILLMENT_MODES)
+  fulfillmentMode?: RentalFulfillmentMode;
+
+  @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
+  updatedFrom?: string;
+
+  @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
+  updatedBefore?: string;
+
   @IsOptional() @IsIn(["all", "outbound", "return"])
   shipment?: "all" | "outbound" | "return";
+
+  @IsOptional() @IsIn(RENTAL_CARRIER_SHIPMENT_EVENT_TYPES)
+  shipmentStatus?: RentalOrderListQuery["shipmentStatus"];
+
+  @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
+  shipmentUpdatedFrom?: string;
+
+  @IsOptional() @IsRFC3339() @IsISO8601({ strict: true, strictSeparator: true })
+  shipmentUpdatedBefore?: string;
 
   @IsOptional() @IsString() @MaxLength(256)
   sort?: string;

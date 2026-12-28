@@ -8,7 +8,7 @@ import { z, ZodError } from "zod";
 import type { MultimodalClientTaskExtension } from "./app.module";
 import type { composeMultimodalApplication } from "./assembly";
 import { TransportTaskOutcomeUnknown } from "./client-ai-transport";
-import { assertCarrierTaskPublicationManager, createCarrierTaskPublication, CarrierTaskPublicationOperation,
+import { assertCarrierTaskPublicationManager, carrierTaskPlatform, createCarrierTaskPublication, CarrierTaskPublicationOperation,
   CarrierTaskPublicationReceipt, CarrierTaskPublicationSave, CarrierTaskPublicationView } from "./operator-ai-transport-publication";
 
 const path = "platform/multimodal/carrier-task-publication", token = Symbol("multimodal.carrier.task.publication");
@@ -76,7 +76,7 @@ export function carrierTaskPublicationExtension(): MultimodalClientTaskExtension
         provide: token, inject: [PlatformDatabaseClient, options.assembly], useFactory: (database: PlatformDatabaseClient, assembly: Assembly) => {
           if (!assembly.clientAiData) throw new Error("承运商工具发布缺少正式选装数据观察");
           return createCarrierTaskPublication({ database: database as unknown as Parameters<typeof createCarrierTaskPublication>[0]["database"],
-            principals: assembly.multimodal.principals, assertAvailableIn: assembly.clientAiData.assertAvailableIn });
+            platform: carrierTaskPlatform, principals: assembly.multimodal.principals, assertAvailableIn: assembly.clientAiData.assertAvailableIn });
         }
       }] };
     }

@@ -43,6 +43,7 @@
     "src/runtime/budget/public-budget-ledger.ts",
     "src/runtime/original-result-reads.ts",
     "src/runtime/original-task-recovery-read.ts",
+    "src/runtime/plan-graph-replan.ts",
     "src/approval-persistence.ts",
     "src/knowledge-persistence.ts",
     "src/platform-retention.ts",

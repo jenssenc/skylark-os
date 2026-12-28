@@ -6,11 +6,11 @@ import { AttachmentBrowserError, type AttachmentLocator, type AttachmentProof } 
 import { CustomerInvoiceFileBasis, INVOICE_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-invoices";
 import { PORTAL_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-portal";
 import { CUSTOMER_COMMUNICATION_ROUTES } from "@rental-os/multimodal-core/client-communications";
-import { CustomerCooperationAttachments, CustomerInvoiceAttachments, cooperationMaterialLine } from "./scenes";
+import { CustomerCooperationAttachments, CustomerInvoiceAttachments, cooperationFileSelection, cooperationMaterialLine } from "./scenes";
 import { CustomerAttachmentPanel } from "./panel";
 import { verificationForm } from "@rental-os/multimodal-core/client-profile";
 import { VerificationMaterials } from "../profile/verification-materials";
-import { ATTACHMENT_CLIENT_ROUTES } from "./routes";
+import { ATTACHMENT_CLIENT_ROUTES, selectedOriginal, taskEvidence } from "./routes";
 import { customerAttachmentLocator, type CustomerAttachmentConnection, type CustomerAttachmentServices } from "./runtime";
 
 const name = (routeId: string) => routeId.startsWith("multimodal.") ? routeId.slice("multimodal.".length) : routeId;
@@ -62,7 +62,7 @@ function CooperationField({ context, services }: { context: ClientActionFieldCon
 
 async function inPage<T>(context: ClientPageSupplementContext, slot: string, work: (scope: ClientScope, life: ClientLifetime) => Promise<T>) {
   const { view, generation, routeId } = context, owner = clientScopeKey(view.runtime.scope());
-  const current = () => { const state = view.getSnapshot(); return state.generation === generation && state.destination?.routeId === routeId
+  const current = () => { const state = view.getSnapshot(); return !state.sessionBusy && state.page.status === "ready" && state.generation === generation && state.destination?.routeId === routeId
     && state.session.status === "authenticated" && clientScopeKey(state.session.scope) === owner; };
   if (!current()) throw new ClientError("stale");
   const stopView = view.subscribe(() => { if (!current()) view.runtime.cancel(slot); });
@@ -118,16 +118,54 @@ function InvoiceFile({ context, services }: { context: ClientPageSupplementConte
   return <section><p role={error ? "alert" : "status"}>{error ? clientErrorText("unavailable", context.locale) : context.locale === "en-US" ? "Checking the original invoice file…" : "正在核对原票文件…"}</p>
     {error && <button type="button" disabled={context.disabled} onClick={() => setRetry(value => value + 1)}>{context.locale === "en-US" ? "Read again" : "重新读取原文件"}</button>}</section>;
 }
-function ObjectFiles({ context, services }: { context: ClientPageSupplementContext; services: CustomerAttachmentServices }) {
+function OriginalFile({ context, services }: { context: ClientPageSupplementContext; services: CustomerAttachmentServices }) {
   const locator = customerAttachmentLocator(context.request, services.bridge);
   const attached = useMemo(() => connection(context, services, locator), [services, context.view, context.generation, context.routeId, JSON.stringify(context.request)]);
-  return <CustomerAttachmentPanel connection={attached} readOnly locale={context.locale} disabled={context.disabled} onActivityChange={context.onActivityChange} />;
+  const proof = selectedOriginal(context.page);
+  if (!proof || proof.fileId !== context.request.params.fileId) return <p role="alert">无法核对本页原件，请返回原业务重新选择。</p>;
+  return <CustomerAttachmentPanel connection={attached} selectedFile={proof} readOnly title="原件下载" locale={context.locale}
+    disabled={context.disabled} onActivityChange={context.onActivityChange} />;
+}
+function TaskFiles({ context, services }: { context: ClientActionFieldContext; services: CustomerAttachmentServices }) {
+  const current = useRef(context); current.current = context;
+  const [caption, setCaption] = useState("");
+  const [activity, setActivity] = useState<ClientEditorActivity>({ dirty: false, busy: false });
+  const busy = activity.busy;
+  useEffect(() => {
+    current.current.onActivityChange({ dirty: activity.dirty || !!caption, busy });
+  }, [activity.dirty, busy, caption]);
+  const basis = taskEvidence(context.page, context.request);
+  const attached = useMemo(() => basis && connection(context, services, { target: { scene: "portal_cooperation", id: basis.id } }),
+    [services, context.view, context.generation, context.routeId, context.page.actionBasis, JSON.stringify(context.request)]);
+  if (!attached || !basis) return <p role="status">无法核对本次实施任务及原证明文件，请返回合作申请重新读取。</p>;
+  return <section className="mm-form-stack">
+    <p>本版已保留 {basis.progress.files.length} 份原件。请按本次实施或培训内容选入新增证明。</p>
+    <label>新增文件说明<input value={caption} maxLength={300} disabled={context.disabled || busy} onChange={event => setCaption(event.target.value)} /></label>
+    <CustomerAttachmentPanel connection={attached} locale={context.locale} disabled={context.disabled} title="实施任务证明文件"
+      onActivityChange={value => { setActivity(value); current.current.onActivityChange({ dirty: value.dirty || !!caption, busy: value.busy }); }}
+      onSelect={async (proof, life) => {
+        life.assertCurrent();
+        const latest = current.current, allowed = taskEvidence(latest.page, latest.request);
+        if (!allowed || allowed.id !== basis.id || allowed.taskId !== basis.taskId || allowed.revision !== basis.revision) throw new ClientError("stale");
+        const { reference } = cooperationFileSelection(services.bridge, proof, caption);
+        if (reference.kind !== "document" || /[|\r\n]/u.test(caption)) throw new AttachmentBrowserError("invalid", "请选择 PDF，文件说明不能含竖线或换行。");
+        const extra = (latest.values.files ?? "").split("\n").map(line => line.trim()).filter(Boolean);
+        if (allowed.progress.files.some(file => file.fileId === reference.fileId) || extra.some(line => line.split(" | ")[0] === reference.fileId))
+          throw new AttachmentBrowserError("invalid", "这份文件已经选入本任务。");
+        const files = [...extra, [reference.fileId, reference.version, reference.caption].join(" | ")].join("\n");
+        if (allowed.progress.files.length + extra.length >= 20 || files.length > (latest.field.maxLength ?? 6000))
+          throw new AttachmentBrowserError("invalid", "任务证据最多 20 份，请核对追加内容和说明长度。");
+        latest.setFields({ files }, life); setCaption("");
+      }} />
+    <label>{context.field.label[context.locale]}<textarea name="files" value={context.values.files ?? ""} disabled={context.disabled || busy}
+      maxLength={context.field.maxLength} onChange={event => context.setValue(event.target.value)} /></label>
+  </section>;
 }
 function supportAttachmentBasis(context: ClientActionFieldContext) {
   try {
     const value = JSON.parse(context.page.actionBasis ?? "null");
     if (!value || value.id !== context.request.params.id || !Number.isSafeInteger(value.revision) || value.revision < 1
-      || value.attachmentsStatus !== "available") return;
+      || value.action !== context.action.id || value.attachmentsStatus !== "available") return;
     return value as { id: string; revision: number; attachmentsStatus: "available" };
   } catch { return; }
 }
@@ -146,16 +184,19 @@ function SupportAttachmentField({ context, services }: { context: ClientActionFi
   const locator: AttachmentLocator | undefined = basis && { target: { scene: "support_case", id: basis.id } };
   const attached = useMemo(() => locator && connection(context, services, locator), [services, context.view, context.generation, context.routeId,
     JSON.stringify(context.request), JSON.stringify(locator)]);
+  const reopening = context.action.id === "reopen";
+  if (!attached || !basis) return <p role="status">{context.locale === "en-US" ? "Support attachments are currently unavailable." : "本工单暂不能核对附件，可继续填写说明。"}</p>;
   return <section>
     <label htmlFor={id}>{context.field.label[context.locale]}<textarea id={id} name={context.field.name} value={context.values[context.field.name] ?? ""}
       maxLength={context.field.maxLength} required={context.field.required} disabled={context.disabled || activity.busy}
       onChange={event => context.setValue(event.target.value)} /></label>
-    {attached && basis ? <CustomerAttachmentPanel connection={attached} title={context.locale === "en-US" ? "Support case evidence" : "本工单证据附件"}
+    {reopening && <p>重开时可选用本工单已归档的原件。新证据请在重开成功后通过补充说明上传。</p>}
+    <CustomerAttachmentPanel connection={attached} existingOnly={reopening} title={context.locale === "en-US" ? "Support case evidence" : "本工单证据附件"}
       locale={context.locale} disabled={context.disabled} onActivityChange={report} onSelect={async (proof, life) => {
         life.assertCurrent(); const latest = current.current, permitted = supportAttachmentBasis(latest);
         if (!permitted || permitted.id !== attached.locator.target.id) throw new ClientError("unavailable");
         latest.setFields(appendSupportAttachment(latest.values, proof, services), life);
-      }} /> : <p role="status">{context.locale === "en-US" ? "Support attachments are currently unavailable." : "原工单受控附件当前未接入或不可用。"}</p>}
+      }} />
   </section>;
 }
 export function createCustomerAttachmentSlots(services: CustomerAttachmentServices): Pick<ClientShellProps, "renderActionField" | "renderPageSupplement"> {
@@ -166,14 +207,16 @@ export function createCustomerAttachmentSlots(services: CustomerAttachmentServic
             context={context} verification={services.verification} inPage={inPage} />
         : <p role="status">认证材料上传暂不可用。</p>;
     }
+    if (context.field.name === "files" && name(context.routeId) === PORTAL_CLIENT_ROUTES.task && context.action.id === "progress-cooperation")
+      return <TaskFiles context={context} services={services} />;
     if (context.field.name === "files" && (name(context.routeId) === PORTAL_CLIENT_ROUTES.application && context.action.id === "submit-cooperation"
       || name(context.routeId) === PORTAL_CLIENT_ROUTES.cooperation && context.action.id === "supplement-cooperation")) return <CooperationField context={context} services={services} />;
     if (context.field.name === "attachments" && (name(context.routeId) === CUSTOMER_COMMUNICATION_ROUTES.reply && context.action.id === "reply"
       || name(context.routeId) === CUSTOMER_COMMUNICATION_ROUTES.reopen && context.action.id === "reopen")) return <SupportAttachmentField context={context} services={services} />;
     return undefined;
   }, renderPageSupplement(context) {
-    if (name(context.routeId) === INVOICE_CLIENT_ROUTES.book) return <InvoiceFile context={context} services={services} />;
-    if (context.routeId === ATTACHMENT_CLIENT_ROUTES.list || context.routeId === ATTACHMENT_CLIENT_ROUTES.file) return <ObjectFiles context={context} services={services} />;
+    if (name(context.routeId) === INVOICE_CLIENT_ROUTES.book) return <InvoiceFile key={JSON.stringify([context.generation, context.request.params.attachmentId, context.page.actionBasis])} context={context} services={services} />;
+    if (context.routeId === ATTACHMENT_CLIENT_ROUTES.file) return <OriginalFile context={context} services={services} />;
     return undefined;
   } };
 }

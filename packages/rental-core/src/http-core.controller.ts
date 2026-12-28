@@ -98,7 +98,7 @@ import { inspectionClosureError, validateInspectionCustomerResponse } from "./in
 import { inspectionEvidenceIds, inspectionEvidenceRequiredError } from "./inspection-evidence";
 import { serviceCancellationAmounts, type ServiceCancellationSelection } from "./service-cancellation";
 import { redactDeliveryAddressPhone } from "./delivery-address-privacy";
-import { canRecordCarrierShipmentEventDirectly, carrierBillableWindow, carrierShipmentEventError, rentalOrderDueAt } from "./carrier-shipment";
+import { canRecordCarrierShipmentEventDirectly, carrierBillableWindow, carrierShipmentEventError, rentalOrderDueAt, shipmentBillingStage, shipmentPageEvents } from "./carrier-shipment";
 import { returnPricingSlices } from "./return-pricing";
 import { exchangePickupInspectionRequirements } from "./exchange-inspection";
 import { PlatformOperationLogService } from "@rental-os/platform-server/operation-log";
@@ -358,7 +358,7 @@ export class RentalCoreController {
   private async carrierShipmentEvents(tenantId: string, orderId: string, tx?: Prisma.TransactionClient) {
     const workspaceId = this.service.resolveWorkspaceId(tenantId);
     const rows = await (tx ?? this.prisma).rentalCarrierShipmentEvent.findMany({
-      where: { tenantId, workspaceId, orderId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }]
+      where: { tenantId, workspaceId, orderId }, orderBy: [{ occurredAt: "asc" }, { createdAt: "asc" }, { id: "asc" }]
     });
     return rows.map((row) => ({ ...row, evidenceFileAssetIds: carrierEvidenceIds(row.evidenceFileAssetIds) }));
   }
@@ -392,7 +392,12 @@ export class RentalCoreController {
   async listCarrierShipmentEvents(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     const order = await this.service.getOrder(req.user.tenantId, id);
     if (order.fulfillmentMode !== "carrier_shipping") throw new ConflictException("该订单不是承运寄送订单");
-    return this.carrierShipmentEvents(req.user.tenantId, id);
+    assertRentalClientOrderLocation(rentalClientLocationId(req), order);
+    const events = await this.carrierShipmentEvents(req.user.tenantId, id);
+    const billingStage = shipmentBillingStage(events.map(event => ({
+      ...event, hasEvidence: event.evidenceFileAssetIds.some(assetId => assetId.trim().length > 0)
+    })), order.actualRentalStartAt);
+    return billingStage ? events.map(event => ({ ...event, billingStage })) : events;
   }
 
   @Post("orders/:id/carrier-shipment/events")
@@ -1293,6 +1298,18 @@ export class RentalCoreController {
    * 空间不由客户端传入，与其他路由一样从会话解析。
    */
   @Get("orders") async orders(@Req() req: AuthenticatedRequest, @Query() query: ListRentalOrdersQueryDto) {
+    const { updatedFrom, updatedBefore } = query;
+    if ((updatedFrom !== undefined || updatedBefore !== undefined)
+      && (!updatedFrom || !updatedBefore || !(Date.parse(updatedFrom) < Date.parse(updatedBefore)))) {
+      throw new BadRequestException("请选择有效的订单更新日期范围");
+    }
+    const { shipmentUpdatedFrom: from, shipmentUpdatedBefore: before } = query;
+    if (query.shipmentStatus && !query.shipment) throw new BadRequestException("按运单履约状态查询须指定寄送方向");
+    if (from !== undefined || before !== undefined) {
+      if (!query.shipment || !from || !before || !(Date.parse(from) < Date.parse(before))) {
+        throw new BadRequestException("请选择寄送方向和有效的运单更新日期范围");
+      }
+    }
     const result = await this.service.queryOrders(req.user.tenantId, { ...query, locationId: rentalClientLocationId(req) });
     if (query.page === undefined && query.pageSize === undefined) return result.items;
     if (!query.shipment) return result;
@@ -1301,12 +1318,42 @@ export class RentalCoreController {
     const ids = result.items.filter(order => order.fulfillmentMode === "carrier_shipping").map(order => order.id);
     const rows = ids.length ? await this.prisma.rentalCarrierShipmentEvent.findMany({
       where: { tenantId, workspaceId: this.service.resolveWorkspaceId(tenantId), orderId: { in: ids },
-        type: { in: query.shipment === "outbound" ? ["outbound_dispatched", "customer_signed"]
-          : query.shipment === "return" ? ["customer_handoff", "warehouse_received"] : [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] } },
-      select: { orderId: true, type: true, occurredAt: true, trackingNumber: true, carrierName: true },
+        type: { in: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES] } },
+      select: { orderId: true, type: true, occurredAt: true, trackingNumber: true, carrierName: true, evidenceFileAssetIds: true },
       orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }, { id: "desc" }]
     }) : [];
-    return { ...result, shipments: rows.map(event => ({ ...event, occurredAt: event.occurredAt.toISOString() })) };
+    const shipmentWindow = from && before ? { from, before } : undefined;
+    const events = rows.map(({ evidenceFileAssetIds, ...event }) => ({
+      ...event, hasEvidence: carrierEvidenceIds(evidenceFileAssetIds).some(id => id.trim().length > 0)
+    }));
+    const shipments = shipmentPageEvents(events, query.shipment, shipmentWindow, result.items, query);
+    // 订单分页与事件投影分次读取。并发签收可能令原命中的运单移出日期范围，不能交回一页空行和旧总数。
+    const projected = new Set(shipments.map(event => event.orderId));
+    const expected = Math.min(result.pageSize, Math.max(0, result.total - (result.page - 1) * result.pageSize));
+    const summaryTotal = result.summary?.statusBreakdown.reduce((count, entry) => count + entry.count, 0);
+    const counts = result.summary?.shipmentCounts;
+    if (counts) {
+      const latest = new Map<string, typeof shipments[number]["type"]>();
+      for (const row of shipments) {
+        const returning = row.type === "customer_handoff" || row.type === "warehouse_received";
+        const key = JSON.stringify([row.orderId, returning, row.trackingNumber]);
+        if (!latest.has(key)) latest.set(key, row.type);
+      }
+      const pageCounts = { outbound_dispatched: 0, customer_signed: 0, customer_handoff: 0, warehouse_received: 0 };
+      for (const status of latest.values()) pageCounts[status]++;
+      const visibleTypes: readonly (keyof typeof pageCounts)[] = query.shipmentStatus ? [query.shipmentStatus] : RENTAL_CARRIER_SHIPMENT_EVENT_TYPES;
+      // 每个命中订单至少有一票。其余页的票数也必须足以覆盖尚未投影的订单。
+      const remaining = visibleTypes.reduce((sum, type) => sum + counts[type] - pageCounts[type], 0);
+      if (remaining < result.total - projected.size || visibleTypes.some(type => pageCounts[type] > counts[type]
+        || result.items.length === result.total && pageCounts[type] !== counts[type])) {
+        throw new ConflictException("寄送状态统计已变化，请重新读取当前筛选结果");
+      }
+    }
+    if (result.items.length !== expected || (summaryTotal !== undefined && summaryTotal !== result.total)
+      || result.items.some(order => !projected.has(order.id))) {
+      throw new ConflictException("寄送记录已变化，请重新读取当前筛选结果");
+    }
+    return { ...result, shipmentWindow, shipments, shipmentStatus: query.shipmentStatus };
   }
   /**
    * DOC-PRINT-01：订单详情页与 APP 统一读取同一份服务端客户凭证快照。
@@ -1837,7 +1884,18 @@ export class RentalCoreController {
     if (["unlock", "release", "reassign"].includes(body.action) && !hasPermissionCode(req.user, "rental-os:order:reassign")) throw new ForbiddenException("解锁、释放及改配需要独立的资源改配权限");
     const tenantId = req.user.tenantId;
     return this.idempotent.execute({ tenantId, action: "order.assignment", key: idempotencyKeyOf(req), fallbackKey: `assignment:${id}:${body.expectedRevision}`, orderId: id, request: { id, ...body },
-      run: (tx) => this.allocation.manage(tenantId, id, body, tx, req.user.displayName),
+      run: async (tx) => {
+        try { return await this.allocation.manage(tenantId, id, body, tx, req.user.displayName); }
+        catch (error) {
+          // 仅业务校验拒绝会退出本次事务。原键冲突、提交和回读异常仍交幂等执行器判定。
+          if (error instanceof ConflictException && body.submissionId) {
+            const detail = error.getResponse();
+            throw new ConflictException({ ...(typeof detail === "string" ? { message: detail } : detail),
+              statusCode: 409, rejectedSubmissionId: body.submissionId });
+          }
+          throw error;
+        }
+      },
       replay: async () => this.service.getOrder(tenantId, id) });
   }
   @Get("orders/:id/internal-notes") async listInternalOrderNotes(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
@@ -2344,14 +2402,25 @@ export class RentalCoreController {
       request: { orderId: id, newEndAt: body.newEndAt, services: body.services ?? [] },
       orderId: id,
       run: async (tx) => {
-        const { priced } = await this.priceExtension(tenantId, id, body, tx);
-        const result = await this.service.requestOrderExtension(
-          tenantId,
-          id,
-          priced,
-          { idempotencyKey: key, memo: body.memo, operator: req.user.displayName },
-          tx
-        );
+        let result;
+        try {
+          const { priced } = await this.priceExtension(tenantId, id, body, tx);
+          result = await this.service.requestOrderExtension(
+            tenantId,
+            id,
+            priced,
+            { idempotencyKey: key, memo: body.memo, operator: req.user.displayName },
+            tx
+          );
+        } catch (error) {
+          // 只标记锁内定价或受理拒绝。同键并发、提交和原收据回读异常仍由幂等执行器裁定。
+          if (error instanceof ConflictException) {
+            const detail = error.getResponse();
+            throw new ConflictException({ ...(typeof detail === "string" ? { message: detail } : detail),
+              statusCode: 409, rejectedExtensionKey: key });
+          }
+          throw error;
+        }
         await this.business.synchronizeExtensionCoupon(tenantId, result.extension, tx);
         // Core 已在同一事务核对资金/授信；只有真正生效才占用新增服务容量。
         if (result.extension.status === "effective") {

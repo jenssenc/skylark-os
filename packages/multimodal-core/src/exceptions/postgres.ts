@@ -9,7 +9,7 @@ export { decodeExceptionReceipt, decodeIndependentExceptionReceipt, type Excepti
 import { MultimodalError } from "../contracts";
 import type { MultimodalSqlTransaction } from "../postgres";
 import { ExceptionRecordSchema, ExceptionsReceiptSchema, type ExceptionRecord, type ExceptionRecordKind, type ExceptionRecordOf, type OperatorExceptionsQuery } from "./contracts";
-import type { ExceptionsRepository, StoredExceptionsReceipt } from "./ports";
+import type { ExceptionsRepository, IncidentPageQuery, StoredExceptionsReceipt } from "./ports";
 import { OrderDocumentSchema } from "../orders/contracts";
 import { effectiveOrderAllocations, remainingDeliveryObligations } from "../orders/contract-obligations";
 import { PlanRecordSchema, PlansReceiptSchema } from "../transport-plans/contracts";
@@ -50,23 +50,51 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
     return rows.map(row => this.decode(row).value as ExceptionRecordOf<K>);
   }
   async page(query: OperatorExceptionsQuery, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }) {
+    // 货主的申请主体是显式 JSON null。保留 JSONB 比较，缺字段的历史记录不能匹配本人草稿。
+    const ownDraft = drafts ? sql`(v."body" #>> '{value,createdBy}') = ${drafts.userId}
+      AND (v."body" #> '{value,requesterEnterpriseId}') = CAST(${JSON.stringify(drafts.enterpriseId)} AS JSONB)` : sql`FALSE`;
     const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint }>>(sql`WITH visible AS (SELECT ${columns},e.updated_at AS "updatedAt"
       FROM "multimodal_exception_records" e JOIN "multimodal_exception_versions" v ON v.tenant_id=e.tenant_id AND v.id=e.id AND v.revision=e.revision
       WHERE e.tenant_id=${this.tenantId} AND e.order_id=${query.orderId}
       ${query.kind ? sql`AND e.kind=${query.kind}` : empty} ${query.state ? sql`AND e.state=${query.state}` : empty}
       ${query.waybillId ? sql`AND e.waybill_id=${query.waybillId}` : empty}
       AND (e.kind<>'emergency_plan' OR e.operator_enterprise_id=${drafts?.enterpriseId ?? null})
-      AND (e.kind<>'incident_draft' OR (COALESCE((v.body #>> '{value,createdBy}'), jsonb_typeof((v.body #> '{value,createdBy}')))=${drafts?.userId ?? null}
-        AND (v.body #> '{value,requesterEnterpriseId}')=CAST(CAST(${JSON.stringify(drafts?.enterpriseId ?? null)} AS JSONB) AS JSON)))
-      AND (e.kind<>'change_request' OR jsonb_typeof((v.body #> '{value,submittedAt}'))='string'
-        OR (COALESCE((v.body #>> '{value,createdBy}'), jsonb_typeof((v.body #> '{value,createdBy}')))=${drafts?.userId ?? null}
-          AND (v.body #> '{value,requesterEnterpriseId}')=CAST(CAST(${JSON.stringify(drafts?.enterpriseId ?? null)} AS JSONB) AS JSON)))
+      AND (e."kind" <> 'incident_draft' OR (${ownDraft}))
+      AND (e."kind" <> 'change_request' OR jsonb_typeof(v."body" #> '{value,submittedAt}') = 'string' OR (${ownDraft}))
       ${drafts?.enterpriseId === null ? sql`AND (e.kind<>'claim' OR COALESCE((v.body #>> '{value,direction}'), jsonb_typeof((v.body #> '{value,direction}')))='customer_compensation')` : empty}
       ${drafts?.enterpriseId === null ? sql`AND (e.kind<>'change_request' OR e.operator_enterprise_id=e.enterprise_id)` : empty}
       ${operatorEnterpriseId ? sql`AND e.operator_enterprise_id=${operatorEnterpriseId} AND e.kind IN ('delivery','incident','incident_draft','emergency','emergency_plan','change_request') AND e.waybill_id IS NOT NULL` : empty})
       SELECT page.*,totals.total FROM (SELECT COUNT(*)::int AS total FROM visible) totals LEFT JOIN
       (SELECT * FROM visible ORDER BY "updatedAt" DESC NULLS LAST,id DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE ORDER BY page."updatedAt" DESC NULLS LAST,page.id DESC`);
     if (!rows.length) throw new Error("原异常分页缺少总数观察"); return { rows: rows.filter(row => row.id).map(row => this.decode(row)), total: Number(rows[0].total) };
+  }
+  /** 运营仅查已登记的原异常。本人草稿、应急预案、理赔凭证沿各自的业务权限读取。 */
+  async operationsIncidents(enterpriseId: string, query: IncidentPageQuery) {
+    const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint }>>(sql`
+      WITH visible AS (
+        SELECT ${columns}, e."updated_at" AS "updatedAt"
+        FROM "multimodal_exception_records" e JOIN "multimodal_exception_versions" v
+          ON v."tenant_id" = e."tenant_id" AND v."id" = e."id" AND v."revision" = e."revision"
+        WHERE e."tenant_id" = ${this.tenantId} AND e."kind" = 'incident'
+          AND (e."enterprise_id" = ${enterpriseId} OR e."operator_enterprise_id" = ${enterpriseId})
+          ${query.recordId ? sql`AND e."id" = ${query.recordId}` : empty}
+          ${query.orderId ? sql`AND e."order_id" = ${query.orderId}` : empty}
+          ${query.waybillId ? sql`AND e."waybill_id" = ${query.waybillId}` : empty}
+          ${query.state ? sql`AND e."state" = ${query.state}` : empty}
+          ${query.category ? sql`AND v."body" #>> '{value,category}' = ${query.category}` : empty}
+          ${query.from ? sql`AND e."updated_at" >= ${new Date(query.from)}` : empty}
+          ${query.until ? sql`AND e."updated_at" < ${new Date(query.until)}` : empty}
+      )
+      SELECT page.*, totals.total FROM (SELECT COUNT(*) AS total FROM visible) totals LEFT JOIN
+        (SELECT * FROM visible ORDER BY "updatedAt" DESC, "id" DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE
+      ORDER BY page."updatedAt" DESC, page."id" DESC`);
+    if (!rows.length) throw new Error("运营异常分页缺少原总数");
+    const incidents = rows.filter(row => row.id).map(row => {
+      const record = this.decode(row);
+      if (record.kind !== "incident") throw new Error("原异常分页类型不符");
+      return record.value;
+    });
+    return { rows: incidents, total: Number(rows[0].total) };
   }
   async policies(orderId: string, projectId: string | null) {
     const rows = await this.tx.$queryRaw<Indexed[]>(sql`SELECT ${columns} FROM "multimodal_exception_records" e JOIN "multimodal_exception_versions" v

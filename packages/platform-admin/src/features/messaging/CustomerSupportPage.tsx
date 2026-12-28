@@ -53,14 +53,21 @@ function formatMailTime(iso: string, locale: string) {
     : date.toLocaleDateString(locale, { month: "short", day: "numeric" });
 }
 
-export function CustomerSupportPage(props: TenantMessagingPageProps) {
-  const { user, sessionVerified } = useAdminSession();
-  const runtime = useAdminRuntime();
-  if (!sessionVerified || !hasTenantMessagingPermission(user, "system:integration:manage")) return <Result status="403" title="403" />;
-  return <SupportWorkspace key={runtime.currentSessionEpoch()} {...props} />;
+function accessDenied(error: unknown) {
+  const status = (error as { response?: { status?: number } } | null)?.response?.status;
+  return status === 401 || status === 403;
 }
 
-function SupportWorkspace({ renderHeader }: TenantMessagingPageProps) {
+export function CustomerSupportPage(props: TenantMessagingPageProps) {
+  const { tenant, user, sessionVerified } = useAdminSession();
+  const runtime = useAdminRuntime();
+  if (!sessionVerified || !tenant?.tenantId || !user || user.tenantId !== tenant.tenantId
+    || !hasTenantMessagingPermission(user, "system:integration:manage")) return <Result status="403" title="403" />;
+  const scope = JSON.stringify([runtime.currentSessionEpoch(), tenant.tenantId, user.id, user.tenantMembership]);
+  return <SupportWorkspace key={scope} scope={scope} {...props} />;
+}
+
+function SupportWorkspace({ renderHeader, scope }: TenantMessagingPageProps & { scope: string }) {
   const { t, locale } = useLocale(), navigate = useNavigate(), cache = useQueryClient(), { message } = App.useApp();
   const { tenant, user } = useAdminSession();
   const runtime = useAdminRuntime();
@@ -70,32 +77,44 @@ function SupportWorkspace({ renderHeader }: TenantMessagingPageProps) {
     && hasTenantMessagingPermission(runtime.getSession().user, "system:integration:manage");
   const [keyword, setKeyword] = useState(""), [search, setSearch] = useState(""), [page, setPage] = useState(1);
   const [selected, setSelected] = useState<string>();
+  const [revoked, setRevoked] = useState(false);
   const rowButtons = useRef(new Map<string, HTMLButtonElement>());
   useEffect(() => { const timer = setTimeout(() => { setSearch(keyword); setPage(1); }, 250); return () => clearTimeout(timer); }, [keyword]);
-  const emails = useQuery({ queryKey: ["tenant-support-emails", epoch, search, page],
+  const emails = useQuery({ queryKey: ["tenant-support", scope, "list", search, page],
+    enabled: !revoked, retry: false, gcTime: 0,
     queryFn: ({ signal }) => api.emails({ search, page, pageSize: 30 }, signal) });
   const rows = emails.data?.rows ?? [], activeId = selected && rows.some(row => row.id === selected) ? selected : rows[0]?.id;
-  const detail = useQuery({ queryKey: ["tenant-support-email", epoch, activeId], enabled: Boolean(activeId),
+  const detail = useQuery({ queryKey: ["tenant-support", scope, "detail", activeId],
+    enabled: !revoked && !accessDenied(emails.error) && Boolean(activeId), retry: false, gcTime: 0,
     queryFn: ({ signal }) => api.detail(activeId!, signal) });
   const sync = useMutation({ mutationFn: () => {
     if (!isCurrent()) throw new Error(t("当前没有邮箱管理权限"));
     return api.sync();
   }, onSuccess: async result => {
     if (!isCurrent()) return;
-    if (result.quarantined > 0) message.warning(`${result.quarantined} ${t("封邮件超出读取限制或格式异常，已保留提示，请在原邮箱处理。")}`);
-    message.success(result.hasMore ? t("本批邮件已同步，还有待同步邮件，可继续同步。") : t("邮箱同步完成"));
-    try { await cache.invalidateQueries({ queryKey: ["tenant-support-emails", epoch] }, { throwOnError: true }); }
-    catch { if (isCurrent()) message.warning(t("邮件已同步，列表刷新失败，请重新读取。")); }
+    if (!result.quarantined && !result.hasMore) message.success(t("邮箱同步完成"));
+    try { await cache.invalidateQueries({ queryKey: ["tenant-support", scope, "list"] }, { throwOnError: true }); }
+    catch (error) { if (isCurrent() && !accessDenied(error)) message.warning(t("邮件已同步，列表刷新失败，请重新读取。")); }
   }, onError: (error: { response?: { data?: { message?: string } }; message?: string }) => {
-    if (isCurrent()) message.error(error.response?.data?.message ?? error.message ?? t("邮箱同步失败"));
+    if (isCurrent() && !accessDenied(error)) message.error(error.response?.data?.message ?? error.message ?? t("邮箱同步失败"));
   } });
+  // 任一读取或同步拒绝后撤下整个邮箱。清缓存后仍需保持遮断，直到重新核权。
+  const denied = accessDenied(emails.error) || accessDenied(detail.error) || accessDenied(sync.error);
+  useEffect(() => {
+    if (!denied) return;
+    setRevoked(true);
+    setSelected(undefined);
+    cache.removeQueries({ queryKey: ["tenant-support", scope] });
+  }, [cache, denied, scope]);
+  if (revoked || denied) return <Result status="403" title={t("当前没有邮箱管理权限")} />;
+  const batch = sync.data;
   const chooseWithKeyboard = (event: KeyboardEvent, index: number) => {
     if (!["ArrowDown", "ArrowUp", "j", "k"].includes(event.key)) return;
     event.preventDefault(); const offset = ["ArrowDown", "j"].includes(event.key) ? 1 : -1;
     const next = rows[(index + offset + rows.length) % rows.length];
     if (next) { setSelected(next.id); rowButtons.current.get(next.id)?.focus({ preventScroll: true }); }
   };
-  const current = detail.data;
+  const current = detail.data?.id === activeId ? detail.data : undefined;
   const storageError = (emails.error as { response?: { data?: { message?: string } } } | undefined)?.response?.data?.message;
   const heading = { title: t("客服中心"), description: t("邮件客诉"), toolsPlacement: "view" as const,
     view: <span className={styles.sectionTab}><strong>{t("客诉邮件")}</strong><em>{emails.data?.total ?? 0}</em></span>,
@@ -106,6 +125,13 @@ function SupportWorkspace({ renderHeader }: TenantMessagingPageProps) {
     </> };
   return <>
     {renderHeader ? renderHeader(heading) : <PageHeading {...heading} brandName={resolveAdminBrandName(tenant, user)} />}
+    {batch && (batch.quarantined > 0 || batch.hasMore) && <Alert type={batch.quarantined ? "warning" : "info"} showIcon
+      title={locale === "en-US"
+        ? `Synced ${batch.imported} emails${batch.quarantined ? `, ${batch.quarantined} could not be read` : ""}`
+        : `已同步 ${batch.imported} 封邮件${batch.quarantined ? `，另有 ${batch.quarantined} 封无法读取` : ""}`}
+      description={[new Date(batch.syncedAt).toLocaleString(locale),
+        batch.quarantined > 0 && t("部分邮件超出读取限制或格式异常，请到原邮箱查看。已同步的邮件仍可阅读。"),
+        batch.hasMore && t("还有待同步的邮件，可继续同步。")].filter(Boolean).join(" ")} />}
     {emails.data && !emails.data.receiverConfigured && <Alert type="info" showIcon title={t("尚未启用客服邮箱接收")}
       description={t("请在第三方服务的邮箱配置中填写 IMAP 服务器与收件文件夹，启用接收并测试连接。已有邮件仍可查看。")} />}
     {storageError ? <Alert type="error" showIcon title={storageError} /> : <QueryState loading={emails.isLoading} error={emails.error}

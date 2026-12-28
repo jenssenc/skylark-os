@@ -24,12 +24,16 @@ export interface PlatformCoreAdminContribution<TComponent> extends CoreAdminCont
 export type AgentPreparationProps = {
   configuration: NonNullable<AgentCapabilityPreset["configuration"]>;
   /** 仅当前技能原草稿。跨页保留定位，业务正文由原读口重取。 */
-  draft?: Pick<PlatformAgentDraftContext, "read" | "update">;
+  draft?: Pick<PlatformAgentDraftContext, "read" | "update" | "captureSubmittedText">;
   returned?: { reference: unknown; operationId?: string };
   isCurrent(): boolean;
   openPage(pageId: string, params: Record<string, string>, reference?: unknown): void;
+  /** 只读工具也可生成持久方案。这里只提供目标与原任务定位，办理仍由原 Core 裁定。 */
+  readTask?: { goal: string; openOriginal(taskId: string): Promise<void> };
   /** 仅为已匹配来源、写动作和收据读口的显式交办技能提供。 */
-  assignment?: { goal: string; openOriginal(taskId: string): Promise<void> };
+  assignment?: { goal: string; openOriginal(taskId: string): Promise<void>;
+    /** 用户明确切换轮次时，一起替换目标与本次输入引用。 */
+    startTurn?(goal: string, fields?: ReturnType<PlatformAgentDraftContext["read"]>): boolean };
 };
 
 type Capability = { id: string; version: string };

@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { Id, PlatformId } from "../enterprise-contracts";
 import { BillingMoney } from "../billing/contracts";
+import type { Order } from "../orders/contracts";
 import { TransportEvidence, TransportMode, TransportReference, TransportRevision } from "../transport-resources/contracts";
 import { OptimizationReference, DispatchCandidate } from "./contracts";
 const At = z.string().datetime(), Text = z.string().trim().min(1).max(160);
@@ -11,6 +12,20 @@ export const PreviewRouteSearch = z.object({ orderId: Id, expectedOrderRevision:
   sort: z.enum(["earliest_arrival", "lowest_known_cost", "fewest_transfers", "weighted"]), weights: RouteWeights.nullable(),
   maxLegs: z.number().int().min(1).max(12), bufferMinutes: z.number().int().min(0).max(525600), evidence: TransportEvidence }).strict();
 export type PreviewRouteSearch = z.infer<typeof PreviewRouteSearch>;
+
+export function validRouteWeights({ sort, weights }: Pick<PreviewRouteSearch, "sort" | "weights">) {
+  return sort === "weighted" ? !!weights && weights.arrival + weights.cost + weights.transfers === 100 : weights === null;
+}
+
+/** 项目下的单份合同只负责约定的运输段。独立作业和缺少原节点的合同无法比较线路。 */
+export function routeContractWindow(order: Pick<Order, "kind" | "payload" | "state" | "projectScope">) {
+  if (order.kind !== "transport" || order.payload.kind !== "transport" || order.state !== "customer_confirmed") return null;
+  const service = order.projectScope?.service;
+  if (service && !["full_transport", "transport_segment"].includes(service.category)) return null;
+  const from = service?.from ?? order.payload.origin.node, to = service?.to ?? order.payload.destination.node;
+  if (!from || !to || from.id === to.id) return null;
+  return { from, to, readyFrom: service?.fromAt ?? order.payload.readyFrom, until: service?.untilAt ?? order.payload.requestedArrivalAt };
+}
 export const RouteLegObservation = z.object({ route: TransportReference, legIndex: z.number().int().min(0).max(29), routeTitle: Text,
   mode: TransportMode, from: TransportReference, to: TransportReference, fromTitle: Text, toTitle: Text,
   readyAt: At.nullable(), departureAt: At.nullable(), arrivalAt: At.nullable(), handlingMinutes: z.number().int().min(0).nullable(),

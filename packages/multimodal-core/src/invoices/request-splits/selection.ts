@@ -6,6 +6,7 @@ import { moneyCents } from "../../settlements/ledger";
 import { statementDisputeInvoiceLimit } from "../../settlements/statement-disputes/exposure";
 import type { InvoiceContextRunner } from "../context";
 import { InvoiceRequestSchema } from "../contracts";
+import { hasInvoiceExternalFactIn } from "../requests";
 import { InvoiceDisputeQuotaSchema } from "../quota-read-contracts";
 import type { InvoiceQuotaReadSources } from "../quota-read";
 import { assertInvoiceQuota, invoiceConflict, invoiceQuota, sameInvoiceAmounts, sumInvoiceAmounts, validateInvoiceAmounts } from "../ledger";
@@ -19,14 +20,14 @@ export async function prepareInvoiceSplitIn(context: InvoiceRequestSplitContext,
   const original = InvoiceRequestSchema.parse(raw);
   await runner.assertResultAccess(context, { kind: "request", value: original });
   if (original.id !== parentRequestId || original.tenantId !== context.access.tenantId || original.enterpriseId !== context.enterprise.id
-    || original.purpose !== "business" || original.colour !== "blue" || original.state !== "approved" || original.externalOperationId || original.documentId
-    || await context.store.invoices.bookByRequest(context.enterprise.id, parentRequestId)
-    || (await context.store.invoices.requestObservations(context.enterprise.id, parentRequestId)).some(value => value.state === "pending"))
-    invoiceConflict("原申请须已审核且未外发，无真实票据或待核观察，才能拆分");
+    || original.purpose !== "business" || original.colour !== "blue" || original.state !== "approved" || await hasInvoiceExternalFactIn(context, original))
+    invoiceConflict("原申请须已审核且未外发，无官方引用、真实票据或同号差异记录，才能拆分");
   if (original.revision >= Number.MAX_SAFE_INTEGER || Date.parse(original.updatedAt) > runner.clock().getTime())
     invoiceConflict("原申请修订或保存时点不可用于新的分票办理");
   const originals = new Map(original.lines.map(line => [line.chargeId, line]));
-  if (originals.size !== original.lines.length || original.lines.some(line => !line.basis || line.rawOriginal || line.originalAllocationId))
+  if (originals.size !== original.lines.length || !sameInvoiceAmounts(sumInvoiceAmounts(original.lines.map(line => line.amounts)), original.amounts)
+    || original.lines.some(line => !line.basis || line.rawOriginal || line.originalAllocationId || line.basis.direction !== "outgoing"
+      || line.basis.counterpartyId !== original.counterpartyId || requestFingerprint(line.basis.header) !== requestFingerprint(original.header)))
     invoiceConflict("原业务蓝票申请缺少唯一费用及当时价税依据");
   for (const part of input.parts) {
     if (new Set(part.lines.map(line => line.chargeId)).size !== part.lines.length) invoiceConflict("同一子申请不能重复原费用");

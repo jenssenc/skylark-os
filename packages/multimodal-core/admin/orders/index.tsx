@@ -12,7 +12,8 @@ import { AssignInquiry, PoolShareSchema, OrderDocumentSchema, OrdersPage, type O
 import { OrderQuoteEditorPage } from "./editor";
 import { OrderDetailPage } from "./detail";
 import { demandUnit, gateLabels, signatureSummary, orderStatus, OrderChoice, OrderFacts, OrderOperationFeedback, destination, kindLabels, noteField, permit, stateLabels, useOrderOperation, useOrdersNavigation } from "./shared";
-import { modeLabels, EnterpriseEntry, EnterprisePickerList, useMultimodalListState } from "../transport-resources/shared";
+import { modeLabels, EnterprisePickerList, useMultimodalListState } from "../transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
 import {
   CardDividerRow,
   CardMetaList,

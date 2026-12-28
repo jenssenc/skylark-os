@@ -14,6 +14,9 @@ import type { ReverseTransportArrangements } from "./reverse-arrangements";
 import { assertOriginReturnIn } from "./origin-return-source";
 import { dispositionReplacementIn } from "./disposition-supersession";
 import { NonCollectionSupervision } from "./non-collection-supervision";
+import { insuranceCasePending } from "./insurance-case-contracts";
+import { PickupShortages } from "./contracts";
+import { pickupShortagesIn } from "./pickup-shortage";
 import { uncollectedCustodian, uncollectedCustodyWorkIn, uncollectedReportIn } from "./uncollected-reverse-source";
 
 export class IncidentTransactions {
@@ -42,10 +45,33 @@ export class IncidentTransactions {
       affected: [], resolutionIds: [], resolvedAt: null, resolutionEvidence: null, liability: "undetermined" });
     await context.store.exceptions.save({ kind: "incident", value }, 0); return { order, value };
   }
+  pickupShortages(principal: CorePrincipal, enterpriseId: string, handoverId: string) {
+    return this.workflow.execution.run({ principal, permission: "exceptions:read", purpose: "business", write: false }, async (store, access) => {
+      const context = this.workflow.context(principal, { store, access });
+      const { order, pickup, rows } = await pickupShortagesIn(this.cargo, context, enterpriseId, handoverId);
+      return PickupShortages.parse({ enterpriseId, orderId: order.id, handoverId, revision: pickup.revision, receivedAt: pickup.receivedAt,
+        rows: rows.map(({ position: _position, hold: _hold, ...row }) => row) });
+    });
+  }
   report(principal: CorePrincipal, enterpriseId: string | null, input: unknown) {
     const command: z.infer<typeof ReportOperatorIncident> = enterpriseId ? ReportOperatorIncident.parse(input) : ReportIncident.parse(input),
       permission = enterpriseId ? "exceptions:manage" : "orders:self";
     return this.workflow.change(principal, enterpriseId, permission, "report_incident", command.orderId, command, async context => {
+      if (enterpriseId && command.pickupShortage) {
+        const order = await this.workflow.order(context, command.orderId);
+        await this.workflow.owner(context, order, enterpriseId, "exceptions:manage", true);
+        if (command.nonCollection || command.waybillId || command.category !== "shortage" || Date.parse(command.occurredAt) > this.workflow.clock().getTime())
+          return planConflict("交出短少须按原节点单独登记实际调查时间");
+        const stamp = this.workflow.stamp(context, order, enterpriseId);
+        const source = await this.cargo.transferPickupShortageIn(context, order, stamp.id, command.pickupShortage, command.occurredAt, command.evidence);
+        const value = IncidentSchema.parse({ ...stamp, state: "open", category: "shortage", deliveryId: null, waybillId: null,
+          occurredAt: command.occurredAt, description: command.description, evidence: command.evidence, affected: [source.affected],
+          pickupShortage: { ...command.pickupShortage, originalHoldId: source.originalHoldId, reportOperationId: command.operationId },
+          resolutionIds: [], resolvedAt: null, resolutionEvidence: null, liability: "undetermined" });
+        await context.store.exceptions.save({ kind: "incident", value }, 0);
+        const receipt = this.workflow.result(context, order, enterpriseId, command.operationId, "report_incident", [{ kind: "incident", value }]);
+        await this.workflow.event(context, receipt, "incident_reported", command.evidence); return receipt;
+      }
       if (enterpriseId && command.nonCollection) return this.recordNonCollectionIn(context, enterpriseId, command, command.nonCollection);
       const { order, value } = await this.recordIn(context, enterpriseId, command);
       const receipt = this.workflow.result(context, order, enterpriseId, command.operationId, "report_incident", [{ kind: "incident", value }]);
@@ -88,6 +114,16 @@ export class IncidentTransactions {
       const incident = await this.workflow.get(context, "incident", command.incidentId), order = await this.workflow.order(context, incident.orderId); expectPlanRevision(incident, command.expectedIncidentRevision);
       await this.workflow.owner(context, order, enterpriseId, "exceptions:confirm", true);
       if (incident.state !== "open" || new Set(command.lines.map(value => value.positionId)).size !== command.lines.length) planConflict("只能对未完异常逐一提出互不重复的原位置处置");
+      if (incident.pickupShortage) {
+        const affected = incident.affected[0], line = command.lines[0];
+        if (!["release", "confirmed_loss"].includes(command.kind) || command.lines.length !== 1 || !affected?.holdId
+          || line.holdId !== affected.holdId || line.positionId !== affected.positionId || compare(decimal(affected.quantity), decimal(line.quantity)) !== 0)
+          return planConflict("节点短少只可沿本次完整冻结提出找回解冻或确认灭失");
+        const previous = await context.store.exceptions.records(order.id, "disposition");
+        if (previous.some(item => item.incidentId === incident.id && (item.state === "proposed" || item.state === "executed"
+          || item.state === "accepted" && item.id !== command.supersedes?.id)))
+          return planConflict("同一笔短少已有待确认、待执行或已执行的处置，请核对原方案");
+      }
       const facts = await this.cargo.facts(context, order);
       for (const line of command.lines) {
         const position = facts.positions.find(value => value.id === line.positionId); expectPlanRevision(position, line.expectedRevision);
@@ -287,6 +323,7 @@ export class IncidentTransactions {
       const previous = await this.workflow.get(context, "incident", id), order = await this.workflow.order(context, previous.orderId); expectPlanRevision(previous, command.expectedRevision);
       await this.workflow.owner(context, order, enterpriseId, "exceptions:confirm", true);
       if (previous.state !== "open") planConflict("异常已经办结");
+      if (previous.insuranceCases?.some(insuranceCasePending)) planConflict("保险报案仍待核准或拒赔原件，不能先办结异常");
       const facts = await this.cargo.facts(context, order), dispositions = (await context.store.exceptions.records(order.id, "disposition")).filter(value => value.incidentId === previous.id);
       const claims = (await context.store.exceptions.records(order.id, "claim")).filter(value => value.incidentId === previous.id);
       if (claims.some(value => ["submitted", "offered"].includes(value.state))) planConflict("原异常仍有待核或待对方确认索赔，不能先办结");

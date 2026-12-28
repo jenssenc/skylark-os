@@ -11,19 +11,21 @@ import { identifyAiCollaborationCustomerTaskIntent } from '@rental-os/ai-native-
 import { aiPersistenceScopeColumns, aiStepActionId } from '@rental-os/ai-native-server/task-steps';
 import { withRequiredHeldAiTaskTransaction } from '@rental-os/ai-native-server/task-transactions';
 import { createCrmRenewalTaskParticipant } from '@rental-os/crm-core/collaboration';
-import { CRM_RENEWAL_PROPOSAL_TARGET, CRM_FOLLOWUP_TOOL, CreateCrmCustomerTaskSchema, CrmIdSchema, CrmMemberIdSchema } from '@rental-os/crm-core/contracts';
+import { CRM_RENEWAL_PROPOSAL_TARGET, CRM_FOLLOWUP_TOOL, CRM_RENEWAL_STEPS, CrmRenewalDraftVersionSchema,
+  CreateCrmCustomerTaskSchema, CrmIdSchema, CrmMemberIdSchema } from '@rental-os/crm-core/contracts';
 
 type Tx = Prisma.TransactionClient;
 export const CRM_RENEWAL_AI_TOOL = CRM_FOLLOWUP_TOOL;
 /** 旧提案的字面动作号仅用于核对历史。新 Step 用它作唯一登记引用。 */
-export const CRM_RENEWAL_AI_ACTION_ID = 'crm-renewal-followup';
-export const CRM_RENEWAL_REGISTRATION_REF = CRM_RENEWAL_AI_ACTION_ID;
+export const CRM_RENEWAL_AI_ACTION_ID = CRM_RENEWAL_STEPS.followup.registrationRef;
+export const CRM_RENEWAL_REGISTRATION_REF = CRM_RENEWAL_STEPS.followup.registrationRef;
 const locator = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$(?![\s\S])/u);
 const hash = z.string().regex(/^[a-f0-9]{64}$(?![\s\S])/u);
 export const CrmRenewalAiActionSchema = z.object({
   contractVersion: z.literal('crm-renewal-task-action-v1'), tenantId: locator, ownerId: CrmMemberIdSchema,
   collaborationId: locator.max(36), planRevision: z.number().int().min(1).max(8),
   planHash: hash, goalHash: hash, sourcesHash: hash, customerId: CrmIdSchema,
+  draft: CrmRenewalDraftVersionSchema.optional(),
   customerRevision: z.string().min(1).max(191), resultId: locator.max(36).optional(), command: CreateCrmCustomerTaskSchema
 }).strict();
 export type CrmRenewalAiAction = z.infer<typeof CrmRenewalAiActionSchema>;

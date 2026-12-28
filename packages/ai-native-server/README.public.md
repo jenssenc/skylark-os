@@ -4,11 +4,15 @@
 
 `model-configuration` 提供配置校验、原连接、Profile 仓储与原操作收据。宿主须核实当前权限，在原事务内提交，按原主体和工作空间核对保存结果。`model-adapters` 提供 Responses 和 Messages 编解码、流式解析、用量校验与计数材料生成。宿主提供已授权工具、选择计数范围并控制实际调用，材料摘要不能替代用量收据。`task-transitions` 和 `task-steps` 校验转换条件及检查点，提交仍须原租约、修订和授权。`request-binding` 的 `withRequestAbort` 只停止等待。断线后须按原操作核对执行结果。
 
-委托管理、原控制回执与事件唤醒沿用原有公共出口。宿主须自行装配可信事件源、当前授权、预算和原派发收据，安装本包不会自动启动巡检。局部重规划、跨 Core 候选和批次交付核验保留在仓库源码中，未向宿主导出。依赖早期开发版这些入口的接入方须保持原版配对，待宿主完成授权、业务执行和恢复验证后再升级。
+委托管理、原控制回执与事件唤醒沿用原有公共出口。宿主须自行装配可信事件源、当前授权、预算和原派发收据，安装本包不会自动启动巡检。CRM 通过 `runtime/plan-graph-replan` 的 `validatePlanGraphGuardrails` 核对续租计划，Rental 通过 `preparePartialReplan` 校验局部重规划。两者均须配套构建，校验本身不触发执行。跨 Core 候选和批次交付核验仍保留在源码内。依赖早期开发版这些入口的接入方须保持原版配对。
 
 `@rental-os/ai-native-server/collaboration-plan` 按固定续租模板核对提案、依赖和原派发记录，生成受限的计划修订及原客户待办意图标识。默认单人协调，多角色模式只支持客户、租赁、政策知识三项分析。已派发或结果未明的节点保留原绑定。宿主必须核验当前权限、计划修订、原批准与业务收据，本模块不启动任务或创建待办。
 
 通过 `@rental-os/ai-native-server/delegation` 的 `createPrismaDelegationMandateStore` 接入原租户事务，配合 `createDelegationMandateService` 保存长期委托和控制回执。宿主须提供当前管理权、原收据权、委托主体与预算核验。只读收据不触发派发。
+
+`readDelegationActivePeriodsOn` 供宿主在本人原收据授权事务内核对历史。按最近 32 个生效修订的原回执还原委托有效区间，排除被拒绝的控制命令。缺版、主体不符或定义摘要不同会中断核对。历史区间只用于检查既有触发和回执。
+
+`authorizeMandateDispatchIn` 和 `dispatchWakeupRunIn` 通过 `wakeupLimit` 传递单次上限与周期剩余额度的较小值。调用、输入和输出 token、同币种最小货币单位分别核对。仅已确认为无模型路径的只读巡检可用零 token 额度。宿主按本轮限额执行，模型调用仍须经原 Gateway 预占和结算。
 
 公共 `0.2.1` 服务包提供模型配置、SaaS 设置、Task／Run／Step、会话与原结果、唯一 Gateway 及预算账、通用审批、知识和正文保留。业务 Core 的场景、工具、授权、业务执行和结果字段由其所属宿主提供。
 
@@ -102,6 +106,8 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 ## Core 目标结果核验
 
+受限来源场景通过 `verification.resultSources` 传入原成果仓储使用的 `AiTaskResultSourceAuthority`，在同库复核原始依赖和当前权限。缺少必需的参加者时，对应模型成果不可核实。
+
 `task-observation` 的 `TaskGoalVerificationReader` 将目标条件、原计划、Step／Artifact 绑定和交付前复权统一在公共层。Core 通过 `TaskGoalEvidenceSource` 登记准确的 Core／能力版本／条件／证据规则／来源及工具版本，提供原业务读取和当前源 ACL。重复、缺件或未登记的来源不能核实，升级须保留历史版本读取规则，不从模型文字或页面状态推断成功。
 
 `createPublicTaskObservation({ ..., planDb, verification: { db, sources } })` 要求数据库引用完全相同；`verification({ taskId }, signal)` 使用原计划和当前权限。需要原目标正文投影的 Core 可直接创建 reader，计划端口仍必须读取同一原库及受权原输入。来源返回值复用正式合同逐条件校验；已核实来源在交付前复读，临时失败仅撤下对应证明，权限拒绝、Task／计划或证据内容变化撤回整份结果。整次读取限制5秒，取消后停止后续读取；没有模型调用、任务转换、重派、批准或金融账结清。
@@ -129,6 +135,12 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 Rental 兼容实现与现行测试由同仓 `packages/rental-legacy-ai-server` 和 `tests` 维护。原独立仓库保留历史快照。新宿主按同一固定版本选取公共包及其消费者，只使用清单内的正式出口。
 
-`collaboration-policy` 校验有限并发、期限、纯读重试、角色配额、上下文/输出、模型总额与专业份额，并把创建时政策保存在协作根。`createPublicAiCollaborationBudgets` 从该原快照绑定两类原账参加者；补充分析与同角色首节点共用角色额度。`collaboration-settings` 的读/保存/停用沿原租户配置主体参加者办理，宿主须检查真实路由和工具登记；未提供这些检查不可启用。默认单 Agent，显式多 Agent仍须当前原权限。此应用服务尚未注册宿主 HTTP 或管理页面。
+`collaboration-policy` 校验有限并发、期限、纯读重试、角色配额、上下文/输出、模型总额与专业份额，并把创建时政策保存在协作根。`createPublicAiCollaborationBudgets` 从该原快照绑定两类原账参加者；补充分析与同角色首节点共用角色额度。`collaboration-settings` 的读/保存/停用沿原租户配置主体参加者办理，宿主须检查真实路由和工具登记；未提供这些检查不可启用。默认单 Agent，显式多 Agent仍须当前原权限。管理页面和 HTTP 按宿主选装。
 
-`collaboration-persistence.claimDispatch` 在原scope/根锁下领取已有派发，保留原Task键并递增fence；同CAS只回读原领取。只有未领取、无Step/资源记录的原首Run能进入新工作，其他情形只准原结果观察。`bindPublicAiCollaborationDispatchAuthority` 返回原Task/Run/Step仓储可消费的Native参加者；它不返回完整Gateway/effect权威，也不认证worker。所有效果和Gateway入口还须装配同一围栏与当前授权；未完成这些接线时不可启用后台外发。领取回执在当前绑定内有效，复制或反序列化回执不能获得写权。租户和根并发在scope锁下核对，RUNNING/unknown不会因派发租约过期被当作空槽。
+协作派发登记、获批待办从等待恢复和 `collaboration-persistence.claimDispatch` 都在原 scope 和协作根锁下核对并发。等待人工时释放空闲槽，未决步骤、可能生效的动作和外部待核占用沿原证据处理。新分析只接受未开始的原首轮。执行获批待办时还须核对当前审批版本、原动作指纹及未执行的待办步骤。续签和恢复都沿用原任务、操作键和余额。启动证据、资源占用或结果待核时，先核原账。`bindPublicAiCollaborationDispatchAuthority` 返回的领取权威只在原绑定内有效。
+
+`reconcileApprovedWait` 仅供原负责人核对进程中断的待办。以原任务、运行、审批修订和摘要定位，核对原分析、未启动的步骤及原账。恢复等待、回收过期租约和推进围栏在同一事务内完成，恢复后仍须单独确认执行。
+
+`runtime/plan-graph-replan` 按原账扣除已用资源和新计划的步数、模型调用次数。传入 `attestedCheckpoints` 时按 `JSON.stringify([coreId, checkpointId])` 定位。只有在目录内唯一的检查点名才可单独使用。重规划时，直接和间接依赖的保留步骤均需已核实的 `originalReceiptRef`。
+
+审批关口须由宿主在对应能力版本登记 `approvalGate`。新动作使用原关口时，宿主须核对原批准仍适用于当前对象、内容和依据，再在 `revalidatedApprovalGates` 中传入 `JSON.stringify([原关口节点 ID, 新动作节点 ID])`。计划检查通过后仍需原审批消费和实时权限。

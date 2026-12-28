@@ -44,7 +44,7 @@
 
 [物流材料子域](src/waybills/event-drafts/services.ts)提供本人材料列表、详情、准备及人工整趟提交，后台入口沿[原运单贡献](admin/waybills/index.tsx)。保存和撤回仅登记材料；核实后发运／到达沿原运单门槛、货量账和同一事务，材料关联与原运单收据一起提交。原号读取重核作者、当前企业权限及准确历史版本，未知结果只观察完整原命令。九个普通HTTP入口共用原Guard；044仅登记三张材料表，实际SQL、页面及Task／Runner批准链仍须单独核验。
 
-[货主账务导航](src/customer-center.ts)与[官网](../../apps/multimodal-web/README.md)消费正式客户端出口，提供费用、账单、付款凭证、优惠及开票申请。数据与动作仍由原服务复权；文件下载能力未装配时不提供下载执行。
+[货主账务导航](src/customer-center.ts)与[官网](../../apps/multimodal-web/README.md)消费正式客户端出口，提供费用、账单、付款凭证、优惠及开票申请。客户可沿[原账单](src/settlements/statement-disputes/client.ts)逐行认可或提出异议，按原操作号回查收据，并读取[本人积分流水](src/benefits/customer-ledger-client.ts)与[建议奖励结果](src/benefits/customer-rewards/client.ts)。各项均由原服务复核当前权限。文件下载须有正式下载接点。
 
 客户[付款准备](src/settlements/payment-orders/client.ts)可从本次获权账单费用行保存原 `statementId`，改选账户时继续保留该来源；普通合同费用入口仍不要求账单。原[付款服务](src/settlements/payment-orders/service.ts)在准备和确认时复核同租户、本企业、本客户、有效待确认或已确认账单及所选行金额，再沿原债务余额和待付占额裁定。来源关联不产生第二份债权，也不把方案、付款核实和核销合成一个状态。
 
@@ -60,7 +60,7 @@
 
 [知识来源子域](src/knowledge-bindings/README.md)把原MM04已发布版本关联到原C06文档及ACL版本，提供七项管理入口和原Shell三页。根在portal建立后创建唯一服务，保存草稿、版本、统一操作号、独立收据及原审计均参加同一Native；统一原号恢复复用该当前事务，不再进入执行器。显式`KnowledgeBindingHost`只提供真实知识上下文、原C06端口、来源证明和复权。普通草稿与原号读取不加载选装C06；未接真实tenant范围或导入证明时预览保持`not_connected`，不能启用。公共NULL收据的索引企业及快照均为NULL，不伪造企业或旧域结果。038登记三张引用／历史／独立收据表；039以统一索引承接父键，两个版本均未执行SQL，入口注册与源码接线不表示完整T01或实际页面已验收。
 
-[运营查询](src/operations-sources.ts)以独立 `platform-operations:read` 和当前全平台范围读取已登记原对象；统计仍使用原报表算法与历史截止，缺来源明确返回缺项。当前已接企业、客户、合作关系、合同、运单、客服及账票付款投影，项目货物、异常、集成及自动化目录待原领域接入。[治理事项](src/communications/governance-intake/README.md)保存原材料和责任草稿，提交后交原客服待接手；拟接收人未确认前保持平台当前责任。运营、政府双角色按动作核独立权限，均不取得企业经营写权。
+[运营查询](src/operations-sources.ts)以独立 `platform-operations:read` 和当前全平台范围读取已登记原对象；统计仍使用原报表算法与历史截止，缺来源明确返回缺项。可联查企业、客户、合作关系、运输项目、合同、运单、货位、异常、客服、账票付款、承运接口与自动经营政策。[治理事项](src/communications/governance-intake/README.md)保存原材料和责任草稿，提交后交原客服待接手；拟接收人未确认前保持平台当前责任。运营、政府双角色按动作核独立权限，均不取得企业经营写权。
 
 [普通业务待办](src/communications/work-items/README.md)从本人原消息及准确监管原操作读取四类当前投影，根只装配一份服务，沿原权限、同一事务和原收据复权。后台与货主分别走原消息详情，监管沿原事项进入；普通待办不等待Task、知识或模型在线，不把收件／已读当作业务完成。`/event-work-items`出口仅交付浏览器同源合同，稳定键与摘要沿服务端原指纹，不能由前端生成身份、业务权或任意路径。
 

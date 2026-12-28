@@ -15,6 +15,7 @@ export interface SettlementRepository {
   /** 无scope仅供已独立核完整企业读权的内部投影；营运列表必须传同事务readScope。 */
   charges(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope): Promise<{ rows: Charge[]; total: number }>;
   charge(enterpriseId: string, id: string): Promise<Charge | undefined>;
+  receivableRevision?(enterpriseId: string, id: string, revision: number): Promise<Charge | undefined>;
   chargeBySource(enterpriseId: string, source: FeeSourceReference): Promise<Charge | undefined>;
   saveCharge(value: Charge, expectedRevision: number): Promise<void>;
   chargeDue(enterpriseId: string, chargeId: string, cutoff?: string): Promise<import("./contracts").ChargeDue | undefined>;
@@ -46,6 +47,8 @@ export interface SettlementRepository {
   statementPaymentCandidates(enterpriseId: string, query: StatementRepositoryQuery, scope: SettlementReadScope,
     after?: Pick<Statement, "createdAt" | "id">): Promise<Statement[]>;
   statement(enterpriseId: string, id: string): Promise<Statement | undefined>;
+  /** 原首次提交收据定位。确认和换单均沿此版本核对已出账行。 */
+  statementSubmissions?(enterpriseId: string, ids: readonly string[]): Promise<Map<string, string>>;
   statementsForCharge(enterpriseId: string, chargeId: string): Promise<Statement[]>;
   saveStatement(value: Statement, expectedRevision: number): Promise<void>;
   costs(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope): Promise<{ rows: CostAllocation[]; total: number }>;
@@ -64,7 +67,8 @@ export interface SettlementRepository {
   reconciliationDraft(enterpriseId: string, id: string): Promise<ReconciliationDraft | undefined>;
   appendReconciliationDraft(value: ReconciliationDraft): Promise<void>;
 }
-export type SettlementAccess = EnterpriseAccess & import("../reporting/operations/access").PlatformOperationsReadAccess & { settlementPermissions?: readonly SettlementPermission[]; revalidate?(): Promise<void> };
+export type SettlementAccess = EnterpriseAccess & import("../reporting/operations/access").PlatformOperationsReadAccess
+  & Pick<import("../invoices/ports").InvoiceAccess, "invoicePermissions"> & { settlementPermissions?: readonly SettlementPermission[]; revalidate?(): Promise<void> };
 export type SettlementStoredReceipt = StoredReceipt & { settlement?: SettlementResult };
 export interface SettlementStore extends EnterpriseRepository {
   settlements: SettlementRepository;
@@ -124,9 +128,13 @@ export interface SettlementCloseoutFact {
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
   documentsComplete: boolean | null; invoicesComplete: boolean | null; financialSourceComplete: boolean;
   reasons: string[]; sourceVersion: string;
+  /** 独立服务在票据明细装配前固定原财务来源，后续逐层并入核准、对账和红冲依据。 */
+  financialSourceVersion?: string;
   details?: CloseoutDetails;
   contractFees?: import("./contracts").CloseoutContractFees;
   additionalFees?: Closeout["additionalFees"];
+  /** 同一事务重核的本合同全部附加费核准版本，仅供结单范围校验，不写入历史报告。 */
+  additionalFeeVersion?: string;
 }
 /** 同一原银行款项的用途投影；消费者保留银行余额，只按已执行结转限制本合同可用资金。 */
 export interface SettlementPrepaidSources {

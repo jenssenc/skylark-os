@@ -37,7 +37,8 @@ export function CustomerMessageInitialRead({ context, http }: { context: ClientP
   const firstRead = useRef<{ key: string; basis: string; done: boolean } | undefined>(undefined);
   const live = useRef({ key, page, disabled }); live.current = { key, page, disabled };
   useEffect(() => {
-    if (disabled || !scope || !page.actionBasis || !view.writable) return;
+    // 操作后重读会重新挂载详情，不能把用户刚标为未读的消息再次自动改成已读。
+    if (disabled || !scope || !page.actionBasis || !view.writable || view.getSnapshot().feedback) return;
     const current = () => {
       const state = view.getSnapshot();
       return live.current.key === key && live.current.page === page && !live.current.disabled && state.generation === generation
@@ -57,7 +58,7 @@ export function CustomerMessageInitialRead({ context, http }: { context: ClientP
       if (!active || !current() || firstRead.current !== initial || initial.done) return;
       initial.done = true;
       const state = view.getSnapshot();
-      if (unread && !state.busy && !state.receiptError && !state.pending.some(reference => reference.targetId === id)) return view.execute("read", {});
+      if (unread && !state.busy && !state.feedback && !state.receiptError && !state.pending.some(reference => reference.targetId === id)) return view.execute("read", {});
     }).catch(() => { /* 不补发；手动状态动作及原结果核对仍可用。 */ }).finally(stop);
     return () => { active = false; stop(); view.runtime.cancel(slot); };
   }, [key, page, disabled, view, http]);

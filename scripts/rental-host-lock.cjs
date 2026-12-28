@@ -32,7 +32,7 @@ const publicDataSdkVersions = new Map([
     archive: 'vendor/ai-native-data-public-0.2.13.tgz', spec: 'file:../../vendor/ai-native-data-public-0.2.13.tgz' })],
   ['0.2.15', Object.freeze({ ...publicDataSdk, version: '0.2.15', declaration: '0.2.15',
     archive: 'vendor/ai-native-data-public-0.2.15.tgz', spec: 'file:../../vendor/ai-native-data-public-0.2.15.tgz' })],
-  ...['0.2.17', '0.2.19', '0.2.21', '0.2.23', '0.2.25'].map(version => [version, Object.freeze({ ...publicDataSdk, version, declaration: version,
+  ...['0.2.17', '0.2.19', '0.2.21', '0.2.23', '0.2.25', '0.3.3'].map(version => [version, Object.freeze({ ...publicDataSdk, version, declaration: version,
     archive: `vendor/ai-native-data-public-${version}.tgz`, spec: `file:../../vendor/ai-native-data-public-${version}.tgz` })])
 ]);
 /** 由固定源码的 package.public.json 选择准确归档；未知版本不猜测路径或放宽范围。 */

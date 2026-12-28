@@ -4,7 +4,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
 import { AwardSuggestion, BenefitRuleSchema, BenefitsQuery, ChangeBenefitRule, ClaimCoupon, CouponIssueSchema,
   CouponRuleFields, ExchangePoints, ExpireBenefits, IssueCoupon, Points, PointsGrantSchema, PointsLedgerSchema, PointsRuleFields,
-  RevokeCoupon, RevokeSuggestionReward, SaveBenefitRule, SuggestionRewardSchema,
+  RevokeCoupon, RevokeSuggestionReward, RewardCandidatePage, RewardCandidateQuery, SaveBenefitRule, SuggestionRewardSchema,
   type BenefitReservation, type BenefitRule, type BenefitsPermission, type BenefitsResult, type CouponIssue, type PointsExchangeSnapshot, type PointsGrant, type PointsLedger } from "./contracts";
 import { cents, fromCents, validateBenefitRule } from "./calculation";
 import { authorizeBenefitCustomer, authorizeBenefits, benefitConflict, benefitCustomer, benefitStamp, expectedBenefitRevision, requireNewBenefits, type BenefitsContext } from "./context";
@@ -14,6 +14,8 @@ import { BenefitsTransactions } from "./transactions";
 import { CustomerBenefitOffer, CustomerBenefitOffers } from "./customer-contracts";
 import { readBenefitReservationIn } from "./read-authority";
 import { CustomerBenefitsLedgerService } from "./customer-ledger";
+import { CustomerQuoteBenefitRequest, CustomerQuoteBenefitScope } from "./customer-reads/quote-contracts";
+import { customerQuoteBenefitsIn } from "./customer-reads/quote-service";
 
 export class MultimodalBenefitsService {
   readonly transactions: BenefitsTransactions;
@@ -32,10 +34,19 @@ export class MultimodalBenefitsService {
   private read<T>(principal: CorePrincipal, enterpriseId: string, permission: BenefitsPermission, work: (context: BenefitsContext) => Promise<T>, customerId?: string) {
     if (principal.audience !== (customerId ? "client" : "operator")) throw new MultimodalError("denied", "当前受众不能使用该权益入口");
     return this.execution.run({ principal, permission, purpose: "business" }, async (store, access) => {
-      const context = await this.context(store, access, enterpriseId, customerId);
-      if (customerId) await authorizeBenefitCustomer(context, customerId, false); else await authorizeBenefits(context, permission);
-      const result = await work(context), current = await this.context(store, access, enterpriseId, customerId);
-      if (customerId) await authorizeBenefitCustomer(current, customerId, false); else await authorizeBenefits(current, permission);
+      const authorized = async () => {
+        const context = await this.context(store, access, enterpriseId, customerId);
+        if (customerId) await authorizeBenefitCustomer(context, customerId, false);
+        else {
+          // 候选仅供当前能代表企业发奖的岗位选择，普通查询和监管读权不开放此名单。
+          const awarding = permission === "benefits:reward";
+          await authorizeBenefits(context, permission, awarding);
+          if (awarding) requireNewBenefits(context);
+        }
+        return context;
+      };
+      const result = await work(await authorized());
+      await authorized();
       return result;
     });
   }
@@ -169,6 +180,14 @@ export class MultimodalBenefitsService {
   coupons(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const query = BenefitsQuery.parse(input); return this.read(principal, enterpriseId, "benefits:read", ({ store }) => store.benefits.coupons(enterpriseId, query));
   }
+  selfQuoteBenefits(principal: CorePrincipal, params: unknown, input: unknown) {
+    const scope = CustomerQuoteBenefitScope.parse(params), query = CustomerQuoteBenefitRequest.parse(input);
+    return this.read(principal, scope.enterpriseId, "benefits:self", context => {
+      if (principal.subjectId !== context.access.userId || principal.tenantId !== context.access.tenantId)
+        throw new MultimodalError("denied", "客户身份与本次报价读取不符");
+      return customerQuoteBenefitsIn(context, this.sources, this.transactions, scope, query, this.clock);
+    }, scope.customerId);
+  }
   selfCoupons(principal: CorePrincipal, enterpriseId: string, customerId: string, input: unknown) {
     const query = BenefitsQuery.parse(input);
     return this.read(principal, enterpriseId, "benefits:self", async ({ store, access }) => {
@@ -221,9 +240,10 @@ export class MultimodalBenefitsService {
     Id.parse(id); const parsed = RevokeCoupon.parse(input);
     return this.change(principal, enterpriseId, "benefits:issue", `coupon-revoke:${id}`, parsed, false, async context => {
       const previous = await context.store.benefits.coupon(enterpriseId, id); expectedBenefitRevision(previous, parsed.expectedRevision);
-      if (!previous || previous.state !== "available") benefitConflict("只有尚未占用的券可撤回，已成交优惠不能直接删除");
-      const value = CouponIssueSchema.parse({ ...previous!, ...benefitStamp(context, this.clock(), previous!), state: "revoked", budgetAmount: "0.00", evidence: parsed.evidence });
-      await context.store.benefits.saveCoupon(value, previous!.revision); return { kind: "coupon", action: "revoke", value };
+      if (!previous || previous.state !== "available") return benefitConflict("只有尚未占用的券可撤回，已成交优惠不能直接删除");
+      if (previous.source === "suggestion") return benefitConflict("请从建议奖励撤回这张券，以便同时更新原奖励记录");
+      const value = CouponIssueSchema.parse({ ...previous, ...benefitStamp(context, this.clock(), previous), state: "revoked", budgetAmount: "0.00", evidence: parsed.evidence });
+      await context.store.benefits.saveCoupon(value, previous.revision); return { kind: "coupon", action: "revoke", value };
     });
   }
   private async appendPoints(context: BenefitsContext, grant: PointsGrant, kind: PointsLedger["kind"], amount: string, operationId: string, sourceId: string, evidence: string) {
@@ -294,33 +314,44 @@ export class MultimodalBenefitsService {
   rewards(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const query = BenefitsQuery.parse(input); return this.read(principal, enterpriseId, "benefits:read", ({ store }) => store.benefits.rewards(enterpriseId, query));
   }
+  rewardCandidates(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+    const query = RewardCandidateQuery.parse(input);
+    return this.read(principal, enterpriseId, "benefits:reward", async ({ store, access }) => {
+      const page = await store.benefits.rewardCandidates(enterpriseId, query);
+      return RewardCandidatePage.parse({ tenantId: access.tenantId, enterpriseId, kind: query.kind, rows: page.rows, total: page.total });
+    });
+  }
   awardSuggestion(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const parsed = AwardSuggestion.parse(input);
     return this.change(principal, enterpriseId, "benefits:reward", "suggestion-award", parsed, true, async context => {
-      if (!this.sources.suggestion) benefitConflict("尚未接入原建议审核事实，不能发放奖励");
-      const suggestion = await this.sources.suggestion!(context.store, context.access, enterpriseId, parsed.suggestionId);
-      if (!suggestion || suggestion.tenantId !== context.access.tenantId || suggestion.enterpriseId !== enterpriseId || suggestion.suggestionId !== parsed.suggestionId || suggestion.state !== "approved") benefitConflict("未取得本企业可承担的已审核建议事实");
+      if (!this.sources.suggestion) return benefitConflict("尚未接入原建议审核事实，不能发放奖励");
+      const suggestion = await this.sources.suggestion(context.store, context.access, enterpriseId, parsed.suggestionId);
+      if (!suggestion || suggestion.tenantId !== context.access.tenantId || suggestion.enterpriseId !== enterpriseId || suggestion.suggestionId !== parsed.suggestionId || suggestion.state !== "approved")
+        return benefitConflict("未取得本企业可承担的已审核建议事实");
+      if (parsed.expectedSuggestionRevision !== undefined && parsed.expectedSuggestionRevision !== suggestion.revision)
+        throw new MultimodalError("revision_conflict", "建议已变化，请重新选择当前采纳记录");
       const rule = await this.published(context, parsed.ruleId);
-      await benefitCustomer(context, suggestion!.customerId, suggestion!.userId);
+      await benefitCustomer(context, suggestion.customerId, suggestion.userId);
       const existing = await context.store.benefits.suggestionReward(enterpriseId, parsed.suggestionId, rule.kind);
       if (existing) {
-        if (existing.ruleId !== rule.id || existing.customerId !== suggestion!.customerId || existing.userId !== suggestion!.userId) benefitConflict("该建议奖励已按不同依据办理");
+        if (existing.state === "revoked") return benefitConflict("该建议的同类奖励已撤回，请核对原发放记录");
+        if (existing.ruleId !== rule.id || existing.customerId !== suggestion.customerId || existing.userId !== suggestion.userId) benefitConflict("该建议奖励已按不同依据办理");
         return { kind: "reward", action: "award", value: existing };
       }
       let assetId: string;
-      if (rule.kind === "coupon") assetId = (await this.issue(context, rule.id, suggestion!.customerId, suggestion!.userId, "suggestion", parsed.suggestionId, parsed.evidence)).id;
+      if (rule.kind === "coupon") assetId = (await this.issue(context, rule.id, suggestion.customerId, suggestion.userId, "suggestion", parsed.suggestionId, parsed.evidence)).id;
       else {
         const already = BigInt(await context.store.benefits.awardedPoints(enterpriseId, rule.code));
         if (already + BigInt(rule.suggestionPoints) > BigInt(rule.maximumAwardPoints)) benefitConflict("积分奖励预算不足");
         const now = this.clock(), value = PointsGrantSchema.parse({ ...benefitStamp(context, now), ruleId: rule.id, ruleCode: rule.code, rule,
-          customerId: suggestion!.customerId, userId: suggestion!.userId, suggestionId: parsed.suggestionId, granted: rule.suggestionPoints,
+          customerId: suggestion.customerId, userId: suggestion.userId, suggestionId: parsed.suggestionId, granted: rule.suggestionPoints,
           available: rule.suggestionPoints, spent: "0", expired: "0", revoked: "0", recoverable: "0", state: "active",
           validUntil: rule.expiryDays === null ? null : new Date(now.getTime() + rule.expiryDays * 86400000).toISOString() });
         await context.store.benefits.saveGrant(value, 0); assetId = value.id;
         await this.appendPoints(context, value, "earn", value.granted, parsed.operationId, parsed.suggestionId, parsed.evidence);
       }
-      const value = SuggestionRewardSchema.parse({ ...benefitStamp(context, this.clock()), suggestionId: parsed.suggestionId, customerId: suggestion!.customerId,
-        userId: suggestion!.userId, ruleId: rule.id, kind: rule.kind, assetId, state: "awarded", recoverablePoints: "0", recoverableAmount: "0.00", evidence: parsed.evidence });
+      const value = SuggestionRewardSchema.parse({ ...benefitStamp(context, this.clock()), suggestionId: parsed.suggestionId, customerId: suggestion.customerId,
+        userId: suggestion.userId, ruleId: rule.id, kind: rule.kind, assetId, state: "awarded", recoverablePoints: "0", recoverableAmount: "0.00", evidence: parsed.evidence });
       await context.store.benefits.saveReward(value, 0); return { kind: "reward", action: "award", value };
     });
   }
@@ -332,7 +363,9 @@ export class MultimodalBenefitsService {
       let recoverablePoints = "0", recoverableAmount = "0.00";
       if (previous.kind === "points") {
         const original = await context.store.benefits.grant(enterpriseId, previous.assetId);
-        if (!original || original.state === "revoked") return benefitConflict("原积分奖励账不一致");
+        if (!original || original.state === "revoked" || original.id !== previous.assetId || original.suggestionId !== previous.suggestionId
+          || original.customerId !== previous.customerId || original.userId !== previous.userId || original.ruleId !== previous.ruleId)
+          return benefitConflict("原积分奖励账不一致");
         const grant = await this.expireGrant(context, original, parsed.operationId);
         const value = PointsGrantSchema.parse({ ...grant, ...benefitStamp(context, this.clock(), grant), state: "revoked", available: "0",
           revoked: String(BigInt(grant.revoked) + BigInt(grant.available)), recoverable: grant.spent });
@@ -340,7 +373,9 @@ export class MultimodalBenefitsService {
         await this.appendPoints(context, value, "revoke", grant.available, parsed.operationId, id, parsed.evidence);
       } else {
         const issue = await context.store.benefits.coupon(enterpriseId, previous.assetId);
-        if (!issue) return benefitConflict("原奖励券缺失");
+        if (!issue || issue.id !== previous.assetId || issue.source !== "suggestion" || issue.sourceId !== previous.suggestionId
+          || issue.customerId !== previous.customerId || issue.recipientId !== previous.userId || issue.ruleId !== previous.ruleId)
+          return benefitConflict("原奖励券与建议或获奖人不一致");
         if (issue.state === "reserved") benefitConflict("原奖励券仍被有效报价占用，请先按原报价处理");
         if (issue.state === "consumed") {
           const reservation = issue.reservationId ? await context.store.benefits.reservation(enterpriseId, issue.reservationId) : undefined;
@@ -350,7 +385,8 @@ export class MultimodalBenefitsService {
             .filter(value => value.couponId === issue.id).reduce((sum, value) => sum + cents(value.removedDiscountGross), 0n);
           recoverableAmount = fromCents(applied - returned);
           await context.store.benefits.saveCoupon(CouponIssueSchema.parse({ ...issue, ...benefitStamp(context, this.clock(), issue), returnBlocked: true, evidence: parsed.evidence }), issue.revision);
-        } else {
+        } else if (issue.state !== "revoked") {
+          // 旧版允许单独撤券。补办奖励撤回时保留当时的撤券依据与修订。
           const value = CouponIssueSchema.parse({ ...issue, ...benefitStamp(context, this.clock(), issue), state: "revoked", budgetAmount: "0.00", evidence: parsed.evidence });
           await context.store.benefits.saveCoupon(value, issue.revision);
         }

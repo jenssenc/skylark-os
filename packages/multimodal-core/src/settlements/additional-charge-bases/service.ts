@@ -284,9 +284,13 @@ export class AdditionalChargeBasisService {
       if (!charge || charge.state !== "confirmed") pending.push(`附加费 ${value.details.description} 已核准，原费用尚未确认入账`);
       evidence.push(this.closeoutFee(value, charge));
     }
+    // 空清单只能说明本次查到的原核准范围，不能代替成交收费行。追加、改版和换合同均须重新读取。
+    const additionalFeeVersion = requestFingerprint({ enterpriseId, business, rows });
+    if (additionalFeeVersion !== requestFingerprint({ enterpriseId, business, rows: await joined.bases.business(enterpriseId, business) }))
+      throw new MultimodalError("revision_conflict", "核对期间本合同附加费核准范围已变化，请重新读取");
     await this.finish(context, joined);
     const sourceVersion = versions.length ? requestFingerprint({ original: original.sourceVersion, additionalCharges: versions.sort() }) : original.sourceVersion;
-    return { ...original, sourceVersion, financialSourceComplete: original.financialSourceComplete && pending.length === 0,
+    return { ...original, sourceVersion, additionalFeeVersion, financialSourceComplete: original.financialSourceComplete && pending.length === 0,
       reasons: [...original.reasons, ...pending], ...(original.details ? { details: { ...original.details, sourceVersion } } : {}),
       ...(evidence.length ? { additionalFees: CloseoutAdditionalFee.array().nonempty().parse(evidence) } : {}) };
   }

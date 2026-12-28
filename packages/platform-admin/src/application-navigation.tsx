@@ -9,7 +9,7 @@ import { ApiOutlined, AppstoreOutlined, BgColorsOutlined, CalendarOutlined, Cont
   SettingOutlined, ShopOutlined, TeamOutlined } from "./components/ui/icons";
 import type { ShellNavigationSection } from "./components/animate-sidebar/NativeNavigation";
 import { AnimatedIcon, type AnimatedIconName } from "./components/ui/AnimatedIcon";
-import { canManagePublicResource } from "./application-access";
+import { canManagePublicResource, canReadTenantSetup } from "./application-access";
 import { hasSubscriptionPermission } from "./features/subscription/subscription-access";
 import { hasTenantIntegrationPermission } from "./features/integrations/integrationAccess";
 import { hasTenantMessagingPermission } from "./features/messaging/messagingAccess";
@@ -87,6 +87,7 @@ export function publicAdminNavigation(user: AuthUser, showOverview: boolean, pla
     { key: "tenant-tools", label: "企业管理", icon: <SettingOutlined />, routes: !user.isSaasAdmin && user.tenantId && user.id ? [
       ...(tenant("system:tenant:manage") ? [{ path: "/settings/tenant", label: "企业资料", icon: <ShopOutlined /> }] : []),
       ...(canReadOrganizations(user) ? [{ path: PLATFORM_SETTINGS_ROUTES.organizations.path, label: "组织管理", icon: <TeamOutlined /> }] : []),
+      ...(canReadTenantSetup(user) ? [{ path: "/settings/tenant-setup", label: "启用清单", icon: <ControlOutlined /> }] : []),
       ...(tenant("system:user:manage") ? [{ path: "/settings/member-cores", label: "成员 Core 分配", icon: <AppstoreOutlined /> }] : []),
       ...(canManagePlatformTools(user) ? [{ path: PLATFORM_TOOLS_ROUTE, label: "平台工具与治理", icon: <ControlOutlined /> }] : []),
     ] : [] },

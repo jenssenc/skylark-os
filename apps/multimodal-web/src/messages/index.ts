@@ -1,11 +1,12 @@
 /** 合并到现有 CustomerWebsite 的客户贡献；原普通消息列表仍由消息域原入口提供。 */
 import { ClientError, type ClientAccessPort, type ClientContribution, type ClientSessionPort } from "@rental-os/platform-client-contracts";
-import { createPublishingClientPort, publishingClientRoutes, type PublishingClientRequest } from "@rental-os/multimodal-core/client-publishing";
+import { publishingClientRoutes, type PublishingClientRequest } from "@rental-os/multimodal-core/client-publishing";
+import { websitePublishingPort } from "./news-settings";
 import { customerInboxBatchRoutes } from "./inbox-batch";
 import { customerInboxDatesRoute } from "./inbox-dates";
 import { withReportPlanDescription } from "./report-plan";
 import { customerMessageAnnouncementRoute } from "./announcement";
-const publishingRoutes = (http: PublishingClientRequest) => [...withReportPlanDescription(publishingClientRoutes(createPublishingClientPort(http))),
+const publishingRoutes = (http: PublishingClientRequest) => [...withReportPlanDescription(publishingClientRoutes(websitePublishingPort(http))),
   ...customerInboxBatchRoutes(http), customerInboxDatesRoute(http), customerMessageAnnouncementRoute(http)];
 export function createMessagesPublishingContribution(http: PublishingClientRequest): ClientContribution {
   return { coreId: "multimodal", version: "0.1.0", audience: "client", routes: publishingRoutes(http) };

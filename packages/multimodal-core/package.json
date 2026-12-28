@@ -74,6 +74,7 @@
       "client-transport-task": [
         "dist/orders/customer-transport/task-client.d.ts"
       ],
+      "ai": ["dist/ai.d.ts"],
       "ai-transport": [
         "dist/ai/transport/index.d.ts"
       ],
@@ -222,6 +223,10 @@
     "./client-transport-task": {
       "types": "./dist/orders/customer-transport/task-client.d.ts",
       "default": "./dist/orders/customer-transport/task-client.js"
+    },
+    "./ai": {
+      "types": "./dist/ai.d.ts",
+      "default": "./dist/ai.js"
     },
     "./ai-transport": {
       "types": "./dist/ai/transport/index.d.ts",

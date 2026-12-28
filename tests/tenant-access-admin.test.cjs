@@ -80,7 +80,8 @@ const rentalTenantPage = "packages/rental-core/admin/access/TenantManagementPage
 test("account Enter and SaveButton share one original save, preserving a single selected base role", async () => {
   let finish, writes = 0, sent;
   const save = { mutateAsync: values => { writes++; sent = values; return new Promise(resolve => { finish = resolve; }); } };
-  const { callback } = actual(accountPage, "submit", { pending: { current: null }, save });
+  const { callback } = actual(accountPage, "submit", { pending: { current: null }, save, validAccess: () => true,
+    editing: undefined, accountRoleIds: actual(accountPage, "accountRoleIds", {}).callback });
   const first = callback({ account: "operator", displayName: "Operator", roleId: "role-1", isActive: true });
   const second = callback({ account: "operator", displayName: "Operator", roleId: "role-1", isActive: true });
   assert.equal(first, second); assert.equal(writes, 1);
@@ -88,10 +89,71 @@ test("account Enter and SaveButton share one original save, preserving a single 
   finish({ id: "original-user" }); assert.equal((await first).id, "original-user");
 });
 
+test("editing the profile preserves all original base roles until a new role is selected", async () => {
+  const editing = { roleIds: ["reader", "operator"], isPlatformAdmin: false };
+  const { callback } = actual(accountPage, "submit", { pending: { current: null }, editing, validAccess: () => true,
+    accountRoleIds: actual(accountPage, "accountRoleIds", {}).callback, save: { mutateAsync: async values => values } });
+  const profile = await callback({ displayName: "Changed", roleId: "reader", isPlatformAdmin: false });
+  assert.deepEqual([...profile.roleIds], ["reader", "operator"]);
+  assert.equal("roleId" in profile, false);
+  const changed = await callback({ displayName: "Changed", roleId: "manager", isPlatformAdmin: false });
+  assert.deepEqual([...changed.roleIds], ["manager"]);
+});
+
+test("retry recovers failed editor directories and propagates any remaining error", async () => {
+  const calls = [];
+  const roles = { isError: true, refetch: async options => { assert.ok(options.throwOnError); calls.push("roles"); } };
+  const organizations = { isError: true, refetch: async options => {
+    assert.ok(options.throwOnError); calls.push("organizations"); throw new Error("offline");
+  } };
+  const { callback, scope } = actual(accountPage, "retryEditorDirectories", { readEditorOptions: true, roles, organizations });
+  await assert.rejects(callback(), /offline/);
+  organizations.isError = false;
+  await callback();
+  scope.readEditorOptions = false;
+  await callback();
+  assert.deepEqual(calls, ["roles", "organizations", "roles"]);
+});
+
+test("a temporary Core directory failure suspends only the existing account editor and never authorizes a write", async () => {
+  const lastAllowed = { current: null };
+  const core = { canAccess: () => !core.error, refetch: async () => "retried" };
+  const session = { sessionVerified: true, user: { id: "operator", tenantId: "one" } };
+  const runtime = { currentSessionEpoch: () => 1 };
+  const { callback } = actual(rentalAccountPage, "RentalOperationsAccountPage", {
+    useAdminRuntime: () => runtime, useAdminSession: () => session, useCoreSession: () => core,
+    useRef: () => lastAllowed, useLayoutEffect: effect => effect(),
+    isTransientRefreshError: actual("packages/platform-admin/src/runtime/query-errors.ts", "isTransientRefreshError", {}).callback,
+    QueryState: "query", RentalAccountContents: "editor", PublicOperationsAccountPage: "directory",
+  });
+  core.error = { code: "ERR_NETWORK" };
+  assert.equal(callback({}).type, "query");
+  core.error = null;
+  const loaded = callback({});
+  assert.equal(loaded.type, "editor");
+  core.error = { response: { status: 503 } };
+  const paused = callback({});
+  assert.equal(paused.key, loaded.key);
+  assert.equal(paused.type, "editor");
+  assert.equal(await paused.props.suspension.retry(), "retried");
+  assert.throws(loaded.props.assertCore, { name: "AbortError" });
+  core.error = null;
+  assert.equal(callback({}).props.suspension, undefined);
+  core.error = { response: { status: 403 } };
+  assert.equal(callback({}).type, "query");
+  core.error = { code: "ERR_NETWORK" };
+  assert.equal(callback({}).type, "query");
+  core.error = null;
+  callback({});
+  session.user.id = "other";
+  core.error = { response: { status: 503 } };
+  assert.equal(callback({}).type, "query");
+});
+
 test("Rental account save retains existing disabled assignments and the original atomic access endpoint", async () => {
   const calls = [], signal = new AbortController().signal;
   let current = true, data = "original-directory";
-  const { callback } = actual(rentalAccountPage, "business", {
+  const { callback, scope } = actual(rentalAccountPage, "business", {
     assertCurrent: () => { if (!current) throw new DOMException("stale", "AbortError"); },
     ready: true, baseline: { current: data }, currentData: () => data, t: value => value,
     workspaceMap: new Map([["one", { status: "active" }], ["two", { status: "active" }], ["three", { status: "disabled" }]]),
@@ -102,12 +164,28 @@ test("Rental account save retains existing disabled assignments and the original
     ],
     runtime: { request: async (url, options) => { calls.push({ url, options }); return { id: "original/user", temporaryPassword: undefined }; } },
   }, "saveUser");
+  const [added, disabled, frozen] = scope.accessRows;
+  const inherited = { ...added, workspaceId: "four", existed: true, roleId: undefined, dataScope: undefined };
+  scope.workspaceMap.set("four", { status: "active" });
+  scope.accessRows.push(inherited);
+  scope.liveAccess = { current: scope.accessRows };
+  const originalAccess = { current: [
+    { ...added, enabled: false }, { ...disabled, enabled: true }, { ...frozen, enabled: false }, { ...inherited }
+  ] };
+  scope.sameLocations = actual(rentalAccountPage, "sameLocations", {}).callback;
+  const diff = actual(rentalAccountPage, "changedAccess", { ...scope, originalAccess }).callback;
+  scope.changedAccess = scope.accessRows.flatMap(diff);
   await callback({ id: "original/user", roleIds: ["base"], account: "operator" }, signal);
   assert.equal(calls.length, 1); assert.equal(calls[0].url, "/platform/users/original%2Fuser/access");
   assert.equal(calls[0].options.retryAuthentication, false); assert.equal(calls[0].options.signal, signal);
   assert.equal(calls[0].options.data.workspaceAccesses.length, 2);
+  assert.deepEqual(Array.from(calls[0].options.data.workspaceAccesses, row => row.workspaceId), ["one", "two"]);
   assert.equal(calls[0].options.data.workspaceAccesses[1].isActive, false);
+  assert.equal(calls[0].options.data.workspaceAccesses[1].locationScope, undefined);
   assert.deepEqual(Array.from(calls[0].options.data.workspaceAccesses[0].locationScope.locationIds), ["location-1"]);
+  scope.liveAccess.current = [];
+  await assert.rejects(callback({ account: "operator" }, signal), /核对/);
+  scope.liveAccess.current = scope.accessRows;
   data = "changed-directory"; await assert.rejects(callback({ account: "operator" }, signal), /核对/);
   current = false; await assert.rejects(callback({ account: "operator" }, signal), { name: "AbortError" });
   assert.equal(calls.length, 1, "stale drafts and revoked pages cannot issue another write");

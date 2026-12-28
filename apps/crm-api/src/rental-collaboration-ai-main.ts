@@ -2,6 +2,7 @@
  * 只读已准备的v3锁、固定包和同次Client；不迁移、初始化、授权或自动调用模型。 */
 import { isAbsolute } from "node:path";
 import type { PrepareCrmHost } from "./crm-host-selection";
+import type { PrepareMultimodalHost } from "./multimodal-host-selection";
 import { readActivatedRentalAiSelection, readActivatedRentalStandardConversations,
   requireActivatedRentalStartupEvidence } from "@rental-os/rental-api/ai-activation-bootstrap";
 import { bootstrapActivatedRentalComposition, composeRentalAiApplication, createRentalHostModule,
@@ -32,6 +33,8 @@ export async function bootstrapRentalCrmActivatedAi(options: RentalCrmModuleOpti
     const activationInitialization = [...bindingScopes.filter(source => !supplied.some(item => item.coreId === source.coreId)), ...supplied];
     const host = createRentalCrmCollaborationHost({
       assemblyToken: RENTAL_HOST_ASSEMBLY,
+      prepareMultimodal: setups.some(item => item.coreId === "multimodal")
+        ? (require("./multimodal-collaboration-ai") as { prepareMultimodalAiHost: PrepareMultimodalHost }).prepareMultimodalAiHost : undefined,
       prepareCrm: setups.some(item => item.coreId === "crm")
         ? (require("./crm-collaboration-ai") as { prepareCrmAiHost: PrepareCrmHost }).prepareCrmAiHost : undefined,
       select: value => activated.select(value),

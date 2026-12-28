@@ -12,6 +12,7 @@ import { createPublicClientTaskAuthority, type PublicAccountTaskAuthority } from
 import { createPublicAiTaskPersistence, type AiTaskRepositoryOperation } from "@rental-os/ai-native-server/task-persistence";
 import { createAiTaskTransactionBoundary } from "@rental-os/ai-native-server/task-transactions";
 import { aiStepActionId } from "@rental-os/ai-native-server/task-steps";
+import { TransportTaskOutcomeUnknown } from "@rental-os/multimodal-core/ai";
 import { CUSTOMER_TRANSPORT_TASK_SCENE as scene, CUSTOMER_TRANSPORT_TRACK_TOOL as tool, CUSTOMER_PROJECT_EXPLAIN_TOOL as projectTool,
   createCustomerTransportTaskRunner, prepareCustomerTransportOriginalRequest,
   readCustomerTransportTaskArtifact, readCustomerTransportTaskPublication } from "@rental-os/multimodal-core/agent-transport-progress";
@@ -29,10 +30,7 @@ const operations = [...workActions, ...readActions];
 const denied = () => new AiTaskRepositoryError("AI_ACCESS_DENIED");
 const unavailable = () => new AiTaskRepositoryError("AI_RESOURCE_UNAVAILABLE");
 const changed = () => new AiTaskRepositoryError("AI_REVISION_CONFLICT");
-export class TransportTaskOutcomeUnknown extends Error {
-  readonly code = "AI_RESULT_UNKNOWN";
-  constructor() { super("AI_RESULT_UNKNOWN"); }
-}
+export { TransportTaskOutcomeUnknown };
 
 type Tx = Parameters<PublicAccountTaskAuthority["principalOn"]>[0];
 type RunnerInput = Parameters<typeof createCustomerTransportTaskRunner>[0];

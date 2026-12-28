@@ -69,8 +69,6 @@ export function useMultimodalListState<T>(scope: readonly unknown[], name: strin
   }] as const;
 }
 
-export { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
-
 /** 只查询当前人员可读的已开通／暂停企业；支持 Rental 同款列表与 UIArc 卡片视图切换。 */
 export function EnterprisePickerList({
   label = "物流企业",

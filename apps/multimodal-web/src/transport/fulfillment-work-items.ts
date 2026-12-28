@@ -11,14 +11,16 @@ const Cursor = z.string().min(1).max(100);
 const pageSize = 20;
 // 原客户端先完整解码 FulfillmentStatus；这里仅保留当前页所需的原记录定位，不复制履约规则。
 const Pending = z.object({ orderId: Id, openIncidentIds: Ids, pendingDispositionIds: Ids,
-  pendingChangeRequestIds: Ids, pendingClaimIds: Ids, pendingEmergencyIds: Ids, pendingOriginReturnDispositionIds: Ids.optional() });
+  pendingChangeRequestIds: Ids, pendingClaimIds: Ids, pendingEmergencyIds: Ids,
+  pendingOriginReturnDispositionIds: Ids.optional(), pendingUncollectedReturnDispositionIds: Ids.optional() });
 const groups = [
   { field: "openIncidentIds", kind: "incident", title: "未办结异常" },
   { field: "pendingDispositionIds", kind: "disposition", title: "待定数量处置" },
   { field: "pendingChangeRequestIds", kind: "change_request", title: "待定变更申请" },
   { field: "pendingClaimIds", kind: "claim", title: "待定客户索赔" },
   { field: "pendingEmergencyIds", kind: "emergency", title: "未核结应急事项" },
-  { field: "pendingOriginReturnDispositionIds", kind: "disposition", title: "起点退还后的合同处理待核" }
+  { field: "pendingOriginReturnDispositionIds", kind: "disposition", title: "起点退还后的合同处理待核" },
+  { field: "pendingUncollectedReturnDispositionIds", kind: "disposition", title: "末段未提货退回后的合同处理待核" }
 ] as const;
 
 export function withCustomerFulfillmentWorkItems(factory: ExceptionsFactory): ExceptionsFactory {
@@ -45,7 +47,7 @@ export function withCustomerFulfillmentWorkItems(factory: ExceptionsFactory): Ex
       // 用原记录锚点翻页。前一页有记录办结时，固定偏移会跳过仍待办的记录。
       const rows = groups.flatMap(group => [...(source[group.field] ?? [])].sort().map((id, index) => ({
         id: `fulfillment-work-${group.field}-${id}`, title: `${group.title} ${index + 1}`,
-        destination: { routeId: routes.record, params: { kind: group.kind, id } }
+        destination: { routeId: routes.record, params: { kind: group.kind, id, orderId } }
       })));
       const cursor = after ?? before;
       if (!rows.length && !cursor) return page;

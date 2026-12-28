@@ -70,7 +70,11 @@ export function Drawer(props: DrawerProps & { presentation?: ModalPresentation; 
   if (!props.destroyOnHidden || props.closable === false || props.mask === false || props.forceRender || props.loading || props.getContainer !== undefined || props.afterOpenChange || props.closeIcon || props.zIndex || props.rootStyle || props.classNames || typeof styles === "function" || styles?.header || styles?.mask || styles?.wrapper || styles?.root || typeof title !== "string") {
     const { presentation: _presentation, headerDescription: _description, headerIcon: _icon, width: _width, height: _height, size: _size, ...nativeProps } = props;
     const nativeSize = size ?? (placement === "top" || placement === "bottom" ? height : width);
-    return <AntDrawer {...nativeProps} size={nativeSize} title={decoratedTitle} />;
+    return <AntDrawer {...nativeProps} size={nativeSize} title={decoratedTitle} onClose={event => {
+      // 内层 UIArc 弹窗在捕获阶段消费 Escape。事件冒泡到 AntD 的窗口监听器时，弹窗可能已卸载。
+      if (event.defaultPrevented && "key" in event && event.key === "Escape") return;
+      onClose?.(event);
+    }} />;
   }
   const dimension = typeof size === "number" ? size : size === "large" ? 736 : width ?? 480;
   return <ArcDrawer open={Boolean(open)} onOpenChange={next => { if (!next) onClose?.({} as Parameters<NonNullable<DrawerProps["onClose"]>>[0]); }}>

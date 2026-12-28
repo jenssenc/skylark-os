@@ -10,6 +10,12 @@
 
 [订舱客户适配](client-bookings.ts)的每次prepare只派发一次申请／决定／取消请求；后续execute沿原reference只读booking-operations结果。失应答保持unknown，不能再次POST或换申请号；本人权限与页面寿命继续沿原客户边界。
 
+## 处置最后一笔损失后结束趟次
+
+[趟次详情](../../admin/waybills/detail.tsx)在结束前通过原运单列表的 `summary=finish` 和趟次号核对本企业运单。返回的 `finishAfterLoss` 只列本页可随本趟结束的运单及修订。[原异常参加者](../exceptions/loss-completion.ts)按本单保管位置复核最后的损失移动、已执行处置及货主接受收据。
+
+[结束趟次](trips.ts)在同一事务重查完整成员和保管余量，写入相应运单修订、趟次、释放容量及同号收据。合同履约、异常办结和损失赔付各沿原业务核对。旧版已执行处置也从同一入口核原事实。
+
 ## 关联短驳的原条件解除参加者
 
 [trunk-failure-release.ts](trunk-failure-release.ts)提供`createTrunkFailureReleaseParticipant(getWaybills,getPlans,scope)`，交原`orders.dependencies.trunkFailures`同Native消费。[bookings.ts](bookings.ts)的`failureForConditionIn`只向有本合同当前权限的企业返回关联失败最小投影；不开放干线联系人、外部原件或报价。原申请须覆盖该干线整份同单位货量，不累加重试、不换算箱／TEU；仍有其他干线合同、未决订舱或无法归属的同区间申请时拒绝解除。原拒绝／外部结果与关联合同请求沿相同项目锁串行核对。
@@ -30,7 +36,8 @@
 - [调度权限](context.ts)要求运输写入同时满足本企业有效在岗、具体操作权限及业务状态。运营查阅逐企业核对授权集合，监管保留原读权。平台及监管身份不能代企业调度。资源占用可沿原引用回查趟次、运单或班期申请，各详情独立核权。返回链接保留业务类别，查询条件只保留在当前会话。
 - 原operations读取应在企业旧收据解析前按`waybill_result`分派，调用`decodeWaybillReceipt(tenantId, operationId, row)`及`service.assertReceipt(context, receipt)`复权。`WaybillReceiptLookup`是本模块闭合合同；其他模块占用同一operationId返回`operation_conflict`。不开放此企业收据给普通客户。
 - 原MM20参加者实现`dependencies.events.appendIn(context, WaybillsEvent)`，支持`waybill_assigned/loaded/departed/arrived/cancelled`及record.kind=`waybill`。事件时间取已保存同revision对象的`updatedAt`，恢复读取`repository.version(kind,id,revision)`。整趟发到的一份收据可包含趟次及多个运单，须按事件record在原收据records中匹配，不假定事件必为第一对象。保留whole-order的enterpriseId与实际actor/operatorEnterpriseId，不能推造requesterUserId或另一套消息账。
-- `createWaybillExecutionFacts(context => 已装配的原store或undefined)`直接实现MM06的`executionFacts.planIn/commissionIn`；缺仓储返回`not_connected`。`createWaybillSafetyImpacts(store)`提供MM18的`transportImpacts`，除安全权限外还核当前`waybills:read`和企业范围；实体资源查询读取真实容量与趟次。节点作业影响仍须MM08来源，当前保持`not_connected`。
+- `createWaybillExecutionFacts(context => 已装配的原store或undefined)`直接实现MM06的`executionFacts.planIn/commissionIn`；缺仓储返回`not_connected`。
+- [运输影响查询](facts.ts)按未释放的实体和货物占用合并相同趟次，核对资源原版本及实际承运企业。由[中心](../service.ts)注入同事务的 `waybills.assertReadIn`，按原趟次及运单逐一核对执行依据。未注入读取权威时返回 `not_connected`。[场站作业](../resource-safety/README.md)另按设备或培训记录查询。
 - 逆向委托的[保管观察](commission-custody-facts.ts)同时读取本份原接受依据、双边交接、场站留位、项目位置、隔离和出库预留。尚无本方运单不表示尚未实收；待确认交接和未释放留位仍有承诺，实收或更正待确认仍有执行。已反向更正必须有同次反向移动、准确历史及唯一交接收据，并且没有剩余保管／占用。缺原`handovers.records/version/operation`保持`not_connected`，不按到期或撤回自动释放。
 
 [012-waybills.sql](../../migrations/001-postgres-baseline.sql)是原001～011之后的正式迁移来源，已接原迁移链，尚未执行。模块草稿不作为运行依据。迁移只为原操作账增加结果列，并增加运输对象／不可变版本两表；资源锁定复用`multimodal_transport_records`。原单身份按运输方式、类型、签发方、单号去重，内部趟次／运单号在实际承运企业内唯一。
@@ -160,6 +167,8 @@
 ### 从原实收衔接下段运单
 
 [交接详情](../../admin/handovers/detail.tsx)可从本企业已确认的正向节点交接、项目中转实收或原已入库存储进入[原运单表单](../../admin/waybills/editor.tsx)。[来源读取](../../admin/waybills/receiving-source.ts)重读同租户、接收企业、原交接及准确接收执行；直接合同只使用本方原计划版本和批次，受托任务只读本份原委托，不借用主办企业项目权限。保存前再次核原来源与执行版本，变化保留输入并拒绝本次保存；数量及权限不由导航参数决定。草稿只预选原批次，承运数量明确填写，原配载、场站装车实绩、数量预留、资格与实际装载门槛继续由原服务裁定。
+
+从节点交接制单时，表单按[交接原行](../../admin/handovers/facts.tsx)并列显示交出量、原实收量和差异。计划流向列出本批计划量。当前能领多少由[分派页](../../admin/waybills/detail.tsx)按本单货物行、起点和版本读取。普通运单与铁路请车共用[实存选择](../../admin/waybills/shared.tsx)，选中时保留原位置修订，刷新后修订变化须重选并核量。分派时每个位置只领用一次，各行合计须覆盖本单，服务端仍在原事务内裁定保管、冻结、预留和容量。
 
 旧单合同的已确认双边交接或已实收存储，可从同一入口读取本企业的原接收委托。接收位置和货物批次没有登记唯一的下段计划批次，因此原委托的批次由办理人选择，即使只有一个选项也不预选。选定后只列该批次的原货物行，数量留空；主动换批次会清空货物输入。保存前重读原实收、当前委托版本并复核当前会话及读写权限；原记录、节点或执行依据变化时保留输入，须重新核对。草稿不预留货物，也不证明本次实收量可供所选批次装载。
 

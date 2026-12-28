@@ -1,8 +1,8 @@
 # 公共 AI Native 数据
 
-本数据 SDK 候选版本为 `0.2.25`，数据能力发行候选为 `0.2.24`，数据版本为 `0.2.3`。支持底座 `[0.1.0, 0.4.0)`、Core 合同 `[0.1.1, 0.2.0)`、Node `[22.0.0, 25.0.0)`，公共数据前置为 `[0.1.8, 0.1.17)`；未知 `0.1.17` 不准入。保留原74个AI模型和15个枚举，新增独立任务读取关系，共75个模型；原会话版本与标准能力绑定字段保持；所选公共schema与AI贡献仍由正式组合器生成。
+PostgreSQL 17 公共数据 SDK 候选为 `0.3.3`，数据发行与数据版本均为 `0.3.2`。平台数据前置为 `[0.2.0, 0.3.0)`，兼容平台发行 `[0.1.0, 0.4.0)`、Core 合同 `[0.1.1, 0.2.0)`、Node `[22.0.0, 25.0.0)`。
 
-数据发行号与SDK版本分别固定其包文件和摘要。数据 `0.2.1` 的客户账号约束迁移保持原字节；`0.2.2` 再追加会话版本及标准能力绑定两份迁移，共六份数据材料、四份SQL。`0.2.3` 再追加任务读取关系一份迁移，共七份数据材料、五份SQL；不回填历史会话或关系、不重放initial，也不授予模型或工具权限。候选仍需完整构建、组合、迁移及宿主核验，不是已发布Tag、Release或已安装结果。
+`0.3.0` 对应 75 表基线。`0.3.2` 复用基线的三份原始材料，追加 `collaboration.prisma` 和 `20261220000000-pg-collaboration.sql`。宿主通过 `composePublicAiPrismaSchema` 组合 81 个模型，按原锁核对两笔迁移。旧 PG 包核对 75 个模型和一笔迁移。
 
 | 数据发行 | 匹配SDK候选 | 原平台发行上界 | 公共数据前置 |
 | --- | --- | --- | --- |
@@ -19,8 +19,10 @@
 | `0.2.20` | `0.2.21` | `<0.4.0` | `[0.1.8, 0.1.17)` |
 | `0.2.22` | `0.2.23` | `<0.4.0` | `[0.1.8, 0.1.17)` |
 | `0.2.24` | `0.2.25` | `<0.4.0` | `[0.1.8, 0.1.17)` |
+| `0.3.0` | `0.2.25` | `<0.4.0` | `[0.2.0, 0.3.0)` |
+| `0.3.2` | `0.3.3` | `<0.4.0` | `[0.2.0, 0.3.0)` |
 
-发行 `0.2.0～0.2.14` 仍读取原数据 `0.2.0`；`0.2.16/0.2.18/0.2.20` 读取 `0.2.1`；`0.2.22` 读取 `0.2.2`；`0.2.24` 读取 `0.2.3`。未知版本、错配schema／SQL和扩大旧包前置均拒绝。Rental选择新发行时，后置扩展须声明 `[0.2.24, 0.2.25)` 并显式消费SDK `0.2.25`；物理观察标记实际所选数据版本，不能用最新版本标记旧包。旧宿主不自动升级，SDK版本不能代替数据发行版本。
+当前 PG 读取器只接受上表两版 PG 发行。历史 `0.2.x` 包沿原 SDK 与原数据合同核验。Rental 后置扩展以所选 PG 发行号为最低版本，范围上界 `0.4.0`。
 
 所选新生产者要求 `assertPublicAiConversationVersionData` 通过，实际Client须包含可空的 `AiConversation.capabilityVersion`（String）和 `coreAiBinding`（Json）。历史NULL表示创建时未记录对应依据，不能从当前注册或后续轮次推断回填。公共文本会话固定原场景版本；标准业务会话还须由原创建器在同一事务捕获并持久保存能力绑定，不共享文本诊断的执行权。历史会话在原ACL下读取已有原请求／结果，缺必要绑定时拒绝新轮次。恢复保留原operation、admission和Task收据；数据材料不会自动装配Core模板、政策或执行者。
 
@@ -29,8 +31,8 @@
 既有AI部署由所属宿主核定并验证匹配SDK、底座及数据包的前进顺序，按原更新预检与部署窗口执行。选择或准备候选不表示可切换，零Core维护bridge不适用于带AI组合；历史schema、SQL与收据保持。带AI历史 `0.1.0` 与公共 `0.2.0/0.2.1/0.2.2/0.2.3` 的切换仍需专用迁移桥接，不能重放initial或仅换应用。正式发行仍要求原Tag、同源归档、完整构建和配对证据。
 
 - `@rental-os/ai-native-data/public-data` 从 `prisma-public/` 的固定字节读取贡献，给公共 `Tenant` 添加四条关系。`createPublicAiDataPreparation` 返回 `prepared / pending` 的 schema 和迁移材料，使用宿主自己的 Prisma Client。
-- `@rental-os/ai-native-data/public-data-package` 的 `createPublicAiDataRelease` 从同一固定源码构建取得三个公共 JS 和类型入口、七份数据材料、`README.public.md` 与 `LICENSE`，返回完整文件集合、确定性归档和部署锁发行资料。`source` 指向实际构建提交。`readPublicAiDataPackage` 和 `requirePublicAiDataPackage` 分别核固定字节快照和已安装目录，历史包仍按各自原版要求三份、四份或六份数据材料。
-- `@rental-os/ai-native-data/public-postgres-data` 只从固定迁移解析表、列、索引及约束，使用宿主 SQL 连接读取 `pg_catalog`。宿主须将它与 `platform-capability.ai-native.20261219000000-pg-initial` 的原 Prisma 收据一起核对。迁移中的原额度回填不在结构观察时执行。
+- `@rental-os/ai-native-data/public-data-package` 的 `createPublicAiDataRelease` 从同一固定源码构建取得三个公共 JS 和类型入口、五份数据材料、`README.public.md` 与 `LICENSE`，返回完整文件集合、确定性归档和部署锁发行资料。`source` 指向实际构建提交。`readPublicAiDataPackage` 和 `requirePublicAiDataPackage` 分别核固定字节快照和已安装目录，旧 PG 包仍按原三份材料核验。
+- `@rental-os/ai-native-data/public-postgres-data` 只从固定迁移解析表、列、索引及约束，使用宿主 SQL 连接读取 `pg_catalog`。宿主须将它与 `platform-capability.ai-native.20261219000000-pg-initial` 及所选版本中后续迁移的原 Prisma 收据逐项核对。
 
 公共数据 `0.1.11` 的自动化表和游标属于平台，不进入 AI schema 或 AI 任务账。备份恢复须同时保留原 `AsyncJob`、事件、规则版本、实例/领取、计划游标与去重记录；目标默认关闭自动化 worker 和外部派发，重新启用前核原动作收据、当前委托身份与批准。`unknown`/在途实例只读原结果，不因租约过期或恢复而换键重发。原账与停派发步骤见[自动化运维说明](../platform-server/src/modules/automation/README.md)。
 

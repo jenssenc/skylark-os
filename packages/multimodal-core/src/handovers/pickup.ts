@@ -1,4 +1,4 @@
-/** 接回节点的普通双边交接：草稿不转移，原受托方另一办理人实签后才接管；恢复只读原号。 */
+/** 正向项目和逆向接回共用节点双签。草稿不转移，原受托方另一办理人实签后才接管。 */
 import { isReverseHandoverExecution } from "./execution-contracts";
 import { ProjectPickupHandovers } from "./project-pickup";
 import type { CorePrincipal } from "@rental-os/core-contracts";
@@ -9,14 +9,18 @@ import { reverseCommissionExecutionReference } from "../transport-plans/reverse-
 import { ConfirmPickupHandover, HandoverAction, PickupHandoverPreparation, PickupHandoverSuccessors, PickupHandoverSchema, SavePickupHandover, type PickupHandover } from "./contracts";
 import { handoverDenied, type HandoversWorkflow } from "./context";
 import type { HandoverCargoTransactions } from "./ledger";
-import { assertPickupHandoverReadIn, pickupHandoverAvailabilityIn, pickupHandoverScopeIn, pickupSourcePositionsIn } from "./pickup-context";
+import { assertPickupHandoverReadIn, pickupHandoverAvailabilityIn, pickupHandoverScopeIn, pickupSourcePositionsIn, pickupSourceSnapshot } from "./pickup-context";
 import { PickupHandoverCargo } from "./pickup-ledger";
 import { PickupHandoverCorrections } from "./pickup-corrections";
 export class PickupHandovers {
   readonly cargo: PickupHandoverCargo;
   readonly project: ProjectPickupHandovers;
   readonly corrections: PickupHandoverCorrections;
-  constructor(readonly workflow: HandoversWorkflow, measurements: HandoverCargoTransactions) { this.cargo = new PickupHandoverCargo(measurements); this.project = new ProjectPickupHandovers(workflow, measurements); this.corrections = new PickupHandoverCorrections(workflow); }
+  constructor(readonly workflow: HandoversWorkflow, measurements: HandoverCargoTransactions) {
+    this.cargo = new PickupHandoverCargo(measurements);
+    this.project = new ProjectPickupHandovers(workflow, measurements);
+    this.corrections = new PickupHandoverCorrections(workflow, this.project.cargo);
+  }
   private sender(value: PickupHandover, enterpriseId: string) {
     if (value.operatorEnterpriseId !== enterpriseId) handoverDenied("只有原接回保管企业可交出或撤回");
   }
@@ -62,7 +66,7 @@ export class PickupHandovers {
       const available = await pickupHandoverAvailabilityIn(context, scope);
       return PickupHandoverPreparation.parse({ orderId: scope.source.order.id, node: scope.node, receiverEnterpriseId: scope.receiver.executorEnterpriseId,
         receiverLegalName: scope.receiverLegalName, receiverExecution: scope.receiver.reference,
-        positions: facts.positions.map(position => ({ id: position.id, revision: position.revision, lineId: position.lineId, unit: position.unit,
+        positions: facts.positions.map(position => ({ id: position.id, revision: position.revision, batchId: position.batchId, lineId: position.lineId, unit: position.unit,
           title: (scope.source.order.payload.kind === "transport" ? scope.source.order.payload.cargo.find(line => line.lineId === position.lineId)?.title : undefined) ?? position.lineId,
           quantity: position.quantity, available: available.get(position.id) ?? "0" })) });
     });
@@ -83,7 +87,9 @@ export class PickupHandovers {
         node: scope.node, lines: command.lines, occurredAt: command.occurredAt, evidence: command.evidence,
         submittedBy: null, submittedAt: null, submissionOperationId: null, decidedBy: null, decidedAt: null, decisionOperationId: null,
         decisionEvidence: null, receivedAt: null, accepted: [], holdIds: [], movementId: null, destinationPositionIds: [] });
-      await this.cargo.validateIn(context, scope, value); await context.store.handovers.save({ kind: "pickup_handover", value }, command.expectedRevision);
+      const facts = await this.cargo.validateIn(context, scope, value);
+      value.sourcePositions = pickupSourceSnapshot(value.lines, facts.positions);
+      await context.store.handovers.save({ kind: "pickup_handover", value }, command.expectedRevision);
       return workflow.result(context, enterpriseId, command.operationId, "save_pickup_handover", { kind: "pickup_handover", value });
     });
   }

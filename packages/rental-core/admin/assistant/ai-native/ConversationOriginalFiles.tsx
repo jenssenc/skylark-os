@@ -1,7 +1,7 @@
 /** Explicit metadata and download reads for one retained original turn.
  * Admission and Task checks surround each file read. Signed URLs stay in this
  * visible instance and never enter a draft, model input or original receipt. */
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react';
+import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type Ref } from 'react';
 import { AI_CONVERSATION_DRAFT_VERSION, validateAiConversationAdmissionDraft, validateAiConversationTurnDraft,
   type AiConversationTurnObservationDraft } from '@rental-os/shared';
 import { isAiConversationFileDownloadObservation, isAiConversationOriginalFilesObservation,
@@ -46,9 +46,11 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
   const actor = actorOf(auth), admissionOwner = JSON.stringify([identity, actor, conversationId, turn]);
   const owner = JSON.stringify([admissionOwner, observationKey]);
   const eligible = validateAiConversationTurnDraft(turn) && turn.material === 'retained' && !!turn.task && !('creation' in turn);
-  const scope = useRef({ owner, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged });
-  scope.current = { owner, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged };
+  const visit = useMemo(() => ({}), [owner, visible, api, session]);
+  const scope = useRef({ owner, visit, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged });
+  scope.current = { owner, visit, admissionOwner, visible, current, api, onAccessDenied, onAdmissionChanged };
   const flight = useRef<AbortController | null>(null), mounted = useRef(false);
+  const verifiedReads = useRef(0);
   const [view, setView] = useState(() => emptyView(owner));
   const latest = useRef(view); latest.current = view;
   const publish = (next: View) => { latest.current = next; setView(next); };
@@ -59,7 +61,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       && now.sessionVerified && !!now.token && !!now.user && !now.user.isSaasAdmin
       && !!now.tenant?.tenantId && !!now.currentWorkspaceId && actorOf(now) === actor;
   };
-  const permitted = () => !!api && eligible && owns() && scope.current.owner === owner
+  const permitted = () => !!api && eligible && owns() && scope.current.visit === visit
     && scope.current.visible && !document.hidden && scope.current.current();
   const clear = () => { flight.current?.abort(); flight.current = null; publish(emptyView(owner)); };
   const allowed = permitted();
@@ -83,6 +85,10 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
     const previous = latest.current;
     if (file && (previous.owner !== owner || !previous.material?.observation.files.includes(file))) throw Error('AI_SCOPE_CHANGED');
     const controller = new AbortController(), signal = AbortSignal.any([controller.signal, session]);
+    // A hidden request can still revoke access until a newer read has passed
+    // both admission and task checks. A retry that merely started is no proof.
+    const before = verifiedReads.current;
+    const mayWithdraw = () => mounted.current && owns() && verifiedReads.current === before;
     // Keep the initiating file control mounted while rechecking its access.
     // A previous signed URL is always withdrawn before the new request starts.
     flight.current = controller; publish({ ...emptyView(owner), material: file ? previous.material : null, busy: true });
@@ -95,7 +101,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       const admission = await aiConversationsApi.admission(query, signal);
       const verified = validateAiConversationAdmissionDraft(admission, query);
       if (verified && admission.result && !displaySame(admission.result, turn)) {
-        if (mounted.current && owns()) { clear(); scope.current.onAdmissionChanged(); }
+        if (mayWithdraw()) { clear(); scope.current.onAdmissionChanged(); }
         throw Error('AI_REVISION_CONFLICT');
       }
       check();
@@ -108,7 +114,7 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       return basis;
     };
     try {
-      const basis = await verify();
+      const basis = await verify(); check();
       if (file && previous.material?.taskBasis !== basis) throw Error('AI_REVISION_CONFLICT');
       checkingTask = false;
       let material: FileMaterial, download: Download | null = null;
@@ -121,13 +127,15 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
         if (!isAiConversationOriginalFilesObservation(observation, originalQuery)) throw Error('AI_RESOURCE_UNAVAILABLE');
         material = { observation, taskBasis: basis };
       }
-      if (await verify() !== basis) throw Error('AI_REVISION_CONFLICT');
+      const after = await verify(); check();
+      if (after !== basis) throw Error('AI_REVISION_CONFLICT');
       if (download && !isAiConversationFileDownloadObservation(download.receipt, downloadQuery(download.file))) throw Error('AI_RESOURCE_UNAVAILABLE');
+      verifiedReads.current++;
       publish({ owner, material, download, downloadFeedback: null, busy: false, error: null });
     } catch (error) {
       // File ACL failures withdraw this file view. An original Admission or
       // Task refusal also withdraws the owning turn, including a late refusal.
-      if (mounted.current && owns() && conversationReadAccessDenied(error, active())) {
+      if (mayWithdraw() && conversationReadAccessDenied(error, active())) {
         if (checkingTask) { clear(); scope.current.onAccessDenied(); }
         else {
           clear(); publish({ ...emptyView(scope.current.owner), error: 'access_denied' });
@@ -148,10 +156,22 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
     if (now.owner === owner && now.download === download) publish({ ...now, download: null,
       downloadFeedback: expired ? { file: download.file, status: 'expired' } : null });
   };
-  const canOpen = (download: Download) => mounted.current && permitted() && !flight.current
+  const used = useRef(new WeakSet<Download>());
+  const canOpen = (download: Download) => mounted.current && permitted() && !flight.current && !used.current.has(download)
     && latest.current.owner === owner && latest.current.download === download
     && latest.current.material?.observation.files.includes(download.file)
     && isAiConversationFileDownloadObservation(download.receipt, downloadQuery(download.file));
+  const follow = (event: MouseEvent<HTMLAnchorElement>, download: Download) => {
+    if (!canOpen(download)) {
+      event.preventDefault();
+      forgetDownload(download, Date.parse(download.receipt.expiresAt) <= Date.now());
+      return;
+    }
+    // Claim this link synchronously. Removing it must wait for the browser's
+    // default action, but another click cannot reuse it in that interval.
+    used.current.add(download);
+    setTimeout(() => forgetDownload(download), 0);
+  };
   useImperativeHandle(ref, () => ({ read: () => read() }));
   useEffect(() => {
     const download = view.owner === owner ? view.download : null;
@@ -171,7 +191,8 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
       : shown.error === 'changed' ? label('原轮次或附件依据已变化，请重新读取本轮附件。', 'The turn or file reference changed. Read the files from this turn again.')
         : label('本轮附件暂不可读取，请重新核对。', 'These files are unavailable. Read them again to verify access.')} />}
     {shown.material && (shown.material.observation.files.length ? <>
-      <p className="operator-caption">{label('文件内容读取情况尚未核实。', 'Whether the file content was read is unverified.')}</p>
+      <p className="operator-caption">{label('此处仅列出本轮关联的文件。尚未核实提取范围和模型读取情况。',
+        'These files are linked to this turn. Extraction coverage and model access to their contents are unverified.')}</p>
       <ul>{shown.material.observation.files.map(file => {
         const download = shown.download?.file === file ? shown.download : null;
         const feedback = shown.downloadFeedback?.file === file ? shown.downloadFeedback.status : null;
@@ -184,10 +205,9 @@ export function ConversationOriginalFiles({ identity, conversationId, turn, obse
                 : feedback === 'expired' ? label('重新获取下载链接', 'Renew download link') : label('获取下载链接', 'Get download link')}
               successLabel={label('下载链接已就绪', 'Download link ready')} />
             {download && canOpen(download) && <a href={download.receipt.downloadUrl} download={file.fileName} target="_blank"
-              rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => {
-                if (!canOpen(download)) { event.preventDefault(); forgetDownload(download, Date.parse(download.receipt.expiresAt) <= Date.now()); }
-                else setTimeout(() => forgetDownload(download), 0);
-              }}>{label('下载原附件', 'Download original attachment')}</a>}
+              rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={event => follow(event, download)}
+              onAuxClick={event => { if (event.button === 1) follow(event, download); }}>
+              {label('下载原附件', 'Download original attachment')}</a>}
           </div>
           {feedback && <p className="operator-caption" role="status">{feedback === 'retry'
             ? label('下载读取暂未完成，可按同一原文件重新核对。', 'The download read did not complete. Retry using the same original file.')

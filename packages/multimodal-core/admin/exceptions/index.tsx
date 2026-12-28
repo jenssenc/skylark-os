@@ -2,7 +2,8 @@
 import { useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
-import { AppliedListSearch, EnterpriseEntry, EnterprisePickerList, modeLabels, options, useMultimodalListState } from "../transport-resources/shared";
+import { AppliedListSearch, EnterprisePickerList, modeLabels, options, useMultimodalListState } from "../transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
 import { useEnterpriseWorkAccess } from "../directory-shared";
 import { columnRole, MultimodalList, RowAction, RowActions, shortAt, ShortCode } from "../list-ui";
 import { executionStatus, transportUnit, waybillStates } from "../waybills/shared";
@@ -14,6 +15,7 @@ import { PlanOrderChoice } from "../transport-plans/shared";
 import { at, ContractFulfillmentItems, destination, exceptionKinds, exceptionState, permit, useExceptionsNavigation } from "./shared";
 import { DeliveryFromWaybillPage, ExceptionCreatePage, UncollectedReturnChangePage } from "./create";
 import { ExceptionDetailPage } from "./detail";
+import { PickupShortagePage } from "./pickup-shortage";
 import { InsuranceCoveragePanel } from "./insurance";
 import { IncidentDraftEditorPage } from "./incident-drafts";
 import { DeliveryProxyVerificationPage } from "./proxy-verification";
@@ -145,6 +147,8 @@ export function exceptionsPages(): CoreAdminContribution<ComponentType>["pages"]
       title: "准备终止本批未履行交付", parent: "exceptions", permissions: [...permit("exceptions:manage"), ...permit("orders:read")], component: UncollectedReturnChangePage },
     { id: "exceptions-incident-draft-edit", path: "/exceptions/enterprises/:enterpriseId/orders/:orderId/:side/drafts/:recordId/edit", title: "编辑异常草稿", parent: "exceptions", permissions: permit("exceptions:manage"), component: IncidentDraftEditorPage },
     { id: "exceptions-detail", path: "/exceptions/enterprises/:enterpriseId/records/:kind/:recordId", title: "签收与异常办理", parent: "exceptions", permissions: permit("exceptions:read"), component: ExceptionDetailPage },
+    { id: "exceptions-pickup-shortages", path: "/exceptions/enterprises/:enterpriseId/orders/:orderId/pickup-handovers/:handoverId/shortages",
+      title: "核对交出短少", parent: "exceptions", permissions: [...permit("exceptions:read"), ...permit("handovers:read")], component: PickupShortagePage },
     { id: "exceptions-disposition-replacement", path: "/exceptions/enterprises/:enterpriseId/dispositions/:recordId/replacement", title: "重新协商同批处置", parent: "exceptions", permissions: permit("exceptions:confirm"), component: DispositionReplacementPage },
     { id: "exceptions-reverse-return-handover-detail", path: "/exceptions/enterprises/:enterpriseId/reverse-return-waybills/:waybillId/records/:recordId", title: "核对实际交出", parent: "exceptions", permissions: permit("exceptions:read"), component: ReverseReturnHandoverDetailPage },
     { id: "exceptions-reverse-return-handover", path: "/exceptions/enterprises/:enterpriseId/reverse-return-waybills/:waybillId", title: "最终退回交出", parent: "exceptions", permissions: permit("exceptions:read"), component: ReverseReturnHandoverPage },

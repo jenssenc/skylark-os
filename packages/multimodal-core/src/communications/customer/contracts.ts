@@ -1,11 +1,11 @@
 /** 本人消息和客服投影；沿原消息、订阅、工单及操作结果，不发布内部人员或附件定位。 */
 import { z } from "zod";
-import { ChangeMessages, CommunicationQuery, CommunicationSource, CreateSupportCase, MessageTopic, SaveMessageSubscription,
+import { ChangeMessages, CommunicationQuery, CommunicationSource, CreateSupportCase, CustomerInboxTopic, SaveMessageSubscription,
   SupportAction, SupportCase, SupportClosure, SupportEntry, SupportQuery } from "../contracts";
 import { CustomerSuggestionRewards } from "../../benefits/customer-rewards/contracts";
 
 const Id = z.string().uuid();
-export const CustomerMessageTopic = MessageTopic.exclude(["news"]);
+export const CustomerMessageTopic = CustomerInboxTopic.exclude(["news"]);
 export const CustomerSaveSubscription = SaveMessageSubscription.extend({ topic: CustomerMessageTopic }).strict();
 export const CustomerChangeMessages = ChangeMessages;
 export const CustomerSupportQuery = SupportQuery.omit({ enterpriseId: true }).strict();
@@ -31,7 +31,7 @@ export const CustomerSupportCase = SupportCase.pick({ id: true, tenantId: true, 
   .extend({ responsibility: z.enum(["awaiting_assignment", "assigned", "handoff_pending"]) }).strict();
 export type CustomerSupportCase = z.infer<typeof CustomerSupportCase>;
 export const CustomerSupportEntry = SupportEntry.pick({ id: true, revision: true, kind: true, text: true, evidence: true,
-  occurredAt: true, recordedAt: true, phoneOutcome: true, attachments: true }).extend({ author: z.enum(["me", "service"]),
+  occurredAt: true, recordedAt: true, phoneOutcome: true, attachments: true }).extend({ kind: SupportEntry.shape.kind.exclude(["recalculation_requested"]), author: z.enum(["me", "service"]),
     attachmentCount: z.number().int().min(0).max(10) }).strict();
 export const CustomerSupportPage = z.object({ rows: z.array(CustomerSupportCase), total: z.number().int().min(0) }).strict();
 export const CustomerSupportDetail = z.object({ value: CustomerSupportCase, entries: z.array(CustomerSupportEntry), overdue: z.boolean(),

@@ -685,6 +685,7 @@ function PricingGroupWorkspace() {
                       <div key={field.key} className={styles.rate}>
                         <div className={styles.rateFields}>
                           <Form.Item
+                            className={styles.rateField}
                             name={[field.name, "unit"]}
                             label={index === 0 ? t("计价单位（默认）") : t("计价单位")}
                             rules={[{ required: true, message: t("请选择计价单位") }]}
@@ -698,6 +699,7 @@ function PricingGroupWorkspace() {
                             />
                           </Form.Item>
                           <Form.Item
+                            className={styles.rateField}
                             name={[field.name, "baseAmount"]}
                             label={t("价格")}
                             rules={[{ required: true, message: t("请填写价格") }]}
@@ -720,7 +722,7 @@ function PricingGroupWorkspace() {
                           />
                         </div>
                         {securityRateFields.length > 0 && (
-                          <FormSection title={t("押金与预授权")}>
+                          <FormSection className={styles.rateSection} title={t("押金与预授权")}>
                             <Typography.Paragraph type="secondary">
                               {t(
                                 "按当前已生效的业务规则填写本计价单位需要的资金金额；押金是实收，预授权是冻结额度，两者分别计算。",
@@ -763,7 +765,7 @@ function PricingGroupWorkspace() {
                         >
                           {({ getFieldValue }) =>
                             getFieldValue(["initialRates", field.name, "unit"]) === "usage" && (
-                              <FormSection title={t("用量计费规则")}>
+                              <FormSection className={styles.rateSection} title={t("用量计费规则")}>
                                 <Typography.Paragraph type="secondary">
                                   {locale === "en-US"
                                     ? "Charge the base amount, include the configured quantity, then bill excess usage by the selected rule. Each started precision step is rounded up."

@@ -30,10 +30,12 @@ const opportunityOperations: Record<NonNullable<CrmCustomerExecutionRequest["opp
 };
 
 export function createCrmCustomerAuthority<Tx extends PlatformCoreTransaction>(input: {
-  /** 仅由独立客户事务装配。导入、转化、合并即使借用读权限也保留排他锁。 */
-  standaloneCustomers?: boolean;
-  principals: PlatformPrincipalAuthority<Tx>; access: PlatformCoreAccess<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
-}) {
+  access: PlatformCoreAccess<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
+} & (
+  // 只有独立客户入口可选共享读锁；协作、导入和合并沿调用方持有的原锁复权。
+  | { standaloneCustomers: true; principals: Pick<PlatformPrincipalAuthority<Tx>, "lock" | "lockRead"> }
+  | { standaloneCustomers?: false; principals: Pick<PlatformPrincipalAuthority<Tx>, "lock"> }
+)) {
   return {
     standaloneCustomers: input.standaloneCustomers,
     async authorize(transaction: Tx, request: CrmCustomerExecutionRequest,

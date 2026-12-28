@@ -52,7 +52,7 @@ flowchart TD
 
 - 在**零 Core** 配置下，底座可独立构建、运行和[导出源码](packages/core-contracts/README.md#单独取出底座源码)。租户和角色管理使用[公共数据模型](apps/platform-api/prisma/schema.prisma)，无需模型服务。业务表、迁移、领域规则和写入由所属 Core 负责。
 - **跨 Core 权限**由双方分别核验。[`CoreObjectReference`](packages/core-contracts/src/reference.ts) 只定位对象。[候选关联](packages/platform-contracts/src/ai-candidate-link.ts)只供分析。沿该关联提交前，须核实经人工确认且仍有效的 `CollaborationMapping` 和双方当前的成员资格、对象与字段权限。
-- **规划**采用公开的 [`GoalSpec` 和 `PlanGraph`](packages/platform-contracts/src/ai-goal-plan.ts) 描述目标和有界步骤依赖。[局部重规划](packages/ai-native-server/src/runtime/plan-graph-replan.ts)、[候选转正式映射](packages/ai-native-server/src/runtime/cross-core-candidate-link.ts)和[批次交付核验](packages/ai-native-server/src/runtime/goal-delivery-coordinator.ts)是内部实现，未通过 [AI Native 服务端](packages/ai-native-server/package.json)向宿主导出。
+- **规划**采用公开的 [`GoalSpec` 和 `PlanGraph`](packages/platform-contracts/src/ai-goal-plan.ts) 描述目标和有界步骤依赖。[公共计划校验](packages/ai-native-server/src/runtime/plan-graph-replan.ts)供 CRM 核对续租计划，供 Rental 校验局部重规划。检查通过不授予执行权。[候选转正式映射](packages/ai-native-server/src/runtime/cross-core-candidate-link.ts)和[批次交付核验](packages/ai-native-server/src/runtime/goal-delivery-coordinator.ts)保留在源码内。
 - **原收据**用于核对写入结果。`draft` 可以保存草稿，正式业务提交另行办理。`draft` 和 `commit` 都须声明幂等策略和只读核对能力 `reconcileRead`。结果为 `unknown` 时只查原操作，不重发。例如，装配[CRM 委托适配器](packages/crm-ai-adapters/src/renewal-mandates.ts)后，可按原 `operationId` [查询创建收据](packages/crm-core/src/agent-goal-http.ts)。
 - AI Native 和 OAuth MCP 是宿主显式接入的**选装服务**。服务端模型调用经 Model Gateway 核验权限和预算。安装 Core 不会自动启用模型或开放 MCP 工具。
 

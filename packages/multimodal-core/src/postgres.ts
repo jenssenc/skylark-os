@@ -104,7 +104,7 @@ export interface MultimodalSqlTransaction {
   $executeRaw(query: TemplateStringsArray | Sql, ...values: unknown[]): Promise<number>;
 }
 export interface MultimodalSqlClient<Tx extends MultimodalSqlTransaction> {
-  $transaction<T>(work: (tx: Tx) => Promise<T>, options: { isolationLevel: "ReadCommitted" }): Promise<T>;
+  $transaction<T>(work: (tx: Tx) => Promise<T>, options: { isolationLevel: "ReadCommitted"; timeout?: number }): Promise<T>;
 }
 type EnterpriseRow = Omit<Enterprise, "revision" | "createdAt" | "updatedAt" | "reviewedAt"> & {
   revision: number | bigint; createdAt: Date; updatedAt: Date; reviewedAt: Date | null };
@@ -769,5 +769,6 @@ export function createPostgresMultimodalExecution<Tx extends MultimodalSqlTransa
     const result = await work(repository, { ...current, operationsEnterpriseIds });
     await repository.flushCommunications();
     await access.revalidate(); return result;
-  }, { isolationLevel: "ReadCommitted" }) };
+  // 整单逐笔复核历史、核销、票据和当前授权。默认五秒可能在最后一次部署复核时提前终止事务。
+  }, { isolationLevel: "ReadCommitted", ...(request.workload === "closeout" ? { timeout: 30_000 } : {}) }) };
 }

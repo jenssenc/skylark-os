@@ -15,6 +15,8 @@ export function assertBillingSnapshotScope(snapshot: PricingSnapshot, tenantId: 
   const records = [snapshot, snapshot.charge, snapshot.tax];
   if (records.some(value => value.tenantId !== tenantId || value.enterpriseId !== enterpriseId)
     || snapshot.rule.chargeDefinitionId !== snapshot.charge.id || snapshot.rule.taxProfileId !== snapshot.tax.id
+    || snapshot.seller.kind !== (snapshot.rule.direction === "sales" ? "enterprise" : "carrier")
+    || snapshot.tax.seller && (snapshot.tax.seller.kind !== snapshot.seller.kind || snapshot.tax.seller.id !== snapshot.seller.id)
     || snapshot.tax.sellerPartyId !== (snapshot.seller.kind === "carrier" ? snapshot.seller.id : null)
     || snapshot.seller.kind === "enterprise" && snapshot.seller.id !== enterpriseId)
     throw new MultimodalError("denied", "计费历史快照与原企业、收费项或销售主体不符");

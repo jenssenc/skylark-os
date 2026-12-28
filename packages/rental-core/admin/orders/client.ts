@@ -100,10 +100,10 @@ export function createRentalOrderApi(request: AdminRuntime["request"]) {
     itemGroups: (options?: ReadOptions) => request<RentalItemGroup[]>("/rental/v1/item-groups", readOptions(options)),
     pricingGroups: (options?: ReadOptions) => request<RentalPricingGroup[]>("/rental/v1/pricing-groups", readOptions(options)),
     /** Same server filters/sort and session scope, without pagination; never reuse the visible page as an export. */
-orderExportRows: ({ status, keyword, from, to, assignment, pendingFeeOnly, sort }: Omit<RentalOrderListQuery, "page" | "pageSize">, options?: ReadOptions) => request<RentalOrder[]>("/rental/v1/orders", {
-    ...readOptions(options),
-    params: { status, keyword, from, to, assignment, pendingFeeOnly, sort }
-}),
+    orderExportRows: ({ status, keyword, from, to, assignment, pendingFeeOnly, sort, fulfillmentMode, updatedFrom, updatedBefore }: Omit<RentalOrderListQuery, "page" | "pageSize">, options?: ReadOptions) => request<RentalOrder[]>("/rental/v1/orders", {
+      ...readOptions(options),
+      params: { status, keyword, from, to, assignment, pendingFeeOnly, sort, fulfillmentMode, updatedFrom, updatedBefore }
+    }),
     /**
  * ORDER-LIST-01：服务端筛选 + 分页。始终带 `page`，服务端据此返回分页信封
  * 而不是兼容用的纯数组；空间不传，取会话。

@@ -1,13 +1,29 @@
 /** 普通匹配与红冲后配对共用真实票行、主体及价税校验；额度转换由调用方在原事务内完成。 */
 import { randomUUID } from "node:crypto";
 import type { z } from "zod";
-import { InvoiceAllocationFields, InvoiceAllocationSchema, InvoiceMatchSchema, type InvoiceAllocation, type InvoiceBook, type InvoiceDocument } from "./contracts";
+import { InvoiceAllocationFields, InvoiceAllocationSchema, InvoiceMatchSchema, type InvoiceAllocation, type InvoiceBook, type InvoiceDocument, type InvoiceRequest } from "./contracts";
 import type { InvoiceContext, InvoiceContextRunner } from "./context";
 import type { InvoiceRepository } from "./ports";
+import type { Charge } from "../settlements/contracts";
 import { invoiceConflict, sameInvoiceAmounts, sumInvoiceAmounts, validateInvoiceAmounts } from "./ledger";
+export function assertLinkedRequest(book: InvoiceBook, request: InvoiceRequest) {
+  if (book.direction !== "outgoing" || book.requestId !== request.id || book.tenantId !== request.tenantId
+    || book.enterpriseId !== request.enterpriseId || book.counterpartyId !== request.counterpartyId || book.documentId !== request.documentId)
+    invoiceConflict("原申请与本企业真实票据账簿的关联不一致，请先核实原登记");
+}
 const partyKey = (value: InvoiceDocument["header"]["seller"]) => JSON.stringify([value.kind, value.legalName, value.taxId]);
 export const matchingHeader = (left: InvoiceDocument["header"], right: InvoiceDocument["header"]) => partyKey(left.seller) === partyKey(right.seller)
   && partyKey(left.buyer) === partyKey(right.buyer) && left.currency === right.currency && left.invoiceType === right.invoiceType && left.channel === right.channel;
+/** 红冲沿已分配的原蓝票，核对原交易和本企业账簿，不按今天的税务配置重算。 */
+export function assertBlueAllocationScope(original: InvoiceAllocation, charge: Charge) {
+  const basis = original.basis;
+  if (original.colour !== "blue" || original.originalAllocationId !== null || original.chargeId !== charge.id
+    || original.tenantId !== charge.tenantId || original.enterpriseId !== charge.enterpriseId
+    || basis.chargeId !== charge.id || basis.tenantId !== charge.tenantId || basis.enterpriseId !== charge.enterpriseId
+    || basis.direction !== (charge.direction === "receivable" ? "outgoing" : "incoming") || basis.counterpartyId !== charge.counterpartyId
+    || basis.tradeId !== charge.tradeId || basis.business.kind !== charge.business.kind || basis.business.id !== charge.business.id)
+    invoiceConflict("原蓝票分配与本企业原费用、交易或销购方向不符，须沿原账簿核实");
+}
 export async function assertInvoiceOriginalResolved(repository: Pick<InvoiceRepository, "documentObservations">, enterpriseId: string, documentId: string) {
   if ((await repository.documentObservations(enterpriseId, documentId)).some(value => value.state === "pending"))
     invoiceConflict("原票仍有未核明的同号内容差异，须先核实原文，不能通过匹配或作废释放额度");
@@ -30,15 +46,17 @@ export async function buildInvoiceMatch(runner: InvoiceContextRunner, context: I
       invoiceConflict("匹配费用与原账簿对方和方向不符");
     let basis;
     if (document.colour === "red") {
-      const original = line.originalAllocationId ? originals?.get(line.originalAllocationId) ?? await repository.allocation(context.enterprise.id, line.originalAllocationId) : undefined;
-      if (!original || original.colour !== "blue" || original.chargeId !== line.chargeId || original.documentId !== actual!.originalDocumentId
-        || original.documentLineId !== actual!.originalLineId || original.tenantId !== context.access.tenantId || original.enterpriseId !== context.enterprise.id)
-        invoiceConflict("红票必须对应原蓝票同费用分配及真实原票行");
-      if (!verifiedDocuments.has(original!.documentId)) {
-        await assertInvoiceOriginalResolved(repository, context.enterprise.id, original!.documentId);
-        verifiedDocuments.add(original!.documentId);
+      const original = line.originalAllocationId && (originals ? originals.get(line.originalAllocationId)
+        : await repository.allocation(context.enterprise.id, line.originalAllocationId));
+      if (!original || original.id !== line.originalAllocationId || original.documentId !== actual!.originalDocumentId
+        || original.documentLineId !== actual!.originalLineId)
+        return invoiceConflict("红票必须对应原蓝票同费用分配及真实原票行");
+      assertBlueAllocationScope(original, charge);
+      if (!verifiedDocuments.has(original.documentId)) {
+        await assertInvoiceOriginalResolved(repository, context.enterprise.id, original.documentId);
+        verifiedDocuments.add(original.documentId);
       }
-      basis = original!.basis;
+      basis = original.basis;
     } else {
       if (line.originalAllocationId || actual!.originalDocumentId || actual!.originalLineId) invoiceConflict("蓝票不能携带红冲原票关联");
       basis = await runner.basis(context, line.chargeId);

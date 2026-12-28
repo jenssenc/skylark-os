@@ -1,13 +1,14 @@
 /** Original task reads. Optional continuous-goal controls require a separate
  * authorized source and cannot create or approve a task. */
-import type { AgentContinuousMandatesSource } from '../delegations/mandate-types';
-import { CorePageDescriptorSchema, CorePageTextSchema, CoreScopeReferenceSchema, coreOriginalReadPage, corePageKey, matchesCoreScope,
+import type { AgentContinuousMandateItem, AgentContinuousMandatesSource } from '../delegations/mandate-types';
+import { CorePageDescriptorSchema, CorePageTextSchema, CoreScopeReferenceSchema, canReadCoreOriginal, coreOriginalReadPage, corePageKey, matchesCoreScope, resolveCorePageLocation,
   type CoreManifest, type CorePageText, type CoreRegisteredPage, type CoreScopeReference } from '@rental-os/core-contracts';
 import { CoreAiTaskWorkspaceReferenceSchema, type CoreAiTaskWorkspaceReference } from '@rental-os/core-contracts/ai';
 import { AI_TASK_SEARCH_SCENE_LIMIT, bindAiTaskMetadataWindow, isAiTaskMetadataPage, type AiTaskAttentionOriginal, type AiTaskAttentionPage,
   type AiTaskDeliveryItem, type AiTaskDeliveryKind, type AiTaskDeliveryPage, type AiTaskMetadataPageDraft,
   type AiTaskMetadataQueryDraft } from '@rental-os/platform-contracts';
 import type { PlatformAdminApplicationOptions } from '../../application-context';
+import type { useCoreSession } from '../../core/useCoreSession';
 import { isTransientRefreshError } from '../../runtime/query-errors';
 import { agentCapabilityPath, type AgentCapabilityPreset } from './agent-capabilities';
 
@@ -37,10 +38,20 @@ export interface PlatformAgentTaskSource {
    * Its new-business readiness is not a history-read permission. */
   pageId: string;
   label: CorePageText;
+  /** 由原办理页与原记录页共用外壳成果区。该登记只选择呈现位置。 */
+  resultWorkspace?: true;
   mandates?: AgentContinuousMandatesSource;
   sceneLabels?: Readonly<Record<string, CorePageText>>;
   /** 查询技能可以定位原任务；此绑定只用于岗位筛选，不启用会话或执行。 */
   taskBinding?: Readonly<{ presetId: string; templateVersion: string; scene: { code: string; version: string } }>;
+  /** 本机只保留本人原交办号。原收据提供任务定位，打开前还须按原场景和成员查任务。 */
+  assignmentReceipt?: {
+    /** 分步交办可在已登记的办理页核对尚无 Task 的原操作。 */
+    managePending?: true;
+    pending(): string | undefined;
+    subscribe(changed: () => void): () => void;
+    read(operationId: string, signal: AbortSignal): Promise<{ operationId: string; taskId: string }>;
+  };
   /** Set only when the original list accepts bounded exact scene matches as part of its search. */
   registeredSceneSearch?: true;
   /** 明确原读口实际覆盖的关系；未声明沿原兼容的本人发起范围，不能当作所有参与任务。 */
@@ -111,17 +122,48 @@ export function agentTaskContainerKeyForCore(scope: CoreManifest['scope'] | unde
     ? agentTaskContainerKey(container) : null;
 }
 
+/** Default landing and task lists must verify the same pair of registered
+ * pages. A separate original reader cannot switch the business container. */
+export function agentTaskSourceContainerKey(source: PlatformAgentTaskSource, scope: CoreManifest['scope'] | undefined,
+  { pages, getCoreContainer }: Pick<PlatformAdminApplicationOptions, 'pages' | 'getCoreContainer'>): string | null {
+  const page = pages?.get(corePageKey(source.coreId, source.pageId));
+  if (!page || !pages || !scope) return null;
+  const keyFor = (id: string) => agentTaskContainerKeyForCore(scope, getCoreContainer?.(source.coreId, id));
+  const key = keyFor(source.pageId), original = coreOriginalReadPage(pages, page);
+  return original && original !== page && keyFor(original.definition.id) !== key ? null : key;
+}
+
 export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSource[], pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>) {
   if (sources.length > 32) throw new Error('Agent任务最多登记32个原读取来源');
   const seen = new Set<string>();
   for (const source of sources) {
     const key = corePageKey(source.coreId, source.id), page = pages.get(corePageKey(source.coreId, source.pageId));
+    const target = source.mandates?.readWatch?.targetPage;
+    if (target && (!source.mandates?.readMandate || !CorePageDescriptorSchema.shape.id.safeParse(target.pageId).success
+      || !target.objectType || ('parameter' in target ? !/^[a-z][a-zA-Z0-9]*$/u.test(target.parameter)
+        : typeof target.parameters !== 'function'))) throw new Error('委托对象须登记原读取接口、对象类型和页面参数');
+    if (source.mandates?.receiptPermission !== undefined && (!source.mandates.readMandate
+      || !CorePageDescriptorSchema.shape.permissions.safeParse([source.mandates.receiptPermission]).success))
+      throw new Error('委托收据须登记原读取接口和精确权限');
     if (seen.has(key) || !page || page.path.includes(':') || page.definition.purpose === 'configuration'
       || !CorePageDescriptorSchema.shape.id.safeParse(source.id).success || !CorePageTextSchema.safeParse(source.label).success
       || typeof source.list !== 'function' || typeof source.workspace !== 'function'
+      || source.resultWorkspace !== undefined && (source.resultWorkspace !== true || !agentTaskSourceIsInitiatorOnly(source))
+      || source.assignmentReceipt !== undefined && (!source.assignmentReceipt || !agentTaskSourceIsInitiatorOnly(source)
+        || !source.taskBinding?.scene?.code || !source.taskBinding.scene.version || !coreOriginalReadPage(pages, page)
+        || source.assignmentReceipt.managePending !== undefined && source.assignmentReceipt.managePending !== true
+        || typeof source.assignmentReceipt.pending !== 'function' || typeof source.assignmentReceipt.subscribe !== 'function'
+        || typeof source.assignmentReceipt.read !== 'function')
       || source.mandates !== undefined && (!source.mandates || !agentTaskSourceIsMine(source)
         || typeof source.mandates.list !== 'function' || typeof source.mandates.transition !== 'function'
-        || typeof source.mandates.reconcileOperation !== 'function')
+        || typeof source.mandates.reconcileOperation !== 'function'
+        || source.mandates.readMandate !== undefined && typeof source.mandates.readMandate !== 'function'
+        || source.mandates.readWakeup !== undefined && typeof source.mandates.readWakeup !== 'function'
+        || source.mandates.readWatch !== undefined && (source.mandates.readWatch.preset?.coreId !== source.coreId
+          || !source.mandates.readWatch.preset.presetId || !source.mandates.readWatch.preset.templateVersion
+          || typeof source.mandates.readWatch.targets !== 'function' || !source.mandates.readWatch.triggers?.length)
+        || source.mandates.create !== undefined && (typeof source.mandates.create !== 'function'
+          || typeof source.mandates.reconcileCreation !== 'function'))
       || source.subscribeAttentionChanges !== undefined && typeof source.subscribeAttentionChanges !== 'function'
       || source.readFilteredAttention !== undefined && (typeof source.readFilteredAttention !== 'function'
         || typeof (source as { readAttention?: unknown }).readAttention !== 'function')
@@ -145,6 +187,44 @@ export function validateAgentTaskSources(sources: readonly PlatformAgentTaskSour
   }
 }
 
+/** A historical mandate never grants admission to a business page. Match the original
+ * preset, object and current container before resolving the registered path. */
+export function mandateTargetPage(source: AgentContinuousMandatesSource, mandate: AgentContinuousMandateItem['mandate'],
+  options: Pick<PlatformAdminApplicationOptions, 'pages' | 'getCoreContainer'>, scope: CoreManifest['scope'] | undefined,
+  canAccess: (coreId: string, permissions: readonly { resource: string; action: string }[]) => boolean) {
+  const { target, presetRef } = mandate, { pages } = options, watch = source.readWatch;
+  if (!pages || !source.readMandate || !watch?.targetPage || !target || !target.revision
+    || target.tenantId !== mandate.tenantId || target.coreId !== presetRef.coreId || target.objectType !== watch.targetPage.objectType
+    || presetRef.coreId !== watch.preset.coreId || presetRef.presetId !== watch.preset.presetId
+    || presetRef.templateVersion !== watch.preset.templateVersion) return;
+  const { coreId, container } = target, { pageId } = watch.targetPage;
+  const page = pages.get(corePageKey(coreId, pageId));
+  if (!page || page.coreId !== coreId || page.definition.purpose || !canAccess(coreId, page.definition.permissions)) return;
+  const key = agentTaskContainerKeyForCore(scope, container);
+  if (key === null || (mandate.scope.kind === 'tenant' ? !!container : mandate.scope.coreId !== coreId
+    || container?.id !== mandate.scope.containerId || container.type !== mandate.scope.containerType)) return;
+  try {
+    if (agentTaskContainerKeyForCore(scope, options.getCoreContainer?.(coreId, pageId)) !== key) return;
+    const params = 'parameter' in watch.targetPage ? { [watch.targetPage.parameter]: target.objectId }
+      : watch.targetPage.parameters(target.objectId);
+    const path = resolveCorePageLocation(pages, { coreId, pageId, params });
+    return { page, path };
+  } catch { return; }
+}
+
+/** Match one registered task route for presentation only. Both pages reauthorize the original task. */
+export function agentTaskWorkspaceId(sources: readonly PlatformAgentTaskSource[], pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>,
+  registered: CoreRegisteredPage<unknown>, search: URLSearchParams) {
+  const ids = search.getAll('taskId');
+  if (ids.length !== 1 || !CoreAiTaskWorkspaceReferenceSchema.shape.taskId.safeParse(ids[0]).success) return;
+  const matches = sources.filter(source => {
+    if (!source.resultWorkspace || registered.coreId !== source.coreId) return false;
+    const page = pages.get(corePageKey(source.coreId, source.pageId));
+    return page && (registered === page || registered === coreOriginalReadPage(pages, page));
+  });
+  return matches.length === 1 ? ids[0] : undefined;
+}
+
 /** History admission uses only the explicit registered original reader. Ordinary
  * sources retain their previous gate; this never grants access to a mixed page. */
 export function canReadAgentTaskSource(source: PlatformAgentTaskSource, pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>,
@@ -155,6 +235,14 @@ export function canReadAgentTaskSource(source: PlatformAgentTaskSource, pages: R
   const original = coreOriginalReadPage(pages, page);
   return original && canReadPage ? canReadPage(original) : page.definition.purpose !== 'original_read'
     && canAccess(source.coreId, page.definition.permissions);
+}
+
+export function canReadAgentMandates(source: PlatformAgentTaskSource, pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>,
+  cores: Pick<ReturnType<typeof useCoreSession>, 'data' | 'isCurrent' | 'canAccess' | 'canReadPage'>) {
+  if (!source.mandates || !pages.has(corePageKey(source.coreId, source.pageId))) return false;
+  const permission = source.mandates.receiptPermission;
+  if (!permission) return canReadAgentTaskSource(source, pages, cores.canAccess, cores.canReadPage);
+  return !!cores.data && cores.isCurrent(source.coreId) && canReadCoreOriginal(cores.data, source.coreId, [permission]);
 }
 
 export function visibleAgentTaskSources(sources: readonly PlatformAgentTaskSource[], pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>,

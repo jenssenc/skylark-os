@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { Id, MultimodalError } from "../contracts";
-import type { Party } from "../directory-contracts";
 import { BusinessReference } from "../settlements/contracts";
 import { moneyCents } from "../settlements/ledger";
 import { DecideInvoiceRequest, InvoiceAttachment, InvoiceBasisSchema, InvoiceEventSchema, InvoiceRequestSchema, SaveInvoiceRequest,
@@ -12,7 +11,7 @@ import { CustomerBusinessInvoicesSchema, CustomerInvoiceBookSchema, CustomerInvo
   CustomerInvoiceReceiptSchema, CustomerInvoiceRequestSchema, CustomerInvoiceSelectionIds, DecideCustomerInvoiceRequest, RecordCustomerInvoiceDownload,
   ReviseCustomerInvoiceRequest, SubmitCustomerInvoice, customerInvoiceOptionEligible,
   type CustomerInvoiceBook, type CustomerInvoiceHistoricalBlueSource } from "./customer-contracts";
-import type { InvoiceContext, InvoiceContextRunner } from "./context";
+import { invoiceCustomerContextIn, type InvoiceCustomerContext as CustomerContext, type InvoiceContextRunner } from "./context";
 import type { InvoiceAccess, InvoiceStore, InvoiceStoredReceipt } from "./ports";
 import type { InvoiceRequestService } from "./requests";
 import { invoiceConflict, invoiceQuota } from "./ledger";
@@ -21,24 +20,15 @@ import { invoiceBookDocumentSource, invoiceBookMatchAt, invoiceBookMatchChain } 
 import { assertVerifiedInvoiceBasis } from "./basis";
 import { customerFinanceSource } from "../settlements/customer-source";
 import { readInvoiceDisputeQuotaIn, type InvoiceQuotaReadSources } from "./quota-read";
-type CustomerContext = InvoiceContext & { customer: Party; memberRevision: number };
+
 const unavailable = (): never => { throw new MultimodalError("not_found", "当前客户票据资料不存在或不可见"); };
 export class InvoiceCustomerService {
   constructor(private readonly runner: InvoiceContextRunner, private readonly requests: InvoiceRequestService,
     private readonly quotaSources: InvoiceQuotaReadSources = {}) {}
   private async context(store: InvoiceStore, access: InvoiceAccess, enterpriseId: string, customerId: string, write = false): Promise<CustomerContext> {
-    Id.parse(enterpriseId); Id.parse(customerId);
-    if (!access.invoicePermissions?.includes("invoices:self")) throw new MultimodalError("denied", "缺少当前客户票据权限");
-    const enterprise = await store.find(enterpriseId), customer = await store.directory.party(enterpriseId, customerId);
-    if (!enterprise || enterprise.id !== enterpriseId || enterprise.tenantId !== access.tenantId
-      || !customer || customer.id !== customerId || customer.tenantId !== access.tenantId || customer.enterpriseId !== enterpriseId
-      || customer.kind !== "customer" || customer.state === "deleted") unavailable();
-    const matches = (await store.directory.customerMembers(enterpriseId, customerId)).filter(value => value.userId === access.userId);
-    const member = matches.length === 1 && matches[0].enterpriseId === enterpriseId && matches[0].partyId === customerId
-      && matches[0].active ? matches[0] : undefined;
-    if (!member || write && !["administrator", "finance"].includes(member.role)) throw new MultimodalError("denied", "当前客户成员或发票办理岗位未授权");
-    if (write && !["active", "suspended"].includes(enterprise!.state)) invoiceConflict("企业尚未开通票据办理");
-    return { store, access, enterprise: enterprise!, customer: customer!, memberRevision: member.revision };
+    const context = await invoiceCustomerContextIn(store, access, enterpriseId, customerId, write);
+    if (write && !["active", "suspended"].includes(context.enterprise.state)) invoiceConflict("企业尚未开通票据办理");
+    return context;
   }
   private async assertCurrentMember(context: CustomerContext) {
     const current = await this.context(context.store, context.access, context.enterprise.id, context.customer.id);
@@ -303,6 +293,7 @@ export class InvoiceCustomerService {
       }
       // 同号沿当前读取权限恢复原结果；只有新办理才要求当前财务岗位及企业可写状态。
       const writable = await this.context(store, access, enterpriseId, customerId, finance);
+      if (writable.memberRevision !== context.memberRevision) return unavailable();
       const receipt = { ...InvoiceReceiptSchema.parse({ operationId: input.operationId, enterprise: writable.enterprise, invoice: await work(writable) }), actorId: access.userId, fingerprint };
       await store.saveReceipt(receipt); return this.projectReceipt(writable, receipt);
     });

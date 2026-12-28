@@ -87,20 +87,29 @@ export class WaybillTrips {
     return workflow.change(principal, enterpriseId, "waybills:execute", action, id, command, false, async context => {
       const previous = await workflow.get(context, "trip", id); expectPlanRevision(previous, command.expectedRevision);
       if (previous.enterpriseId !== enterpriseId || !(cancel ? ["draft", "scheduled"] : ["arrived"]).includes(previous.state)) planConflict("本趟当前不能取消或结束");
-      const bills = await context.store.waybills.waybills({ tripId: id });
-      if (bills.some(value => !["completed", "cancelled", "deleted"].includes(value.state))) planConflict("尚有未结束运单，须先完成实际卸货交接或原取消");
+      const bills = await context.store.waybills.waybills({ tripId: id }), completed: WaybillRecord[] = [];
       for (const bill of bills) {
-        const scope = await workflow.basis(context, bill, "read"), positions = scope.reverse
+        if (bill.tripId !== previous.id || bill.operatorEnterpriseId !== enterpriseId) planConflict("运单与本趟实际承运方不符");
+        const scope = await workflow.basis(context, bill, "read");
+        if (!["completed", "cancelled", "deleted"].includes(bill.state)) {
+          if (cancel || bill.state !== "arrived" || bill.arrivedAt !== previous.actualArrivalAt
+            || !await workflow.dependencies.canFinishAfterLossIn?.(context, scope.order, bill))
+            planConflict("尚有未结束运单，须先完成实际卸货交接、损失处置或原取消");
+          completed.push({ kind: "waybill", value: { ...bill, ...workflow.stamp(context, bill.enterpriseId, bill), state: "completed" } });
+        }
+        const positions = scope.reverse
           ? (await workflow.reverses().reverseExecution.factsIn(context, scope.reverse)).positions : scope.project
           ? await context.store.transportPlans.projects.records(scope.project.project.id, "position")
           : await context.store.transportPlans.records(bill.orderId, "position");
         if (positions.some(value => value.location.kind === "waybill" && value.location.waybillId === bill.id && value.quantity !== "0")) planConflict("尚有运单保管货物，不能释放资源");
       }
+      // 整趟核齐后，原承运方才可同时结束因损失清空的运单和趟次。货物已由原处置结转。
+      for (const record of completed) await context.store.waybills.save(record, record.value.revision - 1);
       const released = await this.resources.setCapacityStateIn(context, { tripId: id }, "released", command.evidence);
       const value: Trip = { ...previous, ...workflow.stamp(context, enterpriseId, previous), state: cancel ? "cancelled" : "completed", sourceEvidence: command.evidence };
       await context.store.waybills.save({ kind: "trip", value }, previous.revision);
       if (!cancel) released.push(...await finishRailwayCapacityIn(workflow, context, value, bills, command.evidence));
-      return workflow.result(context, enterpriseId, command.operationId, action, [{ kind: "trip", value }, ...released]);
+      return workflow.result(context, enterpriseId, command.operationId, action, [{ kind: "trip", value }, ...completed, ...released]);
     });
   }
 }

@@ -32,6 +32,8 @@ node scripts/package-rental-host.cjs --development --repo <Zelo目录> --reposit
 
 ## 新装 Rental 与公共 AI
 
+PostgreSQL 17 宿主按[公共 AI 数据包](../../packages/ai-native-data/README.md)的固定版本组合。标准岗位对话支持 `0.3.0` 和 `0.3.2`，仍须选择已发布的模板。CRM 与 Rental 同宿主的续租交办、派发及巡检需要 `0.3.2` 的协作增量，启动和办理时分别核对部署材料与原迁移账。旧基线保留成员核对关联订单的读口。
+
 在包含 v2 构建工具的固定 Zelo 检出，执行上面的命令，在 `--development` 后追加 `--fresh-ai`。用同一组 Git SHA 和 `--fresh-ai --profile host` 准备后台源码。API 运行包保存两个来源、编译证明、公共 AI 数据包和四阶段原 SQL。迁移组成由同次正式准备材料和完整部署锁确定；公共数据 `0.1.14` 与 Rental 数据 `0.1.16` 的声明为公共 19、Rental 16、公共 AI 1、Rental 扩展 1。旧发行按各自原锁核对。 Rental 资产经营扩展沿原订阅权益开通，默认关闭；普通页面和命令重核当前权益，本人原操作收据沿当前权限独立恢复。数据就绪不代表已向租户开通。
 
 ### 历史 AI 快照的固定兼容覆盖

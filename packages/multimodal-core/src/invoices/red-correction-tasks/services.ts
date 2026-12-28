@@ -4,6 +4,7 @@ import { MultimodalError } from "../../contracts";
 import { multimodalNative, type MultimodalSqlTransaction } from "../../postgres";
 import type { MultimodalExecution, MultimodalRepository } from "../../service";
 import type { Charge } from "../../settlements/contracts";
+import { assertClaimChargeAuthority } from "../../settlements/claim-finance/authority";
 import type { SettlementContextRunner, SettlementContext } from "../../settlements/context";
 import type { SettlementSources, SettlementStoredReceipt } from "../../settlements/ports";
 import { decodeSettlementResult } from "../../settlements/receipts";
@@ -78,6 +79,14 @@ export function createInvoiceRedCorrectionServices(options: InvoiceRedCorrection
   const settlementChangedIn: NonNullable<SettlementSources["changedIn"]> = async (context, change) => {
     const result = decodeSettlementResult(change.receipt.settlement, context.access.tenantId, context.enterprise.id);
     if (!result) throw new MultimodalError("operation_conflict", "原账务动作缺少领域结果");
+    // 核定只记录理赔所需凭据，不能抵销已进入普通票据账的真实义务或在途占用。
+    if (result.kind === "charge" && result.value.claimInvoiceReviews?.at(-1)?.operationId === change.receipt.operationId) {
+      const current = await invoiceContext(context);
+      await options.invoiceRunner.authorize(current, "invoices:review", true);
+      const facts = await options.invoiceRunner.facts(current, result.value.id);
+      if (Object.values(facts).some(rows => rows.length))
+        throw new MultimodalError("state_conflict", "理赔费用已关联普通票据记录，请核实原票差异后再办理");
+    }
     if (result.kind === "closeout" && result.value.financialState === "settled") {
       await options.settlementRunner.authorize(context, change.permission, true);
       await invoiceRedCorrectionTasks.assertFinancialSettlementIn(await invoiceContext(context), result.value.business); return;
@@ -88,7 +97,17 @@ export function createInvoiceRedCorrectionServices(options: InvoiceRedCorrection
       && result.adjustment.id === context.postedChargeCreditId && result.adjustment.chargeId === result.value.id
       ? { charge: result.value, adjustmentId: result.adjustment.id } : undefined;
     if (context.postedChargeCreditId && !credit) throw new MultimodalError("operation_conflict", "本次调减与原费用收据不一致");
-    if (ids.length) await observe(await invoiceContext(context), "settlement", change.receipt, ids,
+    // 追偿应收与客户赔付应付沿原理赔债务复权，不能用收付方向推定运输销购关系。
+    const invoiceIds: string[] = [];
+    for (const id of ids) {
+      const charge = result.kind === "charge" ? result.value : await context.store.settlements.charge(context.enterprise.id, id);
+      if (!charge || charge.id !== id || charge.tenantId !== context.access.tenantId || charge.enterpriseId !== context.enterprise.id)
+        throw new MultimodalError("denied", "账务动作关联的原费用不属于本企业");
+      if (charge.source.kind === "claim") await assertClaimChargeAuthority(context, options.settlementRunner.sources, charge);
+      else invoiceIds.push(id);
+    }
+    if (invoiceIds.length !== ids.length) await options.settlementRunner.authorize(context, change.permission, true);
+    if (invoiceIds.length) await observe(await invoiceContext(context), "settlement", change.receipt, invoiceIds,
       () => options.settlementRunner.authorize(context, change.permission, true), credit);
   };
   const invoiceCloseout: NonNullable<SettlementSources["invoiceCloseout"]> = async (store, access, enterpriseId, business, original) => {

@@ -16,17 +16,19 @@
 
 `createInvoiceRequestSplitServices` 接受原 `execution`、`visibleEnterprise`、`invoiceSources`、`quotaSources`、可选 `clock` 和必需 `afterSplitIn`。工厂复用原申请服务及来源，私有写围栏只接受本次真实 operator 的审核写调用；`multimodalNative` 必须来自原仓储登记，不能传根客户端或另起事务。
 
-中心在原 store 注册 `invoiceRequestSplits: PostgresInvoiceRequestSplitRepository`，构造参数为同一个原 Native、tenantId、原 writable 与同事务审计。新域的 `storageKind` 为 `invoice_request_split`，写原统一 `multimodal_operation_index` 与独立收据，不写旧 operations 宽表或假造子申请的 legacy 操作。`schema.sql` 是[两表候选](../../../migrations/001-postgres-baseline.sql)，正式迁移、数据版本和根存储登记归 PM；未登记 storageKind 时拒绝保存，不能据此称可办理。
+[原仓储](../../postgres.ts)用同一个 Native、tenantId、写权限和审计对象创建 `PostgresInvoiceRequestSplitRepository`。[PostgreSQL 基线](../../../migrations/001-postgres-baseline.sql)包含分票收据与父子关系表。整体操作以 `invoice_request_split` 类型写入统一原号索引，子申请不另造操作收据。
 
 工厂内置[分票红冲观察](red-observer.ts)，直接复用原 `InvoiceRedCorrectionTaskService` 和 `store.invoiceRedTasks`。观察只能在本次真实审核写围栏内启动，逐次回读 `store.invoiceRequestSplits` 的已保存独立收据，核同 Native、原操作号、办理人、企业、指纹及全部历史正文；读取／重放原收据不会建立该围栏。原已确认费用集合继续由原红冲服务核当前额度和待办历史，不新增待办表或账本。
 
-`afterSplitIn(context, storedReceipt)` 仍须在同一 Native 消费本次实际保存的整体结果；内置红冲观察先完成，中心回调再接其他原变更来源、结单及业务事件，不重复构造旧红冲收据。受影响费用为原申请及全部子申请的原费用集合，不能把父或子申请拼成不存在的 legacy 收据，也不能在该回调外发税务、消息、资金或模型请求。真实中心事件及完整结单来源尚未装配；观察或回调失败均应由原外层事务回滚。
+内置红冲观察完成后，[原宿主](../../platform-host.ts)通过 `invoiceSplitAfterIn` 调用[分票消息交接](../../subdomains/invoice-split-communications.ts)，在同一事务核对独立收据、父子关系和本次写入的申请，再登记事件。缺少交接、事件未记录或观察失败时，原外层事务整体回滚。不得在此回调中外发税务、消息、资金或模型请求。
 
 根原号分派复用 `decodeIndependentInvoiceRequestSplitReceipt` 与 `InvoiceRequestSplitReceiptRow` 的 LEFT JOIN 列映射；已在根原事务的调用直接用 `receiptIn(principal, store, access, storedReceipt)`，不能再次调用 `originalReceipt` 开执行器。个人原号入口只向原 actor 返回结果；重复同号先复权读历史，不再按当前额度生成子申请。没有记录继续保留待核号，不换号重发。普通关系读取仍须对拆分时全部原申请和当前全部关联逐业务复权。
 
 ## 前后台与装配
 
-后台[原分票页面](../../../admin/invoices/request-splits.tsx)导出 `invoiceRequestSplitPages`／`createPages` 与 `invoiceRequestSplitAction(enterpriseId, originalRequest)`。导航只从已读原申请取准确企业和ID。页面绑定原请求及会话，先核对价税与额度再确认；来源冲突保留输入，unknown 使用独立原号GET。恢复动作位于写表单之外，只撤写权不禁掉合法回读；撤销读权时隐藏缓存金额，响应消费也重新核当前读权。保存后未刷新到父申请的新修订时不展示旧当前状态。中心登记页面及原申请详情动作，作者未改公共后台入口。
+后台[原分票页面](../../../admin/invoices/request-splits.tsx)从原申请进入。填齐分摊后，按原费用分别展示未税额、税额和含税额的差额。只读准备成功且输入和原版本一致时才能确认。结果未知时仅按原号查回，撤销写权后仍可按当前读权核对，撤销读权后隐藏缓存金额。
+
+确认或查回后重新读取父子关系。拆分时的逐行核准额取独立收据，各子申请的状态和在途占用取同一次关系读取的当前版本。申请占用沿用[发票合同](../contracts.ts)的 `invoiceHeld`，已外发待核的申请保留占用。当前版本未取得时，不沿用保存前的金额或状态。
 
 客户[只读适配](client.ts)的 `createInvoiceRequestSplitClientPort(http).family` 使用原请求与 Lifetime；`withRequestSplitEntry(existingInvoices.request)` 只从已读申请的 actionBasis 加已登记关系导航。官网[路由贡献](https://github.com/jenssenc/Zelo/blob/c1452a95f987e3eebc37f1a35a3ebbff4e88ee74/apps/multimodal-web/src/finance/invoice-splits.ts)提供 `finance-invoice-split`。中心包装原申请读取并登记路由；子申请仍进入原客户申请页。客户只看本人父子关系、拆分时审核额和当前申请额，不输出内部依据、actor、企业快照或操作指纹，也不提供财务审核动作。
 

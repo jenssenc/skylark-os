@@ -1,8 +1,14 @@
 # 客户财务贡献
 
+[报价用券](quote-benefits.ts)从正式报价或本企业的本人券进入，沿原客户、份额与报价修订核对。未报价的询价只能等待企业发出正式报价。每次增减券都通过 `client-benefits` 重读原计费和可用范围，逐行展示适用、互斥、抵扣与折后金额。原报价金额与选券试算分开展示。需改用所选券时，[议价](../quote-negotiation.ts)重读原版本和试算后带入可编辑诉求，仍由客户确认提交、销售重报。原占用在企业提交审核时产生，客户沿原正式报价确认，核销后按原合同回查取消、减量和返还。
+
+[账单反馈和申请开票](amount-fields.tsx)按当前账单行或已选费用逐项录入。只在原企业、客户和费用顺序可核对时提交，单笔与合票沿用原价税输入格式。争议额度要求明确金额时，须填写该行三项金额。付款只在原方案提供确认依据时可确认，到账、核销和退款沿原款项回查。
+
+[我的发票](invoices.ts)区分申请入口和已有票据。原服务没有返回可申请费用时，可回到同一合同核对账单与开票进度，不保留原费用选择或开放提交。
+
 [集中装配](contribution.ts)返回结算、权益和票据的原客户端路由，宿主加入既有 `ClientContribution.routes`。消费公共 `ClientAction`、操作存储、寿命与确认流程，不建立第二会话、HTTP客户端或页面外壳。
 
-领域适配分别来自 `packages/multimodal-core/src/settlements/client.ts` 的 `createSettlementsClientPort(http)`、`src/benefits/client.ts` 的 `createBenefitsClientPort(http)`、`src/invoices/client.ts` 的 `createInvoicesClientPort(http, files)`。中心登记正式包窄出口后，通过同一已绑定公共请求端口实例化：
+[官网客户装配](../client-business.ts)从 Core 的 `client-settlements`、`client-benefits`、`client-invoices` 等正式出口取客户适配，复用同一会话请求。以下为其中的基础路由装配。
 
 ```ts
 createMultimodalFinanceRoutes(
@@ -19,11 +25,27 @@ createMultimodalFinanceRoutes(
 
 付款集中在 `finance-payment-prepare` 和 `finance-payment-order`：前者从当前费用和已核账户准备本合同付款，参数为原业务定位加 `chargeId`、可选 `accountId`；后者用 `enterpriseId/customerId/id` 核对原总子单。确认带已查看的原修订和明细指纹，服务端逐合同重核成员/付款权及金额。显示“付款”“企业到账”“债务已登记清偿”三个事实，不把确认方案说成已付款。新client HTTP为 `customerPaymentOrder/prepareCustomerPaymentOrder/confirmCustomerPaymentOrder`，由中心登记同一客户准入及原收据路由；跨合同合并选择由原项目入口供给已获权合同，普通页面先支持逐企业办理。
 
-当前宿主装配还须登记客户财务、权益、发票HTTP及独立的页面/动作/原收据准入，并接公共文件真实下载。`files.prepare` 不执行下载，执行不自动重试，原文件完成事实由服务端复核；原文件恢复未连接不能宣称实际下载链路完成。页面贡献不等于真实宿主、数据库或浏览器验收。
+[官网页面](../application.tsx)与[原收据准入](../access.ts)共用客户路由。账单进入逐行认可与异议，提交后沿原操作号回到同一张账单的反馈和往返记录。发票原件只在注入文件能力后开放下载准备，`files.prepare` 不代表文件已下载。执行不自动重试，原文件完成事实由服务端复核。
+
+[权益核对](benefits.ts)可以从合同账单、[货主身份](../profile/benefit-owners.ts)或工作台助手进入。同一货主在不同服务企业分别核对券与积分。领取和兑换按同一企业客户、券规则及积分规则核对。原收据展示当时的券号与规则版本，再从企业当前券列表按号逐页核对。
+
+本人建议工单与奖励结果双向跳转。实发记录和原资产均可读时，按券号或积分批次回看。获得积分的流水可回到原建议奖励，兑换流水可回到原券。撤回记录上的奖励号和到期记录上的批次号不能当作建议号。各页单独复核当前权限，单页未找到不能判定未获奖、券已核销或奖励已撤回。
 
 客户账单保留原异议说明；本方确认恢复须有当次客户成员确认事实。转账、退款草稿、账单确认／异议和付款方案／确认分别核对原收据的当次状态，不能用付款准备稿声称已确认。新转账和付款准备定位保存原业务kind/id，旧定位仍仅用于读取原操作，不会据此重发。历史收据同时复核当前对象与当次保存的业务／客户范围，后来的改绑不开放已撤权原业务；原版本及来源时间不变。
 
 新账单保存各费用的原业务、名称、修订、来源时间及当时价税快照；提交和双方确认会核对这些来源，变化后须刷新草稿或关联替代账单。来源快照写入原账单JSON和原收据，无新表或迁移。前后台均读取保存时的费用依据，历史账单未保存的版本／时间保持null；当前收付余额另列，不覆盖当时归集金额。
+
+## 官网账票核对与原操作恢复
+
+[原优惠与取消返还](benefit-returns.ts)展示同次原费用行号，按原报价、合同回到账务。返券记录只说明当次处理，实际退款还需核对合同账务。账务页可返回原合同核对付款约定，缺少可见收款记录时不推断到账状态。客户会话只返回权限错误而原端口仍未确认结果时，页面提示核对身份，保留原号待查。账务中的每笔退款均可查看对应申请。首次申请从原草稿进入，已申请过的同版草稿只指向原申请，企业修订后再按新版本核对。
+
+[退款和余款核对](surplus.ts)沿原收款显示付款人、收款方、已退和占用。准备结转或原路退余款时，同时核对最终费用与原核销冲回依据。普通退款和余款处置按同一原款项拦截未决时的再次提交，确认与撤回按同一方案拦截。提交后从原操作收据回到退款草稿或结转方案，实际资金进度由原款项与结转执行记录提供。
+
+[客户业务装配](../client-business.ts)供货主页面和准入共用。[账单与申请入口](decisions.ts)沿原端口的同次读取收窄动作。本方已确认的账单不能重复确认，部分认可从原账单进入[逐行反馈](statement-disputes.ts)。退款历史保留原款项入口，申请由原草稿进入。原件下载须同时具备文件能力和所选文件依据。
+
+[提交前核对](review.ts)与[逐行表单](amount-fields.tsx)按所选业务及费用的原顺序展示金额。修改输入或重读页面后须重新确认。费用余额、付款条件、税额和争议上限由原服务裁定。
+
+[原收据回链](results.ts)只使用原客户端口已核对的同次结果，引导货主重读对应账单、付款方案、转账、退款或开票申请。账户与对象权限在目标页重新核实。失去应答时仅按原号读取，开票申请中未核实的修订、提交和撤回按同一申请互斥，切换费用行也不重发。[官网路由适配](../route-registration.ts)只保存原客户端定位。
 
 ## 原开票申请的退回、修订与撤回
 
@@ -31,6 +53,6 @@ createMultimodalFinanceRoutes(
 
 `finance-invoice-request`集中显示原申请依据、退回／办理说明和原行快照，并消费`createInvoicesClientPort`提供的`prepareRevision/prepareRequestSubmit/prepareWithdrawal/readRequestReceipt`。选择原费用行后仅修改实际输入的价税字段，留空沿所见原值；客户端不重算税额或额度。修订仍保存同一申请ID，成为草稿后再提交；原收据保留原版本和当次结果。
 
-中心须并入[两个HTTP贡献](../../../../packages/multimodal-core/src/invoices/customer-maintenance-http.ts)：`reviseCustomerInvoiceRequest`调用`service.invoices.customer.reviseRequest(principal,enterpriseId,customerId,recordId,body)`，`decideCustomerInvoiceRequest`调用`customer.decideRequest`同签名。两者用原`invoices:self`、client受众和当前客户财务成员；后者只允许submit/withdraw，禁止把approve、外发或失败确认映射给客户。根HTTP、Nest、准入白名单与正式包由中心统一接线。
+原申请的[两项客户接口](../../../../packages/multimodal-core/src/invoices/customer-maintenance-http.ts)由[票据客户模块](../../../../packages/multimodal-core/src/invoices/customer-maintenance-module.ts)提供。`reviseCustomerInvoiceRequest`调用`service.invoices.customer.reviseRequest(principal,enterpriseId,customerId,recordId,body)`，`decideCustomerInvoiceRequest`调用`customer.decideRequest`同签名。两者用原`invoices:self`、client受众和当前客户财务成员；后者只允许submit/withdraw，禁止把approve、外发或失败确认映射给客户。根HTTP、Nest、准入白名单与正式包由中心统一接线。
 
 修订与撤回复用原`requests.saveIn/decideIn`、唯一invoice_result及同事务审计；无新表或迁移。已外发、unknown或已关联真实票据不能据此释放额度。历史收据回读同时核当前申请和当次保存的原业务范围，不能借后来修订的费用行绕开撤权。客户原收据的`chargeIds`来自当次申请行，用来核恢复目标；不从当前配置补历史金额。

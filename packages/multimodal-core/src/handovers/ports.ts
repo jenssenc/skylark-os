@@ -2,6 +2,7 @@
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { ExecutionRequest } from "../service";
 import type { WaybillsAccess, WaybillsStore } from "../waybills/ports";
+import type { ResourceSafetyPermission } from "../resource-safety/contracts";
 import type { Handover, HandoverPermission, HandoverRecord, HandoverRecordKind, HandoverRecordOf, HandoversQuery, HandoversReceipt } from "./contracts";
 import type { WaybillsWorkflow } from "../waybills/context";
 import type { WaybillLifecycle } from "../waybills/lifecycle";
@@ -9,7 +10,10 @@ import type { MultimodalProjectPlansService } from "../transport-plans/project-s
 import type { MultimodalTransportPlansService } from "../transport-plans/service";
 import type { HandoverWeighingDocuments } from "./weighing/ports";
 import type { ContainersRepository } from "./containers/ports";
-export type HandoversAccess = WaybillsAccess & { handoverPermissions: readonly HandoverPermission[] };
+export type HandoversAccess = WaybillsAccess & {
+  handoverPermissions: readonly HandoverPermission[];
+  resourceSafetyPermissions?: readonly ResourceSafetyPermission[];
+};
 export type HandoversStore = WaybillsStore & { handovers: HandoversRepository;
   containers?: Pick<ContainersRepository, "bindings"> & Partial<Pick<ContainersRepository, "get" | "seals">> };
 export interface HandoversContext { store: HandoversStore; access: HandoversAccess; principal: CorePrincipal }

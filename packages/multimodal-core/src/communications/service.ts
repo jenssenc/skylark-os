@@ -4,10 +4,12 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../contracts";
 import { ChangeMessages, CommunicationEvent, CommunicationReceipt, CreateSupportCase, Message, MessageQuery, MessageSubscription, SaveMessageSubscription,
-  SupportAction, SupportCase, SupportClosure, SupportEntry, SupportQuery, type CommunicationPermission } from "./contracts";
+  OperatorSupportQuery, RedeliverReport, ReportInbox, ReportRedeliveryQuery, parseReportRedeliveryPage,
+  SupportAction, SupportCase, SupportClosure, SupportEntry, type SupportListItem, SupportQuery, type CommunicationPermission } from "./contracts";
 import { communicationEvents, communicationEventType } from "./events";
 import type { CommunicationAccess, CommunicationContext, CommunicationExecution, CommunicationSources, CommunicationStore, InboxRecord, StoredCommunicationReceipt } from "./ports";
 import type { CreateAssignedGovernanceSupport } from "./governance-intake/ports";
+import { GovernanceReportQuery } from "./governance-contracts";
 const denied = (message = "当前身份无权办理该消息或客服事项"): never => { throw new MultimodalError("denied", message); };
 const conflict = (message: string): never => { throw new MultimodalError("state_conflict", message); };
 const expected = (actual: number, input: number) => { if (actual !== input) throw new MultimodalError("revision_conflict", "资料已变化，请刷新后重新办理"); };
@@ -59,12 +61,16 @@ export class MultimodalCommunicationService {
     await this.sources.assignee!(context, target!.enterpriseId, context.access.userId);
   }
   async assertSupport(context: CommunicationContext, value: SupportCase, write = false) {
+    return (await this.supportAccess(context, value, write)).role;
+  }
+  private async supportAccess(context: CommunicationContext, value: SupportCase, write = false) {
     this.require(context, "support:read");
     if (value.tenantId !== context.access.tenantId) denied();
-    if (value.governance) {
-      if (!this.sources.governance) conflict("原治理材料读取权威尚未装配");
-      await this.sources.governance!.readIn(context, value);
-    }
+    if (value.governance && !this.sources.governance) return conflict("原治理材料读取权威尚未装配");
+    const governance = value.governance ? await this.sources.governance!.readIn(context, value) : null;
+    return { role: await this.supportRole(context, value, write), governance };
+  }
+  private async supportRole(context: CommunicationContext, value: SupportCase, write: boolean) {
     // 治理发起人是经原运营/客服岗位受理的工作人员，不能因同为requester而误入客户确认分支。
     const own = !value.governance && value.requesterUserId === context.access.userId && value.requesterAudience === this.audience(context);
     if (own) {
@@ -82,17 +88,22 @@ export class MultimodalCommunicationService {
     }
     if (context.principal.audience !== "operator") denied();
     // 公共运营只因明确的转交权限取得跨责任方读取；企业答复仍须原企业关系。
-    if (!write && context.access.dataScope === "all" && context.access.communicationPermissions.includes("support:assign")) return "staff" as const;
-    if (!write && context.access.supervisionRead && context.access.dataScope === "all") return "supervisor" as const;
+    const operational = !value.governance || this.governanceOperator(context);
+    if (!write && operational && context.access.dataScope === "all" && context.access.communicationPermissions.includes("support:assign")) return "staff" as const;
+    if (!write && !value.governance && context.access.supervisionRead && context.access.dataScope === "all") return "supervisor" as const;
     try {
       if (value.enterpriseId) await this.enterprise(context, value.enterpriseId, write);
-      else if (context.access.dataScope !== "all" || !context.access.communicationPermissions.includes("support:assign")) denied();
+      else if (!operational || context.access.dataScope !== "all" || !context.access.communicationPermissions.includes("support:assign")) denied();
     } catch (error) {
       if (write || !value.pendingAssignment || !(error instanceof MultimodalError) || error.code !== "denied") throw error;
       await this.assertAssignmentTargetIn(context, value); return "handoff" as const;
     }
     if (write) this.require(context, "support:manage");
     return "staff" as const;
+  }
+  private governanceOperator({ principal, access }: CommunicationContext) {
+    return principal.audience === "operator" && access.dataScope === "all" && access.operationsRead
+      && access.operationsPermissions?.includes("platform-operations:read") && access.communicationPermissions.includes("support:assign");
   }
   private read<T>(principal: CorePrincipal, permission: CommunicationPermission, work: (context: CommunicationContext) => Promise<T>) {
     return this.execution.run({ principal, permission, purpose: "business", targetAudience: principal.audience === "client" ? "client" : "operator" }, (store, access) => work(this.context(principal, store, access)));
@@ -119,6 +130,14 @@ export class MultimodalCommunicationService {
   }
   async assertReceipt(context: CommunicationContext, receipt: StoredCommunicationReceipt) {
     if (receipt.tenantId !== context.access.tenantId || receipt.actorId !== context.access.userId || receipt.communications.actorAudience !== this.audience(context)) denied();
+    const result = receipt.communications;
+    if (result.action === "report.redelivered" || result.redelivery) {
+      if (!result.redelivery) return conflict("报告重送收据缺少原投递号");
+      // 后续阅读、归档或再次重送不能覆盖之前的收据。每次核对仍须有原报告和原消息读权。
+      const inbox = await this.reportInboxIn(context, result.redelivery.deliveryOperationId);
+      this.redeliveryRow(context, inbox, receipt);
+      return;
+    }
     if (receipt.communications.kind === "support") {
       const value = await context.store.communications.support(receipt.communications.id); if (!value) denied();
       const original = await context.store.communications.supportVersion(receipt.communications.id, receipt.communications.revision);
@@ -144,6 +163,7 @@ export class MultimodalCommunicationService {
   }
   subscribe(principal: CorePrincipal, input: unknown) {
     const parsed = SaveMessageSubscription.parse(input);
+    if (parsed.topic === "supervision" && principal.audience !== "operator") denied();
     return this.change(principal, "messages:manage", "subscribe", parsed, async context => {
       if (parsed.enabled !== (parsed.channels.length === 1)) conflict("订阅启用时须选择站内渠道，停用时须清空渠道");
       const existing = (await context.store.communications.subscriptions(context.access.userId, this.audience(context))).find(row => row.topic === parsed.topic);
@@ -215,6 +235,60 @@ export class MultimodalCommunicationService {
       return Message.parse({ ...value, source });
     });
   }
+  private async reportMessageIn(context: CommunicationContext, deliveryOperationId: string) {
+    this.require(context, "messages:read");
+    if (context.principal.audience !== "operator") return denied();
+    if (!this.sources.reportDelivery) return conflict("原周期报告投递核对尚未接入");
+    const { eventId, reportId } = await this.sources.reportDelivery(context, deliveryOperationId);
+    const row = await context.store.communications.messageByEvent(context.access.userId, "operator", eventId);
+    if (!row || row.event.id !== eventId || row.event.type !== "report.ready" || row.event.payload.operationId !== deliveryOperationId
+      || row.event.tenantId !== context.access.tenantId || row.event.coreId !== "multimodal" || row.userId !== context.access.userId || row.audience !== "operator")
+      return conflict("原报告与本人站内接收记录不符");
+    return { row, reportId };
+  }
+  private async reportInboxIn(context: CommunicationContext, deliveryOperationId: string) {
+    const { row, reportId } = await this.reportMessageIn(context, deliveryOperationId);
+    return ReportInbox.parse({ deliveryOperationId, reportId, messageId: row.id, revision: row.revision, receivedAt: row.receivedAt,
+      state: row.clearedAt ? "cleared" : row.archivedAt ? "archived" : row.readAt ? "read" : "unread" });
+  }
+  private redeliveryRow(context: CommunicationContext, inbox: ReportInbox, receipt: StoredCommunicationReceipt) {
+    const { operationId, communications: result } = receipt, { redelivery, targets } = result;
+    if (receipt.tenantId !== context.access.tenantId || receipt.actorId !== context.access.userId || result.actorAudience !== "operator") return denied();
+    if (!redelivery || result.action !== "report.redelivered" || result.kind !== "messages" || receipt.enterpriseId !== null
+      || targets.length !== 1 || targets[0].id !== result.id || targets[0].revision !== result.revision
+      || inbox.deliveryOperationId !== redelivery.deliveryOperationId || inbox.reportId !== redelivery.reportId || inbox.messageId !== result.id
+      || result.revision < 2 || result.revision > inbox.revision || result.revision === inbox.revision && redelivery.receivedAt !== inbox.receivedAt)
+      return conflict("报告重送收据与当前接收记录不符，请保留原操作号");
+    return { operationId, revision: result.revision, previousReceivedAt: redelivery.previousReceivedAt, receivedAt: redelivery.receivedAt };
+  }
+  reportInbox(principal: CorePrincipal, deliveryOperationId: string) {
+    return this.read(principal, "messages:read", context => this.reportInboxIn(context, deliveryOperationId));
+  }
+  reportRedeliveries(principal: CorePrincipal, deliveryOperationId: string, input: unknown) {
+    const query = ReportRedeliveryQuery.parse(input);
+    return this.read(principal, "messages:read", async context => {
+      const inbox = await this.reportInboxIn(context, deliveryOperationId);
+      expected(inbox.revision, query.currentRevision);
+      const page = await context.store.communications.reportRedeliveries(context.access.userId, deliveryOperationId, query);
+      const rows = page.rows.map(receipt => this.redeliveryRow(context, inbox, receipt));
+      return parseReportRedeliveryPage(inbox, query, { deliveryOperationId, reportId: inbox.reportId, messageId: inbox.messageId,
+        revision: inbox.revision, rows, total: page.total });
+    });
+  }
+  redeliverReport(principal: CorePrincipal, deliveryOperationId: string, input: unknown) {
+    const command = RedeliverReport.parse(input);
+    return this.change(principal, "messages:manage", "report.redelivered", { ...command, deliveryOperationId }, async context => {
+      const { row, reportId } = await this.reportMessageIn(context, deliveryOperationId);
+      if (command.reportId !== reportId || command.messageId !== row.id) return conflict("请选择原报告对应的收件记录");
+      expected(row.revision, command.expectedRevision);
+      const receivedAt = this.clock().toISOString(), revision = row.revision + 1;
+      // 仅本人明确请求才能恢复已清空的原件。沿用原收件唯一键，不触发生成、事件或外部投递。
+      await context.store.communications.saveMessage({ ...row, revision, receivedAt, readAt: null, archivedAt: null, clearedAt: null }, row.revision);
+      const receipt = this.receipt(context, command.operationId, null, "messages", row.id, revision, "report.redelivered", [{ id: row.id, revision }]);
+      receipt.communications.redelivery = { deliveryOperationId, reportId, previousReceivedAt: row.receivedAt, receivedAt };
+      return receipt;
+    });
+  }
   changeMessages(principal: CorePrincipal, input: unknown) {
     const parsed = ChangeMessages.parse(input);
     return this.change(principal, "messages:manage", "message-state", parsed, async context => {
@@ -232,20 +306,40 @@ export class MultimodalCommunicationService {
     });
   }
   supportPage(principal: CorePrincipal, input: unknown) {
-    const query = SupportQuery.parse(input);
+    const operator = principal.audience === "operator";
+    const query: OperatorSupportQuery = operator ? OperatorSupportQuery.parse(input) : SupportQuery.parse(input);
+    if (query.from && query.until && Date.parse(query.from) > Date.parse(query.until)) conflict("查询结束时间不能早于开始时间");
+    if ((query.governanceCategory || query.dataset) && query.origin !== "governance") conflict("问题类型和原业务范围仅用于运营治理事项");
+    if (query.origin === "governance" && query.category) conflict("治理事项请按原问题类型查询");
     return this.read(principal, "support:read", async context => {
-      const candidates = await context.store.communications.supportCandidates(query), rows: SupportCase[] = [];
+      const candidates = await context.store.communications.supportCandidates(query, operator ? context.access.userId : undefined);
+      const rows: SupportListItem[] = [];
       for (const value of candidates) {
-        try { await this.assertSupport(context, value); rows.push(value); }
+        try {
+          const { governance } = await this.supportAccess(context, value);
+          if (query.governanceCategory && governance?.category !== query.governanceCategory) continue;
+          // 只有显式选择新来源视图的后台收到问题类型。旧版严格解析的原工单仍按原结构返回。
+          rows.push(query.origin && governance ? { ...value, governanceCategory: governance.category } : value);
+        }
         catch (error) { if (error instanceof MultimodalError && ["denied", "not_found"].includes(error.code)) continue; throw error; }
       }
       return { rows: rows.slice(query.offset, query.offset + query.limit), total: rows.length };
     });
   }
+  governanceReports(principal: CorePrincipal, id: string, input: unknown) {
+    const query = GovernanceReportQuery.parse(input);
+    return this.read(principal, "support:read", async context => {
+      const value = await context.store.communications.support(id);
+      if (!value?.governance || principal.audience !== "operator") return denied();
+      await this.assertSupport(context, value);
+      if (!this.sources.governance?.reportsIn) return conflict("治理报告读取接点尚未装配");
+      return this.sources.governance.reportsIn(context, value, query);
+    });
+  }
   supportDetail(principal: CorePrincipal, id: string) {
     return this.read(principal, "support:read", async context => {
       const value = await context.store.communications.support(id); if (!value) throw new MultimodalError("not_found", "客服工单不存在或不可见");
-      const role = await this.assertSupport(context, value), entries = await context.store.communications.entries(id);
+      const { role, governance } = await this.supportAccess(context, value), entries = await context.store.communications.entries(id);
       const visible: SupportEntry[] = [];
       for (const entry of entries) {
         if (entry.visibility === "shared") { visible.push(entry); continue; }
@@ -265,8 +359,11 @@ export class MultimodalCommunicationService {
         try { await this.assertAssignmentTargetIn(context, value); assignmentDecisionAllowed = true; }
         catch (error) { if (!(error instanceof MultimodalError) || !["denied", "state_conflict"].includes(error.code)) throw error; }
       }
+      const governanceReview = value.governance && this.governanceOperator(context)
+        ? await this.sources.governance?.reviewIn?.(context, value) : undefined;
       return { value, entries: visible, access: role, assignmentDecisionAllowed, closure: await this.closureIn(context, value, entries),
-        governance: value.governance ? await this.sources.governance!.readIn(context, value) : null,
+        ...(governanceReview ? { governanceReview } : {}),
+        governance,
         followUpStatus: supportFollowUpStatus(value, entries),
         overdue: Boolean(value.dueAt && !["resolved", "closed"].includes(value.state) && Date.parse(value.dueAt) < this.clock().getTime()),
         attachmentsStatus: this.sources.attachments ? "available" as const : "not_connected" as const };
@@ -345,7 +442,7 @@ export class MultimodalCommunicationService {
     await context.store.communications.stageEvent(parsed);
   }
   actSupport(principal: CorePrincipal, id: string, input: unknown, requesterAction = false) {
-    const parsed = SupportAction.parse(input), requested = requesterAction ? "support:create" : parsed.action === "assign" ? "support:assign" : "support:manage";
+    const parsed = SupportAction.parse(input), requested = requesterAction ? "support:create" : parsed.action === "assign" || parsed.reviewVersion ? "support:assign" : "support:manage";
     return this.change(principal, requested, `support-${id}`, parsed, context => this.actSupportIn(context, id, parsed, requesterAction));
   }
   /** 同一原事务的客服动作主体。草稿发送复用此处，操作收据与提交仍由调用者的原执行器负责。 */
@@ -393,13 +490,43 @@ export class MultimodalCommunicationService {
     const previous = await context.store.communications.support(id); if (!previous) throw new MultimodalError("not_found", "客服工单不存在或不可见");
     const assigning = parsed.action === "assign";
     const deciding = parsed.action === "accept_assignment" || parsed.action === "reject_assignment";
+    const notifying = parsed.action === "request_recalculation";
+    if (notifying !== Boolean(parsed.report) || notifying && !previous.governance) return conflict("仅重算通知须指定关联治理报告");
+    const reviewing = !!previous.governance && (parsed.action === "close" || parsed.action === "reopen" || notifying);
+    if (reviewing !== Boolean(parsed.reviewVersion) || reviewing && requesterAction) denied("请从原治理事项核对复核版本");
+    if (previous.governance && assigning && !internalHandoff) {
+      if (!this.governanceOperator(context) || !context.access.communicationPermissions.includes("support:manage")) denied();
+      if (!parsed.enterpriseId || !parsed.assignedUserId || !parsed.dueAt) conflict("治理转交须指定责任企业、接手人和期限");
+    }
     if (assigning && (context.principal.audience !== "operator" || !internalHandoff && context.access.dataScope !== "all")) denied();
     if (deciding) await this.assertAssignmentTargetIn(context, previous);
-    const role = deciding ? "handoff" : await this.assertSupport(context, previous, !assigning || internalHandoff); expected(previous.revision, parsed.expectedRevision);
+    // 运营复核只核原工单、来源和企业答复，不能借跨企业读权代企业登记结果。
+    const role = deciding ? "handoff" : await this.assertSupport(context, previous, !reviewing && (!assigning || internalHandoff));
+    expected(previous.revision, parsed.expectedRevision);
+    let governanceReview: SupportEntry["governanceReview"];
+    if (reviewing) {
+      if (!this.governanceOperator(context) || role !== "staff") denied();
+      const review = await this.sources.governance?.reviewIn?.(context, previous);
+      if (!review) return denied("当前没有可复核的企业处理结果");
+      if (parsed.reviewVersion !== review.version) throw new MultimodalError("revision_conflict", "治理原业务已变化，请重新核对后复核");
+      if (parsed.action === "close" && review.correctionRequired) conflict("原数据尚未更正，请退回责任方补充");
+      governanceReview = { version: review.version, sources: review.sources.map(({ enterpriseId, dataset, id, revision, sourceVersion }) =>
+        ({ enterpriseId, dataset, id, revision, sourceVersion })) };
+      if (notifying) {
+        if (previous.state !== "closed" || !parsed.report || !this.sources.governance?.noticeIn) return conflict("须先复核关闭，再通知责任企业重算");
+        governanceReview.reportNoticeKey = await this.sources.governance.noticeIn(context, previous, review, parsed.report);
+      }
+    }
+    if (previous.governance && !assigning && !deciding && !reviewing && previous.assignedUserId !== context.access.userId)
+      denied("须由工单当前责任人答复或登记处理结果");
+    if (previous.governance && parsed.action === "resolve" && !previous.enterpriseId) denied("须由已接手的企业责任人登记处理结果");
+    if (previous.governance && ["approve_suggestion", "revoke_suggestion"].includes(parsed.action)) denied("运营治理事项须沿原复核流程办理");
+    if (previous.governance && previous.state === "resolved" && !reviewing && parsed.action !== "follow_up")
+      conflict("企业已提交处理结果，须由运营复核或退补");
     const own = role === "requester";
     if (requesterAction && !own) denied("该入口仅办理本人发起的工单");
     if (own && !["reply", "close", "reopen"].includes(parsed.action) || context.principal.audience === "client" && parsed.visibility !== "shared") denied();
-    if (previous.state === "closed" && parsed.action !== "reopen") conflict("已关闭工单须先重新开启");
+    if (previous.state === "closed" && parsed.action !== "reopen" && !notifying) conflict("已关闭工单须先重新开启");
     const now = this.clock().toISOString(), occurredAt = parsed.occurredAt ?? now;
     if (Date.parse(occurredAt) > this.clock().getTime() || Date.parse(occurredAt) < Date.parse(previous.createdAt)) conflict("实际办理时间不能早于工单或位于未来");
     let value: SupportCase = { ...previous, revision: previous.revision + 1, updatedAt: now, updatedBy: context.access.userId };
@@ -437,6 +564,8 @@ export class MultimodalCommunicationService {
     else if (parsed.action === "follow_up") {
       if (!parsed.occurredAt || !parsed.phoneOutcome || parsed.visibility !== "shared") conflict("电话回访须填写实际时间、接通结果及可回读依据");
       kind = "follow_up"; type = "support_followed_up";
+    } else if (notifying) {
+      kind = "recalculation_requested"; type = "support_recalculation_requested";
     } else if (parsed.action === "close") {
       const closure = await this.closureIn(context, previous, await context.store.communications.entries(id));
       if (closure.status !== "ready") conflict("处理结果、接手、回访或关联争议退款尚未核清，不能关闭工单");
@@ -446,13 +575,14 @@ export class MultimodalCommunicationService {
       if (previous.category !== "suggestion") conflict("仅建议工单可以登记采纳决定");
       value.suggestionDecision = parsed.action === "approve_suggestion" ? "approved" : "revoked"; value.decisionEvidence = parsed.evidence;
       kind = "suggestion_decision"; type = "suggestion_decided";
-    } else if (parsed.visibility === "shared") { value.state = own ? "processing" : "awaiting_customer"; value.resolution = null; }
+    } else if (parsed.visibility === "shared") { value.state = own || previous.governance ? "processing" : "awaiting_customer"; value.resolution = null; }
     if (parsed.attachments.length) {
       if (!this.sources.attachments) conflict("原文件与客服对象权限接点尚未装配");
       await this.sources.attachments!(context, previous, parsed.attachments);
     }
     const entry = SupportEntry.parse({ id: randomUUID(), caseId: id, revision: value.revision, actorId: context.access.userId, audience: this.audience(context),
       responsibilityEnterpriseId: previous.enterpriseId,
+      ...(governanceReview ? { governanceReview } : {}),
       kind, visibility: parsed.visibility, text: parsed.text, evidence: parsed.evidence, occurredAt, recordedAt: now,
       phoneOutcome: parsed.phoneOutcome ?? null, attachments: parsed.attachments });
     await context.store.communications.saveSupport(SupportCase.parse(value), previous.revision, entry);

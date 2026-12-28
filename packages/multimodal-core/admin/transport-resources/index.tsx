@@ -23,12 +23,13 @@ import type { ColumnType } from "antd/es/table";
 import { TransportKind, TransportPage, type RouteLeg, type TransportRecord } from "../../src/transport-resources/contracts";
 import { TransportEditorPage } from "./editor";
 import { TransportDetailPage } from "./detail";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
 import {
   AppliedListSearch,
   capacityLabels,
   confirmationLabels,
   destination,
-  EnterpriseEntry, EnterprisePickerList,
+  EnterprisePickerList,
   kindLabels,
   modeLabels,
   nodeLabels,

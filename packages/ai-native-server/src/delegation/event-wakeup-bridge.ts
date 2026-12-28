@@ -5,12 +5,14 @@
  * (tenantId, mandateId, eventKey) idempotent dedupe with unknown-reconcile lock,
  * bounded coalescing window, and non-blocking slots for human/external waits. */
 import { createHash } from 'node:crypto';
+import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isValidCrossCoreObjectRefDraft } from '@rental-os/platform-contracts/ai-candidate-link';
 import {
   AI_DELEGATION_MANDATE_LIMITS,
   validateAiDelegationMandateDraft,
   validateAiWakeupTriggerEnvelopeDraft,
   type AiDelegationMandateDraft,
+  type AiDelegationQuotaSliceDraft,
   type AiDelegationTriggerRuleDraft,
   type AiWakeupCausalityEntryDraft,
   type AiWakeupDispatchOutcomeDraft,
@@ -22,6 +24,8 @@ export interface WakeupDedupeRecord {
   tenantId: string;
   mandateId: string;
   eventKey: string;
+  /** Older records only have their storage timestamp. */
+  occurredAt?: string;
   wakeupId: string;
   dispatchKey: string;
   status: 'dispatched' | 'coalesced' | 'unknown' | 'blocked_self_trigger';
@@ -77,6 +81,8 @@ export interface EventWakeupRunDispatcher<Tx> {
    * or perform an external effect before the original dedupe marker commits. */
   dispatchWakeupRunIn(tx: Tx, input: {
     mandate: Readonly<AiDelegationMandateDraft>;
+    /** Bind these limits to the round. Gateway and task reservations still apply. */
+    wakeupLimit: Readonly<AiDelegationQuotaSliceDraft>;
     wakeupId: string;
     dispatchKey: string;
     eventKeys: readonly string[];
@@ -111,10 +117,11 @@ function deterministicKey(prefix: string, parts: readonly string[]): string {
 }
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(id);
 
-function matchesDispatch(record: WakeupDedupeRecord, tenantId: string, mandateId: string, eventKey: string) {
+export function matchesDispatch(record: WakeupDedupeRecord, tenantId: string, mandateId: string, eventKey: string) {
   if (record.tenantId !== tenantId || record.mandateId !== mandateId || record.eventKey !== eventKey
     || !['dispatched', 'coalesced', 'unknown', 'blocked_self_trigger'].includes(record.status)
-    || (record.status === 'coalesced' ? !validId(record.batchId) : record.batchId !== undefined)) return false;
+    || (record.status === 'coalesced' || record.status === 'unknown' && record.batchId !== undefined
+      ? !validId(record.batchId) || record.batchId === eventKey : record.batchId !== undefined)) return false;
   return record.wakeupId === deterministicKey('wkp', [tenantId, mandateId, eventKey])
     && record.dispatchKey === deterministicKey('dsp', [tenantId, mandateId, record.batchId ?? eventKey]);
 }
@@ -126,12 +133,16 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
     throw new TypeError('Missing required EventWakeupBridge ports');
   }
 
-  async function handleTrigger(rawEnvelope: unknown): Promise<readonly AiWakeupDispatchOutcomeDraft[]> {
-    if (!validateAiWakeupTriggerEnvelopeDraft(rawEnvelope) || (rawEnvelope.sourceRef !== undefined
-      && (!isValidCrossCoreObjectRefDraft(rawEnvelope.sourceRef) || rawEnvelope.sourceRef.tenantId !== rawEnvelope.tenantId))) {
+  // A single read can cover multiple confirmed root events from the same window. Check
+  // every key before consuming the last available call, then commit the whole batch.
+  async function handleTrigger(rawEnvelope: unknown, related: readonly AiWakeupTriggerEnvelopeDraft[] = []): Promise<readonly AiWakeupDispatchOutcomeDraft[]> {
+    if (!validateAiWakeupTriggerEnvelopeDraft(rawEnvelope)) {
       throw new Error('AI_INVALID_WAKEUP_TRIGGER_ENVELOPE');
     }
     const envelope: AiWakeupTriggerEnvelopeDraft = structuredClone(rawEnvelope);
+    if (!Array.isArray(related) || related.length >= AI_DELEGATION_MANDATE_LIMITS.maxCoalescedEvents)
+      throw new Error('AI_INVALID_WAKEUP_TRIGGER_ENVELOPE');
+    const batch = structuredClone(related);
 
     return ports.store.withTransaction(async tx => {
       const candidates = await ports.store.listCandidateMandatesIn(tx, {
@@ -140,6 +151,7 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
       });
 
       const outcomes: AiWakeupDispatchOutcomeDraft[] = [];
+      if (batch.length && candidates.length !== 1) throw new Error('AI_WAKEUP_BATCH_MISMATCH');
       const visited = new Set<string>();
       for (const candidate of candidates) {
         if (!validateAiDelegationMandateDraft(candidate) || candidate.tenantId !== envelope.tenantId
@@ -212,6 +224,7 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
             tenantId: envelope.tenantId,
             mandateId: candidate.mandateId,
             eventKey: envelope.eventKey,
+            occurredAt: envelope.occurredAt,
             wakeupId,
             dispatchKey,
             status: 'blocked_self_trigger'
@@ -252,16 +265,46 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
           continue;
         }
         const liveMandate = auth.mandate;
+        // 恢复只开启新的生效区间。补送的历史键仍可按上面的原记录核对，
+        // 暂停期间发生的事件及尚未到时的计划不能借当前权限新开一轮。
+        const activeSince = Math.max(Date.parse(liveMandate.validFrom), Date.parse(liveMandate.updatedAt));
+        const expires = Date.parse(liveMandate.expiresAt);
+        const withinPeriod = (event: AiWakeupTriggerEnvelopeDraft, at: number) => {
+          const occurred = Date.parse(event.occurredAt);
+          return activeSince <= occurred && occurred <= at && at < expires;
+        };
         if (!liveMandate.triggerAllowlist.some(rule => triggerMatchesRule(envelope.trigger, rule))
           || liveMandate.revision !== candidate.revision
-          || await ports.store.verifyTriggerIn(tx, liveMandate, envelope) !== 'current') {
+          || await ports.store.verifyTriggerIn(tx, liveMandate, envelope) !== 'current'
+          || !withinPeriod(envelope, Date.parse(ports.clock()))) {
           outcomes.push({ disposition: 'unavailable', mandateId: candidate.mandateId,
             eventKey: envelope.eventKey, reason: 'Mandate or original trigger changed during authorization' });
           continue;
         }
 
         // 4. Coalescing window check: fold burst events into open batch without dropping references.
-        if (liveMandate.concurrency.coalesceWindowMs > 0) {
+        if (batch.length) {
+          const { coalesceWindowMs, maxCoalescedEventsPerBatch } = liveMandate.concurrency;
+          const start = Date.parse(envelope.occurredAt);
+          const seen = new Set([envelope.eventKey]);
+          if (liveMandate.autonomyBoundary !== 'read' || envelope.trigger.kind !== 'domain_event'
+            || !isValidCrossCoreObjectRefDraft(envelope.sourceRef) || envelope.sourceRef.coreId !== envelope.trigger.coreId
+            || envelope.causalityChain.length !== 1 || envelope.causalityChain[0].origin !== 'external_event'
+            || envelope.causalityChain[0].mandateId || envelope.causalityChain[0].eventId !== envelope.eventKey
+            || batch.length >= maxCoalescedEventsPerBatch || !coalesceWindowMs) throw new Error('AI_WAKEUP_BATCH_MISMATCH');
+          for (const item of batch) {
+            if (!validateAiWakeupTriggerEnvelopeDraft(item) || item.tenantId !== envelope.tenantId
+              || !triggerMatchesRule(item.trigger, envelope.trigger) || seen.has(item.eventKey)
+              || Date.parse(item.occurredAt) < start || Date.parse(item.occurredAt) >= start + coalesceWindowMs
+              || !isValidCrossCoreObjectRefDraft(item.sourceRef) || item.sourceRef.tenantId !== item.tenantId
+              || item.sourceRef.coreId !== envelope.trigger.coreId
+              || item.causalityChain.length !== 1 || item.causalityChain[0].origin !== 'external_event'
+              || item.causalityChain[0].mandateId || item.causalityChain[0].eventId !== item.eventKey
+              || await ports.store.findWakeupByEventKeyIn(tx, item.tenantId, liveMandate.mandateId, item.eventKey)
+              || await ports.store.verifyTriggerIn(tx, liveMandate, item) !== 'current') throw new Error('AI_WAKEUP_BATCH_MISMATCH');
+            seen.add(item.eventKey);
+          }
+        } else if (liveMandate.concurrency.coalesceWindowMs > 0) {
           const openBatch = await ports.store.findOpenCoalesceBatchIn(tx, envelope.tenantId, liveMandate.mandateId, ports.clock());
           if (openBatch && (openBatch.mandateId !== liveMandate.mandateId || !validId(openBatch.batchId)
             || openBatch.eventKeys.includes(envelope.eventKey) || !openBatch.eventKeys.every(validId)
@@ -273,6 +316,21 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
             continue;
           }
           if (openBatch && openBatch.eventKeys.length < liveMandate.concurrency.maxCoalescedEventsPerBatch) {
+            // 追加也会永久占用原事件键。等候批次锁时可能已停用、失权或跨期。
+            const gate = await ports.mandates.authorizeMandateDispatchIn(tx, {
+              tenantId: envelope.tenantId, mandateId: liveMandate.mandateId
+            });
+            const canAppend = () => {
+              const at = Date.parse(ports.clock());
+              return gate.allowed && withinPeriod(envelope, at) && at < Date.parse(openBatch.windowEndsAt)
+                && (!gate.budgetPeriod || Date.parse(gate.budgetPeriod.start) <= at && at < Date.parse(gate.budgetPeriod.end));
+            };
+            if (!gate.allowed || requestFingerprint(gate.mandate) !== requestFingerprint(liveMandate)
+              || await ports.store.verifyTriggerIn(tx, gate.mandate, envelope) !== 'current' || !canAppend()) {
+              outcomes.push({ disposition: 'unavailable', mandateId: liveMandate.mandateId,
+                eventKey: envelope.eventKey, reason: 'Unable to confirm coalescing authority' });
+              continue;
+            }
             const expectedCount = openBatch.eventKeys.length + 1;
             const appended = await ports.store.appendToCoalesceBatchIn(tx, {
               tenantId: envelope.tenantId,
@@ -287,11 +345,14 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
               tenantId: envelope.tenantId,
               mandateId: liveMandate.mandateId,
               eventKey: envelope.eventKey,
+              occurredAt: envelope.occurredAt,
               wakeupId,
               dispatchKey,
               status: 'coalesced',
               batchId: openBatch.batchId
             });
+            // 追加和占键必须同事务回滚，过期时不留下已合并的假回执。
+            if (!canAppend()) throw Error('AI_WAKEUP_BATCH_MISMATCH');
             outcomes.push({
               disposition: 'coalesced',
               mandateId: liveMandate.mandateId,
@@ -344,31 +405,47 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
         const gate = await ports.mandates.authorizeMandateDispatchIn(tx, {
           tenantId: envelope.tenantId, mandateId: liveMandate.mandateId
         });
-        if (!gate.allowed || gate.mandate.revision !== liveMandate.revision
+        if (!gate.allowed || requestFingerprint(gate.mandate) !== requestFingerprint(liveMandate)
           || await ports.store.verifyTriggerIn(tx, gate.mandate, envelope) !== 'current'
           || !(Date.parse(ports.clock()) < Date.parse(gate.mandate.expiresAt))) {
           outcomes.push({ disposition: 'unavailable', mandateId: liveMandate.mandateId,
             eventKey: envelope.eventKey, reason: 'Unable to confirm dispatch authority' });
           continue;
         }
+        for (const event of batch) {
+          if (await ports.store.verifyTriggerIn(tx, gate.mandate, event) !== 'current') throw new Error('AI_WAKEUP_BATCH_MISMATCH');
+        }
+        const dispatchAt = Date.parse(ports.clock());
+        // 最后一次复核同批事件也可能跨期。保留原键，下次按新周期重读余额。
+        if (gate.budgetPeriod && !(dispatchAt >= Date.parse(gate.budgetPeriod.start) && dispatchAt < Date.parse(gate.budgetPeriod.end))) {
+          outcomes.push({ disposition: 'rejected_budget_unavailable', mandateId: liveMandate.mandateId,
+            eventKey: envelope.eventKey, reason: 'Budget period changed before dispatch' });
+          continue;
+        }
+        if (!withinPeriod(envelope, dispatchAt) || batch.some(event => !withinPeriod(event, dispatchAt))) {
+          outcomes.push({ disposition: 'unavailable', mandateId: liveMandate.mandateId,
+            eventKey: envelope.eventKey, reason: 'Mandate outside dispatch window' });
+          continue;
+        }
+        const eventKeys = [envelope.eventKey, ...batch.map(item => item.eventKey)];
         const dispatched = await ports.dispatcher.dispatchWakeupRunIn(tx, {
-          mandate: liveMandate,
+          mandate: gate.mandate,
+          wakeupLimit: gate.wakeupLimit,
           wakeupId,
           dispatchKey,
-          eventKeys: [envelope.eventKey],
+          eventKeys: [...eventKeys],
           envelope,
           nextCausalityChain
         });
 
         if (dispatched?.status !== 'dispatched' || !validId(dispatched.taskId) || !validId(dispatched.runId)) {
-          await ports.store.recordWakeupIn(tx, {
-            tenantId: envelope.tenantId,
-            mandateId: liveMandate.mandateId,
-            eventKey: envelope.eventKey,
-            wakeupId,
-            dispatchKey,
-            status: 'unknown'
-          });
+          for (const { eventKey, occurredAt } of [envelope, ...batch]) {
+            await ports.store.recordWakeupIn(tx, {
+              tenantId: envelope.tenantId, mandateId: liveMandate.mandateId, eventKey, occurredAt, dispatchKey,
+              wakeupId: deterministicKey('wkp', [envelope.tenantId, liveMandate.mandateId, eventKey]),
+              ...(eventKey !== envelope.eventKey ? { batchId: envelope.eventKey } : {}), status: 'unknown'
+            });
+          }
           outcomes.push({
             disposition: 'reconcile_required',
             mandateId: liveMandate.mandateId,
@@ -385,10 +462,18 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
           tenantId: envelope.tenantId,
           mandateId: liveMandate.mandateId,
           eventKey: envelope.eventKey,
+          occurredAt: envelope.occurredAt,
           wakeupId,
           dispatchKey,
           status: 'dispatched'
         });
+        for (const item of batch) {
+          await ports.store.recordWakeupIn(tx, {
+            tenantId: item.tenantId, mandateId: liveMandate.mandateId, eventKey: item.eventKey, occurredAt: item.occurredAt,
+            wakeupId: deterministicKey('wkp', [item.tenantId, liveMandate.mandateId, item.eventKey]),
+            dispatchKey, status: 'coalesced', batchId: envelope.eventKey
+          });
+        }
         outcomes.push({
           disposition: 'dispatched',
           mandateId: liveMandate.mandateId,
@@ -396,7 +481,7 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
           dispatchKey,
           taskId: dispatched.taskId,
           runId: dispatched.runId,
-          coalescedEventKeys: [envelope.eventKey]
+          coalescedEventKeys: eventKeys
         });
       }
 

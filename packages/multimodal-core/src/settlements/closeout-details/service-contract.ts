@@ -38,6 +38,5 @@ export async function serviceDetailsIn<Native extends object>(context: CloseoutD
   return { quantities, documents: deliveries.map(value => ({ id: value.id, kind: "service_delivery", state: value.state, version: String(value.revision) })),
     exceptions: deliveries.filter(value => value.state === "disputed").map(value => ({ id: value.id, state: value.state,
       summary: value.customerEvidence ?? "客户对原服务回执存在异议", financialImpact: null })),
-    facts: { fulfillment, deliveries }, reasons: [...fulfillment.reasons,
-      "服务数量仅将原客户明确接受的回执计入已验收，提交或异议回执不提前计入；服务单证、全部财务义务仍按原来源核实"] };
+    facts: { fulfillment, deliveries }, reasons: fulfillment.reasons };
 }

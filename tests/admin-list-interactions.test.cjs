@@ -219,7 +219,7 @@ test('portaled saves retain native submit association and validate before a sing
   valid = true; action = render();
   const first = action.props.onAction(), duplicate = action.props.onAction();
   assert.equal(first, duplicate, 'Pending click and implicit Enter use the same in-flight operation.');
-  // 校验与错误定位各有异步步骤，等待本轮任务清空，避免依赖 Promise 的具体层数。
+  // 让校验和错误定位的微任务都完成，保存仍由下方 finish 显式释放。
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(saved, [{ value: 'first' }]);
   drafts.value = 'later'; finish({ ok: true }); await first;
@@ -303,6 +303,25 @@ test('record screens discard local task snapshots at identity or related grant c
   assert.notEqual(Review().key, allowed, 'Revoking review rights closes its old task even if the list identity stays stable.');
   assert.notEqual(Personal().key, personalAllowed, 'Personal profile drafts cannot survive a changed tenant membership grant.');
   assert.notEqual(Corporate().key, corporateAllowed, 'Company and employee drafts cannot survive a changed tenant membership grant.');
+});
+
+test('sibling fragments in the waybill toolbar keep separate field keys when navigation is split out', () => {
+  const { splitListControls } = load('packages/platform-admin/src/components/ui/ListFilterBar.tsx', {
+    '@/registry/components/popover/popover': {}, '../../app/designTokens': {}, '../../app/locale': {},
+    './Tabs': { Tabs: 'tabs' }, './Button': {}, './SearchField': {}, './Segmented': {}, './Select': {}, './ListFilters': {},
+  });
+  const element = React.createElement;
+  const { navigation, filters } = splitListControls(element(React.Fragment, null,
+    element(React.Fragment, null, element('tabs'), element('search')),
+    element(React.Fragment, null, element('mode'), element('status')),
+    element('dates')));
+  const fields = (nodes, parent = '') => React.Children.toArray(nodes).flatMap(node => {
+    const key = parent + node.key;
+    return node.type === React.Fragment ? fields(node.props.children, key + '/') : [{ type: node.type, key }];
+  });
+  assert.deepEqual(fields(navigation).map(field => field.type), ['tabs']);
+  assert.deepEqual(fields(filters).map(field => field.type), ['search', 'mode', 'status', 'dates']);
+  assert.equal(new Set(fields(filters).map(field => field.key)).size, 4);
 });
 
 test('compact filter rows reserve actions and keep reset access in the overflow panel', () => {
@@ -588,6 +607,33 @@ test('a list keeps its ready content during loading but hides it after authoriza
   assert.equal(render({ loading: true, transitionKey: 'tenant-b' }).props['value'], 'tenant-b:loading');
 });
 
+test('a Webhook receipt lookup can retry after a timeout without releasing an uncertain write', async () => {
+  let verified = true;
+  const runtime = { currentSessionEpoch: () => 1, getSession: () => ({ sessionVerified: verified }) };
+  const { useExternalCommand } = load('packages/platform-admin/src/features/external-integrations/shared.tsx', {
+    react: { useEffect: effect => effect(), useRef: current => ({ current }), useState: value => [value, () => {}] },
+    '../../app/locale': { useLocale: () => ({ locale: 'zh-CN' }) },
+    '../../runtime': { useAdminRuntime: () => runtime },
+    '../../components/ui': {},
+    './client': { canManageExternalIntegrations: () => true },
+  });
+  const write = useExternalCommand();
+  const lookup = useExternalCommand(true, 'read_original_result');
+  const timeout = async () => { throw new Error('timeout'); };
+  await assert.rejects(write.run(timeout), /timeout/);
+  await assert.rejects(lookup.run(timeout), /timeout/);
+  let requests = 0;
+  const readOriginal = async () => { requests++; return 'original'; };
+  const reading = lookup.run(readOriginal);
+  assert.equal(lookup.run(readOriginal), reading);
+  assert.equal(await reading, 'original');
+  await assert.rejects(write.run(readOriginal), /external_operation_requires_original_read/);
+  const pending = lookup.run(readOriginal);
+  verified = false;
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(requests, 1);
+});
+
 test('subscription detail retains its editor through temporary refresh failures and hides it after denial or a record change', () => {
   const refs = [];
   let cursor = 0;
@@ -752,7 +798,7 @@ test('restored message center preserves shared inbox state, original folders, un
   const NoticeActions = stub('original-business-actions'), document = { title: '' };
   const InboxTriage = compile('packages/rental-core/admin/browser-notifications/archive/inbox-triage/InboxTriage.tsx', {
     react: { ...listHooks.runtime, useId: () => 'original-inbox' }, 'react/jsx-runtime': require('react/jsx-runtime'), 'lucide-react': icons,
-    '@rental-os/platform-admin/source/lib/usePrefersReducedMotion': { usePrefersReducedMotion: () => true },
+    '@rental-os/platform-admin/motion': { usePrefersReducedMotion: () => true },
     '@rental-os/platform-admin/notifications': notificationLocale, '../shared/MeasuredHeight': { MeasuredHeight: stub('measured-height') },
     './original.css': {}, './integration.css': {},
   }, { setTimeout, clearTimeout, requestAnimationFrame: callback => { callback(); return 1; } }).InboxTriage;
@@ -763,9 +809,7 @@ test('restored message center preserves shared inbox state, original folders, un
     '@rental-os/platform-admin/shell': { resolveAdminBrandName: () => 'Original brand',
       usePageDocumentTitle: (title, brand) => { document.title = `${title} · ${brand}`; } },
     '@rental-os/platform-admin/ui': { EmptyScene: stub('empty'), Select: stub('select'), Switch: stub('switch') }, './archive/inbox-triage/InboxTriage': { InboxTriage },
-    '@rental-os/platform-admin/notifications': notificationLocale,
-    '@rental-os/platform-admin/source/features/notifications/HeaderNotifications': { formatNoticeTime: (at, locale) => at + ':' + locale },
-    '@rental-os/platform-admin/source/features/notifications/notifications.css': {},
+    '@rental-os/platform-admin/notifications': { ...notificationLocale, formatNoticeTime: (at, locale) => at + ':' + locale },
   }, { document });
   const Page = createRentalMessageCenterPage({ session: { useAuthStore: () => ({ tenant: {}, user: {} }) } }, () => { providerReads++; return inbox; }, NoticeActions);
   pageHooks.mount(Page); assert.equal(document.title, 'Message center · Original brand'); assert.equal(providerReads, 1);

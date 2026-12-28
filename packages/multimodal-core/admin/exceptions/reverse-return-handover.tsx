@@ -66,14 +66,15 @@ function Handover() {
     execute: async () => { const result = await operation.reconcile(); if (result) editor.markClean(); return result; } });
   else if (row && !row.handover && !operation.receipt) actions.push({ id: "save", kind: "command", label: "确认已实际交出", permissions: permit("exceptions:confirm"),
     disabled: blocked, pending: editor.busy, emphasis: "primary", confirmation: "确认本批货物已交给约定接收人。提交后仍待货主核实收回。", execute: () => form.validateFields().then(editor.submit) });
-  return <Form form={form} layout="vertical" disabled={blocked || editor.busy} onValuesChange={editor.formProps.onValuesChange} onFinish={editor.formProps.onFinish}>
+  return <CorePage<Values> title="核对并记录实际交出" actions={actions}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage<Values> title="核对并记录实际交出" actions={actions}><ExceptionsFeedback operation={operation} error={editor.error} />
+    <ExceptionsFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={blocked || editor.busy} onValuesChange={editor.formProps.onValuesChange} onFinish={editor.formProps.onFinish}>
       <QueryState loading={query.isPending && !operation.unknown && !operation.receipt} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{row && <ListSection title="原退回范围"><RecordFacts items={[{ key: "receiver", label: "指定接收人", value: row.receiver },
         { key: "authority", label: "接收依据", value: row.authorityEvidence, wide: true }, ...row.lines.map(line => ({ key: line.positionId, label: line.title, value: line.quantity + " " + line.unit }))]} /></ListSection>}</QueryState>
       {row?.handover ? <Alert type="info" title="本批已记录交出，等待货主核实收回" description={at(row.handover.actual.occurredAt) + "；" + row.handover.actual.evidence} />
         : row && !operation.receipt && <ListSection title="实际交出依据">{dateField(["occurredAt"], "实际交出时间", blocked)}
           {noteField(["handedOverBy"], "现场交出人", blocked)}{noteField(["identityEvidence"], "交出人身份及授权依据", blocked)}{noteField(["evidence"], "实际交出原件及核对依据", blocked)}</ListSection>}
-    </CorePage>
-  </Form>;
+    </Form>
+  </CorePage>;
 }

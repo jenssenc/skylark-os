@@ -6,7 +6,7 @@ import { AI_CONVERSATION_DRAFT_VERSION, validateAiConversationAdmissionDraft, va
   type AiConversationTurnObservationDraft, type AiTaskSnapshotDraft } from '@rental-os/shared';
 import { Alert } from '@rental-os/platform-admin/ui';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
-import { taskCenterSnapshotKey } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults, taskCenterSnapshotKey } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
 import { useAiManagementLocale } from '@rental-os/rental-legacy-ai-admin/source/ai-native/management-locale';
 import { TaskRecovery, type TaskRecoveryStepNavigation, type TaskRecoveryStepReference } from '../../task-center/TaskRecovery';
 import { useRentalTaskCenter } from '../../task-center/runtime';
@@ -40,10 +40,11 @@ export function conversationRecoveryResultTarget(snapshot: AiTaskSnapshotDraft |
   const step = matches[0], target = { taskId: snapshot.taskId, runId: step.runId, stepId: step.stepId, stepRevision: step.revision };
   if (step.kind === 'model' && step.resultId && step.resultId === original.resultRef
     && (step.status === 'succeeded' || step.status === 'failed')
+    && taskCenterModelResults(snapshot).some(item => item.stepId === step.stepId && item.runId === step.runId && item.resultId === step.resultId)
     && original.artifacts.filter(artifact => artifact.resultRef === step.resultId).length === 1)
     return { ...target, kind: 'model', resultId: step.resultId, evidence: { kind: 'task_snapshot', status: step.status } };
   if (step.kind === 'model' && step.status === 'unknown' && step.resultId === undefined
-    && original.status === 'unknown' && original.resultRef) {
+    && original.status === 'unknown' && original.resultRef && !snapshot.steps.some(item => item.resultId === original.resultRef)) {
     const matchingArtifacts = original.artifacts.filter(artifact => artifact.resultRef === original.resultRef);
     if (matchingArtifacts.length > 1 || matchingArtifacts.length === 1 && matchingArtifacts[0].outcome !== 'unknown') return null;
     return { ...target, kind: 'model', resultId: original.resultRef, evidence: { kind: 'recovery_unknown', status: 'unknown' } };

@@ -26,5 +26,6 @@ export {
   AgentSchemeComparisonArtifactView,
   AgentStructuredDraftArtifactView,
   AgentVerificationSummaryArtifactView,
+  type AgentStructuredArtifactBinding,
   type AgentStructuredArtifactCallbacks
 } from './AgentStructuredArtifactViews';

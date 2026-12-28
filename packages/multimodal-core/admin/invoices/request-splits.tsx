@@ -3,9 +3,13 @@ import { useEffect, useRef, useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
 import { Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, Table, UnsavedChangesGuard,
-  useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+  useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { DataTableMoney, FormSection, RecordDetailLayout, RecordDetailStack, RecordFacts } from "@rental-os/platform-admin/ui";
-import { InvoiceId, InvoiceRequestSchema, type InvoiceRequest } from "../../src/invoices/contracts";
+import type { BillingTotals } from "../../src/billing/contracts";
+import { add, exact, fromMoney, money, subtract } from "../../src/billing/decimal";
+import { invoiceHeld, InvoiceId, type InvoiceRequest } from "../../src/invoices/contracts";
+import { invoiceRequestReviewSource } from "./request-review";
+import { useFinanceObserver } from "../directory-shared";
 import { CommitInvoiceRequestSplit, InvoiceRequestSplitFamilyLookup, InvoiceRequestSplitLookup, InvoiceRequestSplitPreparation,
   InvoiceRequestSplitReceipt, PrepareInvoiceRequestSplit, type InvoiceRequestSplitPreparation as Preparation,
   type InvoiceRequestSplitReceipt as Receipt } from "../../src/invoices/request-splits/contracts";
@@ -21,14 +25,53 @@ const selection = (value: Values) => PrepareInvoiceRequestSplit.parse({ parts: v
   chargeId: line.chargeId, amounts: { net: line.net, tax: line.tax, gross: line.gross }, originalAllocationId: null
 })) })) });
 
+// 只汇总已填的分，不计算税额或代填尾差。表单未填齐时不展示余额。
+function splitBalance(approved: BillingTotals, selected: BillingTotals[]) {
+  const fields = (["net", "tax", "gross"] as const).map(field => {
+    const used = selected.reduce((total, row) => add(total, fromMoney(row[field])), exact(0n));
+    const limit = fromMoney(approved[field]), remaining = subtract(limit, used);
+    return { assigned: money(used, "down"), balanced: remaining.numerator === 0n,
+      remaining: remaining.numerator < 0n ? `超出 ${money(subtract(used, limit), "down")}` : money(remaining, "down") };
+  });
+  return { assigned: fields.map(item => item.assigned).join(" / "), remaining: fields.map(item => item.remaining).join(" / "),
+    balanced: selected.length > 0 && fields.every(item => item.balanced) };
+}
+function splitRows(original: InvoiceRequest, parts?: Preparation["parts"]) {
+  const allocations = parts?.flatMap(part => part.lines);
+  return original.lines.map(line => {
+    const selected = allocations?.filter(item => item.chargeId === line.chargeId).map(item => item.amounts);
+    return { ...line, split: selected && splitBalance(line.amounts, selected) };
+  });
+}
+function SplitLines({ original, parts, recorded }: { original: InvoiceRequest; parts?: Preparation["parts"]; recorded: boolean }) {
+  const rows = splitRows(original, parts);
+  return <ListSection title={recorded ? "拆分时逐行核准价税" : "原申请逐行分摊"}>
+    <Alert type="info" title={parts ? `共 ${parts.length} 张子申请，金额依次为未税额、税额、含税额（元）` : "填齐每张申请的费用和价税后可逐行查看待分金额"}
+      description={recorded ? "原申请已撤回，原占用在拆分时全部转给子申请。当前在途金额见各张子申请。" : "按未税额、税额、含税额分别核对。确认前仍由原申请占用额度。"} />
+    <Table rowKey="chargeId" pagination={false} dataSource={rows} columns={[
+      { title: "原费用", dataIndex: "chargeId" },
+      { title: "服务与原数量", key: "basis", render: (_, row) => row.basis ? `${row.basis.serviceName} · ${row.basis.quantity} ${row.basis.unit}` : "原依据未记录" },
+      { title: "税目与税率", key: "tax", render: (_, row) => row.basis
+        ? `${row.basis.tax.category} · ${row.basis.tax.treatment === "exempt" ? "免税" : row.basis.tax.rate === null ? "外部核实" : "税率小数 " + row.basis.tax.rate}` : "原依据未记录" },
+      { title: "原核准", key: "approved", render: (_, row) => [row.amounts.net, row.amounts.tax, row.amounts.gross].join(" / ") },
+      { title: recorded ? "已拆分" : "本次已填", key: "assigned", render: (_, row) => row.split?.assigned ?? "待填齐" },
+      { title: "待分或超额", key: "remaining", render: (_, row) => row.split?.remaining ?? "待填齐" }
+    ]} />
+  </ListSection>;
+}
+
 export function InvoiceRequestSplitPage() {
-  const { params } = useInvoiceNavigation(), { queryKey } = useCoreRequest();
+  const { params, can } = useInvoiceNavigation(), { queryKey } = useCoreRequest(), session = useCoreSession();
+  if (!session.data || !session.isCurrent("multimodal") || !can("invoices:read"))
+    return <Alert type="warning" title="当前无法读取原申请及分票关系，请核对岗位和读取权限" />;
   return <SplitEditor key={JSON.stringify([queryKey, params])} />;
 }
 function SplitEditor() {
   const { params, navigate, can } = useInvoiceNavigation(), enterpriseId = InvoiceId.parse(params.enterpriseId),
     requestId = InvoiceId.parse(params.requestId), { request, queryKey } = useCoreRequest();
-  const readable = can("invoices:read"), readAllowed = useRef(readable); readAllowed.current = readable;
+  const session = useCoreSession(), tenantId = session.data?.tenantId, observer = useFinanceObserver();
+  const readable = !!tenantId && session.isCurrent("multimodal") && can("invoices:read");
+  const writable = readable && !observer && can("invoices:prepare") && can("invoices:review");
   const [form] = Form.useForm<Values>(), [prepared, setPrepared] = useState<Preparation>(), [preparedInput, setPreparedInput] = useState<string>();
   const [preparing, setPreparing] = useState(false), [prepareError, setPrepareError] = useState<unknown>();
   const generation = useRef(0), lifetime = useRef(new AbortController()), previewInFlight = useRef(false);
@@ -36,75 +79,97 @@ function SplitEditor() {
     const controller = new AbortController(); lifetime.current = controller; ++generation.current; previewInFlight.current = false;
     setPrepared(undefined); setPreparedInput(undefined); setPreparing(false); setPrepareError(undefined);
     return () => { controller.abort(); ++generation.current; };
-  }, [request]);
+  }, [request, writable]);
   const path = invoicePath(enterpriseId, `requests/${requestId}`);
-  const original = useQuery({ queryKey: [...queryKey, "invoice-split-original", enterpriseId, requestId], enabled: readable,
-    queryFn: async ({ signal }) => {
-      const value = InvoiceRequestSchema.parse(await request(path, { signal }));
-      if (value.enterpriseId !== enterpriseId || value.id !== requestId) throw new Error("返回的申请不属于当前原范围");
-      return value;
-    } });
-  const family = useQuery({ queryKey: [...queryKey, "invoice-split-family", enterpriseId, requestId], enabled: readable,
-    queryFn: async ({ signal }) => {
-      const value = InvoiceRequestSplitFamilyLookup.parse(await request(`${path}/split`, { signal }));
-      if (value.status === "recorded") {
-        const { receipt, current } = value.family, ids = [receipt.parent.id, ...receipt.children.map(child => child.id)];
-        if (receipt.enterpriseId !== enterpriseId || receipt.parentRequestId !== requestId || receipt.original.id !== requestId
-          || current.length !== ids.length || current.some((item, index) => item.id !== ids[index] || item.enterpriseId !== enterpriseId))
-          throw new Error("返回的分票关系与当前原申请不一致");
-      }
-      return value;
-    } });
-  const operation = useMultimodalOriginalOperation<Receipt>({ module: "invoice-request-splits", receipt: input => {
-    if (!readAllowed.current) throw new DOMException("当前原申请读取权已变化", "AbortError");
-    return InvoiceRequestSplitReceipt.parse(input);
-  },
+  const checkedReceipt = (input: unknown) => {
+    if (!tenantId || !session.isCurrent("multimodal") || !can("invoices:read")) throw new DOMException("当前原申请读取权已变化", "AbortError");
+    const receipt = InvoiceRequestSplitReceipt.parse(input), { original, parent, children } = receipt;
+    const chargeIds = new Set(original.lines.map(line => line.chargeId));
+    if (receipt.enterpriseId !== enterpriseId || receipt.parentRequestId !== requestId || original.id !== requestId || parent.id !== requestId
+      || original.state !== "approved" || children.some(child => child.state !== "approved" || JSON.stringify(child.header) !== JSON.stringify(original.header)
+        || !splitBalance(child.amounts, child.lines.map(line => line.amounts)).balanced)
+      || chargeIds.size !== original.lines.length || children.some(child => child.lines.some(line => !chargeIds.has(line.chargeId)))
+      || splitRows(original, children).some(row => !row.split?.balanced)
+      || !splitBalance(original.amounts, children.map(child => child.amounts)).balanced
+      || parent.state !== "withdrawn" || parent.revision !== original.revision + 1
+      || new Set([requestId, ...children.map(child => child.id)]).size !== children.length + 1
+      || [original, parent, ...children].some(row => row.tenantId !== tenantId || row.enterpriseId !== enterpriseId
+        || row.counterpartyId !== original.counterpartyId || row.purpose !== "business" || row.colour !== "blue"))
+      throw new Error("返回的分票收据与原申请或销购双方不一致");
+    return receipt;
+  };
+  const operation = useMultimodalOriginalOperation<Receipt>({ module: "invoice-request-splits", receipt: checkedReceipt,
     lookup(input) { const value = InvoiceRequestSplitLookup.parse(input); return value.status === "recorded" ? value : { status: "unavailable" }; },
     identity: value => ({ tenantId: value.parent.tenantId, enterpriseId: value.enterpriseId, id: value.parentRequestId, subjectId: value.parent.updatedBy }),
     recovery: { lookup: (originalRequest, operationId) => originalRequest(invoicePath(enterpriseId, `request-splits/operations/${operationId}`)) }
   }, requestId, enterpriseId);
+  // 已拆分时只用同一次读取的父子版本。确认或原号查回后换查询键，不能把旧的“未拆分”与新收据拼起来。
+  const recordedId = operation.receipt?.operationId;
+  const query = useQuery({ queryKey: [...queryKey, "invoice-split-family", enterpriseId, requestId, recordedId], enabled: readable,
+    gcTime: 0, staleTime: 0, refetchOnMount: "always", refetchOnWindowFocus: false, retry: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+      const lookup = InvoiceRequestSplitFamilyLookup.parse(await request(`${path}/split`, { signal }));
+      signal.throwIfAborted();
+      if (lookup.status === "recorded") {
+        const { current } = lookup.family, receipt = checkedReceipt(lookup.family.receipt), saved = [receipt.parent, ...receipt.children];
+        if (recordedId && (receipt.operationId !== recordedId || JSON.stringify(receipt) !== JSON.stringify(operation.receipt))
+          || current.length !== saved.length || current.some((row, index) =>
+          row.tenantId !== tenantId || row.enterpriseId !== enterpriseId || row.id !== saved[index].id || row.revision < saved[index].revision
+          || row.counterpartyId !== saved[index].counterpartyId)) throw new Error("当前分票关系与原收据不一致，请重新核对");
+        return { original: current[0], family: lookup.family };
+      }
+      if (recordedId) throw new Error("已取得原收据，当前未读到分票关系，请刷新核对");
+      const raw = await request(path, { signal });
+      signal.throwIfAborted();
+      if (!tenantId || !session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("当前原申请读取权已变化");
+      return { original: invoiceRequestReviewSource(raw, { tenantId, enterpriseId, requestId }), family: undefined };
+    } });
   const parts = Form.useWatch("parts", form) as Values["parts"] | undefined;
-  const readyQuery = (query: { isSuccess: boolean; isPlaceholderData: boolean; isFetching: boolean; fetchStatus: string; error: unknown }) =>
-    query.isSuccess && !query.isPlaceholderData && !query.isFetching && query.fetchStatus === "idle" && !query.error;
-  const current = readable && readyQuery(original) && readyQuery(family)
-    && (!operation.receipt || (original.data?.revision ?? 0) >= operation.receipt.parent.revision), value = current ? original.data : undefined;
-  const currentFamily = current && family.data?.status === "recorded" ? family.data.family : undefined;
-  const receipt = readable ? operation.receipt ?? currentFamily?.receipt : undefined;
+  const current = readable && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
+  const value = current ? query.data?.original : undefined, currentFamily = current ? query.data?.family : undefined;
+  const receipt = currentFamily?.receipt;
   let input: ReturnType<typeof selection> | undefined;
   try { if (parts) input = selection({ parts }); } catch { /* 未填写完整的分摊不能作为已核对方案。 */ }
   const changed = Boolean(prepared && (!input || JSON.stringify(input) !== preparedInput || prepared.expectedRevision !== value?.revision));
-  const writable = can("invoices:prepare") && can("invoices:review");
   const eligible = Boolean(value && value.purpose === "business" && value.colour === "blue" && value.state === "approved"
-    && !value.externalOperationId && !value.documentId && family.data?.status === "absent");
+    && !value.externalOperationId && !value.externalReference && !value.documentId && !currentFamily && !recordedId);
   const locked = !current || !writable || !eligible || preparing || operation.busy || !operation.ready || operation.unknown || Boolean(receipt);
   const editor = useCoreForm({ form, permissions: permit("invoices:review"), disabled: locked || !prepared || changed,
     onSave: async values => {
       const selected = selection(values);
-      if (!prepared || !current || changed || JSON.stringify(selected) !== preparedInput || prepared.original.id !== requestId)
+      if (locked || !session.isCurrent("multimodal") || !can("invoices:prepare") || !can("invoices:review") || !prepared || changed || JSON.stringify(selected) !== preparedInput || prepared.original.id !== requestId)
         throw new Error("原申请或分摊已变化，请保留输入并重新核对");
       const command = CommitInvoiceRequestSplit.omit({ operationId: true }).parse({ ...selected, expectedRevision: prepared.expectedRevision,
         sourceFingerprint: prepared.sourceFingerprint, evidence: values.evidence });
-      return operation.execute(`${path}/split`, command);
+      try { return await operation.execute(`${path}/split`, command); }
+      finally { setPrepared(undefined); setPreparedInput(undefined); }
     } });
   const touch = () => editor.formProps.onValuesChange?.({}, form.getFieldsValue(true));
   const prepare = async () => {
     if (locked || previewInFlight.current) throw new Error("请先读取可办理的原申请及当前分票关系");
     const opening = generation.current, signal = lifetime.current.signal;
-    previewInFlight.current = true; setPreparing(true); setPrepareError(undefined);
+    previewInFlight.current = true; setPreparing(true); setPrepareError(undefined); setPrepared(undefined); setPreparedInput(undefined);
     try {
-      await form.validateFields(["parts"]); const selected = selection(form.getFieldsValue(true));
+      await form.validateFields(["parts"], { recursive: true });
+      signal.throwIfAborted();
+      const selected = selection(form.getFieldsValue(true));
       const result = InvoiceRequestSplitPreparation.parse(await request(`${path}/split/prepare`, { method: "post", data: selected, signal, retryAuthentication: false }));
       signal.throwIfAborted();
-      if (opening !== generation.current) throw new DOMException("原页面范围已变化", "AbortError");
-      if (result.enterpriseId !== enterpriseId || result.parentRequestId !== requestId || result.original.id !== requestId
+      if (opening !== generation.current || !session.isCurrent("multimodal") || !can("invoices:read") || !can("invoices:prepare") || !can("invoices:review"))
+        throw new DOMException("原页面范围或分票权限已变化", "AbortError");
+      if (result.enterpriseId !== enterpriseId || result.parentRequestId !== requestId || JSON.stringify(result.original) !== JSON.stringify(value)
         || result.expectedRevision !== value?.revision || JSON.stringify({ parts: result.parts }) !== JSON.stringify(selected))
         throw new Error("返回的原申请或分摊与本次核对不一致");
+      const charges = new Set(result.original.lines.map(line => line.chargeId));
+      if (result.quotas.some(({ quota, transferQuota, dispute }) => !charges.delete(quota.chargeId)
+        || quota.chargeId !== transferQuota.chargeId || quota.chargeId !== dispute.chargeId) || charges.size)
+        throw new Error("分票额度不对应本次原费用，请重新核对");
       setPrepared(result); setPreparedInput(JSON.stringify(selected));
     } catch (error) { if (opening === generation.current && !signal.aborted) setPrepareError(error); throw error; }
     finally { if (opening === generation.current) { previewInFlight.current = false; setPreparing(false); } }
   };
   const refresh = async () => {
-    const results = await Promise.all([original.refetch({ throwOnError: true }), family.refetch({ throwOnError: true })]); return results;
+    setPrepared(undefined); setPreparedInput(undefined); setPrepareError(undefined);
+    return query.refetch({ throwOnError: true });
   };
   const actions: CoreAdminPageAction<Values>[] = [
     { id: "back", kind: "navigate", label: "返回原申请", slot: "navigation", to: destination("invoice-detail", { enterpriseId, kind: "requests", recordId: requestId }) },
@@ -113,7 +178,7 @@ function SplitEditor() {
   if (operation.unknown) actions.push({ id: "reconcile", kind: "command", label: "核对本次原结果", permissions: permit("invoices:read"),
     disabled: !readable || !operation.ready || operation.busy,
     execute: async () => { const result = await operation.reconcile(); editor.markClean(); return result; } });
-  else if (!receipt) actions.push({ id: "prepare", kind: "command", label: "核对分票价税与额度", disabled: locked, permissions: permit("invoices:read"), execute: prepare },
+  else if (!receipt && !recordedId && eligible && writable) actions.push({ id: "prepare", kind: "command", label: "核对分票价税与额度", disabled: locked, permissions: permit("invoices:read"), execute: prepare },
     { id: "split", kind: "save", label: "确认整体拆分申请", disabled: locked || !prepared || changed, permissions: permit("invoices:review"), form, onSave: editor.submit });
   const lineCount = (parts ?? []).reduce((count, part) => count + (part?.lines?.length ?? 0), 0);
   const choices = value?.lines.map(line => ({ value: line.chargeId, label: `${line.basis?.serviceName ?? "原费用"} · ${line.chargeId}` })) ?? [];
@@ -121,21 +186,28 @@ function SplitEditor() {
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || preparing || operation.busy} />
     <RecordDetailLayout title="原申请分票" onBack={() => navigate("invoice-detail", { enterpriseId, kind: "requests", recordId: requestId })}
       header={<CorePage actions={actions}>{null}</CorePage>}>
-      <QueryState loading={original.isPending || family.isPending} error={original.error || family.error} onRetry={refresh}>{null}</QueryState>
-      {Boolean(prepareError || operation.failure || editor.error) && <Alert type="error" title="本次分票尚未确认成功"
+      <QueryState loading={query.fetchStatus !== "paused" && (query.isPending || query.isFetching)} error={query.error} onRetry={refresh}>{null}</QueryState>
+      {!recordedId && Boolean(prepareError || operation.failure || editor.error) && <Alert type="error" title="本次分票尚未确认成功"
         description={transportOperationFailure(prepareError || operation.failure || editor.error)} />}
-      {(original.fetchStatus === "paused" || family.fetchStatus === "paused") && <Alert type="info" title="原申请读取已暂停，恢复连接后请重新核对" />}
+      {query.fetchStatus === "paused" && <Alert type="info" title="原申请读取已暂停，恢复连接后请重新核对" />}
+      {recordedId && !receipt && <Alert type="info" title="原申请已拆分"
+        description={query.isFetching ? "正在核对父子申请的当前版本。" : "已取得原收据，请刷新核对父子申请的当前版本。"} />}
       {operation.unknown && <Alert type="warning" title="本次结果待核" description={`保留原操作号 ${operation.operationId}，只核对原结果。`} />}
-      {!writable && <Alert type="info" title="当前分票办理权限不完整" description="整体拆分须有本企业当前申请准备和财务审核权限。" />}
+      {eligible && !writable && !operation.unknown && <Alert type="info" title="当前分票办理权限不完整" description="整体拆分须有本企业当前申请准备和财务审核权限。" />}
       {value && !eligible && !receipt && <Alert type="info" title="此原申请当前不能分票" description="只有已审核且尚未外发、未关联真实票据的业务蓝票申请可以拆分。" />}
       <RecordDetailStack>
         {value && <ListSection title="原申请与审核金额"><RecordFacts items={[
           { key: "request", label: "原申请", value: `${value.id} · 修订 ${value.revision}` }, { key: "state", label: "当前状态", value: <InvoiceStatus state={value.state} /> },
           { key: "seller", label: "销售方", value: value.header.seller.legalName }, { key: "buyer", label: "购买方", value: value.header.buyer.legalName },
+          { key: "type", label: "票种", value: { digital_special: "数字化电子专用发票", digital_ordinary: "数字化电子普通发票", other_legal: "其他合法票种" }[value.header.invoiceType] },
+          { key: "channel", label: "开票渠道", value: value.header.channel },
           { key: "net", label: "原未税额", value: amount(value.amounts.net) }, { key: "tax", label: "原税额", value: amount(value.amounts.tax) },
-          { key: "gross", label: "原含税额", value: amount(value.amounts.gross) }
+          { key: "gross", label: "原含税额", value: amount(value.amounts.gross) },
+          { key: "held", label: "原申请当前在途含税额", value: invoiceHeld(value) ? amount(value.amounts.gross) : "本申请未占用" }
         ]} /></ListSection>}
-        {!receipt && <Form form={form} layout="vertical" initialValues={{ parts: [{ lines: [{}] }, { lines: [{}] }] }} {...editor.formProps}>
+        {receipt ? <SplitLines original={receipt.original} parts={receipt.children} recorded />
+          : eligible && value && writable ? <SplitLines original={value} parts={input?.parts} recorded={false} /> : null}
+        {!receipt && !recordedId && eligible && writable && <Form form={form} layout="vertical" initialValues={{ parts: [{ lines: [{}] }, { lines: [{}] }] }} {...editor.formProps}>
           <Alert type="info" title="按每张票填写明确分摊" description="逐费用的未税额、税额和含税额合计须等于原审核金额。确认后原申请撤回，占用完整转到子申请；发票仍分别办理外部开具和真实登记。" />
           <Form.List name="parts">{(partFields, partActions) => <>
             {partFields.map(part => <FormSection key={part.key} title={`第${part.name + 1}张票的申请`}>
@@ -168,15 +240,22 @@ function SplitEditor() {
           </ListSection>}
         </Form>}
         {receipt && <ListSection title="已记录的整体分票结果">
-          <Alert type="success" title="原申请已整体拆分" description={`原记录时间 ${at(receipt.recordedAt)}；子申请已审核待开，尚不代表税务开具成功。`} />
+          <Alert type="success" title="原申请已整体拆分" description={`记录于 ${at(receipt.recordedAt)}。下表列拆分时的审核金额。已外发待核的子申请仍保留占用，请沿原申请核对结果。`} />
           <Table rowKey="id" pagination={false} dataSource={receipt.children} columns={[
-            { title: "子申请", dataIndex: "id" }, { title: "拆分时未税额", key: "net", render: (_, row) => amount(row.amounts.net) },
+            { title: "子申请", dataIndex: "id" },
+            { title: "销售方与购买方", key: "parties", render: (_, row) => row.header.seller.legalName + " → " + row.header.buyer.legalName },
+            { title: "原费用分配（未税 / 税额 / 含税）", key: "allocation", render: (_, row) => row.lines.map(line =>
+              `${line.chargeId} · ${line.amounts.net} / ${line.amounts.tax} / ${line.amounts.gross}`).join("；") },
+            { title: "拆分时未税额", key: "net", render: (_, row) => amount(row.amounts.net) },
             { title: "拆分时税额", key: "tax", render: (_, row) => amount(row.amounts.tax) }, { title: "拆分时含税额", key: "gross", render: (_, row) => amount(row.amounts.gross) },
             { title: "操作", key: "action", render: (_, row) => <Button onClick={() => navigate("invoice-detail", { enterpriseId, kind: "requests", recordId: row.id })}>查看子申请办理</Button> }
           ]} />
           {currentFamily && <Table rowKey="id" pagination={false} dataSource={currentFamily.current.slice(1)} columns={[
             { title: "子申请当前状态", dataIndex: "state", render: state => <InvoiceStatus state={state} /> }, { title: "子申请", dataIndex: "id" },
-            { title: "当前版本", dataIndex: "revision" }, { title: "原来源更新", dataIndex: "updatedAt", render: at }
+            { title: "当前申请含税额", key: "gross", render: (_, row) => amount(row.amounts.gross) },
+            { title: "本申请在途含税额", key: "reserved", render: (_, row) => invoiceHeld(row) ? amount(row.amounts.gross) : "本申请未占用" },
+            { title: "原外发操作号", key: "external", render: (_, row) => row.externalOperationId ?? "未记录" },
+            { title: "当前版本", dataIndex: "revision" }, { title: "当前版本更新", dataIndex: "updatedAt", render: at }
           ]} />}
         </ListSection>}
       </RecordDetailStack>

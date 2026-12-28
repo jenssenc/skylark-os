@@ -21,7 +21,7 @@ import { Alert } from "../../components/ui";
 import { Input, Switch } from "../../components/ui";
 import { ActionButton, Button, Drawer, SearchField, SaveButton } from "../../components/ui";
 import type { FormInstance } from "antd";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTenantIntegrationsApi } from "./client";
 import { hasTenantIntegrationPermission, resolveTenantIntegrationSelection } from "./integrationAccess";
@@ -86,6 +86,20 @@ function ProviderCard({
   const [testFeedback, setTestFeedback] = useState<"failed" | "live" | "config" | null>(null);
   const [smtpTab, setSmtpTab] = useState<"send" | "receive" | "credentials">("send");
   const isSmtp = definition.provider === "smtp";
+  const [invalidField, setInvalidField] = useState<(string | number)[]>();
+  // 按钮直接校验和键盘提交共用首错定位。隐藏分区保留表单，切换完成后再聚焦。
+  const revealValidation = (error: unknown) => {
+    if (!current() || !error || typeof error !== "object" || !("errorFields" in error)
+      || ("outOfDate" in error && error.outOfDate)) return;
+    const first = form.getFieldsError().find(field => field.errors.length);
+    if (!first) return;
+    const [group, key] = first.name;
+    if (isSmtp) setSmtpTab(group === "credentials" ? "credentials" : SMTP_RECEIVE_KEYS.has(String(key)) ? "receive" : "send");
+    setInvalidField([...first.name]);
+  };
+  useLayoutEffect(() => {
+    if (invalidField) form.scrollToField(invalidField, { focus: true, block: "center" });
+  }, [form, invalidField]);
   const save = useMutation({
     mutationFn: (values: SaveTenantIntegrationRequest) => execute(async () => {
       if (!configCurrent()) throw new Error(t("服务端配置已变更，请重新打开本页核对后再保存"));
@@ -172,7 +186,7 @@ function ProviderCard({
           description={t("配置可以先保存，但支付下单、短信和邮件发送、文件上传等新业务调用需先通过连接测试。请补齐配置并点击“测试连接”。")}
         />
       ) : null}
-      <Form form={form} layout="vertical" onFinish={(values) => {
+      <Form form={form} layout="vertical" onFinishFailed={revealValidation} onFinish={(values) => {
         const submitted = formSnapshotFingerprint(form.getFieldsValue(true));
         void save.mutateAsync(values).then(() => { if (current()) notifyFormSaved(form, submitted); }).catch(() => undefined);
       }} className={directoryStyles.providerForm}>
@@ -239,7 +253,8 @@ function ProviderCard({
           }} />
           <div className={directoryStyles.footerRight}>
             <Button disabled={save.isPending || test.isPending} onClick={onClose}>{t("取消")}</Button>
-            <SaveButton label={t("保存配置")} form={form} pending={save.isPending} disabled={test.isPending} onSave={(values) => save.mutateAsync(values)} />
+            <SaveButton label={t("保存配置")} form={form} pending={save.isPending} disabled={test.isPending}
+              onActionError={revealValidation} onSave={(values) => save.mutateAsync(values)} />
           </div>
         </div>
       </Form>

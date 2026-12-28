@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, Input, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { FormSection } from "@rental-os/platform-admin/ui";
 import { EnterpriseSchema } from "@rental-os/multimodal-core/contracts";
-import { SaveSafetyRecord, SafetyKind, SafetyRecordSchema } from "../../src/resource-safety/contracts";
+import { SaveSafetyRecord, SafetyKind, SafetyRecordSchema, SafetyTarget } from "../../src/resource-safety/contracts";
 import { DirectorySelect, ReferenceSelect, dateField, linesField, noteField, numericField, textField } from "../transport-resources/fields";
 import { confirmationLabels, modeLabels, sourceLabels } from "../transport-resources/shared";
 import { AssigneeSelect, CriteriaFields, ObservationFields, SafetyReferenceSelect, SafetyTargetSelect } from "./fields";
@@ -32,28 +32,29 @@ export function SafetyEditorPage() {
 }
 function SafetyEditor({ kind }: { kind: SafetyKind }) {
   const { params, can } = useSafetyNavigation(), enterpriseId = params.owner === "public" ? null : params.owner, isNew = params.recordId === "new";
-  const { request, queryKey } = useCoreRequest(), session = useCoreSession(), [form] = Form.useForm<Values>(), initialized = useRef(false);
+  const { request, queryKey } = useCoreRequest(), session = useCoreSession(), [form] = Form.useForm<Values>(), initialRevision = useRef<number | null>(null);
   const query = useQuery({ queryKey: [...queryKey, "safety-editor", params.recordId], enabled: !isNew, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const value = SafetyRecordSchema.parse(await request(`/resource-safety/${params.recordId}`, { signal }));
     if (value.enterpriseId !== enterpriseId || value.kind !== kind) throw new Error("原安全资料归属不符"); return value;
   } });
   const subject = useQuery({ queryKey: [...queryKey, "safety-enterprise", enterpriseId], enabled: Boolean(enterpriseId), meta: { liveRefresh: false }, queryFn: async ({ signal }) => EnterpriseSchema.parse(await request(`/enterprises/${enterpriseId}`, { signal })) });
   const previous = query.data, operation = useSafetyOperation(isNew ? undefined : params.recordId, enterpriseId);
-  const unavailable = !isNew && (!previous || query.isFetching || Boolean(query.error)) || Boolean(enterpriseId && (!subject.data || subject.isFetching || subject.error));
+  const changed = !isNew && initialRevision.current !== null && Boolean(previous && previous.revision !== initialRevision.current);
+  const unavailable = changed || !isNew && (!previous || query.isFetching || Boolean(query.error)) || Boolean(enterpriseId && (!subject.data || subject.isFetching || subject.error));
   const editableKind = ["standard", "equipment", "plan", "driver_policy"].includes(kind), readOnly = !can("resource-safety:manage") || Boolean(previous && (previous.state === "deleted" || previous.state !== "draft" && !editableKind));
   const editor = useCoreForm({ form, permissions: permit("resource-safety:manage"), disabled: unavailable || readOnly || !operation.ready || operation.busy || operation.unknown || Boolean(operation.receipt),
     onSave: async values => {
-      if (unavailable || readOnly) throw new Error("当前资料不可编辑");
+      if (unavailable || readOnly || initialRevision.current === null) throw new Error("当前资料不可编辑");
       const parsed = SaveSafetyRecord.parse({ ...values, data: { ...(previous?.data ?? initialData(kind, session.data?.subjectId)), ...(values.data as Values) }, enterpriseId,
-        ...(isNew ? {} : { id: params.recordId }), expectedRevision: previous?.revision ?? 0, operationId: crypto.randomUUID() });
+        ...(isNew ? {} : { id: params.recordId }), expectedRevision: initialRevision.current, operationId: crypto.randomUUID() });
       return operation.execute("/resource-safety", parsed);
     } });
   const disabled = unavailable || readOnly || editor.busy || operation.busy || operation.unknown || Boolean(operation.receipt) || !operation.ready;
   useEffect(() => {
-    if (initialized.current || unavailable || operation.unknown || !session.data) return;
+    if (initialRevision.current !== null || unavailable || operation.unknown || !session.data) return;
     form.setFieldsValue(previous ? { title: previous.title, data: previous.data, source: previous.source } : { title: "", data: initialData(kind, session.data.subjectId),
       source: { origin: undefined, method: "manual", provider: "", observedAt: null, evidence: "", externalReference: null, confirmation: "unconfirmed", confirmedAt: null } });
-    initialized.current = true; editor.markClean();
+    initialRevision.current = previous?.revision ?? 0; editor.markClean();
   }, [unavailable, previous, kind, operation.unknown, session.data]);
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: "返回资料", slot: "navigation", to: isNew
     ? destination("resource-safety-list", { owner: params.owner, kind }) : destination("resource-safety-detail", { recordId: params.recordId }) }];
@@ -62,12 +63,19 @@ function SafetyEditor({ kind }: { kind: SafetyKind }) {
   else actions.push({ id: "save", kind: "save", intent: "save", label: "保存安全资料草稿", permissions: permit("resource-safety:manage"), emphasis: "primary", form, onSave: editor.submit, disabled });
   const select = (name: string[], label: string, labels: Record<string, string>) => <Form.Item key={name.join(".")} name={name} label={label} rules={[{ required: true }]}><Select disabled={disabled} options={options(labels)} /></Form.Item>;
   const nullable = (name: string[], label: string, max: number) => <Form.Item key={name.join(".")} name={name} label={label} normalize={value => value ? String(value).trim() : null} rules={[{ max }]}><Input disabled={disabled} maxLength={max} /></Form.Item>;
-  const target = <Form.Item name={["data", "target"]} label="检查或维护对象" rules={[{ required: true }]}><SafetyTargetSelect enterpriseId={enterpriseId} disabled={disabled || kind === "inspection"} /></Form.Item>;
+  const selectedTarget = SafetyTarget.safeParse(Form.useWatch(["data", "target"], form));
+  const observations = Form.useWatch(["data", "observations"], form);
+  const planTarget = previous?.data.kind === "inspection" ? previous.data.target : undefined;
+  const target = <Form.Item name={["data", "target"]} label="检查或维护对象" rules={[{ required: true }]}>
+    <SafetyTargetSelect enterpriseId={enterpriseId} disabled={disabled || kind === "inspection"}
+      onChange={() => { if (kind === "maintenance") form.setFieldValue(["data", "failedInspection"], null); }} />
+  </Form.Item>;
   const owner = <Form.Item name={["data", "ownerUserId"]} label="负责人" rules={[{ required: true }]}><AssigneeSelect enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>;
   return <Form form={form} layout="vertical" {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
     <CorePage<Values> title={`${isNew ? "新增" : "编辑"}${safetyKindLabels[kind]}`} summary={enterpriseId ? subject.data?.legalName : "公共场站与安全资料"} actions={actions}>
       <QueryState loading={!isNew && query.isPending || Boolean(enterpriseId && subject.isPending)} error={query.error || subject.error} onRetry={async () => {
         if (!isNew) await query.refetch({ throwOnError: true }); if (enterpriseId) await subject.refetch({ throwOnError: true }); }}>{null}</QueryState>
+      {changed && !operation.receipt && <Alert type="warning" title="原资料已换版" description="已保留本页输入。请从原资料重新打开，核对变化后再保存。" />}
       {operation.receipt && <Alert type="success" title="安全草稿已保存" description="正式启用、检查登记及维修复核在资料页分别办理。" />}
       {operation.unknown && <Alert type="warning" title="原结果待核对" description={`请保留原操作号 ${operation.operationId}，核清前不能重提。`} />}
       {!operation.unknown && Boolean(operation.failure || editor.error) && <Alert type="error" title="本次资料未保存" description={safetyOperationFailure(operation.failure || editor.error)} />}
@@ -82,17 +90,24 @@ function SafetyEditor({ kind }: { kind: SafetyKind }) {
           {textField(["data", "registry"], "登记体系", 80, disabled || !isNew)}{textField(["data", "identifier"], "设备唯一编号", 120, disabled || !isNew)}
           {textField(["data", "specification"], "规格与用途", 1000, disabled)}{textField(["data", "operatorName"], "经营或责任主体", 160, disabled)}{noteField(["data", "operatingEvidence"], "设备经营与维护依据", disabled)}
         </>}
-        {kind === "plan" && <>{target}<Form.Item name={["data", "standard"]} label="原检查标准" rules={[{ required: true }]}><SafetyReferenceSelect kind="standard" enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>
+        {kind === "plan" && <>{target}<Form.Item name={["data", "standard"]} label="原检查标准" rules={[{ required: true }]}><SafetyReferenceSelect kind="standard" standardPurpose="resource_safety" enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>
           {dateField(["data", "nextDueAt"], "下次检查到期", disabled)}{numericField(["data", "intervalDays"], "检查周期（天，无固定周期留空）", disabled)}{owner}{noteField(["data", "instruction"], "检查安排与责任要求", disabled)}
         </>}
-        {kind === "inspection" && <><Form.Item name={["data", "plan"]} label="执行的原计划" rules={[{ required: true }]}><SafetyReferenceSelect kind="plan" enterpriseId={enterpriseId} disabled={disabled}
-          onSelected={value => { if (value.data.kind === "plan") form.setFieldValue(["data", "target"], value.data.target); }} /></Form.Item>{target}
+        {kind === "inspection" && <><Form.Item name={["data", "plan"]} label="执行的原计划" rules={[{ required: true }]}>
+          <SafetyReferenceSelect kind="plan" enterpriseId={enterpriseId} planTarget={planTarget} disabled={disabled || Boolean(observations?.length)}
+            onSelected={value => form.setFieldValue(["data", "target"], value?.data.kind === "plan" ? value.data.target : null)} />
+        </Form.Item>{target}
+          {Boolean(observations?.length) && <Alert type="info" title="更换计划前请先移除本次样本组" />}
           {dateField(["data", "performedAt"], "实际检查时间", disabled)}{textField(["data", "performedBy"], "实际检查人员或责任方", 160, disabled)}
           {enterpriseId && <Form.Item name={["data", "responsiblePartyId"]} label="外部责任主体" extra="本企业责任人员检查时留空。"><DirectorySelect kind="carrier" enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>}
           {noteField(["data", "professionalEvidence"], "责任方资格与专业检查凭证", disabled)}
           <Alert type="info" title="按真实检验值判定" description="船舶、铁路、航空等专业结论由有资质责任方提供；软件只保留凭证和调度限制。" />
         </>}
-        {kind === "maintenance" && <>{target}<Form.Item name={["data", "failedInspection"]} label="原失败检查"><SafetyReferenceSelect kind="inspection" state="recorded" enterpriseId={enterpriseId} disabled={disabled} /></Form.Item>
+        {kind === "maintenance" && <>{target}
+          {selectedTarget.success && <Form.Item name={["data", "failedInspection"]} label="原失败检查">
+            <SafetyReferenceSelect key={`${selectedTarget.data.kind}:${selectedTarget.data.reference.id}`} kind="inspection" state="recorded"
+              inspection={{ target: selectedTarget.data, outcome: "failed" }} enterpriseId={enterpriseId} disabled={disabled} />
+          </Form.Item>}
           {select(["data", "severity"], "严重程度", { low: "低", medium: "中", high: "高", critical: "严重" })}{noteField(["data", "defect"], "缺陷或维护事项", disabled)}{owner}
           {dateField(["data", "plannedFrom"], "计划停用开始", disabled)}{dateField(["data", "plannedUntil"], "计划维修截止", disabled)}{noteField(["data", "emergencyPlan"], "应急及影响处置计划", disabled)}
         </>}
@@ -113,7 +128,7 @@ function SafetyEditor({ kind }: { kind: SafetyKind }) {
           {noteField(["data", "authorityEvidence"], "适用规则、授权与核验依据", disabled)}
         </>}
       </FormSection>
-      {kind === "standard" && <CriteriaFields disabled={disabled} />}{kind === "inspection" && <ObservationFields disabled={disabled} />}
+      {kind === "standard" && <CriteriaFields disabled={disabled} />}{kind === "inspection" && <ObservationFields enterpriseId={enterpriseId} source="plan" disabled={disabled} />}
       <FormSection title="来源与确认" description="未连接外部设备或专业检查系统；凭证登记不表示软件执行过实物检查。">
         {select(["source", "origin"], "来源类别", sourceLabels)}{select(["source", "method"], "取得方式", { manual: "人工登记", document_import: "依据来源凭证录入" })}
         {textField(["source", "provider"], "资料提供方", 160, disabled)}{dateField(["source", "observedAt"], "资料取得时间", disabled)}{noteField(["source", "evidence"], "来源凭证与依据", disabled)}

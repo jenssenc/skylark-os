@@ -10,6 +10,7 @@ import { checkStationTasks } from "./station-rules";
 import { assertStationNode, assertStationQualifications, assertStationStaff } from "./station-safety";
 import type { HandoverStations } from "./stations";
 import { reverseStationLoadPositionsIn } from "./reverse-station-continuation";
+import { projectReworkOptionsIn } from "./project-quality/service";
 
 type StationCargoFacts = Awaited<ReturnType<HandoversWorkflow["cargoFacts"]>>;
 
@@ -46,10 +47,25 @@ export class HandoverStationTasks {
   }
 
   private async source(context: HandoversContext, task: StationTask, revision: boolean, recording = false) {
+    if (task.process === "rework" && task.projectTransfer) {
+      await context.store.orders.lockProject(task.projectTransfer.receiver.projectId);
+      await context.store.transportPlans.projects.lockPositions(task.lines.map(line => line.positionId));
+    }
     const stay = await this.stations.stay(context, task.stayId, task.operatorEnterpriseId);
     if (stay.orderId !== task.orderId || stay.stationId !== task.stationId || stay.enterpriseId !== task.enterpriseId || !["reserved", "received"].includes(stay.state)
       || JSON.stringify(task.projectTransfer) !== JSON.stringify(stay.projectTransfer)
       || JSON.stringify(task.reverseTransfer) !== JSON.stringify(stay.reverseTransfer)) planConflict("作业须沿本订单同场站及准确接收依据的有效存储任务");
+    if (task.process === "rework" && stay.projectTransfer) {
+      if (task.outboundWaybillId || !task.qualityId || task.lines.length !== 1) planConflict("每次项目返工只关联一份原检验隔离");
+      const options = await projectReworkOptionsIn(this.workflow, context, stay, task.id);
+      const line = task.lines[0];
+      const choice = options.find(row => row.rework.qualityId === task.qualityId && row.id === line.positionId && row.unit === task.unit);
+      if (!choice) planConflict("本次实收没有该检验的有效隔离或可返工余量，请重新核对");
+      if (revision) expectPlanRevision(choice, line.expectedRevision);
+      if (compare(positive(line.quantity, task.unit), decimal(choice.rework.remaining)) > 0)
+        planConflict("返工作业累计量超过原检验隔离量");
+      return stay;
+    }
     const facts = await this.workflow.cargoFacts(context, task.orderId), { positions, reservations, holds } = facts;
     const stationPositions = task.process === "load" && stay.projectTransfer ? this.projectLoadPositionIds(stay, facts) : new Set(stay.positionIds);
     let loadingEnterpriseId = task.operatorEnterpriseId, loadingPositions: ReadonlySet<string> = stationPositions;
@@ -109,6 +125,8 @@ export class HandoverStationTasks {
       }
     };
     visit(task, new Set());
+    // 正向项目返工已按接收方的原检验隔离核量，不能再用上段整笔到货量作分母。
+    if (task.process === "rework" && task.projectTransfer) return;
     // 同一存储/工序可分批，已做量和未完承诺不能重复覆盖同一来源数量。
     const { movements } = await this.workflow.cargoFacts(context, task.orderId);
     for (const line of task.lines) {
@@ -162,6 +180,7 @@ export class HandoverStationTasks {
       if (Date.parse(command.occurredAt) > workflow.clock().getTime() || last && Date.parse(command.occurredAt) < Date.parse(last.occurredAt)) planConflict("实际作业时间不能在未来或倒序覆盖原事实");
       const started = !["accept", "cancel"].includes(action), outsideWindow = started && (Date.parse(command.occurredAt) < Date.parse(previous.from) || Date.parse(command.occurredAt) > Date.parse(previous.until));
       let safetyReview = previous.safetyReview;
+      if (action === "accept" && previous.process === "rework" && previous.projectTransfer) await this.source(context, previous, false);
       if (action === "start" || action === "resume") {
         if (outsideWindow) planConflict("新开始或恢复作业须先取得覆盖实际时段的原资源排程");
         const station = await this.stations.station(context, previous.stationId, enterpriseId); expectPlanRevision(station, previous.stationRevision);
