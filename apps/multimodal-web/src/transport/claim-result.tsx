@@ -5,6 +5,7 @@ import { clientHash } from "@rental-os/platform-client-web";
 import type { ClientPageSupplementContext, ClientShellProps } from "@rental-os/platform-client-web/customer";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 import { readSavedClaimResult, claimSubmitAction as action, claimRoutes as routes, type ClaimClientFactory } from "./claim-continuation";
+import { aftercareResult } from "./aftercare-result";
 
 const local = (route: string) => route.startsWith("multimodal.") ? route.slice("multimodal.".length) : route;
 type Issue = "unknown" | "stale" | "unavailable";
@@ -64,7 +65,8 @@ type Supplement = NonNullable<ClientShellProps["renderPageSupplement"]>;
 export function withCustomerClaimResult(http: OrdersClientRequest, factory: ClaimClientFactory, previous: Supplement): Supplement {
   return context => {
     const existing = previous(context), feedback = context.view.getSnapshot().feedback;
-    if (local(context.routeId) !== routes.claimSubmit || feedback?.status !== "recorded" || feedback.reference.coreId !== "multimodal"
+    // 工作台已从原收据得到索赔定位时，沿用收据上的入口。缺定位时仍可按原号重查。
+    if (local(context.routeId) !== routes.claimSubmit || feedback?.status !== "recorded" || aftercareResult(feedback)?.kind === "claim" || feedback.reference.coreId !== "multimodal"
       || feedback.reference.routeId !== context.routeId || feedback.reference.actionId !== action || feedback.reference.targetId !== context.request.params.id)
       return existing;
     return <>{existing}<ClaimResult key={`${context.generation}:${feedback.reference.operationKey}`} context={context}

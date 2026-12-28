@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ClientError, type ClientPageData, type ClientPageRequest, type ClientRoute } from "@rental-os/platform-client-contracts";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 import { createSettlementsClientPort } from "@rental-os/multimodal-core/client-settlements";
+import { contractClaimLinks } from "../transport/claim-origins";
 import { createRefundApplicationsClientPort, REFUND_APPLICATION_CLIENT_ROUTE, REFUND_APPLICATION_DETAIL_ROUTE } from "@rental-os/multimodal-core/client-refund-applications";
 
 const Id = z.string().uuid(), revision = z.number().int().positive();
@@ -98,7 +99,9 @@ export function businessWithRefunds(http: OrdersClientRequest): ClientRoute["loa
     const hint = !source.movements.length && !source.refunds.length
       ? "当前未查到本合同可见的收款或退款记录。若已转账，请向收款企业核实到账。已提交凭证的，请按原操作号查询，勿重复提交。"
       : !source.refunds.length ? "当前未查到本合同的退款记录。可打开原收款，核对可申请的退款及依据。" : undefined;
-    return { ...page, description: [page.description, hint].filter(Boolean).join(" "), items: [...items,
+    const claims = await contractClaimLinks(http, request, source, scope, life);
+    life.assertCurrent();
+    return { ...page, description: [page.description, hint].filter(Boolean).join(" "), items: [...claims, ...items,
       { id: "source-contract", title: "核对原合同与付款约定", detail: "合同号 " + source.business.id,
         destination: { routeId: "transport-order", params: { id: source.business.id } } }] };
   };
