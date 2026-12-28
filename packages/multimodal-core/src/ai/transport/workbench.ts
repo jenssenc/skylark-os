@@ -67,10 +67,10 @@ async function resolveAssignment(session: Session, operationId: string, start: b
 
 export function createFreightWorkbench(input: Options & {
   workbench: NonNullable<Options["workbench"]>;
-  publication: Parameters<typeof createCarrierTaskPublication>[0];
+  publication: Omit<Parameters<typeof createCarrierTaskPublication>[0], "platform">;
 }): FreightHttpSource {
   const requests = createOperatorTransportTaskRequests(input);
-  const publication = createCarrierTaskPublication(input.publication);
+  const publication = createCarrierTaskPublication({ ...input.publication, platform: input.platform });
   const clock = input.clock ?? (() => new Date());
 
   async function record(session: Session, run: z.infer<typeof OperatorTransportTaskRunObservation>) {

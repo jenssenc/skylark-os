@@ -12,6 +12,16 @@ export const prepareMultimodalAiHost: PrepareMultimodalHost = (lock, handoff) =>
     const { database } = context;
     return { contribution: agent.createFreightContribution(manifest), connect(secrets, subscriptions) {
       return agent.createFreightWorkbench({ database, core: host, auth: history.auth, secrets, subscriptions,
+        platform: {
+          supportsReceiptsIn: tx => typeof tx.operationLog?.findUnique === "function" && typeof tx.operationLog.create === "function",
+          readReceiptIn: (tx, id) => tx.operationLog.findUnique({ where: { id },
+            select: { id: true, tenantId: true, userId: true, workspaceId: true, action: true, detail: true } }),
+          appendReceiptIn: (tx, data) => tx.operationLog.create({ data, select: { id: true } }),
+          async hasTaskFeatureIn(tx, code) {
+            const row = await tx.subscriptionFeatureCatalog.findUnique({ where: { code }, select: { code: true } });
+            return row?.code === code;
+          }
+        },
         clientAiData: { assertAvailableIn: history.assertDataAvailable },
         publication: { database, principals: host.principals, assertAvailableIn: history.assertDataAvailable },
         workbench: { async configuration(tx) {

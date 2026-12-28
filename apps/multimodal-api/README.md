@@ -57,6 +57,8 @@ T04 的 `customer_project` 输入接受本人来源份额、项目修订、章�
 
 ### 承运商工具发布
 
+独立 API 的[承运商平台适配](src/operator-ai-transport-publication.ts)与[多 Core 协作宿主](../crm-api/src/multimodal-collaboration-ai.ts)分别提供同版 `CarrierTaskPlatform`。发布、关闭和任务登记使用当前平台事务中的原操作收据。宿主核对 `ai.native.use` 目录项，Core 仍按当前租户的订阅状态和有效权益判断能否新办。核对失联操作时沿用原租户、办理人、操作号与动作，缺少收据来源时保留待核状态。
+
 同一选装入口通过[承运商发布参加者](src/operator-ai-transport-publication.ts)及[原operator路由](src/operator-ai-transport-publication-http.ts)登记 `GET /api/platform/multimodal/carrier-task-publication`、同路径 `POST` 和 `POST /operation`。当前完整租户配置管理员明确选择 `multimodal.carrier` v1 的已声明 R0／R1 工具、期限和累计资源政策，沿原计划政策与操作审计保存；缺政策默认不发布，客户、受限空间和未经授权的配置请求不能进入。
 
 该配置不授予企业／合同／字段读写权，不执行工具、不自动启动 Task，也不登记 R2／R3 模型动作。原 Task 创建及执行仍须当前权益、已绑定的实际工具来源和成果门禁；缺任何参加者保持不可用。发布或撤回均按原修订及原操作号核对，历史回执读取原保存快照，响应不确定或查无回执都不能换号重发。货主原六条任务接口及其单独发布政策保持，普通未选装 AI 的宿主不新增依赖。

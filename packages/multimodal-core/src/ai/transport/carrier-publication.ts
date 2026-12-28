@@ -22,6 +22,20 @@ export class TransportTaskOutcomeUnknown extends Error {
 type Tx = Parameters<PublicAccountTaskAuthority["principalOn"]>[0];
 const permission = "system:params:manage", action = "multimodal.carrier-task-publication.changed";
 const closeAction = "multimodal.carrier-task-publication.closed";
+/** 宿主在当前平台任务事务内读写原操作。发布和关闭必须竞争同一主键。 */
+export interface CarrierTaskPlatform {
+  supportsReceiptsIn(tx: Tx): boolean;
+  readReceiptIn(tx: Tx, id: string): PromiseLike<{
+    id: string; tenantId: string; userId: string | null; workspaceId: string | null; action: string; detail: unknown;
+  } | null>;
+  appendReceiptIn(tx: Tx, receipt: {
+    id: string; tenantId: string; userId: string; workspaceId: null;
+    action: typeof action | typeof closeAction | "multimodal.carrier-registration.closed";
+    detail: { operationId: string } | (z.infer<typeof CarrierTaskPublicationReceipt> & { commandHash: string });
+  }): PromiseLike<unknown>;
+  hasTaskFeatureIn(tx: Tx, code: "ai.native.use"): Promise<boolean>;
+}
+
 export function carrierOperationLogId(name: string, tenantId: string, actorId: string, operationId: string) {
   const key = requestFingerprint([name, tenantId, actorId, operationId]);
   return `${key.slice(0, 8)}-${key.slice(8, 12)}-5${key.slice(13, 16)}-a${key.slice(17, 20)}-${key.slice(20, 32)}`;
@@ -59,7 +73,7 @@ export function assertCarrierTaskPublicationManager() {
 }
 
 type Participant = Parameters<typeof createTenantConfigurationTransactions<Tx>>[0];
-export function createCarrierTaskPublication(input: { database: Pick<TaskEventDatabase, "$transaction">;
+export function createCarrierTaskPublication(input: { database: Pick<TaskEventDatabase, "$transaction">; platform: CarrierTaskPlatform;
   principals: Participant["principalAuthority"]; assertAvailableIn: Participant["assertDataAvailable"]; clock?: () => Date }) {
   const clock = input.clock ?? (() => new Date());
   const management = createTenantConfigurationTransactions<Tx>({ principalAuthority: input.principals,
@@ -90,7 +104,7 @@ export function createCarrierTaskPublication(input: { database: Pick<TaskEventDa
   }
   async function original(tx: Tx, who: Subject, operationId: string) {
     const logId = carrierOperationLogId(action, who.tenantId, who.actorId, operationId);
-    const row = await tx.operationLog.findUnique({ where: { id: logId } });
+    const row = await input.platform.readReceiptIn(tx, logId);
     if (!row) return { logId, saved: null, closed: false };
     if (row.action === closeAction && row.id === logId && row.tenantId === who.tenantId && row.userId === who.actorId
       && row.workspaceId === null && CarrierTaskPublicationOperation.safeParse(row.detail).data?.operationId === operationId)
@@ -102,12 +116,12 @@ export function createCarrierTaskPublication(input: { database: Pick<TaskEventDa
     return { logId, saved: detail.data, closed: false };
   }
   const publicReceipt = ({ operationId, policy, snapshotHash }: z.infer<typeof CarrierTaskPublicationReceipt>) => ({ operationId, policy, snapshotHash });
-  async function managed<T>(work: (tx: Tx, who: Subject) => Promise<T>) {
+  async function managed<T>(work: (tx: Tx, who: Subject) => Promise<T>): Promise<T> {
     const who = assertCarrierTaskPublicationManager();
     try {
       return await input.database.$transaction(async (tx: Tx) => {
         // 集中式 AI 策略面必须常驻主平台数据源；若误接 Core-only 分库连接池，立即 fail closed。
-        if (!tx?.aiScope || !tx?.aiTaskPlanPolicy || !tx?.operationLog) throw unavailable();
+        if (!tx?.aiScope || !tx?.aiTaskPlanPolicy || !input.platform?.supportsReceiptsIn(tx)) throw unavailable();
         const lease = await beginTenantConfigurationTransaction(tx, who, management);
         try { const value = await work(tx, who); await lease.revalidate(); return value; }
         finally { lease.close(); }
@@ -136,8 +150,8 @@ export function createCarrierTaskPublication(input: { database: Pick<TaskEventDa
         const prior = await original(tx, who, operationId);
         if (prior.saved) return { operationId, policy: prior.saved.policy, state: "published" as const };
         if (!close && !prior.closed) return { operationId, state: "not_observed" as const };
-        if (!prior.closed) await tx.operationLog.create({ data: { id: prior.logId, tenantId: who.tenantId, userId: who.actorId,
-          workspaceId: null, action: closeAction, detail: { operationId } } });
+        if (!prior.closed) await input.platform.appendReceiptIn(tx, { id: prior.logId, tenantId: who.tenantId, userId: who.actorId,
+          workspaceId: null, action: closeAction, detail: { operationId } });
         return { operationId, state: "closed" as const };
       });
     },
@@ -174,7 +188,7 @@ export function createCarrierTaskPublication(input: { database: Pick<TaskEventDa
             if ((await tx.aiTaskPlanPolicy.updateMany({ where: { ...key, revision: old.revision }, data })).count !== 1) throw conflict();
           } else await tx.aiTaskPlanPolicy.create({ data: { ...key, ...data } });
           const receipt = { operationId: command.operationId, policy: next, snapshotHash: requestFingerprint([target, next]), commandHash };
-          await tx.operationLog.create({ data: { id: prior.logId, tenantId: who.tenantId, userId: who.actorId, workspaceId: null, action, detail: receipt } });
+          await input.platform.appendReceiptIn(tx, { id: prior.logId, tenantId: who.tenantId, userId: who.actorId, workspaceId: null, action, detail: receipt });
           return publicReceipt(receipt);
         });
       } catch (error) {

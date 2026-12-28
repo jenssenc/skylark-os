@@ -11,6 +11,7 @@ import { ZodError } from "zod";
 import type { MultimodalClientTaskExtension } from "./app.module";
 import type { composeMultimodalApplication } from "./assembly";
 import { TransportTaskOutcomeUnknown } from "./client-ai-transport";
+import { carrierTaskPlatform } from "./operator-ai-transport-publication";
 import {
   OPERATOR_TRANSPORT_TASK_PATHS as paths,
   OperatorTransportTaskCreated,
@@ -156,6 +157,7 @@ export function operatorTransportTaskExtension(): MultimodalClientTaskExtension 
             if (!assembly.clientAiData) throw new Error("承运商任务缺少正式选装数据观察");
             return createOperatorTransportTaskRequests({
               database: database as unknown as SelectedOperatorTransportTaskDatabase,
+              platform: carrierTaskPlatform,
               clientAiData: assembly.clientAiData,
               core: assembly.multimodal,
               auth, secrets, subscriptions

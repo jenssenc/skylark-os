@@ -26,7 +26,7 @@ import { OptimizationReference } from "../../optimization/contracts";
 import { createOperatorTransportTaskRunner } from "./task-runner";
 import type { OperatorTransportToolFeatures } from "./task-tools";
 import type { composeMultimodalPlatformHost } from "../../platform-host";
-import { carrierOperationLogId, CarrierTaskPublicationTools, TransportTaskOutcomeUnknown } from "./carrier-publication";
+import { carrierOperationLogId, CarrierTaskPublicationTools, TransportTaskOutcomeUnknown, type CarrierTaskPlatform } from "./carrier-publication";
 import { freightTool, type FreightConfiguration, type FreightExecution, type FreightRecord, type FreightRun } from "./workbench-contracts";
 
 const id = z.string().uuid();
@@ -212,6 +212,7 @@ const creationKey = (inputRef: string) => `carrier-transport:${inputRef}`;
 
 export function createOperatorTransportTaskRequests(input: {
   database: SelectedOperatorTransportTaskDatabase;
+  platform: CarrierTaskPlatform;
   clientAiData: { assertAvailableIn(tx: Pick<Tx, "$queryRaw">): Promise<void> };
   core: Pick<Core, "principals" | "operatorTransportNative" | "operatorTransportDraftReceipts" | "readFreightBasisIn">;
   auth: Pick<PlatformAuthService, "resolveAccessContext">;
@@ -247,7 +248,7 @@ export function createOperatorTransportTaskRequests(input: {
     type Owner = Awaited<ReturnType<typeof owner>>;
 
     async function entitlement(tx: Tx, who: Owner) {
-      if (!await tx.subscriptionFeatureCatalog.findUnique({ where: { code: feature }, select: { code: true } })) throw denied();
+      if (!input.platform || !await input.platform.hasTaskFeatureIn(tx, feature)) throw denied();
       const state = await input.subscriptions.lockCategoryCommercialContextInPostgresTransaction(who.subject.tenantId, tx, [feature], clock);
       const matching = state.entitlements.filter(row => row.code === feature);
       if (!state.newBusinessAllowed || !["active", "expiring"].includes(state.serviceStatus)
@@ -428,13 +429,14 @@ export function createOperatorTransportTaskRequests(input: {
       const action = "multimodal.carrier-registration.closed";
       const { tenantId, userId } = who.subject;
       const logId = carrierOperationLogId(action, tenantId, userId, operationId);
-      const row = await tx.operationLog.findUnique({ where: { id: logId } });
+      if (!input.platform?.supportsReceiptsIn(tx)) throw unavailable();
+      const row = await input.platform.readReceiptIn(tx, logId);
       if (row) {
-        if (row.action !== action || row.tenantId !== tenantId || row.userId !== userId || row.workspaceId !== null
+        if (row.id !== logId || row.action !== action || row.tenantId !== tenantId || row.userId !== userId || row.workspaceId !== null
           || OperatorTransportTaskPreparationReceipt.safeParse(row.detail).data?.operationId !== operationId) throw unavailable();
         return true;
       }
-      if (close) await tx.operationLog.create({ data: { id: logId, tenantId, userId, workspaceId: null, action, detail: { operationId } } });
+      if (close) await input.platform.appendReceiptIn(tx, { id: logId, tenantId, userId, workspaceId: null, action, detail: { operationId } });
       return close;
     }
 
@@ -884,8 +886,8 @@ export function createOperatorTransportTaskRequests(input: {
         const basis = await runBasis(tx, taskId, false);
         const { checked, run, steps } = basis;
         if (checked.row.revision !== observed.taskRevision || run.id !== observed.runId || run.revision !== observed.runRevision
-          || steps.length !== observed.steps.length || steps.some((step, index) => step.id !== observed.steps[index].stepId
-            || step.revision !== observed.steps[index].revision)) throw changed();
+          || steps.length !== observed.steps.length || observed.steps.some((step, index) => step.stepId !== steps[index].id
+            || step.revision !== steps[index].revision)) throw changed();
         const policy = await tx.aiTaskActionPolicy.findFirst({ where: { taskId, scopeId: checked.row.scopeId,
           operation: "read_step_terminal" }, select: { expiresAt: true } });
         if (!policy || policy.expiresAt <= clock()) throw denied();
