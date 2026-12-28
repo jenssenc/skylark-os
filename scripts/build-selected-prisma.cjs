@@ -106,6 +106,10 @@ function readRequired(readFile, file, label) {
 /** 与离线验证共用同一选型检查。readFile 仅供测试替换运输；CLI 固定使用 ts.sys。
  * 元数据取自已生成目录，不调用 Prisma generator，也不把模式名当作模型声明。 */
 function selectedCompilerOptions(ts, project, options, selection, readFile = ts.sys.readFile) {
+  return selectClient(ts, project, options, selection, readFile).selected;
+}
+
+function selectClient(ts, project, options, selection, readFile, parsed) {
   if (![...modes, 'platform-capabilities'].includes(selection?.mode) || !selection.client || !path.isAbsolute(selection.client)) throw Error('所选 Client 必须有明确模式与绝对声明路径');
   const client = slash(selection.client);
   const defaultClient = /(?:^|\/)node_modules(?:\/|$)|(?:^|\/)\.prisma(?:\/|$)/u.test(client);
@@ -121,7 +125,13 @@ function selectedCompilerOptions(ts, project, options, selection, readFile = ts.
   if (capabilities && (selection.legacy || !selection.capabilitySchema
     || !samePrismaSchema(schema, selection.capabilitySchema)))
     throw Error('选装 Client 必须与宿主核定的完整能力 schema 一致');
-  const tree = ts.createSourceFile(client, text, ts.ScriptTarget.Latest, true);
+  const configured = options.paths?.['@prisma/client'];
+  const pathsBase = options.baseUrl || options.pathsBasePath || projectRoot;
+  const conflict = configured && (configured.length !== 1 || !samePath(path.resolve(pathsBase, configured[0]), client));
+  const compilerOptions = { ...options, noEmitOnError: true, paths: { ...options.paths, '@prisma/client': [client] } };
+  // 仅正式单项目编译传入 parsed；静态选型和自定义宿主保持原来的即时预检。
+  const program = parsed && !conflict ? createProgram(ts, parsed, compilerOptions, ts.createCompilerHost(compilerOptions)) : undefined;
+  const tree = clientDeclaration(ts, client, text, program?.getSourceFile(client));
   if (tree.parseDiagnostics.length) throw Error('所选 Client 声明语法无效');
   const prisma = tree.statements.find(node => ts.isModuleDeclaration(node) && node.name.text === 'Prisma');
   const declarations = prisma?.body && ts.isModuleBlock(prisma.body) ? prisma.body.statements : [];
@@ -156,17 +166,31 @@ function selectedCompilerOptions(ts, project, options, selection, readFile = ts.
     if (!samePrismaSchema(schema, original))
       throw Error('legacy Client schema 与本仓库原 apps/api 源码不一致');
   }
-  const configured = options.paths?.['@prisma/client'];
-  const pathsBase = options.baseUrl || options.pathsBasePath || projectRoot;
-  if (configured && (configured.length !== 1 || !samePath(path.resolve(pathsBase, configured[0]), client)))
-    throw Error('原 tsconfig 已选择另一个 Client；显式选择必须与宿主配置一致');
-  return { options: { ...options, noEmitOnError: true,
-    paths: { ...options.paths, '@prisma/client': [client] } }, client, mode: selection.mode, models: models.length };
+  if (conflict) throw Error('原 tsconfig 已选择另一个 Client；显式选择必须与宿主配置一致');
+  return { selected: { options: compilerOptions, client, mode: selection.mode, models: models.length }, program };
+}
+
+// 只读当前 Program 的声明，不改模块判定和父节点。除相同目标外，只复用已核对
+// .d.ts 语法与 Latest 一致的项目工具链；更换编译器或解析方式时回到独立预检。
+function clientDeclaration(ts, client, text, source) {
+  if (source && source.text !== text) throw Error('所选 Client 声明在编译期间发生变化');
+  if (source?.fileName === client && source.isDeclarationFile && source.scriptKind === ts.ScriptKind.TS
+    && source.jsDocParsingMode === ts.JSDocParsingMode.ParseAll && !source.parseDiagnostics.length
+    && (source.languageVersion === ts.ScriptTarget.Latest
+      || ts.version === '5.9.3' && source.languageVersion === ts.ScriptTarget.ES2022)) return source;
+  return ts.createSourceFile(client, text, ts.ScriptTarget.Latest, true);
 }
 
 /** 原 tsc Program 的同一诊断/emit 顺序。调用方只替换文件运输和输出位置，不执行源码。 */
 function compileTypeScriptProgram(ts, parsed, options, host) {
-  const program = ts.createProgram({ rootNames: parsed.fileNames, options, projectReferences: parsed.projectReferences, host });
+  return checkAndEmit(ts, parsed, options, createProgram(ts, parsed, options, host));
+}
+
+function createProgram(ts, parsed, options, host) {
+  return ts.createProgram({ rootNames: parsed.fileNames, options, projectReferences: parsed.projectReferences, host });
+}
+
+function checkAndEmit(ts, parsed, options, program) {
   const diagnostics = [...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
   const emitted = diagnostics.length || options.noEmit ? undefined : program.emit();
   if (emitted) diagnostics.push(...emitted.diagnostics);
@@ -181,10 +205,10 @@ function compileProject(input) {
   const parsed = ts.getParsedCommandLineOfConfigFile(input.project, {}, { ...ts.sys,
     onUnRecoverableConfigFileDiagnostic: diagnostic => { throw Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); } });
   if (!parsed) throw Error('无法读取原项目 tsconfig');
-  const selected = selectedCompilerOptions(ts, input.project, parsed.options, input);
-  const options = input.noEmit ? { ...selected.options, noEmit: true, incremental: false, tsBuildInfoFile: undefined } : selected.options;
-  const host = ts.createCompilerHost(options);
-  const { diagnostics, failed } = compileTypeScriptProgram(ts, parsed, options, host);
+  const base = input.noEmit ? { ...parsed.options, noEmit: true, incremental: false, tsBuildInfoFile: undefined } : parsed.options;
+  const { selected, program } = selectClient(ts, input.project, base, input, ts.sys.readFile, parsed);
+  const { options } = selected;
+  const { diagnostics, failed } = checkAndEmit(ts, parsed, options, program);
   if (diagnostics.length) console.error(ts.formatDiagnosticsWithColorAndContext(diagnostics, {
     getCanonicalFileName: name => name, getCurrentDirectory: ts.sys.getCurrentDirectory, getNewLine: () => ts.sys.newLine,
   }));
