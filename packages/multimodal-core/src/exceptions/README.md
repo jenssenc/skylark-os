@@ -339,6 +339,8 @@
 
 [企业理赔详情](../../admin/exceptions/claim-finance.tsx)沿[原费用预检与准备](../settlements/charge-import/service.ts)核对本合同、往来方、应收应付和含税额。财务经办人确认预检后，按同一来源指纹和原确认凭据准备草稿。依据变化须重新预检，结果待核时仅查原号。已有费用可从详情回到[原账及核销](../../admin/settlements/detail.tsx)。
 
+[责任企业的异常及保险案件详情](../../admin/exceptions/detail.tsx)经[索赔查询](claim-http.ts)按合同、异常和当前修订[逐笔查询](claims.ts)。[原仓储](postgres.ts)按异常筛选后计数分页。同一异常可有多份报案，[赔付与追偿列表](../../admin/exceptions/claim-finance.tsx)区分本案保单修订、其他保单和未关联的索赔。双方确认后，沿同一事务核对[原费用及收付](../settlements/claim-finance/index.ts)，有账务读权时可查看核销。保险人回复独立保留。
+
 企业与货主从原索赔详情读取费用进度。草稿及作废记录显示原金额和状态，已确认记录通过[原账流水](../settlements/ledger.ts)核对同一债务的净核销和待核销金额，错配冲销与成功退款各抵减一次。货主仅可查看本人的对客赔付，收款方实际到账沿原回单另核。结单仍按原入账口径核对历史版本。
 
 ## 当前验证与后续
