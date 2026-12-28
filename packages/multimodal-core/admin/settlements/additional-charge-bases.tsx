@@ -10,7 +10,7 @@ import { PricingRulePage } from "../../src/billing/contracts";
 import { OrderDocumentSchema, OrdersPage } from "../../src/orders/contracts";
 import { PlanRecordSchema, PlansPage } from "../../src/transport-plans/contracts";
 import { SupplierCommission, SupplierCommissionPage } from "../../src/transport-plans/projections";
-import { SettlementId, type Charge } from "../../src/settlements/contracts";
+import { BusinessReference, SettlementId, type Charge } from "../../src/settlements/contracts";
 import { SettlementReceiptSchema, type SettlementReceipt } from "../../src/settlements/receipt-contracts";
 import { ReceiptLookup } from "@rental-os/multimodal-core/contracts";
 import { AdditionalChargeHistory, AdditionalChargeList, AdditionalChargeListQuery, AdditionalChargePreparation, AdditionalChargeReceipt, AdditionalChargeReceiptLookup,
@@ -120,30 +120,44 @@ function OriginalContractFields({ enterpriseId, disabled, onReady }: { enterpris
     {supplier && <Alert type="info" title="选择本企业目录中的原采购企业" description="只关联已接受委托双方，服务端复核法律主体；不读取采购方内部报价。" />}
   </>;
 }
-function useAdditionalFeeEntry(enterpriseId: string, value: typeof AdditionalChargePublicRecord._type | undefined, readable: boolean) {
+type Approval = typeof AdditionalChargePublicRecord._type;
+function useFeePreparation(enterpriseId: string, value: Approval | undefined, readable: boolean, basisId: string | undefined, sharedPageScope: string) {
   const live = useRef({ value, readable }); live.current = { value, readable };
-  return useMultimodalOriginalOperation<SettlementReceipt>({ module: "additional-charge-entry", receipt: input => {
+  return useMultimodalOriginalOperation<SettlementReceipt>({ module: "additional-charge-entry", sharedPageScope, receipt: input => {
     if (!live.current.readable) throw new DOMException("原费用读取权已变化", "AbortError");
     const result = SettlementReceiptSchema.parse(input), saved = live.current.value;
-    if (result.enterprise.id !== enterpriseId || result.settlement.kind !== "charge" || result.settlement.adjustment !== null
-      || !result.settlement.value.source.lineId.startsWith("additional-") || saved && (result.settlement.value.source.kind !== saved.source.kind
-        || result.settlement.value.source.id !== saved.source.id || result.settlement.value.source.lineId !== saved.source.lineId)) throw new Error("返回的费用不属于本次附加依据");
+    if (!basisId || result.enterprise.id !== enterpriseId || result.settlement.kind !== "charge" || result.settlement.adjustment !== null)
+      throw new Error("返回的费用不属于本次附加依据");
+    const charge = result.settlement.value;
+    if (charge.tenantId !== result.enterprise.tenantId || charge.enterpriseId !== enterpriseId || charge.source.lineId !== `additional-${basisId}`
+      || saved && (charge.source.kind !== saved.source.kind || charge.source.id !== saved.source.id || charge.source.lineId !== saved.source.lineId
+        || charge.business.kind !== saved.basis.business.kind || charge.business.id !== saved.basis.business.id || charge.direction !== saved.basis.direction
+        || charge.counterpartyId !== saved.basis.counterpartyId)) throw new Error("返回的费用与原核准依据或合同不一致");
     return result;
   }, lookup: input => { const found = ReceiptLookup.parse(input); return found.status === "recorded" ? { status: "recorded", receipt: SettlementReceiptSchema.parse(found.receipt) } : { status: "unavailable" }; },
     identity: receipt => {
       if (receipt.settlement.kind !== "charge") throw new Error("原结果不是附加费用");
       return { tenantId: receipt.enterprise.tenantId, enterpriseId: receipt.enterprise.id, id: receipt.settlement.value.source.lineId.slice("additional-".length) };
-    } }, value?.basisId, enterpriseId);
+    } }, basisId, enterpriseId);
 }
-function entryActions(enterpriseId: string, value: typeof AdditionalChargePublicRecord._type | undefined,
-  entry: ReturnType<typeof useAdditionalFeeEntry>, readable: boolean, writable: boolean, current: boolean): CoreAdminPageAction<Values>[] {
+function useAdditionalFeeEntry(enterpriseId: string, value: Approval | undefined, readable: boolean, basisId = value?.basisId) {
+  // 新版各入口沿用历史页的原号。升级前的新建页可能仍有未核回的提交，优先沿旧定位读取。
+  const shared = useFeePreparation(enterpriseId, value, readable, basisId, historyPageId);
+  const legacy = useFeePreparation(enterpriseId, value, readable, basisId, newPageId);
+  if (legacy.unknown || legacy.receipt && !shared.unknown || !legacy.ready && legacy.failure) return legacy;
+  return shared;
+}
+function entryActions(enterpriseId: string, value: Approval | undefined, entry: ReturnType<typeof useAdditionalFeeEntry>,
+  readable: boolean, writable: boolean, current: boolean, existing?: string, business?: BusinessReference): CoreAdminPageAction<Values>[] {
   if (entry.unknown) return [{ id: "reconcile-fee", kind: "command", label: "核对费用准备原结果", permissions: permit("settlements:read"),
     disabled: !readable || entry.busy || !entry.ready, execute: entry.reconcile }];
-  const charge = readable && entry.receipt?.settlement.kind === "charge" ? entry.receipt.settlement.value : undefined;
-  if (charge) return [{ id: "original-charge", kind: "navigate", label: "查看原费用并办理确认", permissions: permit("settlements:read"),
-    to: destination("settlement-detail", { enterpriseId, kind: "charges", recordId: charge.id }) }];
+  const chargeId = existing ?? (entry.receipt?.settlement.kind === "charge" ? entry.receipt.settlement.value.id : undefined);
+  if (readable && current && chargeId) return [{ id: "original-charge", kind: "navigate", label: "查看原费用", permissions: permit("settlements:read"),
+    to: business ? destination("settlement-closeout-charge", { enterpriseId, businessKind: business.kind, businessId: business.id, recordId: chargeId })
+      : destination("settlement-detail", { enterpriseId, kind: "charges", recordId: chargeId }) }];
   return value ? [{ id: "prepare-fee", kind: "command", label: "准备实际费用", permissions: permit("settlements:prepare"),
-    disabled: !current || !writable || entry.busy || !entry.ready, execute: () => entry.execute(settlementPath(enterpriseId, "charges"), { source: value.source, evidence: value.evidence }) }] : [];
+    disabled: !current || !writable || entry.busy || !entry.ready, execute: () => entry.execute(settlementPath(enterpriseId, "charges"),
+      { source: value.source, expectedAdditionalApprovalId: value.id, evidence: value.evidence }) }] : [];
 }
 function AdditionalChargeNewPage() {
   const { params } = useSettlementNavigation(), { queryKey } = useCoreRequest();
@@ -330,19 +344,36 @@ function AdditionalChargeHistoryView() {
   const observer = useFinanceObserver();
   const { params, can, navigate } = useSettlementNavigation(), enterpriseId = SettlementId.parse(params.enterpriseId), basisId = SettlementId.parse(params.basisId),
     { request, queryKey } = useCoreRequest(), session = useCoreSession(), [offset, setOffset] = useState(0);
-  const readable = Boolean(session.data) && session.isCurrent("multimodal") && can("settlements:read");
-  const page = useQuery({ queryKey: [...queryKey, "additional-charge-history", enterpriseId, basisId, offset], enabled: readable, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+  const business = params.businessId ? BusinessReference.parse({ kind: params.businessKind, id: params.businessId }) : undefined;
+  const approvalId = business ? SettlementId.parse(params.approvalId) : undefined;
+  const back = business ? destination("settlement-closeout-business", { enterpriseId, businessKind: business.kind, businessId: business.id })
+    : destination("settlements-enterprise", { enterpriseId });
+  const mayRead = () => Boolean(session.data) && session.isCurrent("multimodal") && can("settlements:read"), readable = mayRead();
+  const page = useQuery({ queryKey: [...queryKey, "additional-charge-history", enterpriseId, basisId, business, approvalId, offset], enabled: readable,
+    meta: { liveRefresh: false }, gcTime: 0, refetchOnMount: "always", staleTime: 0, retry: false, queryFn: async ({ signal }) => {
     const value = AdditionalChargeHistory.parse(await request(settlementPath(enterpriseId, `additional-charge-bases/${basisId}`), { params: { offset, limit: 20 }, signal }));
-    if (value.enterpriseId !== enterpriseId || value.basisId !== basisId || value.rows.some(row => row.enterpriseId !== enterpriseId || row.basisId !== basisId
-      || row.basis.tenantId !== session.data?.tenantId)) throw new Error("附加费历史不属于本次原范围"); return value;
+    signal.throwIfAborted();
+    if (!mayRead() || value.enterpriseId !== enterpriseId || value.basisId !== basisId || !value.rows.length
+      || value.rows.some((row, index) => row.enterpriseId !== enterpriseId || row.basisId !== basisId || row.basis.enterpriseId !== enterpriseId
+        || row.basis.tenantId !== session.data?.tenantId || row.source.lineId !== `additional-${basisId}` || row.version !== value.total - offset - index
+        || business && (row.basis.business.id !== business.id || row.basis.business.kind !== business.kind)))
+      throw new Error("未取得本次原合同及企业的完整核准记录，请从原账重新核对");
+    return value;
   } });
-  const current = readable && page.isSuccess && !page.isPlaceholderData && !page.isFetching && page.fetchStatus === "idle", latest = current && offset === 0 ? page.data.rows[0] : undefined;
-  const entry = useAdditionalFeeEntry(enterpriseId, latest, readable);
-  const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: "返回企业财务", slot: "navigation", to: destination("settlements-enterprise", { enterpriseId }) },
+  const current = readable && page.isSuccess && page.isFetchedAfterMount && !page.isPlaceholderData && page.fetchStatus === "idle";
+  const latest = current && offset === 0 ? page.data.rows[0] : undefined;
+  const changed = latest && approvalId && latest.id !== approvalId;
+  const entry = useAdditionalFeeEntry(enterpriseId, latest, readable, basisId);
+  const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: business ? "返回原结单" : "返回企业财务", slot: "navigation", to: back },
     { id: "refresh", kind: "command", label: "刷新原依据", permissions: permit("settlements:read"), disabled: !readable || entry.busy, execute: () => page.refetch({ throwOnError: true }) },
-    ...entryActions(enterpriseId, latest, entry, readable, !observer && readable && can("settlements:prepare"), current)];
+    ...entryActions(enterpriseId, changed ? undefined : latest, entry, readable, !observer && readable && can("settlements:prepare"),
+      Boolean(latest && !changed && page.data?.charge !== undefined), page.data?.charge?.id, business)];
   return <><UnsavedChangesGuard dirty={entry.unknown} busy={entry.busy} />
-    <RecordDetailLayout title="附加费用原依据" onBack={() => navigate("settlements-enterprise", { enterpriseId })} header={<CorePage actions={actions}>{null}</CorePage>}>
+    <RecordDetailLayout title="附加费用原依据" onBack={() => navigate(back.pageId, back.params)} header={<CorePage actions={actions}>{null}</CorePage>}>
+      {!readable && <Alert type="warning" title="当前无权读取原附加费用依据" />}
+      {readable && page.fetchStatus === "paused" && <Alert type="warning" title="核准记录读取中断，恢复连接后请重新核对" />}
+      {changed && <Alert type="warning" title="附加费核准版本与原结单不一致" description="请返回原结单，按当前协议行及价税重新核对。" />}
+      {latest && !changed && page.data?.charge === undefined && <Alert type="warning" title="尚未核实原费用入账状态，请刷新原依据" />}
       {readable && <QueryState loading={page.isPending || page.isFetching} error={page.error} onRetry={() => page.refetch({ throwOnError: true })}>{null}</QueryState>}
       {Boolean(entry.failure) && <Alert type="error" title="原费用准备尚未确认成功" description={transportOperationFailure(entry.failure)} />}
       {entry.unknown && <Alert type="warning" title="保留费用准备原号继续核对" description={entry.operationId} />}
@@ -357,7 +388,8 @@ function AdditionalChargeHistoryView() {
 export function additionalChargePages(): CoreAdminContribution<ComponentType>["pages"] {
   return [{ id: listPageId, path: "/enterprises/:enterpriseId/settlements/additional-charge-bases", title: "附加费用核准清单", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: AdditionalChargeListPage },
     { id: newPageId, path: "/enterprises/:enterpriseId/settlements/additional-charges/new", title: "附加与迟来费用", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: AdditionalChargeNewPage },
-    { id: historyPageId, path: "/enterprises/:enterpriseId/settlements/additional-charge-bases/:basisId", title: "附加费用原依据", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: AdditionalChargeHistoryPage }];
+    { id: historyPageId, path: "/enterprises/:enterpriseId/settlements/additional-charge-bases/:basisId", title: "附加费用原依据", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: AdditionalChargeHistoryPage },
+    { id: "settlement-closeout-additional", path: "/enterprises/:enterpriseId/financial-closeout/:businessKind/:businessId/additional/:basisId/:approvalId", title: "结单附加费用依据", parent: "settlement-closeout-business", permissions: permit("settlements:read"), component: AdditionalChargeHistoryPage }];
 }
 export function additionalChargeNewAction(enterpriseId: string): Extract<CoreAdminPageAction<unknown>, { kind: "navigate" }> {
   return { id: "additional-charge-new", kind: "navigate", label: "附加与迟来费用", permissions: permit("settlements:confirm"), to: destination(newPageId, { enterpriseId }) };

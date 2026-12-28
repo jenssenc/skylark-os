@@ -224,6 +224,15 @@ export class SettlementChargeService {
     const parsed = PrepareCharge.parse(input), { source, previous, fingerprint } = await this.preparationIn(context, parsed.source, parsed.revisedFixedTotal);
     if (expectedSourceFingerprint !== undefined && expectedSourceFingerprint !== fingerprint)
       throw new MultimodalError("revision_conflict", "实际费用依据已变化，请重新预检后准备");
+    // 同一协议行换版后来源编号不变。原导入已有整行预检指纹，旧的无版本请求只兼容唯一首版。
+    const approval = source.additionalApproval;
+    if (["order", "service", "commission"].includes(parsed.source.kind) && parsed.source.lineId.startsWith("additional-")
+      && (!approval || !Id.safeParse(approval.id).success || !Number.isSafeInteger(approval.version) || approval.version < 1))
+      return settlementConflict("缺少本附加费当前核准版本，请先核对原依据");
+    if (parsed.expectedAdditionalApprovalId !== undefined && parsed.expectedAdditionalApprovalId !== approval?.id
+      || approval && approval.version !== 1 && !parsed.expectedAdditionalApprovalId && expectedSourceFingerprint === undefined)
+      throw new MultimodalError("revision_conflict", "附加费核准版本已变化，请重新核对原协议行和价税后准备");
+    if (approval && previous) return settlementConflict("本笔附加费已生成费用，请沿原核准依据查看原费用");
     const value = previous ?? ChargeSchema.parse({ ...this.runner.stamp(context), ...this.fields(source), state: "draft", confirmedAt: null,
       confirmedBy: null, evidence: parsed.evidence, deductibleTax: null, taxEvidence: null });
     if (!previous) await context.store.settlements.saveCharge(value, 0);

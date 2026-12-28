@@ -196,7 +196,9 @@ export class AdditionalChargeBasisService {
         if (value.basisId !== basisId || value.version !== page.total - query.offset - index) settlementConflict("附加费依据历史版本不连续");
         await this.original(context, joined, value);
       }
-      return AdditionalChargeHistory.parse({ enterpriseId, basisId, rows: page.rows.map(additionalChargeProjection), total: page.total });
+      // 当前费用独立于历史核准快照，既有费用只回到原记录，不重办准备。
+      return AdditionalChargeHistory.parse({ enterpriseId, basisId, rows: page.rows.map(additionalChargeProjection), total: page.total,
+        ...(latest ? { charge: await this.closeoutCharge(context, latest) } : {}) });
     });
   }
   originalReceipt(principal: CorePrincipal, enterpriseId: string, operationId: string) {
@@ -229,6 +231,7 @@ export class AdditionalChargeBasisService {
       direction: value.basis.direction, counterpartyId: value.basis.counterpartyId, seller: value.basis.seller, buyer: value.basis.buyer,
       tradeId: additionalChargeIdentity(["multimodal-trade-v1", value.tenantId, value.source]), segmentId: value.basis.segmentId,
       waybillId: null, jobId: null, project: value.basis.project, billing, benefits: null, amounts: value.details.amounts,
+      additionalApproval: { id: value.id, version: value.version },
       amountAuthority: "verified_external", amountEvidence: `附加费核准 ${value.id} v${value.version}；${value.details.agreement.reference}；${value.evidence}`,
       occurredAt: value.details.occurredAt, dueAt: value.details.dueAt, evidence: value.evidence, contractEffective: !value.basis.cancellation,
       ...(value.basis.cancellation ? { cancelledCommissionFee: { basisId: value.basisId, approvalId: value.id, cancellation: value.basis.cancellation } } : {}) };

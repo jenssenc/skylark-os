@@ -3,7 +3,7 @@ import { BusinessReference, CloseoutSchema, CloseoutViewSchema, FeeSourceReferen
   type Closeout, type CloseoutAdditionalFee, type CloseoutContractFees, type CloseoutFinancialReview as FinancialReview } from "../../src/settlements/contracts";
 import { Alert, Button, Table } from "@rental-os/platform-admin/core";
 import { DataTableMoney, FormSection, RecordFacts } from "@rental-os/platform-admin/ui";
-import { columnRole } from "../list-ui";
+import { columnRole, ShortCode } from "../list-ui";
 import { closeoutDesks, SettlementStatus, useSettlementNavigation } from "./shared";
 import { useFinanceObserver } from "../directory-shared";
 import type { CloseoutLineSummary } from "../../src/settlements/contracts";
@@ -102,7 +102,8 @@ export function CloseoutChecklist({ report, review }: { report: Closeout; review
     {notes.length > 0 && <Alert type="info" title="原件与核算范围" description={<ul>{notes.map((note, i) => <li key={i}>{note}</li>)}</ul>} />}
   </FormSection>;
 }
-export function CloseoutSettlementReview({ review, enterpriseId, business, disabled }: { review?: FinancialReview; enterpriseId: string; business?: Closeout["business"]; disabled?: boolean }) {
+const closeoutScope = (enterpriseId: string, business: Closeout["business"]) => ({ enterpriseId, businessKind: business.kind, businessId: business.id });
+export function CloseoutSettlementReview({ review, enterpriseId, business, disabled }: { review?: FinancialReview; enterpriseId: string; business: Closeout["business"]; disabled?: boolean }) {
   const { can, navigate } = useSettlementNavigation();
   if (!review) return <Alert type="info" title="当前未取得财务结清核对结果" />;
   return <FormSection title="财务结清核对">
@@ -112,14 +113,15 @@ export function CloseoutSettlementReview({ review, enterpriseId, business, disab
     {review.blockers.length > 0 && <Table rowKey={row => JSON.stringify([row.area, row.reason, row.source])} pagination={{ pageSize: 10 }} dataSource={review.blockers} columns={[
       { title: "办理分工", key: "desk", width: 125, render: (_, row) => closeoutDesks[row.area ?? "scope"],
         filters: checkFilters(review.blockers.map(row => closeoutDesks[row.area ?? "scope"])), onFilter: (key, row) => closeoutDesks[row.area ?? "scope"] === key },
-      { title: "结清前须处理", dataIndex: "reason" },
+      { title: "结清前须处理", dataIndex: "reason", render: (_, row) => row.source?.kind === "additional"
+        ? <>{row.reason} · 第 {row.source.version} 版 · <ShortCode value={row.source.id} /></> : row.reason },
       { title: "原记录", key: "source", render: (_, row) => row.source ? <Button disabled={disabled || !can("settlements:read")} onClick={() => {
         if (!row.source || !can("settlements:read")) return;
-        if (!business) return navigate("settlement-detail", { enterpriseId, kind: row.source.kind, recordId: row.source.id });
-        const scope = { enterpriseId, businessKind: business.kind, businessId: business.id };
-        if (row.source.kind === "movements") navigate("settlement-closeout-movement", { ...scope, movementId: row.source.id });
+        const scope = closeoutScope(enterpriseId, business);
+        if (row.source.kind === "additional") navigate("settlement-closeout-additional", { ...scope, basisId: row.source.id, approvalId: row.source.approvalId });
+        else if (row.source.kind === "movements") navigate("settlement-closeout-movement", { ...scope, movementId: row.source.id });
         else navigate("settlement-closeout-charge", { ...scope, recordId: row.source.id });
-      }}>{row.source.kind === "charges" ? "查看原费用" : "查看原款项"}</Button> : "—" }
+      }}>{row.source.kind === "additional" ? "查看原核准" : row.source.kind === "charges" ? "查看原费用" : "查看原款项"}</Button> : "—" }
     ]} />}
     {!review.blockers.length && review.state !== "settled" && <Alert type="info" title="当前账务可提交正式结清确认" />}
   </FormSection>;
@@ -174,17 +176,19 @@ export function CloseoutContractFeeReview({ value, fingerprint, disabled }: { va
   </FormSection>;
 }
 
-export function CloseoutAdditionalFeeReview({ rows, enterpriseId, disabled }: { rows: readonly CloseoutAdditionalFee[]; enterpriseId: string; disabled?: boolean }) {
+export function CloseoutAdditionalFeeReview({ rows, enterpriseId, business, disabled }: { rows: readonly CloseoutAdditionalFee[]; enterpriseId: string; business: Closeout["business"]; disabled?: boolean }) {
   const { can, navigate } = useSettlementNavigation();
+  const scope = closeoutScope(enterpriseId, business);
   return <FormSection title="已核准附加与迟来费用"><Table rowKey="basisId" pagination={{ pageSize: 10 }} dataSource={[...rows]} columns={[
     { title: "原费用事项", dataIndex: "name" },
+    { title: "核准依据", key: "approval", render: (_, row) => <>第 {row.version} 版 · <ShortCode value={row.basisId} /></> },
     { title: "方向", dataIndex: "direction", render: value => value === "receivable" ? "销售应收" : "采购应付" },
     { title: "核准含税额", key: "gross", render: (_, row) => <DataTableMoney formatted={`CNY ${row.amounts.gross}`} /> },
     { title: "本方入账", key: "state", render: (_, row) => row.charge ? contractFeeStates[row.charge.state] : "尚未准备费用" },
     { title: "原记录", key: "open", render: (_, row) => <Button disabled={disabled || !can("settlements:read")} onClick={() => {
       if (!can("settlements:read")) return;
-      if (row.charge) navigate("settlement-detail", { enterpriseId, kind: "charges", recordId: row.charge.id });
-      else navigate("settlement-additional-charge-history", { enterpriseId, basisId: row.basisId });
+      if (row.charge) navigate("settlement-closeout-charge", { ...scope, recordId: row.charge.id });
+      else navigate("settlement-closeout-additional", { ...scope, basisId: row.basisId, approvalId: row.approvalId });
     }}>{row.charge ? "查看原费用" : "查看核准并办理"}</Button> }
   ]} /></FormSection>;
 }
@@ -199,7 +203,7 @@ export function CloseoutReview({ value, disabled }: { value: Closeout; disabled?
   ]} />
     {value.reasons.length > 0 && <Alert type="info" title="当前尚待核对或处理的事项" description={<ul>{value.reasons.map((reason, index) => <li key={`${index}:${reason}`}>{reason}</li>)}</ul>} />}
     {value.contractFees && <CloseoutContractFeeReview value={value.contractFees} fingerprint={value.sourceFingerprint} disabled={disabled} />}
-    {value.additionalFees && <CloseoutAdditionalFeeReview rows={value.additionalFees} enterpriseId={value.enterpriseId} disabled={disabled} />}
+    {value.additionalFees && <CloseoutAdditionalFeeReview rows={value.additionalFees} enterpriseId={value.enterpriseId} business={value.business} disabled={disabled} />}
     <Table rowKey="chargeId" pagination={{ pageSize: 10 }} dataSource={value.balances} columns={[
       { title: "原费用", dataIndex: "chargeId" },
       { title: "含税额", key: "gross", render: (_, row) => <DataTableMoney formatted={`CNY ${row.amounts.gross}`} /> },
