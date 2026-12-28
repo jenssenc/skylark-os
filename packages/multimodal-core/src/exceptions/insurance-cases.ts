@@ -5,12 +5,12 @@ import type { Order } from "../orders/contracts";
 import { expectPlanRevision } from "../transport-plans/context";
 import { contractSegmentCargo } from "../transport-plans/project-rules";
 import { assertCargoAgainst, planConflict, segmentCargo } from "../transport-plans/rules";
-import { claimPolicy, claimScope, intersectCargo } from "./claims";
+import { claimPolicy, claimScope, intersectCargo, referencedPolicyIn } from "./claims";
 import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import { IncidentSchema, type Incident } from "./contracts";
 import { InsuranceCasePreparation, InsuranceCaseSchema, InsuranceProgressSchema, RecordInsuranceReply,
   ReportInsuranceCase, SupplementInsuranceCase, insuranceCasePending, insuranceReplyOptions, type InsuranceCase } from "./insurance-case-contracts";
-import type { InsurancePolicy } from "./insurance-contracts";
+import { InsuranceReferenceQuery, InsuranceReferenceRecord, type InsurancePolicy } from "./insurance-contracts";
 import type { ExceptionsContext, StoredExceptionsReceipt } from "./ports";
 
 export function customerInsuranceProgress(item: InsuranceCase) {
@@ -29,6 +29,12 @@ function eligible(order: Order, incident: Incident, policy: InsurancePolicy) {
     && Date.parse(policy.validFrom) <= at && Date.parse(policy.validUntil) >= at
     && (policy.state === "documented" && !policy.cancellation || policy.state === "cancelled"
       && !!policy.cancellation && at < Date.parse(policy.cancellation.effectiveAt));
+}
+
+function matchesReportedPolicy(order: Order, incident: Incident, item: InsuranceCase, policy: InsurancePolicy) {
+  return eligible(order, incident, policy) && policy.id === item.policy.id && policy.revision === item.policy.revision
+    && policy.policyNumber === item.policy.policyNumber && policy.insurer.legalName === item.policy.insurer
+    && policy.plan.segments.some(segment => segment.id === item.policy.segmentId && segment.title === item.policy.segmentTitle);
 }
 
 /** 计划后续可能换版，只核登记保单时的段、流和本合同份额。 */
@@ -77,6 +83,37 @@ function key(value: string) { return value.normalize("NFKC").trim().toLowerCase(
 
 export class TransportInsuranceCases {
   constructor(private readonly workflow: ExceptionsWorkflow) {}
+
+  /** 已办结也可核原件。来源和所引保单在同一事务读取，调用方不能指定保单或替换其修订。 */
+  referencedPolicy(principal: CorePrincipal, enterpriseId: string, kind: "claim" | "incident", id: string, input: unknown) {
+    const query = InsuranceReferenceQuery.parse(input), { workflow } = this;
+    return workflow.execution.run({ principal, permission: "exceptions:read", purpose: "business", write: false, startsNewBusiness: false }, async (store, access) => {
+      const context = workflow.context(principal, { store, access });
+      workflow.require(context, "exceptions:read");
+      if (access.supervisionRead || access.globalRead || access.operationsRead) return exceptionDenied("保险原件仅供合同责任企业核对");
+      const record = kind === "incident"
+        ? { kind: "incident" as const, value: await workflow.get(context, "incident", id) }
+        : { kind: "claim" as const, value: await workflow.get(context, "claim", id) };
+      if (record.value.enterpriseId !== enterpriseId) return exceptionDenied("请从原合同责任企业核对所引保单");
+      await workflow.assertReadIn(context, record, enterpriseId);
+      expectPlanRevision(record.value, query.expectedRevision);
+      const order = await workflow.order(context, record.value.orderId);
+      let policy: InsurancePolicy;
+      if (record.kind === "incident") {
+        const cases = record.value.insuranceCases?.filter(item => item.id === query.caseId);
+        if (cases?.length !== 1) return planConflict("请从原异常选择唯一的保险案件");
+        const [item] = cases;
+        policy = await referencedPolicyIn(workflow, context, order, item.policy);
+        if (!matchesReportedPolicy(order, record.value, item, policy)) return planConflict("本次报案与所引保单或运输段不符");
+      } else {
+        if (query.caseId || !record.value.policy) return planConflict("请核对原索赔的保单引用");
+        policy = await referencedPolicyIn(workflow, context, order, record.value.policy);
+      }
+      if (policy.orderId === order.id) return InsuranceReferenceRecord.parse({ kind: "policy", value: policy });
+      const { revision, policyNumber, insurer, deductible, exclusions } = policy;
+      return InsuranceReferenceRecord.parse({ kind: "shared", value: { id: policy.id, revision, policyNumber, insurer: insurer.legalName, deductible, exclusions } });
+    });
+  }
 
   private async source(context: ExceptionsContext, enterpriseId: string | null, id: string, permission: "exceptions:read" | "exceptions:manage" | "exceptions:confirm") {
     const incident = await this.workflow.get(context, "incident", id), order = await this.workflow.order(context, incident.orderId);
@@ -191,8 +228,6 @@ export async function assertInsuranceCaseReceiptIn(context: ExceptionsContext, o
     || row.customerUserId !== receipt.requesterUserId || ("source" in step && step.source !== (actorEnterpriseId ? "enterprise" : "customer")))
     return exceptionDenied("原保险办理人与历史修订不符");
   const policy = await context.store.exceptions.version("policy", item.policy.id, item.policy.revision);
-  if (!policy || !eligible(order, row, policy) || policy.id !== item.policy.id || policy.revision !== item.policy.revision
-    || policy.policyNumber !== item.policy.policyNumber || policy.insurer.legalName !== item.policy.insurer
-    || !policy.plan.segments.some(segment => segment.id === item.policy.segmentId && segment.title === item.policy.segmentTitle))
+  if (!policy || !matchesReportedPolicy(order, row, item, policy))
     return exceptionDenied("原保险办理缺少当时的保单和运输段依据");
 }

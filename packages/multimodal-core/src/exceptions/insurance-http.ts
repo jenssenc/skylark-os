@@ -2,15 +2,18 @@
 import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { ExceptionAction, ExceptionsReceiptSchema, type ExceptionPermission } from "./contracts";
-import { CancelInsurancePolicy, InsuranceCoverageQuery, InsuranceCoverageSchema, InsuranceOptionsSchema, SaveInsurancePolicy, VerifyInsurancePolicy } from "./insurance-contracts";
+import { CancelInsurancePolicy, InsuranceCoverageQuery, InsuranceCoverageSchema, InsuranceOptionsSchema, InsuranceReferenceQuery,
+  InsuranceReferenceRecord, SaveInsurancePolicy, VerifyInsurancePolicy } from "./insurance-contracts";
 import { InsuranceCasePreparation, RecordInsuranceReply, ReportInsuranceCase, SupplementInsuranceCase } from "./insurance-case-contracts";
 import type { MultimodalExceptionsService } from "./service";
 const enterprise = z.object({ enterpriseId: z.string().uuid() }).strict(), id = z.object({ id: z.string().uuid() }).strict(), owned = enterprise.extend(id.shape),
+  reference = owned.extend({ kind: z.enum(["claim", "incident"]) }),
   options = z.object({ orderId: z.string().uuid(), scope: z.enum(["contract", "project"]).default("contract") }).strict();
 type Endpoint<Response extends z.ZodTypeAny> = { method: "GET" | "POST"; path: string; purpose: "business"; startsNewBusiness: false;
   permission: ExceptionPermission | "orders:self"; summary: string; response: Response; audience?: "client" };
 type Write<Body extends z.ZodTypeAny> = Endpoint<typeof ExceptionsReceiptSchema> & { body: Body };
 export interface TransportInsuranceHttp {
+  exceptionsInsuranceReference: Endpoint<typeof InsuranceReferenceRecord> & { params: typeof reference; query: typeof InsuranceReferenceQuery };
   exceptionsInsuranceCasePreparation: Endpoint<typeof InsuranceCasePreparation> & { params: typeof owned };
   exceptionsInsuranceReport: Write<typeof ReportInsuranceCase> & { params: typeof owned };
   exceptionsInsuranceSupplement: Write<typeof SupplementInsuranceCase> & { params: typeof owned };
@@ -31,6 +34,8 @@ const read = { method: "GET", purpose: "business", startsNewBusiness: false, per
   write = { ...read, method: "POST", permission: "exceptions:manage", response: ExceptionsReceiptSchema } as const,
   customer = { permission: "orders:self", audience: "client" } as const;
 export const TRANSPORT_INSURANCE_HTTP: TransportInsuranceHttp = {
+  exceptionsInsuranceReference: { ...read, path: "enterprises/:enterpriseId/transport-insurance/references/:kind/:id", params: reference,
+    query: InsuranceReferenceQuery, response: InsuranceReferenceRecord, summary: "核对合同赔付、追偿或保险报案所引保单修订及项目共享范围" },
   exceptionsInsuranceCasePreparation: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/insurance-options", params: owned,
     response: InsuranceCasePreparation, summary: "核对原异常的已核保单、运输段和可报案货量" },
   exceptionsInsuranceReport: { ...write, path: "enterprises/:enterpriseId/transport-incidents/:id/insurance-cases", params: owned,
@@ -56,6 +61,9 @@ type Handler = (principal: CorePrincipal, params?: unknown, input?: unknown) => 
 export type TransportInsuranceHandlers = { [K in keyof TransportInsuranceHttp]: Handler };
 export function createTransportInsuranceHandlers(service: MultimodalExceptionsService): TransportInsuranceHandlers {
   return {
+    exceptionsInsuranceReference: (principal, params, input) => {
+      const p = reference.parse(params); return service.insuranceCases.referencedPolicy(principal, p.enterpriseId, p.kind, p.id, input);
+    },
     exceptionsInsuranceCasePreparation: (principal, params) => {
       const p = owned.parse(params); return service.insuranceCases.preparation(principal, p.enterpriseId, p.id);
     },

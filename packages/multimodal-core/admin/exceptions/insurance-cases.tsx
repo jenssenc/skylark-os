@@ -7,6 +7,7 @@ import { insuranceCasePending, insuranceReplyLabels, insuranceReplyOptions, Reco
   SupplementInsuranceCase, type InsuranceCase, type InsuranceCasePreparation, type InsuranceReply } from "../../src/exceptions/insurance-case-contracts";
 import { TransportQuantity } from "../../src/transport-resources/contracts";
 import { transportUnit } from "../waybills/shared";
+import { ReferencedPolicy } from "./insurance";
 import { at, dateField, exceptionMoney, exceptionMoneyField, noteField, textField } from "./shared";
 
 type Values = Record<string, unknown>;
@@ -14,7 +15,7 @@ type Option = InsuranceCasePreparation["options"][number];
 type FormInstance = ReturnType<typeof Form.useForm<Values>>[0];
 const optionKey = (option: Option) => [option.id, option.revision, option.segmentId].join("/");
 
-export function InsuranceHistory({ item }: { item: InsuranceCase }) {
+export function InsuranceHistory({ incident, item, blocked }: { incident: Incident; item: InsuranceCase; blocked: boolean }) {
   const { policy, report } = item;
   return <ListSection title={policy.insurer + " · 报案号 " + report.caseNumber}>
     <RecordFacts items={[
@@ -26,6 +27,7 @@ export function InsuranceHistory({ item }: { item: InsuranceCase }) {
       { key: "loss", label: "损失情况", value: report.loss, wide: true },
       { key: "proof", label: "报案凭证", value: report.evidence, wide: true }
     ]} />
+    <ReferencedPolicy source={incident} item={item} blocked={blocked} />
     {[...item.supplements, ...item.replies].sort((a, b) => a.revision - b.revision).map(step => {
       if ("material" in step) return <RecordFacts key={step.revision} items={[
         { key: "at", label: step.source === "customer" ? "货主补件" : "企业补件", value: at(step.at) },

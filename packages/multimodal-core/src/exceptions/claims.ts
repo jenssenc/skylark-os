@@ -20,6 +20,30 @@ export function claimPolicy(order: Order, policy: InsurancePolicy) {
     && policy.projectId === order.projectScope?.projectId;
 }
 
+async function claimPolicyVersionIn(context: ExceptionsContext, order: Order, reference: NonNullable<TransportClaim["policy"]>) {
+  const policy = await context.store.exceptions.version("policy", reference.id, reference.revision);
+  if (!policy || policy.id !== reference.id || policy.revision !== reference.revision || !claimPolicy(order, policy))
+    return planConflict("理赔引用须来自本合同或明示共享项目的准确已核保单版本；引用不自动判定保险责任");
+  return policy;
+}
+
+/** 当前版本只作复权和归属核对。企业跨合同只能取共享条款，货主还须获权读取登记合同。 */
+export async function referencedPolicyIn(workflow: ExceptionsWorkflow, context: ExceptionsContext, order: Order,
+  reference: NonNullable<TransportClaim["policy"]>) {
+  const current = await workflow.get(context, "policy", reference.id);
+  const customer = context.principal.audience === "client";
+  if (customer || current.orderId === order.id)
+    await workflow.assertReadIn(context, { kind: "policy", value: current }, customer ? undefined : order.enterpriseId);
+  if (!claimPolicy(order, current)) return exceptionDenied("原保单不在当前合同或项目共享范围内");
+  const historical = await claimPolicyVersionIn(context, order, reference);
+  if (current.id !== historical.id || current.revision < historical.revision || current.tenantId !== historical.tenantId
+    || current.enterpriseId !== historical.enterpriseId || current.orderId !== historical.orderId || current.customerUserId !== historical.customerUserId
+    || current.projectId !== historical.projectId || current.scope !== historical.scope || current.shareCoverageWithProject !== historical.shareCoverageWithProject
+    || historical.projectId !== order.projectScope?.projectId)
+    return planConflict("原保单历史与当前获权合同或项目范围不符");
+  return historical;
+}
+
 /** 拒绝或要求改约也有回复时间。候选和正式追偿都须沿本合同真正接受过的委托。 */
 function recoveryCommission(order: Order, value: Commission): value is Commission & { supplier: NonNullable<Commission["supplier"]> } {
   return value.tenantId === order.tenantId && value.orderId === order.id && value.enterpriseId === order.enterpriseId
@@ -99,13 +123,6 @@ export class TransportClaims {
         : { kind: original.customer.entityKind, legalName: original.customer.legalName, registrationCode: original.customer.registrationCode,
           enterpriseId: null, directoryPartyId: original.customer.id, revision: original.customer.revision } };
   }
-  private async policy(context: ExceptionsContext, order: Order, reference: TransportClaim["policy"]) {
-    if (!reference) return;
-    const policy = await context.store.exceptions.version("policy", reference.id, reference.revision);
-    if (!policy || policy.id !== reference.id || policy.revision !== reference.revision || !claimPolicy(order, policy))
-      planConflict("理赔引用须来自本合同或明示共享项目的准确已核保单版本；引用不自动判定保险责任");
-    return policy;
-  }
   /** 只沿本人当前索赔及两份合同读权读取原引用修订，覆盖共享本身不授予保单正文读权。 */
   referencedPolicy(principal: CorePrincipal, claimId: string, input: unknown) {
     const query = ReferencedClaimPolicyQuery.parse(input), { workflow } = this;
@@ -116,16 +133,8 @@ export class TransportClaims {
       expectPlanRevision(claim, query.expectedClaimRevision);
       if (!claim.policy) planConflict("本索赔未引用保单");
       const order = await workflow.order(context, claim.orderId);
-      const current = await workflow.get(context, "policy", claim.policy.id);
-      await workflow.assertReadIn(context, { kind: "policy", value: current });
-      const historical = await this.policy(context, order, claim.policy);
-      if (!historical || !["documented", "cancelled"].includes(historical.state) || !["documented", "cancelled"].includes(current.state)
-        || current.id !== historical.id || current.revision < historical.revision || current.tenantId !== historical.tenantId
-        || current.enterpriseId !== historical.enterpriseId || current.orderId !== historical.orderId || current.customerUserId !== historical.customerUserId
-        || current.projectId !== historical.projectId || current.scope !== historical.scope || current.shareCoverageWithProject !== historical.shareCoverageWithProject
-        || historical.orderId !== order.id && (!order.projectScope || historical.projectId !== order.projectScope.projectId))
-        planConflict("原保单历史与当前获权合同或项目范围不符");
-      return ReferencedClaimPolicyRecord.parse({ kind: "policy", value: historical });
+      const value = await referencedPolicyIn(workflow, context, order, claim.policy);
+      return ReferencedClaimPolicyRecord.parse({ kind: "policy", value });
     });
   }
   async preparationIn(context: ExceptionsContext, order: Order, incidentId: string, enterpriseId: string | null, view?: "application") {
@@ -168,7 +177,7 @@ export class TransportClaims {
       const { limits } = claimScope(order, incident);
       this.amount(command.requestedAmount);
       assertClaimCargo(command.cargo, limits, "索赔数量不能超过本合同分配或原异常涉及量，计量单位须一致");
-      await this.policy(context, order, command.policy);
+      if (command.policy) await claimPolicyVersionIn(context, order, command.policy);
       if (order.state !== "customer_confirmed") planConflict("索赔须依原已确认合同；已终止责任须先核其正式保留依据");
       if (command.deadlineAt && Date.parse(command.deadlineAt) < Date.parse(incident.occurredAt)) planConflict("所登记索赔时效不能早于实际异常；期限依据不能由系统猜测");
       const existing = currentClaims(await context.store.exceptions.records(order.id, "claim"), order, incident.id);
