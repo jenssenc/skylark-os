@@ -165,7 +165,8 @@ function buildGroups(selection) {
     // CRM 和多式联运都消费公共 AI 声明。普通宿主只编译这些依赖，不装配 AI 运行入口。
     aiServer: group(['server'], ['packages/ai-native-server', 'tsconfig.json', 'rental-ai']),
     ...(multimodal ? { clientContracts: group(['coreContracts'], ['packages/platform-client-contracts']),
-      multimodal: group(['platformHost', 'aiServer', 'clientContracts'], ['packages/multimodal-core']) } : {}),
+      // 运输巡检引用 Prisma 事务类型。与 CRM 共用宿主已核定的声明，不能依赖本机默认 Client。
+      multimodal: group(['platformHost', 'aiServer', 'clientContracts'], ['packages/multimodal-core', 'tsconfig.json', 'rental-ai']) } : {}),
     // 首次编译合同和完整 Rental 写同一 dist，shared 在两次发射之间读取合同，不能并发。
     rental: group(['platformHost'], ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared'],
       ['packages/rental-core', 'tsconfig.json', 'rental']),

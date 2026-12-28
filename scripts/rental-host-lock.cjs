@@ -116,7 +116,8 @@ const collaborationCores = new Map([['rental', 'packages/rental-core'], ['crm', 
 const collaborationAdapters = Object.freeze([
   Object.freeze({ id: 'crm', module: 'crm-collaboration-core', selection: 'crm-host-selection' }),
   Object.freeze({ id: 'crm', module: 'crm-collaboration-ai', selection: 'rental-collaboration-ai-main' }),
-  Object.freeze({ id: 'multimodal', module: 'multimodal-core', selection: 'multimodal-host-selection' })
+  Object.freeze({ id: 'multimodal', module: 'multimodal-core', selection: 'multimodal-host-selection' }),
+  Object.freeze({ id: 'multimodal', module: 'multimodal-collaboration-ai', selection: 'rental-collaboration-ai-main' })
 ]);
 const rentalActivationProjects = Object.freeze([
   'packages/platform-client-contracts/tsconfig.json',
