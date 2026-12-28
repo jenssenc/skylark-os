@@ -29,7 +29,7 @@ export function aftercareContract(destination: ClientDestination) {
 }
 
 // 签收凭证、身份证明和附件只在原业务中复核，助手仅列原状态、数量和进度。
-const summary = /^(?:state|source|responsible|finance|coverage|period|follow-up-summary|delivery-payment-check|delivery-offer-time|claim-origin-version|claim-original-policy|claim-progress-unavailable|(?:affected|claim-line|claim-charge|cargo)-.+)$/u;
+const summary = /^(?:state|source|responsible|finance|coverage|period|follow-up-summary|delivery-payment-check|delivery-offer-time|claim-origin-version|claim-original-policy|claim-progress-unavailable|policy-claim-version|(?:affected|claim-line|claim-charge|cargo)-.+)$/u;
 const insuranceCase = /^insurance-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 export function aftercareSummary(destination: ClientDestination, item: ClientItem, page: ClientPageData): ClientItem[] {
   const route = local(destination.routeId), kind = destination.params?.kind;
