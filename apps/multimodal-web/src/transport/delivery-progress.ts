@@ -1,6 +1,6 @@
 /** 官网交付入口沿原合同及原签收读取，复用正式明细、办理和收据；不把运单到达当作实收。 */
 import { z } from "zod";
-import { batchFacts, deliverySource } from "./delivery-source";
+import { batchFacts, deliverySource, uncollectedStatus } from "./delivery-source";
 import { ClientError, type ClientItem, type ClientRoute } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES, ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
@@ -74,8 +74,10 @@ export function deliveryRecordWithBatchReturn(load: ClientRoute["load"]): Client
 }
 
 // 原 workspace 已完整解码并复权，只取本页标识批次所需的字段。
+const BatchState = z.object({ id: Id, state: z.string(), nonCollectionIncidentId: Id.optional() });
 const BatchPresentation = z.object({ rows: z.array(z.object({ kind: z.literal("delivery"),
-  value: z.object({ id: Id, waybillId: Id, occurredAt: z.string().datetime(), state: z.string() }) })).max(20), total: z.number().int().nonnegative() });
+  value: BatchState.extend({ waybillId: Id, occurredAt: z.string().datetime() }) })).max(20), total: z.number().int().nonnegative() });
+const WorkspaceRows = z.object({ rows: z.array(z.object({ kind: z.string(), value: z.unknown() })).max(20) });
 const PendingDeliveryPresentation = z.object({ pendingDeliveryIds: z.array(Id) });
 
 /** 复用原端口的合同分页和履约读取；不增加查询或改变原动作、准入及收据。 */
@@ -86,7 +88,8 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
     const expectedPath = kind === "workspace" ? "/my/transport/exceptions" : "/my/transport/fulfillment";
     let raw: unknown;
     const page = await factory({ async request(path, input, life) {
-      if (path !== expectedPath || input.method !== "get" || input.query?.orderId !== orderId || kind === "workspace" && input.query.kind !== "delivery")
+      if (path !== expectedPath || input.method !== "get" || input.query?.orderId !== orderId
+        || kind === "workspace" && input.query.kind !== (args[0].params.kind || undefined))
         throw new ClientError("denied");
       raw = await http.request(path, input, life);
       return raw;
@@ -101,10 +104,14 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
       ? [{ ...pendingEntry(Id.parse(item.id)), title: item.title + " · 待签、纸签与未决事项", detail: item.detail },
         { ...item, title: item.title + " · 全部签收与售后" }] : [item]) };
   }, async workspace(request, scope, lifetime) {
+    const orderId = Id.parse(request.params.id), { page, raw } = await pageWithSource("workspace", orderId, request, scope, lifetime);
     if (request.params.kind !== "delivery") {
-      const page = await port.workspace(request, scope, lifetime);
-      lifetime.assertCurrent();
-      const { kind } = request.params, orderId = Id.parse(request.params.id);
+      const { kind } = request.params;
+      const uncollected = new Set(WorkspaceRows.parse(raw).rows.flatMap(row => {
+        if (row.kind !== "delivery") return [];
+        const batch = BatchState.parse(row.value);
+        return batch.state === "cancelled" && batch.nonCollectionIncidentId ? [batch.id] : [];
+      }));
       const category = kind && page.items.find(item => item.id === "kind-" + kind && item.destination?.routeId === routes.workspace
         && item.destination.params?.id === orderId && item.destination.params.kind === kind);
       if (kind && !category) throw new ClientError("unavailable");
@@ -115,6 +122,7 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
         if (target?.routeId === routes.record) {
           if (!target.params?.kind || target.params.id !== item.id || kind && kind !== target.params.kind) throw new ClientError("unavailable");
           records.push({ ...item, title: item.title + " · " + item.id.slice(-8),
+            status: target.params.kind === "delivery" && uncollected.has(item.id) ? uncollectedStatus : item.status,
             destination: { ...target, params: { ...target.params, orderId } } });
         } else if (item.id === "previous" || item.id === "next") pages.push(item);
         else if (!kind || !item.id.startsWith("kind-")) links.push(item);
@@ -126,8 +134,6 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
           ...(kind ? [{ id: "all-aftercare", title: "查看本合同全部签收与售后", destination: { routeId: routes.workspace, params: { id: orderId } } }] : []),
           { id: "aftercare-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }, ...links] };
     }
-    const orderId = Id.parse(request.params.id), { page, raw } = await pageWithSource("workspace", orderId, request, scope, lifetime);
-
     const batches = BatchPresentation.parse(raw), visible = new Map(page.items.map(item => [item.id, item]));
     if (batches.rows.length > batches.total) throw new ClientError("unavailable");
     const groups = new Map<string, number>(), listed = new Set<string>();
@@ -141,6 +147,7 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
       const label = value.state === "offered" ? "待签批次" : value.state === "proxy_pending_verify" ? "纸签待核"
         : value.state === "proxy_disputed" ? "纸签争议" : "交付批次";
       return { ...item, title: label + " · " + value.id.slice(-8), detail: "本页运单组 " + group + " · " + new Date(value.occurredAt).toLocaleString("zh-CN"),
+        status: value.state === "cancelled" && value.nonCollectionIncidentId ? uncollectedStatus : item.status,
         destination: { ...target, params: { ...target.params, orderId } } };
     });
     const emptyText = batches.total ? "当前页没有交付批次。" : "暂未读到本合同的交付批次。";
