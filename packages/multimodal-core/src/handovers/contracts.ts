@@ -95,7 +95,12 @@ export const PickupHandoverSuccessors = z.object({ sourceCommissionId: Id, rows:
   receiverEnterpriseId: Id, receiverLegalName: title, node: TransportReference, cargo: z.array(CargoLine).min(1).max(100)
 }).strict()) }).strict();
 export const HandoverRecordKind = z.enum(["handover", "pickup_handover", "quality", "station", "stay", "task"]);
-export const HandoverRecordSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("handover"), value: HandoverSchema }).strict(), z.object({ kind: z.literal("quality"), value: QualitySchema }).strict(),
+type HandoverBranch<K extends string, V extends z.ZodTypeAny> = z.ZodObject<{ kind: z.ZodLiteral<K>; value: V }, "strict">;
+export const HandoverRecordSchema: z.ZodDiscriminatedUnion<"kind", [
+  HandoverBranch<"handover", typeof HandoverSchema>, HandoverBranch<"quality", typeof QualitySchema>,
+  HandoverBranch<"pickup_handover", typeof PickupHandoverSchema>, HandoverBranch<"station", typeof StationSchema>,
+  HandoverBranch<"stay", typeof StationStaySchema>, HandoverBranch<"task", typeof StationTaskSchema>
+]> = z.discriminatedUnion("kind", [z.object({ kind: z.literal("handover"), value: HandoverSchema }).strict(), z.object({ kind: z.literal("quality"), value: QualitySchema }).strict(),
   z.object({ kind: z.literal("pickup_handover"), value: PickupHandoverSchema }).strict(),
   z.object({ kind: z.literal("station"), value: StationSchema }).strict(), z.object({ kind: z.literal("stay"), value: StationStaySchema }).strict(), z.object({ kind: z.literal("task"), value: StationTaskSchema }).strict()]);
 export type HandoverRecord = z.infer<typeof HandoverRecordSchema>;
@@ -132,7 +137,8 @@ export const ReverseStationTaskPreparation = z.object({ stayId: Id, stayRevision
   outboundWaybills: z.array(z.object({ id: Id, revision: TransportRevision, number: title }).strict()),
   positions: z.array(z.object({ id: Id, revision: TransportRevision, lineId: Id, title, unit: CargoLine.shape.unit,
     quantity: TransportQuantity, available: TransportQuantity }).strict()) }).strict();
-export const HandoversPage = z.object({ rows: z.array(HandoverRecordSchema), total: z.number().int().min(0) }).strict();
+export const HandoversPage: z.ZodObject<{ rows: z.ZodArray<typeof HandoverRecordSchema>; total: z.ZodNumber }, "strict"> =
+  z.object({ rows: z.array(HandoverRecordSchema), total: z.number().int().min(0) }).strict();
 export const HandoversReceiptSchema = z.object({ operationId: Id, tenantId: PlatformId, enterpriseId: Id, orderId: Id.nullable(), sharedBox: SharedBoxArrival.optional(),
   action: z.enum(["request_pickup_handover_reversal", "reject_pickup_handover_reversal", "withdraw_pickup_handover_reversal", "reverse_pickup_handover", "save_pickup_handover", "submit_pickup_handover", "confirm_pickup_handover", "reject_pickup_handover", "withdraw_pickup_handover", "save_handover", "submit_handover", "confirm_handover", "reject_handover", "withdraw_handover", "request_handover_reversal", "reject_handover_reversal", "withdraw_handover_reversal", "reverse_handover", "save_quality", "record_quality",
     "save_station", "activate_station", "suspend_station", "save_station_stay", "reserve_station_stay", "release_station_stay", "save_station_task", "schedule_station_task",

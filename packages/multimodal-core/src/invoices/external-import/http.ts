@@ -6,6 +6,6 @@ const base = { audience: "operator", purpose: "business", permission: "invoices:
   params: z.object({ enterpriseId: z.string().uuid() }).strict() } as const;
 const root = "enterprises/:enterpriseId/invoices/external-import";
 export const INVOICE_IMPORT_HTTP = {
-  previewExternalInvoiceImport: { ...base, path: `${root}/preview`, summary: "逐票预检真实原票、费用及当前文件权限", body: PreviewInvoiceImport, response: InvoiceImportPreview },
-  saveImportedExternalInvoice: { ...base, path: root, summary: "沿原票身份登记一张真实外部票", body: SaveImportedInvoice, response: InvoiceReceiptSchema }
+  previewExternalInvoiceImport: { ...base, path: `${root}/preview`, summary: "逐票预检真实原票、费用及当前文件权限", body: PreviewInvoiceImport, response: InvoiceImportPreview as typeof InvoiceImportPreview },
+  saveImportedExternalInvoice: { ...base, path: root, summary: "沿原票身份登记一张真实外部票", body: SaveImportedInvoice, response: InvoiceReceiptSchema as typeof InvoiceReceiptSchema }
 } as const;

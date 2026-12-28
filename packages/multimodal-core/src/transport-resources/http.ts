@@ -10,19 +10,19 @@ const owner = z.object({ enterpriseId: z.string().uuid() }).strict();
 const business = { purpose: "business", startsNewBusiness: false } as const;
 const semantic = "原事务逐对象复权；校验已发布节点版本、连续性、当前主体资格、来源确认、同单位容量及重叠班期。发布资料不构成订舱、承运关系或可用性保证。";
 export const MULTIMODAL_TRANSPORT_HTTP = {
-  transportPage: { ...business, method: "GET", path: "transport-resource-pages", permission: "transport:read", summary: "查询当前受权线路、资源与班期", query: TransportQuery, response: TransportPage },
-  transportGet: { ...business, method: "GET", path: "transport-resources/:recordId", permission: "transport:read", summary: "读取资源当前可见版本", params: record, response: TransportRecordSchema },
-  transportHistory: { ...business, method: "GET", path: "transport-resources/:recordId/versions", permission: "transport:read", summary: "读取资源不可覆盖的原版本", params: record, query: TransportHistoryQuery, response: TransportPage },
+  transportPage: { ...business, method: "GET", path: "transport-resource-pages", permission: "transport:read", summary: "查询当前受权线路、资源与班期", query: TransportQuery, response: TransportPage as typeof TransportPage },
+  transportGet: { ...business, method: "GET", path: "transport-resources/:recordId", permission: "transport:read", summary: "读取资源当前可见版本", params: record, response: TransportRecordSchema as typeof TransportRecordSchema },
+  transportHistory: { ...business, method: "GET", path: "transport-resources/:recordId/versions", permission: "transport:read", summary: "读取资源不可覆盖的原版本", params: record, query: TransportHistoryQuery, response: TransportPage as typeof TransportPage },
   transportSavePublic: { ...business, startsNewBusiness: true, method: "POST", path: "public-transport-resources", permission: "transport-public:manage", summary: "保存公共节点或参考线路草稿",
-    body: SaveTransportRecord.omit({ enterpriseId: true }).extend({ data: z.discriminatedUnion("kind", [NodeData, ReferenceRouteData]) }).describe(semantic), response: TransportReceiptSchema },
+    body: SaveTransportRecord.omit({ enterpriseId: true }).extend({ data: z.discriminatedUnion("kind", [NodeData, ReferenceRouteData]) }).describe(semantic), response: TransportReceiptSchema as typeof TransportReceiptSchema },
   transportSaveEnterprise: { ...business, startsNewBusiness: true, method: "POST", path: "enterprises/:enterpriseId/transport-resources", permission: "transport:manage", summary: "保存本企业服务、资源或班期草稿", params: owner,
-    body: SaveTransportRecord.omit({ enterpriseId: true }).extend({ data: z.discriminatedUnion("kind", [ServiceRouteData, ResourceData, ScheduleData]) }).describe(semantic), response: TransportReceiptSchema },
+    body: SaveTransportRecord.omit({ enterpriseId: true }).extend({ data: z.discriminatedUnion("kind", [ServiceRouteData, ResourceData, ScheduleData]) }).describe(semantic), response: TransportReceiptSchema as typeof TransportReceiptSchema },
   transportDecidePublic: { ...business, method: "POST", path: "public-transport-resources/:recordId/actions", permission: "transport-public:manage", summary: "发布或撤回公共资料、删除未使用草稿", params: record,
-    body: DecideTransportRecord.extend({ action: z.enum(["publish", "withdraw", "delete_draft"]) }).describe(semantic), response: TransportReceiptSchema },
+    body: DecideTransportRecord.extend({ action: z.enum(["publish", "withdraw", "delete_draft"]) }).describe(semantic), response: TransportReceiptSchema as typeof TransportReceiptSchema },
   transportDecideEnterprise: { ...business, method: "POST", path: "enterprises/:enterpriseId/transport-resources/:recordId/actions", permission: "transport:publish", summary: "提交公开服务审核或办理企业内部发布、撤回", params: owner.extend(record.shape),
-    body: DecideTransportRecord.extend({ action: z.enum(["publish", "submit_review", "withdraw", "delete_draft"]) }).describe(semantic), response: TransportReceiptSchema },
+    body: DecideTransportRecord.extend({ action: z.enum(["publish", "submit_review", "withdraw", "delete_draft"]) }).describe(semantic), response: TransportReceiptSchema as typeof TransportReceiptSchema },
   transportReview: { ...business, method: "POST", path: "transport-resources/:recordId/review", permission: "transport-public:review", summary: "审核企业公开服务及公开班期信息", params: record,
-    body: DecideTransportRecord.extend({ action: z.enum(["approve", "reject"]) }).describe(semantic), response: TransportReceiptSchema }
+    body: DecideTransportRecord.extend({ action: z.enum(["approve", "reject"]) }).describe(semantic), response: TransportReceiptSchema as typeof TransportReceiptSchema }
 } as const;
 
 function paging(input: unknown) {

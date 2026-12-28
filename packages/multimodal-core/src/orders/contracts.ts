@@ -220,6 +220,8 @@ export const RepeatDemandDraft = z.object({ sourceDemandId: Id, evidence: Transp
   TransportDemandPayload.extend({ readyFrom: At.nullable(), readyUntil: At.nullable(), requestedArrivalAt: At.nullable() }),
   ServiceDemandPayload.extend({ serviceFrom: At.nullable(), serviceUntil: At.nullable() })
 ]) }).strict();
-export const OrderPriceSnapshot = z.object({ calculation: BillingCalculationSchema, benefits: BenefitReservationSchema.nullable(), acceptedTotals: BillingTotals }).strict();
+export const OrderPriceSnapshot: z.ZodObject<{
+  calculation: typeof BillingCalculationSchema; benefits: z.ZodNullable<typeof BenefitReservationSchema>; acceptedTotals: typeof BillingTotals;
+}, "strict"> = z.object({ calculation: BillingCalculationSchema, benefits: BenefitReservationSchema.nullable(), acceptedTotals: BillingTotals }).strict();
 export const ORDER_PERMISSIONS = ["orders:read", "orders:manage", "orders:review", "orders:self", "inquiries:assign"] as const;
 export type OrderPermission = typeof ORDER_PERMISSIONS[number];

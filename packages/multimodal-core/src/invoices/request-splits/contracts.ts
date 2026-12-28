@@ -22,22 +22,34 @@ export const InvoiceRequestSplitPreparation = z.object({ enterpriseId: InvoiceId
   quotas: z.array(z.object({ quota: InvoiceQuotaSchema, transferQuota: InvoiceQuotaSchema, dispute: InvoiceDisputeQuotaSchema }).strict()).min(1).max(100),
   sourceFingerprint: Fingerprint }).strict();
 export type InvoiceRequestSplitPreparation = z.infer<typeof InvoiceRequestSplitPreparation>;
-export const InvoiceRequestSplitReceipt = z.object({ operationId: InvoiceId, enterpriseId: InvoiceId,
+export const InvoiceRequestSplitReceipt: z.ZodObject<{
+  operationId: typeof InvoiceId; enterpriseId: typeof InvoiceId; parentRequestId: typeof InvoiceId;
+  original: typeof InvoiceRequestSchema; parent: typeof InvoiceRequestSchema;
+  children: z.ZodArray<typeof InvoiceRequestSchema>; recordedAt: z.ZodString;
+}, "strict"> = z.object({ operationId: InvoiceId, enterpriseId: InvoiceId,
   parentRequestId: InvoiceId, original: InvoiceRequestSchema, parent: InvoiceRequestSchema,
   children: z.array(InvoiceRequestSchema).min(2).max(100), recordedAt: z.string().datetime() }).strict();
 export type InvoiceRequestSplitReceipt = z.infer<typeof InvoiceRequestSplitReceipt>;
 export const StoredInvoiceRequestSplitReceipt = InvoiceRequestSplitReceipt.extend({ tenantId: PlatformId,
   actorId: PlatformId, audience: z.literal("operator"), fingerprint: Fingerprint, enterprise: EnterpriseSchema }).strict();
 export type StoredInvoiceRequestSplitReceipt = z.infer<typeof StoredInvoiceRequestSplitReceipt>;
-export const InvoiceRequestSplitLookup = z.discriminatedUnion("status", [
+export const InvoiceRequestSplitLookup: z.ZodDiscriminatedUnion<"status", [
+  z.ZodObject<{ status: z.ZodLiteral<"absent"> }, "strict">,
+  z.ZodObject<{ status: z.ZodLiteral<"recorded">; receipt: typeof InvoiceRequestSplitReceipt }, "strict">
+]> = z.discriminatedUnion("status", [
   z.object({ status: z.literal("absent") }).strict(),
   z.object({ status: z.literal("recorded"), receipt: InvoiceRequestSplitReceipt }).strict()
 ]);
 export type InvoiceRequestSplitLookup = z.infer<typeof InvoiceRequestSplitLookup>;
-export const InvoiceRequestSplitFamily = z.object({ receipt: InvoiceRequestSplitReceipt,
+export const InvoiceRequestSplitFamily: z.ZodObject<{
+  receipt: typeof InvoiceRequestSplitReceipt; current: z.ZodArray<typeof InvoiceRequestSchema>;
+}, "strict"> = z.object({ receipt: InvoiceRequestSplitReceipt,
   current: z.array(InvoiceRequestSchema).min(3).max(101) }).strict();
 export type InvoiceRequestSplitFamily = z.infer<typeof InvoiceRequestSplitFamily>;
-export const InvoiceRequestSplitFamilyLookup = z.discriminatedUnion("status", [
+export const InvoiceRequestSplitFamilyLookup: z.ZodDiscriminatedUnion<"status", [
+  z.ZodObject<{ status: z.ZodLiteral<"absent"> }, "strict">,
+  z.ZodObject<{ status: z.ZodLiteral<"recorded">; family: typeof InvoiceRequestSplitFamily }, "strict">
+]> = z.discriminatedUnion("status", [
   z.object({ status: z.literal("absent") }).strict(),
   z.object({ status: z.literal("recorded"), family: InvoiceRequestSplitFamily }).strict()
 ]);

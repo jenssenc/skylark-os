@@ -22,17 +22,17 @@ function historyQuery(input: unknown) {
 export const PROCUREMENT_RECEIVABLE_HTTP = {
   prepareProcurementReceivable: { ...base, method: "POST", path: path + "/prepare",
     permission: "settlements:confirm", summary: "准备原委托行、本企业收费项及价税映射", params: line,
-    body: PrepareProcurementReceivable, response: ProcurementReceivablePreparation },
+    body: PrepareProcurementReceivable, response: ProcurementReceivablePreparation as typeof ProcurementReceivablePreparation },
   confirmProcurementReceivable: { ...base, startsNewBusiness: true, method: "POST", path,
     permission: "settlements:confirm", summary: "核准供应商原委托应收映射并追加不可变依据", params: line,
-    body: ConfirmProcurementReceivable, response: ProcurementReceivableReceipt },
+    body: ConfirmProcurementReceivable, response: ProcurementReceivableReceipt as typeof ProcurementReceivableReceipt },
   procurementReceivableHistory: { ...base, method: "GET", path,
     permission: "settlements:read", summary: "读取原委托行的核准依据历史", params: line,
-    query: ProcurementReceivableHistoryQuery, response: ProcurementReceivableHistory },
+    query: ProcurementReceivableHistoryQuery, response: ProcurementReceivableHistory as typeof ProcurementReceivableHistory },
   procurementReceivableReceipt: { ...base, purpose: "original_receipt", method: "GET",
     path: "enterprises/:enterpriseId/settlements/procurement-receivables/operations/:operationId",
     permission: "settlements:read", summary: "读取本人应收映射核准原收据", params: enterprise.extend({ operationId: SettlementId }).strict(),
-    response: ProcurementReceivableReceiptLookup }
+    response: ProcurementReceivableReceiptLookup as typeof ProcurementReceivableReceiptLookup }
 } as const satisfies Readonly<Record<string, SubdomainHttpRoute>>;
 export function createProcurementReceivableHttpHandlers(service: ProcurementReceivableService) {
   return {

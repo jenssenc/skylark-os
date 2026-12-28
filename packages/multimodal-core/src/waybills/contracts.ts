@@ -93,7 +93,13 @@ export const WaybillRecordKind = z.enum(["trip", "waybill", "capacity", "documen
 export type WaybillRecordKind = z.infer<typeof WaybillRecordKind>;
 /** 当前到达运单的去向提示，不属于持久化运单，不表示已经转移保管或签收。 */
 export const ArrivalRoute = z.enum(["transfer", "destination", "reverse", "review"]);
-export const WaybillRecordSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("trip"), value: TripSchema }).strict(),
+type WaybillBranch<K extends string, V extends z.ZodTypeAny> = z.ZodObject<{ kind: z.ZodLiteral<K>; value: V }, "strict">;
+export const WaybillRecordSchema: z.ZodDiscriminatedUnion<"kind", [
+  WaybillBranch<"trip", typeof TripSchema>,
+  z.ZodObject<{ kind: z.ZodLiteral<"waybill">; value: typeof WaybillSchema; arrivalRoute: z.ZodOptional<typeof ArrivalRoute> }, "strict">,
+  WaybillBranch<"capacity", typeof CapacityReservationSchema>, WaybillBranch<"document", typeof CarrierDocumentSchema>,
+  WaybillBranch<"booking", typeof BookingSchema>
+]> = z.discriminatedUnion("kind", [z.object({ kind: z.literal("trip"), value: TripSchema }).strict(),
   z.object({ kind: z.literal("waybill"), value: WaybillSchema, arrivalRoute: ArrivalRoute.optional() }).strict(), z.object({ kind: z.literal("capacity"), value: CapacityReservationSchema }).strict(),
   z.object({ kind: z.literal("document"), value: CarrierDocumentSchema }).strict(), z.object({ kind: z.literal("booking"), value: BookingSchema }).strict()]);
 export type WaybillRecord = z.infer<typeof WaybillRecordSchema>;
@@ -108,7 +114,9 @@ export type WaybillsQuery = z.infer<typeof WaybillsQuery>;
 /** 仅供调度列表，不能作为办理依据或回填原运单。 */
 export const DispatchSummary = z.object({ waybillId: Id, revision: TransportRevision, segmentId: Id, segmentTitle: PlanSegment.shape.title,
   contractMode: ProjectMode.optional(), operatorName: title.optional(), arrivalRoute: ArrivalRoute.optional() }).strict();
-export const WaybillsPage = z.object({ rows: z.array(WaybillRecordSchema), total: z.number().int().min(0),
+export const WaybillsPage: z.ZodObject<{
+  rows: z.ZodArray<typeof WaybillRecordSchema>; total: z.ZodNumber; dispatch: z.ZodOptional<z.ZodArray<typeof DispatchSummary>>;
+}, "strict"> = z.object({ rows: z.array(WaybillRecordSchema), total: z.number().int().min(0),
   dispatch: z.array(DispatchSummary).max(100).optional() }).strict();
 export const WaybillTaskSchema = z.object({ tenantId: PlatformId, enterpriseId: Id, ownerEnterpriseId: Id, orderId: Id, orderNumber: title,
   orderRevision: TransportRevision.optional(), planVersion: TransportRevision.optional(),
