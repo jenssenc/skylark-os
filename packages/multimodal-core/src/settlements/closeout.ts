@@ -294,7 +294,7 @@ export class SettlementCloseoutService {
       const view = await this.viewIn(context, business);
       await this.finish(context);
       return view;
-    });
+    }, "closeout");
   }
   /** 逐合同沿原报告重算，不复制财务状态；项目协调授权不能代替本企业结单读权。 */
   project(principal: CorePrincipal, enterpriseId: string, input: unknown) {
@@ -321,7 +321,7 @@ export class SettlementCloseoutService {
       const current = ProjectCloseoutScope.parse(await scopeIn(context, projectId));
       if (JSON.stringify(scope) !== JSON.stringify(current)) throw new MultimodalError("revision_conflict", "项目合同范围已变化，请重新核对");
       return ProjectCloseoutView.parse({ ...scope, contracts });
-    });
+    }, "closeout");
   }
   private async viewIn(context: SettlementContext, business: BusinessReference, summaryOnly = false) {
       const current = await this.current(context, business), history = await this.runner.closeoutHistory(context, business), latest = history[0];
@@ -382,7 +382,7 @@ export class SettlementCloseoutService {
       const original = (await this.runner.closeoutHistory(context, business)).find(item => item.id === parsed.reportId);
       if (original) await this.runner.assertCloseout(context, original);
       await this.finish(context); return original;
-    }) : view!.current;
+    }, "closeout") : view!.current;
     if (!value) settlementConflict("原保存结单版本不存在或不可见");
     return SettlementExportSchema.parse({ fileName: `multimodal-closeout-${value!.id}.json`, mediaType: "application/json",
       content: JSON.stringify({ documentType: "业务结单报告", generatedBy: enterpriseId, savedSnapshot: Boolean(parsed.reportId), originalReportChanged: view?.originalReportChanged ?? null,

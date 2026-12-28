@@ -7,10 +7,32 @@ import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, type ClaimFeeBasis } fro
 import type { ExceptionsContext, ExceptionsDependencies, ExceptionsStore } from "../../exceptions/ports";
 import type { MultimodalExceptionsService } from "../../exceptions/service";
 import type { EnterpriseAccess, EnterpriseRepository } from "../../service";
-import { FinancialProjectSnapshot } from "../contracts";
+import { FinancialProjectSnapshot, type Charge } from "../contracts";
 import type { SettlementFeeFact, SettlementSources, SettlementStore } from "../ports";
-import { chargeAmounts, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "../ledger";
+import { chargeAmounts, moneyCents, netAllocated, positiveMoney, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "../ledger";
 import { assertClaimChargeIdentity, claimParties, CLAIM_FEE_LINE } from "./authority";
+
+/** 仅投影本笔已核实款项的净核销，不向索赔人返回企业账户、流水号或同合同其他理赔。 */
+async function claimProgress(store: SettlementStore, basis: ClaimFeeBasis, charge: Charge, gross: string) {
+  if (charge.state === "draft") return "本笔费用尚在草稿阶段，金额取自双方确认的理赔依据，待财务确认入账。";
+  if (charge.state === "void") return "本笔费用已作废，所列为原草稿金额。请核对原理赔的后续处理。";
+  const ledger = store.settlements, rows = await ledger.allocations(basis.enterpriseId, { chargeId: charge.id });
+  if (rows.some(row => row.chargeId !== charge.id || row.enterpriseId !== basis.enterpriseId || row.tenantId !== basis.tenantId))
+    throw new MultimodalError("denied", "理赔核销越出本笔费用范围");
+  const payment = basis.settlementDirection === "payable";
+  for (const id of new Set(rows.map(row => row.movementId))) {
+    const movement = await ledger.movement(basis.enterpriseId, id);
+    if (!movement || movement.id !== id || movement.tenantId !== basis.tenantId || movement.enterpriseId !== basis.enterpriseId
+      || movement.state !== "confirmed" || !movement.bankReference || movement.currency !== basis.currency
+      || movement.claim?.id !== basis.claimId || movement.claim.revision !== basis.claimRevision
+      || movement.business?.kind !== "transport" || movement.business.id !== basis.orderId
+      || movement.counterpartyId !== charge.counterpartyId || movement.kind !== (payment ? "payment" : "receipt"))
+      return settlementConflict("理赔核销缺少同一原债务的已核实收付依据");
+  }
+  const settled = netAllocated(rows), left = moneyCents(gross) - settled;
+  const remaining = left < 0n ? "超额待复核 " + positiveMoney(-left) : "尚待核销 " + positiveMoney(left);
+  return (payment ? "赔付款" : "追偿款") + "已净核销 " + positiveMoney(settled) + " 元，" + remaining + " 元。实际到账以收款方回单为准。";
+}
 
 export interface ClaimFinanceInput { store: EnterpriseRepository; access: EnterpriseAccess; principal?: CorePrincipal }
 export interface ClaimFinanceOptions<Native extends object> {
@@ -91,11 +113,12 @@ export function createSettlementClaimParticipants<Native extends object>(options
     assertClaimChargeIdentity(fact); await current.finish(); return fact;
   };
   const claimFinance: NonNullable<ExceptionsDependencies["claimFinance"]> = {
-    async readIn(input, expected) {
+    async readIn(input, expected, view) {
       const current = await read(input, expected.enterpriseId, expected.claimId), { basis, context } = current;
       if (JSON.stringify(ClaimFeeBasisSchema.parse(expected)) !== JSON.stringify(basis)) settlementConflict("费用状态查询与原理赔确认版本不一致");
       const value = await context.store.settlements.chargeBySource(basis.enterpriseId, { kind: "claim", id: basis.claimId, lineId: CLAIM_FEE_LINE });
       const charges = [];
+      let evidence = "原账尚无本理赔费用；须由财务核定赔付科目及具体价税依据后沿原费用入口办理。";
       if (value) {
         assertClaimChargeIdentity(value);
         if (JSON.stringify(value.claim) !== JSON.stringify(basis)) settlementConflict("原理赔费用版本与当前确认不一致，须核原调整依据");
@@ -103,11 +126,14 @@ export function createSettlementClaimParticipants<Native extends object>(options
         if (adjustments.some(row => row.tenantId !== basis.tenantId || row.enterpriseId !== basis.enterpriseId || row.chargeId !== value.id))
           throw new MultimodalError("denied", "理赔费用调整越出原债务范围");
         const amounts = chargeAmounts(value, adjustments);
-        charges.push({ id: value.id, revision: value.revision, state: value.state, amount: amounts.gross, currency: value.currency });
+        // 结单按原入账口径形成历史指纹。详情另列未入账原金额和正反流水抵销后的进度。
+        const amount = view === "progress" && value.state !== "confirmed" ? value.amounts.gross : amounts.gross;
+        charges.push({ id: value.id, revision: value.revision, state: value.state, amount, currency: value.currency });
+        evidence = view === "progress" ? await claimProgress(context.store, basis, value, amount)
+          : "已读取原理赔费用状态；费用确认不表示赔付款已付出或追偿款已到账。";
       }
       await current.finish();
-      return ClaimFinanceStatusSchema.parse({ claimId: basis.claimId, claimRevision: basis.claimRevision, status: "available", charges,
-        evidence: value ? "已读取原理赔费用状态；费用确认不表示赔付款已付出或追偿款已到账。" : "原账尚无本理赔费用；须由财务核定赔付科目及具体价税依据后沿原费用入口办理。" });
+      return ClaimFinanceStatusSchema.parse({ claimId: basis.claimId, claimRevision: basis.claimRevision, status: "available", charges, evidence });
     }
   };
   return { claimFinance, claimBasis, fee };

@@ -271,7 +271,8 @@ export class TransportClaims {
       await this.workflow.assertReadIn(context, { kind: "claim", value }, enterpriseId ?? undefined);
       if (value.state !== "confirmed") return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision: value.revision, status: "not_ready", charges: [], evidence: "尚未取得双方确认的金额方案，没有据此确认费用。" });
       if (!this.workflow.dependencies.claimFinance) return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision: value.revision, status: "not_connected", charges: [], evidence: "原赔付/追偿费用参加者未接通；业务金额确认不表示已入账、已赔付或已收回。" });
-      const basis = await this.feeBasisIn(context, value.enterpriseId, id, value.revision), status = ClaimFinanceStatusSchema.parse(await this.workflow.dependencies.claimFinance.readIn(context, basis));
+      const basis = await this.feeBasisIn(context, value.enterpriseId, id, value.revision);
+      const status = ClaimFinanceStatusSchema.parse(await this.workflow.dependencies.claimFinance.readIn(context, basis, "progress"));
       if (status.claimId !== id || status.claimRevision !== value.revision) planConflict("原费用观察不是本次精确索赔版本"); return status;
     });
   }

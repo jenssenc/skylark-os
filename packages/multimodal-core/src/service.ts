@@ -242,7 +242,9 @@ export interface EnterpriseRepository {
   saveReceipt(receipt: StoredReceipt): Promise<void>;
 }
 export interface ExecutionRequest { principal: CorePrincipal; permission: Permission;
-  purpose: "business" | "original_receipt"; write?: boolean; startsNewBusiness?: boolean; administratorId?: string; enablingMember?: boolean; targetAudience?: "operator" | "client" }
+  purpose: "business" | "original_receipt"; write?: boolean; startsNewBusiness?: boolean; administratorId?: string; enablingMember?: boolean; targetAudience?: "operator" | "client";
+  /** 只由原结单服务指定。跨域核对在同一事务内完成，不能由客户端设置时限。 */
+  workload?: "closeout" }
 export interface EnterpriseExecution {
   run<T>(request: ExecutionRequest, work: (repository: EnterpriseRepository, access: EnterpriseAccess) => Promise<T>): Promise<T>;
 }

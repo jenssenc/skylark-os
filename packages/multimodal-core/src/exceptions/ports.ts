@@ -47,7 +47,7 @@ export interface ExceptionsDependencies {
   /** 原项目全部在箱关系的同Native只读核验；未接时不得把在箱货物当作起点散货交还。 */
   originReturnCargo?: { assertUnpackedIn(context: ExceptionsContext, order: import("../orders/contracts").Order): Promise<void> };
   /** 原MM10费用/收付只读投影；未连接须明确，异常模块不另建账。 */
-  claimFinance?: { readIn(context: ExceptionsContext, basis: ClaimFeeBasis): Promise<ClaimFinanceStatus> };
+  claimFinance?: { readIn(context: ExceptionsContext, basis: ClaimFeeBasis, view?: "progress"): Promise<ClaimFinanceStatus> };
   /** 原文件服务按proxy.receiptFileId核delivery_receipt/{proxy.recordedEnterpriseId}/{delivery.id}真实关联、active内容/摘要及当前ACL，持有版本至Native提交；说明文字不算文件关系。 */
   deliveryDocuments?: { readIn(context: ExceptionsContext, delivery: Delivery, proxy: DeliveryProxy): Promise<DeliveryProxyDocumentStatus> };
   /** 同事务只读核本处置的正式逆向安排：原签收分配、路径/承运人、费用依据、目的地与接收人；数量仍只由原cargo移动。 */

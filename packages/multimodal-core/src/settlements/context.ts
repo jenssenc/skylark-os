@@ -35,9 +35,9 @@ export class SettlementContextRunner {
     const member = matches.length === 1 && matches[0].enterpriseId === enterprise.id && matches[0].active ? matches[0] : undefined;
     if (!member || !["administrator", "finance"].includes(member.role)) throw new MultimodalError("denied", "只有本企业当前财务岗位可办理实际账务");
   }
-  read<Result>(principal: CorePrincipal, enterpriseId: string, work: (context: SettlementContext) => Promise<Result>) {
+  read<Result>(principal: CorePrincipal, enterpriseId: string, work: (context: SettlementContext) => Promise<Result>, workload?: "closeout") {
     if (principal.audience !== "operator") throw new MultimodalError("denied", "此入口只供获权企业财务、政府监管或独立运营读取");
-    return this.execution.run({ principal, permission: "settlements:read", purpose: "business" }, async (store, access) => {
+    return this.execution.run({ principal, permission: "settlements:read", purpose: "business", workload }, async (store, access) => {
       const context = await this.context(store, access, enterpriseId); await this.authorize(context, "settlements:read"); return work(context);
     });
   }
@@ -45,7 +45,8 @@ export class SettlementContextRunner {
     input: Input, work: (context: SettlementContext) => Promise<SettlementResult>): Promise<SettlementReceipt> {
     if (principal.audience !== "operator") throw new MultimodalError("denied", "实际账务确认须由企业财务办理");
     const fingerprint = createHash("sha256").update(JSON.stringify([principal.subjectId, enterpriseId, permission, action, input])).digest("hex");
-    return this.execution.run({ principal, permission, purpose: "business", write: true }, async (store, access) => {
+    return this.execution.run({ principal, permission, purpose: "business", write: true,
+      workload: permission === "settlements:close" ? "closeout" : undefined }, async (store, access) => {
       const context = await this.context(store, access, enterpriseId); await this.authorize(context, permission, true);
       const previous = await store.receipt(input.operationId);
       if (previous) {
