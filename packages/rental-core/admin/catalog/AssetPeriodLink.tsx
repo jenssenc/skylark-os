@@ -3,13 +3,26 @@ import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts"
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Button } from "@rental-os/platform-admin/ui";
+import { assetPeriodTarget, type AssetPeriodTarget } from "@rental-os/rental-core";
 import { assetPeriodLocation } from "./pages";
 
-export function AssetPeriodLink({ assetId, month, payments, check }: {
-  assetId: string; month: string; payments?: boolean; check(): void;
-}) {
+type RentSubject = { assetId: string; lotId?: string };
+
+/** 现金和月报可只返回带命名空间的原编号。两种批次标识同时存在时需一致。 */
+export function rentSubject({ assetId, lotId }: RentSubject): AssetPeriodTarget | undefined {
+  const encoded = assetId.startsWith("lot:") ? assetId.slice(4) : undefined;
+  if (encoded !== undefined && lotId !== undefined && encoded !== lotId) return;
+  const batch = lotId ?? encoded;
+  const value = assetPeriodTarget.safeParse(batch === undefined ? { kind: "asset", id: assetId } : { kind: "lot", id: batch });
+  return value.success ? value.data : undefined;
+}
+
+export function AssetPeriodLink(props: { month: string; payments?: boolean; check(): void } & ({ assetId: string } | { subject: RentSubject })) {
   const { t } = useLocale(), host = useCorePageHost();
-  const target = assetPeriodLocation("asset", assetId);
+  const { month, payments, check } = props;
+  const subject = rentSubject("subject" in props ? props.subject : props);
+  if (!subject) return null;
+  const target = assetPeriodLocation(subject.kind, subject.id);
   const canRead = () => {
     const page = host.pages.get(corePageKey(target.coreId, target.pageId));
     return !!page && host.canAccess(target.coreId, page.definition.permissions);
@@ -18,7 +31,7 @@ export function AssetPeriodLink({ assetId, month, payments, check }: {
   return <Button type="link" onClick={() => {
     check();
     if (!canRead()) return;
-    const params = new URLSearchParams({ month, type: "asset", tab: payments ? "payments" : "preview" });
+    const params = new URLSearchParams({ month, type: subject.kind, tab: payments ? "payments" : "preview" });
     host.navigate(resolveCorePageLocation(host.pages, target) + "?" + params.toString());
   }}>{t(payments ? "成本与支出" : "经营核对")}</Button>;
 }

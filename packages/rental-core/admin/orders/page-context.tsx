@@ -83,6 +83,14 @@ export function useRentalOrderContext(): RentalOrderPageContext {
   return context;
 }
 
+// 订单归属和候补按原对象与修订读取。进入时复核，办理后按键失效，避免宿主默认轮询中断编辑。
+export const rentalRecordRead = {
+  refetchInterval: false,
+  refetchOnMount: "always",
+  retry: false,
+  gcTime: 0,
+} as const;
+
 /** 将旧回调固定到打开页面时的实际身份，异步办理的下一步仍须属于同一范围。 */
 export function createRentalOrderPageContext(dependencies: Omit<RentalOrderPageContext, "api">): RentalOrderPageContext {
   const { runtime, session, getSession } = dependencies;

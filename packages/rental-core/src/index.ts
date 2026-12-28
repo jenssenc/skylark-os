@@ -20,7 +20,8 @@ export * from "./asset-accounting";
 export * from "./asset-accounting-period";
 export * from "./asset-accounting-report";
 export { RENTAL_REVENUE_VIEW, type OrderRentBasis, type RentBasisGroup, type RentBasisLine } from "./order-rent-basis";
-export { RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput, type RentConfirmationReceipt } from "./order-rent-confirmation";
+export { RENTAL_REVENUE_CONFIRM, LOT_RENT_METHOD, type LotRentPreview, type LotRentPreviewInput, type ConfirmedRent,
+  type ConfirmRentInput, type RentConfirmationReceipt } from "./order-rent-confirmation";
 export { RENT_CASH_FINANCE_READ, type ConfirmedRentCash } from "./confirmed-rent-cash";
 export type { CorporateCashOrigin, CorporateRentCash } from "./confirmed-rent-cash";
 export { RENT_CASH_RECONCILE, rentCashTargetKey, type RentCashTarget, type RentCashCommand, type RentCashReceipt, type RentCashReconciliation } from "./rent-cash-reconciliation";

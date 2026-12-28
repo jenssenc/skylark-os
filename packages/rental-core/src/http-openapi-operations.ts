@@ -13,6 +13,7 @@ import { ASSET_UTILIZATION_OPERATION } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_OPERATIONS } from "./http-openapi-receipt-costs";
 import { ORDER_RENT_BASIS_OPERATION, ORDER_RENT_CONFIRMATION_OPERATIONS } from "./http-openapi-order-rent-basis";
 import { RENTAL_WORK_ORDER_COST_OPERATIONS } from "./http-openapi-work-order-costs";
+import { CLEANING_OPERATIONS } from "./http-openapi-work-order-cleaning";
 import { RENTAL_COMPOSITION_OPERATIONS } from "./http-openapi-fixed-compositions";
 import { RENTAL_ASSET_PROFILE_OPERATIONS } from "./http-openapi-asset-operating-profile";
 import { RENTAL_RECEIVING_SOURCE_OPERATIONS } from "./http-openapi-asset-receiving-sources";
@@ -772,8 +773,9 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "get", path: "/api/rental/v1/work-orders/{id}/history", tag: "RentalCore", operationId: "listRentalWorkOrderHistory",
-    summary: "List maintenance work order history", permissions: ["rental-core:maintenance:view"], responseSchema: "GenericObject"
+    summary: "List maintenance work order history", permissions: ["rental-core:maintenance:view"], responseSchema: arrayOf("RentalWorkOrderHistoryEntry")
   },
+  ...CLEANING_OPERATIONS,
   {
     method: "post", path: "/api/rental/v1/availability", tag: "RentalCore", operationId: "checkRentalAvailability",
     summary: "Check generic rental availability", permissions: ["rental-os:order:operate", "rental-os:order:create"], requestSchema: "GenericObject", responseSchema: "GenericObject"

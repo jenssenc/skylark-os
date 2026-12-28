@@ -4,12 +4,11 @@ import { randomUUID } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import type { ClientApiService } from "./postgres-client-application";
-import { sumMoney } from "./money";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
 import { demandSchema, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, requireActive, saveRevision, type WaitRow } from "./postgres-waitlist";
-import { bindWaitConsumption, waitKey, waitOrderProof, waitSelectionSource } from "./postgres-waitlist-order";
+import { bindWaitConsumption, waitKey, waitOrderProof, waitQuoteComparison, waitSelectionSource } from "./postgres-waitlist-order";
 import { waitlistQuoteTerms, type WaitlistMatchInput } from "./waitlist-matching";
 import type { WaitlistCandidate, WaitlistDelegated, WaitlistMatch, WaitlistOrderInput, WaitlistQuote,
   WaitlistQuoteInput, WaitlistReceipt, WaitlistSearch } from "./waitlist";
@@ -130,24 +129,12 @@ export class WaitTrade {
         const { id, expiresAt, currency, payableAmount, depositAmount, receivableAmount, preAuthAmount } = quote;
         const projection: WaitlistQuote = { quoteId: id, expiresAt, currency, payableAmount, depositAmount, receivableAmount, preAuthAmount };
         await this.store.command(tx, actor, operationId, request, async () => {
-          // 只和同一需求原样方案的正式报价相比，不能把试算、预算或另一笔当次找货当成原价。
-          if (candidate.kind !== "original" && quote.taxRate !== undefined) {
-            const [baseline] = await tx.$queryRaw<{ amount: string; quoteId: string }[]>(sql`SELECT q."payableAmount"::text AS amount,q.id AS "quoteId"
-              FROM rental_waitlist_selections s JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
-              WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."customerId"=${customerId}
-                AND q.request->>'customerId'=s."customerId" AND s.candidate->>'kind'='original'
-                AND q.currency=${currency} AND q."taxRate"=CAST(${String(quote.taxRate)} AS NUMERIC)
-                AND ${active.intentId ? sql`s."intentId"=${active.intentId} AND s.revision=${active.revision}` : sql`s."observationId"=${observationId} AND s."intentId" IS NULL`}
-              ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1`);
-            if (baseline) {
-              projection.difference = sumMoney([payableAmount, -Number(baseline.amount)]);
-              projection.comparedQuoteId = baseline.quoteId;
-            }
-          }
           await tx.$executeRaw(sql`INSERT INTO rental_waitlist_selections
             ("tenantId","workspaceId","customerId","quoteId","quoteOperationId","observationId",candidate,"intentId",revision,"createdAt")
             VALUES (${tenantId},${workspaceId},${customerId},${id},${operationId},${observationId},CAST(${JSON.stringify(candidate)} AS JSONB),
               ${original.intentId ?? null},${original.revision ?? null},${postgresUtc(new Date(quote.createdAt))})`);
+          if (candidate.kind !== "original" && quote.taxRate !== undefined)
+            Object.assign(projection, await waitQuoteComparison(tx, actor, projection));
           return { customerId, locations: waitLocations(active.demand), receipt: { state: "committed", action: "quote", operationId, quote: projection,
             ...(active.intentId ? { intentId: active.intentId, revision: active.revision } : {}) } };
         });

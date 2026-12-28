@@ -78,7 +78,9 @@ export interface AssetPeriodView {
   policy: { closeEnabled: boolean; allowPartial: boolean; revision: number; timeZone: string } | null;
   costs: AssetPeriodCost[];
   payments: { id: string; action: "spend" | "refund" | "reverse"; originalId: string | null; source: AssetCostReference;
-    occurredAt: string; recordedAt: string; amount: number; reference: string; evidence: string }[];
+    occurredAt: string; recordedAt: string; amount: number; reference: string; evidence: string;
+    /** 仅拆并承接时返回。amount 是当前批次的份额，原付款及其更正始终沿原事件编号读取。 */
+    originLotId?: string; originAmount?: number }[];
   depreciation: AssetDepreciation | null; payback: AssetPayback;
   /** 当月原版、已入调整、实时预览分别阅读。同一份额只选一个口径。 */
   closed: AssetPeriodSnapshot | null; adjusted: AssetPeriodSnapshot | null; current: AssetPeriodSnapshot;

@@ -5,13 +5,13 @@ import { CartLocked, addLine, clearCart, getCart } from "../../core/cart";
 import { cachedCatalog, loadCatalog } from "../../core/catalogStore";
 import { serverNow } from "../../core/clock";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { resolveImage } from "../../core/images";
 import { categoryIcon } from "../../core/labels";
 import { emptyState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
 import { ORDER_FILTERS, matchesFilter, presentOrder, type OrderFilterKey, type OrderPresentation } from "../../core/status";
-import { currentServiceCode, isSignedIn, sessionEvents } from "../../core/session";
+import { contextVersion, currentSession, currentServiceCode, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
 import { formatBusinessDateTime } from "../../core/time";
 import { ROUTES, buildUrl, confirmDialog, navigate, toast } from "../../core/ui";
 import { ensureCurrentZone, zoneOf } from "../../core/zones";
@@ -26,6 +26,7 @@ interface OrderRow {
   orderNo: string;
   serviceCode: string;
   serviceName: string;
+  needsRefresh: boolean;
   icon: string;
   itemName: string;
   itemExtra: string;
@@ -58,24 +59,34 @@ Page({
   unsubscribe: undefined as (() => void) | undefined,
   loadVersion: 0,
   busy: false,
-  filling: false,
+  shown: false,
 
   onLoad(options: Record<string, string | undefined>) {
     const filter = String(options.filter ?? "all") as OrderFilterKey;
     if (ORDER_FILTERS.some((row) => row.key === filter)) this.setData({ filter });
     this.unsubscribe = sessionEvents.on((event) => {
-      if (event.type === "signed-in" || event.type === "signed-out") {
-        this.setData({ rows: [], visible: [], page: 0 });
-        void this.load(true);
+      if (event.type === "service-changed") {
+        // 本人索引仍可用，图片授权随服务变更立即撤下。
+        this.setData({ rows: this.data.rows.map(row => ({ ...row, imagePath: "" })) });
+        if (this.data.rows.length) this.applyFilter();
+      } else if (event.type === "signed-in" || event.type === "signed-out") {
+        this.loadVersion++;
+        this.setData({ rows: [], visible: [], page: 0, hasMore: false, loadingMore: false });
+        if (this.shown) void this.load(true);
       }
     });
   },
 
   onUnload() {
+    this.shown = false;
+    this.loadVersion++;
     this.unsubscribe?.();
   },
 
+  onHide() { this.shown = false; this.loadVersion++; },
+
   onShow() {
+    this.shown = true;
     this.setData({ signedIn: isSignedIn() });
     void this.load(true);
   },
@@ -94,10 +105,12 @@ Page({
       return;
     }
     const token = ++this.loadVersion;
+    this.setData({ loadingMore: false });
     if (reset && !this.data.rows.length) this.setData({ view: loadingState() });
     try {
       const [response] = await Promise.all([fetchMyOrders(1, PAGE_SIZE), ensureCurrentZone()]);
       if (token !== this.loadVersion) return;
+      if (response.page !== 1 || response.pageSize !== PAGE_SIZE) throw new Error("本人订单分页已变化");
       const rows = response.items.map((item) => this.toRow(item));
       this.setData({ rows, page: 1, hasMore: response.total > rows.length });
       this.applyFilter();
@@ -105,9 +118,17 @@ Page({
       this.hydrate(rows);
     } catch (error) {
       if (token !== this.loadVersion || isApiError(error, "STALE_CONTEXT")) return;
+      if (this.withdrawUnauthorized(error)) return;
       if (!this.data.rows.length) this.setData({ view: errorState(error) });
       else toast("刷新失败，已保留之前加载的订单");
     }
+  },
+
+  withdrawUnauthorized(error: unknown) {
+    if (!isApiError(error) || ![401, 403].includes(error.status)) return false;
+    this.loadVersion++;
+    this.setData({ rows: [], visible: [], page: 0, hasMore: false, loadingMore: false, view: errorState(error) });
+    return true;
   },
 
   async loadMore() {
@@ -116,22 +137,29 @@ Page({
     try {
       const next = this.data.page + 1;
       const response = await fetchMyOrders(next, PAGE_SIZE);
-      if (token !== this.loadVersion) return;
+      if (token !== this.loadVersion) return false;
+      if (response.page !== next || response.pageSize !== PAGE_SIZE) throw new Error("本人订单分页已变化");
       const existing = new Set(this.data.rows.map((row) => row.orderId));
       const added = response.items.filter((item) => !existing.has(item.orderId)).map((item) => this.toRow(item));
       const rows = [...this.data.rows, ...added];
-      this.setData({ rows, page: next, hasMore: response.total > rows.length });
+      this.setData({ rows, page: next, hasMore: response.total > next * PAGE_SIZE && response.items.length > 0 });
       this.applyFilter();
       this.hydrate(added);
-    } catch {
-      toast("加载更多失败，请稍后再试");
+      return true;
+    } catch (error) {
+      if (token !== this.loadVersion || this.withdrawUnauthorized(error)) return false;
+      if (!this.data.visible.length) this.setData({ view: errorState(error) });
+      else toast("加载更多失败，请稍后再试");
+      return false;
     } finally {
-      this.setData({ loadingMore: false });
+      if (token === this.loadVersion) this.setData({ loadingMore: false });
     }
   },
 
   toRow(item: MyOrderIndex): OrderRow {
-    const zone = zoneOf(item.workspaceCode) ?? zoneOf(currentServiceCode()) ?? "Asia/Shanghai";
+    if (item.tenantCode !== currentSession()?.tenantCode || !item.orderId || !item.workspaceCode) throw new Error("本人订单与当前商户不一致");
+    const serviceZone = zoneOf(item.workspaceCode);
+    const zone = serviceZone ?? zoneOf(currentServiceCode()) ?? "Asia/Shanghai";
     const presentation = presentOrder({ status: item.status, startAt: item.startAt, endAt: item.endAt, effectiveEndAt: item.effectiveEndAt, currency: item.currency, now: serverNow() });
     const summary = item.itemSummary;
     const previous = this.data.rows.find((row) => row.orderId === item.orderId);
@@ -139,13 +167,14 @@ Page({
       orderId: item.orderId,
       orderNo: item.orderNo,
       serviceCode: item.workspaceCode,
-      serviceName: item.workspaceName,
+      serviceName: item.workspaceName || item.workspaceCode,
+      needsRefresh: currentServiceCode() !== item.workspaceCode && !currentSession()?.services.some(service => service.code === item.workspaceCode),
       icon: categoryIcon(item.categoryCode),
       itemName: summary?.firstItemName ?? item.workspaceName,
       itemExtra: summary ? (summary.itemCount > 1 ? `等 ${summary.itemCount} 种 · 共 ${summary.totalQuantity} 件` : summary.totalQuantity > 1 ? `共 ${summary.totalQuantity} 件` : "") : "",
       firstItemGroupId: summary?.firstItemGroupId ?? "",
-      imagePath: previous?.imagePath ?? "",
-      period: `${formatBusinessDateTime(item.startAt, zone)} - ${formatBusinessDateTime(item.effectiveEndAt ?? item.endAt, zone)}`,
+      imagePath: item.workspaceCode === currentServiceCode() && previous?.serviceCode === item.workspaceCode ? previous.imagePath : "",
+      period: `${formatBusinessDateTime(item.startAt, zone)} - ${formatBusinessDateTime(item.effectiveEndAt ?? item.endAt, zone)}${serviceZone ? "" : "（按 " + zone + " 显示）"}`,
       amount: item.finalPayableAmount,
       currency: item.currency,
       presentation,
@@ -156,6 +185,7 @@ Page({
   /** 缩略图：仅当前服务的订单能读目录图片；其他服务保留品类图标。 */
   hydrate(rows: OrderRow[]) {
     const serviceCode = currentServiceCode();
+    const generation = this.loadVersion, context = contextVersion();
     const catalog = cachedCatalog(serviceCode);
     const resolveFromCatalog = (catalogToUse: NonNullable<typeof catalog>) => {
       for (const row of rows) {
@@ -163,6 +193,7 @@ Page({
         const image = catalogToUse.items.find((item) => item.id === row.firstItemGroupId)?.images?.[0]?.url;
         if (!image) continue;
         resolveImage(image).then((path) => {
+          if (this.loadVersion !== generation || context !== contextVersion() || currentServiceCode() !== serviceCode) return;
           const index = this.data.rows.findIndex((current) => current.orderId === row.orderId);
           if (!path || index < 0) return;
           this.setData({ [`rows[${index}].imagePath`]: path });
@@ -187,14 +218,10 @@ Page({
    * 且短列表触底不触发：不足一屏且仍有更多时自动续拉，直到本页凑够或再无更多，避免误显“该分类没有订单”。
    */
   async ensureFilterFilled() {
-    if (this.filling) return;
-    this.filling = true;
-    try {
-      while (this.data.filter !== "all" && this.data.visible.length < PAGE_SIZE && this.data.hasMore && !this.data.loadingMore) {
-        await this.loadMore();
-      }
-    } finally {
-      this.filling = false;
+    const token = this.loadVersion;
+    while (this.shown && token === this.loadVersion && this.data.filter !== "all" && this.data.visible.length < PAGE_SIZE
+      && this.data.hasMore && !this.data.loadingMore) {
+      if (!await this.loadMore()) break;
     }
   },
 
@@ -205,6 +232,29 @@ Page({
     void this.ensureFilterFilled();
   },
 
+  async enterOrderService(row: OrderRow) {
+    const before = currentSession(), principal = principalVersion(), version = this.loadVersion;
+    if (!this.shown || before?.customer.customerType !== "personal" || !this.data.rows.some(item => item.orderId === row.orderId && item.serviceCode === row.serviceCode)) return;
+    if (before.serviceCode !== row.serviceCode) {
+      const initialContext = contextVersion();
+      const target = await resolveOrderService(row.serviceCode);
+      if (!this.shown || version !== this.loadVersion || principalVersion() !== principal || contextVersion() !== initialContext) return;
+      if (!target) {
+        toast("已刷新服务列表，当前账号暂时无法进入该服务");
+        return;
+      }
+      if (!await ensureServiceForOrder(target.code, target.name)) return;
+    }
+    const context = contextVersion();
+    const current = () => {
+      const after = currentSession();
+      return this.shown && version === this.loadVersion && contextVersion() === context && principalVersion() === principal && after?.tenantCode === before.tenantCode
+        && after.customer.customerType === "personal" && after.customer.customerId === before.customer.customerId
+        && after.serviceCode === row.serviceCode;
+    };
+    return current() ? current : undefined;
+  },
+
   async onOpen(event: WechatMiniprogram.TouchEvent) {
     if (this.busy) return;
     const id = String(event.currentTarget.dataset.id ?? "");
@@ -212,8 +262,8 @@ Page({
     if (!row) return;
     this.busy = true;
     try {
-      const ok = await ensureServiceForOrder(row.serviceCode, row.serviceName);
-      if (!ok) return;
+      const current = await this.enterOrderService(row);
+      if (!current?.()) return;
       navigate(buildUrl(ROUTES.order, { id, service: row.serviceCode }));
     } catch (error) {
       toast(isApiError(error) ? error.message : "无法打开该订单，请稍后重试或联系商户", { duration: 3000 });
@@ -230,13 +280,14 @@ Page({
     if (!row) return;
     this.busy = true;
     try {
-      const ok = await ensureServiceForOrder(row.serviceCode, row.serviceName);
-      if (!ok) return;
+      const current = await this.enterOrderService(row);
+      if (!current?.()) return;
       const [order, catalog] = await Promise.all([fetchOrder(id), loadCatalog(row.serviceCode, false)]);
+      if (!current() || order.id !== id || catalog.tenantCode !== currentSession()?.tenantCode || catalog.workspace.workspaceCode !== row.serviceCode) return;
       const existing = getCart();
       if (existing && existing.lines.length > 0) {
         const replace = await confirmDialog({ title: "再次下单", content: "本次租赁清单里已有设备，是否清空后按该订单重新选择？", confirmText: "清空并重选", cancelText: "取消", danger: true });
-        if (!replace) return;
+        if (!replace || !current() || getCart()?.revision !== existing.revision) return;
         clearCart();
       }
       let added = 0;

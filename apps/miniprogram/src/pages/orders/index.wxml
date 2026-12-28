@@ -24,7 +24,7 @@
             <status-tag label="{{item.presentation.label}}" tone="{{item.presentation.tone}}" small="{{true}}"></status-tag>
           </view>
           <view wx:if="{{item.itemExtra}}" class="muted small mt-4">{{item.itemExtra}}</view>
-          <view class="muted small mt-4">订单号：{{item.orderNo}}</view>
+          <view class="muted small mt-4">{{item.serviceName}} · {{item.orderNo}}</view>
           <view class="muted small mt-4">{{item.period}}</view>
           <view class="mt-8"><money-text amount="{{item.amount}}" currency="{{item.currency}}" size="normal"></money-text></view>
         </view>
@@ -33,7 +33,7 @@
         <status-tag wx:for="{{item.presentation.sub}}" wx:for-item="sub" wx:key="*this" label="{{sub}}" tone="warning" small="{{true}}"></status-tag>
       </view>
       <view class="order__actions mt-16">
-        <button class="btn btn--small" hover-class="btn-hover" data-id="{{item.orderId}}" bindtap="onOpen">查看详情</button>
+        <button class="btn btn--small" hover-class="btn-hover" data-id="{{item.orderId}}" bindtap="onOpen">{{item.needsRefresh ? '刷新服务并查看' : '查看详情'}}</button>
         <button wx:if="{{item.canReorder}}" class="btn btn--small btn--primary ml-12" hover-class="btn-hover" data-id="{{item.orderId}}" bindtap="onReorder">再次下单</button>
       </view>
     </view>

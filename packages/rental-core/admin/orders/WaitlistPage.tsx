@@ -12,7 +12,7 @@ import { useWaitlistClient } from "./WaitlistOrderSource";
 import { waitlistStatuses as status } from "./WaitlistInsightPanel";
 import { WaitlistDelegation } from "./WaitlistDelegation";
 import { RENTAL_PRICING_UNIT_LABELS, WAITLIST_STATUSES, type WaitlistIntent, type WaitlistStaffListQuery, type WaitlistStatus } from "@rental-os/rental-core";
-import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { RENTAL_ORDER_PAGES } from "./pages";
 import { OrderMoney } from "./OrderDetailSummary";
@@ -82,9 +82,9 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const mayRead = can("view") && session.hasPermission("rental-core:waitlist:view") && session.hasPermission("rental-os:member:view");
   const catalog = ["rental-core:catalog:view", "rental-core:catalog:manage", "rental-os:order:view", "rental-os:order:create"]
     .some(permission => session.hasPermission(permission));
-  const itemQuery = useQuery({ queryKey: [...prefix, "items"], retry: false,
+  const itemQuery = useQuery({ ...rentalRecordRead, queryKey: [...prefix, "items"],
     enabled: mayRead && catalog, queryFn: ({ signal }) => api.itemGroups({ signal }) });
-  const placeQuery = useQuery({ queryKey: [...prefix, "locations"], retry: false,
+  const placeQuery = useQuery({ ...rentalRecordRead, queryKey: [...prefix, "locations"],
     enabled: mayRead && session.hasPermission("rental-os:station:view"), queryFn: ({ signal }) => api.locations({ signal }) });
   const locations = mayRead && session.hasPermission("rental-os:station:view") && placeQuery.isSuccess && !placeQuery.isPlaceholderData ? placeQuery.data : [];
   const products = mayRead && catalog && itemQuery.isSuccess && !itemQuery.isPlaceholderData ? itemQuery.data : [];
@@ -97,14 +97,14 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const goods = (row: WaitlistIntent) => row.fields.demand.lines.map(line => product(line.itemGroupId) + " × " + line.quantity).join("、");
   const where = ({ fields: { demand } }: WaitlistIntent) => place(demand.fulfillmentLocationId) + " → " + place(demand.returnLocationId ?? demand.fulfillmentLocationId);
   const listKey = [...prefix, "list", filters];
-  const list = useQuery({ queryKey: listKey, enabled: mayRead && !intentId && tab === "list", retry: false, gcTime: 0, refetchOnMount: "always",
+  const list = useQuery({ ...rentalRecordRead, queryKey: listKey, enabled: mayRead && !intentId && tab === "list",
     queryFn: async () => {
       const result = await client.list(filters);
       if (customerId && result.items.some(row => row.customerId !== customerId)) throw new Error(t("候补范围已变化"));
       if (result.page !== page || result.pageSize !== limit) throw new Error(t("候补分页已变化，请刷新"));
       return { rows: result.items, total: result.total };
     } });
-  const read = useQuery({ queryKey: [...prefix, "detail", intentId, historyPage, customerId], enabled: mayRead && !!intentId, retry: false, gcTime: 0, refetchOnMount: "always",
+  const read = useQuery({ ...rentalRecordRead, queryKey: [...prefix, "detail", intentId, historyPage, customerId], enabled: mayRead && !!intentId,
     queryFn: async () => {
       if (!intentId || !keyOf(intentId)) throw new Error(t("候补编号无效"));
       const item = await client.detail(intentId, { page: historyPage, pageSize: 10 });

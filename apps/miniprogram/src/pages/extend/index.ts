@@ -7,7 +7,7 @@ import { enterpriseExtensionOperation } from "../../core/enterprise-extension-op
 import { contextVersion, currentSession, sessionEvents } from "../../core/session";
 import { activatePaidExtension, applyExtension, fetchFunding, fetchOrder, listExtensions, previewExtension } from "../../api/orders";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { actionKey, releaseActionKey } from "../../core/keys";
 import { describeDelta } from "../../core/money";
@@ -143,6 +143,12 @@ Page({
     this.setData({ submitting: false, previewLoading: false, enterpriseRequired: undefined, enterpriseError: "" });
     try {
       if (this.serviceCode && currentServiceCode() !== this.serviceCode) {
+        const target = await resolveOrderService(this.serviceCode);
+        if (!this.viewCurrent(epoch, identity)) return;
+        if (!target) {
+          this.setData({ view: blockedState("原订单所属服务暂不可用", "请先核对原订单。", "返回订单", "none") });
+          return;
+        }
         let switchedIdentity: string | undefined, changedOwner = false;
         const unsubscribe = sessionEvents.on(event => {
           if (event.type === "refreshed") return;
@@ -150,12 +156,12 @@ Page({
           else changedOwner = true;
         });
         let ok: boolean;
-        try { ok = await ensureServiceForOrder(this.serviceCode); } finally { unsubscribe(); }
+        try { ok = await ensureServiceForOrder(target.code, target.name); } finally { unsubscribe(); }
         // Only this explicit service-switch event may refresh the captured owner.
         // Re-login, hide/show or a second switch must not restart the old load.
         if (!this.visible || changedOwner || customerId !== currentSession()?.customer.customerId
           || epoch !== this.viewEpoch && !(epoch + 1 === this.viewEpoch && switchedIdentity === this.sessionIdentity())) return;
-        if (!ok) {
+        if (!ok || currentServiceCode() !== target.code) {
           this.setData({ view: blockedState("已保留当前租赁", "续租需要切换到该订单所属的服务。", "返回订单", "none") });
           return;
         }
@@ -164,6 +170,11 @@ Page({
       const [order, extensions, eligibility] = await Promise.all([fetchOrder(this.orderId), listExtensions(this.orderId),
         fetchEnterpriseExtensionEligibility(this.orderId).catch(error => { if (this.viewCurrent(epoch, identity)) this.setData({ enterpriseError: describeError(error).message }); return undefined; }), ensureCurrentZone()]);
       if (!this.viewCurrent(epoch, identity)) return;
+      if (order.id !== this.orderId || extensions.some(row => row.orderId !== this.orderId)) {
+        this.setData({ view: blockedState("续租记录与原订单不一致", "请重新核对原订单。", "返回订单", "none") });
+        return;
+      }
+      this.serviceCode = currentServiceCode();
       if (eligibility?.approvalRequired) {
         try {
           const catalog = await fetchCatalog(); if (!this.viewCurrent(epoch, identity)) return;
@@ -319,7 +330,7 @@ Page({
       if (extension.status === "pending_payment") {
         if (extension.payableAmount > 0) {
           toast("续租申请已提交，请完成补款", { duration: 3000 });
-          navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
+          this.onPay();
         } else {
           toast("续租申请已提交，等待商户确认", { duration: 3000 });
           await this.load();
@@ -425,7 +436,7 @@ Page({
       // 待付 = 未付余额 + 待生效续租补款；服务端 assertExtensionPaid 按同一口径校验。
       if (rentalDue(funding) > 0) {
         toast("续租补款尚未到账，请先完成付款", { duration: 3000 });
-        navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
+        this.onPay();
         return;
       }
       const key = actionKey("order.extend.pay", pending.id);
@@ -448,7 +459,8 @@ Page({
   },
 
   onPay() {
-    navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
+    if (this.visible && this.viewIdentity === this.sessionIdentity() && this.data.order?.id === this.orderId)
+      navigate(buildUrl(ROUTES.pay, { id: this.orderId, service: this.serviceCode }));
   },
 
   onViewAction() {

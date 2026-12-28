@@ -112,6 +112,8 @@ export function UtilizationPanel({ context, subject, initial }: {
           { key: "utilization", label: t("在册利用率"), value: data.utilizationPercent == null ? t(data.status === "not_applicable" ? "不适用" : "待核实") : data.utilizationPercent + "%" },
           { key: "raw", label: t("原始比值"), value: data.rawPercent == null ? "—" : data.rawPercent + "%" }
         ]} />
+        {data.target.kind === "lot" && data.gaps.some(gap => gap.reason === "lot_untraced") &&
+          <Alert type="warning" title={t("本批次有待核份额")} description={t("实际出租只列已归集且核实交接的数量时间。其余份额的占用与闲置情况待核，可切换到同地点商品库存池查看整体情况。")} />}
         {data.gaps.length > 0 && <ListSection title={t("待核缺口")}><Table dataSource={data.gaps} rowKey={row => JSON.stringify(row)} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
           { title: t("期间"), render: (_, row) => span(row) }, { title: t("原因"), render: (_, row) => t(issues[row.reason]) },
           { title: t("来源"), render: (_, row) => row.sourceId ?? "—" }

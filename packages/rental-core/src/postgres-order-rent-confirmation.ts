@@ -14,6 +14,9 @@ import { confirmedRentCash, RENT_CASH_FINANCE_READ, type OrderFundingCashSource 
 import { readRentCashBases } from "./postgres-rent-cash-basis";
 import { projectOrderAccounting } from "./asset-accounting-projection";
 import { reflectCorporateCashReversals } from "./rent-cash-corporate-reversals";
+import type { RentalOperatingLotRepository } from "./postgres-operating-lots";
+import { previewLotRent } from "./postgres-order-lot-rent";
+import type { LotRentPreviewInput } from "./order-rent-confirmation";
 import type { CorporateRentCash } from "./confirmed-rent-cash";
 export type ReadCorporateRentCash<Tx> = (tenantId: string, workspaceId: string, orderId: string, tx: Tx, order: RentalOrder) => Promise<CorporateRentCash | undefined>;
 
@@ -27,7 +30,8 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
     private readonly orderWhere: () => Prisma.RentalOrderWhereInput,
     private readonly assetWhere: (tx: Tx, workspaceId: string) => Promise<Prisma.RentalAssetWhereInput>,
-    private readonly lockOrder: (tenantId: string, orderId: string, tx: Tx) => Promise<void>) {}
+    private readonly lockOrder: (tenantId: string, orderId: string, tx: Tx) => Promise<void>,
+    private readonly lots: RentalOperatingLotRepository<Tx>) {}
 
   private async assertOrder(tx: Tx, tenantId: string, workspaceId: string, orderId: string) {
     if (await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException("租金归集经营空间已变化");
@@ -50,8 +54,8 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   }
 
   private async assetsVisible(tx: Tx, tenantId: string, workspaceId: string, record: Pick<ConfirmedRent, "assets">, lock = false) {
-    const ids = record.assets.map(asset => asset.assetId).sort();
-    if (lock) {
+    const ids = await this.serialIds(tx, tenantId, [record], lock);
+    if (lock && ids.length) {
       const rows = await tx.$queryRaw<{ id: string }[]>(sql`
         SELECT id FROM rental_assets WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
           AND id IN (${join(ids)}) ORDER BY id FOR SHARE`);
@@ -59,6 +63,20 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     }
     const visible = await this.visibleIds(tx, tenantId, workspaceId, ids);
     return ids.every(id => visible.has(id));
+  }
+
+  /** 批次标识只用于原金额分摊的稳定键。权限由批次原件裁定，不能将其作为单件资产查询。 */
+  private async serialIds(tx: Tx, tenantId: string, rows: readonly Pick<ConfirmedRent, "assets">[], lock: boolean) {
+    const ids = new Set<string>(), lots = new Map<string, number>();
+    for (const row of rows) for (const item of row.assets) {
+      if ("lotId" in item) lots.set(item.lotId, Math.max(lots.get(item.lotId) ?? 0, item.lotRevision));
+      else ids.add(item.assetId);
+    }
+    for (const id of [...lots.keys()].sort()) {
+      const lot = await this.lots.rentSource(tx, tenantId, id, lock, false);
+      if (lot.revision < lots.get(id)! || ids.has("lot:" + id)) throw new ConflictException("批次修订或归集身份不一致");
+    }
+    return [...ids].sort();
   }
 
   private async visibleIds(tx: Tx, tenantId: string, workspaceId: string, ids: string[]) {
@@ -90,9 +108,9 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
 
   private async visibleRecords(tx: Tx, tenantId: string, workspaceId: string, orderId: string) {
     const rows = await this.load(tx, tenantId, workspaceId, orderId);
-    const ids = [...new Set(rows.flatMap(row => row.assets.map(asset => asset.assetId)))];
+    const ids = await this.serialIds(tx, tenantId, rows, false);
     const visibleIds = await this.visibleIds(tx, tenantId, workspaceId, ids);
-    const visible = rows.filter(row => row.assets.every(asset => visibleIds.has(asset.assetId)));
+    const visible = rows.filter(row => row.assets.every(asset => "lotId" in asset || visibleIds.has(asset.assetId)));
     return { visible, complete: visible.length === rows.length };
   }
 
@@ -200,7 +218,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
   private async cashBases(tx: Tx, tenantId: string, workspaceId: string, orderId: string, lock = false) {
     const originals = await this.load(tx, tenantId, workspaceId, orderId);
     const bases = await readRentCashBases(tx, tenantId, workspaceId, orderId, originals);
-    const ids = [...new Set(bases.flatMap(row => row.assets.map(asset => asset.assetId)))].sort();
+    const ids = await this.serialIds(tx, tenantId, [...originals, ...bases], lock);
     if (lock) for (let offset = 0; offset < ids.length; offset += 400) {
       const batch = ids.slice(offset, offset + 400);
       const rows = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_assets
@@ -208,9 +226,9 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
       if (rows.length !== batch.length || rows.some(row => !batch.includes(row.id))) throw new ForbiddenException("租金现金资产范围已变化");
     }
     const visible = await this.visibleIds(tx, tenantId, workspaceId, ids);
-    const originalVisible = originals.filter(row => row.assets.every(asset => visible.has(asset.assetId)));
+    const originalVisible = originals.filter(row => row.assets.every(asset => "lotId" in asset || visible.has(asset.assetId)));
     const lines = new Set(originalVisible.map(row => row.quoteLine));
-    const available = bases.filter(row => lines.has(row.quoteLine) && row.assets.every(asset => visible.has(asset.assetId)));
+    const available = bases.filter(row => lines.has(row.quoteLine) && row.assets.every(asset => "lotId" in asset || visible.has(asset.assetId)));
     return { originals: originalVisible, bases: available, complete: available.length === bases.length };
   }
 
@@ -322,10 +340,25 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     }, { isolationLevel: "RepeatableRead" });
   }
 
+  async previewLot(tenantId: string, orderId: string, input: LotRentPreviewInput) {
+    const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
+    if (!scope.has(RENTAL_REVENUE_CONFIRM) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
+      throw scope.forbidden();
+    return this.store.$transaction(async tx => {
+      const basis = await readOriginalOrderRentBasis(this.store, this.contacts, tenantId, orderId, this.orderWhere, this.assetWhere, tx);
+      if ((await this.load(tx, tenantId, workspaceId, orderId, input.quoteLine)).length)
+        throw new ConflictException("此原费用行已确认，请查看原归集记录");
+      const preview = await previewLotRent(tx, tenantId, workspaceId, basis, input, this.lots, false);
+      scope.assertCurrent();
+      return preview;
+    }, { isolationLevel: "RepeatableRead" });
+  }
+
   /** The caller already holds the original tenant fence and owns the original receipt transaction. */
   async confirm(tenantId: string, orderId: string, input: ConfirmRentInput, tx: Tx): Promise<void> {
     const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
-    if (!scope.has(RENTAL_REVENUE_CONFIRM)) throw scope.forbidden();
+    if (!scope.has(RENTAL_REVENUE_CONFIRM) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
+      throw scope.forbidden();
     await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
     await this.assertOrder(tx, tenantId, workspaceId, orderId);
     await this.lockOrder(tenantId, orderId, tx);
@@ -334,9 +367,12 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     const basis = await readOriginalOrderRentBasis(this.store, this.contacts, tenantId, orderId, this.orderWhere, this.assetWhere, tx);
     const preview = basis.assetAttributions.find(row => row.quoteLine === input.quoteLine);
     const line = basis.groups.flatMap(group => group.lines).find(row => row.quoteLine === input.quoteLine);
-    if (preview?.status !== "preview" || !line?.originalOrderLineId || basis.previewTokens[input.quoteLine] !== input.previewToken)
+    const lot = input.lotMapping && await previewLotRent(tx, tenantId, workspaceId, basis,
+      { quoteLine: input.quoteLine, lotMapping: input.lotMapping }, this.lots, true);
+    if (!line?.originalOrderLineId || (lot ? lot.previewToken !== input.previewToken
+      : preview?.status !== "preview" || basis.previewTokens[input.quoteLine] !== input.previewToken))
       throw new ConflictException("试算依据已变，请重新查看");
-    const { status: _status, ...frozen } = preview;
+    const { status: _status, ...frozen } = lot ? { ...lot, status: "preview" } : preview!;
     const record = confirmedRentSchema.parse({ ...frozen, orderId, orderLineId: line.originalOrderLineId, quoteId: basis.quoteId,
       currency: basis.currency, orderUpdatedAt: basis.orderUpdatedAt, previewToken: input.previewToken,
       recordedAt: new Date().toISOString(), actorId: scope.actorId, reason: input.reason });

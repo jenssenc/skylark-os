@@ -73,6 +73,7 @@ function Accounting({ context, target, month, params, change }: Props) {
   const host = useCorePageHost(), { t, locale } = useLocale();
   const { api, scopeKey } = context;
   const [editing, setEditing] = useState<PeriodEdit>();
+  const submitted = useRef<string | undefined>(undefined);
   const [denied, setDenied] = useState(false);
   const [receipt, setReceipt] = useState<Exclude<AssetPeriodReceipt, { status: "unknown" }>>();
   const mayRead = () => !!scopeKey && context.currentScopeKey() === scopeKey && host.canAccess("rental", RENTAL_CATALOG_PAGES.accounting.permissions);
@@ -105,6 +106,7 @@ function Accounting({ context, target, month, params, change }: Props) {
   const disabled = original.blocked || !!pending || original.busy;
   const tracingLot = view?.target.kind === "lot" && view.current.gaps.some(code => Object.hasOwn(lotHandoverGaps, code));
   const can = (action: AssetPeriodAction) => !!view && !tracingLot && view.allowedActions.includes(action);
+  const editorOpen = editing && view && editing.view.previewToken === view.previewToken && can(editing.action);
   const report = params.get("view") === "report";
   const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string, metric?: string) => {
     original.check();
@@ -140,6 +142,7 @@ function Accounting({ context, target, month, params, change }: Props) {
       check(editing.view);
       if (live.current.editing !== editing || command.action !== editing.action || command.previewToken !== editing.view.previewToken || command.month !== month)
         throw new Error(t("期间预览已变化，请重新核对"));
+      submitted.current = command.operationId;
     }, send: () => api.assetPeriodCommand(target, command) });
     await complete(response);
   };
@@ -159,6 +162,11 @@ function Accounting({ context, target, month, params, change }: Props) {
   const at = (date: string | null) => date && view ? new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" }).format(new Date(date)) : "—";
   if (!mayRead() || denied) return <CorePage title={t("资产经营")}><Alert type="warning" title={t("经营读取受限")}
     action={mayRead() && <ActionButton label={t("刷新")} onAction={refresh} />} /></CorePage>;
+  // 其他标签的待核记录只在页内按原键核对，不能据此关闭当前抽屉的草稿。
+  const recoverInEditor = editorOpen && pending && submitted.current === pending.operationId;
+  const recovery = pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")}
+    description={[t(periodActions[pending.action]), pending.target.id, pending.month, pending.operationId].join(" · ")}
+    action={<ActionButton label={t("核对原操作")} disabled={original.blocked || !!editorOpen && !recoverInEditor} pending={original.busy} onAction={recover} />} />;
   return <CorePage title={t(target ? "经营核对" : "资产经营")} summary={view?.label} actions={target ? [
     { id: "list", label: { default: t("返回经营台") }, kind: "open", slot: "navigation", open: () => navigate() },
     { id: "source", label: { default: t(target.kind === "lot" ? "经营批次详情" : "经营档案") }, kind: "open", permissions: backPermissions, open: () => {
@@ -171,9 +179,7 @@ function Accounting({ context, target, month, params, change }: Props) {
     permissions: RENTAL_CATALOG_PAGES.fixedCompositions.permissions, to: { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.fixedCompositions.id } }]}>
     <RecordDetailStack>
       {original.blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
-      {pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")}
-        description={[t(periodActions[pending.action]), pending.target.id, pending.month, pending.operationId].join(" · ")}
-        action={<ActionButton label={t("核对原操作")} disabled={original.blocked} pending={original.busy} onAction={recover} />} />}
+      {!recoverInEditor && recovery}
       {receipt && <Alert type={receipt.status === "committed" ? "success" : "error"}
         title={receipt.status === "committed" ? t("已核实原操作") : t(receipt.message)}
         description={[receipt.target.id, t(periodActions[receipt.action]), receipt.operationId, ...(receipt.status === "committed" ? [receipt.eventId] : [])].join(" · ")} />}
@@ -204,10 +210,10 @@ function Accounting({ context, target, month, params, change }: Props) {
             }} />
           </RecordDetailStack>}
         </QueryState>}
-      {editing && view && (editing.view.previewToken !== view.previewToken || !can(editing.action)
+      {editing && view && (!editorOpen
         ? <Alert type="warning" title={t("期间预览已变化，请重新核对")} action={<Button onClick={() => setEditing(undefined)}>{t("放弃本次编辑")}</Button>} />
         : <AssetPeriodEditor edit={editing} disabled={disabled || editing.view !== view} submit={submit}
-            recover={pending && !original.busy && !original.blocked ? recover : undefined} onClose={() => setEditing(undefined)} />)}
+            recovery={recoverInEditor && recovery} onClose={() => setEditing(undefined)} />)}
     </RecordDetailStack>
   </CorePage>;
 }

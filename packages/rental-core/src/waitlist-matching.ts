@@ -5,7 +5,7 @@ import { getRequestLocationIds } from "@rental-os/platform-server/request-identi
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import type { ClientCreateQuoteRequest } from "./client-contracts";
 import type { RentalHttpApplications } from "./http-applications";
-import type { RentalQuoteSnapshotV1 } from "./contracts";
+import type { RentalItemGroup, RentalQuoteSnapshotV1 } from "./contracts";
 import { demandSchema, parseWait, waitLocations } from "./waitlist-validation";
 import { compatibleWaitlistPlan, fitsWaitlistLine } from "./waitlist-matching-compatibility";
 import { bufferedRentalPeriod } from "./occupancy";
@@ -36,6 +36,7 @@ const iso = (time: number) => new Date(time).toISOString();
 const hour = 3_600_000;
 const maxPlans = 32;
 const maxDates = 9;
+const maxQuoteGroups = 100;
 
 function times(demand: WaitlistDemand, observed: number) {
   const start = Date.parse(demand.startAt), end = Date.parse(demand.endAt);
@@ -95,24 +96,28 @@ function quoteLines(selected: Selection[]) {
       sourceLines.push([lineId]);
     }
   }
-  if (lines.length <= 100) return { lines, sourceLines };
+  if (lines.length <= maxQuoteGroups) return { lines, sourceLines };
 }
 
 /** 先给各行一次替换机会，再尝试多行同时换型。只向右扩展，避免同一组选择因替换顺序不同重复入队。 */
-function* combinations(lines: WaitlistLine[], models: string[][]): Generator<Selection[]> {
-  const choices = lines.map((line, index) => {
-    const options: Selection[][] = [];
-    for (const option of selections(line, models[index])) {
-      options.push(option);
-      if (options.length > maxPlans) break;
-    }
-    return options;
-  });
-  const queue = [{ indexes: lines.map(() => 0), first: 0 }];
+function* combinations(streams: Generator<Selection[]>[]): Generator<Selection[]> {
+  // 预算限制的是整单方案数。只在队列扩展到某一行时取下一种搭配，避免每行都预生成整份预算。
+  const choices: { stream: Generator<Selection[]>; options: Selection[][] }[] = [];
+  for (const stream of streams) {
+    const first = stream.next();
+    if (first.done) return;
+    choices.push({ stream, options: [first.value] });
+  }
+  const queue = [{ indexes: streams.map(() => 0), first: 0 }];
   for (const { indexes, first } of queue) {
-    yield indexes.flatMap((choice, i) => choices[i][choice]);
-    for (let i = first; i < lines.length && queue.length <= maxPlans; i++) {
-      if (indexes[i] + 1 >= choices[i].length) continue;
+    yield indexes.flatMap((choice, i) => choices[i].options[choice]);
+    for (let i = first; i < streams.length && queue.length <= maxPlans; i++) {
+      const { stream, options } = choices[i];
+      if (indexes[i] + 1 === options.length) {
+        const option = stream.next();
+        if (option.done) continue;
+        options.push(option.value);
+      }
       const next = indexes.slice();
       next[i]++;
       queue.push({ indexes: next, first: i });
@@ -123,6 +128,10 @@ function* combinations(lines: WaitlistLine[], models: string[][]): Generator<Sel
 type Place = Pick<WaitlistDemand, "fulfillmentMode" | "fulfillmentLocationId" | "returnLocationId">;
 function placeKey(place: Place) {
   return JSON.stringify([place.fulfillmentMode, place.fulfillmentLocationId, place.returnLocationId ?? place.fulfillmentLocationId]);
+}
+
+function substituteDifference(row: Selection) {
+  return `行 ${row.original.lineId} 的 ${row.quantity} 件由 ${row.original.itemGroupId} 改为 ${row.itemGroupId}`;
 }
 
 function searchWindows(demand: WaitlistDemand, starts: number[], accepts?: (place: Place) => boolean) {
@@ -153,7 +162,7 @@ export function waitlistPlans(demand: WaitlistDemand, observed: number, fits?: (
   if (models.some(options => !options.length)) return { plans, incomplete: false };
   let incomplete = period.flexible;
   const variants = [];
-  for (const selected of combinations(demand.lines, models)) {
+  for (const selected of combinations(demand.lines.map((line, i) => selections(line, models[i])))) {
     const priced = quoteLines(selected);
     if (!priced) {
       incomplete = true;
@@ -177,7 +186,7 @@ export function waitlistPlans(demand: WaitlistDemand, observed: number, fits?: (
       const differences: string[] = [];
       if (start !== period.start) differences.push(`取还时间由 ${demand.startAt} 至 ${demand.endAt} 改为 ${startAt} 至 ${endAt}（UTC）`);
       if (moved) differences.push(`履约 ${fulfillmentMode}，领取 ${fulfillmentLocationId}，归还 ${returnLocationId ?? fulfillmentLocationId}`);
-      for (const row of substitutes) differences.push(`行 ${row.original.lineId} 的 ${row.quantity} 件由 ${row.original.itemGroupId} 改为 ${row.itemGroupId}`);
+      differences.push(...substitutes.map(substituteDifference));
       const request: ClientCreateQuoteRequest = { startAt, endAt, fulfillmentLocationId, fulfillmentMode,
         ...(returnLocationId ? { returnLocationId } : {}),
         ...(demand.deliveryAddressId && ["delivery", "onsite_delivery"].includes(fulfillmentMode)
@@ -189,6 +198,65 @@ export function waitlistPlans(demand: WaitlistDemand, observed: number, fits?: (
     }
   }
   return { plans, incomplete };
+}
+
+function* fillShortfall(row: Selection, missing: number, fits: (line: WaitlistLine, id: string) => boolean): Generator<Selection[]> {
+  if (!missing) {
+    yield [row];
+    return;
+  }
+  const { original, quantity } = row;
+  if (missing > quantity || missing < quantity && (original.pricingGroupId || original.usageQuantity !== undefined)) return;
+  const kept = missing < quantity ? [{ ...row, quantity: quantity - missing }] : [];
+  for (const itemGroupId of new Set(original.alternativeItemGroupIds)) {
+    if (itemGroupId !== row.itemGroupId && fits(original, itemGroupId))
+      yield [...kept, { original, itemGroupId, quantity: missing }];
+  }
+}
+
+/** 大单从一件开始枚举可能一直试不到原库存给出的缺口。优先补足直接型号，保留部分名额给整行替换和混搭。
+ * 共享件和套装缺口不能直接折成整行数量。实际可用性仍交原报价、资格、兼容及整单容量复核。 */
+function prioritizeShortfall(plans: WaitlistPlan[], original: WaitlistPlan, deficits: WaitlistDeficit[],
+  fits: (line: WaitlistLine, id: string) => boolean) {
+  const first = plans.findIndex(plan => plan.kind === "substitute");
+  if (first < 0 || !deficits.length) return;
+  const missing = new Map<string, number>();
+  for (const { itemGroupId, missingQuantity, indexes } of deficits) {
+    const [index] = indexes;
+    if (indexes.length !== 1 || original.sourceLines[index].length !== 1 || original.request.lines[index].itemGroupId !== itemGroupId) return;
+    missing.set(original.sourceLines[index][0], missingQuantity);
+  }
+  const streams = original.selections.map(row => fillShortfall(row, missing.get(row.original.lineId) ?? 0, fits));
+  const priority: WaitlistPlan[] = [];
+  const limit = Math.ceil((maxPlans - first) / 2);
+  for (const selected of combinations(streams)) {
+    const priced = quoteLines(selected);
+    if (!priced) continue;
+    priority.push({ kind: "substitute", selections: selected, sourceLines: priced.sourceLines,
+      request: { ...original.request, lines: priced.lines },
+      differences: selected.filter(row => row.itemGroupId !== row.original.itemGroupId).map(substituteDifference) });
+    if (priority.length >= limit) break;
+  }
+  if (!priority.length) return;
+  // 相同报价行也可能对应不同的附件归属。去重时保留需求行与实际选型之间的对应关系。
+  const key = (plan: WaitlistPlan) => JSON.stringify(plan.selections.map(row => [row.original.lineId, row.itemGroupId, row.quantity]));
+  const keys = new Set(priority.map(key));
+  const place = placeKey(original.request);
+  const rest = plans.slice(first).filter(plan => plan.request.startAt !== original.request.startAt
+    || placeKey(plan.request) !== place || !keys.has(key(plan)));
+  plans.splice(first, plans.length - first, ...priority, ...rest.slice(0, maxPlans - first - priority.length));
+}
+
+/** 原报价冻结套装的全部成员，含备选件。读口的上限按去重后的型号数计，超限时不能推断库存不足。 */
+function withinQuoteLimit(plan: WaitlistPlan, groups: ReadonlyMap<string, RentalItemGroup>) {
+  const ids = new Set<string>();
+  for (const { itemGroupId } of plan.selections) {
+    if (ids.has(itemGroupId)) continue;
+    ids.add(itemGroupId);
+    for (const part of groups.get(itemGroupId)!.bundleComponents) ids.add(part.itemGroupId);
+    if (ids.size > maxQuoteGroups) return false;
+  }
+  return true;
 }
 
 type MatchCore = Pick<RentalHttpApplications["core"], "readBusinessContext" | "resolvePricingGroupQuotePreview" | "readWaitlistSupply">;
@@ -310,6 +378,11 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     for (const plan of plans) {
       assertCurrent();
       if (Date.now() >= limit || candidates.length >= 8) { complete = false; break; }
+      if (!withinQuoteLimit(plan, groups)) {
+        complete = false;
+        reasons.add("部分方案含套装成员的型号数超过原报价读取上限，请收窄清单");
+        continue;
+      }
       const { fulfillmentLocationId } = plan.request;
       try {
         const request = await core.resolvePricingGroupQuotePreview(tenantId, { ...plan.request, customerType: "personal",
@@ -361,7 +434,11 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           if (!deficits.length) reasons.add("无法证明所选套装完整可用");
           else if (!quote.serviceSnapshots.length || services?.available) shortage = true;
           // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
-          if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));
+          if (plan.kind === "original") {
+            shortages.push(...shortageLines(plan, deficits));
+            if (incomplete && plans.length === maxPlans && (!quote.serviceSnapshots.length || services?.available))
+              prioritizeShortfall(plans, plan, deficits, (line, id) => fitsWaitlistLine(context, groups, line, id));
+          }
           continue;
         }
         if (evidence.review && equipment !== "verified") {

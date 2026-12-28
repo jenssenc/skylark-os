@@ -25,6 +25,7 @@ import { ASSET_UTILIZATION_SCHEMA } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_SCHEMAS } from "./http-openapi-receipt-costs";
 import { ORDER_RENT_BASIS_SCHEMA, ORDER_RENT_CONFIRMATION_SCHEMAS } from "./http-openapi-order-rent-basis";
 import { RENTAL_WORK_ORDER_COST_SCHEMAS } from "./http-openapi-work-order-costs";
+import { CLEANING_SCHEMAS } from "./http-openapi-work-order-cleaning";
 import { RENTAL_COMPOSITION_SCHEMAS } from "./http-openapi-fixed-compositions";
 import { RENTAL_ASSET_PROFILE_SCHEMAS } from "./http-openapi-asset-operating-profile";
 import { RENTAL_RECEIVING_SOURCE_SCHEMAS } from "./http-openapi-asset-receiving-sources";
@@ -52,6 +53,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   AssetUtilizationView: ASSET_UTILIZATION_SCHEMA,
   ...RENTAL_RECEIPT_COST_SCHEMAS,
   ...RENTAL_WORK_ORDER_COST_SCHEMAS,
+  ...CLEANING_SCHEMAS,
   OrderRentBasis: ORDER_RENT_BASIS_SCHEMA,
   ...ORDER_RENT_CONFIRMATION_SCHEMAS,
   ...RENTAL_COMPOSITION_SCHEMAS,
@@ -1989,6 +1991,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     ["timeStamp", "nonceStr", "package", "signType", "paySign"], false
   ),
   RentalWorkOrder: objectOf({ id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, workNo: stringSchema,
+    cleaning: ref("RentalCleaningProgress"),
     type: { type: "string", enum: [...RENTAL_WORK_ORDER_TYPES] }, status: { type: "string", enum: [...RENTAL_WORK_ORDER_STATUSES] },
     dispositionId: stringSchema, orderId: stringSchema, inspectionId: stringSchema, itemGroupId: stringSchema, locationId: stringSchema,
     assetId: stringSchema, quantity: numberSchema, assigneeId: stringSchema, assigneeName: stringSchema,

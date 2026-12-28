@@ -1,14 +1,18 @@
 import type { AdminMessages } from "@rental-os/platform-admin/locale";
+import type { WaitlistNoticeReason } from "@rental-os/rental-core";
 
 export const waitlistMatchLabels = { available: "有可选方案", shortage: "整单缺货", unsupported: "条件不支持", restricted: "资格受限",
   unavailable: "暂时无法核实", incomplete: "未查全" };
-const noticeLabels: Record<string, string> = {
+const noticeLabels = {
   ...waitlistMatchLabels, candidate_expired: "方案已过期", no_new_opportunity: "暂无新机会", not_consented: "客户未同意短信提醒",
   contact_unavailable: "联系方式不可用", contact_changed: "联系方式已变化", channel_unavailable: "短信渠道或模板未就绪",
   frequency_limited: "尚未达到提醒间隔", intent_changed: "候补已变化", opportunity_expired: "机会已过期",
+  supply_lost: "整单已无法满足", supply_changed: "可选方案或报价依据已变化",
+  invalid_source: "原提醒来源不一致", notice_unavailable: "原提醒依据暂不可用",
+  authority_changed: "发送授权已变化", permission_unavailable: "暂时无法核实发送权限",
   channel_failed: "发送失败", delivery_unknown: "送达结果待核"
-};
-export const waitlistReason = (code: string) => Object.hasOwn(noticeLabels, code) ? noticeLabels[code] : code;
+} satisfies Record<WaitlistNoticeReason, string> & Record<string, string>;
+export const waitlistReason = (code: string) => Object.hasOwn(noticeLabels, code) ? noticeLabels[code as keyof typeof noticeLabels] : code;
 
 export const rentalWaitlistMessages: AdminMessages = {
   "客户提醒间隔（小时）": "Customer alert interval (hours)",
@@ -59,6 +63,12 @@ export const rentalWaitlistMessages: AdminMessages = {
   "候补已变化": "Waitlist request changed",
   "机会已过期": "Opportunity expired",
   "送达结果待核": "Delivery pending verification",
+  "整单已无法满足": "The full request can no longer be fulfilled",
+  "可选方案或报价依据已变化": "Availability or pricing has changed",
+  "原提醒来源不一致": "The original alert source does not match",
+  "原提醒依据暂不可用": "The original alert details are unavailable",
+  "发送授权已变化": "Authorization to send alerts has changed",
+  "暂时无法核实发送权限": "Unable to verify permission to send alerts",
   "原报价无法合并部分计价行，尚未查全": "Some pricing lines could not be combined. The search is incomplete.",
   "已超过可办理时段": "The request window has closed",
   "当前品类依据暂不可核实": "Category rules are temporarily unavailable",
@@ -212,7 +222,7 @@ export const rentalWaitlistMessages: AdminMessages = {
   "首次观察缺件": "Shortage first observed",
   "首次观察到恢复": "Recovery first observed",
   "最近核对": "Last checked",
-  "原报价、订单与逐件归属": "Quotes, orders and asset allocation",
+  "原报价、订单与经营归属": "Quotes, orders and asset or lot allocations",
   "采用方案": "Selected option",
   "已撤单": "Order cancelled",
   "原单归属净现金": "Net cash attributed to the original order",

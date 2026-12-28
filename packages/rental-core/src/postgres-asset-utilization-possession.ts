@@ -12,6 +12,7 @@ import { postgresUtc } from "./postgres-utc";
 import type { RentalRuleConfig } from "./contracts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { UtilizationExitAccess } from "./postgres-asset-utilization-exit";
+import type { LotPossessionMapping } from "./postgres-asset-utilization-lot";
 
 export interface UtilizationPool { itemGroupId: string; locationId: string }
 export interface UtilizationSourceScope {
@@ -35,7 +36,9 @@ interface AllocationRow {
   id: string; orderId: string; orderLineId: string; assetId: string | null; quantity: number; status: string; metadata: unknown;
   linkedLine: boolean; itemGroupId: string | null; fulfillmentMode: string; actualRentalStartAt: Date | null; startAt: Date; endAt: Date;
   locationId: string; reservationId: string | null; receivedAt: Date | null; arrival: string | null;
+  reservationQuantity: number | null; fullyReleased: boolean;
   dispositionId: string | null; bufferUntil: Date | null; returnBatchKey: string | null;
+  inspectedPickupAt: Date | null; returnInspected: boolean;
   reservedAt: Date | null; rule: RentalRuleConfig; exchangedInAt: Date | null; exchangedOutAt: Date | null;
   cancelledAt: Date | null; expiresAt: Date | null;
 }
@@ -120,17 +123,20 @@ function outbound(history: UtilizationHistory, row: AllocationRow, shipment: Shi
 }
 
 export async function readUtilizationPossession(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope,
-  subject: { assetId: string; reservedAt: ReadonlyMap<string, number> } | UtilizationPool,
+  subject: { assetId: string; reservedAt: ReadonlyMap<string, number> } | (UtilizationPool & { mapping?: LotPossessionMapping }),
   history: UtilizationHistory, sites: AssetSiteChange[]) {
   const { tenantId, workspaceId } = scope;
   const serialized = "assetId" in subject;
+  const mapping = serialized ? undefined : subject.mapping;
   const from = postgresUtc(new Date(history.start));
   // 单件需保留窗前最后一次交接地点。数量池只有整份预占在期初前已释放且实收有据，才能略过旧分配。
   // 同一份领取跨窗分批归还，仍须读齐拆分行对账；计划到期不代表已归还。
-  const resource = serialized ? sql`a."assetId"=${subject.assetId}` : sql`a."assetId" IS NULL AND a."itemGroupId"=${subject.itemGroupId}
-    AND coalesce(r."locationId",o."fulfillmentLocationId")=${subject.locationId}
-    AND (a.status='returned' AND r.status='released' AND r."releasedQuantity"=r.quantity
+  const mappedLines = mapping && [...new Set(Array.from(mapping.portions.values(), part => part.orderLineId))];
+  const roster = mappedLines ? sql`a."orderLineId" IN (${join(mappedLines)})`
+    : sql`(a.status='returned' AND r.status='released' AND r."releasedQuantity"=r.quantity
       AND r."endAt"<=${from} AND r."updatedAt"<${from} AND d."receivedAt"<=${from}) IS NOT TRUE`;
+  const resource = serialized ? sql`a."assetId"=${subject.assetId}` : sql`a."assetId" IS NULL AND a."itemGroupId"=${subject.itemGroupId}
+    AND coalesce(r."locationId",o."fulfillmentLocationId")=${subject.locationId} AND ${roster}`;
   // 签收会把预占平移到实际租期，换出也可能将预占起点改成创建时间。首次交接前仍按原约定起点还原准备期。
   // 换出前像只冻结一条 allocation，后像包含整行 allocations。换入后分批归还仍沿原领取键和原件数核对。
   const all = await tx.$queryRaw<AllocationRow[]>(sql`
@@ -142,7 +148,15 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       coalesce(r."endAt",o."effectiveEndAt",o."endAt") AS "endAt",r."createdAt" AS "reservedAt",r."expiresAt",o."cancelledAt",
       jsonb_build_object('fulfillment',o."ruleSnapshot"->'fulfillment') AS rule,
       incoming."appliedAt" AS "exchangedInAt",outgoing."appliedAt" AS "exchangedOutAt",
+      pickup."createdAt" AS "inspectedPickupAt",
+      (d."inspectionId" IS NULL OR (received.id IS NOT NULL AND received."createdAt"<=d."receivedAt"
+        AND (received.results #> '{__r1InspectionMeta,returnedItems}' IS NULL
+          OR received.results #> '{__r1InspectionMeta,returnedItems}'='[]'::jsonb
+          OR received.results #> '{__r1InspectionMeta,returnedItems}' @> jsonb_build_array(
+            jsonb_build_object('allocationId',a.id,'quantity',a.quantity))))) AS "returnInspected",
       coalesce(r."locationId",o."fulfillmentLocationId") AS "locationId",r.id AS "reservationId",
+      r.quantity AS "reservationQuantity",(r.status='released' AND r."releasedQuantity"=r.quantity
+        AND l."inventoryMode"='quantity' AND l."itemGroupId"=a."itemGroupId" AND l."cancelledQuantity"=0) AS "fullyReleased",
       d.id AS "dispositionId",d."receivedAt",d."locationId" AS arrival,d."bufferUntil",d."returnBatchKey"
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
     LEFT JOIN rental_order_lines l ON l.id=a."orderLineId" AND l."orderId"=o.id
@@ -152,6 +166,10 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     LEFT JOIN rental_stock_dispositions d ON d."orderId"=o.id AND d."tenantId"=o."tenantId" AND d."workspaceId"=o."workspaceId"
       AND d."itemGroupId"=a."itemGroupId" AND d."assetId" IS NOT DISTINCT FROM a."assetId" AND d.quantity=a.quantity
       AND d."dedupeKey"=concat(d."returnBatchKey",':',r.id,':',a.id)
+    LEFT JOIN rental_inspection_records pickup ON pickup.id=a.metadata #>> '{pickupReceipt,batchId}'
+      AND pickup."tenantId"=o."tenantId" AND pickup."workspaceId"=o."workspaceId" AND pickup."orderId"=o.id AND pickup.stage='pickup'
+    LEFT JOIN rental_inspection_records received ON received.id=d."inspectionId" AND received.stage='return'
+      AND received."tenantId"=o."tenantId" AND received."workspaceId"=o."workspaceId" AND received."orderId"=o.id
     LEFT JOIN rental_order_changes incoming ON incoming.id=a.metadata #>> '{pickupReceipt,batchId}'
       AND incoming."orderId"=o.id AND incoming."tenantId"=o."tenantId" AND incoming."workspaceId"=o."workspaceId"
       AND incoming.type='post_pickup_exchange' AND incoming.status='applied' AND incoming.request->>'orderLineId'=a."orderLineId"
@@ -174,30 +192,63 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
   const orderIds = [...new Set(bounded(all).map(row => row.orderId))];
   const visible = new Set(orderIds.length ? (await tx.rentalOrder.findMany({ where: { tenantId, workspaceId,
     id: { in: orderIds }, AND: [scope.orders] }, select: { id: true }, take: sourceLimit })).map(row => row.id) : []);
-  const rows = all.filter(row => visible.has(row.orderId) && (!scope.locations || scope.locations.includes(row.locationId)
+  const authorized = all.filter(row => visible.has(row.orderId) && (!scope.locations || scope.locations.includes(row.locationId)
     && (!row.arrival || scope.locations.includes(row.arrival))));
-  if (rows.length !== all.length) history.gap("scope_limited");
+  if (authorized.length !== all.length) history.gap("scope_limited", mapping?.from, mapping?.until);
+  // 一条分配关联多个处置或预占时不能任选其一。其余原领取链仍可各自核对。
+  const byId = new Map<string, AllocationRow>();
+  const ambiguous = new Set<string>();
+  for (const row of authorized) {
+    if (byId.has(row.id)) ambiguous.add(row.id);
+    else byId.set(row.id, row);
+  }
+  for (const id of ambiguous) {
+    byId.delete(id);
+    const part = mapping?.portions.get(id);
+    if (!mapping) history.gap("source_conflict", history.start, history.end, id);
+    else if (part) history.gap("source_conflict", Math.max(part.pickup, mapping.from), Math.min(part.returned, mapping.until), id);
+  }
+  if (mapping) {
+    for (const [id, part] of mapping.portions) {
+      if (!byId.has(id)) history.gap("lot_untraced", Math.max(mapping.from, part.pickup), Math.min(mapping.until, part.returned));
+    }
+  }
+  const rows = [...byId.values()];
   const releases = await releasedAssignments(tx, scope, rows);
   const carrier = await carrierEvidence(tx, scope, rows.filter(row => row.status !== "released"), history.asOf);
-  const byId = new Map(rows.map(row => [row.id, row]));
   const totals = new Map<string, number>();
   const parsed = new Map(rows.map(row => [row.id, proof.safeParse(decodePossessionJson(row.metadata)).data]));
   const byReservation = new Map<string, { quantity: number; returned: number; start: number; reservedStart: number; exchange: boolean }>();
   const pickupOrders = new Set<string>();
-  if (byId.size !== rows.length) {
-    history.gap("source_conflict");
-    return { byReservation, pickupOrders };
-  }
   for (const row of rows) {
     const source = parsed.get(row.id)?.pickupReceipt.sourceAllocationId;
     if (source) totals.set(source, (totals.get(source) ?? 0) + row.quantity);
   }
   for (const row of rows) {
+    // 同一次领取的拆分行全部参加数量守恒。只有明确映射到本批次的实际分配才形成经营区间。
+    const portion = mapping?.portions.get(row.id);
+    if (mapping && !portion) continue;
+    const through = portion && mapping ? Math.min(portion.returned, mapping.until) : history.end;
     const meta = parsed.get(row.id), pickup = meta?.pickupReceipt;
+    if (portion) {
+      // 原批次确认以整次归还为单位。核实所有批次的合计，只把本批份额计入当前窗口。
+      if (!pickup || !row.dispositionId || !row.receivedAt) {
+        history.gap(pickup ? "return_missing" : "pickup_missing", portion.pickup, through, row.id);
+        continue;
+      }
+      if (row.orderId !== portion.orderId || row.orderLineId !== portion.orderLineId || row.status !== "returned"
+        || !row.fullyReleased || !meta?.reservationId || meta.reservationId !== row.reservationId
+        || row.reservationQuantity === null || pickup.quantity > row.reservationQuantity || portion.assigned !== row.quantity
+        || portion.pickupBatchId !== pickup.batchId || Date.parse(pickup.pickedUpAt) !== portion.pickup
+        || Date.parse(pickup.recordedAt) > portion.recorded || row.receivedAt.getTime() > portion.recorded) {
+        history.gap("source_conflict", portion.pickup, through, row.id);
+        continue;
+      }
+    }
     const earliest = row.startAt.getTime();
     const orderHold = serialized ? subject.reservedAt.get(row.orderId) : undefined;
-    if (!row.linkedLine || row.quantity <= 0 || serialized && row.quantity !== 1) {
-      history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
+    if (!row.linkedLine || row.quantity <= 0 || serialized && row.quantity !== 1 || !row.returnInspected) {
+      history.gap("source_conflict", portion?.pickup ?? row.reservedAt?.getTime(), through, row.id);
       continue;
     }
     if (row.status === "released") {
@@ -220,7 +271,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
     const awaitingPickup = ["pre_assigned", "locked", "allocated"].includes(row.status);
     if (shipment?.conflict || shipment?.received !== undefined && !shipment.events.some(event => event.type === "customer_handoff")
       || shipment?.dispatched && shipment.dispatched.at > (row.actualRentalStartAt?.getTime() ?? history.asOf)) {
-      history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
+      history.gap("source_conflict", portion?.pickup ?? row.reservedAt?.getTime(), through, row.id);
       continue;
     }
     if (awaitingPickup) {
@@ -256,6 +307,8 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       || origin.quantity !== pickup.quantity || origin.batchId !== pickup.batchId || origin.basis !== pickup.basis
       || origin.pickedUpAt !== pickup.pickedUpAt || origin.recordedAt !== pickup.recordedAt
       || pickup.orderLineId !== row.orderLineId || totals.get(source.id) !== pickup.quantity
+      || (pickup.basis === "inspection" || pickup.basis === "carrier_signature")
+        && row.inspectedPickupAt?.getTime() !== Date.parse(pickup.recordedAt)
       || pickup.basis === "exchange" && row.exchangedInAt?.getTime() !== start
       || exchangeReturn && row.exchangedOutAt?.getTime() !== Date.parse(receipt.returnedAt)
       || row.returnBatchKey?.startsWith("exchange:") && !exchangeReturn
@@ -265,24 +318,24 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       || meta.locationId && meta.locationId !== row.locationId || source.id !== row.id && !receipt
       || receipt && (row.status !== "returned" || receipt.sourceAllocationId !== source.id
         || receipt.quantity !== row.quantity || receipt.orderLineId !== row.orderLineId)) {
-      history.gap("source_conflict", start, history.end, row.id);
+      history.gap("source_conflict", start, through, row.id);
       continue;
     }
     if (Date.parse(pickup.recordedAt) > history.asOf || row.receivedAt && row.receivedAt.getTime() > history.asOf
       || receipt && Date.parse(receipt.returnedAt) > history.asOf) {
-      history.gap("history_missing", start, history.end, row.id);
+      history.gap("history_missing", start, through, row.id);
       continue;
     }
     const previous = byReservation.get(row.reservationId);
     if (previous && (previous.start !== start || previous.reservedStart !== earliest || previous.exchange !== (pickup.basis === "exchange"))) {
-      history.gap("source_conflict", Math.min(start, previous.start), history.end, row.id);
+      history.gap("source_conflict", Math.min(start, previous.start), through, row.id);
       continue;
     }
     byReservation.set(row.reservationId, { quantity: (previous?.quantity ?? 0) + row.quantity,
       returned: (previous?.returned ?? 0) + (row.status === "returned" ? row.quantity : 0),
       start, reservedStart: earliest, exchange: pickup.basis === "exchange" });
     pickupOrders.add(row.orderId);
-    if (pickup.basis === "carrier_signature") {
+    if (!mapping && pickup.basis === "carrier_signature") {
       if (!shipment?.dispatched) history.gap("history_missing", row.reservedAt?.getTime(), start, row.id);
       else outbound(history, row, shipment, sites);
     }
@@ -304,10 +357,27 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       orderStartAt: row.actualRentalStartAt?.toISOString() ?? null, events: shipment?.events ?? []
     } : undefined);
     if (possession.status !== "closed" && possession.status !== "open") {
-      history.gap(possession.status === "missing" ? "return_missing" : "source_conflict", start, history.end, row.id);
+      history.gap(possession.status === "missing" ? "return_missing" : "source_conflict", start, through, row.id);
       continue;
     }
     const until = possession.endAt ? Date.parse(possession.endAt) : history.end;
+    if (mapping && portion) {
+      // 批次必须有已释放的整次交接。交寄结束计租，不能拿交寄时间冒充仓库实收。
+      if (!row.receivedAt || carrierOrder && (!shipment?.dispatched || shipment.received === undefined)) {
+        history.gap("history_missing", start, through, row.id);
+        continue;
+      }
+      const returnKind = !receipt && !carrierOrder ? "return_disposition" : possession.endSource?.kind;
+      if (possession.status !== "closed" || portion.returnKind !== returnKind || portion.returnId !== possession.endSource.id
+        || portion.returned !== until || start < mapping.from || until > portion.recorded
+        || shipment?.received !== undefined && (shipment.received < until || shipment.received > row.receivedAt.getTime())) {
+        history.gap("source_conflict", portion.pickup, through, row.id);
+        continue;
+      }
+      // 计租区间可能晚于领取、早于归还。拆并后只保留本批次的原有效段，不把剩余时间转给后继。
+      history.add("rented", row.id, row.locationId, start, Math.min(until, mapping.until), portion.quantity);
+      continue;
+    }
     history.add("rented", row.id, row.locationId, start, until, row.quantity);
     // 客户交回的收据能结束出租，但缺少对应的实收处置，后续地点和周转状态仍然待核。
     if (row.status === "returned" && !row.dispositionId) history.gap("return_missing", until, history.end, row.id);

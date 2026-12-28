@@ -3,8 +3,8 @@ import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
-import { assetPeriodCommand, type AssetPeriodEntry } from "./asset-accounting-period";
-import { assetMonth, costKey, periodEntry } from "./asset-accounting-ledger";
+import { assetPeriodCommand } from "./asset-accounting-period";
+import { assetMonth, costKey, type Payment } from "./asset-accounting-ledger";
 import { paymentOf, type PeriodEvent } from "./asset-accounting-statement";
 import { isValidTimeZone } from "./business-day";
 import { requestFingerprint } from "./postgres-idempotency";
@@ -123,8 +123,8 @@ interface HandoverInput {
 
 export async function lotHandover(tx: Tx, input: HandoverInput) {
   const { target, proposed, lock } = input;
-  const gaps = new Set<string>(), entries: AssetPeriodEntry[] = [], revisions: string[] = [];
-  const result = { gaps, entries, revisions };
+  const gaps = new Set<string>(), inheritedPayments: Payment[] = [], revisions: string[] = [];
+  const result = { gaps, inheritedPayments, revisions };
   if (!target.parentIds.length) return result;
   const { history: events, unverified } = await periodHistory(tx, target, proposed ? target.parentIds : [target.id]);
   if (![...events].some(([id, rows]) => id !== target.id && rows.some(row => row.input.action !== "policy"))) return result;
@@ -184,7 +184,7 @@ export async function lotHandover(tx: Tx, input: HandoverInput) {
           unresolved("lot_payment_unassigned");
           continue;
         }
-        own.push({ payment, amount: payment.amount });
+        own.push({ payment: { ...payment, originLotId: lot.id, originAmount: payment.amount }, amount: payment.amount });
       }
       if (!inherited.length && !own.length) continue;
       const basis = await input.costs(lot);
@@ -213,9 +213,8 @@ export async function lotHandover(tx: Tx, input: HandoverInput) {
       unresolved("lot_payment_unassigned");
       continue;
     }
-    for (const { payment, amount } of shares) entries.push(periodEntry(zone, "receipt", payment.source.id,
-      payment.id, String(payment.source.revision), payment.source.classification === "capital" ? "capitalPaid" : "expensePaid",
-      payment.action === "spend" ? amount : -amount, payment.occurredAt, payment.recordedAt));
+    // 只投影已获权并逐笔守恒的原件。后继批次的退回仍绑定它所承接的那一份。
+    for (const { payment, amount } of shares) inheritedPayments.push({ ...payment, amount });
   }
   return result;
 }

@@ -7,7 +7,7 @@ import { RENTAL_REVENUE_CONFIRM, RENTAL_REVENUE_VIEW, type ExchangeRentReceipt,
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, Input, ListSection, Modal, Select, Table } from "@rental-os/platform-admin/ui";
-import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalOrderSessionScope, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 
 type Reference = { orderId: string; exchangeId: string; operationId: string; previewToken: string };
@@ -55,7 +55,7 @@ export function OrderExchangeRentAttributionPanel({ order, scopeKey, adjustments
   useEffect(() => { choose(undefined); setModal(false); setReason(""); setNotice(""); }, [scopeKey, order.id, order.updatedAt]);
   const records = useQuery({
     queryKey: ["rental-core", "order", order.id, "exchange-rent-attributions", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       assertCurrent();
       const rows = await api.confirmedExchangeRentAttributions(order.id, { signal });
@@ -66,7 +66,7 @@ export function OrderExchangeRentAttributionPanel({ order, scopeKey, adjustments
   });
   const preview = useQuery({
     queryKey: ["rental-core", "order", order.id, "exchange-rent-preview", scopeKey, order.updatedAt, chosen],
-    enabled: canRead && Boolean(chosen), retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead && Boolean(chosen),
     queryFn: async ({ signal }) => {
       if (!chosen) throw new Error(t("请选择原换货"));
       assertCurrent();

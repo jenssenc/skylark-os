@@ -1914,6 +1914,7 @@ input[type="radio"] {
 .reservation-card {
   padding-block: 24px;
   border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
 }
 .reservation-card-top {
   display: flex;
@@ -1974,8 +1975,16 @@ input[type="radio"] {
   display: block;
 }
 .reservation-card-actions {
-  text-align: right;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
   margin-top: 14px;
+}
+.reservation-card-actions p {
+  flex-basis: 100%;
+  margin: 0;
+  text-align: right;
 }
 .reservation-card-actions .button {
   font-size: 12px;
@@ -3103,6 +3112,7 @@ input[type="radio"] {
     flex-wrap: wrap;
   }
   .reservation-amount {
+    flex-basis: calc(100% - 76px);
     margin-left: 76px;
     text-align: left;
   }

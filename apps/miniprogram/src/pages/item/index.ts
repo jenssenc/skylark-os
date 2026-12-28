@@ -242,10 +242,11 @@ Page({
   },
 
   onWaitlist() {
-    if (!requireSignIn(buildUrl(ROUTES.item, { id: this.itemId, service: this.serviceCode }))) return;
+    if (!this.data.item || !this.serviceCode) return;
+    const target = buildUrl(ROUTES.waitlist, { item: this.itemId, service: this.serviceCode, option: this.data.optionId || undefined });
+    if (!requireSignIn(target)) return;
     if (currentSession()?.customer.customerType !== "personal") return toast("仅本人可办理个人候补");
-    if (currentServiceCode() !== this.serviceCode) return toast("请先切换到该商品的服务空间");
-    navigate(buildUrl(ROUTES.waitlist, { item: this.itemId, service: this.serviceCode, option: this.data.optionId || undefined }));
+    navigate(target);
   },
 
   onReserve() {

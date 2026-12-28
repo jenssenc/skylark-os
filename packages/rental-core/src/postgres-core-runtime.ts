@@ -1918,6 +1918,18 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return this.factStore.listWorkOrders(tenantId, status);
   }
 
+  cleaningSource(tenantId: string, id: string, original?: import("./work-order-cleaning").CleaningOriginal) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.cleaningSource) throw new ServiceUnavailableException("原清洁工单读取未装配");
+    return this.factStore.cleaningSource(tenantId, id, original);
+  }
+
+  commandCleaning(request: import("./work-order-cleaning").CleaningRequest, operator: string, tx: TTransaction) {
+    this.workspaceOf(request.source.tenantId);
+    if (!this.factStore.commandCleaning || !tx) throw new ServiceUnavailableException("清洁分批原事务未装配");
+    return this.factStore.commandCleaning(request, operator, tx);
+  }
+
   async listWorkOrderAssignees(tenantId: string, locationId?: string): Promise<RentalWorkOrderAssignee[]> {
     this.workspaceOf(tenantId);
     return this.factStore.listWorkOrderAssignees(tenantId, locationId);
@@ -2103,6 +2115,11 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     this.workspaceOf(tenantId);
     if (!this.factStore.orderRentBasis) throw new ServiceUnavailableException("原始租金依据暂不可读");
     return this.factStore.orderRentBasis(tenantId, id);
+  }
+  previewLotRent(tenantId: string, id: string, input: import("./order-rent-confirmation").LotRentPreviewInput) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.previewLotRent) throw new ServiceUnavailableException("原数量批次归集暂不可读");
+    return this.factStore.previewLotRent(tenantId, id, input);
   }
   confirmedOriginalRent(tenantId: string, id: string) {
     this.workspaceOf(tenantId);
@@ -6168,7 +6185,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
    * 转入归还地点，并写成有来源的出入库流水；异常隔离随后记在实收地点，避免把尚未
    * 实际收回的库存重新放入原地点可租池。
    *
-   * 出口是人工：`setStockBalance` 可以把维修量降回去（修好或核销后）。
+   * 原归还处置办理恢复或核销。数量清洁还可从关联工单分批验收、按已验份额恢复。
    */
   private async recordReturnDispositions(
     tenantId: string,

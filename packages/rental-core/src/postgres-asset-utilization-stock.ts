@@ -1,12 +1,15 @@
 /** 数量库存只沿原地点流水积分。经营批次在册从原接收、拆并与交接取证，不能以同名批号分配订单。 */
-import { ConflictException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { CompositionMemberSource } from "./fixed-compositions";
 import type { RentalRuleConfig } from "./contracts";
 import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
 import { readUtilizationPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { readLotMapping, type LotSourceReader } from "./postgres-asset-utilization-lot";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
+import { listCleaningProgress } from "./postgres-work-order-cleaning";
+import { cleaningNamespace } from "./work-order-cleaning";
 import { postgresUtc } from "./postgres-utc";
 
 const maxRows = 10000;
@@ -15,11 +18,14 @@ function bounded<T>(rows: T[]) {
   return rows;
 }
 
-/** 批次取全部实际交接；地点库存只需交接与原流水入账之间覆盖本窗的差额。 */
+/** 批次取全部实际交接。地点库存核期初和窗内的退出流水，并补查已交接但窗后才登记的减量。 */
 async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: UtilizationSourceScope,
-  pool: UtilizationPool, history: UtilizationHistory, lotId?: string) {
-  const start = postgresUtc(new Date(history.start)), end = postgresUtc(new Date(history.end));
+  pool: UtilizationPool, history: UtilizationHistory, target: { lotId: string } | { opening: number }) {
+  const end = postgresUtc(new Date(history.end));
   const through = postgresUtc(new Date(history.asOf));
+  const selected = "lotId" in target ? sql`d."lotId"=${target.lotId} AND d."handedOverAt"<${end}`
+    : sql`l.id IS NOT NULL AND LEAST(d."handedOverAt",l."createdAt")<${end}
+        AND GREATEST(d."handedOverAt",l."createdAt")>=${postgresUtc(new Date(target.opening))}`;
   type Handover = UtilizationExitAccess & { id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
   const rows = bounded(await tx.$queryRaw<Handover[]>(sql`
     SELECT d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
@@ -30,22 +36,20 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: Uti
         AND l."entryKind"='single' AND d."handedOverAt"<=d."recordedAt"
         AND l."idempotencyKey"=('asset-exit:' || d."exitId") AND l.operator=d."recordedBy" AND l."maintenanceDelta"=0
         AND l."onHandAfter">=l."maintenanceQuantity"::bigint+l."reservedQuantity"
-        AND l."onHandBefore"-l."onHandAfter"=d.quantity AND l."createdAt"<=${through}) AS verified
+        AND l."onHandBefore"::bigint-l."onHandAfter"=d.quantity AND l."createdAt"<=${through}) AS verified
     ${utilizationExitSource}
     LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId"
       AND l."workspaceId"=d."workspaceId" AND l.id=d."stockLedgerEntryId" AND l."itemGroupId"=${pool.itemGroupId}
       AND l."locationId"=${pool.locationId}
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."recordedAt"<=${through}
-      AND ${lotId ? sql`d."lotId"=${lotId} AND d."handedOverAt"<${end}` : sql`l.id IS NOT NULL
-        AND d."handedOverAt"<>l."createdAt" AND LEAST(d."handedOverAt",l."createdAt")<${end}
-        AND GREATEST(d."handedOverAt",l."createdAt")>${start}`}
+      AND ${selected}
     ORDER BY d."handedOverAt",d."exitId" LIMIT ${maxRows + 1}`));
   for (const row of rows) if (row.verified) assertExit(row);
   return rows;
 }
 
 export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
-  lot: CompositionMemberSource, history: UtilizationHistory) {
+  lot: CompositionMemberSource, history: UtilizationHistory, readRentLot?: LotSourceReader) {
   const { tenantId, workspaceId } = scope;
   // 拆并只能终止原批次。由登记原件和拆并前后像核实数量、起止，防止按当前投影倒推历史份额。
   const [index] = await tx.$queryRaw<{ effectiveTo: Date | null }[]>(sql`
@@ -64,8 +68,8 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
   if (!index || Date.parse(lot.sourceRecordedAt) > history.asOf) throw new ConflictException("经营批次依据已变化");
   const end = Math.min(history.end, index.effectiveTo?.getTime() ?? history.end);
   const activated = Date.parse(lot.effectiveFrom);
-  if (activated >= end) return;
-  const exits = await stockHandovers(tx, scope, lot, history, lot.id);
+  if (activated >= end || end <= history.start) return;
+  const exits = await stockHandovers(tx, scope, lot, history, { lotId: lot.id });
   let from = activated, quantity = lot.quantity, sourceId = lot.id;
   for (const exit of exits) {
     const at = exit.at.getTime();
@@ -79,47 +83,110 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
     sourceId = exit.id;
   }
   history.add("registered", sourceId, lot.locationId, from, end, quantity);
-  // 原领取行只有型号/地点，没有经营批次份额。即使一个地点只登记了一个批次，也不能把料池的出租量全分给它。
-  history.gap("lot_untraced", activated, quantity ? end : from, lot.id);
+  if (!readRentLot) {
+    history.gap("scope_limited", activated, quantity ? end : from);
+    return;
+  }
+  // 退出只改变在册数量。已确认的实际归还晚于整批退出时，仍保留原区间供积分器标注超量。
+  const mapping = await readLotMapping(tx, scope, lot, history, end, readRentLot);
+  if (mapping.portions.size) await readUtilizationPossession(tx, scope, { ...lot, mapping }, history, []);
 }
 
-/** 流水默认时间可能早于同事务中的验收。沿 returnStockTransfers / quarantinedReturnQuantities 的原预占键区分同批共享件。 */
-async function returnTimings(tx: Tx, { tenantId, workspaceId }: UtilizationSourceScope, ids: string[]) {
+/** 旧整批恢复按处置时点修正流水默认时间。清洁分次恢复的流水时间即本次交接时间，不能套用最后一次恢复时点。 */
+async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }: UtilizationSourceScope,
+  { itemGroupId, locationId }: UtilizationPool, ids: string[]): Promise<StockTimeAdjustment[]> {
   if (!ids.length) return [];
-  const rows = await tx.$queryRaw<StockTimeAdjustment[]>(sql`
+  type Adjustment = StockTimeAdjustment & { cleaningId: string | null; peerLocation: string | null };
+  const rows = await tx.$queryRaw<Adjustment[]>(sql`
+    WITH requested AS (
+      SELECT l.id,l."tenantId",l."workspaceId",l."itemGroupId",l."locationId",l."operationType",l."operationId",l."entryKind",l."createdAt",
+        l."sourceDispositionId",l."sourceOrderId",l."sourceInspectionId",l."batchNo",l."idempotencyKey",l."requestFingerprint",
+        l."quantityDelta",l."maintenanceDelta",l."sourceDocumentNo",l.operator,
+        (o.id IS NOT NULL AND (l."sourceInspectionId" IS NULL OR i.id IS NOT NULL)) AS "verifiedOrder"
+      FROM rental_stock_ledger_entries l
+      LEFT JOIN rental_orders o ON o.id=l."sourceOrderId" AND o."tenantId"=l."tenantId" AND o."workspaceId"=l."workspaceId"
+        AND o."orderNo"=l."sourceDocumentNo"
+      LEFT JOIN rental_inspection_records i ON i.id=l."sourceInspectionId" AND i."orderId"=o.id AND i.stage='return'
+        AND i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId"
+      WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+        AND l."itemGroupId"=${itemGroupId} AND l."locationId"=${locationId} AND l.id IN (${join(ids)})
+    )
     SELECT l.id,l."createdAt" AS "postedAt",l."quantityDelta",l."maintenanceDelta",
-      CASE WHEN l."operationType"='maintenance_release' THEN d.restored ELSE d.received END AS at,
-      (d.received=d.latest AND CASE l."operationType"
-        WHEN 'return_transfer' THEN peer.id IS NOT NULL AND peer."locationId"<>l."locationId"
-          AND peer."quantityDelta"=-l."quantityDelta"::bigint AND l."maintenanceDelta"=0 AND peer."maintenanceDelta"=0
-          AND peer."onHandAfter"::bigint-peer."onHandBefore"=peer."quantityDelta" AND peer."requestFingerprint"=l."requestFingerprint"
-          AND d.quantity=abs(l."quantityDelta"::bigint) AND d.quantity>0 AND (l."entryKind"='out')=(l."quantityDelta"<0)
-        WHEN 'maintenance_quarantine' THEN l."entryKind"='single' AND l."quantityDelta"=0 AND l."maintenanceDelta" BETWEEN 1 AND d.quantity
-        WHEN 'maintenance_release' THEN l."entryKind"='single' AND l."quantityDelta"=0 AND -l."maintenanceDelta"::bigint BETWEEN 1 AND d.quantity
-          AND l."idempotencyKey"='disposition:' || l."sourceDispositionId" || ':maintenance-release'
-          AND d.restored>=d.received ELSE false END) AS verified
-    FROM rental_stock_ledger_entries l LEFT JOIN rental_stock_ledger_entries peer ON l."operationType"='return_transfer'
+      CASE WHEN l."operationType"='maintenance_release' AND c.id IS NULL THEN d."restoredAt" ELSE l."createdAt" END AS at,
+      (l."verifiedOrder" AND l."entryKind"='single' AND l."maintenanceDelta"<0 AND d."bufferUntil">=d."receivedAt"
+        AND d."restoredQuantity" BETWEEN 0 AND d.quantity AND CASE
+          WHEN l."operationType"='maintenance_write_off' THEN d.status='written_off'
+            AND l."idempotencyKey"='disposition:' || d.id || ':maintenance-write-off'
+            AND l."quantityDelta"=l."maintenanceDelta" AND -l."quantityDelta"::bigint=d.quantity-d."restoredQuantity"::bigint
+          WHEN c.id IS NULL THEN l."quantityDelta"=0 AND l."idempotencyKey"='disposition:' || d.id || ':maintenance-release'
+            AND d.status='restored' AND d."restoredQuantity"=d.quantity AND -l."maintenanceDelta"::bigint=d.quantity
+            AND d."restoredBy"=l.operator AND d."restoredAt">=d."bufferUntil"
+          ELSE l."quantityDelta"=0 AND c.response#>>'{request,source,workOrderId}' IS NOT NULL
+            AND l."createdAt">=d."bufferUntil" AND -l."maintenanceDelta"::bigint<=d."restoredQuantity" END) AS verified,
+      c.response#>>'{request,source,workOrderId}' AS "cleaningId",NULL::text AS "peerLocation"
+    FROM requested l LEFT JOIN rental_stock_dispositions d ON d.id=l."sourceDispositionId"
+      AND d."tenantId"=l."tenantId" AND d."workspaceId"=l."workspaceId" AND d."assetId" IS NULL
+      AND d."orderId"=l."sourceOrderId" AND d."itemGroupId"=l."itemGroupId" AND d."locationId"=l."locationId"
+      AND d."returnBatchKey"=l."batchNo" AND d."inspectionId" IS NOT DISTINCT FROM l."sourceInspectionId"
+    LEFT JOIN rental_order_idempotency_records c ON l."operationType"='maintenance_release'
+      AND c."tenantId"=d."tenantId" AND c."workspaceId"=d."workspaceId"
+      AND c."orderId"=d."orderId" AND c.action=${cleaningNamespace} AND c."idempotencyKey"=l."operationId" AND c.status='succeeded'
+      AND c.response#>>'{receipt,status}'='committed' AND c.response#>>'{receipt,action}'='restore'
+      AND c.response#>>'{receipt,stockLedgerEntryId}'=l.id AND c.response#>>'{request,source,dispositionId}'=d.id
+    WHERE l."operationType" IN ('maintenance_release','maintenance_write_off')
+    UNION ALL
+    SELECT l.id,l."createdAt",l."quantityDelta",l."maintenanceDelta",
+      CASE WHEN l."operationType"='transfer' THEN l."createdAt" ELSE d.received END,
+      CASE WHEN l."operationType"='maintenance_quarantine' THEN l."verifiedOrder" AND d.received=d.latest AND l."entryKind"='single'
+        AND d.quantity BETWEEN 1 AND r."releasedQuantity" AND r."releasedQuantity"<=r.quantity
+        AND l."quantityDelta"=0 AND l."maintenanceDelta">0 AND l."maintenanceDelta"=d.held
+      ELSE peer.id IS NOT NULL AND peer."locationId"<>l."locationId" AND peer."quantityDelta"=-l."quantityDelta"::bigint
+        AND l."quantityDelta"<>0 AND (l."entryKind"='out')=(l."quantityDelta"<0) AND l."maintenanceDelta"=0 AND peer."maintenanceDelta"=0
+        AND peer."onHandAfter"::bigint-peer."onHandBefore"=peer."quantityDelta" AND peer."requestFingerprint"=l."requestFingerprint"
+        AND CASE WHEN l."operationType"='transfer' THEN l."sourceOrderId" IS NULL AND peer."createdAt"=l."createdAt"
+          ELSE l."verifiedOrder" AND d.received=d.latest AND d.quantity=abs(l."quantityDelta"::bigint)
+            AND d.quantity<=r."releasedQuantity" AND r."releasedQuantity"<=r.quantity END
+      END,NULL::text,peer."locationId"
+    FROM requested l LEFT JOIN rental_stock_ledger_entries peer ON l."operationType" IN ('transfer','return_transfer')
       AND peer."workspaceId"=l."workspaceId" AND peer."tenantId"=l."tenantId" AND peer."idempotencyKey"=l."idempotencyKey"
       AND peer."entryKind"=CASE l."entryKind" WHEN 'out' THEN 'in' WHEN 'in' THEN 'out' END
       AND peer."operationType"=l."operationType" AND peer."operationId"=l."operationId" AND peer."itemGroupId"=l."itemGroupId"
-      AND peer."sourceOrderId"=l."sourceOrderId" AND peer."batchNo"=l."batchNo"
+      AND peer."sourceOrderId" IS NOT DISTINCT FROM l."sourceOrderId" AND peer."batchNo" IS NOT DISTINCT FROM l."batchNo"
+      AND peer."sourceDocumentNo" IS NOT DISTINCT FROM l."sourceDocumentNo"
       AND peer."sourceInspectionId" IS NOT DISTINCT FROM l."sourceInspectionId"
-    LEFT JOIN rental_reservations r ON l."operationType" IN ('return_transfer','maintenance_quarantine')
-      AND r."tenantId"=l."tenantId" AND r."workspaceId"=l."workspaceId" AND r."orderId"=l."sourceOrderId"
+    LEFT JOIN rental_reservations r ON r."tenantId"=l."tenantId" AND r."workspaceId"=l."workspaceId" AND r."orderId"=l."sourceOrderId"
       AND r."itemGroupId"=l."itemGroupId" AND (l."operationType"<>'return_transfer'
         OR r."locationId"=CASE WHEN l."entryKind"='out' THEN l."locationId" ELSE peer."locationId" END)
       AND l."idempotencyKey"=(CASE l."operationType" WHEN 'return_transfer' THEN 'return-transfer:' ELSE 'return-quarantine:' END
         || encode(sha256(convert_to(r."orderId" || ':' || l."batchNo" || ':' || r.id,'UTF8')), 'hex'))
     CROSS JOIN LATERAL (
-      SELECT min("receivedAt") AS received,max("receivedAt") AS latest,max("restoredAt") AS restored,sum(quantity) AS quantity
-      FROM rental_stock_dispositions WHERE "tenantId"=l."tenantId" AND "workspaceId"=l."workspaceId"
+      SELECT min("receivedAt") AS received,max("receivedAt") AS latest,sum(quantity) AS quantity,
+        -- 同一预占内可同时有实收即恢复和隔离的份额。后续恢复必须仍计入当时的隔离量。
+        sum(quantity) FILTER (WHERE l."operationType"='maintenance_quarantine' AND (s.status<>'restored'
+          OR s."restoredAt"<>s."receivedAt" OR EXISTS (SELECT 1 FROM rental_stock_ledger_entries h
+            WHERE h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId" AND h."sourceDispositionId"=s.id
+              AND h."operationType"='maintenance_release'))) AS held
+      FROM rental_stock_dispositions s WHERE "tenantId"=l."tenantId" AND "workspaceId"=l."workspaceId"
         AND "orderId"=l."sourceOrderId" AND "itemGroupId"=l."itemGroupId" AND "returnBatchKey"=l."batchNo" AND "assetId" IS NULL
         AND "locationId"=CASE WHEN l."entryKind"='out' THEN peer."locationId" ELSE l."locationId" END
         AND "inspectionId" IS NOT DISTINCT FROM l."sourceInspectionId"
-        AND CASE WHEN l."operationType"='maintenance_release' THEN id=l."sourceDispositionId" AND status='restored'
-          ELSE starts_with("dedupeKey",l."batchNo" || ':' || r.id || ':') END
-    ) d WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.id IN (${join(ids)})`);
-  if (rows.length !== ids.length) throw new ConflictException("归还与库存流水来源无法逐项对应");
+        AND starts_with("dedupeKey",l."batchNo" || ':' || r.id || ':')
+    ) d WHERE l."operationType" IN ('transfer','return_transfer','maintenance_quarantine')`);
+  if (rows.length !== ids.length || new Set(rows.map(row => row.id)).size !== ids.length)
+    throw new ConflictException("调拨、归还或处置与库存流水无法逐项对应");
+  if (locations && rows.some(row => row.peerLocation !== null && !locations.includes(row.peerLocation)))
+    throw new ForbiddenException("库存调拨涉及当前授权以外的地点");
+  // 多次恢复只核一次原工单修订链。复用原校验核操作指纹、每次验收余量、释放键及对应流水的数量和时间。
+  const cleaningIds = [...new Set(rows.flatMap(row => row.cleaningId === null ? [] : [row.cleaningId]))];
+  if (cleaningIds.length) {
+    const scope = { tenantId, workspaceId };
+    const where = { itemGroupId, locationId, assetId: null, order: { is: { ...scope, AND: [orders] } } };
+    const works = await tx.rentalWorkOrder.findMany({ where: { ...scope, ...where, type: "cleaning", id: { in: cleaningIds } } });
+    const progress = await listCleaningProgress(tx, scope, works, where);
+    for (const row of rows) {
+      if (row.cleaningId !== null && !progress.get(row.cleaningId)?.restoredQuantity) row.verified = false;
+    }
+  }
   return rows;
 }
 
@@ -157,9 +224,10 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     throw new NotFoundException("当前范围内没有此数量库存型号或地点");
   // 同一条查询按地点流水索引取期初、窗内和期末后首批。保留边界毫秒的所有行，以便核对连续的前后像。
   const start = postgresUtc(new Date(history.start)), end = postgresUtc(new Date(history.end)), asOf = postgresUtc(new Date(history.asOf));
-  const entries = bounded(await tx.$queryRaw<Array<StockTimeEntry & { operationType: string }>>(sql`
+  const entries = bounded(await tx.$queryRaw<Array<StockTimeEntry & { operationType: string; assetExit: boolean }>>(sql`
     WITH ledger AS NOT MATERIALIZED (
-      SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta"
+      SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
+        starts_with("idempotencyKey",'asset-exit:') AS "assetExit"
       FROM rental_stock_ledger_entries
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "itemGroupId"=${itemGroupId}
         AND "locationId"=${locationId} AND "createdAt"<=${asOf}
@@ -171,9 +239,16 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   const last = entries.at(-1);
   const balance = last && last.createdAt.getTime() < history.end ? await tx.rentalStockBalance.findFirst({ where,
     select: { onHandQuantity: true, maintenanceQuantity: true, updatedAt: true } }) : null;
-  const exits = await stockHandovers(tx, scope, pool, history);
-  const timings = await returnTimings(tx, scope, entries.filter(row =>
-    ["return_transfer", "maintenance_quarantine", "maintenance_release"].includes(row.operationType)).map(row => row.id));
+  const opening = Math.min(history.start, entries[0]?.createdAt.getTime() ?? history.start);
+  const exits = await stockHandovers(tx, scope, pool, history, { opening });
+  const linked = new Set(exits.map(row => row.id));
+  for (const row of entries) {
+    if (row.assetExit && row.createdAt.getTime() < history.end && !linked.has(row.id))
+      history.gap("ledger_conflict", history.start, history.end, row.id);
+  }
+  const timings = await stockTimings(tx, scope, pool, entries.filter(row =>
+    ["transfer", "return_transfer", "maintenance_quarantine", "maintenance_release", "maintenance_write_off"]
+      .includes(row.operationType)).map(row => row.id));
   for (const exit of exits) timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
   readStockTimeline(history, locationId, entries, balance, timings);
   const { byReservation } = await readUtilizationPossession(tx, scope, pool, history, []);

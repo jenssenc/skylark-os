@@ -6,8 +6,8 @@ import { fetchOrder } from "../../api/orders";
 import { enterpriseExchangeRequest } from "../../core/enterprise-exchange-request";
 import { themeBehavior } from "../../core/theme-behavior";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder } from "../../core/flow";
-import { contextVersion, currentServiceCode, currentSession, isSignedIn, sessionEvents } from "../../core/session";
+import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
+import { contextVersion, currentServiceCode, currentSession, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
 import { ROUTES, buildUrl, requireSignIn } from "../../core/ui";
 
 interface ExchangeData {
@@ -81,9 +81,13 @@ Page({
     const epoch = this.epoch, lifecycle = this.lifecycle, identity = this.identity(), customerId = currentSession()?.customer.customerId;
     try {
       if (this.serviceCode && this.serviceCode !== currentServiceCode()) {
-        const ok = await ensureServiceForOrder(this.serviceCode);
+        const principal = principalVersion();
+        const target = await resolveOrderService(this.serviceCode);
+        if (!this.current(epoch, identity)) return;
+        if (!target) { this.setData({ loading: false, error: "原订单所属服务暂不可用，请从本人订单重新核对" }); return; }
+        const ok = await ensureServiceForOrder(target.code, target.name);
         // Service rotation invalidates the operation epoch; hide/reopen still cancels this continuation.
-        if (!this.visible || this.lifecycle !== lifecycle || currentSession()?.customer.customerId !== customerId) return;
+        if (!this.visible || this.lifecycle !== lifecycle || principal !== principalVersion() || currentSession()?.customer.customerId !== customerId) return;
         if (!ok || currentServiceCode() !== this.serviceCode) { this.setData({ loading: false, error: "原订单所属服务尚未切换，不能申请" }); return; }
         return this.load();
       }

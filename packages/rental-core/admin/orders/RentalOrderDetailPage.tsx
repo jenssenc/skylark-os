@@ -1,5 +1,5 @@
 /** Rental 订单详情沿原状态、快照、资金和原操作收据办理，宿主提供当前身份与受控导航。 */
-import { useRentalOrderContext, rentalOrderSessionScope, rentalOrderSessionIdentity } from "./page-context";
+import { useRentalOrderContext, rentalOrderSessionScope, rentalOrderSessionIdentity, rentalRecordRead } from "./page-context";
 import { createRentalOrderApi } from "./client";
 import { rentalOrderLocation } from "./pages";
 import { RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
@@ -332,9 +332,15 @@ function RentalOrderDetailContent() {
   const [extensionForm] = Form.useForm<{ newEndAt: Dayjs; memo?: string }>();
   const [serviceExecutionForm] = Form.useForm<ServiceExecutionValues>();
   const [serviceRefundForm] = Form.useForm<{ reason: string; paymentMethod?: RentalOfflinePaymentMethod }>();
-  const order = useQuery({ queryKey: ["rental-core", "order", id, queryScope], queryFn: ({ signal }) => rentalCoreApi.order(id, { signal }), enabled: Boolean(id) });
+  const order = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "order", id, queryScope], enabled: Boolean(id),
+    queryFn: async ({ signal }) => {
+      const result = await rentalCoreApi.order(id, { signal });
+      if (signal.aborted || result.id !== id || result.tenantId !== context.session.tenant?.tenantId
+        || !context.session.currentWorkspaceId) throw new Error(t("订单范围已变化"));
+      return result;
+    } });
   useEffect(() => {
-    if (!order.data || order.isFetching) return;
+    if (!order.isSuccess || order.isPlaceholderData || order.fetchStatus !== "idle") return;
     for (const kind of ["partial", "inspection"] as const) {
       const reference = readReturnOperation(serviceReferenceStorage(), serviceScope, id, kind).pending;
       if (reference && order.data.allocations.some(row => row.status === "returned" && row.metadata?.returnReceipt?.batchId === reference.key)) {
@@ -345,25 +351,32 @@ function RentalOrderDetailContent() {
         else { setInspection(undefined); setInspectionReturnItems(undefined); inspectionForm.resetFields(); }
       }
     }
-  }, [order.data, order.isFetching, serviceScope, id, partialReturnForm, inspectionForm]);
-  const profile = useQuery({ queryKey: ["rental-core", "profile", queryScope], queryFn: ({ signal }) => rentalCoreApi.profile({ signal }) });
-  const templates = useQuery({ queryKey: ["rental-core", "templates", id, queryScope], queryFn: ({ signal }) => rentalCoreApi.inspectionTemplates(undefined, id, { signal }), enabled: Boolean(id) });
-  const carrierShipment = useQuery({ queryKey: ["rental-core", "carrier-shipment", id, queryScope], queryFn: ({ signal }) => rentalCoreApi.carrierShipmentEvents(id, { signal }), enabled: Boolean(id && order.data?.fulfillmentMode === "carrier_shipping") });
-  const groups = useQuery({ queryKey: ["rental-core", "groups", queryScope], queryFn: ({ signal }) => rentalCoreApi.itemGroups({ signal }) });
-  const pricingGroups = useQuery({ queryKey: ["rental-core", "pricing-groups", queryScope], queryFn: ({ signal }) => rentalCoreApi.pricingGroups({ signal }), enabled: postPickupExchangeOpen });
+  }, [order.data, order.isSuccess, order.isPlaceholderData, order.fetchStatus, serviceScope, id, partialReturnForm, inspectionForm]);
+  const profile = useQuery({ refetchInterval: false, queryKey: ["rental-core", "profile", queryScope], queryFn: ({ signal }) => rentalCoreApi.profile({ signal }) });
+  const templates = useQuery({ refetchInterval: false, queryKey: ["rental-core", "templates", id, queryScope], queryFn: ({ signal }) => rentalCoreApi.inspectionTemplates(undefined, id, { signal }), enabled: Boolean(id) });
+  const carrierShipment = useQuery({ refetchInterval: false, queryKey: ["rental-core", "carrier-shipment", id, queryScope], queryFn: ({ signal }) => rentalCoreApi.carrierShipmentEvents(id, { signal }), enabled: Boolean(id && order.data?.fulfillmentMode === "carrier_shipping") });
+  const groups = useQuery({ refetchInterval: false, queryKey: ["rental-core", "groups", queryScope], queryFn: ({ signal }) => rentalCoreApi.itemGroups({ signal }) });
+  const pricingGroups = useQuery({ refetchInterval: false, queryKey: ["rental-core", "pricing-groups", queryScope], queryFn: ({ signal }) => rentalCoreApi.pricingGroups({ signal }), enabled: postPickupExchangeOpen });
   const exchangeAssetCandidates = useQuery({
+    refetchInterval: false,
     queryKey: ["rental-core", "order", id, "exchange-candidates", exchangeTarget, queryScope],
     queryFn: ({ signal }) => rentalCoreApi.allocationCandidates(id, exchangeTarget, { signal }),
     enabled: postPickupExchangeOpen && Boolean(exchangeTarget)
   });
-  const exchangeServices = useQuery({ queryKey: ["rental-core", "order", id, "exchange-services", queryScope],
+  const exchangeServices = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "exchange-services", queryScope],
     queryFn: ({ signal }) => rentalCoreApi.exchangeServiceOptions(id, { signal }), enabled: postPickupExchangeOpen && canOperate });
-  const businessSettings = useQuery({ queryKey: ["rental-core", "business-settings", queryScope], queryFn: ({ signal }) => rentalCoreApi.businessSettings({ signal }) });
+  const businessSettings = useQuery({ refetchInterval: false, queryKey: ["rental-core", "business-settings", queryScope], queryFn: ({ signal }) => rentalCoreApi.businessSettings({ signal }) });
   const offlinePaymentMethods = useMemo<RentalOfflinePaymentMethod[]>(() => businessSettings.data?.payment.enabledMethods?.filter((method): method is RentalOfflinePaymentMethod => method === "offline_cash" || method === "offline_transfer") ?? ["offline_cash", "offline_transfer"], [businessSettings.data?.payment.enabledMethods]);
-  const funding = useQuery({ queryKey: ["rental-core", "order", id, "funding", queryScope], queryFn: ({ signal }) => rentalCoreApi.fundingEvents(id, { signal }), enabled: Boolean(id) && canViewFunding });
-  const inspections = useQuery({ queryKey: ["rental-core", "order", id, "inspections", queryScope], queryFn: ({ signal }) => rentalCoreApi.inspections(id, { signal }), enabled: Boolean(id) });
-  const extensions = useQuery({ queryKey: ["rental-core", "order", id, "extensions", queryScope], queryFn: ({ signal }) => rentalCoreApi.orderExtensions(id, { signal }), enabled: Boolean(id) });
-  const changes = useQuery({ queryKey: ["rental-core", "order", id, "changes", queryScope], queryFn: ({ signal }) => rentalCoreApi.orderChanges(id, { signal }), enabled: Boolean(id) });
+  const funding = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "order", id, "funding", queryScope], enabled: Boolean(id) && canViewFunding,
+    queryFn: async ({ signal }) => {
+      const result = await rentalCoreApi.fundingEvents(id, { signal });
+      if (signal.aborted || result.orderId !== id) throw new Error(t("订单范围已变化"));
+      return result;
+    } });
+  const fundingBalance = canViewFunding && funding.isSuccess && !funding.isPlaceholderData ? funding.data : undefined;
+  const inspections = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "inspections", queryScope], queryFn: ({ signal }) => rentalCoreApi.inspections(id, { signal }), enabled: Boolean(id) });
+  const extensions = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "extensions", queryScope], queryFn: ({ signal }) => rentalCoreApi.orderExtensions(id, { signal }), enabled: Boolean(id) });
+  const changes = useQuery({ refetchInterval: false, queryKey: ["rental-core", "order", id, "changes", queryScope], queryFn: ({ signal }) => rentalCoreApi.orderChanges(id, { signal }), enabled: Boolean(id) });
   const refresh = async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "orders"] })]); };
   useEffect(() => {
     // Modal 挂载后再清空表单，避免在 Form 尚未连接时 resetFields 产生运行时告警。
@@ -1066,7 +1079,7 @@ function RentalOrderDetailContent() {
   const feeReviewEditor = useOrderEditor({ form: feeReviewForm,
     identity: feeReview ? JSON.stringify([id, feeReview.id]) : undefined,
     disabled: !canReviewFees, onSave: values => decideFeeReview.mutateAsync(values) });
-  const detail = order.data;
+  const detail = order.isSuccess && !order.isPlaceholderData ? order.data : undefined;
   const isCarrierShipping = detail?.fulfillmentMode === "carrier_shipping";
   const carrierSignedRecorded = carrierShipment.data?.some((event) => event.type === "customer_signed") ?? false;
   const carrierHandoffRecorded = carrierShipment.data?.some((event) => event.type === "customer_handoff") ?? false;
@@ -1089,12 +1102,14 @@ function RentalOrderDetailContent() {
   ).length;
   // SHARED-WORK-01A：订单详情与养护工单联动——按订单过滤本空间的养护工单与归还处置。
   const relatedWorkOrders = useQuery({
+    refetchInterval: false,
     queryKey: ["rental-core", "work-orders", id, queryScope],
     queryFn: ({ signal }) => rentalCoreApi.workOrders(undefined, { signal }),
     enabled: Boolean(id) && canViewWorkOrders,
     select: (rows) => rows.filter((row) => row.orderId === id)
   });
   const relatedDispositions = useQuery({
+    refetchInterval: false,
     queryKey: ["rental-core", "stock-dispositions", id, queryScope],
     queryFn: ({ signal }) => rentalCoreApi.stockDispositions(id, { signal }),
     enabled: Boolean(id) && canViewDispositions
@@ -1110,14 +1125,14 @@ function RentalOrderDetailContent() {
   const symbol = rentalCurrencySymbol(detail?.currency);
   // 续租不会改写原订单金额列，资金摘要返回包含已生效/待补续租的完整目标。
   // 这里优先消费服务端目标，旧响应缺字段时才回退到基础目标，避免页面自算漏掉已生效增量。
-  const pendingDepositAmount = funding.data?.deposit.pendingExtensionAmount ?? 0;
-  const pendingPreauthorizationAmount = funding.data?.preauthorization.pendingExtensionAmount ?? 0;
-  const depositRequirement = funding.data?.deposit.requiredAmount ?? Number(detail?.depositAmount ?? 0) + pendingDepositAmount;
-  const preauthorizationRequirement = funding.data?.preauthorization.requiredAmount ?? Number(detail?.preAuthAmount ?? 0) + pendingPreauthorizationAmount;
+  const pendingDepositAmount = fundingBalance?.deposit.pendingExtensionAmount ?? 0;
+  const pendingPreauthorizationAmount = fundingBalance?.preauthorization.pendingExtensionAmount ?? 0;
+  const depositRequirement = fundingBalance?.deposit.requiredAmount ?? Number(detail?.depositAmount ?? 0) + pendingDepositAmount;
+  const preauthorizationRequirement = fundingBalance?.preauthorization.requiredAmount ?? Number(detail?.preAuthAmount ?? 0) + pendingPreauthorizationAmount;
   // 服务端关单会同时检查费用审核、续租退款审核、检查异常和三本资金账。
   // 页面必须展示同一组阻断原因，否则按钮可点却必然 409，运营只能靠猜。
   const settleBlockers = [
-    !funding.data ? (funding.isLoading ? "正在读取资金余额" : "资金余额读取失败") : undefined,
+    !fundingBalance ? (funding.isLoading ? "正在读取资金余额" : "资金余额读取失败") : undefined,
     extensions.isLoading || inspections.isLoading ? "正在读取结算审核状态" : undefined,
     orderHasPendingFee ? "有待裁定的费用事项" : undefined,
     (extensions.data ?? []).some((row) => row.status === "effective" && row.pricingSnapshot?.refundReview?.status === "pending")
@@ -1131,14 +1146,14 @@ function RentalOrderDetailContent() {
     // 没有实际履约字段，不能因缺省值而永久阻断历史订单结算。
     (detail?.serviceSnapshots ?? []).some((row) => Boolean(row.occurrenceId) && ["not_started", "in_progress"].includes(row.executionStatus ?? "not_started"))
       ? "有未收口的增值服务（需先完成、取消或记录失败）" : undefined,
-    funding.data && funding.data.rental.balance > 0.005 ? "租金及费用尚未收齐" : undefined,
-    funding.data && funding.data.rental.balance < -0.005 ? "仍有租金退款待办理" : undefined,
-    funding.data && depositRequirement > 0 && funding.data.deposit.collected + 0.005 < depositRequirement
+    fundingBalance && fundingBalance.rental.balance > 0.005 ? "租金及费用尚未收齐" : undefined,
+    fundingBalance && fundingBalance.rental.balance < -0.005 ? "仍有租金退款待办理" : undefined,
+    fundingBalance && depositRequirement > 0 && fundingBalance.deposit.collected + 0.005 < depositRequirement
       ? "押金尚未足额收取" : undefined,
-    funding.data && preauthorizationRequirement > 0 && funding.data.preauthorization.frozen + 0.005 < preauthorizationRequirement
+    fundingBalance && preauthorizationRequirement > 0 && fundingBalance.preauthorization.frozen + 0.005 < preauthorizationRequirement
       ? "预授权尚未足额冻结" : undefined,
-    funding.data && funding.data.deposit.balance > 0.005 ? "仍有押金余额未处理" : undefined,
-    funding.data && funding.data.preauthorization.balance > 0.005 ? "仍有预授权余额未处理" : undefined
+    fundingBalance && fundingBalance.deposit.balance > 0.005 ? "仍有押金余额未处理" : undefined,
+    fundingBalance && fundingBalance.preauthorization.balance > 0.005 ? "仍有预授权余额未处理" : undefined
   ].filter((row): row is string => Boolean(row));
   // 当前该还的时间：续租过就是新时间。约定归还（endAt）不因续租改写（需求 4.6.9）。
   const detailEndAt = detail?.effectiveEndAt ?? detail?.endAt ?? new Date().toISOString();
@@ -1235,7 +1250,7 @@ function RentalOrderDetailContent() {
   return <TableRefreshProvider onRefresh={() => order.refetch()} busy={order.isFetching}>
     <CorePage title={detail?.orderNo ?? t("订单详情")} actions={pageActions}>
     <QueryState loading={order.isLoading} error={order.error}>{detail && <div className={detailStyles.stack}>
-  <OrderDetailSummary CustomerPreview={context.components.CustomerPreview} order={detail} funding={!funding.isError && canViewFunding ? funding.data : undefined} fundingState={!canViewFunding ? "restricted" : funding.isError ? "error" : funding.data ? "ready" : "loading"} pickupLabel={profile.data?.terminology.pickupLabel} deliveryAddress={detail.deliveryAddressSnapshot ? ((() => {
+  <OrderDetailSummary CustomerPreview={context.components.CustomerPreview} order={detail} funding={fundingBalance} fundingState={!canViewFunding ? "restricted" : funding.isError ? "error" : fundingBalance ? "ready" : "loading"} pickupLabel={profile.data?.terminology.pickupLabel} deliveryAddress={detail.deliveryAddressSnapshot ? ((() => {
             const address = revealedDeliveryAddress?.orderId === detail.id ? revealedDeliveryAddress.snapshot : detail.deliveryAddressSnapshot!;
             const fullPhoneVisible = revealedDeliveryAddress?.orderId === detail.id;
             return <Space wrap>
@@ -1426,21 +1441,21 @@ function RentalOrderDetailContent() {
           }
         ]} /> : <span style={{ color: "var(--text-secondary)" }}>{t("当前订单没有需要人工裁定的费用事项。")}</span>}
       </ListSection>}
-{canViewFunding ? <OrderFundingPanel order={detail} funding={funding.data} loading={funding.isFetching} error={funding.isError} refresh={() => funding.refetch()} depositRequirement={depositRequirement} preauthorizationRequirement={preauthorizationRequirement} actions={{
- rental: <>{canSettleFunding && funding.data?.simulationAllowed === true && <Space wrap>
-            {funding.data.rental.balance + funding.data.rental.pendingExtensionAmount > 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "append" })}>{t("登记模拟收款／补款")}</Button>}
-            {funding.data.rental.balance < 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "refund" })}>{t("办理模拟退款")}</Button>}
-          </Space>}</>, deposit: <>{canSettleFunding && funding.data?.balanceBasis === "real" && funding.data.deposit.balance > 0 && funding.data.events.some(row => row.instrument === "deposit" && row.provider === "offline" && ["initiate", "append"].includes(row.action)) && <Space>
+{canViewFunding ? <OrderFundingPanel order={detail} funding={fundingBalance} loading={funding.isFetching} error={funding.isError} refresh={() => funding.refetch()} depositRequirement={depositRequirement} preauthorizationRequirement={preauthorizationRequirement} actions={{
+ rental: <>{canSettleFunding && fundingBalance?.simulationAllowed === true && <Space wrap>
+            {fundingBalance.rental.balance + fundingBalance.rental.pendingExtensionAmount > 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "append" })}>{t("登记模拟收款／补款")}</Button>}
+            {fundingBalance.rental.balance < 0 && <Button onClick={() => setFundingOperation({ instrument: "rental", action: "refund" })}>{t("办理模拟退款")}</Button>}
+          </Space>}</>, deposit: <>{canSettleFunding && fundingBalance?.balanceBasis === "real" && fundingBalance.deposit.balance > 0 && fundingBalance.events.some(row => row.instrument === "deposit" && row.provider === "offline" && ["initiate", "append"].includes(row.action)) && <Space>
               <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "refund", realDeposit: true })}>{t("确认线下退押")}</Button>
               <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "capture", realDeposit: true })}>{t("确认押金抵扣")}</Button>
-            </Space>}{canSettleFunding && funding.data?.simulationAllowed === true && <>{depositRequirement > 0 && !funding.data?.deposit.collected && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "initiate" })}>{t("模拟收取押金")}</Button>}
-{(funding.data?.deposit.collected ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "append" })}>{t("追加押金")}</Button>}
-{(funding.data?.deposit.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "capture" })}>{t("押金抵扣")}</Button>}
-{(funding.data?.deposit.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "refund" })}>{t("押金退款")}</Button>}
-{depositRequirement > 0 && <Button danger onClick={() => setFundingOperation({ instrument: "deposit", action: "fail" })}>{t("记录押金收取失败")}</Button>}</>}</>, preauthorization: <>{canSettleFunding && funding.data?.simulationAllowed === true && <>{preauthorizationRequirement > 0 && !funding.data?.preauthorization.frozen && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "initiate" })}>{t("模拟冻结预授权")}</Button>}
-{(funding.data?.preauthorization.frozen ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "append" })}>{t("追加预授权")}</Button>}
-{(funding.data?.preauthorization.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "capture" })}>{t("预授权转扣")}</Button>}
-{(funding.data?.preauthorization.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "release" })}>{t("释放全部预授权")}</Button>}
+            </Space>}{canSettleFunding && fundingBalance?.simulationAllowed === true && <>{depositRequirement > 0 && !fundingBalance?.deposit.collected && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "initiate" })}>{t("模拟收取押金")}</Button>}
+{(fundingBalance?.deposit.collected ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "append" })}>{t("追加押金")}</Button>}
+{(fundingBalance?.deposit.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "capture" })}>{t("押金抵扣")}</Button>}
+{(fundingBalance?.deposit.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "deposit", action: "refund" })}>{t("押金退款")}</Button>}
+{depositRequirement > 0 && <Button danger onClick={() => setFundingOperation({ instrument: "deposit", action: "fail" })}>{t("记录押金收取失败")}</Button>}</>}</>, preauthorization: <>{canSettleFunding && fundingBalance?.simulationAllowed === true && <>{preauthorizationRequirement > 0 && !fundingBalance?.preauthorization.frozen && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "initiate" })}>{t("模拟冻结预授权")}</Button>}
+{(fundingBalance?.preauthorization.frozen ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "append" })}>{t("追加预授权")}</Button>}
+{(fundingBalance?.preauthorization.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "capture" })}>{t("预授权转扣")}</Button>}
+{(fundingBalance?.preauthorization.balance ?? 0) > 0 && <Button onClick={() => setFundingOperation({ instrument: "preauthorization", action: "release" })}>{t("释放全部预授权")}</Button>}
 {preauthorizationRequirement > 0 && <Button danger onClick={() => setFundingOperation({ instrument: "preauthorization", action: "fail" })}>{t("记录预授权冻结失败")}</Button>}</>}</>,
 }} /> : <p className={detailStyles.note}>{t("当前账号无资金查看权限")}</p>}
 </div> },
@@ -1521,7 +1536,7 @@ function RentalOrderDetailContent() {
       ) : null}</div> },
     { key: "records", label: t("记录与单据"), children: <div className={detailStyles.stack}>
       {Boolean(extensions.data?.length) && <ListSection title={t("续租记录")}>
-        <Alert type="info" showIcon title={order.data.ruleSnapshot?.extension?.pricingMode === "original_total" ? t("按原价格重算完整租期，只补差价") : t("新增时段单独计费")} description={t("续租方式以本单规则快照为准；须检查后续占用及缓冲，原始账单保留。缓冲只占库存，不计租金。")}  />
+        <Alert type="info" showIcon title={detail.ruleSnapshot?.extension?.pricingMode === "original_total" ? t("按原价格重算完整租期，只补差价") : t("新增时段单独计费")} description={t("续租方式以本单规则快照为准；须检查后续占用及缓冲，原始账单保留。缓冲只占库存，不计租金。")}  />
         <Table<RentalOrderExtension> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => extensions.refetch()} loading={extensions.isLoading} refreshing={extensions.isFetching} dataSource={extensions.data ?? []} columns={[
           { title: t("次序"), dataIndex: "sequence", width: 72 },
           { title: t("延长期间"), render: (_, row) => <>{dayjs(row.originalEndAt).format("YYYY-MM-DD HH:mm")} → {dayjs(row.newEndAt).format("YYYY-MM-DD HH:mm")}</> },
@@ -1555,7 +1570,7 @@ function RentalOrderDetailContent() {
         order={detail}
         inspections={inspections.data ?? []}
         templates={templates.data ?? []}
-        funding={funding.data}
+        funding={fundingBalance}
         terminology={profile.data?.terminology}
         money={money}
       />
@@ -1919,7 +1934,7 @@ function RentalOrderDetailContent() {
         {fundingOperation && !["initiate", "release", "fail"].includes(fundingOperation.action) && <Form.Item name="amount" label={t("金额")} rules={[{ required: true }]}><InputNumber min={0.01} precision={2} prefix={symbol} style={{ width: "100%" }} /></Form.Item>}
         {fundingOperation && !["capture", "release"].includes(fundingOperation.action) && <Form.Item name="paymentMethod" label={t("收退款方式")} rules={[{ required: true, message: t("请选择收退款方式") }]}><Select options={offlinePaymentMethods.map((value) => ({ value, label: t(OFFLINE_PAYMENT_METHOD_LABELS[value]) }))} /></Form.Item>}
         {fundingOperation?.realDeposit && <>
-          <Form.Item name="sourceEventId" label={t("原线下押金实收")} rules={[{ required: true }]}><Select options={(funding.data?.events ?? []).filter(row => row.instrument === "deposit" && row.provider === "offline" && ["initiate", "append"].includes(row.action)).map(row => ({ value: row.id, label: `${row.at} · ${money(row.amount)} · ${row.id}` }))} /></Form.Item>
+          <Form.Item name="sourceEventId" label={t("原线下押金实收")} rules={[{ required: true }]}><Select options={(fundingBalance?.events ?? []).filter(row => row.instrument === "deposit" && row.provider === "offline" && ["initiate", "append"].includes(row.action)).map(row => ({ value: row.id, label: `${row.at} · ${money(row.amount)} · ${row.id}` }))} /></Form.Item>
           <Form.Item name="evidenceFileAssetId" label={t("已完成的本单线下凭证引用")} rules={[{ required: true }]}><Input /></Form.Item>
           <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => { if (value !== true) throw new Error(t("请确认实际线下处置")); } }]}><Checkbox>{t("已核实实际退押或批准的应收抵扣，并核对本单凭证")}</Checkbox></Form.Item>
         </>}

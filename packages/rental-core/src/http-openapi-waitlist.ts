@@ -12,12 +12,14 @@ const obj = (fields: Record<string, SchemaObject>, required = Object.keys(fields
 const state = values(...WAITLIST_STATUSES), status = values("available","shortage","unsupported","restricted","unavailable","incomplete");
 const place = { fulfillmentMode: values(...RENTAL_FULFILLMENT_MODES), fulfillmentLocationId: id, returnLocationId: id };
 const line = obj({ lineId: id, itemGroupId: id, quantity: { ...positive, maximum: 100000 }, parentLineId: id, pricingGroupId: id,
-  pricingUnit: values(...RENTAL_PRICING_UNIT_CODES), usageQuantity: number, alternativeItemGroupIds: { ...arrayOf(id), maxItems: 12 },
-  requirements: { type: "object", additionalProperties: text, maxProperties: 32 } }, ["lineId","itemGroupId","quantity"]);
-const service = obj({ serviceId: id, quantity: positive, scheduledStartAt: at, scheduledEndAt: at, serviceLocationId: id }, ["serviceId","quantity"]);
-const demand = obj({ ...place, lines: { ...arrayOf(line), minItems: 1, maxItems: 100 }, startAt: at, endAt: at, timeZone: text, earliestStartAt: at,
+  pricingUnit: values(...RENTAL_PRICING_UNIT_CODES), usageQuantity: { ...number, minimum: 0, exclusiveMinimum: true, maximum: 10000000 },
+  alternativeItemGroupIds: { ...arrayOf(id), maxItems: 12 },
+  requirements: { type: "object", additionalProperties: { ...text, minLength: 1, maxLength: 128 }, maxProperties: 32,
+    description: "必要规格名去除首尾空白后为 1 至 64 字符，不得重名。" } }, ["lineId","itemGroupId","quantity"]);
+const service = obj({ serviceId: id, quantity: { ...positive, maximum: 100000 }, scheduledStartAt: at, scheduledEndAt: at, serviceLocationId: id }, ["serviceId","quantity"]);
+const demand = obj({ ...place, lines: { ...arrayOf(line), minItems: 1, maxItems: 100 }, startAt: at, endAt: at, timeZone: { ...text, minLength: 1, maxLength: 80 }, earliestStartAt: at,
   latestStartAt: at, alternativeLocations: { ...arrayOf(obj(place, ["fulfillmentLocationId","fulfillmentMode"])), maxItems: 8 }, deliveryAddressId: id,
-  services: { ...arrayOf(service), maxItems: 50 }, budget: obj({ amount: number, currency: values(...RENTAL_CURRENCY_CODES) }) },
+  services: { ...arrayOf(service), maxItems: 50 }, budget: obj({ amount: { ...number, minimum: 0, maximum: 9999999999.99, multipleOf: 0.01 }, currency: values(...RENTAL_CURRENCY_CODES) }) },
   ["fulfillmentMode","fulfillmentLocationId","lines","startAt","endAt","timeZone"]);
 const fields = obj({ demand, expiresAt: at, consent: obj({ sms: bool, intervalHours: { ...positive, minimum: 24, maximum: 8760 } }, ["sms"]) }, ["demand"]);
 const base = { operationId: op, confirmed: { ...bool, enum: [true] } };
@@ -39,6 +41,8 @@ const notice = { opportunityId: id, revision: positive, observedAt: at, expiresA
 const noticeFields = ["opportunityId","revision","observedAt","expiresAt","status"];
 const receipt = obj({ state: values("committed"), operationId: op, action: values("register","revise","pause","resume","cancel","delegate","revoke","open","quote","order","notify"),
   intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count,
+  expiresAt: at, reserved: intent.reserved,
+  associationPending: { ...bool, enum: [true], description: "原订单已成功，候补关联待补齐。仅核原单，不可重新下单。" },
   notices: arrayOf(obj({ ...notice, intentId: id }, [...noticeFields,"intentId"])) }, ["state","operationId","action"]);
 const rejection = (action: "quote" | "order") => ({ state: values("rejected"), operationId: op, action: values(action),
   reason: values(action === "quote" ? "selection_changed" : "order_not_accepted"), retryable: { ...bool, enum: [false] } });

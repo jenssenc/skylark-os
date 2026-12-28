@@ -25,7 +25,8 @@ export function CarrierShipmentPanel({ order }: { order: RentalOrder }) {
   const queryClient = useQueryClient();
   const [form] = Form.useForm<{ carrierName: string; trackingNumber: string; occurredAt: dayjs.Dayjs }>();
   const [files, setFiles] = useState<EvidenceFile[]>([]);
-  const events = useQuery({ queryKey: ["rental-core", "carrier-shipment", order.id, queryScope], queryFn: ({ signal }) => rentalCoreApi.carrierShipmentEvents(order.id, { signal }) });
+  const events = useQuery({ queryKey: ["rental-core", "carrier-shipment", order.id, queryScope], refetchInterval: false,
+    queryFn: ({ signal }) => rentalCoreApi.carrierShipmentEvents(order.id, { signal }) });
   const signed = events.data?.find((row) => row.type === "customer_signed");
   const outbound = events.data?.find((row) => row.type === "outbound_dispatched");
   const handoff = events.data?.find((row) => row.type === "customer_handoff");

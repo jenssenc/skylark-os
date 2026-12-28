@@ -5,6 +5,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table } from "@rental-os/platform-admin/ui";
 import type { WaitlistPeriod } from "@rental-os/rental-core";
 import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
+import { RentAssetLink } from "./RentAssetShares";
 import { accountingGap } from "../catalog/asset-accounting-messages";
 import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
@@ -58,9 +59,9 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   }}>{id}</Button>;
   const assets = (trade: Insight["trades"][number]) => <Table rowKey={row => JSON.stringify([row.assetId, row.month])}
     dataSource={trade.assets} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
-      { title: t("资产编号"), dataIndex: "assetId" }, { title: t("服务月份"), dataIndex: "month" },
+      { title: t("资产或批次"), render: (_, row) => <RentAssetLink asset={row} /> }, { title: t("服务月份"), dataIndex: "month" },
       { title: t("已归属租金"), render: (_, row) => amount(row.rent, trade.currency) },
-      { title: t("操作"), render: (_, row) => <AssetPeriodLink assetId={row.assetId} month={row.month} check={check} /> }
+      { title: t("操作"), render: (_, row) => <AssetPeriodLink subject={row} month={row.month} check={check} /> }
     ]} />;
   return <ListSection title={t("联合核对")} extra={<Button onClick={() => setOpen(false)}>{t("收起")}</Button>}>
     <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
@@ -95,7 +96,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
               { title: t("缺件数量"), render: (_, line) => line.missingQuantity ?? t("未提供") }, { title: t("原因"), render: (_, line) => t(line.reason) }
             ]} /> }} />
         </ListSection>
-        <ListSection title={t("原报价、订单与逐件归属")}>
+        <ListSection title={t("原报价、订单与经营归属")}>
           <Table rowKey="quoteId" dataSource={data.trades} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
             { title: t("来源"), render: (_, row) => row.intentId ? intent(row.intentId) : t(sources[row.source]) },
             { title: t("采用方案"), render: (_, row) => t(planLabels[row.kind]) }, { title: t("报价单"), dataIndex: "quoteId" },

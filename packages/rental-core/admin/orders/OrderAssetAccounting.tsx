@@ -4,16 +4,17 @@ import { Alert, RecordFacts, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { rentCashTargetKey, type AssetAccounting, type AssetAccountingLine } from "@rental-os/rental-core";
 import { accountingIssues as issues } from "../catalog/asset-accounting-messages";
 import { OrderMoney } from "./OrderDetailSummary";
-import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
+import { AssetPeriodLink, rentSubject } from "../catalog/AssetPeriodLink";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
-import { pendingAttribution, RentAssetLink } from "./RentAssetShares";
+import { RentAssetLink } from "./RentAssetShares";
 import { detailChargeLabels } from "./orderDetailPresentation";
 import styles from "./OrderDetail.module.css";
 
 const movementLabels = { receipt: "订单实收", refund: "客户实退", allocation: "企业本单核销", reversal: "企业核销冲销" };
-const reasons: Record<string, string> = { ...issues, ...pendingAttribution };
 
-export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }) {
+export function OrderAssetAccounting({ snapshot, pendingReason }: {
+  snapshot: AssetAccounting; pendingReason(quoteLine: number, reason: string): string;
+}) {
   const { t, locale } = useLocale();
   const { getSession, session, runtime } = useRentalOrderContext();
   const scope = rentalOrderSessionIdentity(session, runtime.currentSessionEpoch());
@@ -37,7 +38,7 @@ export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }
       { title: t("确认租金金额"), render: (_, row) => money(row.amount) }
     ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: line =>
       <Table rowKey="assetId" dataSource={line.assets} pagination={false} scroll={{ x: "max-content" }} columns={[
-        { title: t("资产编号"), render: (_, asset) => <RentAssetLink asset={asset} /> },
+        { title: t("资产或批次"), render: (_, asset) => <RentAssetLink asset={asset} /> },
         { title: t("已确认归属"), render: (_, asset) => money(asset.amount) },
         { title: t("实收归属"), render: (_, asset) => money(asset.cash?.collected) },
         { title: t("实退归属"), render: (_, asset) => money(asset.cash?.refunded) },
@@ -46,10 +47,10 @@ export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }
       ]} expandable={{ rowExpandable: asset => asset.months.length > 0, expandedRowRender: asset =>
         <Table rowKey="month" dataSource={asset.months} pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("服务月份"), dataIndex: "month" },
-          { title: t("计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
+          { title: t(rentSubject(asset)?.kind === "lot" ? "计租内数量加权小时" : "计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
           { title: t("舍入尾差"), render: (_, part) => money(part.roundingCent / 100) },
           { title: t("已确认归属"), render: (_, part) => money(part.amount) },
-          { title: t("操作"), render: (_, part) => <AssetPeriodLink assetId={asset.assetId} month={part.month} check={check} /> }
+          { title: t("操作"), render: (_, part) => <AssetPeriodLink subject={asset} month={part.month} check={check} /> }
         ]} /> }} /> }} />;
   const months = (name: string, rows: AssetAccounting["serviceMonths"]) => <Table rowKey="month" dataSource={rows}
     pagination={{ pageSize: 12 }} columns={[
@@ -71,7 +72,8 @@ export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }
     ]} />
   </>;
   return <div className={styles.stack}>
-    <p className={styles.note}>{t("截至")} {at(snapshot.observedAt)} · {timeZone} · {currency}</p>
+    <p className={styles.note}>{t("截至")} <time dateTime={snapshot.observedAt}>{at(snapshot.observedAt)}</time>
+      {" · "}{t("时区")} <bdi translate="no" dir="ltr" className={styles.timeZone}>{timeZone}</bdi> · {currency}</p>
     {snapshot.issues.length > 0 && <Alert type="warning" title={snapshot.issues.map(key => t(issues[key])).join(" · ")} />}
     <RecordFacts items={[
       { key: "original", label: t("原始净租金"), value: money(snapshot.originalNet) },
@@ -81,11 +83,11 @@ export function OrderAssetAccounting({ snapshot }: { snapshot: AssetAccounting }
       { key: "confirmed", label: t("确认租金金额"), value: money(snapshot.confirmedRent) }
     ]} />
     {snapshot.pendingLines.length > 0 && <Table rowKey="quoteLine" dataSource={snapshot.pendingLines} pagination={{ pageSize: 10 }} columns={[
-      { title: t("报价行"), dataIndex: "quoteLine" }, { title: t("待核原因"), render: (_, row) => t(reasons[row.reason] ?? row.reason) },
+      { title: t("报价行"), dataIndex: "quoteLine" }, { title: t("待核原因"), render: (_, row) => pendingReason(row.quoteLine, row.reason) },
       { title: t("待归属"), render: (_, row) => money(row.amount) }
     ]} />}
     <Tabs aria-label={t("订单经营核对")} items={[
-      { key: "lines", label: t("逐件归属"), children: lines },
+      { key: "lines", label: t("资产与批次归属"), children: lines },
       { key: "fees", label: t("其他费用"), children: <Table rowKey="code" dataSource={snapshot.fees} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
         { title: t("原费用行编码"), dataIndex: "code" }, { title: t("费用项"), render: (_, row) => t(detailChargeLabels[row.type] ?? row.type) },
         { title: t("金额"), render: (_, row) => money(row.amount) },

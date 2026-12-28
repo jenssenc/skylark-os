@@ -2,7 +2,7 @@
  * 会话操作复用调用方原事务，按租户、账号、会话、成员、角色及权限顺序持锁。
  * 明确空间要求启用的成员关系，业务动作和 Core 准入由原 Auth/Guard 裁定。 */
 import { prismaRuntime } from "@rental-os/platform-server/prisma-runtime";
-import { lockPlatformPermissionRowsForRead } from "@rental-os/platform-server/principal";
+import { lockPlatformPermissionRowsForRead, lockPlatformPermissionRowsForUpdate } from "@rental-os/platform-server/principal";
 import { ConflictException, ForbiddenException, UnauthorizedException } from "@nestjs/common";
 import type { Prisma, WorkspaceStatus as PrismaWorkspaceStatus } from "@prisma/client";
 import type { RoleScope, SystemDataScope, SystemUserRow } from "@rental-os/platform-contracts";
@@ -216,11 +216,9 @@ export class RentalWorkspacePrincipalRepository<Transaction extends RentalWorksp
       const permissions = await tx.$queryRaw<Array<{ permissionId: string }>>(prismaRuntime.sql`SELECT "permissionId" FROM \"RolePermission\" WHERE "roleId" = ${roleId} ORDER BY "permissionId" ${identityLockSql}`);
       for (const row of permissions) permissionIds.add(row.permissionId);
     }
-    if (identityLock === "shared" && expected.audience === "operator") await lockPlatformPermissionRowsForRead(permissionIds,
-      (query, ...values) => tx.$queryRaw(prismaRuntime.sql(query, ...values)));
-    else for (const permissionId of [...permissionIds].sort()) {
-      await tx.$queryRaw(prismaRuntime.sql`SELECT id FROM \"Permission\" WHERE id = ${permissionId} ${identityLockSql}`);
-    }
+    // 保留原锁模式，在同一事务内复用底座排序及分批，避免大角色逐项往返时占住租户锁。
+    const lockPermissions = identityLock === "shared" ? lockPlatformPermissionRowsForRead : lockPlatformPermissionRowsForUpdate;
+    await lockPermissions(permissionIds, (query, ...values) => tx.$queryRaw(prismaRuntime.sql(query, ...values)));
     // 即使没有成员行，也先复验原会话及租户角色，不能用空间不可用掩盖撤销/切换。
     const scoped = await this.readMemberSessionUser(tx, expected);
     // 缺原成员锁时，后续读到的新成员不能使本次操作获得业务权。

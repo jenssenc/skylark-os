@@ -7,7 +7,7 @@ import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
-import { waitOrderProof, waitOrderSource } from "./postgres-waitlist-order";
+import { waitConversionRevision, waitConversionSource, waitOrderProof } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_NOTICE_REASONS } from "./waitlist";
 import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
@@ -89,6 +89,23 @@ async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: Wa
     ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
   return { at, base, instant, locations };
 }
+/** 成交统计和联合经营共用同一截止口径。已消费而未补齐的原单不能按“只有报价”参与汇总。 */
+async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, instant, locations }: Awaited<ReturnType<typeof cohort>>) {
+  const totals = await tx.$queryRaw<{ instant: boolean; quoteId: string; orderId: string | null; verified: boolean | null }[]>(sql`${base}
+    SELECT s."intentId" IS NULL AS instant,s."quoteId",CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId",
+      CASE WHEN v.id IS NULL OR q.id IS NULL OR q."originalOperationKey" IS NULL OR q."originalInputHash" IS NULL THEN FALSE
+        WHEN s."convertedAt"<=${postgresUtc(at)} THEN r."orderId"=s."orderId" AND o."createdAt"<=${postgresUtc(at)}
+        AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitConversionRevision}))
+        ELSE s."orderId" IS NOT NULL OR q."consumedAt" IS NULL OR q."consumedAt">${postgresUtc(at)} END AS verified
+    ${waitConversionSource}
+    LEFT JOIN cohort c ON c.id=s."intentId" AND c."customerId"=s."customerId"
+    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
+      AND (c.id IS NOT NULL OR s."observationId" IN (${instant}))
+      ${actor.locations ? sql`AND (v.id IS NULL OR v.places <@ CAST(${locations} AS JSONB))` : sql``} LIMIT 10001`);
+  if (totals.length > 10000) throw new ConflictException("候补成交原件较多，请缩短统计期间或选择地点和型号");
+  if (totals.some(row => row.verified !== true)) throw new ConflictException("候补成交与原建单收据待核对，暂不能汇总");
+  return totals;
+}
 export class WaitRead {
   constructor(private readonly store: WaitStore, private readonly core: InsightCore) {}
   insight(actor: WaitActor, period: WaitlistPeriod) {
@@ -98,6 +115,11 @@ export class WaitRead {
       const check = await this.store.access.enter(tx, actor);
       const range = await cohort(this.store, tx, actor, period);
       const result = await rentalInsight(tx, actor, period, range, this.core, visibleOrders, this.store.access.entitlement);
+      const links = await conversionSources(tx, actor, range);
+      const byQuote = new Map(links.map(link => [link.quoteId, link.orderId]));
+      if (byQuote.size !== result.trades.length || result.trades.some(row => byQuote.get(row.quoteId) !== row.orderId)
+        || result.demands.filter(row => row.status === "converted").length !== links.filter(row => !row.instant && row.orderId).length)
+        throw new ConflictException("候补修订和原订单关联尚未对齐，暂不能联合汇总");
       await check();
       return result;
     }, { isolationLevel: "RepeatableRead", timeout: 20000 });
@@ -173,7 +195,8 @@ export class WaitRead {
     if (actor.client || !orderPermission()) throw new ForbiddenException("转化统计需当前订单查看权限");
     if (period.locationId) assertPlaces(actor, [period.locationId]);
     return this.store.access.run(actor, async tx => {
-      const { at, base, instant, locations } = await cohort(this.store, tx, actor, period);
+      const range = await cohort(this.store, tx, actor, period);
+      const { at, base, instant, locations } = range;
       const [counts] = await tx.$queryRaw<Pick<WaitlistStatistics,"registered"|"active"|"paused"|"cancelled"|"expired">[]>(sql`${base}
         SELECT COUNT(*)::int AS registered, COUNT(*) FILTER (WHERE status='active')::int AS active, COUNT(*) FILTER (WHERE status='paused')::int AS paused,
         COUNT(*) FILTER (WHERE status='expired')::int AS expired,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM cohort`);
@@ -186,28 +209,23 @@ export class WaitRead {
       // 当次找货沿同一登记时间窗，独立计数。
       const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);
       // 沿原订单权限逐号复验；只取窄投影，超出同步核对范围时不能拿截断的订单计算转化率。
-      const totals = await tx.$queryRaw<{ instant: boolean; orderId: string | null; verified: boolean | null }[]>(sql`${base}
-        SELECT s."intentId" IS NULL AS instant,CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId",
-          CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN r."orderId"=s."orderId" AND o."createdAt"<=${postgresUtc(at)}
-            ELSE s."orderId" IS NOT NULL OR q."consumedAt" IS NULL OR q."consumedAt">${postgresUtc(at)} END AS verified
-        ${waitOrderSource}
-        WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
-          AND (EXISTS (SELECT 1 FROM cohort c WHERE c.id=s."intentId" AND c."customerId"=s."customerId") OR s."observationId" IN (${instant}))
-          ${actor.locations ? sql`AND v.places <@ CAST(${locations} AS JSONB)` : sql``} LIMIT 10001`);
-      if (totals.length > 10000) throw new ConflictException("候补成交原件较多，请缩短统计期间或选择地点和型号");
-      if (totals.some(row => row.verified !== true)) throw new ConflictException("候补成交与原建单收据待核对，暂不能汇总");
+      const totals = await conversionSources(tx, actor, range);
       const ids = totals.flatMap(x => x.orderId ? [x.orderId] : []);
       const orders = await visibleOrders(tx, actor, ids);
       if (orders.size !== ids.length) throw new ForbiddenException("当前订单范围不覆盖所选候补，请收窄统计范围");
       const cancelledOrders = await tx.rentalOrder.count({ where: { tenantId: actor.tenantId, workspaceId: actor.workspaceId,
         id: { in: totals.flatMap(x => !x.instant && x.orderId ? [x.orderId] : []) }, cancelledAt: { lte: at } } });
+      // 仅联系偏好变更的修订可能还未复查；此时只取该修订明确保留的原时点摘要，不往前猜测另一份需求。
       const shortages = await tx.$queryRaw<WaitlistStatistics["shortages"]>(sql`${base}
         SELECT part->>'itemGroupId' AS "itemGroupId",COUNT(DISTINCT c.id)::int AS intents,
-          CASE WHEN bool_and(part ? 'missingQuantity') THEN SUM((part->>'missingQuantity')::int)::int END AS "missingQuantity"
-        FROM cohort c CROSS JOIN LATERAL (SELECT result FROM rental_waitlist_observations WHERE "tenantId"=${actor.tenantId}
-          AND "workspaceId"=${actor.workspaceId} AND "intentId"=c.id AND revision=c.revision AND "observedAt"<=${postgresUtc(at)}
-          ORDER BY "observedAt" DESC,id LIMIT 1) observation CROSS JOIN LATERAL jsonb_array_elements(result->'shortages') AS part
+          CASE WHEN bool_and(part->>'missingQuantity' IS NOT NULL) THEN SUM((part->>'missingQuantity')::bigint)::double precision END AS "missingQuantity"
+        FROM cohort c LEFT JOIN LATERAL (SELECT result FROM rental_waitlist_observations WHERE "tenantId"=${actor.tenantId}
+          AND "workspaceId"=${actor.workspaceId} AND "customerId"=c."customerId" AND "intentId"=c.id AND revision=c.revision AND "observedAt"<=${postgresUtc(at)}
+          ORDER BY "observedAt" DESC,id LIMIT 1) observation ON TRUE
+        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(observation.result, c.snapshot->'lastObservation')->'shortages') AS part
         WHERE c.status='active' GROUP BY part->>'itemGroupId' ORDER BY intents DESC, "itemGroupId"`);
+      if (shortages.some(row => row.missingQuantity !== null && !Number.isSafeInteger(row.missingQuantity)))
+        throw new ConflictException("缺件合计超出可精确显示范围，请收窄统计范围");
       const converted = totals.filter(x => !x.instant && x.orderId).length;
       if (converted + counts.active + counts.paused + counts.cancelled + counts.expired !== counts.registered)
         throw new ConflictException("候补修订和实际订单的转化记录尚未对齐，请先核对原单");

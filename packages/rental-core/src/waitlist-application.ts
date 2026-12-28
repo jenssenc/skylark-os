@@ -3,6 +3,7 @@ import { ForbiddenException, NotFoundException } from "@nestjs/common";
 import { CoreAccessError } from "@rental-os/core-host";
 import { MemberCoreAssignmentSchema } from "@rental-os/core-contracts";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import type { RentalApplication } from "./application";
 import type { RentalBusinessFactContacts } from "./business-fact-storage";
 import { RENTAL_APPLICATION_JOB_DESCRIPTORS, type RentalApplicationWorkerAuthority } from "./application-participants";
@@ -16,7 +17,7 @@ import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type Wai
 import { WaitTrade } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
-import { WaitNotifications, waitEvent, waitFrequency, waitSmsKeys, previewSource } from "./waitlist-notifications";
+import { WaitNotifications, waitEvent, waitFrequency, waitNoticeEntry, waitPriceCurrent, waitSmsKeys, previewSource } from "./waitlist-notifications";
 import { storedWaitPolicy } from "./waitlist-policy";
 import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistOriginal, type WaitlistMatch } from "./waitlist";
 import { canManageWorkspaceWideNotifications } from "./workbench";
@@ -60,7 +61,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
         const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date;
-          result: WaitlistMatch; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
+          result: WaitlistMatch & { priceSequence?: number }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
           SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
@@ -81,8 +82,9 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const variableKeys = waitSmsKeys(entry.body, entry.variableSchema);
         if (!variableKeys) return "notice_unavailable";
         const policy = storedWaitPolicy(entry.present ? entry.policy : undefined);
-        if (entry.previewSource !== previewSource(entry.result, { id: log.templateId, version: log.templateVersion,
-          providerTemplateCode: entry.providerTemplateCode }, policy)) return "notice_unavailable";
+        const template = { id: log.templateId, version: log.templateVersion, providerTemplateCode: entry.providerTemplateCode };
+        if (!entry.previewSource || entry.result.observedAt !== entry.observedAt.toISOString()
+          || entry.previewSource !== previewSource(entry.result, template, policy)) return "notice_unavailable";
         const userId = entry.approvedBy;
         const [assigned] = await tx.$queryRaw<{ state: string; revision: bigint; operationId: string }[]>(sql`
           SELECT state,revision,operation_id AS "operationId" FROM platform_member_core_assignments
@@ -105,12 +107,27 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,row.customerId,userId,user.dataScope,locations);
         if (row.orderBound || row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
           || !row.fields.consent?.sms || !row.checkedAt) return "intent_changed";
+        // available 标记连续供给轮次，不保证排队后仍可成交。本人或受托员工的较新观察
+        // 若已受限、未查清或只剩另一方案，不能用旧短信提示原方案仍有货。
+        if (row.observation?.status !== "available" || row.observation.observedAt < entry.result.observedAt) return "supply_changed";
+        if (row.observation.observedAt > entry.result.observedAt) {
+          const latest = await tx.$queryRaw<Array<{ result: WaitlistMatch }>>(sql`SELECT result FROM rental_waitlist_observations
+            WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${row.customerId}
+              AND "intentId"=${row.id} AND revision=${row.revision} AND "demandKey"=${row.demandKey}
+              AND "observedAt"=${postgresUtc(new Date(row.observation.observedAt))} LIMIT 2`);
+          if (latest.length !== 1 || previewSource(latest[0].result, template, policy) !== entry.previewSource) return "supply_changed";
+        }
         const contact = await waitCustomer(tx, scope, row.customerId);
+        if (!contact.phone) return "contact_unavailable";
+        const variables = log.variables;
+        if (!variables || typeof variables !== "object" || Array.isArray(variables)
+          || (variables.entry !== waitNoticeEntry(id, contact.serviceCode) && variables.entry !== waitNoticeEntry(id))
+          || variables.observedAt !== entry.result.observedAt) return "invalid_source";
         if (!log.recipientEncrypted || input.secrets.decrypt(log.recipientEncrypted).recipient !== contact.phone.trim()
           || access.contactKey(scope, row.customerId, contact.phone) !== row.contactHash) return "contact_changed";
         if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
-        if (!await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";
+        if (!await waitPriceCurrent(tx, scope, entry.result) || !await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";
         return { providerTemplateCode: entry.providerTemplateCode, variableKeys };
       } catch (error) {
         if (error instanceof ForbiddenException || error instanceof NotFoundException

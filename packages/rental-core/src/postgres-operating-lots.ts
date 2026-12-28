@@ -271,6 +271,17 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await scope.current(); return { rows:records, after:after??null, nextAfter:rows.length>50?records.at(-1)!.id:null };
     },{isolationLevel:"RepeatableRead"});
   }
+  /** 原交接可以早于拆并。新归集与拆并、处置共用批次行锁。 */
+  async rentSource(tx: Tx, tenantId: string, id: string, lock: boolean, mapping: boolean) {
+    const scope = this.scope(tx, tenantId, mapping);
+    await scope.current();
+    const record = await this.load(tx, scope, id, lock);
+    if (!record) throw new NotFoundException("经营批次不在当前范围");
+    await this.roots(tx, scope, record);
+    await this.lineage(tx, scope, record);
+    await scope.current();
+    return record;
+  }
   async exitSource(tx: Tx, tenantId: string, id: string, lock: boolean): Promise<AssetExitSubject> {
     const scope = this.scope(tx, tenantId);
     await scope.current();

@@ -9,7 +9,7 @@ import { isDeliveryMode } from "../../core/cart";
 import { loadCatalog } from "../../core/catalogStore";
 import { clockCalibrated, serverNow } from "../../core/clock";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { actionKey, pendingActionKey, releaseActionKey } from "../../core/keys";
 import { chargeLabel, extensionLabel, fulfillmentLabel } from "../../core/labels";
@@ -17,7 +17,7 @@ import { cachedMerchant } from "../../core/merchant";
 import { formatMoney } from "../../core/money";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
 import { presentOrder, type OrderPresentation } from "../../core/status";
-import { contextVersion, currentSession, currentServiceCode, isSignedIn, sessionEvents } from "../../core/session";
+import { contextVersion, currentSession, currentServiceCode, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
 import { formatBusinessDateTime, zoneLabel } from "../../core/time";
 import { ROUTES, buildUrl, callPhone, navigate, requireSignIn, toast } from "../../core/ui";
 import { zoneOf, ensureCurrentZone } from "../../core/zones";
@@ -41,9 +41,10 @@ interface OrderData {
   sourceBusy: boolean;
   sourceText: string;
   sourceIntent: string;
-  order?: ClientOrderView;
-  funding?: RentalFundingBalance;
-  fulfillment?: ClientFulfillmentView;
+  serviceName: string;
+  order?: ClientOrderView | null;
+  funding?: RentalFundingBalance | null;
+  fulfillment?: ClientFulfillmentView | null;
   extensions: Array<{ id: string; label: string; period: string; amount: number; status: string; tone: string }>;
   presentation?: OrderPresentation;
   currency: string;
@@ -130,6 +131,7 @@ Page({
   behaviors: [themeBehavior],
   data: {
     view: loadingState(),
+    serviceName: "",
     sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "",
     extensions: [],
     currency: "",
@@ -311,7 +313,7 @@ Page({
           const opened = await controller.openOrder(id => {
             requireContext(requested);
             if (id !== this.orderId) throw Error('client_order_navigation_changed');
-            navigate(buildUrl(ROUTES.order, { id }));
+            navigate(buildUrl(ROUTES.order, { id, service: this.serviceCode }));
           });
           if (!opened) throw Error('client_order_navigation_unavailable');
         },
@@ -360,6 +362,8 @@ Page({
       this.disposeClientTask();
       if (event.type === "refreshed") return;
       this.loadVersion++; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
+      this.setData({ view: blockedState("本人或服务已变化", "请重新核对订单所属服务。", "回订单列表", "none"),
+        order: null, funding: null, fulfillment: null, serviceName: "", showCancel: false, showGuide: false, showFee: false });
       this.setData({ aiNativeOrderProjection: null, aiOrderFactsExpanded: false, exchangeRequests: [], exchangeLoadError: "", exchangeLoading: false, exchangeBlocked: true, exchangePending: false, showExchangeConsent: false, exchangeConsentReason: "", exchangeConsentTarget: undefined, exchangeConfirming: false });
     });
     this.aiOrderFactsActive = true;
@@ -410,20 +414,32 @@ Page({
   async load(): Promise<void> {
     this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
     this.withdrawEntryActions();
-    if (!this.orderId || !isSignedIn()) return;
+    const principal = principalVersion(), session = currentSession();
+    if (!this.orderId || !session) return;
     const token = ++this.loadVersion; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
     this.setData({ exchangeRequests: [], exchangeLoadError: "", exchangeLoading: false, exchangeBlocked: true, exchangePending: false, showExchangeConsent: false, exchangeConsentReason: "", exchangeConsentTarget: undefined, exchangeConfirming: false });
     try {
       // 深链接/历史进入：订单属于其他服务时先经服务端切换（保护未提交清单）。
       if (this.serviceCode && currentServiceCode() !== this.serviceCode) {
-        const ok = await ensureServiceForOrder(this.serviceCode);
-        if (!this.aiOrderFactsActive) return;
+        const target = await resolveOrderService(this.serviceCode);
+        if (token !== this.loadVersion || !this.aiOrderFactsActive || principalVersion() !== principal) return;
+        if (!target) {
+          this.setData({ view: blockedState("订单所属服务当前不可访问", "请核对当前会员与服务。", "刷新服务列表", "retry") });
+          return;
+        }
+        const ok = await ensureServiceForOrder(target.code, target.name);
+        if (!this.aiOrderFactsActive || principalVersion() !== principal) return;
         if (!ok) {
           if (token !== this.loadVersion) return;
           this.setData({ view: blockedState("已保留当前租赁", "查看该订单需要切换到它所属的服务。", "回订单列表", "none") });
           return;
         }
-        if (currentServiceCode() !== this.serviceCode) return;
+        const next = currentSession();
+        if (next?.serviceCode !== target.code || next.tenantCode !== session.tenantCode || next.customer.customerId !== session.customer.customerId
+          || next.customer.customerType !== session.customer.customerType) {
+          this.setData({ view: blockedState("服务或本人身份已变化", "请重新选择订单。", "回订单列表", "none") });
+          return;
+        }
         // The switch invalidated the old load; bind a fresh read to the new session.
         return this.load();
       }
@@ -438,15 +454,23 @@ Page({
         service ? loadCatalog(service, false).catch(() => undefined) : Promise.resolve(undefined),
         ensureCurrentZone()
       ]);
-      if (token !== this.loadVersion) return;
-      if (!this.aiOrderFactsActive || order.id !== this.orderId) throw Error('原订单页面已变化');
+      if (token !== this.loadVersion || principalVersion() !== principal || currentServiceCode() !== service) return;
+      if (!this.aiOrderFactsActive || order.id !== this.orderId || funding && funding.orderId !== order.id
+        || fulfillment && fulfillment.orderId !== order.id || extensions.some(row => row.orderId !== order.id)) {
+        this.setData({ order: null, funding: null, fulfillment: null, serviceName: "", showCancel: false, showGuide: false, showFee: false,
+          view: blockedState("原订单资料不一致", "请从本人订单重新核对。", "回订单列表", "none") });
+        return;
+      }
+      this.serviceCode = service;
       this.render(order, funding, fulfillment, extensions, fees, catalog);
-      this.setData({ sourceAvailable: currentSession()?.customer.customerType === "personal" });
+      this.setData({ sourceAvailable: currentSession()?.customer.customerType === "personal",
+        serviceName: session.services.find(row => row.code === service)?.name || service });
       void this.loadExchangeProgress();
     } catch (error) {
       if (token !== this.loadVersion || isApiError(error, "STALE_CONTEXT")) return;
-      if (isApiError(error, "NOT_FOUND")) {
-        this.setData({ view: blockedState("订单不存在", "该订单不属于你，或所属服务当前不可访问。", "回订单列表", "none") });
+      if (isApiError(error) && [401, 403, 404].includes(error.status)) {
+        this.setData({ order: null, funding: null, fulfillment: null, serviceName: "", showCancel: false, showGuide: false, showFee: false,
+          view: blockedState("订单暂不可访问", "该订单不属于你，或所属服务当前不可访问。", "回订单列表", "none") });
         return;
       }
       // 二次加载（下拉/onShow）失败时保留已加载详情，只在首屏无数据时整屏报错。
@@ -461,7 +485,9 @@ Page({
     if (!this.data.sourceAvailable || this.data.sourceBusy || this.data.order?.id !== id) return;
     let session: ReturnType<typeof captureWaitlist>;
     try { session = captureWaitlist(); } catch { return toast("请以原账户重新进入订单"); }
-    const current = () => session.current() && version === this.loadVersion && this.data.sourceAvailable && this.data.order?.id === id;
+    const current = () => session.current() && session.serviceCode === this.serviceCode && version === this.loadVersion
+      && this.data.view.status === "ready" && this.data.sourceAvailable && this.data.order?.id === id;
+    if (!current()) return;
     this.setData({ sourceBusy: true, sourceText: "", sourceIntent: "" });
     try {
       const source = await waitlist.orderSource(id);
@@ -477,8 +503,9 @@ Page({
   },
 
   onOpenIntent() {
-    if (this.data.sourceIntent && this.data.sourceAvailable && this.data.order?.id === this.orderId && currentSession()?.customer.customerType === "personal")
-      navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: currentServiceCode() }));
+    if (this.data.sourceIntent && this.data.sourceAvailable && this.data.order?.id === this.orderId && this.data.view.status === "ready"
+      && currentSession()?.customer.customerType === "personal" && this.serviceCode === currentServiceCode())
+      navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: this.serviceCode }));
   },
 
   async loadExchangeProgress(): Promise<void> {
@@ -674,9 +701,11 @@ Page({
 
   onAction(event: WechatMiniprogram.TouchEvent) {
     const code = String(event.currentTarget.dataset.code ?? "");
+    if (!this.aiOrderFactsActive || this.data.view.status !== "ready" || this.data.order?.id !== this.orderId
+      || !isSignedIn() || currentServiceCode() !== this.serviceCode) return;
     switch (code) {
       case "pay":
-        navigate(buildUrl(ROUTES.pay, { id: this.orderId }));
+        navigate(buildUrl(ROUTES.pay, { id: this.orderId, service: this.serviceCode }));
         return;
       case "cancel":
         void this.openCancel();

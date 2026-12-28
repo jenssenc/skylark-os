@@ -121,7 +121,7 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
         { title: t("核销冲销归属"), render: (_, row) => money(row.voided) }
       ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: row =>
         <Table rowKey="assetId" dataSource={row.assets} pagination={false} scroll={{ x: 440 }} columns={[
-          { title: t("资产编号"), render: (_, asset) => <RentAssetLink asset={asset} /> },
+          { title: t("资产或批次"), render: (_, asset) => <RentAssetLink asset={asset} /> },
           { title: t("实收归属"), render: (_, asset) => money(asset.collected) },
           { title: t("实退归属"), render: (_, asset) => money(asset.refunded) },
           { title: t("核销冲销归属"), render: (_, asset) => money(asset.voided) },

@@ -60,7 +60,14 @@ export function captureWaitlist() {
     if (value.state !== "committed") throw new Error("办理结果待核，请继续查询原操作");
     const valid = value.action === "order" ? value.orderId : value.action === "quote" ? value.quote?.quoteId
       : value.action === "delegate" || value.action === "revoke" ? value.delegationId : value.intentId;
-    if (!valid) throw new Error("原收据缺少业务编号");
+    if (!valid || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(valid)) throw new Error("原收据缺少业务编号");
+    if (value.associationPending) {
+      if (value.action !== "order" || value.status || value.revision != null) throw new Error("请继续核对原操作");
+      // 原订单已成立，待补齐关联时仍沿同一原键回读。
+      const original = pending();
+      if (original?.operationId !== ref.operationId || original.action !== ref.action) throw new Error("原操作已变化");
+      return value;
+    }
     clear();
     return value;
   };

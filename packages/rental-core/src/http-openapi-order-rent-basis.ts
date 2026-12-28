@@ -2,7 +2,7 @@ import { objectOf, type ContractOperation, type SchemaObject } from "./http-open
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
 import { ASSET_ACCOUNTING_ISSUES } from "./asset-accounting";
 import { ASSET_RENT_METHOD, ASSET_RENT_PENDING } from "./order-asset-rent";
-import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
+import { LOT_RENT_METHOD, RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { RENT_CASH_FINANCE_READ, RENT_CASH_PENDING } from "./confirmed-rent-cash";
 import { RENT_CASH_ENTRY_LIMIT, RENT_CASH_TARGET_LIMIT, RENT_CASH_RECONCILE } from "./rent-cash-reconciliation";
 import { EXCHANGE_ATTRIBUTION_PENDING, EXCHANGE_RENT_METHOD } from "./exchange-rent-attribution";
@@ -53,13 +53,31 @@ export const ORDER_RENT_BASIS_OPERATION: ContractOperation = {
   permissions: [RENTAL_REVENUE_VIEW], responseSchema: "OrderRentBasis"
 };
 
+const lotQuantity: SchemaObject = { ...count, maximum: 10_000_000 };
+const lotId: SchemaObject = { type: "string", format: "uuid" };
+const lotRevision: SchemaObject = { ...count, maximum: 2 };
+const lotEvidence: SchemaObject = { type: "string", minLength: 1, maxLength: 1000 };
+const lotMapping = object({ evidence: lotEvidence, portions: { type: "array", minItems: 1, maxItems: 400,
+  items: object({ allocationId: id, lotId, revision: lotRevision, quantity: lotQuantity }) } });
+const previewFields = { quoteLine: { ...count, maximum: 200 }, previewToken: token, method: { type: "string", enum: [LOT_RENT_METHOD] } as SchemaObject,
+  lotEvidence, amount, feeStartAt: instant, feeEndAt: instant,
+  assets: { type: "array", minItems: 1, maxItems: 30, items: object({ assetId: id, assetNo: { ...id, nullable: true }, lotId, lotRevision,
+    weightMillis: count, amount, roundingCent: { type: "integer", enum: [0, 1] },
+    slices: { type: "array", minItems: 1, maxItems: 400, items: object({ allocationId: id, startAt: instant, endAt: instant,
+      pickedUpAt: instant, returnedAt: instant, quantity: lotQuantity, pickupBatchId: id, returnId: id,
+      returnKind: { type: "string", enum: ["return_receipt", "carrier_handoff", "return_disposition"] } }) }
+  }) } as SchemaObject };
 export const ORDER_RENT_CONFIRMATION_SCHEMAS: Record<string, SchemaObject> = {
-  ConfirmRentInput: object({ quoteLine: count, previewToken: token, operationId: operation, reason, confirmed: { type: "boolean", enum: [true] } }),
-  ConfirmedRent: { type: "array", maxItems: 200, items: object({
+  LotRentPreviewInput: object({ quoteLine: previewFields.quoteLine, lotMapping }),
+  LotRentPreview: object(previewFields),
+  ConfirmRentInput: objectOf({ quoteLine: previewFields.quoteLine, previewToken: token, operationId: operation, reason,
+    confirmed: { type: "boolean", enum: [true] }, lotMapping }, ["quoteLine", "previewToken", "operationId", "reason", "confirmed"], false),
+  ConfirmedRent: { type: "array", maxItems: 200, items: { oneOf: [object({
     orderId: id, orderLineId: id, quoteId: id, quoteLine: count, currency: id, orderUpdatedAt: instant, previewToken: token,
     method: { type: "string", enum: [ASSET_RENT_METHOD] }, amount, feeStartAt: instant, feeEndAt: instant,
     assets: { type: "array", maxItems: 400, items: assetShare }, actorId: id, reason, recordedAt: instant
-  }) },
+  }), object({ ...previewFields, orderId: id, orderLineId: id, quoteId: id, currency: id, orderUpdatedAt: instant,
+    actorId: id, reason, recordedAt: instant })] } },
   RentConfirmationReceipt: { oneOf: [
     object({ status: { type: "string", enum: ["unknown"] } }),
     object({ status: { type: "string", enum: ["committed"] }, orderId: id, quoteLine: count, operationId: operation, previewToken: token }),
@@ -255,8 +273,11 @@ export const ORDER_RENT_CONFIRMATION_OPERATIONS: ContractOperation[] = [
     summary: "按当前财务、订单和资产授权读取本人原现金归属收据", permissions: [...RENT_CASH_FINANCE_READ], responseSchema: "RentCashReceipt" },
   { method: "get", path: confirmation, tag: "RentalCore", operationId: "confirmedOriginalRent",
     summary: "按当前授权读取已确认的原租金分摊", permissions: [RENTAL_REVENUE_VIEW], responseSchema: "ConfirmedRent" },
+  { method: "post", path: confirmation + "/lot-preview", tag: "RentalCore", operationId: "previewLotRent",
+    summary: "按原交接数量及有效批次试算租金份额，不写入确认记录", permissions: [RENTAL_REVENUE_CONFIRM],
+    requestSchema: "LotRentPreviewInput", responseSchema: "LotRentPreview" },
   { method: "post", path: confirmation + "/confirm", tag: "RentalCore", operationId: "confirmOriginalRent",
-    summary: "在原订单事务核对预览版本并确认逐件归集", permissions: [RENTAL_REVENUE_CONFIRM],
+    summary: "在原订单事务核对预览版本并确认单件或批次归集", permissions: [RENTAL_REVENUE_CONFIRM],
     requestSchema: "ConfirmRentInput", responseSchema: "RentConfirmationReceipt" },
   { method: "get", path: confirmation + "/operations/{operationId}", tag: "RentalCore", operationId: "rentConfirmationReceipt",
     summary: "按当前授权核本人原租金确认收据", permissions: [RENTAL_REVENUE_VIEW], responseSchema: "RentConfirmationReceipt" }

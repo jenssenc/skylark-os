@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { formatRentalMoney, type ClientDeliveryAddressView, type RentalQuoteSnapshotV1 } from "@rental-os/shared";
 import type { PublicCatalogResponse, WaitlistCandidate, WaitlistDelegation, WaitlistDemand, WaitlistDetail, WaitlistMatch,
-  WaitlistPage, WaitlistReceipt, WaitlistSearch, WaitlistStatus } from "@rental-os/rental-core/clients/website";
+  WaitlistNoticeReason, WaitlistPage, WaitlistReceipt, WaitlistSearch, WaitlistStatus } from "@rental-os/rental-core/clients/website";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
-import { orderPath, PersonalWorkspace } from "../components/PersonalWorkspace";
+import { orderPath, PersonalWorkspace, readPersonalWorkspaces } from "../components/PersonalWorkspace";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { clientQuoteCatalogTimeZone } from "../features/ai-native/client-quote-time";
@@ -24,10 +24,16 @@ const types = { original: ["原方案", "As requested"], reschedule: ["调整租
 const historyActions: Record<string, [string, string]> = { register: ["登记", "Register"], revise: ["修订", "Revise"],
   pause: ["暂停", "Pause"], resume: ["恢复", "Resume"], cancel: ["取消", "Cancel"], expire: ["到期", "Expired"], order: ["转单", "Ordered"] };
 const historyOrigins = { personal: ["本人", "Customer"], delegated: ["员工代办", "Staff"], system: ["系统", "System"] };
-const noticeReasons: Record<string, [string, string]> = {
+const noticeReasons: Record<WaitlistNoticeReason, [string, string]> = {
   intent_changed: ["候补条件已变化", "The request changed"], opportunity_expired: ["机会已过期", "Opportunity expired"],
   not_consented: ["未开启到货短信", "SMS alerts off"], channel_unavailable: ["短信渠道或模板未就绪", "SMS channel unavailable"],
   contact_changed: ["联系方式已变化", "Contact changed"], contact_unavailable: ["联系方式不可用", "Contact unavailable"],
+  supply_lost: ["整单已无法满足，请重新查货", "The full request is no longer available. Check again."],
+  supply_changed: ["可选方案或报价已变化，请重新查货", "Availability or pricing changed. Check again."],
+  invalid_source: ["原提醒来源不一致，请查看本人候补", "The alert source does not match. Check your waitlist."],
+  notice_unavailable: ["暂时无法核实原提醒", "Unable to verify this alert"],
+  authority_changed: ["商户的提醒授权已变化", "The merchant’s alert authorization changed"],
+  permission_unavailable: ["暂时无法核实提醒权限", "Unable to verify alert permissions"],
   frequency_limited: ["尚未达到提醒间隔", "Alert interval has not elapsed"], channel_failed: ["发送失败", "Delivery failed"],
   delivery_unknown: ["送达结果待核", "Delivery pending verification"]
 };
@@ -63,18 +69,26 @@ function bookingSeed(input: unknown, owner: Owner, catalog: PublicCatalogRespons
 }
 
 export function PersonalWaitlist() {
-  const { tenantCode, language } = useSite(), { session } = useAuth();
+  const { tenantCode, language } = useSite(), { session, workspaces } = useAuth();
   const [ready, setReady] = useState(false);
+  const [verified, setVerified] = useState<{ identity: string; services: Services }>();
   const location = useLocation();
   useEffect(() => { setReady(true); }, []);
   const owner = ready && captureCustomerHostSession();
   if (!owner || !owner.current() || owner.tenantCode !== tenantCode || owner.customerId !== session?.customer.customerId
     || owner.workspaceCode !== session.workspace?.workspaceCode) return <p role="status">{language === "en" ? "Sign in to a personal workspace." : "请以个人身份进入当前服务空间。"}</p>;
-  return <PersonalWorkspace><Personal key={owner.identity + location.key} owner={owner} /></PersonalWorkspace>;
+  const services = verified?.identity === owner.identity ? verified.services : workspaces;
+  return <PersonalWorkspace services={services}>
+    <Personal key={owner.identity + location.key} owner={owner} workspaces={services}
+      onServices={services => setVerified({ identity: owner.identity, services })} />
+  </PersonalWorkspace>;
 }
 
-function Personal({ owner }: { owner: Owner }) {
+type Services = NonNullable<Awaited<ReturnType<typeof readPersonalWorkspaces>>>;
+
+function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces: Services; onServices(value: Services): void }) {
   const { language, href } = useSite(), en = language === "en", index = en ? 1 : 0;
+  const { currentWorkspace } = useAuth();
   const [params] = useSearchParams(), navigate = useNavigate(), location = useLocation();
   const intentId = params.get("intentId"), opportunity = params.get("opportunityId"), view = params.get("view");
   const repeating = view === "again" && !!intentId;
@@ -101,7 +115,10 @@ function Personal({ owner }: { owner: Owner }) {
   };
   const command = useWaitlistCommand(owner, en, result => {
     reset(); setError("");
-    if (result.orderId && validId(result.orderId)) return navigate(href(orderPath(result.orderId, owner.workspaceCode)));
+    if (result.action === "order" && validId(result.orderId)) {
+      if (result.associationPending) return setReceipt(result);
+      return navigate(href(orderPath(result.orderId, owner.workspaceCode)));
+    }
     if (result.intentId && result.action !== "quote") return navigate(route({ intentId: result.intentId }), { replace: editing || creating,
       state: { duplicate: !!result.duplicate } });
     if (result.delegationId) { setSnapshot(undefined); update(n => n + 1); }
@@ -143,6 +160,7 @@ function Personal({ owner }: { owner: Owner }) {
     return () => { stale = true; searchId.current++; };
   }, [revision, owner.identity]);
   const quote = receipt?.quote;
+  const pendingOrder = receipt?.associationPending && receipt.operationId === command.pending?.operationId ? receipt.orderId : undefined;
   useEffect(() => {
     if (!quote || !owner.current()) return;
     let stale = false;
@@ -187,6 +205,25 @@ function Personal({ owner }: { owner: Owner }) {
     void command.run(action, operationId => waitlistApi.control({ action, intentId: detail.intentId, expectedRevision: detail.revision, confirmed: true, operationId }));
   };
   const active = detail?.status === "active", mutable = active || detail?.status === "paused";
+  const refreshServices = async () => {
+    if (!owner.current() || busy || reading || command.pending) return;
+    const generation = ++searchId.current;
+    setSearching(true);
+    try {
+      const available = await readPersonalWorkspaces(owner);
+      if (!available) throw new Error(loadFailed);
+      if (owner.current() && generation === searchId.current) {
+        onServices(available);
+        setError("");
+      }
+    } catch (e) { if (owner.current() && generation === searchId.current) failure(e); }
+    finally { if (generation === searchId.current) setSearching(false); }
+  };
+  const chooseService = (service: string) => {
+    if (!owner.current() || busy || service === owner.workspaceCode || !workspaces.some(row => row.workspaceCode === service)) return;
+    // 旧提醒只携带机会号。仅在本人选择的服务内尝试打开，切换本身不记打开记录。
+    navigate(route({ service, opportunityId: validId(opportunity) ? opportunity : undefined }));
+  };
   const plan = (request: WaitlistCandidate["request"] | RentalQuoteSnapshotV1["request"]) => <>
     <strong>{request.lines.map(item => [itemName(item.itemGroupId) + " × " + item.quantity,
       catalog?.pricingGroups.find(group => group.id === item.pricingGroupId)?.name ?? item.pricingGroupId,
@@ -205,11 +242,31 @@ function Personal({ owner }: { owner: Owner }) {
       <Link className="button button-dark" to={route({ view: "new" })}>{en ? "Find equipment" : "整单找货"}</Link>
       <Link className="button button-outline" to={route({ view: "grants" })}>{en ? "Staff access" : "委托员工"}</Link>
     </nav>
+    {!intentId && !grants && !creating && workspaces.some(row => row.workspaceCode !== owner.workspaceCode) ?
+      <label>{en ? "Service" : "所属服务"}
+        <select value={owner.workspaceCode} disabled={busy || !!command.pending} onChange={event => chooseService(event.target.value)}>
+          {!workspaces.some(row => row.workspaceCode === owner.workspaceCode) &&
+            <option value={owner.workspaceCode}>{currentWorkspace?.workspaceName || owner.workspaceCode}</option>}
+          {workspaces.map(row => <option key={row.workspaceCode} value={row.workspaceCode}>{row.workspaceName || row.workspaceCode}</option>)}
+        </select>
+      </label> : <p>{en ? "Service" : "所属服务"} · {currentWorkspace?.workspaceName || owner.workspaceCode}</p>}
     {command.blocked && <p role="alert">{en ? "Unable to retain operation references in this browser." : "浏览器无法可靠保存原操作。"}</p>}
-    {command.pending && <div role="status">{en ? "Result pending" : "结果待核"} · {command.pending.operationId}
-      <button type="button" className="button button-outline" disabled={busy || command.blocked} onClick={() => void command.run()}>{en ? "Check original" : "核对原操作"}</button></div>}
-    {opportunity && validId(opportunity) && <button type="button" className="button button-outline" disabled={disabled} onClick={() => open(opportunity)}>
-      {en ? "Open the latest request from this alert" : "从提醒打开最新候补"}</button>}
+    {command.pending && <div role="status" className="wait-item">
+      {pendingOrder ? <>
+        <strong>{en ? "Order placed. Waitlist link pending." : "订单已成立，候补关联待补齐。"}</strong>
+        <Link to={href(orderPath(pendingOrder, owner.workspaceCode))}>{en ? "View original order" : "查看原订单"} · {pendingOrder}</Link>
+      </> : <strong>{en ? "Result pending" : "结果待核"}</strong>}
+      <small>{en ? "Original operation" : "原操作号"} · {command.pending.operationId}</small>
+      <div><button type="button" className="button button-outline" disabled={busy || command.blocked} onClick={() => void command.run()}>
+        {pendingOrder ? (en ? "Check waitlist link" : "核对候补关联") : (en ? "Check original" : "核对原操作")}
+      </button></div>
+    </div>}
+    {validId(opportunity) && <div className="wait-actions">
+      {!params.has("service") && <button type="button" className="button button-outline" disabled={busy || reading || !!command.pending}
+        onClick={refreshServices}>{en ? "Refresh services" : "刷新服务列表"}</button>}
+      <button type="button" className="button button-outline" disabled={disabled || reading} onClick={() => open(opportunity)}>
+        {en ? "Open the latest request from this alert" : "从提醒打开最新候补"}</button>
+    </div>}
     {reading && <p role="status">{en ? "Loading…" : "正在读取…"}</p>}
     {(error || command.error) && <div role="alert">{error || command.error} <button type="button" disabled={busy} className="button button-outline" onClick={reload}>{en ? "Reload" : "重新读取"}</button></div>}
     {rows && <>
@@ -272,7 +329,7 @@ function Personal({ owner }: { owner: Owner }) {
       {detail.opportunities.map(row => <section className="wait-item" key={row.opportunityId}>
         <strong>{phases[row.status][index]} · {at(row.observedAt)}</strong>
         <span>{en ? "Opportunity ends" : "展示截止"} {at(row.expiresAt)} · {en ? "Revision" : "修订"} {row.revision}</span>
-        {row.reason && <span>{noticeReasons[row.reason]?.[index] ?? row.reason}</span>}
+        {row.reason && <span>{noticeReasons[row.reason]?.[index] ?? (en ? "Reason pending verification" : "提醒原因待核实")}</span>}
         {row.acceptedAt && <span>{en ? "Accepted" : "受理"} {at(row.acceptedAt)}</span>}
         {row.deliveredAt && <span>{en ? "Delivered" : "送达"} {at(row.deliveredAt)}</span>}
         {row.openedAt && <span>{en ? "Opened" : "打开"} {at(row.openedAt)}</span>}

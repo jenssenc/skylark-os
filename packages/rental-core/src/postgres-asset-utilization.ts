@@ -8,6 +8,7 @@ import type { RentalCoreFactContacts, RentalCoreFactTransaction } from "./core-f
 import type { CompositionMemberSource } from "./fixed-compositions";
 import { assertAssetProfileAuthority } from "./postgres-asset-operating-profile";
 import { ASSET_ACCOUNTING_VIEW } from "./asset-accounting-period";
+import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
 import { AssetOperatingProfileEventSchema } from "./asset-operating-profile";
 import { assertLotAuthority } from "./postgres-operating-lots";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
@@ -71,7 +72,7 @@ export async function readAssetUtilization<Tx extends RentalCoreFactTransaction>
   } else if (target.kind === "lot") {
     const lot = await access.lot(target.lotId);
     if (lot.id !== target.lotId || lot.kind !== "lot" || locations && !locations.includes(lot.locationId)) throw denied();
-    await readLotUtilization(tx, scope, lot, history);
+    await readLotUtilization(tx, scope, lot, history, allowed(RENTAL_REVENUE_VIEW) ? access.lot : undefined);
     unit = lot.unit;
   } else unit = await readStockUtilization(tx, scope, target, history);
   if (!unit) throw new ConflictException("经营对象缺少计量单位");

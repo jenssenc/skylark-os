@@ -126,17 +126,19 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
     rawRegisteredMillis += BigInt(active.registered) * duration;
     rawRentedMillis += BigInt(active.rented) * duration;
     const quantities = { ...active }, problems = [...issues.keys()];
-    const report = (reason: AssetTimeGapReason) => {
+    const report = (reason: AssetTimeGapReason, sourceId?: string) => {
       if (problems.includes(reason)) return;
       problems.push(reason);
-      gaps.push({ startAt: iso(from), endAt: iso(until), reason });
+      gaps.push({ startAt: iso(from), endAt: iso(until), reason, ...(sourceId && { sourceId }) });
     };
     if (serialized) {
       if (active.registered > 1) report("source_conflict");
       if (active.rented > 1) report("overlapping_rent");
       for (const kind of kinds) quantities[kind] = Math.min(1, active[kind]);
     }
-    if (quantities.rented > quantities.registered && !issues.size) report("over_capacity");
+    // 批次归属只证明被点明的份额。未映射的余量不能按闲置填满，全部有据的区间仍可单独覆盖。
+    if (target.kind === "lot" && quantities.rented < quantities.registered) report("lot_untraced", target.lotId);
+    if (quantities.rented > quantities.registered && (target.kind === "lot" || !issues.size)) report("over_capacity");
     if (problems.some(reason => conflicts.has(reason))) conflict = true;
     if (!problems.length) coveredMillis += until - from;
     // 数量池的同时限制可能指向同一件。没有共同实物依据就不把差额判作闲置。
@@ -152,7 +154,8 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
   }
   const rawPercent = rawRegisteredMillis > 0n && gaps.every(gap => gap.reason === "over_capacity" || gap.reason === "overlapping_rent")
     ? Number((rawRentedMillis * 10_000n + rawRegisteredMillis / 2n) / rawRegisteredMillis) / 100 : null;
-  const status = conflict ? "conflict" : coveredMillis === 0 ? "missing" : coveredMillis < end - start ? "partial"
+  const partialLot = target.kind === "lot" && totals.rented > 0n;
+  const status = conflict ? "conflict" : coveredMillis === 0 && !partialLot ? "missing" : coveredMillis < end - start ? "partial"
     : totals.registered === 0n ? "not_applicable" : "complete";
   const quantityMillis = Object.fromEntries(kinds.map(kind => [kind, totals[kind].toString()])) as Record<AssetTimeKind, string>;
   return { target, unit, window, status, rawPercent, utilizationPercent: status === "complete" ? rawPercent : null,

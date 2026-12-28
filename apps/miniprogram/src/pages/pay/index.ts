@@ -8,6 +8,7 @@ import { paymentMethodLabel } from "../../core/labels";
 import { cachedMerchant } from "../../core/merchant";
 import { formatMoney } from "../../core/money";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
+import { contextVersion, currentServiceCode, currentSession, sessionEvents } from "../../core/session";
 import { forgetIntent, jsapiEnabled, launchPayment, obtainIntent, offlineMethods, rememberedIntent, rentalDue, verifyPayment, verifyWithRetries } from "../../core/payment";
 import { themeBehavior } from "../../core/theme-behavior";
 import { ROUTES, buildUrl, callPhone, confirmDialog, navigate, redirect, requireSignIn } from "../../core/ui";
@@ -24,8 +25,9 @@ type Phase = "idle" | "creating" | "paying" | "verifying" | "confirmed" | "unkno
 
 interface PayData {
   view: ViewState;
-  order?: ClientOrderView;
-  funding?: RentalFundingBalance;
+  order?: ClientOrderView | null;
+  funding?: RentalFundingBalance | null;
+  serviceName: string;
   currency: string;
   dueAmount: number;
   dueText: string;
@@ -39,7 +41,7 @@ interface PayData {
   jsapi: boolean;
   offline: string[];
   offlineText: string;
-  intent?: ClientPaymentIntentResponse;
+  intent?: ClientPaymentIntentResponse | null;
   intentExpiresText: string;
   servicePhone: string;
   attempts: number;
@@ -51,6 +53,7 @@ Page({
   behaviors: [themeBehavior],
   data: {
     view: loadingState(),
+    serviceName: "",
     currency: "",
     dueAmount: 0,
     dueText: "",
@@ -72,13 +75,37 @@ Page({
   } as PayData,
 
   orderId: "" as string,
+  serviceCode: "",
+  ownerVersion: -1,
+  unsubscribe: undefined as (() => void) | undefined,
   ticker: undefined as number | undefined,
   busy: false,
 
   onLoad(options: Record<string, string | undefined>) {
     this.orderId = options.id ?? "";
+    this.serviceCode = options.service || currentServiceCode();
     this.setData({ fromCheckout: options.from === "checkout", servicePhone: cachedMerchant()?.servicePhone ?? "" });
-    if (!requireSignIn(buildUrl(ROUTES.pay, { id: this.orderId }))) return;
+    if (!requireSignIn(this.returnPath())) return;
+    this.ownerVersion = contextVersion();
+    this.unsubscribe = sessionEvents.on(event => {
+      if (event.type !== "refreshed" || !this.current()) this.withdraw();
+    });
+  },
+
+  returnPath() {
+    return buildUrl(ROUTES.pay, { id: this.orderId, service: this.serviceCode, from: this.data.fromCheckout ? "checkout" : undefined });
+  },
+
+  current() {
+    return this.ownerVersion === contextVersion() && !!this.serviceCode && this.serviceCode === currentServiceCode();
+  },
+
+  // 收银台不自行切换服务。先回原订单核对归属，保留原支付单供本人继续查结果。
+  withdraw() {
+    this.ownerVersion = -1;
+    this.setData({ order: null, funding: null, intent: null, jsapi: false, serviceName: "", dueAmount: 0, dueText: "",
+      collected: 0, depositRequired: 0, depositCollected: 0, preAuthRequired: 0, phaseText: "", error: "",
+      view: blockedState("请重新核对订单", "本人或所属服务已变化，请从原订单查看付款情况。", "回原订单", "none") });
   },
 
   onShow() {
@@ -92,6 +119,8 @@ Page({
   },
 
   onUnload() {
+    this.ownerVersion = -1;
+    this.unsubscribe?.();
     if (this.ticker) clearInterval(this.ticker);
   },
 
@@ -122,14 +151,19 @@ Page({
       this.setData({ view: blockedState("缺少订单", "", "回订单列表", "none") });
       return;
     }
+    if (!this.current()) return this.withdraw();
+    const session = currentSession();
     try {
       const [order, funding, capabilities] = await Promise.all([
         fetchOrder(this.orderId),
         fetchFunding(this.orderId),
         fetchPaymentCapabilities().then((value) => ({ value }), (error: unknown) => ({ error }))
       ]);
+      if (!this.current()) return;
+      if (order.id !== this.orderId || funding.orderId !== this.orderId) return this.withdraw();
       const currency = order.currency ?? "";
-      this.setData({ order, currency, view: readyState() });
+      const serviceName = session?.services.find(row => row.code === this.serviceCode)?.name || this.serviceCode;
+      this.setData({ order, currency, serviceName, view: readyState() });
       const due = this.applyFunding(funding, currency);
       if ("error" in capabilities) {
         this.setData({ jsapi: false, offline: [], offlineText: "", phase: due > 0 ? "capabilities-unknown" : "confirmed", phaseText: due > 0 ? "付款方式暂时无法核实，请稍后重试" : "该订单当前没有待付款项" });
@@ -146,6 +180,7 @@ Page({
       if (remembered && this.data.phase === "idle") {
         this.setData({ phase: "verifying", phaseText: "正在核对上次的付款结果…" });
         const result = await verifyPayment(this.orderId, remembered);
+        if (!this.current()) return;
         if (result.confirmed) {
           forgetIntent(this.orderId);
           this.setData({ phase: "confirmed", phaseText: "付款已到账" });
@@ -156,7 +191,8 @@ Page({
       }
       if (!this.data.jsapi) this.setData({ phase: offline.length ? "offline" : "unavailable", phaseText: offline.length ? "" : "商户尚未开通可用的付款方式，请联系商户" });
     } catch (error) {
-      if (isApiError(error, "STALE_CONTEXT")) return;
+      if (!this.current() || isApiError(error, "STALE_CONTEXT")) return;
+      if (isApiError(error) && [401, 403, 404].includes(error.status)) return this.withdraw();
       this.setData({ view: errorState(error) });
     }
   },
@@ -164,6 +200,7 @@ Page({
   async refreshFunding() {
     try {
       const funding = await fetchFunding(this.orderId);
+      if (!this.current() || funding.orderId !== this.orderId) return;
       this.applyFunding(funding, this.data.currency);
     } catch {
       // 保留已加载数据。
@@ -171,17 +208,20 @@ Page({
   },
 
   async onPay() {
-    if (this.busy || !this.data.jsapi) return;
+    if (!this.current() || this.data.view.status !== "ready" || this.data.order?.id !== this.orderId || this.busy || !this.data.jsapi) return;
     this.busy = true;
     this.setData({ phase: "creating", phaseText: "正在创建支付单…", error: "" });
     let intent: ClientPaymentIntentResponse;
     try {
       intent = await obtainIntent(this.orderId);
+      if (!this.current()) return;
     } catch (error) {
+      if (!this.current()) return;
       this.busy = false;
       if (isWechatIdentityRequired(error)) {
         // 缺可信微信身份：引导先绑定（也可提前在“我的”里绑定），绑定成功后重新发起付款。
         const ok = await confirmDialog({ title: "绑定微信支付", content: "小程序内微信支付需要先绑定你的微信身份。绑定后即可继续付款。", confirmText: "绑定并继续" });
+        if (!this.current()) return;
         if (!ok) {
           this.setData({ phase: "idle", phaseText: "", error: "未绑定微信，暂不能在小程序内微信支付；可改用线下付款或联系商户。" });
           return;
@@ -189,6 +229,7 @@ Page({
         try {
           await bindWechatIdentity();
         } catch (bindError) {
+          if (!this.current()) return;
           this.setData({ phase: "idle", phaseText: "", error: describeError(bindError).message });
           return;
         }
@@ -217,6 +258,7 @@ Page({
     this.setData({ intent, phase: "paying", phaseText: "请在微信收银台完成付款" });
     this.tick();
     const outcome = await launchPayment(intent);
+    if (!this.current()) return;
     if (outcome === "cancelled") {
       this.busy = false;
       this.setData({ phase: "idle", phaseText: "", error: "你取消了付款。订单仍然保留，可在有效期内继续付款。" });
@@ -228,8 +270,11 @@ Page({
 
   async verify(intentId: string, withRetries: boolean) {
     const result = withRetries
-      ? await verifyWithRetries(this.orderId, intentId, (attempt) => this.setData({ attempts: attempt, phaseText: `正在核对到账（第 ${attempt} 次）…` }))
+      ? await verifyWithRetries(this.orderId, intentId, (attempt) => {
+        if (this.current()) this.setData({ attempts: attempt, phaseText: `正在核对到账（第 ${attempt} 次）…` });
+      })
       : await verifyPayment(this.orderId, intentId);
+    if (!this.current()) return;
     this.busy = false;
     if (result.confirmed) {
       forgetIntent(this.orderId);
@@ -256,6 +301,7 @@ Page({
 
   /** 结果未知、收银台无回调或付款方式未核实时的手动刷新入口。 */
   async onRefresh() {
+    if (!this.current()) return;
     if (this.data.phase === "capabilities-unknown") {
       this.busy = false;
       await this.load();
@@ -276,18 +322,20 @@ Page({
 
   async onCloseIntent() {
     const intent = this.data.intent;
-    if (!intent || this.busy || intent.status !== "pending") return;
+    if (!this.current() || !intent || this.busy || intent.status !== "pending") return;
     try {
       await closePaymentIntent(this.orderId, intent.intentId);
+      if (!this.current()) return;
       forgetIntent(this.orderId);
-      this.setData({ intent: undefined, phase: "idle", phaseText: "", error: "" });
+      this.setData({ intent: null, phase: "idle", phaseText: "", error: "" });
     } catch (error) {
+      if (!this.current()) return;
       this.setData({ error: describeError(error).message });
     }
   },
 
   onOrder() {
-    redirect(buildUrl(ROUTES.order, { id: this.orderId }));
+    redirect(buildUrl(ROUTES.order, { id: this.orderId, service: this.serviceCode }));
   },
 
   onOrders() {
@@ -299,7 +347,8 @@ Page({
   },
 
   onViewAction() {
-    if (handleCommonViewAction(this.data.view, { redirect: buildUrl(ROUTES.pay, { id: this.orderId }), servicePhone: this.data.servicePhone })) return;
+    if (handleCommonViewAction(this.data.view, { redirect: this.returnPath(), servicePhone: this.data.servicePhone })) return;
+    if (this.data.view.actionText === "回原订单") return this.onOrder();
     if (this.data.view.actionText === "回订单列表") navigate(ROUTES.orders);
     else void this.load();
   }

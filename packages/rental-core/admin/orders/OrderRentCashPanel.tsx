@@ -1,9 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { RENTAL_REVENUE_VIEW, RENT_CASH_FINANCE_READ, type RentalOrder } from "@rental-os/rental-core";
+import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
-import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import { OrderRentCashReconciliation } from "./OrderRentCashReconciliation";
 import { OrderAssetAccounting } from "./OrderAssetAccounting";
@@ -17,8 +18,9 @@ const pending = {
   cash_allocation_conflict: "逐件实收和实退无法勾稽"
 };
 
-export function OrderRentCashPanel({ order, scopeKey, refreshOrder }: {
+export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReason }: {
   order: RentalOrder; scopeKey: string; refreshOrder(): Promise<RentalOrder | undefined>;
+  pendingReason(quoteLine: number, reason: string): string;
 }) {
   const { api, session, getSession, runtime } = useRentalOrderContext(), { t } = useLocale();
   const allowed = session.authenticated && session.sessionVerified && session.hasPermission(RENTAL_REVENUE_VIEW) && session.hasPermission("rental-os:order:view")
@@ -34,12 +36,16 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder }: {
   };
   const queryKey = ["rental-core", "order", order.id, "funding", "confirmed-rent-cash", scopeKey, order.updatedAt];
   const query = useQuery({
-    queryKey, enabled: allowed, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, queryKey, enabled: allowed,
     queryFn: async ({ signal }) => check(await api.confirmedOriginalRentCash(order.id, { signal }), signal)
   });
   const accounting = useQuery({
-    queryKey: [...queryKey, "accounting"], enabled: allowed, retry: false, refetchOnMount: "always",
-    queryFn: async ({ signal }) => check(await api.orderAssetAccounting(order.id, { signal }), signal)
+    ...rentalRecordRead, queryKey: [...queryKey, "accounting"], enabled: allowed,
+    queryFn: async ({ signal }) => {
+      const value = check(await api.orderAssetAccounting(order.id, { signal }), signal);
+      if (!isValidTimeZone(value.timeZone) || !Number.isFinite(Date.parse(value.observedAt))) throw new Error(t("经营范围已变化"));
+      return value;
+    }
   });
   if (!allowed) return null;
   const cash = query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined;
@@ -55,7 +61,7 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder }: {
     <ListSection title={t("订单经营核对")} extra={<ActionButton variant="secondary" label={t("刷新记录")}
       pending={query.isFetching || accounting.isFetching} onAction={refresh} />}>
       <QueryState loading={accounting.isPending || accounting.isFetching} error={accounting.error} onRetry={refresh}>
-        {snapshot && <OrderAssetAccounting key={scopeKey + order.id} snapshot={snapshot} />}
+        {snapshot && <OrderAssetAccounting key={scopeKey + order.id} snapshot={snapshot} pendingReason={pendingReason} />}
       </QueryState>
     </ListSection>
     <ListSection title={t("原租金实收与实退归属")}>
@@ -70,7 +76,7 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder }: {
           { key: "net", label: t("订单净实收"), value: money(cash.totals.net) }
         ]} />}
         {cash.status === "attributed" && <Table rowKey="assetId" dataSource={cash.assets} pagination={false} scroll={{ x: 520 }} columns={[
-          { title: t("资产编号"), render: (_, row) => <RentAssetLink asset={row} /> },
+          { title: t("资产或批次"), render: (_, row) => <RentAssetLink asset={row} /> },
           { title: t("实收归属"), render: (_, row) => money(row.collected) },
           { title: t("实退归属"), render: (_, row) => money(row.refunded) },
           { title: t("净实收归属"), render: (_, row) => money(row.net) }

@@ -2,6 +2,7 @@
 import { ConflictException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
+import { sumMoney } from "./money";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
 import type { WaitlistQuote, WaitlistReceipt } from "./waitlist";
@@ -26,24 +27,29 @@ export function verifyWaitConsumption(tx: object, key: string | null, quoteId: s
 }
 interface QuoteProof { request: unknown; originalInputHash: string; originalOperationKey: string }
 // 报价和建单共用同一来源链。当次找货也必须回到本人原观察，不能认领员工预览。
-export const waitSelectionSource = sql`FROM rental_waitlist_selections s
-  JOIN rental_waitlist_observations v ON v.id=s."observationId" AND v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
+function selectionSource(join: ReturnType<typeof sql>) {
+  return sql`FROM rental_waitlist_selections s
+  ${join} rental_waitlist_observations v ON v.id=s."observationId" AND v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
     AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
     AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'
     AND v.result->>'status'='available' AND v.result->'candidates' @> jsonb_build_array(s.candidate)
-  JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
+  ${join} rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
     AND q.request->>'customerId'=s."customerId" AND q.request->>'customerType'='personal'
     AND q."sourceSnapshot"->>'audience'='client' AND q."sourceSnapshot"->'actor'->>'kind'='customer'
     AND q."sourceSnapshot"->'actor'->>'id'=s."customerId" AND q."sourceSnapshot"->>'workspaceId'=s."workspaceId"
     AND q."sourceSnapshot"->>'tenantId'=s."tenantId"`;
-// 统计保留未建单的报价，只有可核对的原消费、订单和原操作三者相符才可计入成交。
-export const waitOrderSource = sql`${waitSelectionSource}
+}
+export const waitSelectionSource = selectionSource(sql`JOIN`);
+const orderEvidence = sql`
   LEFT JOIN rental_orders o ON o.id=q."consumedOrderId" AND o."quoteId"=s."quoteId" AND o."tenantId"=s."tenantId"
     AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId" AND q."consumedAt" IS NOT NULL
     AND (s."orderId" IS NULL OR s."orderId"=o.id)
   LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId" AND r."orderId"=o.id
     AND r.action='rental.order.create' AND r."idempotencyKey"=s."orderKey" AND r.status='succeeded'
     AND r."requestHash"=s."orderRequest"->>'fingerprint' AND r.response->>'orderId'=o.id`;
+export const waitOrderSource = sql`${waitSelectionSource} ${orderEvidence}`;
+// 汇总不能让缺少有效报价或观察的选择在内连接中消失。逐单回读和补关联仍要求完整来源。
+export const waitConversionSource = sql`${selectionSource(sql`LEFT JOIN`)} ${orderEvidence}`;
 function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
   const reference = "waitlist:" + personalKey(scope, customerId, operationId);
   return hash({ version: "client-quote-original-1", tenantId: scope.tenantId,
@@ -51,6 +57,24 @@ function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
 }
 function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
   return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
+}
+/** 只比较同一修订（或同一次临时观察）的原样正式报价。回读时只核原比较号，不能改用后来的报价。 */
+export async function waitQuoteComparison(tx: WaitTx, actor: WaitActor, quote: WaitlistQuote) {
+  const [base] = await tx.$queryRaw<Array<QuoteProof & { quoteOperationId: string; amount: string; quoteId: string }>>(sql`
+    SELECT s."quoteOperationId",q.id AS "quoteId",q."payableAmount"::text AS amount,q.request,q."originalInputHash",q."originalOperationKey"
+    ${waitSelectionSource}
+    JOIN rental_waitlist_selections picked ON picked."tenantId"=s."tenantId" AND picked."workspaceId"=s."workspaceId"
+      AND picked."customerId"=s."customerId" AND picked."quoteId"=${quote.quoteId} AND picked."createdAt">=s."createdAt"
+      AND picked."intentId" IS NOT DISTINCT FROM s."intentId" AND picked.revision IS NOT DISTINCT FROM s.revision
+      AND (s."intentId" IS NOT NULL OR picked."observationId"=s."observationId")
+    JOIN rental_quotes target ON target.id=picked."quoteId" AND target."tenantId"=q."tenantId" AND target."workspaceId"=q."workspaceId"
+      AND target.currency=q.currency AND target."taxRate"=q."taxRate"
+    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
+      AND s.candidate->>'kind'='original' AND picked.candidate->>'kind'<>'original'
+      ${quote.comparedQuoteId !== undefined ? sql`AND q.id=${quote.comparedQuoteId}` : sql``}
+    ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1`);
+  if (!base || !originalQuote(base, actor, actor.actorId, base.quoteOperationId)) return;
+  return { difference: sumMoney([quote.payableAmount, -Number(base.amount)]), comparedQuoteId: base.quoteId };
 }
 /** 只在已持本人原提交锁时排除残留来源；任何一项存在都不能用业务拒绝覆盖未核定的结果。 */
 export async function waitTradeStarted(tx: WaitTx, actor: WaitActor, operationId: string) {
@@ -75,20 +99,33 @@ export async function waitQuoteProof(tx: WaitTx, actor: WaitActor, receipt: Wait
       AND q."expiresAt"=${postgresUtc(new Date(quote.expiresAt))} AND q.currency=${quote.currency}
       AND q."payableAmount"=${String(quote.payableAmount)}::numeric AND q."depositAmount"=${String(quote.depositAmount)}::numeric
       AND q."receivableAmount"=${String(quote.receivableAmount)}::numeric AND q."preAuthAmount"=${String(quote.preAuthAmount)}::numeric`);
-  return row && originalQuote(row, actor, actor.actorId, receipt.operationId);
+  if (!row || !originalQuote(row, actor, actor.actorId, receipt.operationId)) return false;
+  if (quote.comparedQuoteId === undefined) return quote.difference === undefined;
+  const comparison = await waitQuoteComparison(tx, actor, quote);
+  return comparison?.comparedQuoteId === quote.comparedQuoteId && comparison.difference === quote.difference;
 }
 interface OrderProof extends QuoteProof {
   quoteId: string; quoteOperationId: string; intentId: string | null; revision: number | null;
-  orderId: string; createdAt: Date;
+  orderId: string; createdAt: Date; convertedAt: Date | null; linked: boolean;
 }
+// 只认同一建单号对应的那一次修订。当前行就算已有订单号，也不能替代原修订和发生时间。
+export const waitConversionRevision = sql`EXISTS (SELECT 1 FROM rental_waitlist_revisions h
+  WHERE h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId" AND h."intentId"=s."intentId"
+    AND h.revision=s.revision+1 AND h.action='order' AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId"
+    AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId")`;
 export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: string, operationId: string, request?: unknown) {
   const { tenantId, workspaceId } = scope;
   const key = "waitlist:" + personalKey(scope, customerId, operationId);
   // 订单显式保存原建单时刻；幂等收据的 createdAt 则可能取决于写入会话时区，只用来核键、状态和原结果。
   const [proof] = await tx.$queryRaw<OrderProof[]>(sql`SELECT s."quoteId",s."quoteOperationId",s."intentId",s.revision,
-    r."orderId",o."createdAt",q.request,q."originalInputHash",q."originalOperationKey"
+    r."orderId",o."createdAt",s."convertedAt",q.request,q."originalInputHash",q."originalOperationKey",
+    s."orderId" IS NOT NULL AND (s."intentId" IS NULL OR (i."orderId"=o.id AND i.status='converted'
+      AND i.revision=s.revision+1 AND i."updatedAt"=s."convertedAt" AND ${waitConversionRevision})) AS linked
     ${waitOrderSource}
+    LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
+      AND i.id=s."intentId" AND i."customerId"=s."customerId"
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."customerId"=${customerId} AND s."orderOperationId"=${operationId}
+      AND (s."intentId" IS NULL OR (i.id IS NOT NULL AND (i."orderId" IS NULL OR i."orderId"=o.id)))
       AND s."orderKey"=${key} AND r."orderId" IS NOT NULL`);
   if (!proof) return;
   const { quoteId, quoteOperationId, intentId, revision, orderId, createdAt } = proof;
@@ -97,5 +134,8 @@ export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: s
     throw new ConflictException("原建单或原报价依据不符");
   const receipt: WaitlistReceipt = { state: "committed", action: "order", operationId, orderId,
     ...(intentId && revision ? { intentId, revision: revision + 1, status: "converted" } : {}) };
-  return { receipt, orderId, quoteId, createdAt, intentId, revision, key };
+  // 参加者在同一事务内先核原单、后写关联与收据。独立回读只报告已提交事实，不能预报下一修订。
+  const observedReceipt: WaitlistReceipt = proof.linked ? receipt : { state: "committed", action: "order", operationId, orderId,
+    ...(intentId ? { intentId } : {}), associationPending: true };
+  return { receipt, observedReceipt, orderId, quoteId, createdAt, convertedAt: proof.convertedAt, intentId, revision, key };
 }

@@ -1,14 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import type { RentalOrder, RentBasisGroup, RentBasisLine } from "@rental-os/rental-core";
-import { RENTAL_REVENUE_VIEW } from "@rental-os/rental-core";
+import { RENTAL_REVENUE_VIEW, RentalInventoryMode } from "@rental-os/rental-core";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
-import { useRentalOrderContext } from "./page-context";
+import { rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import styles from "./OrderDetail.module.css";
-import { OrderRentConfirmationPanel } from "./OrderRentConfirmationPanel";
+import { lotRentIssue, OrderRentConfirmationPanel } from "./OrderRentConfirmationPanel";
 import { pendingAttribution, RentAssetShares } from "./RentAssetShares";
+import { accountingIssues } from "../catalog/asset-accounting-messages";
 import { OrderRentCashPanel } from "./OrderRentCashPanel";
 import { OrderExchangeRentAdjustmentsPanel } from "./OrderExchangeRentAdjustmentsPanel";
 import { OrderExtensionRentAttributionPanel } from "./OrderExtensionRentAttributionPanel";
@@ -21,7 +22,7 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
   const allowed = session.hasPermission("rental-os:order:view") && session.hasPermission(RENTAL_REVENUE_VIEW);
   const query = useQuery({
     queryKey: ["rental-core", "order", order.id, "original-rent-basis", scopeKey, order.updatedAt],
-    enabled: allowed, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: allowed,
     queryFn: async ({ signal }) => {
       const result = await api.orderRentBasis(order.id, { signal });
       if (signal.aborted) throw new DOMException("Aborted", "AbortError");
@@ -32,7 +33,19 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
     }
   });
   if (!allowed) return null;
-  const basis = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  // 同一订单修订复读时保留编辑器，复读期间暂停预览与确认。失败或切换范围时撤下原依据。
+  const basis = query.isSuccess && !query.isPlaceholderData && query.fetchStatus !== "paused" ? query.data : undefined;
+  const lines = new Map(basis?.groups.flatMap(group => group.lines.map(line => [line.quoteLine, line] as const)));
+  const pendingReason = (quoteLine: number, reason: string) => {
+    if (reason === "resource_unmapped") {
+      const line = lines.get(quoteLine);
+      const original = line?.originalOrderLineId && order.lines.find(row => row.id === line.originalOrderLineId);
+      if (!line || !original || original.itemGroupId !== line.itemGroupId) return t("原订单行关联待核");
+      if (original.inventoryMode === RentalInventoryMode.Quantity)
+        return t(lotRentIssue(order, line) ?? "数量履约按已归还分配项核对经营批次。确认结果见原租金分摊。");
+    }
+    return t(pendingAttribution[reason] ?? accountingIssues[reason as keyof typeof accountingIssues] ?? "待归集");
+  };
   const money = (amount: number | null) => amount === null
     ? t("待归集") : <OrderMoney value={amount} currency={basis?.currency} />;
 
@@ -57,7 +70,7 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
               expandedRowRender: line => {
                 const attribution = basis.assetAttributions?.find(item => item.quoteLine === line.quoteLine);
                 if (!attribution) return null;
-                if (attribution.status === "pending") return <p role="status">{t(pendingAttribution[attribution.reason] ?? "待归集")}</p>;
+                if (attribution.status === "pending") return <p role="status">{pendingReason(line.quoteLine, attribution.reason)}</p>;
                 return <RentAssetShares record={attribution} currency={basis.currency} preview />;
               }
             }} columns={[
@@ -78,10 +91,10 @@ export function OrderRentBasisPanel({ order, scopeKey, refreshOrder }: {
       </> : basis && <p role="status">{t(basis.status === "source_missing"
         ? "原报价或减免记录缺失，净租金依据待核。" : "原报价费用与减免依据无法核对。")}</p>}
     </QueryState>
-    <OrderRentConfirmationPanel key={scopeKey + order.id} orderId={order.id} scopeKey={scopeKey} basis={basis}
+    <OrderRentConfirmationPanel key={JSON.stringify([scopeKey, order.id, order.updatedAt])} order={order} scopeKey={scopeKey} basis={basis} checkingBasis={query.isFetching}
       refreshBasis={() => query.refetch()} />
     <OrderExchangeRentAdjustmentsPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} />
     <OrderExtensionRentAttributionPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} />
-    <OrderRentCashPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} />
+    <OrderRentCashPanel order={order} scopeKey={scopeKey} refreshOrder={refreshOrder} pendingReason={pendingReason} />
   </ListSection>;
 }

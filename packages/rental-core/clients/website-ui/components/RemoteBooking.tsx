@@ -5,6 +5,7 @@ import { Loader as LoadingOutlined } from "./SiteIcon";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
 import { useToast } from "./Toast";
+import { orderPath } from "./PersonalWorkspace";
 import { captureEnterpriseHostSession, sessionApi } from "../data/authClient";
 import { useEnterpriseOrderSubmission } from "./useEnterpriseOrderSubmission";
 import { rentalDays } from "../data/siteRepository";
@@ -949,10 +950,11 @@ function ManualRemoteBooking({
         { quoteId: quote.id },
         `order-${quote.id}`,
       );
+      if (!host.current() || quoteScopeRef.current !== quoteScope) return;
       const order = (res.order ?? res) as { id?: string };
       if (order?.id) {
         toast.success(t("orderSubmitted"));
-        navigate(href(`/orders/${order.id}`));
+        navigate(href(orderPath(order.id, host.workspaceCode)));
       } else {
         setError(t("orderFailed"));
         toast.error(t("orderFailed"));
@@ -1261,7 +1263,8 @@ function ManualRemoteBooking({
       )}
       {!enterprise && quoteTimes && (
         personalSelection && host && !quoteModeRef.current && <Link className="button button-outline"
-          to={href("/account?section=waitlist&view=new")} state={{ waitlistBooking: { identity: host.identity,
+          to={href("/account?" + new URLSearchParams({ section: "waitlist", view: "new", service: host.workspaceCode }))}
+          state={{ waitlistBooking: { identity: host.identity,
             itemGroupId: product.id, quantity, startAt: quoteTimes.startAt, endAt: quoteTimes.endAt,
             fulfillmentMode: personalSelection.fulfillmentMode, fulfillmentLocationId: personalSelection.fulfillmentLocationId,
             returnLocationId: personalSelection.returnLocationId, deliveryAddressId: personalSelection.deliveryAddressId } }}>

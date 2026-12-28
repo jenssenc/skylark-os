@@ -2,7 +2,7 @@
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
 import { addAccountingMonths, assetPayback, managementDepreciation, periodInstant } from "./asset-depreciation";
-import { assetMonth, costKey, paymentEntries, periodDifference, periodEntry, periodTotals, type Payment } from "./asset-accounting-ledger";
+import { assetMonth, canSpendAt, costKey, paymentEntries, periodDifference, periodEntry, periodTotals, type Payment } from "./asset-accounting-ledger";
 import { type AssetDepreciationPolicy, type AssetPeriodAction, type AssetPeriodCommand, type AssetPeriodEntry,
   type AssetPeriodSnapshot, type AssetPeriodView } from "./asset-accounting-period";
 import type { accountingSources, AccountingScope } from "./postgres-asset-accounting-sources";
@@ -45,12 +45,13 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   const { target, zone: timeZone } = scope;
   const { label, itemGroupId, locationId, unit, quantity, currency, activatedAt, exitedAt } = facts;
   const costs = facts.costs.map(row => ({ ...row }));
-  const revision = events.length, gaps = new Set(facts.gaps), payments = events.flatMap(row => paymentOf(row) ?? []);
+  const revision = events.length, gaps = new Set(facts.gaps);
+  const payments = facts.inheritedPayments.concat(events.flatMap(row => paymentOf(row) ?? []));
   const startAt = periodInstant(month, timeZone), endAt = periodInstant(addAccountingMonths(month, 1), timeZone);
   const asOf = new Date(Math.min(Date.parse(endAt)-1, Date.parse(observedAt))).toISOString();
   const day = businessDateKey(asOf, timeZone), exit = exitedAt && businessDateKey(exitedAt, timeZone);
   const cutoff = Date.parse(asOf);
-  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, gaps, cutoff, facts.entries)];
+  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, gaps, cutoff)];
   const policies = events.flatMap(row => row.policy ?? []);
   const depreciation = access.depreciation && !gaps.has("partial_exit") ? managementDepreciation(policies, day, exit, month) : null;
   if (access.depreciation && !depreciation) gaps.add("depreciation_missing");
@@ -159,12 +160,15 @@ export function recordPeriod(scope: AccountingScope, facts: Sources, events: Per
       if (!source || Date.parse(input.occurredAt) > Date.parse(observedAt) || assetMonth(input.occurredAt,zone) !== month)
         throw new ConflictException("请核对原成本和资金发生月，不能登记未来付款");
       if (input.action === "spend") {
-        if (source.revision !== input.source.revision || input.amount > source.outstanding)
+        if (source.revision !== input.source.revision || input.amount > source.outstanding
+          || !canSpendAt(source, view.payments, input.occurredAt, input.amount))
           throw new ConflictException("成本版本已变化或实付超过剩余额度");
       } else {
         const original = view.payments.find(item => item.id === input.originalId && item.action === "spend");
         if (!original || !isDeepStrictEqual(input.source, original.source) || Date.parse(input.occurredAt) < Date.parse(original.occurredAt))
           throw new ConflictException("退回或冲回须对应同一成本的原支出及其发生时间");
+        if (input.action === "reverse" && original.originLotId && original.amount !== original.originAmount)
+          throw new ConflictException("本批次只承接了原付款的部分份额，不能据此冲回整笔登记");
         const returned = view.payments.filter(item => item.originalId === original.id);
         const available = sumMoney([original.amount, ...returned.map(item => -item.amount)]);
         if (input.amount > available || input.action === "reverse" && input.amount !== available)

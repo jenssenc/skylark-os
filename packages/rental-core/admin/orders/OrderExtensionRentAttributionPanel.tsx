@@ -7,7 +7,7 @@ import { RENTAL_REVENUE_CONFIRM, RENTAL_REVENUE_VIEW, type ExtensionRentAttribut
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, Input, ListSection, Modal, Select, Table } from "@rental-os/platform-admin/ui";
-import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
+import { rentalOrderSessionIdentity, rentalOrderSessionScope, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 
 type Reference = { orderId: string; extensionId: string; operationId: string; previewToken: string };
@@ -56,7 +56,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
   useEffect(() => { choose(undefined); setModal(false); setReason(""); setNotice(""); }, [scopeKey, order.id, order.updatedAt]);
   const sources = useQuery({
     queryKey: ["rental-core", "order", order.id, "extension-rent-sources", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       assertCurrent(); const value = await api.originalExtensionRentSources(order.id, { signal }); assertCurrent();
       if (signal.aborted || value.orderId !== order.id || value.orderUpdatedAt !== order.updatedAt || value.currency !== order.currency
@@ -66,7 +66,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
   });
   const records = useQuery({
     queryKey: ["rental-core", "order", order.id, "extension-rent-attributions", scopeKey, order.updatedAt],
-    enabled: canRead, retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead,
     queryFn: async ({ signal }) => {
       assertCurrent(); const rows = await api.confirmedExtensionRentAttributions(order.id, { signal }); assertCurrent();
       if (signal.aborted || rows.some(row => row.orderId !== order.id || row.currency !== order.currency)) throw new Error(t("订单范围已变化"));
@@ -75,7 +75,7 @@ export function OrderExtensionRentAttributionPanel({ order, scopeKey, refreshOrd
   });
   const preview = useQuery({
     queryKey: ["rental-core", "order", order.id, "extension-rent-preview", scopeKey, order.updatedAt, chosen],
-    enabled: canRead && Boolean(chosen), retry: false, refetchOnMount: "always",
+    ...rentalRecordRead, enabled: canRead && Boolean(chosen),
     queryFn: async ({ signal }) => {
       if (!chosen) throw new Error(t("请选择原续租"));
       assertCurrent(); const value = await api.previewExtensionRentAttribution(order.id, chosen, { signal }); assertCurrent();

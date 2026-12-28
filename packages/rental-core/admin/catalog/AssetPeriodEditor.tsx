@@ -1,10 +1,10 @@
 /** 命令只绑定打开时的期间预览和原成本修订。实付退回与登记冲回均须选择原付款。 */
-import { useMemo } from "react";
+import { useMemo, type ReactNode } from "react";
 import dayjs from "dayjs";
 import { InputNumber } from "antd";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
+import { Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton } from "@rental-os/platform-admin/ui";
 import { assetPeriodCommand, type AssetPeriodView, type AssetPeriodAction, type AssetPeriodCommand,
   type AssetPeriodCost, type AssetCostReference } from "@rental-os/rental-core";
 import { businessDateKey } from "@rental-os/rental-core/business-day";
@@ -17,9 +17,11 @@ export const periodActions: Record<AssetPeriodAction, string> = {
   policy: "设置关期规则", close: "确认关期", adjust: "登记跨期调整", depreciation: "登记折旧政策",
   spend: "核验实付", refund: "核验支出退回", reverse: "冲回实付登记"
 };
+type Payment = AssetPeriodView["payments"][number];
+export const canReversePayment = (payment: Payment) => !payment.originLotId || payment.amount === payment.originAmount;
 export type PeriodEdit = { view: AssetPeriodView } & (
   { action: "spend"; cost: AssetPeriodCost } |
-  { action: "refund" | "reverse"; payment: AssetPeriodView["payments"][number] } |
+  { action: "refund" | "reverse"; payment: Payment; available: number; corrections: Payment[] } |
   { action: "policy" | "close" | "adjust" | "depreciation" }
 );
 
@@ -29,8 +31,8 @@ type Fields = {
   occurredAt?: string; amount?: number; reference?: string; evidence?: string; reason: string; confirmed: boolean;
 };
 
-export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: {
-  recover?(): Promise<void>;
+export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }: {
+  recovery?: ReactNode;
   edit: PeriodEdit; disabled: boolean; onClose(): void; submit(command: AssetPeriodCommand): Promise<void>;
 }) {
   const { t, locale } = useLocale(), { modal, message } = App.useApp();
@@ -38,15 +40,17 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
   const [form] = Form.useForm<Fields>();
   const payment = "payment" in edit ? edit.payment : undefined;
   const cost = "cost" in edit ? edit.cost : undefined;
-  const corrections = payment ? view.payments.filter(entry => entry.originalId === payment.id) : [];
+  const corrections = "payment" in edit ? edit.corrections : [];
+  const limit = "payment" in edit ? edit.available : cost?.outstanding;
   const currentMonth = businessDateKey(view.observedAt, view.timeZone).slice(0, 7);
   const clock = new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (value: string) => clock.format(new Date(value));
   const ref = cost ?? payment?.source;
   const source: AssetCostReference | undefined = ref && { id: ref.id, kind: ref.kind, revision: ref.revision, classification: ref.classification };
-  const editor = useOrderEditor({ form, identity: JSON.stringify([view.target, view.month, view.previewToken, action]), disabled,
+  const editor = useOrderEditor({ form, identity: JSON.stringify([view.target, view.month, view.previewToken, action, source, payment?.id]), disabled,
     onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
     onSave: async values => {
+      if (action === "reverse" && !canReversePayment(edit.payment)) throw new Error(t("仅完整承接原付款时可冲回登记"));
       const input = assetPeriodCommand.safeParse({ ...values, action, month: view.month, previewToken: view.previewToken,
         operationId: crypto.randomUUID(), ...(source && { source }), ...(payment && { originalId: payment.id }),
         ...(action === "depreciation" && { method: "straight_line" }) });
@@ -61,7 +65,8 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
     modal.confirm({ title: t("放弃本次编辑？"), okText: t("放弃"), cancelText: t("继续编辑"), onOk: () => editor.dismiss(onClose) });
   });
   const initialValues = action === "policy" ? { closeEnabled: view.policy?.closeEnabled ?? false, allowPartial: view.policy?.allowPartial ?? false }
-    : action === "close" ? { acknowledgePartial: false } : action === "adjust" ? { adjustmentMonth: currentMonth } : {};
+    : action === "close" ? { acknowledgePartial: false } : action === "adjust" ? { adjustmentMonth: currentMonth }
+    : action === "reverse" ? { amount: edit.available } : {};
   return <Drawer open title={t(periodActions[action])} onClose={dismiss} footer={
     <SaveButton label={t(periodActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
@@ -76,16 +81,25 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
         { key: "paidNow", label: t("当前已核实付"), value: cost.paid == null ? t("缺实付记录") : <OrderMoney value={cost.paid} currency={view.currency} /> },
         { key: "outstanding", label: t("当前待核验余额"), value: <OrderMoney value={cost.outstanding} currency={view.currency} /> }
       ] : []),
-      ...(payment ? [{ key: "origin", label: t("原付款"), value: <>{payment.reference} · <OrderMoney value={payment.amount} currency={view.currency} /></> },
-        { key: "paid", label: t("原付款时间"), value: at(payment.occurredAt) }] : [])
+      ...(payment?.originLotId ? [
+        { key: "originLot", label: t("原付款批次"), value: payment.originLotId },
+        { key: "originAmount", label: t("原行全额"), value: payment.originAmount == null ? t("待核实") : <OrderMoney value={payment.originAmount} currency={view.currency} /> }
+      ] : []),
+      ...("payment" in edit ? [
+        { key: "origin", label: t("原付款"), value: edit.payment.reference + " · " + edit.payment.id },
+        { key: "paid", label: t("原付款时间"), value: at(edit.payment.occurredAt) },
+        { key: "share", label: t(edit.payment.originLotId ? "本批次份额" : "原付款金额"), value: <OrderMoney value={edit.payment.amount} currency={view.currency} /> },
+        { key: "available", label: t("可退余额"), value: <OrderMoney value={edit.available} currency={view.currency} /> }
+      ] : [])
     ]} />
     {source && currentMonth > view.month && <p>{t("按所选月核对资金发生时间，当前余额已计入后续月份的实付与退回。")}</p>}
-    {cost && view.target.kind === "lot" && <p>{t("当前已核实付可能包含按接收份额承接的原批次实付。退回和冲回只可选本批次登记的原付款。")}</p>}
-    {corrections.length > 0 && <p>{t("原付款已有调整，请逐笔核对剩余可退金额。")}</p>}
-    {corrections.map(entry => <p key={entry.id}>{t(periodActions[entry.action])} · {entry.reference} · {at(entry.occurredAt)} · {" "}
+    {cost && view.payments.some(row => row.originLotId && row.source.kind === cost.kind && row.source.id === cost.id
+      && row.source.classification === cost.classification) && <p>{t("当前已核实付包含已承接的原批次份额。")}</p>}
+    {payment?.originLotId && <p>{t("本次登记归入当前后继批次，沿用原付款编号和成本修订。")}</p>}
+    {corrections.length > 0 && <p>{t("可退余额已扣除以下退回与冲回。")}</p>}
+    {corrections.map(entry => <p key={entry.id}>{t(periodActions[entry.action])} · {entry.reference} · {entry.originLotId && entry.originLotId + " · "}{at(entry.occurredAt)} · {" "}
       <OrderMoney value={entry.amount} currency={view.currency} /></p>)}
-    {disabled && !editor.busy && <Alert type="warning" title={t("请先核对原操作或重新读取期间")}
-      action={recover && <ActionButton label={t("核对原操作")} onAction={recover} />} />}
+    {recovery || (disabled && !editor.busy && <Alert type="warning" title={t("请先核对原操作或重新读取期间")} />)}
     <Form form={form} {...editor.formProps} disabled={disabled || editor.busy} layout="vertical" initialValues={initialValues}
       onValuesChange={(changed, values) => {
         editor.formProps.onValuesChange?.(changed, values);
@@ -93,8 +107,12 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
       }}>
       {source && <>
         <p>{t(action === "reverse" ? "冲回须填写原付款扣除已退回金额后的全部余额。实际退回请使用支出退回。" : "按已发生的原资金凭证核验，登记不会发起支付。")}</p>
-        <Form.Item name="amount" label={t("金额") + " (" + view.currency + ")"} rules={required}>
-          <InputNumber precision={2} min={0.01} max={cost?.outstanding ?? payment?.amount} />
+        <Form.Item name="amount" label={t("金额") + " (" + view.currency + ")"} rules={[...required, { validator: async (_, value?: number) => {
+          if (value == null) return;
+          if (limit == null || value <= 0 || value > limit || (action === "reverse" && value !== limit))
+            throw new Error(t(action === "spend" ? "实付金额须在当前待核验余额内" : "退回不能超原实付余额，登记冲回须核对全部剩余金额"));
+        } }]}>
+          <InputNumber precision={2} min={0.01} max={limit} changeOnBlur={false} readOnly={action === "reverse"} />
         </Form.Item>
         <Form.Item name="occurredAt" label={t("发生时间") + " (" + view.timeZone + ")"} {...businessDateBinding(view.timeZone)}
           rules={[...required, { validator: async (_, value?: string) => {

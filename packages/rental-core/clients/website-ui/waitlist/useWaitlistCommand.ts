@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { WaitlistAction, WaitlistReceipt } from "@rental-os/rental-core/clients/website";
 import { websiteBrowser, websiteStorage } from "../host";
 import { AuthError, captureCustomerHostSession, waitlistApi } from "../data/authClient";
+import { validId } from "./entry";
 
 export type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
 type PersonalAction = Exclude<WaitlistAction, "notify">;
@@ -88,8 +89,11 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
         if (receipt.state !== "committed") throw new Error(failed);
         const valid = receipt.action === "quote" ? receipt.quote?.quoteId : receipt.action === "order" ? receipt.orderId
           : receipt.action === "delegate" || receipt.action === "revoke" ? receipt.delegationId : receipt.intentId;
-        if (!valid) throw new Error(failed);
-        clear();
+        if (!validId(valid)) throw new Error(failed);
+        // 原单已成立时仍可能待补关联。保留同一原键，只能继续读取原收据。
+        if (receipt.associationPending) {
+          if (receipt.action !== "order" || receipt.status || receipt.revision != null) throw new Error(failed);
+        } else clear();
         onResult(receipt);
       });
     } catch (failure) {

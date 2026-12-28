@@ -3,8 +3,9 @@ import { ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS, allocationConflict, type AssignmentOccupancy } from "./allocation-policy";
 import { assetValidityError } from "./asset-validity";
-import { carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
-import { RentalAssetStatus, type RentalAsset, type RentalOrder, type RentalRuleConfig } from "./contracts";
+import { carrierBillableWindow, carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
+import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RentalAssetStatus, type RentalAsset, type RentalCarrierShipmentEventType,
+  type RentalOrder, type RentalRuleConfig } from "./contracts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { reservedRentalPeriod } from "./occupancy";
 import type { readAssetControlReservations } from "./postgres-asset-control-read";
@@ -19,24 +20,39 @@ type Assignment = {
 };
 
 /** 发出后至仓库实收前，客户尚未签收或已交寄也不能依靠计划结束时刻承诺这批实物。 */
-async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "rentalCarrierShipmentEvent">,
-  tenantId: string, workspaceId: string, orderIds: string[]) {
+async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
+  tenantId: string, workspaceId: string, orderIds: string[], now: Date) {
   const pending = new Set<string>();
   if (!orderIds.length) return pending;
   const orders = [...new Set(orderIds)];
-  const rows = await tx.rentalCarrierShipmentEvent.findMany({
-    where: { tenantId, workspaceId, orderId: { in: orders }, type: { in: ["outbound_dispatched", "warehouse_received"] } },
-    select: { orderId: true, type: true }, take: orders.length * 2 + 1
-  });
+  // 同批核实客户签收、交寄和仓库验收的先后关系。只投影凭据是否存在，不读取运单号和附件内容。
+  type Event = { orderId: string; type: RentalCarrierShipmentEventType; occurredAt: Date; actualRentalStartAt: Date | null;
+    hasEvidence: boolean };
+  const rows = await tx.$queryRaw<Event[]>(sql`
+    SELECT e."orderId",e.type,e."occurredAt",o."actualRentalStartAt",
+      (jsonb_typeof(e."evidenceFileAssetIds")='array' AND jsonb_typeof(e."evidenceFileAssetIds"->0)='string'
+        AND btrim(e."evidenceFileAssetIds"->>0)<>'') AS "hasEvidence"
+    FROM rental_carrier_shipment_events e JOIN rental_orders o ON o.id=e."orderId"
+      AND o."tenantId"=e."tenantId" AND o."workspaceId"=e."workspaceId"
+    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e."orderId" IN (${join(orders)})
+      AND e.type IN (${join([...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES])})
+    LIMIT ${orders.length * RENTAL_CARRIER_SHIPMENT_EVENT_TYPES.length + 1}`);
   const byOrder = new Map<string, typeof rows>();
   for (const row of rows) {
     const events = byOrder.get(row.orderId) ?? [];
+    if (!row.hasEvidence || row.occurredAt > now) throw new ServiceUnavailableException("承运交接时间或凭据无法核对");
     if (events.some(event => event.type === row.type)) throw new ServiceUnavailableException("承运出入库依据重复");
     events.push(row);
     byOrder.set(row.orderId, events);
   }
   for (const [id, events] of byOrder) {
-    if (!events.some(event => event.type === "outbound_dispatched")) throw new ServiceUnavailableException("承运单缺少发出依据");
+    const sent = events.find(event => event.type === "outbound_dispatched");
+    const signed = events.find(event => event.type === "customer_signed")?.occurredAt;
+    const handoff = events.find(event => event.type === "customer_handoff")?.occurredAt;
+    const received = events.find(event => event.type === "warehouse_received")?.occurredAt;
+    if (!sent || signed?.getTime() !== sent.actualRentalStartAt?.getTime() || signed && signed < sent.occurredAt
+      || handoff && (!signed || !carrierBillableWindow({ signedAt: signed, handoffAt: handoff }))
+      || received && (!handoff || received < handoff)) throw new ServiceUnavailableException("承运出入库交接依据不完整");
     if (carrierShipmentInventoryMutationBlocked(events)) pending.add(id);
   }
   return pending;
@@ -57,7 +73,7 @@ async function invalidDocuments(tx: Pick<RentalCoreFactTransaction, "$queryRaw">
   return invalid;
 }
 
-export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw" | "rentalCarrierShipmentEvent">,
+export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
   tenantId: string, workspaceId: string,
   window: WaitlistWindow, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>,
   carrierOrders: string[], now: Date, limit: number) {
@@ -78,7 +94,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
   if (assignments.length > limit) throw new ServiceUnavailableException("候补单件配货超过读取上限");
   // 数量库存沿本店预占取承运单，单件还要包括从别店发出、约定在本店归还的在途前单。
   const inTransit = await waitlistInTransit(tx, tenantId, workspaceId,
-    [...carrierOrders, ...assignments.filter(row => row.carrier).map(row => row.orderId)]);
+    [...carrierOrders, ...assignments.filter(row => row.carrier).map(row => row.orderId)], now);
   const occupancy = new Map<string, AssignmentOccupancy[]>();
   function add(row: AssignmentOccupancy) {
     const rows = occupancy.get(row.assetId);

@@ -5,7 +5,7 @@ import type { SystemUserRow } from "@rental-os/platform-contracts";
 import { RENTAL_HTTP_CORE, RENTAL_HTTP_ALLOCATION, RENTAL_HTTP_BUSINESS, RENTAL_HTTP_ORDER_CONFIRMATION, RENTAL_HTTP_IDEMPOTENT, RENTAL_HTTP_REPORTS, RENTAL_HTTP_DATABASE, RENTAL_HTTP_SERVICE_CAPACITIES, RENTAL_HTTP_FUNDING, RENTAL_HTTP_DOCUMENTS, RENTAL_HTTP_OPERATION_LOGS, RENTAL_HTTP_CORPORATE_SETTLEMENT, RENTAL_HTTP_MEMBERSHIPS, RENTAL_HTTP_FAILURE_EVENTS, RENTAL_HTTP_EXCHANGE_PREVIEW, RENTAL_HTTP_EXCHANGE_INSPECTIONS, RENTAL_HTTP_EXCHANGE_INSPECTION_MEDIA, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpBusinessContext, rentalHttpIdempotencyKey as idempotencyKeyOf } from "./http-context";
 import { rentalClientLocationId, assertRentalClientOrderLocation } from "./client-location-selection";
-import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Inject, Logger, Optional, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors } from "@nestjs/common";
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, HttpCode, Inject, Logger, Optional, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors } from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import type { Prisma } from "@prisma/client";
 import {
@@ -29,6 +29,7 @@ import type {
   SaveRentalItemGroupRequest,
   SaveRentalStockBalanceRequest,
   RentalWorkOrderStatus,
+  RentalCleaningAction,
   SaveTenantRentalBusinessSettingsRequest,
   SaveTenantRentalProfileRequest,
   RentalWorkspaceReportFilter,
@@ -106,7 +107,9 @@ import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { rentalNativeResponse } from "./http-native-response";
 import { RentalAssetOperatingProfileApplication } from "./asset-operating-profile-application";
 import { RentalWorkOrderCostApplication } from "./work-order-cost-application";
+import { RentalWorkOrderCleaningApplication } from "./work-order-cleaning-application";
 import { RentalOrderRentConfirmationApplication } from "./order-rent-confirmation-application";
+import { lotRentPreviewSchema } from "./order-rent-confirmation";
 import { RentalExchangeRentAttributionApplication } from "./exchange-rent-attribution-application";
 import { RentalExtensionRentAttributionApplication } from "./extension-rent-attribution-application";
 import { RentalRentCashReconciliationApplication } from "./rent-cash-reconciliation-application";
@@ -1126,7 +1129,12 @@ export class RentalCoreController {
     return this.service.applyStockOperation(req.user.tenantId, body, req.user.displayName);
   }
   @Get("stock-dispositions") dispositions(@Req() req: AuthenticatedRequest, @Query("orderId") orderId?: string) { return this.service.listStockDispositions(req.user.tenantId, orderId); }
-  @Post("stock-dispositions/:dispositionId/restore") restoreDisposition(@Req() req: AuthenticatedRequest, @Param("dispositionId") dispositionId: string) { return this.factResponse(this.service.restoreStockDisposition(req.user.tenantId, dispositionId, req.user.displayName)); }
+  @Post("stock-dispositions/:dispositionId/restore") restoreDisposition(@Req() req: AuthenticatedRequest, @Param("dispositionId") dispositionId: string,
+    @Body() body?: unknown) {
+    if (body != null && (typeof body !== "object" || Array.isArray(body) || Object.keys(body).length))
+      throw new BadRequestException("整批恢复不接收数量或操作参数，分批恢复请使用清洁工单");
+    return this.factResponse(this.service.restoreStockDisposition(req.user.tenantId, dispositionId, req.user.displayName));
+  }
   @Post("stock-dispositions/:dispositionId/write-off") writeOffDisposition(@Req() req: AuthenticatedRequest, @Param("dispositionId") dispositionId: string, @Body() body: WriteOffRentalStockDispositionDto) { return this.factResponse(this.service.writeOffStockDisposition(req.user.tenantId, dispositionId, body.reason, req.user.displayName)); }
   @Put("stock-balances") saveStock(@Req() req: AuthenticatedRequest, @Body() body: SaveRentalStockBalanceDto) { return this.committed(req.user.tenantId, this.service.saveStockBalance(req.user.tenantId, body)); }
   @Get("assets/:assetId/operating-profile") assetOperatingProfile(@Req() req: AuthenticatedRequest, @Param("assetId") assetId: string) {
@@ -1253,6 +1261,21 @@ export class RentalCoreController {
   @Get("work-orders/:id/history") workOrderHistory(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     return this.service.listWorkOrderHistory(req.user.tenantId, id);
   }
+  @Post("work-orders/:id/cleaning/accept") @HttpCode(200)
+  acceptCleaning(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    return new RentalWorkOrderCleaningApplication(this.service, this.idempotent)
+      .execute(req.user.tenantId, req.user.id, req.user.displayName, id, "accept", body);
+  }
+  @Post("work-orders/:id/cleaning/restore") @HttpCode(200)
+  restoreCleaning(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    return new RentalWorkOrderCleaningApplication(this.service, this.idempotent)
+      .execute(req.user.tenantId, req.user.id, req.user.displayName, id, "restore", body);
+  }
+  @Get("work-orders/:id/cleaning/operations/:operationId") cleaningReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string,
+    @Param("operationId") operationId: string, @Query("action") action: RentalCleaningAction) {
+    return new RentalWorkOrderCleaningApplication(this.service, this.idempotent)
+      .read(req.user.tenantId, req.user.id, id, action, operationId);
+  }
   @Post("work-orders") createWorkOrder(@Req() req: AuthenticatedRequest, @Body() body: CreateRentalWorkOrderDto) {
     if (body.assetId) {
       if (body.dispositionId || !body.operationId?.trim()) throw new BadRequestException("独立养护须提供唯一资产来源与原操作号");
@@ -1281,7 +1304,11 @@ export class RentalCoreController {
   @Post("work-orders/:id/submit") submitWorkOrder(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: SubmitRentalWorkOrderDto) {
     return this.factResponse(this.service.submitWorkOrder(req.user.tenantId, id, body, req.user.displayName));
   }
-  @Post("work-orders/:id/review") reviewWorkOrder(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: ReviewRentalWorkOrderDto) {
+  @Post("work-orders/:id/review") reviewWorkOrder(@Req() req: AuthenticatedRequest & { body?: unknown }, @Param("id") id: string, @Body() body: ReviewRentalWorkOrderDto) {
+    // DTO 白名单会移除新字段，不能把误发到旧路径的分批请求当作整批通过。
+    const raw = req.body ?? body;
+    if (raw && typeof raw === "object" && ["quantity", "expectedRevision", "operationId", "expectedSubmittedAt"].some(key => key in raw))
+      throw new BadRequestException("整批审核不接收分批参数，请使用清洁工单分批验收");
     return this.factResponse(this.service.reviewWorkOrder(req.user.tenantId, id, body, req.user.displayName));
   }
   @Post("work-orders/:id/cancel") cancelWorkOrder(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: CancelRentalWorkOrderDto) {
@@ -1524,6 +1551,12 @@ export class RentalCoreController {
   @Get("orders/:id/original-rent-attribution/cash/operations/:operationId")
   rentCashReconciliationReceipt(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("operationId") operationId: string) {
     return new RentalRentCashReconciliationApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, id, operationId);
+  }
+  @Post("orders/:id/original-rent-attribution/lot-preview")
+  previewLotRent(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {
+    const input = lotRentPreviewSchema.safeParse(body);
+    if (!input.success) throw new BadRequestException("请核对原费用行、交接依据、分配行与批次数量");
+    return this.service.previewLotRent(req.user.tenantId, id, input.data);
   }
   @Post("orders/:id/original-rent-attribution/confirm")
   confirmOriginalRent(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: unknown) {

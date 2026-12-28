@@ -1,6 +1,6 @@
 /** 从正式个人客户档案进入。只在受托地点查询和变更需求，短信同意、报价与下单留给本人。 */
 import type { RentalCurrency, RentalFulfillmentMode } from "@rental-os/shared";
-import type { WaitlistDetail, WaitlistFields, WaitlistLine } from "@rental-os/rental-core/clients/staff";
+import type { WaitlistDetail, WaitlistFields, WaitlistLine, WaitlistNoticeReason } from "@rental-os/rental-core/clients/staff";
 import { listItemGroups } from "../../api/context";
 import { getCustomer } from "../../api/customers";
 import { captureWaitlist, mayDelegate, mayReadCustomerWaitlist, takeWaitlistBooking, waitlist, type Operation } from "../../api/waitlist";
@@ -21,7 +21,10 @@ const plans = { original: "原清单方案", reschedule: "改期方案", locatio
 const stages = { accepted: "渠道已受理", delivered: "已送达", skipped: "已跳过", pending: "待处理", queued: "已排队", failed: "发送失败", unknown: "结果待核" };
 const actions: Record<string, string> = { register: "登记", revise: "修订", pause: "暂停", resume: "恢复", cancel: "取消", expire: "到期", convert: "转单", order: "转单" };
 const origins = { personal: "本人", delegated: "员工代办", system: "系统" };
-const noticeReasons: Record<string, string> = {
+const noticeReasons: Record<WaitlistNoticeReason, string> = {
+  supply_lost: "整单已无法满足", supply_changed: "可选方案或报价依据已变化",
+  invalid_source: "原提醒来源不一致", notice_unavailable: "原提醒依据暂不可用",
+  authority_changed: "发送授权已变化", permission_unavailable: "暂时无法核实发送权限",
   intent_changed: "候补条件已变化", opportunity_expired: "机会已过期", not_consented: "未同意短信提醒",
   channel_unavailable: "短信渠道或模板未就绪", frequency_limited: "尚未达到提醒间隔", contact_changed: "联系方式已变化",
   contact_unavailable: "联系方式不可用", channel_failed: "发送失败", delivery_unknown: "送达结果待核"
@@ -180,7 +183,7 @@ Page({
           ...row.lastObservation?.reasons ?? [], ...row.lastObservation?.shortages.map(line => this.product(line.itemGroupId) + " · " + line.reason + " · 缺 " + (line.missingQuantity ?? "待核")) ?? []].filter(Boolean).join("\n"),
         history: row.history.map(event => [event.revision, origins[event.source], actions[event.action] ?? event.action, at(event.occurredAt)].join(" · ")),
         notices: row.opportunities.map(notice => ({ id: notice.opportunityId, text: [stages[notice.status], "修订 " + notice.revision, at(notice.observedAt), "截止 " + at(notice.expiresAt),
-          notice.reason && (noticeReasons[notice.reason] ?? notice.reason), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
+          notice.reason && (noticeReasons[notice.reason] ?? "提醒原因待核实"), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
           notice.deliveredAt && "送达 " + at(notice.deliveredAt), notice.openedAt && "已打开 " + at(notice.openedAt)].filter(Boolean).join(" · ") })) });
     } catch (error) { if (this.current(version)) this.fail(error); }
     finally { if (this.current(version)) this.setData({ busy: false }); }

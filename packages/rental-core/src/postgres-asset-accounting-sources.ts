@@ -8,12 +8,14 @@ import type { RentalReceiptCostRepository } from "./postgres-receipt-costs";
 import type { RentalWorkOrderCostRepository } from "./postgres-work-order-costs";
 import type { AssetPeriodCost, AssetPeriodEntry, AssetPeriodTarget } from "./asset-accounting-period";
 import type { AssetAccounting } from "./asset-accounting";
-import { costEntries, costKey, orderEntries, periodEntry } from "./asset-accounting-ledger";
+import { costEntries, costKey, orderEntries, periodEntry, type Payment } from "./asset-accounting-ledger";
 import type { ConfirmedRentCash } from "./confirmed-rent-cash";
 import type { ReceiptCostFields, ReceiptCostRecord } from "./receipt-costs";
 import { exitHistory, parseExitRow, type ExitRow } from "./postgres-asset-exit-storage";
 import { sumMoney } from "./money";
 import { requestFingerprint } from "./postgres-idempotency";
+import { LOT_RENT_METHOD } from "./order-rent-confirmation";
+import { postgresUtc } from "./postgres-utc";
 
 export interface AccountingSources<Tx extends RentalCoreFactTransaction> {
   profiles: RentalAssetOperatingProfileRepository<Tx>;
@@ -31,6 +33,7 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   deps: AccountingSources<Tx>, lock: boolean) {
   const { tenantId, workspaceId, zone, target, locations, actor, own } = scope, { kind, id } = target;
   const gaps = new Set<string>(), entries: AssetPeriodEntry[] = [], revisions: string[] = [];
+  const inheritedPayments: Payment[] = [];
   const costs = new Map<string, AssetPeriodCost>(), receipts = new Map<string, ReceiptCostRecord>();
   const receipt = async (client: Tx, claim: string) => {
     const cost = await deps.receipts.confirmedSource(client, tenantId, claim);
@@ -87,25 +90,10 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       add("work_order", cost, cost.fields.classification, amount("capital"), amount("expense"),
         cost.fields.lines.every(line=>line.includedTax !== null) ? "tax_included" : "unspecified");
     }
-    const orders = await tx.$queryRaw<{ id: string }[]>(sql`SELECT o.id FROM rental_orders o WHERE o."tenantId"=${tenantId}
-      AND o."workspaceId"=${workspaceId} AND (EXISTS (SELECT 1 FROM rental_allocations a WHERE a."orderId"=o.id AND a."assetId"=${id})
-        OR jsonb_path_exists(o.assignment, '$.history[*].before[*].assetId ? (@ == $id)', jsonb_build_object('id',${id}::text))
-        OR jsonb_path_exists(o.assignment, '$.history[*].after[*].assetId ? (@ == $id)', jsonb_build_object('id',${id}::text))
-        OR EXISTS (SELECT 1 FROM rental_confirmed_rent r WHERE r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-           AND r."orderId"=o.id AND r.body->'assets' @> jsonb_build_array(jsonb_build_object('assetId',${id}::text))))
-      ORDER BY o.id LIMIT 501`);
-    if (orders.length > 500) throw new ConflictException("订单数量超出本次完整核对上限");
-    for (const order of orders) {
-      let funds: ConfirmedRentCash | undefined;
-      const projection = await deps.order(tx, tenantId, order.id, zone, cash => { funds = cash; });
-      if (!funds || projection.orderId !== order.id || projection.currency !== currency) throw invalid();
-      revisions.push(requestFingerprint({ ...projection, observedAt: undefined }));
-      entries.push(...orderEntries(projection, funds, id, gaps));
-    }
   } else if (lot) {
     const basis = await deps.lots.costs(tenantId, id, lot.target.revision, receipt, tx);
     const inherited = await deps.lots.accountingHandover(tx, tenantId, basis, zone, lock, receipt);
-    entries.push(...inherited.entries);
+    inheritedPayments.push(...inherited.inheritedPayments);
     revisions.push(...inherited.revisions);
     for (const code of inherited.gaps) gaps.add(code);
     exitedAt = basis.effectiveTo;
@@ -114,8 +102,37 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       if (!cost || portion.capital === null || portion.expense === null) { gaps.add("acquisition_pending"); continue; }
       add("receipt", cost, cost.fields, portion.capital, portion.expense, "unspecified");
     }
-    // 数量库存只能证明型号和地点，不能用同名批号把订单金额强挂到某次接收。
-    gaps.add("lot_order_unlinked");
+    // 只提示同期同池仍有未映射交接，绝不将其金额或订单身份计到该批次。
+    const missing = await tx.$queryRaw<{ missing: boolean }[]>(sql`SELECT EXISTS(
+      SELECT 1 FROM rental_orders o JOIN rental_allocations a ON a."orderId"=o.id
+      JOIN rental_reservations r ON r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."tenantId"=o."tenantId"
+        AND r."workspaceId"=o."workspaceId" AND r."itemGroupId"=a."itemGroupId" AND r."locationId"=${locationId}
+      WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND a."itemGroupId"=${itemGroupId}
+        AND a."assetId" IS NULL AND a.status IN ('picked_up','returned') AND o."updatedAt">=${postgresUtc(new Date(effectiveFrom))}
+        AND (${exitedAt === null} OR o."createdAt"<${postgresUtc(exitedAt ? new Date(exitedAt) : null)})
+        AND NOT EXISTS (SELECT 1 FROM rental_confirmed_rent x WHERE x."tenantId"=o."tenantId" AND x."workspaceId"=o."workspaceId"
+          AND x."orderId"=o.id AND x.body->>'method'=${LOT_RENT_METHOD} AND x.body->>'orderLineId'=a."orderLineId")
+    ) AS missing`);
+    if (missing[0]?.missing !== false) gaps.add("lot_order_unlinked");
+  }
+  const orders = single ? await tx.$queryRaw<{ id: string }[]>(sql`SELECT o.id FROM rental_orders o WHERE o."tenantId"=${tenantId}
+      AND o."workspaceId"=${workspaceId} AND (EXISTS (SELECT 1 FROM rental_allocations a WHERE a."orderId"=o.id AND a."assetId"=${id})
+        OR jsonb_path_exists(o.assignment, '$.history[*].before[*].assetId ? (@ == $id)', jsonb_build_object('id',${id}::text))
+        OR jsonb_path_exists(o.assignment, '$.history[*].after[*].assetId ? (@ == $id)', jsonb_build_object('id',${id}::text))
+        OR EXISTS (SELECT 1 FROM rental_confirmed_rent r WHERE r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
+           AND r."orderId"=o.id AND r.body->>'method'<>${LOT_RENT_METHOD}
+           AND r.body->'assets' @> jsonb_build_array(jsonb_build_object('assetId',${id}::text))))
+      ORDER BY o.id LIMIT 501`)
+    : await tx.$queryRaw<{ id: string }[]>(sql`SELECT DISTINCT r."orderId" AS id FROM rental_confirmed_rent r
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r.body->>'method'=${LOT_RENT_METHOD}
+        AND r.body->'assets' @> jsonb_build_array(jsonb_build_object('lotId',${id}::text)) ORDER BY id LIMIT 501`);
+  if (orders.length > 500) throw new ConflictException("订单数量超出本次完整核对上限");
+  for (const order of orders) {
+    let funds: ConfirmedRentCash | undefined;
+    const projection = await deps.order(tx, tenantId, order.id, zone, cash => { funds = cash; });
+    if (!funds || projection.orderId !== order.id || projection.currency !== currency) throw invalid();
+    revisions.push(requestFingerprint({ ...projection, observedAt: undefined }));
+    entries.push(...orderEntries(projection, funds, single ? id : "lot:" + id, gaps));
   }
   const exits = await tx.$queryRaw<ExitRow[]>(sql`SELECT * FROM rental_asset_exits WHERE "tenantId"=${tenantId}
     AND "workspaceId"=${workspaceId} AND kind=${kind} AND "targetId"=${id} AND status='disposed' ORDER BY id`);
@@ -134,5 +151,6 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
   if (disposed > quantity) throw invalid();
   if (disposed > 0 && disposed < quantity) { gaps.add("partial_exit"); exitedAt = null; }
   for (const row of costs.values()) entries.push(...costEntries(row, zone));
-  return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, gaps, revisions, costs: [...costs.values()] };
+  return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments,
+    gaps, revisions, costs: [...costs.values()] };
 }

@@ -5835,6 +5835,30 @@ export interface WriteOffRentalStockDispositionRequest {
   reason: string;
 }
 
+/** 数量清洁只累计原工单的验收和恢复。两种操作共用修订，库存以每次恢复的原流水为准。 */
+export type RentalCleaningAction = "accept" | "restore";
+export interface RentalCleaningCommand {
+  operationId: string;
+  expectedRevision: number;
+  quantity: number;
+  reason: string;
+  /** 当前提交的处理结果时点，防止旧验收窗口误签重新提交的结果。 */
+  expectedSubmittedAt?: string;
+}
+export interface RentalCleaningProgress {
+  revision: number;
+  acceptedQuantity: number;
+  unacceptedQuantity: number;
+  awaitingRestoreQuantity: number;
+  restoredQuantity: number;
+  bufferUntil: string;
+}
+export type RentalCleaningReceipt =
+  | { status: "unknown" }
+  | { status: "rejected"; workOrderId: string; action: RentalCleaningAction; operationId: string; expectedRevision: number; message: string }
+  | (RentalCleaningProgress & { status: "committed"; workOrderId: string; dispositionId: string; action: RentalCleaningAction;
+      operationId: string; quantity: number; recordedAt: string; stockLedgerEntryId: string | null });
+
 export interface RentalWorkOrder {
   id: string;
   tenantId: string;
@@ -5853,6 +5877,8 @@ export interface RentalWorkOrder {
   assigneeName?: string;
   /** 仅投影本工单的原管控来源；工单完成不代表这条管控已解除。 */
   assetControl?: { id: string; status: "active" | "cancelled" | "released"; startAt: string; releaseRequiresAcceptance: boolean };
+  /** 只针对支持分批的数量清洁工单。已启用分批后，旧整批按钮须停用。 */
+  cleaning?: RentalCleaningProgress;
   reason: string;
   result?: string;
   attachments: string[];
@@ -5885,6 +5911,7 @@ export interface RentalWorkOrderHistoryEntry {
   action: string;
   operator: string;
   detail: string;
+  cleaning?: Pick<RentalCleaningProgress, "revision" | "acceptedQuantity" | "restoredQuantity"> & { quantity: number };
   createdAt: string;
 }
 

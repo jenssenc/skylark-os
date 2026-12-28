@@ -7,6 +7,7 @@ import type { ClientRequestContext } from "./client-context";
 import type { CustomerOperationsService } from "./postgres-customer-governance";
 import type { ClientAuthService } from "./postgres-client-auth";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
+import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistDelegated, type WaitlistDemand } from "./waitlist";
 import { waitItems, waitLocations } from "./waitlist-validation";
@@ -62,17 +63,29 @@ export async function lockWaitApprover(tx: WaitTx, { tenantId, workspaceId }: Wa
   await tx.$queryRaw(sql`SELECT p.id FROM "RolePermission" rp JOIN "Permission" p ON p.id=rp."permissionId"
     WHERE rp."roleId" IN (${roles}) ORDER BY rp."roleId",p.id FOR SHARE OF rp,p NOWAIT`);
 }
-export async function waitCustomer(tx: WaitTx, { tenantId, workspaceId }: WaitScope, customerId: string) {
-  const [customer] = await tx.$queryRaw<{ phone: string }[]>(sql`SELECT a."loginPhone" AS phone FROM customer_profiles c
+// 预览只需知道能否为这个人查货，不将整批客户的联系方式带出查询。
+export function waitCustomerSource({ tenantId, workspaceId }: WaitScope, customerId: ReturnType<typeof sql>) {
+  return sql`FROM customer_profiles c
     JOIN customer_accounts a ON a."tenantId"=c."tenantId" AND a."customerId"=c.id
     JOIN customer_memberships m ON m."tenantId"=c."tenantId" AND m."customerId"=c.id
     JOIN client_channel_workspaces w ON w."tenantId"=c."tenantId" AND w."workspaceId"=${workspaceId}
+    JOIN business_workspaces b ON b."tenantId"=w."tenantId" AND b.id=w."workspaceId" AND b.status='active'
     WHERE c."tenantId"=${tenantId} AND c.id=${customerId} AND c."customerType"='personal' AND c.status='active'
-    AND c."mergedIntoCustomerId" IS NULL AND m.status='active' AND a.status='active' AND w.enabled=TRUE FOR SHARE OF c,a,m,w`);
+    AND c."mergedIntoCustomerId" IS NULL AND m.status='active' AND a.status='active' AND w.enabled=TRUE`;
+}
+export async function waitCustomer(tx: WaitTx, scope: WaitScope, customerId: string) {
+  // 本人会话使用主档手机号。两边不一致时不能默认转发到登录号；查货、无短信登记和撤回不依赖号码。
+  const [customer] = await tx.$queryRaw<{ phone: string | null; serviceCode: string }[]>(sql`SELECT
+    CASE WHEN NOT a."mustChangePassword" AND trim(a."loginPhone") ~ '^[+]?[0-9][0-9 -]{5,24}$'
+      AND translate(a."loginPhone",' -','') ~ '^[+]?[0-9]{6,20}$'
+      AND translate(c.phone,' -','')=translate(a."loginPhone",' -','') THEN trim(a."loginPhone") END AS phone,
+    b.code AS "serviceCode" ${waitCustomerSource(scope, sql`${customerId}`)} FOR SHARE OF c,a,m,w`);
   if (!customer) throw new ForbiddenException("客户、会员或本人渠道当前不可用");
   return customer;
 }
 export class WaitAuthority {
+  // 行锁只能冻结本人撤回，不能冻结时间。记录本事务已核委托的最早截止，仅用于末次拒绝。
+  private readonly delegatedUntil = new WeakMap<WaitTx, Date>();
   constructor(readonly db: Pick<PrismaClient, "$transaction">, private readonly auth: ClientAuthService,
     private readonly customers: CustomerOperationsService, readonly entitlement: RentalIndustryEntitlement<WaitTx>,
     private readonly secrets: { fingerprint(value: string): string }) {}
@@ -93,6 +106,11 @@ export class WaitAuthority {
       if (current.actorId !== actor.actorId || current.workspaceId !== actor.workspaceId || current.tenantId !== tenantId
         || JSON.stringify(current.locations) !== JSON.stringify(actor.locations)) throw new ForbiddenException("候补权限已变化");
       if (lease && (await lease.revalidate()).membershipStatus !== "active" && !originalReceipt) throw new ForbiddenException("当前会员不可办理候补");
+      const deadline = this.delegatedUntil.get(tx);
+      if (deadline) {
+        const [clock] = await tx.$queryRaw<{ valid: boolean }[]>(sql`SELECT (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(deadline)} AS valid`);
+        if (!clock?.valid) throw new ForbiddenException("候补委托已到期，请由本人重新确认");
+      }
     };
     await check(); return check;
   }
@@ -115,13 +133,16 @@ export class WaitAuthority {
     await this.visible(tx, actor, customerId, ids);
     if (actor.client) return;
     if (!grant || grant.customerId !== customerId || ids.length !== 1) throw new ForbiddenException("代办限本人委托的单个地点");
-    const rows = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_waitlist_delegations
+    const [grantRow] = await tx.$queryRaw<{ expiresAt: Date }[]>(sql`SELECT "expiresAt" FROM rental_waitlist_delegations
       WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${grant.delegationId}
       AND "customerId"=${customerId} AND "employeeId"=${actor.actorId} AND "locationId"=${ids[0]}
       AND "revokedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') FOR SHARE`);
-    if (!rows.length) throw new ForbiddenException("原候补委托不存在、已撤销或已到期");
+    if (!grantRow) throw new ForbiddenException("原候补委托不存在、已撤销或已到期");
+    const previous = this.delegatedUntil.get(tx);
+    if (!previous || grantRow.expiresAt < previous) this.delegatedUntil.set(tx, grantRow.expiresAt);
   }
-  async demand(tx: WaitTx, actor: WaitActor, customerId: string, d: WaitlistDemand, grant?: WaitlistDelegated) {
+  /** 旧提醒可定位已下架的清单，但不能拿过期清单查货。身份、委托、客户失效仍直接拒绝。 */
+  async currentDemand(tx: WaitTx, actor: WaitActor, customerId: string, d: WaitlistDemand, grant?: WaitlistDelegated) {
     const places = waitLocations(d), items = waitItems(d);
     await this.delegate(tx, actor, customerId, places, grant);
     const { tenantId, workspaceId } = actor;
@@ -129,7 +150,12 @@ export class WaitAuthority {
     if (await tx.rentalFulfillmentLocation.count({ where: { tenantId, workspaceId, id: { in: places }, status: "enabled" } }) !== places.length
       || await tx.rentalItemGroup.count({ where: { tenantId, workspaceId, id: { in: items }, status: "enabled" } }) !== items.length
       || (d.deliveryAddressId && !await tx.customerDeliveryAddress.findFirst({ where: { tenantId, customerId, id: d.deliveryAddressId, status: "active" }, select: { id: true } })))
-      throw new ConflictException("候补地点、商品或地址不可用，请重新选择");
+      return undefined;
+    return contact;
+  }
+  async demand(tx: WaitTx, actor: WaitActor, customerId: string, d: WaitlistDemand, grant?: WaitlistDelegated) {
+    const contact = await this.currentDemand(tx, actor, customerId, d, grant);
+    if (!contact) throw new ConflictException("候补地点、商品或地址不可用，请重新选择");
     return contact;
   }
 }

@@ -17,26 +17,39 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
     ${waitOrderSource}
     LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
       AND i.id=s."intentId" AND i."customerId"=s."customerId"
+    LEFT JOIN rental_waitlist_revisions h ON h."tenantId"=s."tenantId" AND h."workspaceId"=s."workspaceId"
+      AND h."intentId"=s."intentId" AND h.revision=s.revision+1
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderKey" IS NOT NULL AND s."orderOperationId" IS NOT NULL
       AND r."orderId" IS NOT NULL AND (
-        (s."orderId" IS NULL AND (s."intentId" IS NULL OR i."orderId"=r."orderId"))
-        OR (i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision
+        (s."orderId" IS NULL AND s."intentId" IS NULL)
+        OR (i."orderId"=r."orderId" AND i.status='converted' AND i.revision=s.revision+1 AND i."updatedAt">=o."createdAt"
+          AND (s."convertedAt" IS NULL OR s."convertedAt"=i."updatedAt")
+          AND (h.revision IS NULL OR (s."orderId" IS NULL AND h."operationId"=s."orderOperationId" AND h.action='order'
+            AND h."actorId"=s."customerId" AND h."occurredAt"=i."updatedAt" AND h.snapshot->>'orderId'=r."orderId" AND h.snapshot->>'status'='converted')))
+        OR (h.revision IS NULL AND i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision
           AND i."updatedAt"<=o."createdAt" AND i."expiresAt">o."createdAt"))
     ORDER BY s."createdAt",s."quoteId" LIMIT 20 FOR UPDATE OF s SKIP LOCKED`);
   for (const { customerId, operationId } of pending) {
     const proof = await waitOrderProof(tx, scope, customerId, operationId);
     if (!proof) continue;
     const { quoteId, intentId, revision, key, orderId, createdAt } = proof;
-    const row = intentId && await waitRow(tx, scope, intentId, true);
-    if (row && (row.customerId !== customerId || (row.orderId !== orderId && (row.revision !== revision || row.status !== "active"
-      || row.expiresAt <= createdAt || row.updatedAt > createdAt)))) continue;
-    await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(createdAt)},"convertedIntent"="intentId"
+    const row = intentId ? await waitRow(tx, scope, intentId, true) : undefined;
+    // 有且仅有一侧已记录转化时，沿该时刻补另一侧，不把作业时间或更早的订单准备时间倒填进原修订。
+    const at = proof.convertedAt ?? (row?.orderId ? row.updatedAt : createdAt);
+    if (at < createdAt || row && (row.customerId !== customerId || !revision || row.expiresAt <= at || (row.orderId
+      ? row.orderId !== orderId || row.status !== "converted" || row.revision !== revision+1 || row.updatedAt.getTime() !== at.getTime()
+      : row.revision !== revision || row.status !== "active" || row.updatedAt > createdAt))) continue;
+    await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(at)},"convertedIntent"="intentId"
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL`);
     if (row && !row.orderId) {
       const [converted] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET "orderId"=${orderId},"activeKey"=NULL,
-        status='converted',revision=revision+1,"updatedAt"=${postgresUtc(createdAt)} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        status='converted',revision=revision+1,"updatedAt"=${postgresUtc(at)} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
         AND id=${intentId} AND revision=${revision} AND status='active' RETURNING *`);
       await saveRevision(tx, converted, { actorId: customerId, source: "system", operationId, action: "order" });
+    } else if (row) {
+      const [history] = await tx.$queryRaw<{ revision: number }[]>(sql`SELECT revision FROM rental_waitlist_revisions
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND revision=${row.revision}`);
+      if (!history) await saveRevision(tx, row, { actorId: customerId, source: "system", operationId, action: "order" });
     }
   }
 }
@@ -84,8 +97,30 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
             AND GREATEST(z."reservedAt",z."confirmedAt",z."usedAt",z."releasedAt")>d."checkedAt")))))`;
 }
 export async function waitSupplyUnchanged(tx: WaitTx, row: WaitRow, observedAt: Date) {
+  // 原查货已按整个租期核资格。排队期间证件复审、适用范围或报价规则换版时，
+  // 即使库存未动也要停止这条旧提醒；作业不读取证件内容或另行裁定客户资格。
+  const since = postgresUtc(observedAt);
+  const [updated] = await tx.$queryRaw<{ changed: boolean }[]>(sql`SELECT EXISTS (
+    SELECT 1 FROM customer_qualification_refs WHERE "tenantId"=${row.tenantId} AND "customerId"=${row.customerId}
+      AND "updatedAt">${since}
+    UNION ALL SELECT 1 FROM customer_membership_qualification_types WHERE "tenantId"=${row.tenantId}
+      AND "workspaceId"=${row.workspaceId} AND "updatedAt">${since}
+    UNION ALL SELECT 1 FROM rental_rule_version_audits WHERE "tenantId"=${row.tenantId}
+      AND "workspaceId"=${row.workspaceId} AND "at">${since} AND action IN ('publish','void','supersede')
+    UNION ALL SELECT 1 FROM rental_tenant_business_settings WHERE "tenantId"=${row.tenantId}
+      AND "workspaceId"=${row.workspaceId} AND "updatedAt">${since}
+  ) AS changed`);
+  if (updated?.changed !== false) return false;
+  // 配送地址可在不改候补的情况下被本人编辑或删除。只锁原客户的有效依据，不读取地址正文。
+  const addressId = row.fields.demand.deliveryAddressId;
+  if (addressId) {
+    const [address] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM customer_delivery_addresses
+      WHERE "tenantId"=${row.tenantId} AND "customerId"=${row.customerId} AND id=${addressId}
+        AND status='active' AND "updatedAt"<=${since} FOR SHARE NOWAIT`);
+    if (!address) return false;
+  }
   const [result] = await tx.$queryRaw<{ safe: boolean }[]>(sql`WITH RECURSIVE due AS (
-    SELECT id,items,places,fields,"startAt","endAt",${postgresUtc(observedAt)} AS "checkedAt" FROM rental_waitlist_intents
+    SELECT id,items,places,fields,"startAt","endAt",${since} AS "checkedAt" FROM rental_waitlist_intents
       WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision}),
     ${supplyChanges(row, true)} SELECT NOT EXISTS (SELECT 1 FROM changed) AS safe FROM due`);
   return result?.safe === true;

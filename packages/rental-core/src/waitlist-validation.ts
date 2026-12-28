@@ -11,11 +11,17 @@ const instant = z.string().datetime({ offset: true }).refine(value => Number.isF
   .transform(value => new Date(value).toISOString());
 const quantity = z.number().int().positive().max(100000);
 const place = z.object({ fulfillmentMode: z.enum(RENTAL_FULFILLMENT_MODES), fulfillmentLocationId: waitId, returnLocationId: waitId.optional() }).strict();
+// 先校验原键，再规范化。直接在 record 的键上 trim 会让两条同名硬条件无声覆盖。
+const requirements = z.record(z.string().refine(raw => {
+  const name = raw.trim();
+  return name.length > 0 && name.length <= 64 && !["__proto__", "constructor", "prototype"].includes(name);
+}), z.string().trim().min(1).max(128)).refine(value => {
+  const names = Object.keys(value);
+  return names.length <= 32 && new Set(names.map(name => name.trim())).size === names.length;
+}).transform(value => Object.fromEntries(Object.entries(value).map(([name, expected]) => [name.trim(), expected])));
 const line = z.object({ lineId: waitId, itemGroupId: waitId, quantity, parentLineId: waitId.optional(), pricingGroupId: waitId.optional(),
   pricingUnit: z.enum(RENTAL_PRICING_UNIT_CODES).optional(), usageQuantity: z.number().finite().positive().max(10000000).optional(),
-  alternativeItemGroupIds: z.array(waitId).max(12).optional(),
-  requirements: z.record(z.string().trim().min(1).max(64).refine(k => !["__proto__", "constructor", "prototype"].includes(k)),
-    z.string().trim().min(1).max(128)).refine(v => Object.keys(v).length <= 32).optional() }).strict();
+  alternativeItemGroupIds: z.array(waitId).max(12).optional(), requirements: requirements.optional() }).strict();
 const service = z.object({ serviceId: waitId, quantity, scheduledStartAt: instant.optional(), scheduledEndAt: instant.optional(),
   serviceLocationId: waitId.optional() }).strict().refine(v => (!v.scheduledStartAt && !v.scheduledEndAt)
     || !!v.scheduledStartAt && !!v.scheduledEndAt && v.scheduledStartAt < v.scheduledEndAt);

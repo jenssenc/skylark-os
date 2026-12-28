@@ -98,6 +98,10 @@ export type WaitlistAction = "register" | "revise" | "pause" | "resume" | "cance
 export interface WaitlistReceipt {
   state: "committed"; operationId: string; action: WaitlistAction; intentId?: string; revision?: number;
   status?: WaitlistStatus; delegationId?: string; quote?: WaitlistQuote; orderId?: string; duplicate?: boolean;
+  /** 意向登记和变更的原修订截止时间（含租户保留上限）。候补不保留库存。 */
+  expiresAt?: string; reserved?: false;
+  /** 原订单已成功、候补关联尚未补齐。仅沿原单核对，不返回尚未落库的转单修订，不可重新下单。 */
+  associationPending?: true;
   batchId?: string; opportunities?: number;
   /** 批次提交只确认逐项入队；查同一原号时按当前授权回读各原任务的运输事实。 */
   notices?: Array<WaitlistOpportunity & { intentId: string }>;

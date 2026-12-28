@@ -25,14 +25,15 @@ export function assetServiceMonths(asset: AccountingRentBasis["assets"][number],
   for (const slice of [...asset.slices].sort((a, b) => Date.parse(a.startAt) - Date.parse(b.startAt))) {
     let at = Date.parse(slice.startAt);
     const end = Date.parse(slice.endAt);
-    if (!(from <= at && at < end && end <= to && previous <= at)) return [];
+    if (!(from <= at && at < end && end <= to && ("lotId" in asset || previous <= at))) return [];
     previous = end;
-    duration += end - at;
+    duration += (end - at) * slice.quantity;
+    if (!Number.isSafeInteger(duration)) return [];
     while (at < end) {
       const month = monthOf(new Date(at).toISOString(), zone);
       const until = Math.min(end, businessInstantAt(nextMonth(month), 0, zone));
       if (!(until > at) || monthOf(new Date(until - 1).toISOString(), zone) !== month) return [];
-      weights.set(month, (weights.get(month) ?? 0) + until - at);
+      weights.set(month, (weights.get(month) ?? 0) + (until - at) * slice.quantity);
       if (weights.size > 600 || (!allowDurationSplit && weights.size > 1)) return [];
       at = until;
     }

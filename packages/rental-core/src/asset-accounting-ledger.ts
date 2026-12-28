@@ -40,13 +40,27 @@ export function costEntries(row: AssetPeriodCost, zone: string) {
 const matchesPayment = (row: AssetPeriodEntry, cost: Pick<AssetPeriodCost,"kind"|"id"|"classification">) =>
   row.source === cost.kind && row.sourceId === cost.id && row.metric === (cost.classification === "capital" ? "capitalPaid" : "expensePaid");
 
-export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zone: string, gaps: Set<string>, asOf: number,
-  sources: readonly AssetPeriodEntry[]) {
-  const local = payments.map(payment => periodEntry(zone, payment.source.kind, payment.source.id, payment.id, String(payment.source.revision),
+/** 后补一笔支出时，后来的退回不能替它腾出当时不存在的额度。相同时点按净变动核对。 */
+export function canSpendAt(cost: AssetPeriodCost, payments: Payment[], occurredAt: string, amount: number) {
+  const at = Date.parse(occurredAt);
+  const changes = new Map<number, number>([[at, amount]]);
+  for (const payment of payments) {
+    if (costKey(payment.source) !== costKey(cost)) continue;
+    const time = Date.parse(payment.occurredAt);
+    changes.set(time, sumMoney([changes.get(time) ?? 0, payment.action === "spend" ? payment.amount : -payment.amount]));
+  }
+  let balance = 0;
+  for (const [time, change] of [...changes].sort(([a], [b]) => a - b)) {
+    balance = sumMoney([balance, change]);
+    if (time >= at && (balance < 0 || balance > cost.amount)) return false;
+  }
+  return true;
+}
+
+export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zone: string, gaps: Set<string>, asOf: number) {
+  const all = payments.map(payment => periodEntry(zone, payment.source.kind, payment.source.id, payment.id, String(payment.source.revision),
     payment.source.classification === "capital" ? "capitalPaid" : "expensePaid",
     payment.action === "spend" ? payment.amount : -payment.amount, payment.occurredAt, payment.recordedAt));
-  // 拆并后原凭证已按接收份额进入来源。它占用余额，但不能再生成一份付款或在后继批次改写原收据。
-  const all = local.concat(sources.filter(row => row.source === "receipt" && (row.metric === "capitalPaid" || row.metric === "expensePaid")));
   const net = (rows: AssetPeriodEntry[]) => rows.length ? sumMoney(rows.map(row => row.amount)) : null;
   const effective = (row: AssetPeriodEntry) => Date.parse(row.occurredAt) <= asOf;
   for (const cost of costs) {
@@ -60,7 +74,7 @@ export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zo
     if (cost.amount > 0 && (paid === null || paid < cost.amount)) gaps.add("payment_incomplete");
   }
   if (all.some(row => effective(row) && !costs.some(cost => matchesPayment(row,cost)))) gaps.add("payment_source_changed");
-  return local;
+  return all;
 }
 
 /** 原调节以有效的原资金分录为准。多件多笔时只有原件能逐笔证明的份额才给出现金日期。 */

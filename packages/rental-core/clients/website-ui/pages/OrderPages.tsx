@@ -8,7 +8,7 @@ import {
 } from "@rental-os/shared";
 import { Calendar, Receipt, Store, Payment } from "../components/SiteIcon";
 import { MemberLayout } from "../components/MemberLayout";
-import { orderPath, PersonalWorkspace, usePersonalWorkspaceSwitch } from "../components/PersonalWorkspace";
+import { orderLoginPath, orderPath, PersonalWorkspace, usePersonalWorkspaceSwitch } from "../components/PersonalWorkspace";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
@@ -70,11 +70,12 @@ export function OrdersPage() {
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState("");
-  const identity = JSON.stringify([
-    tenantCode,
-    session?.customer.customerId,
-    currentWorkspace?.workspaceCode,
-  ]);
+  const [opening, setOpening] = useState<string>();
+  // 等宿主完成会话桥接。相同会员退出再登录也要重新读取本人索引。
+  const [ready, setReady] = useState(false);
+  useEffect(() => { setReady(true); }, []);
+  const principal = ready && remote ? captureCustomerHostSession() : null;
+  const identity = principal?.identity;
   const [rowsOwner, setRowsOwner] = useState(identity);
   useEffect(() => {
     setPage(1);
@@ -83,6 +84,7 @@ export function OrdersPage() {
   useEffect(() => {
     let cancelled = false;
     setRows([]);
+    setTotal(0);
     setError("");
     setRowsOwner(identity);
     if (!remote) {
@@ -90,13 +92,20 @@ export function OrdersPage() {
       return;
     }
     setLoading(true);
+    if (!ready) return;
+    if (!principal?.current() || principal.tenantCode !== tenantCode || principal.customerId !== session?.customer.customerId
+      || principal.workspaceCode !== currentWorkspace?.workspaceCode) {
+      setError(t("loadFailed"));
+      setLoading(false);
+      return;
+    }
     sessionApi
       .myOrders({ page, pageSize: 20 })
       .then((response) => {
-        if (cancelled) return;
+        if (cancelled || !principal.current()) return;
         if (
-          !Array.isArray(response.items) ||
-          response.page !== page || response.pageSize !== 20 ||
+          !Array.isArray(response.items) || response.items.length > 20 ||
+          response.page !== page || response.pageSize !== 20 || !Number.isSafeInteger(response.total) || response.total < response.items.length ||
           response.items.some(
             (item: MyOrderIndex) => !item || typeof item.orderId !== "string" || !item.orderId || item.tenantCode !== tenantCode
               || typeof item.workspaceCode !== "string" || !item.workspaceCode.trim(),
@@ -107,7 +116,7 @@ export function OrdersPage() {
         setTotal(response.total);
       })
       .catch((e) => {
-        if (!cancelled)
+        if (!cancelled && principal.current())
           setError(e instanceof Error ? e.message : t("loadFailed"));
       })
       .finally(() => {
@@ -116,17 +125,18 @@ export function OrdersPage() {
     return () => {
       cancelled = true;
     };
-  }, [remote, identity, page, revision, t]);
+  }, [ready, remote, identity, page, revision, t]);
 
-  const records = remote
-    ? (rowsOwner === identity ? rows : []).map((order) => ({
+  const records = isRemote
+    ? (rowsOwner === identity && principal?.current() ? rows : []).map((order) => ({
         id: order.orderId,
         workspaceCode: order.workspaceCode,
         title: order.orderNo || order.orderId,
+        product: order.itemSummary?.firstItemName,
         cover: "",
         subtitle: order.workspaceName || order.workspaceCode,
         start: order.startAt,
-        end: order.endAt,
+        end: order.effectiveEndAt ?? order.endAt,
         amount: order.finalPayableAmount,
         currency: order.currency,
         status: order.status
@@ -148,6 +158,7 @@ export function OrdersPage() {
           id: order.id,
           workspaceCode: undefined,
           title,
+          product: undefined,
           cover:
             snapshot?.cover || current?.cover || "/media/image-unavailable.svg",
           subtitle: order.id,
@@ -159,7 +170,7 @@ export function OrdersPage() {
         };
       });
   const filtered = records.filter((order) =>
-    `${order.title} ${order.subtitle} ${order.id}`
+    [order.title, order.subtitle, order.product, order.id, order.workspaceCode].join(" ")
       .toLocaleLowerCase()
       .includes(search.trim().toLocaleLowerCase()),
   );
@@ -168,8 +179,9 @@ export function OrdersPage() {
     const onClick = async (event: MouseEvent<HTMLAnchorElement>) => {
       if (!remote || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      if (transfer.switching || rowsOwner !== identity || !order.workspaceCode) return;
-      if (currentWorkspace?.workspaceCode === order.workspaceCode || await transfer.enter(order.workspaceCode)) navigate(to);
+      if (transfer.switching || !rowsOwner || rowsOwner !== identity || !order.workspaceCode) return;
+      setOpening(order.id);
+      if (await transfer.enter(order.workspaceCode, rowsOwner)) navigate(to);
     };
     return { to, onClick, "aria-disabled": transfer.switching };
   };
@@ -179,7 +191,7 @@ export function OrdersPage() {
       active="orders"
       title={t("orders")}
       description={
-        remote ? t("myRentalsRemoteDesc") : t("myRentalsDescription")
+        isRemote ? t("myRentalsRemoteDesc") : t("myRentalsDescription")
       }
     >
       {isRemote && !isAuthenticated ? (
@@ -221,7 +233,8 @@ export function OrdersPage() {
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder={
-                  en ? "Booking number or product" : "输入预约编号或商品名称"
+                  remote ? (en ? "Order number, service or product" : "输入订单编号、服务或商品名称")
+                    : (en ? "Booking number or product" : "输入预约编号或商品名称")
                 }
               />
             </label>
@@ -229,7 +242,6 @@ export function OrdersPage() {
               {filtered.length} {en ? "record(s)" : "条记录"}
             </span>
           </div>
-          {transfer.error && <p role="alert">{transfer.error}</p>}
           {transfer.switching && <p role="status">{en ? "Switching service…" : "正在切换服务…"}</p>}
           {filtered.length ? (
             <div className="reservation-list" aria-busy={transfer.switching}>
@@ -253,6 +265,7 @@ export function OrdersPage() {
                           {order.title}
                         </Link>
                       </h2>
+                      {order.product && <p>{order.product}</p>}
                       <p>
                         <Calendar aria-hidden="true" />
                         {date(order.start)} — {date(order.end)}
@@ -266,11 +279,18 @@ export function OrdersPage() {
                     </div>
                   </div>
                   <div className="reservation-card-actions">
+                    {opening === order.id && transfer.error && <p role="alert">{transfer.error}</p>}
+                    {order.workspaceCode && !transfer.switching && opening === order.id && transfer.error && (
+                      <Link className="button button-outline" to={href(orderLoginPath(order.id, order.workspaceCode, true))}>
+                        {en ? "Sign in again and return" : "重新登录并返回原单"}
+                      </Link>
+                    )}
                     <Link
                       className="button button-outline"
                       {...orderLink(order)}
                     >
-                      {t("details")}
+                      {order.workspaceCode && order.workspaceCode !== currentWorkspace?.workspaceCode && !transfer.serviceName(order.workspaceCode)
+                        ? (en ? "Refresh services and view details" : "刷新服务列表并查看详情") : t("details")}
                     </Link>
                   </div>
                 </article>
@@ -317,7 +337,7 @@ export function OrdersPage() {
               <button
                 className="button button-outline"
                 type="button"
-                disabled={page === 1}
+                disabled={transfer.switching || page === 1}
                 onClick={() => {
                   setPage(page - 1);
                   setSearch("");
@@ -331,7 +351,7 @@ export function OrdersPage() {
               <button
                 className="button button-outline"
                 type="button"
-                disabled={page * 20 >= total}
+                disabled={transfer.switching || page * 20 >= total}
                 onClick={() => {
                   setPage(page + 1);
                   setSearch("");
@@ -417,8 +437,9 @@ function OrderDetail() {
   const [record, setRecord] = useState<{
     owner: object;
     order: ClientOrderView;
+    current(): boolean;
   } | null>(null);
-  const order = record?.owner === owner ? record.order : null;
+  const order = record?.owner === owner && record.current() ? record.order : null;
   const [loading, setLoading] = useState(remote);
   const [error, setError] = useState("");
   const [methods, setMethods] = useState<string[]>([]);
@@ -443,9 +464,10 @@ function OrderDetail() {
     }
     setLoading(true);
     const principal = captureCustomerHostSession();
-    const current = () => !cancelled && currentOwner.current === owner && (!service || (
-      principal?.current() && principal.tenantCode === tenantCode && principal.customerId === session?.customer.customerId
-      && principal.workspaceCode === service && currentWorkspace?.workspaceCode === service));
+    const current = () => !cancelled && currentOwner.current === owner && (session?.customer.customerType === "personal"
+      ? !!principal?.current() && principal.tenantCode === tenantCode && principal.customerId === session.customer.customerId
+        && principal.workspaceCode === currentWorkspace?.workspaceCode && (!service || principal.workspaceCode === service)
+      : !service);
     if (!current()) {
       setError(t("loadFailed"));
       setLoading(false);
@@ -463,7 +485,7 @@ function OrderDetail() {
           !Array.isArray(value.chargeLines)
         )
           throw new Error(t("loadFailed"));
-        setRecord({ owner, order: value as unknown as ClientOrderView });
+        setRecord({ owner, order: value as unknown as ClientOrderView, current });
         if (caps?.realPaymentEnabled === true && Array.isArray(caps.methods)) {
           setMethods(
             caps.methods.filter(
@@ -485,7 +507,7 @@ function OrderDetail() {
   }, [owner, t]);
 
   async function pay(method: string) {
-    if (!orderId || !order || paymentBusy.current || !methods.includes(method))
+    if (!orderId || !order || !record?.current() || paymentBusy.current || !methods.includes(method))
       return;
     const operationOwner = owner;
     paymentBusy.current = true;
@@ -499,7 +521,7 @@ function OrderDetail() {
         { instrument: "rental", method },
         `pay-${orderId}-${method}`,
       );
-      if (currentOwner.current !== operationOwner) return;
+      if (currentOwner.current !== operationOwner || !record.current()) return;
       const intent = result as ClientPaymentIntentResponse;
       if (!intent.intentId || intent.instrument !== "rental")
         throw new Error(t("paymentFailed"));
@@ -512,7 +534,7 @@ function OrderDetail() {
         setPayUrl(url);
       setPayNote(intent.message || t("paymentCreated"));
     } catch (e) {
-      if (currentOwner.current === operationOwner) {
+      if (currentOwner.current === operationOwner && record.current()) {
         setPayError(true);
         setPayNote(e instanceof Error ? e.message : t("paymentFailed"));
       }
@@ -542,6 +564,12 @@ function OrderDetail() {
     snapshot?.cover || currentProduct?.cover || "/media/image-unavailable.svg";
   const currency = remote ? order?.currency : (demo?.currency ?? "CNY");
   const facts = order ? customerOrderFacts(order, orderId ?? "") : null;
+  // 同一担保要求可能同时投影为费用行和订单汇总。只合并同类型、同金额的单行，保留多笔或有差异的原始明细。
+  const charges = order?.chargeLines.filter(line => {
+    if (line.type !== "deposit" && line.type !== "preauthorization") return true;
+    const summary = line.type === "deposit" ? order.depositAmount : order.preAuthAmount;
+    return !Number.isFinite(summary) || line.amount !== summary || order.chargeLines.filter(item => item.type === line.type).length !== 1;
+  }) ?? [];
   const title = isRemote
     ? order?.orderNo || (en ? "Rental details" : "订单详情")
     : demo
@@ -567,9 +595,7 @@ function OrderDetail() {
         <PageState heading="h1" icon={<Receipt />} title={t("loginRequired")}>
           <Link
             className="button button-dark"
-            to={href(
-              "/login?" + new URLSearchParams({ redirect: orderPath(orderId ?? ""), ...(service && { service }) }),
-            )}
+            to={href(orderLoginPath(orderId ?? "", service ?? undefined))}
           >
             {t("loginCta")}
           </Link>
@@ -755,8 +781,8 @@ function OrderDetail() {
                   {t("payable")}
                 </h2>
                 <dl>
-                  {order.chargeLines.length ? (
-                    order.chargeLines.map((charge, index) => (
+                  {charges.length ? (
+                    charges.map((charge, index) => (
                       <div key={index}>
                         <dt>{charge.name || charge.type}</dt>
                         <dd>{knownMoney(charge.amount, currency) ?? "—"}</dd>

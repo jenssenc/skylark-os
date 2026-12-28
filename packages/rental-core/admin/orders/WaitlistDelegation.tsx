@@ -8,7 +8,7 @@ import { RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentLocation, type Waitli
   type WaitlistMatch, type WaitlistReceipt } from "@rental-os/rental-core";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { createRentalMembershipApi } from "../membership/client";
-import { useRentalOrderContext } from "./page-context";
+import { rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
 import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type DelegatedAction } from "./useWaitlistOperation";
 import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
@@ -91,7 +91,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const attempt = useRef(0);
   const memberAccess = session.hasTenantMembershipPermission?.("rental-os:member:view") || session.hasTenantMembershipPermission?.("rental-os:member:manage");
   const canBook = session.hasPermission("rental-os:order:create");
-  const members = useQuery({ queryKey: ["rental-core", "waitlist", scope, "member-options"], retry: false, gcTime: 0,
+  const members = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "member-options"],
     enabled: !row && (memberAccess || canBook), queryFn: async () => {
       check();
       const list = await (memberAccess ? createRentalMembershipApi(requestOriginal).personalOptions() : api.bookingMembers());
@@ -110,13 +110,13 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
     place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery") === true;
   const mayReadSettings = canBook || session.hasPermission("rental-os:order:view") || session.hasPermission("rental-os:price:manage")
     || session.hasPermission("rental-os:rules:manage");
-  const settings = useQuery({ queryKey: ["rental-core", "waitlist", scope, "business-settings"], retry: false, gcTime: 0,
+  const settings = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "business-settings"],
     enabled: editing && mayReadSettings, queryFn: ({ signal }) => api.businessSettings({ signal }) });
   const activeSettings = mayReadSettings && settings.isSuccess && !settings.isPlaceholderData ? settings.data : undefined;
-  const pricing = useQuery({ queryKey: ["rental-core", "waitlist", scope, "pricing-groups"], retry: false, gcTime: 0,
+  const pricing = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "pricing-groups"],
     enabled: editing && (canBook || session.hasPermission("rental-os:order:view") || session.hasPermission("rental-os:price:manage")),
     queryFn: ({ signal }) => api.pricingGroups({ signal }) });
-  const services = useQuery({ queryKey: ["rental-core", "waitlist", scope, "services"], retry: false, gcTime: 0,
+  const services = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "services"],
     enabled: editing && session.hasPermission("rental-os:service:manage"), queryFn: ({ signal }) => api.valueAddedServices({ signal }) });
   const groups = pricing.isSuccess && !pricing.isPlaceholderData ? pricing.data.filter(group => group.status === "enabled") : [];
   const serviceOptions = services.isSuccess && !services.isPlaceholderData ? services.data.filter(service =>
@@ -125,7 +125,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const at = (value: string) => new Date(value).toLocaleString(locale, { timeZone: zone });
   const product = (id?: string) => items.find(item => item.value === id)?.label ?? id;
   const location = (id: string) => places.find(place => place.id === id)?.name ?? id;
-  const addresses = useQuery({ queryKey: ["rental-core", "waitlist", scope, "addresses", customerId], retry: false, gcTime: 0,
+  const addresses = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "addresses", customerId],
     enabled: editing && delivery && !!customerId && canBook, queryFn: async () => {
       check();
       const list = await api.bookingDeliveryAddresses(customerId!);

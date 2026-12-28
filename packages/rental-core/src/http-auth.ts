@@ -926,6 +926,9 @@ function requiredPermissions(method: string, path: string) {
   if (path === "/rental/v1/work-order-assets") return ["rental-core:maintenance:manage"];
   if (path === "/rental/v1/work-orders" || path.startsWith("/rental/v1/work-orders/")) {
     if (method === "GET") return ["rental-core:maintenance:view"];
+    if (/\/cleaning\/accept$/u.test(path)) return ["rental-core:maintenance:review"];
+    // Guard 仅作入口筛选，恢复在原业务事务内再逐项核对验收权和库存管理权。
+    if (/\/cleaning\/restore$/u.test(path)) return ["rental-core:maintenance:review", "rental-core:asset:manage"];
     if (/\/review$/u.test(path)) return ["rental-core:maintenance:review"];
     return ["rental-core:maintenance:manage"];
   }
@@ -1003,7 +1006,7 @@ function requiredPermissions(method: string, path: string) {
     return method === "POST" ? [RENTAL_REVENUE_CONFIRM] : [UNMATCHED_ROUTE_PERMISSION];
   if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution(?:\/operations\/[^/]+|\/exchange-adjustments)?$/u.test(path))
     return method === "GET" ? [RENTAL_REVENUE_VIEW] : [UNMATCHED_ROUTE_PERMISSION];
-  if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/confirm$/u.test(path))
+  if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/(?:confirm|lot-preview)$/u.test(path))
     return method === "POST" ? [RENTAL_REVENUE_CONFIRM] : [UNMATCHED_ROUTE_PERMISSION];
   if (/^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/cash\/commands$/u.test(path))
     return method === "POST" ? [RENT_CASH_RECONCILE] : [UNMATCHED_ROUTE_PERMISSION];

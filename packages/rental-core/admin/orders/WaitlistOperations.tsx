@@ -8,6 +8,7 @@ import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, ListFilt
   RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
 import dayjs from "dayjs";
 import type { WaitlistClient } from "./WaitlistOrderSource";
+import { rentalRecordRead } from "./page-context";
 import { samePeriod, WaitlistInsightPanel } from "./WaitlistInsightPanel";
 import type { WaitlistBatch, WaitlistOpportunity, WaitlistPeriod, WaitlistReceipt } from "@rental-os/rental-core";
 import { useWaitlistOperation } from "./useWaitlistOperation";
@@ -175,8 +176,8 @@ export function WaitlistStatisticsPanel({ client, scope, places, items, open }: 
   };
   const valid = Date.parse(period.from) < Date.parse(period.before) && Date.parse(period.from) <= Date.parse(period.asOf)
     && Date.parse(period.asOf) <= Date.now() && Date.parse(period.before) - Date.parse(period.from) <= 366 * 86400000;
-  const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "statistics", period], enabled: valid,
-    retry: false, gcTime: 0, queryFn: async () => {
+  const query = useQuery({ ...rentalRecordRead, queryKey: ["rental-core", "waitlist", scope, "statistics", period], enabled: valid,
+    queryFn: async () => {
       const result = await client.statistics(period);
       if (!samePeriod(result.period, period)) throw new Error(t("候补范围已变化"));
       return result;
