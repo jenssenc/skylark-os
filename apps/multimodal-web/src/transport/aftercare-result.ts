@@ -75,5 +75,9 @@ export function checkedAftercare(value: Extract<ClientOperationResult, { status:
     return { ...verified, message: "索赔申请已记录。请查原索赔核对责任认定、赔付方案及费用，实际到账以收款回单为准。" };
   if (actionId === "accept-transport-claim")
     return { ...verified, message: "本版赔付方案已确认。请在原索赔中核对费用和核销进度，实际到账以收款回单为准。" };
+  if (actionId === "dispute-transport-emergency")
+    return { ...verified, message: "本次保全争议已登记。请从原保全记录核对争议与后续处理。" };
+  if (actionId === "confirm-transport-emergency")
+    return { ...verified, message: "本次保全事实已确认。企业核结、货物处置、合同变更和费用请分别核对。" };
   return verified;
 }

@@ -46,7 +46,7 @@ export function withCustomerFulfillmentWorkItems(factory: ExceptionsFactory): Ex
       if (source.orderId !== orderId) throw new ClientError("unavailable");
       // 用原记录锚点翻页。前一页有记录办结时，固定偏移会跳过仍待办的记录。
       const rows = groups.flatMap(group => [...(source[group.field] ?? [])].sort().map((id, index) => ({
-        id: `fulfillment-work-${group.field}-${id}`, title: `${group.title} ${index + 1}`,
+        id: `fulfillment-work-${group.field}-${id}`, title: `${group.title} ${index + 1} · ${id.slice(-8)}`,
         destination: { routeId: routes.record, params: { kind: group.kind, id, orderId } }
       })));
       const cursor = after ?? before;

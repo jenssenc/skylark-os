@@ -34,7 +34,14 @@ export function withCustomerEmergencyContinuation(port: ExceptionsClientPort): E
     try { raw = JSON.parse(page.actionBasis ?? "null"); } catch { throw new ClientError("unavailable"); }
     const basis = FormSource.safeParse(raw);
     if (!basis.success || basis.data.id !== id || basis.data.orderId !== orderId) throw new ClientError("unavailable");
-    return { ...page, items: [...page.items, ...links] };
+    // 详情与办理页分开读取。只有同一修订的保全事实和原异常可以进入决定前复看。
+    const origins = record.items.filter(row => row.destination?.routeId === routes.record
+      && row.destination.params?.kind === "incident" && row.destination.params.followUpKind === "emergency");
+    const source = origins[0]?.destination?.params;
+    if (origins.length !== 1 || source?.followUpId !== id || source.orderId !== orderId
+      || source.followUpRevision !== String(basis.data.revision)) throw new ClientError("unavailable");
+    const facts = record.items.filter(row => !row.destination);
+    return { ...page, items: [...facts, ...origins, ...links] };
   };
   return { ...port, emergencyDecide };
 }
