@@ -175,8 +175,9 @@ export class InvoiceRequestService {
         state = parsed.decision === "return" ? "returned" : "withdrawn";
       } else {
         const followOriginal = parsed.decision === "unknown" && previous.state === "approved" && (previous.externalReference !== null || previous.externalOperationId !== null);
-        if (parsed.decision === "unknown" && previous.externalReference && parsed.externalReference && parsed.externalReference !== previous.externalReference)
-          invoiceConflict("已登记官方渠道原引用，须沿原引用核对结果");
+        // 确定失败会释放本申请占用，不能拿另一张票的失败回执替换原受理引用。
+        if (previous.externalReference && parsed.externalReference && parsed.externalReference !== previous.externalReference)
+          invoiceConflict("须沿原官方引用核对结果，另有失败回执号请记入办理依据");
         if (followOriginal) {
           // 旧记录可能只有受理引用。沿同一官方引用登记待核，不重审旧金额，也不外发。
           externalOperationId ??= randomUUID();
