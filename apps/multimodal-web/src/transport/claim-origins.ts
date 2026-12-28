@@ -1,6 +1,6 @@
 /** 索赔与原异常的获权回链；读取当前原记录，不把当前正文当作索赔时的历史版本，不办理赔付。 */
 import { z } from "zod";
-import { ClientError, type ClientItem, type ClientPageRequest, type ClientScope, type ClientLifetime } from "@rental-os/platform-client-contracts";
+import { ClientError, type ClientItem, type ClientPageData, type ClientPageRequest, type ClientScope, type ClientLifetime } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 import { cargoUnit } from "./delivery-review";
 
@@ -22,6 +22,16 @@ const Location = z.discriminatedUnion("kind", [
 const fees = z.object({ claimId: Id, claimRevision: Revision, status: z.enum(["not_ready", "not_connected", "available"]),
   charges: z.array(z.object({ id: Id, revision: Revision, amount: z.string(), currency: z.literal("CNY"), state: z.string() })) });
 const chargeState: Readonly<Record<string, string>> = { draft: "草稿", confirmed: "费用已确认", void: "已作废" };
+const original = Symbol("claim-original");
+type Original = { id: string; orderId: string; revision: number; state: string };
+
+// 决定页和详情分别经客户端核权。只有两次读取的是同一修订，才把原申请行带入决定前复看。
+export function claimReviewItems(record: ClientPageData & { [original]?: Original }, basis: Original) {
+  const source = record[original];
+  if (!source || source.id !== basis.id || source.orderId !== basis.orderId) throw new ClientError("unavailable");
+  if (source.revision !== basis.revision || source.state !== basis.state) throw new ClientError("stale");
+  return record.items.filter(item => item.id.startsWith("claim-line-") || item.id === "claim-original-incident");
+}
 
 export function withCustomerClaimOrigins(factory: ExceptionsFactory): ExceptionsFactory {
   return (http, navigation) => {
@@ -46,6 +56,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
       lifetime.assertCurrent();
       const source = Location.parse(raw);
       if (source.kind !== kind || source.value.id !== id || source.value.tenantId !== scope.principal.tenantId
+        || request.params.orderId !== undefined && request.params.orderId !== source.value.orderId
         || source.value.customerUserId !== scope.principal.subjectId || financePath && !seen.has(financePath)) throw new ClientError("unavailable");
       const back = page.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
       if (back.length !== 1 || back[0].destination?.params?.id !== source.value.orderId) throw new ClientError("unavailable");
@@ -73,7 +84,8 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
         const { page, source } = await read("claim", request, scope, lifetime);
         if (source.kind !== "claim") throw new ClientError("unavailable");
         const claim = source.value;
-        return { ...page, items: [...page.items,
+        const { id, orderId, revision, state } = claim;
+        return { ...page, [original]: { id, orderId, revision, state }, items: [...page.items,
           { id: "claim-original-incident", title: "查看所关联异常的当前记录", detail: `本索赔引用异常修订 ${claim.incidentRevision}。`,
             destination: { routeId: routes.record, params: { kind: "incident", id: claim.incidentId, orderId: claim.orderId,
               claimOriginId: claim.id, claimOriginRevision: String(claim.revision) } } },
@@ -99,8 +111,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
       const originalItems = claim.state === "withdrawn" || claim.state === "rejected" ? page.items : page.items.filter(row => row.id !== "submit-claim");
       return { ...page, items: [...originalItems,
         { id: "claim-origin-version", title: "本索赔的异常引用", detail: `索赔引用修订 ${claim.incidentRevision}；当前异常修订 ${incident.revision}。当前记录不替代索赔时的历史正文。` },
-        { id: "claim-origin-return", title: "返回本次索赔与费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } },
-        { id: "claim-origin-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: claim.orderId } } }
+        { id: "claim-origin-return", title: "返回本次索赔与费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } }
       ] };
     } };
   };

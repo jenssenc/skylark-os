@@ -4,6 +4,7 @@ import { ClientError, type ClientItem, type ClientLifetime, type ClientOperation
   type ClientRoute, type ClientScope } from "@rental-os/platform-client-contracts";
 import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
+import { claimReviewItems } from "./claim-origins";
 
 export type ClaimClientFactory = typeof createExceptionsClientPort;
 export const claimRoutes = { record: "transport-exception", workspace: "transport-exceptions", claimSubmit: "transport-claim-submit",
@@ -118,12 +119,12 @@ export function withCustomerClaimContinuation(factory: ClaimClientFactory): Clai
       const returns = record.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
       if (returns.length !== 1) throw new ClientError("unavailable");
       const orderId = Id.parse(returns[0].destination?.params?.id), links: ClientItem[] = [
-        { id: "claim-current-record", title: "查看本次索赔与赔付费用状态", destination: { routeId: routes.record, params: { id, kind: "claim" } } },
+        { id: "claim-current-record", title: "查看本次索赔与赔付费用状态", destination: { routeId: routes.record, params: { id, kind: "claim", orderId } } },
         { id: "claim-current-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }
       ];
       if (!record.items.some(item => item.destination?.routeId === routes[kind] && item.destination.params?.id === id)) {
         return { ...record, description: "当前索赔已不适用此办理入口。请查看原索赔记录；方案确认不代表实际赔付，结果不明时只查询原操作。",
-          actionBasis: undefined, availableActionIds: [], items: [...record.items, ...links] };
+          actionBasis: undefined, availableActionIds: [], items: [...record.items, links[0]] };
       }
       const page = await port[kind](request, scope, lifetime);
       lifetime.assertCurrent();
@@ -132,7 +133,7 @@ export function withCustomerClaimContinuation(factory: ClaimClientFactory): Clai
       const basis = FormSource.safeParse(raw);
       if (!basis.success || basis.data.id !== id || basis.data.orderId !== orderId
         || kind === "claimDecide" && basis.data.state !== "offered") throw new ClientError("unavailable");
-      return { ...page, items: [...page.items, ...links] };
+      return { ...page, items: [...page.items, ...claimReviewItems(record, basis.data), ...links] };
     };
     return { ...port, claimDecide: form("claimDecide"), claimWithdraw: form("claimWithdraw") };
   };
