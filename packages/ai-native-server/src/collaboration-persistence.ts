@@ -3,9 +3,9 @@
  * execution facts. A dispatch row never proves a model or business result. */
 import type { Prisma, PrismaClient } from '@prisma/client';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
-import { randomUUID } from 'node:crypto';
 import { aiTaskAccessFromContext } from './runtime/task-owner-access';
-import { lockTaskTransition, recordTaskTransition, taskTransitionSelect, type TaskTransitionCommand } from './runtime/task-transition-commit';
+import { holdIdleTaskRun, releaseIdleTaskRun, retireExpiredLease, lockTaskTransition, recordTaskTransition,
+  taskTransitionSelect, type TaskTransitionCommand } from './runtime/task-transition-commit';
 import type { AiCollaborationNodeId, AiCollaborationPlan, AiCollaborationPlanNode } from '@rental-os/platform-contracts/ai-collaboration';
 import { AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from '@rental-os/platform-contracts/ai-task';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
@@ -303,29 +303,13 @@ export function createPublicAiCollaborationPersistence(input: {
     assertTaskInput(row, node, source, child.task);
   }
 
-  // 成员确认、拒绝和停止只在原事务内短暂持有空闲 Run。这个租约不能带出事务派发工作。
-  async function holdIdleRun(tx: Tx, root: Collaboration, deadline: Date, status: 'QUEUED' | 'RUNNING',
-    taskId = root.rootTaskId): Promise<AiTaskRunnerLease> {
-    const { scopeId } = root;
-    const [run, extra] = await tx.aiRun.findMany({ where: { scopeId, taskId }, take: 2 });
-    if (!run || extra || run.sequence !== 1 || run.actorKind !== 'USER' || run.actorId !== root.ownerId
-      || run.status !== status || run.leaseOwnerId || run.leaseExpiresAt || run.endedAt
-      || (run.status === 'RUNNING') !== !!run.startedAt) throw conflict();
-    const holderId = randomUUID();
+  async function holdIdleRun(tx: Tx, root: Collaboration, deadline: Date, status: 'QUEUED' | 'RUNNING', taskId = root.rootTaskId) {
     const until = new Date(Math.min(deadline.getTime(), clock().getTime() + readAiCollaborationOriginalPolicy(root).maxLeaseMs));
-    const acquired = await tx.aiRun.updateMany({ where: { scopeId, taskId, id: run.id, status: run.status,
-      revision: run.revision, fencingToken: run.fencingToken, leaseOwnerId: null, leaseExpiresAt: null },
-      data: { leaseOwnerId: holderId, leaseExpiresAt: until, revision: { increment: 1 }, fencingToken: { increment: 1 } } });
-    if (acquired.count !== 1) throw conflict();
-    return { taskId, runId: run.id, holderId, revision: run.revision + 1, expiresAt: until.toISOString(),
-      fencingToken: run.fencingToken.plus(1).toFixed(0) };
+    return holdIdleTaskRun(tx, root.scopeId, taskId, root.ownerId, status, until);
   }
 
   async function releaseIdleRun(tx: Tx, scopeId: string, lease: AiTaskRunnerLease, revision: number) {
-    const released = await tx.aiRun.updateMany({ where: { scopeId, taskId: lease.taskId, id: lease.runId, revision,
-      leaseOwnerId: lease.holderId, leaseExpiresAt: { gt: clock() }, fencingToken: lease.fencingToken },
-      data: { leaseOwnerId: null, leaseExpiresAt: null, revision: { increment: 1 } } });
-    if (released.count !== 1) throw conflict();
+    await releaseIdleTaskRun(tx, scopeId, lease, revision, clock());
   }
 
   async function settleStoppedOn(tx: Tx, row: Collaboration, taskId: string, expectedRevision: number,
@@ -541,16 +525,6 @@ export function createPublicAiCollaborationPersistence(input: {
     const lease = await holdIdleRun(tx, row, row.expiresAt, 'RUNNING');
     const waiting = await transitionOn(tx, lease, task.revision, 'waiting_confirmation');
     await releaseIdleRun(tx, scopeId, lease, waiting.lease.revision);
-  }
-
-  // 仅在原运行、持有者、租约、修订和围栏均吻合时回收过期租约。调用方须在同一事务核清步骤、用量和收据。
-  async function retireExpiredLease(tx: Tx, run: Pick<Prisma.AiRunGetPayload<{}>, 'id' | 'scopeId' | 'taskId' | 'revision'
-    | 'status' | 'leaseOwnerId' | 'leaseExpiresAt' | 'fencingToken'>) {
-    if (!run.leaseOwnerId || !run.leaseExpiresAt || run.leaseExpiresAt > clock()) throw conflict();
-    const retired = await tx.aiRun.updateMany({ where: { scopeId: run.scopeId, taskId: run.taskId, id: run.id,
-      revision: run.revision, status: run.status, leaseOwnerId: run.leaseOwnerId, leaseExpiresAt: run.leaseExpiresAt,
-      fencingToken: run.fencingToken }, data: { leaseOwnerId: null, leaseExpiresAt: null, revision: { increment: 1 } } });
-    if (retired.count !== 1) throw conflict();
   }
 
   async function assertDispatchOn(tx: Tx, value: unknown, reference: AiTaskTransactionReference) {
@@ -844,7 +818,7 @@ export function createPublicAiCollaborationPersistence(input: {
           steps: { some: { id: approval.proposalId, sequence: 2, status: 'PENDING', effect: 'NONE' } } } });
         if (!run) throw conflict();
         await checkAnalysisOn(tx);
-        await retireExpiredLease(tx, run);
+        await retireExpiredLease(tx, run, clock());
         await restoreApprovalWait(tx, root, approval);
         const limits = readAiCollaborationOriginalPolicy(root).resources.total;
         if (await aiTaskHasUnsettledExecution(tx, scopeId, taskId, { kind: 'TENANT', tenantId: caller.scope.tenantId, workspaceId: null })
@@ -1128,7 +1102,7 @@ export function createPublicAiCollaborationPersistence(input: {
           || run.steps.length > (taskId === collaborationId ? 2 : 1)
           || run.steps.some((step, index) => step.sequence !== run.steps.length - index || step.effect !== 'NONE'
             || (index === 0 ? step.status !== 'PENDING' : step.status !== 'SUCCEEDED' || !step.resultRef))) throw conflict();
-        if (run.leaseOwnerId) await retireExpiredLease(tx, run);
+        if (run.leaseOwnerId) await retireExpiredLease(tx, run, clock());
         if (stepId) {
           if (!await canSettlePendingCancellation(tx, scopeId, taskId, stepId, original.tenantId)) throw conflict();
         } else if (await tx.aiApprovalConsumption.findFirst({ where: key, select: { actionId: true } })

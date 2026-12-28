@@ -2,6 +2,10 @@
  * every resource mutation; this module stores no usage and grants no identity.
  * Unknown reservations remain counted until the original ledger settles them. */
 import type { Prisma, PrismaClient } from '@prisma/client';
+import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import { savedPlanResourcePolicy } from './runtime/runner/persisted-plan-resource-policy.source';
+import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
+import { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
 import { AI_COLLABORATION_ROLES, type AiCollaborationRole } from '@rental-os/platform-contracts/ai-collaboration';
 import { AI_CRM_RENEWAL_TEMPLATE_V1 } from './collaboration-plan';
 import type { AiCollaborationPolicyConfiguration } from './collaboration-policy';
@@ -97,6 +101,29 @@ export async function isStoppedRunAccountedOn(tx: Tx, root: Root, taskId: string
 
 type Counter = { taskId: string; resource: AiTaskExecutionResource; consumed: bigint; reserved: bigint; pending: bigint };
 
+/** 同事务调用方已核对本人原任务和资源起始 Run。没有原账或校验不符时保留待核状态。 */
+export async function readOriginalTaskResourceUsageOn(tx: Tx, key: { scopeId: string; taskId: string; runId: string }) {
+  const { scopeId, taskId, runId } = key;
+  const budget = await tx.aiTaskExecutionBudget.findUnique({ where: { scopeId_taskId: { scopeId, taskId } } });
+  if (!budget || budget.scopeId !== scopeId || budget.taskId !== taskId) return null;
+  const plan = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: key }, select: { payload: true, planHash: true } });
+  // 计划发布之前的准备耗时也已占用原账。只有尚未发布计划时才能使用准备定义。
+  const preparation = plan ? null : await tx.aiTaskRunPreparation.findFirst({ where: key, orderBy: { fencingToken: 'desc' },
+    select: { definition: true, definitionHash: true } });
+  const origin = plan ? aiTaskRunPlanSchema.safeParse(plan.payload).data
+    : taskPreparationDefinitionSchema.safeParse(preparation?.definition).data;
+  if (!origin || origin.taskId !== taskId || origin.runId !== runId
+    || requestFingerprint(origin) !== (plan ? plan.planHash : preparation?.definitionHash)) return null;
+  const policy = savedPlanResourcePolicy(taskId, origin);
+  if (budget.policyFingerprint !== policy.fingerprint || budget.policyVersion !== policy.version
+    || budget.maxSteps !== policy.limits.steps || budget.maxCalls !== policy.limits.calls
+    || budget.maxActiveMs !== policy.limits.active_ms || budget.maxOutputBytes !== policy.limits.output_bytes) return null;
+  const rows = await checkedCounters(tx, { scopeId, taskId }, [budget]);
+  const limits = origin.limits;
+  return rows && summarize(rows, { steps: limits.maxSteps, calls: limits.maxCalls,
+    active_ms: limits.maxTotalMs, output_bytes: limits.maxOutputBytes });
+}
+
 async function readCountersOn(tx: Tx, root: Root, taskIds: readonly string[]) {
   const where = { scopeId: root.scopeId, taskId: { in: [...taskIds] } };
   const budgets = await tx.aiTaskExecutionBudget.findMany({ where });
@@ -105,6 +132,12 @@ async function readCountersOn(tx: Tx, root: Root, taskIds: readonly string[]) {
   for (const id of taskIds) {
     if (!initialized.has(id) && !await unstartedWithoutBudget(tx, root, id, true)) return null;
   }
+  return checkedCounters(tx, where, budgets);
+}
+
+async function checkedCounters(tx: Tx, where: Prisma.AiTaskExecutionChargeWhereInput,
+  budgets: Prisma.AiTaskExecutionBudgetGetPayload<{}>[]) {
+  const initialized = new Set(budgets.map(row => row.taskId));
   // At most 7 tasks × 4 resources × 3 statuses, regardless of the number of lease rotations.
   const charges = await tx.aiTaskExecutionCharge.groupBy({ by: ['taskId', 'resource', 'status'], where,
     _count: { _all: true, actualAmount: true, outcomeFingerprint: true },

@@ -8,7 +8,9 @@ import { AiTaskRepositoryError } from './task-errors';
 import { aiTaskAccessFromContext } from './runtime/task-owner-access';
 import { isAiStepExecutionContext } from './execution-context-validation';
 import { AiTaskTransitionResultUnknownError, lockTaskTransition, recordTaskTransition,
-  taskTransitionCommandSchema, taskTransitionSelect } from './runtime/task-transition-commit';
+  holdIdleTaskRun, releaseIdleTaskRun, retireExpiredLease, taskTransitionCommandSchema, taskTransitionSelect,
+  type TaskTransitionCommand } from './runtime/task-transition-commit';
+import { aiTaskHasUnresolvedEffects, canSettlePendingCancellation } from './runtime/task-unresolved-effects';
 import { createAiTaskRunnerOutcomePort } from './runtime/runner/ai-task-runner-outcome-adapter';
 import type { AiTaskRunnerOutcomeAdapters } from './runtime/runner/ai-task-runner-outcome-adapter';
 import { TaskPersistenceRepository } from './runtime/task-persistence.repository';
@@ -21,6 +23,62 @@ type Operation = 'transition_task' | 'read_step_terminal';
 const transactionOptions = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
 const denied = () => new AiTaskRepositoryError('AI_ACCESS_DENIED');
 const metadataTransitions = new WeakMap<object, NonNullable<AiTaskRunnerOutcomeAdapters['observedTransition']>>();
+
+/** Only an original tenant owner can close an undispatched standalone read.
+ * The host rechecks its immutable input and object permissions under the same
+ * transaction. A competing claim or an unresolved charge rolls back both events. */
+export async function cancelIdleReadTask(input: {
+  db: Pick<PrismaClient, '$transaction'>;
+  transactions: AiTaskTransactionBoundary<Prisma.TransactionClient>;
+  authority: Pick<BoundAuthority, 'actionOn' | 'transaction'>;
+  taskId: string; runId: string; taskRevision: number; runRevision: number;
+  verifyReadOnly(tx: Prisma.TransactionClient): Promise<void>;
+  clock: () => Date;
+}) {
+  const { db, authority, transactions, taskId, runId, taskRevision, runRevision, clock } = input;
+  const conflict = () => new AiTaskRepositoryError('AI_REVISION_CONFLICT');
+  if (!isStrictAiTaskTransactionBoundary(transactions)) throw denied();
+  const stop: TaskTransitionCommand = { taskId, expectedRevision: taskRevision, to: 'cancel_requested', reason: 'cancel_requested' };
+  if (!taskTransitionCommandSchema.safeParse(stop).success) throw conflict();
+  return transactions.withAiTaskTransactionAuthority(authority.transaction, () => db.$transaction(tx =>
+    transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId, operation: 'claim_recovery_run' }, async () => {
+      const resolve = async () => aiTaskAccessFromContext(await authority.actionOn(tx, taskId, 'claim_recovery_run'), taskId, clock());
+      const owner = await resolve();
+      if (owner.scope.kind !== 'TENANT' || !owner.scope.tenantId || owner.audience !== 'OPERATOR' || owner.actorKind !== 'USER') throw denied();
+      await input.verifyReadOnly(tx);
+      const task = await tx.aiTask.findFirst({ where: { ...owner.where, archivedAt: null }, select: taskTransitionSelect });
+      if (!task || task.cancelRequestedAt || task.status !== 'QUEUED' && task.status !== 'RUNNING') throw conflict();
+      const key = { taskId, scopeId: task.scopeId };
+      const steps = await lockTaskTransition(tx, owner, task, stop, () => {});
+      const run = await tx.aiRun.findFirst({ where: { ...key, id: runId, revision: runRevision, status: task.status,
+        sequence: 1, actorKind: 'USER', actorId: owner.actorId, endedAt: null } });
+      if (!run) throw conflict();
+      if (steps.length > 1 || steps.some(step => step.runId !== runId || step.status !== 'PENDING' || step.effect !== 'NONE')
+        || await tx.aiTaskRunPreparation.findFirst({ where: { ...key, completedAt: null }, select: { id: true } })
+        || await tx.aiTaskExecutionPhaseStart.findFirst({ where: key, select: { id: true } })
+        || await tx.aiTaskResultArtifact.findFirst({ where: key, select: { id: true } })
+        || await tx.aiGatewayInvocation.findFirst({ where: key, select: { callId: true } })
+        || await tx.aiTaskExecutionCharge.findFirst({ where: { ...key, OR: [{ stepId: { not: null } },
+          { resource: { not: 'ACTIVE_MS' } }, { status: { not: 'RECORDED' } }] }, select: { chargeId: true } })) throw conflict();
+      if (run.leaseOwnerId || run.leaseExpiresAt) await retireExpiredLease(tx, run, clock());
+      await recordTaskTransition(tx, owner, task, steps, stop, false, resolve);
+      const requested = await tx.aiTask.findFirst({ where: { ...owner.where, scopeId: task.scopeId,
+        status: 'CANCEL_REQUESTED', revision: taskRevision + 1 }, select: taskTransitionSelect });
+      if (!requested?.cancelRequestedAt || steps.length && !await canSettlePendingCancellation(tx, task.scopeId, taskId,
+        steps[0].id, owner.scope.tenantId)) throw conflict();
+      const lease = await holdIdleTaskRun(tx, task.scopeId, taskId, owner.actorId, task.status, new Date(clock().getTime() + transactionOptions.timeout));
+      const idleRevision = run.leaseOwnerId ? runRevision + 1 : runRevision;
+      if (lease.runId !== runId || lease.revision !== idleRevision + 1) throw conflict();
+      const settle: TaskTransitionCommand = { taskId, expectedRevision: taskRevision + 1, to: 'cancelled', reason: 'cancel_settled',
+        lease: { runId, revision: lease.revision, holderId: lease.holderId, fencingToken: lease.fencingToken } };
+      const final = await lockTaskTransition(tx, owner, requested, settle, () => {});
+      const result = await recordTaskTransition(tx, owner, requested, final, settle, true, resolve);
+      if (!result.runRevision || result.event.data.to !== 'cancelled') throw conflict();
+      await releaseIdleTaskRun(tx, task.scopeId, lease, result.runRevision, clock());
+      if (await aiTaskHasUnresolvedEffects(tx, task.scopeId, taskId, { kind: 'TENANT', tenantId: owner.scope.tenantId, workspaceId: null })) throw conflict();
+    }), transactionOptions));
+}
+
 export type PublicAiTaskTransitionDiagnostic = Readonly<{
   phase: 'metadata_authority' | 'authority' | 'native_commit' | 'delivery';
   outcome: 'returned' | 'failed'; elapsedMs: number;

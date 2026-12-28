@@ -233,6 +233,12 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 `createPublicTaskObservation` 可显式传入同一个所选数据库的 `planDb` 后使用 `plans({ taskId })`；省略时该读口明确不可用。只读计划不是新执行、通用规划器、目标完成条件或 Gateway 财务额度。公共工厂不默认登记 HTTP；业务宿主仍需配对当前 Guard／DTO／OpenAPI、当前对象授权和敏感正文读取审计。
 
+同一场景有多类任务时，宿主可在 [createPublicTaskObservation](src/task-observation.ts) 中同时指定 `observePersistedMetadataPolicy` 和 `metadataPermission`。列表、下一页锚点和预读都按原元数据策略中的权限过滤，每项仍按当前主体核权。
+
+单次只读任务的宿主在同一事务核实原输入和对象权限后，可用 [cancelIdleReadTask](src/task-transitions.ts) 结束本人尚未派发的任务。若领取后中断，须核实原运行修订、持有者、到期时间和围栏，并由步骤和计量证明尚未派发。出现并发领取或未决效果时，租约回收、取消请求和结算事件一起回滚。失应答按原任务重新读取。
+
+[readOriginalTaskResourceUsageOn](src/collaboration-resource-budget.ts) 由宿主在已授权的事务中传入原资源起始运行。它按原计划或准备定义核对上限、计量指纹和逐笔记录。缺失时返回 `null`，宿主另核是否确实未启动计量。
+
 ## 源码与构建边界
 
 [公共保留清单](public-source-files.json) 列出本包的 TypeScript 源、metadata、构建配置、装包函数和说明。入口清单继续标识原7个后继出口，已在正式 metadata 中完整登记；投影仅接受与之完全一致的声明。通过 `projectPublicAiServerSources(sources, ts)` 取得同一次固定公共投影，再以所选115模型 Client 编译和装包。
