@@ -152,7 +152,7 @@ function sourceCoreSelection() {
       throw Error('准备期间根工作区、npm 锁或原开发记录变化，停止发布混合材料');
   } };
 }
-/** 普通开发按实际声明依赖编译。每个输出目录归一组，收据失配也按同一依赖关系向下游传播。 */
+/** 普通开发按实际声明依赖编译。每个最终输出目录归一组，收据失配也按同一依赖关系向下游传播。 */
 function buildGroups(selection) {
   const crm = selection.has('crm'), multimodal = selection.has('multimodal');
   const group = (requires, ...stages) => ({ requires, stages });
@@ -161,15 +161,15 @@ function buildGroups(selection) {
     coreContracts: group([], ['packages/core-contracts']),
     server: group(['contracts', 'coreContracts'], ['packages/platform-server', 'tsconfig.json', 'platform']),
     coreHost: group(['coreContracts'], ['packages/core-host']),
+    // shared 只读两类公共合同和 Rental 合同，可与服务端并行。完整 Rental 必须等 shared 读完再写 dist。
+    shared: group(['contracts', 'coreContracts'], ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared']),
     platformHost: group(['server', 'coreHost'], ['packages/platform-core-host', 'tsconfig.json', 'platform']),
     // CRM 和多式联运都消费公共 AI 声明。普通宿主只编译这些依赖，不装配 AI 运行入口。
     aiServer: group(['server'], ['packages/ai-native-server', 'tsconfig.json', 'rental-ai']),
     ...(multimodal ? { clientContracts: group(['coreContracts'], ['packages/platform-client-contracts']),
       // 运输巡检引用 Prisma 事务类型。与 CRM 共用宿主已核定的声明，不能依赖本机默认 Client。
       multimodal: group(['platformHost', 'aiServer', 'clientContracts'], ['packages/multimodal-core', 'tsconfig.json', 'rental-ai']) } : {}),
-    // 首次编译合同和完整 Rental 写同一 dist，shared 在两次发射之间读取合同，不能并发。
-    rental: group(['platformHost'], ['packages/rental-core', 'tsconfig.contracts.json'], ['packages/shared'],
-      ['packages/rental-core', 'tsconfig.json', 'rental']),
+    rental: group(['platformHost', 'shared'], ['packages/rental-core', 'tsconfig.json', 'rental']),
     ...(crm ? { crm: group(['platformHost', 'aiServer'], ['packages/crm-core', 'tsconfig.json', 'rental-ai']) } : {}),
     platformApi: group(['platformHost'], ['apps/platform-api', 'tsconfig.json', 'platform']),
     rentalData: group(['platformHost'], ['packages/rental-legacy-ai-data']),
@@ -323,7 +323,8 @@ function directoryDigest(directory) {
 }
 
 function groupOutput(stages) {
-  const outputs = new Set(stages.map(([directory, config]) => {
+  // 合同预编译只为 shared 提供中间输入。最终 dist 的全部文件由 rental 组在完整发射后核对。
+  const outputs = new Set(stages.filter(([, config]) => config !== 'tsconfig.contracts.json').map(([directory, config]) => {
     const name = config === 'tsconfig.agent-desktop.json' ? 'dist-agent-desktop'
       : config === 'tsconfig.native-clients.json' ? 'dist-clients'
       : config === 'tsconfig.rental-collaboration.json' ? 'dist-collaboration' : 'dist';
