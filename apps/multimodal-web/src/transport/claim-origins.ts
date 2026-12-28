@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ClientError, type ClientItem, type ClientPageData, type ClientPageRequest, type ClientScope, type ClientLifetime } from "@rental-os/platform-client-contracts";
 import { createExceptionsClientPort, type EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 import { cargoUnit } from "./delivery-review";
+import { incidentClaimProgress } from "./claim-history";
 
 type ExceptionsFactory = typeof createExceptionsClientPort;
 const routes = { record: "transport-exception", workspace: "transport-exceptions" } satisfies
@@ -121,13 +122,22 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
       if (incident.id !== claim.incidentId || incident.tenantId !== claim.tenantId || incident.enterpriseId !== claim.enterpriseId
         || incident.orderId !== claim.orderId || incident.customerUserId !== claim.customerUserId || incident.projectId !== claim.projectId
         || incident.revision < claim.incidentRevision || incident.occurredAt !== claim.incidentOccurredAt) throw new ClientError("unavailable");
+      // 已结束的原申请可能已有补正后的新申请。只按已核实的同一异常查找，不能用旧申请状态开放新入口。
+      const closed = claim.state === "withdrawn" || claim.state === "rejected";
+      const progress = closed ? await incidentClaimProgress(http, createExceptionsClientPort, incident, scope, lifetime) : undefined;
       const after = (await read("claim", originRequest, scope, lifetime)).source;
       if (JSON.stringify(before) !== JSON.stringify(after)) throw new ClientError("stale");
       lifetime.assertCurrent();
-      const originalItems = claim.state === "withdrawn" || claim.state === "rejected" ? page.items : page.items.filter(row => row.id !== "submit-claim");
-      return { ...page, items: [...originalItems,
+      const originalItems = page.items.flatMap(row => {
+        if (row.id !== "submit-claim") return [row];
+        if (!progress || progress.active) return [];
+        return progress.active === undefined ? [{ ...row, title: "重新核对本异常的索赔记录" }] : [row];
+      });
+      const otherClaims = progress?.items.filter(item => item.id !== claim.id) ?? [];
+      return { ...page, items: [...originalItems, ...otherClaims,
         { id: "claim-origin-version", title: "本索赔的异常引用", detail: `索赔引用修订 ${claim.incidentRevision}；当前异常修订 ${incident.revision}。当前记录不替代索赔时的历史正文。` },
-        { id: "claim-origin-return", title: "返回本次索赔与费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } }
+        { id: "claim-origin-return", title: "返回本次索赔与费用状态", detail: "原申请 " + claim.requestedAmount + " 元 · 索赔号 " + claim.id + " · 修订 " + claim.revision,
+          destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } }
       ] };
     } };
   };
