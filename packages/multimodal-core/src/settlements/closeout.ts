@@ -249,7 +249,8 @@ export class SettlementCloseoutService {
         const valid = statements.filter(value => value.state === "confirmed").flatMap(value => value.lines).filter(value => value.chargeId === charge.id)
           .reduce((sum, value) => sum + moneyCents(value.amount), 0n);
         if (valid !== moneyCents(balance.amounts.gross) || statements.some(value => value.state === "pending" || value.state === "disputed")) block(`费用${charge.id}双边对账尚未一致`, target, "statement");
-        if (charge.direction === "payable" && charge.deductibleTax === null) reasons.push(`费用${charge.id}成本税务依据待齐`);
+        if (charge.source.kind !== "claim" && charge.direction === "payable" && charge.deductibleTax === null)
+          reasons.push(`费用${charge.id}成本税务依据待齐`);
       }
     }
     const chargesById = new Map(charges.map(charge => [charge.id, charge]));

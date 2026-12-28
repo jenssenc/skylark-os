@@ -21,7 +21,8 @@ import { ChargePreparation } from "./charge-import/contracts";
 import { assertChargeDetailRead } from "./read-authority";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
 import { readSettlementScopeIn } from "./list-scope/service";
-import { assertClaimChargeAuthority, assertClaimChargeIdentity, assertClaimInvoiceReviews, claimParties, readClaimInvoiceReview } from "./claim-finance/authority";
+import { assertClaimChargeAuthority, assertClaimChargeIdentity, assertClaimInvoiceReviews, canReadClaimInvoiceReviews, claimParties,
+  readClaimInvoiceReview, withoutClaimInvoiceReviews } from "./claim-finance/authority";
 import { statementChargeCapacity } from "./statement-amounts";
 import { assertChargeQuantityChangeIn, assertLatestFixedTotalRetentionIn, readChargeQuantityChangesIn, validRetainedFixedTotals } from "./charge-quantity-changes";
 import { assertChargeDue, chargeDueInstant, createChargeCollectionReaderIn, readChargeDue } from "./charge-due";
@@ -42,8 +43,11 @@ export function tradeFingerprint(source: Pick<SettlementFeeFact, "tradeId" | "se
 export class SettlementChargeService {
   constructor(private readonly runner: SettlementContextRunner) {}
   page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
-    const query = SettlementQuery.parse(input); return this.runner.read(principal, enterpriseId, async context =>
-      context.store.settlements.charges(enterpriseId, query, await readSettlementScopeIn(context, this.runner.sources)));
+    const query = SettlementQuery.parse(input); return this.runner.read(principal, enterpriseId, async context => {
+      const page = await context.store.settlements.charges(enterpriseId, query, await readSettlementScopeIn(context, this.runner.sources));
+      // 列表只按原业务范围分页。税务说明与核定人从复核过原理赔关系的详情读取。
+      return { ...page, rows: page.rows.map(withoutClaimInvoiceReviews) };
+    });
   }
   async find(context: SettlementContext, id: string) {
     Id.parse(id); const value = await context.store.settlements.charge(context.enterprise.id, id);
@@ -75,6 +79,10 @@ export class SettlementChargeService {
     return this.runner.read(principal, enterpriseId, async context => {
       const detail = await this.observedDetailIn(context, id);
       const quantityChanges = await readChargeQuantityChangesIn(context, detail.charge, detail.adjustments);
+      if (detail.charge.claimInvoiceReviews) {
+        await context.access.revalidate?.();
+        if (!canReadClaimInvoiceReviews(context.access)) detail.charge = withoutClaimInvoiceReviews(detail.charge);
+      }
       return quantityChanges ? ChargeDetailSchema.parse({ ...detail, quantityChanges }) : detail;
     });
   }
@@ -396,7 +404,8 @@ export class SettlementChargeService {
     Id.parse(id); const parsed = SetDeductibleTax.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:confirm", `cost-tax:${id}`, parsed, async context => {
       const previous = await this.findForChange(context, id); this.runner.expected(previous, parsed.expectedRevision);
-      if (previous.state !== "confirmed" || previous.direction !== "payable") settlementConflict("仅采购实际费用需要确认成本抵扣税额");
+      if (previous.state !== "confirmed" || previous.direction !== "payable" || previous.source.kind === "claim")
+        settlementConflict("仅采购实际费用需要确认成本抵扣税额");
       const amounts = chargeAmounts(previous, await context.store.settlements.adjustments(enterpriseId, id));
       if (moneyCents(parsed.deductibleTax) > moneyCents(amounts.tax)) settlementConflict("可抵扣税额不能超过原业务税额");
       let deductionBasis;
@@ -421,7 +430,8 @@ export class SettlementChargeService {
       const charge = await this.findForChange(context, parsed.chargeId); requirePositiveAmount(parsed.amountNet);
       assertRevenueRegions(parsed);
       if (Date.parse(parsed.recognizedAt) > this.runner.clock().getTime()) settlementConflict("不能提前确认未来收入");
-      if (charge.state !== "confirmed" || charge.direction !== "receivable") settlementConflict("收入确认须关联已确认对客服务费用");
+      if (charge.state !== "confirmed" || charge.direction !== "receivable" || charge.source.kind === "claim")
+        settlementConflict("收入确认须关联已确认对客服务费用");
       if (!this.runner.sources.performance) settlementConflict("尚未接入实际履约节点，不能凭收款或发票确认收入");
       const fact = await this.runner.sources.performance!(context.store, context.access, enterpriseId, charge.id, parsed.performanceId);
       if (!fact || fact.tenantId !== context.access.tenantId || fact.enterpriseId !== enterpriseId || fact.chargeId !== charge.id || fact.performanceId !== parsed.performanceId

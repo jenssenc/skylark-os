@@ -9,6 +9,15 @@ import { decodeSettlementResult, SettlementReceiptSchema, type SettlementReceipt
 import { settlementConflict } from "./ledger";
 import { assertOperationsEnterprises } from "../reporting/operations/access";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
+import { canReadClaimInvoiceReviews } from "./claim-finance/authority";
+
+// 原收据保留完整费用快照和当次依据。含税务说明时，首次返回和按原键重读使用同一门槛。
+async function assertClaimInvoiceReceiptRead(access: SettlementAccess, result: SettlementResult) {
+  if (result.kind !== "charge" || !result.value.claimInvoiceReviews) return;
+  await access.revalidate?.();
+  if (!canReadClaimInvoiceReviews(access)) throw new MultimodalError("denied", "读取原理赔票据核定收据还须本企业票据读取权限");
+}
+
 export interface SettlementContext {
   store: SettlementStore; access: SettlementAccess; enterprise: Enterprise;
   /** 仅原费用服务在本次确实追加销售调减后登记；不会从请求或历史收据恢复。 */
@@ -62,6 +71,7 @@ export class SettlementContextRunner {
       const stored = { ...receipt, actorId: access.userId, fingerprint };
       await store.saveReceipt(stored);
       await this.sources.changedIn?.(context, { permission, action, receipt: stored });
+      await assertClaimInvoiceReceiptRead(access, receipt.settlement);
       return receipt;
     });
   }
@@ -127,7 +137,8 @@ export class SettlementContextRunner {
       const current = await store.settlements.charge(context.enterprise.id, result.value.id);
       if (!current || current.tenantId !== access.tenantId || current.enterpriseId !== context.enterprise.id
         || current.id !== result.value.id || current.tradeId !== result.value.tradeId || current.sourceFingerprint !== result.value.sourceFingerprint
-        || !current.claimInvoiceReviews?.some(item => requestFingerprint(item) === requestFingerprint(review))
+        || requestFingerprint(current.claimInvoiceReviews?.filter(item => item.chargeRevision <= result.value.revision) ?? [])
+          !== requestFingerprint(result.value.claimInvoiceReviews)
         || review.operationId === receipt.operationId && (review.actorId !== receipt.actorId || review.chargeRevision !== result.value.revision
           || review.evidence !== result.evidence || result.adjustment || result.deductionBasis))
         throw new MultimodalError("denied", "理赔票据复核与原费用或原办理收据不一致");
@@ -146,5 +157,6 @@ export class SettlementContextRunner {
     if (result.kind === "payment_order" && !access.supervisionRead && !access.operationsRead && result.value.items.some(item => item.enterpriseId !== context.enterprise.id)
       && !await this.sources.paymentOrders?.authorizeOrder?.(store, access, result.value)) throw new MultimodalError("denied", "当前身份不可回读原跨企业付款总单");
     await assertSettlementReceiptAuthority(context, this.sources, result);
+    await assertClaimInvoiceReceiptRead(access, result);
   }
 }
