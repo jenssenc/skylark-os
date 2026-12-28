@@ -2,14 +2,7 @@
 /** 原 ClientAuth/Guard 的离线当前会话租约；只用内存行与可等待行锁，不连接数据库或启动服务。 */
 const assert = require("node:assert/strict");
 const { createHmac } = require("node:crypto");
-require("ts-node").register({ transpileOnly: true, compilerOptions: {
-  target: "ES2022", module: "commonjs", moduleResolution: "node", experimentalDecorators: true, emitDecoratorMetadata: true
-} });
-const { ClientAuthService } = require("../packages/rental-core/src/postgres-client-auth");
-const { createRentalAuthorization } = require("../packages/rental-core/src/http-auth");
-const { runWithRequestIdentity, enterRequestIdentity, getRequestIdentity } = require("@rental-os/platform-server/request-identity");
-const { hashOpaqueToken } = require("@rental-os/platform-server/password");
-const contracts = require("@rental-os/shared");
+const source = (loader, name) => loader.load(loader.resolveSource(__filename, name, true));
 
 const secret = "client-current-session-offline-secret";
 const defer = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
@@ -23,7 +16,11 @@ const signed = changes => {
   return `${header}.${body}.${createHmac("sha256", `${secret}:client`).update(`${header}.${body}`).digest("base64url")}`;
 };
 
-function fixture() {
+// Session locks and the requesting controller must share the same identity storage.
+function sessionFixture(loader) {
+  const { ClientAuthService } = source(loader, "../packages/rental-core/src/postgres-client-auth");
+  const { runWithRequestIdentity, enterRequestIdentity } = source(loader, "@rental-os/platform-server/request-identity");
+  const { hashOpaqueToken } = source(loader, "@rental-os/platform-server/password");
   const state = {
     tenant: { id: "tenant", code: "merchant", status: "ACTIVE" },
     customer: { id: "customer", tenantId: "tenant", customerType: "personal", status: "active", name: "客户", phone: "synthetic-phone" },
@@ -74,7 +71,7 @@ function fixture() {
     const active = () => assert.ok(open, "租约不得在已结束事务中读取");
     const tx = { ...tables(owner, active), async $queryRaw(query) {
       active();
-      const table = /FROM (Tenant|customer_profiles|customer_accounts|client_auth_sessions|customer_memberships) /u.exec(query.sql)?.[1];
+      const table = /FROM ("Tenant"|customer_profiles|customer_accounts|client_auth_sessions|customer_memberships) /u.exec(query.sql)?.[1].replaceAll('"', '');
       assert.ok(table, `意外 SQL：${query.sql}`);
       assert.match(query.sql, /FOR UPDATE$/u);
       assert.equal(query.values[0], "tenant");
@@ -112,9 +109,15 @@ function fixture() {
 const rejected = error => [401, 403, 409].includes(error?.status);
 let groups = 0, completed = false;
 async function check(name, consume) { await consume(); groups++; console.log(`PASS ${name}`); }
-process.once("beforeExit", () => assert.ok(completed, "租约测试不能留下未结束的等待"));
 
 async function main() {
+  process.once("beforeExit", () => assert.ok(completed, "租约测试不能留下未结束的等待"));
+  const loader = require("../scripts/controller-sources.cjs").createControllerSourceLoader(require("node:path").resolve(__dirname, ".."));
+  const { ClientAuthService } = source(loader, "../packages/rental-core/src/postgres-client-auth");
+  const { createRentalAuthorization } = source(loader, "../packages/rental-core/src/http-auth");
+  const { runWithRequestIdentity, getRequestIdentity } = source(loader, "@rental-os/platform-server/request-identity");
+  const contracts = source(loader, "@rental-os/shared");
+  const fixture = () => sessionFixture(loader);
   const oldSecret = process.env.AUTH_TOKEN_SECRET;
   process.env.AUTH_TOKEN_SECRET = secret;
   Date.now = () => now;
@@ -274,4 +277,5 @@ async function main() {
   assert.equal(groups, 10); completed = true;
   console.log(`client current session lease: ${groups} groups passed`);
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { sessionFixture, signed, secret };
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
