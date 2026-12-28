@@ -53,6 +53,7 @@ export function createRentalApplicationRepositories<Tx extends RentalRepositoryT
   const inspection = events?.inspection?.bind(events);
   const notification = events?.notification?.bind(events);
   const coreConfiguration = new RentalCoreConfigRepository<Tx>(database, {
+    industryEntitlement: input.industryEntitlement,
     getRequestTenantId, getRequestWorkspaceId, getRequestStaffLocationIds, staffLocationWhere,
     resolveWorkspaceId: resolveScopeWorkspaceId, assertScopedWrite, openingConfiguration
   });

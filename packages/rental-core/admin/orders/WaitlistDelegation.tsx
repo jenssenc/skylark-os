@@ -4,7 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, Checkbox, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
-import type { RentalFulfillmentLocation, WaitlistDemand, WaitlistDetail, WaitlistMatch, WaitlistReceipt } from "@rental-os/rental-core";
+import { RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentLocation, type WaitlistDemand, type WaitlistDetail,
+  type WaitlistMatch, type WaitlistReceipt } from "@rental-os/rental-core";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { createRentalMembershipApi } from "../membership/client";
 import { useRentalOrderContext } from "./page-context";
@@ -107,6 +108,11 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const zone = previous?.timeZone ?? (selectedPlace ? selectedPlace.timezone || DEFAULT_BUSINESS_TIME_ZONE : "");
   const delivery = mode === "delivery" || mode === "onsite_delivery" || previous?.alternativeLocations?.some(place =>
     place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery") === true;
+  const mayReadSettings = canBook || session.hasPermission("rental-os:order:view") || session.hasPermission("rental-os:price:manage")
+    || session.hasPermission("rental-os:rules:manage");
+  const settings = useQuery({ queryKey: ["rental-core", "waitlist", scope, "business-settings"], retry: false, gcTime: 0,
+    enabled: editing && mayReadSettings, queryFn: ({ signal }) => api.businessSettings({ signal }) });
+  const activeSettings = mayReadSettings && settings.isSuccess && !settings.isPlaceholderData ? settings.data : undefined;
   const pricing = useQuery({ queryKey: ["rental-core", "waitlist", scope, "pricing-groups"], retry: false, gcTime: 0,
     enabled: editing && (canBook || session.hasPermission("rental-os:order:view") || session.hasPermission("rental-os:price:manage")),
     queryFn: ({ signal }) => api.pricingGroups({ signal }) });
@@ -137,6 +143,9 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const fields = (values: DelegatedFields) => {
     if (previous && previous.fulfillmentLocationId !== values.fulfillmentLocationId || !zone || !isValidTimeZone(zone)) throw new Error(t("候补范围已变化"));
     if (values.lines?.some(line => line.pricingGroupId && !line.itemGroupId)) throw new Error(t("请在定价分组中明确选择每行的预约型号"));
+    if (activeSettings && (!activeSettings.fulfillment.enabledModes.includes(values.fulfillmentMode)
+      || values.lines?.some(line => line.pricingUnit && !activeSettings.pricing.enabledUnits.includes(line.pricingUnit))))
+      throw new Error(t("请重新选择已启用的履约方式和计价单位"));
     if (delivery && values.deliveryAddressId && values.deliveryAddressId !== previous?.deliveryAddressId && !locations.some(address => address.value === values.deliveryAddressId))
       throw new Error(t("请核对本人收货地址"));
     return delegatedDemand(values, zone, previous, t);
@@ -152,7 +161,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const disabled = !!operation.pending || operation.blocked || operation.busy || searching;
   const editor = useOrderEditor({ form, identity: JSON.stringify([scope, action, row?.intentId, row?.revision]), disabled,
     onError: handleError, onSave: async () => {
-      // Form.List 内未登记输入框的原行号、用量、计价组也必须带回。
+      // Form.List 内未登记输入框的原行号、附件关系和计价条件也必须带回。
       const values = form.getFieldsValue(true);
       if (!values.confirmed) throw new Error(t("请先确认委托和办理内容"));
       const operationId = crypto.randomUUID();
@@ -220,7 +229,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         <Input autoComplete="off" maxLength={191} />
       </Form.Item>
       {editing && <WaitlistDemandFields items={items} places={places} initial={row?.fields ?? booking} zone={zone} addresses={locations}
-        groups={groups} services={serviceOptions} />}
+        groups={groups} services={serviceOptions} modes={activeSettings?.fulfillment.enabledModes} units={activeSettings?.pricing.enabledUnits} />}
       {editing && delivery && addresses.isError && <Alert type="warning" title={t("请核对本人收货地址")} />}
       {editing && <ActionButton label={t("整单查货")} variant="secondary" pending={searching} disabled={disabled || editor.busy} onAction={search} />}
       {result && <Alert type="info" title={t(waitlistMatchLabels[result.status])} description={<>
@@ -231,7 +240,8 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         {result.candidates.map(({ request, kind, candidateId, differences, expiresAt, basis }) => <section key={candidateId}>
           <strong>{t(planLabels[kind])} · {t("有效期至")} {at(expiresAt)}</strong>
           <p>{request.lines.map(line => [product(line.itemGroupId) + " × " + line.quantity,
-            groups.find(group => group.id === line.pricingGroupId)?.name ?? line.pricingGroupId, line.usageQuantity, line.pricingUnit]
+            groups.find(group => group.id === line.pricingGroupId)?.name ?? line.pricingGroupId, line.usageQuantity,
+            line.pricingUnit && t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit])]
             .filter(value => value != null).join(" ")).join("、")}</p>
           <p>{at(request.startAt)} — {at(request.endAt)} · {t(detailFulfillmentLabels[request.fulfillmentMode])}
             {" · " + location(request.fulfillmentLocationId) + " → " + location(request.returnLocationId ?? request.fulfillmentLocationId)}</p>

@@ -64,5 +64,5 @@ export function captureWaitlist() {
     clear();
     return value;
   };
-  return { current, pending, run };
+  return { current, pending, run, serviceCode: currentSession()!.serviceCode };
 }

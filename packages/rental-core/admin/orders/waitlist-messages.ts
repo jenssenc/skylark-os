@@ -11,6 +11,11 @@ const noticeLabels: Record<string, string> = {
 export const waitlistReason = (code: string) => Object.hasOwn(noticeLabels, code) ? noticeLabels[code] : code;
 
 export const rentalWaitlistMessages: AdminMessages = {
+  "客户提醒间隔（小时）": "Customer alert interval (hours)",
+  "请重新选择已启用的履约方式和计价单位": "Choose an enabled fulfillment method and pricing unit.",
+  "请核对计价单位，按使用量计价时须填写正数用量": "Check the pricing unit and enter a positive amount for usage pricing.",
+  "返回转化统计": "Back to conversion statistics",
+  "返回到货通知": "Back to availability notifications",
   "查看原候补": "View original waitlist request",
   "商品与数量": "Items and quantities",
   "请在定价分组中明确选择每行的预约型号": "Choose an exact model in the pricing group for each line.",

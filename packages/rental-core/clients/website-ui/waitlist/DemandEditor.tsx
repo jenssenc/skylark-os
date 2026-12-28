@@ -2,7 +2,7 @@
 import { useState, type FormEvent } from "react";
 import { clientGoalTimeOptions, RENTAL_CURRENCY_CODES, type ClientDeliveryAddressView } from "@rental-os/shared";
 import type { PublicCatalogResponse, WaitlistDetail, WaitlistDemand, WaitlistFields, WaitlistLine } from "@rental-os/rental-core/clients/website";
-import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
+import { originalBookingModeLabel, originalBookingUnitLabel } from "../features/ai-native/booking-handoff";
 import { useSite } from "../SiteContext";
 
 type Draft = Partial<WaitlistDemand>;
@@ -10,6 +10,7 @@ type Place = NonNullable<WaitlistDemand["alternativeLocations"]>[number];
 type Service = NonNullable<WaitlistDemand["services"]>[number];
 const serviceRow = (service: Service) => ({ ...service, key: crypto.randomUUID() });
 const emptyLine = (): WaitlistLine => ({ lineId: crypto.randomUUID(), itemGroupId: "", quantity: 1 });
+const requiresDelivery = (place: Partial<Place>) => place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery";
 export function wallTime(value: string | undefined, timeZone: string) {
   if (!value) return "";
   const format = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit",
@@ -38,8 +39,12 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
   const [places, setPlaces] = useState<Partial<Place>[]>(() => [draft, ...draft.alternativeLocations ?? []]);
   const [sms, setSms] = useState(!!previous?.consent?.sms);
   const [error, setError] = useState("");
-  const needsAddress = catalog.fulfillment.deliveryDestination === "customer_address" && places.some(place =>
-    place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery");
+  const needsAddress = catalog.fulfillment.deliveryDestination === "customer_address" && places.some(requiresDelivery);
+  const pickupOptions = (place: Partial<Place>) => catalog.locations.filter(item =>
+    !item.capabilities || item.capabilities.includes(requiresDelivery(place) ? "delivery" : "pickup"));
+  const returnOptions = (place: Partial<Place>) => catalog.locations.filter(item =>
+    (catalog.fulfillment.allowDifferentReturnLocation || item.id === place.fulfillmentLocationId)
+    && (!item.capabilities || item.capabilities.includes("return")));
   const update = (line: WaitlistLine, patch: Partial<WaitlistLine>) => {
     onChange();
     setLines(rows => rows.map(item => item.lineId === line.lineId ? { ...item, ...patch } : item));
@@ -52,6 +57,21 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
     const value = (name: string) => String(form.get(name) ?? "");
     const time = (name: string, original?: string) => readTime(value(name), zone, original);
     setError("");
+    if (lines.some(line => !catalog.items.some(item => item.id === line.itemGroupId)
+      || (line.pricingGroupId && !catalog.pricingGroups.some(group => group.enabled && group.id === line.pricingGroupId && group.memberItemGroupIds.includes(line.itemGroupId)))))
+      return setError(en ? "A product or rental option changed. Review the item selection." : "商品或租赁选项已变化，请重新选择对应行。");
+    if (lines.some(line => line.pricingUnit && !catalog.pricingUnits.some(unit => unit.code === line.pricingUnit)
+      || line.pricingUnit === "usage" && line.usageQuantity == null
+      || line.usageQuantity != null && !(line.usageQuantity > 0 && line.usageQuantity <= 10000000)))
+      return setError(en ? "Check the pricing unit and enter a positive usage amount." : "请核对计价单位，按使用量计价时须填写正数用量。");
+    if (places.some(place => !place.fulfillmentMode || !catalog.fulfillment.enabledModes.includes(place.fulfillmentMode)
+      || !pickupOptions(place).some(item => item.id === place.fulfillmentLocationId)
+      || !returnOptions(place).some(item => item.id === (place.returnLocationId ?? place.fulfillmentLocationId))))
+      return setError(en ? "Check each fulfillment method and both locations." : "请逐项核对履约方式、履约地点和归还地点。");
+    if (services.some(service => !serviceOptions.some(row => row.id === service.serviceId)))
+      return setError(en ? "An extra service changed. Review your service selection." : "增值服务已变化，请重新选择对应服务。");
+    if (needsAddress && !addresses.some(address => address.id === value("address")))
+      return setError(en ? "Choose a current saved address." : "配送地址已变化，请重新选择本人地址。");
     try {
       const startAt = time("startAt", draft.startAt), endAt = time("endAt", draft.endAt);
       const earliestStartAt = value("earliest") ? time("earliest", draft.earliestStartAt) : undefined;
@@ -118,7 +138,20 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
                   <option disabled value={line.pricingGroupId}>{line.pricingGroupId} · {en ? "Check original" : "待核实"}</option>}
                 {pricing.map(group => <option value={group.id} key={group.id}>{group.name}</option>)}
               </select></label>}
-            {(line.usageQuantity != null || line.pricingUnit) && <span>{line.usageQuantity} {catalog.pricingUnits.find(unit => unit.code === line.pricingUnit)?.label ?? line.pricingUnit}</span>}
+            {(catalog.pricingUnits.length > 0 || line.pricingUnit) && <label>{en ? "Pricing unit" : "计价单位"}
+              <select value={line.pricingUnit ?? ""} onChange={e => {
+                const pricingUnit = catalog.pricingUnits.find(unit => unit.code === e.target.value)?.code;
+                update(line, { pricingUnit, usageQuantity: pricingUnit === "usage" ? line.usageQuantity : undefined });
+              }}>
+                <option value="">{en ? "Automatic" : "自动"}</option>
+                {line.pricingUnit && !catalog.pricingUnits.some(unit => unit.code === line.pricingUnit) &&
+                  <option disabled value={line.pricingUnit}>{line.pricingUnit} · {en ? "Unavailable" : "暂不可用"}</option>}
+                {catalog.pricingUnits.map(unit => <option key={unit.code} value={unit.code}>{en ? originalBookingUnitLabel(unit.code, true) : unit.label}</option>)}
+              </select></label>}
+            {(line.pricingUnit === "usage" || line.usageQuantity != null) && <label>{en ? "Usage" : catalog.terminology.usageMetricLabel || "使用量"}
+              <input type="number" min={0} max={10000000} step="any" required={line.pricingUnit === "usage"} value={line.usageQuantity ?? ""}
+                onChange={event => update(line, { usageQuantity: event.target.value ? Number(event.target.value) : undefined })} />
+            </label>}
             {!children && lines.length > 1 && <label>{en ? "Required accessory for" : "必带附件所属商品"}
               <select value={line.parentLineId ?? ""} onChange={e => update(line, { parentLineId: e.target.value || undefined })}>
                 <option value="">{en ? "Standalone" : "独立商品"}</option>
@@ -181,7 +214,7 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
       </div>
       {places.map((place, index) => {
         const edit = (patch: Partial<Place>) => setPlaces(places.map((row, i) => index === i ? { ...row, ...patch } : row));
-        const pickup = place.fulfillmentMode?.endsWith("pickup_return");
+        const returns = returnOptions(place);
         return <div className="wait-grid" key={index}>
           <label>{index ? (en ? "Alternative method" : "允许的备选方式") : (en ? "Fulfillment" : "履约方式")}
             <select required value={place.fulfillmentMode ?? ""} onChange={e => edit({ fulfillmentMode: catalog.fulfillment.enabledModes.find(m => m === e.target.value),
@@ -190,24 +223,24 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
             </select>
           </label>
           <label>{en ? "Location" : "履约地点"}<select required value={place.fulfillmentLocationId ?? ""} onChange={e => edit({ fulfillmentLocationId: e.target.value, returnLocationId: undefined })}>
-            <option value="">—</option>{catalog.locations.filter(item => !item.capabilities || item.capabilities.includes(pickup ? "pickup" : "delivery"))
+            <option value="">—</option>{pickupOptions(place)
               .map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select></label>
-          {pickup && <label>{en ? "Return" : "归还地点"}<select required value={place.returnLocationId ?? place.fulfillmentLocationId ?? ""}
+          {place.fulfillmentLocationId && <label>{en ? "Return" : "归还地点"}<select required value={place.returnLocationId ?? place.fulfillmentLocationId}
             onChange={e => edit({ returnLocationId: e.target.value })}>
-            <option value="">—</option>{catalog.locations.filter(item => (catalog.fulfillment.allowDifferentReturnLocation || item.id === place.fulfillmentLocationId)
-              && (!item.capabilities || item.capabilities.includes("return"))).map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+            <option value="">—</option>{returns.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
           </select></label>}
           {!!index && <button type="button" className="button button-outline" onClick={() => { onChange(); setPlaces(places.filter((_, i) => i !== index)); }}>{en ? "Remove" : "移除"}</button>}
         </div>;
       })}
       <button type="button" className="button button-outline" disabled={places.length >= 9} onClick={() => { onChange(); setPlaces([...places, {}]); }}>
         {en ? "Allow another location or method" : "添加可接受的地点或方式"}</button>
+      {needsAddress && !addresses.length && <p role="alert">{en ? "No saved address is available. Check your addresses before requesting delivery." : "暂无可用的本人配送地址，请先核对地址簿。"}</p>}
       {needsAddress && <label>{en ? "Delivery address" : "配送地址"}<select name="address" required defaultValue={draft.deliveryAddressId ?? ""}>
         <option value="">—</option>{addresses.map(row => <option key={row.id} value={row.id}>{row.city} · {row.detail} · {row.phoneMasked}</option>)}
       </select></label>}
       <div className="wait-grid">
-        <label>{en ? "Preferred budget" : "偏好预算"}<input name="amount" type="number" min={0} step="0.01" defaultValue={draft.budget?.amount} /></label>
+        <label>{en ? "Preferred budget" : "偏好预算"}<input name="amount" type="number" min={0} max={9999999999.99} step="0.01" defaultValue={draft.budget?.amount} /></label>
         <label>{en ? "Currency" : "币种"}<select name="currency" defaultValue={draft.budget?.currency ?? ""}>
           <option value="">—</option>{RENTAL_CURRENCY_CODES.map(code => <option key={code} value={code}>{code}</option>)}
         </select></label>

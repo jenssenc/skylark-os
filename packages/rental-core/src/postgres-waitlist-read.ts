@@ -9,6 +9,7 @@ import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
 import { waitOrderProof, waitOrderSource } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
+import { WAITLIST_NOTICE_REASONS } from "./waitlist";
 import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
 
 export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor, customerId?: string) {
@@ -44,7 +45,8 @@ const noticeRows = sql`SELECT p.id,p.revision,p."intentId",o."observedAt",p."exp
     AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available' AND l.channel='sms'`;
 function noticeView(row: Notice, currentRevision: number): WaitlistOpportunity {
   // 机会关闭不覆盖已开始的运输事实。未派发的限频等待仍在原队列，撤权/超期拦截不算渠道失败。
-  const invalid = row.reason ?? (row.revision !== currentRevision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined);
+  const invalid = row.reason !== null ? WAITLIST_NOTICE_REASONS.find(code => code === row.reason) ?? "notice_unavailable"
+    : row.revision !== currentRevision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined;
   const deferred = row.status === "failed" && !!row.nextAttemptAt && !row.dispatchedAt;
   const status = !row.logId ? invalid ? "skipped" : "pending" : row.status === "delivered" ? "delivered"
     : row.status === "sent" || row.status === "delivery_pending" ? "accepted"

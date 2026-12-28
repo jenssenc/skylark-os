@@ -3,7 +3,7 @@ import { useState } from "react";
 import { corePageKey, resolveCorePageLocation, type CorePageLocation } from "@rental-os/core-contracts";
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, Button, DataTableText, ListSection, RecordDetailStack, RecordFacts, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, Button, DataTableText, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack, RecordFacts, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
 import type { AssetCostReference, AssetPeriodAction, AssetPeriodAmounts, AssetPeriodEntry, AssetPeriodSnapshot, AssetPeriodView } from "@rental-os/rental-core";
 import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { rentalOrderLocation } from "../orders/pages";
@@ -11,12 +11,21 @@ import { rentalWorkOrderLocation } from "../work-orders/pages";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { periodActions, type PeriodEdit } from "./AssetPeriodEditor";
 import type { RentalCatalogPageContext } from "./page-context";
-import { assetExitLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { assetExitLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { UtilizationPanel } from "./UtilizationPanel";
-import { accountingGap, accountingMetrics as metrics } from "./asset-accounting-messages";
+import { accountingGap, accountingMetrics as metrics, lotHandoverGaps } from "./asset-accounting-messages";
 const coverage = { incomplete: "回本依据不足", not_applicable: "不适用", uncovered: "尚未回本", covered: "已回本", uncovered_again: "回本后再次出现缺口" };
 export const periodOrigins = { order: "订单", work_order: "养护工单", receipt: "取得凭证", disposal: "实物处置", depreciation: "管理折旧" };
 const costKey = (row: AssetCostReference) => [row.kind, row.id, row.revision, row.classification].join(":");
+type Metric = keyof AssetPeriodAmounts;
+type CostIdentity = Pick<AssetCostReference, "kind" | "id" | "classification">;
+// 仅定位服务端口径包含的原件，不在页面重算汇总或改变原流水符号。
+function relatedEntry(metric: Metric, entry: AssetPeriodEntry) {
+  if (metric === "contribution") return entry.metric === "rent" || entry.metric === "expense";
+  if (metric === "afterDepreciation") return ["rent", "expense", "depreciation", "impairment"].includes(entry.metric);
+  if (metric === "netCash") return ["received", "refunded", "voided", "expensePaid"].includes(entry.metric);
+  return entry.metric === metric;
+}
 
 /** 组合和成员沿原件定位。先查受权的接收成本，取得凭证号和采购号分别使用。 */
 export function usePeriodSource(context: RentalCatalogPageContext, check: () => void) {
@@ -38,31 +47,65 @@ export function usePeriodSource(context: RentalCatalogPageContext, check: () => 
         if (!canReadCost()) throw new Error(t("经营读取受限"));
         const { record } = await context.api.receiptCost(id);
         check();
-        if (!record || record.id !== id) throw new Error(t("原成本来源待核"));
+        if (!record || record.id !== id || record.source.claimId !== id) throw new Error(t("原成本来源待核"));
         const target = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id, params: { acquisitionId: record.source.acquisitionId } };
-        if (canReadCost() && access(target)) host.navigate(resolveCorePageLocation(host.pages, target));
+        if (canReadCost() && access(target)) host.navigate(resolveCorePageLocation(host.pages, target) + "?" + new URLSearchParams({ claimId: id }));
       }} />;
     }
     return to && access(to) ? <Button type="link" onClick={() => {
       check();
-      if (to && access(to)) host.navigate(resolveCorePageLocation(host.pages, to));
+      if (to && access(to)) host.navigate(resolveCorePageLocation(host.pages, to) + (source === "order" ? "?tab=finance" : ""));
     }}>{id}</Button> : id;
   };
 }
 
-export function AssetPeriodLedger({ context, view, can, check, open, disabled, tabKey, selectTab }: {
-  tabKey: string | null; selectTab(tab: string, month?: string): void;
+export function AssetPeriodLedger({ context, view, can, check, open, disabled, tabKey, metricKey, selectTab }: {
+  tabKey: string | null; metricKey: string | null; selectTab(tab: string, month?: string, metric?: Metric): void;
   context: RentalCatalogPageContext; view: AssetPeriodView; can(action: AssetPeriodAction): boolean;
   check(): void; open(edit: PeriodEdit): void; disabled: boolean;
 }) {
   const { t, locale } = useLocale();
   const link = usePeriodSource(context, check);
+  const host = useCorePageHost();
   const { current, closed, adjusted, payback, depreciation, policy } = view;
+  const isLot = view.target.kind === "lot";
+  const handoverGaps = isLot ? current.gaps.filter(code => Object.hasOwn(lotHandoverGaps, code)) : [];
+  const unassigned = handoverGaps.includes("lot_payment_unassigned");
+  const ended = Date.parse(view.endAt) <= Date.parse(view.observedAt);
   // 汇总中的含调整版沿最后一次调整或原关期版本钻取。未结月份只能进入月结核对。
   const tab = tabKey === "adjusted" && adjusted ? "adjusted"
     : tabKey === "adjusted" || tabKey === "closed" ? closed ? "closed" : "close"
     : tabKey && ["recorded", "payments", "investment", "utilization", "close"].includes(tabKey) ? tabKey : "preview";
   const [filter, setFilter] = useState<string>();
+  const metric = metricKey && Object.hasOwn(metrics, metricKey) ? metricKey as Metric : undefined;
+  const selectMetric = (key?: Metric) => { check(); selectTab(tab, view.month, key); };
+  const [costFilter, setCostFilter] = useState<{ kind?: string; classification?: string; period?: string; status?: string; keyword?: string }>({});
+  const origin = (page: CorePageLocation, label: string, params: Record<string, string>) => {
+    const definition = host.pages.get(corePageKey(page.coreId, page.pageId))?.definition;
+    if (!definition || !host.canAccess(page.coreId, definition.permissions)) return null;
+    return <Button type="link" onClick={() => {
+      check();
+      if (host.canAccess(page.coreId, definition.permissions)) host.navigate(resolveCorePageLocation(host.pages, page) + "?" + new URLSearchParams(params));
+    }}>{t(label)}</Button>;
+  };
+  const lineage = (month: string) => origin({ coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id,
+    params: { lotId: view.target.id } }, "核对父子批次", { month });
+  const reviewGap = (code: string) => {
+    if (isLot && Object.hasOwn(lotHandoverGaps, code)) return lineage(view.month);
+    if (code.startsWith("payment_")) return <Button type="link" onClick={() => {
+      check();
+      // 截至所选月未付的成本可能已经在后来付清，不能用今天的未付筛选隐藏原件。
+      setCostFilter({});
+      selectTab("payments");
+    }}>{t("成本与支出")}</Button>;
+    if (code.startsWith("depreciation_")) return openMonth(view.month, "investment", t("折旧与回本"));
+    if (code === "work_cost_pending" && view.target.kind === "asset") return origin(rentalWorkOrderLocation(), "养护工单", { assetId: view.target.id });
+    if (code.startsWith("acquisition_") || code === "ownership_missing" || code === "activation_missing") {
+      return view.target.kind === "asset" ? origin(rentalAssetLocation(view.target.id), "经营档案", { tab: "operating" })
+        : lineage(view.month);
+    }
+    return null;
+  };
   const time = new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (date: string) => time.format(new Date(date));
   const openMonth = (month: string, next: string, label = month) => <Button type="link" onClick={() => {
@@ -72,44 +115,132 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
   }}>{label}</Button>;
   const money = (amount: number | null) => amount == null ? t("待核实") : <OrderMoney currency={view.currency} value={amount} />;
   const itemKey = (entry: AssetPeriodEntry) => JSON.stringify([entry.sourceId, entry.key, entry.source, entry.revision, entry.metric, entry.month, entry.recordedAt]);
+  // 本批次可更正的付款仅来自 payments。承接流水沿原付款标识追溯，本月发生且本月登记的同一份额只列一次。
+  const localPayments = new Set(view.payments.map(row => row.id));
+  const carried = new Map<string, AssetPeriodEntry>();
+  if (isLot) {
+    for (const entry of [...current.entries, ...view.recorded]) {
+      if (entry.source === "receipt" && (entry.metric === "capitalPaid" || entry.metric === "expensePaid") && !localPayments.has(entry.key))
+        carried.set(itemKey(entry), entry);
+    }
+  }
   const entries = (rows: AssetPeriodEntry[]) => <Table rowKey={itemKey} dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
     { title: t("原始来源"), render: (_, row) => <>{t(periodOrigins[row.source])} · {link(row.source, row.sourceId)}</> },
     { title: t("修订"), dataIndex: "revision" }, { title: t("核算项"), render: (_, row) => t(metrics[row.metric]) },
     { title: t("金额"), render: (_, row) => money(row.amount) },
     { title: t("归属月份"), render: (_, row) => <DataTableText primary={row.month} secondary={at(row.occurredAt)} /> },
     { title: t("登记月份"), render: (_, row) => <DataTableText primary={row.recordedMonth} secondary={at(row.recordedAt)} /> },
-    { title: t("原始记录"), dataIndex: "key" }
+    { title: t("原始记录"), render: (_, row) => {
+      if (row.source === "depreciation") return openMonth(row.month, "investment", t("管理折旧") + " · " + row.revision);
+      if (carried.has(itemKey(row))) return <>{row.key} {lineage(row.month)}</>;
+      if (!localPayments.has(row.key)) return row.key;
+      if (row.metric === "capitalPaid" || row.metric === "expensePaid") return <Button type="link" onClick={() => {
+        check();
+        setCostFilter({ keyword: row.key });
+        selectTab("payments");
+      }}>{row.key}</Button>;
+      return row.key;
+    } }
   ]} />;
+  const breakdown = (rows: AssetPeriodEntry[]) => <ListSection title={t("归属明细")} controls={
+    <Select allowClear aria-label={t("核算项")} placeholder={t("全部核算项")} value={metric}
+      options={Object.entries(metrics).map(([value, label]) => ({ value, label: t(label) }))} onChange={selectMetric} />}>
+    {entries(metric ? rows.filter(entry => relatedEntry(metric, entry)) : rows)}
+  </ListSection>;
   const summary = (snapshot: AssetPeriodSnapshot) => <RecordDetailStack>
     <RecordFacts items={[
       { key: "version", label: t("版本"), value: snapshot.version }, { key: "at", label: t("截至时点"), value: at(snapshot.observedAt) },
       { key: "gaps", label: t("待核缺口"), value: snapshot.gaps.length },
-      ...Object.entries(metrics).map(([key, label]) => ({ key, label: t(label), value: money(snapshot.amounts[key as keyof AssetPeriodAmounts]) }))
+      ...(Object.keys(metrics) as Metric[]).map(key => {
+        const value = snapshot.amounts[key], label = t(metrics[key]);
+        return { key, label, value: value == null ? money(value) : <Button type="link" aria-pressed={key === metric}
+          title={label + " · " + t("归属明细")} onClick={() => selectMetric(key === metric ? undefined : key)}>{money(value)}</Button> };
+      })
     ]} />
     {snapshot.gaps.length > 0 && <ListSection title={t("待核缺口")} controls={
       <Select allowClear showSearch={{ optionFilterProp: "label" }} aria-label={t("待核原因")} placeholder={t("待核原因")} value={filter && snapshot.gaps.includes(filter) ? filter : undefined}
         options={[...new Set(snapshot.gaps)].map(value => ({ value, label: t(accountingGap(value)) }))} onChange={setFilter} />}>
       <Alert type="warning" title={t("存在待核来源，请按原记录核实")}
-        description={(filter && snapshot.gaps.includes(filter) ? [filter] : snapshot.gaps).map(x => t(accountingGap(x))).join("、")} />
+        description={(filter && snapshot.gaps.includes(filter) ? [filter] : snapshot.gaps).map(code => <div key={code}>
+          {t(accountingGap(code))} {reviewGap(code)}
+        </div>)} />
     </ListSection>}
-    <ListSection title={t("归属明细")}>{entries(snapshot.entries)}</ListSection>
+    {breakdown(snapshot.entries)}
   </RecordDetailStack>;
   const act = (edit: PeriodEdit) => can(edit.action) && <Button disabled={disabled} onClick={() => open(edit)}>{t(periodActions[edit.action])}</Button>;
+  // 成本确认跨月且可能追加更正，按原来源和分类联查付款，保留各笔对应的原修订。
+  const keyword = costFilter.keyword?.trim().toLocaleLowerCase() ?? "";
+  const includes = (row: CostIdentity) => (!costFilter.kind || row.kind === costFilter.kind)
+    && (!costFilter.classification || row.classification === costFilter.classification);
+  const thisMonth = (instant: string) => businessDateKey(instant, view.timeZone).slice(0, 7) === view.month;
+  const wanted = (row: CostIdentity) => JSON.stringify([row.kind, row.id, row.classification]);
+  const related = new Set(view.payments.filter(row => [row.id, row.reference, row.originalId].some(value => value?.toLocaleLowerCase().includes(keyword)))
+    .map(row => wanted(row.source)));
+  const shareCost = (entry: AssetPeriodEntry): CostIdentity => ({ kind: "receipt", id: entry.sourceId,
+    classification: entry.metric === "capitalPaid" ? "capital" : "expense" });
+  for (const entry of carried.values()) {
+    if (keyword && entry.key.toLocaleLowerCase().includes(keyword)) related.add(wanted(shareCost(entry)));
+  }
+  const matching = (row: CostIdentity) => !keyword || row.id.toLocaleLowerCase().includes(keyword) || related.has(wanted(row));
+  const service = new Set(current.entries.filter(entry => entry.metric === "capital" || entry.metric === "expense")
+    .map(entry => JSON.stringify([entry.source, entry.sourceId, entry.metric])));
+  const scopedCosts = view.costs.filter(row => {
+    if (!includes(row) || !matching(row)) return false;
+    if (unassigned) return true;
+    if (costFilter.status === "outstanding" && row.outstanding <= 0) return false;
+    if (costFilter.status === "settled" && (row.outstanding !== 0 || row.paid == null)) return false;
+    if (costFilter.status === "unknown" && row.paid != null) return false;
+    return true;
+  });
+  // 本月实付可能来自往月成本，按资金发生或登记时间独立截取。
+  const costRows = scopedCosts.filter(row => {
+    if (costFilter.period === "recorded") return thisMonth(row.recordedAt);
+    return costFilter.period !== "service" || service.has(wanted(row));
+  });
+  const displayed = new Set(scopedCosts.map(wanted));
+  const paymentMatches = (source: CostIdentity, row: { occurredAt: string; recordedAt: string }) =>
+    includes(source) && matching(source) && (unassigned || !costFilter.status || displayed.has(wanted(source)))
+    && (!costFilter.period || thisMonth(costFilter.period === "recorded" ? row.recordedAt : row.occurredAt));
+  const payments = view.payments.filter(row => paymentMatches(row.source, row));
+  const shares = [...carried.values()].filter(row => paymentMatches(shareCost(row), row));
+  const choice = (key: "kind" | "classification" | "status" | "period", label: string, options: Record<string, string>) =>
+    <ListFilterItem label={t(label)} active={!!costFilter[key]} width="selectWide">
+      <Select allowClear aria-label={t(label)} placeholder={t(label)} value={costFilter[key]}
+        options={Object.entries(options).map(([value, name]) => ({ value, label: t(name) }))}
+        onChange={value => setCostFilter({ ...costFilter, [key]: value })} />
+    </ListFilterItem>;
   const costs = <RecordDetailStack>
+    <ListFilterBar>
+      <ListFilterItem width="search"><Input allowClear aria-label={t("查找来源或资金凭证")} placeholder={t("查找来源或资金凭证")}
+        value={costFilter.keyword ?? ""} onChange={event => setCostFilter({ ...costFilter, keyword: event.target.value })} /></ListFilterItem>
+      {choice("kind", "成本来源", { receipt: "取得凭证", work_order: "养护工单" })}
+      {choice("classification", "分类", { capital: "资本化成本", expense: "日常费用" })}
+      {!unassigned && choice("status", "实付核验状态", { outstanding: "尚待核验", settled: "已核清", unknown: "缺实付记录" })}
+      {choice("period", "期间筛选", { service: "本月服务及资金发生", recorded: "本月登记" })}
+      <ListFilterItem kind="action"><Button onClick={() => setCostFilter({})}>{t("清除筛选")}</Button></ListFilterItem>
+    </ListFilterBar>
+    <p>{t("余额读取时点")} · {at(view.observedAt)} · {view.timeZone}　{t("期间筛选只定位原成本与关联流水。实付状态和余额按当前全期记录核对。")}</p>
+    {isLot && <p>{t(unassigned ? "仅列已核实的实付份额。原批次款项尚未全部归属，待核验余额暂无法确认。"
+      : "当前已核实付可能包含按接收份额承接的原批次实付。退回和冲回只可选本批次登记的原付款。")}</p>}
     <ListSection title={t("已确认成本")}>
-      <Table rowKey={costKey} dataSource={view.costs} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+      <Table rowKey={costKey} dataSource={costRows} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
         { title: t("成本来源"), render: (_, row) => <>{t(periodOrigins[row.kind])} · {link(row.kind, row.id)}</> },
         { title: t("修订"), dataIndex: "revision" }, { title: t("分类"), render: (_, row) => t(row.classification === "capital" ? "资本化成本" : "日常费用") },
         { title: t("成本服务期间"), render: (_, row) => <>{at(row.serviceFrom)}<br />{at(row.serviceTo)}</> },
         { title: t("登记时间"), render: (_, row) => at(row.recordedAt) },
         { title: t("含税口径"), render: (_, row) => t(row.taxBasis === "tax_included" ? "含税" : "未指定") },
-        { title: t("确认金额"), render: (_, row) => money(row.amount) }, { title: t("已核实付"), render: (_, row) => money(row.paid) },
-        { title: t("尚待核验"), render: (_, row) => money(row.outstanding) },
+        { title: t("确认金额"), render: (_, row) => money(row.amount) },
+        { title: t("当前已核实付"), render: (_, row) => row.paid == null && !unassigned ? t("缺实付记录") : money(row.paid) },
+        { title: t("当前待核验余额"), render: (_, row) => unassigned ? t("待核实") : money(row.outstanding) },
         { title: t("操作"), render: (_, row) => row.outstanding > 0 && act({ action: "spend", view, cost: row }) }
       ]} />
     </ListSection>
-    <ListSection title={t("支出核验履历")}>
-      <Table rowKey="id" dataSource={view.payments} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+    {shares.length > 0 && <ListSection title={t("原批次实付份额")}>
+      <p>{t("本月发生或登记的承接份额沿用原付款标识。请回原批次核对收据。")}</p>
+      {entries(shares)}
+    </ListSection>}
+    <ListSection title={t(isLot ? "本批次支出核验履历" : "支出核验履历")}>
+      <Table rowKey="id" dataSource={payments} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
         { title: t("资金凭证编号"), render: (_, row) => <DataTableText primary={row.reference} secondary={row.id} /> },
         { title: t("动作"), render: (_, row) => t(periodActions[row.action]) },
         { title: t("原付款"), render: (_, row) => {
@@ -124,10 +255,12 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       ]} expandable={{ expandedRowRender: row => <p>{t("核对依据")} · {row.evidence}</p> }} />
     </ListSection>
   </RecordDetailStack>;
-  const cashEvents = current.entries.filter(row => ["capitalPaid", "expensePaid", "received", "refunded", "voided", "disposal"].includes(row.metric))
+  const cashEvents = current.entries.filter(row => ["capitalPaid", "expensePaid", "received", "refunded", "voided", "disposal"].includes(row.metric)
+    && Date.parse(row.occurredAt) <= Date.parse(view.observedAt) && Date.parse(row.occurredAt) < Date.parse(view.endAt))
     .sort((left, right) => Date.parse(left.occurredAt) - Date.parse(right.occurredAt));
   const investment = <RecordDetailStack>
     <ListSection title={t("现金回本")}><RecordFacts items={[
+      { key: "cutoff", label: t(ended ? "回本截止（不含）" : "回本截至"), value: at(ended ? view.endAt : view.observedAt) + " · " + view.timeZone },
       { key: "state", label: t("状态"), value: t(coverage[payback.status]) },
       { key: "investment", label: t("实付投入"), value: money(payback.investment) },
       { key: "returned", label: t("净回款"), value: money(payback.netReturned) },
@@ -175,16 +308,20 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       { title: t("登记时间"), render: (_, row) => at(row.recordedAt) }
     ]} expandable={{ expandedRowRender: row => entries(row.entries) }} /></ListSection>
   </RecordDetailStack>;
-  return <Tabs activeKey={tab} onChange={key => { setFilter(undefined); selectTab(key); }} items={[
+  return <>
+    {handoverGaps.length > 0 && tab !== "preview" && <Alert type="warning" title={t("批次交接待核")}
+      description={handoverGaps.map(code => t(accountingGap(code))).join(" · ")} action={lineage(view.month)} />}
+    <Tabs activeKey={tab} onChange={key => { setFilter(undefined); selectTab(key); }} items={[
     { key: "preview", label: t("实时预览"), children: summary(current) },
     ...(closed ? [{ key: "closed", label: t("关期原版"), children: summary(closed) }] : []),
     ...(adjusted ? [{ key: "adjusted", label: t("含调整版"), children: summary(adjusted) }] : []),
-    { key: "recorded", label: t("本月登记"), children: entries(view.recorded) },
+    { key: "recorded", label: t("本月登记"), children: breakdown(view.recorded) },
     { key: "payments", label: t("成本与支出"), children: costs },
     { key: "investment", label: t("折旧与回本"), children: investment },
     { key: "utilization", label: t("历史利用率"), children: tab === "utilization" && <UtilizationPanel context={context}
       subject={{ ...view.target, locationId: view.locationId, itemGroupId: view.itemGroupId, timeZone: view.timeZone }}
       initial={{ startAt: view.startAt, endAt: view.endAt > view.observedAt ? view.observedAt : view.endAt }} /> },
     { key: "close", label: t("月结与调整"), children: closing }
-  ]} />;
+    ]} />
+  </>;
 }

@@ -7,9 +7,9 @@ import type { ClientApiService } from "./postgres-client-application";
 import { sumMoney } from "./money";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitTx, WaitScope } from "./waitlist-authority";
-import { waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
+import { demandSchema, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, requireActive, saveRevision, type WaitRow } from "./postgres-waitlist";
-import { bindWaitConsumption, waitKey, waitOrderProof } from "./postgres-waitlist-order";
+import { bindWaitConsumption, waitKey, waitOrderProof, waitSelectionSource } from "./postgres-waitlist-order";
 import { waitlistQuoteTerms, type WaitlistMatchInput } from "./waitlist-matching";
 import type { WaitlistCandidate, WaitlistDelegated, WaitlistMatch, WaitlistOrderInput, WaitlistQuote,
   WaitlistQuoteInput, WaitlistReceipt, WaitlistSearch } from "./waitlist";
@@ -79,6 +79,19 @@ export class WaitTrade {
       return result;
     });
   }
+  /** 报价及提交都只核本人已选方案。重新观察不占库存，不能改选匹配器返回的另一项。 */
+  private async confirmChoice(actor: WaitActor, source: WaitlistSearch, original: WaitlistMatchInput, candidate: WaitlistCandidate) {
+    const current = await this.match(original);
+    const choice = current.candidates.find(row => samePlan(candidate, row));
+    if (choice && Date.parse(choice.expiresAt) > Date.now()) return choice;
+    // 对持续意向留下复核实况；当次找货不重复计数。只有查全且明确缺货才关闭旧供给。
+    if (original.intentId) await this.store.access.run(actor, async tx => {
+      const active = await this.source(tx, actor, source, undefined, true);
+      if (hash(active) !== hash(original)) throw conflict();
+      await recordObservation(tx, active, current, actor.actorId, "personal");
+    });
+    throw conflict();
+  }
   async quote(actor: WaitActor, input: WaitlistQuoteInput): Promise<WaitlistReceipt> {
     if (!actor.client) throw new ForbiddenException();
     const request = { action: "quote", input } as const;
@@ -102,17 +115,7 @@ export class WaitTrade {
       if (rows.length !== 1 || !candidate || candidate.observedAt !== input.observedAt || !(Date.parse(candidate.expiresAt) > Date.now())) throw conflict();
       return { original, candidate, observationId: rows[0].id };
     });
-    const current = await this.match(original);
-    if (!current.candidates.some(row => samePlan(candidate, row))) {
-      // 报价尚未发起。把复核实况留给本人和下一批次；只有查全且明确缺货才能关闭旧供给。
-      // 当次查询不再登记一笔：它没有持续意向，重复计数会抬高找货次数。
-      if (original.intentId) await this.store.access.run(actor, async tx => {
-        const active = await this.source(tx, actor, source, undefined, true);
-        if (hash(active) !== hash(original)) throw conflict();
-        await recordObservation(tx, active, current, customerId, "personal");
-      });
-      throw conflict();
-    }
+    await this.confirmChoice(actor, source, original, candidate);
     const preparation = await this.api.prepareQuoteForOriginalOperation(actor.client, candidate.request);
     const reference = "waitlist:" + waitKey(actor, operationId);
     const saved = await this.api.createQuoteForOriginalOperation(actor.client, candidate.request, reference, preparation, undefined,
@@ -154,6 +157,31 @@ export class WaitTrade {
     if (receipt.state !== "committed" || receipt.quote?.quoteId !== saved.id) throw conflict();
     return receipt;
   }
+  private async checkOrderChoice(actor: WaitActor, input: WaitlistOrderInput) {
+    const selected = await this.store.access.run(actor, async tx => {
+      const [row] = await tx.$queryRaw<Array<{ candidate: WaitlistCandidate; intentId: string | null; revision: number | null;
+        observationId: string; demand: unknown; demandKey: string; expiresAt: Date }>>(sql`SELECT s.candidate,s."intentId",s.revision,q."expiresAt",
+          s."observationId",v.result->'demand' AS demand,v."demandKey" ${waitSelectionSource}
+        WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
+          AND s."quoteId"=${input.quoteId} AND s."quoteOperationId"=${input.quoteOperationId} AND s."orderKey" IS NULL
+          AND q."consumedAt" IS NULL AND q."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);
+      if (!row) throw conflict();
+      // 当次替代沿保存的原清单复查，不能从已换型的报价行倒推硬条件。
+      let source: WaitlistSearch;
+      if (row.intentId && row.revision) source = { intentId: row.intentId, expectedRevision: row.revision };
+      else {
+        const demand = demandSchema.safeParse(row.demand);
+        if (row.intentId !== null || row.revision !== null || !demand.success) throw conflict();
+        source = { demand: demand.data };
+      }
+      const original = await this.source(tx, actor, source);
+      if (row.demandKey !== waitDemandKey(original.demand)) throw conflict();
+      return { original, source, candidate: row.candidate, observationId: row.observationId, quoteExpiresAt: row.expiresAt };
+    });
+    const choice = await this.confirmChoice(actor, selected.source, selected.original, selected.candidate);
+    return { observationId: selected.observationId, candidateId: choice.candidateId,
+      expiresAt: Math.min(selected.quoteExpiresAt.getTime(), Date.parse(choice.expiresAt)) };
+  }
   async order(actor: WaitActor, input: WaitlistOrderInput): Promise<WaitlistReceipt> {
     if (!actor.client) throw new ForbiddenException();
     const { tenantId, workspaceId, actorId: customerId } = actor, { quoteId, quoteOperationId, operationId } = input;
@@ -162,19 +190,31 @@ export class WaitTrade {
       const receipt = await this.store.original(tx, actor, operationId, request);
       if (receipt.state === "committed") return receipt;
       const selection = await this.store.original(tx, actor, quoteOperationId);
-      if (selection.state !== "committed" || selection.quote?.quoteId !== quoteId) throw conflict();
+      if (selection.state === "unknown") throw new ConflictException("原报价结果待核对，不能继续建单");
+      if (selection.state === "rejected" || selection.action !== "quote" || selection.quote?.quoteId !== quoteId)
+        return "quote_mismatch" as const;
     });
+    // 只有本人已核实的原收据能证明报价引用不匹配。沿本次建单号封存明确拒绝，
+    // 原报价缺证、同号异请求和撤权仍留在上面的原核对路径，不由新操作推断。
+    if (previous === "quote_mismatch") return this.store.tradeRejected(actor, request, conflict());
     if (previous) return previous;
-    const submitted = await this.api.createOrder(actor.client, { quoteId }, { headers: { "idempotency-key": key } }, undefined, {
+    let checked: Awaited<ReturnType<WaitTrade["checkOrderChoice"]>> | undefined;
+    const submitted = await this.api.createOrder(actor.client, { quoteId }, { headers: { "idempotency-key": key } }, async () => {
+      // 查货会另开库存读事务，必须在原订单取得任何锁之前结束。
+      checked = await this.checkOrderChoice(actor, input);
+    }, {
       begin: async (tx, binding) => {
         if (binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.idempotencyKey !== key
           || binding.request.quoteId !== quoteId || binding.request.customerType !== "personal" || binding.request.customerId !== customerId) throw conflict();
         const check = await this.store.access.enter(tx, actor);
+        if (!checked || !(checked.expiresAt > Date.now())) throw conflict();
+        const deadline = new Date(checked.expiresAt);
         // 已持原客户锁。同一持续意向或同一当次观察只可成交一次；未补齐的原建单也占用这次选择。
         const [selection] = await tx.$queryRaw<Selection[]>(sql`UPDATE rental_waitlist_selections s SET "orderKey"=${key},
           "orderOperationId"=${operationId},"orderRequest"=CAST(${JSON.stringify({ fingerprint: binding.requestFingerprint })} AS JSONB)
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND "quoteId"=${quoteId}
           AND "quoteOperationId"=${quoteOperationId} AND "orderKey" IS NULL AND "orderId" IS NULL
+          AND "observationId"=${checked.observationId} AND candidate->>'candidateId'=${checked.candidateId}
           AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections linked WHERE linked."tenantId"=s."tenantId"
             AND linked."workspaceId"=s."workspaceId" AND linked."customerId"=s."customerId"
             AND (linked."intentId"=s."intentId" OR linked."observationId"=s."observationId")
@@ -190,8 +230,10 @@ export class WaitTrade {
           const { orderId } = proof;
           await this.store.command(tx, actor, operationId, request, async () => {
             const now = new Date();
+            // 原订单准备时刻早于库存锁等待。重查不延长原报价；转化时已过任一截止就由原事务整体回滚。
             if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(now)},"convertedIntent"="intentId"
-              WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL`) !== 1) throw conflict();
+              WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL
+                AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(deadline)}`) !== 1) throw conflict();
             if (row) {
               const [after] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status='converted',"activeKey"=NULL,
                 "updatedAt"=${postgresUtc(now)},"orderId"=${orderId},revision=revision+1 WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}

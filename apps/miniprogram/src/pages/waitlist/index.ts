@@ -7,7 +7,8 @@ import { captureWaitlist, waitlist, type Operation } from "../../api/waitlist";
 import { serverNow } from "../../core/clock";
 import { isDeliveryMode } from "../../core/cart";
 import { pricingOptionsFor } from "../../core/catalogStore";
-import { currentSession, sessionEvents } from "../../core/session";
+import { currentSession, principalVersion, sessionEvents } from "../../core/session";
+import { ensureServiceForOrder } from "../../core/flow";
 import { ApiError } from "../../core/http";
 import { newKey } from "../../core/keys";
 import { fulfillmentLabel } from "../../core/labels";
@@ -15,7 +16,7 @@ import { formatMoney } from "../../core/money";
 import { formatBusinessDateTime, zoneSupported } from "../../core/time";
 import { themeBehavior } from "../../core/theme-behavior";
 import { buildUrl, confirmDialog, navigate, redirect, requireSignIn, ROUTES, toast } from "../../core/ui";
-import { asTime, currencies, instant, labels, makeDraft, notices, readFields, seed, serviceDraft, statuses, type Draft } from "./editor";
+import { asTime, currencies, instant, labels, makeDraft, notices, readFields, repeatItems, seed, serviceClocks, serviceDraft, statuses, type Draft } from "./editor";
 
 type Tap = WechatMiniprogram.TouchEvent;
 type PickEvent = WechatMiniprogram.PickerChange;
@@ -30,23 +31,26 @@ const noticeReasons: Record<string, string> = {
   contact_unavailable: "联系方式不可用", channel_failed: "发送失败", delivery_unknown: "送达结果待核"
 };
 const initial = () => ({
-  loading: true, busy: false, error: "", pending: "", mode: "list", zone: "", page: 1, more: false,
+  loading: true, busy: false, error: "", pending: "", mode: "list", zone: "", page: 1, more: false, switchTo: "",
   rows: [] as Array<{ id: string; title: string; status: string; summary: string }>,
   detail: null as WaitlistDetail | null, summary: "", history: [] as string[], opportunities: [] as Array<{ id: string; text: string; open: boolean }>,
   grants: [] as Array<{ id: string; text: string; active: boolean }>, staff: "", grantPlace: "", grantTime: { date: "", time: "", original: "" },
-  draft: null as Draft | null, currencies, products: [] as Array<{ id: string; name: string }>, locations: [] as Array<{ id: string; name: string }>,
+  draft: null as Draft | null, products: [] as Array<{ id: string; name: string }>, locations: [] as Array<{ id: string; name: string }>,
   addresses: [] as Array<{ id: string; name: string }>, address: "", needsAddress: false,
   serviceOptions: [] as Array<{ id: string; name: string }>, serviceLabels: [] as Array<{ name: string; location: string }>,
+  units: [] as string[], usageLabel: "",
   lines: [] as Array<{ id: string; name: string; quantity: number; parent: string; alternatives: string;
-    option: string; pricing: Array<{ id: string; name: string }>; specs: Array<{ key: string; name: string; active: boolean }> }>,
-  places: [] as Array<{ mode: string; pickup: string; back: string }>, match: "", candidates: [] as Array<{ id: string; label: string; facts: string }>,
+    option: string; unit: string; usesAmount: boolean; usage: string; pricing: Array<{ id: string; name: string }>; specs: Array<{ key: string; name: string; active: boolean }> }>,
+  places: [] as Array<{ key: string; mode: string; pickup: string; back: string; pickups: string[]; returns: string[] }>,
+  match: "", candidates: [] as Array<{ id: string; label: string; facts: string }>,
   quote: "", quoteReady: false, opportunity: "", note: ""
 });
 
 Page({
-  behaviors: [themeBehavior], data: initial(),
+  behaviors: [themeBehavior], data: { ...initial(), currencies },
   query: {} as Record<string, string>, generation: 0, visible: false, unsubscribe: undefined as (() => void) | undefined,
   owner: undefined as ReturnType<typeof captureWaitlist> | undefined,
+  switchingTo: "",
   catalog: undefined as ClientCatalogResponse | undefined,
   observation: undefined as { source: WaitlistSearch; result: WaitlistMatch } | undefined,
   selection: undefined as WaitlistReceipt | undefined,
@@ -54,6 +58,7 @@ Page({
     this.query = query;
     this.unsubscribe = sessionEvents.on(event => {
       if (event.type === "refreshed" && this.owner?.current()) return;
+      if (event.type === "service-changed" && event.serviceCode === this.switchingTo) return;
       this.invalidate(); this.setData({ ...initial(), loading: false, error: "会话已变化，请重新进入我的候补" });
     });
   },
@@ -90,7 +95,13 @@ Page({
       const page = Math.max(1, Math.min(100000, Number.parseInt(this.query.page, 10) || 1));
       if (intent && !idOK(intent)) throw new Error("候补编号无效");
       const owner = currentSession()!;
-      if (this.query.service && this.query.service !== owner.serviceCode) throw new Error("当前服务已变化，请从本人清单重新进入");
+      if (this.query.service && this.query.service !== owner.serviceCode) {
+        const service = owner.services.find(row => row.code === this.query.service);
+        if (!service || (!intent && !idOK(opportunity ?? "")) || this.query.cart || this.query.item)
+          throw new Error("当前服务已变化，请从本人清单重新进入");
+        this.setData({ mode: "switch", switchTo: service.name || service.code });
+        return;
+      }
       const pending = this.owner.pending()?.operationId ?? "";
       this.setData({ pending, opportunity: idOK(opportunity ?? "") ? opportunity : "" });
       const catalog = await fetchCatalog();
@@ -99,6 +110,7 @@ Page({
         throw new Error("目录或营业时区暂时无法核对");
       this.catalog = catalog;
       this.setData({ zone: catalog.timeZone, products: catalog.items.map(({ id, name }) => ({ id, name })),
+        units: ["自动", ...catalog.pricingUnits.map(unit => unit.label)], usageLabel: catalog.terminology.usageMetricLabel || "使用量",
         serviceOptions: catalog.services.filter(row => row.enabled).map(({ id, name }) => ({ id, name })),
         locations: catalog.locations.map(({ id, name }) => ({ id, name })) });
       if (view === "grants") {
@@ -112,10 +124,17 @@ Page({
         if (detail.intentId !== intent || detail.page !== page || detail.pageSize !== 10 || !zoneSupported(detail.fields.demand.timeZone))
           throw new Error("请核对原候补、页码与营业时区");
         const d = detail.fields.demand;
+        if (view === "again") {
+          if (!["expired", "cancelled", "converted"].includes(detail.status)) throw new Error("仍可办理的候补请从原清单查看或编辑");
+          this.setData({ note: "请核对原清单的商品、必带附件和服务，重新选择租期、地点、可接受的替代与短信提醒。" });
+          await this.edit(makeDraft(catalog, repeatItems(d)));
+          return;
+        }
         this.setData({ mode: "detail", page, more: detail.moreHistory || detail.moreOpportunities, zone: d.timeZone, detail });
         const observation = detail.lastObservation;
         this.setData({ summary: [labels[detail.status], this.plan(d), "候补截止 " + this.at(detail.expiresAt), "入队 " + this.at(detail.queuedAt),
-          detail.fields.consent?.sms ? "已开启短信" : "未开启短信", d.budget ? "预算 " + d.budget.amount + " " + d.budget.currency : "",
+          detail.fields.consent?.sms ? "已开启短信" + (detail.fields.consent.intervalHours ? " · 至少间隔 " + detail.fields.consent.intervalHours + " 小时" : "") : "未开启短信",
+          d.budget ? "预算 " + d.budget.amount + " " + d.budget.currency : "",
           d.earliestStartAt || d.latestStartAt ? "弹性起租 " + this.at(d.earliestStartAt ?? d.startAt) + " 至 " + this.at(d.latestStartAt ?? d.startAt) : "",
           ...(d.alternativeLocations ?? []).map(p => "允许 " + fulfillmentLabel(p.fulfillmentMode) + " · " + this.place(p.fulfillmentLocationId) + " → " + this.place(p.returnLocationId ?? p.fulfillmentLocationId)),
           ...d.lines.map(line => [this.product(line.itemGroupId), line.parentLineId ? "配套于 " + this.product(d.lines.find(p => p.lineId === line.parentLineId)?.itemGroupId) : "",
@@ -141,6 +160,27 @@ Page({
     } catch (error) { if (this.visible && generation === this.generation) this.fail(error); }
     finally { if (this.visible && generation === this.generation) this.setData({ loading: false }); }
   },
+  async onSwitchService() {
+    const session = currentSession(), service = this.query.service, generation = this.generation;
+    const principal = principalVersion();
+    if (!this.current(generation) || this.data.mode !== "switch" || this.data.busy || !session?.services.some(row => row.code === service)) return;
+    this.switchingTo = service;
+    this.setData({ busy: true, error: "" });
+    try {
+      const switched = await ensureServiceForOrder(service, this.data.switchTo);
+      if (!this.visible || generation !== this.generation || !switched) return;
+      const next = currentSession();
+      if (principalVersion() !== principal || next?.tenantCode !== session.tenantCode || next.customer.customerType !== "personal"
+        || next.customer.customerId !== session.customer.customerId || next.serviceCode !== service)
+        throw new Error("服务或本人身份已变化，请重新进入我的候补");
+      await this.load();
+    } catch (error) {
+      if (this.visible && generation === this.generation) this.fail(error);
+    } finally {
+      this.switchingTo = "";
+      if (this.visible && generation === this.generation) this.setData({ busy: false });
+    }
+  },
   fail(error: unknown) {
     if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
       this.observation = undefined; this.selection = undefined; this.catalog = undefined;
@@ -151,8 +191,13 @@ Page({
   onNavigate(event: Tap) {
     if (this.data.busy) return;
     const { view, intent, page } = event.currentTarget.dataset;
-    if (view === "order" && this.data.detail?.orderId) return navigate(buildUrl(ROUTES.order, { id: this.data.detail.orderId }));
-    this.query = { view: String(view ?? ""), intent: String(intent ?? ""), page: String(page ?? "1") };
+    if (view === "order") {
+      if (this.owner?.current() && this.data.detail?.orderId)
+        navigate(buildUrl(ROUTES.order, { id: this.data.detail.orderId, service: this.owner.serviceCode }));
+      return;
+    }
+    if (intent && !this.owner?.current()) return;
+    this.query = { view: String(view ?? ""), intent: String(intent ?? ""), page: String(page ?? "1"), service: currentSession()?.serviceCode ?? "" };
     void this.load();
   },
   async edit(draft: Draft) {
@@ -160,9 +205,13 @@ Page({
     this.observation = undefined; this.selection = undefined;
     this.setData({ mode: "edit", candidates: [], match: "", quote: "", quoteReady: false });
     this.renderDraft(draft);
-    const rows = await listAddresses().catch(() => []);
-    if (this.current(generation) && this.data.mode === "edit") this.setData({ addresses: rows.map(row => ({ id: row.id, name: row.city + " · " + row.detail + " · " + row.phoneMasked })),
-      address: rows.find(row => row.id === this.data.draft?.address)?.detail ?? "" });
+    try {
+      const rows = await listAddresses();
+      if (this.current(generation) && this.data.mode === "edit") this.setData({ addresses: rows.map(row => ({ id: row.id, name: row.city + " · " + row.detail + " · " + row.phoneMasked })),
+        address: rows.find(row => row.id === this.data.draft?.address)?.detail ?? "" });
+    } catch (error) {
+      if (this.current(generation) && this.data.mode === "edit") this.fail(error);
+    }
   },
   onEdit() {
     const detail = this.data.detail;
@@ -177,6 +226,8 @@ Page({
       return { id: line.lineId, name: this.product(line.itemGroupId), quantity: line.quantity,
         pricing: [{ id: "", name: "不指定" }, ...pricing],
         option: pricing.find(group => group.id === line.pricingGroupId)?.name ?? line.pricingGroupId ?? "",
+        unit: this.catalog?.pricingUnits.find(unit => unit.code === line.pricingUnit)?.label ?? line.pricingUnit ?? "自动",
+        usesAmount: line.pricingUnit === "usage" || line.usageQuantity != null, usage: line.usageQuantity?.toString() ?? "",
         parent: line.parentLineId ? this.product(draft.lines.find(p => p.lineId === line.parentLineId)?.itemGroupId) : "",
         alternatives: (line.alternativeItemGroupIds ?? []).map(id => this.product(id)).join("、"),
         specs: Object.entries({ ...item?.attributes, ...line.requirements }).filter(([key, value]) => ["string", "boolean", "number"].includes(typeof value)
@@ -186,8 +237,28 @@ Page({
     const serviceLabels = draft.services.map(row => ({ name: this.data.serviceOptions.find(service => service.id === row.serviceId)?.name ?? row.serviceId,
       location: row.serviceLocationId ? this.place(row.serviceLocationId) : "不指定" }));
     const needsAddress = this.catalog?.fulfillment.deliveryDestination === "customer_address" && draft.places.some(place => isDeliveryMode(place.fulfillmentMode));
-    this.setData({ draft, lines, serviceLabels, needsAddress, error: "", quote: "", quoteReady: false, candidates: [], match: "", places: draft.places.map(place => ({
-      mode: place.fulfillmentMode ? fulfillmentLabel(place.fulfillmentMode) : "", pickup: this.place(place.fulfillmentLocationId), back: this.place(place.returnLocationId) })) });
+    const places = draft.places.map(place => ({
+      key: place.key, mode: place.fulfillmentMode ? fulfillmentLabel(place.fulfillmentMode) : "",
+      pickup: this.place(place.fulfillmentLocationId), back: this.place(place.returnLocationId),
+      pickups: this.placeOptions(place, "pickup").map(item => item.name),
+      returns: this.placeOptions(place, "return").map(item => item.name)
+    }));
+    this.setData({ draft, lines, serviceLabels, needsAddress, error: "", quote: "", quoteReady: false, candidates: [], match: "", places });
+  },
+  placeOptions(place: Draft["places"][number], field: "pickup" | "return") {
+    const capability = field === "return" ? "return" : isDeliveryMode(place.fulfillmentMode) ? "delivery" : "pickup";
+    return (this.catalog?.locations ?? []).filter(item => (!item.capabilities || item.capabilities.includes(capability))
+      && (field === "pickup" || this.catalog?.fulfillment.allowDifferentReturnLocation || item.id === place.fulfillmentLocationId));
+  },
+  onUnit(event: PickEvent) {
+    const draft = this.data.draft, line = draft?.lines[event.currentTarget.dataset.index];
+    if (!draft || !line || this.data.busy || !this.catalog) return;
+    const index = Number(event.detail.value);
+    if (index === 0) delete line.pricingUnit;
+    else if (this.catalog.pricingUnits[index - 1]) line.pricingUnit = this.catalog.pricingUnits[index - 1].code;
+    else return;
+    if (line.pricingUnit !== "usage") delete line.usageQuantity;
+    this.renderDraft(draft);
   },
   onPricing(event: PickEvent) {
     const { index } = event.currentTarget.dataset, draft = this.data.draft;
@@ -212,7 +283,7 @@ Page({
     const draft = this.data.draft, { index, field } = event.currentTarget.dataset;
     if (!draft || this.data.busy || !draft.services[index]) return;
     if (field === "place") delete draft.services[index].serviceLocationId;
-    else if (field === "time") draft.services[index].clocks = [asTime(undefined, draft.zone), asTime(undefined, draft.zone)];
+    else if (field === "time") draft.services[index].clocks = serviceClocks(draft.zone);
     else draft.services.splice(Number(index), 1);
     this.renderDraft(draft);
   },
@@ -258,6 +329,15 @@ Page({
     if (this.data.busy) return;
     if (field === "staff") return this.setData({ staff: value });
     if (draft) {
+      if (field === "usage" && draft.lines[index]) {
+        if (value) draft.lines[index].usageQuantity = Number(value);
+        else delete draft.lines[index].usageQuantity;
+        // 输入小数时保留末尾小数点，任何用量改动都使上次方案失效。
+        this.observation = undefined;
+        this.selection = undefined;
+        this.setData({ draft, ["lines[" + index + "].usage"]: value, quote: "", quoteReady: false, candidates: [], match: "", error: "" });
+        return;
+      }
       if (field === "quantity" && draft.lines[index]) draft.lines[index].quantity = Number(value);
       if (field === "serviceQuantity" && draft.services[index]) draft.services[index].quantity = Number(value);
       if (field === "hours" || field === "budget") draft[field as "budget" | "hours"] = value;
@@ -286,19 +366,29 @@ Page({
     const place = draft.places[Number(index)];
     if (field === "currency") draft.currency = currencies[selected];
     if (field === "address" && this.data.addresses[selected]) { draft.address = this.data.addresses[selected].id; this.setData({ address: this.data.addresses[selected].name }); }
-    if (field === "mode" && place && draft.modes[selected]) place.fulfillmentMode = draft.modes[selected].value;
-    if (field === "pickup" && place && loc) {
-      place.fulfillmentLocationId = loc.id;
-      if (!this.catalog?.fulfillment.allowDifferentReturnLocation) place.returnLocationId = "";
+    if (field === "mode" && place && draft.modes[selected]) {
+      place.fulfillmentMode = draft.modes[selected].value;
+      if (!this.placeOptions(place, "pickup").some(item => item.id === place.fulfillmentLocationId)) {
+        place.fulfillmentLocationId = "";
+        place.returnLocationId = "";
+      }
     }
-    if (field === "return" && place && loc) place.returnLocationId = loc.id;
+    if (place && (field === "pickup" || field === "return")) {
+      const option = this.placeOptions(place, field)[selected];
+      if (!option) return;
+      if (field === "return") place.returnLocationId = option.id;
+      else {
+        place.fulfillmentLocationId = option.id;
+        if (!this.catalog?.fulfillment.allowDifferentReturnLocation) place.returnLocationId = "";
+      }
+    }
     this.renderDraft(draft);
   },
   onAlternative(event: Tap) {
     const draft = this.data.draft, index = Number(event.currentTarget.dataset.index);
     if (!draft || this.data.busy) return;
     if (index > 0) draft.places.splice(index, 1);
-    else if (draft.places.length < 9) draft.places.push({ fulfillmentMode: undefined, fulfillmentLocationId: "", returnLocationId: "" });
+    else if (draft.places.length < 9) draft.places.push({ key: newKey("place"), fulfillmentMode: undefined, fulfillmentLocationId: "", returnLocationId: "" });
     this.renderDraft(draft);
   },
   onConsent(event: WechatMiniprogram.SwitchChange) {
@@ -306,13 +396,13 @@ Page({
     if (draft && !this.data.busy) this.renderDraft({ ...draft, sms: event.detail.value });
   },
   async search() {
-    const generation = this.generation, { detail, draft } = this.data;
+    const generation = this.generation, { detail } = this.data;
     if (this.data.busy || !this.catalog || !this.current(generation)) return;
     this.setData({ busy: true, error: "", quote: "", quoteReady: false, match: "", candidates: [] });
     this.selection = undefined; this.observation = undefined;
     try {
       const source = detail ? { intentId: detail.intentId, expectedRevision: detail.revision }
-        : { demand: readFields(draft!, this.catalog).demand };
+        : { demand: this.currentFields().demand };
       const result = await waitlist.search(source);
       if (!this.current(generation)) return;
       this.observation = { source, result };
@@ -342,9 +432,9 @@ Page({
         this.observation = undefined;
         this.setData({ candidates: [], match: "", quote: "正在核对原报价", quoteReady: false });
         await this.verifyQuote(generation);
-      } else if (result.orderId && idOK(result.orderId)) redirect(buildUrl(ROUTES.order, { id: result.orderId }));
+      } else if (result.orderId && idOK(result.orderId)) redirect(buildUrl(ROUTES.order, { id: result.orderId, service: owner.serviceCode }));
       else {
-        this.query = result.intentId ? { intent: result.intentId } : { view: "grants" };
+        this.query = result.intentId ? { intent: result.intentId, service: owner.serviceCode } : { view: "grants", service: owner.serviceCode };
         await this.load();
         if (result.duplicate && this.current(generation + 1) && this.data.detail?.intentId === result.intentId)
           this.setData({ note: "已找到相同有效候补，保留原排队时间" });
@@ -403,11 +493,18 @@ Page({
     void this.operate({ action: "revise", send: operationId => waitlist.revise({ operationId, confirmed: true,
       fields: { ...detail.fields, consent: { sms: false } }, intentId: detail.intentId, expectedRevision: detail.revision }) });
   },
+  currentFields() {
+    if (!this.data.draft || !this.catalog || !this.current(this.generation)) throw new Error("请重新进入当前候补清单");
+    const fields = readFields(this.data.draft, this.catalog);
+    const addressId = fields.demand.deliveryAddressId;
+    if (addressId && !this.data.addresses.some(row => row.id === addressId)) throw new Error("配送地址已变化，请重新选择本人地址");
+    return fields;
+  },
   onSave() {
     const { detail, draft } = this.data;
     if (!draft || !this.catalog) return;
     try {
-      const fields = readFields(draft, this.catalog);
+      const fields = this.currentFields();
       if (detail) void this.operate({ action: "revise", send: operationId => waitlist.revise({ operationId, confirmed: true, fields, intentId: detail.intentId, expectedRevision: detail.revision }) });
       else void this.operate({ action: "register", send: operationId => waitlist.register({ operationId, confirmed: true, fields }) });
     } catch (error) { this.fail(error); }

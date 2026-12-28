@@ -18,7 +18,7 @@ import { ActionButton, Button, Select } from "@rental-os/platform-admin/ui";
 import type { UploadFile, UploadProps } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { CorePage, CorePageActions, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { useOrderEditor } from "./useOrderEditor";
@@ -232,7 +232,8 @@ function RentalOrderDetailContent() {
   const canReturn = canOperate || hasPermission("rental-os:order:return");
   const canExtend = canOperate || hasPermission("rental-os:order:extend");
   const canCancel = canOperate || hasPermission("rental-os:order:cancel");
-  const [detailView, setDetailView] = useState({ id, tab: "fulfillment" });
+  const [search] = useSearchParams();
+  const [detailView, setDetailView] = useState({ id, tab: canViewFunding && search.get("tab") === "finance" ? "finance" : "fulfillment" });
   const [operationSession, setOperationSession] = useState<{ id: string; token?: string }>();
   const operationToken = operationSession?.id === id ? operationSession.token : sessionStorage.getItem(`rental-operation:${id}`) ?? undefined;
   const setOperationToken = (token?: string) => { if (token) sessionStorage.setItem(`rental-operation:${id}`, token); else sessionStorage.removeItem(`rental-operation:${id}`); setOperationSession({ id, token }); };

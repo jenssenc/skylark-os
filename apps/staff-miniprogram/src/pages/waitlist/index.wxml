@@ -1,6 +1,6 @@
 <page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
 <view class="screen screen--flat waitlist {{themeClass}}">
-  <nav-bar title="{{readOnly ? '原候补详情' : '受托办理候补'}}"></nav-bar>
+  <nav-bar title="{{!readOnly ? '受托办理候补' : customer ? '客户候补' : '原候补详情'}}"></nav-bar>
   <view class="section">
     <view wx:if="{{error}}" class="notice">{{error}}<button class="btn mt-16" bindtap="load" disabled="{{busy}}">重新读取</button></view>
     <view wx:if="{{busy}}" class="note">正在核对…</view>
@@ -8,6 +8,9 @@
       <button class="btn mt-16" bindtap="onRecover" disabled="{{busy}}">核对原操作</button></view>
     <view wx:if="{{note}}" class="note">{{note}}</view>
     <block wx:if="{{customer || readOnly && detail}}">
+      <view wx:if="{{readOnly && customer}}" class="card"><view class="strong">{{customer}} · 候补清单</view>
+        <button wx:if="{{detail}}" class="btn" bindtap="onPage" data-page="{{page}}" disabled="{{busy}}">返回候补清单</button>
+      </view>
       <view wx:if="{{!readOnly}}" class="card"><view class="strong">{{customer}} · 受托代办</view>
         <view class="note" selectable="true">我的员工编号 · {{employee}}</view>
         <view class="note">限客户本人授权的单一地点。由客户本人同意短信、选择方案、报价和下单。</view>
@@ -21,7 +24,7 @@
           <picker range="{{modes}}" range-key="name" data-field="mode" bindchange="onPick" disabled="{{busy}}" class="field">{{modeName || '选择履约方式'}}</picker>
           <view wx:if="{{zone}}" class="note">营业时区 · {{zone}}</view>
           <view wx:if="{{retained.length}}" class="note">保留以下原服务与备选方式，变更请由客户本人办理。</view>
-          <view wx:for="{{retained}}" wx:key="index" class="note">{{item}}</view>
+          <text wx:if="{{retained}}" class="note">{{retained}}</text>
           <view wx:for="{{clocks}}" wx:key="label">{{item.label}}{{index > 1 ? '（选填）' : ''}}
             <text wx:if="{{index > 1}}" data-index="{{index}}" bindtap="onClearClock">清空</text>
             <view class="pair"><picker mode="date" class="field" value="{{item.date}}" data-index="{{index}}" data-field="date" bindchange="onPick">{{item.date || '选择日期'}}</picker>
@@ -56,15 +59,15 @@
             <button class="btn" data-action="{{detail.status === 'paused' ? 'resume' : 'pause'}}" bindtap="onSave" disabled="{{busy || pending}}">{{detail.status === 'paused' ? '恢复' : '暂停'}}</button>
             <button class="btn" data-action="cancel" bindtap="onSave" disabled="{{busy || pending}}">取消候补</button>
           </view>
-          <button class="btn" wx:if="{{order && !readOnly}}" bindtap="onOrder">查看原订单</button>
+          <button class="btn" wx:if="{{order && customer}}" bindtap="onOrder">查看原订单</button>
         </view>
         <view class="card"><view class="strong">修订与通知履历</view>
           <view class="note" wx:for="{{history}}" wx:key="*this">{{item}}</view>
-          <view class="note" wx:for="{{notices}}" wx:key="*this">{{item}}</view>
+          <view class="note" wx:for="{{notices}}" wx:key="id">{{item.text}}</view>
           <view class="actions" wx:if="{{detail.page > 1 || detail.moreHistory || detail.moreOpportunities}}">
             <button class="btn" wx:if="{{detail.page > 1}}" data-page="{{detail.page - 1}}" bindtap="onHistory" disabled="{{busy}}">上一页</button>
             <view>履历页 {{detail.page}}</view>
-            <button class="btn" wx:if="{{detail.page < 100000 && (detail.moreHistory || detail.moreOpportunities)}}" data-page="{{detail.page + 1}}" bindtap="onHistory" disabled="{{busy}}">下一页</button>
+            <button class="btn" wx:if="{{detail.moreHistory || detail.moreOpportunities}}" data-page="{{detail.page + 1}}" bindtap="onHistory" disabled="{{busy || detail.page >= 100000}}">下一页</button>
           </view>
         </view>
       </block>

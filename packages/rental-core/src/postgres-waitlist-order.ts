@@ -26,7 +26,7 @@ export function verifyWaitConsumption(tx: object, key: string | null, quoteId: s
 }
 interface QuoteProof { request: unknown; originalInputHash: string; originalOperationKey: string }
 // 报价和建单共用同一来源链。当次找货也必须回到本人原观察，不能认领员工预览。
-const waitSelectionSource = sql`FROM rental_waitlist_selections s
+export const waitSelectionSource = sql`FROM rental_waitlist_selections s
   JOIN rental_waitlist_observations v ON v.id=s."observationId" AND v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId"
     AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
     AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'

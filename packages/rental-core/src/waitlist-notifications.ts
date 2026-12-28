@@ -9,7 +9,7 @@ import type { RentalNotificationTemplateV1, RentalWaitlistPolicy } from "./contr
 import { readWaitPolicy } from "./waitlist-policy";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { batchReceipt, waitFilter } from "./postgres-waitlist-read";
-import { requireActive, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
+import { effectiveStatus, requireActive, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
 import { assertPlaces, waitCustomer, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { recordObservation, matchInput, type WaitMatcher } from "./waitlist-trade";
@@ -17,6 +17,12 @@ import { WAITLIST_NOTIFY, type WaitlistCommand, type WaitlistBatch, type Waitlis
 
 export const waitEvent = "waitlist.available";
 const labels = ["items", "period", "observedAt", "expiresAt", "entry"];
+/** 按位置传值的短信渠道必须遵循原模板正文顺序，JSONB 对象的字段顺序不是模板顺序。 */
+export function waitSmsKeys(body: string, schema: Record<string, unknown>) {
+  const keys = [...new Set(Array.from(body.matchAll(/\{\{(\w+)\}\}/gu), match => match[1]))];
+  if (keys.length > 20 || !labels.every(key => keys.includes(key)) || !keys.every(key => Object.hasOwn(schema, key))) return;
+  return keys;
+}
 const changed = () => new ConflictException("候补批次或方案已变化，请重新预览");
 interface Opportunity {
   id: string; intentId: string; revision: number; observedAt: Date; expiresAt: Date; logId: string | null;
@@ -66,8 +72,8 @@ export class WaitNotifications {
     const templates = this.business.listNotificationTemplates(tenantId, context).filter(t => t.eventCode === waitEvent
       && t.channel === "sms" && t.status === "enabled");
     const template = templates[0];
-    if (templates.length !== 1 || !template.providerTemplateCode?.trim() || !labels.every(key => template.variableSchema[key]
-      && template.body.includes("{{" + key + "}}"))
+    if (templates.length !== 1 || !/^[A-Za-z0-9_.-]{1,191}$/u.test(template.providerTemplateCode ?? "")
+      || !waitSmsKeys(template.body, template.variableSchema)
       || Object.entries(template.variableSchema).some(([key,v]) => v.required && !labels.includes(key))
       || !await this.sms.hasEnabledProvider(tenantId)) return;
     return { context, template };
@@ -76,10 +82,13 @@ export class WaitNotifications {
     const { tenantId, workspaceId, actorId } = actor;
     return this.store.access.run(actor, async tx => {
       const current = await waitRow(tx, actor, row.id, true);
-      requireActive(current, row.revision);
       await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
+      // 逐项查货在事务外进行。已过期、暂停或改过条件的单项不能写回旧观察，也不应挡住后续合格者。
+      if (current.customerId !== row.customerId) throw changed();
+      if (current.orderBound || current.revision !== row.revision || effectiveStatus(current) !== "active") return { reason: "intent_changed" };
       const observed = new Date(result.observedAt), choice = selected(result);
-      if (current.orderBound || current.checkedAt && current.checkedAt > observed) throw changed();
+      if (current.checkedAt && current.checkedAt > observed || current.observation && current.observation.observedAt > result.observedAt)
+        return { reason: "unavailable" };
       const observation = await recordObservation(tx, matchInput(current), result, actorId, "preview");
       // 仅确认的整单缺货打断连续供给。超时、无权、未查全或刷新不能产生下一轮机会。
       const lost = result.status === "shortage" && result.complete;
@@ -125,7 +134,8 @@ export class WaitNotifications {
     const { rows, policy } = await this.store.access.run(actor, async tx => {
       const policy = await checkInterval(tx, actor, locationId);
       const scope = await waitFilter(this.store, tx, actor);
-      // 已有机会与新到/供给变动行按原队列优先。其余补查按最久未查轮转，避免反复只查队首缺货行。
+      // 查货时间只决定哪组条件先补查。组内在截取批次前按有效登记时间和稳定号排队，
+      // 不能因同条件的后来者刚登记、先查到有货或先命中补扫就让它插队。
       const rows = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i
         LEFT JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
           AND p."intentId"=i.id AND p.revision=i.revision AND p.supply=i.supply AND p.reason IS NULL AND p."logId" IS NULL
@@ -133,29 +143,47 @@ export class WaitNotifications {
         WHERE ${scope} AND i.status='active' AND NOT ${waitOrderBound}
         AND i."locationId"=${locationId} AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
         AND (i."checkedAt" IS NULL OR p.id IS NOT NULL OR i."checkedAt"<${postgresUtc(new Date(Date.now() - policy.intervalMinutes * 60000))})
-        ORDER BY CASE WHEN p.id IS NULL THEN i."checkedAt" END NULLS FIRST,i."queuedAt",i.id LIMIT ${policy.limit * 3}`);
+        ORDER BY MIN(CASE WHEN p.id IS NOT NULL OR i."checkedAt" IS NULL THEN TIMESTAMP '-infinity' ELSE i."checkedAt" END)
+          OVER (PARTITION BY i."demandKey"), i."queuedAt",i.id LIMIT ${policy.limit * 3}`);
       return { rows, policy };
     });
-    const entries: WaitlistBatch["entries"] = [], accepted: { id: string; source: string }[] = [];
+    const entries: WaitlistBatch["entries"] = [], accepted: { id: string; source: string; intentId: string; revision: number }[] = [];
     const channel = await this.channel(actor.tenantId);
     const deadline = Date.now() + 12000;
     for (const row of rows) {
       if (accepted.length >= policy.limit || Date.now() >= deadline) break;
       const result = await this.match(matchInput(row));
       const { id, source, reason } = await this.evaluate(actor, row, result, policy, channel?.template);
-      if (id && source && !reason) accepted.push({ id, source });
+      if (id && source && !reason) accepted.push({ id, source, intentId: row.id, revision: row.revision });
       entries.push({ intentId: row.id, revision: row.revision, eligible: !!id && !!source && !reason, reason });
     }
-    const batchKey = hash([actor.tenantId, actor.workspaceId, actor.actorId, locationId, policy, accepted, randomUUID()]);
-    await this.store.access.run(actor, async tx => {
+    return this.store.access.run(actor, async tx => {
       await checkInterval(tx, actor, locationId, policy);
-      for (const entry of accepted) {
+      // 逐项查货完成后再封定可展示范围。复核期间只允许剔除已失效的机会；权限收窄则不返回残缺名单。
+      const scope = await waitFilter(this.store, tx, actor);
+      const visible = await tx.$queryRaw<Array<{ id: string; revision: number; opportunity: string | null }>>(sql`
+        SELECT i.id,i.revision,p.id AS opportunity FROM rental_waitlist_intents i
+        LEFT JOIN rental_waitlist_opportunities p ON p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId"
+          AND p."intentId"=i.id AND p.revision=i.revision AND p.supply=i.supply AND p."customerId"=i."customerId"
+          AND i.status='active' AND i.available AND i."locationId"=${locationId} AND NOT ${waitOrderBound}
+          AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
+          AND p.reason IS NULL AND p."logId" IS NULL
+        WHERE ${scope} AND i.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(entries.map(e => e.intentId))} AS JSONB)))
+        ORDER BY i."queuedAt",i.id FOR SHARE OF i`);
+      if (visible.length !== entries.length) throw changed();
+      const latest = new Map(visible.map(row => [row.id, row]));
+      const eligible = accepted.filter(entry => latest.get(entry.intentId)?.opportunity === entry.id
+        && latest.get(entry.intentId)?.revision === entry.revision);
+      const batchKey = hash([actor.tenantId, actor.workspaceId, actor.actorId, locationId, policy, eligible, randomUUID()]);
+      for (const entry of eligible) {
         if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "previewKey"=${batchKey},"previewBy"=${actor.actorId},
-          "previewSource"=${entry.source},"previewSize"=${accepted.length} WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
-          AND id=${entry.id} AND "logId" IS NULL AND reason IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`) !== 1) throw changed();
+          "previewSource"=${entry.source},"previewSize"=${eligible.length} WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
+          AND id=${entry.id} AND "intentId"=${entry.intentId} AND revision=${entry.revision}
+          AND "logId" IS NULL AND reason IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`) !== 1) throw changed();
       }
+      return { ...policy, locationId, batchKey, entries: entries.map(entry => entry.eligible && !eligible.some(p => p.intentId === entry.intentId)
+        ? { ...entry, eligible: false, reason: "intent_changed" } : entry) };
     });
-    return { ...policy, locationId, batchKey, entries };
   }
   async notify(actor: WaitActor, input: WaitlistCommand & { locationId: string; batchKey: string }) {
     const { operationId, locationId, batchKey } = input, { tenantId, workspaceId, actorId } = actor;
@@ -220,11 +248,15 @@ export class WaitNotifications {
         const expiresAt = new Date(Math.min(op.expiresAt.getTime(), Date.parse(candidate.expiresAt), op.observedAt.getTime() + policy.displayMinutes * 60000));
         if (expiresAt.getTime() <= Date.now()) throw changed();
         const groups = new Map(context.groups.map(g => [g.id, g.name]));
-        const items = candidate.request.lines.map(l => {
+        const lines = candidate.request.lines.map(l => {
           const name = l.itemGroupId && groups.get(l.itemGroupId);
           if (!name) throw changed();
           return name + "×" + l.quantity;
-        }).join("、");
+        });
+        // 原短信单变量限 191 字符。长清单只给明确标识的摘要，不能把前几项显示成整单。
+        const full = lines.join("、");
+        const items = full.length <= 191 ? full : Array.from(lines[0]).slice(0, 76).join("")
+          + "…（共" + lines.length + "行，完整清单见本人候补）";
         const log = await this.business.sendNotification(tenantId, context, { templateId: template.id, recipient: contact.phone,
           variables: { items, period: candidate.request.startAt + " 至 " + candidate.request.endAt,
             observedAt: result.observedAt, expiresAt: expiresAt.toISOString(), entry: "/account?section=waitlist&opportunityId=" + encodeURIComponent(op.id) } }, tx,

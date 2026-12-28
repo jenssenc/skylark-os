@@ -37,17 +37,20 @@ const snapshotOf = (snapshot: AssetPeriodSnapshot | undefined, visible: boolean)
   if (!snapshot) return null;
   if (visible) return snapshot;
   const entries = snapshot.entries.filter(row => row.source !== "depreciation");
-  return { ...snapshot, entries, amounts: periodTotals(entries, false) };
+  return { ...snapshot, entries, amounts: periodTotals(entries, false),
+    gaps: snapshot.gaps.filter(code => !code.startsWith("depreciation_")) };
 };
 export function statement(scope: AccountingScope, facts: Sources, events: PeriodEvent[], month: string, observedAt: string,
   access: PeriodAccess): AssetPeriodView {
   const { target, zone: timeZone } = scope;
-  const { label, itemGroupId, locationId, unit, quantity, currency, costs, activatedAt, exitedAt } = facts;
+  const { label, itemGroupId, locationId, unit, quantity, currency, activatedAt, exitedAt } = facts;
+  const costs = facts.costs.map(row => ({ ...row }));
   const revision = events.length, gaps = new Set(facts.gaps), payments = events.flatMap(row => paymentOf(row) ?? []);
   const startAt = periodInstant(month, timeZone), endAt = periodInstant(addAccountingMonths(month, 1), timeZone);
   const asOf = new Date(Math.min(Date.parse(endAt)-1, Date.parse(observedAt))).toISOString();
   const day = businessDateKey(asOf, timeZone), exit = exitedAt && businessDateKey(exitedAt, timeZone);
-  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, gaps)];
+  const cutoff = Date.parse(asOf);
+  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, gaps, cutoff, facts.entries)];
   const policies = events.flatMap(row => row.policy ?? []);
   const depreciation = access.depreciation && !gaps.has("partial_exit") ? managementDepreciation(policies, day, exit, month) : null;
   if (access.depreciation && !depreciation) gaps.add("depreciation_missing");
@@ -61,7 +64,9 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
       const key = String(slice.revision);
       for (const metric of ["depreciation","impairment"] as const) {
         const value = metric === "depreciation" ? slice.expense : slice.impairment;
-        if (value || metric === "depreciation") entries.push(periodEntry(timeZone, "depreciation", target.id, key, key, metric, value, at, policy.recordedAt));
+        // 补登的历史折旧归入政策登记月。其后每月的折旧不能倒记到政策设定当天。
+        const recordedAt = at > policy.recordedAt ? at : policy.recordedAt;
+        if (value || metric === "depreciation") entries.push(periodEntry(timeZone, "depreciation", target.id, key, key, metric, value, at, recordedAt));
       }
     }
   }
@@ -77,6 +82,7 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
       revision, recordedAt, entries: differences.filter(row => access.depreciation || row.source !== "depreciation") }] : []);
   const policy = activePolicy(events, month);
   const actions = access.actions.filter(action => {
+    if (gaps.has("lot_restructured") || gaps.has("lot_payment_unassigned") || gaps.has("lot_history_pending")) return false;
     if (action === "depreciation") return facts.owner === "tenant" && !!activatedAt && !exitedAt && !gaps.has("partial_exit");
     if (action === "close") return !closed && !!policy?.closeEnabled && endAt <= observedAt && (!gaps.size || policy.allowPartial);
     if (action === "adjust") return !!closed && pendingAdjustment.length > 0;
@@ -88,8 +94,9 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
     if (row.source !== "depreciation" && !visible.has(JSON.stringify([row.source,row.sourceId])))
       throw new ForbiddenException("已结期间原件不在当前可核范围");
   }
-  const cash = entries.filter(row => Date.parse(row.occurredAt) <= Date.parse(asOf));
-  const complete = !!costs.length && ![...gaps].some(gap => !["depreciation_missing","depreciation_cost_changed"].includes(gap));
+  const cash = entries.filter(row => Date.parse(row.occurredAt) <= cutoff);
+  const complete = costs.some(row => Date.parse(row.serviceFrom) <= cutoff)
+    && ![...gaps].some(gap => !["depreciation_missing","depreciation_cost_changed"].includes(gap));
   const payback = assetPayback(cash, complete, timeZone);
   const recorded = entries.filter(row => row.recordedMonth === month);
   const previewToken = requestFingerprint({ scope, month, currency, revision, policy, actions, day, access,

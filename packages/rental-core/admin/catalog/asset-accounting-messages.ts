@@ -14,8 +14,14 @@ export const accountingIssues: Record<AssetAccountingIssue, string> = {
   period_unverified: "原计租区间待核", cash_unverified: "原资金凭证待核对", cash_unassigned: "存在待归属资金",
   cash_conflict: "现金归属与原流水不一致", allocation_reversed: "原核销已冲销", fee_unlinked: "费用尚未关联原单行"
 };
+export const lotHandoverGaps = {
+  lot_restructured: "原批次已拆并，仅供追溯",
+  lot_payment_unassigned: "原实付逐批归属待核",
+  lot_history_pending: "原折旧或已结期间待核"
+};
 export const gapLabels: Record<string, string> = {
   ...accountingIssues,
+  ...lotHandoverGaps,
   not_closed: "未关期", adjustment_pending: "尚有待调差额",
   order_changed_after_cutoff: "订单在截至时点后有变更", later_attribution: "归属登记晚于截至时点",
   ownership_missing: "缺少权属依据", activation_missing: "启用时间缺失", acquisition_pending: "取得成本待确认",
@@ -28,6 +34,38 @@ export const gapLabels: Record<string, string> = {
 export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? gapLabels[code] : code;
 
 export const rentalAssetAccountingMessages: AdminMessages = {
+  "原批次已拆并，仅供追溯": "This lot was split or merged. Its history is read-only.",
+  "原实付逐批归属待核": "Allocation of the original payments to each lot needs review",
+  "原折旧或已结期间待核": "Original depreciation or closed periods need review",
+  "批次交接待核": "Review lot handover",
+  "原批次存在无法逐笔交接的经营事实，请先核对原批次及其凭证": "Review the original lots and their records before carrying over individual transactions.",
+  "批次原经营事件或拆并依据不完整": "The original lot events or split and merge records are incomplete.",
+  "核对父子批次": "Review parent and successor lots",
+  "原批次实付份额": "Payment shares from prior lots",
+  "本月发生或登记的承接份额沿用原付款标识。请回原批次核对收据。": "Shares paid or recorded this month retain their original payment IDs. Review the receipts in the originating lots.",
+  "当前已核实付可能包含按接收份额承接的原批次实付。退回和冲回只可选本批次登记的原付款。": "Current verified payments may include shares carried over from earlier lots. Only payments recorded on this lot can be returned or reversed here.",
+  "仅列已核实的实付份额。原批次款项尚未全部归属，待核验余额暂无法确认。": "Only verified shares are shown. The outstanding balance is pending allocation of earlier lot payments.",
+  "当前已核实付": "Verified payments to date",
+  "当前待核验余额": "Outstanding balance now",
+  "余额读取时点": "Balance as of",
+  "回本截止（不含）": "Payback cutoff (exclusive)",
+  "回本截至": "Payback as of",
+  "资金发生月份": "Cash transaction month",
+  "按所选月核对资金发生时间，当前余额已计入后续月份的实付与退回。": "Use the selected month for the transaction date. The current balance includes later payments and returns.",
+  "本批次支出核验履历": "Payments recorded on this lot",
+  "原付款已有调整，请逐笔核对剩余可退金额。": "This payment has adjustments. Check the remaining refundable amount against the original entries.",
+  "原批次": "Parent lots",
+  "后继批次": "Successor lots",
+  "全部核算项": "All ledger categories",
+  "请选择经营月份": "Choose an operating month",
+  "查找来源或资金凭证": "Search source or payment reference",
+  "实付核验状态": "Payment verification",
+  "已核清": "Fully verified",
+  "缺实付记录": "No payment record",
+  "期间筛选": "Period filter",
+  "本月服务及资金发生": "Services and payments this month",
+  "期间筛选只定位原成本与关联流水。实付状态和余额按当前全期记录核对。": "Period filters select costs and related entries. Payment status and balances reflect all records to date.",
+  "核对接收份额": "Review receipt share",
   "审批有效期必须晚于当前时间": "Approval must expire in the future.",
   "发生时间不得早于原办理时间": "The event cannot precede the original transaction",
   "组合经营核对": "Composition reconciliation",
@@ -73,6 +111,7 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "请核对经营汇总范围和版本": "Check the reporting scope and version.",
   "起止月份须按顺序选择，最多60个月": "Select a range of up to 60 months in chronological order.",
   "仅汇总当前末级批次，已拆并的原批次请按编号单独查询。": "Totals cover current leaf lots. Look up original lots by ID after a split or merge.",
+  "请输入已拆并的原批次编号，核对该批次的历史期间。": "Enter the original lot ID to review periods for a split or merged lot.",
   "取最后一次调整版，无调整时取关期原版，未结月份列为待核。": "Uses the latest adjustment or the original closing snapshot. Open months are flagged for review.",
   "请重新读取汇总后再导出": "Refresh the report before exporting again.",
   "一次最多核对100个对象和1200个对象月，可按月份、地点、型号或对象编号缩小范围。": "Review up to 100 assets or lots and 1,200 monthly records at a time. Narrow the date range or filter by location, model or ID.",

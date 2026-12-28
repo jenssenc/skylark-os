@@ -2,7 +2,8 @@
 import { InputNumber } from "antd";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DatePicker, Form, Input, ListSection, Select } from "@rental-os/platform-admin/ui";
-import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, type WaitlistFields, type WaitlistLine,
+import { RENTAL_CURRENCY_CODES, RENTAL_FULFILLMENT_MODES, RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentMode,
+  type RentalPricingUnit, type WaitlistFields, type WaitlistLine,
   type WaitlistDemand, type RentalFulfillmentLocation, type RentalPricingGroup, type RentalValueAddedService } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
@@ -19,6 +20,7 @@ export const inputLine = (row: WaitlistLine): InputLine => ({ ...row, specificat
 
 function demandLine(line: InputLine, invalid: string): WaitlistLine {
   const { specifications, ...original } = line;
+  if (original.usageQuantity == null) delete original.usageQuantity;
   // 原规格可能包含等号和换行，未经编辑时逐字保留。
   if (specifications === inputLine(original).specifications) return original;
   const values = new Map<string, string>();
@@ -40,6 +42,9 @@ export function delegatedDemand(values: DelegatedFields, zone: string, previous:
     || Date.parse(latestStartAt ?? startAt) < Date.parse(startAt) || Date.parse(latestStartAt ?? startAt) - Date.parse(earliestStartAt ?? startAt) > 90 * 86400000)
     throw new Error(t("请核对必需品、租期和弹性范围"));
   if (budget?.amount != null && !budget.currency) throw new Error(t("请选择预算币种"));
+  if (lines.some(line => line.pricingUnit === "usage" && line.usageQuantity == null
+    || line.usageQuantity != null && !(line.usageQuantity > 0 && line.usageQuantity <= 10000000)))
+    throw new Error(t("请核对计价单位，按使用量计价时须填写正数用量"));
   const delivery = [fulfillmentMode, ...(previous?.alternativeLocations ?? []).map(place => place.fulfillmentMode)]
     .some(mode => mode === "delivery" || mode === "onsite_delivery");
   const services = values.services?.map(service => {
@@ -56,9 +61,10 @@ export function delegatedDemand(values: DelegatedFields, zone: string, previous:
   return { demand, expiresAt };
 }
 
-export function WaitlistDemandFields({ items, places, addresses, initial, zone, groups, services }: {
+export function WaitlistDemandFields({ items, places, addresses, initial, zone, groups, services, modes, units }: {
   items: PickOption[]; places: RentalFulfillmentLocation[]; addresses: PickOption[]; initial?: WaitlistFields; zone: string;
   groups: RentalPricingGroup[]; services: RentalValueAddedService[];
+  modes?: RentalFulfillmentMode[]; units?: RentalPricingUnit[];
 }) {
   const { t } = useLocale();
   const form = Form.useFormInstance<DelegatedFields>();
@@ -73,7 +79,7 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone, 
       <Select disabled={!!original} showSearch={{ optionFilterProp: "label" }} options={places.map(place => ({ label: place.name, value: place.id }))} />
     </Form.Item>
     <Form.Item name="fulfillmentMode" label={t("履约方式")} rules={required}>
-      <Select options={RENTAL_FULFILLMENT_MODES.map(value => ({ value, label: t(detailFulfillmentLabels[value]) }))} />
+      <Select options={(modes ?? RENTAL_FULFILLMENT_MODES).map(value => ({ value, label: t(detailFulfillmentLabels[value]) }))} />
     </Form.Item>
     {(mode === "delivery" || mode === "onsite_delivery" || original?.alternativeLocations?.some(place =>
       place.fulfillmentMode === "delivery" || place.fulfillmentMode === "onsite_delivery")) && <Form.Item name="deliveryAddressId" label={t("收货地址")}>
@@ -102,8 +108,14 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone, 
           {(pricing.length > 0 || line?.pricingGroupId) && <Form.Item name={[name, "pricingGroupId"]} label={t("租赁选项")}>
             <Select allowClear={!!line?.itemGroupId} disabled={!pricing.length} options={pricing.map(group => ({ label: group.name, value: group.id }))} />
           </Form.Item>}
-          {line?.pricingUnit && <p>{t("计价单位")} · {line.pricingUnit}</p>}
-          {line?.usageQuantity != null && <p>{t("使用量")} · {line.usageQuantity}</p>}
+          {units?.length ? <Form.Item name={[name, "pricingUnit"]} label={t("计价单位")}>
+            <Select allowClear placeholder={t("自动")} options={units.map(value => ({ value, label: t(RENTAL_PRICING_UNIT_LABELS[value]) }))}
+              onChange={value => { if (value !== "usage") form.setFieldValue(["lines", name, "usageQuantity"], undefined); }} />
+          </Form.Item> : line?.pricingUnit && <p>{t("计价单位")} · {t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit])}</p>}
+          {(line?.pricingUnit === "usage" || line?.usageQuantity != null) &&
+            <Form.Item name={[name, "usageQuantity"]} label={t("使用量")} rules={line?.pricingUnit === "usage" ? required : []}>
+              <InputNumber min={0} max={10000000} />
+            </Form.Item>}
           <Form.Item name={[name, "alternativeItemGroupIds"]} label={t("可接受替代")}>
             <Select mode="multiple" maxCount={12} allowClear options={items.filter(option => option.value !== line?.itemGroupId)} />
           </Form.Item>

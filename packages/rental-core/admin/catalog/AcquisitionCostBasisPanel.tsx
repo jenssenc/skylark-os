@@ -8,6 +8,7 @@ import type { RentalCatalogApi } from "./client";
 
 interface Props {
   record: AssetAcquisition;
+  claimId?: string;
   scopeKey: string;
   api: RentalCatalogApi;
   assertCurrent(): void;
@@ -15,7 +16,7 @@ interface Props {
   openCost(claimId: string, amount: number | null): void;
 }
 
-export function AcquisitionCostBasisPanel({ record, scopeKey, api, assertCurrent, formatTime, openCost }: Props) {
+export function AcquisitionCostBasisPanel({ record, claimId, scopeKey, api, assertCurrent, formatTime, openCost }: Props) {
   const { t, locale } = useLocale();
   const query = useQuery({
     queryKey: ["rental-core", "acquisition-cost-basis", scopeKey, record.id, record.revision],
@@ -38,7 +39,12 @@ export function AcquisitionCostBasisPanel({ record, scopeKey, api, assertCurrent
   const basis = query.isFetching || query.isError ? undefined : query.data;
 
   const snapshot = useRef(basis); snapshot.current = basis;
+  const requested = claimId && basis?.lines.flatMap(line => line.shares).find(share => share.claimId === claimId);
   return <QueryState loading={query.isFetching || query.isLoading} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {requested && <Button onClick={() => {
+      assertCurrent();
+      if (snapshot.current === basis) openCost(requested.claimId, requested.amount);
+    }}>{t("核对接收份额")} · {requested.claimId} · {amount(requested.amount)}</Button>}
     {basis && <Table rowKey="lineId" dataSource={basis.lines} pagination={false} scroll={{ x: 700 }} columns={[
       { title: t("凭证行"), render: (_v, line) => record.linesContext.find(item => item.lineId === line.lineId)?.itemGroupName ?? line.itemGroupId },
       { title: t("计量单位"), render: (_v, line) => line.unit ?? t("历史单位待核") },

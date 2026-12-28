@@ -19,7 +19,7 @@ type ReportProps = {
   month: string;
   params: URLSearchParams;
   change(patch: Patch): void;
-  navigate(target: AssetPeriodTarget, month: string, tab: string): void;
+  navigate(target: AssetPeriodTarget, month: string, tab: string, metric?: keyof AssetPeriodAmounts): void;
   check(): void;
   protect<T>(request: () => Promise<T>): Promise<T>;
 };
@@ -105,13 +105,19 @@ export function AssetAccountingReport({ context, month, params, change, navigate
       throw failure;
     }
   };
-  const open = (row: AssetReportRow, tab?: string) => {
+  const open = (row: AssetReportRow, tab?: string, metric?: keyof AssetPeriodAmounts) => {
     check();
     if (!data || current.current !== data || !data.rows.includes(row)) return;
-    navigate(row.target, row.month, tab ?? (data.filter.basis === "current" ? "preview" : data.filter.basis));
+    navigate(row.target, row.month, tab ?? (data.filter.basis === "current" ? "preview" : data.filter.basis), metric);
+  };
+  const detailAmount = (row: AssetReportRow, metric: keyof AssetPeriodAmounts) => {
+    const amount = row.amounts[metric];
+    return amount == null ? "—" : <Button type="link" title={t(accountingMetrics[metric]) + " · " + t("归属明细")}
+      onClick={() => open(row, undefined, metric)}>{money(amount, row.currency)}</Button>;
   };
   const at = (date: string) => new Date(date).toLocaleString(locale, { timeZone: data?.timeZone });
-  const gapOptions = new Set([...Object.keys(gapLabels), ...(data?.gaps.map(item => item.code) ?? [])]);
+  const gapOptions = new Set(Object.keys(gapLabels).filter(code => kind === "lot" || !code.startsWith("lot_")));
+  for (const item of data?.gaps ?? []) gapOptions.add(item.code);
   if (gap && gap !== "any") gapOptions.add(gap);
   const issues = (row: AssetReportRow) => row.gaps.length ? row.gaps.map(code => t(accountingGap(code))).join("、") : t("完整");
   const action = (row: AssetReportRow) => <Button onClick={() => open(row)}>{t("经营核对")}</Button>;
@@ -119,7 +125,8 @@ export function AssetAccountingReport({ context, month, params, change, navigate
     ? <Button type="link" onClick={() => open(row, "close")}>{t("待调差额")} · {row.pending}</Button> : "—";
   return <RecordDetailStack>
     <ListFilterBar>
-      <Segmented value={kind} onChange={value => update({ kind: String(value), targetId: undefined })}
+      <Segmented value={kind} onChange={value => update({ kind: String(value), targetId: undefined,
+        gap: value === "asset" && gap?.startsWith("lot_") ? undefined : gap })}
         options={[{ value: "asset", label: t("单件资产") }, { value: "lot", label: t("经营批次") }]} />
       <ListFilterItem label={t("起止月份")} width="dateRange" priority>
         <DatePicker.RangePicker picker="month" format="YYYY-MM" allowClear={false}
@@ -150,6 +157,7 @@ export function AssetAccountingReport({ context, month, params, change, navigate
     </ListFilterBar>
     {!filter && <Alert type="warning" title={t(scope.validRange ? "请核对经营汇总范围和版本" : "起止月份须按顺序选择，最多60个月")} />}
     {kind === "lot" && !targetId && <p className="muted">{t("仅汇总当前末级批次，已拆并的原批次请按编号单独查询。")}</p>}
+    {kind === "lot" && gap === "lot_restructured" && !targetId && <Alert type="info" title={t("请输入已拆并的原批次编号，核对该批次的历史期间。")}/>}
     {basis === "adjusted" && <p className="muted">{t("取最后一次调整版，无调整时取关期原版，未结月份列为待核。")}</p>}
     {result && expired === result && <Alert type="warning" title={t("请重新读取汇总后再导出")} action={
       <ActionButton label={t("刷新")} onAction={async () => { await query.refetch({ throwOnError: true }); setExpired(undefined); }} />} />}
@@ -186,7 +194,10 @@ export function AssetAccountingReport({ context, month, params, change, navigate
         { key: "place", label: t("当前地点"), value: place(row.locationId) + " · " + product(row.itemGroupId) },
         { key: "tax", label: t("税口径"), value: row.currency + " · " + t(taxes[row.taxBasis]) },
         { key: "observed", label: t("截至时点"), value: at(row.observedAt) },
-        { key: "amount", label: t("经营贡献"), value: money(row.amounts.contribution, row.currency) },
+        { key: "rent", label: t("归属租金"), value: detailAmount(row, "rent") },
+        { key: "amount", label: t("经营贡献"), value: detailAmount(row, "contribution") },
+        { key: "after", label: t("折旧后贡献"), value: detailAmount(row, "afterDepreciation") },
+        { key: "cash", label: t("经营净现金贡献"), value: detailAmount(row, "netCash") },
         { key: "gaps", label: t("待核原因"), value: issues(row) },
         { key: "pending", label: t("待调差额"), value: pending(row) }, { key: "open", label: t("操作"), value: action(row) }
       ]} /> : undefined}
@@ -195,9 +206,10 @@ export function AssetAccountingReport({ context, month, params, change, navigate
         { title: t("经营月份"), render: (_, row) => <DataTableText primary={row.month} secondary={row.version == null ? t("未关期") : t("版本") + " " + row.version} /> },
         { title: t("当前型号"), render: (_, row) => <DataTableText primary={product(row.itemGroupId)} secondary={place(row.locationId)} /> },
         { title: t("税口径"), render: (_, row) => row.currency + " · " + t(taxes[row.taxBasis]) },
-        { title: t("归属租金"), render: (_, row) => money(row.amounts.rent, row.currency) },
-        { title: t("经营贡献"), render: (_, row) => money(row.amounts.contribution, row.currency) },
-        { title: t("经营净现金贡献"), render: (_, row) => money(row.amounts.netCash, row.currency) },
+        { title: t("归属租金"), render: (_, row) => detailAmount(row, "rent") },
+        { title: t("经营贡献"), render: (_, row) => detailAmount(row, "contribution") },
+        { title: t("折旧后贡献"), render: (_, row) => detailAmount(row, "afterDepreciation") },
+        { title: t("经营净现金贡献"), render: (_, row) => detailAmount(row, "netCash") },
         { title: t("待核原因"), render: (_, row) => issues(row) }, { title: t("待调差额"), render: (_, row) => pending(row) },
         { title: t("截至时点"), render: (_, row) => at(row.observedAt) }, { title: t("操作"), render: (_, row) => action(row) }
       ]} />}

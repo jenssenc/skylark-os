@@ -5191,7 +5191,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       current = claimed;
       observeConfirmed?.(current.log);
     }
-    if (waitlist || !rateReserved) {
+    // 候补用原入队的收件人指纹，在 begin 内完成复权后才占额度；不能让已撤回的提醒挤占订单短信。
+    if (!waitlist && !rateReserved) {
       const rate = await this.factStore.reserveSmsRate(tenantId, this.workspaceOf(tenantId), this.secretBox!.fingerprint(canonicalSmsRecipient(phone)), now.toISOString());
       if (!rate.allowed) {
         const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {

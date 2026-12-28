@@ -1,5 +1,5 @@
 /** 当前员工与空间的原操作引用独立于短期草稿。只保留动作与原键，断线重进走原收据。 */
-import { createRentalStaffWaitlistApi, type WaitlistAction, type WaitlistReceipt } from "@rental-os/rental-core/clients/staff";
+import { createRentalStaffWaitlistApi, type WaitlistAction, type WaitlistDemand, type WaitlistReceipt } from "@rental-os/rental-core/clients/staff";
 import { currentSession, contextVersion, can, canTenant } from "../core/session";
 import { ApiError, request } from "../core/http";
 import { newKey } from "../core/keys";
@@ -15,8 +15,28 @@ function scope() {
     || !can("rental-os:member:view") || !can("rental-core:waitlist:view")) return "";
   return JSON.stringify([session.tenant.tenantId, session.currentWorkspaceId, session.user.id]);
 }
+export function mayReadCustomerWaitlist() {
+  return !!scope() && canTenant("rental-os:member:view", "rental-os:member:manage");
+}
 export function mayDelegate() {
-  return !!scope() && canTenant("rental-os:member:view", "rental-os:member:manage") && can("rental-core:waitlist:manage");
+  return mayReadCustomerWaitlist() && can("rental-core:waitlist:manage");
+}
+
+// 接待页的姓名和一次性收件地址都不能证明会员身份。只暂存租赁条件，选定原客户后再取一次。
+let booking: { key: string; version: number; demand: WaitlistDemand } | undefined;
+export function prepareWaitlistBooking(demand: WaitlistDemand) {
+  if (!mayDelegate() || !can("rental-os:order:create")) throw new Error("请核对新建订单与候补代办权限");
+  booking = { key: newKey("booking"), version: contextVersion(), demand };
+  return booking.key;
+}
+export function currentWaitlistBooking(key: string) {
+  return booking?.key === key && booking.version === contextVersion() && mayDelegate() && can("rental-os:order:create");
+}
+export function takeWaitlistBooking(key: string) {
+  if (!currentWaitlistBooking(key)) return;
+  const demand = booking?.demand;
+  booking = undefined;
+  return demand;
 }
 export function captureWaitlist() {
   const identity = scope(), version = contextVersion();

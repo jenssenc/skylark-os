@@ -8,12 +8,14 @@ export function waitlistLoginParams(params: URLSearchParams, toLogin: boolean) {
   const target = new URLSearchParams({ section: "waitlist" });
   const view = params.get(toLogin ? "view" : "waitlistView");
   const keyForView = toLogin ? "waitlistView" : "view";
+  const service = params.get("service");
+  if (params.getAll("service").length === 1 && validId(service)) target.set("service", service);
   const opportunity = params.get("opportunityId"), intent = params.get("intentId");
   if (validId(opportunity)) target.set("opportunityId", opportunity);
   else if (validId(intent)) target.set("intentId", intent);
   else if (view === "new") {
     target.set(keyForView, "new");
-    for (const key of ["item", "service", "qty", "start", "end", "fulfillment", "pickup", "return"]) {
+    for (const key of ["item", "qty", "start", "end", "fulfillment", "pickup", "return"]) {
       const value = params.get(key);
       if (validId(value)) target.set(key, value);
     }

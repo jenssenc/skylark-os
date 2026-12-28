@@ -67,14 +67,21 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recover }: 
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <RecordFacts items={[
       { key: "label", label: t("经营对象"), value: view.label + " · " + view.target.id },
-      { key: "month", label: t("经营月份"), value: view.month + " · " + view.timeZone },
+      { key: "month", label: t(source ? "资金发生月份" : "经营月份"), value: view.month + " · " + view.timeZone },
       { key: "revision", label: t("修订"), value: view.revision },
       ...(source ? [{ key: "source", label: t("成本来源"), value: source.id + " · " + t("修订") + " " + source.revision },
         { key: "kind", label: t("分类"), value: t(source.classification === "capital" ? "资本化成本" : "日常费用") }] : []),
-      ...(cost ? [{ key: "outstanding", label: t("尚待核验"), value: <OrderMoney value={cost.outstanding} currency={view.currency} /> }] : []),
+      ...(source ? [{ key: "balanceAt", label: t("余额读取时点"), value: at(view.observedAt) }] : []),
+      ...(cost ? [
+        { key: "paidNow", label: t("当前已核实付"), value: cost.paid == null ? t("缺实付记录") : <OrderMoney value={cost.paid} currency={view.currency} /> },
+        { key: "outstanding", label: t("当前待核验余额"), value: <OrderMoney value={cost.outstanding} currency={view.currency} /> }
+      ] : []),
       ...(payment ? [{ key: "origin", label: t("原付款"), value: <>{payment.reference} · <OrderMoney value={payment.amount} currency={view.currency} /></> },
         { key: "paid", label: t("原付款时间"), value: at(payment.occurredAt) }] : [])
     ]} />
+    {source && currentMonth > view.month && <p>{t("按所选月核对资金发生时间，当前余额已计入后续月份的实付与退回。")}</p>}
+    {cost && view.target.kind === "lot" && <p>{t("当前已核实付可能包含按接收份额承接的原批次实付。退回和冲回只可选本批次登记的原付款。")}</p>}
+    {corrections.length > 0 && <p>{t("原付款已有调整，请逐笔核对剩余可退金额。")}</p>}
     {corrections.map(entry => <p key={entry.id}>{t(periodActions[entry.action])} · {entry.reference} · {at(entry.occurredAt)} · {" "}
       <OrderMoney value={entry.amount} currency={view.currency} /></p>)}
     {disabled && !editor.busy && <Alert type="warning" title={t("请先核对原操作或重新读取期间")}

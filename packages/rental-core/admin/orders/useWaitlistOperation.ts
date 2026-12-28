@@ -24,7 +24,8 @@ function parse(value: unknown, notify: boolean): Operation | null {
 }
 
 export function waitlistResponseStatus(error: unknown) {
-  return (error as { response?: { status?: number } } | null)?.response?.status;
+  const failure = error as { response?: { status?: number }; status?: number } | null;
+  return failure?.response?.status ?? failure?.status;
 }
 
 export function useWaitlistOperation(scope: string, client: WaitlistClient, kind: "manage" | "notify") {

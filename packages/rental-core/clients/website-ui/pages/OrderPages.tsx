@@ -1,12 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   safeDocumentHref,
   type ClientOrderView,
   type ClientPaymentIntentResponse,
+  type MyOrderIndex,
 } from "@rental-os/shared";
 import { Calendar, Receipt, Store, Payment } from "../components/SiteIcon";
 import { MemberLayout } from "../components/MemberLayout";
+import { orderPath, PersonalWorkspace, usePersonalWorkspaceSwitch } from "../components/PersonalWorkspace";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
@@ -52,18 +54,6 @@ function statusLabel(
     : status;
 }
 
-interface OrderSummary {
-  orderId?: string;
-  id?: string;
-  orderNo?: string;
-  workspaceName?: string;
-  startAt?: string;
-  endAt?: string;
-  finalPayableAmount?: number;
-  currency?: string;
-  status?: string;
-}
-
 /** 本人订单来自原会话接口，本地演示记录按租户分隔。 */
 export function OrdersPage() {
   const { tenant, tenantCode, href, isRemote, localizeProduct, language, t } =
@@ -71,7 +61,9 @@ export function OrdersPage() {
   const { isAuthenticated, session, currentWorkspace } = useAuth();
   const remote = isRemote && isAuthenticated;
   const en = language === "en";
-  const [rows, setRows] = useState<OrderSummary[]>([]);
+  const navigate = useNavigate();
+  const transfer = usePersonalWorkspaceSwitch();
+  const [rows, setRows] = useState<MyOrderIndex[]>([]);
   const [loading, setLoading] = useState(remote);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -104,8 +96,10 @@ export function OrdersPage() {
         if (cancelled) return;
         if (
           !Array.isArray(response.items) ||
+          response.page !== page || response.pageSize !== 20 ||
           response.items.some(
-            (item) => typeof (item.orderId ?? item.id) !== "string",
+            (item: MyOrderIndex) => !item || typeof item.orderId !== "string" || !item.orderId || item.tenantCode !== tenantCode
+              || typeof item.workspaceCode !== "string" || !item.workspaceCode.trim(),
           )
         )
           throw new Error(t("loadFailed"));
@@ -126,10 +120,11 @@ export function OrdersPage() {
 
   const records = remote
     ? (rowsOwner === identity ? rows : []).map((order) => ({
-        id: order.orderId ?? order.id!,
-        title: order.orderNo || order.orderId || order.id || "",
+        id: order.orderId,
+        workspaceCode: order.workspaceCode,
+        title: order.orderNo || order.orderId,
         cover: "",
-        subtitle: order.workspaceName || "",
+        subtitle: order.workspaceName || order.workspaceCode,
         start: order.startAt,
         end: order.endAt,
         amount: order.finalPayableAmount,
@@ -151,6 +146,7 @@ export function OrdersPage() {
           : current?.name || order.productId;
         return {
           id: order.id,
+          workspaceCode: undefined,
           title,
           cover:
             snapshot?.cover || current?.cover || "/media/image-unavailable.svg",
@@ -167,6 +163,16 @@ export function OrdersPage() {
       .toLocaleLowerCase()
       .includes(search.trim().toLocaleLowerCase()),
   );
+  const orderLink = (order: (typeof records)[number]) => {
+    const to = href(orderPath(order.id, order.workspaceCode));
+    const onClick = async (event: MouseEvent<HTMLAnchorElement>) => {
+      if (!remote || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (transfer.switching || rowsOwner !== identity || !order.workspaceCode) return;
+      if (currentWorkspace?.workspaceCode === order.workspaceCode || await transfer.enter(order.workspaceCode)) navigate(to);
+    };
+    return { to, onClick, "aria-disabled": transfer.switching };
+  };
 
   return (
     <MemberLayout
@@ -223,10 +229,12 @@ export function OrdersPage() {
               {filtered.length} {en ? "record(s)" : "条记录"}
             </span>
           </div>
+          {transfer.error && <p role="alert">{transfer.error}</p>}
+          {transfer.switching && <p role="status">{en ? "Switching service…" : "正在切换服务…"}</p>}
           {filtered.length ? (
-            <div className="reservation-list">
+            <div className="reservation-list" aria-busy={transfer.switching}>
               {filtered.map((order) => (
-                <article className="reservation-card" key={order.id}>
+                <article className="reservation-card" key={JSON.stringify([order.workspaceCode, order.id])}>
                   <div className="reservation-card-top">
                     <span>{order.subtitle}</span>
                     <span className="quiet-tag">{order.status}</span>
@@ -241,9 +249,7 @@ export function OrdersPage() {
                     )}
                     <div>
                       <h2>
-                        <Link
-                          to={href("/orders/" + encodeURIComponent(order.id))}
-                        >
+                        <Link {...orderLink(order)}>
                           {order.title}
                         </Link>
                       </h2>
@@ -262,7 +268,7 @@ export function OrdersPage() {
                   <div className="reservation-card-actions">
                     <Link
                       className="button button-outline"
-                      to={href("/orders/" + encodeURIComponent(order.id))}
+                      {...orderLink(order)}
                     >
                       {t("details")}
                     </Link>
@@ -341,7 +347,7 @@ export function OrdersPage() {
   );
 }
 
-function OrderSource({ orderId }: { orderId: string }) {
+function OrderSource({ orderId, workspaceCode }: { orderId: string; workspaceCode: string }) {
   const { href, language } = useSite();
   const en = language === "en";
   const [value, setValue] = useState<Awaited<ReturnType<typeof waitlistApi.orderSource>>>();
@@ -350,7 +356,7 @@ function OrderSource({ orderId }: { orderId: string }) {
   useEffect(() => () => { version.current++; }, []);
   const check = async () => {
     const owner = captureCustomerHostSession();
-    if (busy || !owner?.current()) return;
+    if (busy || !owner?.current() || owner.workspaceCode !== workspaceCode) return;
     const request = ++version.current;
     setValue(undefined); setBusy(true); setFailed(false);
     try {
@@ -368,17 +374,29 @@ function OrderSource({ orderId }: { orderId: string }) {
     <button type="button" className="button button-outline" disabled={busy} onClick={check}>{en ? "Check booking source" : "核对找货来源"}</button>
     {failed && <p role="status">{en ? "No source could be verified." : "暂未查到可核对的找货来源。"}</p>}
     {value && <p role="status">{value.source === "intent" ?
-      <Link to={href("/account?section=waitlist&intentId=" + encodeURIComponent(value.intentId))}>{en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
+      <Link to={href("/account?" + new URLSearchParams({ section: "waitlist", intentId: value.intentId, service: workspaceCode }))}>{en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
       : (en ? "Instant search" : "当次找货")} · {en ? value.kind : ({ original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" })[value.kind]} · {date(value.observedAt)}</p>}
   </div>;
 }
 
 /** 费用与状态读取原订单，支付由原幂等意图入口执行。 */
 export function OrderDetailPage() {
+  const { isRemote } = useSite();
+  const { isAuthenticated } = useAuth();
+  const [ready, setReady] = useState(false);
+  useEffect(() => { setReady(true); }, []);
+  if (!isRemote || !isAuthenticated) return <OrderDetail />;
+  if (!ready) return null;
+  return <PersonalWorkspace><OrderDetail /></PersonalWorkspace>;
+}
+
+function OrderDetail() {
   const { tenant, tenantCode, href, isRemote, localizeProduct, language, t } =
     useSite();
   const { isAuthenticated, session, currentWorkspace } = useAuth();
   const { orderId } = useParams();
+  const [params] = useSearchParams();
+  const service = params.get("service");
   const remote = isRemote && isAuthenticated;
   const en = language === "en";
   const [revision, setRevision] = useState(0);
@@ -388,6 +406,7 @@ export function OrderDetailPage() {
       remote,
       tenantCode,
       orderId,
+      service,
       session,
       currentWorkspace?.workspaceCode,
       revision,
@@ -423,6 +442,15 @@ export function OrderDetailPage() {
       return;
     }
     setLoading(true);
+    const principal = captureCustomerHostSession();
+    const current = () => !cancelled && currentOwner.current === owner && (!service || (
+      principal?.current() && principal.tenantCode === tenantCode && principal.customerId === session?.customer.customerId
+      && principal.workspaceCode === service && currentWorkspace?.workspaceCode === service));
+    if (!current()) {
+      setError(t("loadFailed"));
+      setLoading(false);
+      return;
+    }
     Promise.all([
       sessionApi.order(orderId),
       sessionApi.paymentCapabilities().catch(() => null),
@@ -430,7 +458,7 @@ export function OrderDetailPage() {
       .then(([value, caps]) => {
         if (cancelled) return;
         if (
-          value.id !== orderId ||
+          !current() || value.id !== orderId ||
           !Array.isArray(value.lines) ||
           !Array.isArray(value.chargeLines)
         )
@@ -540,7 +568,7 @@ export function OrderDetailPage() {
           <Link
             className="button button-dark"
             to={href(
-              "/login?redirect=" + encodeURIComponent("/orders/" + orderId),
+              "/login?" + new URLSearchParams({ redirect: orderPath(orderId ?? ""), ...(service && { service }) }),
             )}
           >
             {t("loginCta")}
@@ -568,10 +596,11 @@ export function OrderDetailPage() {
           <>
             <PageHeading
               title={title}
-              description={statusLabel(order.status, t)}
+              description={[currentWorkspace?.workspaceName, statusLabel(order.status, t)].filter(Boolean).join(" · ")}
             />
-            {orderId && order.id === orderId && session?.customer.customerType === "personal" &&
-              <OrderSource key={JSON.stringify([tenantCode, currentWorkspace?.workspaceCode, session.customer.customerId, orderId, revision])} orderId={orderId} />}
+            {orderId && order.id === orderId && session?.customer.customerType === "personal" && currentWorkspace?.workspaceCode &&
+              <OrderSource key={JSON.stringify([tenantCode, currentWorkspace.workspaceCode, session.customer.customerId, orderId, revision])}
+                orderId={orderId} workspaceCode={currentWorkspace.workspaceCode} />}
             {remote &&
               orderId &&
               session?.customer.customerType === "personal" && (

@@ -2,26 +2,71 @@
 import { ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS, allocationConflict, type AssignmentOccupancy } from "./allocation-policy";
+import { assetValidityError } from "./asset-validity";
+import { carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
 import { RentalAssetStatus, type RentalAsset, type RentalOrder, type RentalRuleConfig } from "./contracts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { reservedRentalPeriod } from "./occupancy";
 import type { readAssetControlReservations } from "./postgres-asset-control-read";
+import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
 
-export type WaitlistWindow = Pick<RentalOrder, "startAt" | "endAt" | "ruleSnapshot" | "fulfillmentLocationId" | "returnLocationId">;
+export type WaitlistWindow = Pick<RentalOrder, "startAt" | "endAt" | "ruleSnapshot" | "fulfillmentLocationId" | "returnLocationId">
+  & { categoryCode: string; timeZone: string; reviewEquipment?: WaitlistEquipmentReview };
 type Asset = Pick<RentalAsset, "id" | "itemGroupId" | "locationId" | "status">;
 type Assignment = {
   id: string; assetId: string; orderId: string; status: string; locationId: string | null; returnLocationId: string;
-  startAt: Date | null; endAt: Date | null; fulfilled: boolean; rule: RentalRuleConfig;
+  startAt: Date | null; endAt: Date | null; fulfilled: boolean; carrier: boolean; rule: RentalRuleConfig;
 };
 
-export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
-  window: WaitlistWindow, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>, now: Date, limit: number) {
-  const confirmed = new Map<string, number>(), planned = new Map<string, number>();
-  if (!assets.length) return { confirmed, planned };
+/** 发出后至仓库实收前，客户尚未签收或已交寄也不能依靠计划结束时刻承诺这批实物。 */
+async function waitlistInTransit(tx: Pick<RentalCoreFactTransaction, "rentalCarrierShipmentEvent">,
+  tenantId: string, workspaceId: string, orderIds: string[]) {
+  const pending = new Set<string>();
+  if (!orderIds.length) return pending;
+  const orders = [...new Set(orderIds)];
+  const rows = await tx.rentalCarrierShipmentEvent.findMany({
+    where: { tenantId, workspaceId, orderId: { in: orders }, type: { in: ["outbound_dispatched", "warehouse_received"] } },
+    select: { orderId: true, type: true }, take: orders.length * 2 + 1
+  });
+  const byOrder = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const events = byOrder.get(row.orderId) ?? [];
+    if (events.some(event => event.type === row.type)) throw new ServiceUnavailableException("承运出入库依据重复");
+    events.push(row);
+    byOrder.set(row.orderId, events);
+  }
+  for (const [id, events] of byOrder) {
+    if (!events.some(event => event.type === "outbound_dispatched")) throw new ServiceUnavailableException("承运单缺少发出依据");
+    if (carrierShipmentInventoryMutationBlocked(events)) pending.add(id);
+  }
+  return pending;
+}
+
+/** 与配货共用原有效期判定。只查当前可连续交付的单件，证照原值不进入库存快照。 */
+async function invalidDocuments(tx: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
+  window: WaitlistWindow, assets: Asset[]) {
+  const invalid = new Set<string>();
+  if (!assets.length || !["vehicle", "construction"].includes(window.categoryCode)) return invalid;
+  const rows = await tx.$queryRaw<Array<{ id: string; inspectionExpiry: unknown; insuranceExpiry: unknown }>>(sql`
+    SELECT id,attributes->'inspectionExpiry' AS "inspectionExpiry",attributes->'insuranceExpiry' AS "insuranceExpiry"
+    FROM rental_assets WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "locationId"=${window.fulfillmentLocationId}
+      AND id IN (${join(assets.map(row => row.id))}) AND (attributes ? 'inspectionExpiry' OR attributes ? 'insuranceExpiry')`);
+  for (const row of rows) {
+    if (assetValidityError(window.categoryCode, row, window.endAt, window.timeZone)) invalid.add(row.id);
+  }
+  return invalid;
+}
+
+export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "$queryRaw" | "rentalCarrierShipmentEvent">,
+  tenantId: string, workspaceId: string,
+  window: WaitlistWindow, assets: Asset[], controls: Awaited<ReturnType<typeof readAssetControlReservations>>,
+  carrierOrders: string[], now: Date, limit: number) {
+  const confirmed = new Map<string, number>(), planned = new Map<string, number>(), qualified = new Map<string, number>();
   // 同一件可能跨店归还后再借，须看这件的前后单，不能只读本店的订单。只取分配及原预占时窗，不投影客户资料。
-  const assignments = await tx.$queryRaw<Assignment[]>(sql`
+  const assignments = assets.length ? await tx.$queryRaw<Assignment[]>(sql`
     SELECT a.id,a."assetId",a."orderId",a.status,r."locationId",coalesce(o."returnLocationId",o."fulfillmentLocationId") AS "returnLocationId",
-      r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,jsonb_build_object('fulfillment',o."ruleSnapshot"->'fulfillment') AS rule
+      r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,o."fulfillmentMode"='carrier_shipping' AS carrier,
+      jsonb_build_object('fulfillment',o."ruleSnapshot"->'fulfillment') AS rule
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
     LEFT JOIN rental_reservations r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
       AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
@@ -29,8 +74,11 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
       AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity" AND a.quantity=1
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       AND a."assetId" IN (${join(assets.map(asset => asset.id))}) AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
-    ORDER BY a.id LIMIT ${limit + 1}`);
+    ORDER BY a.id LIMIT ${limit + 1}`) : [];
   if (assignments.length > limit) throw new ServiceUnavailableException("候补单件配货超过读取上限");
+  // 数量库存沿本店预占取承运单，单件还要包括从别店发出、约定在本店归还的在途前单。
+  const inTransit = await waitlistInTransit(tx, tenantId, workspaceId,
+    [...carrierOrders, ...assignments.filter(row => row.carrier).map(row => row.orderId)]);
   const occupancy = new Map<string, AssignmentOccupancy[]>();
   function add(row: AssignmentOccupancy) {
     const rows = occupancy.get(row.assetId);
@@ -52,12 +100,31 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     add({ assetId, orderId: "control:" + assetId, status: "asset_control", startAt: control.startAt, endAt: control.endAt });
   }
   const request = { ...window, allocations: [] };
-  for (const asset of assets) {
-    const rows = occupancy.get(asset.id) ?? [];
-    if (allocationConflict(request, asset, rows, now.getTime())) continue;
-    planned.set(asset.itemGroupId, (planned.get(asset.itemGroupId) ?? 0) + 1);
-    if (asset.status !== RentalAssetStatus.Rented && !rows.some(row => row.status === "picked_up"))
-      confirmed.set(asset.itemGroupId, (confirmed.get(asset.itemGroupId) ?? 0) + 1);
+  const continuous = assets.filter(asset => !allocationConflict(request, asset, occupancy.get(asset.id) ?? [], now.getTime()));
+  const invalid = await invalidDocuments(tx, tenantId, workspaceId, window, continuous);
+  const eligibleUnits: Asset[] = [];
+  for (const asset of continuous) {
+    const id = asset.itemGroupId;
+    const eligible = !invalid.has(asset.id);
+    if (eligible) planned.set(id, (planned.get(id) ?? 0) + 1);
+    if (asset.status === RentalAssetStatus.Rented || occupancy.get(asset.id)?.some(row =>
+      row.status === "picked_up" || inTransit.has(row.orderId))) continue;
+    confirmed.set(id, (confirmed.get(id) ?? 0) + 1);
+    if (!eligible) continue;
+    qualified.set(id, (qualified.get(id) ?? 0) + 1);
+    if (window.reviewEquipment?.required.has(id)) eligibleUnits.push(asset);
   }
-  return { confirmed, planned };
+  // 只把原能力实际使用的覆盖项交给本次判定。库存快照与客户方案均不携带单件编号和属性。
+  const review = window.reviewEquipment;
+  let equipment: ReturnType<WaitlistEquipmentReview["verify"]> | undefined;
+  if (review && eligibleUnits.length && [...review.required].every(([id, quantity]) => (qualified.get(id) ?? 0) >= quantity)) {
+    const rows = review.assetFields.length ? await tx.$queryRaw<Array<{ id: string; attributes: Record<string, unknown> }>>(sql`
+      SELECT a.id,jsonb_object_agg(field.code,a.attributes->field.code) AS attributes
+      FROM rental_assets a CROSS JOIN unnest(ARRAY[${join([...review.assetFields])}]::text[]) field(code)
+      WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a."locationId"=${window.fulfillmentLocationId}
+        AND a.id IN (${join(eligibleUnits.map(row => row.id))}) AND a.attributes ? field.code GROUP BY a.id`) : [];
+    const overrides = new Map(rows.map(row => [row.id, row.attributes]));
+    equipment = review.verify(eligibleUnits.map(({ id, itemGroupId }) => ({ id, itemGroupId, attributes: overrides.get(id) ?? {} })));
+  }
+  return { capacity: { confirmed, planned, qualified, equipment }, inTransit };
 }

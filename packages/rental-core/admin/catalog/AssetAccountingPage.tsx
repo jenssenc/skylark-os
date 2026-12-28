@@ -10,12 +10,14 @@ import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilt
   RecordFacts, Segmented, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { ASSET_PERIOD_ACTIONS, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand,
   type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView } from "@rental-os/rental-core";
+import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { useAssetOperation } from "./useAssetOperation";
 import { assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
 import { AssetPeriodEditor, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
 import { AssetPeriodLedger } from "./AssetPeriodLedger";
 import { AssetAccountingReport } from "./AssetAccountingReport";
+import { lotHandoverGaps } from "./asset-accounting-messages";
 import { downloadAccounting } from "./accounting-export";
 
 type PeriodRef = { target: AssetPeriodTarget; month: string; action: AssetPeriodAction; operationId: string };
@@ -29,15 +31,39 @@ const same = (a: AssetPeriodTarget, b: AssetPeriodTarget) => a.kind === b.kind &
 export function AssetAccountingPage(context: RentalCatalogPageContext) {
   const { kind, targetId } = useParams();
   const [params, setParams] = useSearchParams();
-  const { t } = useLocale();
-  const month = periodMonth.safeParse(params.get("month")).data ?? dayjs().format("YYYY-MM");
+  const { t } = useLocale(), host = useCorePageHost();
   const target = assetPeriodTarget.safeParse({ kind, id: targetId }).data;
+  const requested = params.getAll("month");
+  const selected = requested.length === 1 ? periodMonth.safeParse(requested[0]).data : undefined;
+  // 直接进经营台时按当前空间的营业日历选月，浏览器可能处于另一个月份。
+  // 仅有批次核算权时允许显式选月，不要求用户额外取得营业设置权限。
+  const canReadCalendar = !requested.length && !!context.scopeKey && context.currentScopeKey() === context.scopeKey
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.accounting.permissions)
+    && host.canAccess("rental", [{ resource: "order", action: "view" }]);
+  const defaultMonth = useQuery({
+    queryKey: ["rental-core", "accounting-month", context.scopeKey], enabled: canReadCalendar,
+    gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      const { calendar } = await context.api.businessSettings({ signal });
+      if (signal.aborted || !calendar.timeZone || !isValidTimeZone(calendar.timeZone)) return null;
+      return businessDateKey(new Date().toISOString(), calendar.timeZone).slice(0, 7);
+    }
+  });
+  const month = selected ?? (canReadCalendar && defaultMonth.isSuccess && !defaultMonth.isPlaceholderData ? defaultMonth.data : undefined);
   if ((kind || targetId) && !target) return <CorePage title={t("资产经营")}><Alert type="warning" title={t("经营对象无效")} /></CorePage>;
   const change = (patch: Record<string, string | undefined>) => {
     const next = new URLSearchParams(params);
     for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
     setParams(next, { replace: true });
   };
+  if (!month) return <CorePage title={t("资产经营")}>
+    <QueryState loading={canReadCalendar && defaultMonth.isFetching}>
+      <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
+        <DatePicker picker="month" placeholder={t("请选择经营月份")} allowClear={false}
+          onChange={date => { if (date) change({ month: date.format("YYYY-MM") }); }} />
+      </ListFilterItem></ListFilterBar>
+    </QueryState>
+  </CorePage>;
   return <Accounting key={JSON.stringify([context.scopeKey, target, month])} context={context} month={month} target={target} params={params} change={change} />;
 }
 
@@ -55,7 +81,7 @@ function Accounting({ context, target, month, params, change }: Props) {
     onDenied: () => { setDenied(true); setEditing(undefined); setReceipt(undefined); },
     original: ref => api.assetPeriodReceipt(ref.target, ref.action, ref.operationId),
     matches: (ref, result) => same(result.target, ref.target) && result.action === ref.action &&
-      (result.status === "committed" ? !!result.eventId && Number.isSafeInteger(result.revision) : result.status === "rejected" && !!result.message)
+      (result.status === "committed" ? !!result.eventId && Number.isSafeInteger(result.revision) && result.revision > 0 : result.status === "rejected" && !!result.message)
   });
   const query = useQuery({ queryKey: ["rental-core", "asset-period", scopeKey, target, month], enabled: !!target && mayRead(),
     retry: false, refetchOnMount: "always", refetchOnWindowFocus: !editing, refetchOnReconnect: !editing,
@@ -63,7 +89,9 @@ function Accounting({ context, target, month, params, change }: Props) {
     queryFn: async ({ signal }) => {
       if (!target) throw new Error(t("经营对象无效"));
       const result = await api.assetPeriod(target, month, { signal });
-      if (!same(result.target, target) || result.month !== month || !mayRead() || signal.aborted) throw new Error(t("经营范围已变化"));
+      if (!same(result.target, target) || result.month !== month || !mayRead() || signal.aborted
+        || !result.timeZone || !isValidTimeZone(result.timeZone) || !result.previewToken || !(Date.parse(result.startAt) < Date.parse(result.endAt)))
+        throw new Error(t("经营范围已变化"));
       return result;
     } });
   const view = !denied && mayRead() && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
@@ -75,14 +103,17 @@ function Accounting({ context, target, month, params, change }: Props) {
   };
   const pending = original.pending;
   const disabled = original.blocked || !!pending || original.busy;
-  const can = (action: AssetPeriodAction) => !!view && view.allowedActions.includes(action);
+  const tracingLot = view?.target.kind === "lot" && view.current.gaps.some(code => Object.hasOwn(lotHandoverGaps, code));
+  const can = (action: AssetPeriodAction) => !!view && !tracingLot && view.allowedActions.includes(action);
   const report = params.get("view") === "report";
-  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string) => {
+  const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string, metric?: string) => {
     original.check();
     const next = new URLSearchParams(params);
     next.set("month", selectedMonth);
     if (tab) next.set("tab", tab);
     else next.delete("tab");
+    if (metric) next.set("metric", metric);
+    else next.delete("metric");
     if (subject && !report) next.set("type", subject.kind);
     const page = subject ? assetPeriodLocation(subject.kind, subject.id) : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.accounting.id };
     host.navigate(resolveCorePageLocation(host.pages, page) + "?" + next.toString());
@@ -112,12 +143,14 @@ function Accounting({ context, target, month, params, change }: Props) {
     }, send: () => api.assetPeriodCommand(target, command) });
     await complete(response);
   };
+  const canExport = () => view?.canExport && host.canAccess("rental", [{ resource: "asset.profit", action: "export" }]);
   const download = async () => {
     check(view);
-    if (!view?.canExport) throw new Error(t("经营导出受限"));
+    if (!view || !canExport()) throw new Error(t("经营导出受限"));
     const data = await original.protect(() => api.exportAssetPeriod(view.target, month, view.previewToken));
     check(view);
-    if (!data.canExport || !same(view.target, data.target) || data.month !== month || data.previewToken !== view.previewToken || data.revision !== view.revision)
+    if (!canExport() || !data.canExport || !same(view.target, data.target) || data.month !== month || data.previewToken !== view.previewToken
+      || data.revision !== view.revision || data.timeZone !== view.timeZone || data.startAt !== view.startAt || data.endAt !== view.endAt || data.currency !== view.currency)
       throw new Error(t("期间预览已变化，请重新核对"));
     downloadAccounting(data);
   };
@@ -128,9 +161,12 @@ function Accounting({ context, target, month, params, change }: Props) {
     action={mayRead() && <ActionButton label={t("刷新")} onAction={refresh} />} /></CorePage>;
   return <CorePage title={t(target ? "经营核对" : "资产经营")} summary={view?.label} actions={target ? [
     { id: "list", label: { default: t("返回经营台") }, kind: "open", slot: "navigation", open: () => navigate() },
-    { id: "source", label: { default: t(target.kind === "lot" ? "经营批次详情" : "经营档案") }, kind: "navigate", permissions: backPermissions, to: back },
+    { id: "source", label: { default: t(target.kind === "lot" ? "经营批次详情" : "经营档案") }, kind: "open", permissions: backPermissions, open: () => {
+      original.check();
+      if (host.canAccess("rental", backPermissions)) host.navigate(resolveCorePageLocation(host.pages, back) + (target.kind === "asset" ? "?tab=operating" : "?month=" + month));
+    } },
     { id: "refresh", label: { default: t("刷新") }, kind: "command", slot: "tools", pending: query.isFetching, disabled: !!editing, execute: refresh },
-    ...(view?.canExport ? [{ id: "export", label: { default: t("导出经营核对") }, kind: "command" as const, execute: download, disabled: !!editing }] : [])
+    ...(canExport() ? [{ id: "export", label: { default: t("导出经营核对") }, kind: "command" as const, execute: download, disabled: !!editing }] : [])
   ] : [{ id: "compositions", label: { default: t("固定组合") }, kind: "navigate",
     permissions: RENTAL_CATALOG_PAGES.fixedCompositions.permissions, to: { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.fixedCompositions.id } }]}>
     <RecordDetailStack>
@@ -160,7 +196,8 @@ function Accounting({ context, target, month, params, change }: Props) {
               { key: "at", label: t("截至时点"), value: at(view.observedAt) }, { key: "zone", label: t("时区"), value: view.timeZone },
               { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }
             ]} />
-            <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} selectTab={(tab, selected = month) => change({ tab, month: selected })}
+            <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} metricKey={params.get("metric")}
+              selectTab={(tab, selected = month, metric) => change({ tab, month: selected, metric })}
               can={can} disabled={disabled} check={() => check(view)} open={edit => {
               check(edit.view);
               if (can(edit.action) && !disabled) setEditing(edit);

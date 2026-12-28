@@ -1,8 +1,10 @@
 /** 需求硬条件只按客户可见的当前品类字段匹配。替代还要有原组合关系或已发布能力的正向依据。 */
 import { clientItemAttributes } from "./category-client-projection";
-import { cameraAccessoryFits, CAMERA_COMPATIBILITY_RULESET_VERSION, evaluateCameraCompatibility } from "./capabilities/camera-compatibility";
+import { cameraAccessoryFits, cameraAccessoryNeedsUnit, CAMERA_COMPATIBILITY_RULESET_VERSION,
+  evaluateCameraCompatibility } from "./capabilities/camera-compatibility";
 import { buildCapabilityEquipment } from "./equipment";
-import { RentalInventoryMode, type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
+import { RentalInventoryMode, type RentalCapabilityConfig, type RentalCapabilityEquipmentLine,
+  type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
 import type { RentalBusinessContext } from "./configuration-basis";
 import type { WaitlistPlan } from "./waitlist-matching";
 import type { WaitlistLine } from "./waitlist";
@@ -51,14 +53,118 @@ export function fitsWaitlistLine(context: RentalBusinessContext, groups: Map<str
   return selected === expected || selected.inventoryMode !== RentalInventoryMode.Bundle || sameKit(expected, selected);
 }
 
+interface Unit { id: string; itemGroupId: string; attributes: Record<string, unknown> }
+type EquipmentResult = "verified" | "incompatible" | "incomplete";
+export interface WaitlistEquipmentReview {
+  required: ReadonlyMap<string, number>;
+  assetFields: readonly string[];
+  verify(units: readonly Unit[]): EquipmentResult;
+}
+type Part = RentalCapabilityEquipmentLine & Pick<WaitlistLine, "lineId" | "parentLineId" | "requirements">
+  & { needsCompanion: boolean };
+
+function fitsOverrides(part: Part, unit: Unit) {
+  if (part.attributes.role !== "body" || !part.requirements) return true;
+  const { mount, powerDrawW } = part.requirements;
+  const { assetMountOverride, assetPowerDrawW } = unit.attributes;
+  if (mount && assetMountOverride != null && assetMountOverride !== "" && assetMountOverride !== mount) return false;
+  return !powerDrawW || assetPowerDrawW == null || String(assetPowerDrawW) === powerDrawW;
+}
+
+/** 只在本次已核实的连续可用实物中找一组见证。不同需求行可以互换同型号单件，同一行内只枚举组合。 */
+function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: number,
+  fields: RentalBusinessContext["category"]["businessModel"]["assetFields"]): WaitlistEquipmentReview {
+  const explicit = new Set<string>();
+  const attributes = new Set(["assetMountOverride", "assetPowerDrawW"]);
+  for (const relation of Array.isArray(config.relations) ? config.relations : []) {
+    for (const ref of [relation.source, relation.target]) {
+      if (ref.kind === "asset" && ref.id) explicit.add(ref.id);
+      if (ref.kind === "attribute" && ref.field) attributes.add(ref.field);
+    }
+  }
+  const assetFields = fields.filter(field => field.scope === "asset" && attributes.has(field.code)).map(field => field.code);
+  const required = new Map<string, number>();
+  for (const part of parts) {
+    if (part.inventoryMode === RentalInventoryMode.Serialized)
+      required.set(part.itemGroupId, (required.get(part.itemGroupId) ?? 0) + part.quantity);
+  }
+  function verify(units: readonly Unit[]): EquipmentResult {
+    // 只有规则明确点名单件时才按编号区分。等价单件仍逐一取用，不能把三十几台同一改装型号耗成三十几次搜索。
+    const pools = new Map<string, Map<string, Unit[]>>();
+    for (const unit of units) {
+      const pool = pools.get(unit.itemGroupId) ?? new Map<string, Unit[]>();
+      const key = explicit.has(unit.id) ? "id:" + unit.id : JSON.stringify(unit.attributes);
+      const equivalent = pool.get(key) ?? [];
+      equivalent.push(unit);
+      pool.set(key, equivalent);
+      pools.set(unit.itemGroupId, pool);
+    }
+    const choices: Array<{ part: Part; spare: number; pool: Unit[][] }> = [];
+    const selected = parts.filter(part => part.inventoryMode !== RentalInventoryMode.Serialized);
+    let total = selected.length;
+    for (const part of parts) {
+      if (part.inventoryMode !== RentalInventoryMode.Serialized) continue;
+      total += part.quantity;
+      if (total > 128) return "incomplete";
+      const pool = Array.from(pools.get(part.itemGroupId)?.values() ?? []).filter(rows => fitsOverrides(part, rows[0]));
+      const spare = pool.reduce((count, rows) => count + rows.length, 0) - part.quantity;
+      if (spare < 0) return "incompatible";
+      choices.push({ part, spare, pool });
+    }
+    // 先给指定改装规格的行选实物，宽松行不能把唯一合适的一件提前耗掉。
+    choices.sort((a, b) => a.spare - b.spare);
+    const slots = choices.flatMap(({ part, pool }) => Array.from({ length: part.quantity }, (_, index) =>
+      ({ part, pool, last: index === part.quantity - 1 })));
+    // 多行争用同一批实物可能始终凑不齐一整套。部分组合也计入枚举预算。
+    let attempts = 0, probes = 0;
+    function search(position: number, first: number): EquipmentResult {
+      if (attempts >= 32 || Date.now() >= deadline) return "incomplete";
+      if (position === slots.length) {
+        attempts++;
+        if (evaluateCameraCompatibility(selected, config).length) return "incompatible";
+        for (const child of selected) {
+          // 独立替代行若以同单适配作为替换依据，也须在最终实物上重验，不能拿本行另一件作证。
+          if (child.needsCompanion && !selected.some(parent => parent.lineId !== child.lineId
+            && cameraAccessoryFits(config, child, parent))) return "incompatible";
+          if (!child.parentLineId) continue;
+          const parents = selected.filter(row => row.lineId === child.parentLineId);
+          if (!parents.length || !parents.every(parent => cameraAccessoryFits(config, child, parent))) return "incompatible";
+        }
+        return "verified";
+      }
+      const { part, last, pool } = slots[position];
+      for (let index = first; index < pool.length; index++) {
+        if (++probes > 32 * 128) return "incomplete";
+        const unit = pool[index].at(-1);
+        if (!unit) continue;
+        const candidate = { ...part, quantity: 1, assetId: unit.id, attributes: { ...part.attributes, ...unit.attributes } };
+        if (selected.some(row => row.lineId === part.parentLineId && !cameraAccessoryFits(config, candidate, row)
+          || row.parentLineId === part.lineId && !cameraAccessoryFits(config, row, candidate))) continue;
+        pool[index].pop();
+        selected.push(candidate);
+        const result = search(position + 1, last ? 0 : index);
+        if (result !== "incompatible") return result;
+        selected.pop();
+        pool[index].push(unit);
+      }
+      return "incompatible";
+    }
+    return search(0, 0);
+  }
+  return { assetFields, required, verify };
+}
+
 export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: Map<string, RentalItemGroup>,
-  plan: WaitlistPlan, quote: RentalQuoteSnapshotV1): string[] | null {
+  plan: WaitlistPlan, quote: RentalQuoteSnapshotV1, deadline: number): { basis: string[]; review?: WaitlistEquipmentReview } | null {
   if (quote.capabilityDecisions?.some(row => row.decision !== "allow")) return null;
   const fields = context.category.businessModel.assetFields;
-  const camera = quote.capabilitySnapshot?.find(row => row.code === "camera_compatibility"
-    && row.implementationVersion === CAMERA_COMPATIBILITY_RULESET_VERSION);
+  const camera = quote.capabilitySnapshot?.find(row => row.code === "camera_compatibility");
+  if (camera && camera.implementationVersion !== CAMERA_COMPATIBILITY_RULESET_VERSION) return null;
   const equipment = buildCapabilityEquipment(groups, plan.selections, fields);
   const evidence = new Set<string>();
+  const needsCompanion = new Set<number>();
+  const canPair = (child: number, parent: number) => camera && (cameraAccessoryFits(camera.config, equipment[child], equipment[parent])
+    || cameraAccessoryNeedsUnit(camera.config, equipment[child], equipment[parent]));
   const family = new Map<string, number[]>();
   const children = new Map<string, number[]>();
   for (const [i, { original: row }] of plan.selections.entries()) {
@@ -81,15 +187,15 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
     if (original.parentLineId) {
       const parents = family.get(original.parentLineId);
       if (!parents || !camera || changed && (!line.attributes.role || line.attributes.role !== expected.attributes.role)
-        || !parents.every(i => cameraAccessoryFits(camera.config, line, equipment[i]))) return null;
+        || !parents.every(i => canPair(index, i))) return null;
       evidence.add("已核对所选主件及附件适配关系");
     }
     if (!changed) continue;
     const before = clientItemAttributes(context.category, expected.attributes);
     const after = clientItemAttributes(context.category, selected.attributes);
-    const changedFields = Object.keys(before.attributes).filter(key => Object.hasOwn(after.attributes, key)
-      && before.attributes[key] !== after.attributes[key]);
-    const specs = changedFields.map(key => before.attributeLabels[key] + " " + before.attributes[key] + " → " + after.attributes[key]);
+    const keys = new Set([...Object.keys(before.attributes), ...Object.keys(after.attributes)]);
+    const specs = [...keys].filter(key => before.attributes[key] !== after.attributes[key]).map(key =>
+      (before.attributeLabels[key] ?? after.attributeLabels[key]) + " " + (before.attributes[key] ?? "未登记") + " → " + (after.attributes[key] ?? "未登记"));
     evidence.add([expected.name + " → " + selected.name, ...specs].join("，"));
     if (selected.inventoryMode === RentalInventoryMode.Bundle) {
       evidence.add("套装必需件逐项相同或属于原替代组");
@@ -102,10 +208,12 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
       && group.memberItemGroupIds.includes(expected.id) && group.memberItemGroupIds.includes(selected.id));
     const dependents = children.get(original.lineId);
     const compatible = camera && line.attributes.role && line.attributes.role === expected.attributes.role
-      && (dependents ? dependents.every(i => cameraAccessoryFits(camera.config, equipment[i], line))
-        : equipment.some(other => other !== line && cameraAccessoryFits(camera.config, line, other)));
-    if (compatible) evidence.add("已按原摄影器材规则核对实际组合");
-    else {
+      && (dependents ? dependents.every(i => canPair(i, index))
+        : plan.selections.some((other, i) => other.original.lineId !== original.lineId && canPair(index, i)));
+    if (compatible) {
+      if (!dependents) needsCompanion.add(index);
+      evidence.add("已按原摄影器材规则核对实际组合");
+    } else {
       if (!assignment) return null;
       const required = Object.keys(before.attributes).filter(key => key !== "brand" && key !== "model" && key !== "manufacturer");
       if (!required.length || !required.every(key => after.attributes[key] === before.attributes[key])) return null;
@@ -113,11 +221,18 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
     }
   }
   // 报价 Hook 看到套装父行。候补还须复核本次实际出库的必需件与散租件组合。
-  if (camera && equipment.some(row => row.inventoryMode === RentalInventoryMode.Bundle)) {
-    const parts = equipment.flatMap(row => row.inventoryMode !== RentalInventoryMode.Bundle ? [row]
-      : groups.get(row.itemGroupId)!.bundleComponents.filter(part => !part.optional)
-        .map(part => ({ itemGroupId: part.itemGroupId, quantity: row.quantity * part.quantity })));
-    if (evaluateCameraCompatibility(buildCapabilityEquipment(groups, parts, fields), camera.config).length) return null;
-  }
-  return [...evidence];
+  if (!camera) return { basis: [...evidence] };
+  const parts = equipment.flatMap((row, index) => {
+    const { lineId, parentLineId, requirements } = plan.selections[index].original;
+    const items = row.inventoryMode !== RentalInventoryMode.Bundle ? [row] : buildCapabilityEquipment(groups,
+      groups.get(row.itemGroupId)!.bundleComponents.filter(part => !part.optional)
+        .map(part => ({ itemGroupId: part.itemGroupId, quantity: row.quantity * part.quantity })), fields);
+    return items.map(item => ({ ...item, lineId, parentLineId, needsCompanion: needsCompanion.has(index),
+      requirements: row.inventoryMode === RentalInventoryMode.Bundle ? undefined : requirements }));
+  });
+  if (equipment.some(row => row.inventoryMode === RentalInventoryMode.Bundle)
+    && evaluateCameraCompatibility(parts, camera.config).length) return null;
+  const review = parts.some(row => row.inventoryMode === RentalInventoryMode.Serialized)
+    ? cameraReview(parts, camera.config, deadline, fields) : undefined;
+  return { basis: [...evidence], review };
 }

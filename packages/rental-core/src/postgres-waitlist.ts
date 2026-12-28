@@ -6,7 +6,7 @@ import { postgresUtc } from "./postgres-utc";
 import type { RentalIdempotentActionService } from "./postgres-idempotent-actions";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
-import { WAITLIST_NOTIFY } from "./waitlist";
+import { WAITLIST_MANAGE, WAITLIST_NOTIFY } from "./waitlist";
 import { waitKey, waitOrderProof, waitQuoteProof, waitTradeStarted } from "./postgres-waitlist-order";
 import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { readWaitPolicy } from "./waitlist-policy";
@@ -94,7 +94,24 @@ export class WaitStore {
       return record;
     }
     if (record.receipt.state !== "committed") return undefined;
-    if (!actor.client && record.receipt.action === "notify") waitActor(undefined, WAITLIST_NOTIFY);
+    const { action } = record.receipt;
+    if (action === "notify") {
+      if (actor.client || !record.receipt.batchId || !record.receipt.opportunities) return undefined;
+      waitActor(undefined, WAITLIST_NOTIFY);
+    } else if (!actor.client) {
+      // 原号查询的入口只要求查看；回放受托办理还须有当前代办权、原客户和原委托。
+      if (!record.customerId || !record.delegationId || !record.receipt.intentId
+        || !["register", "revise", "pause", "resume", "cancel"].includes(action)) return undefined;
+      waitActor(undefined, WAITLIST_MANAGE);
+    } else if (record.customerId !== actor.actorId) return undefined;
+    if (action === "delegate" || action === "revoke") {
+      if (!record.receipt.delegationId || record.locations.length !== 1) return undefined;
+      // 回读本人原授权不续期。后续到期或撤销不抹去授权事实，撤销收据须能核到撤销时间。
+      const [grant] = await tx.$queryRaw<{ revokedAt: Date | null }[]>(sql`SELECT "revokedAt" FROM rental_waitlist_delegations
+        WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "customerId"=${actor.actorId}
+          AND id=${record.receipt.delegationId} AND "locationId"=${record.locations[0]}`);
+      if (!grant || action === "revoke" && !grant.revokedAt) return undefined;
+    }
     if (record.receipt.action === "order" || record.receipt.action === "quote") {
       if (!actor.client || actor.actorId !== record.customerId) return undefined;
       if (record.receipt.action === "order") {

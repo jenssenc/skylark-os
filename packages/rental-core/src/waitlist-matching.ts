@@ -329,12 +329,13 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
               || row.scheduledEndAt !== (selected.scheduledEndAt ?? plan.request.endAt);
           }))
           throw new ServiceUnavailableException("试算与原清单或当前空间依据不一致");
-        const evidence = compatibleWaitlistPlan(context, groups, plan, quote);
+        const evidence = compatibleWaitlistPlan(context, groups, plan, quote, limit);
         if (!evidence) {
           reasons.add("部分方案的规格、附件适配或品类能力依据不足");
           continue;
         }
-        const { inventory, deficits, services, pendingReturn } = await core.readWaitlistSupply(tenantId, quote, verify);
+        const { inventory, deficits, services, pendingReturn, documentRestricted, equipment } =
+          await core.readWaitlistSupply(tenantId, quote, verify, evidence.review);
         const period = bufferedRentalPeriod(plan.request.startAt, plan.request.endAt, quote.ruleSnapshot);
         if (inventory.locationId !== fulfillmentLocationId || inventory.startAt !== period.startAt || inventory.endAt !== period.endAt
           || inventory.lines.length !== plan.request.lines.length
@@ -350,16 +351,27 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           restricted = true;
           reasons.add("所需服务或运力当前无法承接整单");
         }
+        if (documentRestricted) {
+          restricted = true;
+          reasons.add("部分方案缺少证照有效期覆盖整段租期的可交付资产");
+          continue;
+        }
         if (!inventory.available) {
-          if (pendingReturn) reasons.add("部分方案仍需等待实物归还，暂不能确认有货");
+          if (pendingReturn) reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
           if (!deficits.length) reasons.add("无法证明所选套装完整可用");
           else if (!quote.serviceSnapshots.length || services?.available) shortage = true;
           // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
           if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));
           continue;
         }
+        if (evidence.review && equipment !== "verified") {
+          if (equipment === "incompatible") reasons.add("实际可排器材无法满足所选附件关系或整套兼容要求");
+          else { complete = false; reasons.add("实际器材组合尚未核完"); }
+          continue;
+        }
         if (!quote.serviceSnapshots.length || services?.available) {
-          const candidate = candidateOf(input, plan, quote, observedAt, evidence);
+          if (equipment === "verified") evidence.basis.push("已核实整套器材存在连续可排且兼容的实物组合");
+          const candidate = candidateOf(input, plan, quote, observedAt, evidence.basis);
           if (!candidates.some(row => row.candidateId === candidate.candidateId)) candidates.push(candidate);
         }
       } catch (error) {

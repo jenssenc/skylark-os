@@ -5,16 +5,23 @@ import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { expireWait, saveRevision, waitOrderBound, waitRow, type WaitRow } from "./postgres-waitlist";
-import { waitOrderProof } from "./postgres-waitlist-order";
+import { waitOrderProof, waitOrderSource } from "./postgres-waitlist-order";
 import type { WaitAuthority, WaitScope, WaitTx } from "./waitlist-authority";
 
 /** 正常交易与转化同提交。只修有完整旧来源、订单消费和原交易收据的投影；不从最新订单认领来源。 */
 async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
   const { tenantId, workspaceId } = scope;
+  // 先筛出已有原单消费和成功收据、仍能安全补关联的记录，再限制每轮件数。
+  // 证据不全的旧键继续待核，不能反复占满修复额度，也不据此重新建单。
   const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string }>>(sql`SELECT s."customerId",s."orderOperationId" AS "operationId"
-    FROM rental_waitlist_selections s LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId" AND i.id=s."intentId"
+    ${waitOrderSource}
+    LEFT JOIN rental_waitlist_intents i ON i."tenantId"=s."tenantId" AND i."workspaceId"=s."workspaceId"
+      AND i.id=s."intentId" AND i."customerId"=s."customerId"
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."orderKey" IS NOT NULL AND s."orderOperationId" IS NOT NULL
-      AND (s."orderId" IS NULL OR (i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision))
+      AND r."orderId" IS NOT NULL AND (
+        (s."orderId" IS NULL AND (s."intentId" IS NULL OR i."orderId"=r."orderId"))
+        OR (i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision
+          AND i."updatedAt"<=o."createdAt" AND i."expiresAt">o."createdAt"))
     ORDER BY s."createdAt",s."quoteId" LIMIT 20 FOR UPDATE OF s SKIP LOCKED`);
   for (const { customerId, operationId } of pending) {
     const proof = await waitOrderProof(tx, scope, customerId, operationId);

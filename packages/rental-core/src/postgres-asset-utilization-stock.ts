@@ -6,6 +6,7 @@ import type { CompositionMemberSource } from "./fixed-compositions";
 import type { RentalRuleConfig } from "./contracts";
 import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
 import { readUtilizationPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { postgresUtc } from "./postgres-utc";
 
 const maxRows = 10000;
@@ -15,18 +16,23 @@ function bounded<T>(rows: T[]) {
 }
 
 /** 批次取全部实际交接；地点库存只需交接与原流水入账之间覆盖本窗的差额。 */
-async function stockHandovers(tx: Tx, { tenantId, workspaceId }: UtilizationSourceScope,
+async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: UtilizationSourceScope,
   pool: UtilizationPool, history: UtilizationHistory, lotId?: string) {
   const start = postgresUtc(new Date(history.start)), end = postgresUtc(new Date(history.end));
   const through = postgresUtc(new Date(history.asOf));
-  type Handover = { id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
-  return bounded(await tx.$queryRaw<Handover[]>(sql`
+  type Handover = UtilizationExitAccess & { id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
+  const rows = bounded(await tx.$queryRaw<Handover[]>(sql`
     SELECT d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
-      (l.id IS NOT NULL AND l."quantityDelta"=-d.quantity AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId"
-        AND l."operationType" IN ('retire','scrap') AND l."entryKind"='single' AND d."handedOverAt"<=d."recordedAt"
+      x."createdBy",x."locationId",x."targetLocationId",
+      (x.id IS NOT NULL AND x."itemGroupId"=l."itemGroupId" AND x."locationId"=l."locationId"
+        AND l."quantityDelta"=-d.quantity AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId"
+        AND l."operationType"=CASE x.type WHEN 'scrap' THEN 'scrap' ELSE 'retire' END
+        AND l."entryKind"='single' AND d."handedOverAt"<=d."recordedAt"
         AND l."idempotencyKey"=('asset-exit:' || d."exitId") AND l.operator=d."recordedBy" AND l."maintenanceDelta"=0
+        AND l."onHandAfter">=l."maintenanceQuantity"::bigint+l."reservedQuantity"
         AND l."onHandBefore"-l."onHandAfter"=d.quantity AND l."createdAt"<=${through}) AS verified
-    FROM rental_asset_exit_dispositions d LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId"
+    ${utilizationExitSource}
+    LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId"
       AND l."workspaceId"=d."workspaceId" AND l.id=d."stockLedgerEntryId" AND l."itemGroupId"=${pool.itemGroupId}
       AND l."locationId"=${pool.locationId}
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."recordedAt"<=${through}
@@ -34,14 +40,27 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId }: UtilizationSour
         AND d."handedOverAt"<>l."createdAt" AND LEAST(d."handedOverAt",l."createdAt")<${end}
         AND GREATEST(d."handedOverAt",l."createdAt")>${start}`}
     ORDER BY d."handedOverAt",d."exitId" LIMIT ${maxRows + 1}`));
+  for (const row of rows) if (row.verified) assertExit(row);
+  return rows;
 }
 
 export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
   lot: CompositionMemberSource, history: UtilizationHistory) {
   const { tenantId, workspaceId } = scope;
-  const [index] = await tx.$queryRaw<{ effectiveTo: Date | null }[]>(sql`SELECT "effectiveTo" FROM rental_operating_lots
-    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${lot.id} AND revision=${lot.revision}
-    AND "locationId"=${lot.locationId} AND "itemGroupId"=${lot.itemGroupId} AND quantity=${lot.quantity}`);
+  // 拆并只能终止原批次。由登记原件和拆并前后像核实数量、起止，防止按当前投影倒推历史份额。
+  const [index] = await tx.$queryRaw<{ effectiveTo: Date | null }[]>(sql`
+    SELECT l."effectiveTo" FROM rental_operating_lots l
+    JOIN rental_operating_lot_events e ON e."tenantId"=l."tenantId" AND e."workspaceId"=l."workspaceId"
+      AND e."lotId"=l.id AND e.revision=l.revision AND e.body->'after'=l.body
+    JOIN rental_operating_lot_events original ON original."tenantId"=l."tenantId" AND original."workspaceId"=l."workspaceId"
+      AND original."lotId"=l.id AND original.revision=1
+    WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.id=${lot.id} AND l.revision=${lot.revision}
+      AND l."locationId"=${lot.locationId} AND l."itemGroupId"=${lot.itemGroupId} AND l.quantity=${lot.quantity}
+      AND original.body->'before'='null'::jsonb AND original.body->>'recordedAt'=l.body->>'recordedAt'
+      AND original.body->>'recordedBy'=l."createdBy" AND (l.revision=1 OR (e.body->>'action'='restructure'
+        AND e.body->'before'=original.body->'after' AND e.body->>'recordedAt'=l.body->>'effectiveTo'
+        AND (l.body - '{revision,childIds,effectiveTo,updatedAt}'::text[])=
+          ((original.body->'after') - '{revision,childIds,effectiveTo,updatedAt}'::text[])))`);
   if (!index || Date.parse(lot.sourceRecordedAt) > history.asOf) throw new ConflictException("经营批次依据已变化");
   const end = Math.min(history.end, index.effectiveTo?.getTime() ?? history.end);
   const activated = Date.parse(lot.effectiveFrom);
@@ -73,6 +92,7 @@ async function returnTimings(tx: Tx, { tenantId, workspaceId }: UtilizationSourc
       (d.received=d.latest AND CASE l."operationType"
         WHEN 'return_transfer' THEN peer.id IS NOT NULL AND peer."locationId"<>l."locationId"
           AND peer."quantityDelta"=-l."quantityDelta"::bigint AND l."maintenanceDelta"=0 AND peer."maintenanceDelta"=0
+          AND peer."onHandAfter"::bigint-peer."onHandBefore"=peer."quantityDelta" AND peer."requestFingerprint"=l."requestFingerprint"
           AND d.quantity=abs(l."quantityDelta"::bigint) AND d.quantity>0 AND (l."entryKind"='out')=(l."quantityDelta"<0)
         WHEN 'maintenance_quarantine' THEN l."entryKind"='single' AND l."quantityDelta"=0 AND l."maintenanceDelta" BETWEEN 1 AND d.quantity
         WHEN 'maintenance_release' THEN l."entryKind"='single' AND l."quantityDelta"=0 AND -l."maintenanceDelta"::bigint BETWEEN 1 AND d.quantity
@@ -157,8 +177,11 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   for (const exit of exits) timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
   readStockTimeline(history, locationId, entries, balance, timings);
   const { byReservation } = await readUtilizationPossession(tx, scope, pool, history, []);
+  // 实际逾期可跨过整个查询窗。即使计划到期在窗前，也要核对未释放份额和窗内才释放的原领取凭据。
+  const from = new Date(history.start);
   const reservations = await tx.rentalReservation.findMany({ where: { ...where, createdAt: { lt: new Date(history.end) },
-    endAt: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } }, select: {
+    OR: [{ endAt: { gt: from } }, { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: from } }],
+    order: { tenantId, workspaceId, AND: [scope.orders] } }, select: {
     id: true, createdAt: true, startAt: true, endAt: true, expiresAt: true, quantity: true, releasedQuantity: true, status: true,
     orderLine: { select: { cancelledQuantity: true, orderId: true } }, orderId: true,
     order: { select: { cancelledAt: true, actualRentalStartAt: true, ruleSnapshot: true } } },

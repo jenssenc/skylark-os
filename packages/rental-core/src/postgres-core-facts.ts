@@ -126,7 +126,7 @@ export interface ActiveReservationRow {
  * allocation bodies, inventory reservation or initialization writes. */
 export interface RentalAvailabilitySnapshot {
   reservations: ActiveReservationRow[];
-  waitlistCapacity?: Awaited<ReturnType<typeof readWaitlistCapacity>>;
+  waitlistCapacity?: Awaited<ReturnType<typeof readWaitlistCapacity>>["capacity"];
   assets: Array<Pick<RentalAsset, 'itemGroupId' | 'locationId' | 'status'>>;
   stocks: Array<Pick<RentalStockBalance, 'itemGroupId' | 'locationId' | 'onHandQuantity' | 'maintenanceQuantity'>>;
 }
@@ -2003,7 +2003,8 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       client.rentalReservation.findMany({ where: { ...where, status: { in: ACTIVE_RESERVATION_STATES },
         OR: [{ expiresAt: null }, { expiresAt: { gte: at } }] },
         select: { tenantId: true, workspaceId: true, itemGroupId: true, locationId: true, quantity: true, releasedQuantity: true,
-          startAt: true, endAt: true, status: true, order: { select: { tenantId: true, workspaceId: true, ruleSnapshot: true } } },
+          startAt: true, endAt: true, status: true, order: { select: { tenantId: true, workspaceId: true, ruleSnapshot: true,
+            id: !!waitlist, fulfillmentMode: !!waitlist } } },
         orderBy: { id: 'asc' }, take: AVAILABILITY_FACT_LIMIT + 1 }),
       client.rentalAsset.findMany({ where,
         select: { id: true, tenantId: true, workspaceId: true, itemGroupId: true, locationId: true, status: true },
@@ -2058,14 +2059,16 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       assets = assets.filter(row => !excluded.has(row.id));
     }
     const controls = await readAssetControlReservations(client, tenantId, workspaceId, assets.map(row => row.id));
-    const waitlistCapacity = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
+    const supply = waitlist && await readWaitlistCapacity(client, tenantId, workspaceId, waitlist,
       assets.map(row => ({ id: row.id, itemGroupId: row.itemGroupId, locationId: row.locationId,
-        status: lower<RentalAssetStatus>(row.status) })), controls, at, AVAILABILITY_FACT_LIMIT);
+        status: lower<RentalAssetStatus>(row.status) })), controls,
+      reservations.filter(row => row.order.fulfillmentMode === "carrier_shipping" && row.quantity > row.releasedQuantity)
+        .map(row => row.order.id), at, AVAILABILITY_FACT_LIMIT);
     if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || await this.contacts.resolveWorkspaceId(client, tenantId) !== workspaceId)
       throw new ForbiddenException('库存读取身份或范围变化');
-    return { ...(waitlistCapacity && { waitlistCapacity }), reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
+    return { ...(supply && { waitlistCapacity: supply.capacity }), reservations: [...reservations.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId,
       quantity: Math.max(0, row.quantity - row.releasedQuantity),
-      ...(waitlist && row.status === "FULFILLED" && row.releasedQuantity < row.quantity
+      ...(supply && (row.status === "FULFILLED" || supply.inTransit.has(row.order.id)) && row.releasedQuantity < row.quantity
         ? { awaitingReturn: true as const } : {}),
       ...reservedRentalPeriod(iso(row.startAt), iso(row.endAt), row.status, row.order.ruleSnapshot as unknown as RentalRuleConfig, at) })), ...controls],
       assets: assets.map(row => ({ itemGroupId: row.itemGroupId, locationId: row.locationId, status: lower<RentalAssetStatus>(row.status) })),

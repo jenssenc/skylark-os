@@ -8,7 +8,7 @@ import { useAuth } from "../AuthContext";
 import { authApi } from "../data/authClient";
 import { websiteTransientStorage } from "../host";
 import { useToast } from "../components/Toast";
-import { waitlistLoginParams } from "../waitlist/entry";
+import { validId, waitlistLoginParams } from "../waitlist/entry";
 import { safeDocumentHref } from "@rental-os/shared";
 import {
   parseEnterpriseRoute,
@@ -55,7 +55,12 @@ export function LoginPage() {
   const target =
     safeCustomerReturn(params.get("redirect"), tenantCode ?? "", domainBound) ??
     "/orders";
-  const redirect = target === "/account" && params.get("section") === "waitlist" ? "/account?" + waitlistLoginParams(params, false) : target;
+  // 仍由原回跳白名单核对路径，只为已登记的本人订单接续服务编码。
+  const service = params.get("service");
+  let redirect = target;
+  if (target === "/account" && params.get("section") === "waitlist") redirect = "/account?" + waitlistLoginParams(params, false);
+  else if (target.startsWith("/orders/") && params.getAll("service").length === 1 && validId(service))
+    redirect = target + "?" + new URLSearchParams({ service });
   const returnToTarget = () => {
     if (parseEnterpriseRoute(redirect)) window.location.assign(redirect);
     else navigate(href(redirect), { replace: true });

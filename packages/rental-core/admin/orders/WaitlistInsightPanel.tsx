@@ -1,7 +1,5 @@
 /** 只有候补分析和经营收益均获授权才按需读取。分组、成交与缺件各用原身份，不在页面分摊或累计整单金额。 */
-import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table } from "@rental-os/platform-admin/ui";
@@ -24,12 +22,12 @@ export function samePeriod(a: WaitlistPeriod, b: WaitlistPeriod) {
     && Date.parse(a.asOf) === Date.parse(b.asOf) && a.locationId === b.locationId && a.itemGroupId === b.itemGroupId;
 }
 
-export function WaitlistInsightPanel({ client, period, scope, items, places }: {
+export function WaitlistInsightPanel({ client, period, scope, items, places, open, setOpen, openIntent }: {
   client: WaitlistClient; period: WaitlistPeriod; scope: string; items: Options; places: Options;
+  open: boolean; setOpen(value: boolean): void; openIntent(id: string): void;
 }) {
   const { getSession, runtime, navigation } = useRentalOrderContext();
   const { t, locale } = useLocale(), host = useCorePageHost();
-  const [open, setOpen] = useState(false);
   const canRead = () => {
     const session = getSession();
     return session.authenticated && session.sessionVerified && rentalOrderSessionIdentity(session, runtime.currentSessionEpoch()) === scope
@@ -56,8 +54,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places }: {
   const tax = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 6 });
   const amount = (value: number | null, currency: string) => value == null ? t("未提供") : <OrderMoney value={value} currency={currency} />;
   const intent = (id: string) => <Button type="link" onClick={() => {
-    if (canRead() && host.canAccess("rental", RENTAL_ORDER_PAGES.waitlistDetail.permissions))
-      host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: RENTAL_ORDER_PAGES.waitlistDetail.id, params: { intentId: id } }));
+    if (canRead()) openIntent(id);
   }}>{id}</Button>;
   const assets = (trade: Insight["trades"][number]) => <Table rowKey={row => JSON.stringify([row.assetId, row.month])}
     dataSource={trade.assets} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[

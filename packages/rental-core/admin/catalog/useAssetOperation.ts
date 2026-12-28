@@ -20,6 +20,7 @@ export function useAssetOperation<R extends Reference, T extends Receipt>(contex
   const key = operationScopeKey ? "rental:" + options.name + ":v1:" + operationScopeKey : "";
   const [busy, setBusy] = useState(false), [, redraw] = useState(0);
   const active = useRef(false), inFlight = useRef(false), live = useRef(options);
+  const accessVersion = useRef(0);
   live.current = options;
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useEffect(() => {
@@ -38,13 +39,22 @@ export function useAssetOperation<R extends Reference, T extends Receipt>(contex
   const read = () => readSettingsReference(storage, key, options.parse);
   const state = read();
   const protect = async <Result,>(request: () => Promise<Result>) => {
+    check();
+    const version = accessVersion.current;
     try {
-      return await request();
+      const result = await request();
+      check();
+      if (version !== accessVersion.current) throw new DOMException(t("经营范围已变化"), "AbortError");
+      return result;
     } catch (failure) {
       check();
       const error = failure as { response?: { status?: number }; status?: number } | undefined;
       const status = error?.response?.status ?? error?.status;
-      if (status === 401 || status === 403) live.current.onDenied();
+      if (status === 401 || status === 403) {
+        // 同页并行的导出和办理共用一次授权，撤权后迟到的响应不得恢复详情或清掉待核引用。
+        accessVersion.current++;
+        live.current.onDenied();
+      }
       throw failure;
     }
   };

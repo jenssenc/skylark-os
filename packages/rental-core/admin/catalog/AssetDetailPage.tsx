@@ -1,7 +1,7 @@
 /** 单车/资产详情组合原受权资产、人工管控、状态历史与工单读取。
  * 路由仅定位对象；每项读取和导航复核当前会话及原权限，库存释放仍走原工单流程。 */
 import { useLayoutEffect, useRef, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation, type CorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, QueryState, useCorePageHost, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
@@ -33,7 +33,8 @@ export function AssetDetailPage(context: RentalCatalogPageContext) {
 
 function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, assetId }: RentalCatalogPageContext & { assetId: string }) {
   const host = useCorePageHost(), { t } = useLocale();
-  const [tab, setTab] = useState("history");
+  const [search] = useSearchParams();
+  const [tab, setTab] = useState(search.get("tab") === "operating" ? "operating" : "history");
   const active = useRef(false), live = useRef({ host, scopeKey, assetId });
   live.current = { host, scopeKey, assetId };
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);

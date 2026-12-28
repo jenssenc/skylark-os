@@ -95,7 +95,12 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
       {conflicts.length > 0 && <Alert type="warning" title={t("存在冲突")} description={issues(conflicts)} />}
       {control({ view, action: "check" })}{control({ view, action: "approve" })}{control({ view, action: "reject" })}{control({ view, action: "cancel" })}
     </ListSection>
-    <ListSection title={t("申请时经营档案")} extra={<>{link(targetPage, t("查看原件"))}{link(assetPeriodLocation(target.kind, target.id), t("经营核对"))}</>}>
+    <ListSection title={t("申请时经营档案")} extra={<>
+      {link(targetPage, t("查看原件"), target.kind === "asset" ? { tab: "operating" } : undefined)}
+      {link(assetPeriodLocation(target.kind, target.id), t("经营核对"), {
+        month: businessDateKey(disposition?.handedOverAt ?? record.createdAt, timeZone).slice(0, 7), type: target.kind
+      })}
+    </>}>
       <ExitSource source={source} />
     </ListSection>
     {approval && <ListSection title={t("审批与实物交接")} extra={control({ view, action: "dispose" })}>

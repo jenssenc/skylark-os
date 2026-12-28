@@ -12,11 +12,11 @@ import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./indu
 import { effectiveStatus, WaitStore, waitRow } from "./postgres-waitlist";
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
-import { WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
+import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { WaitTrade } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
-import { WaitNotifications, waitEvent, waitFrequency, previewSource } from "./waitlist-notifications";
+import { WaitNotifications, waitEvent, waitFrequency, waitSmsKeys, previewSource } from "./waitlist-notifications";
 import { storedWaitPolicy } from "./waitlist-policy";
 import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistOriginal, type WaitlistMatch } from "./waitlist";
 import { canManageWorkspaceWideNotifications } from "./workbench";
@@ -61,8 +61,8 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
         const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date;
           result: WaitlistMatch; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
-          variableSchema: Record<string,unknown> }>>(sql`
-          SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t."variableSchema",
+          body: string; variableSchema: Record<string,unknown> }>>(sql`
+          SELECT p."intentId",p.revision,p."approvedBy",p.supply,o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
           JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
             AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
@@ -74,25 +74,30 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
             AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
             AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND t.id=${log.templateId} AND t.version=${log.templateVersion}
             AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(trim(t."providerTemplateCode"))>0
-            AND jsonb_typeof(t."variableSchema")='object' AND t."variableSchema" ?& ARRAY['items','period','observedAt','expiresAt','entry']
+            AND jsonb_typeof(t."variableSchema")='object'
             AND s.settings->'notifications'->'enabledEvents' ? ${waitEvent} AND s.settings->'notifications'->'editableChannels' ? 'sms'
           FOR SHARE OF t,s`);
         if (!entry?.approvedBy) return "notice_unavailable";
+        const variableKeys = waitSmsKeys(entry.body, entry.variableSchema);
+        if (!variableKeys) return "notice_unavailable";
         const policy = storedWaitPolicy(entry.present ? entry.policy : undefined);
         if (entry.previewSource !== previewSource(entry.result, { id: log.templateId, version: log.templateVersion,
           providerTemplateCode: entry.providerTemplateCode }, policy)) return "notice_unavailable";
         const userId = entry.approvedBy;
         const [assigned] = await tx.$queryRaw<{ state: string; revision: bigint; operationId: string }[]>(sql`
           SELECT state,revision,operation_id AS "operationId" FROM platform_member_core_assignments
-          WHERE tenant_id=${tenantId} AND core_id=${RENTAL_CORE_ID} AND user_id=${userId} FOR SHARE`);
+          WHERE tenant_id=${tenantId} AND core_id=${RENTAL_CORE_ID} AND user_id=${userId} FOR SHARE NOWAIT`);
         const assignment = assigned && MemberCoreAssignmentSchema.safeParse({ ...assigned, revision: Number(assigned.revision),
           tenantId, coreId: RENTAL_CORE_ID, userId });
+        if (!assignment?.success || assignment.data.state !== "assigned") return "authority_changed";
+        await lockWaitApprover(tx, scope, userId);
         const current = await input.authSource.resolveTrustedWorkspacePrincipal({ ...scope, userId }, tx);
         const user = current?.user;
-        if (!assignment?.success || assignment.data.state !== "assigned" || !user?.isActive || user.id !== userId || user.isSaasAdmin || user.mustChangePassword
+        if (current?.workspaceValid !== true || current.workspaceId !== workspaceId
+          || !user?.isActive || user.id !== userId || user.tenantId !== tenantId || !user.locationScope || user.isSaasAdmin || user.mustChangePassword
           || !user.dataScope || ![WAITLIST_VIEW, WAITLIST_NOTIFY, "rental-os:member:view", "system:integration:manage"].every(code => user.permissions.includes(code)
             || user.permissions.includes("*"))) return "authority_changed";
-        const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope ?? { mode: "all", locationIds: [] }, tx);
+        const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope, tx);
         const locations = permitted.mode === "selected" ? permitted.locationIds : undefined;
         if (!canManageWorkspaceWideNotifications(user.dataScope, locations)) return "authority_changed";
         const row = await waitRow(tx, scope, entry.intentId, true);
@@ -106,11 +111,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
         if (!await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";
-        const won = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "dispatchedAt"=(clock_timestamp() AT TIME ZONE 'UTC')
-          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id} AND "logId"=${log.id} AND reason IS NULL
-            AND "dispatchedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);
-        return won === 1 ? { providerTemplateCode: entry.providerTemplateCode, variableKeys: Object.keys(entry.variableSchema) }
-          : "opportunity_expired";
+        return { providerTemplateCode: entry.providerTemplateCode, variableKeys };
       } catch (error) {
         if (error instanceof ForbiddenException || error instanceof NotFoundException
           || error instanceof CoreAccessError && error.code === "denied") return "permission_unavailable";

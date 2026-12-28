@@ -104,6 +104,10 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     }
   } else if (lot) {
     const basis = await deps.lots.costs(tenantId, id, lot.target.revision, receipt, tx);
+    const inherited = await deps.lots.accountingHandover(tx, tenantId, basis, zone, lock, receipt);
+    entries.push(...inherited.entries);
+    revisions.push(...inherited.revisions);
+    for (const code of inherited.gaps) gaps.add(code);
     exitedAt = basis.effectiveTo;
     for (const portion of basis.rows) {
       const cost = receipts.get(portion.claimId);

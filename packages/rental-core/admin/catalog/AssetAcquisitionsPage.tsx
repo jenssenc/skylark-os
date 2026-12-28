@@ -33,7 +33,7 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
   const queryClient = useQueryClient(), [search] = useSearchParams(), sourceType = search.get("sourceType") ?? undefined, sourceId = search.get("sourceId") ?? undefined;
   const [offset, setOffset] = useState(0), [sourceOffset, setSourceOffset] = useState(0), [editor, setEditor] = useState<Editor>();
   const [costTarget, setCostTarget] = useState<CostTarget>();
-  const [tab, setTab] = useState("lines"), [selectedHistory, setSelectedHistory] = useState<AcquisitionEvent>(), [form] = Form.useForm<Values>();
+  const [tab, setTab] = useState<string>(), [selectedHistory, setSelectedHistory] = useState<AcquisitionEvent>(), [form] = Form.useForm<Values>();
   const sequence = useRef(0), active = useRef(false), live = useRef({ host, scopeKey, acquisitionId }); live.current = { host, scopeKey, acquisitionId };
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const canRead = () => Boolean(scopeKey && currentScopeKey() === scopeKey && live.current.scopeKey === scopeKey && live.current.acquisitionId === acquisitionId
@@ -70,6 +70,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
       if (signal.aborted) throw new DOMException("Aborted", "AbortError"); return value; } });
   const snapshot = useRef(record); snapshot.current = detail.isFetching ? undefined : record;
   const canReadCost = () => canRead() && live.current.host.canAccess("rental", [{ resource: "asset.cost", action: "view" }]);
+  const claim = canReadCost() && search.getAll("claimId").length === 1 ? record?.links.find(row => row.id === search.get("claimId")) : undefined;
+  const selectedTab = tab ?? (claim ? claim.status === "active" && record?.status === "confirmed" ? "costBasis" : "links" : "lines");
   const listSnapshot = useRef(rows); listSnapshot.current = list.isFetching ? undefined : rows;
   const timeZone = data?.timeZone ?? rows?.timeZone ?? options?.timeZone;
   const openCost = (claimId: string, amount: number | null) => {
@@ -195,7 +197,7 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
             if (!page || !live.current.host.canAccess(target.coreId, page.definition.permissions)) return;
             live.current.host.navigate(`${resolveCorePageLocation(live.current.host.pages, target)}?${new URLSearchParams({ acquisitionId: record.id })}`);
           }}>{t("查看或登记经营批次")}</Button>}
-          <Tabs className="uxd-section-tabs" activeKey={tab} onChange={setTab} items={[
+          <Tabs className="uxd-section-tabs" activeKey={selectedTab} onChange={setTab} items={[
             { key: "lines", label: t("凭证行"), children: lineTable(record) },
             { key: "links", label: t("原接收关联"), children: <Table rowKey="id" dataSource={record.links} pagination={{ pageSize: 10 }} columns={[
               { title: t("原接收来源"), render: (_value, row) => row.source.assetNo ?? row.source.label },
@@ -209,8 +211,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
                 assertRead(); if (snapshot.current?.links.includes(row)) open("void_link", row.id); }}>{t("撤销接收关联")}</Button> }
             ]} /> },
             ...(record.status === "confirmed" && canReadCost() ? [{
-              key: "costBasis", label: t("取得成本依据"), children: tab === "costBasis" && !detail.isFetching &&
-                <AcquisitionCostBasisPanel key={record.revision} record={record} api={api} scopeKey={scopeKey} formatTime={format} openCost={openCost}
+              key: "costBasis", label: t("取得成本依据"), children: selectedTab === "costBasis" && !detail.isFetching &&
+                <AcquisitionCostBasisPanel key={record.revision} record={record} claimId={claim?.id} api={api} scopeKey={scopeKey} formatTime={format} openCost={openCost}
                   assertCurrent={() => {
                     assertRead();
                     if (!canReadCost() || snapshot.current !== record) throw new DOMException(t("取得成本依据与当前修订不一致"), "AbortError");

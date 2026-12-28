@@ -111,6 +111,7 @@ export function createRentalCatalogApi(
     saveAssetOperatingProfile: (assetId: string, data: SaveRentalAssetOperatingProfile) => request<RentalAssetOperatingProfileReceipt>(`/rental/v1/assets/${encodeURIComponent(assetId)}/operating-profile`, { method: "post", data }),
     assetOperatingProfileReceipt: (assetId: string, operationId: string) => request<RentalAssetOperatingProfileReceipt>(`/rental/v1/assets/${encodeURIComponent(assetId)}/operating-profile/operations/${encodeURIComponent(operationId)}`),
     profile: orders.profile,
+    businessSettings: orders.businessSettings,
     itemGroups: orders.itemGroups,
     pricingGroups: orders.pricingGroups,
     locations: orders.locations,

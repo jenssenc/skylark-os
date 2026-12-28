@@ -1,6 +1,7 @@
 /** 预览只说明扫描当时的范围。发送前由服务端按原批次再核，断线只查原操作。 */
 import { useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
@@ -46,24 +47,25 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
   const [receipt, setReceipt] = useState<WaitlistReceipt>();
   const state = useWaitlistOperation(scope, client, "notify");
   const { blocked, check } = state;
-  const busy = state.busy || reading;
-  const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "preview", location], enabled: false,
-    retry: false, gcTime: 0, meta: { liveRefresh: false }, queryFn: async () => {
+  // 预览会占用扫描间隔并生成一次性批次。仅响应主动点击，已用过的预览不能从查询缓存恢复。
+  const scan = useMutation({ retry: false, gcTime: 0, networkMode: "always",
+    mutationFn: async (locationId: string) => {
       check();
-      if (!location) throw new Error(t("请选择地点"));
-      const preview = await client.preview(location);
+      if (!locationId || locationId !== location || !places.some(place => place.value === locationId)) throw new Error(t("请选择地点"));
+      const preview = await client.preview(locationId);
       check();
-      if (preview.locationId !== location) throw new Error(t("候补范围已变化"));
+      if (preview.locationId !== locationId || !preview.batchKey) throw new Error(t("候补范围已变化"));
       return preview;
     } });
-  const batch = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" && !receipt && !error && !state.pending && !reading ? query.data : undefined;
+  const busy = state.busy || reading || scan.isPending;
+  const batch = scan.isSuccess && scan.data.locationId === location && !receipt && !error && !state.pending && !reading ? scan.data : undefined;
   const snapshot = useRef(batch); snapshot.current = batch;
   const lookupBatch = async () => {
     const key = lookup.trim();
     if (busy || !/^[A-Za-z0-9_-]{1,128}$/u.test(key)) throw new Error(t("请核对通知原操作号"));
     check();
     const expected = receipt?.operationId === key ? receipt.batchId : undefined;
-    setReading(true); setReceipt(undefined); setError("");
+    scan.reset(); setReading(true); setReceipt(undefined); setError("");
     try {
       const original = await client.original(key);
       check();
@@ -85,7 +87,10 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
       const result = await state.run(preview ? {
         reference: { operationId, locationId: preview.locationId },
         check: () => { if (snapshot.current !== preview) throw new Error(t("请重新预览通知范围")); },
-        send: () => client.notify({ locationId: preview.locationId, batchKey: preview.batchKey, confirmed: true, operationId })
+        send: () => {
+          scan.reset();
+          return client.notify({ locationId: preview.locationId, batchKey: preview.batchKey, confirmed: true, operationId });
+        }
       } : undefined);
       check(false);
       setReceipt(result);
@@ -106,7 +111,7 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
       <ListFilterItem label={t("通知原操作号")} width="search"><Input value={lookup} disabled={busy || !!state.pending}
         maxLength={128} onChange={event => { setLookup(event.target.value); setReceipt(undefined); setError(""); }} /></ListFilterItem>
       <ListFilterItem kind="action"><ActionButton variant="secondary" label={t("核对批次回执")} pending={reading}
-        disabled={!lookup.trim() || state.busy || !!state.pending} onAction={lookupBatch} /></ListFilterItem>
+        disabled={!lookup.trim() || busy || !!state.pending} onAction={lookupBatch} /></ListFilterItem>
     </ListFilterBar>
     {receipt && <>
       <Alert type="info" title={t("通知批次已登记，送达结果请查通知履历")} description={receipt.batchId + " · " + (receipt.opportunities ?? "—")} />
@@ -115,11 +120,15 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
     </>}
     <ListFilterBar>
       <ListFilterItem><Select aria-label={t("地点")} placeholder={t("请选择地点")} options={places} value={location} disabled={busy}
-        onChange={value => { setLocation(value); setReceipt(undefined); setError(""); }} /></ListFilterItem>
-      <ListFilterItem kind="action"><ActionButton variant="secondary" label={t("预览通知范围")} pending={query.isFetching} disabled={!location || busy || !!state.pending}
-        onAction={async () => { setReceipt(undefined); setError(""); await query.refetch({ throwOnError: true }); }} /></ListFilterItem>
+        onChange={value => { scan.reset(); setLocation(value); setReceipt(undefined); setError(""); }} /></ListFilterItem>
+      <ListFilterItem kind="action"><ActionButton variant="secondary" label={t("预览通知范围")} pending={scan.isPending} disabled={!location || busy || !!state.pending}
+        onAction={async () => {
+          if (busy || !location || state.pending) return;
+          setReceipt(undefined); setError("");
+          await scan.mutateAsync(location);
+        }} /></ListFilterItem>
     </ListFilterBar>
-    {query.isError && <Alert type="error" title={query.error.message} />}
+    {scan.isError && <Alert type="error" title={scan.error.message} />}
     {batch && <>
       <RecordFacts items={[
         { key: "limit", label: t("批次上限"), value: batch.limit },
@@ -140,12 +149,30 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
   </RecordDetailStack>;
 }
 
-export function WaitlistStatisticsPanel({ client, scope, places, items }: Props & { items: Options }) {
+export function WaitlistStatisticsPanel({ client, scope, places, items, open }: Props & { items: Options; open(id: string): void }) {
   const { t, locale } = useLocale();
-  const [period, setPeriod] = useState<WaitlistPeriod>(() => {
+  const [params, setParams] = useSearchParams();
+  const [initial] = useState(() => {
     const now = dayjs();
     return { from: now.subtract(30, "day").toISOString(), before: now.toISOString(), asOf: now.toISOString() };
   });
+  // 清单筛选按租期，统计按登记期。钻取时分别保留，并固定本次观察截止。
+  const period: WaitlistPeriod = {
+    from: params.get("registeredFrom") ?? initial.from, before: params.get("registeredBefore") ?? initial.before,
+    asOf: params.get("asOf") ?? initial.asOf, locationId: params.get("statLocation") ?? undefined,
+    itemGroupId: params.get("statProduct") ?? undefined
+  };
+  const setPeriod = (value: WaitlistPeriod, insight = false) => {
+    const next = new URLSearchParams(params);
+    next.set("registeredFrom", value.from);
+    next.set("registeredBefore", value.before);
+    next.set("asOf", value.asOf);
+    for (const [key, id] of Object.entries({ statLocation: value.locationId, statProduct: value.itemGroupId, insight: insight ? "1" : undefined })) {
+      if (id) next.set(key, id);
+      else next.delete(key);
+    }
+    setParams(next, { replace: true });
+  };
   const valid = Date.parse(period.from) < Date.parse(period.before) && Date.parse(period.from) <= Date.parse(period.asOf)
     && Date.parse(period.asOf) <= Date.now() && Date.parse(period.before) - Date.parse(period.from) <= 366 * 86400000;
   const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "statistics", period], enabled: valid,
@@ -158,17 +185,18 @@ export function WaitlistStatisticsPanel({ client, scope, places, items }: Props 
   return <RecordDetailStack>
     <ListFilterBar>
       <ListFilterItem label={t("登记区间")} width="dateRange"><DatePicker.RangePicker showTime allowClear={false}
-        value={[dayjs(period.from), dayjs(period.before)]} onChange={range => {
+        value={dayjs(period.from).isValid() && dayjs(period.before).isValid() ? [dayjs(period.from), dayjs(period.before)] : null} onChange={range => {
           if (range?.[0] && range[1]) setPeriod({ ...period, from: range[0].toISOString(), before: range[1].toISOString() });
         }} /></ListFilterItem>
-      <ListFilterItem width="date" label={t("截至时点")}><DatePicker showTime allowClear={false} aria-label={t("截至时点")} value={dayjs(period.asOf)}
+      <ListFilterItem width="date" label={t("截至时点")}><DatePicker showTime allowClear={false} aria-label={t("截至时点")} value={dayjs(period.asOf).isValid() ? dayjs(period.asOf) : null}
         onChange={date => { if (date) setPeriod({ ...period, asOf: date.toISOString() }); }} /></ListFilterItem>
       <ListFilterItem><Select aria-label={t("地点")} allowClear placeholder={t("全部地点")} value={period.locationId} options={places} onChange={locationId => setPeriod({ ...period, locationId })} /></ListFilterItem>
       <ListFilterItem><Select aria-label={t("商品")} allowClear placeholder={t("全部商品")} value={period.itemGroupId} options={items} onChange={itemGroupId => setPeriod({ ...period, itemGroupId })} /></ListFilterItem>
       <ListFilterItem kind="action"><Button onClick={() => setPeriod({ ...period, asOf: new Date().toISOString() })}>{t("截至现在")}</Button></ListFilterItem>
     </ListFilterBar>
     <p>{t("登记区间")} · {Intl.DateTimeFormat().resolvedOptions().timeZone} · {t("含起不含止")}</p>
-    {valid && <WaitlistInsightPanel key={JSON.stringify([scope, period])} client={client} scope={scope} period={period} items={items} places={places} />}
+    {valid && <WaitlistInsightPanel client={client} scope={scope} period={period} items={items} places={places}
+      open={params.get("insight") === "1"} setOpen={value => setPeriod(period, value)} openIntent={open} />}
     {!valid ? <Alert type="warning" title={t("请核对登记区间与截至时点")} /> :
       <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
         {data && <RecordDetailStack>

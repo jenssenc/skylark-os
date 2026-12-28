@@ -6,6 +6,7 @@ import type { PublicCatalogResponse, WaitlistCandidate, WaitlistDelegation, Wait
   WaitlistPage, WaitlistReceipt, WaitlistSearch, WaitlistStatus } from "@rental-os/rental-core/clients/website";
 import { useSite } from "../SiteContext";
 import { useAuth } from "../AuthContext";
+import { orderPath, PersonalWorkspace } from "../components/PersonalWorkspace";
 import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { clientQuoteCatalogTimeZone } from "../features/ai-native/client-quote-time";
@@ -33,6 +34,22 @@ const noticeReasons: Record<string, [string, string]> = {
 
 type Snapshot = { catalog: PublicCatalogResponse; addresses: ClientDeliveryAddressView[]; page?: WaitlistPage; detail?: WaitlistDetail; grants?: WaitlistDelegation[] };
 type Observation = { source: WaitlistSearch; result: WaitlistMatch };
+// 旧意向只提供商品和必要条件。新登记重新选择租期、地点、允许的替代和提醒同意。
+function repeatItems(detail: WaitlistDetail): Partial<WaitlistDemand> {
+  const { lines, services } = detail.fields.demand;
+  const ids = new Map(lines.map(line => [line.lineId, crypto.randomUUID()]));
+  if (!lines.length || ids.size !== lines.length || lines.some(line => line.parentLineId && !ids.has(line.parentLineId)))
+    throw new Error("Invalid waitlist lines");
+  return {
+    lines: lines.map(line => ({
+      lineId: ids.get(line.lineId)!, parentLineId: line.parentLineId ? ids.get(line.parentLineId) : undefined,
+      itemGroupId: line.itemGroupId, quantity: line.quantity, pricingGroupId: line.pricingGroupId,
+      pricingUnit: line.pricingUnit, usageQuantity: line.usageQuantity, requirements: line.requirements
+    })),
+    services: services?.map(({ serviceId, quantity }) => ({ serviceId, quantity }))
+  };
+}
+
 function bookingSeed(input: unknown, owner: Owner, catalog: PublicCatalogResponse): WaitlistDemand | undefined {
   const data = input as (WaitlistDemand & { identity: string; itemGroupId: string; quantity: number }) | undefined;
   if (!data || data.identity !== owner.identity || !catalog.items.some(item => item.id === data.itemGroupId)
@@ -46,36 +63,22 @@ function bookingSeed(input: unknown, owner: Owner, catalog: PublicCatalogRespons
 }
 
 export function PersonalWaitlist() {
-  const { tenantCode, language, href } = useSite(), { session, workspaces, switchWorkspace } = useAuth();
-  const [params] = useSearchParams();
-  const [switching, setSwitching] = useState(false), [failed, setFailed] = useState(false);
+  const { tenantCode, language } = useSite(), { session } = useAuth();
   const [ready, setReady] = useState(false);
   const location = useLocation();
   useEffect(() => { setReady(true); }, []);
   const owner = ready && captureCustomerHostSession();
-  const requested = params.get("item") && params.get("view") === "new" && params.get("service");
-  if (requested && requested !== session?.workspace?.workspaceCode) {
-    const workspace = workspaces.find(item => item.workspaceCode === requested);
-    return <div className="personal-waitlist">
-      {workspace && session?.customer.customerType === "personal" && <button type="button" className="button button-dark" disabled={!ready || switching}
-        onClick={() => {
-          setSwitching(true); setFailed(false);
-          void switchWorkspace(workspace.workspaceCode).catch(() => setFailed(true)).finally(() => setSwitching(false));
-        }}>{language === "en" ? "Switch service to continue" : "切换服务后继续找货"} · {workspace.workspaceName}</button>}
-      {(!workspace || failed) && <p role="alert">{language === "en" ? "This service is unavailable." : "当前账号暂时无法进入该服务。"}</p>}
-      <Link to={href("/products")}>{language === "en" ? "Back to products" : "返回商品目录"}</Link>
-    </div>;
-  }
   if (!owner || !owner.current() || owner.tenantCode !== tenantCode || owner.customerId !== session?.customer.customerId
     || owner.workspaceCode !== session.workspace?.workspaceCode) return <p role="status">{language === "en" ? "Sign in to a personal workspace." : "请以个人身份进入当前服务空间。"}</p>;
-  return <Personal key={owner.identity + location.key} owner={owner} />;
+  return <PersonalWorkspace><Personal key={owner.identity + location.key} owner={owner} /></PersonalWorkspace>;
 }
 
 function Personal({ owner }: { owner: Owner }) {
   const { language, href } = useSite(), en = language === "en", index = en ? 1 : 0;
   const [params] = useSearchParams(), navigate = useNavigate(), location = useLocation();
   const intentId = params.get("intentId"), opportunity = params.get("opportunityId"), view = params.get("view");
-  const grants = !intentId && view === "grants", creating = !intentId && view === "new", editing = view === "edit" && !!intentId;
+  const repeating = view === "again" && !!intentId;
+  const grants = !intentId && view === "grants", creating = repeating || (!intentId && view === "new"), editing = view === "edit" && !!intentId;
   const status = Object.keys(states).find(value => value === params.get("status")) as WaitlistStatus | undefined;
   const page = Math.max(1, Math.min(100000, Number.parseInt(params.get("page") ?? "1", 10) || 1));
   const [revision, update] = useState(0), [snapshot, setSnapshot] = useState<Snapshot>();
@@ -85,7 +88,7 @@ function Personal({ owner }: { owner: Owner }) {
   const [seed, setSeed] = useState<Partial<WaitlistDemand>>();
   const searchId = useRef(0);
   const route = (patch: Record<string, string | undefined> = {}) => {
-    const query = new URLSearchParams({ section: "waitlist" });
+    const query = new URLSearchParams({ section: "waitlist", service: owner.workspaceCode });
     for (const [name, id] of Object.entries(patch)) if (id) query.set(name, id);
     return href("/account?" + query);
   };
@@ -98,7 +101,7 @@ function Personal({ owner }: { owner: Owner }) {
   };
   const command = useWaitlistCommand(owner, en, result => {
     reset(); setError("");
-    if (result.orderId && validId(result.orderId)) return navigate(href("/orders/" + encodeURIComponent(result.orderId)));
+    if (result.orderId && validId(result.orderId)) return navigate(href(orderPath(result.orderId, owner.workspaceCode)));
     if (result.intentId && result.action !== "quote") return navigate(route({ intentId: result.intentId }), { replace: editing || creating,
       state: { duplicate: !!result.duplicate } });
     if (result.delegationId) { setSnapshot(undefined); update(n => n + 1); }
@@ -112,7 +115,10 @@ function Personal({ owner }: { owner: Owner }) {
     async function read() {
       if (!current() || intentId && !validId(intentId)) throw new Error(loadFailed);
       const result = await Promise.all([sessionApi.catalog(),
-        (creating || editing) ? sessionApi.addresses().catch(() => null) : null,
+        (creating || editing) ? sessionApi.addresses().catch(failure => {
+          if (failure instanceof AuthError && [401, 403].includes(failure.status)) throw failure;
+          return null;
+        }) : null,
         intentId ? waitlistApi.detail(intentId, { page, pageSize: 10 }) : undefined,
         !creating && !grants && !intentId ? waitlistApi.list({ page, pageSize: 12, status }) : undefined,
         grants ? waitlistApi.delegations({ page, pageSize: 10 }) : undefined]);
@@ -122,10 +128,16 @@ function Personal({ owner }: { owner: Owner }) {
         || rows && (rows.page !== page || rows.pageSize !== 12)) throw new Error(loadFailed);
       clientQuoteCatalogTimeZone(catalog, { tenantCode: owner.tenantCode, serviceCode: owner.workspaceCode });
       const addresses: ClientDeliveryAddressView[] = Array.isArray(address?.items) ? address.items : [];
-      const initial = creating ? bookingSeed(location.state?.waitlistBooking, owner, catalog) ?? productSeed(params, catalog) : undefined;
-      if (creating && location.state?.waitlistBooking && !initial) throw new Error(loadFailed);
-      setSeed(initial);
-      setSnapshot({ catalog, addresses, detail, page: rows, grants: delegations });
+      if (repeating) {
+        if (!detail || !["cancelled", "expired", "converted"].includes(detail.status)) throw new Error(loadFailed);
+        setSeed(repeatItems(detail));
+      } else if (creating) {
+        const booking = location.state?.waitlistBooking;
+        const initial = booking ? bookingSeed(booking, owner, catalog) : productSeed(params, catalog);
+        if (booking && !initial) throw new Error(loadFailed);
+        setSeed(initial);
+      }
+      setSnapshot({ catalog, addresses, detail: repeating ? undefined : detail, page: rows, grants: delegations });
     }
     void read().catch(value => { if (current()) failure(value); }).finally(() => { if (current()) setReading(false); });
     return () => { stale = true; searchId.current++; };
@@ -213,6 +225,11 @@ function Personal({ owner }: { owner: Owner }) {
       <div className="wait-actions">{page > 1 && <Link to={route({ status, page: String(page - 1) })}>{en ? "Previous" : "上一页"}</Link>}
         {page * rows.pageSize < rows.total && <Link to={route({ status, page: String(page + 1) })}>{en ? "Next" : "下一页"}</Link>}</div>
     </>}
+    {snapshot && repeating && intentId && <section className="wait-item">
+      <h3>{en ? "Start a new request" : "按原清单重新找货"}</h3>
+      <p>{en ? "Review the items, accessories and services. Choose new dates, locations, alternatives and alert preferences." : "请核对商品、必带附件和服务，重新选择租期、地点、可接受的替代与短信提醒。"}</p>
+      <Link to={route({ intentId })}>{en ? "Return to original request" : "返回原候补"} · {intentId}</Link>
+    </section>}
     {snapshot && (creating || editing && mutable) && <DemandEditor catalog={snapshot.catalog} addresses={snapshot.addresses} initial={seed}
       detail={editing ? detail : undefined} busy={busy} disabled={disabled} onChange={reset} onSearch={demand => void search({ demand })} onSave={fields => {
         if (editing && detail) void command.run("revise", operationId => waitlistApi.revise({ operationId, confirmed: true, fields, intentId: detail.intentId, expectedRevision: detail.revision }));
@@ -222,6 +239,8 @@ function Personal({ owner }: { owner: Owner }) {
       {location.state?.duplicate && <p role="status">{en ? "You already have this request. Its original queue time is shown." : "已找到相同的有效候补，保留原排队时间。"}</p>}
       <section className="wait-item">
         <h3>{states[detail.status][index]} · {en ? "Revision" : "修订"} {detail.revision}</h3>
+        <p>{en ? "Request ID" : "候补编号"} · {detail.intentId}</p>
+        {mutable && <p>{en ? "Waitlisting does not reserve stock. Availability is checked again at checkout." : "候补不锁库存，提交订单时会再次核对整单可用性。"}</p>}
         {plan(detail.fields.demand)}
         {detail.fields.demand.lines.map(line => <div key={line.lineId}>{itemName(line.itemGroupId)} {line.parentLineId && (en ? "Accessory of " : "配套于 ") + itemName(detail.fields.demand.lines.find(parent => parent.lineId === line.parentLineId)?.itemGroupId)}
           {Object.entries(line.requirements ?? {}).map(([k, v]) => <span key={k}> · {k} {v}</span>)}
@@ -245,7 +264,9 @@ function Personal({ owner }: { owner: Owner }) {
             }}>{en ? "Stop SMS alerts" : "停止到货短信"}</button>}
             <button className="button button-outline" disabled={disabled} onClick={() => changeState(active ? "pause" : "resume")}>{active ? (en ? "Pause" : "暂停") : (en ? "Resume" : "恢复")}</button>
             <button className="button button-outline" disabled={disabled} onClick={() => changeState("cancel")}>{en ? "Cancel" : "取消候补"}</button></>}
-          {detail.orderId && <Link className="button button-dark" to={href("/orders/" + encodeURIComponent(detail.orderId))}>{en ? "Order details" : "查看原订单"}</Link>}
+          {!mutable && !disabled && <Link className="button button-outline" to={route({ intentId: detail.intentId, view: "again" })}>
+            {en ? "Find these items again" : "按原清单重新找货"}</Link>}
+          {detail.orderId && <Link className="button button-dark" to={href(orderPath(detail.orderId, owner.workspaceCode))}>{en ? "Order details" : "查看原订单"}</Link>}
         </div>
       </section>
       {detail.opportunities.map(row => <section className="wait-item" key={row.opportunityId}>

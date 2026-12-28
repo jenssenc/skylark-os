@@ -17,6 +17,7 @@ import { assetControlPeriod } from "./asset-control-policy";
 import { calculateAssetUtilization, type AssetUtilizationTarget, type AssetUtilizationWindow } from "./asset-utilization";
 import { UtilizationHistory, readAssetTimeline, type AssetSiteChange } from "./asset-utilization-history";
 import { readUtilizationPossession, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { readStockUtilization, readLotUtilization } from "./postgres-asset-utilization-stock";
 import { postgresUtc } from "./postgres-utc";
 
@@ -48,10 +49,18 @@ export async function readAssetUtilization<Tx extends RentalCoreFactTransaction>
       || !isDeepStrictEqual(locations, contacts.getRequestLocationIds()) || contacts.getRequestWorkspaceId() !== workspaceId
       || await contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw denied();
   };
-  const scope = { tenantId, workspaceId, locations, orders };
+  // 与经营期间保持相同的办理人和交接两端地点范围。
+  const scope: UtilizationSourceScope = {
+    tenantId, workspaceId, locations, orders,
+    assertExit(row) {
+      if (dataScope === "own" && row.createdBy !== identity.userId) throw denied();
+      if (locations && (!locations.includes(row.locationId)
+        || row.targetLocationId && !locations.includes(row.targetLocationId))) throw denied();
+    }
+  };
   if (target.kind === "asset") assertAssetProfileAuthority(identity, tenantId, workspaceId);
   if (target.kind === "lot") assertLotAuthority(identity, tenantId, workspaceId);
-  await requireRentalIndustryEntitlement(contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+  await requireRentalIndustryEntitlement(contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
   await current();
   const history = new UtilizationHistory(window);
   if (history.asOf > Date.now()) throw new BadRequestException("不能在未来观察经营期间");
@@ -107,18 +116,27 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     select: { id: true, source: true, sourceId: true, fromStatus: true, toStatus: true, createdAt: true, operator: true },
     orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
   if (states.length > 10000) throw new ServiceUnavailableException("单件状态历史超过读取上限");
-  const latest = states.at(-1);
-  if (latest && asset.updatedAt <= asOf && latest.toStatus !== asset.status) {
-    history.gap("status_missing", latest.createdAt.getTime(), history.end, latest.id);
+  // 旧自动配货的分配行不带 assignedAt，且保存订单会重建行。只用该单唯一的原资产预留事件兜底。
+  const reservedAt = new Map<string, number>();
+  for (const state of states) {
+    if (state.toStatus === "RESERVED" && state.source === "order" && state.sourceId)
+      reservedAt.set(state.sourceId, reservedAt.has(state.sourceId) ? NaN : state.createdAt.getTime());
   }
-  const exits = await tx.$queryRaw<{ exitId: string; assetHistoryId: string; handedOverAt: Date; recordedAt: Date; recordedBy: string }[]>(sql`
-    SELECT "exitId","assetHistoryId","handedOverAt","recordedAt","recordedBy" FROM rental_asset_exit_dispositions
-    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND "recordedAt"<=${postgresUtc(asOf)} LIMIT 2`);
+  const exits = await tx.$queryRaw<Array<UtilizationExitAccess & { exitId: string; assetHistoryId: string; handedOverAt: Date;
+    recordedAt: Date; recordedBy: string; verified: boolean }>>(sql`
+    SELECT d."exitId",d."assetHistoryId",d."handedOverAt",d."recordedAt",d."recordedBy",x.id IS NOT NULL AS verified,
+      x."createdBy",x."locationId",x."targetLocationId"
+    ${utilizationExitSource}
+    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."assetId"=${assetId}
+      AND d."recordedAt"<=${postgresUtc(asOf)} LIMIT 2`);
   const exit = exits[0];
-  if (exit && (exits.length > 1 || exit.handedOverAt > exit.recordedAt
-    || !states.some(row => row.id === exit.assetHistoryId && row.source === "disposition" && row.sourceId === exit.exitId
-      && row.operator === exit.recordedBy && (row.fromStatus === "AVAILABLE" || row.fromStatus === "DISABLED")
-      && row.toStatus === "DISABLED"))) history.gap("source_conflict");
+  const retired = states.filter(row => row.source === "disposition" && row.toStatus === "DISABLED");
+  if (exit?.verified) scope.assertExit(exit);
+  // 早期状态历史按事务的默认时刻落库。双方按原件键和操作人核对，终点只取实际交接时刻。
+  const provenExit = exit?.verified && exits.length === 1 && exit.handedOverAt <= exit.recordedAt && retired.length === 1
+    && retired[0].id === exit.assetHistoryId && retired[0].sourceId === exit.exitId && retired[0].operator === exit.recordedBy
+    && (retired[0].fromStatus === "AVAILABLE" || retired[0].fromStatus === "DISABLED");
+  if (!provenExit && (exit || retired.length)) history.gap("source_conflict");
   const sites: AssetSiteChange[] = [];
   const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [assetId]);
   for (const row of transfers) {
@@ -163,8 +181,8 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       else history.add("maintenance", work.id, work.locationId, work.startedAt.getTime(), until);
     }
   }
-  const { pickupOrders } = await readUtilizationPossession(tx, scope, target, history, sites);
+  const { pickupOrders } = await readUtilizationPossession(tx, scope, { assetId, reservedAt }, history, sites);
   readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
-    exit?.handedOverAt.getTime() ?? null, locationId, pickupOrders);
+    provenExit ? exit.handedOverAt.getTime() : null, locationId, pickupOrders, asset.updatedAt <= asOf ? asset.status : undefined);
   return asset.itemGroup.unit;
 }

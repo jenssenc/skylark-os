@@ -61,10 +61,17 @@ export interface WaitlistDelegation {
   delegationId: string; employeeId: string; locationId: string; expiresAt: string; state: "active" | "revoked" | "expired";
 }
 export interface WaitlistDelegated { customerId: string; delegationId: string }
+/** 对外只给可解释的机会原因。渠道回执和发送人的权限细节留在原账，不透出供应商消息。 */
+export const WAITLIST_NOTICE_REASONS = [
+  "not_consented", "contact_unavailable", "contact_changed", "channel_unavailable", "frequency_limited",
+  "intent_changed", "opportunity_expired", "supply_lost", "supply_changed", "invalid_source", "notice_unavailable",
+  "authority_changed", "permission_unavailable", "channel_failed", "delivery_unknown"
+] as const;
+export type WaitlistNoticeReason = typeof WAITLIST_NOTICE_REASONS[number];
 export interface WaitlistOpportunity {
   opportunityId: string; revision: number; observedAt: string; expiresAt: string;
   status: "pending" | "queued" | "accepted" | "delivered" | "failed" | "unknown" | "skipped";
-  reason?: string; openedAt?: string; acceptedAt?: string; deliveredAt?: string;
+  reason?: WaitlistNoticeReason; openedAt?: string; acceptedAt?: string; deliveredAt?: string;
 }
 export interface WaitlistIntent {
   intentId: string; revision: number; status: WaitlistStatus; fields: WaitlistFields;

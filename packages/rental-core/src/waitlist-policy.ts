@@ -26,18 +26,21 @@ export function storedWaitPolicy(value: unknown): RentalWaitlistPolicy {
 }
 
 /** 旧表单不含候补字段，不能通过保存别的设置把商户已有的低频策略重置。 */
-export function mergeWaitPolicy(scope: WaitScope, previous: unknown, input: RentalWaitlistPolicy | undefined) {
-  if (input === undefined) return previous === undefined ? undefined : storedWaitPolicy(previous);
+export function mergeWaitPolicy(previous: unknown, input: RentalWaitlistPolicy | undefined) {
+  if (input === undefined) return { policy: previous === undefined ? undefined : storedWaitPolicy(previous), changed: false };
   const parsed = schema.safeParse(input);
   if (!parsed.success) throw new BadRequestException("候补批次、通知频率或保留天数超出允许范围");
-  if (requestFingerprint(previous) === requestFingerprint(parsed.data)) return parsed.data;
+  return { policy: parsed.data, changed: requestFingerprint(previous) !== requestFingerprint(parsed.data) };
+}
+
+/** 仅恢复到货短信开关也会重新允许派发，不能略过与调整候补策略相同的管理权校验。 */
+export function assertWaitPolicyManager(scope: WaitScope) {
   const current = getRequestIdentity();
   if (current?.tenantId !== scope.tenantId || current.workspaceId !== scope.workspaceId || !current.userId
     || current.audience !== "operator" || current.isSaasAdmin || current.locationScope?.mode !== "all"
     || !canManageWorkspaceWideNotifications(current.dataScope, getRequestLocationIds())
     || ![WAITLIST_NOTIFY, "system:integration:manage"].every(code => current.permissions?.includes(code) || current.permissions?.includes("*")))
     throw new ForbiddenException("修改候补通知策略需要当前空间通知及候补管理权限");
-  return parsed.data;
 }
 
 export async function readWaitPolicy(tx: Pick<WaitTx, "$queryRaw">, scope: WaitScope): Promise<RentalWaitlistPolicy> {

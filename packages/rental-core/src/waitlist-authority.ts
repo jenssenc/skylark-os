@@ -42,6 +42,26 @@ export function waitActor(client?: ClientRequestContext, permission = WAITLIST_V
 export function assertPlaces(actor: WaitActor, ids: string[]) {
   if (actor.locations && ids.some(id => !actor.locations!.includes(id))) throw new ForbiddenException("候补涉及未授权地点");
 }
+/** 作业已持工作区锁，不可反向等待员工请求持有的身份锁。竞争时整笔派发准备回滚，
+ * 仍由原任务重核；这里只冻结撤权事实，角色和范围仍由原空间读取器解释。 */
+export async function lockWaitApprover(tx: WaitTx, { tenantId, workspaceId }: WaitScope, userId: string) {
+  const members = await tx.$queryRaw<Array<{ base: string | null; member: string | null }>>(sql`
+    SELECT u."roleId" AS base,m."roleId" AS member FROM "User" u JOIN workspace_members m
+      ON m."userId"=u.id AND m."tenantId"=u."tenantId"
+    WHERE u."tenantId"=${tenantId} AND u.id=${userId} AND m."workspaceId"=${workspaceId} AND m."isActive"
+    FOR SHARE OF u,m NOWAIT`);
+  if (members.length !== 1) throw new ForbiddenException("候补批次确认人已失去原经营空间资格");
+  const linked = await tx.$queryRaw<Array<{ roleId: string }>>(sql`SELECT "roleId" FROM "UserRole"
+    WHERE "userId"=${userId} ORDER BY "roleId" FOR SHARE NOWAIT`);
+  const ids = [...new Set([members[0].base, members[0].member, ...linked.map(r => r.roleId)].filter(Boolean))];
+  if (!ids.length) return;
+  const roles = sql`SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB))`;
+  const locked = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM "Role" WHERE "tenantId"=${tenantId}
+    AND id IN (${roles}) ORDER BY id FOR SHARE NOWAIT`);
+  if (locked.length !== ids.length) throw new ForbiddenException("候补批次确认人角色不可用");
+  await tx.$queryRaw(sql`SELECT p.id FROM "RolePermission" rp JOIN "Permission" p ON p.id=rp."permissionId"
+    WHERE rp."roleId" IN (${roles}) ORDER BY rp."roleId",p.id FOR SHARE OF rp,p NOWAIT`);
+}
 export async function waitCustomer(tx: WaitTx, { tenantId, workspaceId }: WaitScope, customerId: string) {
   const [customer] = await tx.$queryRaw<{ phone: string }[]>(sql`SELECT a."loginPhone" AS phone FROM customer_profiles c
     JOIN customer_accounts a ON a."tenantId"=c."tenantId" AND a."customerId"=c.id

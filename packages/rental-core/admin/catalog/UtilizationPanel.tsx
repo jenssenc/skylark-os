@@ -1,13 +1,16 @@
 /** 在册数量时间与库存快照独立。展示原始整数和重叠区间，不把未覆盖时间推作闲置。 */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, Button, DatePicker, ListSection, RecordDetailStack, RecordFacts, Segmented, Table } from "@rental-os/platform-admin/ui";
-import { ASSET_TIME_KINDS, type AssetTimeGapReason, type AssetUtilizationQuery } from "@rental-os/rental-core";
+import { ASSET_TIME_KINDS, type AssetTimeFact, type AssetTimeGapReason, type AssetUtilizationQuery } from "@rental-os/rental-core";
 import { businessDateKey, businessInstantAt } from "@rental-os/rental-core/business-day";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import type { RentalCatalogPageContext } from "./page-context";
+import { RENTAL_CATALOG_PAGES } from "./pages";
+import { rentalWorkOrderLocation } from "../work-orders/pages";
 
 const labels = { registered: "在册", rented: "实际出租", reserved: "预占", buffer: "周转缓冲", maintenance: "养护", control: "管控", transit: "在途", disabled: "停用", idle: "可证闲置" };
 const states = { complete: "完整", missing: "缺失", partial: "部分覆盖", conflict: "有冲突", not_applicable: "不适用" };
@@ -44,7 +47,7 @@ export function UtilizationSection({ context, subject, effectiveTo }: {
 export function UtilizationPanel({ context, subject, initial }: {
   context: RentalCatalogPageContext; subject: Subject; initial: Range;
 }) {
-  const { t, locale } = useLocale();
+  const { t, locale } = useLocale(), host = useCorePageHost();
   const [mode, setMode] = useState("object");
   const [range, setRange] = useState(initial);
   const { timeZone, locationId } = subject;
@@ -53,21 +56,38 @@ export function UtilizationPanel({ context, subject, initial }: {
     : mode === "stock" ? { kind: "stock", itemGroupId: subject.itemGroupId, locationId, ...range }
     : { kind: "lot", lotId: subject.id, ...range };
   const start = businessDateBinding(timeZone, range.startAt), end = businessDateBinding(timeZone, range.endAt);
+  const canRead = () => !!context.scopeKey && context.currentScopeKey() === context.scopeKey
+    && host.canAccess("rental", [{ resource: "asset.profit", action: "view" }, { resource: "order", action: "view" }]);
   const valid = businessInstantValid(range.startAt) && businessInstantValid(range.endAt)
     && Date.parse(range.startAt) < Date.parse(range.endAt) && Date.parse(range.endAt) <= Date.now();
-  const query = useQuery({ queryKey: ["rental-core", "utilization", context.scopeKey, params], enabled: valid, retry: false, gcTime: 0,
+  const query = useQuery({ queryKey: ["rental-core", "utilization", context.scopeKey, params, timeZone], enabled: valid && canRead(),
+    retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       const result = await context.api.assetUtilization(params, { signal });
       const target = result.target;
       const matches = target.kind === "stock" ? params.kind === "stock" && target.itemGroupId === params.itemGroupId && target.locationId === params.locationId
         : target.kind === "lot" ? params.kind === "lot" && target.lotId === params.lotId
         : params.kind === "asset" && target.assetId === params.assetId && target.locationId === params.locationId;
-      if (!matches || signal.aborted || result.timeZone !== timeZone || context.currentScopeKey() !== context.scopeKey
+      if (!matches || signal.aborted || result.timeZone !== timeZone || !canRead()
         || Date.parse(result.window.startAt) !== Date.parse(range.startAt) || Date.parse(result.window.endAt) !== Date.parse(range.endAt))
         throw new Error(t("经营范围已变化"));
       return result;
     } });
+  if (!canRead()) return <Alert type="warning" title={t("经营读取受限")} />;
   const data = valid && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  // 只有单件的工单和管控明确提供原对象号。在途还可能是交接事件，不能当成调拨单号。
+  const sourceLink = (row: AssetTimeFact) => {
+    if (subject.kind !== "asset" || (row.kind !== "maintenance" && row.kind !== "control")) return row.sourceId;
+    const page = row.kind === "maintenance" ? rentalWorkOrderLocation(row.sourceId)
+      : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.controls.id };
+    const definition = host.pages.get(corePageKey(page.coreId, page.pageId))?.definition;
+    if (!definition || !host.canAccess(page.coreId, definition.permissions)) return row.sourceId;
+    return <Button type="link" onClick={() => {
+      if (!canRead() || !host.canAccess(page.coreId, definition.permissions) || !data?.sources.includes(row)) return;
+      const filter = row.kind === "control" ? "?" + new URLSearchParams({ assetId: subject.id, controlId: row.sourceId }) : "";
+      host.navigate(resolveCorePageLocation(host.pages, page) + filter);
+    }}>{row.sourceId}</Button>;
+  };
   const formatter = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (time: string) => formatter.format(new Date(time));
   const span = (row: { startAt: string; endAt: string }) => <>{at(row.startAt)}<br />{at(row.endAt)}</>;
@@ -105,7 +125,7 @@ export function UtilizationPanel({ context, subject, initial }: {
         ]} /></ListSection>
         <ListSection title={t("原始来源")}><Table dataSource={data.sources} rowKey={row => JSON.stringify(row)} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
           { title: t("期间"), render: (_, row) => span(row) }, { title: t("类型"), render: (_, row) => t(labels[row.kind]) },
-          { title: t("数量"), dataIndex: "quantity" }, { title: t("地点"), render: (_, row) => row.locationId ?? "—" }, { title: t("来源"), dataIndex: "sourceId" }
+          { title: t("数量"), dataIndex: "quantity" }, { title: t("地点"), render: (_, row) => row.locationId ?? "—" }, { title: t("来源"), render: (_, row) => sourceLink(row) }
         ]} /></ListSection>
       </RecordDetailStack>}
     </QueryState>}

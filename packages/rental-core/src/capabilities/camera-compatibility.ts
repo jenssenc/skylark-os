@@ -82,15 +82,32 @@ function refMatches(ref: RentalCompatibilityEntityRef, line: RentalCapabilityEqu
   return Boolean(ref.field && ref.value) && str((line.attributes as Attr)[ref.field!]) === ref.value;
 }
 
+// 存储和接口按机身指向附件登记，卡口、充电器和适配机型按附件指向主件登记。
+function matchesAccessoryPair(row: RentalCompatibilityRelation, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine, match: typeof refMatches) {
+  if (row.relationType === "storage_support" || row.relationType === "port_support")
+    return match(row.source, parent) && match(row.target, accessory);
+  return match(row.source, accessory) && match(row.target, parent);
+}
+
+/** 只决定是否继续查单件。目录阶段没有单件号，不能直接据此承诺可交付。 */
+export function cameraAccessoryNeedsUnit(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine): boolean {
+  const possible = (ref: RentalCompatibilityEntityRef, line: RentalCapabilityEquipmentLine) => ref.kind === "asset"
+    ? !!ref.id && line.inventoryMode === "serialized" : refMatches(ref, line);
+  return relationsOf(config).some(row => row.outcome === "allow" && row.relationType !== "equipment_target"
+    && (row.source.kind === "asset" || row.target.kind === "asset") && matchesAccessoryPair(row, accessory, parent, possible));
+}
+
 /** 候补的附件替换必须能正向证明与实际主件适配。不能把没有触发报价阻断当作存在适配依据。 */
 export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
   parent: RentalCapabilityEquipmentLine): boolean {
-  const matches = relationsOf(config).filter(row => refMatches(row.source, accessory) && refMatches(row.target, parent));
+  const matches = relationsOf(config).filter(row => matchesAccessoryPair(row, accessory, parent, refMatches));
   if (matches.some(row => row.outcome !== "allow")) return false;
   if (matches.some(row => row.relationType === "model_fit")) return true;
   const body = parent.attributes, item = accessory.attributes;
   if (item.role === "lens" && body.role === "body") {
-    const mount = str(body.mount), format = str(body.sensorFormat), covers = str(item.coversFormat);
+    const mount = str(body.assetMountOverride) ?? str(body.mount), format = str(body.sensorFormat), covers = str(item.coversFormat);
     return !!mount && !!format && !!covers && FORMAT_RANK[covers] >= FORMAT_RANK[format]
       && (item.mount === mount || matches.some(row => row.relationType === "mount_adapter"));
   }

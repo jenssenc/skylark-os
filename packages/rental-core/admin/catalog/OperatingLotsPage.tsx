@@ -7,8 +7,9 @@ import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts"
 import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, Checkbox, DatePicker, Drawer, Form, Input, ListSection, RecordDetailStack, RecordFacts, SaveButton, Select, Table } from "@rental-os/platform-admin/ui";
-import { lotActionSchema, type OperatingLot, type OperatingLotView, type LotAction, type RegisterLot, type RestructureLot } from "@rental-os/rental-core";
+import { lotActionSchema, periodMonth, type OperatingLot, type OperatingLotView, type LotAction, type RegisterLot, type RestructureLot } from "@rental-os/rental-core";
 import { useOrderEditor } from "../orders/useOrderEditor";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { createLotRecovery } from "./operating-lot-operation";
 import { assetExitLocation, assetPeriodLocation, RENTAL_CATALOG_PAGES } from "./pages";
@@ -18,9 +19,11 @@ type Values = Partial<RegisterLot & RestructureLot>;
 type Editor = { id: string; action: LotAction; revision: number; sequence: number; parents: OperatingLotView[]; timeZone: string };
 export function OperatingLotsPage(context:RentalCatalogPageContext) {
   const {lotId=""}=useParams<{lotId:string}>();const [search]=useSearchParams(),acquisitionId=search.get("acquisitionId")??"";
-  return <LotsBody key={JSON.stringify([context.scopeKey,lotId,acquisitionId])} {...context} lotId={lotId} acquisitionId={acquisitionId}/>;
+  const months = search.getAll("month");
+  const month = months.length === 1 ? periodMonth.safeParse(months[0]).data : undefined;
+  return <LotsBody key={JSON.stringify([context.scopeKey,lotId,acquisitionId])} {...context} lotId={lotId} acquisitionId={acquisitionId} month={month}/>;
 }
-function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:string}) {
+function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:string;month?:string}) {
   const {api,scopeKey,currentScopeKey,lotId,acquisitionId}=context,host=useCorePageHost(),{t,locale}=useLocale(),{message}=App.useApp();
   const active=useRef(false),live=useRef({host,scopeKey,lotId});live.current={host,scopeKey,lotId};
   useLayoutEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
@@ -67,8 +70,25 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
   const sourceSnapshot=useRef(source);sourceSnapshot.current=acquisition.isFetching?undefined:source;
   const listSnapshot=useRef(rows);listSnapshot.current=list.isFetching?undefined:rows;
   const format=(value:string|null)=>value&&timeZone?new Intl.DateTimeFormat(locale,{timeZone,dateStyle:"medium",timeStyle:"short"}).format(new Date(value)):t("未结束");
-  const navigate=(id?:string)=>{assertRead();const target=id?{coreId:"rental",pageId:RENTAL_CATALOG_PAGES.operatingLotDetail.id,params:{lotId:id}}:{coreId:"rental",pageId:RENTAL_CATALOG_PAGES.operatingLots.id};
-    const page=live.current.host.pages.get(corePageKey(target.coreId,target.pageId));if(!page||!live.current.host.canAccess(target.coreId,page.definition.permissions))throw new Error(t("经营批次读取受限"));live.current.host.navigate(resolveCorePageLocation(live.current.host.pages,target));};
+  const navigate = (id?: string) => {
+    assertRead();
+    const target = id ? { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id, params: { lotId: id } }
+      : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLots.id };
+    const page = live.current.host.pages.get(corePageKey(target.coreId, target.pageId));
+    if (!page || !live.current.host.canAccess(target.coreId, page.definition.permissions)) throw new Error(t("经营批次读取受限"));
+    const search = context.month ? "?month=" + context.month : "";
+    live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, target) + search);
+  };
+  const canReadPeriod = () => canRead() && live.current.host.pages.has(corePageKey("rental", RENTAL_CATALOG_PAGES.period.id))
+    && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions);
+  const openPeriod = (id: string, payments = false) => {
+    assertRead();
+    if (!record || snapshot.current !== record || !data || !canReadPeriod()) return;
+    const month = context.month ?? businessDateKey(new Date().toISOString(), data.timeZone).slice(0, 7);
+    const search = new URLSearchParams({ month, type: "lot" });
+    if (payments) search.set("tab", "payments");
+    live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, assetPeriodLocation("lot", id)) + "?" + search);
+  };
   const refresh=async()=>{assertRead();preparation.current++;setPrepared(undefined);const result=await Promise.allSettled([(lotId?detail:list).refetch({throwOnError:true}),...(source?[acquisition.refetch({throwOnError:true})]:[])]);assertRead();const failed=result.find((r):r is PromiseRejectedResult=>r.status==="rejected");if(failed)throw failed.reason;};
   const openRegister=()=>{assertWrite();if(blocked||!source||sourceSnapshot.current!==source||source.record.status!=="confirmed"||!timeZone)return;
     form.resetFields();form.setFieldsValue({quantity:1,owner:{kind:"unknown",name:null},acquisitionId,acquisitionRevision:source.record.revision});setEditor({id:crypto.randomUUID(),action:"register",revision:0,parents:[],timeZone,sequence:++sequence.current});};
@@ -112,11 +132,10 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
       {acquisitionId?<QueryState loading={acquisition.isLoading} error={acquisition.error} onRetry={()=>acquisition.refetch({throwOnError:true})}>{source&&<Button disabled={blocked||!canWrite()||source.record.status!=="confirmed"||acquisition.isFetching} onClick={openRegister}>{t("从此凭证接收登记批次")}</Button>}</QueryState>
         :<p>{t("请从已确认取得凭证进入经营批次登记。")}</p>}</>}
     {lotId&&<QueryState loading={detail.isLoading} error={detail.error} onRetry={refresh}>{data&&record&&<>{facts(record)}
-      {host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions) && <Button disabled={detail.isFetching} onClick={() => {
-        assertRead();
-        if (snapshot.current === record && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions))
-          host.navigate(resolveCorePageLocation(host.pages, assetPeriodLocation("lot", record.id)));
-      }}>{t("经营核对")}</Button>}
+      {record.effectiveTo && <Alert type="info" title={t("原批次已拆并，仅供追溯")} />}
+      {canReadPeriod() && <Button disabled={detail.isFetching} onClick={() => openPeriod(record.id)}>
+        {[t("经营核对"), context.month].filter(Boolean).join(" · ")}
+      </Button>}
       {host.canAccess("rental", RENTAL_CATALOG_PAGES.exits.permissions) && <Button disabled={detail.isFetching} onClick={() => {
         assertRead();
         if (snapshot.current === record && live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.exits.permissions))
@@ -133,14 +152,33 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
         <QueryState loading={costs.isLoading || costs.isFetching} error={costs.error} onRetry={() => costs.refetch({throwOnError:true})}>
           {currentCosts && <><p>{t("按当前确认的成本修订展示本批次份额；父批次与后继批次的金额分别对应各自的有效期间。")}</p>
             <Table rowKey="rootId" dataSource={currentCosts.rows} pagination={false} scroll={{x:660}} columns={[
-              {title:t("原根批次"),dataIndex:"rootId"},{title:t("接收关联标识"),dataIndex:"claimId"},
+              {title:t("原根批次"),dataIndex:"rootId"},{title:t("接收关联标识"),render:(_, row) =>
+                host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions) ? <Button type="link" onClick={() => {
+                  assertRead();
+                  if (snapshot.current !== record || !canReadCost() || !live.current.host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions)) return;
+                  const to = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id, params: { acquisitionId: row.acquisitionId } };
+                  live.current.host.navigate(resolveCorePageLocation(live.current.host.pages, to) + "?" + new URLSearchParams({ claimId: row.claimId }));
+                }}>{row.claimId}</Button> : row.claimId},
               {title:t("份额数量"),render:(_v,row)=>`${row.quantity} ${currentCosts.unit}`},
               {title:t("已确认成本修订"),render:(_v,row)=>row.confirmedCostRevision ?? t("取得成本待核")},
               {title:t("资本化成本"),render:(_v,row)=>costAmount(row.capital)},{title:t("日常费用"),render:(_v,row)=>costAmount(row.expense)}
             ]}/></>}
         </QueryState>
       </ListSection>}
-      <ListSection title={t("父子批次")}>{[...record.parentIds,...record.childIds].map(id=><Button key={id} disabled={detail.isFetching} onClick={()=>{assertRead();if(snapshot.current===record)navigate(id);}}>{id}</Button>)}</ListSection>
+      {(record.parentIds.length > 0 || record.childIds.length > 0) && <ListSection title={t("父子批次")}>
+        <Table rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={[
+          ...record.parentIds.map(id => ({ id, relation: "原批次" })),
+          ...record.childIds.map(id => ({ id, relation: "后继批次" }))
+        ]} columns={[
+          { title: t("父子批次"), render: (_, row) => t(row.relation) },
+          { title: t("经营批次"), render: (_, row) => <Button type="link" disabled={detail.isFetching} onClick={() => {
+            assertRead();
+            if (snapshot.current === record) navigate(row.id);
+          }}>{row.id}</Button> },
+          ...(canReadPeriod() ? [{ title: t("操作"), render: (_: unknown, row: { id: string }) =>
+            <Button disabled={detail.isFetching} onClick={() => openPeriod(row.id, true)}>{t("成本与支出")}</Button> }] : [])
+        ]} />
+      </ListSection>}
       <ListSection title={t("原办理履历")}><Table rowKey={row=>row.after.revision} dataSource={data.history} pagination={false} columns={[
         {title:t("原操作号"),dataIndex:"operationId"},{title:t("动作"),render:(_v,row)=>t(row.action==="register"?"批次登记":"批次拆并")},{title:t("办理原因"),dataIndex:"reason"},
         {title:t("实际登记时间"),render:(_v,row)=>format(row.recordedAt)}]}/></ListSection>

@@ -1,7 +1,7 @@
 /** 与原 Guard 的封闭方法表对齐。客户端不接受员工、租户、空间或授权状态；操作号同时绑定请求头和正文。 */
 import { arrayOf, objectOf, clientOperation, ref, type SchemaObject, type ContractOperation } from "./http-openapi-contract";
 import { RENTAL_CURRENCY_CODES, RENTAL_PRICING_UNIT_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
-import { WAITLIST_STATUSES } from "./waitlist";
+import { WAITLIST_NOTICE_REASONS, WAITLIST_STATUSES } from "./waitlist";
 import { waitlistPermission } from "./http-waitlist-policy";
 
 const text: SchemaObject = { type: "string" }, id = { ...text, minLength: 1, maxLength: 191, pattern: "^[A-Za-z0-9_.:-]+$" };
@@ -34,7 +34,7 @@ const intent = { intentId: id, revision: positive, status: state, fields, create
 const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation) };
 const quote = obj({ quoteId: id, expiresAt: at, currency: values(...RENTAL_CURRENCY_CODES), payableAmount: number, depositAmount: number,
   receivableAmount: number, preAuthAmount: number, difference: number, comparedQuoteId: id }, ["quoteId","expiresAt","currency","payableAmount","depositAmount","receivableAmount","preAuthAmount"]);
-const notice = { opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: text, acceptedAt: at, deliveredAt: at, openedAt: at,
+const notice = { opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: values(...WAITLIST_NOTICE_REASONS), acceptedAt: at, deliveredAt: at, openedAt: at,
   status: values("pending","queued","accepted","delivered","failed","unknown","skipped") };
 const noticeFields = ["opportunityId","revision","observedAt","expiresAt","status"];
 const receipt = obj({ state: values("committed"), operationId: op, action: values("register","revise","pause","resume","cancel","delegate","revoke","open","quote","order","notify"),

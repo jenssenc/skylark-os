@@ -1,5 +1,6 @@
 import type { SharedCustomerProfile } from "@rental-os/shared";
 import { getCustomer } from "../../api/customers";
+import { mayDelegate, mayReadCustomerWaitlist } from "../../api/waitlist";
 import { listOrders } from "../../api/orders";
 import { orderStatusLabel } from "../../core/labels";
 import { blockedState, errorState, handleCommonViewAction, loadingState, readyState, type ViewState } from "../../core/page";
@@ -24,14 +25,14 @@ Page({
       const customer = await getCustomer(this.data.id);
       this.customer = customer;
       this.setData({ canWaitlist: customer.id === this.data.id && customer.customerType === "personal" && customer.status === "active"
-        && can("rental-core:waitlist:manage") && can("rental-core:waitlist:view") && can("rental-os:member:view") });
+        && mayReadCustomerWaitlist(), canDelegate: mayDelegate() });
       const orders = await listOrders().catch(() => []);
       const customerOrders = orders.filter((order) => order.customerId === customer.id);
       this.setData({ view: readyState(), name: customer.name, initial: initialOf(customer.name), phoneMasked: customer.phoneMasked || maskPhone(customer.phone), identityNoMasked: customer.identityNoMasked ?? "", email: customer.email ?? "", type: customer.customerType === "corporate" ? "企业客户" : "个人客户", typeBadge: customer.customerType === "corporate" ? "企业客户" : "普通客户", status: customer.status === "active" ? "正常" : "已停用", registeredAt: formatBusinessDate(customer.createdAt, cachedContext()?.locations[0]?.timezone ?? "Asia/Shanghai"), corporateName: customer.corporateName ?? "", address: customer.region ?? "", canEdit: canTenant(customer.customerType === "corporate" ? "rental-os:corporate:manage" : "rental-os:member:manage"), canCreateOrder: can("rental-os:order:create"), cooperationCount: customerOrders.length, orders: customerOrders.slice(0, 5).map((order) => ({ id: order.id, orderNo: order.orderNo, status: orderStatusLabel(order.status) })) });
     } catch (error) { this.setData({ view: errorState(error) }); }
   },
   onWaitlist() {
-    if (this.customer?.id === this.data.id && this.customer.customerType === "personal" && can("rental-core:waitlist:manage"))
+    if (this.customer?.id === this.data.id && this.customer.customerType === "personal" && this.customer.status === "active" && mayReadCustomerWaitlist())
       navigate(buildUrl(ROUTES.waitlist, { id: this.data.id }));
   },
   onCall() {

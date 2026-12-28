@@ -1348,19 +1348,30 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       let waitlistTemplate: RentalNotificationDeliveryRecord["waitlistTemplate"];
       if (current.businessObjectType === "waitlist" || current.eventCode === "waitlist.available") {
         if (!this.contacts.waitlistDispatch) throw new ForbiddenException("候补提醒缺少发送前复核");
-        const decision = await this.contacts.waitlistDispatch(tx, current);
-        if (typeof decision === "string") {
-          const closed = await tx.rentalNotificationLog.updateMany({ where: { id, tenantId, workspaceId, revision: observed.revision },
-            data: { status: "failed", errorMessage: "候补机会已失效或发送依据不足", leaseUntil: null, nextAttemptAt: null,
-              maxAttempts: current.attempts, revision: { increment: 1 } } });
-          if (!closed.count) throw new ConflictException("原候补任务已变化");
-          await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=COALESCE(reason,${decision})
+        const skip = async (result: { reason: string } | { retryAt: string }) => {
+          const stop = "reason" in result;
+          const updated = await tx.rentalNotificationLog.updateMany({ where: { id, tenantId, workspaceId, revision: observed.revision },
+            data: { status: "failed", leaseUntil: null, revision: { increment: 1 }, ...(stop
+              ? { errorMessage: "候补机会已失效或发送依据不足", nextAttemptAt: null, maxAttempts: current.attempts }
+              : { errorMessage: "短信发送频率已达到安全上限", nextAttemptAt: date(result.retryAt) }) } });
+          if (updated.count !== 1) throw new ConflictException("原候补任务已变化");
+          if (stop) await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=COALESCE(reason,${result.reason})
             WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "logId"=${id}`);
-          const ended = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
-          if (!ended) throw new ConflictException("原候补记录不可用");
+          const saved = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
+          if (!saved) throw new ConflictException("原候补记录不可用");
           await this.contacts.events?.notification(tx, { tenantId, workspaceId }, id);
-          return this.notificationDelivery(ended);
-        }
+          return this.notificationDelivery(saved);
+        };
+        const decision = await this.contacts.waitlistDispatch(tx, current);
+        if (typeof decision === "string") return skip({ reason: decision });
+        // 复权、双桶限频、机会和原任务状态共同提交。限频等待不算派发，也不消耗尝试次数。
+        if (!current.recipientFingerprint) return skip({ reason: "contact_unavailable" });
+        const rate = await this.reserveSmsRate(tenantId, workspaceId, current.recipientFingerprint, new Date().toISOString(), tx);
+        if (!rate.allowed) return skip({ retryAt: rate.retryAt });
+        const won = await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "dispatchedAt"=(clock_timestamp() AT TIME ZONE 'UTC')
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${current.businessObjectId} AND "logId"=${id}
+            AND reason IS NULL AND "dispatchedAt" IS NULL AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')`);
+        if (won !== 1) throw new ConflictException("候补机会已变化，本次未派发");
         waitlistTemplate = decision;
       }
       // 沿原状态和操作键保留运输不确定性。先提交这个不可重发状态，再访问

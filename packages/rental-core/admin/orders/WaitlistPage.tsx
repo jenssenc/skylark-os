@@ -11,7 +11,7 @@ import { Alert, Button, DataTableStatus, DataTableText, DatePicker, ListFilterIt
 import { useWaitlistClient } from "./WaitlistOrderSource";
 import { waitlistStatuses as status } from "./WaitlistInsightPanel";
 import { WaitlistDelegation } from "./WaitlistDelegation";
-import { WAITLIST_STATUSES, type WaitlistIntent, type WaitlistStaffListQuery, type WaitlistStatus } from "@rental-os/rental-core";
+import { RENTAL_PRICING_UNIT_LABELS, WAITLIST_STATUSES, type WaitlistIntent, type WaitlistStaffListQuery, type WaitlistStatus } from "@rental-os/rental-core";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { RENTAL_ORDER_PAGES } from "./pages";
@@ -44,9 +44,19 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const { t, locale } = useLocale(), host = useCorePageHost();
   const { api, session, navigation } = useRentalOrderContext();
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState("list");
   const [historyPage, setHistoryPage] = useState(1);
   const can = (action: string) => session.authenticated && session.sessionVerified && host.canAccess("rental", [{ resource: "waitlist", action }]);
+  const canNotify = can("notify") && session.hasPermission("system:integration:manage") && session.user?.locationScope?.mode === "all"
+    && (session.user.dataScope === "all" || session.user.dataScope === "store");
+  const canAnalyze = can("analyze") && session.hasPermission("rental-os:order:view");
+  const requested = customerId ? null : params.get("view");
+  const tab = requested === "notify" && canNotify || requested === "statistics" && canAnalyze ? requested : "list";
+  const setTab = (value: string) => {
+    const next = new URLSearchParams(params);
+    if (value === "list") next.delete("view");
+    else next.set("view", value);
+    setParams(next, { replace: true });
+  };
   const client = useWaitlistClient();
   const statusFilter = WAITLIST_STATUSES.find(key => key === params.get("status"));
   const reason = Object.keys(matches).find(key => key === params.get("reason")) as WaitlistStaffListQuery["reason"];
@@ -76,8 +86,10 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
     enabled: mayRead && catalog, queryFn: ({ signal }) => api.itemGroups({ signal }) });
   const placeQuery = useQuery({ queryKey: [...prefix, "locations"], retry: false,
     enabled: mayRead && session.hasPermission("rental-os:station:view"), queryFn: ({ signal }) => api.locations({ signal }) });
-  const places = placeQuery.isSuccess && !placeQuery.isPlaceholderData ? placeQuery.data.map(row => ({ value: row.id, label: row.name })) : [];
-  const items = itemQuery.isSuccess && !itemQuery.isPlaceholderData ? itemQuery.data.map(row => ({ value: row.id, label: row.name })) : [];
+  const locations = mayRead && session.hasPermission("rental-os:station:view") && placeQuery.isSuccess && !placeQuery.isPlaceholderData ? placeQuery.data : [];
+  const products = mayRead && catalog && itemQuery.isSuccess && !itemQuery.isPlaceholderData ? itemQuery.data : [];
+  const places = locations.map(row => ({ value: row.id, label: row.name }));
+  const items = products.map(row => ({ value: row.id, label: row.name }));
   const place = (id: string) => places.find(place => place.value === id)?.label ?? id;
   const product = (id: string) => items.find(item => item.value === id)?.label ?? id;
   const date = (row: WaitlistIntent, value: string) => new Intl.DateTimeFormat(locale, { timeZone: row.fields.demand.timeZone,
@@ -85,14 +97,14 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   const goods = (row: WaitlistIntent) => row.fields.demand.lines.map(line => product(line.itemGroupId) + " × " + line.quantity).join("、");
   const where = ({ fields: { demand } }: WaitlistIntent) => place(demand.fulfillmentLocationId) + " → " + place(demand.returnLocationId ?? demand.fulfillmentLocationId);
   const listKey = [...prefix, "list", filters];
-  const list = useQuery({ queryKey: listKey, enabled: mayRead && !intentId && tab === "list", retry: false, refetchOnMount: "always",
+  const list = useQuery({ queryKey: listKey, enabled: mayRead && !intentId && tab === "list", retry: false, gcTime: 0, refetchOnMount: "always",
     queryFn: async () => {
       const result = await client.list(filters);
       if (customerId && result.items.some(row => row.customerId !== customerId)) throw new Error(t("候补范围已变化"));
       if (result.page !== page || result.pageSize !== limit) throw new Error(t("候补分页已变化，请刷新"));
       return { rows: result.items, total: result.total };
     } });
-  const read = useQuery({ queryKey: [...prefix, "detail", intentId, historyPage], enabled: mayRead && !!intentId, retry: false, refetchOnMount: "always",
+  const read = useQuery({ queryKey: [...prefix, "detail", intentId, historyPage, customerId], enabled: mayRead && !!intentId, retry: false, gcTime: 0, refetchOnMount: "always",
     queryFn: async () => {
       if (!intentId || !keyOf(intentId)) throw new Error(t("候补编号无效"));
       const item = await client.detail(intentId, { page: historyPage, pageSize: 10 });
@@ -103,16 +115,15 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
     } });
   const row = read.isSuccess && !read.isPlaceholderData && read.fetchStatus === "idle" ? read.data : undefined;
   const demand = row?.fields.demand, last = row?.lastObservation;
-  const canNotify = can("notify") && session.hasPermission("system:integration:manage") && session.user?.locationScope?.mode === "all"
-    && (session.user.dataScope === "all" || session.user.dataScope === "store");
   const delegated = <WaitlistDelegation scope={scope} client={client} row={row} detail={!!intentId} go={go} customerFilter={customerId}
     canManage={can("manage") && session.hasPermission("rental-core:waitlist:manage")}
-    items={itemQuery.isSuccess ? itemQuery.data.filter(item => item.status === "enabled").map(item => ({ label: item.name, value: item.id })) : []}
-    places={placeQuery.isSuccess ? placeQuery.data.filter(item => item.status === "enabled") : []} />;
+    items={products.filter(item => item.status === "enabled").map(item => ({ label: item.name, value: item.id }))}
+    places={locations.filter(item => item.status === "enabled")} />;
   const compact = useCompactList();
   if (!mayRead) return <CorePage title={t("缺货候补")}><Alert type="warning" title={t("候补读取受限")} /></CorePage>;
   if (intentId) return <CorePage title={t("候补详情")} summary={row?.intentId} actions={[
-    { id: "list", kind: "open", label: { default: t("返回候补清单") }, slot: "navigation", open: () => go() },
+    { id: "list", kind: "open", label: { default: t(tab === "statistics" ? "返回转化统计" : tab === "notify" ? "返回到货通知" : "返回候补清单") },
+      slot: "navigation", open: () => go() },
     { id: "reload", kind: "command", label: { default: t("刷新") }, disabled: read.isFetching, execute: () => read.refetch({ throwOnError: true }) }
   ]}>
     {delegated}
@@ -131,6 +142,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
             { key: "other", label: t("允许的其他地点"), value: demand.alternativeLocations?.map(p => place(p.fulfillmentLocationId) + " → " + place(p.returnLocationId ?? p.fulfillmentLocationId) + " · " + t(detailFulfillmentLabels[p.fulfillmentMode])).join("、") || "—" },
             { key: "budget", label: t("偏好预算"), value: demand.budget ? <OrderMoney value={demand.budget.amount} currency={demand.budget.currency} /> : "—" },
             { key: "notice", label: t("短信提醒"), value: t(row.fields.consent?.sms ? "已同意" : "未开启") },
+            ...(row.fields.consent?.sms && row.fields.consent.intervalHours ? [{ key: "interval", label: t("客户提醒间隔（小时）"), value: row.fields.consent.intervalHours }] : []),
             { key: "quote", label: t("报价单"), value: row.quoteId ?? "—" },
             ...(row.orderId && session.hasPermission("rental-os:order:view") ? [{ key: "order", label: t("关联订单"), value:
               <Button onClick={() => navigation.openOrder(row.orderId!)}>{row.orderId}</Button> }] : [])
@@ -139,7 +151,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
             { title: t("需求行"), dataIndex: "lineId" }, { title: t("商品"), render: (_, line) => product(line.itemGroupId) },
             { title: t("数量"), dataIndex: "quantity" }, { title: t("附件所属行"), render: (_, line) => line.parentLineId ?? "—" },
             { title: t("租赁选项"), render: (_, line) => line.pricingGroupId ?? "—" },
-            { title: t("计价单位"), render: (_, line) => line.pricingUnit ?? "—" },
+            { title: t("计价单位"), render: (_, line) => line.pricingUnit ? t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit]) : t("自动") },
             { title: t("使用量"), render: (_, line) => line.usageQuantity ?? "—" },
             { title: t("必要规格"), render: (_, line) => Object.entries(line.requirements ?? {}).map(pair => pair.join(" · ")).join("、") || "—" },
             { title: t("可接受替代"), render: (_, line) => line.alternativeItemGroupIds?.map(product).join("、") || t("仅原型号") }
@@ -209,8 +221,10 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
     {tab === "list" && delegated}
     <Tabs activeKey={tab} onChange={setTab} items={[
       { key: "list", label: t("候补清单"), children: queue },
-      ...(canNotify ? [{ key: "notify", label: t("到货通知"), children: <WaitlistBatchPanel client={client} scope={scope} places={places} open={go} /> }] : []),
-      ...(can("analyze") && session.hasPermission("rental-os:order:view") ? [{ key: "statistics", label: t("转化统计"), children: <WaitlistStatisticsPanel client={client} scope={scope} places={places} items={items} /> }] : [])
+      ...(canNotify ? [{ key: "notify", label: t("到货通知"), children: tab === "notify" && <WaitlistBatchPanel client={client} scope={scope}
+        places={locations.filter(row => row.status === "enabled").map(row => ({ value: row.id, label: row.name }))} open={go} /> }] : []),
+      ...(canAnalyze ? [{ key: "statistics", label: t("转化统计"), children: tab === "statistics" &&
+        <WaitlistStatisticsPanel client={client} scope={scope} places={places} items={items} open={go} /> }] : [])
     ]} />
   </CorePage>;
 }

@@ -37,21 +37,30 @@ export function costEntries(row: AssetPeriodCost, zone: string) {
   return entries;
 }
 
-export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zone: string, gaps: Set<string>) {
+const matchesPayment = (row: AssetPeriodEntry, cost: Pick<AssetPeriodCost,"kind"|"id"|"classification">) =>
+  row.source === cost.kind && row.sourceId === cost.id && row.metric === (cost.classification === "capital" ? "capitalPaid" : "expensePaid");
+
+export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zone: string, gaps: Set<string>, asOf: number,
+  sources: readonly AssetPeriodEntry[]) {
+  const local = payments.map(payment => periodEntry(zone, payment.source.kind, payment.source.id, payment.id, String(payment.source.revision),
+    payment.source.classification === "capital" ? "capitalPaid" : "expensePaid",
+    payment.action === "spend" ? payment.amount : -payment.amount, payment.occurredAt, payment.recordedAt));
+  // 拆并后原凭证已按接收份额进入来源。它占用余额，但不能再生成一份付款或在后继批次改写原收据。
+  const all = local.concat(sources.filter(row => row.source === "receipt" && (row.metric === "capitalPaid" || row.metric === "expensePaid")));
+  const net = (rows: AssetPeriodEntry[]) => rows.length ? sumMoney(rows.map(row => row.amount)) : null;
+  const effective = (row: AssetPeriodEntry) => Date.parse(row.occurredAt) <= asOf;
   for (const cost of costs) {
-    const entries = payments.filter(payment => costKey(payment.source) === costKey(cost));
-    const paid = entries.length ? sumMoney(entries.map(entry => entry.action === "spend" ? entry.amount : -entry.amount)) : null;
-    cost.paid = paid;
-    cost.outstanding = sumMoney([cost.amount, -(paid ?? 0)]);
-    if (cost.outstanding < 0 || paid !== null && paid < 0) gaps.add("payment_conflict");
-    if (cost.amount > 0 && (paid === null || cost.outstanding > 0)) gaps.add("payment_incomplete");
+    const entries = all.filter(entry => matchesPayment(entry, cost));
+    // 当下可办的余额必须包括全部实付。历史期间的完整性只看截至当时发生的款项。
+    cost.paid = net(entries);
+    cost.outstanding = sumMoney([cost.amount, -(cost.paid ?? 0)]);
+    if (Date.parse(cost.serviceFrom) > asOf && !entries.some(effective)) continue;
+    const paid = net(entries.filter(effective));
+    if (paid !== null && (paid < 0 || paid > cost.amount)) gaps.add("payment_conflict");
+    if (cost.amount > 0 && (paid === null || paid < cost.amount)) gaps.add("payment_incomplete");
   }
-  return payments.map(payment => {
-    if (!costs.some(row => costKey(row) === costKey(payment.source))) gaps.add("payment_source_changed");
-    return periodEntry(zone, payment.source.kind, payment.source.id, payment.id, String(payment.source.revision),
-      payment.source.classification === "capital" ? "capitalPaid" : "expensePaid",
-      payment.action === "spend" ? payment.amount : -payment.amount, payment.occurredAt, payment.recordedAt);
-  });
+  if (all.some(row => effective(row) && !costs.some(cost => matchesPayment(row,cost)))) gaps.add("payment_source_changed");
+  return local;
 }
 
 /** 原调节以有效的原资金分录为准。多件多笔时只有原件能逐笔证明的份额才给出现金日期。 */

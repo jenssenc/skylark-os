@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import type { RentalQuoteInventoryReader } from "./quote-inventory-basis";
 import type { RentalQuoteConfigurationReader } from "./quote-configuration";
 import type { RentalQuoteCapabilityTransaction } from "./postgres-quote-capabilities";
+import type { WaitlistNoticeReason } from "./waitlist";
 
 export interface RentalBusinessFactTransaction extends RentalQuoteCapabilityTransaction {
   $queryRaw: Prisma.TransactionClient["$queryRaw"];
@@ -28,7 +29,7 @@ export type RentalBusinessFactStorage<TTransaction extends RentalBusinessFactTra
 
 export interface RentalBusinessFactContacts<TTransaction extends RentalBusinessFactTransaction> {
   /** 只在原发送认领事务中执行。拒绝会关闭本条候补提醒，不触发新发送。 */
-  waitlistDispatch?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>): Promise<string | {
+  waitlistDispatch?(tx: TTransaction, log: Prisma.RentalNotificationLogGetPayload<object>): Promise<WaitlistNoticeReason | {
     providerTemplateCode: string; variableKeys: string[];
   }>;
   resolveWorkspaceId(client: RentalBusinessFactTransaction, tenantId: string): PromiseLike<string>;

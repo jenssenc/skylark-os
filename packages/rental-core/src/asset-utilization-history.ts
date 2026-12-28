@@ -43,11 +43,17 @@ export class UtilizationHistory {
 /** 起租前的准备和之后的预占在实际领取、撤销或失效时截止。不能把预占算成已出租。 */
 export function readReservationTimeline(history: UtilizationHistory, sourceId: string, locationId: string, quantity: number,
   start: number, end: number, boundAt: number, releasedAt: number, rule: RentalRuleConfig) {
+  if (![start, end, boundAt, releasedAt].every(Number.isFinite)) {
+    history.gap("reservation_missing", history.start, history.end, sourceId);
+    return;
+  }
   const until = Math.min(end, releasedAt, history.end);
   if (boundAt >= until || until <= history.start) return;
   const minutes = rule?.fulfillment?.pickupBufferMinutes ?? 0;
-  if (!Number.isSafeInteger(minutes) || minutes < 0 || !Number.isFinite(new Date(start - minutes * 60_000).getTime())
-    || !Number.isFinite(new Date(end + (rule?.fulfillment?.returnBufferMinutes ?? 0) * 60_000).getTime()) || start >= end) {
+  const turnaround = rule?.fulfillment?.returnBufferMinutes ?? 0;
+  if (!Number.isSafeInteger(minutes) || minutes < 0 || !Number.isSafeInteger(turnaround) || turnaround < 0
+    || !Number.isFinite(new Date(start - minutes * 60_000).getTime())
+    || !Number.isFinite(new Date(end + turnaround * 60_000).getTime()) || start >= end) {
     history.gap("reservation_missing", boundAt, until, sourceId);
     return;
   }
@@ -175,9 +181,37 @@ export function readStockTimeline(history: UtilizationHistory, locationId: strin
 export interface AssetSiteChange { at: number; locationId: string; sourceId: string }
 export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: string | null; toStatus: string; source: string; sourceId: string | null }
 
+/** 同一事务可能写入多条同毫秒事件。顺序只由前后状态推导，分叉或断链的这段时间留待核。 */
+function assetTransitions(rows: readonly AssetStateEntry[]) {
+  const transitions: Array<{ at: number; first?: AssetStateEntry; last?: AssetStateEntry }> = [];
+  for (let i = 0; i < rows.length;) {
+    const start = i, at = rows[i++].createdAt.getTime();
+    while (i < rows.length && rows[i].createdAt.getTime() === at) i++;
+    if (i === start + 1) {
+      transitions.push({ at, first: rows[start], last: rows[start] });
+      continue;
+    }
+    const next = new Map(rows.slice(start, i).map(row => [row.fromStatus, row]));
+    if (next.size !== i - start) {
+      transitions.push({ at });
+      continue;
+    }
+    const first = next.get(transitions.at(-1)?.last?.toStatus ?? null);
+    let last = first;
+    while (last) {
+      next.delete(last.fromStatus);
+      if (!next.size) break;
+      last = next.get(last.toStatus);
+    }
+    transitions.push(last ? { at, first, last } : { at });
+  }
+  return transitions;
+}
+
 /** 地点只从冻结的交接、调拨、签收等原时点向后延续。全空间单件在地点未知时仍能核实在册时间。 */
 export function readAssetTimeline(history: UtilizationHistory, states: readonly AssetStateEntry[], sites: AssetSiteChange[],
-  activatedAt: number | null, exitedAt: number | null, locationId: string | undefined, pickupOrders: ReadonlySet<string>) {
+  activatedAt: number | null, exitedAt: number | null, locationId: string | undefined, pickupOrders: ReadonlySet<string>,
+  currentStatus?: string) {
   const until = Math.min(history.end, exitedAt ?? history.end);
   if (activatedAt === null) {
     history.gap("activation_missing", history.start, until);
@@ -186,15 +220,19 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
   if (exitedAt !== null && exitedAt < activatedAt) history.gap("source_conflict", exitedAt, activatedAt);
   if (activatedAt >= until || until <= history.start) return;
   const start = Math.max(activatedAt, history.start);
-  const first = states[0];
+  const transitions = assetTransitions(states);
+  const first = transitions[0]?.first;
+  if (states.filter(row => row.source === "onboarding").length > 1) history.gap("source_conflict", start, until);
   if (!first || first.source !== "onboarding" || first.fromStatus !== null) {
     history.gap("status_missing", start, until);
     return;
   }
   history.gap("status_missing", start, Math.min(until, first.createdAt.getTime()));
   sites.sort((a, b) => a.at - b.at);
+  const ambiguous = new Set<number>();
   for (let i = 1; i < sites.length; i++) {
     if (sites[i].at === sites[i - 1].at && sites[i].locationId !== sites[i - 1].locationId) {
+      ambiguous.add(sites[i].at);
       let end = i + 1;
       while (end < sites.length && sites[end].at === sites[i].at) end++;
       history.gap("source_conflict", Math.max(start, sites[i].at), Math.min(until, sites[end]?.at ?? until), sites[i].sourceId);
@@ -202,17 +240,22 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
     }
   }
   let site = 0;
-  for (let i = 0; i < states.length; i++) {
-    const state = states[i], next = states[i + 1];
-    const from = Math.max(start, state.createdAt.getTime()), to = Math.min(until, next?.createdAt.getTime() ?? until);
-    if (next && next.fromStatus !== state.toStatus) history.gap("status_missing", from, to, state.id);
-    if (i && state.source === "onboarding") history.gap("source_conflict", start, until, state.id);
+  for (const [i, transition] of transitions.entries()) {
+    const state = transition.last, next = transitions[i + 1];
+    const from = Math.max(start, transition.at), to = Math.min(until, next?.at ?? until);
+    if (from >= to) continue;
+    if (!state) {
+      history.gap("source_conflict", from, to);
+      continue;
+    }
+    if (next?.first && next.first.fromStatus !== state.toStatus || !next && currentStatus && currentStatus !== state.toStatus)
+      history.gap("status_missing", from, to, state.id);
     if (state.toStatus === "RENTED" && (state.source !== "order" || !state.sourceId || !pickupOrders.has(state.sourceId)))
       history.gap("pickup_missing", from, to, state.id);
-    if (from >= to) continue;
     for (let at = from; at < to;) {
       while (site < sites.length && sites[site].at <= at) site++;
-      const end = Math.min(to, sites[site]?.at ?? to), known = sites[site - 1]?.locationId ?? null;
+      const end = Math.min(to, sites[site]?.at ?? to), last = sites[site - 1];
+      const known = last && !ambiguous.has(last.at) ? last.locationId : null;
       if (locationId && !known) history.gap("location_missing", at, end);
       if (!locationId || locationId === known) {
         history.add("registered", state.id, known, at, end);
