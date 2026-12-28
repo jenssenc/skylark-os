@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { batchFacts, deliverySource, uncollectedStatus } from "./delivery-source";
 import { batchReturnAmounts } from "./delivery-follow-up";
+import { withMessageReturn } from "../messages/origins";
 import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
 import { cargoUnit } from "./delivery-review";
 import { ClientError, type ClientItem, type ClientRoute } from "@rental-os/platform-client-contracts";
@@ -128,7 +129,8 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
     args[2].assertCurrent();
     return { page, raw };
   };
-  return { ...port, async home(request, scope, lifetime) {
+  const record = withMessageReturn(http, port.record, reader => factory(reader, navigation).record);
+  return { ...port, record, async home(request, scope, lifetime) {
     const page = await port.home(request, scope, lifetime);
     lifetime.assertCurrent();
     return { ...page, items: page.items.flatMap(item => item.destination?.routeId === routes.workspace && item.destination.params?.id === item.id

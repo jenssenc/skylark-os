@@ -2,6 +2,7 @@
 import { z } from "zod";
 import type { ClientDestination, ClientRoute } from "@rental-os/platform-client-contracts";
 import { EXCEPTIONS_CLIENT_ROUTES as routes } from "@rental-os/multimodal-core/client-exceptions";
+import { CUSTOMER_COMMUNICATION_ROUTES } from "@rental-os/multimodal-core/client-communications";
 import { TRANSPORT_CLIENT_ROUTES } from "../transport";
 
 const id = z.string().uuid();
@@ -39,6 +40,7 @@ export function aftercareRecovery(source: ClientDestination | undefined, registe
   if (route === routes.workspace && params.kind === "disposition" && id.safeParse(params.id).success && id.safeParse(params.returnDeliveryId).success)
     offer("重新核对原交付批次", routes.record, { kind: "delivery", id: params.returnDeliveryId, orderId: params.id });
   if (route === routes.record) {
+    if (params.messageOriginId !== undefined) offer("返回消息中心核对收件记录", CUSTOMER_COMMUNICATION_ROUTES.inbox);
     // 关联页引用的是进入时的修订。换版后只返回来源重读，不能去掉修订直接打开下游记录。
     const kind = params.followUpKind;
     if (Object.hasOwn(parent, kind) && id.safeParse(params.followUpId).success && id.safeParse(params.orderId).success) {
@@ -58,6 +60,7 @@ export function aftercareRecovery(source: ClientDestination | undefined, registe
   }
   if (route !== routes.home) offer("从合同查签收与售后", routes.home);
   const description = route === routes.claimSubmit ? "暂时无法核对原异常和已有索赔，未开放新申请。提交过的申请请先按原操作号查结果。"
+    : route === routes.record && params.messageOriginId !== undefined ? "暂时无法核对这条消息和原业务的关联。请重新读取，或从消息中心和本人合同分别核对。"
     : route === routes.workspace ? "未能读取签收与售后列表。可单独查询待签批次和未决事项，已办结的记录请在列表恢复后核对。"
     : "暂时无法核对本记录，来源可能已更新。请重新读取原记录，办理结果不明时只查原操作号。";
   return { description, links };
