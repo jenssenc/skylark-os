@@ -1,4 +1,4 @@
-/** 索赔按已保存的历史保单修订读取，保单当前记录仍有独立入口。 */
+/** 索赔沿保存的引用读取历史保单。查当前保单时仍核对来源，不以当前状态改写原修订。 */
 import { z } from "zod";
 import { ClientError, type ClientLifetime, type ClientPageRequest, type ClientScope } from "@rental-os/platform-client-contracts";
 import { claimRoutes as routes, type ClaimClientFactory } from "./claim-continuation";
@@ -42,8 +42,11 @@ export function withCustomerClaimInsurance(factory: ClaimClientFactory): ClaimCl
       return { page, record };
     }
     return { ...port, async record(request, scope, lifetime) {
-      const hasOrigin = request.params.policyClaimId !== undefined || request.params.policyClaimRevision !== undefined;
-      if (hasOrigin && request.params.kind !== "policy") throw new ClientError("denied");
+      const { policyClaimId, policyClaimRevision, policyView, orderId } = request.params;
+      const hasOrigin = policyClaimId !== undefined || policyClaimRevision !== undefined || policyView !== undefined;
+      if (hasOrigin && (request.params.kind !== "policy" || policyView !== undefined && policyView !== "current"
+        || request.params.insuranceOriginOrderId !== undefined || request.params.insuranceOriginRevision !== undefined))
+        throw new ClientError("denied");
       if (request.params.kind === "claim") {
         const { page, record } = await read("claim", request, scope, lifetime);
         if (record.kind !== "claim") throw new ClientError("unavailable");
@@ -56,16 +59,21 @@ export function withCustomerClaimInsurance(factory: ClaimClientFactory): ClaimCl
         ] };
       }
       if (!hasOrigin) return port.record(request, scope, lifetime);
-      const claimId = Id.parse(request.params.policyClaimId), claimRevision = Revision.parse(Number(request.params.policyClaimRevision));
+      const claimId = Id.parse(policyClaimId), claimRevision = Revision.parse(Number(policyClaimRevision));
+      const current = policyView === "current";
       const claimRequest = { params: { id: claimId, kind: "claim" }, search: "" };
       const before = (await read("claim", claimRequest, scope, lifetime)).record;
       if (before.kind !== "claim" || !before.value.policy || before.value.policy.id !== Id.parse(request.params.id)) throw new ClientError("unavailable");
       const claim = before.value, reference = before.value.policy;
       if (claim.revision !== claimRevision) throw new ClientError("stale");
-      const { page, record } = await read("policy", { params: { id: reference.id, kind: "policy" }, search: "" }, scope, lifetime, { claimId, claimRevision });
+      // 从原索赔第一次进入时还不知道项目保单登记在哪份合同。切换版本后须与刚读到的登记合同一致。
+      const params = { kind: "policy", id: reference.id };
+      const { page, record } = await read("policy", { params, search: "" }, scope, lifetime, current ? undefined : { claimId, claimRevision });
       if (record.kind !== "policy") throw new ClientError("unavailable");
       const policy = record.value;
-      if (policy.revision !== reference.revision || policy.tenantId !== claim.tenantId || policy.customerUserId !== claim.customerUserId)
+      if ((current ? policy.revision < reference.revision : policy.revision !== reference.revision)
+        || (current || orderId !== undefined) && policy.orderId !== orderId
+        || policy.tenantId !== claim.tenantId || policy.customerUserId !== claim.customerUserId)
         throw new ClientError("unavailable");
       if (policy.orderId === claim.orderId
         ? policy.enterpriseId !== claim.enterpriseId || policy.projectId !== claim.projectId
@@ -75,9 +83,15 @@ export function withCustomerClaimInsurance(factory: ClaimClientFactory): ClaimCl
       const after = (await read("claim", claimRequest, scope, lifetime)).record;
       if (JSON.stringify(before) !== JSON.stringify(after)) throw new ClientError("stale");
       lifetime.assertCurrent();
-      return { ...page, title: `本索赔引用的保单 · 修订 ${reference.revision}`, items: [...page.items,
-        { id: "policy-claim-version", title: "本索赔的保单引用", detail: `此页显示修订 ${reference.revision} 的历史状态。赔付结果以原索赔办理状态为准。` },
-        { id: "policy-claim-current", title: "查看当前保单", destination: { routeId: routes.record, params: { kind: "policy", id: reference.id, orderId: policy.orderId } } },
+      const origin = { ...params, orderId: policy.orderId, policyClaimId: claim.id, policyClaimRevision: String(claim.revision) };
+      const detail = current
+        ? `此页显示当前修订 ${policy.revision}。本次索赔引用修订 ${reference.revision}，赔付结果请查原索赔。`
+        : `此页只显示索赔引用修订 ${reference.revision} 的历史状态。后续撤保请查当前保单，赔付结果请查原索赔。`;
+      const records = current ? page.items : page.items.map(item => item.id === "cancel" ? { ...item, title: "引用修订中的撤保记录" } : item);
+      return { ...page, title: (current ? "当前保单" : "本索赔引用的保单") + " · 修订 " + policy.revision, items: [
+        { id: "policy-claim-version", title: "本索赔的保单引用", detail }, ...records,
+        current ? { id: "policy-claim-history", title: "返回本索赔引用的保单修订", destination: { routeId: routes.record, params: origin } }
+          : { id: "policy-claim-current", title: "查看当前保单", destination: { routeId: routes.record, params: { ...origin, policyView: "current" } } },
         { id: "policy-claim-return", title: "返回本次索赔与赔付费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } }
       ] };
     } };
