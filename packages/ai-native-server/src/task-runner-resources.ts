@@ -16,6 +16,8 @@ import { originalTaskMetadataObservation, type TaskPersistenceRepository } from 
 import { originalTaskRunEvidenceObservation } from './runtime/runner/task-run-evidence.repository';
 
 export { aiTaskRunPlanSchema, aiTaskRunnerLimitsSchema } from './runtime/runner/task-run-plan.repository';
+/** Validate preparation data only. The host still checks the original Run, lease and current policy. */
+export { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
 /** A host using its own plan/ledger still supplies live scope, lease and evidence checks. */
 export { PersistentTaskRunnerResourceGate, type AiTaskRunnerResourceEvidenceSource }
   from './runtime/runner/persistent-task-runner-resource-gate';

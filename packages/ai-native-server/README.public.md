@@ -36,7 +36,7 @@
 - `task-observation` 的 `TaskPlanObservationReader` 只读原保存计划与登记步骤，复用当前元数据、事件和原结果权限。`createPublicTaskObservation` 的计划读取须显式提供同一个数据库的 `planDb`；缺件保持不可用，不建计划或额度。运行／步骤超过封闭合同窗口时不交付局部计划，原目标由所属Core按原输入授权提供。计划不是执行许可或目标完成证明；新增读口的HTTP、审计及客户端消费须同版配对。
 - 新计划的 `goalPlan` 使用 `@rental-os/platform-contracts/ai-goal-plan`，只保存原目标定位、冻结边界和版本图，不复制目标正文或建立新账。原计划仓储的 `prepareGoalPlan`／`authorizeGoalPlan` 由所属宿主供给；扩展计划须在发布及新工作前复权，旧计划不回填。准备资源定义继续排除目标元数据，入库 JSON 重新校验原指纹。预期完成条件、结构性后继校验与实际交付核验分开，原结果恢复保持原键和原资源来源。
 - `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
-- `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。
+- `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。`taskPreparationDefinitionSchema` 只核准备定义和额度上限。执行仍须核实原 Run、当前政策和有效租约。
 - `task-steps` 将原 Step 登记、转换和回执接到同一 Runner。实例要求宿主的原证据、当前动作与收据权限、明确发布的工具及版本。写入复用原事务和原 CAS，重开只观察已登记 Step；提交后撤权保留原操作待核对。
 - `task-transitions` 的 `taskTransitionProjection` 只依据宿主读取的事实计算修订、租约条件、原计量查询和事件字段。它不持有数据库连接，也不授予执行权。宿主须在原事务内加锁，重新核对当前权限，检查实际更新行数并写入原事件。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
@@ -118,7 +118,7 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 - [approval-persistence](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/approval-persistence.ts) 和 [runtime/public-approval-persistence](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/public-approval-persistence.ts) 复用原提案版本、批准、单次消费、CAS 与原收据。宿主提供原对象权限和同事务业务参加者。
 - [knowledge-persistence](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。
-- [platform-retention](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/platform-retention.ts) 和 [runtime/platform-retention-http](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。
+- [platform-retention](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/platform-retention.ts) 和 [runtime/platform-retention-http](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。`createPlatformRetentionController` 沿用公共请求标识。`createHostPlatformRetentionController` 要求宿主显式绑定自己的请求标识。不同宿主各自核实当前权限，恢复许可互不通用。
 - [task-observation](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/task-observation.ts) 按当前权限读取原 Task 和事件；[runtime/public-rental-adapter-ports](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/public-rental-adapter-ports.ts) 提供 Core 适配需要的窄事务与结果端口，其源码仅依赖公共合同与服务。
 
 ## 源码与构建边界
