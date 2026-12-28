@@ -4,11 +4,13 @@ import { ClientError, type ClientItem, type ClientPageData, type ClientScope } f
 
 const Id = z.string().uuid(), revision = z.number().int().positive();
 const selection = Symbol("delivery-source");
+const actual = z.array(z.object({ positionId: Id, delivered: z.string(), refused: z.string(), shortage: z.string(), damagedDelivered: z.string() }));
 const preparation = z.object({
   evaluatedAt: z.string().datetime(),
   paymentCheck: z.enum(["cleared", "pending_payment", "needs_reconciliation"]).optional(),
   delivery: z.object({ id: Id, revision, orderId: Id, enterpriseId: Id, tenantId: z.string(), customerUserId: z.string(),
     state: z.string(), occurredAt: z.string().datetime(), node: z.object({ id: Id, version: revision }),
+    lines: z.array(z.object({ positionId: Id })), actual, proxy: z.object({ lines: actual }).nullish(),
     release: z.object({ issuedAt: z.string().datetime() }).nullish(), pickupCheck: z.object({ checkedAt: z.string().datetime() }).optional() }),
   lines: z.array(z.object({ lineId: Id, positionId: Id, quantity: z.string(), title: z.string(), unit: z.string() })),
   authorities: z.array(z.object({ id: Id, revision, orderId: Id, enterpriseId: Id, tenantId: z.string(), customerUserId: z.string(),
@@ -17,6 +19,19 @@ const preparation = z.object({
 export type DeliverySource = z.infer<typeof preparation>;
 export function deliverySource(page: ClientPageData): DeliverySource | undefined {
   return (page as ClientPageData & { [selection]?: DeliverySource })[selection];
+}
+
+// 正文把数量与签收凭据拼在一起。助手只从同次交付行按位置回读数量，不截取凭据文本。
+export function deliveryLineSummary(page: ClientPageData, item: ClientItem): ClientItem {
+  const delivery = deliverySource(page)?.delivery, index = Number(item.id.slice("line-".length));
+  const position = delivery?.lines[index]?.positionId;
+  const confirmed = delivery?.state === "confirmed";
+  const rows = confirmed ? delivery.actual : delivery?.proxy?.lines;
+  const matches = rows?.filter(row => row.positionId === position);
+  const row = matches?.length === 1 ? matches[0] : undefined;
+  const detail = row ? (confirmed ? "" : "纸签代录待核 · ") + "实收 " + row.delivered + "；拒收 " + row.refused
+    + "；短少 " + row.shortage + "；实收中破损 " + row.damagedDelivered + "（同本行单位）" : "实收情况请查原批次。";
+  return { id: item.id, title: item.title, detail };
 }
 export function withDeliverySource(page: ClientPageData, raw: unknown, scope: ClientScope): ClientPageData {
   const source = preparation.parse(raw), { delivery, authorities, lines } = source;

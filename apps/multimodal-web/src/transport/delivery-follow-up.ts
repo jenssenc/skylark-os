@@ -28,6 +28,7 @@ const Location = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id, kind: z.string(), state: z.string(),
     reversePickupDispositionId: Id.optional(), reverseArrangement: z.object({ source: pickupSource }).optional() }) }),
   z.object({ kind: z.literal("emergency"), value: z.object({ ...base, incidentId: Id, incidentRevision: Revision, waybillId: Id.nullable(),
+    confirmationDueAt: z.string().datetime(), confirmationDeadlineEvidence: z.string(),
     decision: z.object({ decision: z.enum(["confirm", "dispute"]), signedAt: z.string().datetime(),
       method: z.enum(["customer_platform", "external_customer_document"]) }).nullable(), closedAt: z.string().datetime().nullable() }) })
 ]);
@@ -132,11 +133,12 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
           destination: { routeId, params: { kind: "disposition", id: before.value.id, orderId: source.value.orderId } } });
       }
       if (source.kind === "emergency") {
-        const { decision, closedAt, incidentId, incidentRevision, orderId } = source.value;
+        const { decision, closedAt, incidentId, incidentRevision, orderId, confirmationDueAt, confirmationDeadlineEvidence } = source.value;
         const note = decision ? (decision.decision === "confirm" ? "确认保全事实" : "提出争议") + " · "
           + (decision.method === "customer_platform" ? "客户线上办理" : "企业登记客户原件") + " · " + decision.signedAt : undefined;
-        original = page.items.map(item => item.id === "decision" && note ? { ...item, title: note }
-          : item.id === "close" && closedAt ? { ...item, title: "企业核结 · " + closedAt } : item);
+        original = page.items.map(item => item.id === "due" ? { ...item, title: "后补确认期限 · " + confirmationDueAt, detail: confirmationDeadlineEvidence }
+          : item.id === "decision" ? { ...item, title: note ?? "尚未后补确认" }
+          : item.id === "close" ? { ...item, title: closedAt ? "企业核结 · " + closedAt : "企业尚未核结" } : item);
         items.push({ ...entry("incident", incidentId, "核对保全措施涉及的原异常"), detail: "保全登记时引用异常修订 " + incidentRevision + "，打开后查看当前记录。" },
           { id: "emergency-order", title: "返回本运输合同", destination: { routeId: "transport-order", params: { id: orderId } } });
       }
