@@ -29,7 +29,8 @@ import { ReverseTransportReturns } from "./reverse-return";
 import { ReverseReturnExecution } from "./reverse-return-execution";
 
 const operatorReadQuery = OperatorExceptionsQuery.refine(query => !query.waybillId || query.kind === "delivery",
-  { path: ["waybillId"], message: "原运单筛选仅用于签收查询" });
+  { path: ["waybillId"], message: "原运单筛选仅用于签收查询" }).refine(query => !query.policySearch || query.kind === "policy",
+  { path: ["policySearch"], message: "保单检索仅用于本合同保单查询" });
 
 /** 保险人凭证仅限合同企业。本人按原合同核对公开回复，受托方只读原段异常。 */
 function projectExceptionRecord(record: ExceptionRecord, enterpriseId: string | null, access: ExceptionsContext["access"]): ExceptionRecord {
@@ -81,6 +82,8 @@ export class MultimodalExceptionsService {
       const context = this.workflow.context(principal, { store, access }), order = await this.workflow.order(context, query.orderId);
       if (enterpriseId) await this.workflow.enterprise(context, enterpriseId, "exceptions:read"); else await this.workflow.customer(context, order);
       const supplier = enterpriseId && enterpriseId !== order.enterpriseId ? enterpriseId : undefined;
+      if (query.policySearch && (supplier || access.supervisionRead || access.operationsRead || access.globalRead))
+        exceptionDenied("只可从原合同责任企业检索保单");
       const source = query.waybillId ? await this.workflow.waybill(context, query.waybillId) : undefined;
       if (source) {
         const { waybill } = source;

@@ -8,8 +8,8 @@ import { assertCargoAgainst, planConflict, segmentCargo } from "../transport-pla
 import { claimPolicy, claimScope, intersectCargo, referencedPolicyIn } from "./claims";
 import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import { IncidentSchema, type Incident } from "./contracts";
-import { InsuranceCasePreparation, InsuranceCaseSchema, InsuranceProgressSchema, RecordInsuranceReply,
-  ReportInsuranceCase, SupplementInsuranceCase, insuranceCasePending, insuranceReplyOptions, type InsuranceCase } from "./insurance-case-contracts";
+import { InsuranceCasePage, InsuranceCasePreparation, InsuranceCaseQuery, InsuranceCaseSchema, InsuranceProgressSchema, RecordInsuranceReply,
+  ReportInsuranceCase, SupplementInsuranceCase, insuranceCasePending, insuranceReplyOptions, type InsuranceCase, type InsuranceCaseRow } from "./insurance-case-contracts";
 import { InsuranceReferenceQuery, InsuranceReferenceRecord, type InsurancePolicy } from "./insurance-contracts";
 import type { ExceptionsContext, StoredExceptionsReceipt } from "./ports";
 
@@ -81,8 +81,45 @@ function entry(incident: Incident, id: string) {
 
 function key(value: string) { return value.normalize("NFKC").trim().toLowerCase(); }
 
+async function reportedPolicyIn(workflow: ExceptionsWorkflow, context: ExceptionsContext, order: Order, incident: Incident, caseId?: string) {
+  const cases = incident.insuranceCases?.filter(item => item.id === caseId);
+  if (cases?.length !== 1) return planConflict("请从原异常选择唯一的保险案件");
+  const [item] = cases;
+  const policy = await referencedPolicyIn(workflow, context, order, item.policy);
+  if (!matchesReportedPolicy(order, incident, item, policy)) return planConflict("本次报案与所引保单或运输段不符");
+  return { item, policy };
+}
+
 export class TransportInsuranceCases {
   constructor(private readonly workflow: ExceptionsWorkflow) {}
+
+  page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
+    const query = InsuranceCaseQuery.parse(input), { workflow } = this;
+    return workflow.execution.run({ principal, permission: "exceptions:read", purpose: "business", write: false, startsNewBusiness: false }, async (store, access) => {
+      const context = workflow.context(principal, { store, access });
+      workflow.require(context, "exceptions:read");
+      if (access.supervisionRead || access.globalRead || access.operationsRead) return exceptionDenied("保险案件仅供合同责任企业核对");
+      const order = await workflow.order(context, query.orderId);
+      await workflow.owner(context, order, enterpriseId, "exceptions:read");
+      const evaluatedAt = workflow.clock().toISOString();
+      const page = await store.exceptions.insuranceCases(enterpriseId, query, evaluatedAt);
+      const rows: InsuranceCaseRow[] = [];
+      for (const { incident, caseId } of page.rows) {
+        if (incident.orderId !== order.id || incident.enterpriseId !== enterpriseId) return exceptionDenied("报案与原合同不符");
+        await workflow.assertReadIn(context, { kind: "incident", value: incident }, enterpriseId);
+        const { item, policy } = await reportedPolicyIn(workflow, context, order, incident, caseId);
+        const reply = item.replies.at(-1)?.reply;
+        // 保险人结论不代表已到账。补件截止只取最新一次要求，不能沿用上一轮期限。
+        rows.push({ id: item.id, incidentId: incident.id, incidentRevision: incident.revision,
+          caseNumber: item.report.caseNumber, policy: item.policy, reportedAt: item.report.reportedAt, location: item.report.location, loss: item.report.loss,
+          cargo: item.cargo, progress: reply?.kind ?? "reported", supplementCount: item.supplements.length,
+          dueAt: reply?.kind === "materials_requested" ? reply.dueAt : null, amount: reply && "amount" in reply ? reply.amount : null,
+          local: policy.orderId === order.id ? { insured: policy.insured.legalName, insuredValue: policy.insuredValue,
+            validFrom: policy.validFrom, validUntil: policy.validUntil, insuranceType: policy.insuranceType } : null });
+      }
+      return InsuranceCasePage.parse({ enterpriseId, orderId: order.id, evaluatedAt, rows, total: page.total });
+    });
+  }
 
   /** 已办结也可核原件。来源和所引保单在同一事务读取，调用方不能指定保单或替换其修订。 */
   referencedPolicy(principal: CorePrincipal, enterpriseId: string, kind: "claim" | "incident", id: string, input: unknown) {
@@ -100,11 +137,7 @@ export class TransportInsuranceCases {
       const order = await workflow.order(context, record.value.orderId);
       let policy: InsurancePolicy;
       if (record.kind === "incident") {
-        const cases = record.value.insuranceCases?.filter(item => item.id === query.caseId);
-        if (cases?.length !== 1) return planConflict("请从原异常选择唯一的保险案件");
-        const [item] = cases;
-        policy = await referencedPolicyIn(workflow, context, order, item.policy);
-        if (!matchesReportedPolicy(order, record.value, item, policy)) return planConflict("本次报案与所引保单或运输段不符");
+        policy = (await reportedPolicyIn(workflow, context, order, record.value, query.caseId)).policy;
       } else {
         if (query.caseId || !record.value.policy) return planConflict("请核对原索赔的保单引用");
         policy = await referencedPolicyIn(workflow, context, order, record.value.policy);

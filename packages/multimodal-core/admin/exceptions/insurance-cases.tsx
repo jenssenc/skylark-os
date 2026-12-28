@@ -15,7 +15,7 @@ type Option = InsuranceCasePreparation["options"][number];
 type FormInstance = ReturnType<typeof Form.useForm<Values>>[0];
 const optionKey = (option: Option) => [option.id, option.revision, option.segmentId].join("/");
 
-export function InsuranceHistory({ incident, item, blocked }: { incident: Incident; item: InsuranceCase; blocked: boolean }) {
+export function InsuranceHistory({ incident, item, blocked, focused }: { incident: Incident; item: InsuranceCase; blocked: boolean; focused?: boolean }) {
   const { policy, report } = item;
   return <ListSection title={policy.insurer + " · 报案号 " + report.caseNumber}>
     <RecordFacts items={[
@@ -27,7 +27,7 @@ export function InsuranceHistory({ incident, item, blocked }: { incident: Incide
       { key: "loss", label: "损失情况", value: report.loss, wide: true },
       { key: "proof", label: "报案凭证", value: report.evidence, wide: true }
     ]} />
-    <ReferencedPolicy source={incident} item={item} blocked={blocked} />
+    <ReferencedPolicy source={incident} item={item} blocked={blocked} initiallyExpanded={focused} />
     {[...item.supplements, ...item.replies].sort((a, b) => a.revision - b.revision).map(step => {
       if ("material" in step) return <RecordFacts key={step.revision} items={[
         { key: "at", label: step.source === "customer" ? "货主补件" : "企业补件", value: at(step.at) },
@@ -80,13 +80,13 @@ function PolicyDetails({ option, disabled }: { option: Option; disabled: boolean
   </>;
 }
 
-export function InsuranceFields({ form, action, data, incident, disabled }: {
-  form: FormInstance; action: string; data?: InsuranceCasePreparation; incident: Incident; disabled: boolean;
+export function InsuranceFields({ form, action, data, incident, disabled, fixedCaseId }: {
+  form: FormInstance; action: string; data?: InsuranceCasePreparation; incident: Incident; disabled: boolean; fixedCaseId?: string;
 }) {
   const selected = Form.useWatch("policySegment", form), caseId = Form.useWatch("caseId", form);
   const kind = Form.useWatch("replyKind", form) as InsuranceReply["kind"] | undefined;
   const cases = incident.insuranceCases?.filter(insuranceCasePending) ?? [];
-  const item = cases.find(row => row.id === caseId);
+  const item = cases.find(row => row.id === (fixedCaseId ?? caseId));
   if (action === "insuranceReport") {
     if (!data) return null;
     if (!data.options.length) return <Alert type="info" title="没有可新增报案的已核保单"
@@ -102,11 +102,11 @@ export function InsuranceFields({ form, action, data, incident, disabled }: {
     </>;
   }
   return <>
-    <Form.Item name="caseId" label="原保险案件" rules={[{ required: true }]}>
+    {!fixedCaseId && <Form.Item name="caseId" label="原保险案件" rules={[{ required: true }]}>
       <Select disabled={disabled} placeholder="选择报案号" options={cases.map(row => ({ value: row.id,
         label: [row.policy.insurer, row.report.caseNumber, row.policy.segmentTitle].join(" · ") }))}
         onChange={() => form.resetFields(["replyKind", "material", "summary", "amount", "agreement", "liability", "inspection", "dueAt", "respondedAt", "documentReference", "evidence"])} />
-    </Form.Item>
+    </Form.Item>}
     {item && action === "insuranceSupplement" && noteField(["material"], "企业补件内容", disabled)}
     {item && action === "insuranceReply" && <>
       <Form.Item name="replyKind" label="保险人回复" rules={[{ required: true }]}>

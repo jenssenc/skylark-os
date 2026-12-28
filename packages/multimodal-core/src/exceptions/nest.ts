@@ -179,6 +179,10 @@ export class ExceptionsController {
   customerChangeCommissionsStatus(@Param() params: unknown) {
     return invokeMultimodalHttp(this.principal, who => this.handlers.customerChangeCommissionsStatus(who, params));
   }
+  @Get(HTTP.exceptionsInsuranceCases.path) @Header("Cache-Control", "no-store")
+  exceptionsInsuranceCases(@Param() params: unknown, @Query() query: unknown) {
+    return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsInsuranceCases(who, params, query));
+  }
   @Get(HTTP.exceptionsInsuranceReference.path) @Header("Cache-Control", "no-store")
   exceptionsInsuranceReference(@Param() params: unknown, @Query() query: unknown) {
     return invokeMultimodalHttp(this.principal, who => this.handlers.exceptionsInsuranceReference(who, params, query));

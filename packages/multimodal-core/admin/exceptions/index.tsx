@@ -8,7 +8,7 @@ import { useEnterpriseWorkAccess } from "../directory-shared";
 import { columnRole, MultimodalList, RowAction, RowActions, shortAt, ShortCode } from "../list-ui";
 import { executionStatus, transportUnit, waybillStates } from "../waybills/shared";
 import { Alert, Button, CoreList, CorePage, DataTableText, ListSection, QueryState, useCoreRequest } from "@rental-os/platform-admin/core";
-import { ListFilterItem, Select, Tabs } from "@rental-os/platform-admin/ui";
+import { ContentTransition, ListFilterItem, Select, Tabs } from "@rental-os/platform-admin/ui";
 import { ExceptionsPage, FulfillmentStatusSchema, type ExceptionRecord, type ExceptionRecordKind } from "../../src/exceptions/contracts";
 import { WaybillsPage, type WaybillRecord } from "../../src/waybills/contracts";
 import { PlanOrderChoice } from "../transport-plans/shared";
@@ -17,6 +17,7 @@ import { DeliveryFromWaybillPage, ExceptionCreatePage, UncollectedReturnChangePa
 import { ExceptionDetailPage } from "./detail";
 import { PickupShortagePage } from "./pickup-shortage";
 import { InsuranceCoveragePanel } from "./insurance";
+import { InsuranceCaseList } from "./insurance-list";
 import { IncidentDraftEditorPage } from "./incident-drafts";
 import { DeliveryProxyVerificationPage } from "./proxy-verification";
 import { ChangeAgreementPage } from "./change-agreement";
@@ -92,14 +93,31 @@ function EnterpriseExceptions({ direct }: { direct?: string }) {
     {!can("orders:read") && !can("waybills:read") && <Alert type="info" title="当前需要原合同或本方运单读取权限" />}
   </CorePage>;
 }
+type ExceptionTab = ExceptionRecordKind | "insurance_cases";
+const orderTabs = { ...exceptionKinds, insurance_cases: "保险案件" };
+const policyStates = { draft: "草稿", documented: "已核验", cancelled: "已撤保", withdrawn: "已撤回" };
+
 function OrderExceptions() { const { params } = useExceptionsNavigation(); return <OrderWorkspace key={`${params.enterpriseId}:${params.orderId}:${params.side}`} />; }
 function OrderWorkspace() {
   const { params, navigate, can } = useExceptionsNavigation(), { enterpriseId, orderId, side } = params, owner = side === "owner", { request, queryKey } = useCoreRequest();
   const work = useEnterpriseWorkAccess(enterpriseId, "orders");
-  const [{ kind, offset, limit }, setPage] = useMultimodalListState([...queryKey, enterpriseId, orderId, side], "exception-records",
-    { kind: "delivery" as ExceptionRecordKind, offset: 0, limit: 20 });
-  const key = [...queryKey, "exception-records", enterpriseId, orderId, side, kind, offset, limit], query = useQuery({ queryKey: key, meta: { liveRefresh: false }, queryFn: async ({ signal }) =>
-    ExceptionsPage.parse(await request(`/enterprises/${enterpriseId}/transport-exceptions`, { signal, params: { orderId, kind, offset, limit } })) });
+  const scope = [...queryKey, enterpriseId, orderId, side];
+  const [{ kind, offset, limit }, setPage] = useMultimodalListState(scope, "exception-records",
+    { kind: "delivery" as ExceptionTab, offset: 0, limit: 20 });
+  const [policy, setPolicy] = useMultimodalListState<{ search?: string; state?: string }>(scope, "insurance-policies", {});
+  const policyList = owner && kind === "policy";
+  const key = [...queryKey, "exception-records", enterpriseId, orderId, side, kind, offset, limit, policyList ? policy : null];
+  const query = useQuery({ queryKey: key, enabled: kind !== "insurance_cases", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+    const page = ExceptionsPage.parse(await request(`/enterprises/${enterpriseId}/transport-exceptions`, { signal,
+      params: { orderId, kind, offset, limit, ...(policyList ? { policySearch: policy.search, state: policy.state } : {}) } }));
+    if (page.rows.some(row => row.kind !== kind || row.value.orderId !== orderId || owner && row.value.enterpriseId !== enterpriseId))
+      throw new Error("原记录与所选业务或合同不符，请重新查询");
+    return page;
+  } });
+  function filterPolicies(next: typeof policy) {
+    setPolicy(next);
+    setPage({ kind, offset: 0, limit });
+  }
   const fulfillment = useQuery({ queryKey: [...queryKey, "exception-fulfillment", enterpriseId, orderId], enabled: owner, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
     const result = FulfillmentStatusSchema.parse(await request(`/enterprises/${enterpriseId}/transport-fulfillment`, { signal, params: { orderId } }));
     if (result.orderId !== orderId) throw new Error("履约情况不属于当前合同");
@@ -125,14 +143,35 @@ function OrderWorkspace() {
           : pendingReturns.length > 1 ? <Button onClick={() => setPage({ kind: "disposition", offset: 0, limit })}>查看数量处置</Button> : undefined} />
         <ContractFulfillmentItems enterpriseId={enterpriseId} status={fulfillment.data} locked={fulfillment.isFetching || !!fulfillment.error} /></>}
     </QueryState></ListSection>}
-    {owner && kind === "policy" && <InsuranceCoveragePanel enterpriseId={enterpriseId} orderId={orderId} />}
-    <ListSection title="签收与异常记录"><Tabs className="uxd-section-tabs" activeKey={kind} onChange={value => setPage({ kind: value as ExceptionRecordKind, offset: 0, limit })}
-      items={Object.entries(exceptionKinds).filter(([key]) => owner || ["delivery", "incident", "emergency", "emergency_plan", "change_request"].includes(key)).map(([key, label]) => ({ key, label }))} />
-      <CoreList<ExceptionRecord> query={query} queryKey={key} rowKey={record => record.value.id} pagination={{ offset, limit, onChange: (offset, limit) => setPage({ kind, offset, limit }) }} columns={[
-        { title: "业务", key: "kind", render: (_, record) => <DataTableText primary={record.kind === "authority" ? record.value.signerName : exceptionKinds[record.kind]} secondary={`修订 ${record.value.revision}`} /> },
-        { title: "状态", key: "state", render: (_, record) => exceptionState(record) }, { title: "更新时间", key: "time", render: (_, record) => at(record.value.updatedAt) },
-        { title: "操作", key: "actions", render: (_, record) => <Button onClick={() => navigate("exceptions-detail", { enterpriseId, kind: record.kind, recordId: record.value.id })}>查看办理</Button> }
-      ]} />
+    <ListSection title="签收与异常记录"><Tabs className="uxd-section-tabs" activeKey={kind} onChange={value => setPage({ kind: value as ExceptionTab, offset: 0, limit })}
+      items={Object.entries(orderTabs).filter(([key]) => owner || ["delivery", "incident", "emergency", "emergency_plan", "change_request"].includes(key)).map(([key, label]) => ({ key, label }))} />
+      <ContentTransition value={kind}>
+        {owner && kind === "insurance_cases" ? <InsuranceCaseList enterpriseId={enterpriseId} orderId={orderId} /> :
+          <CoreList<ExceptionRecord> query={query} queryKey={key} rowKey={record => record.value.id}
+            controls={policyList && <>
+              <ListFilterItem kind="search" active={!!policy.search}>
+                <AppliedListSearch value={policy.search ?? ""} label="查询保单原件" placeholder="保单号、保险人、险种或承保段"
+                  onApply={search => filterPolicies({ ...policy, search: search || undefined })} />
+              </ListFilterItem>
+              <ListFilterItem label="保单状态" width="select" active={!!policy.state}>
+                <Select aria-label="保单状态" placeholder="全部状态" value={policy.state} options={options(policyStates)} allowClear
+                  onChange={state => filterPolicies({ ...policy, state })} />
+              </ListFilterItem>
+              {(policy.search || policy.state) && <Button data-list-filter-reset="" onClick={() => filterPolicies({})}>清除</Button>}
+            </>}
+            pagination={{ offset, limit, onChange: (offset, limit) => setPage({ kind, offset, limit }) }} columns={[
+              { title: policyList ? "保单号及保险人" : "业务", key: "kind", ...columnRole.primary(), render: (_, record) => record.kind === "policy"
+                ? <DataTableText primary={<ShortCode value={record.value.policyNumber} />} secondary={record.value.insurer.legalName} />
+                : <DataTableText primary={record.kind === "authority" ? record.value.signerName : exceptionKinds[record.kind]} secondary={`修订 ${record.value.revision}`} /> },
+              ...(policyList ? [{ title: "被保险人及险种", key: "insured", ...columnRole.text(178), render: (_: unknown, record: ExceptionRecord) => record.kind === "policy" &&
+                <DataTableText primary={record.value.insured.legalName} secondary={record.value.insuranceType} /> },
+              { title: "保险价值（元）", key: "value", ...columnRole.money(), render: (_: unknown, record: ExceptionRecord) => record.kind === "policy" && record.value.insuredValue }] : []),
+              { title: "状态", key: "state", render: (_, record) => exceptionState(record) }, { title: "更新时间", key: "time", render: (_, record) => at(record.value.updatedAt) },
+              { title: "操作", ...columnRole.actions(), render: (_, record) => <RowAction disabled={query.isFetching || query.isPlaceholderData || !!query.error}
+                onClick={() => navigate("exceptions-detail", { enterpriseId, kind: record.kind, recordId: record.value.id })}>查看办理</RowAction> }
+            ]} />}
+        {policyList && <InsuranceCoveragePanel enterpriseId={enterpriseId} orderId={orderId} />}
+      </ContentTransition>
     </ListSection>
   </CorePage>;
 }
@@ -147,6 +186,8 @@ export function exceptionsPages(): CoreAdminContribution<ComponentType>["pages"]
       title: "准备终止本批未履行交付", parent: "exceptions", permissions: [...permit("exceptions:manage"), ...permit("orders:read")], component: UncollectedReturnChangePage },
     { id: "exceptions-incident-draft-edit", path: "/exceptions/enterprises/:enterpriseId/orders/:orderId/:side/drafts/:recordId/edit", title: "编辑异常草稿", parent: "exceptions", permissions: permit("exceptions:manage"), component: IncidentDraftEditorPage },
     { id: "exceptions-detail", path: "/exceptions/enterprises/:enterpriseId/records/:kind/:recordId", title: "签收与异常办理", parent: "exceptions", permissions: permit("exceptions:read"), component: ExceptionDetailPage },
+    { id: "exceptions-insurance-case", path: "/exceptions/enterprises/:enterpriseId/orders/:orderId/incidents/:recordId/insurance-cases/:caseId",
+      title: "保险案件", parent: "exceptions", permissions: permit("exceptions:read"), component: ExceptionDetailPage },
     { id: "exceptions-pickup-shortages", path: "/exceptions/enterprises/:enterpriseId/orders/:orderId/pickup-handovers/:handoverId/shortages",
       title: "核对交出短少", parent: "exceptions", permissions: [...permit("exceptions:read"), ...permit("handovers:read")], component: PickupShortagePage },
     { id: "exceptions-disposition-replacement", path: "/exceptions/enterprises/:enterpriseId/dispositions/:recordId/replacement", title: "重新协商同批处置", parent: "exceptions", permissions: permit("exceptions:confirm"), component: DispositionReplacementPage },
