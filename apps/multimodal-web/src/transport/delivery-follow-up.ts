@@ -172,7 +172,8 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
             && destination.params?.id === id && destination.params.caseId === report.id);
           insurance.set("insurance-" + report.id, supplement ? status + " · 可提交补件" : status);
         }
-        original = [{ id: "incident-order", title: "核对责任合同", detail: "合同号 " + orderId,
+        original = [{ id: "incident-number", title: "原异常号", detail: id },
+          { id: "incident-order", title: "核对责任合同", detail: "合同号 " + orderId,
           destination: { routeId: "transport-order", params: { id: orderId } } }, ...lines, ...progress,
           { id: "incident-coverage", title: "核对本合同逐段保险覆盖", destination: { routeId: coverageRoute, params: { id: orderId } } },
           ...page.items.flatMap(item => {
@@ -184,7 +185,8 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
               ? [{ ...item, title: claims === null ? "重新核对本异常的索赔记录" : "核对本异常的索赔记录或提出申请" }] : [];
           })];
       }
-      if (source.kind === "incident" && source.value.deliveryId) items.push(entry("delivery", source.value.deliveryId, "返回原交付批次与签收"));
+      if (source.kind === "incident" && source.value.deliveryId) items.push({ ...entry("delivery", source.value.deliveryId, "返回原交付批次与签收"),
+        detail: "交付批次号 " + source.value.deliveryId });
       if (source.kind === "disposition") {
         const value = source.value;
         items.push(entry("incident", value.incidentId, "返回原异常及处理依据"));
@@ -202,7 +204,7 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
         items.push({ id: "follow-up-summary", title: incident ? "本批关联差异事项" : "本事项的原处置方案",
           detail: `共 ${references.length} 项；打开后核对当前处理状态，关联记录不代表责任已认定或处置已完成。` });
         references.slice(offset, offset + 20).forEach((targetId, index) => items.push(entry(incident ? "incident" : "disposition", targetId,
-          `${incident ? "查看本批差异事项" : "核对原处置方案"} ${offset + index + 1}`)));
+          `${incident ? "查看本批差异事项" : "核对原处置方案"} ${offset + index + 1} · ${targetId.slice(-8)}`)));
         const pager = (next: number, title: string): ClientItem => ({ id: `follow-up-page-${next}`, title,
           destination: { routeId, params: { ...params, id, kind: kind.data, followUpOffset: String(next), followUpPageRevision: String(source.value.revision) } } });
         if (offset) items.push(pager(Math.max(0, offset - 20), "上一页关联事项"));
