@@ -10,6 +10,7 @@ type Tx = Parameters<NonNullable<RentalHostCoreContext["deploymentForTransaction
 type Handoff = () => Pick<AutomationEventHandoff<Tx>, "append">;
 export interface MultimodalBinding {
   readonly coreId: "multimodal";
+  readonly freightWatch?: { onApplicationBootstrap(): void; onModuleDestroy(): Promise<void> };
   connectFreight?(cipher: Pick<import("@rental-os/platform-server").SecretBox, "encrypt" | "decrypt">,
     subscriptions: Pick<import("@rental-os/platform-server").SubscriptionService, "lockCategoryCommercialContextInPostgresTransaction">): void;
   readonly host: { readonly communications?: { cores: AutomationCoreParticipants<Tx>;

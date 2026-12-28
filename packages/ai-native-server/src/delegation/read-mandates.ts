@@ -31,7 +31,7 @@ export interface ReadMandateOptions<Request, Fact extends ReadWatchFact> {
   watch?: ReadWatchHost<Fact>;
   principals: Principals;
   managedPreset(id: string): boolean;
-  policy(tx: Tx, tenantId: string): Promise<ReadMandatePolicy>;
+  policy(tx: Tx, tenantId: string, delegated?: PlatformPrincipalLease): Promise<ReadMandatePolicy>;
   conflict(): Error;
   assertDataAvailable(tx: Tx): Promise<void>;
   entitlementOn(tx: Tx, tenantId: string): Promise<unknown>;
@@ -385,7 +385,7 @@ export function createReadMandates<Request, Fact extends ReadWatchFact>(input: R
         const lease = await input.authorize(tx, held, actor, 'run');
         await lease.revalidate();
       },
-      async limit(tx, mandate) { return watchCallLimit(await readWatchPolicyOn(tx, mandate.tenantId), mandate); },
+      async limit(tx, mandate, signed) { return watchCallLimit(await readWatchPolicyOn(tx, mandate.tenantId, signed), mandate); },
       service: (tenantId, tx, verify, effectivePeriodCalls) =>
         delegationFor(tenantId, storeFor(tenantId, tx), { verify, effectivePeriodCalls }) }),
     listMandates(request, principal, query) {

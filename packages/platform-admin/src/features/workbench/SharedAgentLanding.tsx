@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
-import { isAiTaskMetadataPage } from "@rental-os/platform-contracts";
+import { isAiTaskMetadataPage, validateAiDelegationMandateDraft } from "@rental-os/platform-contracts";
 import { coreOriginalReadPage, corePageKey, corePageText } from "@rental-os/core-contracts";
 import { usePlatformApplication } from "../../application-context";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
@@ -10,7 +10,8 @@ import { useLocale } from "../../app/locale";
 import { LoadingState, QueryState } from "../../shell";
 import { Button } from "../../components/ui";
 import { useAgentCapabilityDirectory } from "./agent-capability-context";
-import { agentTaskSourceContainerKey, agentTaskSourceIsInitiatorOnly, canReadAgentTaskSource, visibleAgentTaskSources } from "./agent-task-sources";
+import { agentTaskContainerKey, agentTaskSourceContainerKey, agentTaskSourceIsInitiatorOnly, canReadAgentMandates, canReadAgentTaskSource,
+  type PlatformAgentTaskSource } from "./agent-task-sources";
 import { isPermanentHistoryDenial } from "./history-denial";
 
 /** Default entry only. History is checked through the original read port when
@@ -51,11 +52,15 @@ export function SharedAgentLanding({ fallback }: { fallback: string }) {
       const registered = pages?.get(corePageKey(source.coreId, source.pageId));
       if (!entry || entry.admission.state !== "unknown" || !pages || !registered || !cores.isCurrent(source.coreId)) return false;
       const readPage = coreOriginalReadPage(pages, registered) ?? registered;
-      return readPage.definition.permissions.every(permission =>
+      const receipt = source.mandates?.receiptPermission;
+      return !!receipt && entry.permissions.includes([source.coreId, receipt.resource, receipt.action].join(":"))
+        || readPage.definition.permissions.every(permission =>
         entry.permissions.includes(`${source.coreId}:${permission.resource}:${permission.action}`));
     }));
+  const directoryPages = pages ?? new Map();
+  const canReadTasks = (source: PlatformAgentTaskSource) => canReadAgentTaskSource(source, directoryPages, cores.canAccess, cores.canReadPage);
   const sources = currentMember() && !hasSkill()
-    ? visibleAgentTaskSources(registeredSources, pages ?? new Map(), cores.canAccess, "*", cores.canReadPage) : [];
+    ? registeredSources.filter(source => canReadTasks(source) || canReadAgentMandates(source, directoryPages, cores)) : [];
   const [, refreshScopes] = useState(0);
   const mounted = useRef(false);
   const live = useRef({ sources, getter: getCoreContainer, directory: cores.data });
@@ -78,13 +83,14 @@ export function SharedAgentLanding({ fallback }: { fallback: string }) {
     const id = sourceKey(source), containerKey = containerKeys[index];
     const core = cores.data?.cores.find(entry => entry.core.id === source.coreId);
     const grant = JSON.stringify(core), generation = lifetime.generations.get(id) ?? 0;
-    const key = ["agent-home-task-read", owner, source.coreId, source.id, containerKey, grant, generation];
+    const mandatesOnly = !canReadTasks(source);
+    const key = [mandatesOnly ? "agent-home-mandate-read" : "agent-home-task-read", owner, source.coreId, source.id, containerKey, grant, generation];
     const current = () => {
       if (!mounted.current || scopeState.current !== lifetime || lifetime.failed.has(id) || containerKey === null
         || (lifetime.generations.get(id) ?? 0) !== generation || !currentMember()
         || !live.current.sources.includes(source) || live.current.getter !== getCoreContainer
         || JSON.stringify(live.current.directory?.cores.find(entry => entry.core.id === source.coreId)) !== grant
-        || !canReadAgentTaskSource(source, pages ?? new Map(), cores.canAccess, cores.canReadPage)) return false;
+        || !(mandatesOnly ? canReadAgentMandates(source, directoryPages, cores) : canReadTasks(source))) return false;
       try {
         if (agentTaskSourceContainerKey(source, core?.core.scope, options) === containerKey) return true;
       } catch { /* Discard replies as soon as their original scope is lost. */ }
@@ -92,15 +98,27 @@ export function SharedAgentLanding({ fallback }: { fallback: string }) {
       queueMicrotask(() => { if (mounted.current && scopeState.current === lifetime) refreshScopes(value => value + 1); });
       return false;
     };
-    return { source, id, key, current, containerKey };
+    return { source, id, key, current, containerKey, mandatesOnly };
   });
-  const history = useQueries({ queries: entries.map(({ source, id, key, current, containerKey }) => ({
+  const history = useQueries({ queries: entries.map(({ source, id, key, current, containerKey, mandatesOnly }) => ({
     queryKey: key, retry: false, gcTime: 0, refetchOnWindowFocus: false, refetchInterval: false,
     enabled: containerKey !== null && !lifetime.failed.has(id),
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const active = AbortSignal.any([signal, runtime.currentSessionSignal()]);
       const canRead = () => !active.aborted && current();
       if (!canRead() || !subjectId) return false;
+      if (mandatesOnly) {
+        // 企业读权只允许核对本人委托。没有原记录时仍使用原业务首页。
+        const result = await source.mandates?.list({ statusFilter: "all", signal: active });
+        if (!canRead() || !result?.hostReady || !result.items.length) return false;
+        if (!result.items.every(({ mandate }) => validateAiDelegationMandateDraft(mandate)
+          && mandate.principal.userId === subjectId && mandate.principal.audience === "operator"
+          && mandate.tenantId === tenantId && mandate.presetRef.coreId === source.coreId
+          && (mandate.scope.kind === "tenant" ? containerKey === ""
+            : mandate.scope.coreId === source.coreId && agentTaskContainerKey({ type: mandate.scope.containerType, id: mandate.scope.containerId }) === containerKey)))
+          throw Error("AI_INVALID_HISTORY_RESPONSE");
+        return true;
+      }
       const request = { limit: 1, ...(agentTaskSourceIsInitiatorOnly(source) ? { initiatorId: subjectId } : {}) };
       const result = await source.list(request, active, canRead);
       if (!canRead()) return false;

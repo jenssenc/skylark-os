@@ -60,6 +60,9 @@ import { TransportEventDraftReceipt } from "./waybills/event-drafts/contracts";
 function multimodalOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   if (schema === MULTIMODAL_HTTP.freightQuery.body) return structuredClone(AI_TASK_METADATA_SCHEMAS.AiTaskMetadataQueryDraft);
   if (schema === MULTIMODAL_HTTP.freightQuery.response) return structuredClone(AI_TASK_METADATA_SCHEMAS.AiTaskMetadataPageDraft);
+  // 委托列表分页与按原号定位各用严格请求体，不能合并成均可省略的字段。
+  if (schema === MULTIMODAL_HTTP.watchQuery.body)
+    return { anyOf: MULTIMODAL_HTTP.watchQuery.body.options.map(value => coreOpenApiSchema(value)) };
   const subdomain = multimodalSubdomainOpenApiSchema(schema);
   if (subdomain) return subdomain;
   if (schema === AttachmentUploadReceipt || schema === AttachmentUploadLookup) {

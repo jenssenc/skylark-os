@@ -186,8 +186,14 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
         return host.rental.authSource.findUserByIdInPostgresTransaction(id, tx);
       } }, term: host.coreReadSources.term, catalogue: host.catalogue,
         deploymentForTransaction: tx => host.coreReadSources.catalogueForTransaction(tx).availability }) } : undefined;
-    // 只有显式选择巡检的 AI 组合提供此生命周期，原静态规则和普通宿主独立运行。
-    return { ...host, ...connection?.renewalWatch, crm, multimodal, clientIdentity, automation, collaboration, federation, renewalReads: connection?.renewalReads, ruleDefinitions: connection?.ruleDefinitions,
+    // Nest 只调用组合宿主的生命周期。两项巡检各自启停，停机时等所有原事务完成。
+    const watches = [connection?.renewalWatch, multimodalBinding?.coreId === "multimodal" ? multimodalBinding.freightWatch : undefined]
+      .filter(watch => watch !== undefined);
+    const lifecycle = watches.length ? {
+      onApplicationBootstrap() { for (const watch of watches) watch.onApplicationBootstrap(); },
+      async onModuleDestroy() { await Promise.all(watches.map(watch => watch.onModuleDestroy())); },
+    } : undefined;
+    return { ...host, ...lifecycle, crm, multimodal, clientIdentity, automation, collaboration, federation, renewalReads: connection?.renewalReads, ruleDefinitions: connection?.ruleDefinitions,
       serviceIntegration: { participants: { cores: [source.services.authority, ...connection ? [connection.services.authority] : []],
         operations: [...source.services.operations, ...connection?.services.operations ?? []] },
         connectors: [source.services.connector, ...connection ? [connection.services.connector] : []] } };

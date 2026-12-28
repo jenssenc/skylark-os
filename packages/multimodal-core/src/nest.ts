@@ -7,6 +7,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { RAW_HTTP_RESPONSE } from "@rental-os/platform-server/request-id";
 import { MULTIMODAL_HTTP as HTTP } from "./http";
 import type { FreightAction } from "./ai/transport/workbench-contracts";
+import { freightWatchHttp, type FreightWatchAction } from "./ai/transport/watch-contracts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { MultimodalService } from "./service";
 import { createCarrierHttpHandlers } from "./integrations/carriers/http";
@@ -64,13 +65,14 @@ export function isWebsiteChannelRead(context: ExecutionContext) {
 }
 
 type FreightRequest = IncomingMessage & { res?: ServerResponse };
+const isWatch = (action: FreightAction | FreightWatchAction): action is FreightWatchAction => Object.hasOwn(freightWatchHttp, action);
 
 /** 普通宿主缺少原任务来源时关闭入口。中断只撤销本次等待，已登记的动作沿原键核对。 */
 @Controller("cores/multimodal")
 class FreightController {
   constructor(@Inject(applicationToken) private readonly application: MultimodalHttpApplication) {}
 
-  private async consume(action: FreightAction, request: FreightRequest, raw: unknown) {
+  private async consume(action: FreightAction | FreightWatchAction, request: FreightRequest, raw: unknown) {
     const { freight, httpPrincipals } = this.application;
     if (!freight) throw new HttpException("当前宿主未启用运输助手", 503);
     const cancellation = new AbortController(), abort = () => cancellation.abort();
@@ -81,7 +83,14 @@ class FreightController {
       return await invokeMultimodalHttp(httpPrincipals, async principal => {
         if (principal.audience !== "operator") throw new HttpException("当前身份不可用", 403);
         const route = HTTP[action], command = route.body.parse(raw);
-        const response = await freight.consume(action, request, command, AbortSignal.any([cancellation.signal, AbortSignal.timeout(60000)]))
+        const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(60000)]);
+        if (isWatch(action)) {
+          if (!freight.watch) throw new HttpException("当前宿主未装配运输巡检", 503);
+          const result = await freight.watch.consume(action, command, signal);
+          signal.throwIfAborted();
+          return route.response.parse(result);
+        }
+        const response = await freight.consume(action, request, command, signal)
           .catch(error => {
             if ((action === "freightPrepare" || action === "freightPolicyChange") && error instanceof Error
               && "code" in error && error.code !== "AI_RESULT_UNKNOWN" && typeof error.code === "string"
@@ -105,6 +114,22 @@ class FreightController {
     }
   }
 
+  @Post(HTTP.watchTargets.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchTargets(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchTargets", request, body); }
+  @Post(HTTP.watchQuery.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchQuery(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchQuery", request, body); }
+  @Post(HTTP.watchCreate.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchCreate(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchCreate", request, body); }
+  @Post(HTTP.watchCreation.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchCreation(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchCreation", request, body); }
+  @Post(HTTP.watchTransition.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchTransition(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchTransition", request, body); }
+  @Post(HTTP.watchOperation.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchOperation(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchOperation", request, body); }
+  @Post(HTTP.watchHistory.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchHistory(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchHistory", request, body); }
+  @Post(HTTP.watchReceipt.path) @HttpCode(200) @Header("Cache-Control", "no-store")
+  watchReceipt(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("watchReceipt", request, body); }
   @Post(HTTP.freightQuery.path) @HttpCode(200) @Header("Cache-Control", "no-store")
   freightQuery(@Req() request: FreightRequest, @Body() body: unknown) { return this.consume("freightQuery", request, body); }
   @Post(HTTP.freightPrepare.path) @HttpCode(200) @Header("Cache-Control", "no-store")

@@ -17,6 +17,7 @@ type Connect = NonNullable<MultimodalBinding["connectFreight"]>;
 class BoundMultimodalHost implements MultimodalBinding {
   readonly coreId = "multimodal";
   freight?: Freight;
+  get freightWatch() { return this.freight?.watch; }
   constructor(readonly host: Host, private readonly factory?: (...args: Parameters<Connect>) => Freight) {}
   connectFreight(...args: Parameters<Connect>) {
     if (this.freight) throw new Error("运输助手已连接原宿主");

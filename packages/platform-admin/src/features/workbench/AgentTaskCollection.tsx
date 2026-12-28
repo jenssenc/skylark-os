@@ -12,7 +12,7 @@ import { useOriginalTaskReadLifetime } from '../../core/useOriginalTaskReadLifet
 import { useLocale } from '../../app/locale';
 import { ActionButton, Alert, Button, Empty } from '../../components/ui';
 import { QueryState } from '../../components/QueryState';
-import { agentTaskSourceContainerKey, canReadAgentTaskSource, type PlatformAgentTaskSource } from './agent-task-sources';
+import { agentTaskSourceContainerKey, canReadAgentMandates, canReadAgentTaskSource, type PlatformAgentTaskSource } from './agent-task-sources';
 import { agentTaskSourcesForView, type AgentTaskCollectionView, type AgentTaskSourceBinding } from './agent-task-collection-scope';
 import { agentTaskCollectionLocationScope, useAgentTaskCollectionLocation, useAgentTaskCollectionViewLink, type AgentTaskCollectionLocation } from './agent-task-collection-location';
 import { supportsAgentTaskAttention } from './agent-task-attention-source';
@@ -52,7 +52,11 @@ export function AgentTaskCollection(props: MandateNavigation & {
     .filter(source => props.section === 'mandates' ? Boolean(source.mandates) : props.section === 'deliveries'
       ? supportsTaskDelivery(source) : view !== 'attention' || supportsAgentTaskAttention(source));
   const pages = options.pages ?? new Map();
-  const canReadSource = (source: PlatformAgentTaskSource) => canReadAgentTaskSource(source, pages, cores.canAccess, cores.canReadPage);
+  const canReadMandate = (source: PlatformAgentTaskSource) => canReadAgentMandates(source, pages, cores);
+  const canReadSource = props.section === 'mandates' ? canReadMandate : (source: PlatformAgentTaskSource) =>
+    canReadAgentTaskSource(source, pages, cores.canAccess, cores.canReadPage);
+  // 首页的委托提示与任务列表各自持有读权。允许查看巡检记录不能同时启动方案读取。
+  const homeMandates = home && !props.section ? candidates.filter(canReadMandate) : [];
   const sources = requested.filter(canReadSource);
   const partial = props.section !== 'mandates' && sources.length > 0
     && candidates.some(source => !requested.includes(source) && canReadSource(source));
@@ -84,11 +88,16 @@ export function AgentTaskCollection(props: MandateNavigation & {
     {partial && <p role="status" className="agent-subtitle">{props.section === 'deliveries'
       ? english ? 'Some sources only provide task records.' : '部分来源仅提供任务记录，需在原任务中核对成果。'
       : english ? 'Some sources do not provide work items. Check their original tasks.' : '部分来源未接入待处理事项，请到原任务核对。'}</p>}
+    {homeMandates.length > 0 && <Suspense fallback={null}>
+      <CollectionReaders key={owner + ':mandates'} section="mandates" chosen={chosen} scopeKey={owner} view={view}
+        sources={homeMandates} directory={cores.data} current={readCurrent} canReadSource={canReadMandate}
+        subscribeDirectory={cores.subscribeDirectory} />
+    </Suspense>}
     {sources.length ? <Suspense fallback={<p className="agent-source-empty" role="status">{locale === 'en-US' ? 'Reading task entry…' : '正在读取任务入口…'}</p>}>
       <CollectionReaders key={owner} section={props.section} chosen={chosen} scopeKey={owner} view={view} sources={sources} directory={cores.data}
         onOpenMandateUpdates={props.onOpenMandateUpdates} mandateTarget={props.mandateTarget} onClearMandateTarget={props.onClearMandateTarget}
         current={readCurrent} canReadSource={canReadSource} subscribeDirectory={cores.subscribeDirectory} presentation={presentation} />
-    </Suspense> : cores.data && !unknown && <Empty description={requested.length ? (english
+    </Suspense> : !homeMandates.length && cores.data && !unknown && <Empty description={requested.length ? (english
       ? 'No original task source is available to this member in this scope' : '当前成员在此范围内没有可读取的原任务来源')
       : mine ? (english ? 'No source for My tasks is connected in this scope' : '当前范围尚未接入我的任务来源')
         : (english ? 'Agent tasks are not connected for this business scope' : '当前业务尚未接通 Agent 任务')} />}
@@ -209,7 +218,7 @@ function CollectionReaders({ view, section, chosen, scopeKey, sources, directory
   const home = view === 'home';
   // 同一委托读口可能同时挂在多个任务场景。只在对应成员、Core 和经营范围内合并，
   // 精确定位必须命中原来源，不能把另一来源的首屏当作命中的委托。
-  const mandateReaders = home || section === 'mandates' ? readers.filter(binding => binding.source.mandates
+  const mandateReaders = section === 'mandates' ? readers.filter(binding => binding.source.mandates
     && (!mandateTarget || binding.source.mandates.readMandate && mandateTarget.source === binding.source
       && mandateTarget.grant === binding.grant && mandateTarget.containerKey === binding.containerKey)) : [];
   const mandates = mandateReaders.map((binding, index) => {
@@ -244,7 +253,6 @@ function CollectionReaders({ view, section, chosen, scopeKey, sources, directory
       : view === 'recent' ? <Recent scopeKey={scopeKey} readers={readers} presentation={presentation} />
       : section === 'mandates' ? mandates
       : view === 'tasks' ? <Tasks scopeKey={scopeKey} readers={readers} presentation={presentation} /> : <>
-    {mandates}
     <div className="home-progress">
     {readers.some(({ source }) => supportsAgentTaskAttention(source)) && <section aria-label={english ? 'Needs attention' : '等我决定'}>
       <div className="agent-section-heading"><h2>{english ? 'Needs attention' : '等我决定'}</h2>

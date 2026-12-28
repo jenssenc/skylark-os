@@ -11,7 +11,7 @@ import { useOriginalTaskReadLifetime } from '../../core/useOriginalTaskReadLifet
 import { useAdminRuntime } from '../../runtime';
 import { AgentTaskCollection, type MandateAttentionTarget } from '../workbench/AgentTaskCollection';
 import { supportsAgentTaskAttention } from '../workbench/agent-task-attention-source';
-import { agentTaskSourceIsMine, canReadAgentTaskSource, type PlatformAgentTaskSource } from '../workbench/agent-task-sources';
+import { agentTaskSourceIsMine, canReadAgentMandates, canReadAgentTaskSource, type PlatformAgentTaskSource } from '../workbench/agent-task-sources';
 
 const attentionView = 'agent-task-attention';
 const mandatesView = 'agent-mandates';
@@ -62,7 +62,8 @@ function ConnectedInbox({ coreId, children, selected, readers }: InboxProps & {
     return () => { visit.current = undefined; };
   });
   const canOpen = (key: string) => !!pages && readers.some(source => supportsView(source, key)
-    && canReadAgentTaskSource(source, pages, cores.canAccess, cores.canReadPage));
+    && (key === mandatesView ? canReadAgentMandates(source, pages, cores)
+      : canReadAgentTaskSource(source, pages, cores.canAccess, cores.canReadPage)));
   const attention = canOpen(attentionView), mandates = canOpen(mandatesView);
   const activeKey = selected === attentionView && attention || selected === mandatesView && mandates ? selected : 'messages';
   const focused = active && activeKey === mandatesView && owner && focus?.owner === owner && focus.visit === lifetime.revision

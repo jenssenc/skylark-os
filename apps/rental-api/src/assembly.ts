@@ -228,7 +228,7 @@ export function composeRentalApplication<Binding = never, Additional = unknown>(
           || !read.scopeKinds.includes("tenant") || selected.limits.requireApprovalFor.some(matches))
           throw new ForbiddenException("当前技能不支持委托核对");
         return { templateVersion: selected.preset.version, templateDigest: selected.configuration.templateDigest,
-          configurationRevision: selected.configuration.revision };
+          configurationRevision: selected.configuration.revision, resourceLimits: selected.limits.resourceLimits };
       },
       async requireApproval(tx, preset, action, receipt, source) {
         const selected = await aiConfiguration.readMemberRestrictions(tx, { coreId: item.coreId,

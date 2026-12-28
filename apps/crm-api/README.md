@@ -195,6 +195,8 @@ node scripts/check-selected-prisma-types.cjs --deps '<已有 node_modules 绝对
 
 选中带 AI 入口的多式联运固定包后，[显式 AI 组合](src/multimodal-collaboration-ai.ts)登记[运输安排](../../packages/multimodal-core/src/ai/transport/README.md#t06企业原合同线路观察)。管理员按租户发布线路比较并分配技能。成员在运输助手选取货主已确认的合同，核对目标后登记任务。原任务读取、执行、恢复和策略管理均通过 `/api/cores/multimodal/agent/transport/` 下的[登记接口](../../packages/multimodal-core/src/ai/transport/workbench-contracts.ts)办理。线路观察、计划采用、运单和签收沿各自的原业务确认和收据读取。
 
-巡检次数按派发记录和同事务的原任务逐笔核对。详情显示本期统计区间与剩余次数，跨期后需要刷新。额度用完时，只有在有效期内还有下一预算周期才提示等待下期。合并事件只计一次，缺少同批首事件的派发记录时显示待核对。
+显式 AI 组合可单独设置 `MULTIMODAL_FREIGHT_WATCH_ENABLED=1` 开启[运输异常巡检](../../packages/multimodal-core/src/ai/transport/watch.ts)，默认关闭。管理员在企业技能配置中启用并分配“运输异常巡检”。责任企业成员在运输助手或“我的工作 → 持续委托”选定已确认的运输合同，明确截止时间和周期额度。北京时间每天 09:00 核对一次，允许在当天补检。签收、理赔和处置由成员进入原合同办理。关闭巡检后仍可按原权限查阅、暂停或撤销委托。
+
+两种巡检各自按原派发记录和同事务的原任务逐笔核对次数。详情显示本期统计区间与剩余次数，跨期后需要刷新。额度用完时，只有在有效期内还有下一预算周期才提示等待下期。合并事件只计一次，缺少同批首事件的派发记录时显示待核对。
 
 同锁选中 CRM 与 Rental 且两端提供成员读取接口时，[组合宿主](src/rental-collaboration-host.ts)通过 [CRM 适配](src/crm-collaboration-core.ts)提供内部 `renewalReads`。在当前成员的原事务内读取明确关联的客户与订单，交付前必须用 `revalidateOn` 复读。关系覆盖只限于本次可核窗口。此读口不产生业务事件，不创建客户待办，不持有后台持续授权。原服务完成自动化独立运行。

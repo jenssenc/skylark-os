@@ -21,7 +21,7 @@ import { WorkEntries } from "./WorkEntries";
 import { AgentTaskCollection, supportsTaskDelivery } from './AgentTaskCollection';
 import { useAgentTaskCollectionCoreSelection, useAgentTaskCollectionViewLink } from './agent-task-collection-location';
 import { agentTaskSourcesForView, agentWorkbenchScopeCoreIds } from './agent-task-collection-scope';
-import { agentTaskContainerKeyForCore, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
+import { agentTaskContainerKeyForCore, canReadAgentMandates, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
 import { AssistantWorkScope, useAgentWorkspaceControls, useAssistantTaskScene, type RolePreferences } from "./AgentResultWorkspace";
 import { AgentDemoConversation } from "./AgentDemo";
 import { useMemo, useState, useSyncExternalStore } from "react";
@@ -900,8 +900,10 @@ export function PersonalWork({ section }: { section: "deliveries" | "mandates" }
   const sources = agentTaskSourcesForView(options.agentTaskSources ?? [], "tasks")
     .filter(source => outputs ? supportsTaskDelivery(source) : !!source.mandates);
   const connected = sources.length > 0;
-  const ids = [...new Set(visibleAgentTaskSources(sources, options.pages ?? new Map(), cores.canAccess, "*", cores.canReadPage)
-    .map(source => source.coreId))];
+  const pages = options.pages ?? new Map();
+  const visible = outputs ? visibleAgentTaskSources(sources, pages, cores.canAccess, "*", cores.canReadPage)
+    : sources.filter(source => canReadAgentMandates(source, pages, cores));
+  const ids = [...new Set(visible.map(source => source.coreId))];
   const lost = chosen !== "*" && !ids.includes(chosen);
   return <main className="platform-agent-workbench agent-personal-work">
     <header className="agent-role-heading"><div><h1>{outputs ? en ? "Deliverables" : "工作成果" : en ? "Standing instructions" : "持续委托"}</h1>

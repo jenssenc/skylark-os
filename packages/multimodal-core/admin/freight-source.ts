@@ -8,12 +8,15 @@ import { freightJournal } from "./freight-journal";
 import { MULTIMODAL_CORE_ID as coreId } from "@rental-os/multimodal-core/contracts";
 import { freightCapability, freightDirectory, freightHttp, freightPreset, freightScene as scene, FreightObservation } from "../src/ai/transport/workbench-contracts";
 import { FreightPreparation } from "./freight-preparation";
+import { watchPreset, watchCapability } from "../src/ai/transport/watch-contracts";
+import { createFreightMandates, FreightWatchPreparation } from "./freight-watch";
 import { z } from "zod";
 import { RouteCandidate } from "../src/optimization/route-contracts";
 
 export function createFreightPreparation(): PlatformAgentContribution {
   return { version: 1, coreId, agentDirectory: freightDirectory,
-    preparations: [{ ...freightPreset, capability: freightCapability, Panel: FreightPreparation }],
+    preparations: [{ ...freightPreset, capability: freightCapability, Panel: FreightPreparation },
+      { ...watchPreset, capability: watchCapability, Panel: FreightWatchPreparation }],
     references: ["orders-detail", "transport-plans-order", "route-search-create"].map(pageId => ({
       pageId, kind: "record", resourceType: "transport-contract", skills: [freightPreset.presetId] })),
     presentation: en => ({ "freight-preparation": { icon: "vehicle", manualPages: [
@@ -106,6 +109,7 @@ export function createFreightTaskSources(runtime: AdminRuntime): readonly Source
       readValidity: readValidity && { ...readValidity, items: readValidity.items.filter((_, index) => items[index].row.resultId) } } };
   };
   return [{ id: "freight", coreId, pageId: "freight-task", registeredSceneSearch: true, resultWorkspace: true,
+    mandates: createFreightMandates(runtime),
     sceneLabels: { [scene.code]: { default: "运输安排", translations: { "en-US": "Route planning" } } },
     label: { default: "运输助手", translations: { "en-US": "Transport" } }, taskBinding: { ...freightPreset, scene }, list,
     attentionKinds: ["exception", "handoff"], readFilteredAttention: pending,

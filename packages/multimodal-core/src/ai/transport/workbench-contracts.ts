@@ -7,6 +7,7 @@ import { Id, Revision } from "../../enterprise-contracts";
 import { PreviewRouteSearch, RouteCandidate, RouteLegObservation, RouteSearchPreview } from "../../optimization/route-contracts";
 import { DemandCargo } from "../../orders/contracts";
 import { TransportReference } from "../../transport-resources/contracts";
+import { watchPreset, type FreightWatchSource } from "./watch-contracts";
 
 export const freightScene = { code: "multimodal.carrier", version: "1" } as const;
 export const freightTool = { code: "multimodal.route.compare", version: "1" } as const;
@@ -15,7 +16,7 @@ export const freightPreset = { presetId: "freight-plan", templateVersion: "1.0.0
 export const freightDirectory = defineCoreAgentDirectory({ version: 1, coreId: "multimodal", assistants: [{
   id: "freight-preparation", name: { default: "运输助手", translations: { "en-US": "Transport assistant" } },
   description: { default: "按原合同和运力比较线路，跟踪计划与运输进度。", translations: { "en-US": "Compare routes and check shipment progress." } },
-  skills: [freightPreset.presetId]
+  skills: [freightPreset.presetId, watchPreset.presetId]
 }] });
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const FreightConfiguration = z.object({ templateVersion: z.literal(freightPreset.templateVersion),
@@ -92,5 +93,5 @@ export const freightHttp = {
   freightPolicyClose: { ...manage, path: "agent/transport/policy/close", summary: "关闭尚无收据的原发布号", body: operation, response: policyOutcome },
 } as const;
 export type FreightAction = keyof typeof freightHttp;
-export type FreightHttpSource = { consume(action: FreightAction, request: { headers: { authorization?: unknown } },
+export type FreightHttpSource = { watch?: FreightWatchSource; consume(action: FreightAction, request: { headers: { authorization?: unknown } },
   value: unknown, signal: AbortSignal): Promise<unknown> };

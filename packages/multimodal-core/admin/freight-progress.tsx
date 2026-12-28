@@ -5,6 +5,7 @@ import { ListSection, QueryState, useCoreRequest, useCoreSession, useOriginalTas
   ORIGINAL_TASK_DETAIL_READ_WINDOW_MS } from "@rental-os/platform-admin/core";
 import { Alert, Button, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
 import type { FreightRequest } from "../src/ai/transport/workbench-contracts";
+import { fulfillmentLabel } from "../src/ai/transport/watch-contracts";
 import { WaybillsPage } from "../src/waybills/contracts";
 import { ExceptionsPage, FulfillmentStatusSchema } from "../src/exceptions/contracts";
 import { CargoTrackingPage } from "../src/handovers/containers/contracts";
@@ -148,11 +149,15 @@ export function FreightProgress({ request: input, openBusiness, current }: { req
       </>}
       {data?.section === "fulfillment" && <>
         <RecordFacts items={[
-          { key: "status", label: "货物履约", value: data.record.fulfillmentComplete ? "原合同货物已核齐" : "仍有待履约或待核事项" },
+          { key: "status", label: "货物履约", value: fulfillmentLabel(data.record) },
           { key: "delivery", label: "待签收批次", value: data.record.pendingDeliveryIds.length },
           { key: "incidents", label: "未决异常", value: data.record.openIncidentIds.length },
           { key: "disposition", label: "待处置事项", value: data.record.pendingDispositionIds.length },
+          { key: "originReturns", label: "首接退回待处置", value: data.record.pendingOriginReturnDispositionIds?.length ?? 0 },
+          { key: "uncollectedReturns", label: "末段退回待处置", value: data.record.pendingUncollectedReturnDispositionIds?.length ?? 0 },
           { key: "changes", label: "待定变更", value: data.record.pendingChangeRequestIds.length },
+          { key: "claims", label: "理赔未结", value: data.record.pendingClaimIds.length },
+          { key: "emergencies", label: "应急处置", value: data.record.pendingEmergencyIds.length },
         ]} />
         <ContractFulfillmentItems enterpriseId={enterpriseId} status={data.record} locked={!visible()}
           openRecord={(kind, recordId) => open("exceptions-detail", { kind, recordId })} />

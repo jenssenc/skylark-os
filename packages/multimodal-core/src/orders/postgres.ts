@@ -4,6 +4,7 @@ import { isMultimodalUniqueViolation as duplicate } from "../postgres-errors";
 import { multimodalSql as sql } from "../postgres-sql";
 import { EnterpriseSchema, MultimodalError, type Enterprise } from "../contracts";
 import type { MultimodalSqlTransaction } from "../postgres";
+import type { EnterpriseAccess } from "../service";
 import { assertLegacyMultimodalOperation, hasIndependentMultimodalOperation, saveMultimodalOperationIndex } from "../operation-index";
 import { OrderDocumentSchema, OrdersReceiptSchema, type OrderDocument, type OrderRecordKind, type OrderRecordOf } from "./contracts";
 import type { OrderPageQuery, OrdersReadScope, OrdersRepository, ProjectPageQuery, StoredOrdersReceipt } from "./ports";
@@ -55,6 +56,23 @@ export class PostgresOrdersRepository implements OrdersRepository {
       FROM "multimodal_order_records" c JOIN "multimodal_order_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.kind=c.kind
       WHERE c.tenant_id=${this.tenantId} AND c.id=${id} AND c.kind=${kind} AND v.revision=${revision}`);
     return rows[0] ? this.decode(rows[0]).value as OrderRecordOf<Kind> : undefined;
+  }
+  /** 只分页本人有效任职的运输合同。索引用于候选定位，交付前仍由原业务逐条核读权。 */
+  async watchCandidates(access: EnterpriseAccess, search: string, offset: number) {
+    if (access.tenantId !== this.tenantId || access.globalRead || !access.enterpriseRead)
+      throw new MultimodalError("denied", "请使用责任企业成员身份");
+    const scope = access.dataScope === "own" ? sql`AND e.created_by=${access.userId}`
+      : access.dataScope === "organization" ? sql`AND e.organization_id=${access.organizationId}` : empty;
+    const rows = await this.tx.$queryRaw<Indexed[]>(sql`SELECT ${columns} FROM "multimodal_order_records" c
+      JOIN "multimodal_order_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision AND v.kind=c.kind
+      JOIN "multimodal_enterprises" e ON e.tenant_id=c.tenant_id AND e.id=c.enterprise_id AND e.state='active'
+      WHERE c.tenant_id=${this.tenantId} AND c.kind='order' AND c.state='customer_confirmed'
+        AND v.body #>> '{value,kind}'='transport' ${scope}
+        AND EXISTS (SELECT 1 FROM "multimodal_enterprise_members" m WHERE m.tenant_id=e.tenant_id
+          AND m.enterprise_id=e.id AND m.user_id=${access.userId} AND m.active=TRUE)
+        ${search ? sql`AND strpos(v.body #>> '{value,internalNumber}', ${search})>0` : empty}
+      ORDER BY c.updated_at DESC NULLS LAST,c.id LIMIT 21 OFFSET ${offset}`);
+    return { rows: rows.slice(0, 20).map(row => this.decode(row)), nextOffset: rows.length > 20 ? offset + 20 : null };
   }
   async page(query: OrderPageQuery, scope: OrdersReadScope) {
     const visibility = scope.kind === "customer" ? sql`c.requester_user_id=${scope.userId} AND c.kind<>'inquiry'

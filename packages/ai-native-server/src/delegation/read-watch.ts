@@ -384,7 +384,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
   definition: ReadWatchDefinition;
   ledger: ReturnType<typeof createReadWatchLedger<Fact>>;
   authorize(tx: Tx, principals: Principals, actor: Actor): Promise<void>;
-  limit(tx: Tx, mandate: Mandate): Promise<number>;
+  limit(tx: Tx, mandate: Mandate, signed: PlatformPrincipalLease): Promise<number>;
   service(tenantId: string, tx: Tx, verify: (m: Mandate) => Promise<void>, effectivePeriodCalls: number): DelegationMandateService<Tx>;
 }) {
   const { db, clock, host, transactions } = input;
@@ -405,7 +405,7 @@ export function startReadWatch<Fact extends ReadWatchFact>(input: {
       const scheduled = schedule(mandate, now);
       if (mandate.triggerAllowlist[0].kind === 'schedule' && !scheduled) return;
       // 在读取业务对象前先核企业开关。派发门禁仍需在原事务内核算实际用量。
-      const effectivePeriodCalls = await input.limit(tx, mandate);
+      const effectivePeriodCalls = await input.limit(tx, mandate, signed);
       if (!effectivePeriodCalls) return;
       const principals: Pick<PlatformPrincipalAuthority<Tx>, 'lock'> = { async lock(native, actor, tenant, member) {
         if (native !== tx || tenant !== tenantId || member || actor.subjectId !== principal.subjectId
