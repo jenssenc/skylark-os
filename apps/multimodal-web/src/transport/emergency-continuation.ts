@@ -20,13 +20,13 @@ export function withCustomerEmergencyContinuation(port: ExceptionsClientPort): E
     const returns = record.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
     if (returns.length !== 1) throw new ClientError("unavailable");
     const orderId = Id.parse(returns[0].destination?.params?.id), links: ClientItem[] = [
-      { id: "emergency-current-record", title: "查看本次保全事实及处理结果", destination: { routeId: routes.record, params: { id, kind: "emergency" } } },
+      { id: "emergency-current-record", title: "查看本次保全事实及处理结果", destination: { routeId: routes.record, params: { id, kind: "emergency", orderId } } },
       { id: "emergency-current-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }
     ];
     if (!record.items.some(item => item.destination?.routeId === routes.decide && item.destination.params?.id === id)) {
       // 原结果刷新继续展示当前记录；当前状态不能证明之前unknown的操作结果，也不能触发重提。
       return { ...record, description: "本项当前已不适用后补确认。请核对原记录及企业核结进度；保全确认不批准改约、货物处置或费用，结果不明时只查原操作。",
-        actionBasis: undefined, availableActionIds: [], items: [...record.items, ...links] };
+        actionBasis: undefined, availableActionIds: [], items: [...record.items, links[0]] };
     }
     const page = await port.emergencyDecide(request, scope, lifetime);
     lifetime.assertCurrent();
