@@ -27,6 +27,9 @@ import {
 } from "./list-ui";
 import { EnterpriseSchema, MULTIMODAL_CORE_ID, MULTIMODAL_CORE_VERSION, type Enterprise } from "@rental-os/multimodal-core/contracts";
 import { createMultimodalAgentPreview } from "./agent-preview";
+import { createFreightPreparation, createFreightTaskSources } from "./freight-source";
+import { freightTaskPages } from "./freight-task";
+import { FreightPolicySettings } from "./freight-policy";
 import { MULTIMODAL_HTTP as HTTP } from "@rental-os/multimodal-core/http";
 import { enterpriseOperationFailure, useEnterpriseOperation } from "./operations";
 import { groupMultimodalAdminPages } from "./navigation";
@@ -276,7 +279,7 @@ function EnterpriseForm({ kind }: { kind: EditKind }) {
     </CorePage>
   </Form>;
 }
-function SetupPage() {
+function SetupPage({ freight = false }: { freight?: boolean } = {}) {
   const setting = useCoreBinding(MULTIMODAL_CORE_ID);
   if (!setting.canManage) return <CorePage><Alert type="info" title="业务绑定由租户管理员维护" /></CorePage>;
   const actions: CoreAdminPageAction<unknown>[] = [];
@@ -289,16 +292,19 @@ function SetupPage() {
       { key: "status", label: "当前状态", value: <StatusPill tone={setting.binding ? "success" : "warning"}>{setting.binding ? "已完成业务绑定" : "待初始化绑定"}</StatusPill> },
     ]} /></ListSection>
     {!setting.binding && <Alert type="info" title="请由租户管理员完成业务绑定，再登记物流企业。" />}
-  </QueryState>{setting.original && <Alert type="warning" title="原设置结果待核对" description={setting.original.operationId} />}
+  </QueryState>{freight && setting.binding && <FreightPolicySettings />}
+    {setting.original && <Alert type="warning" title="原设置结果待核对" description={setting.original.operationId} />}
     {setting.failure === "rejected" && <Alert type="error" title="设置未获准，请核对当前授权" />}</CorePage>;
 }
-export function createMultimodalAdmin(input: { invoiceFiles?: InvoiceAdminFiles; reporting?: ReportingAdminContext } = {}):
+export function createMultimodalAdmin(input: { invoiceFiles?: InvoiceAdminFiles; reporting?: ReportingAdminContext; freight?: boolean } = {}):
   PlatformCoreAdminContribution<ComponentType> {
   const reporting: ReportingAdminContext = { timeZone: "Asia/Shanghai", ...input.reporting,
     renderSupervisionSupplement: value => <OriginalEventWorkItems origin={{ kind: "supervision", enterpriseId: value.enterpriseId,
       caseId: value.caseId, revision: value.revision, responsibility: value.responsibility }} disabled={value.disabled} /> };
   return { coreId: MULTIMODAL_CORE_ID, implementationVersion: MULTIMODAL_CORE_VERSION,
+    ...(input.freight ? { agentPreparation: createFreightPreparation, agentTaskSources: createFreightTaskSources } : {}),
     agentPreview: createMultimodalAgentPreview, pages: groupMultimodalAdminPages<ComponentType>([
+    ...(input.freight ? freightTaskPages() : []),
     ...carrierPages(),
     ...createMultimodalSubdomainPages(),
     ...directoryPages(EnterprisesPage), ...paymentIntegrationPages(), ...merchantVerificationPages(),
@@ -316,7 +322,7 @@ export function createMultimodalAdmin(input: { invoiceFiles?: InvoiceAdminFiles;
     ...invoicePages(input.invoiceFiles),
     ...reportingPages(reporting),
     { id: "enterprises", path: "/enterprises", title: "入驻审核", menu: {}, permissions: permissions("onboarding:review"), component: OnboardingReview },
-    { id: "setup", path: "/setup", title: "多式联运设置", purpose: "configuration", menu: { order: 10 }, permissions: [], component: SetupPage },
+    { id: "setup", path: "/setup", title: "多式联运设置", purpose: "configuration", menu: { order: 10 }, permissions: [], component: () => <SetupPage freight={input.freight} /> },
     { id: "detail", path: "/enterprises/:enterpriseId", title: "物流企业资料", parent: "carrier-management", permissions: permissions("enterprise:read"), component: EnterpriseDetailPage },
     { id: "members", path: "/enterprises/:enterpriseId/members", title: "企业成员", parent: "carrier-management", permissions: [...permissions("enterprise:read"), ...permissions("members:read")], component: EnterpriseMembersPage },
     ...(["submit", "resubmit", "review", "activate", "availability"] as const).map(kind => ({ id: kind,

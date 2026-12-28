@@ -42,8 +42,12 @@ export function useExceptionAccess(enterpriseId: string, permitted: (key: string
 }
 
 /** 只消费本合同已授权的未决原件；项目承接与客户交付不用一个合计。 */
-export function ContractFulfillmentItems({ enterpriseId, status, locked }: { enterpriseId: string; status: FulfillmentStatus; locked: boolean }) {
+export function ContractFulfillmentItems({ enterpriseId, status, locked, openRecord }: {
+  enterpriseId: string; status: FulfillmentStatus; locked: boolean;
+  openRecord?(kind: string, recordId: string): void;
+}) {
   const { navigate, can } = useTransportNavigation();
+  const open = openRecord ?? ((kind, recordId) => navigate("exceptions-detail", { enterpriseId, kind, recordId }));
   const groups = [
     ["delivery", "待签收", "收货人 / 单证岗", status.pendingDeliveryIds],
     ["incident", "异常未结", "履约经办", status.openIncidentIds],
@@ -73,7 +77,7 @@ export function ContractFulfillmentItems({ enterpriseId, status, locked }: { ent
       { title: "原记录", key: "ref", ...columnRole.code(148), render: (_, row) => <ShortCode value={row.recordId} /> },
       { title: "涉及岗位", dataIndex: "role", ...columnRole.text(190) },
       { title: "操作", ...columnRole.actions(100), render: (_, row) => can("exceptions:read") &&
-        <RowAction disabled={locked} onClick={() => navigate("exceptions-detail", { enterpriseId, kind: row.kind, recordId: row.recordId })}>查看原件</RowAction> }
+        <RowAction disabled={locked} onClick={() => open(row.kind, row.recordId)}>查看原件</RowAction> }
     ]} />}
   </>;
 }

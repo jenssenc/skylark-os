@@ -7,6 +7,12 @@ import { transportOperationFailure, useMultimodalOriginalOperation } from "../tr
 import { modeLabels } from "../transport-resources/shared";
 import { at, useOptimizationNavigation } from "./shared";
 export const routeSorts = { earliest_arrival: "最早到达", lowest_known_cost: "最低已知成本", fewest_transfers: "最少中转", weighted: "权重排序" };
+export function routeRankingLabel({ sort, weights, preference }: RouteSearchPreview["request"]) {
+  const origin = preference ? "企业设置 v" + preference.revision : "本次设置";
+  const detail = sort === "weighted" && weights
+    ? "到达 " + weights.arrival + "%、成本 " + weights.cost + "%、中转 " + weights.transfers + "%" : routeSorts[sort];
+  return origin + " · " + detail;
+}
 const states = { eligible: "当前来源可核", needs_review: "待核", rejected: "不符合" };
 export function useRouteSearchOperation(enterpriseId: string) {
   return useMultimodalOriginalOperation({ module: "optimization", receipt: RouteSearchReceipt.parse, lookup: RouteSearchReceiptLookup.parse,

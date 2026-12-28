@@ -19,6 +19,11 @@ export class MultimodalRouteSearchService {
     });
   }
   async assertReadIn(context: RouteSearchContext, value: RouteSearchObservation) {
+    await this.assertSourcesIn(context, value);
+  }
+  /** 原任务保存了线路、趟次和采购委托引用，按与不可变线路观察相同的来源逐项复权。 */
+  async assertSourcesIn(context: RouteSearchContext, value: { tenantId: string; enterpriseId: string;
+    preview: Pick<RouteSearchObservation["preview"], "tenantId" | "enterpriseId" | "orderId" | "request" | "projectId" | "references"> }) {
     await this.authorization.authorizeIn(context, value.enterpriseId, "optimization:read");
     const order = await context.store.orders.get("order", value.preview.orderId);
     if (!order || value.tenantId !== context.access.tenantId || value.preview.tenantId !== value.tenantId || value.preview.enterpriseId !== value.enterpriseId

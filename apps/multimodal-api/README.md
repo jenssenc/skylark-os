@@ -63,4 +63,4 @@ T04 的 `customer_project` 输入接受本人来源份额、项目修订、章�
 
 ### 承运商任务执行与恢复
 
-同一选装宿主通过[承运商任务服务](src/operator-ai-transport.ts)与[承运商任务 HTTP 入口](src/operator-ai-transport-http.ts)登记七条受控 operator 路由：`POST /api/platform/multimodal/carrier-tasks/{prepare,preparation-receipt,create,creation-receipt,execute,recover,result}`。入口复用原 operator Guard、`createPublicTenantTaskAuthority`、商业权益锁、`operatorTransportNative` 10 项原服务桥和 `operatorTransportDraftReceipts` 草稿收据核对。未装配的服务（线路搜索、资源窗容量、自动化政策）保持 fail-closed 拒绝，不注册 R2/R3 模型执行；R1 草稿步骤的成果回读与中断恢复均在同 Native 复核原操作收据及完整计量，不换号重发。
+同一选装宿主通过[承运商任务 HTTP 入口](src/operator-ai-transport-http.ts)登记七条受控 operator 路由 `POST /api/platform/multimodal/carrier-tasks/{prepare,preparation-receipt,create,creation-receipt,execute,recover,result}`。入口复用原 operator Guard、`createPublicTenantTaskAuthority`、商业权益锁和同一事务的运输服务。[承运商任务服务](../../packages/multimodal-core/src/ai/transport/carrier-requests.ts)与组合工作台共用工具发布、原任务和计量。T06 按确认合同读取线路，回读历史方案时复核当时的引用和当前对象权限。R1 草稿步骤回读与恢复须核清原操作收据及完整计量。资源窗容量、自动化政策和 R2/R3 执行仍受原装配限制。

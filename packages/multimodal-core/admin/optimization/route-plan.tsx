@@ -55,12 +55,19 @@ function Preparation() {
       {link.receipt && <Button onClick={() => navigate("route-plan-detail", { enterpriseId, routePlanId: link.receipt!.routePlanId })}>查看计划并继续确认</Button>}
     </CorePage></Form>;
 }
-export function RoutePlanAssociations({ enterpriseId, routeSearchId }: { enterpriseId: string; routeSearchId: string }) {
+export function RoutePlanAssociations({ enterpriseId, routeSearchId, openPlan }: {
+  enterpriseId: string; routeSearchId: string; openPlan?(routePlanId: string): void;
+}) {
   const { request, queryKey } = useCoreRequest(), { navigate } = useOptimizationNavigation();
-  const query = useQuery({ queryKey: [...queryKey, "route-plan-links", enterpriseId, routeSearchId], queryFn: async ({ signal }) => RoutePlanLinks.parse(await request(`/enterprises/${enterpriseId}/route-search/${routeSearchId}/plan-links`, { signal })) });
+  const query = useQuery({ queryKey: [...queryKey, "route-plan-links", enterpriseId, routeSearchId], queryFn: async ({ signal }) => {
+    const rows = RoutePlanLinks.parse(await request(`/enterprises/${enterpriseId}/route-search/${routeSearchId}/plan-links`, { signal }));
+    if (rows.some(row => row.enterpriseId !== enterpriseId || row.routeSearchId !== routeSearchId)) throw Error("原观察与计划关联范围不符");
+    return rows;
+  } });
+  const open = openPlan ?? (routePlanId => navigate("route-plan-detail", { enterpriseId, routePlanId }));
   return <ListSection title="原计划与采用"><QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{!query.error && query.data && <Table rowKey="id" dataSource={query.data} pagination={{ pageSize: 10 }} columns={[
     { title: "状态", key: "state", render: (_, row) => row.state === "adopted" ? "已核实际采用" : "已关联草稿，待原确认" }, { title: "选择时间", key: "at", render: (_, row) => at(row.selectedAt) },
-    { title: "采用时间", key: "adopted", render: (_, row) => at(row.result?.confirmedAt) }, { title: "操作", key: "actions", render: (_, row) => <Button onClick={() => navigate("route-plan-detail", { enterpriseId, routePlanId: row.id })}>查看原计划</Button> }
+    { title: "采用时间", key: "adopted", render: (_, row) => at(row.result?.confirmedAt) }, { title: "操作", key: "actions", render: (_, row) => <Button onClick={() => open(row.id)}>查看原计划</Button> }
   ]} />}</QueryState></ListSection>;
 }
 export function RoutePlanDetail() { const { params } = useOptimizationNavigation(); return <Adoption key={`${params.enterpriseId}:${params.routePlanId}`} />; }

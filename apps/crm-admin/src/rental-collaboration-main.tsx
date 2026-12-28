@@ -86,11 +86,14 @@ if (preview) {
       throw new Error("预览必须来自所选 Core 且只能准备工作目标");
     agentContributions.push(entry);
   }
-} else if (aiRuntime && crm?.contribution.agentPreparation) {
-  const entry = crm.contribution.agentPreparation(pages);
-  if (entry.coreId !== crm.manifest.id || !entry.preparations?.length || entry.conversation || entry.taskSources || entry.previewGoals)
-    throw new Error("客户资料核对必须绑定已装配的 CRM 只读技能");
-  agentContributions.push({ ...entry, taskSources: crm.contribution.agentTaskSources?.(session.runtime) });
+} else if (aiRuntime) {
+  for (const selected of [crm, multimodal]) {
+    if (!selected?.manifest.entries.ai || !selected.contribution.agentPreparation) continue;
+    const entry = selected.contribution.agentPreparation(pages);
+    if (entry.coreId !== selected.manifest.id || !entry.preparations?.length || entry.conversation || entry.taskSources || entry.previewGoals)
+      throw new Error("岗位核对必须绑定已装配的同一 Core 技能");
+    agentContributions.push({ ...entry, taskSources: selected.contribution.agentTaskSources?.(session.runtime) });
+  }
 }
 const navigation = createRentalNavigation(pages, session);
 const profileApi = createRentalOrderApi(session.request);

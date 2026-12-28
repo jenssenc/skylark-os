@@ -191,6 +191,10 @@ node scripts/check-selected-prisma-types.cjs --deps '<已有 node_modules 绝对
 
 持续委托列表和详情只读核对本次生效以来的触发与原派发。定时委托回看最近七天并显示下一计划时刻，结算委托按当前可见订单、完成时刻和原收据核对。待派发、已过窗口未见派发、依据待核对分别显示，查看记录不会补跑或消耗巡检额度。
 
+### 运输助手
+
+选中带 AI 入口的多式联运固定包后，[显式 AI 组合](src/multimodal-collaboration-ai.ts)登记[运输安排](../../packages/multimodal-core/src/ai/transport/README.md#t06企业原合同线路观察)。管理员按租户发布线路比较并分配技能。成员在运输助手选取货主已确认的合同，核对目标后登记任务。原任务读取、执行、恢复和策略管理均通过 `/api/cores/multimodal/agent/transport/` 下的[登记接口](../../packages/multimodal-core/src/ai/transport/workbench-contracts.ts)办理。线路观察、计划采用、运单和签收沿各自的原业务确认和收据读取。
+
 巡检次数按派发记录和同事务的原任务逐笔核对。详情显示本期统计区间与剩余次数，跨期后需要刷新。额度用完时，只有在有效期内还有下一预算周期才提示等待下期。合并事件只计一次，缺少同批首事件的派发记录时显示待核对。
 
 同锁选中 CRM 与 Rental 且两端提供成员读取接口时，[组合宿主](src/rental-collaboration-host.ts)通过 [CRM 适配](src/crm-collaboration-core.ts)提供内部 `renewalReads`。在当前成员的原事务内读取明确关联的客户与订单，交付前必须用 `revalidateOn` 复读。关系覆盖只限于本次可核窗口。此读口不产生业务事件，不创建客户待办，不持有后台持续授权。原服务完成自动化独立运行。

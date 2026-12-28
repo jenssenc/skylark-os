@@ -14,7 +14,7 @@ import type { MultimodalAccess, MultimodalRepository, MultimodalService } from "
 export interface OperatorTransportCoreContext {
   principal: CorePrincipal; context: AiExecutionContext; store: MultimodalRepository; access: MultimodalAccess;
   services: MultimodalService;
-  /** 仅当前宿主已有的原服务；在本回调Native内调用，缺政策／线路等来源不补adapter。 */
+  /** 仅当前宿主已有的原服务，在本回调 Native 内调用。 */
   toolServices: Readonly<TransportToolServices>;
   /** 从当前原Core授权取得；Task的空地点投影不授予业务数据范围。 */
   coreScope: Readonly<TransportCoreScope>;
@@ -34,7 +34,8 @@ export function createOperatorTransportNativeSource<Native extends PlatformCoreT
   const service = input.services;
   const toolServices: Readonly<TransportToolServices> = Object.freeze({ orders: service.orders, plans: service.transportPlans,
     waybills: service.waybills, containers: service.containers, exceptions: service.exceptions, safety: service.resourceSafety,
-    billing: service.billing, benefits: service.benefits, eventDrafts: service.transportEventDrafts, etas: service.planEtas });
+    billing: service.billing, benefits: service.benefits, eventDrafts: service.transportEventDrafts, etas: service.planEtas,
+    routes: service.routeSearches });
   return (authority: PublicAccountTaskAuthority) => {
     if (authority?.audience !== "operator" || typeof authority.actionOn !== "function" || typeof authority.assertCurrent !== "function") return denied();
     return Object.freeze({ async withCoreIn<Result>(transaction: Parameters<PublicAccountTaskAuthority["actionOn"]>[0],

@@ -7,6 +7,7 @@ import type { MultimodalService } from "../service";
 
 export interface MultimodalHttpPrincipalSource { current(): CorePrincipal }
 export interface MultimodalHttpApplication {
+  freight?: import("../ai/transport/workbench-contracts").FreightHttpSource;
   service: MultimodalService;
   httpPrincipals: MultimodalHttpPrincipalSource;
 }

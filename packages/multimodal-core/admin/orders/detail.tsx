@@ -7,7 +7,7 @@ import { modeLabels, useMultimodalListState } from "../transport-resources/share
 import { transportUnit, waybillStates } from "../waybills/shared";
 import { ListFilterItem, SearchField, Segmented } from "@rental-os/platform-admin/ui";
 import { useQuery } from "@tanstack/react-query";
-import { DataTableText, Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+import { DataTableText, Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, UnsavedChangesGuard, useAgentPreparationReturn, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { RecordDetailLayout, type DataTableStatusTone } from "@rental-os/platform-admin/ui";
 import { OrderDocumentSchema, OrderRecordKind, OrdersPage, ReceiveInquiry, RegisterSignature, ReviewQuote, SubmitQuote, SubmitServiceDelivery } from "../../src/orders/contracts";
 import { ConfirmTrunkFormation, TrunkFormationPreview } from "../../src/orders/trunk-formation-contracts";
@@ -103,6 +103,7 @@ function ContractWaybills({ enterpriseId, orderId, projectId, locked }: { enterp
 }
 
 function OrderDetail() {
+  const preparation = useAgentPreparationReturn();
   const { params, can, navigate } = useOrdersNavigation(), { enterpriseId, sourceQuoteId, recordId } = params, kind = sourceQuoteId ? "inquiry" : params.kind, { request, queryKey } = useCoreRequest();
   const [form] = Form.useForm<Values>(), [action, setAction] = useState<string>(), operation = useOrderOperation(recordId, enterpriseId);
   const query = useQuery({ queryKey: [...queryKey, "orders-detail", enterpriseId, kind, recordId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
@@ -244,6 +245,8 @@ function OrderDetail() {
     <RecordDetailLayout title={title} status={value && <StatusPill tone={orderTone(value.state)}>{document && orderStatus(document)}</StatusPill>} onBack={() => navigate(back.pageId, back.params)}
       header={<CorePage<Values> title={title} actions={actions}>{null}</CorePage>}>
       <OrderOperationFeedback operation={operation} error={editor.error} />
+      {preparation?.presetId === "freight-plan" && kind === "order" &&
+        <Button disabled={editor.busy || operation.busy || operation.unknown} onClick={() => preparation.back()}>返回运输助手核对合同</Button>}
       {document?.kind === "order" && document.value.kind === "transport" && can("waybills:read") &&
         <ContractWaybills key={document.value.id} enterpriseId={enterpriseId} orderId={document.value.id} projectId={document.value.projectScope?.projectId} locked={editor.dirty || editor.busy || operation.unknown} />}
       <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>

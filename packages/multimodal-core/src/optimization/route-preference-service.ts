@@ -8,6 +8,7 @@ import type { RoutePreferenceContext, RoutePreferenceExecution } from "./route-p
 import type { MultimodalOptimizationService } from "./service";
 import type { MultimodalCarrierPolicyService } from "./policy-service";
 import { optimizationHash } from "./observe";
+import { validRouteWeights } from "./route-contracts";
 export class MultimodalRoutePreferenceService {
   constructor(readonly execution: RoutePreferenceExecution, readonly authorization: Pick<MultimodalOptimizationService, "authorizeIn">,
     readonly policies: Pick<MultimodalCarrierPolicyService, "authorizeIn">, readonly clock: () => Date = () => new Date()) {}
@@ -27,7 +28,7 @@ export class MultimodalRoutePreferenceService {
   }
   save(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const command = SaveRoutePreference.parse(input), fingerprint = optimizationHash([principal.tenantId, principal.subjectId, principal.audience, enterpriseId, command]);
-    if (command.definition.sort === "weighted" ? !command.definition.weights || Object.values(command.definition.weights).reduce((sum, value) => sum + value, 0) !== 100 : command.definition.weights !== null)
+    if (!validRouteWeights(command.definition))
       planConflict("权重排序须明确三项权重并合计100；其他排序不使用权重");
     return this.execution.run({ principal, permission: "optimization:policy-manage", purpose: "business", write: true, startsNewBusiness: false }, async (store, access) => {
       const context = { principal, store, access }; await this.policies.authorizeIn(context, enterpriseId, "optimization:policy-manage", true);

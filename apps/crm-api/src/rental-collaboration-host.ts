@@ -33,7 +33,7 @@ import type { createRentalHostHttpPolicy } from "@rental-os/rental-api/http-poli
 import type { createRentalHostOpenApi } from "@rental-os/rental-api/openapi";
 import { createRentalServiceCompletion, RentalServiceCompletionReadSchema } from "@rental-os/rental-core/collaboration";
 import { prepareSelectedCrmHost, type CrmBinding, type PrepareCrmHost } from "./crm-host-selection";
-import { prepareSelectedMultimodalHost, type MultimodalBinding } from "./multimodal-host-selection";
+import { prepareSelectedMultimodalHost, type MultimodalBinding, type PrepareMultimodalHost } from "./multimodal-host-selection";
 import { createRentalAutomationParticipants } from "./rental-automation";
 
 type Tx = Parameters<NonNullable<RentalHostCoreContext["deploymentForTransaction"]>>[0];
@@ -60,6 +60,7 @@ export interface RentalCrmModuleOptions {
 export interface RentalCrmHostDriver<Binding> {
   readonly assemblyToken: symbol;
   readonly prepareCrm?: PrepareCrmHost;
+  readonly prepareMultimodal?: PrepareMultimodalHost;
   select(lock: CoreDeploymentLock): CoreDeploymentLock;
   compose(input: Omit<Parameters<typeof composeRentalApplication<Binding, RentalCrmAdditionalBinding>>[0],
     "aiMode" | "ai" | "legacy">): RentalHostAssembly<Binding, RentalCrmAdditionalBinding>;
@@ -74,10 +75,11 @@ export interface RentalCrmHostDriver<Binding> {
 export function prepareRentalCrmCollaborationCores(value: CoreDeploymentLock, options: {
   handoff?: Parameters<typeof prepareSelectedCrmHost>[1];
   prepareCrm?: PrepareCrmHost;
+  prepareMultimodal?: PrepareMultimodalHost;
 } = {}) {
   const { lock } = selectCorePackages(value);
   const crmSetup = (options.prepareCrm ?? prepareSelectedCrmHost)(lock, options.handoff);
-  const multimodalSetup = prepareSelectedMultimodalHost(lock, options.handoff);
+  const multimodalSetup = (options.prepareMultimodal ?? prepareSelectedMultimodalHost)(lock, options.handoff);
   const setups = lock.cores.filter(pin => pin.manifest.id !== "rental").map((pin): RentalHostCoreSetup<RentalCrmAdditionalBinding> => {
     const setup = pin.manifest.id === "crm" ? crmSetup?.setup : multimodalSetup?.setup;
     if (!setup || setup.coreId !== pin.manifest.id) throw new Error("所选Core缺少同源宿主参加者");
@@ -110,7 +112,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
     const requireHandoff = () => { if (!automation) throw new Error("原事件交接尚未装配"); return automation.handoff; };
     let collaboration: PlatformCollaborationRuntime<Tx> | undefined;
     const { crmSetup, multimodalSetup, setups } = prepareRentalCrmCollaborationCores(lock, {
-      handoff: requireHandoff, prepareCrm: driver.prepareCrm });
+      handoff: requireHandoff, prepareCrm: driver.prepareCrm, prepareMultimodal: driver.prepareMultimodal });
     const host = driver.compose({ ...input, lock, additionalCores: setups,
       authSessionExtension: input.federation?.sessions,
       receiptCommitted: (tx, receipt) => {
@@ -148,6 +150,8 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
     const multimodalBinding = host.additionalCores.get("multimodal");
     if (multimodalSetup && multimodalBinding?.coreId !== "multimodal") throw new Error("多式联运缺少同宿主唯一绑定");
     const multimodal = multimodalBinding?.coreId === "multimodal" ? multimodalBinding.host : undefined;
+    if (driver.prepareMultimodal && multimodalBinding?.coreId === "multimodal")
+      multimodalBinding.connectFreight?.(host.rental.secrets, host.rental.subscriptions);
     source = createRentalServiceCompletion({ manifest: rentalPin.manifest, identities: host.rental.authSource,
       ...(crm ? { tenantPrincipals: crm.principals } : {}),
       workspacePrincipals: host.rental.authSource, access: new PlatformCoreAccess(host.coreReadSources.term, host.catalogue.availability,

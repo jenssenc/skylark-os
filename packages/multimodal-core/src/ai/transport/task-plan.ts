@@ -9,11 +9,12 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import { z } from "zod";
 import { MultimodalError } from "../../contracts";
 import { Id } from "../../enterprise-contracts";
+import { freightScene } from "./workbench-contracts";
 import { OperatorTransportToolCapabilitySchema, prepareOperatorTransportTaskInput,
   type OperatorTransportTaskTool, type OperatorTransportToolFeatures, type OperatorTransportToolCapability, type OperatorTransportTaskSource } from "./task-tools";
 
 // 与既有multimodal.carrier场景保持同一code/version；不在这里发布场景。
-export const OPERATOR_TRANSPORT_TASK_SCENE = Object.freeze({ code: "multimodal.carrier", version: "1", audience: "operator" } as const);
+export const OPERATOR_TRANSPORT_TASK_SCENE = Object.freeze({ ...freightScene, audience: "operator" } as const);
 const scene = OPERATOR_TRANSPORT_TASK_SCENE, version = "multimodal-carrier-original-1";
 const digest = z.string().regex(/^[0-9a-f]{64}$/), revision = z.number().int().min(1).max(4294967294);
 const code = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/);

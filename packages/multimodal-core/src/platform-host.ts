@@ -6,6 +6,8 @@ import { policyAuditProjection } from "./optimization/policy-ports";
 import { policyInterventionAuditProjection } from "./optimization/policy-intervention-postgres";
 import { forecastAuditProjection } from "./optimization/forecast-ports";
 import { routeSearchAuditProjection } from "./optimization/route-ports";
+import { routeCargo } from "./optimization/route-sources";
+import { routeContractWindow, validRouteWeights } from "./optimization/route-contracts";
 import { routePlanAuditProjection } from "./optimization/route-plan-ports";
 import { routePreferenceAuditProjection } from "./optimization/route-preference-ports";
 import { isPlanEtaOperationReceipt, isOptimizationOperationReceipt, isPolicyOperationReceipt, isPolicyInterventionOperationReceipt, isCapacityForecastOperationReceipt, isRouteSearchOperationReceipt, isRoutePlanOperationReceipt, isRoutePreferenceOperationReceipt, isRefundChangeApprovalOperationReceipt, isProcurementReceivableOperationReceipt, isAdditionalChargeOperationReceipt, isDirectCostBasisOperationReceipt, isRefundFollowupOperationReceipt, isRevenueStageApprovalOperationReceipt } from "./service";
@@ -13,6 +15,8 @@ import { isPlanEtaOperationReceipt, isOptimizationOperationReceipt, isPolicyOper
 import { serviceAudit, type ServiceIdentityHttpApplication } from "@rental-os/platform-server/service-identities";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { PublicAccountTaskAuthority } from "@rental-os/ai-native-server/public-tenant-task-authority";
+import type { FreightRequest } from "./ai/transport/workbench-contracts";
+import type { OptimizationReference } from "./optimization/contracts";
 import { createTransportDraftReceiptSource, type TransportDraftReceiptReadScope } from "./ai/transport/draft-receipts";
 import { createOperatorTransportNativeSource } from "./operator-transport-native";
 import { CustomerTransportQuery } from "./orders/customer-transport/contracts";
@@ -759,6 +763,34 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
   };
   const operatorTransportNative = createOperatorTransportNativeSource({ principals, services: service,
     authorize: executionAuthority.authorize, withNativeIn: reportNativeSource.withNativeIn });
+  /** 方案正文和原合同同事务复权。只有当时的合同版本才可以补显示货物。 */
+  const readFreightBasisIn = async (native: Tx, subject: { tenantId: string; userId: string }, request: FreightRequest,
+    result?: { projectId: string | null; references: OptimizationReference[] }) => {
+    const principal = principals.current(), { enterpriseId, query } = request;
+    if (principal.audience !== "operator" || principal.tenantId !== subject.tenantId || principal.subjectId !== subject.userId)
+      throw new MultimodalError("denied", "当前原任务与承运成员不符");
+    const access = await executionAuthority.authorize(native, { principal, permission: "optimization:read", purpose: "business", write: false });
+    if (access.supervisionRead) throw new MultimodalError("denied", "请从承运企业的办理身份核对方案");
+    await lockMultimodalTenant(native, principal.tenantId, false);
+    const store = createPostgresMultimodalRepository(native, principal.tenantId, false);
+    const context = { principal, store, access: { ...access, principal } };
+    const tenantId = subject.tenantId;
+    const order = await store.orders.get("order", query.orderId);
+    if (!order || order.kind !== "transport" || order.payload.kind !== "transport")
+      throw new MultimodalError("denied", "原运输合同不可读");
+    await service.routeSearches.assertSourcesIn(context, { tenantId, enterpriseId, preview: { tenantId, enterpriseId,
+      orderId: order.id, request: query, projectId: result ? result.projectId : order.projectScope?.projectId ?? null,
+      references: result?.references ?? [] } });
+    // 历史查看核原偏好版本。新的比较还须核当前版本，不能静默换用新权重。
+    const preference = query.preference ? await store.routePreferences.get(enterpriseId) : null;
+    const currentPreference = !query.preference || preference?.id === query.preference.id && preference.tenantId === tenantId
+      && preference.enterpriseId === enterpriseId && preference.revision === query.preference.revision;
+    await access.revalidate();
+    if (order.revision !== query.expectedOrderRevision || order.state !== "customer_confirmed") return null;
+    const window = routeContractWindow(order);
+    const cargo = routeCargo(order).map(({ lineId, title, quantity, unit }) => ({ lineId, title, quantity, unit }));
+    return { cargo, window, executable: !!window && cargo.length > 0 && currentPreference && validRouteWeights(query) };
+  };
   // 单站绑定来自宿主，公开读取不构造后台成员或客户身份。
   const readWebsiteTransaction = async <Result>(tenantCode: string,
     readIn: (context: PortalReadContext, code: string, native: Tx) => Promise<Result>) => {
@@ -824,7 +856,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
     });
   };
   return { websiteChannel, websiteContent, websiteTracking, websiteMedia, service, principals, clientPrincipals, httpPrincipals, customerTransportIn, authorizeCustomerTransportIn,
-    operatorTransportDraftReceipts, operatorTransportNative,
+    operatorTransportDraftReceipts, operatorTransportNative, readFreightBasisIn,
     customerProjectExplanationIn, authorizeCustomerProjectExplanationIn,
     customerProjectTransportIn, authorizeCustomerProjectTransportIn,
     communications: communicationPlatform, carrierServiceIdentities,
