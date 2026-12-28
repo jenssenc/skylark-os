@@ -12,6 +12,7 @@ export interface InvoiceRequestSplitRepository {
   readonly tenantId: string;
   operation(operationId: string): Promise<{ status: "absent" } | { status: "other" } | { status: "recorded"; receipt: StoredInvoiceRequestSplitReceipt }>;
   parentOperation(enterpriseId: string, parentRequestId: string): Promise<string | undefined>;
+  childOperation(enterpriseId: string, childRequestId: string): Promise<string | undefined>;
   links(enterpriseId: string, operationId: string): Promise<Array<{ childRequestId: string; parentRequestId: string; ordinal: number }>>;
   saveReceipt(receipt: StoredInvoiceRequestSplitReceipt): Promise<void>;
 }

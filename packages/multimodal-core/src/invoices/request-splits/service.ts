@@ -11,7 +11,7 @@ import { CommitInvoiceRequestSplit, PrepareInvoiceRequestSplit, InvoiceRequestSp
   CustomerInvoiceRequestSplitFamily, type StoredInvoiceRequestSplitReceipt, type InvoiceRequestSplitPreparation,
   type InvoiceRequestSplitReceipt, type InvoiceRequestSplitLookup, type InvoiceRequestSplitFamilyLookup,
   type CustomerInvoiceRequestSplitLookup } from "./contracts";
-import { assertStoredInvoiceRequestSplit, publicInvoiceRequestSplit } from "./integrity";
+import { assertSplitLinks, assertStoredInvoiceRequestSplit, publicInvoiceRequestSplit } from "./integrity";
 import { prepareInvoiceSplitIn } from "./selection";
 import type { InvoiceRequestSplitContext, InvoiceRequestSplitJoined, InvoiceRequestSplitOptions } from "./ports";
 
@@ -61,9 +61,9 @@ export class InvoiceRequestSplitService {
   }
   private async currentFamily(context: SplitReadContext, joined: InvoiceRequestSplitJoined,
     input: StoredInvoiceRequestSplitReceipt, customerId?: string) {
-    const receipt = assertStoredInvoiceRequestSplit(input), links = await joined.repository.links(context.enterprise.id, receipt.operationId);
-    if (links.length !== receipt.children.length || links.some((link, index) => link.parentRequestId !== receipt.parentRequestId
-      || link.childRequestId !== receipt.children[index].id || link.ordinal !== index + 1)) invoiceConflict("分票原关联缺失或与不可变收据不一致");
+    const receipt = assertStoredInvoiceRequestSplit(input);
+    if (receipt.tenantId !== context.access.tenantId || receipt.enterpriseId !== context.enterprise.id) return denied();
+    await assertSplitLinks(joined.repository, receipt);
     const current: InvoiceRequest[] = [];
     for (const historical of [receipt.parent, ...receipt.children]) {
       const raw = await context.store.invoices.request(context.enterprise.id, historical.id);
@@ -172,25 +172,28 @@ export class InvoiceRequestSplitService {
       return publicInvoiceRequestSplit(receipt);
     });
   }
-  private async familyIn(context: SplitReadContext, parentRequestId: string, customerId?: string) {
-    const joined = this.joined(context), parent = await context.store.invoices.request(context.enterprise.id, parentRequestId);
-    if (!parent || parent.id !== parentRequestId) return denied();
-    await this.readable(context, InvoiceRequestSchema.parse(parent), customerId);
-    const operationId = await joined.repository.parentOperation(context.enterprise.id, parentRequestId);
+  private async familyIn(context: SplitReadContext, requestId: string, customerId?: string, relation: "children" | "origin" = "children") {
+    const joined = this.joined(context), request = await context.store.invoices.request(context.enterprise.id, requestId);
+    if (!request || request.id !== requestId) return denied();
+    await this.readable(context, InvoiceRequestSchema.parse(request), customerId);
+    // 一张子申请可能再次分票。只沿指定方向查一层，仍逐笔核整组原审批与当前业务权限。
+    const operationId = relation === "origin" ? await joined.repository.childOperation(context.enterprise.id, requestId)
+      : await joined.repository.parentOperation(context.enterprise.id, requestId);
     if (!operationId) {
       await this.context(context.principal, context.store, context.access, context.enterprise.id, customerId, context.memberRevision);
       return { status: "absent" as const };
     }
     const original = await joined.repository.operation(operationId);
-    if (original.status !== "recorded" || original.receipt.enterpriseId !== context.enterprise.id || original.receipt.parentRequestId !== parentRequestId)
+    if (original.status !== "recorded" || original.receipt.enterpriseId !== context.enterprise.id || original.receipt.operationId !== operationId
+      || (relation === "origin" ? !original.receipt.children.some(child => child.id === requestId) : original.receipt.parentRequestId !== requestId))
       return invoiceConflict("原分票关系没有对应的独立原收据");
     const result = await this.currentFamily(context, joined, original.receipt, customerId);
     return { status: "recorded" as const, result };
   }
-  family(principal: CorePrincipal, enterpriseId: string, parentRequestId: string): Promise<InvoiceRequestSplitFamilyLookup> {
-    InvoiceId.parse(parentRequestId);
+  family(principal: CorePrincipal, enterpriseId: string, requestId: string, relation: "children" | "origin" = "children"): Promise<InvoiceRequestSplitFamilyLookup> {
+    InvoiceId.parse(requestId);
     return this.options.execution.run({ principal, permission: "invoices:read", purpose: "business" }, async (store, access) => {
-      const context = await this.context(principal, store, access, enterpriseId), value = await this.familyIn(context, parentRequestId);
+      const context = await this.context(principal, store, access, enterpriseId), value = await this.familyIn(context, requestId, undefined, relation);
       return value.status === "absent" ? value : { status: "recorded" as const,
         family: InvoiceRequestSplitFamily.parse({ receipt: publicInvoiceRequestSplit(value.result.receipt), current: value.result.current }) };
     });

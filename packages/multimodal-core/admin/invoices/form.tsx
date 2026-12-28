@@ -2,14 +2,15 @@
 import { useFinanceObserver, FinanceObserverNotice } from "../directory-shared";
 import { useEffect, useRef, useState } from "react";
 import { ConfirmedChargeSelect } from "../settlements/charge-select";
-import { InvoiceRequestLineQuota } from "./request-line-quota";
+import { InvoiceRequestLineQuota, withinSplitApproval } from "./request-line-quota";
+import { useInvoiceSplitOrigin } from "./request-splits";
 import { InvoiceRequestReview, invoiceRequestReviewSource } from "./request-review";
 import { useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
 import dayjs, { type Dayjs } from "dayjs";
 import { Alert, Button, CorePage, Form, Input, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { DatePicker, FormSection, RecordFacts } from "@rental-os/platform-admin/ui";
-import { canRecordInvoiceRedInformation, redInformationSettled, ConfirmRedInformation, PrepareInvoiceDecision, ReviewInvoiceDecision, InvoiceAttachment, InvoiceDetailSchema, InvoiceId, InvoiceRequestSchema, MatchInvoice, MatchCorrectedInvoice,
+import { canRecordInvoiceRedInformation, redInformationSettled, ConfirmRedInformation, PrepareInvoiceDecision, ReviewInvoiceDecision, InvoiceAttachment, InvoiceDetailSchema, InvoiceId, InvoiceRequestSchema, InvoiceRequestSelection, MatchInvoice, MatchCorrectedInvoice,
   InvoiceObservationSchema, RecordInvoiceEvent, RegisterExternalInvoice, ResolveInvoiceCorrection, ResolveInvoiceObservation, SaveInvoiceCorrectionRequest, SaveInvoiceRequest, unresolvedInvoiceEvents, type InvoicePermission } from "../../src/invoices/contracts";
 import { InvoiceReceiptSchema } from "../../src/invoices/receipts";
 import { enterpriseOperationFailure, useEnterpriseOperation } from "../operations";
@@ -253,6 +254,8 @@ function InvoiceForm() {
     return original;
   } });
   const currentInvoice = loads && invoiceReadable && queryReady(query) ? query.data : undefined;
+  const splitOrigin = useInvoiceSplitOrigin(kind === "request" && currentInvoice?.kind === "request" ? currentInvoice.value : undefined);
+  const splitApproval = splitOrigin.approved;
   const correctionBlue = kind === "correction" && currentInvoice?.kind === "book" ? currentInvoice.value : undefined;
   const redQuery = useQuery({ ...sourceOptions,
     queryKey: [...queryKey, "invoice-correction-red", enterpriseId, recordId, correctionBlue?.book.revision, redBookId],
@@ -340,7 +343,7 @@ function InvoiceForm() {
   const originalReference = kind === "decision" && currentInvoice?.kind === "request" ? currentInvoice.value.externalReference : null;
   const choices = decisionOptions(currentInvoice?.kind === "request" ? currentInvoice.value : undefined, kind === "prepare-decision");
   const noDecision = deciding && !Object.keys(choices).length;
-  const unavailable = noDecision || !definition || !invoiceReadable || loads && !currentInvoice
+  const unavailable = noDecision || !definition || !invoiceReadable || loads && !currentInvoice || !splitOrigin.ready
     || kind === "event" && !loads || resolvingEvent && !pendingEvents.length
     || kind === "red-information" && (!redInformationRequest || !canRecordInvoiceRedInformation(redInformationRequest))
     || fromRedRegistration && (!redRegistrationReady || !redRegistrationQuery.data || !redRegistrationBaseline || redRegistrationChanged)
@@ -396,6 +399,12 @@ function InvoiceForm() {
       }
       if (kind === "request") {
         fields.lines = (fields.lines as Array<Record<string, unknown>>).map(line => ({ ...line, originalAllocationId: line.originalAllocationId || null }));
+        if (splitApproval) {
+          const selected = InvoiceRequestSelection.array().parse(fields.lines);
+          if (fields.colour !== "blue" || new Set(selected.map(line => line.chargeId)).size !== selected.length
+            || selected.some(line => line.originalAllocationId || !withinSplitApproval(splitApproval, line.chargeId, line.amounts)))
+            throw new Error("请按原分票选择不重复的费用，逐行核对未税额、税额和含税额上限");
+        }
         if (fromStatement) {
           if (!statementReady || !statementQuery.data || statementChanged || fields.colour !== "blue") throw new Error("请从当前原账单选择蓝票申请费用");
           fields.lines = await prepareStatementInvoiceRequest(fields.lines, statementQuery.data, {
@@ -599,6 +608,8 @@ function InvoiceForm() {
       </>}
       {loads && (query.fetchStatus === "paused" ? <Alert type="info" title="原票据读取暂停，恢复连接后请重新核对" />
         : <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>)}
+      {splitOrigin.notice}
+      {splitApproval && <Alert type="info" title="按原分票核准范围修订蓝票申请" description="本张申请的每笔费用均受原分票上限和当前可开余额限制。退回后重新提交，仍须审核。" />}
       {hasSource && (!mayReadSource() ? <Alert type="warning" title="当前无法读取原费用或票据，请核对岗位权限" />
         : sourceQuery.fetchStatus === "paused" ? <Alert type="info" title="原记录读取暂停，恢复连接后请重新核对" />
         : <QueryState loading={sourceQuery.isPending || sourceQuery.isFetching} error={sourceQuery.error} onRetry={() => sourceQuery.refetch({ throwOnError: true })}>
@@ -663,7 +674,7 @@ function InvoiceForm() {
           {text(["bookId"], "已核实的本企业原票账簿编号")}{text(["externalReference"], "官方原票核实引用")}
           {InvoiceId.safeParse(originalBookId).success && <QueryState loading={originalQuery.isPending || originalQuery.isFetching} error={originalQuery.error} onRetry={() => originalQuery.refetch({ throwOnError: true })}>
             {originalReady && originalQuery.data && <Alert type="info" title={`原票 ${originalQuery.data.document.identityNumber}`} description={`真实金额 CNY ${originalQuery.data.document.amounts.gross}，待核差异和原附件将继续保留。`} />}</QueryState>}</>}
-        {kind === "request" && select(["colour"], "申请类型", { blue: "开具蓝票", red: "原蓝票红冲" }, true, fromBlue || fromCharge || fromStatement || Boolean(reissueBookId))}
+        {kind === "request" && select(["colour"], "申请类型", { blue: "开具蓝票", red: "原蓝票红冲" }, true, fromBlue || fromCharge || fromStatement || Boolean(reissueBookId || splitApproval))}
       {kind === "correction-request" && <>
         {text(["bookId"], "被更正的隔离蓝票账簿编号", true, fromOriginal)}
         {InvoiceId.safeParse(originalBookId).success && <QueryState loading={originalQuery.isPending || originalQuery.isFetching} error={originalQuery.error}
@@ -766,7 +777,11 @@ function InvoiceForm() {
                 form.setFieldValue(["lines", item.name, "originalLineId"], value.originalLineId);
                 editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true));
               }} /> : <>{text([item.name, "originalDocumentId"], "红票关联原蓝票记录", colour === "red")}{text([item.name, "originalLineId"], "红票关联原蓝票行", colour === "red")}</>}</>
-            : <>{fromStatement ? <>
+            : <>{splitApproval ? <Form.Item name={[item.name, "chargeId"]} label="本张子申请核准的费用" rules={[{ required: true }]}>
+              <Select disabled={locked} options={splitApproval.lines.map(line => ({ value: line.chargeId, label: `${line.basis?.serviceName ?? "原费用"} · ${line.chargeId}` }))}
+                onChange={() => { form.setFieldValue(["lines", item.name, "amounts"], undefined);
+                  editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true)); }} />
+            </Form.Item> : fromStatement ? <>
               <Form.Item name={[item.name, "chargeId"]} label="本账单原费用" rules={[{ required: true }]}><Select disabled={locked} allowClear
                 options={(statementReady ? statementQuery.data?.lines ?? [] : []).map(line => ({ value: line.chargeId,
                   label: `${statementQuery.data?.chargeSnapshots.find(row => row.chargeId === line.chargeId)?.name ?? line.chargeId} · 账单归集 CNY ${line.amount}` }))}
@@ -800,11 +815,11 @@ function InvoiceForm() {
               ? <Form.Item name={[item.name, "chargeId"]} label="原已确认费用" rules={[{ required: true }]}><ConfirmedChargeSelect enterpriseId={enterpriseId} direction="receivable" disabled={locked} /></Form.Item>
               : text([item.name, "chargeId"], "原实际费用编号")}</>}
               {!fromBlue && !fromStatement && !reissueBookId && !["match", "correction-request", "corrected-match"].includes(kind) && text([item.name, "originalAllocationId"], "红冲对应原蓝票分配", kind === "request" && colour === "red")}</>}
-          {kind === "request" && <InvoiceRequestLineQuota enterpriseId={enterpriseId} line={item.name} disabled={locked} onAmounts={value => {
+          {kind === "request" && <InvoiceRequestLineQuota enterpriseId={enterpriseId} line={item.name} splitApproval={splitApproval} disabled={locked} onAmounts={value => {
             form.setFieldValue(["lines", item.name, "amounts"], value); editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true));
           }} />}
           {amounts([item.name])}<Button disabled={locked} onClick={() => controls.remove(item.name)}>移除此行</Button></FormSection>)}
-        <Button disabled={locked || fields.length >= (kind === "match" ? 200 : 100)} onClick={() => controls.add()}>增加一行</Button></FormSection>}</Form.List>}
+        <Button disabled={locked || fields.length >= (splitApproval?.lines.length ?? (kind === "match" ? 200 : 100))} onClick={() => controls.add()}>增加一行</Button></FormSection>}</Form.List>}
       {redsReady && !changed && pairedReds.data?.map((red, index) => <FormSection key={red.book.id} title={`真实红票 ${red.document.identityNumber}`}>
         <Alert type="info" title={`原红票金额 CNY ${red.document.amounts.gross}`} description={red.document.lines.map(line => `${line.lineId}：${line.serviceName}，CNY ${line.amounts.gross}，原蓝票行 ${line.originalLineId}`).join("；")} />
         <Form.List name={["reds", index, "lines"]}>{(fields, controls) => <>

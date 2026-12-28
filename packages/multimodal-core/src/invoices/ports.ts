@@ -58,6 +58,8 @@ export type InvoiceAccess = EnterpriseAccess & import("../reporting/operations/a
 export type InvoiceStoredReceipt = StoredReceipt & { invoice?: InvoiceResult };
 export interface InvoiceStore extends EnterpriseRepository {
   invoices: InvoiceRepository; settlements: SettlementRepository;
+  /** 只读报表不参与分票。办理既有申请时须在同一事务核实原分票关联。 */
+  invoiceRequestSplits?: import("./request-splits/ports").InvoiceRequestSplitRepository;
   receipt(operationId: string): Promise<InvoiceStoredReceipt | undefined>;
   saveReceipt(value: InvoiceStoredReceipt): Promise<void>;
 }

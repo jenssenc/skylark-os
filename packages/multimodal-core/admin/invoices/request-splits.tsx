@@ -60,6 +60,40 @@ function SplitLines({ original, parts, recorded }: { original: InvoiceRequest; p
   </ListSection>;
 }
 
+/** 子申请也能再次分票。只沿本次申请的直接来源取原核准额，不能把下一次拆分或本次改稿当作依据。 */
+export function useInvoiceSplitOrigin(application?: InvoiceRequest) {
+  const { request, queryKey } = useCoreRequest(), { can, navigate } = useInvoiceNavigation(), session = useCoreSession();
+  const mayRead = () => session.isCurrent("multimodal") && can("invoices:read") && application?.tenantId === session.data?.tenantId;
+  const required = Boolean(application?.purpose === "business" && application.colour === "blue" && application.revision >= 3);
+  const query = useQuery({ queryKey: [...queryKey, "invoice-split-origin", application?.enterpriseId, application?.id, application?.revision],
+    enabled: required && mayRead(), gcTime: 0, staleTime: 0, retry: false, refetchOnMount: "always", meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      if (!application || !mayRead()) throw new Error("请重新读取当前企业的原申请");
+      const { enterpriseId, id, tenantId } = application;
+      const result = InvoiceRequestSplitFamilyLookup.parse(await request(invoicePath(enterpriseId, `requests/${id}/split`), { params: { relation: "origin" }, signal }));
+      signal.throwIfAborted();
+      if (!mayRead()) throw new Error("当前原分票读取权已变化");
+      if (result.status === "absent") return null;
+      const { receipt, current } = result.family, { original, parent, children, parentRequestId } = receipt;
+      const index = children.findIndex(child => child.id === id), approved = children[index];
+      if (receipt.enterpriseId !== enterpriseId || original.id !== parentRequestId || parent.id !== parentRequestId || parentRequestId === id
+        || original.state !== "approved" || parent.state !== "withdrawn" || parent.revision !== original.revision + 1
+        || !approved || approved.state !== "approved" || approved.colour !== "blue" || approved.purpose !== "business"
+        || [original, parent, approved].some(row => row.tenantId !== tenantId || row.enterpriseId !== enterpriseId || row.counterpartyId !== application.counterpartyId)
+        || new Set(children.map(row => row.id)).size !== children.length || current.length !== children.length + 1
+        || JSON.stringify(current[index + 1]) !== JSON.stringify(application) || approved.revision > application.revision)
+        throw new Error("原分票与当前子申请不一致，请刷新原申请核对");
+      return { parentRequestId, approved };
+    } });
+  const ready = required && mayRead() && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
+  const origin = ready ? query.data : undefined;
+  const notice = !required || !mayRead() ? null : query.fetchStatus === "paused" ? <Alert type="info" title="原分票读取暂停，恢复连接后请重新核对" />
+    : <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+      {origin && <Button onClick={() => { if (mayRead()) navigate(pageId, { enterpriseId: origin.approved.enterpriseId, requestId: origin.parentRequestId }); }}>查看原分票与其他子申请</Button>}
+    </QueryState>;
+  return { ready: !required || ready, approved: origin?.approved, notice };
+}
+
 export function InvoiceRequestSplitPage() {
   const { params, can } = useInvoiceNavigation(), { queryKey } = useCoreRequest(), session = useCoreSession();
   if (!session.data || !session.isCurrent("multimodal") || !can("invoices:read"))

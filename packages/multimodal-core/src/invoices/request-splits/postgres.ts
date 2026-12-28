@@ -20,6 +20,13 @@ export class PostgresInvoiceRequestSplitRepository implements InvoiceRequestSpli
     if (rows.length > 1) return invoiceConflict("原申请有多个并行分票结果");
     return rows[0] && InvoiceId.parse(rows[0].operationId);
   }
+  async childOperation(enterpriseId: string, childRequestId: string) {
+    InvoiceId.parse(enterpriseId); InvoiceId.parse(childRequestId);
+    const rows = await this.native.$queryRaw<Array<{ operationId: string }>>(mmSql`SELECT operation_id AS "operationId" FROM "multimodal_invoice_split_links"
+      WHERE tenant_id=${this.tenantId} AND enterprise_id=${enterpriseId} AND child_request_id=${childRequestId}`);
+    if (rows.length > 1) return invoiceConflict("子申请对应多个原分票结果，请核实原收据");
+    return rows[0] && InvoiceId.parse(rows[0].operationId);
+  }
   async links(enterpriseId: string, operationId: string) {
     InvoiceId.parse(enterpriseId); InvoiceId.parse(operationId);
     const rows = await this.native.$queryRaw<Array<{ tenantId: string; enterpriseId: string; parentRequestId: string; childRequestId: string; ordinal: number | bigint }>>(mmSql`

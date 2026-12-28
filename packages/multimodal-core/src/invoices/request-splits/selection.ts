@@ -12,6 +12,7 @@ import type { InvoiceQuotaReadSources } from "../quota-read";
 import { assertInvoiceQuota, invoiceConflict, invoiceQuota, sameInvoiceAmounts, sumInvoiceAmounts, validateInvoiceAmounts } from "../ledger";
 import { PrepareInvoiceRequestSplit, InvoiceRequestSplitPreparation } from "./contracts";
 import type { InvoiceRequestSplitContext } from "./ports";
+import { assertSplitChildScopeIn } from "./integrity";
 
 export async function prepareInvoiceSplitIn(context: InvoiceRequestSplitContext, runner: InvoiceContextRunner,
   quotaSources: InvoiceQuotaReadSources, parentRequestId: string, input: z.infer<typeof PrepareInvoiceRequestSplit>) {
@@ -19,6 +20,7 @@ export async function prepareInvoiceSplitIn(context: InvoiceRequestSplitContext,
   if (!raw) throw new MultimodalError("not_found", "原开票申请不存在或不可见");
   const original = InvoiceRequestSchema.parse(raw);
   await runner.assertResultAccess(context, { kind: "request", value: original });
+  await assertSplitChildScopeIn(context, original);
   if (original.id !== parentRequestId || original.tenantId !== context.access.tenantId || original.enterpriseId !== context.enterprise.id
     || original.purpose !== "business" || original.colour !== "blue" || original.state !== "approved" || await hasInvoiceExternalFactIn(context, original))
     invoiceConflict("原申请须已审核且未外发，无官方引用、真实票据或同号差异记录，才能拆分");

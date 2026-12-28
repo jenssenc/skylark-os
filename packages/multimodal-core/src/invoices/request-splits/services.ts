@@ -8,7 +8,7 @@ import { InvoiceCorrectionService } from "../corrections";
 import { InvoiceRequestService } from "../requests";
 import type { InvoiceEnterpriseReader, InvoiceExecution, InvoiceSources } from "../ports";
 import type { InvoiceQuotaReadSources } from "../quota-read";
-import type { InvoiceRequestSplitContext, InvoiceRequestSplitOptions, InvoiceRequestSplitRepository } from "./ports";
+import type { InvoiceRequestSplitContext, InvoiceRequestSplitOptions } from "./ports";
 import { InvoiceRequestSplitService } from "./service";
 import { createInvoiceSplitRedObservation } from "./red-observer";
 
@@ -53,7 +53,7 @@ export function createInvoiceRequestSplitServices(options: InvoiceRequestSplitMo
   const invoiceRequestSplits = new InvoiceRequestSplitService({ execution, runner, requests, quotaSources: options.quotaSources,
     nativeIn,
     repositoryIn(context, native) {
-      const store = context.store as typeof context.store & { invoiceRequestSplits?: InvoiceRequestSplitRepository };
+      const { store } = context;
       if (native !== multimodalNative(context.store as MultimodalRepository) || !store.invoiceRequestSplits)
         throw new MultimodalError("state_conflict", "原Native分票独立仓储尚未登记");
       return store.invoiceRequestSplits;

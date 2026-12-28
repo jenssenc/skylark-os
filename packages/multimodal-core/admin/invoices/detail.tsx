@@ -9,7 +9,7 @@ import { canRecordInvoiceRedInformation, InvoiceDetailSchema, InvoiceId, Invoice
 import { invoiceRequestQuota } from "./request-line-quota";
 import { invoiceCorrectionFromBookAction } from "./correction-request-source";
 import { invoiceAction, invoiceEventLabels, invoiceEventOutcomes, invoiceForms, type InvoiceFormKind } from "./form";
-import { invoiceRequestSplitAction } from "./request-splits";
+import { invoiceRequestSplitAction, useInvoiceSplitOrigin } from "./request-splits";
 import { invoiceBookForRequest, invoiceRequestRegistrationAction } from "./request-registration";
 import { invoiceRedRequestAction } from "./red-request";
 import { invoiceRedRegistrationAction } from "./red-registration";
@@ -58,6 +58,7 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
   } });
   const ready = mayRead() && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
   const value = ready ? query.data : undefined, blocked = !value;
+  const splitOrigin = useInvoiceSplitOrigin(value?.kind === "requests" ? value.value : undefined);
   // 刷新或撤权时终止旧版本的读取。后续下载使用新信号，旧请求只能结束自己的状态。
   useLayoutEffect(() => {
     const controller = new AbortController(); lifetime.current = controller;
@@ -194,6 +195,7 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
           { key: "at", label: "核实时间", value: at(value.value.resolution.resolvedAt) }]} /></ListSection>}
       </RecordDetailStack>}
       {value?.kind === "requests" && <RecordDetailStack>
+        {splitOrigin.notice}
         {linkedRequest && <QueryState loading={linkedBook.isFetching} error={linkedBook.error} onRetry={() => linkedBook.refetch({ throwOnError: true })}>
           {linkedBook.fetchStatus === "paused" && <Alert type="info" title="原票账簿读取已暂停，恢复连接后请重新核对" />}
           {book === null && <Alert type="info" title="已保存原票引用，当前范围未读到本企业对应账簿" />}
