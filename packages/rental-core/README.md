@@ -332,6 +332,8 @@ Zelo-rental-core/
 
 订单详情的经营核对使用 [AssetAccounting](src/asset-accounting.ts)，由 [订单租金仓储](src/postgres-order-rent-confirmation.ts) 在同一事务内核对原报价、租金分摊、原收退款、企业逐笔核销和冲销。[期间分配](src/asset-accounting-projection.ts) 先分整个已确认份额，再按经营时区展示服务月与登记月。两种月份不能相加。费用和现金分别核对，未归集金额及依据不足的期间单列。原接口继续可用。
 
+提前归还后，只有原单能证明核减对应唯一一行已归属租金，且有原归还入账或审批时间时，经营核对才列出带 `reductionCode` 的负向行。核减沿原件的计租权重冲减服务月，按实际入账时间列入登记月。现金仍按原资金流水归属，核减行没有独立的退款流水。多项费用无法拆分、旧记录缺日期或冲减超出原份额时，可从其他费用查到待核原件。
+
 读取 `GET /api/rental/v1/orders/{id}/original-rent-attribution/accounting` 需要资产经营权益、订单与资产范围、收益及财务读取权限。原件不全时按具体缺口查原订单、确认分摊或核对现金流水。范围变更后重新打开，不能从部分可见的资产反算其余金额。
 
 正式出口 `@rental-os/rental-core/http-openapi` 导出 `createRentalOpenApi()`，返回符合 Zelo `CoreOpenApiContribution` 规范的 `paths` 与 `schemas`（统一使用 `rental.` 命名空间，覆盖业务操作与 Schema），由宿主通过 `composeCoreOpenApi` 与公共底座文档组合并通过 `GET /api/openapi.json` 提供。

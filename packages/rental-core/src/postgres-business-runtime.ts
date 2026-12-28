@@ -312,6 +312,16 @@ function isSmsRecipient(value: string): boolean {
   return /^\+?[0-9][0-9\- ]{5,24}$/u.test(normalized);
 }
 
+function notificationReceiptProvider(log: RentalNotificationSendLogV1) {
+  const provider = log.provider === "aliyun_sms" || log.provider === "tencent_sms" ? log.provider : undefined;
+  // 原候补收据不能借今天的日期或当前默认渠道查证。缺少原依据时仍是未知，不能重发。
+  if ((log.businessObjectType === "waitlist" || log.eventCode === "waitlist.available") &&
+    (log.businessObjectType !== "waitlist" || log.eventCode !== "waitlist.available" || !log.businessObjectId
+      || log.idempotencyKey !== log.eventCode + ":" + log.businessObjectId || !provider || !log.sentAt
+      || !Number.isFinite(Date.parse(log.sentAt)))) throw new NotificationDeliveryUnknownError("缺少候补原发送依据，请核对原通知任务");
+  return provider;
+}
+
 /**
  * 配送类履约方式。这些方式的时点要按营业时段里的 `delivery` 判定（需求 4.5.1 把
  * 配送可用时段与领取/归还并列声明）；早前 `hours.delivery` 声明了却没有任何路径消费它。
@@ -5227,6 +5237,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     dispatchSignal?.throwIfAborted();
     let sent: Awaited<ReturnType<RentalBusinessNotifications["sendNotificationSms"]>> | undefined;
     let providerAccepted = false;
+    let acceptedAt: string | undefined;
     try {
       sent = await this.notificationRuntime.sendNotificationSms(
         tenantId,
@@ -5238,6 +5249,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       );
       if (!sent.configured || !sent.provider) throw new ServiceUnavailableException("短信平台尚未配置或未启用");
       providerAccepted = true;
+      // 只在明确受理后记时。若首次落库失应答，原版本的备用写回沿用同一时间和回执号。
+      if (waitlist) acceptedAt = stamp();
       // attempts 只在这里（记录结果）递增；认领只占租约。
       const updated = await this.factStore.updateNotificationDelivery(tenantId, id, {
         observation: current.observation,
@@ -5245,8 +5258,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         provider: sent.provider,
         providerMessageId: sent.externalRequestId ?? null,
         errorMessage: null,
-        // 候补统计按原渠道确认受理的时点截止，不能回填为认领/限频等待之前的时刻。
-        sentAt: current.log.businessObjectType === "waitlist" ? stamp() : now.toISOString(),
+        sentAt: acceptedAt ?? now.toISOString(),
         nextAttemptAt: null,
         countAttempt: true
       });
@@ -5269,6 +5281,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
             status: "delivery_uncertain",
             provider: sent?.provider ?? undefined,
             providerMessageId: sent?.externalRequestId ?? null,
+            ...(acceptedAt ? { sentAt: acceptedAt } : {}),
             errorMessage: message,
             nextAttemptAt: null,
             countAttempt: true
@@ -5282,6 +5295,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
           status: "delivery_uncertain" as const,
           provider: sent?.provider ?? current.log.provider,
           providerMessageId: sent?.externalRequestId ?? current.log.providerMessageId,
+          ...(acceptedAt ? { sentAt: acceptedAt } : {}),
           errorMessage: message,
           attempts
         };
@@ -5334,7 +5348,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
         decrypted.recipient,
         current.log.providerMessageId,
         current.log.sentAt,
-        current.log.provider === "aliyun_sms" || current.log.provider === "tencent_sms" ? current.log.provider : undefined
+        notificationReceiptProvider(current.log)
       );
     } catch (error) {
       if (!(error instanceof NotificationDeliveryUnknownError)) throw error;
@@ -5396,7 +5410,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
           decrypted.recipient,
           row.log.providerMessageId,
           row.log.sentAt,
-          row.log.provider === "aliyun_sms" || row.log.provider === "tencent_sms" ? row.log.provider : undefined
+          notificationReceiptProvider(row.log)
         );
       } catch (error) {
         const message = (error instanceof Error ? error.message : String(error)).slice(0, 191);

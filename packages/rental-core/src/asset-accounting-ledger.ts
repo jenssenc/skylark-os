@@ -87,9 +87,10 @@ export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id
     const asset = line.assets.find(row => row.assetId === id);
     if (!asset) continue;
     found = true;
-    const key = rentCashTargetKey(line);
+    const key = line.reductionCode ? JSON.stringify(["reduction", line.reductionCode, line.quoteLine]) : rentCashTargetKey(line);
     for (const slice of asset.months) entries.push(periodEntry(zone, "order", order.orderId, key, line.recordedAt, "rent", slice.amount,
       new Date(Math.max(Date.parse(line.feeStartAt), Date.parse(periodInstant(slice.month,zone)))).toISOString(), line.recordedAt, slice.month));
+    if (line.reductionCode) continue;
     if (!asset.cash) { if (!order.cash || order.cash.source.collected || order.cash.source.refunded) gaps.add("cash_unassigned"); continue; }
     if (!asset.cashEntries) { gaps.add("cash_timing_unknown"); continue; }
     for (const part of asset.cashEntries) {

@@ -163,7 +163,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
           AND q."pricingContext"->>'timeZone'=${timeZone} AND rate.matches=1 AND l.n<=200
           AND rate.unit IN ('hour','day_24h','calendar_day','week','month','night','shift')`);
       scope.assertCurrent();
-      const projection = projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)));
+      const projection = projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)), originals);
       consume?.(cash);
       return projection;
     };

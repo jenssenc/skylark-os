@@ -322,9 +322,10 @@ function ManualRemoteBooking({
   const originalQuote = retainedQuoteState(personalScope);
   quoteIntentRef.current = quoteIntent;
   const identity = JSON.stringify([hostIdentity, enterprise, paymentMode]);
-  const enterpriseOrder = useEnterpriseOrderSubmission((id) =>
-    navigate(href(`/orders/${encodeURIComponent(id)}`)),
-  );
+  const openOriginalOrder = (id: string) => {
+    if (host?.current()) navigate(href(orderPath(id, host.workspaceCode)));
+  };
+  const enterpriseOrder = useEnterpriseOrderSubmission(openOriginalOrder);
   const [delegationConsent, setDelegationConsent] = useState<{
     quoteId: string;
     checked: boolean;
@@ -954,7 +955,7 @@ function ManualRemoteBooking({
       const order = (res.order ?? res) as { id?: string };
       if (order?.id) {
         toast.success(t("orderSubmitted"));
-        navigate(href(orderPath(order.id, host.workspaceCode)));
+        openOriginalOrder(order.id);
       } else {
         setError(t("orderFailed"));
         toast.error(t("orderFailed"));
@@ -1484,9 +1485,7 @@ function ManualRemoteBooking({
             english={language === "en"}
             externalBlocked={enterpriseOrder.blocked || delegationClosed}
             onDelegate={delegateOrder}
-            onOrder={(id) =>
-              navigate(href(`/orders/${encodeURIComponent(id)}`))
-            }
+            onOrder={openOriginalOrder}
             onNewQuote={() => {
               setQuote(null);
               void getQuote();

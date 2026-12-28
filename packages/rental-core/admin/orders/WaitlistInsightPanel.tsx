@@ -61,7 +61,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
     dataSource={trade.assets} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
       { title: t("资产或批次"), render: (_, row) => <RentAssetLink asset={row} /> }, { title: t("服务月份"), dataIndex: "month" },
       { title: t("已归属租金"), render: (_, row) => amount(row.rent, trade.currency) },
-      { title: t("操作"), render: (_, row) => <AssetPeriodLink subject={row} month={row.month} check={check} /> }
+      { title: t("操作"), render: (_, row) => <AssetPeriodLink subject={row} month={row.month} metric="rent" check={check} /> }
     ]} />;
   return <ListSection title={t("联合核对")} extra={<Button onClick={() => setOpen(false)}>{t("收起")}</Button>}>
     <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>

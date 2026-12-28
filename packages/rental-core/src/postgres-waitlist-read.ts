@@ -203,19 +203,20 @@ export class WaitRead {
     if (q.from && q.before && q.from >= q.before) throw new BadRequestException("取还时间范围无效");
     return this.store.access.run(actor, async tx => {
       const scope = await waitFilter(this.store, tx, actor, q.customerId);
+      const at = new Date();
       const where = sql`${scope}
         ${q.locationId ? sql`AND i.places @> CAST(${JSON.stringify([q.locationId])} AS JSONB)` : sql``}
         ${q.itemGroupId ? sql`AND i.items @> CAST(${JSON.stringify([q.itemGroupId])} AS JSONB)` : sql``}
         ${q.from ? sql`AND i."endAt">${postgresUtc(new Date(q.from))}` : sql``} ${q.before ? sql`AND i."startAt"<${postgresUtc(new Date(q.before))}` : sql``}
-        ${q.status ? sql`AND CASE WHEN i.status IN ('active','paused') AND i."expiresAt"<=${postgresUtc(new Date())} THEN 'expired' ELSE i.status END=${q.status}` : sql``}
+        ${q.status ? sql`AND CASE WHEN i.status IN ('active','paused') AND i."expiresAt"<=${postgresUtc(at)} THEN 'expired' ELSE i.status END=${q.status}` : sql``}
         ${q.reason ? sql`AND i.observation->>'status'=${q.reason}` : sql``}`;
       const rows = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i WHERE ${where}
         ORDER BY i."queuedAt",i.id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`);
       const [count] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT COUNT(*)::int AS total FROM rental_waitlist_intents i WHERE ${where}`);
       const orders = await visibleOrders(tx, actor, rows.flatMap(row => row.orderId ? [row.orderId] : []));
-      return { page, pageSize, total: count.total, items: rows.map(row => ({ ...viewIntent(row, !actor.client),
+      return { page, pageSize, total: count.total, items: rows.map(row => ({ ...viewIntent(row, !actor.client, at),
         orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined })) };
-    });
+    }, "RepeatableRead");
   }
   detail(actor: WaitActor, id: string, { page = 1, pageSize = 20 }: WaitlistPaging = {}): Promise<WaitlistDetail> {
     return this.store.access.run(actor, async tx => {

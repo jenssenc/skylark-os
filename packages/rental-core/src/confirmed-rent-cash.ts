@@ -31,7 +31,7 @@ type CashOrder = Pick<RentalOrder, "id" | "quoteId" | "currency" | "updatedAt" |
 
 /** An order-only cash event is attributable without manual evidence only when
  * its entire receivable is independently proven to belong to one frozen fee. */
-function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): number | null {
+export function singleRentReduction(order: CashOrder, frozen: ConfirmedRent): number | null {
   if (frozen.orderId !== order.id || frozen.quoteId !== order.quoteId || frozen.currency !== order.currency
     || order.lines.length !== 1 || order.lines[0].id !== frozen.orderLineId || (order.lines[0].cancelledQuantity ?? 0) !== 0
     || frozen.quoteLine !== 1 || order.payableAmount !== frozen.amount) return null;

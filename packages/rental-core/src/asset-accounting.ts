@@ -28,6 +28,8 @@ export interface AssetAccountingLine {
   quoteLine: number;
   orderLineId: string;
   target?: RentCashTarget;
+  /** 仅指已入账的原行核减，无独立现金目标。实退仍从原收付读取。 */
+  reductionCode?: string;
   recordedAt: string;
   recordedMonth: string;
   feeStartAt: string;

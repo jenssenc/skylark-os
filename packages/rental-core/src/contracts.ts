@@ -4935,6 +4935,8 @@ export interface RentalQuoteChargeLine {
   detail?: string;
   /** 下单时在订单的原租金行上保存；报价本身没有订单行标识。 */
   originalOrderLineId?: string;
+  /** 归还事务直接核减租金时记录的入账时点。旧行缺失不能以订单更新时间代替。 */
+  recordedAt?: string;
 }
 
 /** 服务端报价来源，不是客户端输入或永久授权；存量缺失不得推断创建者。 */

@@ -196,7 +196,8 @@ export const RENTAL_ORDER_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
       sourceId: stringSchema,
       sourceVersion: stringSchema,
       detail: stringSchema,
-      originalOrderLineId: stringSchema
+      originalOrderLineId: stringSchema,
+      recordedAt: { type: "string", format: "date-time", description: "原归还事务直接核减租金的登记时点。" }
     } satisfies Record<keyof RentalQuoteChargeLine, SchemaObject>, ["code", "name", "type", "amount"]),
     description: "原追加费用事实。提前归还退款和订单变更差额按原记录保留金额正负号。"
   },

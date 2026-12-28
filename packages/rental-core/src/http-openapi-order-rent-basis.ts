@@ -95,7 +95,7 @@ const cashEvent = { id, action: cashAction, amount, at: instant, origin: corpora
 const cashEventSchema = (extra: Record<string, SchemaObject> = {}) => objectOf({ ...cashEvent, ...extra },
   ["id", "action", "amount", "at", ...Object.keys(extra)], false);
 const cashTarget = object({ kind: { type: "string", enum: ["exchange", "extension"] }, id });
-const optionalTarget = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields).filter(key => !["target", "origin", "voided"].includes(key)), false);
+const optionalTarget = (fields: Record<string, SchemaObject>) => objectOf(fields, Object.keys(fields).filter(key => !["target", "origin", "voided", "reductionCode"].includes(key)), false);
 const entryHeader = { id, sequence: { ...count, maximum: RENT_CASH_ENTRY_LIMIT }, actorId: id, operationId: operation,
   quoteLine: count, target: cashTarget, eventId: id, origin: corporateOrigin, amount, reason, recordedAt: instant };
 const allocate: SchemaObject = { type: "string", enum: ["allocate"] }, reverse: SchemaObject = { type: "string", enum: ["reverse"] };
@@ -147,7 +147,7 @@ ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = object({
   fees: { type: "array", items: object({ code: id, type: id, amount: signedAmount, linked: { type: "boolean" } }) },
   pendingLines: { type: "array", maxItems: 200, items: object({ quoteLine: count, amount: nullableAmount, reason: id }) },
   lines: { type: "array", maxItems: RENT_CASH_TARGET_LIMIT, items: optionalTarget({ quoteLine: count, orderLineId: id,
-    target: cashTarget, recordedAt: instant, recordedMonth: monthKey, feeStartAt: instant, feeEndAt: instant, amount: signedAmount,
+    target: cashTarget, reductionCode: id, recordedAt: instant, recordedMonth: monthKey, feeStartAt: instant, feeEndAt: instant, amount: signedAmount,
     assets: { type: "array", maxItems: 400, items: object({ assetId: id, assetNo: { ...id, nullable: true }, amount: signedAmount,
       months: { type: "array", maxItems: 600, items: object({ month: monthKey, amount: signedAmount, weightMillis: count,
         roundingCent: { type: "integer", enum: [-1, 0, 1] } }) }, cash: { ...accountingCash, nullable: true },

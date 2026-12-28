@@ -25,8 +25,8 @@ export function effectiveStatus(row: WaitRow, now = new Date()) {
 export function requireActive(row: WaitRow, revision: number) {
   if (row.revision !== revision || effectiveStatus(row) !== "active") throw new ConflictException("候补已变化或失效，请读取最新清单");
 }
-export function viewIntent(row: WaitRow, staff = false): WaitlistIntent {
-  return { intentId: row.id, revision: row.revision, status: effectiveStatus(row), fields: row.fields, source: row.source,
+export function viewIntent(row: WaitRow, staff = false, at = new Date()): WaitlistIntent {
+  return { intentId: row.id, revision: row.revision, status: effectiveStatus(row, at), fields: row.fields, source: row.source,
     createdAt: row.createdAt.toISOString(), queuedAt: row.queuedAt.toISOString(), updatedAt: row.updatedAt.toISOString(),
     expiresAt: row.expiresAt.toISOString(), reserved: false, lastObservation: row.observation ?? undefined,
     ...(staff ? { customerId: row.customerId } : { orderId: row.orderId ?? undefined }) };
@@ -52,7 +52,8 @@ export async function waitRow(tx: WaitTx, scope: WaitScope, id: string, write = 
 export async function saveRevision(tx: WaitTx, row: WaitRow, event: { source: "personal" | "delegated" | "system";
   action: string; actorId: string; operationId: string; delegationId?: string; reason?: string }) {
   const { tenantId, workspaceId, id, revision } = row;
-  const snapshot = { ...viewIntent(row), places: waitLocations(row.fields.demand), items: waitItems(row.fields.demand) };
+  // 修订记录办理时刻的状态。即使落历史前跨过截止，原号也必须能核对到同一修订。
+  const snapshot = { ...viewIntent(row, false, row.updatedAt), places: waitLocations(row.fields.demand), items: waitItems(row.fields.demand) };
   await tx.$executeRaw(sql`INSERT INTO rental_waitlist_revisions ("tenantId","workspaceId","intentId",revision,"actorId",source,
     "delegationId","operationId",action,reason,"occurredAt",snapshot) VALUES (${tenantId},${workspaceId},${id},${revision},
     ${event.actorId},${event.source},${event.delegationId ?? null},${event.operationId},${event.action},${event.reason ?? null},
@@ -243,23 +244,23 @@ export class WaitStore {
           }
         }
       }
-      const now = new Date();
       const days = changed ? (await readWaitPolicy(tx, actor)).retentionDays : undefined;
+      const evidence = { customerId, locations, ...(grant ? { delegationId: grant.delegationId } : {}) };
+      const [duplicate] = changed ? await tx.$queryRaw<(WaitRow & { orderBound: boolean })[]>(sql`SELECT i.*,${waitOrderBound} AS "orderBound"
+        FROM rental_waitlist_intents i WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
+          AND i."customerId"=${customerId} AND i."activeKey"=${demandKey} FOR UPDATE OF i`) : [];
+      // 经营设置和等价需求行都可能等待锁。重新排队要取锁后的时刻，不能把等待期间已到期的旧清单改期复活。
+      const now = new Date();
+      if (prev && prev.expiresAt <= now) throw new ConflictException("原候补已到期，请重新登记");
       const lifetime = days ? now.getTime() + days * 86400000 : Infinity;
       const expiresAt = new Date(Math.min(waitDeadline(fields).getTime(), changed ? lifetime : prev!.expiresAt.getTime()));
       if (expiresAt <= now) throw new BadRequestException("已超过最晚可办理时间");
-      const evidence = { customerId, locations, ...(grant ? { delegationId: grant.delegationId } : {}) };
-      if (changed) {
-        const [duplicate] = await tx.$queryRaw<(WaitRow & { orderBound: boolean })[]>(sql`SELECT i.*,${waitOrderBound} AS "orderBound"
-          FROM rental_waitlist_intents i WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
-          AND i."customerId"=${customerId} AND i."activeKey"=${demandKey} FOR UPDATE OF i`);
-        if (duplicate?.orderBound) throw new ConflictException("相同需求的原建单关联待核对");
-        if (duplicate && effectiveStatus(duplicate, now) !== "expired") {
-          if (prev) throw new ConflictException("已有相同有效候补，请核对原清单");
-          return { ...evidence, receipt: { state: "committed", operationId, action, ...intentReceipt(duplicate), duplicate: true } };
-        }
-        if (duplicate) await expireWait(tx, duplicate);
+      if (duplicate?.orderBound) throw new ConflictException("相同需求的原建单关联待核对");
+      if (duplicate && effectiveStatus(duplicate, now) !== "expired") {
+        if (prev) throw new ConflictException("已有相同有效候补，请核对原清单");
+        return { ...evidence, receipt: { state: "committed", operationId, action, ...intentReceipt(duplicate), duplicate: true } };
       }
+      if (duplicate) await expireWait(tx, duplicate);
       const status = action === "cancel" ? "cancelled" : action === "pause" ? "paused" : action === "resume" ? "active" : prev?.status ?? "active";
       const queuedAt = !prev || changed || action === "resume" ? now : prev.queuedAt;
       const places = JSON.stringify(locations), items = JSON.stringify(waitItems(demand));

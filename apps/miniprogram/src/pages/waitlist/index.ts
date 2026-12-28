@@ -21,7 +21,7 @@ import { asTime, currencies, instant, labels, makeDraft, notices, readFields, re
 type Tap = WechatMiniprogram.TouchEvent;
 type PickEvent = WechatMiniprogram.PickerChange;
 type Input = WechatMiniprogram.Input;
-const idOK = (input: string) => /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(input);
+const idOK = (input: unknown): input is string => typeof input === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(input);
 const quoteStages = { not_quoted: "本次修订尚未报价", unconsumed: "已报价，尚未用于下单", expired: "报价已过期", consumed: "报价已用于下单" };
 function editable(detail: WaitlistDetail) {
   return !detail.orderId && !detail.associationPending && detail.quoteStage !== "consumed"
@@ -82,7 +82,9 @@ Page({
   },
   onShow() {
     this.visible = true;
-    if (!requireSignIn()) return;
+    // 页内切换意向和服务后，原始页面 options 已过时。只带回当前公开定位，重新读取本人原件。
+    const { service, intent, opportunityId, opportunity, page, view, item, option, cart } = this.query;
+    if (!requireSignIn(buildUrl(ROUTES.waitlist, { service, intent, opportunityId: opportunityId ?? opportunity, page, view, item, option, cart }))) return;
     void this.load();
   },
   onHide() { this.visible = false; this.invalidate(); this.setData(initial()); },
@@ -498,7 +500,7 @@ Page({
       if (result.action === "quote" && result.quote) {
         this.selection = result;
         this.observation = undefined;
-        this.setData({ candidates: [], match: "", quote: "正在核对原报价", quoteReady: false });
+        this.setData({ candidates: [], match: "", pastQuote: "", note: "", quote: "正在核对原报价", quoteReady: false });
         await this.verifyQuote(generation);
       } else if (result.action === "order" && result.orderId && idOK(result.orderId)) {
         this.selection = undefined;
@@ -547,16 +549,29 @@ Page({
     const selected = this.selection, q = selected?.quote;
     if (!q || !this.current(generation)) return;
     try {
+      // 原操作可在其他候补页面恢复。沿原意向复核当前修订和选择，不能借用另一笔需求的状态。
+      let zone = this.catalog?.timeZone;
+      if (selected.intentId !== undefined) {
+        if (!idOK(selected.intentId) || !Number.isSafeInteger(selected.revision) || !selected.revision) throw new Error("原候补修订待核");
+        const source = await waitlist.detail(selected.intentId, { page: 1, pageSize: 1 });
+        if (!this.current(generation) || this.selection !== selected) return;
+        if (source.intentId !== selected.intentId || source.revision !== selected.revision || source.status !== "active"
+          || !editable(source) || source.quoteStage !== "unconsumed" || source.quoteId !== q.quoteId
+          || !source.quoteExpiresAt || Date.parse(source.quoteExpiresAt) !== Date.parse(q.expiresAt))
+          throw new Error("候补或报价已变化，请回原清单核对后重新查货");
+        zone = source.fields.demand.timeZone;
+      }
+      if (!zone || !zoneSupported(zone)) throw new Error("请返回原清单核对营业时区");
       const original = await fetchQuote(q.quoteId);
       if (!this.current(generation) || this.selection !== selected) return;
       if (!ownsQuote(original, q.quoteId, q.expiresAt) || original.currency !== q.currency || original.payableAmount !== q.payableAmount
         || original.receivableAmount !== q.receivableAmount || original.depositAmount !== q.depositAmount || original.preAuthAmount !== q.preAuthAmount
         || !(Date.parse(q.expiresAt) > serverNow())) {
-        this.selection = undefined;
-        this.setData({ quote: "", quoteReady: false, error: "原报价已变化或失效，请返回清单重新查货" });
-        return;
+        throw new Error("原报价已变化或失效，请返回清单重新查货");
       }
-      this.setData({ quoteReady: true, quote: [...this.quoteAmounts(original),
+      this.setData({ zone });
+      const origin = selected.intentId ? "候补编号 " + selected.intentId + " · 修订 " + selected.revision : "当次找货";
+      this.setData({ quoteReady: true, quote: [origin, ...this.quoteAmounts(original),
         q.difference != null && q.comparedQuoteId ? "较原报价 " + q.comparedQuoteId + " 的应付差额 " + formatMoney(q.difference, q.currency) + " " + q.currency : "",
         "有效至 " + this.at(q.expiresAt)].filter(Boolean).join("\n") });
     } catch (failure) {
@@ -574,9 +589,13 @@ Page({
   },
   onBackToDemand() {
     if (this.data.busy || this.data.pending) return;
+    const intent = this.selection?.intentId;
     this.selection = undefined;
     this.setData({ quote: "", quoteReady: false, error: "" });
-    if (this.data.mode === "detail") void this.load();
+    if (idOK(intent) && this.owner?.current()) {
+      this.query = { intent, service: this.owner.serviceCode };
+      void this.load();
+    } else if (this.data.mode === "detail") void this.load();
   },
   async onWithdrawAlerts() {
     const { detail, pending, busy } = this.data, version = this.generation;
@@ -621,7 +640,7 @@ Page({
   },
   async onOrder() {
     const selection = this.selection, generation = this.generation;
-    if (!selection?.quote || !this.data.quoteReady || this.data.busy || this.data.pending || this.data.detail && !editable(this.data.detail)) return;
+    if (!selection?.quote || !this.current(generation) || !this.data.quoteReady || this.data.busy || this.data.pending) return;
     if (!await confirmDialog({ title: "确认当前报价并下单？", content: this.data.quote, confirmText: "确认下单" })) return;
     const quoteId = selection.quote.quoteId;
     if (!this.current(generation) || selection !== this.selection) return;

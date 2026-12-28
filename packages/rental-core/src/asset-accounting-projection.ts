@@ -1,7 +1,8 @@
 /** 只投影同一订单事务内已经核权的原件。计租、确认、收付三条时间轴彼此独立。 */
 import { businessDateKey, businessInstantAt } from "./business-day";
-import type { AssetAccounting, AssetAccountingCash, AssetAccountingIssue, AssetAccountingMonth } from "./asset-accounting";
-import type { ConfirmedRentCash, RentCashAsset } from "./confirmed-rent-cash";
+import type { AssetAccounting, AssetAccountingCash, AssetAccountingIssue, AssetAccountingLine, AssetAccountingMonth } from "./asset-accounting";
+import { singleRentReduction, type ConfirmedRentCash, type RentCashAsset } from "./confirmed-rent-cash";
+import type { ConfirmedRent } from "./order-rent-confirmation";
 import type { RentalOrder } from "./contracts";
 import type { AccountingRentBasis } from "./postgres-rent-cash-basis";
 import type { OrderRentBasis } from "./order-rent-basis";
@@ -88,8 +89,37 @@ function months(rows: { month: string; amount: number }[]) {
   return [...grouped].sort(([a], [b]) => a.localeCompare(b)).map(([month, amount]) => ({ month, amount }));
 }
 
+/** 一笔已核减的原始租金。仅有整单金额时沿用原资金核对的单一来源证明，禁止猜测多行、
+ * 混合服务或换续费中的承担行。登记取直接入账或批准时点，服务期仍用原租金的完整交接。 */
+function recognizedReduction(order: RentalOrder, original: ConfirmedRent, line: AssetAccountingLine, zone: string,
+  observedAt: string): AssetAccountingLine | undefined {
+  const reduction = singleRentReduction(order, original);
+  if (!reduction || line.target || line.quoteLine !== original.quoteLine || line.amount !== original.amount) return;
+  const fee = order.chargeLines.find(row => row.type === "early_return_refund" && row.amount === -reduction);
+  if (!fee || (fee.originalOrderLineId && fee.originalOrderLineId !== original.orderLineId)) return;
+  const direct = fee.code === `early_return_refund:${order.id}`;
+  const recordedAt = direct ? fee.recordedAt : order.feeReviews?.find(review => review.status === "approved"
+    && review.decidedAmount === reduction && fee.code === `${review.type}:${order.id}:${review.sourceId ?? "order"}`)?.reviewedAt;
+  if (!recordedAt || !(Date.parse(order.createdAt) <= Date.parse(recordedAt) && Date.parse(recordedAt) <= Date.parse(observedAt))) return;
+  const weights = apportionAssetRent(reduction, original.assets);
+  if (!weights) return;
+  const assets: AssetAccountingLine["assets"] = [];
+  for (const asset of original.assets) {
+    const source = line.assets.find(row => row.assetId === asset.assetId);
+    const share = weights.get(asset.assetId);
+    if (!source || !share || share.amount > source.amount) return;
+    const months = assetServiceMonths({ ...asset, amount: -share.amount }, original, zone, source.months.length > 1);
+    // 原跨月依据不完整或余分会超出原期时，不从其他月借一分钱冲平。
+    if (!months.length || months.some(part => !source.months.some(item => item.month === part.month && item.amount >= -part.amount))) return;
+    assets.push({ assetId: asset.assetId, assetNo: asset.assetNo, amount: -share.amount, months, cash: null, cashEntries: null });
+  }
+  return { quoteLine: original.quoteLine, orderLineId: original.orderLineId, reductionCode: fee.code,
+    amount: -reduction, recordedAt, recordedMonth: monthOf(recordedAt, zone),
+    feeStartAt: original.feeStartAt, feeEndAt: original.feeEndAt, assets };
+}
+
 export function projectOrderAccounting(order: RentalOrder, original: OrderRentBasis, bases: readonly AccountingRentBasis[],
-  cash: ConfirmedRentCash, timeZone: string, durationLines: ReadonlySet<number>): AssetAccounting {
+  cash: ConfirmedRentCash, timeZone: string, durationLines: ReadonlySet<number>, originals: readonly ConfirmedRent[]): AssetAccounting {
   const issues = new Set<AssetAccountingIssue>();
   if (original.status !== "available" || original.lineLinkStatus !== "available")
     issues.add([original.status, original.lineLinkStatus].includes("source_conflict") ? "original_conflict" : "original_missing");
@@ -109,7 +139,7 @@ export function projectOrderAccounting(order: RentalOrder, original: OrderRentBa
     else for (const row of cash.reconciliation?.lines ?? []) assetsByLine.set(rentCashTargetKey(row), row.assets);
   }
   const parts = cashPartsByLine(cash);
-  const lines = bases.map(row => {
+  const lines: AssetAccountingLine[] = bases.map(row => {
     const key = rentCashTargetKey(row);
     const cashAssets = new Map(assetsByLine.get(key)?.map(asset => [asset.assetId, asset]));
     const timed = assetCashPortions(row, cashAssets, parts.get(key) ?? []);
@@ -132,10 +162,14 @@ export function projectOrderAccounting(order: RentalOrder, original: OrderRentBa
   });
   const confirmedOriginal = confirmed.length ? sumMoney(confirmed.map(row => row.amount)) : null;
   const pendingOriginal = original.net === null || issues.has("original_conflict") ? null : sumMoney([original.net, -(confirmedOriginal ?? 0)]);
+  const reduction = originals.length === 1 && lines.length === 1 && !issues.has("original_missing") && !issues.has("original_conflict")
+    ? recognizedReduction(order, originals[0], lines[0], timeZone, cash.observedAt) : undefined;
+  if (reduction) lines.push(reduction);
   const adjustments = bases.filter(row => row.target);
-  const confirmedAdjustments = adjustments.length ? sumMoney(adjustments.map(row => row.amount)) : null;
+  const confirmedAdjustments = adjustments.length || reduction ? sumMoney(lines.filter(row => row.target || row.reductionCode).map(row => row.amount)) : null;
   const confirmedRent = lines.length ? sumMoney(lines.map(row => row.amount)) : null;
   const linked = new Set(adjustments.flatMap(row => row.chargeCodes ?? []));
+  if (reduction?.reductionCode) linked.add(reduction.reductionCode);
   const fees = order.chargeLines.filter(row => !["discount", "coupon", "rental", "deposit", "preauthorization"].includes(row.type)
     && row.amount !== 0).map(row => ({ code: row.code, type: row.type, amount: row.amount, linked: linked.has(row.code) }));
   if (fees.some(row => !row.linked) || sumMoney(fees.map(row => row.amount)) !== (confirmedAdjustments ?? 0)) issues.add("fee_unlinked");

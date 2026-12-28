@@ -5942,6 +5942,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       code: `early_return_refund:${order.id}`,
       name: "提前归还退租金",
       type: "early_return_refund",
+      recordedAt: now(),
       amount: -refund.amount,
       sourceVersion: order.ruleVersion,
       detail: `${refund.basis.join("；")}；落账前最终应付 ${before}`

@@ -3,7 +3,7 @@ import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts"
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Button } from "@rental-os/platform-admin/ui";
-import { assetPeriodTarget, type AssetPeriodTarget } from "@rental-os/rental-core";
+import { assetPeriodTarget, type AssetPeriodMetric, type AssetPeriodTarget } from "@rental-os/rental-core";
 import { assetPeriodLocation } from "./pages";
 
 type RentSubject = { assetId: string; lotId?: string };
@@ -17,21 +17,30 @@ export function rentSubject({ assetId, lotId }: RentSubject): AssetPeriodTarget 
   return value.success ? value.data : undefined;
 }
 
-export function AssetPeriodLink(props: { month: string; payments?: boolean; check(): void } & ({ assetId: string } | { subject: RentSubject })) {
+type PeriodLinkProps = { month: string; check(): void } & ({ assetId: string } | { subject: RentSubject }) & (
+  | { payments: true; basis?: never; metric?: never }
+  | { payments?: false; basis?: "current" | "recorded"; metric?: AssetPeriodMetric }
+);
+
+export function AssetPeriodLink(props: PeriodLinkProps) {
   const { t } = useLocale(), host = useCorePageHost();
-  const { month, payments, check } = props;
+  const { month, payments, basis, metric, check } = props;
   const subject = rentSubject("subject" in props ? props.subject : props);
-  if (!subject) return null;
+  const monthLabel = basis ? month : null;
+  if (!subject) return monthLabel;
   const target = assetPeriodLocation(subject.kind, subject.id);
   const canRead = () => {
     const page = host.pages.get(corePageKey(target.coreId, target.pageId));
     return !!page && host.canAccess(target.coreId, page.definition.permissions);
   };
-  if (!canRead()) return null;
-  return <Button type="link" onClick={() => {
+  if (!canRead()) return monthLabel;
+  const tab = payments ? "payments" : basis === "recorded" ? "recorded" : "preview";
+  const label = t(payments ? "成本与支出" : "经营核对");
+  return <Button type="link" title={basis ? label + " · " + t(basis === "recorded" ? "登记月份" : "资金发生月") : undefined} onClick={() => {
     check();
     if (!canRead()) return;
-    const params = new URLSearchParams({ month, type: subject.kind, tab: payments ? "payments" : "preview" });
+    const params = new URLSearchParams({ month, type: subject.kind, tab });
+    if (metric) params.set("metric", metric);
     host.navigate(resolveCorePageLocation(host.pages, target) + "?" + params.toString());
-  }}>{t(payments ? "成本与支出" : "经营核对")}</Button>;
+  }}>{monthLabel ?? label}</Button>;
 }

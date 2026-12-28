@@ -7,7 +7,8 @@
       <button class="btn btn--primary" data-view="new" bindtap="onNavigate" disabled="{{busy}}">整单找货</button>
       <button class="btn" data-view="grants" bindtap="onNavigate" disabled="{{busy}}">员工委托</button>
     </view>
-    <block wx:if="{{mode === 'list' || mode === 'denied'}}">
+    <view wx:if="{{quote}}" class="note">所属服务 · {{serviceName}}</view>
+    <block wx:elif="{{mode === 'list' || mode === 'denied'}}">
       <picker wx:if="{{workspaces.length > 1}}" class="field" range="{{workspaces}}" range-key="name" value="{{serviceIndex}}"
         disabled="{{busy || pending || loading}}" bindchange="onChooseService">所属服务 · {{serviceName}}　切换</picker>
       <view wx:elif="{{serviceName}}" class="note">所属服务 · {{serviceName}}</view>
@@ -23,8 +24,16 @@
       <button wx:if="{{pendingOrder}}" class="btn mt-16" bindtap="onNavigate" disabled="{{busy || loading}}" data-view="pending-order">查看原订单</button>
       <button class="btn mt-16" bindtap="onRecover" disabled="{{busy || loading}}">{{pendingOrder ? '核对候补关联' : '核对原操作'}}</button>
     </view>
-    <button wx:if="{{opportunity && mode === 'list'}}" class="btn" data-id="{{opportunity}}" bindtap="onOpen" disabled="{{loading || busy || pending}}">从提醒打开最新候补</button>
+    <button wx:if="{{opportunity && mode === 'list' && !quote}}" class="btn" data-id="{{opportunity}}" bindtap="onOpen" disabled="{{loading || busy || pending}}">从提醒打开最新候补</button>
     <state-view wx:if="{{loading}}" state="loading" title="正在读取"></state-view>
+    <view wx:elif="{{quote}}" class="card">
+      <text>{{quote}}</text>
+      <view class="actions">
+        <button class="btn" disabled="{{busy || pending}}" bindtap="onBackToDemand">返回原清单</button>
+        <button wx:if="{{quoteReady}}" class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onOrder">核对并确认下单</button>
+        <button wx:else class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onReloadQuote">重新核对原报价</button>
+      </view>
+    </view>
     <view wx:elif="{{mode === 'switch'}}" class="card">
       <view class="note">{{switchingProduct ? '找货前请切换至商品所属服务，切换后将重新核对商品和租赁选项。' : '查看原候补需要切换服务，切换后将重新核对本人权限。'}}</view>
       <button class="btn btn--primary mt-16" disabled="{{busy}}" bindtap="onSwitchService">切换至{{switchTo}}</button>
@@ -161,14 +170,6 @@
     <view wx:if="{{match}}" class="card"><text>{{match}}</text></view>
     <view class="card" wx:for="{{candidates}}" wx:key="id"><view class="strong">{{item.label}}</view><text class="note">{{item.facts}}</text>
       <button class="btn btn--primary mt-16" disabled="{{busy || pending}}" data-id="{{item.id}}" bindtap="onQuote">按此方案重新报价</button>
-    </view>
-    <view wx:if="{{quote}}" class="card">
-      <text>{{quote}}</text>
-      <view class="actions">
-        <button class="btn" disabled="{{busy || pending}}" bindtap="onBackToDemand">返回原清单</button>
-        <button wx:if="{{quoteReady}}" class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onOrder">核对并确认下单</button>
-        <button wx:else class="btn btn--primary" disabled="{{busy || pending}}" bindtap="onReloadQuote">重新核对原报价</button>
-      </view>
     </view>
   </view>
 </view>
