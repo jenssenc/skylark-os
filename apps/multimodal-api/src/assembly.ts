@@ -2,11 +2,11 @@ import { withMultimodalPlatformFacts } from "./platform-facts";
 /** 只选择多式联运Core的薄装配；标准包/固定锁、原公共数据观察与业务使用同一数据库事务。 */
 import { dirname, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { Logger } from "@nestjs/common";
+import { HttpException, Logger } from "@nestjs/common";
 import { CoreDeploymentLockSchema, coreDeploymentHostVersions, type CoreDeploymentLock, type CoreHttpRoute } from "@rental-os/core-contracts";
 import { requireCorePackagePin } from "@rental-os/core-contracts/install";
 import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
-import { createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues } from "@rental-os/core-host";
+import { CoreAccessError, createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues } from "@rental-os/core-host";
 import { createPostgresCoreDeploymentObservation, type CorePostgresDataPlan } from "@rental-os/core-host/postgres-deployment";
 import { composePlatformCoreApplication } from "@rental-os/platform-core-host";
 import { composePlatformClientCoreHttpAccess } from "@rental-os/platform-core-host/client-access";
@@ -124,7 +124,19 @@ export function composeMultimodalApplication(database: PlatformDatabaseClient, i
     await current.requireDataCapabilityAvailable(clientAi.capabilityId);
   } });
   const application = composePlatformCoreApplication<PublicDatabaseTransaction>({ ...dependencies, catalogue, deploymentForTransaction });
-  return { multimodal, automation, clientAiData,
-    clientHttp: composePlatformClientCoreHttpAccess<PublicDatabaseTransaction>({ ...dependencies, catalogue, deploymentForTransaction }),
-    application };
+  const clientAccess = composePlatformClientCoreHttpAccess<PublicDatabaseTransaction>({ ...dependencies, catalogue, deploymentForTransaction });
+  // 客户准入先于控制器执行，沿用管理端的 Core 授权错误响应。
+  const clientHttp: typeof clientAccess = {
+    registered: (method, path, audience) => clientAccess.registered(method, path, audience),
+    async authorize(method, path) {
+      try {
+        return await clientAccess.authorize(method, path);
+      } catch (error) {
+        if (!(error instanceof CoreAccessError)) throw error;
+        const status = error.code === "denied" ? 403 : error.code === "core_unavailable" ? 503 : 409;
+        throw new HttpException({ code: error.code, message: error.message }, status);
+      }
+    }
+  };
+  return { multimodal, automation, clientAiData, clientHttp, application };
 }
