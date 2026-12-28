@@ -18,6 +18,7 @@ const TransportComplaintKind = z.enum(["delivery", "incident"]);
 const TransportExceptionLocator = z.object({ kind: TransportComplaintKind, value: z.object({ id: Id, tenantId: z.string(),
   orderId: Id, enterpriseId: Id, customerUserId: z.string() }) });
 type BusinessSubject = { kind: "business"; enterpriseId: string; customerId: string; source: { kind: "order" | "service"; id: string } };
+const complaintUnavailable: ClientItem = { id: "complaint-unavailable", title: "暂时无法核对本单的投诉权限。请确认当前货主身份，或稍后重试。" };
 const localName = (routeId: string) => routeId.startsWith("multimodal.") ? routeId.slice("multimodal.".length) : routeId;
 export const customerSupportLinkRoutes = [transport.order, transport.delivery, exceptions.record, routes.detail] as const;
 
@@ -98,6 +99,7 @@ async function orderWithComplaintLinks(http: OrdersClientRequest, subject: Busin
     lifetime.assertCurrent();
     if (error instanceof ClientError && error.code === "stale" || error instanceof Error && error.name === "AbortError") throw error;
     // 客服提交不可用时仍可返回已获权的原订单。
+    items.push(complaintUnavailable);
   }
   return items;
 }
@@ -177,7 +179,8 @@ export function CustomerSupportLinks({ context, http }: { context: ClientPageSup
   const { view, routeId, generation, request, page, disabled } = context;
   const session = view.getSnapshot().session;
   const scopeKey = session.status === "authenticated" ? clientScopeKey(session.scope) : "";
-  const key = JSON.stringify([scopeKey, generation, routeId, request.params.id]);
+  const [attempt, setAttempt] = useState(0);
+  const key = JSON.stringify([scopeKey, generation, routeId, request.params.kind, request.params.id, attempt]);
   const live = useRef({ key, page, disabled }); live.current = { key, page, disabled };
   const [result, setResult] = useState<{ key: string; page: typeof page; items: ClientItem[] }>();
   const current = () => {
@@ -193,18 +196,26 @@ export function CustomerSupportLinks({ context, http }: { context: ClientPageSup
     const stop = view.subscribe(() => { if (!current()) view.runtime.cancel(slot); });
     void view.runtime.withAccess(routeId, "page", slot, (scope, life) => readCustomerSupportLinks(http, routeId, request, scope, life, page.actionBasis, page), undefined, { request })
       .then(items => { if (active && current()) setResult({ key, page, items }); })
-      .catch(() => { if (active && current()) setResult({ key, page, items: [] }); })
+      .catch(() => {
+        if (!active || !current()) return;
+        const unavailable = localName(routeId) === routes.detail
+          ? { id: "order-unavailable", title: "暂时无法核对工单关联的原订单。请确认当前货主身份，或稍后重试。" }
+          : complaintUnavailable;
+        setResult({ key, page, items: [unavailable] });
+      })
       .finally(stop);
     return () => { active = false; stop(); view.runtime.cancel(slot); };
   }, [disabled, key, page, view, http]);
-  if (result?.key !== key || result.page !== page || !current()) return null;
+  if (!current()) return null;
+  if (result?.key !== key || result.page !== page) return attempt ? <p role="status">正在重新核对订单与客服入口…</p> : null;
   const prefix = routeId.startsWith("multimodal.") ? "multimodal." : "";
   const items = result.items.flatMap(item => {
-    if (!item.destination) return [];
+    if (!item.destination) return [item];
     const destination = { ...item.destination, routeId: `${prefix}${item.destination.routeId}` };
     return view.runtime.routes.some(target => target.id === destination.routeId) ? [{ ...item, destination }] : [];
   });
   return items.length ? <section aria-label="订单与客服"><ul>{items.map(item => <li key={item.id}>
-    <a href={clientHash(item.destination)} onClick={event => { if (!current()) event.preventDefault(); }}>{item.title}</a>
+    {item.destination ? <a href={clientHash(item.destination)} onClick={event => { if (!current()) event.preventDefault(); }}>{item.title}</a>
+      : <><span role="status">{item.title}</span> <button type="button" onClick={() => { if (current()) setAttempt(value => value + 1); }}>重新核对</button></>}
   </li>)}</ul></section> : null;
 }
