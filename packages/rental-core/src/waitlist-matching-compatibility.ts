@@ -18,7 +18,7 @@ function sameKit(original: RentalItemGroup, selected: RentalItemGroup) {
     const roots = source.optional ? required.filter(row => row.substitutionGroup && row.substitutionGroup === source.substitutionGroup) : [source];
     if (roots.length !== 1) return false;
     const root = roots[0];
-    if (used.has(root.itemGroupId)) return false;
+    if (used.has(root.itemGroupId) || root.quantity !== part.quantity) return false;
     used.add(root.itemGroupId);
   }
   return true;

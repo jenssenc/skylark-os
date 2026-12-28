@@ -18,6 +18,7 @@ import { calculateAssetUtilization, type AssetUtilizationTarget, type AssetUtili
 import { UtilizationHistory, readAssetTimeline, type AssetSiteChange } from "./asset-utilization-history";
 import { readUtilizationPossession, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { readStockUtilization, readLotUtilization } from "./postgres-asset-utilization-stock";
+import { postgresUtc } from "./postgres-utc";
 
 interface Access {
   assetWhere: (id: string) => Promise<Prisma.RentalAssetWhereInput>;
@@ -79,12 +80,19 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
     || asset.itemGroup.inventoryMode !== "SERIALIZED" || locations && !locations.includes(asset.locationId))
     throw new NotFoundException("单件资产不在当前范围");
   const asOf = new Date(history.asOf);
-  const [revision] = await tx.$queryRaw<{ revision: number; body: unknown }[]>(sql`SELECT revision,body
-    FROM rental_asset_operating_profile_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
-    AND "assetId"=${assetId} AND "createdAt"<=${asOf} ORDER BY revision DESC LIMIT 1`);
+  const [revision] = await tx.$queryRaw<{ revision: number; body: unknown; createdAt: Date; linked: boolean }[]>(sql`
+    SELECT e.revision,e.body,e."createdAt",
+      CASE WHEN e.revision=1 THEN e.body->'before'='null'::jsonb
+        ELSE e.body->'before'=previous.body->'after' AND previous."createdAt"<=e."createdAt" END AS linked
+    FROM rental_asset_operating_profile_events e
+    LEFT JOIN rental_asset_operating_profile_events previous ON previous."tenantId"=e."tenantId"
+      AND previous."workspaceId"=e."workspaceId" AND previous."assetId"=e."assetId" AND previous.revision=e.revision-1
+    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e."assetId"=${assetId}
+      AND e."createdAt"<=${postgresUtc(asOf)} ORDER BY e.revision DESC LIMIT 1`);
   const profile = revision && AssetOperatingProfileEventSchema.safeParse(revision.body).data?.after;
   if (revision && (!profile || profile.assetId !== assetId || profile.tenantId !== tenantId || profile.workspaceId !== workspaceId
-    || revision.revision !== profile.revision || Date.parse(profile.recordedAt) > history.asOf))
+    || !revision.linked || revision.revision !== profile.revision || Date.parse(profile.recordedAt) !== revision.createdAt.getTime()
+    || profile.activatedAt && Date.parse(profile.activatedAt) > revision.createdAt.getTime()))
     throw new ConflictException("资产启用依据与原修订不一致");
   const states = await tx.rentalAssetStatusHistory.findMany({ where: { tenantId, workspaceId, assetId, createdAt: { lte: asOf } },
     select: { id: true, source: true, sourceId: true, fromStatus: true, toStatus: true, createdAt: true },
@@ -96,7 +104,7 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   }
   const exits = await tx.$queryRaw<{ exitId: string; assetHistoryId: string; handedOverAt: Date; recordedAt: Date }[]>(sql`
     SELECT "exitId","assetHistoryId","handedOverAt","recordedAt" FROM rental_asset_exit_dispositions
-    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND "recordedAt"<=${asOf} LIMIT 2`);
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "assetId"=${assetId} AND "recordedAt"<=${postgresUtc(asOf)} LIMIT 2`);
   const exit = exits[0];
   if (exit && (exits.length > 1 || exit.handedOverAt > exit.recordedAt
     || !states.some(row => row.id === exit.assetHistoryId && row.source === "disposition" && row.sourceId === exit.exitId
@@ -114,6 +122,10 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   }
   const controls = await readAssetControls(tx, tenantId, workspaceId, [assetId]);
   for (const row of controls) {
+    if (!Number.isFinite(Date.parse(row.createdAt)) || !row.locationId) {
+      history.gap("source_conflict");
+      continue;
+    }
     const period = assetControlPeriod(row);
     if (Date.parse(row.createdAt) >= history.end) continue;
     if (locations && !locations.includes(row.locationId)) throw denied();
@@ -123,14 +135,22 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
   }
   if (workVisible) {
     const works = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, assetId, AND: [access.workWhere()],
-      createdAt: { lt: new Date(history.end) } }, select: { id: true, locationId: true, createdAt: true, status: true, reviewedAt: true },
+      createdAt: { lt: new Date(history.end) } }, select: { id: true, locationId: true, createdAt: true, status: true,
+        startedAt: true, reviewedAt: true },
       orderBy: [{ createdAt: "asc" }, { id: "asc" }], take: 10001 });
     if (works.length > 10000) throw new ServiceUnavailableException("养护历史超过读取上限");
     for (const work of works) {
       sites.push({ sourceId: work.id, locationId: work.locationId, at: work.createdAt.getTime() });
+      // 管控可提前开工单，待处理不代表实物已开始养护。隔离起点由原状态历史单独提供。
+      if (!work.startedAt) {
+        if (work.status !== "pending" && work.status !== "cancelled")
+          history.gap("history_missing", work.createdAt.getTime(), work.reviewedAt?.getTime(), work.id);
+        continue;
+      }
+      if (work.startedAt.getTime() >= history.end) continue;
       const until = work.status === "completed" || work.status === "cancelled" ? work.reviewedAt?.getTime() : history.end;
-      if (until === undefined) history.gap("history_missing", work.createdAt.getTime(), history.end, work.id);
-      else history.add("maintenance", work.id, work.locationId, work.createdAt.getTime(), until);
+      if (until === undefined) history.gap("history_missing", work.startedAt.getTime(), history.end, work.id);
+      else history.add("maintenance", work.id, work.locationId, work.startedAt.getTime(), until);
     }
   }
   const { pickupOrders } = await readUtilizationPossession(tx, scope, target, history, sites);

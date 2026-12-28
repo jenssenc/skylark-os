@@ -2,6 +2,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import type { RentalIdempotentActionService } from "./postgres-idempotent-actions";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
@@ -9,7 +10,7 @@ import { WAITLIST_NOTIFY } from "./waitlist";
 import { waitKey, waitOrderProof, waitQuoteProof } from "./postgres-waitlist-order";
 import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import type { WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation, WaitlistFields,
-  WaitlistIntent, WaitlistOriginal, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistStatus } from "./waitlist";
+  WaitlistIntent, WaitlistOriginal, WaitlistPaging, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistStatus } from "./waitlist";
 
 export interface WaitRow extends WaitScope {
   id: string; customerId: string; fields: WaitlistFields; status: WaitlistStatus; revision: number; locationId: string;
@@ -42,7 +43,7 @@ export async function saveRevision(tx: WaitTx, row: WaitRow, event: { source: "p
   await tx.$executeRaw(sql`INSERT INTO rental_waitlist_revisions ("tenantId","workspaceId","intentId",revision,"actorId",source,
     "delegationId","operationId",action,reason,"occurredAt",snapshot) VALUES (${tenantId},${workspaceId},${id},${revision},
     ${event.actorId},${event.source},${event.delegationId ?? null},${event.operationId},${event.action},${event.reason ?? null},
-    ${row.updatedAt},CAST(${JSON.stringify(snapshot)} AS JSONB))`);
+    ${postgresUtc(row.updatedAt)},CAST(${JSON.stringify(snapshot)} AS JSONB))`);
   await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET reason=COALESCE(reason,'intent_changed')
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "intentId"=${id} AND revision<${revision} AND "logId" IS NULL`);
 }
@@ -156,27 +157,29 @@ export class WaitStore {
       const startAt = new Date(demand.earliestStartAt ?? demand.startAt);
       const endAt = new Date(Date.parse(demand.endAt) + Date.parse(demand.latestStartAt ?? demand.startAt) - Date.parse(demand.startAt));
       const [row] = prev ? await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status=${status},revision=revision+1,
-        "updatedAt"=${now},"queuedAt"=${queuedAt},"expiresAt"=${expiresAt},"demandKey"=${demandKey},"activeKey"=${status === "cancelled" ? null : demandKey},
+        "updatedAt"=${postgresUtc(now)},"queuedAt"=${postgresUtc(queuedAt)},"expiresAt"=${postgresUtc(expiresAt)},"demandKey"=${demandKey},"activeKey"=${status === "cancelled" ? null : demandKey},
         fields=CAST(${JSON.stringify(fields)} AS JSONB),"contactHash"=${contactHash},"locationId"=${demand.fulfillmentLocationId},
-        places=CAST(${places} AS JSONB),items=CAST(${items} AS JSONB),"startAt"=${startAt},"endAt"=${endAt},
+        places=CAST(${places} AS JSONB),items=CAST(${items} AS JSONB),"startAt"=${postgresUtc(startAt)},"endAt"=${postgresUtc(endAt)},
         available=CASE WHEN ${changed} THEN FALSE ELSE available END,observation=NULL,"checkedAt"=NULL,"sweptAt"=NULL
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${prev.id} AND revision=${prev.revision} RETURNING *`)
         : await tx.$queryRaw<WaitRow[]>(sql`INSERT INTO rental_waitlist_intents
           ("tenantId","workspaceId",id,"customerId","locationId","demandKey","activeKey",revision,status,source,"createdAt","updatedAt","queuedAt","expiresAt",fields,"contactHash",places,items,"startAt","endAt")
           VALUES (${tenantId},${workspaceId},${randomUUID()},${customerId},${demand.fulfillmentLocationId},${demandKey},${demandKey},1,'active',${source},
-            ${now},${now},${now},${expiresAt},CAST(${JSON.stringify(fields)} AS JSONB),${contactHash},CAST(${places} AS JSONB),CAST(${items} AS JSONB),${startAt},${endAt}) RETURNING *`);
+            ${postgresUtc(now)},${postgresUtc(now)},${postgresUtc(now)},${postgresUtc(expiresAt)},CAST(${JSON.stringify(fields)} AS JSONB),${contactHash},CAST(${places} AS JSONB),CAST(${items} AS JSONB),${postgresUtc(startAt)},${postgresUtc(endAt)}) RETURNING *`);
       if (!row) throw new ConflictException("候补修订已变化");
       await saveRevision(tx, row, { source, action, actorId, operationId, reason, delegationId: grant?.delegationId });
       await this.access.delegate(tx, actor, customerId, locations, grant);
       return { ...evidence, receipt: { state: "committed", action, operationId, intentId: row.id, revision: row.revision, status: row.status } };
     }));
   }
-  async grants(actor: WaitActor): Promise<WaitlistDelegation[]> {
+  async grants(actor: WaitActor, { page = 1, pageSize = 20 }: WaitlistPaging = {}): Promise<WaitlistDelegation[]> {
     if (!actor.client) throw new ForbiddenException();
     return this.access.run(actor, async tx => {
       const rows = await tx.$queryRaw<{id: string; employeeId: string; locationId: string; expiresAt: Date; revokedAt: Date | null}[]>(sql`
-        SELECT * FROM rental_waitlist_delegations WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId}
-        AND "customerId"=${actor.actorId} ORDER BY "createdAt" DESC, id`);
+        SELECT id,"employeeId","locationId","expiresAt","revokedAt" FROM rental_waitlist_delegations
+        WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "customerId"=${actor.actorId}
+        ORDER BY ("revokedAt" IS NULL AND "expiresAt">(CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC')) DESC,"createdAt" DESC,id
+        LIMIT ${pageSize} OFFSET ${(page-1)*pageSize}`);
       return rows.map(g => ({ delegationId: g.id, employeeId: g.employeeId, locationId: g.locationId, expiresAt: g.expiresAt.toISOString(),
         state: g.revokedAt ? "revoked" : g.expiresAt <= new Date() ? "expired" : "active" }));
     });
@@ -199,7 +202,7 @@ export class WaitStore {
         || !await tx.rentalFulfillmentLocation.findFirst({ where: { tenantId, workspaceId, id: locationId, status: "enabled" } }))
         throw new NotFoundException("受托员工或地点不可用");
       await tx.$executeRaw(sql`INSERT INTO rental_waitlist_delegations (id,"tenantId","workspaceId","customerId","employeeId","locationId","createdAt","expiresAt")
-        VALUES (${delegationId},${tenantId},${workspaceId},${customerId},${employeeId},${locationId},${now},${expires})`);
+        VALUES (${delegationId},${tenantId},${workspaceId},${customerId},${employeeId},${locationId},${postgresUtc(now)},${postgresUtc(expires)})`);
       return { customerId, locations: [locationId], receipt: { state: "committed", operationId, action, delegationId } };
     }));
   }

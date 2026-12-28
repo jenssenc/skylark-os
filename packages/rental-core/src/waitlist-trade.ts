@@ -2,6 +2,7 @@
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import type { ClientApiService } from "./postgres-client-application";
 import { sumMoney } from "./money";
 import { requestFingerprint as hash } from "./postgres-idempotency";
@@ -15,13 +16,15 @@ import type { WaitlistCandidate, WaitlistDelegated, WaitlistMatch, WaitlistOrder
 
 export type WaitMatcher = (input: WaitlistMatchInput) => Promise<WaitlistMatch>;
 export async function recordObservation(tx: WaitTx, input: WaitlistMatchInput, result: WaitlistMatch,
-  actorId: string, source: "personal" | "delegated" | "scan" | "preview" | "open") {
+  actorId: string, source: "personal" | "delegated" | "preview", delegationId?: string) {
   const { tenantId, workspaceId, customerId, intentId, revision, demand } = input, id = randomUUID();
+  // 有意向可沿修订回读；当次找货则保存原清单，不能从替代后的候选反推原需求。凭据不随匹配响应返回。
+  const evidence = { ...result, ...(!intentId ? { demand } : {}), ...(delegationId ? { delegationId } : {}) };
   await tx.$executeRaw(sql`INSERT INTO rental_waitlist_observations
     (id,"tenantId","workspaceId","customerId","intentId",revision,"locationId","observedAt","actorId",source,"demandKey",items,places,result)
     VALUES (${id},${tenantId},${workspaceId},${customerId},${intentId ?? null},${revision ?? null},${demand.fulfillmentLocationId},
-      ${new Date(result.observedAt)},${actorId},${source},${waitDemandKey(demand)},CAST(${JSON.stringify(waitItems(demand))} AS JSONB),
-      CAST(${JSON.stringify(waitLocations(demand))} AS JSONB),CAST(${JSON.stringify(result)} AS JSONB))`);
+      ${postgresUtc(new Date(result.observedAt))},${actorId},${source},${waitDemandKey(demand)},CAST(${JSON.stringify(waitItems(demand))} AS JSONB),
+      CAST(${JSON.stringify(waitLocations(demand))} AS JSONB),CAST(${JSON.stringify(evidence)} AS JSONB))`);
   if (intentId) {
     const { observedAt, status, shortages, reasons } = result;
     // 本人主动查货只记原观察；明确整单缺货使旧提醒失效，独立出现的再次有货仍须先预览。
@@ -71,7 +74,7 @@ export class WaitTrade {
     return this.store.access.run(actor, async tx => {
       const current = await this.source(tx, actor, source, grant, true);
       if (hash(current) !== hash(input)) throw conflict();
-      await recordObservation(tx, current, result, actor.actorId, actor.client ? "personal" : "delegated");
+      await recordObservation(tx, current, result, actor.actorId, actor.client ? "personal" : "delegated", grant?.delegationId);
       return result;
     });
   }
@@ -85,8 +88,9 @@ export class WaitTrade {
       const original = await this.source(tx, actor, source);
       const rows = await tx.$queryRaw<{ id: string; result: WaitlistMatch }[]>(sql`SELECT id,result FROM rental_waitlist_observations
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${customerId} AND "actorId"=${customerId}
-          AND source='personal' AND "observedAt"=${new Date(input.observedAt)} AND "demandKey"=${waitDemandKey(original.demand)}
+          AND source='personal' AND "observedAt"=${postgresUtc(new Date(input.observedAt))} AND "demandKey"=${waitDemandKey(original.demand)}
           AND "intentId" IS NOT DISTINCT FROM ${original.intentId ?? null} AND revision IS NOT DISTINCT FROM ${original.revision ?? null}::int
+          ${original.intentId ? sql`` : sql`AND result->'demand'=CAST(${JSON.stringify(original.demand)} AS JSONB)`}
           AND result->'candidates' @> CAST(${JSON.stringify([{ candidateId: input.candidateId }])} AS JSONB) LIMIT 2`);
       const candidate = rows[0]?.result.candidates.find(c => c.candidateId === input.candidateId);
       if (rows.length !== 1 || !candidate || candidate.observedAt !== input.observedAt || !(Date.parse(candidate.expiresAt) > Date.now())) throw conflict();
@@ -125,7 +129,7 @@ export class WaitTrade {
           await tx.$executeRaw(sql`INSERT INTO rental_waitlist_selections
             ("tenantId","workspaceId","customerId","quoteId","quoteOperationId","observationId",candidate,"intentId",revision,"createdAt")
             VALUES (${tenantId},${workspaceId},${customerId},${id},${operationId},${observationId},CAST(${JSON.stringify(candidate)} AS JSONB),
-              ${original.intentId ?? null},${original.revision ?? null},${new Date(quote.createdAt)})`);
+              ${original.intentId ?? null},${original.revision ?? null},${postgresUtc(new Date(quote.createdAt))})`);
           return { customerId, locations: waitLocations(active.demand), receipt: { state: "committed", action: "quote", operationId, quote: projection,
             ...(active.intentId ? { intentId: active.intentId, revision: active.revision } : {}) } };
         });
@@ -166,12 +170,12 @@ export class WaitTrade {
           const { orderId } = proof;
           await this.store.command(tx, actor, operationId, request, async () => {
             const now = new Date();
-            if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${now},"convertedIntent"="intentId"
+            if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(now)},"convertedIntent"="intentId"
               WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL`) !== 1) throw conflict();
             if (row) {
               const [after] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status='converted',"activeKey"=NULL,
-                "updatedAt"=${now},"orderId"=${orderId},revision=revision+1 WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
-                AND id=${row.id} AND revision=${row.revision} AND status='active' AND "expiresAt">${now} RETURNING *`);
+                "updatedAt"=${postgresUtc(now)},"orderId"=${orderId},revision=revision+1 WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+                AND id=${row.id} AND revision=${row.revision} AND status='active' AND "expiresAt">${postgresUtc(now)} RETURNING *`);
               if (!after) throw conflict();
               await saveRevision(tx, after, { actorId: customerId, source: "personal", operationId, action: "order" });
             }

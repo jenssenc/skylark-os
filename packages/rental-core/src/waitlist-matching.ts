@@ -58,17 +58,18 @@ function times(demand: WaitlistDemand, observed: number) {
 }
 
 type Selection = { original: WaitlistLine; itemGroupId: string; quantity: number };
-function* selections(line: WaitlistLine): Generator<Selection[]> {
-  const { itemGroupId, quantity } = line;
-  yield [{ original: line, itemGroupId, quantity }];
-  const alternatives = [...new Set(line.alternativeItemGroupIds)].filter(id => id !== itemGroupId);
-  // 先让每个明确备选有机会参与，再尝试混合数量，避免大数量耗尽全部搜索预算。
-  for (const id of alternatives) yield [{ original: line, itemGroupId: id, quantity }];
+function* selections(line: WaitlistLine, models = [...new Set([line.itemGroupId, ...(line.alternativeItemGroupIds ?? [])])],
+  quantity = line.quantity): Generator<Selection[]> {
+  // 先整行选型。余量只分给还未使用的型号，递归深度取决于备选型号数，与件数无关。
+  for (const itemGroupId of models) yield [{ original: line, itemGroupId, quantity }];
   // 一份用量或分组价格不能拆成两个独立收费依据。
-  if (line.usageQuantity !== undefined || line.pricingGroupId) return;
-  for (let replaced = 1; replaced < quantity && alternatives.length; replaced++) {
-    for (const id of alternatives) yield [{ original: line, itemGroupId, quantity: quantity - replaced },
-      { original: line, itemGroupId: id, quantity: replaced }];
+  if (models.length < 2 || line.usageQuantity !== undefined || line.pricingGroupId) return;
+  for (let replaced = 1; replaced < quantity; replaced++) {
+    for (let i = 0; i < models.length - 1; i++) {
+      for (const rest of selections(line, models.slice(i + 1), replaced)) {
+        yield [{ original: line, itemGroupId: models[i], quantity: quantity - replaced }, ...rest];
+      }
+    }
   }
 }
 
@@ -97,9 +98,26 @@ function quoteLines(selected: Selection[]) {
   if (lines.length <= 100) return { lines, sourceLines };
 }
 
-function* combinations(lines: WaitlistLine[], index = 0, prefix: Selection[] = []): Generator<Selection[]> {
-  if (index === lines.length) { yield prefix; return; }
-  for (const choice of selections(lines[index])) yield* combinations(lines, index + 1, [...prefix, ...choice]);
+/** 先给各行一次替换机会，再尝试多行同时换型。只向右扩展，避免同一组选择因替换顺序不同重复入队。 */
+function* combinations(lines: WaitlistLine[]): Generator<Selection[]> {
+  const choices = lines.map(line => {
+    const options: Selection[][] = [];
+    for (const option of selections(line)) {
+      options.push(option);
+      if (options.length > maxPlans) break;
+    }
+    return options;
+  });
+  const queue = [{ indexes: lines.map(() => 0), first: 0 }];
+  for (const { indexes, first } of queue) {
+    yield indexes.flatMap((choice, i) => choices[i][choice]);
+    for (let i = first; i < lines.length && queue.length <= maxPlans; i++) {
+      if (indexes[i] + 1 >= choices[i].length) continue;
+      const next = indexes.slice();
+      next[i]++;
+      queue.push({ indexes: next, first: i });
+    }
+  }
 }
 
 type Place = Pick<WaitlistDemand, "fulfillmentMode" | "fulfillmentLocationId" | "returnLocationId">;
@@ -118,27 +136,36 @@ function searchWindows(demand: WaitlistDemand, starts: number[]) {
   });
   // 同店改期优先，跨店按同一时点轮询，避免一家店的全部日期挤掉后续地点。
   for (const start of starts) for (const place of alternatives) windows.push({ place, start, moved: true });
-  return windows;
+  return { windows, firstRound: starts.length + alternatives.length };
 }
 
 /** 固定顺序先原样、改期、其它地点，再看替代。连续窗口只抽查有限时点，必须保留未查全标志。 */
 export function waitlistPlans(demand: WaitlistDemand, observed: number) {
   const period = times(demand, observed);
-  const windows = searchWindows(demand, period.options);
+  const { windows, firstRound } = searchWindows(demand, period.options);
   const plans: WaitlistPlan[] = [];
-  let incomplete = period.flexible || demand.lines.some(row => row.quantity > 1 && (row.alternativeItemGroupIds?.length ?? 0) > 1);
-  let attempts = 0;
   if (!period.options.length) return { plans, incomplete: false };
+  let incomplete = period.flexible;
+  const variants = [];
   for (const selected of combinations(demand.lines)) {
     const priced = quoteLines(selected);
     if (!priced) {
-      if (++attempts > maxPlans) return { plans, incomplete: true };
       incomplete = true;
       continue;
     }
     const substitutes = selected.filter(row => row.itemGroupId !== row.original.itemGroupId);
-    for (const { place, start, moved } of windows) {
-      if (++attempts > maxPlans) return { plans, incomplete: true };
+    variants.push({ selected, priced, substitutes });
+  }
+  const original = variants[0]?.substitutes.length === 0 ? variants.shift() : undefined;
+  const originalLimit = variants.length && windows.length * (variants.length + 1) > maxPlans ? firstRound : maxPlans;
+  const originalWindows = original ? windows.slice(0, originalLimit) : [];
+  if (original && originalWindows.length < windows.length) incomplete = true;
+  // 备选优先核对原时点，再轮到其他日期和地点。返回顺序仍是原样、改期、换店、替代。
+  const rounds = original ? [{ times: originalWindows, options: [original] }] : [];
+  if (variants.length) rounds.push({ times: windows, options: variants });
+  for (const { times, options } of rounds) {
+    for (const { place, start, moved } of times) for (const { selected, priced, substitutes } of options) {
+      if (plans.length >= maxPlans) return { plans, incomplete: true };
       const { fulfillmentLocationId, fulfillmentMode, returnLocationId } = place;
       const startAt = iso(start), endAt = iso(start + period.duration);
       const differences: string[] = [];
@@ -179,6 +206,7 @@ export function waitlistQuoteTerms(quote: RentalQuoteSnapshotV1) {
     serviceSnapshots, request, deliveryAddressSnapshot } = quote;
   return requestFingerprint({ currency, payableAmount, depositAmount, receivableAmount, preAuthAmount, taxRate, taxAmount,
     ruleVersion, priceVersionId, categoryVersionId, capabilitySnapshot, capabilityRequirementsSnapshot, inventoryBasis,
+    decisions: quote.capabilityDecisions?.map(({ id, at, ...terms }) => terms),
     rule: quote.ruleSnapshot, calendar: quote.calendarVersion, pricing: quote.pricingPlanVersion, amounts: quote.rentalLineAmounts,
     rental: quote.rentalAmount, fulfillment: quote.fulfillmentAmount, discounts: quote.appliedDiscountPlanIds,
     serviceSnapshots, request, deliveryAddressSnapshot });
@@ -265,7 +293,14 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           || !quote.currency || !(Date.parse(quote.expiresAt) > Date.now())
           || ![quote.payableAmount, quote.depositAmount, quote.preAuthAmount, quote.receivableAmount].every(Number.isFinite)
           || quote.serviceSnapshots.length !== (plan.request.services?.length ?? 0)
-          || quote.serviceSnapshots.some(row => row.workspaceId !== workspaceId || !places.has(row.serviceLocationId)))
+          || quote.serviceSnapshots.some((row, index) => {
+            const selected = plan.request.services?.[index];
+            return !selected || row.workspaceId !== workspaceId || !places.has(row.serviceLocationId)
+              || row.serviceId !== selected.serviceId || row.quantity !== selected.quantity
+              || row.serviceLocationId !== (selected.serviceLocationId ?? fulfillmentLocationId)
+              || row.scheduledStartAt !== (selected.scheduledStartAt ?? plan.request.startAt)
+              || row.scheduledEndAt !== (selected.scheduledEndAt ?? plan.request.endAt);
+          }))
           throw new ServiceUnavailableException("试算与原清单或当前空间依据不一致");
         const evidence = compatibleWaitlistPlan(context, groups, plan, quote);
         if (!evidence) {
@@ -276,7 +311,9 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         const { inventory, deficits, services } = await core.readWaitlistSupply(tenantId, quote, verify);
         if (inventory.locationId !== fulfillmentLocationId || inventory.lines.length !== plan.request.lines.length
           || inventory.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
-            || row.requestedQuantity !== plan.request.lines[index].quantity)
+            || row.requestedQuantity !== plan.request.lines[index].quantity || typeof row.available !== "boolean"
+            || !Number.isSafeInteger(row.availableQuantity) || row.availableQuantity < 0
+            || row.available && row.availableQuantity < row.requestedQuantity)
           || inventory.available !== inventory.lines.every(row => row.available) || inventory.available && deficits.length
           || quote.serviceSnapshots.length && typeof services?.available !== "boolean"
           || !(Date.parse(quote.expiresAt) > Date.now()) || Date.parse(plan.request.startAt) <= Date.now())
@@ -291,8 +328,10 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           if (plan.kind === "original") shortages.push(...shortageLines(plan, deficits));
           continue;
         }
-        if (!quote.serviceSnapshots.length || services?.available)
-          candidates.push(candidateOf(input, plan, quote, observedAt, evidence));
+        if (!quote.serviceSnapshots.length || services?.available) {
+          const candidate = candidateOf(input, plan, quote, observedAt, evidence);
+          if (!candidates.some(row => row.candidateId === candidate.candidateId)) candidates.push(candidate);
+        }
       } catch (error) {
         if (error instanceof BadRequestException || error instanceof NotFoundException) {
           unsupported = true;

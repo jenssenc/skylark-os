@@ -1,6 +1,7 @@
 /** 登记作业只定位需复核的行、兑现已到期的状态；库存变化不是可售证明，更不是发信许可。 */
 import { ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { expireWait, saveRevision, waitRow, type WaitRow } from "./postgres-waitlist";
@@ -22,11 +23,11 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
     const row = intentId && await waitRow(tx, scope, intentId, true);
     if (row && (row.customerId !== customerId || (row.orderId !== orderId && (row.revision !== revision || row.status !== "active"
       || row.expiresAt <= createdAt || row.updatedAt > createdAt)))) continue;
-    await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${createdAt},"convertedIntent"="intentId"
+    await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(createdAt)},"convertedIntent"="intentId"
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL`);
     if (row && !row.orderId) {
       const [converted] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET "orderId"=${orderId},"activeKey"=NULL,
-        status='converted',revision=revision+1,"updatedAt"=${createdAt} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        status='converted',revision=revision+1,"updatedAt"=${postgresUtc(createdAt)} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
         AND id=${intentId} AND revision=${revision} AND status='active' RETURNING *`);
       await saveRevision(tx, converted, { actorId: customerId, source: "system", operationId, action: "order" });
     }
@@ -34,7 +35,10 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
 }
 
 /** 仅用变动使旧观察失效，不用变动推断恢复。递归 UNION 消除同池和循环，地点/组件始终在原空间。 */
-function supplyChanges({ tenantId, workspaceId }: WaitScope) {
+function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false) {
+  // 补扫按意向租期定位；发送前不能把两笔订单之间的准备/周转空档当作安全间隔。
+  // 此处只做失效判断，不复制原库存算法。待发机会遇到同池变化应重新观察。
+  const window = beforeSend ? sql`` : sql`AND r."startAt"<d."endAt" AND (r."endAt">d."startAt" OR r.status='fulfilled')`;
   return sql`related(id,item) AS (
     SELECT id,jsonb_array_elements_text(items) FROM due
     UNION SELECT p.id,b."componentItemGroupId" FROM related p JOIN rental_bundle_components b ON b."bundleItemGroupId"=p.item
@@ -42,7 +46,12 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope) {
       WHERE NOT b.optional),
   changed AS (SELECT DISTINCT d.id FROM due d JOIN related g ON d.id=g.id WHERE
     EXISTS (SELECT 1 FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
-      AND r."itemGroupId"=g.item AND d.places ? r."locationId" AND r."startAt"<d."endAt" AND r."endAt">d."startAt" AND r."updatedAt">d."checkedAt")
+      AND r."itemGroupId"=g.item AND d.places ? r."locationId" ${window}
+      AND (r."updatedAt">d."checkedAt" OR (r.status='fulfilled' AND r."endAt">d."checkedAt"
+        AND r."endAt"<=(clock_timestamp() AT TIME ZONE 'UTC'))))
+    OR EXISTS (SELECT 1 FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
+      AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
+      WHERE a."itemGroupId"=g.item AND d.places ? o."fulfillmentLocationId" AND a."updatedAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_item_groups m WHERE m."tenantId"=${tenantId} AND m."workspaceId"=${workspaceId}
       AND m.id=g.item AND m."updatedAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_stock_balances s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
@@ -62,13 +71,16 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope) {
     OR EXISTS (SELECT 1 FROM jsonb_array_elements(d.fields->'demand'->'services') svc
       JOIN rental_value_added_services v ON v.id=svc->>'serviceId' AND v."tenantId"=${tenantId} AND v."workspaceId"=${workspaceId}
       WHERE v."updatedAt">d."checkedAt" OR EXISTS (SELECT 1 FROM rental_service_capacities k WHERE k."tenantId"=v."tenantId"
-        AND k."workspaceId"=v."workspaceId" AND k."serviceId"=v.id AND k."updatedAt">d."checkedAt")))`;
+        AND k."workspaceId"=v."workspaceId" AND k."serviceId"=v.id AND d.places ? k."locationId"
+        AND (k."updatedAt">d."checkedAt" OR EXISTS (SELECT 1 FROM rental_service_reservations z
+          WHERE z."capacityId"=k.id AND z."tenantId"=k."tenantId" AND z."workspaceId"=k."workspaceId" AND z."serviceId"=k."serviceId"
+            AND GREATEST(z."reservedAt",z."confirmedAt",z."usedAt",z."releasedAt")>d."checkedAt")))))`;
 }
 export async function waitSupplyUnchanged(tx: WaitTx, row: WaitRow, observedAt: Date) {
   const [result] = await tx.$queryRaw<{ safe: boolean }[]>(sql`WITH RECURSIVE due AS (
-    SELECT id,items,places,fields,"startAt","endAt",${observedAt}::timestamp AS "checkedAt" FROM rental_waitlist_intents
+    SELECT id,items,places,fields,"startAt","endAt",${postgresUtc(observedAt)} AS "checkedAt" FROM rental_waitlist_intents
       WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision}),
-    ${supplyChanges(row)} SELECT NOT EXISTS (SELECT 1 FROM changed) AS safe FROM due`);
+    ${supplyChanges(row, true)} SELECT NOT EXISTS (SELECT 1 FROM changed) AS safe FROM due`);
   return result?.safe === true;
 }
 

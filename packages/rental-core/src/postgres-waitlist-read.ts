@@ -1,6 +1,7 @@
 /** 当前身份决定可见交集，统计按原登记期与截止时的修订归类，不把后来的通知或撤单倒算进历史。 */
 import { BadRequestException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import { getRequestIdentity, getRequestLocationIds, getRequestDataScope, getRequestUserId } from "@rental-os/platform-server/request-identity";
 import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
@@ -8,7 +9,7 @@ import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
 import { waitOrderProof } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
-import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPeriod, WaitlistStatistics } from "./waitlist";
+import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistStatistics } from "./waitlist";
 
 export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor, customerId?: string) {
   if (customerId) await store.access.visible(tx, actor, customerId, []);
@@ -48,13 +49,13 @@ async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: Wa
     SELECT i.id, i."createdAt", i."customerId", r.snapshot, r.revision, CASE WHEN r.snapshot->>'status' IN ('active','paused') AND r.snapshot->>'expiresAt'<=${period.asOf}
       THEN 'expired' ELSE r.snapshot->>'status' END AS status
     FROM rental_waitlist_intents i CROSS JOIN LATERAL (SELECT revision,snapshot FROM rental_waitlist_revisions
-      WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${at} ORDER BY revision DESC LIMIT 1) r
-    WHERE ${scope} AND i."createdAt">=${from} AND i."createdAt"<${end} AND i."createdAt"<=${at}
+      WHERE "tenantId"=i."tenantId" AND "workspaceId"=i."workspaceId" AND "intentId"=i.id AND "occurredAt"<=${postgresUtc(at)} ORDER BY revision DESC LIMIT 1) r
+    WHERE ${scope} AND i."createdAt">=${postgresUtc(from)} AND i."createdAt"<${postgresUtc(end)} AND i."createdAt"<=${postgresUtc(at)}
       ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}
       ${period.locationId ? sql`AND r.snapshot->'places' @> CAST(${place} AS JSONB)` : sql``}
       ${period.itemGroupId ? sql`AND r.snapshot->'items' @> CAST(${item} AS JSONB)` : sql``})`;
   const instant = sql`SELECT i.id FROM rental_waitlist_observations i WHERE ${scope} AND i."intentId" IS NULL
-    AND i."observedAt">=${from} AND i."observedAt"<${end} AND i."observedAt"<=${at}
+    AND i."observedAt">=${postgresUtc(from)} AND i."observedAt"<${postgresUtc(end)} AND i."observedAt"<=${postgresUtc(at)}
     ${period.locationId ? sql`AND i.places @> CAST(${place} AS JSONB)` : sql``}
     ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
   return { at, base, instant, locations };
@@ -106,8 +107,8 @@ export class WaitRead {
       const where = sql`${scope}
         ${q.locationId ? sql`AND i.places @> CAST(${JSON.stringify([q.locationId])} AS JSONB)` : sql``}
         ${q.itemGroupId ? sql`AND i.items @> CAST(${JSON.stringify([q.itemGroupId])} AS JSONB)` : sql``}
-        ${q.from ? sql`AND i."endAt">${new Date(q.from)}` : sql``} ${q.before ? sql`AND i."startAt"<${new Date(q.before)}` : sql``}
-        ${q.status ? sql`AND CASE WHEN i.status IN ('active','paused') AND i."expiresAt"<=${new Date()} THEN 'expired' ELSE i.status END=${q.status}` : sql``}
+        ${q.from ? sql`AND i."endAt">${postgresUtc(new Date(q.from))}` : sql``} ${q.before ? sql`AND i."startAt"<${postgresUtc(new Date(q.before))}` : sql``}
+        ${q.status ? sql`AND CASE WHEN i.status IN ('active','paused') AND i."expiresAt"<=${postgresUtc(new Date())} THEN 'expired' ELSE i.status END=${q.status}` : sql``}
         ${q.reason ? sql`AND i.observation->>'status'=${q.reason}` : sql``}`;
       const rows = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i WHERE ${where}
         ORDER BY i."queuedAt",i.id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`);
@@ -117,14 +118,15 @@ export class WaitRead {
         orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined })) };
     });
   }
-  detail(actor: WaitActor, id: string): Promise<WaitlistDetail> {
+  detail(actor: WaitActor, id: string, { page = 1, pageSize = 20 }: WaitlistPaging = {}): Promise<WaitlistDetail> {
     return this.store.access.run(actor, async tx => {
       const row = await waitRow(tx, actor, id);
       await this.store.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
       const where = sql`"tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "intentId"=${id}`;
       const history = await tx.$queryRaw<Array<Omit<WaitlistDetail["history"][number], "occurredAt"> & { occurredAt: Date }>>(sql`
         SELECT revision,action,source,"occurredAt" FROM rental_waitlist_revisions WHERE ${where}
-        ${actor.locations ? sql`AND snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``} ORDER BY revision DESC`);
+        ${actor.locations ? sql`AND snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
+        ORDER BY revision DESC LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
       const notices = await tx.$queryRaw<Notice[]>(sql`SELECT p.id,p.revision,o."observedAt",p."expiresAt",p.reason,p."logId",
         p."openedAt",p."acceptedAt",p."deliveredAt",l.status FROM rental_waitlist_opportunities p
         JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
@@ -134,12 +136,14 @@ export class WaitRead {
           AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."intentId"=${id}
         ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
-        ORDER BY p."observedAt" DESC,p.id`);
+        ORDER BY p."observedAt" DESC,p.id LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
       const [selection] = actor.client ? await tx.$queryRaw<{ quoteId: string }[]>(sql`SELECT "quoteId" FROM rental_waitlist_selections
         WHERE ${where} AND "customerId"=${actor.actorId} AND (revision=${row.revision} OR "orderId"=${row.orderId}) ORDER BY "createdAt" DESC LIMIT 1`) : [];
       const orders = await visibleOrders(tx, actor, row.orderId ? [row.orderId] : []);
       return { ...viewIntent(row, !actor.client), quoteId: selection?.quoteId, orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined,
-        history: history.map(h => ({ ...h, occurredAt: h.occurredAt.toISOString() })), opportunities: notices.map(n => noticeView(n, row)) };
+        page, pageSize, moreHistory: history.length > pageSize, moreOpportunities: notices.length > pageSize,
+        history: history.slice(0,pageSize).map(h => ({ ...h, occurredAt: h.occurredAt.toISOString() })),
+        opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row)) };
     });
   }
   statistics(actor: WaitActor, period: WaitlistPeriod): Promise<WaitlistStatistics> {
@@ -151,17 +155,17 @@ export class WaitRead {
         SELECT COUNT(*)::int AS registered, COUNT(*) FILTER (WHERE status='active')::int AS active, COUNT(*) FILTER (WHERE status='paused')::int AS paused,
         COUNT(*) FILTER (WHERE status='expired')::int AS expired,COUNT(*) FILTER (WHERE status='cancelled')::int AS cancelled FROM cohort`);
       const [stages] = await tx.$queryRaw<Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered">[]>(sql`${base}
-        SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${at})::int AS accepted,
-          COUNT(*) FILTER (WHERE p."deliveredAt"<=${at})::int AS delivered,COUNT(*) FILTER (WHERE p."openedAt"<=${at})::int AS opened
+        SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${postgresUtc(at)})::int AS accepted,
+          COUNT(*) FILTER (WHERE p."deliveredAt"<=${postgresUtc(at)})::int AS delivered,COUNT(*) FILTER (WHERE p."openedAt"<=${postgresUtc(at)})::int AS opened
         FROM cohort c JOIN rental_waitlist_opportunities p ON p."intentId"=c.id AND p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
         JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId" AND r."intentId"=p."intentId" AND r.revision=p.revision
-        WHERE p."observedAt"<=${at} ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}`);
+        WHERE p."observedAt"<=${postgresUtc(at)} ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${locations} AS JSONB)` : sql``}`);
       // 当次找货沿同一登记时间窗，独立计数。
       const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);
       const totals = await tx.$queryRaw<{ instant: boolean; orderId: string | null }[]>(sql`${base}
-        SELECT s."intentId" IS NULL AS instant,CASE WHEN s."convertedAt"<=${at} THEN s."orderId" END AS "orderId"
+        SELECT s."intentId" IS NULL AS instant,CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId"
         FROM rental_waitlist_selections s JOIN rental_waitlist_observations o ON o.id=s."observationId" AND o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId"
-        WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${at}
+        WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
           AND (s."intentId" IN (SELECT id FROM cohort) OR s."observationId" IN (${instant}))
           ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}`);
       const ids = totals.flatMap(x => x.orderId ? [x.orderId] : []);
@@ -173,7 +177,7 @@ export class WaitRead {
         SELECT part->>'itemGroupId' AS "itemGroupId",COUNT(DISTINCT c.id)::int AS intents,
           CASE WHEN bool_and(part ? 'missingQuantity') THEN SUM((part->>'missingQuantity')::int)::int END AS "missingQuantity"
         FROM cohort c CROSS JOIN LATERAL (SELECT result FROM rental_waitlist_observations WHERE "tenantId"=${actor.tenantId}
-          AND "workspaceId"=${actor.workspaceId} AND "intentId"=c.id AND revision=c.revision AND "observedAt"<=${at}
+          AND "workspaceId"=${actor.workspaceId} AND "intentId"=c.id AND revision=c.revision AND "observedAt"<=${postgresUtc(at)}
           ORDER BY "observedAt" DESC,id LIMIT 1) observation CROSS JOIN LATERAL jsonb_array_elements(result->'shortages') AS part
         WHERE c.status='active' GROUP BY part->>'itemGroupId' ORDER BY intents DESC, "itemGroupId"`);
       const converted = totals.filter(x => !x.instant && x.orderId).length;

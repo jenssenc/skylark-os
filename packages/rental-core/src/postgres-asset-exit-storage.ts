@@ -3,6 +3,7 @@ import { ConflictException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
+import { postgresUtc } from "./postgres-utc";
 import type { AssetExitCashEntry, AssetExitEvent, AssetExitRecord } from "./asset-exit";
 import { cashAction, ExitEventSchema, exitFundHistory, exitInvalid, ExitRecordSchema, nextExitStatus } from "./asset-exit-policy";
 
@@ -61,7 +62,8 @@ async function verifyHandover(tx: Tx, record: AssetExitRecord) {
   const matches = await tx.$queryRaw<Array<{ exitId: string }>>(sql`SELECT d."exitId" FROM rental_asset_exit_dispositions d
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."exitId"=${id} AND d.revision=${disposition.revision}
       AND d."approvalRevision"=${record.approval!.revision} AND d.quantity=${disposition.quantity}
-      AND d."handedOverAt"=${new Date(disposition.handedOverAt)} AND d."recordedAt"=${new Date(disposition.recordedAt)}
+      AND d."handedOverAt"=${postgresUtc(new Date(disposition.handedOverAt))}
+      AND d."recordedAt"=${postgresUtc(new Date(disposition.recordedAt))}
       AND d."recordedBy"=${disposition.recordedBy} AND d."evidenceReference"=${disposition.evidenceReference} AND ${physical}`);
   if (matches.length !== 1 || matches[0].exitId !== id || (target.kind === "asset") !== (disposition.sourceType === "asset_history")) throw exitInvalid();
 }
@@ -143,7 +145,7 @@ export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetE
   const appended = await tx.$executeRaw(sql`INSERT INTO rental_asset_exit_events
     ("tenantId", "workspaceId", "exitId", revision, action, "operationId", "recordedBy", "recordedAt", body)
     VALUES (${tenantId}, ${workspaceId}, ${id}, ${revision}, ${event.action}, ${event.operationId}, ${event.recordedBy},
-      ${new Date(event.recordedAt)}, CAST(${JSON.stringify({ event, after: record, cash })} AS JSONB)) ON CONFLICT DO NOTHING`);
+      ${postgresUtc(new Date(event.recordedAt))}, CAST(${JSON.stringify({ event, after: record, cash })} AS JSONB)) ON CONFLICT DO NOTHING`);
   if (appended !== 1) throw new ConflictException("原操作号或退出修订已登记，请核对原操作收据");
   if (event.action === "dispose" && disposition) {
     const single = target.kind === "asset";
@@ -151,8 +153,9 @@ export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetE
       ("tenantId", "workspaceId", "exitId", revision, "approvalRevision", "assetId", "lotId", "assetHistoryId", "stockLedgerEntryId",
         quantity, "handedOverAt", "recordedAt", "recordedBy", "evidenceReference")
       VALUES (${tenantId}, ${workspaceId}, ${id}, ${revision}, ${record.approval!.revision}, ${single ? target.id : null}, ${single ? null : target.id},
-        ${single ? disposition.sourceId : null}, ${single ? null : disposition.sourceId}, ${disposition.quantity}, ${new Date(disposition.handedOverAt)},
-        ${new Date(disposition.recordedAt)}, ${disposition.recordedBy}, ${disposition.evidenceReference}) ON CONFLICT DO NOTHING`);
+        ${single ? disposition.sourceId : null}, ${single ? null : disposition.sourceId}, ${disposition.quantity},
+        ${postgresUtc(new Date(disposition.handedOverAt))}, ${postgresUtc(new Date(disposition.recordedAt))},
+        ${disposition.recordedBy}, ${disposition.evidenceReference}) ON CONFLICT DO NOTHING`);
     if (added !== 1) throw new ConflictException("原实物或库存流水已完成交接，不能重复退出");
     await verifyHandover(tx, record);
   }
@@ -161,7 +164,8 @@ export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetE
       (id, "tenantId", "workspaceId", "exitId", revision, action, "originalReceiptId", amount, currency, "receiptReference",
         "evidenceReference", "occurredAt", "recordedAt", "recordedBy", "operationId")
       VALUES (${cash.id}, ${tenantId}, ${workspaceId}, ${id}, ${revision}, ${cash.action}, ${cash.originalReceiptId}, ${cash.amount},
-        ${cash.currency}, ${cash.receiptReference}, ${cash.evidenceReference}, ${new Date(cash.occurredAt)}, ${new Date(cash.recordedAt)},
+        ${cash.currency}, ${cash.receiptReference}, ${cash.evidenceReference},
+        ${postgresUtc(new Date(cash.occurredAt))}, ${postgresUtc(new Date(cash.recordedAt))},
         ${cash.recordedBy}, ${cash.operationId}) ON CONFLICT DO NOTHING`);
     if (added !== 1) throw new ConflictException("处置收款或调整凭证已登记，请核对原凭证");
   }

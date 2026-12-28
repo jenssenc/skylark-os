@@ -1,6 +1,7 @@
 /** 只读原订单来源。来自普通建单的同号、同报价、甚至同一客户，均不能单独证明候补成交。 */
 import { ConflictException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
 import type { WaitlistQuote, WaitlistReceipt } from "./waitlist";
@@ -47,7 +48,7 @@ export async function waitQuoteProof(tx: WaitTx, actor: WaitActor, receipt: Wait
     WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
       AND s."intentId" IS NOT DISTINCT FROM ${receipt.intentId ?? null}::text AND s.revision IS NOT DISTINCT FROM ${receipt.revision ?? null}::int
       AND s."quoteOperationId"=${receipt.operationId} AND q.id=${quote.quoteId}
-      AND q."expiresAt"=${new Date(quote.expiresAt)} AND q.currency=${quote.currency}
+      AND q."expiresAt"=${postgresUtc(new Date(quote.expiresAt))} AND q.currency=${quote.currency}
       AND q."payableAmount"=${String(quote.payableAmount)}::numeric AND q."depositAmount"=${String(quote.depositAmount)}::numeric
       AND q."receivableAmount"=${String(quote.receivableAmount)}::numeric AND q."preAuthAmount"=${String(quote.preAuthAmount)}::numeric`);
   return row && originalQuote(row, actor, actor.actorId, receipt.operationId);
@@ -59,8 +60,9 @@ interface OrderProof extends QuoteProof {
 export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: string, operationId: string, request?: unknown) {
   const { tenantId, workspaceId } = scope;
   const key = "waitlist:" + personalKey(scope, customerId, operationId);
+  // 订单显式保存原建单时刻；幂等收据的 createdAt 则可能取决于写入会话时区，只用来核键、状态和原结果。
   const [proof] = await tx.$queryRaw<OrderProof[]>(sql`SELECT s."quoteId",s."quoteOperationId",s."intentId",s.revision,
-    r."orderId",r."createdAt",q.request,q."originalInputHash",q."originalOperationKey"
+    r."orderId",o."createdAt",q.request,q."originalInputHash",q."originalOperationKey"
     ${source}
     JOIN rental_orders o ON o.id=q."consumedOrderId" AND o."quoteId"=s."quoteId" AND o."tenantId"=s."tenantId"
       AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId"

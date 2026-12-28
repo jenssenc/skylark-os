@@ -73,13 +73,16 @@ export interface WaitlistIntent {
   lastObservation?: Pick<WaitlistMatch, "observedAt" | "status" | "shortages" | "reasons">;
   orderId?: string; quoteId?: string; customerId?: string;
 }
+/** 原清单修订、通知履历和本人委托均按页读取，默认 20 条，上限 100 条。 */
+export interface WaitlistPaging { page?: number; pageSize?: number }
 export interface WaitlistDetail extends WaitlistIntent {
+  page: number; pageSize: number; moreHistory: boolean; moreOpportunities: boolean;
   history: Array<{ revision: number; action: string; occurredAt: string; source: "personal" | "delegated" | "system" }>;
   opportunities: WaitlistOpportunity[];
 }
-export interface WaitlistListQuery {
+export interface WaitlistListQuery extends WaitlistPaging {
   status?: WaitlistStatus; locationId?: string; itemGroupId?: string; from?: string; before?: string;
-  reason?: WaitlistMatch["status"]; page?: number; pageSize?: number;
+  reason?: WaitlistMatch["status"];
 }
 /** 员工从原客户进入时在服务端分页前收窄；本人接口不接受指定客户。 */
 export interface WaitlistStaffListQuery extends WaitlistListQuery { customerId?: string }

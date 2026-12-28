@@ -2,6 +2,7 @@
  * 保存历史快照及原操作依据，复用调用方事务和金额精度；外部短信执行与批准由原服务负责。 */
 import { matchesRentalCategoryCode, rentalCategoryStorageCode } from "./category-identity";
 import { verifyWaitConsumption } from "./postgres-waitlist-order";
+import { postgresUtc } from "./postgres-utc";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma, $Enums } from "@prisma/client";
@@ -1408,7 +1409,7 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
       if (result.count !== 1) return undefined;
       const row = await tx.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
       if (row?.businessObjectType === "waitlist" && (row.sentAt || row.status === "delivered")) {
-        await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "acceptedAt"=COALESCE("acceptedAt",${row.sentAt}::timestamp),
+        await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "acceptedAt"=COALESCE("acceptedAt",${postgresUtc(row.sentAt)}),
           "deliveredAt"=CASE WHEN ${row.status}='delivered' THEN COALESCE("deliveredAt",(clock_timestamp() AT TIME ZONE 'UTC')) ELSE "deliveredAt" END
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "logId"=${id} AND id=${row.businessObjectId}`);
       }

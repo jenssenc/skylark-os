@@ -1,5 +1,5 @@
 /** 候补本人和代办分开登记。只接受 Guard 注入的原主体，旧链接和操作号均无授权效力。 */
-import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Param, Post, Req, UnauthorizedException } from "@nestjs/common";
+import { BadRequestException, Body, Controller, Get, HttpCode, Inject, Param, Post, Query, Req, UnauthorizedException } from "@nestjs/common";
 import type { ClientRequestContext } from "./client-context";
 import { RENTAL_HTTP_WAITLIST, type RentalHttpApplications } from "./http-applications";
 import { rentalHttpIdempotencyKey } from "./http-context";
@@ -20,13 +20,15 @@ function command<T extends { operationId: string }>(req: Request, input: T): T {
 @Controller("client/v1/waitlist")
 export class ClientWaitlistController {
   constructor(@Inject(RENTAL_HTTP_WAITLIST) private readonly app: App) {}
-  @Get("intents/:intentId") detail(@Req() req: Request, @Param("intentId") id: string) {
-    return this.app.read.detail(personal(req), parseWait(waitId, id));
+  @Get("intents/:intentId") detail(@Req() req: Request, @Param("intentId") id: string, @Query() query: unknown) {
+    return this.app.read.detail(personal(req), parseWait(waitId, id), parseWait(waitInputs.paging, query));
   }
   @Get("operations/:operationId") original(@Req() req: Request, @Param("operationId") key: string) {
     return this.app.original(personal(req), parseWait(operation, key));
   }
-  @Get("delegations") grants(@Req() req: Request) { return this.app.store.grants(personal(req)); }
+  @Get("delegations") grants(@Req() req: Request, @Query() query: unknown) {
+    return this.app.store.grants(personal(req), parseWait(waitInputs.paging, query));
+  }
   @Get("orders/:orderId/source") orderSource(@Req() req: Request, @Param("orderId") id: string) {
     return this.app.read.orderSource(personal(req), parseWait(waitId, id));
   }
@@ -64,8 +66,8 @@ export class ClientWaitlistController {
 @Controller("rental/v1/waitlist")
 export class RentalWaitlistController {
   constructor(@Inject(RENTAL_HTTP_WAITLIST) private readonly app: App) {}
-  @Get("intents/:intentId") detail(@Param("intentId") id: string) {
-    return this.app.read.detail(waitActor(), parseWait(waitId, id));
+  @Get("intents/:intentId") detail(@Param("intentId") id: string, @Query() query: unknown) {
+    return this.app.read.detail(waitActor(), parseWait(waitId, id), parseWait(waitInputs.paging, query));
   }
   @Get("operations/:operationId") original(@Param("operationId") key: string) {
     return this.app.original(waitActor(), parseWait(operation, key));

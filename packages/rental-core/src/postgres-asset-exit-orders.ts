@@ -9,6 +9,7 @@ import { RENTAL_OFFLINE_PAYMENT_METHOD_CODES } from "./contracts";
 import { pendingExtensionCountsAsDue } from "./extension-lifecycle";
 import { assertActionApplies, deriveFundingLedgers, isRealFundingEvent, resolveOfflineFundingEvents } from "./funding-events";
 import { hasOriginalRentalCurrency, sumMoney } from "./money";
+import { postgresUtc } from "./postgres-utc";
 
 const eventSchema = z.object({ id: z.string(), tenantId: z.string(), workspaceId: z.string(), orderId: z.string(),
   instrument: z.enum(["deposit", "preauthorization"]), action: z.enum(["initiate", "append", "capture", "refund", "release", "fail"]),
@@ -78,7 +79,7 @@ export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: As
       AND d."assetId"=${target.id})`
     : sql`o.id IN (SELECT r."orderId" FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
         AND r."itemGroupId"=${itemGroupId} AND r."locationId"=${target.locationId})
-      AND COALESCE(o."completedAt", o."cancelledAt", o."noShowAt", 'infinity'::timestamp)>${new Date(effectiveFrom)}`;
+      AND COALESCE(o."completedAt", o."cancelledAt", o."noShowAt", 'infinity'::timestamp)>${postgresUtc(new Date(effectiveFrom))}`;
   const refs = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT o.id FROM rental_orders o
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND ${link} ORDER BY o.id LIMIT 10001`);
   if (refs.length > 10_000) throw new ServiceUnavailableException("原订单关系超出一次可核范围，未确认退出");

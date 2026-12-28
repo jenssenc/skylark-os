@@ -53,10 +53,11 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
     observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) }),
   WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt,obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
   WaitlistPage: obj({ items: arrayOf(obj(summary,Object.keys(intent))), total: count, page: positive, pageSize: positive }),
-  WaitlistDetail: obj({ ...summary, history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system") })),
+  WaitlistDetail: obj({ ...summary, page: list.page, pageSize: list.pageSize, moreHistory: bool, moreOpportunities: bool,
+    history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system") })),
     opportunities: arrayOf(obj({ opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: text, acceptedAt: at, deliveredAt: at, openedAt: at,
       status: values("pending","queued","accepted","delivered","failed","unknown","skipped") }, ["opportunityId","revision","observedAt","expiresAt","status"])) },
-    [...Object.keys(intent),"history","opportunities"]),
+    [...Object.keys(intent),"page","pageSize","moreHistory","moreOpportunities","history","opportunities"]),
   WaitlistDelegations: arrayOf(obj({ delegationId: id, employeeId: id, locationId: id, expiresAt: at, state: values("active","revoked","expired") })),
   WaitlistBatch: obj({ locationId: id, limit: positive, displayMinutes: positive, intervalMinutes: positive, batchKey: text,
     entries: arrayOf(obj({ intentId: id, revision: positive, eligible: bool, reason: text }, ["intentId","revision","eligible"])) }),
@@ -76,6 +77,9 @@ function route(personal: boolean, suffix: string, name: string, summary: string,
   const method = body ? "post" : "get", path = (personal ? "/client" : "/rental") + "/v1/waitlist/" + suffix;
   const operationId = (personal ? "clientWaitlist" : "rentalWaitlist") + name;
   const data = { responseSchema: "Waitlist" + result, ...(body ? { requestSchema: "Waitlist" + body } : {}),
+    ...(result === "Detail" || result === "Delegations" ? { parameters: [
+      { name: "page", in: "query" as const, schema: { ...list.page, default: 1 } },
+      { name: "pageSize", in: "query" as const, schema: { ...list.pageSize, default: 20 } }] } : {}),
     ...(result === "Receipt" ? { parameters: [{ name: "Idempotency-Key", in: "header" as const, required: true, schema: op, description: "与正文 operationId 相同" }] } : {}) };
   if (personal) return clientOperation(method, "/api" + path, operationId, summary, data);
   const permission = waitlistPermission(method, path);

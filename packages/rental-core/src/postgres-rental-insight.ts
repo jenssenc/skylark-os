@@ -7,6 +7,7 @@ import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { sumMoney } from "./money";
 import { periodAuthority } from "./postgres-asset-accounting";
+import { postgresUtc } from "./postgres-utc";
 import { waitOrderProof } from "./postgres-waitlist-order";
 import { WAITLIST_ANALYZE, WAITLIST_VIEW, type WaitlistInsight, type WaitlistPeriod } from "./waitlist";
 import { waitActor, type WaitActor, type WaitTx } from "./waitlist-authority";
@@ -29,7 +30,7 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
     requestedAt: Date; lastCheckedAt: Date | null; missingAt: Date | null; recoveredAt: Date | null }>>(sql`${base}, observations AS (
       SELECT c.id,o."observedAt",o."demandKey",o.result,o.id AS observation FROM cohort c
       JOIN rental_waitlist_observations o ON o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
-        AND o."customerId"=c."customerId" AND o."intentId"=c.id AND o."observedAt"<=${at}
+        AND o."customerId"=c."customerId" AND o."intentId"=c.id AND o."observedAt"<=${postgresUtc(at)}
         AND o.revision=CASE WHEN c.status='converted' THEN c.revision-1 ELSE c.revision END
         ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}
     ), deficits AS (
@@ -54,7 +55,7 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
 async function selections(tx: WaitTx, actor: WaitActor, { base, at, instant, locations }: Range) {
   return tx.$queryRaw<Selection[]>(sql`${base} SELECT s."intentId",s."quoteId",s."customerId",s.candidate->>'kind' AS kind,
       q.currency,q."payableAmount"::text AS quoted,q."taxRate"::text AS "taxRate",
-      CASE WHEN s."convertedAt"<=${at} THEN s."orderId" END AS "orderId",s."orderOperationId" AS "operationId"
+      CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId",s."orderOperationId" AS "operationId"
     FROM rental_waitlist_selections s JOIN rental_waitlist_observations o ON o.id=s."observationId"
       AND o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId"
       AND o."intentId" IS NOT DISTINCT FROM s."intentId" AND o.revision IS NOT DISTINCT FROM s.revision
@@ -65,7 +66,7 @@ async function selections(tx: WaitTx, actor: WaitActor, { base, at, instant, loc
       AND q."sourceSnapshot"->'actor'->>'id'=s."customerId" AND q.request->>'customerType'='personal'
       AND q."sourceSnapshot"->'actor'->>'kind'='customer' AND q."sourceSnapshot"->>'workspaceId'=s."workspaceId"
       AND q."sourceSnapshot"->>'tenantId'=s."tenantId"
-    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${at}
+    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
       AND (EXISTS (SELECT 1 FROM cohort c WHERE c.id=s."intentId" AND c."customerId"=s."customerId") OR s."observationId" IN (${instant}))
       ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}
     ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1001`);

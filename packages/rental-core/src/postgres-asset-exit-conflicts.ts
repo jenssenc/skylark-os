@@ -15,6 +15,7 @@ import { peakReservedQuantity } from "./occupancy";
 import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { linkedExitOrders } from "./postgres-asset-exit-orders";
+import { postgresUtc } from "./postgres-utc";
 
 export interface ExitConflictReads<Tx extends RentalCoreFactTransaction> {
   reservations(tenantId: string, tx: Tx): Promise<ActiveReservationRow[]>;
@@ -93,7 +94,7 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
   const members = await tx.$queryRaw<Array<{ compositionId: string; quantity: number; effectiveFrom: Date; effectiveTo: Date | null }>>(sql`
     SELECT "compositionId", quantity, "effectiveFrom", "effectiveTo"
     FROM rental_fixed_composition_members WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND kind=${kind}
-      AND "memberId"=${id} AND ("effectiveTo" IS NULL OR "effectiveTo">${since}) LIMIT 201`);
+      AND "memberId"=${id} AND ("effectiveTo" IS NULL OR "effectiveTo">${postgresUtc(since)}) LIMIT 201`);
   const peak = compositionMemberPeak(members.map(row => ({ quantity: row.quantity, effectiveFrom: row.effectiveFrom.toISOString(),
     effectiveTo: row.effectiveTo?.toISOString() ?? null })), at);
   if (members.length > 200 || peak > current.quantity - current.exitedQuantity - quantity) {
@@ -156,7 +157,7 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     if (lockOrders) {
       const shortfall = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_stock_ledger_entries
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "itemGroupId"=${itemGroupId}
-          AND "locationId"=${locationId} AND "createdAt">${since}
+          AND "locationId"=${locationId} AND "createdAt">${postgresUtc(since)}
           AND ("onHandBefore"-("maintenanceQuantity"-"maintenanceDelta")-"reservedQuantity"<${quantity}
             OR "onHandAfter"-"maintenanceQuantity"-"reservedQuantity"<${quantity}) LIMIT 1`);
       if (shortfall.length) add("quantity");

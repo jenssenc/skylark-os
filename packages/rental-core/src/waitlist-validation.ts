@@ -52,6 +52,8 @@ const list = z.object({ status: z.enum(WAITLIST_STATUSES).optional(), locationId
   from: instant.optional(), before: instant.optional(), reason: z.enum(["available", "shortage", "unsupported", "restricted", "unavailable", "incomplete"]).optional(),
   page: z.number().int().min(1).max(100000).optional(), pageSize: z.number().int().min(1).max(100).optional() }).strict();
 export const waitInputs = {
+  paging: z.object({ page: z.string().regex(/^[1-9][0-9]{0,5}$/).transform(Number).pipe(z.number().max(100000)).optional(),
+    pageSize: z.string().regex(/^[1-9][0-9]{0,2}$/).transform(Number).pipe(z.number().max(100)).optional() }).strict(),
   search, register, revise, control,
   staffSearch: z.union([target.extend(delegated), z.object({ ...delegated, demand: demandSchema }).strict()]),
   staffRegister: register.extend(delegated), staffRevise: revise.extend(delegated), staffControl: control.extend(delegated),

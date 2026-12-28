@@ -67,6 +67,14 @@ export interface StockTimeEntry {
   maintenanceDelta: number;
 }
 
+export interface StockHandover {
+  id: string;
+  at: Date;
+  postedAt: Date | null;
+  quantity: number;
+  verified: boolean;
+}
+
 const beforeKey = (row: StockTimeEntry) => row.onHandBefore + ":" + (row.maintenanceQuantity - row.maintenanceDelta);
 const afterKey = (row: StockTimeEntry) => row.onHandAfter + ":" + row.maintenanceQuantity;
 
@@ -95,16 +103,35 @@ function lastStockEntry(batch: StockTimeEntry[], previous?: StockTimeEntry) {
 
 /** 同一地点同一事务可同时有归还转入、隔离。只有前后像能唯一串起才决定该时刻的余额，不能按 UUID 猜顺序。 */
 export function readStockTimeline(history: UtilizationHistory, locationId: string, entries: readonly StockTimeEntry[],
-  balance: { onHandQuantity: number; maintenanceQuantity: number; updatedAt: Date } | null) {
+  balance: { onHandQuantity: number; maintenanceQuantity: number; updatedAt: Date } | null, exits: readonly StockHandover[] = []) {
   if (!entries.length) {
     history.gap("ledger_missing");
     return;
   }
+  // 原流水的前后像必须按记账顺序核对。仅在计时区间内把退出量挪到实际交接点，登记时撤销调整，避免重复减量。
+  const changes: Array<{ at: number; delta: number }> = [];
+  for (const exit of exits) {
+    if (!exit.verified || !exit.postedAt || !Number.isSafeInteger(exit.quantity) || exit.quantity <= 0) {
+      history.gap("ledger_conflict", history.start, history.end, exit.id);
+      continue;
+    }
+    changes.push({ at: exit.at.getTime(), delta: -exit.quantity }, { at: exit.postedAt.getTime(), delta: exit.quantity });
+  }
+  changes.sort((a, b) => a.at - b.at);
+  let offset = 0, adjustment = 0;
   let previous: StockTimeEntry | undefined;
   const emit = (entry: StockTimeEntry, until: number) => {
-    const from = entry.createdAt.getTime();
-    if (from >= history.end) return;
-    history.add("registered", entry.id, locationId, from, until, entry.onHandAfter);
+    const from = Math.max(entry.createdAt.getTime(), history.start);
+    until = Math.min(history.end, until);
+    if (from >= until) return;
+    for (let cursor = from; cursor < until;) {
+      while (offset < changes.length && changes[offset].at <= cursor) adjustment += changes[offset++].delta;
+      const next = Math.min(until, changes[offset]?.at ?? until);
+      const registered = entry.onHandAfter + adjustment;
+      if (registered < entry.maintenanceQuantity) history.gap("ledger_conflict", cursor, next, entry.id);
+      else history.add("registered", entry.id, locationId, cursor, next, registered);
+      cursor = next;
+    }
     history.add("maintenance", entry.id, locationId, from, until, entry.maintenanceQuantity);
   };
   let unknownFrom = Math.min(entries[0].createdAt.getTime(), history.start);

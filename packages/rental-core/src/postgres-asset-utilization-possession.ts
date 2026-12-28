@@ -8,6 +8,7 @@ import { assetProfileId } from "./asset-operating-profile";
 import { assetPossession, type CarrierPossessionEvent } from "./asset-possession";
 import { readReservationTimeline, type AssetSiteChange, type UtilizationHistory } from "./asset-utilization-history";
 import { decodePossessionJson } from "./postgres-asset-possession";
+import { postgresUtc } from "./postgres-utc";
 import type { RentalRuleConfig } from "./contracts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 
@@ -60,7 +61,7 @@ async function carrierEvidence(tx: RentalCoreFactTransaction, scope: Utilization
       CASE WHEN octet_length("evidenceFileAssetIds"::text) <= 16384 THEN "evidenceFileAssetIds" END AS proof
     FROM rental_carrier_shipment_events WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId}
       AND "orderId" IN (${join(ids)}) AND type IN ('outbound_dispatched','customer_signed','customer_handoff','warehouse_received')
-      AND "createdAt"<=${new Date(asOf)} AND "occurredAt"<=${new Date(asOf)}
+      AND "createdAt"<=${postgresUtc(new Date(asOf))} AND "occurredAt"<=${postgresUtc(new Date(asOf))}
     ORDER BY "occurredAt", id LIMIT ${sourceLimit + 1}`);
   const evidence = z.array(assetProfileId).min(1).max(50);
   for (const event of bounded(events)) {
@@ -125,7 +126,7 @@ export async function readUtilizationPossession(tx: RentalCoreFactTransaction, s
       AND ${serialized ? sql`a."assetId"=${subject.assetId}` : sql`a."assetId" IS NULL AND a."itemGroupId"=${subject.itemGroupId}
         AND coalesce(r."locationId",o."fulfillmentLocationId")=${subject.locationId}`}
       AND (a.status IN ('returned','picked_up','allocated','pre_assigned','locked') OR a.metadata->'pickupReceipt' IS NOT NULL)
-      AND o."createdAt" < ${new Date(history.end)}
+      AND o."createdAt" < ${postgresUtc(new Date(history.end))}
     ORDER BY a.id LIMIT ${sourceLimit + 1}`);
   const orderIds = [...new Set(bounded(all).map(row => row.orderId))];
   const visible = new Set(orderIds.length ? (await tx.rentalOrder.findMany({ where: { tenantId, workspaceId,

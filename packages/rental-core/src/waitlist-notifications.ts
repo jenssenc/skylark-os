@@ -2,6 +2,7 @@
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import type { RentalHttpApplications } from "./http-applications";
 import type { RentalBusinessNotifications } from "./business-runtime-ports";
 import type { RentalNotificationTemplateV1 } from "./contracts";
@@ -28,7 +29,7 @@ function assertOperator(actor: WaitActor, locationId: string) {
 async function checkInterval(tx: WaitTx, scope: WaitScope, locationId: string) {
   const [previous] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_waitlist_opportunities
     WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "locationId"=${locationId}
-      AND "queuedAt">${new Date(Date.now() - policy.intervalMinutes * 60000)} LIMIT 1`);
+      AND "queuedAt">${postgresUtc(new Date(Date.now() - policy.intervalMinutes * 60000))} LIMIT 1`);
   if (previous) throw new ConflictException("尚未到下一批通知时间");
 }
 export async function waitFrequency(tx: WaitTx, row: WaitRow, exclude?: string) {
@@ -36,7 +37,7 @@ export async function waitFrequency(tx: WaitTx, row: WaitRow, exclude?: string) 
   const after = new Date(Date.now() - Math.max(24, row.fields.consent?.intervalHours ?? 24) * 3600000);
   const [hit] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_waitlist_opportunities
     WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId} AND "customerId"=${row.customerId}
-      AND ("intentId"=${row.id} OR "demandKey"=${row.demandKey}) AND ("queuedAt">${after} OR "dispatchedAt">${after})
+      AND ("intentId"=${row.id} OR "demandKey"=${row.demandKey}) AND ("queuedAt">${postgresUtc(after)} OR "dispatchedAt">${postgresUtc(after)})
       ${exclude ? sql`AND id<>${exclude}` : sql``} LIMIT 1`);
   return !hit;
 }
@@ -79,7 +80,7 @@ export class WaitNotifications {
       // 仅确认的整单缺货打断连续供给。超时、无权、未查全或刷新不能产生下一轮机会。
       const lost = result.status === "shortage" && result.complete;
       const supply = current.supply + (choice && !current.available ? 1 : 0);
-      await tx.$executeRaw(sql`UPDATE rental_waitlist_intents SET "checkedAt"=${observed},supply=${supply},
+      await tx.$executeRaw(sql`UPDATE rental_waitlist_intents SET "checkedAt"=${postgresUtc(observed)},supply=${supply},
         available=${choice ? true : lost ? false : current.available} WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${row.id}`);
       if (!choice) return { reason: result.status === "available" ? "candidate_expired" : result.status };
       if (!current.available) {
@@ -87,7 +88,7 @@ export class WaitNotifications {
         await tx.$executeRaw(sql`INSERT INTO rental_waitlist_opportunities
           (id,"tenantId","workspaceId","intentId",revision,supply,"observationId","demandKey","customerId","locationId","observedAt","expiresAt")
           VALUES (${randomUUID()},${tenantId},${workspaceId},${row.id},${row.revision},${supply},${observation},${row.demandKey},
-            ${row.customerId},${row.locationId},${observed},${expires})`);
+            ${row.customerId},${row.locationId},${postgresUtc(observed)},${postgresUtc(expires)})`);
       }
       const [opp] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities WHERE "tenantId"=${tenantId}
         AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND supply=${supply} FOR UPDATE`);
@@ -115,7 +116,7 @@ export class WaitNotifications {
           AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
         WHERE ${scope} AND i.status='active'
         AND i."locationId"=${locationId} AND i."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')
-        AND (i."checkedAt" IS NULL OR p.id IS NOT NULL OR i."checkedAt"<${new Date(Date.now() - policy.intervalMinutes * 60000)})
+        AND (i."checkedAt" IS NULL OR p.id IS NOT NULL OR i."checkedAt"<${postgresUtc(new Date(Date.now() - policy.intervalMinutes * 60000))})
         ORDER BY CASE WHEN i."checkedAt" IS NULL OR p.id IS NOT NULL THEN 0 ELSE 1 END,i."queuedAt",i.id LIMIT ${policy.limit * 3}`);
     });
     const entries: WaitlistBatch["entries"] = [], accepted: { id: string; source: string }[] = [];
@@ -202,10 +203,10 @@ export class WaitNotifications {
             observedAt: result.observedAt, expiresAt: expiresAt.toISOString(), entry: "/account?section=waitlist&opportunityId=" + encodeURIComponent(op.id) } }, tx,
           { businessObjectType: "waitlist", businessObjectId: op.id, idempotencyKey: waitEvent + ":" + op.id });
         if (!log || log.status !== "queued" || log.businessObjectId !== op.id || log.eventCode !== waitEvent || log.templateVersion !== template.version) throw changed();
-        if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "logId"=${log.id},"queuedAt"=${new Date(log.createdAt)},
-          "approvedBy"=${actorId},"batchId"=${batchId},"observationId"=${observation},"expiresAt"=${expiresAt}
+        if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities SET "logId"=${log.id},"queuedAt"=${postgresUtc(new Date(log.createdAt))},
+          "approvedBy"=${actorId},"batchId"=${batchId},"observationId"=${observation},"expiresAt"=${postgresUtc(expiresAt)}
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${op.id} AND "logId" IS NULL
-          AND (clock_timestamp() AT TIME ZONE 'UTC')<${expiresAt}`) !== 1) throw changed();
+          AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(expiresAt)}`) !== 1) throw changed();
       }
       return { locations: [...new Set(rows.flatMap(row => waitLocations(row.fields.demand)))],
         receipt: { state: "committed", action: "notify", batchId, operationId, opportunities: rows.length } };

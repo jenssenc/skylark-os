@@ -182,6 +182,7 @@ interface AssetStatusHistoryInput {
   sourceId?: string;
   reason: string;
   operator?: string;
+  recordedAt?: Date;
   recordUnchanged?: boolean;
 }
 
@@ -520,6 +521,7 @@ async function appendAssetStatusHistory(client: RentalFactTx, input: AssetStatus
       toStatus,
       source: input.source,
       sourceId: input.sourceId ?? null,
+      ...(input.recordedAt && { createdAt: input.recordedAt }),
       reason: input.reason.trim().slice(0, 500),
       operator: (input.operator ?? "系统").trim().slice(0, 191) || "系统"
     }
@@ -2408,7 +2410,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   }
 
   /** 与退出单、修订、终止事实和原收据共用调用者事务，库存作业仍沿原准入和余额锁。 */
-  private async stockOperation(input: StockOperationInput, held?: TTransaction): Promise<AppliedStockOperation> {
+  private async stockOperation(input: StockOperationInput, exit?: { tx: TTransaction; recordedAt: Date }): Promise<AppliedStockOperation> {
     input = structuredClone(input);
     if (typeof input.idempotencyKey !== "string" || !input.idempotencyKey.trim() || input.idempotencyKey.length > 191) {
       throw new BadRequestException("库存作业缺少有效的原操作标识");
@@ -2557,6 +2559,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
             quantityDelta: change.delta, onHandBefore: row.onHandQuantity, onHandAfter: nextOnHand,
             reservedQuantity, maintenanceQuantity: row.maintenanceQuantity, reason: input.reason.trim(),
             batchNo, sourceDocumentNo,
+            ...(exit && { createdAt: exit.recordedAt }),
             idempotencyKey: input.idempotencyKey, requestFingerprint, operator: input.operator
           },
           include: { itemGroup: { select: { code: true, name: true } }, location: { select: { name: true } } }
@@ -2566,17 +2569,19 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       const balances = await this.stockBalanceResults(input.tenantId, input.itemGroupId, locationIds, tx);
       return { operationId, operationType: input.type, idempotent: false, entries, balances };
     };
-    return held ? apply(held) : this.store.$transaction(apply, { isolationLevel: "ReadCommitted" });
+    return exit ? apply(exit.tx) : this.store.$transaction(apply, { isolationLevel: "ReadCommitted" });
   }
 
   private async disposeAsset(tx: TTransaction, record: AssetExitRecord, actor: string) {
     const { tenantId, workspaceId, fields, source, id } = record;
     const { target } = fields;
+    // 实物原件沿用本次退出登记时刻，避免无时区列的默认值随数据库会话时区偏移。
+    const recordedAt = new Date(record.updatedAt);
     const reason = `资产退出交接 ${id}`;
     if (target.kind === "lot") {
       const result = await this.stockOperation({ tenantId, operator: actor, type: fields.type === "scrap" ? "scrap" : "retire",
         itemGroupId: source.itemGroupId, locationId: target.locationId, quantity: fields.quantity, reason,
-        batchNo: target.id, sourceDocumentNo: id, idempotencyKey: `asset-exit:${id}` }, tx);
+        batchNo: target.id, sourceDocumentNo: id, idempotencyKey: `asset-exit:${id}` }, { tx, recordedAt });
       if (result.idempotent || result.entries.length !== 1 || result.entries[0].quantityDelta !== -fields.quantity)
         throw new ConflictException("退出对应的原库存流水重复或数量不符");
       return { sourceType: "stock_ledger" as const, sourceId: result.entries[0].id };
@@ -2591,7 +2596,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     if (changed.count !== 1) throw new ConflictException("实际交接时原资产已变化");
     const history = await appendAssetStatusHistory(tx, { tenantId, workspaceId, assetId: target.id, assetNo: current.assetNo,
       fromStatus: lower<RentalAssetStatus>(current.status), toStatus: RentalAssetStatus.Disabled, source: "disposition",
-      sourceId: id, reason, operator: actor, recordUnchanged: true });
+      sourceId: id, reason, operator: actor, recordedAt, recordUnchanged: true });
     if (!history) throw new ConflictException("退出缺少原资产交接历史");
     return { sourceType: "asset_history" as const, sourceId: history.id };
   }

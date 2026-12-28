@@ -1,15 +1,18 @@
 /** 正式候补 SDK。会话、工作区、未决操作保留由原宿主负责；写请求不在刷新后自动重投。 */
 import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
   WaitlistDetail, WaitlistListQuery, WaitlistMatch, WaitlistOrderInput, WaitlistOrderSource, WaitlistOriginal, WaitlistPage, WaitlistPeriod,
-  WaitlistQuoteInput, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery, WaitlistStatistics } from "../src/waitlist";
+  WaitlistPaging, WaitlistQuoteInput, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery, WaitlistStatistics } from "../src/waitlist";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
 
 type Transport = <T>(path: string, body?: object, key?: string) => Promise<T>;
 const id = encodeURIComponent;
+function paging(query?: WaitlistPaging) {
+  return query ? "?page=" + id(String(query.page ?? 1)) + "&pageSize=" + id(String(query.pageSize ?? 20)) : "";
+}
 function common(call: Transport) {
   return {
-    detail: (intentId: string) => call<WaitlistDetail>("/intents/" + id(intentId)),
+    detail: (intentId: string, query?: WaitlistPaging) => call<WaitlistDetail>("/intents/" + id(intentId) + paging(query)),
     orderSource: (orderId: string) => call<WaitlistOrderSource>("/orders/" + id(orderId) + "/source"),
     original: (operationId: string) => call<WaitlistOriginal>("/operations/" + id(operationId))
   };
@@ -23,7 +26,7 @@ function personal(call: Transport) {
     revise: (input: WaitlistRevise) => call<WaitlistReceipt>("/revise", input, input.operationId),
     control: (input: WaitlistControl) => call<WaitlistReceipt>("/control", input, input.operationId),
     delegate: (input: WaitlistDelegate) => call<WaitlistReceipt>("/delegate", input, input.operationId),
-    delegations: () => call<WaitlistDelegation[]>("/delegations"),
+    delegations: (query?: WaitlistPaging) => call<WaitlistDelegation[]>("/delegations" + paging(query)),
     revoke: (input: WaitlistCommand & { delegationId: string }) => call<WaitlistReceipt>("/revoke", input, input.operationId),
     open: (input: WaitlistCommand & { opportunityId: string }) => call<WaitlistReceipt>("/open", input, input.operationId),
     quote: (input: WaitlistQuoteInput) => call<WaitlistReceipt>("/quote", input, input.operationId),
