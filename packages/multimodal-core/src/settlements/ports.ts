@@ -85,6 +85,8 @@ export interface SettlementFeeFact {
   segmentId: string | null; waybillId: string | null; jobId: string | null; billing: BillingCalculatedLine; benefits: BenefitPreview | null;
   amounts: BillingTotals; amountAuthority: "core_calculation" | "verified_external"; amountEvidence: string;
   occurredAt: string; dueAt: string | null; evidence: string; contractEffective: boolean;
+  /** 附加费同一原协议行可能多次核准。仅由当前核准参加者提供，准备费用时锁定所见版本。 */
+  additionalApproval?: { id: string; version: number };
   /** 已取消委托只按另行核准的单笔历史费用入账，不恢复原委托生效或后续执行。 */
   cancelledCommissionFee?: { basisId: string; approvalId: string;
     cancellation: import("./additional-charge-bases/contracts").AdditionalCommissionCancellation };

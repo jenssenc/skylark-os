@@ -55,7 +55,8 @@ export const AdditionalChargeList = z.object({ enterpriseId: SettlementId, origi
   rows: z.array(z.object({ value: AdditionalChargePublicRecord,
     charge: ChargeSchema.pick({ id: true, revision: true, state: true }).nullable() }).strict()).max(100) }).strict();
 export const AdditionalChargeHistory = z.object({ enterpriseId: SettlementId, basisId: SettlementId,
-  rows: z.array(AdditionalChargePublicRecord).max(100), total: z.number().int().min(0) }).strict();
+  rows: z.array(AdditionalChargePublicRecord).max(100), total: z.number().int().min(0),
+  charge: AdditionalChargeList.shape.rows.element.shape.charge.optional() }).strict();
 export const AdditionalChargeReceipt = z.object({ operationId: SettlementId, enterpriseId: SettlementId, value: AdditionalChargePublicRecord }).strict();
 export type AdditionalChargeReceipt = z.infer<typeof AdditionalChargeReceipt>;
 export const AdditionalChargeReceiptLookup = z.discriminatedUnion("status", [

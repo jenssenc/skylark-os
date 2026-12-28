@@ -243,8 +243,13 @@ export class SettlementCloseoutService {
     }
     for (const item of obligations) if (item.state === "red_required" && !redCharges.has(item.chargeId))
       block(item.direction === "outgoing" ? "原销项已超出有效金额，须核对红冲" : "供应商来票超出有效金额，须核对红冲", { kind: "charges", id: item.chargeId }, "invoice");
-    for (const fee of additionalFees ?? []) if (fee.charge?.state !== "confirmed")
-      block(`附加费 ${fee.name} 已核准，原费用尚未确认入账`, fee.charge ? { kind: "charges", id: fee.charge.id } : null, "additional");
+    // 尚无费用编号时按核准依据逐笔列待办。同名同额的不同协议行不能合并。
+    const additionalDrafts = new Set<string>();
+    for (const fee of additionalFees ?? []) if (fee.charge?.state !== "confirmed") {
+      if (fee.charge?.state === "draft") additionalDrafts.add(fee.charge.id);
+      block(`附加费 ${fee.name} 已核准，原费用尚未确认入账`, fee.charge ? { kind: "charges", id: fee.charge.id }
+        : { kind: "additional", id: fee.basisId, approvalId: fee.approvalId, version: fee.version }, "additional");
+    }
     const movements = await repository.businessMovements(enterpriseId, business), costs = await readCloseoutCostsIn(context, this.runner, business);
     if (new Set(charges.map(charge => charge.id)).size !== charges.length || new Set(movements.map(movement => movement.id)).size !== movements.length)
       settlementConflict("结单的原费用或收付款记录存在重复");
@@ -263,7 +268,8 @@ export class SettlementCloseoutService {
         activeRefund(value) && value.allocations.some(line => allocationIds.has(line.allocationId)));
       // 仅受在途退款影响的当前报告增加该依据；无占额时保持原指纹，历史保存版不重算。
       if (refundReservations.length) financialFacts.push({ chargeId: charge.id, refundReservations });
-      if (charge.state === "draft") block(`费用${charge.id}尚未确认`, target, charge.source.kind === "claim" ? "claim" : charge.direction === "payable" ? "procurement" : "sales");
+      if (charge.state === "draft" && !additionalDrafts.has(charge.id))
+        block(`费用${charge.id}尚未确认`, target, charge.source.kind === "claim" ? "claim" : charge.direction === "payable" ? "procurement" : "sales");
       if (charge.noReceivable && (!isNoReceivableCharge(charge) || adjustments.length || revenues.length || allocations.length || statements.length
         || !contractFees?.rows.some(row => row.state === "no_receivable" && row.charge?.id === charge.id && row.charge.revision === charge.revision)))
         block(`费用${charge.id}的无应收核定缺少当前合同及原操作复核，或仍有账务记录待处理`, target);

@@ -55,7 +55,8 @@ export const ChargeSchema = z.object({ ...stamp, tradeId: SettlementId, business
   retainedFixedTotals: z.array(RetainedFixedTotal).min(1).max(200).optional(),
   deductibleTax: BillingMoney.nullable(), taxEvidence: BillingEvidence.nullable() }).strict();
 export type Charge = z.infer<typeof ChargeSchema>;
-export const PrepareCharge = z.object({ operationId: SettlementId, source: FeeSourceReference, evidence: BillingEvidence, revisedFixedTotal: RevisedFixedTotal.optional() }).strict();
+export const PrepareCharge = z.object({ operationId: SettlementId, source: FeeSourceReference, evidence: BillingEvidence,
+  revisedFixedTotal: RevisedFixedTotal.optional(), expectedAdditionalApprovalId: SettlementId.optional() }).strict();
 export const RefreshCharge = z.object({ operationId: SettlementId, expectedRevision: Revision, evidence: BillingEvidence, revisedFixedTotal: RevisedFixedTotal.optional() }).strict();
 const DecideActualCharge = z.object({ operationId: SettlementId, expectedRevision: Revision, decision: z.enum(["confirm", "void", "confirm_no_receivable"]), evidence: BillingEvidence }).strict();
 const ChargeDueBasis = z.object({ kind: z.enum(["accepted_contract", "bilateral_confirmation"]),
@@ -249,7 +250,10 @@ export const CloseoutSchema = z.object({ ...stamp, business: BusinessReference, 
 export type Closeout = z.infer<typeof CloseoutSchema>;
 export const CloseoutFinancialBlocker = z.object({ reason: z.string(),
   area: z.enum(["scope", "sales", "procurement", "additional", "cost", "claim", "statement", "payment", "refund", "invoice"]).optional(),
-  source: z.object({ kind: z.enum(["charges", "movements"]), id: SettlementId }).strict().nullable() }).strict();
+  source: z.discriminatedUnion("kind", [
+    z.object({ kind: z.enum(["charges", "movements"]), id: SettlementId }).strict(),
+    z.object({ kind: z.literal("additional"), id: SettlementId, approvalId: SettlementId, version: Revision }).strict()
+  ]).nullable() }).strict();
 export type CloseoutFinancialBlocker = z.infer<typeof CloseoutFinancialBlocker>;
 export const CloseoutFinancialReview = z.object({ state: z.enum(["unconfirmed", "settled", "reopened"]),
   lastConfirmed: z.object({ reportId: SettlementId, version: Revision }).strict().nullable(), blockers: z.array(CloseoutFinancialBlocker) }).strict();

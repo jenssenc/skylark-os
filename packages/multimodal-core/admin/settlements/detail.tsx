@@ -663,7 +663,7 @@ function SettlementCloseout() {
       <CloseoutSettlementReview review={value.financialReview} enterpriseId={enterpriseId} business={value.current.business} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />
       {compared && compared.id === reopenedId && <ReportChanges key={compared.id} saved={compared} current={value.current} />}
       {value.current.contractFees && <CloseoutContractFeeReview value={value.current.contractFees} fingerprint={value.current.sourceFingerprint} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />}
-      {value.current.additionalFees && <CloseoutAdditionalFeeReview rows={value.current.additionalFees} enterpriseId={enterpriseId} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />}
+      {value.current.additionalFees && <CloseoutAdditionalFeeReview rows={value.current.additionalFees} enterpriseId={enterpriseId} business={value.current.business} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />}
       {value.current.business.kind === "transport" && can("exceptions:read") && <TransportCloseoutWork key={value.current.business.id}
         enterpriseId={enterpriseId} orderId={value.current.business.id} disabled={selectionChanged || query.isFetching || downloading} />}
       <ListSection title="实际费用余额"><Table rowKey="chargeId" pagination={false} dataSource={value.current.balances} columns={[
