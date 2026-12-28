@@ -1127,7 +1127,7 @@ export function MultimodalShipperWorkspace({
                   {organization && <div>成员关系第 {organization.revision} 版 · 办理时间 {organization.updatedAt}</div>}
                   {aftercare && <div>{aftercare.label} {aftercare.id} · 原修订 {aftercare.revision}</div>}
                   {coordination && <div>项目 {coordination.projectId} · 原修订 {coordination.revision}</div>}
-                  {!saved && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
+                  {!saved && aftercare?.id !== receipt.reference.targetId && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                     <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
                     {organization && <Button type="button" size="sm" disabled={activity().busy}
@@ -1140,7 +1140,8 @@ export function MultimodalShipperWorkspace({
                       onClick={() => goShort(financial.route, financial.params)}>{financial.label}</Button>}
                     {aftercare && <>
                       <Button type="button" size="sm" disabled={activity().busy}
-                        onClick={() => goShort("transport-exception", { kind: aftercare.kind, id: aftercare.id, orderId: aftercare.orderId })}>核对本次{aftercare.label}</Button>
+                        onClick={() => goShort("transport-exception", { kind: aftercare.kind, id: aftercare.id, orderId: aftercare.orderId })}>
+                        {receipt.reference.actionId === "supplement-transport-insurance" ? "返回原异常核对补件与保险进度" : "核对本次" + aftercare.label}</Button>
                       <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
                         onClick={() => goShort("transport-order", { id: aftercare.orderId })}>返回原运输订单</Button>
                     </>}

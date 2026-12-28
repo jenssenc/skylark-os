@@ -1,9 +1,10 @@
 /** 签收与异常普通客户贡献；仅登记原客户业务适配，页面寿命、表单保护及原操作恢复由公共宿主提供。 */
 import type { ClientAction, ClientContribution, ClientRoute } from "@rental-os/platform-client-contracts";
+import { EXCEPTIONS_CLIENT_ROUTES, type ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import { action, field, route, text } from "./index";
 import { deliveryRecordWithBatchReturn } from "./delivery-progress";
 import { authorityContinuation, deliveryContinuation } from "./delivery-continuation";
-export interface MultimodalExceptionsClientPort {
+export interface MultimodalExceptionsClientPort extends Pick<ExceptionsClientPort, "insuranceSupplement" | "prepareInsuranceSupplement"> {
   home: ClientRoute["load"]; workspace: ClientRoute["load"]; record: ClientRoute["load"]; fulfillment: ClientRoute["load"];
   report: ClientRoute["load"]; authority: ClientRoute["load"]; revoke: ClientRoute["load"]; confirm: ClientRoute["load"]; decide: ClientRoute["load"];
   prepareReport: ClientAction["prepare"]; prepareAuthority: ClientAction["prepare"]; prepareRevoke: ClientAction["prepare"];
@@ -23,6 +24,7 @@ export interface MultimodalExceptionsClientPort {
   prepareIncidentSave: ClientAction["prepare"]; prepareIncidentEdit: ClientAction["prepare"]; prepareIncidentSubmit: ClientAction["prepare"]; prepareIncidentWithdraw: ClientAction["prepare"];
 }
 export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): ClientContribution["routes"] {
+  const supplement = EXCEPTIONS_CLIENT_ROUTES.insuranceSupplement;
   const evidence = field("evidence", "本次办理依据与说明", "Evidence and explanation", true, true);
   const incidentFields = (required: boolean) => [
     field("category", "异常类别（拒收／短少／破损／延误／损失待核／退回／其他）", "Incident category", required),
@@ -73,6 +75,12 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
       action("transport-claim-withdraw", "withdraw-transport-claim", text("撤回本人原索赔", "Withdraw my original claim"), [evidence], port.prepareClaimWithdraw, port)
     ]),
     route("transport-insurance-coverage", text("逐段保险覆盖", "Insurance coverage by segment"), port.insuranceCoverage),
+    ...(supplement ? [route(supplement, text("补交保险材料", "Supplement an insurance case"), port.insuranceSupplement, false, [
+      action(supplement, "supplement-transport-insurance", text("向合同企业提交补件", "Submit materials to the carrier"), [
+        field("material", "补件内容", "Additional materials", true, true),
+        field("evidence", "材料及提交依据", "Supporting evidence and basis for submission", true, true)
+      ], port.prepareInsuranceSupplement, port)
+    ])] : []),
     route("transport-insurance-draft", text("登记已有保单", "Register existing insurance policy"), port.insuranceDraft, false, [
       action("transport-insurance-draft", "save-transport-insurance", text("保存保单草稿待核验", "Save policy draft for verification"), [
         field("policyNumber", "原保单号", "Policy number"), field("insuranceType", "险种", "Insurance type"),

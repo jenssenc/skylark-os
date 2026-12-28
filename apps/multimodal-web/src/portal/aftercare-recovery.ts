@@ -7,6 +7,7 @@ import { TRANSPORT_CLIENT_ROUTES } from "../transport";
 const id = z.string().uuid();
 const forms = new Map<string, [string, string]>([
   [routes.claimSubmit, ["incident", "核对原异常"]],
+  [routes.insuranceSupplement, ["incident", "从原异常核对保险进度与本人补件"]],
   [routes.claimDecide, ["claim", "查原索赔与赔付费用"]],
   [routes.claimWithdraw, ["claim", "查原索赔与赔付费用"]],
   [routes.confirm, ["delivery", "核对原交付批次"]],

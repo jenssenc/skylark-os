@@ -1,9 +1,9 @@
 /** 只随原客户端已确认的当次结果携带回链。纸签两种决定共用同一服务动作，必须再核原批次的结果方向。 */
 import { z } from "zod";
-import { ClientError, type ClientAction, type ClientOperationReference, type ClientOperationResult } from "@rental-os/platform-client-contracts";
+import { ClientError, type ClientAction, type ClientLifetime, type ClientOperationReference, type ClientOperationResult } from "@rental-os/platform-client-contracts";
 import { createExceptionsClientPort, type ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
-import { aftercare, aftercareAction, aftercareTargetLabel, checkedAftercare } from "./aftercare-result";
+import { aftercare, aftercareAction, aftercareResult, aftercareTargetLabel, checkedAftercare } from "./aftercare-result";
 
 const target = Symbol("delivery-result");
 const Id = z.string().uuid();
@@ -25,6 +25,20 @@ export function pendingReceiptLabel(reference: ClientOperationReference): string
 export function resultTarget(result: ClientOperationResult): Target | undefined {
   if (result.status !== "recorded" || result.reference.coreId !== "multimodal" || !receiptAction(result.reference.actionId)) return;
   return (result as ClientOperationResult & { [target]?: Target })[target];
+}
+
+// 公共 withAccess 在同一寿命内先核派发、再核返回。仅标识已取得原回执的返回阶段，
+// 不能拿此定位放行。返回时重新读取本人原收据，核对同一合同、对象、方向和修订。
+const returning = new WeakMap<ClientLifetime, { operationKey: string; orderId: string; kind: string; id: string; revision: number }>();
+export function returnedDeliveryCheck(life: ClientLifetime, reference: ClientOperationReference) {
+  const sent = returning.get(life);
+  if (!sent) return;
+  returning.delete(life);
+  if (sent.operationKey !== reference.operationKey) throw new ClientError("unavailable");
+  return (result: ClientOperationResult) => {
+    const saved = resultTarget(result) ?? aftercareResult(result);
+    return saved && saved.orderId === sent.orderId && saved.kind === sent.kind && saved.id === sent.id && saved.revision === sent.revision;
+  };
 }
 
 // 每次准备或回读独占观察器，不缓存客户快照，不增加请求。正式端口先核对原号、主体、动作与目标。
@@ -72,7 +86,10 @@ export function withDeliveryResults(http: OrdersClientRequest, port: ExceptionsC
       return { reference: prepared.reference, async execute(active) {
         const result = await prepared.execute(active);
         active.assertCurrent();
-        return original.checked(result, orderId, fromDeliveryId);
+        const checked = original.checked(result, orderId, fromDeliveryId);
+        const saved = resultTarget(checked) ?? aftercareResult(checked);
+        if (saved) returning.set(active, { operationKey: checked.reference.operationKey, orderId, kind: saved.kind, id: saved.id, revision: saved.revision });
+        return checked;
       } };
     };
   const observed = { ...port };

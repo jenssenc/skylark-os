@@ -19,6 +19,7 @@ const confirmations = {
   "reject-transport-change-agreement": "拒绝本版变更方案，交回企业处理。",
   "save-transport-insurance": "按原件登记保单，等待企业核验。承保结果以保险人确认为准。",
   "withdraw-transport-insurance": "撤回这份尚未核验的登记，实际保险合同不变。",
+  "supplement-transport-insurance": "已核对原异常、报案号和覆盖段，确认向合同企业补件。保险人受理、核准和付款需分别核实。",
   "submit-transport-claim": "按原异常和实际受损货物申请索赔，责任和赔付金额待核定。",
   "accept-transport-claim": "同意本版本的赔付金额及责任方案，实际到账另行核实。",
   "reject-transport-claim": "确认拒绝本版本的赔付方案。",
@@ -119,12 +120,17 @@ export function aftercareReview(action: string, page: ClientPageData, request: C
   const confirm = confirmations[action];
   const orderForm = action === "save-transport-change" || action === "save-transport-insurance" || action === "submit-transport-claim";
   const lines = page.items.filter(row => action === "submit-transport-claim" && ["claim-incident", "claim-order"].includes(row.id)
+    || action === "supplement-transport-insurance" && ["insurance-incident", "insurance-order"].includes(row.id)
     || !row.destination && row.id !== "contract" && (!orderForm || ["state", "category", "resolution"].includes(row.id)))
     .map(row => [row.title, row.status, row.detail].filter(Boolean).join(" · "));
   let problem: string | undefined;
   if (!page.actionBasis) problem = mismatch;
   else if (action === "save-transport-insurance" || action === "submit-transport-claim") problem = cargoDetails(action, page, request, values, lines);
   else if (action === "save-transport-change") problem = changeDetails(page, request, values, lines);
+  else if (action === "supplement-transport-insurance") {
+    if (!values.material?.trim() || !values.evidence?.trim()) problem = "请填写补件内容及材料、提交依据。";
+    lines.push("本次补件 · " + (values.material ?? ""));
+  }
   else if (returning(action)) problem = returnDetails(action, page, request, values, lines);
   else if (values.category || values.occurredAt || values.description) {
     if (values.occurredAt && !(Date.parse(values.occurredAt) <= Date.now())) problem = "异常发生时间不能在未来。";

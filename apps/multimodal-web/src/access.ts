@@ -11,7 +11,7 @@ import { createCustomerWaybillTrackingPort } from "./transport/waybill-tracking"
 import { createCustomerOrderFlowPorts } from "./transport/customer-order-flow";
 import { createCustomerAftercareClientPort } from "./transport/customer-aftercare";
 import { createCustomerDeliveryProgressPort } from "./transport/delivery-progress";
-import { receiptAction } from "./transport/delivery-result";
+import { receiptAction, returnedDeliveryCheck } from "./transport/delivery-result";
 import { exceptionsClientRoutes } from "./transport/exceptions";
 import { deliveryReceiptFileDestination } from "./transport/receipt-file";
 import { financialAction } from "./finance/results";
@@ -87,6 +87,19 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
         if (request.purpose !== "page" && !request.actionId) return { status: "denied" };
         const page = request.request ?? { params: {}, search: "" };
         if (drafts.has(request.routeId) && page.params.id) return { status: "denied" };
+        const aftercare = request.actionId && (receiptAction(request.actionId) || aftercareAction(request.actionId));
+        if (request.purpose === "action" && aftercare && request.reference) {
+          const ref = request.reference;
+          if (ref.coreId !== request.coreId || ref.routeId !== request.routeId || ref.actionId !== request.actionId
+            || ref.targetId !== page.params.id) return { status: "denied" };
+          // 签收和售后提交会改变原页，不能用失效表单或更新后的方案替代本次原收据。
+          const check = returnedDeliveryCheck(lifetime, ref);
+          if (check) {
+            const result = await policy.receipt(ref, request.scope, lifetime);
+            lifetime.assertCurrent();
+            return { status: check(result) ? "allowed" : "unavailable" };
+          }
+        }
         if (request.purpose === "action" && request.actionId && surplusAction(request.actionId) && request.reference) {
           const ref = request.reference;
           if (ref.coreId !== request.coreId || ref.routeId !== request.routeId || ref.actionId !== request.actionId
@@ -104,10 +117,10 @@ export function createMultimodalClientAccess(http: OrdersClientRequest, session:
           return { status: result.status === "recorded" ? "allowed" : "unavailable" };
         }
         const currentPage = await policy.read(page, request.scope, lifetime);
-        if (request.purpose === "action" && !request.reference && request.actionId) {
+        if (request.purpose === "action" && (!request.reference || aftercare) && request.actionId) {
           if (currentPage.availableActionIds?.includes(request.actionId) === false) return { status: "unavailable" };
           // 提交前核所见批次、项目授权和账票依据。派发后记录本就可能变化，只核原操作结果。
-          if ((receiptAction(request.actionId) || aftercareAction(request.actionId) || financialAction(request.actionId)
+          if ((aftercare || financialAction(request.actionId)
             || coordinationAction(request.actionId) || request.actionId === "request-quote-negotiation" || request.actionId === "accept-quote")
             && (!page.actionBasis || page.actionBasis !== currentPage.actionBasis))
             return { status: "unavailable" };

@@ -21,6 +21,7 @@ export const aftercare = {
   "reject-transport-change-agreement": ["prepareChangeAgreementReject", "change_request", "reviewing", "record"],
   "save-transport-insurance": ["prepareInsuranceSave", "policy", "draft", "order"],
   "withdraw-transport-insurance": ["prepareInsuranceWithdraw", "policy", "withdrawn", "record"],
+  "supplement-transport-insurance": ["prepareInsuranceSupplement", "incident", "open", "record"],
   "submit-transport-claim": ["prepareClaimSubmit", "claim", "submitted", "incident"],
   "accept-transport-claim": ["prepareClaimAccept", "claim", "confirmed", "record"],
   "reject-transport-claim": ["prepareClaimReject", "claim", "rejected", "record"],
@@ -67,6 +68,7 @@ export function checkedAftercare(value: Extract<ClientOperationResult, { status:
     throw new ClientError("unavailable");
   const saved = single(kind, state, target === "record" ? targetId : undefined);
   const destination = actionId === "submit-transport-incident-draft" ? single("incident", "open") : saved;
-  const verified = { ...value, [key]: destination };
+  const verified = { ...value, [key]: destination, ...(actionId === "supplement-transport-insurance"
+    ? { message: "本次保险补件已交给合同企业。请回到原异常核对本人补件、保险人回复和后续进度。" } : {}) };
   return verified;
 }
