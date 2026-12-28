@@ -84,7 +84,10 @@ export function withCustomerInsuranceCoverage(factory: InsuranceClientFactory): 
         if (after.source.projectId !== before.source.projectId || JSON.stringify(after.policies.get(id)) !== JSON.stringify(reference))
           throw new ClientError("stale");
         lifetime.assertCurrent();
-        return { ...page, items: [...page.items, { id: "insurance-origin-coverage", title: "返回所查合同的逐段覆盖",
+        // 项目保单登记合同可能与所查合同不同。只合并指向同一份覆盖的入口。
+        const items = page.items.filter(item => item.destination?.routeId !== routes.insuranceCoverage
+          || item.destination.params?.id !== orderId);
+        return { ...page, items: [...items, { id: "insurance-origin-coverage", title: "返回所查合同的逐段覆盖",
           detail: `本次覆盖引用修订 ${revision}；保单登记、原件核验及实际承保分别核对。`,
           destination: { routeId: routes.insuranceCoverage, params: { id: orderId } } }] };
       }

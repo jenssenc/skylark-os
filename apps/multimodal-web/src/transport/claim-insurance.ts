@@ -77,8 +77,8 @@ export function withCustomerClaimInsurance(factory: ClaimClientFactory): ClaimCl
       lifetime.assertCurrent();
       return { ...page, title: `本索赔引用的保单 · 修订 ${reference.revision}`, items: [...page.items,
         { id: "policy-claim-version", title: "本索赔的保单引用", detail: `此页显示修订 ${reference.revision} 的历史状态。赔付结果以原索赔办理状态为准。` },
-        { id: "policy-claim-current", title: "查看当前保单", destination: { routeId: routes.record, params: { kind: "policy", id: reference.id } } },
-        { id: "policy-claim-return", title: "返回本次索赔与赔付费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id } } }
+        { id: "policy-claim-current", title: "查看当前保单", destination: { routeId: routes.record, params: { kind: "policy", id: reference.id, orderId: policy.orderId } } },
+        { id: "policy-claim-return", title: "返回本次索赔与赔付费用状态", destination: { routeId: routes.record, params: { kind: "claim", id: claim.id, orderId: claim.orderId } } }
       ] };
     } };
   };
