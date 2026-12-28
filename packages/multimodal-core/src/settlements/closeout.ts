@@ -335,7 +335,7 @@ export class SettlementCloseoutService {
       }
     }
     const payment = await paymentCloseoutFacts(context, business, charges, movements);
-    for (const reason of payment.financialBlockers) block(reason, null, "payment");
+    for (const item of payment.financialBlockers) block(item.reason, item.source, "payment");
     if (payment.facts.length) financialFacts.push(payment.facts);
     if (!source.financialSourceComplete && !financialBlockers.size) block("本合同财务义务的完整依据尚待核实");
     // 同一附加费核准和入账版本已进入原 sourceVersion；增加可读明细不应重新打开未变化的旧报告。

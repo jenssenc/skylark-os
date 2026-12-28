@@ -15,7 +15,7 @@ import { adjustedReceiptAmount, assertPaymentTotal, paymentConfirmationFingerpri
 import type { PaymentOrderSources } from "./ports";
 import { assertPaymentIntegrationBinding } from "./binding";
 import { assertOperationsEnterprises } from "../../reporting/operations/access";
-import { applyVerifiedPaymentObservationIn, recordPaymentResultIn, type VerifiedPaymentObservationContext } from "./observations";
+import { applyVerifiedPaymentObservationIn, originalDispatchIn, recordPaymentResultIn, type VerifiedPaymentObservationContext } from "./observations";
 import { readStatementDisputeCoverageIn } from "../statement-disputes/exposure";
 import type { StatementDisputeRepository } from "../statement-disputes/ports";
 import { assertSettlementReceiptAuthority } from "../receipt-authority";
@@ -232,12 +232,11 @@ export class SettlementPaymentOrderService {
     const parsed = ConfirmPaymentOrder.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-order-confirm:${id}`, parsed, context => this.confirmIn(context, id, parsed));
   }
-  /** customerConfirmation仅由原客户事务在全项复权后生成，不可绑定HTTP请求正文。 */
-  async confirmIn(context: SettlementContext, id: string, input: unknown,
-    customerConfirmation?: NonNullable<Awaited<ReturnType<PaymentOrderSources["confirmation"]>>>): Promise<{ kind: "payment_order"; value: PaymentOrder }> {
-      const parsed = ConfirmPaymentOrder.parse(input);
-      const previous = await this.find(context, id); this.runner.expected(previous, parsed.expectedRevision);
-      if (previous.state !== "prepared" || Date.parse(previous.expiresAt) <= this.runner.clock().getTime() || previous.channelStatus === "not_connected") settlementConflict("须在有效期内确认可用的原付款方案");
+  /** 确认和首次外发均核冻结明细。已外发后只查原派发，不用当前余额或有效期否定原结果。 */
+  private async assertFrozenIn(context: SettlementContext, previous: PaymentOrder) {
+      assertPaymentTotal(previous);
+      if (Date.parse(previous.expiresAt) <= this.runner.clock().getTime() || previous.channelStatus === "not_connected")
+        settlementConflict("付款方案已过期或渠道未接通，请核对原付款单");
       for (const item of previous.items) {
         const contract = await this.contract(context, { ...item, business: item.contract.business });
         if (paymentFingerprint(contract) !== paymentFingerprint(item.contract)) settlementConflict("原合同付款依据已变化，请重新准备");
@@ -255,6 +254,14 @@ export class SettlementPaymentOrderService {
         const current = await this.sources.channel?.(context.store, context.access, previous.channel.id, previous.items.map(item => item.merchant));
         if (!current || paymentFingerprint(PaymentChannel.parse(current)) !== paymentFingerprint(previous.channel)) settlementConflict("原渠道能力或授权已变化");
       }
+  }
+  /** customerConfirmation仅由原客户事务在全项复权后生成，不可绑定HTTP请求正文。 */
+  async confirmIn(context: SettlementContext, id: string, input: unknown,
+    customerConfirmation?: NonNullable<Awaited<ReturnType<PaymentOrderSources["confirmation"]>>>): Promise<{ kind: "payment_order"; value: PaymentOrder }> {
+      const parsed = ConfirmPaymentOrder.parse(input);
+      const previous = await this.find(context, id); this.runner.expected(previous, parsed.expectedRevision);
+      if (previous.state !== "prepared") settlementConflict("须先核对未确认的原付款方案");
+      await this.assertFrozenIn(context, previous);
       const fingerprint = paymentConfirmationFingerprint(previous);
       let confirmation = customerConfirmation ?? await this.sources.confirmation?.(context.store, context.access, previous, parsed.confirmationReference, fingerprint);
       if (!confirmation && previous.channelStatus === "manual" && parsed.externalConfirmation) {
@@ -274,16 +281,28 @@ export class SettlementPaymentOrderService {
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-order-${parsed.decision}:${id}`, parsed, async context => {
       const previous = await this.find(context, id); this.runner.expected(previous, parsed.expectedRevision);
       if (parsed.decision === "cancel_prepared" && previous.state !== "prepared") settlementConflict("有效待付及已外发请求必须以原失败或关单结果释放");
-      if (parsed.decision === "start" && (previous.state !== "pending" || previous.channelStatus !== "ready" || !previous.confirmation)) settlementConflict("须有原已确认且真实可用的渠道付款方案");
-      if (parsed.decision === "unknown" && !["processing", "unknown"].includes(previous.state)) settlementConflict("未外发付款不能标记渠道结果未知");
+      if (parsed.decision === "start") {
+        if (previous.state !== "pending" || previous.channelStatus !== "ready" || !previous.channel || previous.dispatchOperationId
+          || previous.confirmation?.fingerprint !== paymentConfirmationFingerprint(previous)
+          || previous.items.some(item => item.state !== "pending" || item.integrationBinding || item.debtApplied || item.receiptMovementId))
+          settlementConflict("须有原已确认且未外发的渠道付款方案");
+        await this.assertFrozenIn(context, previous);
+      }
+      if (parsed.decision === "unknown") {
+        // 人工总单的待核来自某一本方子单，不能据此把其他合同也改成渠道待核。
+        if (!previous.dispatchOperationId || !["processing", "unknown"].includes(previous.state)
+          || !previous.items.some(item => item.state === "processing")) settlementConflict("只有已派发且仍在处理的渠道付款可以登记结果未知，请逐笔核对原子单");
+        await originalDispatchIn(context.store, context.access.tenantId, previous);
+      }
       const state = parsed.decision === "start" ? "processing" : parsed.decision === "unknown" ? "unknown" : "closed";
       const bindings = new Map<string, PaymentItem["integrationBinding"]>();
       if (parsed.decision === "start") for (const item of previous.items) {
-        if (item.debts.some(debt => debt.statementId !== null)) await this.debts(context, item, previous.id);
         const fact = await this.sources.integrationBinding?.(context.store, context.access, previous, item, parsed.operationId);
         if (!fact) settlementConflict("尚未核实底座支付的原企业商户及配置绑定，不能登记外发");
         bindings.set(item.id, assertPaymentIntegrationBinding(previous, item, parsed.operationId, fact));
       }
+      if (parsed.decision === "start" && Date.parse(previous.expiresAt) <= this.runner.clock().getTime())
+        settlementConflict("付款方案已过期，不能登记新的渠道外发");
       const value = PaymentOrderSchema.parse({ ...previous, ...this.runner.stamp(context, previous), state,
         items: previous.items.map(item => ["succeeded", "failed", "closed"].includes(item.state) ? item : { ...item, state, integrationBinding: bindings.get(item.id) ?? item.integrationBinding }),
         dispatchOperationId: parsed.decision === "start" ? parsed.operationId : previous.dispatchOperationId, evidence: parsed.evidence });
@@ -325,7 +344,8 @@ export class SettlementPaymentOrderService {
       const { item } = await this.readSellerIn(context, previous, itemId);
       if (previous.channelStatus !== "manual" || !["pending", "unknown"].includes(item.state) || item.receiptMovementId || item.debtApplied)
         settlementConflict("只有尚未核实到账的本方人工待付单可记录人工核对结果");
-      if (!previous.confirmation || Date.parse(parsed.occurredAt) < Date.parse(previous.confirmation.confirmedAt) || Date.parse(parsed.occurredAt) > this.runner.clock().getTime())
+      if (!previous.confirmation || previous.confirmation.fingerprint !== paymentConfirmationFingerprint(previous)
+        || Date.parse(parsed.occurredAt) < Date.parse(item.manualOutcome?.occurredAt ?? previous.confirmation.confirmedAt) || Date.parse(parsed.occurredAt) > this.runner.clock().getTime())
         settlementConflict("须记录本次待付方案确认后真实发生的核对时间");
       const updated = PaymentOrderSchema.parse({ ...previous, ...this.runner.stamp(context, previous), enterpriseId: previous.enterpriseId,
         items: previous.items.map(value => value.id === itemId ? { ...value, state: parsed.outcome,
