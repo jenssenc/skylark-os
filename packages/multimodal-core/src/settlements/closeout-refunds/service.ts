@@ -43,11 +43,11 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
     await authorize(context, business);
     const native = options.nativeIn(context), joined = await options.repositoriesIn(context, native);
     if (joined.native !== native || joined.store !== store || joined.tenantId !== access.tenantId) return denied();
-    const selected = await candidates(context, joined, business), facts: unknown[] = [], reasons = new Set<string>();
+    const selected = await candidates(context, joined, business), facts: unknown[] = [], reasons = new Map<string, string | null>();
     const checked: Refund[] = [], applications: RefundApplication[] = [], currentRefunds = new Map<string, Refund>();
     let complete = true, pending = false;
-    const missing = (message: string) => { complete = false; reasons.add(message); };
-    const block = (message: string) => { pending = true; reasons.add(message); };
+    const missing = (message: string) => { complete = false; reasons.set(message, null); };
+    const block = (message: string, movementId: string) => { pending = true; reasons.set(message, movementId); };
     const owned = (value: { id: string; tenantId: string; enterpriseId: string }, id: string) => {
       if (value.id !== id || value.tenantId !== access.tenantId || value.enterpriseId !== enterprise.id) return denied();
     };
@@ -75,13 +75,15 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
       checked.push(value); return matches;
     };
     const refundStatus = async (value: Refund) => {
-      if (["draft", "reserved", "unknown"].includes(value.state)) return block(`退款${value.id}尚未完成原退款办理`);
+      if (value.state === "draft") return block(`退款${value.id}仍为草稿，须办理或按原依据取消`, value.movementId);
+      if (value.state === "reserved") return block(`退款${value.id}已占用，待核实原退款结果`, value.movementId);
+      if (value.state === "unknown") return block(`退款${value.id}结果未知，请只核对原操作和原凭据`, value.movementId);
       // failed只证明本次未付出，不证明原退款义务消失；不据余额或另一个成功号自动消除旧意图。
       if (value.state === "failed") {
         const resolution = await options.failedRefundIn?.(context, value);
         if (resolution) facts.push(["refund_followup", value.id, resolution]);
         if (resolution?.fulfilled) return;
-        return block(`退款${value.id}失败后的原退款义务尚待处置核定`);
+        return block(`退款${value.id}失败后的原退款义务尚待处置核定`, value.movementId);
       }
       if (value.state === "cancelled") { if (!value.evidence) missing(`退款${value.id}缺原取消依据`); return; }
       if (!value.resultReference || !value.resultEvidence || !value.resultAt || !value.resultBy) {
@@ -122,11 +124,13 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
         if (!originalRelated && !currentRelated) continue;
         if (!current || originalRelated === null || currentRelated === null) continue;
         if (intent(current) !== intent(value.draft)) {
-          if (value.state !== "withdrawn") block(`退款申请${value.id}原意图尚未处理，后改草稿不能替代原申请`);
+          // 后改草稿可能属于其他合同。只链接已按本合同核过的款项。
+          if (value.state !== "withdrawn") block(`退款申请${value.id}原意图尚未处理，后改草稿不能替代原申请`,
+            originalRelated ? value.draft.movementId : current.movementId);
           continue;
         }
         if (value.state === "withdrawn" && ["draft", "cancelled"].includes(current.state)) continue;
-        if (value.state === "submitted" || value.state === "returned") block(`退款申请${value.id}尚待审核或重新办理`);
+        if (value.state === "submitted" || value.state === "returned") block(`退款申请${value.id}尚待审核或重新办理`, current.movementId);
         if (value.handling && (value.handling.refundRevision > current.revision
           || value.handling.refundRevision === current.revision && (value.handling.state !== current.state || value.handling.sourceUpdatedAt !== current.updatedAt)))
           settlementConflict("退款申请办理引用与原退款版本不一致");
@@ -143,8 +147,12 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
     await authorize(context, business);
     if (options.nativeIn(context) !== native) return denied();
     for (const value of checked) await assertSettlementReceiptAuthority(context, runner.sources, { kind: "refund", value, reversals: [] });
-    const messages = [...reasons];
-    return { complete, pending, reasons: messages.length > 100 ? [...messages.slice(0, 100), `另有${messages.length - 100}项退款依据待处理，请沿原退款及申请列表核对`] : messages,
+    const messages = [...reasons.keys()].slice(0, 100);
+    if (reasons.size > 100) messages.push(`另有${reasons.size - 100}项退款依据待处理，请沿原退款及申请列表核对`);
+    return { complete, pending, reasons: messages, pendingReview: messages.map(reason => {
+      const id = reasons.get(reason);
+      return { reason, area: "refund", source: id ? { kind: "movements", id } : null };
+    }),
       hasRecords: facts.length > 0, sourceFingerprint: requestFingerprint({ business, facts }) };
   };
   return { readIn, wrapCloseoutSource: original => async (store, access, enterpriseId, input) => {
@@ -156,7 +164,7 @@ export function createCloseoutRefundParticipant<Native extends object>(options: 
     const refunds = await readIn(context, business), sourceVersion = refunds.hasRecords
       ? requestFingerprint({ original: source.sourceVersion, refunds: refunds.sourceFingerprint }) : source.sourceVersion;
     return { ...source, sourceVersion, financialSourceComplete: source.financialSourceComplete && refunds.complete && !refunds.pending,
-      pendingReview: [...source.pendingReview ?? [], ...refunds.reasons.map(reason => ({ area: "refund" as const, reason, source: null }))],
+      pendingReview: [...source.pendingReview ?? [], ...refunds.pendingReview],
       reasons: [...new Set([...source.reasons, ...refunds.reasons])], ...(source.details ? { details: { ...source.details, sourceVersion } } : {}) };
   } };
 }

@@ -448,11 +448,11 @@ export function createCloseoutContractFeesSource(options: Options) {
         return settlementConflict("附加费核准依据与本合同原入账价税不一致");
       seen.add(key);
     }
-    if ([...ownCharges.entries()].some(([key,charge])=>charge.state!=="void"
-      && (business.kind === "service" || ["order","service"].includes(charge.source.kind) || charge.source.kind==="commission" && procurementRead==="read")
-      && !seen.has(key))) {
-      pending++;
-      reasons.push("存在无法对应原成交或采购约定的实际费用，须核实原收费依据");
+    for (const [key, charge] of ownCharges) {
+      if (charge.state === "void" || seen.has(key)) continue;
+      if (business.kind === "service" || ["order", "service"].includes(charge.source.kind)
+        || charge.source.kind === "commission" && procurementRead === "read")
+        review(charge.direction === "payable" ? "procurement" : "sales", `费用 ${charge.id} 无法对应原成交或采购约定，须核实原收费依据`, charge);
     }
     if (pending) reasons.push("原合同或采购委托有收费行、接受依据或取消事项待核，请查看逐行核对");
 

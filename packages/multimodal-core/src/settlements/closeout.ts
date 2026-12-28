@@ -158,7 +158,11 @@ export class SettlementCloseoutService {
       || contractFees.business.kind !== business.kind || contractFees.business.id !== business.id)) settlementConflict("合同收费行与原结单业务不一致");
     if (!details) reasons.push("原数量、单证、异常、票据义务及附件明细尚未接入，结单资料不完整");
     if (details && details.sourceVersion !== source!.sourceVersion) settlementConflict("结单明细与原来源版本不一致");
-    if (!original!.financialSourceComplete && !original!.pendingReview?.some(item => item.area === "scope")) {
+    const serviceScope = original!.serviceScopeReasons;
+    if (business.kind === "service" && serviceScope) {
+      // 原合同范围与各参加者的缺口分开显示。退款待核不表示已验收的合同重新缺少验收或计费范围。
+      for (const reason of serviceScope) block(reason);
+    } else if (!original!.financialSourceComplete && !original!.pendingReview?.some(item => item.area === "scope")) {
       // 项目汇总只取得阻断项。按合同分开提示各岗核实范围，不能从已入账行推定全部义务齐备。
       if (business.kind === "transport") {
         block("请核实运输合同的生效范围、变更和终止责任");
@@ -172,7 +176,11 @@ export class SettlementCloseoutService {
       if (!source.additionalFeeVersion) block("本合同附加及迟来费用的核准范围待核", null, "additional");
       if (!this.runner.sources.invoiceCloseout || !source.financialSourceVersion) block("原票据及红冲核对来源待核", null, "invoice");
     }
-    for (const pending of original!.pendingReview ?? []) block(pending.reason, pending.source, pending.area);
+    const refundMovements = new Set<string>();
+    for (const pending of original!.pendingReview ?? []) {
+      block(pending.reason, pending.source, pending.area);
+      if (pending.area === "refund" && pending.source?.kind === "movements") refundMovements.add(pending.source.id);
+    }
     if (contractFees) {
       if (!contractFees.salesRead) block("未能核实原客户接受的报价版本", null, "sales");
       if (contractFees.procurementRead === "unavailable") block("尚未取得本合同的全部委托、接受及取消记录", null, "procurement");
@@ -296,7 +304,9 @@ export class SettlementCloseoutService {
       const relevantIds = new Set(relevantAllocations.map(value => value.id));
       const relevantRefunds = refunds.filter(refund => sourceBound && moneyCents(refund.unallocatedAmount) > 0n
         || refund.allocations.some(line => relevantIds.has(line.allocationId)));
-      if (relevantRefunds.some(value => activeRefund(value) || value.state === "draft")) block(`收付款${movement.id}存在本合同未处理退款`, target, "refund");
+      // 有逐笔退款待办时不重复按整笔款项计数。没有接入明细或明细超出上限时仍拦截原账。
+      if (!refundMovements.has(movement.id) && relevantRefunds.some(value => activeRefund(value) || value.state === "draft"))
+        block(`收付款${movement.id}存在本合同未处理退款`, target, "refund");
       if (!sourceBound || disposition) financialFacts.push({ movement, allocations: relevantAllocations, refunds: relevantRefunds, undisposed, disposition });
       else {
         // 没有跨合同用途的原款项保持原指纹与历史核对口径。
@@ -307,8 +317,10 @@ export class SettlementCloseoutService {
     const payment = await paymentCloseoutFacts(context, business, charges, movements);
     for (const reason of payment.financialBlockers) block(reason, null, "payment");
     if (payment.facts.length) financialFacts.push(payment.facts);
+    if (!source.financialSourceComplete && !financialBlockers.size) block("本合同财务义务的完整依据尚待核实");
     // 同一附加费核准和入账版本已进入原 sourceVersion；增加可读明细不应重新打开未变化的旧报告。
-    const { additionalFees: _additionalFees, additionalFeeVersion: _checkedAdditional, financialSourceVersion, pendingReview: _pendingReview, ...fingerprintSource } = source;
+    const { additionalFees: _additionalFees, additionalFeeVersion: _checkedAdditional, financialSourceVersion,
+      pendingReview: _pendingReview, serviceScopeReasons: _serviceScope, ...fingerprintSource } = source;
     if (fingerprintSource.details) fingerprintSource.details = { ...fingerprintSource.details, ...closeoutReferenceRows(fingerprintSource.details) };
     const fingerprint = createHash("sha256").update(JSON.stringify({ source: fingerprintSource, financialFacts })).digest("hex");
     // 保存时仍核对整份报告。比较已确认版本时，普通蓝票进度不撤销财务确认，当前超开和差异仍逐项拦截。

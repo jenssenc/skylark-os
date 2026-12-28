@@ -123,6 +123,8 @@ export interface SettlementSupplierRefundBasis extends SettlementRefundFact {
   feeCreditAvailableAmount?: string;
 }
 export interface SettlementCloseoutFact {
+  /** 仅原独立服务合同的计费范围和验收。退款、成本等参加者仍可独立阻断结清。 */
+  serviceScopeReasons?: string[];
   /** 实际来源返回的待办；从原账重新形成，不作为历史报告的第二套结论。 */
   pendingReview?: import("./contracts").CloseoutFinancialBlocker[];
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
