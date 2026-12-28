@@ -102,7 +102,7 @@ export function withCustomerClaimOrigins(factory: ExceptionsFactory): Exceptions
         const { id, orderId, revision, state, requestedAmount, currency, offer } = claim;
         return { ...page, [original]: { id, orderId, revision, state, requestedAmount, currency, offer,
           enterpriseId: claim.enterpriseId, customerId: claim.counterparty.directoryPartyId }, items: [...page.items,
-          { id: "claim-original-incident", title: "查看所关联异常的当前记录", detail: `本索赔引用异常修订 ${claim.incidentRevision}。`,
+          { id: "claim-original-incident", title: "查看所关联异常的当前记录", detail: `原异常号 ${claim.incidentId} · 本索赔引用修订 ${claim.incidentRevision}。`,
             destination: { routeId: routes.record, params: { kind: "incident", id: claim.incidentId, orderId: claim.orderId,
               claimOriginId: claim.id, claimOriginRevision: String(claim.revision) } } },
           { id: "claim-original-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: claim.orderId } } }
