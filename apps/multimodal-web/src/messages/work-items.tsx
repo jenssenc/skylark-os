@@ -24,39 +24,48 @@ function MessageOriginLinks({ context, http }: { context: ClientPageSupplementCo
   const { view, routeId, generation, request, page, disabled } = context;
   const session = view.getSnapshot().session;
   const scopeKey = session.status === "authenticated" ? clientScopeKey(session.scope) : "";
-  const key = JSON.stringify([scopeKey, generation, routeId, request.params.id, page.actionBasis]);
-  const live = useRef({ key, disabled }); live.current = { key, disabled };
-  const [result, setResult] = useState<{ key: string; items: ClientItem[] }>();
+  const [attempt, retry] = useState(0);
+  const key = JSON.stringify([scopeKey, generation, routeId, request.params.id, page.actionBasis, attempt]);
+  const live = useRef({ key, disabled, page }); live.current = { key, disabled, page };
+  const [result, setResult] = useState<{ key: string; page: typeof page; items: ClientItem[] }>();
   const current = () => {
     const now = view.getSnapshot();
-    return live.current.key === key && !live.current.disabled && now.generation === generation && now.destination?.routeId === routeId
-      && now.page.status === "ready" && now.page.data?.actionBasis === page.actionBasis && now.session.status === "authenticated"
+    return live.current.key === key && live.current.page === page && !live.current.disabled && now.generation === generation
+      && now.destination?.routeId === routeId && now.destination.params?.id === request.params.id
+      && now.page.status === "ready" && now.page.data === page && now.session.status === "authenticated"
       && now.session.scope.principal.audience === "client" && clientScopeKey(now.session.scope) === scopeKey;
   };
   useEffect(() => {
-    if (disabled || !scopeKey || !page.actionBasis) return;
+    if (disabled || !scopeKey || !page.actionBasis || !current()) return;
     let active = true;
     const slot = `ordinary-message-origin-links:${generation}`;
     setResult(undefined);
     const stop = view.subscribe(() => { if (!current()) view.runtime.cancel(slot); });
     void view.runtime.withAccess(routeId, "page", slot, (scope, life) => readCustomerMessageOriginsWithAnnouncement(http, request, page, scope, life), undefined, { request })
-      .then(items => { if (active && current()) setResult({ key, items }); })
+      .then(items => { if (active && current()) setResult({ key, page, items }); })
       .catch(error => {
-        if (active && current() && !(error instanceof ClientError && error.code === "stale"))
-          setResult({ key, items: [{ id: "origin-read-unavailable", title: "暂时无法读取关联业务，请刷新消息后重试。" }] });
+        if (!active || !current()) return;
+        setResult({ key, page, items: [error instanceof ClientError && error.code === "stale"
+          ? { id: "origin-version-changed", title: "消息已变化，请刷新消息后核对原业务。" }
+          : { id: "origin-read-unavailable", title: "暂时无法读取关联业务，请确认当前货主身份或稍后重试。" }] });
       }).finally(stop);
     return () => { active = false; stop(); view.runtime.cancel(slot); };
-  }, [key, disabled, view, http]);
-  if (result?.key !== key || !current()) return null;
+  }, [key, page, disabled, view, http]);
+  if (!current()) return null;
+  if (result?.key !== key || result.page !== page) return attempt ? <p role="status">正在重新核对原业务…</p> : null;
   const prefix = routeId.startsWith("multimodal.") ? "multimodal." : "";
   const items = result.items.flatMap(item => {
     if (!item.destination) return [item];
     const destination = { ...item.destination, routeId: `${prefix}${item.destination.routeId}` };
     return view.runtime.routes.some(target => target.id === destination.routeId) ? [{ ...item, destination }] : [];
   });
+  // 只重读本消息和原业务。避免重新进入详情触发已读动作，或拿新的消息版本代替当前依据。
+  const canRetry = items.some(item => ["original-exception-unavailable", "original-exception-order-unavailable", "origin-read-unavailable"].includes(item.id));
   return items.length ? <section aria-label="原业务详情"><h2>原业务详情</h2><ul>{items.map(item => <li key={item.id}>{item.destination
     ? <a href={clientHash(item.destination)} onClick={event => { if (!current()) event.preventDefault(); }}>{item.title}</a> : item.title}
-    {item.detail && <p>{item.detail}</p>}</li>)}</ul></section> : null;
+    {item.detail && <p>{item.detail}</p>}</li>)}</ul>
+    {canRetry && <button type="button" onClick={() => { if (current()) retry(n => n + 1); }}>重新核对原业务</button>}
+  </section> : null;
 }
 
 function MessageWorkItems({ context, http }: { context: ClientPageSupplementContext; http: OrdersClientRequest }) {
