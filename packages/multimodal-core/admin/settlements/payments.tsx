@@ -4,7 +4,7 @@ import { useEffect, useState, type ComponentType } from "react";
 import { z } from "zod";
 import { SearchField } from "@rental-os/platform-admin/ui";
 import { useMultimodalListState } from "../transport-resources/shared";
-import { columnRole, MultimodalList, ShortCode } from "../list-ui";
+import { columnRole, MultimodalList, RowAction, RowActions, ShortCode } from "../list-ui";
 import { useQuery } from "@tanstack/react-query";
 import dayjs, { type Dayjs } from "dayjs";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
@@ -21,7 +21,7 @@ import { paymentPreparationSource } from "./form-definition";
 import { paymentMovementAction } from "./payment-movement";
 import { PaymentChargePicker, paymentPreparationItems } from "./payment-charge";
 import { PaymentStatementPicker } from "./payment-statement";
-import { PaymentReceiptPicker } from "./payment-receipt";
+import { mayLinkPaymentReceipt, PaymentReceiptPicker, paymentTarget } from "./payment-receipt";
 type Values = Record<string, any>;
 type Kind = "payment-orders" | "payment-items" | "payment-allocations" | "allocation-reversals";
 const labels: Record<string, string> = { prepared: "准备", pending: "待付款", processing: "处理中", succeeded: "已核成功", failed: "已核失败", closed: "已关闭", unknown: "原结果待核", waiting_conditions: "待条件", ready: "待提交", cancelled: "未外发已撤销", reserved: "回退已占额" };
@@ -39,7 +39,16 @@ const definitions = {
   reversal: { title: "核分配回退结果", kind: "allocation-reversals", path: "allocation-reversals/:id/decision", permission: "settlements:refund", schema: DecideAllocationReversal }
 } as const;
 type Action = keyof typeof definitions;
-function paymentReceiptContinuation(input: unknown, scope: { tenantId: string; enterpriseId: string; action: Action; recordId: string }):
+const freshRead = { gcTime: 0, staleTime: 0, refetchOnMount: "always", retry: false } as const;
+function usePaymentScope() {
+  const session = useCoreSession(), { can } = useSettlementNavigation(), tenantId = session.data?.tenantId;
+  const current = () => session.isCurrent("multimodal") && can("settlements:read") ? tenantId : undefined;
+  return { readable: Boolean(current()), current };
+}
+const mayCheckManual = (item: PaymentOrder["items"][number]) => mayLinkPaymentReceipt(item) && item.state !== "succeeded";
+const paymentSource = (enterpriseId: string, sourcePaymentItemId: string, kind: "charges" | "statements" | "movements", recordId: string) =>
+  destination("settlement-payment-source", { enterpriseId, sourcePaymentItemId, kind, recordId });
+function paymentReceiptContinuation(input: unknown, scope: { tenantId: string; enterpriseId: string; action: Action; recordId: string; recoveredId?: string }):
   { label: string; to: ReturnType<typeof destination>; movement?: ReturnType<typeof destination> } | undefined {
   const parsed = SettlementReceiptSchema.safeParse(input), { tenantId, enterpriseId, action, recordId } = scope;
   if (!parsed.success || parsed.data.enterprise.tenantId !== tenantId || parsed.data.enterprise.id !== enterpriseId) return;
@@ -47,24 +56,31 @@ function paymentReceiptContinuation(input: unknown, scope: { tenantId: string; e
   if (result.kind !== "payment_order" && result.kind !== "payment_item" && result.kind !== "payment_allocation" && result.kind !== "allocation_reversal") return;
   const value = result.value;
   if (value.tenantId !== tenantId || value.enterpriseId !== enterpriseId) return;
+  // 同一企业付款办理页只保留一个待核号。换页后查到的收据只指向它自己的对象，不认作当前表单的办理结果。
+  const recovered = scope.recoveredId === parsed.data.operationId;
   const target = (kind: Kind, label: string) => ({ label, to: destination("settlement-payment-detail", { enterpriseId, kind, recordId: value.id }) });
-  if (result.kind === "payment_order" && (action === "prepare" && recordId === "new" || ["confirm", "payment", "observe"].includes(action) && value.id === recordId))
+  if (result.kind === "payment_order" && (recovered || action === "prepare" && recordId === "new" || ["confirm", "payment", "observe"].includes(action) && value.id === recordId))
     return target("payment-orders", "查看原付款总单");
-  if (result.kind === "payment_allocation" && (action === "allocate" && recordId === "new" || action === "allocation" && value.id === recordId))
+  if (result.kind === "payment_allocation" && (recovered || action === "allocate" && recordId === "new" || action === "allocation" && value.id === recordId))
     return target("payment-allocations", "查看原分配计划");
-  if (result.kind === "allocation_reversal" && (action === "reverse" && result.value.planId === recordId || action === "reversal" && value.id === recordId))
+  if (result.kind === "allocation_reversal" && (recovered || action === "reverse" && result.value.planId === recordId || action === "reversal" && value.id === recordId))
     return target("allocation-reversals", "查看原分配回退");
-  if (result.kind === "payment_item" && (action === "receipt" || action === "manual") && value.id === recordId) {
+  if (result.kind === "payment_item" && (recovered || (action === "receipt" || action === "manual") && value.id === recordId)) {
     const { item } = result.value;
-    if (item.id !== recordId || item.enterpriseId !== enterpriseId) return;
+    if (item.id !== value.id || item.enterpriseId !== enterpriseId || item.contract.tenantId !== tenantId || item.contract.enterpriseId !== enterpriseId
+      || item.contract.customerId !== item.customerId || item.merchant.enterpriseId !== enterpriseId) return;
     return { ...target("payment-items", "查看原付款子单"),
-      movement: action === "receipt" && item.receiptMovementId && item.settlementRecordedAt
-        ? destination("settlement-detail", { enterpriseId, kind: "movements", recordId: item.receiptMovementId }) : undefined };
+      movement: (recovered || action === "receipt") && item.receiptMovementId && item.settlementRecordedAt
+        ? paymentSource(enterpriseId, item.id, "movements", item.receiptMovementId) : undefined };
   }
 }
-async function readRecord(request: ReturnType<typeof useCoreRequest>["request"], enterpriseId: string, kind: Kind, id: string, signal: AbortSignal) {
+async function readRecord(request: ReturnType<typeof useCoreRequest>["request"], scope: ReturnType<typeof usePaymentScope>, enterpriseId: string, kind: Kind, id: string, signal: AbortSignal) {
+  const tenantId = scope.current();
+  if (!tenantId || !z.string().uuid().safeParse(id).success) throw new Error("请从当前获权的付款记录重新进入");
   if (!["payment-orders", "payment-items", "payment-allocations", "allocation-reversals"].includes(kind)) throw new Error("付款记录类型无效，请从原工作台重新进入");
   const result = await request(settlementPath(enterpriseId, `${kind}/${id}`), { signal });
+  signal.throwIfAborted();
+  if (scope.current() !== tenantId) throw new Error("付款记录的读取权限已变化");
   const view = kind === "payment-orders" ? { kind, data: PaymentOrderDetail.parse(result) } as const
     : kind === "payment-items" ? { kind, data: SellerPaymentItemSchema.parse(result) } as const
     : kind === "payment-allocations" ? { kind, data: PaymentAllocationDetail.parse(result) } as const
@@ -72,17 +88,18 @@ async function readRecord(request: ReturnType<typeof useCoreRequest>["request"],
   if (view.kind === "payment-allocations" && (view.data.plan.enterpriseId !== enterpriseId || view.data.plan.id !== id
     || view.data.funding.movementId !== view.data.plan.sourceMovementId)) throw new Error("分配记录或资金来源与原企业款项不一致");
   const value = recordValue(view);
-  if (value.enterpriseId !== enterpriseId || value.id !== id) throw new Error("付款记录与原企业或办理对象不一致");
-  if (view.kind === "payment-items" && (view.data.item.id !== id || view.data.item.enterpriseId !== enterpriseId
-    || view.data.item.contract.enterpriseId !== enterpriseId || view.data.item.merchant.enterpriseId !== enterpriseId
-    || view.data.item.contract.tenantId !== view.data.tenantId || view.data.item.contract.customerId !== view.data.item.customerId))
-    throw new Error("本方付款子单与原销售企业、客户或合同不一致");
+  if (value.tenantId !== tenantId || value.enterpriseId !== enterpriseId || value.id !== id) throw new Error("付款记录与当前租户、原企业或办理对象不一致");
+  if (view.kind === "payment-items") paymentTarget(view.data, tenantId, enterpriseId);
   return view;
 }
 type RecordView = Awaited<ReturnType<typeof readRecord>>;
 const recordValue = (value: RecordView) => value.kind === "payment-orders" ? value.data.order : value.kind === "payment-allocations" ? value.data.plan : value.data;
 export function SettlementPaymentsWorkspace() {
-  const observer = useFinanceObserver();
+  const { params } = useSettlementNavigation(), { queryKey } = useCoreRequest();
+  return <PaymentWorkspace key={JSON.stringify([queryKey, params.enterpriseId])} />;
+}
+function PaymentWorkspace() {
+  const observer = useFinanceObserver(), scope = usePaymentScope();
   const { params, navigate } = useSettlementNavigation(), { enterpriseId } = params, { request, queryKey } = useCoreRequest();
   const [kind, setKind] = useMultimodalListState<Exclude<Kind, "allocation-reversals">>([...queryKey, enterpriseId], "payment-tab", "payment-items");
   const [{ offset, limit }, setPage] = useMultimodalListState([...queryKey, enterpriseId, kind], "payment-page", { offset: 0, limit: 20 });
@@ -96,10 +113,19 @@ export function SettlementPaymentsWorkspace() {
   };
   type Row = PaymentOrder | PaymentAllocationPlan | import("zod").z.infer<typeof SellerPaymentItemSchema>;
   const key = [...queryKey, "settlement-payments", enterpriseId, kind, offset, limit];
-  const query = useQuery<{ rows: Row[]; total: number }>({ queryKey: key, queryFn: async ({ signal }) => {
+  const query = useQuery<{ rows: Row[]; total: number }>({ ...freshRead, queryKey: key, enabled: scope.readable, queryFn: async ({ signal }) => {
+    const tenantId = scope.current();
+    if (!tenantId) throw new Error("请先取得本企业付款记录读取权限");
     const value = await request(settlementPath(enterpriseId, kind), { params: { offset, limit }, signal });
-    return kind === "payment-orders" ? PaymentOrderPage.parse(value) : kind === "payment-items" ? SellerPaymentItemPage.parse(value) : PaymentAllocationPage.parse(value);
+    signal.throwIfAborted();
+    const page = kind === "payment-orders" ? PaymentOrderPage.parse(value) : kind === "payment-items" ? SellerPaymentItemPage.parse(value) : PaymentAllocationPage.parse(value);
+    if (scope.current() !== tenantId || page.rows.some(row => row.tenantId !== tenantId || row.enterpriseId !== enterpriseId))
+      throw new Error("付款列表已不属于当前租户或企业，请重新读取");
+    for (const row of page.rows) if ("item" in row) paymentTarget(row, tenantId, enterpriseId);
+    return page;
   } });
+  if (!scope.readable) return <Alert type="warning" title="当前无权查看本企业付款记录" />;
+  const ready = query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
   const workspaceActions: CoreAdminPageAction<unknown>[] = [
     { id: "back", kind: "navigate", label: "返回账务", slot: "navigation", to: destination("settlements-enterprise", { enterpriseId }) },
     { id: "prepare", kind: "navigate", label: "准备付款", permissions: permit("settlements:prepare"), to: formTo(enterpriseId, "prepare") },
@@ -108,8 +134,9 @@ export function SettlementPaymentsWorkspace() {
   return <CorePage actions={observer ? workspaceActions.filter(item => item.id === "back") : workspaceActions} view={<Tabs className="uxd-section-tabs" activeKey={kind} items={[{ key: "payment-items", label: "本方商户子单" }, { key: "payment-orders", label: "获权付款总单" }, { key: "payment-allocations", label: "受益分配" }]}
     onChange={value => { setLookup(""); setInvalid(false); setKind(value as typeof kind); }} />}>
     {invalid && <Alert type="warning" title={`请填写完整的${subject}编号`} />}
+    {query.fetchStatus === "paused" && <Alert type="warning" title="付款列表读取中断，恢复连接后请重新核对" />}
     <MultimodalList<Row> key={kind} controls={<SearchField label={`按编号打开${subject}`} placeholder={`输入完整${subject}编号，回车查看`}
-      value={lookup} onValueChange={value => { setLookup(value); setInvalid(false); }} onSearch={locate} />} caption="付款与受益分配" query={query} queryKey={key} rowKey="id" pagination={{ offset, limit, onChange: (next, size) => setPage({ offset: next, limit: size }) }} columns={[
+      value={lookup} onValueChange={value => { setLookup(value); setInvalid(false); }} onSearch={locate} />} caption="付款与受益分配" query={{ ...query, data: ready ? query.data : undefined }} queryKey={key} rowKey="id" pagination={{ offset, limit, onChange: (next, size) => setPage({ offset: next, limit: size }) }} columns={[
       { title: kind === "payment-items" ? "销方 / 子单号" : kind === "payment-orders" ? "实际付款人 / 总单号" : "受益方 / 分配单号", key: "record", ...columnRole.primary(205), render: (_, value) => <DataTableText primary={"item" in value ? value.item.contract.sellerName : "actualPayer" in value ? value.actualPayer : [...new Set(value.items.map(i => i.beneficiary.accountName))].join("、")} secondary={<ShortCode value={value.id} />} /> },
       { title: kind === "payment-items" ? "购方" : kind === "payment-orders" ? "合同销方" : "来源款项", key: "party", ...columnRole.text(180),
           render: (_, r) => "item" in r ? r.item.contract.buyerName : "actualPayer" in r ? [...new Set(r.items.map(i => i.contract.sellerName))].join("、") : <ShortCode value={r.sourceMovementId} /> },
@@ -128,22 +155,22 @@ export function SettlementPaymentsWorkspace() {
   </CorePage>;
 }
 export function SettlementPaymentDetailPage() {
-  const { params, navigate, can } = useSettlementNavigation(), { enterpriseId, recordId } = params, kind = params.kind as Kind, { request, queryKey } = useCoreRequest();
-  const session = useCoreSession();
-  const query = useQuery({ queryKey: [...queryKey, "settlement-payment-detail", enterpriseId, kind, recordId], queryFn: ({ signal }) => readRecord(request, enterpriseId, kind, recordId, signal) });
-  const view = query.error || query.isPlaceholderData ? undefined : query.data, blocked = !query.isSuccess || query.isFetching || query.fetchStatus !== "idle";
+  const { params, navigate } = useSettlementNavigation(), { enterpriseId, recordId } = params, kind = params.kind as Kind, { request, queryKey } = useCoreRequest();
+  const scope = usePaymentScope();
+  const query = useQuery({ ...freshRead, enabled: scope.readable, queryKey: [...queryKey, "settlement-payment-detail", enterpriseId, kind, recordId],
+    queryFn: ({ signal }) => readRecord(request, scope, enterpriseId, kind, recordId, signal) });
+  const view = scope.readable && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  const blocked = !view;
   const observer = useFinanceObserver();
   const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: "返回付款分配", slot: "navigation", to: destination("settlement-payments", { enterpriseId }) }];
   const action = (name: Action) => actions.push({ id: name, kind: "navigate", label: definitions[name].title, permissions: permit(definitions[name].permission), disabled: blocked, to: formTo(enterpriseId, name, recordId) });
   if (view?.kind === "payment-orders") { if (view.data.order.state === "prepared") action("confirm"); action("payment"); if (view.data.order.dispatchOperationId) action("observe"); }
-  if (view?.kind === "payment-items") { action("receipt"); if (!view.data.item.integrationBinding && ["pending", "unknown"].includes(view.data.item.state)) action("manual"); }
-  if (view?.kind === "payment-items" && view.data.enterpriseId === enterpriseId && view.data.id === recordId
-    && view.data.item.adjustedReceipt && view.data.item.receiptMovementId) actions.push({ id: "adjusted-receipt", kind: "navigate",
-    label: "查看原收款和余款", permissions: permit("settlements:read"),
-    disabled: !query.isSuccess || query.isFetching || query.isPlaceholderData || query.fetchStatus !== "idle",
-    to: destination("settlement-detail", { enterpriseId, kind: "movements", recordId: view.data.item.receiptMovementId }) });
-  if (view?.kind === "payment-items" && query.isSuccess && !query.isPlaceholderData && !query.isFetching && query.fetchStatus === "idle"
-    && can("settlements:read") && session.isCurrent("multimodal") && view.data.tenantId === session.data?.tenantId) {
+  if (view?.kind === "payment-items") {
+    const { item } = view.data;
+    if (mayLinkPaymentReceipt(item)) action("receipt");
+    if (mayCheckManual(item)) action("manual");
+    if (item.receiptMovementId && item.settlementRecordedAt) actions.push({ id: "adjusted-receipt", kind: "navigate",
+      label: "查看原收款和余款", permissions: permit("settlements:read"), to: paymentSource(enterpriseId, recordId, "movements", item.receiptMovementId) });
     const movement = paymentMovementAction(enterpriseId, view.data);
     if (movement) actions.push(movement);
   }
@@ -154,13 +181,19 @@ export function SettlementPaymentDetailPage() {
   }
   if (view?.kind === "allocation-reversals") action("reversal");
   const items = view?.kind === "payment-orders" ? view.data.order.items : view?.kind === "payment-items" ? [view.data.item] : [];
-  const ownItem = view?.kind === "payment-items" && !blocked && session.isCurrent("multimodal") && can("settlements:read")
-    && view.data.tenantId === session.data?.tenantId && view.data.enterpriseId === enterpriseId && view.data.id === recordId ? view.data.item : undefined;
-  const originalBills = [...new Set(ownItem?.debts.flatMap(debt => debt.statementId ? [debt.statementId] : []))];
+  const ownItem = view?.kind === "payment-items" ? view.data.item : undefined;
+  const openSource = (type: "charges" | "statements", id: string) => {
+    if (!scope.current() || !ownItem?.debts.some(line => (type === "charges" ? line.chargeId : line.statementId) === id))
+      throw new Error("请先读取本方付款子单的原明细");
+    const target = paymentSource(enterpriseId, recordId, type, id);
+    navigate(target.pageId, target.params);
+  };
   const adjustedLines = ownItem?.adjustedReceipt?.lines.flatMap(line => line.capacity ? [{ ...line, capacity: line.capacity }] : []);
   return <RecordDetailLayout title="付款与分配原记录" onBack={() => navigate("settlement-payments", { enterpriseId })} header={<CorePage actions={observer ? actions.filter(item => ["back","adjusted-receipt","source-funds"].includes(item.id)) : actions}>{null}</CorePage>}
     facts={view ? [{ key: "id", label: "原编号", value: recordId }, { key: "revision", label: "修订", value: recordValue(view).revision }, { key: "time", label: "来源更新", value: at(recordValue(view).updatedAt) }] : []}>
-    <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}><RecordDetailStack>
+    {!scope.readable && <Alert type="warning" title="当前无权查看这笔付款记录" />}
+    {scope.readable && query.fetchStatus === "paused" && <Alert type="warning" title="付款记录读取中断，恢复连接后请重新核对" />}
+    <QueryState loading={scope.readable && (query.isPending || query.isFetching)} error={scope.readable ? query.error : null} onRetry={() => query.refetch({ throwOnError: true })}><RecordDetailStack>
       {view?.kind === "payment-orders" && <><RecordFacts items={[
         { key: "mode", label: "交易模式", value: view.data.order.transactionMode === "SINGLE_LEAD" ? "单主承运" : "多承运商直接签约" },
         { key: "total", label: "付款总额", value: `${view.data.order.amount} 元` }, { key: "payer", label: "实际付款人", value: view.data.order.actualPayer },
@@ -171,18 +204,24 @@ export function SettlementPaymentDetailPage() {
       {items.length > 0 && <Table rowKey="id" pagination={false} dataSource={items} columns={[
         { title: "销售主体／合同", key: "seller", render: (_, item) => <DataTableText primary={item.contract.sellerName} secondary={item.contract.business.id} /> },
         { title: "金额（元）", dataIndex: "amount" }, { title: "客户付款", dataIndex: "state", render: value => labels[value] },
-        { title: "企业到账", key: "arrival", render: (_, item) => item.receiptMovementId ? `已核实 ${at(item.settlementRecordedAt)}` : "未核实" },
+        { title: "企业到账", key: "arrival", render: (_, item) => item.receiptMovementId && item.settlementRecordedAt ? `已核实 ${at(item.settlementRecordedAt)}` : "未核实" },
         { title: "债务核销", key: "debt", render: (_, item) => item.adjustedReceipt
           ? <DataTableText primary={`${item.adjustedReceipt.basis === "uncontested" ? "按无争议额" : "按调减后额度"}核销 ${item.adjustedReceipt.allocatedAmount} 元`}
             secondary={`到账关联时，本合同未核销 ${item.adjustedReceipt.unallocatedAtLink} 元`} />
-          : item.debtApplied ? "已关联原账" : "未核销" },
-        { title: "收款账户", key: "account", render: (_, item) => `${item.merchant.account.accountName} · ${item.merchant.account.bankName} · ${item.merchant.account.accountNumber}` }
+          : item.debts[0].chargeId === null ? "合同预收，另核用途" : item.debtApplied ? "已关联原账" : "未核销" },
+        { title: "收款账户", key: "account", render: (_, item) => `${item.merchant.account.accountName} · ${item.merchant.account.bankName} · 尾号${item.merchant.account.accountNumber.slice(-4)}` },
+        ...(view?.kind === "payment-orders" ? [{ title: "操作", ...columnRole.actions(), render: (_: unknown, item: PaymentOrder["items"][number]) =>
+          item.enterpriseId === enterpriseId ? <RowAction onClick={() => navigate("settlement-payment-detail", { enterpriseId, kind: "payment-items", recordId: item.id })}>查看本方子单</RowAction> : "由销售方核对" }] : [])
       ]} />}
-      {originalBills.length > 0 && <RecordFacts items={originalBills.map(id => ({ key: id, label: "原付款账单", value:
-        <Button onClick={() => navigate("settlement-detail", { enterpriseId, kind: "statements", recordId: id })}>
-          <DataTableText primary="查看原账单" secondary={id} />
-        </Button>
-      }))} />}
+      {ownItem && <Table caption="本方付款原明细" rowKey={line => line.chargeId ?? "advance"} pagination={ownItem.debts.length > 10 ? { pageSize: 10 } : false} dataSource={ownItem.debts} columns={[
+        { title: "原费用", key: "charge", ...columnRole.primary(168), render: (_, line) => line.chargeId ? <ShortCode value={line.chargeId} /> : "合同预收" },
+        { title: "原付款账单", key: "statement", ...columnRole.code(152), render: (_, line) => <ShortCode value={line.statementId} empty="未指定" /> },
+        { title: "付款明细金额（元）", dataIndex: "amount", ...columnRole.money(154) },
+        { title: "操作", ...columnRole.actions(), render: (_, line) => line.chargeId ? <RowActions>
+          <RowAction onClick={() => openSource("charges", line.chargeId!)}>查看原费用</RowAction>
+          {line.statementId && <RowAction onClick={() => openSource("statements", line.statementId!)}>查看原账单</RowAction>}
+        </RowActions> : "按原收款核对" }
+      ]} />}
       {adjustedLines?.length ? <Table rowKey="chargeId" pagination={adjustedLines.length > 10 ? { pageSize: 10 } : false} dataSource={adjustedLines} columns={[
         { title: "核销对应费用", dataIndex: "chargeId" }, { title: "当时实际费用（元）", dataIndex: "confirmedGross" },
         { title: "原已核销与其他待付", render: (_, line) => <DataTableText primary={`此前净核销 ${line.capacity.allocatedNet} 元`}
@@ -222,25 +261,28 @@ function SettlementPaymentForm() {
   const recordId = preparation ? "new" : params.recordId, action = (preparation ? "prepare" : params.action) as Action;
   const sourceStatementId = preparation?.kind === "statement" ? preparation.id : undefined;
   const sourceChargeId = preparation?.kind === "charge" ? preparation.id : undefined;
-  const session = useCoreSession(), tenantId = session.data?.tenantId;
+  const scope = usePaymentScope(), tenantId = scope.current();
   const definition = Object.prototype.hasOwnProperty.call(definitions, action) ? definitions[action] : undefined;
   const { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Values>(), operation = useEnterpriseOperation(enterpriseId), needs = recordId !== "new";
   const selectedItems = Form.useWatch("items", { form, preserve: true }) as Values[] | undefined;
   const validRoute = Boolean(definition && enterpriseId && recordId && needs !== (action === "prepare" || action === "allocate"));
   const [baseline, setBaseline] = useState<number>();
-  const query = useQuery({ queryKey: [...queryKey, "settlement-payment-form", enterpriseId, action, recordId], enabled: needs && validRoute, meta: { liveRefresh: false },
-    queryFn: ({ signal }) => { if (!definition) throw new Error("办理入口无效"); return readRecord(request, enterpriseId, definition.kind, recordId, signal); } });
-  const current = query.data ? recordValue(query.data) : undefined;
-  const stable = query.isSuccess && !query.isPlaceholderData && !query.isFetching && query.fetchStatus === "idle" && !query.error;
+  const [recoveredId, setRecoveredId] = useState<string>();
+  const query = useQuery({ ...freshRead, queryKey: [...queryKey, "settlement-payment-form", enterpriseId, action, recordId], enabled: scope.readable && needs && validRoute, meta: { liveRefresh: false },
+    queryFn: ({ signal }) => { if (!definition) throw new Error("办理入口无效"); return readRecord(request, scope, enterpriseId, definition.kind, recordId, signal); } });
+  const stable = scope.readable && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
+  const current = stable && query.data ? recordValue(query.data) : undefined;
+  const seller = stable && query.data?.kind === "payment-items" ? query.data.data : undefined;
+  const closed = seller && (action === "receipt" && !mayLinkPaymentReceipt(seller.item) || action === "manual" && !mayCheckManual(seller.item));
   // 原输入始终对应首次稳定读取的修订；刷新只能揭示冲突，不能替换提交依据。
   useEffect(() => {
     if (validRoute && needs && stable && current && baseline === undefined) setBaseline(current.revision);
   }, [validRoute, needs, stable, current?.revision, baseline]);
   const changed = Boolean(needs && baseline !== undefined && current && baseline !== current.revision);
-  const unavailable = !validRoute || needs && (!stable || baseline === undefined || changed);
+  const unavailable = !scope.readable || !validRoute || needs && (!stable || baseline === undefined || changed || Boolean(closed));
   const editor = useCoreForm({ form, permissions: permit(definition?.permission ?? "settlements:read"), disabled: unavailable || !operation.ready || operation.unknown || operation.busy || Boolean(operation.receipt),
     onSave: async values => {
-      if (!definition || unavailable) throw new Error("请先核对原付款记录及当前修订");
+      if (!definition || unavailable || !scope.current() || !can(definition.permission)) throw new Error("请先核对原付款记录、当前修订和办理权限");
       const fields = { ...values }, amount = (raw: string) => { if (!/^(0|[1-9]\d{0,23})(\.\d{1,2})?$/.test(raw)) throw new Error("金额须为非负十进制元，最多两位小数"); return `${raw.split(".")[0]}.${(raw.split(".")[1] ?? "").padEnd(2, "0")}`; };
       if (action === "prepare") { fields.channelId ||= null; fields.items = paymentPreparationItems(fields.items ?? [], amount); }
       if (action === "allocate") { fields.channelId ||= null; fields.paymentOrderId ||= null; fields.paymentItemId ||= null; fields.items = (fields.items ?? []).map((item: Values) => ({ counterpartyId: item.counterpartyId, accountId: item.accountId,
@@ -269,11 +311,11 @@ function SettlementPaymentForm() {
   const selection = (name: string | (string | number)[], label: string, values: Record<string, string>) => <Form.Item name={name} label={label} rules={[{ required: true }]}><Select options={options(values)} disabled={locked} /></Form.Item>;
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", slot: "navigation", label: needs && definition ? "返回原记录" : "返回付款分配",
     to: needs && definition ? destination("settlement-payment-detail", { enterpriseId, kind: definition.kind, recordId }) : destination("settlement-payments", { enterpriseId }) }];
-  if (operation.unknown) actions.push({ id: "recover", kind: "command", label: "核对原提交", intent: "review", disabled: !operation.ready || editor.busy || operation.busy,
-    execute: async () => { const result = await operation.reconcile(); editor.markClean(); return result; } });
+  if (operation.unknown) actions.push({ id: "recover", kind: "command", label: "核对原提交", intent: "review", disabled: !scope.readable || !operation.ready || editor.busy || operation.busy,
+    execute: async () => { const result = await operation.reconcile(); setRecoveredId(result.operationId); editor.markClean(); return result; } });
   else if (!operation.receipt) actions.push({ id: "save", kind: "save", label: definition?.title ?? "办理", form, onSave: editor.submit, disabled: locked, permissions: permit(definition?.permission ?? "settlements:read") });
-  const original = validRoute && !operation.unknown && tenantId && session.isCurrent("multimodal") && can("settlements:read") && operation.receipt
-    ? paymentReceiptContinuation(operation.receipt, { tenantId, enterpriseId, action, recordId }) : undefined;
+  const original = validRoute && !operation.unknown && tenantId && operation.receipt
+    ? paymentReceiptContinuation(operation.receipt, { tenantId, enterpriseId, action, recordId, recoveredId }) : undefined;
   if (original) {
     actions.push({ id: "saved-payment", kind: "navigate", label: original.label, to: original.to, permissions: permit("settlements:read") });
     if (original.movement) actions.push({ id: "saved-payment-movement", kind: "navigate", label: "查看本方实际到账及核销",
@@ -284,10 +326,15 @@ function SettlementPaymentForm() {
   return <Form form={form} layout="vertical" {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
     <CorePage<Values> title={definition?.title} actions={actions}>
       {!validRoute && <Alert type="error" title="办理入口无效" description="请返回付款分配，从原记录选择办理动作。" />}
-      {needs && validRoute && <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>}
+      {!scope.readable && <Alert type="warning" title="当前无权读取原付款记录" />}
+      {needs && validRoute && scope.readable && <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>}
+      {scope.readable && query.fetchStatus === "paused" && <Alert type="warning" title="付款记录读取中断，恢复连接后请重新核对" />}
+      {closed && !operation.unknown && !operation.receipt && <Alert type="warning" title="当前子单不能再办理此动作，请返回原记录核对付款和到账结果" />}
       {changed && !operation.unknown && !operation.receipt && <Alert type="warning" title="原付款记录已有新修订"
         description={`本页仍保留修订${baseline}的输入；当前为修订${current!.revision}，请查看当前版本后重新办理。`} />}
-      {operation.receipt && <Alert type="success" title="已保存原业务结果" description={`操作号 ${operation.receipt.operationId}`} />}
+      {scope.readable && operation.receipt && <Alert type={original ? "success" : "warning"}
+        title={!original ? "收据与当前办理入口不一致，请核对原操作" : recoveredId === operation.receipt.operationId ? "已查到原操作收据，请从原记录核对实际结果" : "已保存原业务结果"}
+        description={`操作号 ${operation.receipt.operationId}`} />}
       {operation.unknown && <Alert type="warning" title="结果待核" description={`保留原操作号 ${operation.operationId}，请查询原提交。`} />}
       {Boolean(editor.error || operation.failure) && <Alert type="error" title="本次办理未确认成功" description={enterpriseOperationFailure(editor.error || operation.failure)} />}
       <FormSection title="办理内容">
@@ -295,14 +342,14 @@ function SettlementPaymentForm() {
         {action === "confirm" && <>{text("confirmationReference", "原付款人确认引用")}{text("payerName", "人工确认付款人，在线确认留空", false)}{date("confirmedAt", "付款人真实确认时间", false)}{text("payerEvidence", "原付款人确认凭据", false)}</>}
         {action === "payment" && selection("decision", "办理动作", { start: "固定渠道外发操作", unknown: "原结果未知", cancel_prepared: "关闭未确认准备稿" })}
         {action === "observe" && text("resultReference", "原已核渠道事件引用")}
-        {action === "receipt" && query.data?.kind === "payment-items" && can("settlements:allocate") && !query.data.data.item.debtApplied
-          && query.data.data.item.debts.every(debt => debt.chargeId !== null) && <Form.Item name="debtHandling" preserve={false} label="到账核销方式"
+        {action === "receipt" && seller && !closed && can("settlements:allocate")
+          && seller.item.debts.every(debt => debt.chargeId !== null) && <Form.Item name="debtHandling" label="到账核销方式"
           extra="费用已调减或账单有异议时，可按当前上限核销。未核销金额留在原收款中，退款或结转须另行核准。">
           <Select allowClear disabled={locked} placeholder="按原付款明细核销"
             options={[{ value: "after_reduction", label: "按已确认调减后的余额核销" }, { value: "uncontested", label: "按当前无争议金额核销" }]} />
         </Form.Item>}
-        {action === "receipt" && <>{query.data?.kind === "payment-items" && !query.isPlaceholderData && !query.error && <PaymentReceiptPicker enterpriseId={enterpriseId}
-          original={query.data.data} disabled={locked || query.isFetching || query.fetchStatus !== "idle"} onSelect={movementId => {
+        {action === "receipt" && <>{seller && !closed && !changed && !operation.unknown && !operation.receipt && <PaymentReceiptPicker enterpriseId={enterpriseId}
+          original={seller} disabled={locked} onSelect={movementId => {
             form.setFieldValue("movementId", movementId); editor.formProps.onValuesChange?.({ movementId }, form.getFieldsValue(true));
           }} />}
           <Form.Item name="movementId" label="已选原收款凭证" rules={[{ required: true }]}><Input readOnly disabled={locked} /></Form.Item></>}

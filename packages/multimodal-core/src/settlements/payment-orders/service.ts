@@ -26,10 +26,12 @@ export class SettlementPaymentOrderService {
   constructor(private readonly runner: SettlementContextRunner, private readonly sources: Partial<PaymentOrderSources>, private readonly money: SettlementMoneyService) {}
   private async authorizeOrder(context: SettlementContext, order: PaymentOrder) {
     if (order.tenantId !== context.access.tenantId || order.enterpriseId !== context.enterprise.id) throw new MultimodalError("not_found", "原付款总单不可见");
-    if (context.access.operationsRead) { assertOperationsEnterprises(context.access, order.items.map(item => item.enterpriseId)); return; }
-    if (context.access.supervisionRead) return;
-    if (order.items.every(item => item.enterpriseId === context.enterprise.id)) return;
-    if (!await this.sources.authorizeOrder?.(context.store, context.access, order)) throw new MultimodalError("denied", "缺少该跨企业客户总单的当前付款范围授权");
+    if (context.access.operationsRead) assertOperationsEnterprises(context.access, order.items.map(item => item.enterpriseId));
+    else if (!context.access.supervisionRead && order.items.some(item => item.enterpriseId !== context.enterprise.id)
+      && !await this.sources.authorizeOrder?.(context.store, context.access, order)) throw new MultimodalError("denied", "缺少该跨企业客户总单的当前付款范围授权");
+    // 客户入口另按本人和逐企业成员核对。后台须与原收据一样复核合同，不能只凭总单所属企业放行。
+    if (context.access.principal?.audience !== "client")
+      await assertSettlementReceiptAuthority(context, this.runner.sources, { kind: "payment_order", value: order });
   }
   async find(context: SettlementContext, id: string) {
     const value = await context.store.settlements.paymentOrders.order(context.enterprise.id, Id.parse(id));
@@ -56,18 +58,26 @@ export class SettlementPaymentOrderService {
     return SellerPaymentItemSchema.parse({ id: item.id, tenantId: order.tenantId, enterpriseId, revision: order.revision,
       createdAt: order.createdAt, createdBy: order.createdBy, updatedAt: order.updatedAt, updatedBy: order.updatedBy, orderId: order.id, ownerEnterpriseId: order.enterpriseId, item });
   }
+  private async readSellerIn(context: SettlementContext, order: PaymentOrder, itemId: string) {
+    // 本方子单可能来自其他企业持有的总单，只复核当前销售方的原合同。
+    const value = this.sellerProjection(order, itemId, context.enterprise.id);
+    await assertSettlementReceiptAuthority(context, this.runner.sources, { kind: "payment_item", value });
+    return value;
+  }
   sellerPage(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const query = PaymentQuery.parse(input);
     return this.runner.read(principal, enterpriseId, async context => {
       const page = await context.store.settlements.paymentOrders.sellerOrders(enterpriseId, query);
-      return { rows: page.rows.map(({ order, itemId }) => this.sellerProjection(order, itemId, enterpriseId)), total: page.total };
+      const rows = [];
+      for (const { order, itemId } of page.rows) rows.push(await this.readSellerIn(context, order, itemId));
+      return { rows, total: page.total };
     });
   }
   sellerItem(principal: CorePrincipal, enterpriseId: string, itemId: string) {
     return this.runner.read(principal, enterpriseId, async context => {
       const order = await context.store.settlements.paymentOrders.itemOrder(enterpriseId, Id.parse(itemId));
       if (!order) throw new MultimodalError("not_found", "原本方付款子单不可见");
-      return this.sellerProjection(order, itemId, enterpriseId);
+      return this.readSellerIn(context, order, itemId);
     });
   }
   private async contract(context: SettlementContext, selection: { enterpriseId: string; customerId: string; business: PaymentItem["contract"]["business"] }) {
@@ -312,7 +322,7 @@ export class SettlementPaymentOrderService {
     return this.runner.change(principal, enterpriseId, "settlements:money", `payment-item-manual:${itemId}`, parsed, async context => {
       const repository = context.store.settlements.paymentOrders, previous = await repository.itemOrder(enterpriseId, itemId);
       if (!previous) throw new MultimodalError("not_found", "原本方付款子单不可见"); this.runner.expected(previous, parsed.expectedRevision);
-      const item = previous.items.find(item => item.id === itemId && item.enterpriseId === enterpriseId)!;
+      const { item } = await this.readSellerIn(context, previous, itemId);
       if (previous.channelStatus !== "manual" || !["pending", "unknown"].includes(item.state) || item.receiptMovementId || item.debtApplied)
         settlementConflict("只有尚未核实到账的本方人工待付单可记录人工核对结果");
       if (!previous.confirmation || Date.parse(parsed.occurredAt) < Date.parse(previous.confirmation.confirmedAt) || Date.parse(parsed.occurredAt) > this.runner.clock().getTime())
@@ -333,20 +343,8 @@ export class SettlementPaymentOrderService {
       const value = await this.linkReceiptIn(context, order, parsed); return { kind: "payment_item", value: this.sellerProjection(value, itemId, enterpriseId) };
     });
   }
-  private async applyLimitedDebtsIn(context: SettlementContext, order: PaymentOrder, item: PaymentItem,
+  private async applyLimitedDebtsIn(context: SettlementContext, order: PaymentOrder, item: PaymentItem, movement: MoneyMovement, confirmedAt: string,
     parsed: import("zod").z.infer<typeof LinkPaymentReceipt>, limit: "reduction" | "uncontested"): Promise<NonNullable<PaymentItem["adjustedReceipt"]>> {
-    const confirmation = order.confirmation;
-    if (item.receiptMovementId || item.debtApplied || !confirmation || confirmation.fingerprint !== paymentConfirmationFingerprint(order))
-      return settlementConflict("按当前额度核销只能办理尚未关联银行收款的原已确认付款方案");
-    await assertSettlementReceiptAuthority(context, this.runner.sources, { kind: "payment_item", value: this.sellerProjection(order, item.id, item.enterpriseId) });
-    assertPaymentTotal(order);
-    const detail = await this.money.detailIn(context, parsed.movementId), movement = detail.movement;
-    if (movement.id !== parsed.movementId || movement.tenantId !== order.tenantId || movement.enterpriseId !== item.enterpriseId || movement.currency !== order.currency
-      || movement.claim || !movement.bankReference || !movement.verifiedAt || !movement.verifiedBy || !movement.verificationEvidence)
-      return settlementConflict("按当前额度核销须有本合同准确已核实的原银行收款");
-    const funding = await this.money.prepaidFundingIn(context, detail);
-    if (detail.allocations.length || funding.availableUnallocatedAmount !== movement.amount || funding.availableForRefund !== movement.amount)
-      return settlementConflict("原款项已有核销、退款或其他用途占用，请沿原款项核对");
     const lines: NonNullable<PaymentItem["adjustedReceipt"]>["lines"] = [], currentDebts: PaymentItem["debts"] = [];
     let applied = 0n, hasReduction = false, hasDisputeLimit = false;
     for (const debt of item.debts) {
@@ -355,7 +353,7 @@ export class SettlementPaymentOrderService {
       if (charge.source.kind === "claim" || charge.claim) return settlementConflict("理赔资金仍沿原理赔费用办理");
       const frozen = moneyCents(debt.amount), amount = adjustedReceiptAmount(frozen, gross, capacity);
       const confirmedCredit = amount < frozen ? adjustments.filter(value => value.kind === "credit" && moneyCents(value.amounts.gross) > 0n
-        && (gross < frozen || Date.parse(value.createdAt) >= Date.parse(confirmation.confirmedAt)
+        && (gross < frozen || Date.parse(value.createdAt) >= Date.parse(confirmedAt)
           && Date.parse(value.createdAt) > Date.parse(debt.sourceUpdatedAt ?? order.createdAt))).map(value => value.id).sort() : [];
       if (gross < frozen && !confirmedCredit.length) return settlementConflict("原费用金额低于付款明细，但缺少已确认调减记录");
       const appliedAmount = positiveMoney(amount);
@@ -381,32 +379,42 @@ export class SettlementPaymentOrderService {
   private async linkReceiptIn(context: SettlementContext, previous: PaymentOrder, parsed: import("zod").z.infer<typeof LinkPaymentReceipt>) {
       if (parsed.applyAfterReduction && parsed.applyUncontested) return settlementConflict("请选择一种当前到账核销方式");
       const repo = context.store.settlements, enterpriseId = context.enterprise.id; this.runner.expected(previous, parsed.expectedRevision);
-      const item = previous.items.find(item => item.id === parsed.itemId);
-      if (!item || item.enterpriseId !== enterpriseId || item.receiptMovementId && item.receiptMovementId !== parsed.movementId) settlementConflict("只有收款企业财务可关联本方原款项");
-      const movement = await repo.movement(item!.enterpriseId, parsed.movementId), occupied = await repo.paymentOrders.movementOrder(item!.enterpriseId, parsed.movementId);
-      if (occupied && (occupied.id !== previous.id || occupied.items.some(candidate => candidate.id !== item!.id && candidate.receiptMovementId === parsed.movementId))) settlementConflict("该原收款已关联另一付款子交易");
-      if (!movement || movement.state !== "confirmed" || movement.kind !== "receipt" || movement.amount !== item!.amount || movement.counterpartyId !== item!.customerId
-        || movement.accountId !== item!.merchant.account.id || movement.accountSnapshot.accountNumber !== item!.merchant.account.accountNumber
-        || movement.business?.id !== item!.contract.business.id || movement.business?.kind !== item!.contract.business.kind) settlementConflict("原确认收款与本方冻结子单的金额、账户或合同不符");
-      if (previous.channelStatus !== "manual" && item!.state !== "succeeded") settlementConflict("渠道付款尚未核明成功，先核原子交易与到账差异");
-      if (previous.channelStatus === "manual" && !["pending", "unknown", "succeeded"].includes(item!.state)) settlementConflict("人工款项须关联原已确认待付方案");
+      const { item } = await this.readSellerIn(context, previous, parsed.itemId);
+      // 同号重读已在原收据入口返回。换号重复关联即使指向同一笔款项，也不能再推进总单修订。
+      if (item.receiptMovementId || item.settlementRecordedAt || item.debtApplied)
+        return settlementConflict("本方子单已有到账或核销记录，请回查原收款及原操作号");
+      if (!previous.confirmation || previous.confirmation.fingerprint !== paymentConfirmationFingerprint(previous))
+        return settlementConflict("关联到账须核实原付款人确认及冻结明细");
+      assertPaymentTotal(previous);
+      const detail = await this.money.detailIn(context, parsed.movementId), movement = detail.movement;
+      if (movement.id !== parsed.movementId || movement.tenantId !== previous.tenantId || movement.enterpriseId !== enterpriseId
+        || movement.claim || movement.currency !== previous.currency || !movement.bankReference || !movement.verifiedAt || !movement.verifiedBy || !movement.verificationEvidence
+        || movement.state !== "confirmed" || movement.kind !== "receipt" || movement.amount !== item.amount || movement.counterpartyId !== item.customerId
+        || movement.accountId !== item.merchant.account.id || movement.accountSnapshot.id !== movement.accountId || movement.accountSnapshot.accountNumber !== item.merchant.account.accountNumber
+        || movement.business?.id !== item.contract.business.id || movement.business?.kind !== item.contract.business.kind) settlementConflict("原确认收款与本方冻结子单的金额、账户或合同不符");
+      if (previous.channelStatus !== "manual" && item.state !== "succeeded") settlementConflict("渠道付款尚未核明成功，先核原子交易与到账差异");
+      if (previous.channelStatus === "manual" && !["pending", "unknown", "succeeded"].includes(item.state)) settlementConflict("人工款项须关联原已确认待付方案");
+      if (await repo.paymentOrders.movementOrder(enterpriseId, movement.id)) return settlementConflict("该原收款已关联付款子交易，请核对原记录");
+      // 预收没有实际费用行，不会进入核销服务，也要先核实退款、结转和分配占用。
+      const funding = await this.money.prepaidFundingIn(context, detail);
+      if (detail.allocations.length || funding.availableUnallocatedAmount !== movement.amount || funding.availableForRefund !== movement.amount)
+        return settlementConflict("原款项已有核销、退款或其他用途占用，请沿原款项核对");
       let adjustedReceipt: PaymentItem["adjustedReceipt"];
       if (parsed.applyAfterReduction || parsed.applyUncontested) {
         await this.runner.authorize(context, "settlements:allocate", true);
-        adjustedReceipt = await this.applyLimitedDebtsIn(context, previous, item!, parsed, parsed.applyUncontested ? "uncontested" : "reduction");
-      } else if (item!.debts[0].chargeId !== null && !item!.debtApplied) {
+        adjustedReceipt = await this.applyLimitedDebtsIn(context, previous, item, movement, previous.confirmation.confirmedAt,
+          parsed, parsed.applyUncontested ? "uncontested" : "reduction");
+      } else if (item.debts[0].chargeId !== null) {
         await this.runner.authorize(context, "settlements:allocate", true);
-        const allocations = await repo.allocations(enterpriseId, { movementId: movement!.id });
-        if (allocations.length) settlementConflict("原款项已有核销，须核原债务分配后办理，不能重复套用付款总单");
         // 付款准备时没选账单的费用，到账时也可能已有新的逐行异议。
-        await this.debts(context, item!, previous.id, movement);
-        await this.money.allocateIn(context, { operationId: parsed.operationId, movementId: movement!.id,
-          lines: item!.debts.map(debt => ({ chargeId: debt.chargeId!, amount: debt.amount })), evidence: parsed.evidence },
-        { paymentOrderId: previous.id, paymentItemId: item!.id });
+        await this.debts(context, item, previous.id, movement);
+        await this.money.allocateIn(context, { operationId: parsed.operationId, movementId: movement.id,
+          lines: item.debts.map(debt => ({ chargeId: debt.chargeId!, amount: debt.amount })), evidence: parsed.evidence },
+        { paymentOrderId: previous.id, paymentItemId: item.id });
       }
-      const updated = PaymentOrderSchema.parse({ ...previous, ...this.runner.stamp(context, previous), enterpriseId: previous.enterpriseId, items: previous.items.map(candidate => candidate.id !== item!.id ? candidate : {
-        ...candidate, state: "succeeded", paymentConfirmedAt: candidate.paymentConfirmedAt ?? movement!.verifiedAt,
-        externalReference: candidate.externalReference ?? movement!.bankReference, receiptMovementId: movement!.id, settlementRecordedAt: movement!.verifiedAt, debtApplied: true,
+      const updated = PaymentOrderSchema.parse({ ...previous, ...this.runner.stamp(context, previous), enterpriseId: previous.enterpriseId, items: previous.items.map(candidate => candidate.id !== item.id ? candidate : {
+        ...candidate, state: "succeeded", paymentConfirmedAt: candidate.paymentConfirmedAt ?? movement.verifiedAt,
+        externalReference: candidate.externalReference ?? movement.bankReference, receiptMovementId: movement.id, settlementRecordedAt: movement.verifiedAt, debtApplied: true,
         ...(adjustedReceipt ? { adjustedReceipt } : {}) }) });
       const value = PaymentOrderSchema.parse({ ...updated, state: paymentOrderState(updated) });
       if (adjustedReceipt) assertPaymentTotal(value);

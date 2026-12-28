@@ -9,14 +9,18 @@ import { SellerPaymentItemSchema } from "../../src/settlements/payment-orders/co
 import { at, settlementPath, stateLabels, useSettlementNavigation } from "./shared";
 
 type PaymentItemView = z.infer<typeof SellerPaymentItemSchema>;
-function paymentTarget(value: PaymentItemView, tenantId: string, enterpriseId: string) {
+export function paymentTarget(value: PaymentItemView, tenantId: string, enterpriseId: string) {
   const original = SellerPaymentItemSchema.parse(value), item = original.item;
   if (original.tenantId !== tenantId || original.enterpriseId !== enterpriseId || original.id !== item.id || item.enterpriseId !== enterpriseId
     || item.contract.tenantId !== tenantId || item.contract.enterpriseId !== enterpriseId || item.contract.customerId !== item.customerId
     || item.merchant.enterpriseId !== enterpriseId) throw new Error("原付款子单与当前企业、客户或合同不一致");
   return item;
 }
-function matchesReceipt(movement: MoneyMovement, item: PaymentItemView["item"]) {
+export function mayLinkPaymentReceipt(item: PaymentItemView["item"]) {
+  return !item.receiptMovementId && !item.settlementRecordedAt && !item.debtApplied
+    && (item.state === "succeeded" || !item.integrationBinding && !item.merchant.channelId && ["pending", "unknown"].includes(item.state));
+}
+export function matchesReceipt(movement: MoneyMovement, item: PaymentItemView["item"]) {
   return movement.state === "confirmed" && movement.kind === "receipt" && !movement.claim && movement.amount === item.amount
     && movement.counterpartyId === item.customerId && movement.accountId === item.merchant.account.id
     && movement.accountSnapshot.id === movement.accountId && movement.accountSnapshot.accountNumber === item.merchant.account.accountNumber
@@ -25,12 +29,12 @@ function matchesReceipt(movement: MoneyMovement, item: PaymentItemView["item"]) 
 }
 export function paymentReceiptSelection(input: unknown, scope: { tenantId: string; enterpriseId: string; movementId: string; original: PaymentItemView }) {
   const item = paymentTarget(scope.original, scope.tenantId, scope.enterpriseId), detail = MovementDetailSchema.parse(input), movement = detail.movement;
-  if (movement.tenantId !== scope.tenantId || movement.enterpriseId !== scope.enterpriseId || movement.id !== scope.movementId
+  if (!mayLinkPaymentReceipt(item) || movement.tenantId !== scope.tenantId || movement.enterpriseId !== scope.enterpriseId || movement.id !== scope.movementId
     || detail.balance.movementId !== movement.id || !matchesReceipt(movement, item))
     throw new Error("原收款须已核实，且客户、合同、金额及收款账户与本方付款子单一致");
   return movement;
 }
-interface Props { enterpriseId: string; original: PaymentItemView; disabled: boolean; onSelect(movementId: string): void }
+interface Props { enterpriseId: string; original: PaymentItemView; disabled: boolean; onSelect(movementId: string | undefined): void }
 export function PaymentReceiptPicker(props: Props) {
   const { queryKey } = useCoreRequest();
   return <OriginalReceiptPicker key={JSON.stringify([queryKey, props.enterpriseId, props.original.id, props.original.revision])} {...props} />;
@@ -40,6 +44,7 @@ function OriginalReceiptPicker({ enterpriseId, original, disabled, onSelect }: P
   const [search, setSearch] = useState(""), [offset, setOffset] = useState(0), [movementId, setMovementId] = useState<string>();
   const tenantId = session.data?.tenantId, allowed = Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read"), item = original.item;
   const page = useQuery({ queryKey: [...queryKey, "payment-receipt-options", enterpriseId, original.id, original.revision, search, offset], enabled: allowed,
+    gcTime: 0, refetchOnMount: "always", staleTime: 0, retry: false,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       if (!tenantId) throw new Error("尚未取得本企业收款读取身份");
       const target = paymentTarget(original, tenantId, enterpriseId);
@@ -50,12 +55,13 @@ function OriginalReceiptPicker({ enterpriseId, original, disabled, onSelect }: P
       return result;
     } });
   const detail = useQuery({ queryKey: [...queryKey, "payment-receipt-selection", enterpriseId, original.id, original.revision, movementId], enabled: allowed && Boolean(movementId),
+    gcTime: 0, refetchOnMount: "always", staleTime: 0, retry: false,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       if (!tenantId || !movementId) throw new Error("尚未选择原已核实收款");
       return paymentReceiptSelection(await request(settlementPath(enterpriseId, `movements/${encodeURIComponent(movementId)}`), { signal }), { tenantId, enterpriseId, movementId, original });
     } });
-  const pageReady = allowed && page.isSuccess && !page.isPlaceholderData && !page.isFetching && page.fetchStatus === "idle" && !page.error;
-  const ready = allowed && detail.isSuccess && !detail.isPlaceholderData && !detail.isFetching && detail.fetchStatus === "idle" && !detail.error;
+  const pageReady = allowed && page.isSuccess && page.isFetchedAfterMount && !page.isPlaceholderData && page.fetchStatus === "idle";
+  const ready = allowed && detail.isSuccess && detail.isFetchedAfterMount && !detail.isPlaceholderData && detail.fetchStatus === "idle";
   const choices = (pageReady ? page.data.rows : []).map(row => ({ value: row.id,
     label: `${stateLabels[row.state]} · ${row.amount} 元 · ${row.actualPayer} · ${row.bankReference ?? "待核银行流水"}`, disabled: !matchesReceipt(row, item) }));
   if (movementId && !choices.some(row => row.value === movementId)) choices.push({ value: movementId, label: ready ? `原收款 ${detail.data.bankReference}` : "原收款待读取", disabled: true });
@@ -63,7 +69,9 @@ function OriginalReceiptPicker({ enterpriseId, original, disabled, onSelect }: P
     <Form.Item label="查找本合同原收款"><Input value={search} allowClear maxLength={160} disabled={disabled || !allowed} placeholder="凭证编号"
       onChange={event => { setSearch(event.target.value); setOffset(0); }} /></Form.Item>
     <Form.Item label="选择与本方子单一致的已核实收款"><Select value={movementId} options={choices} disabled={disabled || !pageReady} allowClear onChange={value => {
-      if (value && !choices.some(row => row.value === value && !row.disabled)) throw new Error("请从当前本方原收款列表选择"); setMovementId(value);
+      if (value && !choices.some(row => row.value === value && !row.disabled)) throw new Error("请从当前本方原收款列表选择");
+      if (value !== movementId) onSelect(undefined);
+      setMovementId(value);
     }} /></Form.Item>
     <Button disabled={disabled || !pageReady || !offset} onClick={() => setOffset(offset - 20)}>上一页收款</Button>
     <Button disabled={disabled || !pageReady || offset + 20 >= (page.data?.total ?? 0)} onClick={() => setOffset(offset + 20)}>下一页收款</Button>
