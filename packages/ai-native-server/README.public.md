@@ -126,6 +126,7 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 - [knowledge-persistence](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。
 - [platform-retention](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/platform-retention.ts) 和 [runtime/platform-retention-http](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。`createPlatformRetentionController` 沿用公共请求标识。`createHostPlatformRetentionController` 要求宿主显式绑定自己的请求标识。不同宿主各自核实当前权限，恢复许可互不通用。
 - [task-observation](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/task-observation.ts) 按当前权限读取原 Task 和事件；[runtime/public-rental-adapter-ports](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/public-rental-adapter-ports.ts) 提供 Core 适配需要的窄事务与结果端口，其源码仅依赖公共合同与服务。
+- `runtime/public-rental-adapter-ports` 的 `createCustomerClientTaskCreation` 对任务创建与原创建收据均执行客户专属的 client 身份检查。调用方仍须提供当前授权与原事务边界。该入口不接受巡检持有的外部事务。
 
 ## 源码与构建边界
 

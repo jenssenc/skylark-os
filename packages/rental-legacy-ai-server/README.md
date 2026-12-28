@@ -164,6 +164,8 @@ TaskCenter的`verification`通过[交付条件读者](src/runtime/task-center-go
 
 [原任务恢复](src/runtime/original-task-recovery-read.ts)与[任务归属](src/runtime/task-owner-access.ts)使用同一客户身份限制。客户入口只接受原客户，租户成员不能以用户身份代入。[提案存储](src/runtime/proposal-persistence.repository.ts)复用公共批准仓储，工具范围、动作指纹和原事务仍由兼容宿主绑定。
 
+[任务创建与原收据](src/runtime/task-creation-persistence.repository.ts)经公共适配出口的 `createCustomerClientTaskCreation` 共用创建指纹、首个 Run 和原输入验证。Rental 的 client 入口仍限客户，宿主继续提供原授权和事务。只读恢复只取得 `readCreation`，无法新建任务，也不接受外部事务。
+
 ## 公共 Task 持久层
 
 从 [task-persistence](src/task-persistence.ts) 调用 `createPublicAiTaskPersistence`，提供同一个实际 Client、当前动作权威、原输入核定和独立创建收据权威。`transactions` 与 Gateway 预算及所选任务参加者共用一个 `createAiTaskTransactionBoundary()`，不传旧宿主选装参数。新建任务和首次领取 Run 沿调用者当次权威进入同一事务，原来源在该事务中复核。旧 Rental 构造器继续使用原宿主事务边界与已保存身份，不更换 creationKey、fencingToken 或原结果指纹。

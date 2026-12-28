@@ -6,7 +6,8 @@ import { z } from "zod";
 import { AI_TASK_DRAFT_VERSION, AI_TASK_STATUSES_DRAFT } from "@rental-os/platform-contracts/ai-task";
 import type { AiExecutionContext } from "@rental-os/platform-contracts/ai-gateway";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
-import { aiTaskAccessFromContext, AiTaskRepositoryError } from "./task-persistence.repository";
+import { aiTaskAccessFromContext, customerOnlyClientTaskAccess } from './task-owner-access';
+import { AiTaskRepositoryError } from '../task-errors';
 
 const id = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/u);
 const commandSchema = z.object({ creationKey: id.max(128), sceneCode: id.max(128), inputRef: id }).strict();
@@ -47,6 +48,19 @@ type TaskRow = Prisma.AiTaskGetPayload<{ select: typeof selectedTask }>;
 
 /** Creates metadata only. No tool, provider call, input body or business transaction is executed. */
 export class TaskCreationPersistenceRepository {
+  #ownerAccess = aiTaskAccessFromContext;
+
+  /** The host selects this fixed client policy for both first writes and receipt reads.
+   * Do not forward a caller-supplied Native into the public wakeup path. */
+  static forCustomerClient(...args: ConstructorParameters<typeof TaskCreationPersistenceRepository>) {
+    const repository = new TaskCreationPersistenceRepository(...args);
+    repository.#ownerAccess = customerOnlyClientTaskAccess;
+    return Object.freeze({
+      create: (value: unknown) => repository.create(value),
+      readCreation: (value: unknown) => repository.readCreation(value),
+    });
+  }
+
   constructor(
     private readonly db: Pick<PrismaClient, "$transaction" | "aiScope" | "aiTask">,
     private readonly authority: AiTaskCreationAuthority | undefined,
@@ -77,7 +91,7 @@ export class TaskCreationPersistenceRepository {
       const parsed = receiptGrantSchema.safeParse(value);
       if (!parsed.success || parsed.data.sceneCode !== input.sceneCode || parsed.data.inputRef !== input.inputRef)
         throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
-      return { grant: parsed.data, access: aiTaskAccessFromContext(parsed.data.context as AiExecutionContext,
+      return { grant: parsed.data, access: this.#ownerAccess(parsed.data.context as AiExecutionContext,
         input.creationKey, this.clock()) };
     };
     const initial = await access();
@@ -123,7 +137,7 @@ export class TaskCreationPersistenceRepository {
     const parsed = grantSchema.safeParse(value);
     if (!parsed.success || parsed.data.sceneCode !== sceneCode || parsed.data.inputRef !== inputRef) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
     const grant = parsed.data;
-    const access = aiTaskAccessFromContext(grant.context as AiExecutionContext, candidateId, this.clock());
+    const access = this.#ownerAccess(grant.context as AiExecutionContext, candidateId, this.clock());
     return { grant, access, fingerprint: requestFingerprint({
       version: "ai-task-creation-1", scope: access.scope, audience: access.audience, ownerKind: access.actorKind, ownerId: access.actorId,
       // Durable creation fingerprints retain their original owner tuple. Current
