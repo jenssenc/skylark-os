@@ -122,6 +122,16 @@ export class SettlementContextRunner {
     if (result.kind === "charge" && result.value.noReceivable && (result.value.noReceivable.operationId !== receipt.operationId
       || result.value.updatedBy !== receipt.actorId)) throw new MultimodalError("denied", "核定无应收与原财务操作不一致");
     const context = await this.context(store, access, receipt.enterprise.id); await this.authorize(context, "settlements:read");
+    if (result.kind === "charge" && result.value.claimInvoiceReviews) {
+      const review = result.value.claimInvoiceReviews.at(-1)!;
+      const current = await store.settlements.charge(context.enterprise.id, result.value.id);
+      if (!current || current.tenantId !== access.tenantId || current.enterpriseId !== context.enterprise.id
+        || current.id !== result.value.id || current.tradeId !== result.value.tradeId || current.sourceFingerprint !== result.value.sourceFingerprint
+        || !current.claimInvoiceReviews?.some(item => requestFingerprint(item) === requestFingerprint(review))
+        || review.operationId === receipt.operationId && (review.actorId !== receipt.actorId || review.chargeRevision !== result.value.revision
+          || review.evidence !== result.evidence || result.adjustment || result.deductionBasis))
+        throw new MultimodalError("denied", "理赔票据复核与原费用或原办理收据不一致");
+    }
     if (result.kind === "closeout") {
       const report = result.value, history = await this.closeoutHistory(context, report.business);
       const saved = history.find(row => row.id === report.id);

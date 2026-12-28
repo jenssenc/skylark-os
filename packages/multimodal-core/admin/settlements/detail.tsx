@@ -21,7 +21,7 @@ import { statementReplacementAction } from "./statement-replacement";
 import { statementPaymentAction } from "./statement-payment";
 import { paymentStatementAction } from "./payment-statement";
 import { SettlementMovementFundingPanel } from "./movement-funding";
-import { SettlementChargeBasis } from "./charge-basis";
+import { claimInvoiceLabel, SettlementChargeBasis } from "./charge-basis";
 import { latestChargePriceReview } from "./charge-source";
 import { CloseoutAdditionalFeeReview, CloseoutChecklist, CloseoutContractFeeReview, CloseoutLines, CloseoutSettlementReview } from "./closeout-review";
 import { feeCreditRefundDestination, refundChangeApprovalAction } from "./refund-change-approvals";
@@ -133,10 +133,12 @@ function SettlementDetail() {
       if (value.data.charge.source.kind === "claim" && value.data.charge.claim?.claimId === value.data.charge.source.id
         && value.data.charge.enterpriseId === enterpriseId && value.data.charge.id === recordId && can("settlements:read")
         && session.isCurrent("multimodal") && value.data.charge.tenantId === session.data?.tenantId
-        && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") actions.push({
-        id: "movement-from-claim", kind: "navigate", label: value.data.charge.direction === "payable" ? "登记本笔客户赔付" : "登记本笔供应商追偿收款",
-        permissions: permit("settlements:money"), disabled: blocked,
-        to: settlementSourceDestination(enterpriseId, "movement-from-claim", value.data.charge.id) });
+        && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") {
+        actions.push({ id: "movement-from-claim", kind: "navigate", label: value.data.charge.direction === "payable" ? "登记本笔客户赔付" : "登记本笔供应商追偿收款",
+          permissions: permit("settlements:money"), disabled: blocked,
+          to: settlementSourceDestination(enterpriseId, "movement-from-claim", value.data.charge.id) });
+        if (can("invoices:read") && can("invoices:review")) action("review-claim-invoice");
+      }
       if (value.data.charge.source.kind !== "claim" && !value.data.charge.claim && can("settlements:read")
         && session.isCurrent("multimodal") && value.data.charge.tenantId === session.data?.tenantId
         && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") {
@@ -487,6 +489,8 @@ function reportEntries(report: Closeout) {
     `核实 ${row.confirmedAmount}，核销 ${row.allocatedAmount}，已退 ${row.refundedAmount}，退款占用 ${row.reservedRefundAmount}，银行可用 ${row.availableAmount}`);
   for (const row of report.details?.invoiceObligations ?? []) put("票据", row.chargeId, row.direction === "outgoing" ? "销项" : "进项",
     `${obligationStatus.get(row.state) ?? "待核"}，剩余含税额 ${row.remainingGross === null ? "待核" : `${row.remainingGross} 元`}`);
+  for (const row of report.details?.claimInvoices ?? []) put("理赔票据", row.chargeId, row.direction === "customer_compensation" ? "客户赔付" : "供应商追偿",
+    [claimInvoiceLabel(row.review), row.review?.reference, row.review?.evidence, row.review?.operationId].filter(Boolean).join(" · "));
   return entries;
 }
 
@@ -665,6 +669,14 @@ function SettlementCloseout() {
           { title: "原费用", dataIndex: "chargeId", ...columnRole.primary(168), render: feeLink }, { title: "方向", dataIndex: "direction", render: value => value === "outgoing" ? "对客销项" : "供应商来票" },
           { title: "剩余含税额", dataIndex: "remainingGross", render: value => value === null ? "待核" : money(value) }, { title: "状态", dataIndex: "state", ...columnRole.status(126), render: value => obligationStatus.get(value) ?? "待核" }, { title: "原依据", dataIndex: "evidence" }
         ]} /></ListSection>
+        {value.current.details.claimInvoices && <ListSection title="理赔票据核对"><Table rowKey="chargeId" dataSource={value.current.details.claimInvoices} pagination={{ pageSize: 10 }} columns={[
+          { title: "原费用", dataIndex: "chargeId", ...columnRole.primary(168), render: feeLink },
+          { title: "方向", key: "direction", render: (_, row) => row.direction === "customer_compensation" ? "客户赔付" : "供应商追偿" },
+          { title: "含税额", dataIndex: ["amounts", "gross"], render: money },
+          { title: "票据适用性", key: "review", render: (_, row) => claimInvoiceLabel(row.review) },
+          { title: "税务依据编号", key: "reference", render: (_, row) => row.review?.reference ?? "待核" },
+          { title: "复核说明", key: "evidence", render: (_, row) => row.review?.evidence ?? "请从原费用核实理赔票据适用性" }
+        ]} /></ListSection>}
         <ListSection title="关联附件目录"><Table rowKey="attachmentId" dataSource={value.current.details.attachments} pagination={{ pageSize: 10 }} columns={[{ title: "文件", dataIndex: "fileName" }, { title: "原受控引用", dataIndex: "attachmentId" }]} /></ListSection>
       </>}
       <ListSection title="保留的结单版本"><Table rowKey="id" pagination={{ pageSize: 10 }} dataSource={value.history} columns={[

@@ -4,7 +4,7 @@ import { SettlementResultSchema } from "./contracts";
 import type { SettlementStoredReceipt } from "./ports";
 import { assertBillingSnapshotScope } from "../billing/receipts";
 import { assertPaymentTotal } from "./payment-orders/rules";
-import { assertClaimChargeIdentity } from "./claim-finance/authority";
+import { assertClaimChargeIdentity, assertClaimInvoiceReviews } from "./claim-finance/authority";
 import { isNoReceivableCharge, moneyCents } from "./ledger";
 import { chargeDueInstant } from "./charge-due";
 import { validRetainedFixedTotals } from "./charge-quantity-changes";
@@ -24,6 +24,7 @@ export function decodeSettlementResult(raw: unknown, tenantId: string, enterpris
   }
   if (result.kind === "charge") {
     assertClaimChargeIdentity(result.value);
+    assertClaimInvoiceReviews(result.value);
     if (!validRetainedFixedTotals(result.value)) deny();
     if (result.value.noReceivable && (!isNoReceivableCharge(result.value) || result.adjustment !== null
       || result.evidence !== result.value.noReceivable.evidence)) deny();

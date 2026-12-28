@@ -5,6 +5,7 @@ import { readInvoiceChargeIn } from "../../invoices/read-authority";
 import { OrderSchema } from "../../orders/contracts";
 import { BusinessReference, CloseoutDetails, closeoutReferenceRows } from "../contracts";
 import { settlementConflict } from "../ledger";
+import { assertClaimChargeIdentity, readClaimInvoiceReview } from "../claim-finance/authority";
 import type { CloseoutDetailsOptions, CloseoutDetailsParticipant } from "./ports";
 import { transportDetailsIn } from "./transport";
 import { invoiceDetailsIn } from "./invoices";
@@ -54,7 +55,8 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
       transport: { ...observed.transport, ...closeoutReferenceRows(observed.transport) } });
     return { ...(correctionVersion ? { correctionVersion } : {}),
       details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
-      exceptions: observed.transport.exceptions, invoiceObligations: observed.invoices.invoiceObligations, attachments: [] }),
+      exceptions: observed.transport.exceptions, invoiceObligations: observed.invoices.invoiceObligations,
+      ...(invoices.claimInvoices ? { claimInvoices: invoices.claimInvoices } : {}), attachments: [] }),
       reasons: [...observed.transport.reasons, ...invoices.reasons, ...(business.kind === "transport"
         ? ["票据明细仅覆盖本合同已入账费用及原核准开票依据，全部应收应付和迟来费用仍须原完整来源确认"] : [])] };
   };
@@ -104,7 +106,7 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
         await options.exceptions().assertReadIn(joined, { kind: "incident", value }, id);
       }
     }
-    if (details.invoiceObligations.length) {
+    if (details.invoiceObligations.length || details.claimInvoices?.length) {
       const invoices = options.invoiceRunner, scoped = await invoices.context(joined.store, joined.access, id);
       await invoices.authorize(scoped, "invoices:read");
       for (const item of details.invoiceObligations) {
@@ -113,6 +115,17 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
           || charge.business.kind !== business.kind || charge.business.id !== business.id
           || (charge.direction === "receivable" ? "outgoing" : "incoming") !== item.direction) return deny();
       }
+      // 原债务复权沿结单余额逐笔办理。历史核定只匹配当时的修订，后继更正不覆盖原报告。
+      for (const item of details.claimInvoices ?? []) {
+        const charge = await store.settlements.charge(id, item.chargeId);
+        if (!charge || charge.tenantId !== access.tenantId || charge.enterpriseId !== id || charge.id !== item.chargeId
+          || charge.business.kind !== business.kind || charge.business.id !== business.id || charge.revision < item.chargeRevision) return deny();
+        const claim = assertClaimChargeIdentity(charge);
+        if (!claim || claim.claimId !== item.claimId || claim.claimRevision !== item.claimRevision || claim.direction !== item.direction
+          || requestFingerprint(await readClaimInvoiceReview(store, charge, item.chargeRevision)) !== requestFingerprint(item.review)
+          || item.review && requestFingerprint(item.review.amounts) !== requestFingerprint(item.amounts)) return deny();
+      }
+      await invoices.authorize(await invoices.context(joined.store, joined.access, id), "invoices:read");
     }
     await joined.access.revalidate?.();
   };

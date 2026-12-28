@@ -13,6 +13,7 @@ import type { SettlementRepository } from "./ports";
 import { assertRevenueRegions, isNoReceivableCharge, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "./ledger";
 import { assertChargeDue } from "./charge-due";
 import { validRetainedFixedTotals } from "./charge-quantity-changes";
+import { assertClaimInvoiceReviews } from "./claim-finance/authority";
 import { PostgresPaymentOrderRepository } from "./payment-orders/postgres";
 import type { SettlementReadScope } from "./list-scope/contracts";
 import { settlementListPredicate, type SettlementListKind } from "./list-scope/postgres";
@@ -113,6 +114,7 @@ export class PostgresSettlementRepository implements SettlementRepository {
   chargeBySource(enterpriseId: string, source: FeeSourceReference) { return this.find("charge", ChargeSchema, enterpriseId, sql`source_kind=${source.kind} AND source_id=${source.id} AND source_line=${source.lineId}`); }
   async saveCharge(value: Charge, expectedRevision: number) {
     ChargeSchema.parse(value); requireBalancedAmounts(value.amounts);
+    assertClaimInvoiceReviews(value);
     if (value.noReceivable && !isNoReceivableCharge(value)) return settlementConflict("无应收核定只可保存准确的原非入账零额费用");
     if (!validRetainedFixedTotals(value)) return settlementConflict("维持总价须保留本费用连续的原核价记录");
     if (!expectedRevision && value.state !== "draft") throw new MultimodalError("state_conflict", "新费用须先保存待确认依据");
@@ -121,7 +123,12 @@ export class PostgresSettlementRepository implements SettlementRepository {
       if (previous.state === "confirmed") {
         if (value.state !== "confirmed") throw new MultimodalError("state_conflict", "已确认费用不能退回草稿");
         const history = previous.retainedFixedTotals ?? [], next = value.retainedFixedTotals ?? [];
-        if (next.length === history.length + 1) {
+        const reviews = value.claimInvoiceReviews ?? [], before = previous.claimInvoiceReviews ?? [];
+        if (reviews.length === before.length + 1) {
+          if (reviews.at(-1)?.chargeRevision !== value.revision || JSON.stringify(before) !== JSON.stringify(reviews.slice(0, -1)))
+            return settlementConflict("理赔票据适用性须追加本次复核，不得覆盖原依据");
+          this.unchanged(previous, value, ["claimInvoiceReviews"]);
+        } else if (next.length === history.length + 1) {
           if (next.at(-1)?.chargeRevision !== value.revision || JSON.stringify(history) !== JSON.stringify(next.slice(0, -1)))
             return settlementConflict("维持总价须追加本次核定，不得覆盖原核价");
           this.unchanged(previous, value, ["retainedFixedTotals"]);

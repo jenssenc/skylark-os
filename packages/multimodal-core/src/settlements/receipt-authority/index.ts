@@ -141,6 +141,9 @@ export async function assertSettlementReceiptAuthority(context: SettlementContex
       // 旧报告沿原金额展示。当前业务权限只用于核对原费用、合付款和本合同的关系。
       const report = result.value, ids = new Set(report.balances.map(row => row.chargeId));
       if (ids.size !== report.balances.length || new Set(report.movements.map(row => row.movementId)).size !== report.movements.length) deny();
+      const claims = report.details?.claimInvoices ?? [];
+      if (new Set(claims.map(row => row.chargeId)).size !== claims.length || claims.some(row => !ids.has(row.chargeId)
+        || requestFingerprint(report.balances.find(item => item.chargeId === row.chargeId)?.amounts ?? null) !== requestFingerprint(row.amounts))) deny();
       for (const id of ids) {
         const current = await charge(id);
         if (current.business.kind !== report.business.kind || current.business.id !== report.business.id) deny();
