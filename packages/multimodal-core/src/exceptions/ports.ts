@@ -30,7 +30,7 @@ export interface ExceptionsRepository {
     Promise<{ rows: { incident: ExceptionRecordOf<"incident">; caseId: string }[]; total: number }>;
   operationsIncidents?(enterpriseId: string, query: IncidentPageQuery):
     Promise<{ rows: ExceptionRecordOf<"incident">[]; total: number }>;
-  page(query: OperatorExceptionsQuery, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }): Promise<{ rows: ExceptionRecord[]; total: number }>;
+  page(query: OperatorExceptionsQuery & { claimIncidentId?: string }, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }): Promise<{ rows: ExceptionRecord[]; total: number }>;
   save(record: ExceptionRecord, expectedRevision: number): Promise<void>;
   operation(operationId: string): Promise<{ status: "absent" } | { status: "other" } | { status: "recorded"; receipt: StoredExceptionsReceipt }>;
   saveReceipt(receipt: StoredExceptionsReceipt): Promise<void>;

@@ -1,16 +1,68 @@
 /** 从已确认理赔核对一笔费用。预检与准备共用原财务服务，核销和收付回原费用办理。 */
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Button, ListSection, QueryState, useCoreRequest, useCoreSession } from "@rental-os/platform-admin/core";
+import { Alert, Button, DataTableText, ListSection, QueryState, useCoreRequest, useCoreSession } from "@rental-os/platform-admin/core";
 import { ActionButton, ConfirmAction, RecordFacts } from "@rental-os/platform-admin/ui";
 import { ReceiptLookup } from "@rental-os/multimodal-core/contracts";
-import { ClaimFinanceStatusSchema, type TransportClaim } from "../../src/exceptions/claim-contracts";
+import { ClaimFinanceStatusSchema, IncidentClaimsPage, type IncidentClaim, type TransportClaim } from "../../src/exceptions/claim-contracts";
+import type { Incident } from "../../src/exceptions/contracts";
+import type { InsuranceCase } from "../../src/exceptions/insurance-case-contracts";
 import { ChargeImportPreview } from "../../src/settlements/charge-import/contracts";
 import { SettlementReceiptSchema } from "../../src/settlements/receipt-contracts";
 import { useFinanceObserver } from "../directory-shared";
+import { columnRole, MultimodalList, RowAction, RowActions, shortAt } from "../list-ui";
 import { directionLabels, settlementPath, stateLabels } from "../settlements/shared";
 import { transportOperationFailure, useMultimodalOriginalOperation } from "../transport-resources/operation";
 import { useExceptionsNavigation } from "./shared";
+
+const progressLabels = { submitted: "已提交", offered: "待对方确认", confirmed: "双方已确认", rejected: "已拒绝", withdrawn: "已撤回" };
+
+function policyRelation(row: IncidentClaim, policy?: InsuranceCase["policy"]) {
+  if (!row.policy) return "未关联保单";
+  if (!policy) return "所引保单修订 " + row.policy.revision;
+  if (row.policy.id !== policy.id) return "引用其他保单";
+  return row.policy.revision === policy.revision ? "与本案同版保单" : "同保单，引用修订 " + row.policy.revision;
+}
+
+/** 案件和合同索赔分别登记。只展示原账核销依据，不将保险人定损或双方确认作为收付结果。 */
+export function IncidentClaims({ incident, policy, blocked }: { incident: Incident; policy?: InsuranceCase["policy"]; blocked: boolean }) {
+  const { id, revision, orderId, enterpriseId } = incident;
+  const { request, queryKey } = useCoreRequest(), session = useCoreSession(), { can, navigate } = useExceptionsNavigation();
+  const observer = useFinanceObserver();
+  const readable = !observer && session.isCurrent("multimodal") && session.data?.tenantId === incident.tenantId && can("exceptions:read");
+  const [{ offset, limit }, setPage] = useState({ offset: 0, limit: 20 });
+  const key = [...queryKey, "incident-claims", enterpriseId, orderId, id, revision, offset, limit];
+  const query = useQuery({ queryKey: key, enabled: readable, refetchOnMount: "always", gcTime: 0, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      const result = IncidentClaimsPage.parse(await request(`/enterprises/${enterpriseId}/transport-incidents/${id}/claims`, {
+        signal, params: { orderId, expectedRevision: revision, offset, limit }
+      }));
+      if (result.enterpriseId !== enterpriseId || result.orderId !== orderId || result.incidentId !== id || result.incidentRevision !== revision
+        || result.rows.some(row => row.finance && (row.finance.claimId !== row.id || row.finance.claimRevision !== row.revision)))
+        throw new Error("理赔记录与当前合同、异常或申请版本不符，请刷新原记录");
+      return result;
+    } });
+  if (!readable) return null;
+  if (query.fetchStatus === "paused") return <Alert type="warning" title="赔付与追偿读取已暂停，请恢复连接后刷新" />;
+  const page = query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && !query.isFetching ? query.data : undefined;
+  return <MultimodalList<IncidentClaim> title="本次异常的客户赔付与供应商追偿" rowKey="id" queryKey={key}
+    query={{ ...query, data: page }} emptyText="本次异常暂无合同赔付或追偿申请"
+    pagination={{ offset, limit, onChange: (offset, limit) => setPage({ offset, limit }) }} columns={[
+      { title: "事项及对方", key: "counterparty", ...columnRole.primary(165), render: (_, row) =>
+        <DataTableText primary={row.direction === "customer_compensation" ? "客户赔付" : "供应商追偿"} secondary={row.counterparty} /> },
+      { title: "责任及保单", key: "status", ...columnRole.text(146), render: (_, row) =>
+        <DataTableText primary={progressLabels[row.state]} secondary={policyRelation(row, policy)} /> },
+      { title: "申请金额", key: "request", ...columnRole.money(), render: (_, row) => row.requestedAmount + " 元" },
+      { title: "方案及期限", key: "offer", ...columnRole.text(155), render: (_, row) => row.offerAmount === null ? "未提出方案" :
+        <DataTableText primary={row.offerAmount + " 元"} secondary={shortAt(row.dueAt)} /> },
+      { title: "原账收付进度", key: "payment", ...columnRole.text(240), render: (_, row) => row.finance?.evidence ?? "未形成确认债务" },
+      { title: "操作", ...columnRole.actions(154), render: (_, row) => <RowActions>
+        <RowAction disabled={blocked} onClick={() => navigate("exceptions-detail", { enterpriseId, kind: "claim", recordId: row.id })}>查看申请</RowAction>
+        {can("settlements:read") && row.finance?.charges.map(charge => <RowAction key={charge.id} disabled={blocked}
+          onClick={() => navigate("settlement-detail", { enterpriseId, kind: "charges", recordId: charge.id })}>查核销</RowAction>)}
+      </RowActions> }
+    ]} />;
+}
 
 function readChargeReceipt(input: unknown, claim: TransportClaim) {
   const { operationId, enterprise, settlement } = SettlementReceiptSchema.parse(input);
