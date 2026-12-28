@@ -3,7 +3,7 @@
 export { createAiTaskTransactionBoundary, type AiTaskTransactionAuthority, type AiTaskTransactionReference } from '../task-transactions';
 export { beginPlatformAiManagementTransaction } from '../platform-transactions';
 export { AiTaskRepositoryError } from '../task-errors';
-export { aiTaskAccessFromContext } from './task-owner-access';
+export { aiTaskAccessFromContext, customerOnlyClientTaskAccess } from './task-owner-access';
 export type { AiTaskRepositoryAuthority } from './task-persistence.repository';
 export { TaskEventReader, type TaskEventDatabase } from './task-event-reader';
 export { PlatformRetentionOperations, platformRetentionCleanupSchema, type PlatformRetentionIdentity } from './privacy/platform-retention';
