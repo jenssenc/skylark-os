@@ -1,6 +1,7 @@
 /** 官网交付入口沿原合同及原签收读取，复用正式明细、办理和收据；不把运单到达当作实收。 */
 import { z } from "zod";
 import { batchFacts, deliverySource, uncollectedStatus } from "./delivery-source";
+import { batchReturnAmounts } from "./delivery-follow-up";
 import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
 import { cargoUnit } from "./delivery-review";
 import { ClientError, type ClientItem, type ClientRoute } from "@rental-os/platform-client-contracts";
@@ -110,7 +111,7 @@ function recordLabel(item: ClientItem, { kind, value }: z.infer<typeof Workspace
   return { title };
 }
 
-/** 复用原端口的合同分页和履约读取；不增加查询或改变原动作、准入及收据。 */
+/** 复用原合同分页和履约读取。按批次查退运时额外重读原批次，不改变原动作、准入及收据。 */
 export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, factory: ExceptionsFactory, orderRoute: OrderRoute,
   navigation?: Parameters<ExceptionsFactory>[1]): ExceptionsClientPort {
   const port = factory(http, navigation);
@@ -135,6 +136,45 @@ export function createCustomerDeliveryProgressPort(http: OrdersClientRequest, fa
         { ...item, title: item.title + " · 全部签收与售后" }] : [item]) };
   }, async workspace(request, scope, lifetime) {
     const orderId = Id.parse(request.params.id), { page, raw } = await pageWithSource("workspace", orderId, request, scope, lifetime);
+    const { returnDeliveryId, returnDeliveryRevision } = request.params;
+    if (returnDeliveryId !== undefined || returnDeliveryRevision !== undefined) {
+      if (request.params.kind !== "disposition") throw new ClientError("unavailable");
+      const id = Id.parse(returnDeliveryId), params = { kind: "delivery", id, orderId };
+      const batch = deliverySource(await port.record({ params, search: "" }, scope, lifetime))?.delivery;
+      lifetime.assertCurrent();
+      if (!batch || batch.id !== id || batch.orderId !== orderId || String(batch.revision) !== returnDeliveryRevision
+        || !(batch.state === "confirmed" && batch.deliveredPositionIds.length || batch.state === "cancelled" && batch.nonCollectionIncidentId))
+        throw new ClientError("unavailable");
+      const items: ClientItem[] = [], pages: ClientItem[] = [];
+      const sources = WorkspaceRows.parse(raw).rows;
+      const records = new Map(sources.map(row => [row.value.id, row]));
+      if (records.size !== sources.length) throw new ClientError("unavailable");
+      for (const item of page.items) {
+        const target = item.destination;
+        if (target?.routeId === routes.record) {
+          const row = records.get(item.id);
+          if (!row || target.params?.id !== item.id || target.params.kind !== "disposition") throw new ClientError("unavailable");
+          records.delete(item.id);
+          const amounts = batchReturnAmounts(batch, row);
+          if (!amounts) continue;
+          items.push({ ...item, title: "退运接回方案 · " + item.id.slice(-8),
+            detail: "本批方案量 " + amounts.join("、") + " · " + item.detail,
+            destination: { ...target, params: { ...target.params, orderId, followUpKind: "delivery", followUpId: id,
+              followUpRevision: returnDeliveryRevision } } });
+        } else if (target?.routeId === routes.workspace && (item.id === "previous" || item.id === "next")) {
+          pages.push({ ...item, title: item.title + "合同处置", destination: { ...target,
+            params: { ...target.params, returnDeliveryId: id, returnDeliveryRevision } } });
+        }
+      }
+      if (records.size) throw new ClientError("unavailable");
+      const emptyText = pages.length ? "本页没有对应的接回方案，请继续翻页核对。" : "本合同未查到引用这批货物的接回方案。";
+      return { ...page, title: "本批退运接回方案", description: "交付批次号 " + id + " · 修订 " + batch.revision
+        + "。按合同处置分页，只列引用本批次的接回方案。方案量不代表最终退回量。", emptyText,
+        items: [...(items.length ? items : [{ id: "return-empty", title: emptyText }]), ...pages,
+          { id: "return-batch", title: "返回原交付批次", destination: { routeId: routes.record, params } },
+          { ...pendingEntry(orderId), title: "核对本合同净交付、退回与未决事项" },
+          { id: "return-dispositions", title: "查看本合同全部数量处置", destination: { routeId: routes.workspace, params: { id: orderId, kind: "disposition" } } }] };
+    }
     if (request.params.kind !== "delivery") {
       const { kind } = request.params;
       const rows = WorkspaceRows.parse(raw).rows;

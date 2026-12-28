@@ -10,6 +10,7 @@ const preparation = z.object({
   evaluatedAt: z.string().datetime(),
   paymentCheck: z.enum(["cleared", "pending_payment", "needs_reconciliation"]).optional(),
   delivery: z.object({ id: Id, revision, orderId: Id, enterpriseId: Id, tenantId: z.string(), customerUserId: z.string(),
+    operatorEnterpriseId: Id, projectId: Id.optional(), waybillId: Id, movementId: Id.nullable(), deliveredPositionIds: z.array(Id), incidentIds: z.array(Id),
     state: z.string(), occurredAt: z.string().datetime(), node: z.object({ id: Id, version: revision }),
     lines: z.array(z.object({ positionId: Id })), actual, proxy: z.object({ lines: actual }).nullish(), nonCollectionIncidentId: Id.optional(),
     release: z.object({ issuedAt: z.string().datetime() }).nullish(), pickupCheck: z.object({ checkedAt: z.string().datetime() }).optional() }),

@@ -1,6 +1,6 @@
 /** 原签收差异、应急保全及处置方案的双向入口。只读同源关联并复权，不裁定责任或办理签收。 */
 import { z } from "zod";
-import { withDeliverySource } from "./delivery-source";
+import { withDeliverySource, type DeliverySource } from "./delivery-source";
 import { cargoUnit } from "./delivery-review";
 import { incidentClaimProgress } from "./claim-history";
 import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
@@ -17,7 +17,7 @@ const ids = (maximum: number) => z.array(Id).max(maximum).refine(values => new S
 const insuranceProgress = z.array(z.object({ id: Id, canSupplement: z.boolean(),
   replies: z.array(z.object({ revision: Revision })) }));
 const pickupSource = z.object({ orderId: Id, projectId: Id.nullable(), lines: z.array(z.object({
-  positionId: Id, deliveryId: Id.optional(), deliveryRevision: Revision.optional(), deliveryMovementId: Id.optional(),
+  positionId: Id, quantity: z.string(), unit: z.string(), deliveryId: Id.optional(), deliveryRevision: Revision.optional(), deliveryMovementId: Id.optional(),
   uncollectedOrigin: z.object({ incidentId: Id, closedDeliveryId: Id, closedDeliveryRevision: Revision, waybillId: Id }).optional()
 })) });
 // 完整业务对象仍由原客户端解码；这里只保留建立和复核导航所需的原引用。
@@ -41,11 +41,11 @@ function pickupDeliveries(value: Extract<Location, { kind: "disposition" }>["val
   if (!source) return [];
   if (source.orderId !== value.orderId || source.projectId !== (value.projectId ?? null)) throw new ClientError("unavailable");
   return source.lines.map(line => {
-    const origin = line.uncollectedOrigin;
+    const origin = line.uncollectedOrigin, amount = line.quantity + cargoUnit(line.unit);
     if (value.kind === "reverse_uncollected" && origin?.incidentId === value.incidentId)
-      return { id: origin.closedDeliveryId, revision: origin.closedDeliveryRevision, uncollected: origin };
+      return { id: origin.closedDeliveryId, revision: origin.closedDeliveryRevision, uncollected: origin, amount };
     if (value.kind === "reverse_delivery" && !origin && line.deliveryId && line.deliveryRevision && line.deliveryMovementId)
-      return { id: line.deliveryId, revision: line.deliveryRevision, position: line.positionId, movement: line.deliveryMovementId };
+      return { id: line.deliveryId, revision: line.deliveryRevision, position: line.positionId, movement: line.deliveryMovementId, amount };
     throw new ClientError("unavailable");
   });
 }
@@ -68,8 +68,19 @@ function related(left: Location, right: Location): boolean {
   // 保全可由责任企业或实际承运企业登记。以原合同、同一运单和保全登记时的异常引用为准。
   if (left.kind === "incident" && right.kind === "emergency") return right.value.incidentId === a.id
     && right.value.incidentRevision <= a.revision && right.value.waybillId === left.value.waybillId;
-  if (left.kind === "incident" && right.kind === "delivery" || (left.kind === "disposition" || left.kind === "emergency") && right.kind === "incident") return related(right, left);
+  if (left.kind === "delivery" && right.kind === "disposition" || left.kind === "incident" && right.kind === "delivery"
+    || (left.kind === "disposition" || left.kind === "emergency") && right.kind === "incident") return related(right, left);
   return false;
+}
+
+// 签收后的接回可另立异常，不能只看签收当时的差异清单。一个方案也可引用多批，不合计其他批次的量。
+export function batchReturnAmounts(batch: DeliverySource["delivery"], raw: unknown) {
+  const source = Location.parse(raw);
+  if (source.kind !== "disposition") throw new ClientError("unavailable");
+  const rows = pickupDeliveries(source.value).filter(row => row.id === batch.id);
+  if (!rows.length) return;
+  if (!related(source, { kind: "delivery", value: batch })) throw new ClientError("unavailable");
+  return rows.map(row => row.amount);
 }
 
 export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): ExceptionsFactory {
@@ -129,10 +140,15 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
       let original = page.items;
       if (source.kind === "delivery") {
         const uncollected = source.value.nonCollectionIncidentId;
+        if (uncollected || source.value.state === "confirmed" && source.value.deliveredPositionIds.length) {
+          items.push({ id: "batch-returns", title: "查本批退运接回方案",
+            detail: "原签收和未提货记录保留当时的数量。接回与最终退回请分别核实。",
+            destination: { routeId: EXCEPTIONS_CLIENT_ROUTES.workspace, params: { id: source.value.orderId, kind: "disposition",
+              returnDeliveryId: id, returnDeliveryRevision: String(source.value.revision) } } });
+        }
         if (uncollected) original = page.items.map(item => item.id === "non-collection"
           ? { ...item, destination: entry("incident", uncollected, item.title).destination } : item);
-        if (before?.kind === "disposition") items.push({ id: "return-disposition", title: "重新核对本次退运处置",
-          destination: { routeId, params: { kind: "disposition", id: before.value.id, orderId: source.value.orderId } } });
+        if (before?.kind === "disposition") items.push(entry("disposition", before.value.id, "重新核对本次退运处置"));
       }
       if (source.kind === "emergency") {
         const { decision, closedAt, incidentId, incidentRevision, orderId, confirmationDueAt, confirmationDeadlineEvidence, cargoSnapshot } = source.value;

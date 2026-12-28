@@ -6,7 +6,7 @@ import { TRANSPORT_CLIENT_ROUTES } from "../transport";
 
 const id = z.string().uuid();
 const parent = {
-  delivery: { targets: ["incident"], label: "重新核对原交付批次" },
+  delivery: { targets: ["incident", "disposition"], label: "重新核对原交付批次" },
   incident: { targets: ["delivery", "disposition", "emergency"], label: "重新核对原异常与处置" },
   disposition: { targets: ["incident", "delivery", "disposition"], label: "重新核对原处置方案" },
   emergency: { targets: ["incident"], label: "重新核对原保全与后补决定" }
@@ -36,6 +36,8 @@ export function aftercareRecovery(source: ClientDestination | undefined, registe
   };
   const form = forms.get(route);
   if (form && id.safeParse(params.id).success) offer(form[1], routes.record, { id: params.id, kind: form[0] });
+  if (route === routes.workspace && params.kind === "disposition" && id.safeParse(params.id).success && id.safeParse(params.returnDeliveryId).success)
+    offer("重新核对原交付批次", routes.record, { kind: "delivery", id: params.returnDeliveryId, orderId: params.id });
   if (route === routes.record) {
     // 关联页引用的是进入时的修订。换版后只返回来源重读，不能去掉修订直接打开下游记录。
     const kind = params.followUpKind;
