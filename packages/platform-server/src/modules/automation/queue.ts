@@ -1,7 +1,7 @@
 /** 原AsyncJob的有界、按租户公平领取。fence只约束本台账写入，不冒充外部业务fence或撤回已提交动作。
  * dispatch标记持久化后只核原动作；过期claim、重启和失应答都不产生第二次派发。 */
-import { randomBytes, randomUUID } from "node:crypto";
-import { AutomationRuleDefinitionSchema, type AutomationRuleDefinition } from "@rental-os/core-contracts/automation";
+import { randomBytes } from "node:crypto";
+import { AutomationRuleDefinitionSchema } from "@rental-os/core-contracts/automation";
 import { AutomationEventEnvelopeSchema, isPlatformEvent, type AutomationEventEnvelope } from "@rental-os/core-contracts/platform-events";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { PlatformEventState } from "@rental-os/platform-contracts/events";
@@ -10,14 +10,7 @@ import { AUTOMATION_POLICY, AUTOMATION_TRANSACTION_OPTIONS, lockAutomationTenant
   readAutomationExecution, readAutomationVersion, type AutomationClaim, type AutomationDatabase, type AutomationTransaction,
   type LoadedAutomationExecution, type StoredAutomationEvent, type StoredAutomationExecution, type StoredAutomationRuleVersion } from "./store";
 import type { AutomationEventMatch } from "./events";
-
-interface Trigger {
-  triggerKey: string;
-  eventId: string | null;
-  scheduledFor: Date | null;
-}
-type Outcome = { reason: AutomationExecutionReason; state: AutomationExecutionState };
-type PendingJob = Outcome & { version: StoredAutomationRuleVersion; limits: AutomationRuleDefinition["limits"] };
+import { insertJobs, type Outcome, type PendingJob, type Trigger } from "./pending-jobs";
 
 export class AutomationQueue<Tx extends AutomationTransaction = AutomationTransaction> {
   constructor(readonly database: AutomationDatabase<Tx>) {}
@@ -57,9 +50,10 @@ export class AutomationQueue<Tx extends AutomationTransaction = AutomationTransa
       else if (state === "late") reason = "late_event";
       else if (state === "sequence_gap" || state === "unsupported_version") reason = state;
       else if (event.depth >= limits.maxDepth) reason = "loop_limit";
-      jobs.push({ version, limits, reason, state: reason === "event_received" ? "queued" : "manual" });
+      jobs.push({ version, limits, reason, state: reason === "event_received" ? "queued" : "manual",
+        eventId: event.id, scheduledFor: null, triggerKey });
     }
-    if (jobs.length) await this.insertJobs(transaction, tenantId, { eventId: event.id, scheduledFor: null, triggerKey }, jobs);
+    await insertJobs(transaction, tenantId, jobs);
   }
 
   async enqueue(transaction: Tx, version: StoredAutomationRuleVersion, input: Trigger & Outcome): Promise<string> {
@@ -69,45 +63,8 @@ export class AutomationQueue<Tx extends AutomationTransaction = AutomationTransa
         AND "ruleVersion" = ${version.version} AND "triggerKey" = ${input.triggerKey}`;
     if (existing.length) return existing[0].id;
     const { limits } = AutomationRuleDefinitionSchema.parse(parseAutomationJson(version.definition));
-    const [job] = await this.insertJobs(transaction, version.tenantId, input, [{ version, limits, state: input.state, reason: input.reason }]);
+    const [job] = await insertJobs(transaction, version.tenantId, [{ ...input, version, limits }]);
     return job.id;
-  }
-
-  /** 持有原租户锁，每个规则至多新增一项。整批先核容量，包含 manual 和结果未知的积压。 */
-  private async insertJobs(transaction: Tx, tenantId: string, trigger: Trigger, jobs: readonly PendingJob[]) {
-    const counts = await transaction.$queryRaw<Array<{ ruleId: string; total: bigint | number }>>`
-      SELECT e."ruleId", COUNT(*) AS "total"
-      FROM automation_executions e JOIN "AsyncJob" j ON j."id" = e."id" AND j."tenantId" = e."tenantId"
-      WHERE e."tenantId" = ${tenantId} AND j."status" NOT IN ('success', 'failed', 'denied', 'cancelled', 'skipped')
-      GROUP BY e."ruleId"`;
-    const byRule = new Map(counts.map(row => [row.ruleId, Number(row.total)]));
-    const total = counts.reduce((sum, row) => sum + Number(row.total), 0);
-    if (total + jobs.length > AUTOMATION_POLICY.tenantBacklog || jobs.some(job => (byRule.get(job.version.ruleId) ?? 0) >= job.limits.backlog))
-      throw new Error("automation_backlog_capacity");
-    const rows = jobs.map(({ version, limits, reason, state }) => ({
-      id: `auto_${randomUUID()}`, ruleId: version.ruleId, ruleVersion: version.version, operator: version.delegateUserId,
-      state, reason, maxAttempts: limits.maxAttempts, terminal: ["success", "failed", "denied", "cancelled", "skipped"].includes(state),
-      actionKey: `automation:${requestFingerprint({ tenantId, ruleId: version.ruleId, version: version.version, trigger: trigger.triggerKey })}`
-    }));
-    // 只传任务元数据。用 RETURNING 将原任务与执行关联一次写入，重叠计划跳过时仍记录结束时间。
-    const inserted = await transaction.$executeRaw`
-      WITH pending AS (
-        SELECT *, (CURRENT_TIMESTAMP(3) AT TIME ZONE 'UTC') AS stamp FROM jsonb_to_recordset(${JSON.stringify(rows)}::jsonb)
-          AS job(id text, "ruleId" text, "ruleVersion" int, "operator" text, state text, reason text,
-            "maxAttempts" int, terminal boolean, "actionKey" text)
-      ), created AS (
-        INSERT INTO "AsyncJob" ("id", "tenantId", "jobType", "businessType", "status", "attempt", "maxAttempts",
-          "scheduledAt", "operator", "payload", "createdAt", "updatedAt", "finishedAt")
-        SELECT id, ${tenantId}, 'automation.execute', 'automation', state, 0, "maxAttempts", stamp, "operator",
-          jsonb_build_object('format', 'zelo-automation-job-1', 'ruleId', "ruleId", 'ruleVersion', "ruleVersion"),
-          stamp, stamp, CASE WHEN terminal THEN stamp END FROM pending RETURNING "id"
-      )
-      INSERT INTO automation_executions ("id", "tenantId", "ruleId", "ruleVersion", "triggerKey", "actionKey", "eventId", "scheduledFor", "fence", "reason")
-      SELECT id, ${tenantId}, "ruleId", "ruleVersion", ${trigger.triggerKey}, "actionKey", ${trigger.eventId},
-        (CAST(${trigger.scheduledFor} AS TIMESTAMPTZ) AT TIME ZONE 'UTC'), 0, reason
-      FROM pending JOIN created USING (id)`;
-    if (inserted !== rows.length) throw new Error("automation_execution_insert_incomplete");
-    return rows;
   }
 
   async claim(tenantId: string | null = null): Promise<AutomationClaim | null> {
