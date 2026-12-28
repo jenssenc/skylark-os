@@ -32,6 +32,8 @@ export function aftercareRecovery(source: ClientDestination | undefined, registe
   if (route === routes.record) {
     const claim = params.kind === "incident" ? params.claimOriginId : params.kind === "policy" ? params.policyClaimId : undefined;
     if (claim && id.safeParse(claim).success) offer("重新核对原索赔", routes.record, { kind: "claim", id: claim });
+    if (params.kind === "policy" && id.safeParse(params.insuranceOriginOrderId).success)
+      offer("重新核对所查合同的逐段保险覆盖", routes.insuranceCoverage, { id: params.insuranceOriginOrderId });
   }
   const order = route === routes.workspace || route === routes.fulfillment || route === routes.insuranceCoverage
     ? params.id : route === routes.record ? params.orderId : undefined;

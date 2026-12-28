@@ -96,7 +96,7 @@ function OriginalDetail({ workspace, item, kinds, follow, onDenied }: DetailProp
   if (!result) return <ReadStatus failed={result === null} refresh={refresh} />;
   const { page, readAt } = result;
   const orderId = local(destination.routeId) === "transport-order" ? destination.params?.id : aftercareContract(destination);
-  const facts = page.items.filter(row => !row.destination && aftercareSummary(destination, row));
+  const facts = page.items.flatMap(row => row.destination ? [] : aftercareSummary(destination, row));
   const links = page.items.filter(row => row.destination && find(view, row.destination.routeId));
   const related = orderId ? prioritizeAftercare(links, kinds) : links;
   return <section className="mm-guide-detail" aria-label="核对原记录">

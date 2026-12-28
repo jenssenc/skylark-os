@@ -4,7 +4,7 @@ import { withDeliverySource } from "./delivery-source";
 import { incidentClaims } from "./claim-continuation";
 import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
 import { ClientError, type ClientItem } from "@rental-os/platform-client-contracts";
-import type { createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
+import { type createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
 
 type ExceptionsFactory = typeof createExceptionsClientPort;
 const routeId: typeof EXCEPTIONS_CLIENT_ROUTES.record = "transport-exception";
@@ -13,11 +13,13 @@ const Id = z.string().uuid(), Revision = z.number().int().positive(), Kind = z.e
 const base = { id: Id, tenantId: z.string(), enterpriseId: Id, operatorEnterpriseId: Id, orderId: Id,
   customerUserId: z.string(), projectId: Id.optional(), revision: Revision };
 const ids = (maximum: number) => z.array(Id).max(maximum).refine(values => new Set(values).size === values.length);
+const insuranceProgress = z.array(z.object({ id: Id, canSupplement: z.boolean(),
+  replies: z.array(z.object({ revision: Revision })) }));
 // 完整业务对象仍由原客户端解码；这里只保留建立和复核导航所需的原引用。
 const Location = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("delivery"), value: z.object({ ...base, waybillId: Id, incidentIds: ids(300) }) }),
   z.object({ kind: z.literal("incident"), value: z.object({ ...base, deliveryId: Id.nullable(), waybillId: Id.nullable(),
-    occurredAt: z.string().datetime(), resolutionIds: ids(1000), affected: affectedPositions }) }),
+    occurredAt: z.string().datetime(), resolutionIds: ids(1000), affected: affectedPositions, insuranceProgress: insuranceProgress.optional() }) }),
   z.object({ kind: z.literal("disposition"), value: z.object({ ...base, incidentId: Id }) }),
   z.object({ kind: z.literal("emergency"), value: z.object({ ...base, incidentId: Id, incidentRevision: Revision, waybillId: Id.nullable(),
     decision: z.object({ decision: z.enum(["confirm", "dispute"]), signedAt: z.string().datetime(),
@@ -120,11 +122,29 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
         lifetime.assertCurrent();
         const progress = claims === null ? [{ id: "claim-progress-unavailable", title: "本次未能核对索赔进度",
           detail: "请重查原申请。提交后结果不明时只查原操作号。" }] : claims?.items ?? [];
+        // 复用同次客户投影的公开回复标题。补件有独立修订，不能用最后一条材料代替保险人进度。
+        const insurance = new Map<string, string>();
+        const rows = new Map(page.items.map(item => [item.id, item]));
+        for (const report of source.value.insuranceProgress ?? []) {
+          const newest = report.replies.reduce((max, reply) => Math.max(max, reply.revision), 0);
+          const status = newest ? rows.get(report.id + "-" + newest)?.title : "已登记报案";
+          if (!status) continue;
+          const supplement = report.canSupplement && page.items.some(({ destination }) =>
+            destination?.routeId === EXCEPTIONS_CLIENT_ROUTES.insuranceSupplement
+            && destination.params?.id === id && destination.params.caseId === report.id);
+          insurance.set("insurance-" + report.id, supplement ? status + " · 可提交补件" : status);
+        }
         original = [{ id: "incident-order", title: "核对责任合同", detail: "合同号 " + orderId,
           destination: { routeId: "transport-order", params: { id: orderId } } }, ...lines, ...progress,
           { id: "incident-coverage", title: "核对本合同逐段保险覆盖", destination: { routeId: coverageRoute, params: { id: orderId } } },
-          ...page.items.flatMap(item => item.id !== "submit-claim" ? [item] : groups && !claims?.active
-            ? [{ ...item, title: claims === null ? "重新核对本异常的索赔记录" : "核对本异常的索赔记录或提出申请" }] : [])];
+          ...page.items.flatMap(item => {
+            if (item.id !== "submit-claim") {
+              const status = insurance.get(item.id);
+              return [status ? { ...item, status } : item];
+            }
+            return groups && !claims?.active
+              ? [{ ...item, title: claims === null ? "重新核对本异常的索赔记录" : "核对本异常的索赔记录或提出申请" }] : [];
+          })];
       }
       if (source.kind === "incident" && source.value.deliveryId) items.push(entry("delivery", source.value.deliveryId, "返回原交付批次与签收"));
       if (source.kind === "disposition") items.push(entry("incident", source.value.incidentId, "返回原异常及处理依据"));
