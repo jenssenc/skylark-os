@@ -21,14 +21,14 @@ export function withCustomerDispositionContinuation(port: ExceptionsClientPort):
     const returns = record.items.filter(item => item.id === "back" && item.destination?.routeId === routes.workspace);
     if (returns.length !== 1) throw new ClientError("unavailable");
     const orderId = Id.parse(returns[0].destination?.params?.id), links: ClientItem[] = [
-      { id: "disposition-current-record", title: "查看本项处置及当前结果", destination: { routeId: routes.record, params: { id, kind: "disposition" } } },
+      { id: "disposition-current-record", title: "查看本项处置及当前结果", destination: { routeId: routes.record, params: { id, kind: "disposition", orderId } } },
       { id: "disposition-current-order", title: "返回本运输合同", destination: { routeId: orderRoute, params: { id: orderId } } }
     ];
     const available = record.items.some(item => item.destination?.routeId === routes[kind] && item.destination.params?.id === id);
     if (!available) {
       // 原页面在操作后刷新；不再可办只表示当前阶段变化，不能用现状推定刚才的unknown结果。
       return { ...record, description: "当前处置已不适用此办理入口。请核对下方原记录；同意方案不代表已实际执行，结果不明时只查询原操作。",
-        actionBasis: undefined, availableActionIds: [], items: [...record.items, ...links] };
+        actionBasis: undefined, availableActionIds: [], items: [...record.items, links[0]] };
     }
     const page = await port[kind](request, scope, lifetime);
     lifetime.assertCurrent();
@@ -39,7 +39,12 @@ export function withCustomerDispositionContinuation(port: ExceptionsClientPort):
       || source.data.state !== (kind === "decide" ? "proposed" : "accepted")
       || kind === "originReturn" && !source.data.originReturn || kind === "reverseReturn" && !source.data.reverseReturn)
       throw new ClientError("unavailable");
-    return { ...page, items: [...page.items, ...links] };
+    // 明细与决定/实收表单分别读取。只带回这一版处置关联的原异常、交付批次与接回依据。
+    const origins = record.items.filter(row => row.destination?.routeId === routes.record
+      && row.destination.params?.followUpKind === "disposition" && row.destination.params.followUpId === id);
+    if (!origins.length || origins.some(row => row.destination?.params?.followUpRevision !== String(source.data.revision)))
+      throw new ClientError("unavailable");
+    return { ...page, items: [...page.items, ...origins, ...links] };
   };
   return { ...port, decide: form("decide"), originReturn: form("originReturn"), reverseReturn: form("reverseReturn") };
 }

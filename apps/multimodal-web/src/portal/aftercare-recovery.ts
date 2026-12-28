@@ -8,7 +8,7 @@ const id = z.string().uuid();
 const parent = {
   delivery: { targets: ["incident"], label: "重新核对原交付批次" },
   incident: { targets: ["delivery", "disposition", "emergency"], label: "重新核对原异常与处置" },
-  disposition: { targets: ["incident"], label: "重新核对原处置方案" },
+  disposition: { targets: ["incident", "delivery", "disposition"], label: "重新核对原处置方案" },
   emergency: { targets: ["incident"], label: "重新核对原保全与后补决定" }
 };
 const forms = new Map<string, [string, string]>([
