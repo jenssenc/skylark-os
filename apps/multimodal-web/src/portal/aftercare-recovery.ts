@@ -14,6 +14,7 @@ const parent = {
 const forms = new Map<string, [string, string]>([
   [routes.claimSubmit, ["incident", "核对原异常"]],
   [routes.insuranceSupplement, ["incident", "从原异常核对保险进度与本人补件"]],
+  [routes.insuranceWithdraw, ["policy", "重新核对原保单登记与核验状态"]],
   [routes.claimDecide, ["claim", "查原索赔与赔付费用"]],
   [routes.claimWithdraw, ["claim", "查原索赔与赔付费用"]],
   [routes.confirm, ["delivery", "核对原交付批次"]],

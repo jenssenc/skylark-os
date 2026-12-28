@@ -103,7 +103,8 @@ export function withCustomerInsuranceContinuation(factory: InsuranceClientFactor
       try { raw = JSON.parse(page.actionBasis ?? "null"); } catch { throw new ClientError("unavailable"); }
       const basis = FormSource.safeParse(raw);
       if (!basis.success || basis.data.id !== value.id || basis.data.orderId !== value.orderId) throw new ClientError("unavailable");
-      if (basis.data.revision !== value.revision) throw new ClientError("stale");
+      // 两次读取之间已换版，保留重新核对入口。失活会话仍由 lifetime 隔离。
+      if (basis.data.revision !== value.revision) throw new ClientError("unavailable");
       return { ...page, items: [...page.items, original, ...links] };
     };
     const insuranceSupplement: ClientRoute["load"] = async (request, scope, lifetime) => {
