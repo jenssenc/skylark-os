@@ -127,6 +127,8 @@ export interface SettlementCloseoutFact {
   serviceScopeReasons?: string[];
   /** 实际来源返回的待办；从原账重新形成，不作为历史报告的第二套结论。 */
   pendingReview?: import("./contracts").CloseoutFinancialBlocker[];
+  /** 票据服务核出的逐费用阻断。仅供当前原账定位和去重，不写回历史报告或充当开票依据。 */
+  invoiceReview?: Array<{ chargeId: string; direction: Charge["direction"]; reasons: string[]; requiresRedCorrection: boolean }>;
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
   documentsComplete: boolean | null; invoicesComplete: boolean | null; financialSourceComplete: boolean;
   reasons: string[]; sourceVersion: string;

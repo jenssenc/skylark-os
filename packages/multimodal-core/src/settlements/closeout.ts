@@ -61,8 +61,9 @@ function lineSummary(charges: readonly Charge[], balances: Closeout["balances"],
         continue;
       }
       const invoice = invoices.get(row.id);
-      if (!invoice || invoice.remainingGross === null) count.unknown++;
-      else if (invoice.state === "red_required") count.redRequired++;
+      // 原开票依据换版时仍可由已确认费用上界证明超开，不能在项目汇总中把已知红冲退成未知。
+      if (invoice?.state === "red_required") count.redRequired++;
+      else if (!invoice || invoice.remainingGross === null) count.unknown++;
       else if (invoice.state === "outstanding") count.outstanding++;
       else if (invoice.state === "balanced" && invoice.remainingGross === "0.00") count.balanced++;
       else if (["request_pending", "delivery_pending", "difference_pending", "dispute_pending"].includes(invoice.state)) count.pending++;
@@ -190,11 +191,6 @@ export class SettlementCloseoutService {
           fee.direction === "payable" ? "procurement" : "sales");
       }
     }
-    if (!source!.financialSourceComplete) {
-      const invoiceReasons = source.reasons.filter(reason => !original!.reasons.includes(reason));
-      for (const reason of invoiceReasons) block(reason, null, "invoice");
-      if (original!.financialSourceComplete && !invoiceReasons.length) block("票据结清依据尚待核实", null, "invoice");
-    }
     if (source!.fulfillmentComplete !== true) reasons.push(source!.fulfillmentComplete === null ? "履约状态待核" : "履约尚未完成");
     const pendingDocuments = details?.documents.filter(row => row.kind === "delivery"
       ? ["offered", "proxy_pending_verify", "proxy_disputed"].includes(row.state)
@@ -206,6 +202,25 @@ export class SettlementCloseoutService {
     const charges = await repository.businessCharges(enterpriseId, business);
     const obligations = details?.invoiceObligations ?? [];
     const active = charges.filter(charge => charge.state !== "void");
+    // 同一超开会同时出现在票据义务和原红冲核对中。只按已核实的费用号归并，不从文案猜原账。
+    const redCharges = new Set<string>(), located = new Set<string>();
+    const chargesById = new Map(charges.map(charge => [charge.id, charge]));
+    for (const review of source.invoiceReview ?? []) {
+      const charge = chargesById.get(review.chargeId);
+      if (!charge || charge.state !== "confirmed" || charge.source.kind === "claim" || charge.direction !== review.direction
+        || !review.reasons.length || review.requiresRedCorrection && charge.direction !== "receivable")
+        settlementConflict("结单票据待办与本合同原费用不符");
+      for (const reason of review.reasons) {
+        located.add(reason);
+        block(reason, { kind: "charges", id: review.chargeId }, "invoice");
+      }
+      if (review.requiresRedCorrection) redCharges.add(review.chargeId);
+    }
+    if (!source.financialSourceComplete) {
+      const invoiceReasons = source.reasons.filter(reason => !original!.reasons.includes(reason) && !located.has(reason));
+      for (const reason of invoiceReasons) block(reason, null, "invoice");
+      if (original!.financialSourceComplete && !invoiceReasons.length && !located.size) block("票据结清依据尚待核实", null, "invoice");
+    }
     const claimInvoices = new Map(details?.claimInvoices?.map(item => [item.chargeId, item]));
     for (const charge of active) {
       if (charge.source.kind !== "claim" || charge.state !== "confirmed") continue;
@@ -226,7 +241,7 @@ export class SettlementCloseoutService {
       if (obligations.some(row => row.state === "delivery_pending")) reasons.push("销项票已匹配，尚须核对原票交付结果");
       if (obligations.some(row => row.state !== "delivery_pending" && row.state !== "balanced")) reasons.push("尚有待开、待收、待红冲或存在差异的票据");
     }
-    for (const item of details?.invoiceObligations ?? []) if (item.state === "red_required")
+    for (const item of obligations) if (item.state === "red_required" && !redCharges.has(item.chargeId))
       block(item.direction === "outgoing" ? "原销项已超出有效金额，须核对红冲" : "供应商来票超出有效金额，须核对红冲", { kind: "charges", id: item.chargeId }, "invoice");
     for (const fee of additionalFees ?? []) if (fee.charge?.state !== "confirmed")
       block(`附加费 ${fee.name} 已核准，原费用尚未确认入账`, fee.charge ? { kind: "charges", id: fee.charge.id } : null, "additional");
@@ -261,7 +276,6 @@ export class SettlementCloseoutService {
           reasons.push(`费用${charge.id}成本税务依据待齐`);
       }
     }
-    const chargesById = new Map(charges.map(charge => [charge.id, charge]));
     for (const movement of movements) {
       const target = { kind: "movements" as const, id: movement.id };
       const allocations = await repository.allocations(enterpriseId, { movementId: movement.id }), refunds = await repository.movementRefunds(enterpriseId, movement.id);
@@ -320,7 +334,7 @@ export class SettlementCloseoutService {
     if (!source.financialSourceComplete && !financialBlockers.size) block("本合同财务义务的完整依据尚待核实");
     // 同一附加费核准和入账版本已进入原 sourceVersion；增加可读明细不应重新打开未变化的旧报告。
     const { additionalFees: _additionalFees, additionalFeeVersion: _checkedAdditional, financialSourceVersion,
-      pendingReview: _pendingReview, serviceScopeReasons: _serviceScope, ...fingerprintSource } = source;
+      pendingReview: _pendingReview, invoiceReview: _invoiceReview, serviceScopeReasons: _serviceScope, ...fingerprintSource } = source;
     if (fingerprintSource.details) fingerprintSource.details = { ...fingerprintSource.details, ...closeoutReferenceRows(fingerprintSource.details) };
     const fingerprint = createHash("sha256").update(JSON.stringify({ source: fingerprintSource, financialFacts })).digest("hex");
     // 保存时仍核对整份报告。比较已确认版本时，普通蓝票进度不撤销财务确认，当前超开和差异仍逐项拦截。
