@@ -1,12 +1,65 @@
 /** 保单登记和原覆盖摘要复用公共表单/详情；不把草稿、核验或外部连接混为承保结果。 */
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, CorePage, Form, ListSection, QueryState, Select, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
-import { InsuranceCoverageSchema, InsuranceOptionsSchema, SaveInsurancePolicy, type InsurancePolicy } from "../../src/exceptions/insurance-contracts";
-import { at, dateField, destination, exceptionMoney, exceptionMoneyField, ExceptionsFeedback, noteField, permit, quantityField, textField, useExceptionOperation, useExceptionsNavigation } from "./shared";
+import { Alert, Button, CorePage, Form, ListSection, QueryState, Select, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
+import { RecordFacts } from "@rental-os/platform-admin/ui";
+import { InsuranceCoverageSchema, InsuranceOptionsSchema, InsuranceReferenceRecord, SaveInsurancePolicy, type InsurancePolicy } from "../../src/exceptions/insurance-contracts";
+import type { InsuranceCase } from "../../src/exceptions/insurance-case-contracts";
+import type { Incident } from "../../src/exceptions/contracts";
+import type { TransportClaim } from "../../src/exceptions/claim-contracts";
+import { at, dateField, destination, exceptionMoney, exceptionMoneyField, ExceptionFacts, ExceptionsFeedback, noteField, permit, quantityField, textField, useExceptionOperation, useExceptionsNavigation } from "./shared";
 import { transportUnit } from "../waybills/shared";
 import type { Waybill } from "../../src/waybills/contracts";
 type Values = Record<string, unknown>;
+
+type ReferenceProps = { blocked: boolean } & ({ source: TransportClaim; item?: never } | { source: Incident; item: InsuranceCase });
+
+/** 打开时重新核对当前权限。收起即卸载，重新展开不展示上一次读取的原件。 */
+export function ReferencedPolicy(props: ReferenceProps) {
+  const [expanded, setExpanded] = useState(false);
+  const session = useCoreSession(), { can } = useExceptionsNavigation();
+  if (!session.isCurrent("multimodal") || session.data?.tenantId !== props.source.tenantId || !can("exceptions:read")) return null;
+  const reference = props.item ? props.item.policy : props.source.policy;
+  if (!reference) return null;
+  const label = props.item ? "报案" : "索赔";
+  return <>
+    <Button aria-expanded={expanded} disabled={!expanded && props.blocked} onClick={() => setExpanded(value => !value)}>
+      {expanded ? "收起" : "查看"}{label}所引保单 · 修订 {reference.revision}
+    </Button>
+    {expanded && <PolicyHistory {...props} reference={reference} />}
+  </>;
+}
+
+function PolicyHistory({ source, item, reference, blocked }: ReferenceProps & { reference: NonNullable<TransportClaim["policy"]> }) {
+  const { request, queryKey } = useCoreRequest(), { navigate } = useExceptionsNavigation();
+  const { id, enterpriseId, revision } = source, kind = item ? "incident" : "claim";
+  const query = useQuery({ queryKey: [...queryKey, "insurance-reference", enterpriseId, kind, id, revision, item?.id, reference.id, reference.revision],
+    refetchOnMount: "always", gcTime: 0, queryFn: async ({ signal }) => {
+      const result = InsuranceReferenceRecord.parse(await request(`/enterprises/${enterpriseId}/transport-insurance/references/${kind}/${id}`,
+        { signal, params: { expectedRevision: revision, caseId: item?.id } }));
+      if (result.value.id !== reference.id || result.value.revision !== reference.revision) throw new Error("所引保单修订已变化，请刷新原记录");
+      if (result.kind === "policy") {
+        const policy = result.value;
+        if (policy.tenantId !== source.tenantId || policy.enterpriseId !== enterpriseId || policy.orderId !== source.orderId
+          || policy.customerUserId !== source.customerUserId || policy.projectId !== source.projectId || !policy.verification
+          || !["documented", "cancelled"].includes(policy.state)) throw new Error("保单原件与当前合同范围不符");
+      } else if (!source.projectId) throw new Error("当前合同缺少保单共享依据");
+      return result;
+    } });
+  const data = query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData && query.isFetchedAfterMount ? query.data : undefined;
+  if (query.fetchStatus === "paused") return <Alert type="warning" title="保单读取已暂停，请恢复连接后重试" />;
+  return <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {data?.kind === "policy" && <>
+      <ExceptionFacts record={data} />
+      <Button disabled={blocked} onClick={() => navigate("exceptions-detail", { enterpriseId, kind: "policy", recordId: reference.id })}>查看当前保单及撤保记录</Button>
+    </>}
+    {data?.kind === "shared" && <ListSection title="项目共享保单条款"><RecordFacts items={[
+      { key: "number", label: "保单号", value: data.value.policyNumber }, { key: "insurer", label: "保险人", value: data.value.insurer },
+      { key: "deductible", label: "免赔", value: data.value.deductible }, { key: "exclusions", label: "除外", value: data.value.exclusions, wide: true }
+    ]} /></ListSection>}
+  </QueryState>;
+}
+
 export function InsuranceEditor({ policy, onBack }: { policy?: InsurancePolicy; onBack?: () => void }) {
   const { params, navigate } = useExceptionsNavigation(), { enterpriseId } = params, orderId = policy?.orderId ?? params.orderId,
     { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Values>(), operation = useExceptionOperation(policy?.id ?? orderId, enterpriseId, !policy);

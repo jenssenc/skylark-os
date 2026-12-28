@@ -12,7 +12,7 @@ import type { AttachmentActivity } from "../attachments";
 import { DeliveryReceiptFileField } from "./delivery-receipt-file";
 import { RespondTransportChange, SubmitTransportChange } from "../../src/exceptions/change-contracts";
 import { CancelInsurancePolicy, VerifyInsurancePolicy } from "../../src/exceptions/insurance-contracts";
-import { InsuranceEditor } from "./insurance";
+import { InsuranceEditor, ReferencedPolicy } from "./insurance";
 import { InsuranceCasePreparation, insuranceCasePending } from "../../src/exceptions/insurance-case-contracts";
 import { insuranceCommand, InsuranceFields, InsuranceHistory } from "./insurance-cases";
 import { OfferTransportClaim, RegisterClaimDecision } from "../../src/exceptions/claim-contracts";
@@ -393,7 +393,10 @@ function Detail() {
           ? `已核封志及外观：${box.received.evidence}` : "待获权收货人验封"}</p>)}
         <Alert type="info" title="按原清单签收" description="箱内未逐件实测；用箱归还按独立实物凭据办理。" />
       </ListSection>}
-      {owner && record?.kind === "incident" && record.value.insuranceCases?.map(item => <InsuranceHistory key={item.id} item={item} />)}
+      {owner && record?.kind === "incident" && record.value.insuranceCases?.map(item =>
+        <InsuranceHistory key={item.id + record.value.revision} incident={record.value} item={item} blocked={linkBlocked} />)}
+      {owner && record?.kind === "claim" && record.value.policy && <ReferencedPolicy key={record.value.revision} source={record.value}
+        blocked={linkBlocked || feeActivity.dirty || feeActivity.busy} />}
       {owner && record?.kind === "claim" && <ClaimFinancePanel key={recordId + record.value.revision} claim={record.value}
         blocked={linkBlocked} onActivity={setFeeActivity} />}
       {record?.kind === "delivery" && <QueryState loading={preparation.isPending} error={preparation.error} onRetry={() => preparation.refetch({ throwOnError: true })}>{null}</QueryState>}
