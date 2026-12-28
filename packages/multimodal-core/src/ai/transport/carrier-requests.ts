@@ -146,6 +146,12 @@ type AuthorityInput = Parameters<typeof createPublicTenantTaskAuthority>[0];
 type ActionReader = Parameters<AuthorityInput["assertTaskAction"]>[0];
 type PreparationInput = z.infer<typeof OperatorTransportTaskPrepare>;
 type CreationInput = z.infer<typeof OperatorTransportTaskCreation>;
+// 从宿主事务和工作台合同取类型，避免独立 Core 声明带出宿主生成目录和内部 Run 行。
+type OriginalInput = {
+  row: NonNullable<Awaited<ReturnType<Tx["aiTaskOriginalRequest"]["findFirst"]>>>;
+  frozen: ReturnType<typeof prepareOperatorTransportOriginalRequest>;
+  changedAccess: boolean;
+};
 
 export type SelectedOperatorTransportTaskDatabase = Parameters<typeof createPublicAiTaskPersistence>[0]["db"]
   & RunnerInput["database"] & AuthorityInput["db"] & Pick<Tx, "aiTaskOriginalRequest" | "aiTaskPlanPolicy" | "aiStep" | "aiRun" | "aiTaskActionInput">;
@@ -286,7 +292,8 @@ export function createOperatorTransportTaskRequests(input: {
       };
     };
 
-    async function source(tx: Tx, who: Owner, locator: { id: string } | { requestKey: string }, requireWritePermissions: boolean) {
+    async function source(tx: Tx, who: Owner, locator: { id: string } | { requestKey: string },
+      requireWritePermissions: boolean): Promise<OriginalInput | null> {
       const row = await tx.aiTaskOriginalRequest.findFirst({ where: { ...who.fields, ...locator } });
       if (!row) return null;
       const changedAccess = row.authorizationBindingHash !== who.binding;
@@ -879,7 +886,7 @@ export function createOperatorTransportTaskRequests(input: {
     }
     async function readOn<T>(observed: z.infer<typeof OperatorTransportTaskRunObservation>,
       project: (tx: Tx, subject: typeof actor, payload: unknown, expiresAt: Date, next: FreightRecord["next"],
-        usage: Awaited<ReturnType<typeof runStateOn>>["usage"]) => Promise<T>) {
+        usage: Pick<FreightRecord, "accounting" | "resourceUsage" | "canCancel">) => Promise<T>) {
       const { taskId } = observed;
       return inTx(undefined, async tx => {
         await authority.readActionOn(tx, taskId, "read_step_terminal");
