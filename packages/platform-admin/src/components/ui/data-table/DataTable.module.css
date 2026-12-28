@@ -40,8 +40,18 @@
 .filterSlot[data-filter-kind="category"] :global(.rental-tabs-navigation) { margin: 0; }
 .filterSlot[data-filter-kind="search"] { flex: 0 1 auto; width: var(--rental-control-width-search); min-width: var(--rental-control-width-compact); }
 .filterSlot[data-filter-kind="search"] > :global(.arc-search-field) { width: 100% !important; min-width: 0 !important; }
+/* Leave room for the placeholder until the clear action mounts. */
+.filterSlot[data-filter-kind="search"] :global(.arc-search-field) input[type="search"] + span:empty { display: none; }
 .filterSlot[data-filter-kind="filter"] { width: var(--rental-control-width-select); }
 .filterSlot[data-filter-kind="filter"] > * { width: 100%; }
+/* A short placeholder can occupy a single date slot. Only the closed trigger
+   uses this token, so the calendar can still measure its full panel. */
+.filterSlot[data-filter-width="date"] { --rental-control-width-date-range: var(--rental-list-control-width-date); }
+/* The animated root follows the trigger's measured width. Do not let its old
+   width cap the new range after a date is applied. */
+.filterSlot[data-filter-width="dateRange"] :global(.arc-range-calendar) > button[aria-haspopup="dialog"] {
+  max-width: var(--rental-list-control-width-date-range);
+}
 .filterSlot[data-adaptive-select] { transition: width 200ms cubic-bezier(.16, 1, .3, 1); }
 .filterSlot[data-adaptive-select]:not([data-filter-active]) :global(.arc-select-field) :global([class*="trigger"]) { border-style: dashed; }
 .filterMeasure { position: absolute; visibility: hidden; pointer-events: none; height: 0; overflow: hidden; font-size: var(--rental-list-primary-size); }
@@ -51,11 +61,32 @@
 :global(html[data-reduced-motion="true"]) .filterSlot[data-adaptive-select] { transition: none; }
 .moreSearch { flex-shrink: 0; height: var(--rental-control-height-filter); min-height: var(--rental-control-height-filter); }
 .filterCount { font-variant-numeric: tabular-nums; font-size: var(--rental-typography-meta-size); }
-.filterPopover { width: var(--rental-list-filter-popover-width); max-width: calc(100vw - var(--space-5)); --control-height-md: var(--rental-control-height-filter); }
+.filterPopover {
+  --control-height-md: var(--rental-control-height-filter);
+  width: var(--rental-list-filter-popover-width);
+  max-width: calc(100vw - var(--space-5));
+  max-height: var(--radix-popover-content-available-height);
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+/* The range surface grows over its trigger. Give it the popover's flow while
+   editing so Radix measures the whole calendar, including the Apply row. */
+.filterPopover:has(:global(.arc-range-calendar[data-open])) .filterPanelField:not(:has(:global(.arc-range-calendar[data-open]))),
+.filterPopover:has(:global(.arc-range-calendar[data-open])) .filterPanelFooter { display: none; }
+.filterPopover :global(.arc-range-calendar[data-open]) { height: auto; }
+.filterPopover :global(.arc-range-calendar[data-open]) > button { position: absolute; }
+.filterPopover :global(.arc-range-calendar[data-open]) > div:has(> [role="dialog"]) { position: relative; }
+.filterPopover [data-compact] [role="group"]:has(> [data-preset]) { flex-wrap: wrap; }
+.filterPopover [data-compact] button[data-preset] { padding-inline: var(--space-1); }
 .filterPanelFields { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .filterPanelField { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-1); min-width: 0; }
 .filterPanelField > :is(div, input, button) { width: 100%; min-width: 0; max-width: 100%; }
 .filterPanelField[data-filter-kind="category"] > div { overflow-x: auto; scrollbar-width: thin; }
+.filterPanelField[data-filter-kind="category"] :global(.arc-segmented) button[aria-pressed] {
+  padding-inline: var(--space-2);
+  font-size: var(--rental-list-primary-size);
+}
 .filterLabel { color: var(--text-secondary); font-size: var(--rental-typography-meta-size); line-height: var(--rental-typography-meta-line-height); }
 .filterPanelFooter { display: flex; align-items: center; justify-content: flex-end; margin-top: var(--space-3); padding-top: var(--space-2); border-top: 1px solid var(--border); }
 @container list-tools (max-width: 720px) {
@@ -69,6 +100,10 @@
   .toolbarControls .viewTrigger { padding-inline: var(--space-2); }
 }
 @container list-filters (max-width: 360px) {
+  .filterSlot[data-filter-kind="search"] :global(.arc-search-field) :has(> input[type="search"]) {
+    gap: var(--space-1);
+    padding-inline: var(--space-2);
+  }
   .moreSearchText { display: none; }
   .moreSearch { padding-inline: var(--space-2); }
 }

@@ -3,13 +3,15 @@ import { useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Calendar, ClipboardCheck, Clock, ShieldCheck, User, Wrench } from "lucide-react";
 import type { CoreAdminContribution } from "@rental-os/core-contracts";
-import { AppliedListSearch, EnterpriseEntry, EnterprisePickerList, modeLabels } from "../transport-resources/shared";
+import { AppliedListSearch, EnterprisePickerList, modeLabels } from "../transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "../enterprise-workspace";
 import { Alert, CorePage, DataTableText, Form, ListSection, QueryState, Select, Table, useCoreForm, useCoreRequest } from "@rental-os/platform-admin/core";
-import { CardBadge, CardFacts, CardSection, RecordFacts, Tabs, type ListCard } from "@rental-os/platform-admin/ui";
+import { ActionButton, CardBadge, CardFacts, CardSection, RecordFacts, Tabs, type ListCard } from "@rental-os/platform-admin/ui";
 import { Button as NativeButton } from "@rental-os/platform-admin/native-ui";
 import type { ColumnType } from "antd/es/table";
 import { SafetyGate, SafetyImpactLookup, SafetyKind, SafetyPage, SafetyReadinessQuery, type SafetyRecord } from "../../src/resource-safety/contracts";
 import { TransportRecordSchema } from "../../src/transport-resources/contracts";
+import { executionStatus } from "../waybills/shared";
 import { dateField } from "../transport-resources/fields";
 import { SafetyReferenceSelect } from "./fields";
 import { SafetyEditorPage } from "./editor";
@@ -188,10 +190,34 @@ function SafetyList({ kind, direct }: { kind: SafetyKind; direct?: string }) {
   </CorePage>;
 }
 
+function TransportImpacts({ resourceId, enterpriseId, busy }: { resourceId: string; enterpriseId: string; busy: boolean }) {
+  const { request, queryKey } = useCoreRequest(), { navigate } = useSafetyNavigation();
+  const impacts = useQuery({ queryKey: [...queryKey, "safety-impacts", resourceId, enterpriseId], queryFn: async ({ signal }) =>
+    SafetyImpactLookup.parse(await request(`/transport-resources/${resourceId}/safety-impacts`, { signal })) });
+  const result = impacts.isSuccess ? impacts.data : undefined;
+  return <ListSection title="受影响的运输任务" extra={<ActionButton variant="secondary" label="刷新任务" disabled={impacts.isFetching || busy}
+    onAction={async () => { await impacts.refetch({ throwOnError: true }); }} />}>
+    <QueryState loading={impacts.isPending} error={impacts.error} onRetry={() => impacts.refetch({ throwOnError: true })}>
+      {result?.status === "not_connected" && <Alert type="warning" title="运输影响查询尚未接入" description="请向原调度方核对在途任务。" />}
+      {result?.status === "connected" && <Table rowKey="waybillId" dataSource={result.rows} pagination={false} columns={[
+        { title: "原运单", dataIndex: "reference", ...columnRole.primary(180) },
+        { title: "当前状态", key: "state", ...columnRole.status(112), render: (_, row) =>
+          <StatusPill tone={row.state === "departed" ? "warning" : "neutral"}>{executionStatus(row.state)}</StatusPill> },
+        { title: "发运时间", key: "start", ...columnRole.dateTime(148), render: (_, row) =>
+          <DataTableText primary={<TabularText>{shortAt(row.startsAt)}</TabularText>} secondary={row.state === "planned" || row.state === "loaded" ? "计划发运" : "实际发运"} /> },
+        { title: "实际到达", key: "end", ...columnRole.dateTime(148), render: (_, row) => <TabularText>{shortAt(row.endsAt)}</TabularText> },
+        { title: "操作", ...columnRole.actions(96), render: (_, row) => <RowActions>
+          <RowAction disabled={impacts.isFetching || busy} onClick={() => navigate("waybills-detail", { enterpriseId, kind: "waybill", recordId: row.waybillId })}>查看运单</RowAction>
+        </RowActions> }
+      ]} />}
+    </QueryState>
+  </ListSection>;
+}
+
 function SafetyGatePage() {
-  const { params } = useSafetyNavigation(), { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Record<string, unknown>>(), [result, setResult] = useState<SafetyGate>();
+  const { params, can } = useSafetyNavigation(), { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Record<string, unknown>>(), [result, setResult] = useState<SafetyGate>();
   const resource = useQuery({ meta: { liveRefresh: false }, queryKey: [...queryKey, "safety-resource", params.resourceId], queryFn: async ({ signal }) => TransportRecordSchema.parse(await request(`/transport-resources/${params.resourceId}`, { signal })) });
-  const impacts = useQuery({ meta: { liveRefresh: false }, queryKey: [...queryKey, "safety-impacts", params.resourceId], queryFn: async ({ signal }) => SafetyImpactLookup.parse(await request(`/transport-resources/${params.resourceId}/safety-impacts`, { signal })) });
+  const current = resource.isSuccess && resource.data.id === params.resourceId ? resource.data : undefined;
   const isDriver = resource.data?.data.kind === "resource" && resource.data.data.resourceType === "road_driver";
   const editor = useCoreForm({ form, permissions: permit("resource-safety:read"), disabled: !resource.data || Boolean(resource.error), onSave: async values => {
     const data = SafetyReadinessQuery.parse({ ...values, ...(values.driverPolicy ? {} : { driverPolicy: undefined }) });
@@ -211,13 +237,10 @@ function SafetyGatePage() {
         description={result.reasons.join("；") || "正式调度仍须在原事务重新核授权、资格、容量和当前安全状态。"} />
         <RecordFacts items={[{ key: "at", label: "核对时间", value: at(result.evaluatedAt) }, { key: "evidence", label: "采用原版本数", value: result.evidence.length }]} />
       </ListSection>}
-      <QueryState loading={impacts.isPending} error={impacts.error} onRetry={() => impacts.refetch({ throwOnError: true })}>
-        {impacts.data?.status === "not_connected" ? <Alert type="warning" title="原运输影响查询尚未接入" description="当前不能据此判断没有在途任务；原运单接口接通后读取实际受影响清单。" />
-          : impacts.data?.status === "connected" ? <ListSection title="原运输任务影响"><Table rowKey="waybillId" dataSource={impacts.data.rows} pagination={false}
-            columns={[{ title: "原运单", dataIndex: "reference", ...columnRole.primary(180) }, { title: "当前状态", dataIndex: "state", ...columnRole.status(104) },
-              { title: "开始时间", key: "start", ...columnRole.dateTime(148), render: (_, row) => <TabularText>{shortAt(row.startsAt)}</TabularText> },
-              { title: "结束时间", key: "end", ...columnRole.dateTime(148), render: (_, row) => <TabularText>{shortAt(row.endsAt)}</TabularText> }]} /></ListSection> : null}
-      </QueryState>
+      {current?.kind === "resource" && current.enterpriseId && (can("waybills:read")
+        ? <TransportImpacts resourceId={current.id} enterpriseId={current.enterpriseId} busy={editor.busy || resource.isFetching} />
+        : <Alert type="info" title="查看受影响的运输任务需要运单读取权限" />)}
+      {current?.kind === "node" && <Alert type="info" title="请从场站设备或培训记录核对在办作业" />}
     </CorePage>
   </Form>;
 }

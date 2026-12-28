@@ -1,4 +1,6 @@
 /** 货主中心全页面专用业务视图：按需求 Q02/Q10-Q14/Q16 及各子路由业务语义，采用 UIArc Switch / Stepper / Timeline / SegmentedControl / Badge / Button 与交互选择卡构建完整产品级界面。 */
+import { PORTAL_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-portal";
+import { PUBLISHING_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-publishing";
 import { useState, type ReactNode } from "react";
 import {
   AlertTriangle,
@@ -32,11 +34,15 @@ import {
 import { Badge } from "@/registry/components/badge/badge";
 import { Button } from "@/registry/components/button/button";
 import { EmptyState } from "@/registry/components/empty-state/empty-state";
+import { Input } from "@/registry/components/input/input";
+import { bookParams } from "../profile/pages";
 import SegmentedControl from "@/registry/components/segmented-control/segmented-control";
 import { Stepper } from "@/registry/components/stepper/stepper";
 import { Switch } from "@/registry/components/switch/switch";
 import { Timeline, type TimelineEvent } from "@/registry/components/timeline/timeline";
 import type { ClientDestination, ClientItem, ClientPageRequest } from "@rental-os/platform-client-contracts";
+import { quoteBenefitsId } from "../finance/quote-benefits";
+import { INBOX_DATES_ROUTE } from "../messages/inbox-received-range";
 import { DiagonalArrowIcon, MoveRightIcon } from "./animated-icons";
 
 export interface ShipperViewRenderProps {
@@ -57,14 +63,14 @@ export interface ShipperViewRenderProps {
 }
 
 export function statusBadgeTone(status: string): "success" | "warning" | "danger" | "info" | "neutral" {
-  if (/(已确认|已完成|已签收|已生效|已付|已结清|已开票|已通过|正常|启用|已订妥|已核实|已验证|原接口已提供|可用|可维护|默认|接收|实际接通)/.test(status)) {
-    return "success";
-  }
   if (/(异常|拒绝|驳回|争议|异议|失败|逾期|退回|取消拒绝|受损|已撤回|已失效|已停用)/.test(status)) {
     return "danger";
   }
-  if (/(待|草稿|审核中|处理中|部分|未知|暂停|核实中|未取得|未接入)/.test(status)) {
+  if (/(待|草稿|审核中|处理中|部分|未知|暂停|核实中|未取得|未接入|不可用|未接通|未确认)/.test(status)) {
     return "warning";
+  }
+  if (/(已确认|已完成|已签收|已生效|已付|已结清|已开票|已通过|正常|已启用|已订妥|已核实|已验证|原接口已提供|可用|可维护|默认|接收|实际接通)/.test(status)) {
+    return "success";
   }
   if (/(在途|执行中|已提交|已发运|未读|当前)/.test(status)) {
     return "info";
@@ -95,13 +101,17 @@ export function extractHeaderShortcutItems(shortRouteId: string, items: ClientIt
         item.id === "new-service" ||
         item.id === "create" ||
         item.id === "create-report" ||
+        item.id === "batch-received-date" ||
+        item.id === "clear-received-date" ||
         item.id === "controls" ||
         item.id === "edit" ||
+        item.id === "edit-contact" ||
+        item.id === "profile-back" ||
         item.id === "action-reply" ||
         item.id === "action-close" ||
         item.id === "action-reopen" ||
         (shortRouteId === "profile-account" && (item.id === "addresses" || item.id === "customer-links")) ||
-        (shortRouteId === "customer-communications-inbox" && (item.id === "subscriptions" || item.id === "batch")));
+        ((shortRouteId === "customer-communications-inbox" || shortRouteId === INBOX_DATES_ROUTE) && (item.id === "subscriptions" || item.id === "batch")));
     if (isShortcut) shortcuts.push(item);
     else remaining.push(item);
   }
@@ -119,14 +129,16 @@ export function isInlineFormRoute(shortRouteId: string, actionCount: number, ite
     shortRouteId.endsWith("-reply") ||
     shortRouteId.endsWith("-close") ||
     shortRouteId.endsWith("-reopen") ||
-    shortRouteId === "message-news-subscriptions" ||
-    shortRouteId === "portal-preferences" ||
+    shortRouteId === PUBLISHING_CLIENT_ROUTES.news ||
+    shortRouteId === PORTAL_CLIENT_ROUTES.preferences ||
     shortRouteId === "profile-customer-certify" ||
-    shortRouteId === "portal-application" ||
+    shortRouteId === PORTAL_CLIENT_ROUTES.application ||
     shortRouteId === "transport-booking-request" ||
     shortRouteId === "transport-demand-addresses" ||
     shortRouteId === "transport-demand-lines" ||
     shortRouteId === "transport-demand-share" ||
+    shortRouteId === "transport-receipt-authority" ||
+    shortRouteId === "transport-delivery-confirm" ||
     shortRouteId === "finance-transfer" ||
     shortRouteId === "finance-refund-draft" ||
     shortRouteId === "finance-payment-prepare"
@@ -139,9 +151,16 @@ export function isInlineFormRoute(shortRouteId: string, actionCount: number, ite
 const DEDICATED_NO_STATUS_ROUTES = new Set([
   "profile-account",
   "profile-account-edit",
+  "profile-customer-relationships",
+  "profile-customer-roster",
+  "finance-benefit-customers",
+  "finance-points-ledger",
+  "finance-suggestion-rewards",
   "profile-address-books",
+  "profile-addresses",
   "profile-address-select",
   "customer-communications-inbox",
+  INBOX_DATES_ROUTE,
   "customer-communications-message",
   "customer-communications-subscriptions",
   "customer-communications-support",
@@ -154,6 +173,7 @@ const DEDICATED_NO_STATUS_ROUTES = new Set([
 ]);
 
 export function shouldShowGenericStatusBar(shortRouteId: string, items: ClientItem[]): boolean {
+  if (shortRouteId === quoteBenefitsId) return false;
   if (DEDICATED_NO_STATUS_ROUTES.has(shortRouteId)) return false;
   const navigableCount = items.filter(i => Boolean(i.destination)).length;
   const staticCount = items.length - navigableCount;
@@ -194,12 +214,12 @@ function ProfileAccountView({ items, busy, onNavigate }: Pick<ShipperViewRenderP
       <section className="mm-ws-section-card">
         <div className="mm-ws-section-head">
           <h2>基本资料与主体归属</h2>
-          <p>账号基本信息与联系方式由平台身份服务统一维护。</p>
+            <p>登录信息由平台身份服务维护。业务电话、邮箱和通讯地址在本人业务联系资料中单独管理。</p>
         </div>
         <dl className="mm-ws-kv-grid">
           {basicFields.map(field => {
             const labelStatus = formatProfileStatus(field.status);
-            const valueText = field.detail === "原接口未提供" ? "暂未填写" : field.detail || "—";
+            const valueText = field.detail || "原接口未提供";
             return (
               <div key={field.id} className="mm-ws-kv-cell">
                 <dt className="mm-ws-kv-label">
@@ -293,10 +313,11 @@ function SubscriptionsView({
   onExecuteAction?: (actionId: string, values: Readonly<Record<string, string>>) => Promise<void>;
 }) {
   const [togglingTopic, setTogglingTopic] = useState<string | null>(null);
-  const [optimistic, setOptimistic] = useState<Record<string, boolean>>({});
 
   const channels = items.filter(i => i.id.startsWith("channel-"));
-  const topics = items.filter(i => !i.id.startsWith("channel-"));
+  const first = ["arrival", "delay", "handover"];
+  const priority = (id: string) => first.includes(id) ? first.indexOf(id) : first.length;
+  const topics = items.filter(i => !i.id.startsWith("channel-")).sort((a, b) => priority(a.id) - priority(b.id));
 
   const channelIcon = (id: string) => {
     if (id === "channel-in_app") return <Inbox size={18} strokeWidth={1.65} />;
@@ -306,11 +327,7 @@ function SubscriptionsView({
   };
 
   const handleToggle = async (topic: ClientItem, nextChecked: boolean) => {
-    if (!onExecuteAction) {
-      if (topic.destination) onNavigate(topic.destination);
-      return;
-    }
-    setOptimistic(prev => ({ ...prev, [topic.id]: nextChecked }));
+    if (!onExecuteAction || busy || togglingTopic) return;
     setTogglingTopic(topic.id);
     try {
       await onExecuteAction("toggle-topic", {
@@ -319,11 +336,6 @@ function SubscriptionsView({
       });
     } finally {
       setTogglingTopic(null);
-      setOptimistic(prev => {
-        const copy = { ...prev };
-        delete copy[topic.id];
-        return copy;
-      });
     }
   };
 
@@ -333,7 +345,7 @@ function SubscriptionsView({
         <section className="mm-ws-section-card">
           <div className="mm-ws-section-head">
             <h2>通知触达渠道</h2>
-            <p>站内收件箱已启用并跨设备同步；短信、邮件与移动端推送按平台渠道接入状态如实呈现。</p>
+            <p>开关只影响后续站内业务消息。渠道是否可用与某条消息是否送达需分别核对。</p>
           </div>
           <div className="mm-ws-channel-grid">
             {channels.map(ch => (
@@ -344,7 +356,7 @@ function SubscriptionsView({
                 </div>
                 {ch.status && (
                   <Badge tone={ch.status === "可用" ? "success" : "neutral"} size="sm">
-                    {ch.status === "可用" ? "已启用" : "未接入"}
+                    {ch.status}
                   </Badge>
                 )}
               </div>
@@ -356,15 +368,13 @@ function SubscriptionsView({
       <section className="mm-ws-section-card">
         <div className="mm-ws-section-head">
           <h2>业务事件通知开关</h2>
-          <p>直接拨动右侧开关即可开启或关闭对应业务环节的站内消息提醒，实时保存生效。</p>
+          <p>{onExecuteAction ? "保存后显示当前订阅结果。可查看各项的默认规则和保存时间。" : "暂不能修改。请先核对原操作结果和当前权限。"}</p>
         </div>
         {topics.length > 0 ? (
           <div className="mm-ws-switch-grid">
             {topics.map(topic => {
-              const serverChecked = topic.status !== "已停用";
-              const isChecked = optimistic[topic.id] ?? serverChecked;
+              const isChecked = topic.status === "接收" || topic.status === "默认接收";
               const meta = TOPIC_META[topic.id];
-              const isRowBusy = Boolean(busy && togglingTopic === topic.id);
               return (
                 <div key={topic.id} className="mm-ws-switch-card">
                   <div style={{ display: "flex", alignItems: "flex-start", gap: 12, minWidth: 0 }}>
@@ -378,11 +388,14 @@ function SubscriptionsView({
                       <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5, marginTop: 2 }}>
                         {meta?.desc ?? "开启后在业务状态更新时发送站内消息提醒"}
                       </div>
+                      {topic.destination && <Button type="button" variant="ghost" size="sm" disabled={Boolean(busy || togglingTopic)}
+                        onClick={() => onNavigate(topic.destination!)}>{topic.status} · 查看设置</Button>}
+                      {topic.detail && <div className="mm-ws-section-note mm-tabular">{topic.detail}</div>}
                     </div>
                   </div>
                   <Switch
                     checked={isChecked}
-                    disabled={Boolean(busy) || isRowBusy}
+                    disabled={!onExecuteAction || Boolean(busy || togglingTopic) || (!isChecked && topic.status !== "已停用")}
                     aria-label={`${topic.title}通知开关`}
                     onCheckedChange={next => void handleToggle(topic, next)}
                   />
@@ -534,9 +547,9 @@ function SupportDetailView({
       title: entry.title.replace(/^(本人|客服)\s*·\s*/, ""),
       meta: entry.status,
       detail: bodyLines.length ? (
-        <div style={{ display: "grid", gap: 4 }}>
+        <div style={{ display: "grid", gap: 4, overflowWrap: "anywhere" }}>
           {bodyLines.map((line, idx) => (
-            <p key={idx} style={{ margin: 0 }}>{line}</p>
+            <p key={idx} style={{ margin: 0, whiteSpace: "pre-wrap" }}>{line}</p>
           ))}
         </div>
       ) : undefined,
@@ -547,7 +560,7 @@ function SupportDetailView({
 
   return (
     <div style={{ display: "grid", gap: 20 }}>
-      {summaryFacts.length > 0 && (
+      {(summaryFacts.length > 0 || linkedJumpItems.length > 0) && (
         <section className="mm-ws-section-card">
           <div className="mm-ws-section-head">
             <h2>工单受理概况</h2>
@@ -570,8 +583,8 @@ function SupportDetailView({
           {linkedJumpItems.length > 0 && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 10, paddingTop: 4 }}>
               {linkedJumpItems.map(link => (
+                <div key={link.id}>
                 <Button
-                  key={link.id}
                   type="button"
                   variant="secondary"
                   size="sm"
@@ -579,6 +592,8 @@ function SupportDetailView({
                 >
                   {link.title} <DiagonalArrowIcon size={13} />
                 </Button>
+                {link.detail && <p className="mm-ws-settings-desc">{link.detail}</p>}
+                </div>
               ))}
             </div>
           )}
@@ -590,7 +605,9 @@ function SupportDetailView({
           <div className="mm-ws-section-head">
             <h2>沟通与办理进展</h2>
           </div>
-          <Timeline events={timelineEvents} now={Date.now()} label="客服工单处理时间线" />
+          <Timeline key={timelineEvents.at(-1)?.id} events={timelineEvents} now={Date.now()} label="客服工单处理时间线"
+            locale="zh-CN" timeZone={Intl.DateTimeFormat().resolvedOptions().timeZone}
+            defaultExpanded={timelineEvents.map(event => event.id)} />
         </section>
       )}
     </div>
@@ -609,6 +626,7 @@ function MessageDetailView({
   const receivedItem = items.find(i => i.id === "received");
   const occurredItem = items.find(i => i.id === "occurred");
   const sourceLink = items.find(i => i.id === "source" && i.destination);
+  const notices = items.filter(i => i.id === "delivery" || i.id === "source-unavailable" || i.id === "source-reference");
 
   return (
     <article className="mm-ws-section-card" style={{ gap: 18 }}>
@@ -627,6 +645,7 @@ function MessageDetailView({
         {contentItem?.detail ?? "请进入关联业务对象核对最新状态。"}
       </div>
 
+      {notices.map(item => <p key={item.id} className="mm-ws-section-note" style={{ overflowWrap: "anywhere" }}>{item.title} · {item.detail}</p>)}
       {sourceLink?.destination && (
         <div style={{ paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}>
           <Button type="button" variant="primary" size="sm" onClick={() => onNavigate(sourceLink.destination!)}>
@@ -712,6 +731,29 @@ function WizardChoiceCardsView({
   );
 }
 
+function AddressDirectory({ shortRouteId, request, items, busy, onNavigate, emptyText, headerShortcuts }: ShipperViewRenderProps) {
+  const [search, setSearch] = useState("");
+  const list = shortRouteId === "profile-addresses";
+  const keyword = search.trim().toLocaleLowerCase();
+  const rows = keyword ? items.filter(item => [item.title, item.detail, item.status].some(text => text?.toLocaleLowerCase().includes(keyword))) : items;
+  return <div className="mm-form-stack">
+    <div className="mm-ws-toolbar-card">
+      {list && <SegmentedControl value={request.params.purpose || "all"}
+        options={[{ value: "all", label: "全部用途" }, { value: "sender", label: "发货" }, { value: "recipient", label: "收货" }]}
+        onValueChange={purpose => {
+          const { directoryOffset } = request.params;
+          if (!busy) onNavigate({ routeId: "multimodal.profile-addresses", params: { ...bookParams(request),
+            ...(directoryOffset ? { directoryOffset } : {}), ...(purpose === "all" ? {} : { purpose }) } });
+        }} />}
+      <Input label={list ? "在本页按简称、地区、联系人或默认标识筛选" : "在本页按单位、服务企业或权限筛选"}
+        placeholder={list ? "仅匹配列表中已显示的信息" : "输入单位名称或可维护、只读"} autoComplete="off" disabled={busy}
+        value={search} maxLength={160} onChange={event => setSearch(event.target.value)} />
+    </div>
+    <AddressBooksView shortRouteId={shortRouteId} items={rows} emptyText={keyword ? "本页没有匹配的记录" : emptyText}
+      onNavigate={onNavigate} createShortcut={keyword ? undefined : headerShortcuts?.find(row => row.id === "create")} />
+  </div>;
+}
+
 function AddressBooksView({
   shortRouteId,
   items,
@@ -788,6 +830,7 @@ function InboxView({
   emptyText?: string;
   onNavigate: (dest: ClientDestination) => void;
 }) {
+  const [importance, setImportance] = useState("all");
   const stateItems = items.filter(i => i.id.startsWith("state-") && i.destination);
   const topicItems = items.filter(i => (i.id === "all-topics" || i.id.startsWith("topic-")) && i.destination);
   const messages = items.filter(
@@ -795,6 +838,7 @@ function InboxView({
       !i.id.startsWith("state-") &&
       i.id !== "all-topics" &&
       !i.id.startsWith("topic-") &&
+      (importance === "all" || i.status?.startsWith(importance + " · ")) &&
       i.id !== "empty",
   );
 
@@ -817,6 +861,8 @@ function InboxView({
               />
             </div>
           )}
+          <SegmentedControl value={importance} onValueChange={setImportance}
+            options={[{ value: "all", label: "本页全部" }, { value: "重要", label: "重要" }, { value: "普通", label: "普通" }]} />
           {topicItems.length > 0 && (
             <div className="mm-pill-row">
               {topicItems.map(t => {
@@ -841,7 +887,7 @@ function InboxView({
       {messages.length > 0 ? (
         <div className="mm-ws-table-card">
           {messages.map(msg => {
-            const unread = msg.status === "未读";
+            const unread = msg.status?.endsWith("未读");
             return msg.destination ? (
               <button
                 key={msg.id}
@@ -861,7 +907,7 @@ function InboxView({
                       </Badge>
                     )}
                   </div>
-                  {msg.detail && <div className="mm-ws-record-detail mm-tabular">{msg.detail}</div>}
+                  {msg.detail && <div className="mm-ws-record-detail mm-tabular" style={{ whiteSpace: "pre-line", overflowWrap: "anywhere" }}>{msg.detail}</div>}
                 </div>
                 <ChevronRight size={16} className="mm-ws-row-chevron" />
               </button>
@@ -878,8 +924,8 @@ function InboxView({
       ) : (
         <EmptyState
           icon={<Inbox size={22} />}
-          title="暂无符合条件的系统消息"
-          description={emptyText || "业务进度通知、账期提醒与公告发布后将在此展示。"}
+          title={importance === "all" ? "暂无符合条件的系统消息" : "本页没有标为“" + importance + "”的消息"}
+          description={importance === "all" ? emptyText || "业务进度通知、账期提醒与公告发布后将在此展示。" : "未标注重要度的消息可在本页全部中查看。"}
         />
       )}
     </div>
@@ -1013,7 +1059,10 @@ function FinanceHubView({
     }
     const [, orderId, kind] = match;
     const existing = groups.get(orderId) ?? { orderNo: item.title.split(" · ")[0] ?? orderId };
-    if (kind === "order") existing.order = item;
+    if (kind === "order") {
+      existing.order = item;
+      if (item.detail) existing.seller = item.detail;
+    }
     if (kind === "finance") {
       existing.finance = item;
       if (item.detail) existing.seller = item.detail;
@@ -1022,7 +1071,7 @@ function FinanceHubView({
     groups.set(orderId, existing);
   }
 
-  const list = [...groups.values()];
+  const list = [...groups.entries()];
   if (list.length === 0 && loose.length === 0) {
     return (
       <EmptyState
@@ -1042,11 +1091,15 @@ function FinanceHubView({
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
-      {list.map(group => (
-        <div key={group.orderNo} className="mm-ws-record-card">
+      {loose.map(item => item.destination
+        ? <div key={item.id}><Button type="button" variant="secondary" size="sm"
+            onClick={() => onNavigate(item.destination!)}>{item.title}</Button></div>
+        : <p key={item.id} role="status">{item.title}{item.detail && " · " + item.detail}</p>)}
+      {list.map(([orderId, group]) => (
+        <div key={orderId} className="mm-ws-record-card">
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="mm-ws-record-title mm-tabular">{group.orderNo}</div>
-            {group.seller && <div className="mm-ws-record-detail">签约收款企业：{group.seller}</div>}
+            {group.seller && <div className="mm-ws-record-detail">签约企业 {group.seller}</div>}
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {group.finance?.destination && (
@@ -1071,13 +1124,79 @@ function FinanceHubView({
   );
 }
 
+/** 对照仅保留本页用户勾选的原报价，不跨页拼接快照，不生成推荐价。 */
+function QuoteList({ items, statusFilter, onNavigate }: Pick<ShipperViewRenderProps, "items" | "statusFilter" | "onNavigate">) {
+  const [selected, select] = useState<string[]>([]);
+  const [comparing, compare] = useState(false);
+  const isQuote = (row: ClientItem) => ["transport-quote", quoteBenefitsId].includes(row.destination?.routeId.replace(/^multimodal[.]/, "") ?? "");
+  const rows = items.filter(row => isQuote(row) && (statusFilter === "all" || row.status === statusFilter));
+  const chosen = rows.filter(row => selected.includes(row.id));
+  const focused = comparing && chosen.length >= 2;
+  return <div style={{ display:"grid", gap:12 }}>
+    {rows.length > 1 && <div className="mm-ws-line-card">
+      <div className="mm-ws-line-card-head" style={{ flexWrap:"wrap" }}>
+        <strong>本页已选 {chosen.length} 份报价</strong>
+        <Button type="button" size="sm" variant="secondary" disabled={chosen.length < 2} onClick={() => compare(!focused)}>
+          {focused ? "返回本页全部报价" : "并排对照所选报价"}
+        </Button>
+      </div>
+      <span>本页份额序号仅用于区分来源。不同服务段、数量或计量单位的报价不能直接比价。成交须逐份核对。</span>
+    </div>}
+    <div style={{ display:"grid", gap:12, alignItems:"stretch", gridTemplateColumns:"repeat(auto-fit, minmax(min(100%, 300px), 1fr))" }}>
+      {(focused ? chosen : rows).map(row => <article className="mm-ws-line-card" key={row.id} style={{ minWidth:0, overflowWrap:"anywhere" }}>
+        <div className="mm-ws-line-card-head" style={{ flexWrap:"wrap" }}>
+          <strong>{row.title}</strong>{row.status && <Badge tone={statusBadgeTone(row.status)} size="sm">{row.status}</Badge>}
+        </div>
+        <div className="mm-tabular" style={{ whiteSpace:"pre-line", fontSize:14, lineHeight:1.75 }}>{row.detail}</div>
+        <div className="mm-ws-line-card-head" style={{ alignSelf:"end", flexWrap:"wrap" }}>
+          {rows.length > 1 && <label><input type="checkbox" checked={selected.includes(row.id)} onChange={event => {
+            const checked = event.target.checked;
+            select(ids => checked ? [...ids, row.id] : ids.filter(id => id !== row.id));
+            if (!checked && chosen.length <= 2) compare(false);
+          }} /> 加入对照</label>}
+          <Button type="button" size="sm" variant="secondary" onClick={() => onNavigate(row.destination!)}>
+            {row.destination?.routeId.endsWith(quoteBenefitsId) ? "用所选券试算" : "核对报价与议价"}</Button>
+        </div>
+      </article>)}
+    </div>
+    {items.filter(row => !isQuote(row)).map(row => row.destination
+      ? <div key={row.id}><Button type="button" size="sm" variant="ghost" onClick={() => onNavigate(row.destination!)}>{row.title}</Button></div>
+      : <div key={row.id}><strong>{row.title}</strong><p>{row.detail}</p></div>)}
+  </div>;
+}
+
+function QuoteBenefitsView({ items, onNavigate, busy }: Pick<ShipperViewRenderProps, "items" | "onNavigate" | "busy">) {
+  const blocks = [
+    { title: "正式报价与原用券记录", rows: items.filter(item => item.id === "published" || item.id === "stopped" || item.id.startsWith("held")) },
+    { title: "本次试算 · 未占券", rows: items.filter(item => item.id.startsWith("trial-") || item.id.startsWith("selected-")) },
+    { title: "本企业的券", rows: items.filter(item => item.id.startsWith("option-")) },
+    { title: "核对与继续办理", rows: items.filter(item => ["original", "wallet", "refresh"].includes(item.id)) }
+  ];
+  return <div style={{ display: "grid", gap: 16 }}>
+    {blocks.map(block => !block.rows.length ? null : <section key={block.title} className="mm-ws-section-card">
+      <div className="mm-ws-section-head"><h2>{block.title}</h2></div>
+      <div style={{ display: "grid", gap: 12, gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))" }}>
+        {block.rows.map(row => <article key={row.id} className="mm-ws-line-card" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+          {(!row.destination || row.detail && row.id !== "trial-negotiate") && <strong>{row.title}</strong>}
+          {row.detail && <div className="mm-tabular" style={{ lineHeight: 1.7 }}>{row.detail}</div>}
+          {row.destination ? <Button type="button" disabled={busy} size="sm" variant={row.id.startsWith("trial-") ? "primary" : "secondary"}
+            onClick={() => onNavigate(row.destination!)}>{row.id.startsWith("held-coupon-") ? "查当前券状态"
+              : row.id.startsWith("selected-") && row.id !== "selected-clear" ? "移除此券"
+              : row.id.startsWith("option-") && row.detail ? "加入试算" : row.title}</Button>
+            : row.status && <Badge tone={statusBadgeTone(row.status)} size="sm">{row.status}</Badge>}
+        </article>)}
+      </div>
+    </section>)}
+  </div>;
+}
+
 function emptyIconFor(shortRouteId: string) {
   if (shortRouteId.includes("demand")) return <FileText size={22} />;
   if (shortRouteId.includes("quote")) return <FileSpreadsheet size={22} />;
   if (shortRouteId.includes("booking")) return <CalendarClock size={22} />;
   if (shortRouteId.includes("recurring")) return <Repeat size={22} />;
   if (shortRouteId.includes("address")) return <MapPin size={22} />;
-  if (shortRouteId.includes("portal-applications")) return <Handshake size={22} />;
+  if (shortRouteId === PORTAL_CLIENT_ROUTES.applications) return <Handshake size={22} />;
   return <Package size={22} />;
 }
 
@@ -1098,6 +1217,7 @@ export function ShipperRouteBody({
   onOpenPublicOpportunities,
   inlineFormMode = false,
 }: ShipperViewRenderProps & { inlineFormMode?: boolean }) {
+  if (shortRouteId === quoteBenefitsId) return <QuoteBenefitsView items={items} onNavigate={onNavigate} busy={busy} />;
   if (shortRouteId === "profile-account" || shortRouteId === "profile-account-edit") {
     return <ProfileAccountView items={items} busy={busy} onNavigate={onNavigate} />;
   }
@@ -1129,18 +1249,11 @@ export function ShipperRouteBody({
     return <WizardChoiceCardsView shortRouteId={shortRouteId} items={items} onNavigate={onNavigate} />;
   }
   if (shortRouteId === "profile-address-books" || shortRouteId === "profile-addresses") {
-    return (
-      <AddressBooksView
-        shortRouteId={shortRouteId}
-        items={items}
-        emptyText={emptyText}
-        onNavigate={onNavigate}
-        createShortcut={headerShortcuts[0]}
-      />
-    );
+    return <AddressDirectory key={JSON.stringify(request.params)}
+      {...{ shortRouteId, request, items, emptyText, statusFilter, onNavigate, headerShortcuts, busy }} />;
   }
-  if (shortRouteId === "customer-communications-inbox") {
-    return <InboxView items={items} emptyText={emptyText} onNavigate={onNavigate} />;
+  if (shortRouteId === "customer-communications-inbox" || shortRouteId === INBOX_DATES_ROUTE) {
+    return <InboxView key={JSON.stringify([shortRouteId, request.params, request.search])} items={items} emptyText={emptyText} onNavigate={onNavigate} />;
   }
   if (shortRouteId === "customer-communications-support") {
     return (
@@ -1163,6 +1276,9 @@ export function ShipperRouteBody({
       />
     );
   }
+  if (shortRouteId === "transport-quotes" && items.length > 0) {
+    return <QuoteList key={JSON.stringify([request.params, statusFilter])} items={items} statusFilter={statusFilter} onNavigate={onNavigate} />;
+  }
 
   // 草稿选址与分类配置等已被内联结构化表单接管的辅助项，不再重复渲染在表单上方
   if (
@@ -1170,10 +1286,13 @@ export function ShipperRouteBody({
     (shortRouteId === "transport-draft" ||
       shortRouteId === "service-draft" ||
       shortRouteId === "transport-demand-addresses" ||
-      shortRouteId === "message-news-subscriptions" ||
-      shortRouteId === "portal-preferences")
+      shortRouteId === PUBLISHING_CLIENT_ROUTES.news ||
+      shortRouteId === PORTAL_CLIENT_ROUTES.preferences)
   ) {
-    return null;
+    const facts = items.filter(item => item.id === "state" || item.id === "scope" || item.id === "current" || item.id === "inquiry-enterprise" || item.id === "service-content-source"
+      || item.id.startsWith("address-") || item.id === "address-original-demand");
+    if (!facts.length) return null;
+    items = facts;
   }
 
   const filtered =
@@ -1213,7 +1332,7 @@ export function ShipperRouteBody({
           浏览公开班期并申请订舱 <DiagonalArrowIcon size={14} />
         </Button>
       );
-    } else if (shortRouteId === "portal-applications" && onOpenPublicOpportunities) {
+    } else if (shortRouteId === PORTAL_CLIENT_ROUTES.applications && onOpenPublicOpportunities) {
       fallbackAction = (
         <Button type="button" variant="primary" size="sm" onClick={onOpenPublicOpportunities}>
           浏览公开合作机会 <DiagonalArrowIcon size={14} />

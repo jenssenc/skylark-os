@@ -19,6 +19,14 @@ export const InsurancePolicySchema = PolicyFields.extend({ id: Id, tenantId: Pla
   cancellation: z.object({ effectiveAt: At, recordedBy: PlatformId, recordedAt: At, documentReference: title, evidence: Evidence }).strict().nullable(),
   withdrawalEvidence: Evidence.nullable(), externalConnection: z.literal("not_connected") }).strict();
 export type InsurancePolicy = z.infer<typeof InsurancePolicySchema>;
+/** 只能沿原业务引用回查。项目其他合同不返回投保原件、保险价值或主体资料。 */
+export const InsuranceReferenceQuery = z.object({ expectedRevision: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  caseId: Id.optional().describe("查看异常下的报案时必填，索赔不传") }).strict();
+export const InsuranceReferenceRecord = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("policy"), value: InsurancePolicySchema }).strict(),
+  z.object({ kind: z.literal("shared"), value: InsurancePolicySchema.pick({ id: true, revision: true, policyNumber: true,
+    deductible: true, exclusions: true }).extend({ insurer: title }).strict() }).strict()
+]);
 export const InsuranceOptionsSchema = z.object({ orderId: Id, orderRevision: Revision, projectId: Id.nullable(),
   scopes: z.array(z.enum(["contract", "project"])),
   plans: z.array(InsurancePlanBasis), cargo: z.array(CargoLine.extend({ title }).strict()) }).strict();

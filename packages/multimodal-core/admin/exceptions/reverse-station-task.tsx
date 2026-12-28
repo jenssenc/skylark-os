@@ -81,9 +81,10 @@ function TaskEditor({ enterpriseId, stayId, process, id }: { enterpriseId: strin
         const result = await record.refetch({ throwOnError: true }); if (!result.data) throw new Error("未取得原作业草稿"); form.resetFields(); populate(result.data);
       } });
   }
-  return <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
-    <CorePage<Values> title={`${isNew ? "准备" : "修改"}逆向${processes[process]}作业`} summary="保存后再排程、接单和据实登记开始、进度及完成。" actions={actions}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+  return <CorePage<Values> title={`${isNew ? "准备" : "修改"}逆向${processes[process]}作业`} summary="保存后再排程、接单和据实登记开始、进度及完成。" actions={actions}>
+    <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
+    <HandoverFeedback operation={operation} error={editor.error} />
+    <Form form={form} layout="vertical" disabled={disabled} {...editor.formProps}>
       <QueryState loading={!isNew && (record.isPending || record.isFetching)} error={record.error} onRetry={() => record.refetch({ throwOnError: true })}>
         {process === "load" && <FormSection title="原下段装车运单"><Form.Item name="outboundWaybillId" label="本存储已获权的下段运单" rules={[{ required: true }]}>
           <Select disabled={operation.busy || operation.unknown || editor.busy || !can("handovers:manage") || Boolean(operation.receipt) || preparation.isFetching}
@@ -118,5 +119,6 @@ function TaskEditor({ enterpriseId, stayId, process, id }: { enterpriseId: strin
             {row.kind === "task" && row.value.state === "draft" && ["unload", "load"].includes(row.value.process) && <Button disabled={!can("handovers:manage") || editor.dirty || operation.unknown || operation.busy}
               onClick={() => navigate("exceptions-reverse-station-task", { enterpriseId, stayId, process: row.value.process, recordId: row.value.id })}>修改草稿</Button>}</> }
         ]} /></ListSection>
-    </CorePage></Form>;
+    </Form>
+  </CorePage>;
 }

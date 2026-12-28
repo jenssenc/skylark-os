@@ -9,6 +9,8 @@ import { withCustomerInsuranceContinuation } from "./insurance-continuation";
 import { withCustomerInsuranceCoverage } from "./insurance-coverage";
 import { withCustomerClaimInsurance } from "./claim-insurance";
 import { withCustomerReceiptAuthorityResult } from "./authority-result";
+import { withDeliveryResults } from "./delivery-result";
+import { claimSubmission, insuranceRegistration } from "./aftercare-input";
 import { withCustomerIncidentMaterialResult } from "./incident-material-result";
 import { withCustomerIncidentReportResult } from "./incident-report-result";
 import { withCustomerClaimResult } from "./claim-result";
@@ -19,8 +21,10 @@ const authorities = withCustomerReceiptAuthorityContinuation(createCustomerExcep
 const insurance = withCustomerInsuranceContinuation(authorities);
 const coverage = withCustomerInsuranceCoverage(insurance);
 const claims = withCustomerClaimInsurance(coverage);
-export const createCustomerAftercareClientPort: typeof createExceptionsClientPort = (http, navigation) =>
-  withCustomerEmergencyContinuation(claims(http, navigation));
+export const createCustomerAftercareClientPort: typeof createExceptionsClientPort = (http, navigation) => {
+  const port = withCustomerEmergencyContinuation(claims(http, navigation));
+  return withDeliveryResults(http, { ...port, claimSubmit: claimSubmission(http), insuranceDraft: insuranceRegistration(port.insuranceDraft) });
+};
 
 type Supplement = NonNullable<ClientShellProps["renderPageSupplement"]>;
 export function withCustomerAftercareResults(http: OrdersClientRequest, previous: Supplement): Supplement {

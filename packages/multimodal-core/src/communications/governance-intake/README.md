@@ -5,7 +5,7 @@
 ## 调用与权威
 
 - [createGovernanceIntake](index.ts) 接收原 `OperationsCaseExecution`，返回 `{ sources, service }`。普通后台和 Agent 共用原 [OperationsCaseService](../../reporting/operations-cases/service.ts) 的 `save/prepare/submit/observe`；`observe` 只读原操作，不能换号重做。
-- [createGovernanceIntakeSources](participant.ts) 精确满足原 [OperationsCaseSources](../../reporting/operations-cases/ports.ts)：`authority/page/responsibilityIn/submitIn/assertCaseIn`。`submitIn(context, command, draft)` 不再次进入 execution。
+- [createGovernanceIntakeSources](participant.ts) 精确满足原 [OperationsCaseSources](../../reporting/operations-cases/ports.ts)：`authority/page/responsibilityCandidates/responsibilityIn/submitIn/assertCaseIn`。接手候选逐个通过原客服账号权威核验，列表只供当前企业获权分派人选择；保存、预览及正式提交仍再次核对。`submitIn(context, command, draft)` 不再次进入 execution。
 - [authority.ts](authority.ts) 每次核独立 `operationsRead + platform-operations:read + dataScope=all`，按原 `OperationsSources` 回读登记企业、数据集和对象；岗位消费原 `communication.sources.assignee`，并回读 MM02 当前企业及成员。岗位存在不等于材料可分享。
 - [ports.ts](ports.ts) 的 `GovernanceIntakeAuthorities.responsibilityIn` 必须提供原责任来源、版本、内容摘要、现任及拟接收责任；`materialIn` 必须逐项提供原版本快照、内容摘要和完整共享受众的当前释放许可。二者不是客户端参数，必须由原权威在相同 Native 内读取。缺原权威拒绝，不填恒真。
 - [contracts.ts](contracts.ts) 将释放受众绑定为原提交人、现任责任企业/人员、待接手企业/人员及 `support_shared`。该语义包含原 MM20 对这些企业获权客服的共享可见范围，不能仅检查目标用户名就返回许可。原内部意见不在此自动变为共享材料；没有附件输入，不将文本或 URL 当附件。
@@ -23,6 +23,20 @@
 [中心服务](../../service.ts) 已装配上述生产者与参加者。[来源权威](../../governance-sources.ts) 在当前原事务中核 MM02 岗位和每份材料的原领域读权；新事项由有独立运营与公共客服分派权限的本人承担平台受理责任，目标企业确认后才移交。工单只保存[原草稿及释放版本引用](../governance-contracts.ts)，当前原业务变化不覆盖历史材料；每次详情、原收据、通知与再次转派均核当前材料读权。
 
 [正式025迁移](../../../migrations/001-postgres-baseline.sql) 只增加治理草稿表；正式事项仍用原客服表、唯一操作账、审计与消息链。[后台入口](../../../admin/reporting/operations-cases.tsx) 通过[显式HTTP表](../../operations-http.ts)调用同一服务。T43正式工具发布、真实身份/数据库/消息投递及实页仍需各自核收，源码接线与内存冒烟不代替这些验收。
+
+## 企业办理与运营复核
+
+[后台工单查询](../../../admin/communications/support.tsx)可按标题、工单号、治理草稿号、原业务编号、来源类型、本人责任与期限定位。治理类别取自已复权的冻结材料。[查询服务](../service.ts)先核原工单及各份材料的当前权限，再按问题类型计数和分页。当前响应期限与待接手期限分别查询。[办理经过](../../../admin/communications/governance-progress.tsx)按事件实际发生时间倒序展开，显示原修订、登记时间和当次依据。复核关闭时间取自原关闭条目。
+
+[草稿与转交](../../../admin/reporting/operations-assignees.tsx)在搜索和翻页时独立核对已选人员。原作者仍有受理权和原材料读权时，可以替换已离岗的拟接手人。提交后由[原工单](../../../admin/communications/support.tsx)核对当前责任、接手与拒接、企业答复和办理期限。
+
+企业责任人提交结果后，运营经[治理复核入口](../http.ts)按工单修订和[当前原业务投影](../../governance-sources.ts)核对原值、状态及版本。数据质量事项的来源均未更新时须退回补正。复核人按实际更正内容和证据判断是否解决。退补与重新开启沿原工单的重新开启动作，保留各轮记录、复核依据及所核来源版本。结果未知时按原操作号查询收据。
+
+## 关联报告与重算通知
+
+[原工单的关联报告](../../../admin/communications/governance-reports.tsx)按材料企业查询。[关联规则](reports.ts)只匹配快照中同企业、同类型、同编号的合同、运单、费用和票据引用，以及明确的客户筛选条件。客户筛选只表示查询范围。报告还须经过[报表服务](../../reporting/service.ts)逐项核对全部引用的读取权，再计算可见总数和分页。
+
+运营复核关闭后可通知当前责任人核对关联报告。提交时重新核对原业务、关闭依据、报告修订、接手关系和双方报表读权。每次关闭对同一份报告只登记一次通知，沿[原工单](../service.ts)与[站内收件](../platform.ts)同事务提交。责任人停订或失去收件资格时回滚本次通知，仍可查回原关闭记录。共享历史保存关联摘要，企业另按原报表权限生成新版，历史报告保留原截止与快照。
 
 ## 必要验证与固定范围
 

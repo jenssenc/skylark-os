@@ -8,6 +8,7 @@ import { planConflict, positionAvailability, quantity } from "../transport-plans
 import type { HandoversWorkflow } from "./context";
 import type { HandoversContext } from "./ports";
 import type { PickupHandover } from "./contracts";
+import { assertProjectPickupReversalIn } from "./pickup-history";
 import { isReverseHandoverExecution, type HandoverExecutionReference } from "./execution-contracts";
 export async function projectPickupScopeIn(workflow: HandoversWorkflow, context: HandoversContext, input: HandoverExecutionReference, stage: ProjectExecutionStage = "read") {
   const reference = ProjectExecutionReference.parse(input);
@@ -50,6 +51,11 @@ export async function projectPickupLimitsIn(context: HandoversContext, scope: Pr
   for (const record of await context.store.handovers.records(scope.receiver.order.id, "pickup_handover")) {
     const ref = record.receiverExecution;
     if (isReverseHandoverExecution(ref) || ref.basis.kind !== "commission" || ref.projectId !== scope.receiver.project.id || record.id === excludedId) continue;
+    if (ref.flowId !== scope.receiver.flow.id && ref.basis.id !== scope.receiver.commission!.id) continue;
+    if (record.state === "reversed") {
+      await assertProjectPickupReversalIn(context, record, facts.movements);
+      continue;
+    }
     const lines = record.state === "submitted" ? record.lines : ["confirmed", "correction_requested"].includes(record.state)
       ? record.accepted.map(row => ({ positionId: row.positionId, quantity: row.acceptedQuantity })) : [];
     for (const line of lines) {

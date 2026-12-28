@@ -1,6 +1,6 @@
 /** 发布及周期报告是原消息域的业务扩展；正文只来自人工公告或当前获权来源，结果仍存原 communications_result。 */
 import { z } from "zod";
-import { CommunicationAudience, CommunicationQuery, MessageSubscription, MessageTopic } from "../contracts";
+import { CommunicationAudience, CommunicationQuery, MessageSubscription, CustomerInboxTopic as MessageTopic } from "../contracts";
 import { ReportFilter, ReportQuery } from "../../reporting/contracts";
 const id = z.string().uuid(), key = z.string().trim().min(1).max(191), revision = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const timestamp = z.string().datetime({ precision: 3 }), hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -242,6 +242,50 @@ export const ReportSubscription = z.object({ id, tenantId: key, userId: key, aud
   operationId: id, createdAt: timestamp, updatedAt: timestamp }).strict();
 export type ReportSubscription = z.infer<typeof ReportSubscription>;
 export const ReportSubscriptionPage = z.object({ rows: z.array(ReportSubscription), total: z.number().int().min(0) }).strict();
+/** 本人核对当前生成条件。失权时不返回报告范围、原作业标识或计划时刻。 */
+export const ReportScheduleQuery = z.object({ currentRevision: revision }).strict();
+const scheduleIdentity = ReportScheduleQuery.extend({ id, checkedAt: timestamp });
+export const ReportScheduleCheck = z.discriminatedUnion("status", [
+  scheduleIdentity.extend({ status: z.literal("scheduled"), nextScheduledFor: timestamp }),
+  scheduleIdentity.extend({ status: z.enum(["draft", "paused", "permission_required", "not_connected", "rule_unverified",
+    "rule_disabled", "tenant_paused", "no_next_time"]) })
+]);
+export type ReportScheduleCheck = z.infer<typeof ReportScheduleCheck>;
+export const ReportVersionQuery = NotificationVersionQuery;
+export const ReportVersionPage = ReportSubscriptionPage.extend({ id, currentRevision: revision, rows: z.array(ReportSubscription).max(100) });
+export function parseReportVersionPage(subscription: ReportSubscription, input: unknown, query: z.infer<typeof ReportVersionQuery>) {
+  const page = ReportVersionPage.parse(input);
+  if (page.id !== subscription.id || page.currentRevision !== subscription.revision || query.currentRevision !== subscription.revision
+    || page.total !== subscription.revision || page.rows.length !== Math.min(query.limit, Math.max(0, page.total - query.offset))
+    || page.rows.some((row, i) => row.id !== subscription.id || row.tenantId !== subscription.tenantId || row.userId !== subscription.userId
+      || row.audience !== subscription.audience || row.criteria.enterpriseId !== subscription.criteria.enterpriseId
+      || row.revision !== subscription.revision - query.offset - i)) throw new Error("订阅历史与当前对象或修订不一致，请重新读取");
+  return page;
+}
+export const ReportCalendarWindow = z.object({ from: timestamp, until: timestamp }).strict();
+export type ReportCalendarWindow = z.infer<typeof ReportCalendarWindow>;
+export const ReportCalendarQuery = ReportCalendarWindow.partial();
+export function parseReportCalendarWindow(input: unknown) {
+  const query = ReportCalendarQuery.parse(input);
+  if (!query.from && !query.until) return;
+  const range = ReportCalendarWindow.parse(query), span = Date.parse(range.until) - Date.parse(range.from);
+  if (!(span > 0 && span <= 42 * 86_400_000))
+    throw new z.ZodError([{ code: z.ZodIssueCode.custom, path: ["until"], message: "报告日历每次最多查询六周，结束时间须晚于起点" }]);
+  return range;
+}
+/** 日期按计划截止归属。历史报告始终使用生成时的订阅条件。 */
+export const ReportCalendarSlot = z.object({ cutoff: timestamp, due: z.boolean(),
+  delivery: z.object({ reportId: id, subscriptionRevision: revision, criteria: ReportSubscriptionCriteria }).strict().nullable() }).strict();
+export type ReportCalendarSlot = z.infer<typeof ReportCalendarSlot>;
+/** 日历是本人当前可读的计划和原站内收据投影，不进入订阅版本或确认摘要。 */
+export const ReportCalendarEntry = ReportSubscription.extend({
+  nextScheduledFor: timestamp.nullable(),
+  slots: z.array(ReportCalendarSlot).max(42).optional(),
+  lastDelivery: z.object({ generatedAt: timestamp, cutoff: timestamp, subscriptionRevision: revision,
+    reportId: id, state: z.literal("in_app_recorded") }).strict().nullable()
+});
+export type ReportCalendarEntry = z.infer<typeof ReportCalendarEntry>;
+export const ReportCalendar = z.object({ rows: z.array(ReportCalendarEntry).max(1000), total: z.number().int().min(0).max(1000) }).strict();
 /** 本人订阅控制只投影已存设置及暂停摘要；企业引用不授予报告权，不返回原筛选或业务正文。 */
 export const ReportSubscriptionControl = ReportSubscription.pick({ id: true, tenantId: true, userId: true, audience: true, revision: true,
   state: true, operationId: true, updatedAt: true }).extend({ enterpriseId: ReportSubscriptionCriteria.shape.enterpriseId,
@@ -275,6 +319,17 @@ export function parseReportDeliveryQuery(input: unknown): ReportDeliveryQuery {
 export const GeneratedReport = z.object({ source: NotificationSource.extend({ kind: z.literal("report") }), enterpriseId: id, query: ReportQuery,
   sourceVersion: key, title: z.string().min(1).max(160), summary: z.string().min(1).max(5000) }).strict();
 export type GeneratedReport = z.infer<typeof GeneratedReport>;
+/** 摘要属于原投递凭据，仅在展示时按原查询时区替换已核对的三个时间。 */
+export function reportSummaryText({ summary, query }: GeneratedReport) {
+  const format = new Intl.DateTimeFormat("zh-CN", { timeZone: query.timeZone, dateStyle: "short", timeStyle: "medium", hour12: false });
+  for (const value of [query.from, query.until, query.cutoff]) summary = summary.replaceAll(value, format.format(new Date(value)));
+  return summary;
+}
+export function reportFilterText(filter: ReportSubscription["criteria"]["filter"]) {
+  const modes = { road: "公路", rail: "铁路", water: "水运", air: "航空", transfer: "中转" };
+  return [filter.mode && `运输方式：${modes[filter.mode]}`, filter.customerId && `客户：${filter.customerId}`,
+    filter.routeId && `线路：${filter.routeId}`, filter.region && `区域：${filter.region}`].filter(Boolean).join("；") || "全部获权范围";
+}
 
 export const PublishingReceipt = z.object({ operationId: id, tenantId: key, enterpriseId: id.nullable(), communications: z.object({
   kind: z.enum(["notification", "report_subscription", "news_subscription"]), id: key, revision, action: z.enum(["notification.saved", "notification.review.submitted", "notification.review.returned", "notification.reviewed", "notification.sent", "notification.withdrawn", "notification.deleted", "report.saved", "report.confirmed", "report.paused", "report.generated", "news.saved"]),

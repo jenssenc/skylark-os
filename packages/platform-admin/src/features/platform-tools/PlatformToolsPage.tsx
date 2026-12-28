@@ -2,11 +2,10 @@
  * 会话代次隔离缓存和响应，保存按钮与回车共用一次提交，取号沿真实服务端推进。 */
 import type { GeneratePlatformNumberResult, PlatformNumberRule,
   SavePlatformNumberRuleRequest, CreateAsyncJobRequest,
-  CreateFileAssetRequest, CreatePrintJobRequest, PlatformFilterPreset, SavePlatformFilterPresetRequest,
-  FileAssetSummary, PrintJobSummary, AsyncJobSummary, NotificationSendLogSummary
+  CreateFileAssetRequest, CreatePrintJobRequest, PlatformFilterPreset, SavePlatformFilterPresetRequest, PrintJobSummary
 } from "@rental-os/platform-contracts";
 import { Col, InputNumber, Row, Space, Typography } from "antd";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -22,8 +21,10 @@ import { QueryState } from "../../components/QueryState";
 import { UnsavedChangesGuard } from "../../components/UnsavedChangesGuard";
 import {
   App, Button, DataTableStatus, DataTableText, Drawer, EmptyScene, Form, Input, ListFilters, ListSection,
-  Modal, Result, SaveButton, Select, Switch, Table, Tabs, useListFilter, type DataTableStatusTone
+  Modal, RecordDetailStack, RecordFacts, Result, SaveButton, Select, Switch, Table, Tabs, useCompactList, useListFilter,
+  type DataTableStatusTone, type RecordFact
 } from "../../components/ui";
+import type { BusinessTableProps } from "../../components/ui/Table";
 import ui from "../../components/platform/PlatformConsole.module.css";
 import { PlayCircleOutlined, PlusOutlined } from "../../components/ui/icons";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
@@ -65,6 +66,100 @@ function resolveStatusTone(value?: string): { tone: DataTableStatusTone; variant
     return { tone: "error", variant: "soft" };
   }
   return { tone: "neutral", variant: "soft" };
+}
+
+// 台账状态只按明确枚举解释，模拟发送、服务受理与实际送达分别呈现。
+const recordStatuses = new Map<string, [string, DataTableStatusTone]>([
+  ["active", ["有效", "success"]], ["deleted", ["已删除", "neutral"]], ["expired", ["已过期", "neutral"]],
+  ["pending_upload", ["待上传", "warning"]], ["freeze_pending", ["冻结待核", "warning"]],
+  ["queued", ["已排队", "info"]], ["running", ["执行中", "info"]], ["success", ["成功", "success"]],
+  ["failed", ["失败", "error"]], ["skipped", ["已跳过", "neutral"]], ["cancelled", ["已取消", "neutral"]],
+  ["sent", ["已受理", "info"]], ["delivery_pending", ["等待回执", "warning"]], ["delivered", ["已送达", "success"]],
+  ["delivery_failed", ["送达失败", "error"]], ["delivery_uncertain", ["结果待核对", "warning"]],
+  ["mock_success", ["模拟成功", "neutral"]], ["mock_failed", ["模拟失败", "error"]],
+  ["simulated", ["模拟发送", "neutral"]], ["simulation_failed", ["模拟失败", "error"]]
+]);
+const channelLabels = new Map([["EMAIL", "邮件"], ["SMS", "短信"], ["APP", "APP 推送"]]);
+
+type RecordListProps<T extends { id: string; status: string }> = {
+  title: string;
+  heading: string;
+  empty: string;
+  placeholder: string;
+  rows: T[];
+  fields: (row: T) => (string | undefined)[];
+  sources: (row: T) => string[];
+  channels?: boolean;
+  identity: (row: T, compact?: boolean) => ReactNode;
+  facts: (row: T) => RecordFact[];
+  columns: NonNullable<BusinessTableProps<T>["columns"]>;
+  actions?: (row: T) => ReactNode;
+  toolbarAction?: ReactNode;
+  notice: string;
+  detailNotice?: (row: T) => string | undefined;
+  refreshing: boolean;
+  onRefresh: () => Promise<unknown>;
+};
+
+/** 仅在本次可见记录内筛选。侧窗只保留记录编号，刷新后从当前获权清单重取摘要。 */
+function RecordList<T extends { id: string; status: string }>(props: RecordListProps<T>) {
+  const { t } = useLocale();
+  const { rows, sources, channels, identity, title } = props;
+  const { compact, toggle } = useCompactList();
+  const [source, setSource] = useState("");
+  const [selectedId, setSelectedId] = useState<string>();
+  const selected = rows.find(row => row.id === selectedId);
+  useEffect(() => { if (!selected) setSelectedId(undefined); }, [selected]);
+  const filter = useListFilter(source ? rows.filter(row => sources(row).includes(source)) : rows,
+    { fields: props.fields, status: row => row.status });
+  const clear = () => { setSource(""); filter.clear(); };
+  const filtered = Boolean(source || filter.status || filter.keyword.trim());
+  const allSources = t(channels ? "全部渠道" : "全部来源");
+  const sourceOptions = [...new Set(rows.flatMap(sources).filter(Boolean))].map(value => ({
+    value, label: channels && channelLabels.has(value) ? t(channelLabels.get(value)!) : value
+  }));
+  const statusOptions = [...new Set(rows.map(row => row.status).filter(Boolean))].map(value => ({
+    value, label: recordStatuses.get(value)?.[0] ?? value
+  }));
+  const status = (row: T) => {
+    const known = recordStatuses.get(row.status);
+    return <DataTableStatus variant="soft" tone={known?.[1] ?? "neutral"}>{known ? t(known[0]) : row.status || "—"}</DataTableStatus>;
+  };
+  const actions = (row: T) => <div className={styles.recordActions}>
+    <Button type="link" disabled={props.refreshing} aria-label={`${t("查看详情")} · ${row.id}`} onClick={() => setSelectedId(row.id)}>{t("详情")}</Button>
+    {props.actions?.(row)}
+  </div>;
+  return <>
+    <Table<T> caption={t(title)} rowKey="id" onRefresh={props.onRefresh} refreshing={props.refreshing}
+      dataSource={filter.rows} pagination={filter.pagination} fixedColumns={compact}
+      toolbar={<>
+        <ListFilters filter={filter} placeholder={props.placeholder} options={statusOptions} hasFilters={!!source} onClear={clear} />
+        <Select aria-label={allSources} allowClear value={source} options={[{ value: "", label: allSources }, ...sourceOptions]}
+          onChange={value => { setSource(value ?? ""); filter.pagination.onChange(1, filter.pagination.pageSize); }} />
+      </>}
+      toolbarAction={<>{toggle}{props.toolbarAction}</>}
+      compactRow={compact ? row => <div className={styles.compactRecord}>
+        {identity(row, true)}{status(row)}{actions(row)}
+      </div> : undefined}
+      locale={{ emptyText: <EmptyScene compact scene={filtered ? "search" : "empty"}
+        title={t(filtered ? "本次读取的记录中没有匹配项" : props.empty)}
+        action={filtered ? <Button onClick={clear}>{t("清除筛选")}</Button> : undefined} /> }}
+      columns={[
+        { title: t(props.heading), key: "record", render: (_, row) => identity(row) },
+        ...props.columns,
+        { title: t("状态"), dataIndex: "status", render: (_, row) => status(row) },
+        { title: t("操作"), key: "actions", render: (_, row) => actions(row) }
+      ]} />
+    <p className={styles.footerNotice}><Info size={14} aria-hidden="true" /><span>{t(props.notice)}</span></p>
+    <Drawer className={styles.recordDrawer} title={t(title)} open={!!selected} destroyOnHidden size={540} onClose={() => setSelectedId(undefined)}
+      footer={<Button onClick={() => setSelectedId(undefined)}>{t("关闭")}</Button>}>
+      {selected && <RecordDetailStack>
+        <div className={styles.recordHeading}>{identity(selected)}{status(selected)}</div>
+        <RecordFacts layout="rows" items={props.facts(selected)} />
+        <p className={styles.footerNotice}><Info size={14} aria-hidden="true" /><span>{t(props.detailNotice?.(selected) ?? props.notice)}</span></p>
+      </RecordDetailStack>}
+    </Drawer>
+  </>;
 }
 
 export function usePlatformToolsTabs() {
@@ -236,7 +331,8 @@ export function usePlatformToolsTabs() {
 
   const canEdit = canNumber;
   const overlay = <>
-    <UnsavedChangesGuard dirty={numberDirty && open && !save.isPending} busy={save.isPending} />
+    {/* 编号、字典和任务共用同一路由，关闭的编辑器不能抢占活动草稿的导航保护。 */}
+    {(open || save.isPending) && <UnsavedChangesGuard dirty={numberDirty && open && !save.isPending} busy={save.isPending} />}
     <Drawer
       presentation="side"
       title={editor?.code ? t("编辑编号规则") : t("新增编号规则")}
@@ -475,7 +571,7 @@ export function PlatformToolsPage() {
 }
 
 function TenantToolsWorkspace() {
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const { user, tenant } = useAdminSession();
   const runtime = useAdminRuntime(), platformOpsApi = usePlatformToolsApi();
   const epoch = runtime.currentSessionEpoch();
@@ -501,14 +597,23 @@ function TenantToolsWorkspace() {
   const presetScopes = useQuery({ queryKey: ["platform-filter-preset-scopes", epoch], enabled: canPresets,
     queryFn: ({ signal }) => platformOpsApi.filterPresetScopes(signal) });
   const presetFilter = useListFilter(presets.data, { fields: row => [row.name, row.scopeKey] });
+  // 查询缓存、检索和详情共用摘要白名单。正文、执行参数和回执原文均留在原业务。
   const files = useQuery({ queryKey: ["files", epoch, "platform-tools"], enabled: canInfrastructure,
-    queryFn: ({ signal }) => platformOpsApi.fileAssets(signal) });
+    queryFn: async ({ signal }) => (await platformOpsApi.fileAssets(signal)).map(({
+      id, fileName, mimeType, sizeBytes, businessModule, businessType, businessId, uploadScene, storageProvider, status, createdAt
+    }) => ({ id, fileName, mimeType, sizeBytes, businessModule, businessType, businessId, uploadScene, storageProvider, status, createdAt })) });
   const printJobs = useQuery({ queryKey: ["print-jobs", epoch], enabled: canInfrastructure,
     queryFn: ({ signal }) => platformOpsApi.printJobs(signal) });
   const notifications = useQuery({ queryKey: ["notification-logs", epoch, "platform-tools"], enabled: canInfrastructure,
-    queryFn: ({ signal }) => platformOpsApi.notificationLogs(signal) });
+    queryFn: async ({ signal }) => (await platformOpsApi.notificationLogs(signal)).map(({
+      id, templateCode, businessType, businessId, targetMasked, channels, provider, status, sentAt, createdAt
+    }) => ({ id, templateCode, businessType, businessId, targetMasked, channels, provider, status, sentAt, createdAt })) });
   const jobs = useQuery({ queryKey: ["async-jobs", epoch, "platform-tools"], enabled: canInfrastructure,
-    queryFn: ({ signal }) => platformOpsApi.asyncJobs(signal) });
+    queryFn: async ({ signal }) => (await platformOpsApi.asyncJobs(signal)).map(({
+      id, jobType, businessType, businessId, status, attempt, maxAttempts, scheduledAt, startedAt, finishedAt, createdAt, updatedAt
+    }) => ({ id, jobType, businessType, businessId, status, attempt, maxAttempts, scheduledAt, startedAt, finishedAt, createdAt, updatedAt })) });
+  const dateTime = (stamp?: string) => stamp && Number.isFinite(Date.parse(stamp)) ? new Date(stamp).toLocaleString(locale) : "—";
+  const channelsText = (values: string[]) => values.map(value => channelLabels.has(value) ? t(channelLabels.get(value)!) : value).join(" / ") || "—";
   const closeEditor = () => {
     if (!isCurrentEditor() || saving.current) return;
     if (extendedDirty) {
@@ -670,38 +775,37 @@ function TenantToolsWorkspace() {
         children: <Tabs className="uxd-section-tabs" items={[
           {
             key: "files",
-            label: `${t("文件资产")} ${files.data?.length ?? 0}`,
-            children: <QueryState loading={files.isLoading} error={files.error} onRetry={() => files.refetch({ throwOnError: true })}>
-              <Table<FileAssetSummary>
+            label: files.data && !files.error ? `${t("文件资产")} ${files.data.length}` : t("文件资产"),
+            children: <QueryState loading={files.isPending} error={files.error} onRetry={() => files.refetch({ throwOnError: true })}>
+              <RecordList title="文件记录" heading="文件" empty="还没有文件资产记录" placeholder="文件名或记录编号"
+                rows={files.data ?? []} refreshing={files.isFetching} onRefresh={() => files.refetch()}
+                fields={row => [row.fileName, row.id, row.businessId, row.businessModule, row.businessType, row.uploadScene]}
+                sources={row => [row.businessModule]}
                 toolbarAction={<Button type="primary" icon={<PlusOutlined />} disabled={busy}
                   onClick={() => openEditor("file", { businessModule: "rental-os", businessType: "general", fileName: "", mimeType: "application/pdf", sizeBytes: 0, uploadScene: "manual" })}>{t("新增文件")}</Button>}
-                toolbarNote={<span className={styles.toolbarHint}><Info size={14} aria-hidden="true" /><span>{t("这里登记文件元数据，真实上传仍取决于文件提供方。")}</span></span>}
-                locale={{ emptyText: <EmptyScene compact scene="empty" title={t("还没有文件资产记录")} /> }}
-                rowKey="id" onRefresh={() => files.refetch()} loading={files.isLoading} refreshing={files.isFetching}
-                dataSource={files.data ?? []}
+                notice="此处仅显示已获权的文件记录，文件内容由原业务管理。"
+                identity={(row, compact) => {
+                  const { Icon, tone } = fileIconMeta(row.fileName, row.mimeType);
+                  return <div className={styles.identity}>
+                    <span className="uxd-symbol" data-tone={tone} aria-hidden="true"><Icon size={16} /></span>
+                    <DataTableText primary={row.fileName} secondary={compact ? `${row.businessModule} · ${formatFileSize(row.sizeBytes)}` : row.id} />
+                  </div>;
+                }}
                 columns={[
-                  {
-                    title: t("文件"),
-                    render: (_, record) => {
-                      const { Icon, tone } = fileIconMeta(record.fileName, record.mimeType);
-                      return <div className={styles.identity}>
-                        <span className="uxd-symbol" data-tone={tone} aria-hidden="true"><Icon size={16} /></span>
-                        <DataTableText primary={record.fileName} secondary={record.businessId || record.id} />
-                      </div>;
-                    }
-                  },
-                  { title: t("所属模块"), render: (_, record) => `${record.businessModule} / ${record.businessType}` },
+                  { title: t("所属模块"), render: (_, row) => `${row.businessModule} / ${row.businessType}` },
                   { title: t("类型"), dataIndex: "mimeType" },
                   { title: t("大小"), dataIndex: "sizeBytes", render: value => formatFileSize(value) },
-                  { title: t("存储"), dataIndex: "storageProvider" },
-                  {
-                    title: t("状态"),
-                    dataIndex: "status",
-                    render: value => {
-                      const statusMeta = resolveStatusTone(value);
-                      return <DataTableStatus variant={statusMeta.variant} tone={statusMeta.tone}>{value}</DataTableStatus>;
-                    }
-                  }
+                  { title: t("存储"), dataIndex: "storageProvider" }
+                ]}
+                facts={row => [
+                  { key: "module", label: "业务模块", value: row.businessModule },
+                  { key: "type", label: "业务类型", value: row.businessType },
+                  { key: "business", label: "业务 ID", value: row.businessId },
+                  { key: "scene", label: "上传场景", value: row.uploadScene },
+                  { key: "mime", label: "MIME 类型", value: row.mimeType },
+                  { key: "size", label: "大小", value: formatFileSize(row.sizeBytes) },
+                  { key: "storage", label: "存储", value: row.storageProvider },
+                  { key: "created", label: "创建时间", value: dateTime(row.createdAt) }
                 ]} />
             </QueryState>
           },
@@ -739,76 +843,73 @@ function TenantToolsWorkspace() {
           },
           {
             key: "jobs",
-            label: `${t("异步任务")} ${jobs.data?.length ?? 0}`,
-            children: <QueryState loading={jobs.isLoading} error={jobs.error} onRetry={() => jobs.refetch({ throwOnError: true })}>
-              <Table<AsyncJobSummary>
-                toolbarAction={<Space size={8}>
+            label: jobs.data && !jobs.error ? `${t("处理记录")} ${jobs.data.length}` : t("处理记录"),
+            children: <QueryState loading={jobs.isPending} error={jobs.error} onRetry={() => jobs.refetch({ throwOnError: true })}>
+              <RecordList title="处理记录" heading="任务" empty="还没有异步任务" placeholder="任务类型或记录编号"
+                rows={jobs.data ?? []} refreshing={jobs.isFetching} onRefresh={() => jobs.refetch()}
+                fields={row => [row.id, row.jobType, row.businessId, row.businessType]}
+                sources={row => row.businessType ? [row.businessType] : []}
+                toolbarAction={<>
                   <Button icon={<PlayCircleOutlined />} loading={runDue.isPending} disabled={runJob.isPending}
                     onClick={() => { void runDue.submit(undefined).catch(() => undefined); }}>{t("执行到期任务")}</Button>
                   <Button type="primary" icon={<PlusOutlined />} disabled={busy}
                     onClick={() => openEditor("job", { jobType: "manual_job", businessType: "platform", businessId: "", scheduledAt: "" })}>{t("新建任务")}</Button>
-                </Space>}
-                toolbarNote={<span className={styles.toolbarHint}><Info size={14} aria-hidden="true" /><span>{t("排入计划不表示任务已经执行。")}</span></span>}
-                locale={{ emptyText: <EmptyScene compact scene="empty" title={t("还没有异步任务")} /> }}
-                rowKey="id" onRefresh={() => jobs.refetch()} loading={jobs.isLoading} refreshing={jobs.isFetching}
-                dataSource={jobs.data ?? []}
+                </>}
+                notice="排入计划不表示任务已经执行。"
+                detailNotice={() => "涉及原始资料时，请由发起人在原业务中核对。"}
+                identity={row => <div className={styles.identity}>
+                  <span className="uxd-symbol" data-tone={row.status === "running" ? undefined : "neutral"} aria-hidden="true"><Workflow size={16} /></span>
+                  <DataTableText primary={row.jobType} secondary={row.id} />
+                </div>}
                 columns={[
-                  {
-                    title: t("任务"),
-                    render: (_, record) => {
-                      const isActive = /pending|queued|waiting|running/.test((record.status ?? "").toLowerCase());
-                      return <div className={styles.identity}>
-                        <span className="uxd-symbol" data-tone={isActive ? undefined : "neutral"} aria-hidden="true"><Workflow size={16} /></span>
-                        <DataTableText primary={record.jobType} secondary={`${record.businessType ?? "—"} / ${record.businessId ?? "—"}`} />
-                      </div>;
-                    }
-                  },
-                  { title: t("计划时间"), dataIndex: "scheduledAt", render: value => value ?? t("立即") },
-                  {
-                    title: t("状态"),
-                    dataIndex: "status",
-                    render: value => {
-                      const statusMeta = resolveStatusTone(value);
-                      return <DataTableStatus variant={statusMeta.variant} tone={statusMeta.tone}>{value}</DataTableStatus>;
-                    }
-                  },
-                  {
-                    title: t("操作"),
-                    render: (_, record) => <Button type="link" style={{ paddingInline: 4 }}
-                      disabled={record.status === "running" || runJob.isPending || runDue.isPending}
-                      onClick={() => { void runJob.submit(record.id).catch(() => undefined); }}>{t("执行")}</Button>
-                  }
+                  { title: t("来源"), render: (_, row) => <DataTableText primary={row.businessType ?? "—"} secondary={row.businessId} /> },
+                  { title: t("计划时间"), dataIndex: "scheduledAt", render: value => value ? dateTime(value) : t("立即") },
+                  { title: t("更新时间"), dataIndex: "updatedAt", render: dateTime }
+                ]}
+                actions={row => <Button type="link" disabled={row.status === "running" || runJob.isPending || runDue.isPending}
+                  onClick={() => { void runJob.submit(row.id).catch(() => undefined); }}>{t("执行")}</Button>}
+                facts={row => [
+                  { key: "type", label: "业务类型", value: row.businessType },
+                  { key: "business", label: "业务 ID", value: row.businessId },
+                  { key: "attempt", label: "尝试次数", value: row.attempt },
+                  { key: "max", label: "最多尝试", value: row.maxAttempts },
+                  { key: "created", label: "创建时间", value: dateTime(row.createdAt) },
+                  { key: "scheduled", label: "计划时间", value: row.scheduledAt ? dateTime(row.scheduledAt) : t("立即") },
+                  { key: "started", label: "开始时间", value: dateTime(row.startedAt) },
+                  { key: "finished", label: "结束时间", value: dateTime(row.finishedAt) },
+                  { key: "updated", label: "更新时间", value: dateTime(row.updatedAt) }
                 ]} />
             </QueryState>
           },
           {
             key: "notifications",
-            label: `${t("通知")} ${notifications.data?.length ?? 0}`,
-            children: <QueryState loading={notifications.isLoading} error={notifications.error} onRetry={() => notifications.refetch({ throwOnError: true })}>
-              <Table<NotificationSendLogSummary>
-                locale={{ emptyText: <EmptyScene compact scene="empty" title={t("还没有通知投递记录")} /> }}
-                rowKey="id" onRefresh={() => notifications.refetch()} loading={notifications.isLoading} refreshing={notifications.isFetching}
-                dataSource={notifications.data ?? []}
+            label: notifications.data && !notifications.error ? `${t("通知投递")} ${notifications.data.length}` : t("通知投递"),
+            children: <QueryState loading={notifications.isPending} error={notifications.error} onRetry={() => notifications.refetch({ throwOnError: true })}>
+              <RecordList title="投递详情" heading="通知事项" empty="还没有通知投递记录" placeholder="通知模板或记录编号"
+                rows={notifications.data ?? []} refreshing={notifications.isFetching} onRefresh={() => notifications.refetch()}
+                fields={row => [row.id, row.templateCode, row.businessType, row.businessId]}
+                sources={row => row.channels} channels
+                notice="通知送达后，阅读和办理情况请在原业务中核对。"
+                detailNotice={row => ["delivery_uncertain", "delivery_pending"].includes(row.status)
+                  ? "请按原投递编号核对渠道回执，避免重复提醒。" : undefined}
+                identity={row => <div className={styles.identity}>
+                  <span className="uxd-symbol" data-tone="neutral" aria-hidden="true"><Bell size={16} /></span>
+                  <DataTableText primary={row.templateCode ?? row.businessType} secondary={row.id} />
+                </div>}
                 columns={[
-                  {
-                    title: t("模板"),
-                    render: (_, record) => <div className={styles.identity}>
-                      <span className="uxd-symbol" data-tone="neutral" aria-hidden="true"><Bell size={16} /></span>
-                      <DataTableText primary={record.templateCode} secondary={record.businessType} />
-                    </div>
-                  },
-                  { title: t("接收方"), dataIndex: "targetName" },
-                  { title: t("渠道"), dataIndex: "channels", render: (values: string[]) => values.join(" / ") },
+                  { title: t("接收方"), dataIndex: "targetMasked", render: value => value || "—" },
+                  { title: t("渠道"), dataIndex: "channels", render: channelsText },
                   { title: t("提供方"), dataIndex: "provider" },
-                  {
-                    title: t("状态"),
-                    dataIndex: "status",
-                    render: value => {
-                      const statusMeta = resolveStatusTone(value);
-                      return <DataTableStatus variant={statusMeta.variant} tone={statusMeta.tone}>{value}</DataTableStatus>;
-                    }
-                  },
-                  { title: t("时间"), dataIndex: "createdAt" }
+                  { title: t("创建时间"), dataIndex: "createdAt", render: dateTime }
+                ]}
+                facts={row => [
+                  { key: "target", label: "接收方", value: row.targetMasked || "—" },
+                  { key: "channels", label: "渠道", value: channelsText(row.channels) },
+                  { key: "provider", label: "提供方", value: row.provider },
+                  { key: "type", label: "业务类型", value: row.businessType },
+                  { key: "business", label: "业务 ID", value: row.businessId },
+                  { key: "created", label: "创建时间", value: dateTime(row.createdAt) },
+                  { key: "sent", label: "发送时间", value: dateTime(row.sentAt) }
                 ]} />
             </QueryState>
           }
@@ -818,7 +919,7 @@ function TenantToolsWorkspace() {
 
     {dictionaryNumbers.overlay}
 
-    <UnsavedChangesGuard dirty={extendedDirty && open && !busy} busy={busy} />
+    {(open || busy) && <UnsavedChangesGuard dirty={extendedDirty && open && !busy} busy={busy} />}
 
     <Drawer
       presentation={isDialogEditor ? "dialog" : "side"}
@@ -863,6 +964,7 @@ function TenantToolsWorkspace() {
           <p className={styles.inlineHint}><Info size={14} aria-hidden="true" /><span>{t("应用范围仍受原列表权限限制。")}</span></p>
         </>}
         {editor === "file" && <>
+          <p className={styles.inlineHint}><Info size={14} aria-hidden="true" /><span>{t("这里登记文件元数据，真实上传仍取决于文件提供方。")}</span></p>
           <Row gutter={12}>
             <Col xs={24} sm={12}><Form.Item name="businessModule" label={t("业务模块")}><Input /></Form.Item></Col>
             <Col xs={24} sm={12}><Form.Item name="businessType" label={t("业务类型")}><Input /></Form.Item></Col>

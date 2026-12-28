@@ -1,5 +1,6 @@
 /** Rental 原 HTTP 操作单源。宿主挂载、当前权限、事务与原收据仍由原实现裁定。 */
 import { STAFF_UPLOAD_OBSERVATION_HTTP } from "@rental-os/shared";
+import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RENTAL_FULFILLMENT_MODES } from "./contracts";
 import { RENTAL_EXCHANGE_INSPECTION_OPERATIONS } from "./http-openapi-rental-exchange-inspection-preparation.schemas";
 import { RENTAL_MARKETING_OPERATIONS } from "./http-openapi-marketing-schemas";
 import { RENTAL_INTEGRATION_LEDGER_HTTP_OPERATIONS } from "./http-openapi-integration-operations";
@@ -778,16 +779,26 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
     // 带任一分页参数返回 { items, page, pageSize, total } 信封。空间取自会话。
     method: "get", path: "/api/rental/v1/orders", tag: "RentalCore", operationId: "listRentalCoreOrders",
     summary: "List Rental Core orders (server-side filters and sorting before pagination; paged envelope when page/pageSize given)", permissions: ["rental-os:order:view"], responseSchema: "RentalOrderListResponse",
+    errorResponses: {
+      "400": { description: "查询参数无效。运单更新时间须与寄送方向同用，起止时间须成对传入并包含时区。", schema: "RentalHttpErrorResponse" },
+      "409": { description: "读取期间订单分页、汇总或寄送记录不一致，请按原筛选条件重新读取。", schema: "RentalHttpErrorResponse" }
+    },
     parameters: [
       clientLocationParameter,
       queryParam("page", { type: "integer", minimum: 1, maximum: 1000000 }),
       queryParam("pageSize", { type: "integer", minimum: 1, maximum: 200 }),
       queryParam("status", { type: "string", enum: ["draft", "reserved", "pickup_overdue", "ready_for_pickup", "renting", "return_inspection", "settling", "completed", "cancelled", "no_show"] }),
-      queryParam("keyword", { type: "string", maxLength: 100 }),
+      queryParam("keyword", { type: "string", maxLength: 100, description: "按订单号、商品名称快照或客户搜索，查询寄送运单时也匹配运单号。" }),
+      queryParam("fulfillmentMode", { type: "string", enum: [...RENTAL_FULFILLMENT_MODES] }),
+      queryParam("updatedFrom", { type: "string", format: "date-time", description: "订单更新时间起点（含），须含时区并与 updatedBefore 同用。" }),
+      queryParam("updatedBefore", { type: "string", format: "date-time", description: "订单更新时间终点（不含），须含时区并晚于 updatedFrom。" }),
       queryParam("from", { type: "string", description: "原 DTO 接收 ISO8601 日期或时间，筛选当前归还时点晚于 from 的订单。" }),
       queryParam("to", { type: "string", description: "原 DTO 接收 ISO8601 日期或时间，筛选起租时点早于 to 的订单。" }),
       queryParam("assignment", { type: "string", enum: ["pending", "partial", "unlocked", "locked", "issue"] }),
       queryParam("shipment", { type: "string", enum: ["all", "outbound", "return"], description: "只查有对应承运记录的订单，分页响应含本页寄送记录。" }),
+      queryParam("shipmentStatus", { type: "string", enum: [...RENTAL_CARRIER_SHIPMENT_EVENT_TYPES], description: "随 shipment 筛选同方向同号运单的最新承运事件，按符合条件的订单分页。" }),
+      queryParam("shipmentUpdatedFrom", { type: "string", format: "date-time", description: "同方向同运单号最近承运事件的起点（含），须含时区并与 shipment 及 shipmentUpdatedBefore 同用。" }),
+      queryParam("shipmentUpdatedBefore", { type: "string", format: "date-time", description: "同方向同运单号最近承运事件的终点（不含），须含时区并晚于 shipmentUpdatedFrom。" }),
       queryParam("pendingFeeOnly", { oneOf: [{ type: "boolean" }, { type: "string" }], description: "原 DTO 将 true、字符串 true 或 1 转为 true，其余请求值转为 false。" }),
       queryParam("sort", { type: "string", maxLength: 256, description: "Ordered unique field.asc/field.desc priorities, comma-separated, max 8. Fields: createdAt, orderNo, customerName, startAt, endAt, payableAmount, quoteNo, status. Applied before pagination with an id tie-breaker." })
     ]
@@ -897,7 +908,11 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "post", path: "/api/rental/v1/orders/{id}/assignments", tag: "RentalCore", operationId: "manageRentalAllocations",
-    summary: "Preassign or lock resources; unlock, release and reassign additionally require order:reassign", permissions: ["rental-os:order:operate"], requestSchema: "GenericObject", responseSchema: "GenericObject"
+    summary: "Preassign or lock resources; unlock, release and reassign additionally require order:reassign", permissions: ["rental-os:order:operate"], requestSchema: "ManageRentalAllocationRequest", responseSchema: "RentalOrder",
+    errorResponses: { "409": {
+      description: "仅分配事务内的业务冲突回显 rejectedSubmissionId。未确认的提交应读取原订单历史核对。",
+      schema: objectOf({ statusCode: numberSchema, message: stringSchema, rejectedSubmissionId: { type: "string", format: "uuid" } })
+    } }
   },
   {
     method: "get", path: "/api/rental/v1/orders/{id}/internal-notes", tag: "RentalCore", operationId: "listRentalOrderInternalNotes",
@@ -1008,7 +1023,11 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   },
   {
     method: "post", path: "/api/rental/v1/orders/{id}/extensions", tag: "RentalCore", operationId: "requestRentalOrderExtension",
-    summary: "Apply for an order extension", permissions: ["rental-os:order:extend", "rental-os:order:operate"], requestSchema: "GenericObject", responseSchema: "RentalOrderExtensionResult"
+    summary: "Apply for an order extension", permissions: ["rental-os:order:extend", "rental-os:order:operate"], requestSchema: "GenericObject", responseSchema: "RentalOrderExtensionResult",
+    errorResponses: { "409": {
+      description: "锁内定价或受理拒绝时回显 rejectedExtensionKey。结果不明时按原键核对续租记录。",
+      schema: objectOf({ statusCode: numberSchema, message: stringSchema, rejectedExtensionKey: stringSchema })
+    } }
   },
   {
     method: "post", path: "/api/rental/v1/orders/{id}/extensions/{extensionId}/pay", tag: "RentalCore", operationId: "payRentalOrderExtension",

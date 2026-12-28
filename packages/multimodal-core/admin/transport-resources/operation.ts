@@ -13,6 +13,8 @@ function rejected(error: unknown) {
 }
 export function useMultimodalOriginalOperation<Result extends { operationId: string }>(contract: {
   module: string; receipt(input: unknown): Result; lookup(input: unknown): { status: "unavailable" } | { status: "recorded"; receipt: Result };
+  /** 同一原件由多个详情页办理时，共用原号围栏。普通页面仍按各自入口隔离。 */
+  sharedPageScope?: string;
   identity(receipt: Result): { id: string; tenantId: string; enterpriseId: string | null; subjectId?: string };
   recovery?: {
     /** 只保留原观察入口必需的闭合命令；不从缓存取得授权或生成新操作号。 */
@@ -22,7 +24,7 @@ export function useMultimodalOriginalOperation<Result extends { operationId: str
 }, recordId?: string, enterpriseId?: string | null) {
   const { request, queryKey } = useCoreRequest(), host = useCorePageHost(), session = useCoreSession(), cache = useQueryClient();
   const storageKey = session.data ? JSON.stringify([`multimodal:${contract.module}:pending`, session.data.tenantId, session.data.subjectId,
-    host.page.definition.id, recordId ?? "new", enterpriseId ?? null]) : undefined;
+    contract.sharedPageScope ?? host.page.definition.id, recordId ?? "new", enterpriseId ?? null]) : undefined;
   type Opening = { storageKey: string | undefined; request: typeof request; active: boolean };
   const pending = useRef<string | undefined>(undefined), pendingCommand = useRef<unknown>(undefined), inFlight = useRef(false), finished = useRef<Result | undefined>(undefined), loaded = useRef<Opening | undefined>(undefined);
   const live = useRef({ storageKey, request }); live.current = { storageKey, request };
@@ -64,11 +66,12 @@ export function useMultimodalOriginalOperation<Result extends { operationId: str
     finished.current = result; clear(); pending.current = undefined; pendingCommand.current = undefined; setUnknown(false); setFailure(undefined); setReceipt(result);
     void cache.invalidateQueries({ queryKey, refetchType: "none" }); return result;
   };
-  const execute = async (path: string, data: Record<string, unknown>) => {
+  const execute = async (path: string, data: Record<string, unknown>, preparedOperationId?: string) => {
     const opening = loaded.current;
     if (!ready || !storageKey || !isCurrent(opening)) throw new Error("当前会话不可办理");
     if (inFlight.current || pending.current || finished.current) throw new Error("请先核对原操作或查看已保存结果");
-    const operationId = crypto.randomUUID();
+    // 已经核对过的预览命令沿原号提交，断线后也只查这个号。
+    const operationId = preparedOperationId === undefined ? crypto.randomUUID() : z.string().uuid().parse(preparedOperationId);
     const command = { ...data, operationId }, recoveryCommand = contract.recovery?.command?.(command);
     sessionStorage.setItem(storageKey, JSON.stringify({ operationId, ...(recoveryCommand ? { command: recoveryCommand } : {}) }));
     pending.current = operationId; pendingCommand.current = recoveryCommand;

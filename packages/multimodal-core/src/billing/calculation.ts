@@ -1,6 +1,6 @@
 /** 报价与采购共用确定性计算。仅消费已发布快照；不读取当前主档、不确认应收应付、不执行税票。 */
 import { BillingCalculatedLine, BillingCalculationLine, BillingMoney, PricingSnapshotSchema, type PricingRule, type TaxProfile, type PricingSnapshot } from "./contracts";
-import { add, compare, decimal, divide, exact, fixed, fromMoney, money, multiply, quantize, roundInteger, subtract, type Exact } from "./decimal";
+import { add, compare, decimal, divide, exact, fixed, money, multiply, quantize, roundInteger, standardTaxAmounts, subtract, type Exact } from "./decimal";
 
 export function validateTaxProfile(value: Pick<TaxProfile, "treatment" | "rate" | "validFrom" | "validUntil">) {
   const errors: string[] = [];
@@ -32,11 +32,28 @@ export function validatePricingRule(value: Pick<PricingRule, "unit" | "pricing" 
   return errors;
 }
 
+/** 复算只检查成交时保存的规则与税务资料。后来的停用或资质变化不参与原交易计算。 */
+export function validatePricingSnapshot(snapshot: PricingSnapshot) {
+  const { rule, tax, charge, seller } = snapshot;
+  const reasons = [...validatePricingRule(rule), ...validateTaxProfile(tax)];
+  if (charge.id !== rule.chargeDefinitionId || tax.id !== rule.taxProfileId || charge.state !== "active" || tax.state !== "published"
+    || [charge, tax].some(value => value.tenantId !== snapshot.tenantId || value.enterpriseId !== snapshot.enterpriseId)
+    || !tax.publishedAt || !tax.publishedBy || Date.parse(tax.publishedAt) > Date.parse(snapshot.publishedAt))
+    reasons.push("原收费项、税务发布版本或所属企业与计费快照不符");
+  if (seller.kind !== (rule.direction === "sales" ? "enterprise" : "carrier")
+    || (seller.kind === "enterprise" ? seller.id !== snapshot.enterpriseId || tax.sellerPartyId !== null : seller.id !== tax.sellerPartyId)
+    || !tax.seller || tax.seller.kind !== seller.kind || tax.seller.id !== seller.id || tax.seller.legalName !== seller.legalName
+    || tax.seller.registrationCode !== seller.registrationCode) reasons.push("原税务销售方与本次计费主体不符");
+  if (Date.parse(rule.validFrom) < Date.parse(tax.validFrom) || tax.validUntil && (!rule.validUntil || Date.parse(rule.validUntil) > Date.parse(tax.validUntil)))
+    reasons.push("原计费规则有效期超出税务版本有效期");
+  return reasons;
+}
+
 export function calculateBillingLine(snapshotInput: PricingSnapshot, lineInput: unknown): BillingCalculatedLine {
   const snapshot = PricingSnapshotSchema.parse(snapshotInput), line = BillingCalculationLine.parse(lineInput);
   if (line.ruleId !== snapshot.ruleId) throw new Error("计费版本与输入引用不符");
   const rule = snapshot.rule, measurements = line.measurements;
-  const reasons = [...validatePricingRule(rule), ...validateTaxProfile(snapshot.tax)];
+  const reasons = validatePricingSnapshot(snapshot);
   const missing = (value: string | null, label: string): Exact | undefined => {
     if (value === null) { reasons.push(`待核：${label}`); return; }
     return decimal(value);
@@ -72,7 +89,7 @@ export function calculateBillingLine(snapshotInput: PricingSnapshot, lineInput: 
       }
     }
   }
-  if (reasons.length || !quantity) return BillingCalculatedLine.parse({ ...line, snapshot, status: "unavailable", reasons, amounts: null });
+  if (reasons.length || !quantity) return BillingCalculatedLine.parse({ ...line, snapshot, status: "unavailable", reasons: [...new Set(reasons)].slice(0, 20), amounts: null });
   const increment = decimal(rule.quantityIncrement);
   // 固定金额只计一次；数量进位不能把该次收费显示为零次或多次。
   if (rule.pricing.kind !== "fixed") quantity = multiply(exact(roundInteger(divide(quantity, increment), rule.quantityRounding)), increment);
@@ -102,17 +119,10 @@ export function calculateBillingLine(snapshotInput: PricingSnapshot, lineInput: 
   if (minimumApplied) amount = decimal(rule.minimumAmount!);
   const pricingAmount = money(amount, rule.amountRounding);
   if (!BillingMoney.safeParse(pricingAmount).success) return BillingCalculatedLine.parse({ ...line, snapshot, status: "unavailable", reasons: ["计算金额超过支持范围，请拆分真实业务计费量后核对"], amounts: null });
-  const rounded = fromMoney(pricingAmount);
-  let net = pricingAmount, tax = "0.00", gross = pricingAmount;
-  if (snapshot.tax.treatment === "standard") {
-    const rate = decimal(snapshot.tax.rate!);
-    if (rule.priceBasis === "exclusive") {
-      tax = money(multiply(rounded, rate), snapshot.tax.rounding); gross = money(add(rounded, fromMoney(tax)), "down");
-    } else {
-      net = money(divide(rounded, add(exact(1n), rate)), snapshot.tax.rounding); tax = money(subtract(rounded, fromMoney(net)), "down");
-    }
-  }
-  if (!BillingMoney.safeParse(gross).success) return BillingCalculatedLine.parse({ ...line, snapshot, status: "unavailable", reasons: ["含税金额超过支持范围，请核对原计费依据"], amounts: null });
+  const amounts = snapshot.tax.treatment === "standard"
+    ? standardTaxAmounts(pricingAmount, rule.priceBasis, snapshot.tax.rate!, snapshot.tax.rounding)
+    : { net: pricingAmount, tax: "0.00", gross: pricingAmount };
+  if (!BillingMoney.safeParse(amounts.gross).success) return BillingCalculatedLine.parse({ ...line, snapshot, status: "unavailable", reasons: ["含税金额超过支持范围，请核对原计费依据"], amounts: null });
   return BillingCalculatedLine.parse({ ...line, snapshot, status: "ready", unit: rule.unit,
-    quantity: fixed(quantity, rule.quantityScale, "down"), chargeableDays, minimumApplied, pricingAmount, amounts: { net, tax, gross }, steps });
+    quantity: fixed(quantity, rule.quantityScale, "down"), chargeableDays, minimumApplied, pricingAmount, amounts, steps });
 }

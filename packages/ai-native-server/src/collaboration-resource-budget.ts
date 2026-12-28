@@ -2,8 +2,13 @@
  * every resource mutation; this module stores no usage and grants no identity.
  * Unknown reservations remain counted until the original ledger settles them. */
 import type { Prisma, PrismaClient } from '@prisma/client';
+import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import { savedPlanResourcePolicy } from './runtime/runner/persisted-plan-resource-policy.source';
+import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
+import { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
 import { AI_COLLABORATION_ROLES, type AiCollaborationRole } from '@rental-os/platform-contracts/ai-collaboration';
 import { AI_CRM_RENEWAL_TEMPLATE_V1 } from './collaboration-plan';
+import type { AiCollaborationPolicyConfiguration } from './collaboration-policy';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from './task-transactions';
 import { AiTaskExecutionBudgetError, type AiTaskExecutionCounters, type AiTaskExecutionResource } from './runtime/task-execution-budget.ports';
 
@@ -31,6 +36,149 @@ const fields = {
 const fail = () => new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
 const max = 18446744073709551615n;
 const amount = (v: unknown): v is bigint => typeof v === 'bigint' && v >= 0n && v <= max;
+
+// 只有从未开始的原 Run 可以缺预算行。只读核账还允许同一 Run 在开工前被明确取消。
+async function unstartedWithoutBudget(tx: Tx, root: Root, id: string, allowCancelled = false) {
+  const untouched: Prisma.AiTaskWhereInput = { status: 'QUEUED', revision: 1, cancelRequestedAt: null,
+    runs: { some: { sequence: 1, status: 'QUEUED', revision: 1, fencingToken: 0, endedAt: null } } };
+  const beforeStart: Prisma.AiTaskWhereInput[] = [untouched];
+  if (allowCancelled) beforeStart.push({ status: 'CANCELLED', cancelRequestedAt: { not: null },
+    runs: { some: { sequence: 1, status: 'CANCELLED', endedAt: { not: null } } } });
+  const task = await tx.aiTask.findFirst({ where: { scopeId: root.scopeId, id, ownerId: root.ownerId,
+    ownerKind: 'USER', audience: 'OPERATOR', sceneCode: root.templateId, sceneVersion: String(root.templateVersion),
+    steps: { none: {} }, executionBudget: null, OR: beforeStart,
+    runs: { some: { sequence: 1, actorKind: 'USER', actorId: root.ownerId, startedAt: null, leaseOwnerId: null,
+      leaseExpiresAt: null, executionPlan: null, executionCharges: { none: {} }, gatewayInvocations: { none: {} },
+      preparations: { none: {} }, overheads: { none: {} } }, none: { sequence: { not: 1 } } } }, select: { id: true } });
+  return task?.id === id;
+}
+
+/** The caller has authorized the complete plan in this snapshot. Cross-check each
+ * original Task counter against its own charges before projecting root totals.
+ * Unknown amounts stay held, separate from ordinary reservations and Gateway usage. */
+export async function readAiCollaborationResourceUsage(tx: Tx, root: Root, taskIds: readonly string[],
+  limits: Readonly<Record<AiTaskExecutionResource, number>>) {
+  if (!taskIds.includes(root.rootTaskId) || new Set(taskIds).size !== taskIds.length
+    || taskIds.length > AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes) return null;
+  const rows = await readCountersOn(tx, root, taskIds);
+  return rows && summarize(rows, limits);
+}
+
+/** 按原计划岗位汇总，同一岗位的补充节点共享额度。这里的可用量还受总账和专业池约束。 */
+export async function readAiCollaborationResourceBreakdown(tx: Tx, root: Root,
+  members: readonly { role: AiCollaborationRole; taskId?: string }[], policy: AiCollaborationPolicyConfiguration) {
+  const lead = members.filter(member => member.role === 'coordinator');
+  const taskIds = members.flatMap(member => member.taskId ? [member.taskId] : []);
+  if (lead.length !== 1 || lead[0].taskId !== root.rootTaskId || members.length > AI_CRM_RENEWAL_TEMPLATE_V1.limits.nodes
+    || new Set(taskIds).size !== taskIds.length || members.some(member => !policy.roles[member.role]?.enabled)) return null;
+  const rows = await readCountersOn(tx, root, taskIds);
+  if (!rows) return null;
+  const total = summarize(rows, policy.resources.total);
+  const professional = summarize(rows.filter(row => row.taskId !== root.rootTaskId), policy.resources.professionals);
+  if (!total || !professional) return null;
+  const roles = [];
+  for (const role of new Set(members.map(member => member.role))) {
+    const ids = members.filter(member => member.role === role).map(member => member.taskId);
+    const resources = summarize(rows.filter(row => ids.includes(row.taskId)), policy.roles[role].resources);
+    if (!resources) return null;
+    // 三组都按同一份 fields 顺序生成。
+    for (const [index, row] of resources.entries()) {
+      row.remaining = Math.min(row.remaining, total[index].remaining);
+      if (role !== 'coordinator') row.remaining = Math.min(row.remaining, professional[index].remaining);
+    }
+    roles.push({ role, resources });
+  }
+  return { total, roles, professional };
+}
+
+/** 停止结算或恢复等待点时只验证该任务自身的账。其他岗位可能仍在等待原结果。 */
+export async function isStoppedRunAccountedOn(tx: Tx, root: Root, taskId: string,
+  limits: Readonly<Record<AiTaskExecutionResource, number>>) {
+  const rows = await readCountersOn(tx, root, [taskId]);
+  const usage = rows && summarize(rows, limits);
+  return !!usage && usage.every(row => !row.pending && !row.reserved);
+}
+
+type Counter = { taskId: string; resource: AiTaskExecutionResource; consumed: bigint; reserved: bigint; pending: bigint };
+
+/** 同事务调用方已核对本人原任务和资源起始 Run。没有原账或校验不符时保留待核状态。 */
+export async function readOriginalTaskResourceUsageOn(tx: Tx, key: { scopeId: string; taskId: string; runId: string }) {
+  const { scopeId, taskId, runId } = key;
+  const budget = await tx.aiTaskExecutionBudget.findUnique({ where: { scopeId_taskId: { scopeId, taskId } } });
+  if (!budget || budget.scopeId !== scopeId || budget.taskId !== taskId) return null;
+  const plan = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: key }, select: { payload: true, planHash: true } });
+  // 计划发布之前的准备耗时也已占用原账。只有尚未发布计划时才能使用准备定义。
+  const preparation = plan ? null : await tx.aiTaskRunPreparation.findFirst({ where: key, orderBy: { fencingToken: 'desc' },
+    select: { definition: true, definitionHash: true } });
+  const origin = plan ? aiTaskRunPlanSchema.safeParse(plan.payload).data
+    : taskPreparationDefinitionSchema.safeParse(preparation?.definition).data;
+  if (!origin || origin.taskId !== taskId || origin.runId !== runId
+    || requestFingerprint(origin) !== (plan ? plan.planHash : preparation?.definitionHash)) return null;
+  const policy = savedPlanResourcePolicy(taskId, origin);
+  if (budget.policyFingerprint !== policy.fingerprint || budget.policyVersion !== policy.version
+    || budget.maxSteps !== policy.limits.steps || budget.maxCalls !== policy.limits.calls
+    || budget.maxActiveMs !== policy.limits.active_ms || budget.maxOutputBytes !== policy.limits.output_bytes) return null;
+  const rows = await checkedCounters(tx, { scopeId, taskId }, [budget]);
+  const limits = origin.limits;
+  return rows && summarize(rows, { steps: limits.maxSteps, calls: limits.maxCalls,
+    active_ms: limits.maxTotalMs, output_bytes: limits.maxOutputBytes });
+}
+
+async function readCountersOn(tx: Tx, root: Root, taskIds: readonly string[]) {
+  const where = { scopeId: root.scopeId, taskId: { in: [...taskIds] } };
+  const budgets = await tx.aiTaskExecutionBudget.findMany({ where });
+  const initialized = new Set(budgets.map(row => row.taskId));
+  if (initialized.size !== budgets.length || budgets.some(row => row.scopeId !== root.scopeId || !taskIds.includes(row.taskId))) return null;
+  for (const id of taskIds) {
+    if (!initialized.has(id) && !await unstartedWithoutBudget(tx, root, id, true)) return null;
+  }
+  return checkedCounters(tx, where, budgets);
+}
+
+async function checkedCounters(tx: Tx, where: Prisma.AiTaskExecutionChargeWhereInput,
+  budgets: Prisma.AiTaskExecutionBudgetGetPayload<{}>[]) {
+  const initialized = new Set(budgets.map(row => row.taskId));
+  // At most 7 tasks × 4 resources × 3 statuses, regardless of the number of lease rotations.
+  const charges = await tx.aiTaskExecutionCharge.groupBy({ by: ['taskId', 'resource', 'status'], where,
+    _count: { _all: true, actualAmount: true, outcomeFingerprint: true },
+    _min: { amount: true, actualAmount: true }, _sum: { amount: true, actualAmount: true } });
+  for (const group of charges) {
+    const recorded = group.status === 'RECORDED', expected = recorded ? group._count._all : 0;
+    if (!initialized.has(group.taskId) || !amount(group._min.amount) || group._count.actualAmount !== expected
+      || group._count.outcomeFingerprint !== expected || (recorded && !amount(group._min.actualAmount))) return null;
+  }
+  const result: Counter[] = [];
+  for (const resource of Object.keys(fields) as AiTaskExecutionResource[]) {
+    const [held, used] = fields[resource];
+    for (const row of budgets) {
+      const groups = charges.filter(group => group.taskId === row.taskId && group.resource === resource.toUpperCase());
+      const recorded = groups.find(group => group.status === 'RECORDED')?._sum.actualAmount ?? 0n;
+      const open = groups.find(group => group.status === 'RESERVED')?._sum.amount ?? 0n;
+      const unknown = groups.find(group => group.status === 'UNKNOWN')?._sum.amount ?? 0n;
+      if (recorded !== row[used] || open + unknown !== row[held]) return null;
+      result.push({ taskId: row.taskId, resource, consumed: recorded, reserved: open, pending: unknown });
+    }
+  }
+  return result;
+}
+
+function summarize(rows: Counter[], limits: Readonly<Record<AiTaskExecutionResource, number>>) {
+  const result = [];
+  for (const resource of Object.keys(fields) as AiTaskExecutionResource[]) {
+    let consumed = 0n, reserved = 0n, pending = 0n;
+    for (const row of rows) {
+      if (row.resource !== resource) continue;
+      consumed += row.consumed;
+      reserved += row.reserved;
+      pending += row.pending;
+    }
+    const limit = limits[resource], total = consumed + reserved + pending;
+    if (!Number.isSafeInteger(limit) || limit <= 0 || total > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    result.push({ resource, limit, consumed: Number(consumed), reserved: Number(reserved), pending: Number(pending),
+      remaining: Math.max(0, limit - Number(total)) });
+  }
+  return result;
+}
 
 export function consumeAiCollaborationResourceBudget(token: object, db: object, boundary: object) {
   const selected = registered.get(token);
@@ -123,13 +271,10 @@ export function createPublicAiCollaborationResourceBudget(input: {
       // can lack a ledger. A missing ledger after use must block admission.
       for (const id of state.taskIds) {
         if (initialized.has(id)) continue;
-        const untouched = await tx.aiTask.findFirst({ where: { scopeId, id, status: 'QUEUED', revision: 1,
-          ownerId: state.root.ownerId, cancelRequestedAt: null, steps: { none: {} }, executionBudget: null,
-          runs: { some: { sequence: 1, revision: 1, status: 'QUEUED', fencingToken: 0, startedAt: null, endedAt: null,
-            leaseOwnerId: null, leaseExpiresAt: null, executionPlan: null, executionCharges: { none: {} },
-            gatewayInvocations: { none: {} }, preparations: { none: {} }, overheads: { none: {} } },
-            none: { sequence: { not: 1 } } } }, select: { id: true } });
-        if (untouched?.id !== id) throw fail();
+        // A cancelled, never-started coordinator has no ledger. Its specialist
+        // may still need to measure recovery time against the original ceiling.
+        const recoveryTime = !!state.root.cancelRequestedAt && Object.keys(delta).length === 1 && delta.active_ms !== undefined;
+        if (!await unstartedWithoutBudget(tx, state.root, id, recoveryTime)) throw fail();
       }
       for (const [resource, pair] of Object.entries(fields) as [AiTaskExecutionResource, typeof fields[AiTaskExecutionResource]][]) {
         const change = delta[resource] ?? 0n;

@@ -2,7 +2,7 @@
  * No writes/approval inference: opening resolves the original turn or GUI.
  * Only bounded recent locators persist; every title and status is reread. */
 import { useAssistantWork } from "./AgentResultWorkspace";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { FileText } from 'lucide-react';
 import { AssistantMark } from '../../components/AssistantMark';
@@ -26,6 +26,8 @@ import { useAgentTaskReadExpiry } from './useAgentTaskReadExpiry';
 
 type TaskRow = AiTaskMetadataPageDraft['items'][number];
 type TaskPageRead = { window: AiTaskMetadataWindow; generation: number };
+const noReceipt = () => undefined;
+const noSubscription = () => noReceipt;
 const progressStatuses = ['queued', 'running', 'waiting_input', 'waiting_confirmation', 'waiting_external', 'cancel_requested'] as const satisfies readonly AiTaskStatusDraft[];
 const labels: Record<AiTaskStatusDraft, [string, string]> = {
   queued: ['已登记', 'Registered'], running: ['运行中', 'Running'], waiting_input: ['等待补充', 'Awaiting input'],
@@ -121,13 +123,14 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
   const rereadSource = useRef<() => void>(() => {});
   const rejection = useRef(0), visibilityRevision = useRef(0);
   const [visible, setVisible] = useState({ shown: !document.hidden, revision: 0 });
-  const [openingId, setOpeningId] = useState<string | null>(null), [openError, setOpenError] = useState(false);
+  const [openingTask, setOpeningTask] = useState(false), [openError, setOpenError] = useState(false);
+  const [unconfirmedOperation, setUnconfirmedOperation] = useState<string>();
   const cancelOpening = () => {
     const flight = opening.current;
     if (!flight) return;
     opening.current = null;
     flight.controller.abort();
-    if (lifetime.current) setOpeningId(null);
+    if (lifetime.current) setOpeningTask(false);
   };
   useLayoutEffect(() => {
     lifetime.current = true;
@@ -181,7 +184,7 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
     } });
   const readyWindow = () => {
     const cached = client.getQueryState<TaskPageRead>(queryKey);
-    return pageCurrent() && cached?.status === 'success' && cached.fetchStatus === 'idle' && !cached.error
+    return pageCurrent() && anchorCurrent() && cached?.status === 'success' && cached.fetchStatus === 'idle' && !cached.error
       && cached.data?.generation === rejection.current ? cached.data.window : undefined;
   };
   const changePage = (cursors: AgentTaskPageAnchor[], restarted = false) => {
@@ -219,7 +222,7 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
     [source, bindingGeneration, scopeKey, epoch, identity]);
   useLayoutEffect(() => { if (opening.current && !opening.current.current()) cancelOpening(); });
   const withdrawn = requiredGeneration > 0 && query.data?.generation !== requiredGeneration;
-  const observed = pageCurrent() && !withdrawn && !query.error && !query.isFetching ? query.data : undefined;
+  const observed = pageCurrent() && !anchorExpired && !withdrawn && !query.error && !query.isFetching ? query.data : undefined;
   const view = observed ? projectAiTaskMetadataWindow(observed.window, performance.now()) : undefined;
   const assistant = useAssistantWork();
   const rows = (view?.items ?? []).filter(row => assistant.includes(source.coreId, row));
@@ -238,20 +241,39 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
   const presets = agentTaskConversationPresets(options, capabilities.data);
   const originalPage = !summary && ownerOnly ? coreOriginalReadPage(options.pages!, page) : undefined;
   const canOfferOriginalRecord = originalPage !== undefined && !originalPage.path.includes(':') && cores.canReadPage(originalPage);
-  const open = async (row: TaskRow, target?: 'original_record') => {
-    const stamp = JSON.stringify(row);
+  const lookup = canOfferOriginalRecord && !assistant.role && visible.shown ? source.assignmentReceipt : undefined;
+  const operation = useSyncExternalStore(lookup?.subscribe ?? noSubscription, lookup?.pending ?? noReceipt, noReceipt);
+  const canManagePending = () => lookup?.managePending && operation && lookup.pending() === operation
+    && originalPage !== page && cores.canAccess(source.coreId, page.definition.permissions);
+  const unconfirmed = !!operation && operation === unconfirmedOperation;
+  const open = async (row?: TaskRow, target?: 'original_record') => {
     const window = readyWindow();
-    const observed = window?.records.find(item => item.task.taskId === row.taskId
+    const stamp = row && JSON.stringify(row);
+    const observed = row && window?.records.find(item => item.task.taskId === row.taskId
       && item.until > performance.now() && JSON.stringify(item.task) === stamp);
-    if (opening.current || !observed)
+    if (opening.current || !pageCurrent() || (row ? !observed : !operation || !lookup || !source.taskBinding))
       throw new DOMException('原任务入口已失效，请重新读取', 'AbortError');
     const generation = rejection.current;
     const controller = new AbortController();
     const active = AbortSignal.any([controller.signal, runtime.currentSessionSignal()]);
-    const rowCurrent = () => !active.aborted && observed.until > performance.now() && readyWindow() === window;
-    opening.current = { controller, current: rowCurrent }; setOpeningId(row.taskId); setOpenError(false);
+    const rowCurrent = () => !active.aborted && generation === rejection.current && (observed
+      ? observed.until > performance.now() && readyWindow() === window
+      : pageCurrent() && lookup?.pending() === operation);
+    opening.current = { controller, current: rowCurrent };
+    setOpeningTask(true);
+    if (row) setOpenError(false);
+    else setUnconfirmedOperation(undefined);
     try {
-      const destination = await resolveAgentTaskDestination(source, row, { pages: options.pages!, presets, target,
+      // 交办失联时没有列表行。即使技能已停新，也只核本人原键，再从原读口定位同一任务。
+      let task: Pick<TaskRow, 'taskId' | 'sceneCode' | 'sceneVersion'> | undefined = row;
+      if (!task && lookup && operation && source.taskBinding && rowCurrent()) {
+        const receipt = await lookup.read(operation, active);
+        if (!rowCurrent() || receipt.operationId !== operation) throw Error('AI_SCOPE_CHANGED');
+        const { code, version } = source.taskBinding.scene;
+        task = { taskId: receipt.taskId, sceneCode: code, sceneVersion: version };
+      }
+      if (!task) throw Error('AI_SCOPE_CHANGED');
+      const destination = await resolveAgentTaskDestination(source, task, { pages: options.pages!, presets, target: row ? target : 'original_record',
         isCapabilityCurrent: capabilities.isCurrent, canReadPage: cores.canReadPage, subjectId: session.user?.id,
         signal: active, current: rowCurrent });
       // Current registration owns the fallback; a model/source cannot supply a URL.
@@ -259,17 +281,19 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
       navigate(destination());
     } catch (error) {
       if (!active.aborted && pageCurrent() && generation === rejection.current) {
-        setOpenError(true);
+        if (row) setOpenError(true);
+        else if (rowCurrent()) setUnconfirmedOperation(operation);
         // A background refresh can make the row temporarily inoperable, but
         // its earlier request still must not restore a just-denied source.
         if (isAgentTaskAccessDenied(error)) {
           setRequiredGeneration(++rejection.current);
           void client.cancelQueries({ queryKey, exact: true });
+          setOpenError(true);
         }
       }
       throw error;
     }
-    finally { if (opening.current?.controller === controller) { opening.current = null; if (lifetime.current) setOpeningId(null); } }
+    finally { if (opening.current?.controller === controller) { opening.current = null; if (lifetime.current) setOpeningTask(false); } }
   };
   const selectTask = (row: TaskRow, target?: 'original_record') => {
     void open(row, target).catch(() => { /* A current read failure is shown above this source. */ });
@@ -279,7 +303,7 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
     : anchorExpired || view?.needsRecheck ? text('待重新核对原任务', 'Original tasks need to be checked again')
       : assistant.role ? text('本页没有与该助手已核技能匹配的任务', 'No matching tasks on this page')
       : summary ? text('当前没有正在推进的任务', 'No tasks in progress') : text('当前没有匹配的原任务', 'No matching original tasks');
-  const busy = query.isFetching || openingId !== null;
+  const busy = query.isFetching || openingTask;
   const retry = async () => {
     if (!pageCurrent() || opening.current) return;
     // A rejected continuation cannot be renewed by resending it. Keep the
@@ -292,6 +316,15 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
   };
   return <>
     {ownerOnly && <p className="agent-subtitle">{text('此来源显示本人发起的原任务。', 'This source shows tasks you initiated.')}</p>}
+    {operation && <Alert type={unconfirmed ? 'warning' : 'info'} title={unconfirmed
+      ? text('原交办结果仍待核对，请保留原交办号。', 'The assignment is still unconfirmed. Keep the original reference.')
+      : text('本机保留了一笔交办记录', 'This device has an assignment reference')}
+      action={<>
+        <ActionButton disabled={openingTask} label={text('核对并打开原任务', 'Check and open original task')} onAction={() => open()} />
+        {canManagePending() && <Button disabled={openingTask} onClick={() => {
+          if (!opening.current && pageCurrent() && canManagePending()) navigate(page.path);
+        }}>{text('核对原登记', 'Check registration')}</Button>}
+      </>} />}
     {openError && <Alert type="warning" title={text('原任务当前无法打开，请重新读取', 'The original task could not be opened. Reload it.')}
       action={<Button disabled={busy} onClick={retry}>{text('重新读取', 'Reload')}</Button>} />}
     {view?.needsRecheck && !openError && <Alert type="warning"
@@ -300,7 +333,7 @@ function TaskResults({ source, bindingGeneration, scopeKey, summary, filter, fil
     {(position.restarted || anchorExpired || previousExpired) && <Alert type="warning"
       title={position.restarted ? text('原分页已到期或变化，已返回第一页', 'The original page expired or changed. Returned to the first page.')
         : text('原任务分页已到期，请从第一页重新读取', 'This task page link has expired. Start again from the first page.')} />}
-    {(query.error || anchorExpired || previousExpired) && pageNumber > 1 && <Button disabled={openingId !== null} onClick={() => movePage([firstAgentTaskPage])}>
+    {(query.error || anchorExpired || previousExpired) && pageNumber > 1 && <Button disabled={openingTask} onClick={() => movePage([firstAgentTaskPage])}>
       {text('返回第一页', 'Back to first page')}</Button>}
     <QueryState loading={checking} error={query.error} onRetry={retry}>
       {!query.error && !withdrawn && (summary ? <>

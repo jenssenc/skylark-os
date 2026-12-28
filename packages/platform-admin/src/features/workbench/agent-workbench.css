@@ -527,7 +527,7 @@
 [data-theme="dark"] .agent-welcome { --sky: url("/brand/harbor-night.svg"); }
 .agent-welcome:not([data-freight]) { --sky: url("/brand/harbor.svg#city"); }
 [data-theme="dark"] .agent-welcome:not([data-freight]) { --sky: url("/brand/harbor-night.svg#city"); }
-.agent-welcome > div { max-width: 44%; }
+.agent-welcome > div { max-width: 42%; }
 .agent-welcome h1 { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 26px; line-height: 1.4; font-weight: 600; overflow-wrap: anywhere; }
 .agent-welcome h1 img { flex: none; width: 30px; }
 .agent-welcome-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 14px; color: var(--rental-shell-muted); }
@@ -596,14 +596,24 @@
 @container (max-width: 900px) {
   .agent-welcome { min-height: 116px; }
   .agent-welcome::before { background-size: 48% auto; }
-  .agent-welcome > div { max-width: 55%; }
+  .agent-welcome > div { max-width: 52%; }
 }
 @container (max-width: 580px) {
-  .agent-welcome::before { background-position: right 7px; background-size: 45% auto; }
+  .agent-welcome::before { content: none; }
   .agent-welcome { min-height: 110px; padding: 9px 0 14px; align-items: start; }
   .agent-welcome > div { max-width: 100%; width: 100%; }
-  .agent-welcome h1 { font-size: 20px; max-width: 66%; gap: 5px; margin-bottom: 19px; }
+  .agent-welcome h1 { font-size: 20px; gap: 5px; margin-bottom: 19px; }
   .agent-welcome h1 img { width: 25px; }
+  /* Let the skyline use the space left by the actual name and weather icon. */
+  .agent-welcome h1::after {
+    content: "";
+    flex: 1 0 28%;
+    max-width: 45%;
+    height: 36px;
+    margin-block: -4px;
+    margin-inline-start: auto;
+    background: var(--sky) right center / contain no-repeat;
+  }
   .agent-welcome-actions { font-size: 13px; }
   .agent-quick-roles { grid-template-columns: none; grid-auto-flow: column; padding: 10px 2px; }
   .agent-quick-roles button { padding: 0 3px; gap: 4px; flex-direction: column; justify-content: center; }
@@ -785,8 +795,6 @@
 }
 @container agent-home (max-width: 325px) {
   .agent-welcome h1 { font-size: 19px; }
-  .agent-welcome::before { background-size: 41% auto; }
-  .agent-welcome h1 { max-width: 59%; }
 }
 @media (max-height: 830px) and (min-width: 1120px) {
   .agent-welcome { min-height: 112px; }

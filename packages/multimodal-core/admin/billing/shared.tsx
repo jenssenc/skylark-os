@@ -1,6 +1,7 @@
 /** 计费页面只消费公共UI及登记导航，不在浏览器计算费用或推定业务权。 */
 import { DataTableStatus } from "@rental-os/platform-admin/ui";
 import { useDirectoryNavigation } from "../directory-shared";
+import type { TaxProfile } from "../../src/billing/contracts";
 export { destination, permit, options } from "../directory-shared";
 export const useBillingNavigation = useDirectoryNavigation;
 export type BillingKind = "charges" | "taxes" | "rules";
@@ -13,6 +14,14 @@ export const categoryLabels = { transport: "运输", handling: "装卸", transfe
 export const stateLabels: Record<string, string> = { draft: "草稿", active: "启用", inactive: "停用", published: "已发布", retired: "停止新使用", deleted: "已删除草稿" };
 export const treatmentLabels = { standard: "普通计税", exempt: "免税", external_only: "特殊方式，外部核实金额" };
 export const directionLabels = { sales: "对客销售", purchase: "采购成本" };
+// 税率原值允许六位小数。按字符串移动小数点，避免把小税率展示为 0%。
+export function taxRate(profile: TaxProfile): string {
+  if (profile.rate === null) return profile.treatment === "standard" ? "待核实" : treatmentLabels[profile.treatment];
+  const [whole, decimals = ""] = profile.rate.split(".");
+  const percent = (whole + decimals.padEnd(2, "0").slice(0, 2)).replace(/^0+(?=\d)/, "");
+  const fraction = decimals.slice(2).replace(/0+$/, "");
+  return percent + (fraction ? "." + fraction : "") + "%";
+}
 export const billingPath = (enterpriseId: string, kind: BillingKind, id?: string) => `/enterprises/${encodeURIComponent(enterpriseId)}/billing/${kind}${id ? `/${encodeURIComponent(id)}` : ""}`;
 export const at = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "无固定截止";
 export function BillingStatus({ state }: { state: string }) {

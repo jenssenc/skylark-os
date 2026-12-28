@@ -1,6 +1,7 @@
 /** Closed client-side schemas for the five registered UIArc structured artifact
  * views (AGW-06.5 / §12.4). Validation here only protects rendering; server-side
  * Core authority still owns permissions, pricing precision, approvals and receipts. */
+import { AI_TASK_STATUSES_DRAFT } from '@rental-os/platform-contracts/ai-task';
 
 export const AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES = Object.freeze([
   'scheme_comparison',
@@ -11,6 +12,11 @@ export const AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES = Object.freeze([
 ] as const);
 
 export type AgentStructuredArtifactViewRole = typeof AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES[number];
+
+/** CoreAiContribution uses local IDs (hyphens). Keep the five UI roles closed. */
+export function registeredViewRole(view: string): AgentStructuredArtifactViewRole | undefined {
+  return AGENT_STRUCTURED_ARTIFACT_VIEW_ROLES.find(role => role.replaceAll('_', '-') === view);
+}
 
 /** Exact decimal money presentation; omitted/null NEVER renders as 0. */
 export interface AgentMoneyDisplay {
@@ -109,17 +115,21 @@ export interface AgentExecutionReceiptArtifact {
   actions: readonly AgentExecutionReceiptActionItem[];
 }
 
+// 兼容只提供汇总状态的既有成果。原任务和逐项核验可以直接保留更精确的状态。
+const executionStates = [...AI_TASK_STATUSES_DRAFT, 'waiting', 'unknown'] as const;
+const criterionStates = ['satisfied', 'pending', 'unverified', 'degraded', 'failed', 'unknown', 'stale', 'unavailable'] as const;
+
 export interface AgentVerificationCriterionItem {
   criterionId: string;
   title: string;
-  status: 'satisfied' | 'pending' | 'unverified' | 'degraded';
+  status: typeof criterionStates[number];
   sourceText?: string;
 }
 
 export interface AgentVerificationSummaryArtifact {
   title: string;
   /** Three independent axes — never collapsed into one optimistic boolean. */
-  taskExecutionStatus: 'running' | 'waiting' | 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+  taskExecutionStatus: typeof executionStates[number];
   businessVerificationStatus: 'verified' | 'partial' | 'unverified' | 'failed';
   ledgerSettlementStatus: 'settled' | 'pending_settlement' | 'unknown' | 'unavailable';
   criteria: readonly AgentVerificationCriterionItem[];
@@ -133,10 +143,11 @@ export type ParsedStructuredArtifact =
   | { view: 'execution_receipt'; data: AgentExecutionReceiptArtifact }
   | { view: 'verification_summary'; data: AgentVerificationSummaryArtifact };
 
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/u;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 const SCRIPT_SCHEME = /^\s*(?:javascript|vbscript|data):/iu;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u;
-const CORE_ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/u;
+const CORE_ID_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
+const LOCAL_ID_PATTERN = /^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$/u;
 const CURRENCY_PATTERN = /^[A-Z]{3}$/u;
 const DECIMAL_TEXT_PATTERN = /^-?\d+(?:\.\d{1,8})?$/u;
 const HASH_PATTERN = /^[a-f0-9]{64}$/u;
@@ -148,11 +159,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function safeText(value: unknown, max: number): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (!trimmed || trimmed.length > max || CONTROL_CHARS.test(trimmed) || SCRIPT_SCHEME.test(trimmed)) return null;
+  if (!trimmed || trimmed.length > max || CONTROL_CHARS.test(value) || SCRIPT_SCHEME.test(trimmed)) return null;
   return trimmed;
 }
 
-function safeId(value: unknown): string | null {
+export function safeId(value: unknown): string | null {
   return typeof value === 'string' && ID_PATTERN.test(value) ? value : null;
 }
 
@@ -167,13 +178,14 @@ function parseMoney(value: unknown): AgentMoneyDisplay | null | undefined {
 function parseRoute(value: unknown): AgentRegisteredRouteLocator | undefined | null {
   if (value === undefined) return undefined;
   if (!isRecord(value)) return null;
-  if (typeof value.coreId !== 'string' || !CORE_ID_PATTERN.test(value.coreId)) return null;
+  if (typeof value.coreId !== 'string' || value.coreId.length > 64 || !CORE_ID_PATTERN.test(value.coreId)) return null;
   const pageId = safeId(value.pageId);
-  if (!pageId) return null;
+  if (!pageId || pageId.length > 80 || !LOCAL_ID_PATTERN.test(pageId)) return null;
   const resourceType = value.resourceType === undefined ? undefined : safeId(value.resourceType);
   const resourceId = value.resourceId === undefined ? undefined : safeId(value.resourceId);
   if (value.resourceType !== undefined && !resourceType) return null;
   if (value.resourceId !== undefined && !resourceId) return null;
+  if (Boolean(resourceType) !== Boolean(resourceId)) return null;
   return { coreId: value.coreId, pageId, resourceType: resourceType ?? undefined, resourceId: resourceId ?? undefined };
 }
 
@@ -200,7 +212,7 @@ export function parseRegisteredStructuredArtifact(
   view: AgentStructuredArtifactViewRole,
   payload: unknown
 ): ParsedStructuredArtifact | null {
-  if (!isRecord(payload)) return null;
+  if (!isRegisteredStructuredArtifactView(view) || !isRecord(payload)) return null;
 
   if (view === 'scheme_comparison') {
     const title = safeText(payload.title, 160);
@@ -217,14 +229,15 @@ export function parseRegisteredStructuredArtifact(
       const constraintNotes = parseStringList(raw.constraintNotes ?? [], 12, 200);
       const risks = parseStringList(raw.risks ?? [], 12, 200);
       const missingFacts = parseStringList(raw.missingFacts ?? [], 12, 200);
-      if (!optionId || !optTitle || totalAmount === undefined
+      if (!optionId || options.some(option => option.optionId === optionId) || !optTitle || totalAmount === undefined
+        || (raw.recommended !== undefined && typeof raw.recommended !== 'boolean')
         || (raw.etaText !== null && raw.etaText !== undefined && !etaText)
         || typeof raw.constraintsMet !== 'boolean' || typeof raw.selectable !== 'boolean'
         || !constraintNotes || !risks || !missingFacts) return null;
       options.push({
         optionId,
         title: optTitle,
-        recommended: Boolean(raw.recommended),
+        recommended: raw.recommended === true,
         totalAmount,
         etaText,
         constraintsMet: raw.constraintsMet,
@@ -243,7 +256,7 @@ export function parseRegisteredStructuredArtifact(
     const editRoute = parseRoute(payload.editRoute);
     if (!draftId || !title || editRoute === null
       || typeof payload.revision !== 'number' || !Number.isSafeInteger(payload.revision) || payload.revision < 1
-      || !['draft', 'needs_review', 'superseded', 'ready_for_approval'].includes(String(payload.status))
+      || typeof payload.status !== 'string' || !['draft', 'needs_review', 'superseded', 'ready_for_approval'].includes(payload.status)
       || !Array.isArray(payload.fields) || payload.fields.length > 40
       || !Array.isArray(payload.lines) || payload.lines.length > 50) return null;
     const fields: AgentStructuredDraftField[] = [];
@@ -254,7 +267,7 @@ export function parseRegisteredStructuredArtifact(
       const valueText = raw.valueText === null || raw.valueText === undefined ? null : safeText(raw.valueText, 300);
       const source = parseSource(raw.source);
       const sourceRef = raw.sourceRef === undefined ? undefined : safeText(raw.sourceRef, 160);
-      if (!key || !label || !source || (raw.valueText !== null && raw.valueText !== undefined && !valueText)
+      if (!key || fields.some(field => field.key === key) || !label || !source || (raw.valueText !== null && raw.valueText !== undefined && !valueText)
         || (raw.sourceRef !== undefined && !sourceRef)) return null;
       fields.push({ key, label, valueText, source, sourceRef: sourceRef ?? undefined });
     }
@@ -266,7 +279,7 @@ export function parseRegisteredStructuredArtifact(
       const detailText = safeText(raw.detailText, 300);
       const amount = parseMoney(raw.amount);
       const source = parseSource(raw.source);
-      if (!lineId || !lineTitle || !detailText || amount === undefined || !source) return null;
+      if (!lineId || lines.some(line => line.lineId === lineId) || !lineTitle || !detailText || amount === undefined || !source) return null;
       lines.push({ lineId, title: lineTitle, detailText, amount, source });
     }
     return {
@@ -295,7 +308,7 @@ export function parseRegisteredStructuredArtifact(
       || amount === undefined || manualRoute === null
       || typeof payload.proposalRevision !== 'number' || !Number.isSafeInteger(payload.proposalRevision) || payload.proposalRevision < 1
       || typeof payload.payloadHash !== 'string' || !HASH_PATTERN.test(payload.payloadHash)
-      || !['pending_confirmation', 'confirmed', 'superseded', 'cancelled', 'expired'].includes(String(payload.status))
+      || typeof payload.status !== 'string' || !['pending_confirmation', 'confirmed', 'superseded', 'cancelled', 'expired'].includes(payload.status)
       || !Array.isArray(payload.diffs) || payload.diffs.length < 1 || payload.diffs.length > 40) return null;
     const diffs: AgentApprovalDiffItem[] = [];
     for (const raw of payload.diffs) {
@@ -303,8 +316,9 @@ export function parseRegisteredStructuredArtifact(
       const field = safeText(raw.field, 120);
       const beforeText = raw.beforeText === null || raw.beforeText === undefined ? null : safeText(raw.beforeText, 300);
       const afterText = raw.afterText === null || raw.afterText === undefined ? null : safeText(raw.afterText, 300);
-      if (!field || (raw.beforeText !== null && raw.beforeText !== undefined && !beforeText)
-        || (raw.afterText !== null && raw.afterText !== undefined && !afterText)) return null;
+      // Only an explicit null means a cleared value. Missing evidence must not imply a change.
+      if (!field || diffs.some(diff => diff.field === field) || (raw.beforeText !== null && !beforeText)
+        || (raw.afterText !== null && !afterText)) return null;
       diffs.push({ field, beforeText, afterText });
     }
     return {
@@ -339,9 +353,11 @@ export function parseRegisteredStructuredArtifact(
       const detailText = raw.detailText === undefined ? undefined : safeText(raw.detailText, 300);
       const detailRoute = parseRoute(raw.detailRoute);
       if (!actionId || !label || !businessIdempotencyKey || detailRoute === null
+        || actions.some(action => action.actionId === actionId || action.businessIdempotencyKey === businessIdempotencyKey)
+        || (raw.status === 'committed' && !receiptId)
         || (raw.receiptId !== null && raw.receiptId !== undefined && !receiptId)
         || (raw.detailText !== undefined && !detailText)
-        || !['reserved', 'committed', 'unknown', 'failed_no_effect'].includes(String(raw.status))) return null;
+        || typeof raw.status !== 'string' || !['reserved', 'committed', 'unknown', 'failed_no_effect'].includes(raw.status)) return null;
       actions.push({
         actionId,
         label,
@@ -356,25 +372,27 @@ export function parseRegisteredStructuredArtifact(
   }
 
   // verification_summary
+  const execution = executionStates.find(status => status === payload.taskExecutionStatus);
   const title = safeText(payload.title, 160);
   const nextStepAdvice = payload.nextStepAdvice === undefined ? undefined : safeText(payload.nextStepAdvice, 400);
   if (!title || (payload.nextStepAdvice !== undefined && !nextStepAdvice)
-    || !['running', 'waiting', 'succeeded', 'failed', 'cancelled', 'unknown'].includes(String(payload.taskExecutionStatus))
-    || !['verified', 'partial', 'unverified', 'failed'].includes(String(payload.businessVerificationStatus))
-    || !['settled', 'pending_settlement', 'unknown', 'unavailable'].includes(String(payload.ledgerSettlementStatus))
+    || !execution
+    || typeof payload.businessVerificationStatus !== 'string' || !['verified', 'partial', 'unverified', 'failed'].includes(payload.businessVerificationStatus)
+    || typeof payload.ledgerSettlementStatus !== 'string' || !['settled', 'pending_settlement', 'unknown', 'unavailable'].includes(payload.ledgerSettlementStatus)
     || !Array.isArray(payload.criteria) || payload.criteria.length > 40) return null;
   const criteria: AgentVerificationCriterionItem[] = [];
   for (const raw of payload.criteria) {
     if (!isRecord(raw)) return null;
     const criterionId = safeId(raw.criterionId);
+    const status = criterionStates.find(state => state === raw.status);
     const cTitle = safeText(raw.title, 200);
     const sourceText = raw.sourceText === undefined ? undefined : safeText(raw.sourceText, 200);
-    if (!criterionId || !cTitle || (raw.sourceText !== undefined && !sourceText)
-      || !['satisfied', 'pending', 'unverified', 'degraded'].includes(String(raw.status))) return null;
+    if (!criterionId || criteria.some(item => item.criterionId === criterionId) || !cTitle || (raw.sourceText !== undefined && !sourceText)
+      || !status) return null;
     criteria.push({
       criterionId,
       title: cTitle,
-      status: raw.status as AgentVerificationCriterionItem['status'],
+      status,
       sourceText: sourceText ?? undefined
     });
   }
@@ -382,7 +400,7 @@ export function parseRegisteredStructuredArtifact(
     view: 'verification_summary',
     data: {
       title,
-      taskExecutionStatus: payload.taskExecutionStatus as AgentVerificationSummaryArtifact['taskExecutionStatus'],
+      taskExecutionStatus: execution,
       businessVerificationStatus: payload.businessVerificationStatus as AgentVerificationSummaryArtifact['businessVerificationStatus'],
       ledgerSettlementStatus: payload.ledgerSettlementStatus as AgentVerificationSummaryArtifact['ledgerSettlementStatus'],
       criteria,

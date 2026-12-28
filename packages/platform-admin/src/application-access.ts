@@ -2,6 +2,11 @@
  * 服务端仍从当前账号和基础角色复核同一权限及完整租户范围。 */
 import type { AuthUser } from "@rental-os/platform-contracts";
 
+export function canReadTenantSetup(user: AuthUser | undefined) {
+  return canManagePublicResource(user, "tenant", "system:tenant:manage")
+    && canManagePublicResource(user, "tenant", "system:user:manage");
+}
+
 export function canManagePublicResource(user: AuthUser | undefined, audience: "saas" | "tenant", permission: string): boolean {
   if (!user) return false;
   if (audience === "saas") {

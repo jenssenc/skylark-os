@@ -2,7 +2,7 @@
 import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { ExceptionAction, ExceptionsReceiptSchema, type ExceptionPermission } from "./contracts";
-import { ClaimFinanceStatusSchema, ClaimPreparationSchema, DecideTransportClaim, OfferTransportClaim, ReferencedClaimPolicyQuery, ReferencedClaimPolicyRecord,
+import { ClaimFinanceStatusSchema, ClaimPreparationQuery, ClaimPreparationSchema, OperatorClaimPreparation, DecideTransportClaim, OfferTransportClaim, ReferencedClaimPolicyQuery, ReferencedClaimPolicyRecord,
   RegisterClaimDecision, SubmitSupplierRecovery, SubmitTransportClaim } from "./claim-contracts";
 import type { MultimodalExceptionsService } from "./service";
 const enterprise = z.object({ enterpriseId: z.string().uuid() }).strict(), id = z.object({ id: z.string().uuid() }).strict(), owned = enterprise.extend(id.shape);
@@ -10,7 +10,7 @@ type Endpoint<Response extends z.ZodTypeAny> = { method: "GET" | "POST"; path: s
   permission: ExceptionPermission | "orders:self"; summary: string; response: Response; audience?: "client" };
 type Write<Body extends z.ZodTypeAny> = Endpoint<typeof ExceptionsReceiptSchema> & { body: Body };
 export interface TransportClaimsHttp {
-  exceptionsClaimPreparation: Endpoint<typeof ClaimPreparationSchema> & { params: typeof owned };
+  exceptionsClaimPreparation: Endpoint<typeof OperatorClaimPreparation> & { params: typeof owned; query: typeof ClaimPreparationQuery };
   exceptionsClaimFinance: Endpoint<typeof ClaimFinanceStatusSchema> & { params: typeof owned };
   exceptionsClaimSubmit: Write<typeof SubmitTransportClaim> & { params: typeof enterprise };
   exceptionsClaimRecover: Write<typeof SubmitSupplierRecovery> & { params: typeof enterprise };
@@ -29,7 +29,8 @@ const read = { method: "GET", purpose: "business", startsNewBusiness: false, per
   write = { ...read, method: "POST", permission: "exceptions:manage", response: ExceptionsReceiptSchema } as const,
   customer = { permission: "orders:self", audience: "client" } as const;
 export const TRANSPORT_CLAIMS_HTTP: TransportClaimsHttp = {
-  exceptionsClaimPreparation: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/claim-preparation", params: owned, response: ClaimPreparationSchema, summary: "本异常原货物、保单和委托范围" },
+  exceptionsClaimPreparation: { ...read, path: "enterprises/:enterpriseId/transport-incidents/:id/claim-preparation", params: owned,
+    query: ClaimPreparationQuery, response: OperatorClaimPreparation, summary: "核对本异常货物、保单、原申请与可追偿委托" },
   exceptionsClaimFinance: { ...read, path: "enterprises/:enterpriseId/transport-claims/:id/finance", params: owned, response: ClaimFinanceStatusSchema, summary: "读取原赔付或追偿费用连接状态" },
   exceptionsClaimSubmit: { ...write, path: "enterprises/:enterpriseId/transport-claims", params: enterprise, body: SubmitTransportClaim, summary: "登记客户原赔付申请，不裁定责任" },
   exceptionsClaimRecover: { ...write, path: "enterprises/:enterpriseId/transport-recoveries", params: enterprise, body: SubmitSupplierRecovery, summary: "沿客户已确认赔付与真实委托发起追偿" },
@@ -49,7 +50,7 @@ type Handler = (principal: CorePrincipal, params?: unknown, input?: unknown) => 
 export type TransportClaimsHandlers = { [K in keyof TransportClaimsHttp]: Handler };
 export function createTransportClaimsHandlers(service: MultimodalExceptionsService): TransportClaimsHandlers {
   return {
-    exceptionsClaimPreparation: (principal, params) => { const p = owned.parse(params); return service.claims.preparation(principal, p.enterpriseId, p.id); },
+    exceptionsClaimPreparation: (principal, params, query) => { const p = owned.parse(params); return service.claims.preparation(principal, p.enterpriseId, p.id, query); },
     exceptionsClaimFinance: (principal, params) => { const p = owned.parse(params); return service.claims.finance(principal, p.enterpriseId, p.id); },
     exceptionsClaimSubmit: (principal, params, input) => service.claims.submit(principal, enterprise.parse(params).enterpriseId, input),
     exceptionsClaimRecover: (principal, params, input) => service.claims.recover(principal, enterprise.parse(params).enterpriseId, input),

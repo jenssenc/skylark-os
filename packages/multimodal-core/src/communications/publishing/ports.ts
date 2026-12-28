@@ -7,7 +7,7 @@ import type { CommunicationAudience } from "../contracts";
 import type { CommunicationAccess, CommunicationStore } from "../ports";
 import type { ReportQuery } from "../../reporting/contracts";
 import type { GeneratedReport, NotificationDraft, NotificationQuery, NotificationVersionPage, NotificationVersionQuery, NotificationRecipient, NotificationSelection, NotificationSource,
-  NotificationSourceSnapshot, PublishingCatalog, PublishingEvent, PublishingPermission, PublishingReceipt, ReportDeliveryQuery, ReportJobBinding, ReportRun, ReportSubscription, ReportSubscriptionCriteria, ReportSubscriptionCatalog, SendNotification, NewsSubscription } from "./contracts";
+  NotificationSourceSnapshot, PublishingCatalog, PublishingEvent, PublishingPermission, PublishingReceipt, ReportCalendarWindow, ReportDeliveryQuery, ReportJobBinding, ReportRun, ReportSubscription, ReportSubscriptionCriteria, ReportSubscriptionCatalog, SendNotification, NewsSubscription } from "./contracts";
 export interface PublishingAccess extends CommunicationAccess { publishingPermissions: readonly PublishingPermission[] }
 export type PublishingStore = CommunicationStore & { publishing: PublishingRepository };
 export interface PublishingContext { store: PublishingStore; access: PublishingAccess; principal: CorePrincipal }
@@ -15,6 +15,8 @@ export interface PublishingExecution {
   run<T>(request: Omit<ExecutionRequest, "permission"> & { permission: PublishingPermission }, work: (store: PublishingStore, access: PublishingAccess) => Promise<T>): Promise<T>;
 }
 export interface StoredPublishingReceipt extends PublishingReceipt { actorId: string; fingerprint: string }
+export type ReportSchedule = { next: string; occurrences: string[]; issue?: never }
+  | { next: null; occurrences: []; issue: "rule_unverified" | "rule_disabled" | "tenant_paused" | "no_next_time" };
 export interface PublishingOperationPort {
   operation(operationId: string): Promise<{ status: "absent" | "other" } | { status: "recorded"; receipt: StoredPublishingReceipt }>;
   /** 中心以 PublishingReceipt 扩原 communications_result 解码和原审计，不能另外插入操作账。 */
@@ -73,6 +75,8 @@ export interface PublishingRepository extends PublishingOperationPort {
   saveNewsSubscription(userId: string, audience: "operator" | "client", value: NewsSubscription, expectedRevision: number): Promise<void>;
   newsSubscribers(categoryId: string): Promise<NotificationRecipient[]>;
   reportPeriodOperation(subscriptionId: string, from: string, until: string): Promise<string | undefined>;
+  reportSchedule(subscription: ReportSubscription, now: Date, range?: ReportCalendarWindow): Promise<ReportSchedule>;
+  latestReportDeliveries(userId: string, audience: CommunicationAudience): Promise<Map<string, { operationId: string; generatedAt: string }>>;
   /** 只从唯一操作账读取本人周期报告候选；原收据、当前报告权和实际收件由同一服务逐份核对。 */
   reportDeliveryOperations(subscriptionId: string, userId: string, audience: CommunicationAudience, query: ReportDeliveryQuery): Promise<string[]>;
   /** 在原交接后核持久事件、原操作证明和接收行的精确集合；个人清空不移除原证据。 */

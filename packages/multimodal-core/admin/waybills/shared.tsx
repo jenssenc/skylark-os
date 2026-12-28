@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Form, Input, ListSection, QueryState, Select, Table, useCoreRequest } from "@rental-os/platform-admin/core";
 import { RecordDetailStack, RecordFacts } from "@rental-os/platform-admin/ui";
-import { WaybillReceiptLookup, WaybillReceiptSchema, WaybillsPage, type WaybillRecord, type WaybillRecordKind } from "../../src/waybills/contracts";
+import { WaybillReceiptLookup, WaybillReceiptSchema, WaybillsPage, type WaybillCargoOptions, type WaybillRecord, type WaybillRecordKind } from "../../src/waybills/contracts";
 import { columnRole, InlineControls, shortAt, StatusPill, TabularText } from "../list-ui";
 import { useMultimodalOriginalOperation, transportOperationFailure } from "../transport-resources/operation";
 import { at, modeLabels, unitLabels } from "../transport-resources/shared";
@@ -26,6 +26,50 @@ export function assignedResource(value: import("../../src/waybills/contracts").W
 }
 
 export const transportUnit = (unit: string) => unit === "container" ? "箱" : unitLabels[unit as keyof typeof unitLabels] ?? unit;
+
+type GoodsPosition = Omit<ReturnType<typeof WaybillCargoOptions.parse>["rows"][number], "node">;
+type GoodsChoice = { rows: readonly GoodsPosition[]; disabled: boolean; list: "lines" | "allocations"; index: number };
+
+export function selectedGoodsPosition(rows: readonly GoodsPosition[], positionId: string, revision: unknown) {
+  const matches = rows.filter(row => row.positionId === positionId);
+  if (matches.length !== 1 || matches[0].revision !== revision)
+    throw new Error("原实存版本已变化，请清除该位置后重新选择并核对数量");
+  return matches[0];
+}
+
+const shortPosition = (id: string) => id.slice(0, 8) + "…" + id.slice(-4);
+function GoodsPositionSelect({ rows, disabled, list, index, id, value, onChange }: GoodsChoice & {
+  id?: string; value?: string; onChange?: (value: string) => void;
+}) {
+  const form = Form.useFormInstance();
+  const available = rows.filter(row => !/^0(?:\.0+)?$/.test(row.available));
+  return <Select<string> id={id} value={value} allowClear disabled={disabled} options={available.map(row => ({
+    value: row.positionId,
+    label: `${row.title} · 批次 ${shortPosition(row.batchId)} · 位置 ${shortPosition(row.positionId)} · 版本 ${row.revision} · 可用 ${row.available} ${transportUnit(row.unit)}`
+  }))} onChange={next => {
+    if (disabled) return;
+    const selected = available.find(row => row.positionId === next);
+    if (next && !selected) return;
+    // 请车和运单都锁定办理人选中的实存版本，刷新选项不能替旧输入换版。
+    const revisionPath = [list, index, "expectedRevision"];
+    if (next !== value || form.getFieldValue(revisionPath) !== selected?.revision) form.setFieldValue([list, index, "quantity"], null);
+    form.setFieldValue(revisionPath, selected?.revision);
+    onChange?.(next);
+  }} />;
+}
+
+export function GoodsPositionField(props: GoodsChoice) {
+  const { rows, list, index } = props, form = Form.useFormInstance();
+  return <>
+    <Form.Item name={[index, "positionId"]} label={list === "lines" ? "原起点实存" : "起点实存"}
+      rules={[{ required: true }, { validator: async (_, value) => {
+        if (value) selectedGoodsPosition(rows, value, form.getFieldValue([list, index, "expectedRevision"]));
+      } }]}>
+      <GoodsPositionSelect {...props} />
+    </Form.Item>
+    <Form.Item name={[index, "expectedRevision"]} hidden><Input /></Form.Item>
+  </>;
+}
 export const waybillKinds: Record<WaybillRecordKind, string> = { waybill: "运单", trip: "趟次", capacity: "资源占用", document: "承运原单", booking: "班期申请" };
 export const waybillStates: Record<string, string> = { draft: "待安排", planned: "待装载", loaded: "已装载待发", departed: "已发运", arrived: "已到达", handover: "交接中", completed: "已结束",
   cancelled: "已取消", deleted: "已删除草稿", scheduled: "已安排资源", recorded: "已登记", reserved: "有效预留", occupied: "实际占用", released: "已释放",

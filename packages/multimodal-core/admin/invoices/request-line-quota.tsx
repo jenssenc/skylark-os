@@ -30,13 +30,17 @@ export function InvoiceRequestLineQuota({ enterpriseId, line, disabled, onAmount
     originalAllocationId = Form.useWatch(["lines", line, "originalAllocationId"], form);
   const { request, queryKey } = useCoreRequest(), session = useCoreSession(), { can } = useInvoiceNavigation();
   const kind = colour === "blue" ? "blue" : colour === "red" ? "red" : undefined, id = kind === "blue" ? chargeId : originalAllocationId;
-  const allowed = can("invoices:read"), valid = Boolean(kind && InvoiceId.safeParse(id).success && InvoiceId.safeParse(chargeId).success);
-  const query = useQuery({ queryKey: [...queryKey, "invoice-request-line-quota", enterpriseId, kind, chargeId, id], enabled: allowed && valid, meta: { liveRefresh: false },
+  const allowed = session.isCurrent("multimodal") && can("invoices:read"), valid = Boolean(kind && InvoiceId.safeParse(id).success && InvoiceId.safeParse(chargeId).success);
+  const query = useQuery({ queryKey: [...queryKey, "invoice-request-line-quota", enterpriseId, kind, chargeId, id], enabled: allowed && valid,
+    gcTime: 0, retry: false, staleTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       if (!kind) throw new Error("请先选择原申请类型");
-      return invoiceRequestQuota(await request(invoicePath(enterpriseId, `${kind === "blue" ? "quotas" : "red-quotas"}/${encodeURIComponent(id)}`), { signal }), { kind, id });
+      const raw = await request(invoicePath(enterpriseId, `${kind === "blue" ? "quotas" : "red-quotas"}/${encodeURIComponent(id)}`), { signal });
+      signal.throwIfAborted();
+      if (!session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("当前票据读取权限已变化");
+      return invoiceRequestQuota(raw, { kind, id });
     } });
-  const ready = allowed && valid && query.isSuccess && !query.isPlaceholderData && !query.isFetching && query.fetchStatus === "idle" && !query.error;
+  const ready = allowed && valid && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
   const quota = ready ? query.data : undefined, full = quota ? invoiceRequestFullBalance(quota) : undefined;
   if (!allowed || !valid) return null;
   return <>
@@ -56,9 +60,9 @@ export function InvoiceRequestLineQuota({ enterpriseId, line, disabled, onAmount
         title="本行须填写实际部分开票金额" description="原价税余额与无争议含税上限不同，请分别核实本次未税额、税额和价税合计。" />}
     </QueryState>
     {query.fetchStatus === "paused" && <Alert type="info" title="原额度读取暂停，恢复连接后重新核对" />}
-    <Button disabled={disabled || query.isFetching} onClick={() => query.refetch({ throwOnError: true })}>刷新本行原额度</Button>
+    <Button disabled={disabled || query.fetchStatus !== "idle"} onClick={() => query.refetch({ throwOnError: true })}>刷新本行原额度</Button>
     {full && <Button disabled={disabled} onClick={() => {
-      if (!ready || !session.isCurrent("multimodal") || form.getFieldValue("colour") !== kind || form.getFieldValue(["lines", line, "chargeId"]) !== chargeId
+      if (!ready || !session.isCurrent("multimodal") || !can("invoices:read") || form.getFieldValue("colour") !== kind || form.getFieldValue(["lines", line, "chargeId"]) !== chargeId
         || kind === "red" && form.getFieldValue(["lines", line, "originalAllocationId"]) !== id) throw new Error("原申请行已变化，请重新核对额度");
       onAmounts(full);
     }}>采用当前完整价税余额</Button>}

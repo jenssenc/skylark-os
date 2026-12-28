@@ -2,13 +2,21 @@
  * Strictly uses shared platform UI adapters and semantic CSS tokens; never
  * injects raw HTML, never navigates to model-provided URLs, and never renders
  * missing amounts as zero or unknown states as success. */
-import { useMemo } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { corePageKey, CoreIdSchema, CorePageDescriptorSchema } from '@rental-os/core-contracts';
 import type { CoreAiContribution } from '@rental-os/core-contracts/ai';
 import { ActionButton, Alert, ConfirmAction, DataTableStatus, RecordFacts, type DataTableStatusTone } from '../../components/ui';
 import { useLocale } from '../../app/locale';
+import { WorkspaceHeaderActiveContext } from '../../components/workspace/WorkspaceHeaderContext';
+import { useAgentTaskReadExpiry } from '../../features/workbench/useAgentTaskReadExpiry';
+import { useAdminRuntime } from '../../runtime';
+import { useCorePageHost } from '../CorePage';
+import { useCoreSession } from '../useCoreSession';
 import {
-  isRegisteredStructuredArtifactView,
   parseRegisteredStructuredArtifact,
+  registeredViewRole,
+  safeId,
+  type ParsedStructuredArtifact,
   type AgentApprovalDiffArtifact,
   type AgentDraftFieldSource,
   type AgentExecutionReceiptArtifact,
@@ -20,12 +28,28 @@ import {
 } from './artifact-view-schemas';
 import styles from './AgentStructuredArtifactViews.module.css';
 
+/** Supplied by the original authorized read, never derived from model text. */
+export interface AgentStructuredArtifactBinding {
+  coreId: string;
+  taskId: string;
+  runId?: string;
+  artifactId: string;
+  revision: number;
+  /** The source rechecks object/field access and the exact displayed revision. */
+  current(): boolean;
+  signal?: AbortSignal;
+  /** Local expiry of the authorized projection, measured against performance.now(). */
+  deadline?: number;
+}
+
 export interface AgentStructuredArtifactCallbacks {
   onSelectSchemeOption?(optionId: string): Promise<void>;
   onApprovalDecision?(input: { proposalId: string; proposalRevision: number; payloadHash: string; decision: 'approve' | 'reject' }): Promise<void>;
   onReconcileReceipt?(input: { actionId: string; businessIdempotencyKey: string }): Promise<void>;
   onOpenRegisteredRoute?(locator: AgentRegisteredRouteLocator): Promise<void> | void;
 }
+
+type ViewActions = AgentStructuredArtifactCallbacks & { canOpen(route: AgentRegisteredRouteLocator): boolean };
 
 function formatMoney(money: AgentMoneyDisplay | null, label: (zh: string, en: string) => string): string {
   if (!money) return label('未提供（不等于 0）', 'Unavailable (not zero)');
@@ -41,7 +65,7 @@ function sourceBadge(source: AgentDraftFieldSource, label: (zh: string, en: stri
   }
 }
 
-export function AgentSchemeComparisonArtifactView({ data, callbacks }: {
+function SchemeComparison({ data, callbacks }: {
   data: AgentSchemeComparisonArtifact;
   callbacks?: Pick<AgentStructuredArtifactCallbacks, 'onSelectSchemeOption'>;
 }) {
@@ -93,9 +117,9 @@ export function AgentSchemeComparisonArtifactView({ data, callbacks }: {
   );
 }
 
-export function AgentStructuredDraftArtifactView({ data, callbacks }: {
+function StructuredDraft({ data, callbacks }: {
   data: AgentStructuredDraftArtifact;
-  callbacks?: Pick<AgentStructuredArtifactCallbacks, 'onOpenRegisteredRoute'>;
+  callbacks?: ViewActions;
 }) {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
@@ -155,7 +179,7 @@ export function AgentStructuredDraftArtifactView({ data, callbacks }: {
           })}
         </div>
       )}
-      {data.editRoute && callbacks?.onOpenRegisteredRoute && (
+      {data.status !== 'superseded' && data.editRoute && callbacks?.onOpenRegisteredRoute && callbacks.canOpen(data.editRoute) && (
         <div className={styles.actions}>
           <ActionButton
             variant="secondary"
@@ -168,9 +192,9 @@ export function AgentStructuredDraftArtifactView({ data, callbacks }: {
   );
 }
 
-export function AgentApprovalDiffArtifactView({ data, callbacks }: {
+function ApprovalDiff({ data, callbacks }: {
   data: AgentApprovalDiffArtifact;
-  callbacks?: Pick<AgentStructuredArtifactCallbacks, 'onApprovalDecision' | 'onOpenRegisteredRoute'>;
+  callbacks?: ViewActions;
 }) {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
@@ -214,13 +238,14 @@ export function AgentApprovalDiffArtifactView({ data, callbacks }: {
         ))}
       </div>
       <div className={styles.actions}>
-        {callbacks?.onApprovalDecision && (
+        {actionable && callbacks?.onApprovalDecision && (
           <>
             <ConfirmAction
+              key={JSON.stringify([data.proposalId, data.proposalRevision, data.payloadHash,
+                data.targetResourceType, data.targetResourceId, data.targetVersion])}
               label={label('批准此版本', 'Approve this revision')}
               confirmLabel={label('确认批准', 'Confirm approval')}
               tone="neutral"
-              disabled={!actionable}
               onConfirm={() => callbacks.onApprovalDecision!({
                 proposalId: data.proposalId,
                 proposalRevision: data.proposalRevision,
@@ -231,7 +256,6 @@ export function AgentApprovalDiffArtifactView({ data, callbacks }: {
             <ActionButton
               variant="secondary"
               danger
-              disabled={!actionable}
               label={label('拒绝提案', 'Reject proposal')}
               onAction={() => callbacks.onApprovalDecision!({
                 proposalId: data.proposalId,
@@ -242,7 +266,7 @@ export function AgentApprovalDiffArtifactView({ data, callbacks }: {
             />
           </>
         )}
-        {data.manualRoute && callbacks?.onOpenRegisteredRoute && (
+        {actionable && data.manualRoute && callbacks?.onOpenRegisteredRoute && callbacks.canOpen(data.manualRoute) && (
           <ActionButton
             variant="secondary"
             label={label('去业务页面人工处理', 'Handle in business GUI')}
@@ -254,9 +278,9 @@ export function AgentApprovalDiffArtifactView({ data, callbacks }: {
   );
 }
 
-export function AgentExecutionReceiptArtifactView({ data, callbacks }: {
+function ExecutionReceipt({ data, callbacks }: {
   data: AgentExecutionReceiptArtifact;
-  callbacks?: Pick<AgentStructuredArtifactCallbacks, 'onReconcileReceipt' | 'onOpenRegisteredRoute'>;
+  callbacks?: ViewActions;
 }) {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
@@ -304,7 +328,7 @@ export function AgentExecutionReceiptArtifactView({ data, callbacks }: {
                     })}
                   />
                 )}
-                {action.detailRoute && callbacks?.onOpenRegisteredRoute && (
+                {action.detailRoute && callbacks?.onOpenRegisteredRoute && callbacks.canOpen(action.detailRoute) && (
                   <ActionButton
                     variant="secondary"
                     label={label('查看业务详情', 'Open business record')}
@@ -320,13 +344,19 @@ export function AgentExecutionReceiptArtifactView({ data, callbacks }: {
   );
 }
 
-export function AgentVerificationSummaryArtifactView({ data }: { data: AgentVerificationSummaryArtifact }) {
+function VerificationSummary({ data }: { data: AgentVerificationSummaryArtifact }) {
   const { locale } = useLocale();
   const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
   const taskMap: Record<AgentVerificationSummaryArtifact['taskExecutionStatus'], { text: string; tone: DataTableStatusTone }> = {
+    queued: { text: label('排队中', 'Queued'), tone: 'info' },
     running: { text: label('执行中', 'Running'), tone: 'active' },
     waiting: { text: label('等待介入/回执', 'Waiting'), tone: 'warning' },
-    succeeded: { text: label('任务运行结束', 'Run finished'), tone: 'success' },
+    waiting_input: { text: label('等待补充资料', 'Awaiting input'), tone: 'warning' },
+    waiting_confirmation: { text: label('等待确认', 'Awaiting confirmation'), tone: 'warning' },
+    waiting_external: { text: label('等待外部结果', 'Awaiting external result'), tone: 'warning' },
+    cancel_requested: { text: label('已请求停止', 'Cancellation requested'), tone: 'warning' },
+    partially_succeeded: { text: label('部分完成', 'Partly completed'), tone: 'warning' },
+    succeeded: { text: label('运行成功', 'Run succeeded'), tone: 'success' },
     failed: { text: label('执行失败', 'Failed'), tone: 'error' },
     cancelled: { text: label('已取消', 'Cancelled'), tone: 'neutral' },
     unknown: { text: label('状态未知待核', 'Unknown'), tone: 'warning' }
@@ -346,6 +376,10 @@ export function AgentVerificationSummaryArtifactView({ data }: { data: AgentVeri
   const critMap: Record<AgentVerificationSummaryArtifact['criteria'][number]['status'], { text: string; tone: DataTableStatusTone }> = {
     satisfied: { text: label('已核实', 'Satisfied'), tone: 'success' },
     pending: { text: label('等待结果', 'Pending'), tone: 'info' },
+    unknown: { text: label('结果待核对', 'Check original result'), tone: 'warning' },
+    failed: { text: label('未达成', 'Not met'), tone: 'error' },
+    stale: { text: label('依据已变化', 'Evidence changed'), tone: 'warning' },
+    unavailable: { text: label('依据暂不可读', 'Evidence unavailable'), tone: 'warning' },
     unverified: { text: label('未核实', 'Unverified'), tone: 'warning' },
     degraded: { text: label('来源降级', 'Degraded'), tone: 'error' }
   };
@@ -353,29 +387,29 @@ export function AgentVerificationSummaryArtifactView({ data }: { data: AgentVeri
   const fullyComplete = data.taskExecutionStatus === 'succeeded'
     && data.businessVerificationStatus === 'verified'
     && data.ledgerSettlementStatus === 'settled'
-    && data.criteria.every(c => c.status === 'satisfied');
+    && data.criteria.length > 0 && data.criteria.every(c => c.status === 'satisfied');
 
   return (
     <section className={styles.card} aria-label={data.title}>
       <h3 className={styles.title}>{data.title}</h3>
       <div className={styles.axisGrid}>
         <div className={styles.axisBox}>
-          <span className={styles.meta}>{label('1. 任务执行轴', '1. Task execution')}</span>
+          <span className={styles.meta}>{label('任务执行', 'Task execution')}</span>
           <DataTableStatus tone={taskMap[data.taskExecutionStatus].tone}>{taskMap[data.taskExecutionStatus].text}</DataTableStatus>
         </div>
         <div className={styles.axisBox}>
-          <span className={styles.meta}>{label('2. 业务核验轴', '2. Business verification')}</span>
+          <span className={styles.meta}>{label('业务核验', 'Business verification')}</span>
           <DataTableStatus tone={bizMap[data.businessVerificationStatus].tone}>{bizMap[data.businessVerificationStatus].text}</DataTableStatus>
         </div>
         <div className={styles.axisBox}>
-          <span className={styles.meta}>{label('3. 模型与资源原账轴', '3. Ledger settlement')}</span>
+          <span className={styles.meta}>{label('模型与资源用量', 'Model and resource usage')}</span>
           <DataTableStatus tone={ledgerMap[data.ledgerSettlementStatus].tone}>{ledgerMap[data.ledgerSettlementStatus].text}</DataTableStatus>
         </div>
       </div>
       {!fullyComplete && (
         <Alert
           type="warning"
-          title={label('三轴中仍有未核实或未结清项，当前不可认定为全部完成。', 'Not all three axes are verified and settled; this goal cannot be marked fully complete.')}
+          title={label('请逐项核对任务结果、交付条件和用量。', 'Review the task outcome, deliverables and usage.')}
         />
       )}
       {data.criteria.length > 0 && (
@@ -399,58 +433,184 @@ export function AgentVerificationSummaryArtifactView({ data }: { data: AgentVeri
   );
 }
 
-/** Dispatches one of the five registered structured artifact views after verifying
- * BOTH the Core's registered schema and the platform's closed view schema. */
-export function AgentRegisteredStructuredArtifactView({
-  artifact,
-  registration,
-  callbacks
-}: {
+type RegisteredProps = {
   artifact: { kind: string; payload: unknown };
   registration?: CoreAiContribution['artifactRenderers'][number];
+  binding: AgentStructuredArtifactBinding;
   callbacks?: AgentStructuredArtifactCallbacks;
+};
+
+function Unavailable({ reason }: { reason: 'unsupported' | 'invalid' | 'withdrawn' }) {
+  const { locale } = useLocale();
+  const en = locale === 'en-US';
+  const title = reason === 'unsupported'
+    ? (en ? 'This view is not registered. Open the original record.' : '此成果视图未登记，请查看原记录。')
+    : reason === 'invalid'
+      ? (en ? 'Could not verify the original artifact. Read the record again.' : '无法核实成果内容，请重新读取原记录。')
+      : (en ? 'This view was withdrawn. Check any submitted action in the original record before proceeding.'
+        : '当前成果已撤下。若已提交操作，请先回到原记录核对结果。');
+  return <div className={styles.notice}><Alert type="warning" title={title} /></div>;
+}
+
+function content(parsed: ParsedStructuredArtifact | null, callbacks?: ViewActions) {
+  if (!parsed) return <Unavailable reason="invalid" />;
+  switch (parsed.view) {
+    case 'scheme_comparison': return <SchemeComparison data={parsed.data} callbacks={callbacks} />;
+    case 'structured_draft': return <StructuredDraft data={parsed.data} callbacks={callbacks} />;
+    case 'approval_diff': return <ApprovalDiff data={parsed.data} callbacks={callbacks} />;
+    case 'execution_receipt': return <ExecutionReceipt data={parsed.data} callbacks={callbacks} />;
+    case 'verification_summary': return <VerificationSummary data={parsed.data} />;
+  }
+}
+
+// Like AgentGoalVerificationSummary, individual views display an already authorized
+// projection. Only the registered host below can attach business actions.
+export function AgentSchemeComparisonArtifactView({ data }: { data: AgentSchemeComparisonArtifact }) {
+  return content(parseRegisteredStructuredArtifact('scheme_comparison', data));
+}
+export function AgentStructuredDraftArtifactView({ data }: { data: AgentStructuredDraftArtifact }) {
+  return content(parseRegisteredStructuredArtifact('structured_draft', data));
+}
+export function AgentApprovalDiffArtifactView({ data }: { data: AgentApprovalDiffArtifact }) {
+  return content(parseRegisteredStructuredArtifact('approval_diff', data));
+}
+export function AgentExecutionReceiptArtifactView({ data }: { data: AgentExecutionReceiptArtifact }) {
+  return content(parseRegisteredStructuredArtifact('execution_receipt', data));
+}
+export function AgentVerificationSummaryArtifactView({ data }: { data: AgentVerificationSummaryArtifact }) {
+  return content(parseRegisteredStructuredArtifact('verification_summary', data));
+}
+
+/** Replacing a revision must also discard any open confirmation for the old one. */
+export function AgentRegisteredStructuredArtifactView(props: RegisteredProps) {
+  const { artifact, binding, registration } = props;
+  const localId = CorePageDescriptorSchema.shape.id;
+  if (!registration || registration.kind !== artifact.kind || !registeredViewRole(registration.view)
+    || !localId.safeParse(registration.kind).success || (registration.pageId !== undefined && !localId.safeParse(registration.pageId).success)) {
+    return <Unavailable reason="unsupported" />;
+  }
+  if (!binding || !CoreIdSchema.safeParse(binding.coreId).success || !safeId(binding.taskId)
+    || !safeId(binding.artifactId) || (binding.runId !== undefined && !safeId(binding.runId))
+    || !Number.isSafeInteger(binding.revision) || binding.revision < 1) return <Unavailable reason="invalid" />;
+  const key = JSON.stringify([binding.coreId, binding.taskId, binding.runId, binding.artifactId, binding.revision,
+    registration.kind, registration.view, registration.pageId]);
+  return <BoundArtifact key={key} {...props} registration={registration} />;
+}
+
+type BoundProps = RegisteredProps & { registration: NonNullable<RegisteredProps['registration']> };
+
+function BoundArtifact(props: BoundProps) {
+  const { binding, registration } = props;
+  const host = useCorePageHost(), runtime = useAdminRuntime(), core = useCoreSession();
+  const active = useContext(WorkspaceHeaderActiveContext);
+  const [epoch] = useState(() => runtime.currentSessionEpoch());
+  const [withdrawn, setWithdrawn] = useState(false);
+  const retired = useRef(false);
+  const withdraw = () => { retired.current = true; setWithdrawn(true); };
+  const { signal, deadline } = binding;
+  const current = () => {
+    try {
+      const { page, pages } = host;
+      const live = runtime.getSession();
+      return active && !retired.current && !document.hidden && !signal?.aborted
+        && (deadline === undefined || Number.isFinite(deadline) && performance.now() < deadline)
+        && epoch === runtime.currentSessionEpoch() && !runtime.currentSessionSignal().aborted
+        && live.sessionVerified && !!live.user?.id && !!live.tenant?.tenantId && !live.user.isSaasAdmin && !live.user.mustChangePassword
+        && page.coreId === binding.coreId && pages.get(corePageKey(page.coreId, page.definition.id)) === page
+        && host.canAccess(page.coreId, page.definition.permissions) && binding.current() === true;
+    } catch { return false; }
+  };
+  useAgentTaskReadExpiry(deadline ?? Infinity, withdraw);
+  // A batched hide/show or revoke/regrant must not revive the same projection.
+  useLayoutEffect(() => {
+    if (withdrawn) return;
+    const check = () => { if (!current()) withdraw(); };
+    const session = runtime.currentSessionSignal();
+    const stopSession = runtime.subscribe(check), stopDirectory = core.subscribeDirectory(check);
+    session.addEventListener('abort', withdraw);
+    signal?.addEventListener('abort', withdraw);
+    document.addEventListener('visibilitychange', withdraw);
+    check();
+    return () => {
+      stopSession(); stopDirectory();
+      session.removeEventListener('abort', withdraw);
+      signal?.removeEventListener('abort', withdraw);
+      document.removeEventListener('visibilitychange', withdraw);
+    };
+  });
+
+  if (withdrawn || !current()) return <Unavailable reason="withdrawn" />;
+  const readOnly = host.page.definition.purpose === 'original_read';
+  const canOpen = (route: AgentRegisteredRouteLocator) => {
+    if (route.coreId !== binding.coreId || route.pageId !== registration.pageId) return false;
+    const page = host.pages.get(corePageKey(route.coreId, route.pageId));
+    return !!page && page.coreId === route.coreId && page.definition.id === route.pageId
+      && (page.definition.purpose === 'original_read' ? core.canReadPage(page)
+        : !readOnly && host.canAccess(route.coreId, page.definition.permissions));
+  };
+  return <CurrentArtifact {...props} current={current} canOpen={canOpen} withdraw={withdraw} readOnly={readOnly} />;
+}
+
+// Keep the detached display snapshot inside the revocable child, including the
+// confirmation state. Revocation unmounts it even if the route is retained.
+function CurrentArtifact({ artifact, registration, binding, callbacks, current, withdraw, readOnly, canOpen }: BoundProps & {
+  current(): boolean; withdraw(): void; readOnly: boolean; canOpen: ViewActions['canOpen'];
 }) {
   const { locale } = useLocale();
-  const label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
-
-  const parsed = useMemo(() => {
-    if (!registration || registration.kind !== artifact.kind || !isRegisteredStructuredArtifactView(registration.view)) {
-      return { state: 'unsupported' as const };
-    }
-    let validated: unknown;
+  const read = () => {
+    const role = registeredViewRole(registration.view);
+    if (!role || registration.kind !== artifact.kind) return null;
     try {
-      validated = registration.schema.parse(artifact.payload);
-    } catch {
-      return { state: 'invalid' as const };
+      const parsed = parseRegisteredStructuredArtifact(role, registration.schema.parse(artifact.payload));
+      if (parsed?.view === 'execution_receipt' && parsed.data.taskId !== binding.taskId) return null;
+      if (parsed?.view === 'structured_draft'
+        && (parsed.data.draftId !== binding.artifactId || parsed.data.revision !== binding.revision)) return null;
+      if (parsed?.view === 'approval_diff') {
+        if (parsed.data.proposalId !== binding.artifactId || parsed.data.proposalRevision !== binding.revision) return null;
+        const [prefix, coreId, resource, extra] = parsed.data.targetResourceType.split(':');
+        if (prefix !== 'core' || coreId !== binding.coreId || extra !== undefined || !CorePageDescriptorSchema.shape.id.safeParse(resource).success) return null;
+      }
+      return parsed;
+    } catch { return null; }
+  };
+  const parsed = read();
+  const snapshot = JSON.stringify(parsed);
+  const locked = useRef(false);
+  const [submitted, setSubmitted] = useState(false);
+  const valid = () => current() && snapshot === JSON.stringify(read());
+  const live = useRef<typeof valid | null>(null);
+  useLayoutEffect(() => {
+    live.current = valid;
+    return () => { live.current = null; };
+  });
+  if (!parsed) return <Unavailable reason="invalid" />;
+
+  // Recheck after the UI adapter's deferred click. No second decision or draft
+  // on the same material, including a lost response. Only the host can re-read it.
+  const invoke = async (action: () => void | Promise<void>, write = false) => {
+    if (live.current !== valid || write && locked.current) throw Error('AI_SCOPE_CHANGED');
+    if (!valid()) { withdraw(); throw Error('AI_SCOPE_CHANGED'); }
+    if (write) { locked.current = true; setSubmitted(true); }
+    try {
+      await action();
+      if (!live.current?.()) throw Error('AI_SCOPE_CHANGED');
+    } catch (error) {
+      if (live.current !== null) withdraw();
+      throw error;
     }
-    const structured = parseRegisteredStructuredArtifact(registration.view, validated);
-    if (!structured) return { state: 'invalid' as const };
-    return { state: 'ready' as const, structured };
-  }, [artifact.kind, artifact.payload, registration]);
-
-  if (parsed.state !== 'ready') {
-    return (
-      <div className={styles.notice}>
-        <Alert
-          type="warning"
-          title={parsed.state === 'unsupported'
-            ? label('此成果视图类型未在平台安全清单登记，未渲染内容。', 'This artifact view role is not registered in the platform allowlist; content was not rendered.')
-            : label('成果数据未通过登记 Schema 与安全校验，未渲染内容。', 'Artifact payload failed registered schema and safety validation; content was not rendered.')}
-        />
-      </div>
-    );
-  }
-
-  switch (parsed.structured.view) {
-    case 'scheme_comparison':
-      return <AgentSchemeComparisonArtifactView data={parsed.structured.data} callbacks={callbacks} />;
-    case 'structured_draft':
-      return <AgentStructuredDraftArtifactView data={parsed.structured.data} callbacks={callbacks} />;
-    case 'approval_diff':
-      return <AgentApprovalDiffArtifactView data={parsed.structured.data} callbacks={callbacks} />;
-    case 'execution_receipt':
-      return <AgentExecutionReceiptArtifactView data={parsed.structured.data} callbacks={callbacks} />;
-    case 'verification_summary':
-      return <AgentVerificationSummaryArtifactView data={parsed.structured.data} />;
-  }
+  };
+  const actions: ViewActions = { canOpen };
+  const writable = !submitted && !readOnly;
+  const { onSelectSchemeOption, onApprovalDecision, onReconcileReceipt, onOpenRegisteredRoute } = callbacks ?? {};
+  if (writable && onSelectSchemeOption) actions.onSelectSchemeOption = id => invoke(() => onSelectSchemeOption(id), true);
+  if (writable && onApprovalDecision) actions.onApprovalDecision = input => invoke(() => onApprovalDecision(input), true);
+  if (writable && onReconcileReceipt) actions.onReconcileReceipt = input => invoke(() => onReconcileReceipt(input));
+  if (onOpenRegisteredRoute && (writable || parsed.view === 'execution_receipt')) actions.onOpenRegisteredRoute = route => invoke(() => {
+    if (!canOpen(route)) throw Error('AI_SCOPE_CHANGED');
+    return onOpenRegisteredRoute({ ...route });
+  });
+  return <>
+    {content(parsed, actions)}
+    {submitted && <Alert type="info" title={locale === 'en-US' ? 'Check the original record for the outcome.' : '请在原记录核对本次操作结果。'} />}
+  </>;
 }

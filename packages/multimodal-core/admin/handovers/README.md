@@ -6,11 +6,13 @@
 
 交接详情按交出、接收与外部签认关系显示当前责任。企业任职和命令权限共同控制办理入口，原收据核对保留原权限。作业的前序选择限定在同一存储预留，换源清除依赖的前序和货物行。作业量按该任务单位汇总，异种货物交接只逐行核量，预留不计入实收。列表条件按会话、企业和页签恢复。
 
+[详情](detail.tsx)取得办理或核对收据后，按本对象的收据版本重新读取。读取失败时保留收据，停止展示低于该版本的详情。页头和[收据行](shared.tsx)均可重读本对象，关联对象从各自的受权入口打开。草稿和办理字段锁定时，原号核对、收据和返回入口仍可用。
+
 | 页面 ID | 路径 | 输入 |
 | --- | --- | --- |
 | `handovers` | `/handovers` | 无参数，读取当前受权企业目录 |
 | `handovers-enterprise` | `/handovers/enterprises/:enterpriseId` | 当前办理企业 `enterpriseId` |
-| `handovers-detail` | `/handovers/enterprises/:enterpriseId/:kind/:recordId` | 当前企业、五类原对象 `kind`、原对象 `recordId` |
+| `handovers-detail` | `/handovers/enterprises/:enterpriseId/:kind/:recordId` | 当前企业、六类原对象 `kind`、原对象 `recordId` |
 | `handovers-edit` | `/handovers/enterprises/:enterpriseId/edit/:kind/:recordId` | 原草稿标识，或 `recordId="new"` 准备新草稿 |
 | `handovers-prepare` | `/handovers/enterprises/:enterpriseId/prepare/:kind/:sourceId` | 沿下表原对象准备，来源必须重新读取 |
 | `handovers-pickup-successors` | `/handovers/enterprises/:enterpriseId/pickup-successors/:sourceId` | 本方原保管委托，读取获权的后继交出范围 |
@@ -18,7 +20,9 @@
 | `direct-transfer-source-edit` | `/handovers/enterprises/:enterpriseId/direct-source/:recordId/:handoverId` | 原运单及尚未提交的过驳交出草稿 |
 | `direct-transfer-load` | `/handovers/enterprises/:enterpriseId/direct-load/:recordId` | 本企业下段草稿，读取全部已提交过驳并确认实装 |
 
-`kind` 只接受 `handover / quality / station / stay / task`。公共 `resolveCorePageLocation` 要求参数集合与登记路径完全一致，不接受额外 query 型参数。`handovers-prepare` 固定映射：`handover` 的 `sourceId` 是本企业已到达运单；`stay` 是本企业启用场站；`task` 是本企业已预留或已实收存储任务；`quality` 是本企业已记录、尚未通过且具原隔离的检验。`station` 没有来源准备入口。地址只定位原对象，不能携带授权、实际数量或货物当前版本；新复检回填同份原隔离数量，但不拿前次货物版本、标准或样本充当本次事实。
+`kind` 接受 `pickup_handover / handover / quality / station / stay / task`。公共 `resolveCorePageLocation` 要求参数集合与登记路径完全一致。`handovers-prepare` 以 `sourceId` 定位原对象。节点交出引用获权的已接受委托，普通交接引用本企业已到达运单，存储引用已启用场站，作业引用已预留或实收的存储任务。复检沿本企业未通过且有原隔离的检验回填同份原隔离数量，货物版本、标准及样本由本次重新核对。场站没有来源准备入口。
+
+[节点交出](pickup-editor.tsx)按原计划批次读取保管位置。位置选项显示实物批次、位置版本、可交量和原单位。填写实物资料后锁定批次，零可交量时可切换到另一批次。[详情](facts.tsx)按原位置对照交出、实收、差异和计量凭据，旧单缺单位时明确标出。更正由交出方申请，接收方另一名办理人核实并答复。申请、拒绝和撤回保留原实收。已领用时由[原服务](../../src/handovers/project-pickup-ledger.ts)拦截冲回。
 
 所有页面要求 `handovers:read`。保存／排程／实际作业使用 `handovers:manage`，接收与更正确认使用 `handovers:confirm`，检验使用 `handovers:inspect`。企业首页额外消费 `enterprise:read`；已知受权企业可直接进入列表。项目直接合同目录及本方货物账消费 `plans:read`，委托执行来源及出站运单消费 `waybills:read`；节点、检验标准和作业人仍沿原公共目录。前端仅按当前页面权限、原回显关系和实际用户提示可办理动作，当前成员岗位、监管只读、企业范围和每次业务资格仍由原服务重新核验；协调及原合同读取权不会转成交出或接收权。
 
@@ -47,14 +51,14 @@
 
 - 卸货与站内工序共用 `GET /enterprises/:enterpriseId/station-task-positions/:stayId`，携原存储版本和工序。沿原交接成员与该存储接收关系复权，不要求受托企业取得项目总账读权。卸货仅返回该原运单已到达位置；站内工序仅返回本存储 `positionIds`、本接收合同、本企业保管及准确节点。授权筛选后分页并返回总数。
 - 页面核同一存储版本、双方执行快照和节点，显示原 `quantity` 与单位；不以冻结后的可交量冒充卸货实存，不在前端相减预留、隔离或累计作业量。切工序、存储、企业或会话时清理来源页码；保存及排程继续由原服务复核。
-- 装车从原运单列表按本接收合同读取已分派运单，再显示本企业、本项目和同一接收货物流的选项；节点、原预留、计划延续与可装量由原服务复核。项目返工在原项目质检来源未接通时明确不可办理。
+- 装车从原运单列表按本接收合同读取已分派运单，再显示本企业、本项目和同一接收货物流的选项；节点、原预留、计划延续与可装量由原服务复核。
+- 返工从本次实收中选择[接收企业的检验隔离](../../src/handovers/project-quality/service.ts)，带入货位、版本、单位和可安排量。可分批填写，切换工序时清空原返工行。页面按检验记录区分同一货位的多份隔离。完成或部分取消后的[作业详情](detail.tsx)可回查原检验并准备[返工后复检](project-quality/page.tsx)。
 
 [列表](index.tsx)展示原项目、接收合同、计划版本和执行依据；[事实组件](project-facts.tsx)在交接、存储、作业详情展示交出和接收两套原引用。[详情](detail.tsx)沿原登记路由连接实收与差异、接收存储、场站作业以及获权本方项目计划。接收确认仍逐行填写真实数量和差异；不把中间交接作为全程签收，不再登记一次项目首接，不计算货运总重。
 
 ## 尚需中心接续的窄口
 
-1. **项目质检／复检／返工的领域来源。** [HandoverQuality.source/standard](../../src/handovers/quality.ts)仍从 `store.transportPlans.get("position", id)` 及单合同 movement/hold 读取，并核 `position.orderId/enterpriseId`；项目位置在 `transportPlans.projects`，使用 `projectId/contractId/custodianEnterpriseId`。现 `SaveQuality` 也没有项目执行引用。本组仅保留原单合同检验入口和项目实收差异，不提交旧账伪造项目检验。最小接续是原质量服务沿项目存储／交接快照复权，读写同一项目位置及隔离，并提供可消费的原来源字段；不能只加一个前端 projectId。A05/A24 的项目质检闭环尚未据此验收。
-2. **历史单合同交出选项。** 原交出保管位置和接收预留仍保留原引用输入。已有存储的作业位置窄口已兼容旧合同，但旧合同页面尚未消费；既有 `/transport-orders/:id/cargo` 仅供原合同企业、`waybill cargo-options` 仅供草稿起运领用，不能代替接收方到达实存。原节点版本、位置版本和经营权仍由原服务核验。
+**历史单合同交出选项。** 原交出保管位置和接收预留仍保留原引用输入。已有存储的作业位置窄口已兼容旧合同，但旧合同页面尚未消费；既有 `/transport-orders/:id/cargo` 仅供原合同企业、`waybill cargo-options` 仅供草稿起运领用，不能代替接收方到达实存。原节点版本、位置版本和经营权仍由原服务核验。
 
 箱封引用仍沿原服务拒绝未接区间的规则，本入口不提供手填箱号作为装箱证据。源模块仍未提供初始站点收货、拆合后作业重新定位、独立场站服务委托、排程改派和超时续排；本页面不虚构这些命令。原照片与一般计量依据仍按原合同字符串显示；双磅原件沿上文公共附件字段，缺正式场景时保持不可用，不能从说明文字解析文件关系。没有历史版本HTTP，详情明确为当前对象及其原事实。
 

@@ -13,6 +13,7 @@ import {
   canReadAgentTaskSource,
   isAgentTaskAccessDenied,
   resolveAgentTaskGuiReturn,
+  resolveAgentTaskReturnView,
   type PlatformAgentTaskSource,
 } from '../features/workbench/agent-task-sources';
 import { ActionButton, Tooltip } from '../components/ui';
@@ -83,26 +84,38 @@ export function useOriginalTaskRoute(sourceId: string) {
   const taskId = (registered === host.page || original === host.page) && ids.length === 1 && identifier(ids[0]) ? ids[0] : undefined;
   const mayManage = () => registered && original === host.page && registered !== original && taskId
     && !registered.path.includes(':') && cores.canAccess(coreId, registered.definition.permissions);
-  const openManagement = mayManage() ? () => {
+  const openManagement = mayManage() ? (presentation?: object) => {
     if (!mayManage() || !registered || !taskId || document.hidden) throw Error('AI_SCOPE_CHANGED');
-    host.navigate(registered.path + '?' + new URLSearchParams({ taskId }));
+    const view = source && resolveAgentTaskReturnView(source, taskId, presentation ?? location.state, host.pages, cores.canReadPage);
+    if (presentation) {
+      // 只沿原来源的字段白名单把当前选项带到办理页，目标页仍按原版本重新读取。
+      if (!view || !original || view.basePath === view.path || !view.path.startsWith(original.path + '?')) throw Error('AI_SCOPE_CHANGED');
+      host.navigate(registered.path + view.path.slice(original.path.length));
+      return;
+    }
+    const retained = view && view.path === location.pathname + location.search;
+    host.navigate(registered.path + (retained ? location.search : '?' + new URLSearchParams({ taskId })));
   } : undefined;
   const origin = readOrigin(location.state);
   const fromTask = source && origin?.coreId === coreId && origin.sourceId === sourceId && context?.preserveState(location.state);
   const operationId = fromTask && location.state?.receiptPage === host.page.definition.id
     && identifier(location.state?.operationId) ? String(location.state.operationId) : undefined;
   const takeoverTaskId = fromTask && location.state?.takeoverPage === host.page.definition.id ? origin?.taskId : undefined;
-  const open = (pageId: string, params: Record<string, string>, fields: Record<string, string>) => {
+  const open = (pageId: string, params: Record<string, string>, fields: Record<string, string>, presentation?: object) => {
     const page = host.pages.get(corePageKey(coreId, pageId));
     const state = taskId && context?.createState({ coreId, sourceId, taskId });
-    if (!state || !page || !host.canAccess(coreId, page.definition.permissions)) return false;
-    navigate(resolveCorePageLocation(host.pages, { coreId, pageId, params }), { state: { ...state, ...fields } });
+    if (!state || !source || !taskId || !page || !host.canAccess(coreId, page.definition.permissions)) return false;
+    // 只允许原来源校验后的定位随业务跳转。会话身份和目标页由平台写入。
+    const retained = presentation && source.taskListReturnState?.(presentation, taskId);
+    if (presentation && !retained) return false;
+    navigate(resolveCorePageLocation(host.pages, { coreId, pageId, params }), { state: { ...retained, ...state, ...fields } });
     return true;
   };
   return { taskId, operationId, takeoverTaskId, openManagement, search,
     openReceipt: (pageId: string, params: Record<string, string>, operationId: string) =>
       identifier(operationId) && open(pageId, params, { receiptPage: pageId, operationId }),
-    openTakeover: (pageId: string, params: Record<string, string>) => open(pageId, params, { takeoverPage: pageId }),
+    openTakeover: (pageId: string, params: Record<string, string>, presentation?: object) =>
+      open(pageId, params, { takeoverPage: pageId }, presentation),
   };
 }
 

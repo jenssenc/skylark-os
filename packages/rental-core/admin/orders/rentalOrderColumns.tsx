@@ -4,8 +4,9 @@ import type { RentalOrder } from "@rental-os/rental-core";
 import { formatRentalMoney, rentalAllocationProgress } from "@rental-os/rental-core";
 import dayjs from "dayjs";
 import { useId, type ReactNode, type ComponentType } from "react";
-import { CalendarCheck2, ChevronDown, ChevronUp, CircleCheck, CircleDashed, CircleHelp, CircleX, ClipboardCheck, ClockAlert, Layers, ListTodo, LockKeyhole, LockOpen, PackageCheck, ReceiptText, Timer, TriangleAlert, UserX, Wallet, type LucideIcon } from "lucide-react";
-import { Button, DataTableColumnHeader, DataTableLeading, DataTableMoney, DataTableStatus, DataTableNote, Tooltip } from "@rental-os/platform-admin/ui";
+import { CalendarCheck2, ChevronDown, ChevronUp, CircleCheck, CircleDashed, CircleHelp, CircleX, ClipboardCheck, ClockAlert, Layers, ListTodo, LockKeyhole, LockOpen, Package, PackageCheck, ReceiptText, Store, Timer, TriangleAlert, Truck, UserX, Wallet, type LucideIcon } from "lucide-react";
+import { Button, DataTableColumnHeader, DataTableLabel, DataTableLeading, DataTableMoney, DataTableStatus, DataTableNote, Tooltip } from "@rental-os/platform-admin/ui";
+import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { ADMIN_TABLE_COLUMN_WIDTH as columnWidth } from "@rental-os/platform-admin/ui";
 import type { AdminLocale, AdminTranslate } from "@rental-os/platform-admin/locale";
 import { hasPendingFeeReview } from "./orderFeeReview";
@@ -43,12 +44,23 @@ const orderStatusIcons: Record<string, LucideIcon> = {
 export function orderStatusIcon(status: string): LucideIcon {
   return Object.hasOwn(orderStatusIcons, status) ? orderStatusIcons[status] : CircleHelp;
 }
-function OrderStatusBadge({ status, t }: { status: string; t: OrderColumnContext["t"] }) {
+export function OrderStatusBadge({ status, t }: { status: string; t: OrderColumnContext["t"] }) {
   const tone = orderStatusTone(status);
   return <DataTableStatus variant="soft" tone={tone} icon={orderStatusIcon(status)} tinted>
     {t(orderStatusLabels[status] ?? status)}
   </DataTableStatus>;
 }
+export function fulfillmentLabel(mode: RentalOrder["fulfillmentMode"], t: OrderColumnContext["t"]) {
+  return t(mode === "store_pickup_return" ? "门店自提" : detailFulfillmentLabels[mode] ?? mode);
+}
+
+function FulfillmentMethod({ mode, t }: { mode: RentalOrder["fulfillmentMode"]; t: OrderColumnContext["t"] }) {
+  const label = fulfillmentLabel(mode, t);
+  if (mode === "carrier_shipping") return <DataTableLabel icon={Truck} tone="blue">{label}</DataTableLabel>;
+  if (mode === "delivery" || mode === "onsite_delivery") return <DataTableLabel icon={Package} tone="jade">{label}</DataTableLabel>;
+  return <DataTableLabel icon={Store} tone="violet">{label}</DataTableLabel>;
+}
+
 function hasAllocationNote(order: RentalOrder) {
   return ["reserved", "ready_for_pickup"].includes(order.status) || Boolean(order.assignment?.issue);
 }
@@ -102,6 +114,14 @@ function CustomerSummary({ order, t, CustomerPreview }: { order: RentalOrder; t:
   </div>;
 }
 
+export function orderLineQuantity(line: RentalOrder["lines"][number], t: OrderColumnContext["t"]) {
+  const cancelled = line.cancelledQuantity ?? 0;
+  if (!cancelled) return `× ${line.quantity}`;
+  const remaining = line.quantity - cancelled;
+  const note = `${t("已取消")} ${cancelled}`;
+  return remaining > 0 ? `× ${remaining} · ${note}` : note;
+}
+
 /** Normal rows show one item and a count-level disclosure, not a stack of repeated category marks. */
 function OrderItemsSummary({ lines, expanded, onToggle, t }: { lines: RentalOrder["lines"]; expanded: boolean; onToggle: () => void; t: OrderColumnContext["t"] }) {
   const contentId = useId();
@@ -110,7 +130,7 @@ function OrderItemsSummary({ lines, expanded, onToggle, t }: { lines: RentalOrde
   return <div className={styles.cellStack}>
     <DataTableLeading><span className={styles.itemName}>{first.itemGroupName}</span></DataTableLeading>
     <div className={styles.itemMeta}>
-      <span className={styles.itemQuantity}>{t("数量")} × {first.quantity}</span>
+      <span className={styles.itemQuantity}>{orderLineQuantity(first, t)}</span>
       {rest.length > 0 && <Button type="link" className={styles.moreItemsTrigger} aria-expanded={expanded} aria-controls={contentId}
         onClick={onToggle}>
         {expanded ? t("收起") : t("另 {count} 项", { count: rest.length })}{expanded ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
@@ -118,7 +138,7 @@ function OrderItemsSummary({ lines, expanded, onToggle, t }: { lines: RentalOrde
     </div>
     {rest.length > 0 && <div id={contentId} className={styles.itemList} hidden={!expanded}>
       {rest.map(line => <div key={line.id} className={styles.itemLine}>
-        <span className={styles.itemName}>{line.itemGroupName}</span><span className={styles.itemQuantity}>{t("数量")} × {line.quantity}</span>
+        <span className={styles.itemName}>{line.itemGroupName}</span><span className={styles.itemQuantity}>{orderLineQuantity(line, t)}</span>
       </div>)}
     </div>}
   </div>;
@@ -152,6 +172,8 @@ export function rentalOrderColumns({ t, locale, now, permissions, pickupLabel, r
     </div> },
     { id: "customerName", accessorFn: order => order.membershipSnapshot?.personalCustomerName ?? order.customerName, meta: { cellAlign: order => !order.membershipSnapshot || order.membershipSnapshot.corporateCustomerName ? "top" : "middle", motion: { value: order => JSON.stringify([order.membershipSnapshot?.personalCustomerName ?? order.customerName, order.membershipSnapshot?.corporateCustomerName, order.membershipSnapshot?.enterpriseContractAndPayer, order.customerType, order.membershipSnapshot?.personalCustomerId || order.customerId]) } }, header: header("customerName"), size: columnWidth.identity, cell: ({ row }) => <CustomerSummary order={row.original} t={t} CustomerPreview={CustomerPreview} /> },
     { id: "items", accessorFn: order => order.lines.map(line => line.itemGroupName).join("、"), meta: { cellAlign: order => order.lines.length ? "top" : "middle", motion: { value: order => JSON.stringify(order.lines.map(line => [line.id, line.itemGroupName, line.quantity])) } }, header: header("items"), size: columnWidth.summary, enableSorting: false, cell: ({ row }) => <OrderItemsSummary lines={row.original.lines} expanded={row.getIsExpanded()} onToggle={() => row.toggleExpanded()} t={t} /> },
+    { id: "fulfillmentMode", accessorKey: "fulfillmentMode", header: header("fulfillmentMode"), enableSorting: false,
+      size: columnWidth.status, cell: ({ row }) => <FulfillmentMethod mode={row.original.fulfillmentMode} t={t} /> },
     { id: "startAt", accessorKey: "startAt", meta: { cellAlign: order => orderTimingNotice(order, now)?.kind === "pickup" ? "top" : "middle", motion: { value: order => order.startAt } }, header: header("startAt"), size: columnWidth.dateTime, cell: ({ row }) => <PlannedTime order={row.original} kind="pickup" now={now} t={t} locale={locale} /> },
     { id: "endAt", accessorFn: plannedReturnAt, meta: { motion: { value: plannedReturnAt } }, header: header("endAt"), size: columnWidth.dateTimeWithNote, cell: ({ row }) => <PlannedTime order={row.original} kind="return" now={now} t={t} locale={locale} /> },
     { id: "payableAmount", accessorKey: "payableAmount", meta: { cellAlign: "middle", motion: { value: order => typeof order.payableAmount === "number" && Number.isFinite(order.payableAmount) ? order.payableAmount : null, format: (value, order) => formatRentalMoney(value, order.currency), renderNumber: formatted => <DataTableMoney formatted={formatted} />, context: order => order.currency ?? "" } }, header: header("payableAmount"), size: columnWidth.money, cell: ({ row }) => <DataTableLeading><DataTableMoney formatted={typeof row.original.payableAmount === "number" && Number.isFinite(row.original.payableAmount) ? formatRentalMoney(row.original.payableAmount, row.original.currency) : "—"} /></DataTableLeading> },

@@ -69,12 +69,15 @@ export const SaveQuality = QualitySchema.pick({ orderId: true, positionId: true,
 /** 接回首段或明确后继根的节点交出：沿原交接与数量账，不虚造到达运单或场站实收。 */
 export const PickupHandoverLine = HandoverLine.omit({ containerMarks: true, originWeighing: true }).strict();
 export const PickupHandoverAcceptedLine = HandoverAcceptedLine.omit({ receiptFileId: true }).strict();
+const PickupSourcePosition = z.object({ positionId: Id, batchId: Id, lineId: Id, unit: CargoLine.shape.unit }).strict();
 export const PickupHandoverCorrection = z.object({ requestedRevision: TransportRevision, requestedBy: PlatformId, requestedAt: At,
   requestOperationId: Id, requestEvidence: TransportEvidence, decision: z.enum(["requested", "rejected", "withdrawn", "reversed"]),
   decidedBy: PlatformId.nullable(), decidedAt: At.nullable(), decisionOperationId: Id.nullable(), decisionEvidence: TransportEvidence.nullable(),
   movementId: Id.nullable() }).strict();
 export const PickupHandoverSchema = z.object({ ...stamp, state: z.enum(["draft", "submitted", "confirmed", "rejected", "withdrawn", "correction_requested", "reversed"]),
   receiverEnterpriseId: Id, receiverLegalName: title, receiverExecution: HandoverExecutionReference, node: TransportReference,
+  // 原位置的实物批次与计量单位只由服务端记录。旧单缺失时不能从磅单重量单位推算交接单位。
+  sourcePositions: z.array(PickupSourcePosition).min(1).max(100).optional(),
   lines: z.array(PickupHandoverLine).min(1).max(100), occurredAt: At, evidence: TransportEvidence,
   submittedBy: PlatformId.nullable(), submittedAt: At.nullable(), submissionOperationId: Id.nullable(),
   decidedBy: PlatformId.nullable(), decidedAt: At.nullable(), decisionOperationId: Id.nullable(), decisionEvidence: TransportEvidence.nullable(), receivedAt: At.nullable(),
@@ -88,7 +91,7 @@ export const PickupHandoverPreparationQuery = z.object({ flowId: Id.optional() }
 export const PickupHandoverPreparation = z.object({ orderId: Id, node: TransportReference, receiverEnterpriseId: Id, receiverLegalName: title,
   receiverExecution: HandoverExecutionReference,
   flows: z.array(z.object({ id: Id, title }).strict()).optional(),
-  positions: z.array(z.object({ id: Id, revision: TransportRevision, lineId: Id, title, unit: CargoLine.shape.unit, quantity: TransportQuantity, available: TransportQuantity }).strict()) }).strict();
+  positions: z.array(z.object({ id: Id, revision: TransportRevision, batchId: Id.optional(), lineId: Id, title, unit: CargoLine.shape.unit, quantity: TransportQuantity, available: TransportQuantity }).strict()) }).strict();
 /** 原保管方只见后继运输的待交范围，不取得新承运方的采购价资或委托读权。 */
 export const PickupHandoverSuccessors = z.object({ sourceCommissionId: Id, rows: z.array(z.object({
   commissionId: Id, version: TransportRevision, planId: Id, planVersion: TransportRevision,
@@ -103,6 +106,7 @@ export type HandoverRecordKind = z.infer<typeof HandoverRecordKind>;
 export interface HandoverRecordMap { pickup_handover: PickupHandover; handover: Handover; quality: Quality; station: Station; stay: StationStay; task: StationTask }
 export type HandoverRecordOf<Kind extends HandoverRecordKind> = HandoverRecordMap[Kind];
 export const HandoversQuery = z.object({ kind: HandoverRecordKind, receiverCommissionId: Id.optional(), orderId: Id.optional(), waybillId: Id.optional(), stationId: Id.optional(), stayId: Id.optional(), state: title.optional(), sharedBoxAnchorId: Id.optional(),
+  stationSafetyId: Id.optional().describe("按本经营企业的设备或培训记录查在办场站任务，另需安全资料读取权"),
   offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
 export type HandoversQuery = z.infer<typeof HandoversQuery>;
 export const ProjectReceivingQuery = z.object({ orderId: Id, planId: Id, flowId: Id, commissionId: Id.optional(),

@@ -12,6 +12,7 @@ import type { RentalUniqueAttributeClaim } from "./configuration-basis";
 import {
   RentalAssetStatus,
   RentalCoreOrderStatus,
+  RENTAL_CARRIER_SHIPMENT_EVENT_TYPES,
   RENTAL_FULFILLMENT_MODES,
   RENTAL_CURRENCY_CODES,
   RENTAL_STOCK_OPERATION_TYPES,
@@ -1092,26 +1093,36 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
         )
       )`);
     }
-    if (query.status) conditions.push(sql`o.\"status\" = ${query.status}`);
     if (query.locationId) conditions.push(sql`(o.\"fulfillmentLocationId\" = ${query.locationId} OR o.\"returnLocationId\" = ${query.locationId})`);
-    // Correlate events with the already scoped order. Multiple milestones never multiply the order count.
-    const shipmentMatch = query.shipment ? sql`SELECT 1 FROM rental_carrier_shipment_events e
-      WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id
-      AND e.type IN (${join(query.shipment === "outbound" ? ["outbound_dispatched", "customer_signed"]
-        : query.shipment === "return" ? ["customer_handoff", "warehouse_received"]
-        : ["outbound_dispatched", "customer_signed", "customer_handoff", "warehouse_received"])})` : undefined;
-    if (shipmentMatch) conditions.push(sql`o."fulfillmentMode" = 'carrier_shipping' AND EXISTS (${shipmentMatch})`);
-    const keyword = query.keyword?.trim();
-    if (keyword) {
-      const pattern = `%${keyword.replace(/[\\%_]/g, "\\$&")}%`;
-      conditions.push(sql`(
-        o.\"orderNo\" LIKE ${pattern}
-        OR o.\"customerName\" LIKE ${pattern}
-        OR o.\"payerSubjectCustomerId\" LIKE ${pattern}
-        ${shipmentMatch ? sql`OR EXISTS (${shipmentMatch} AND e."trackingNumber" LIKE ${pattern})` : empty}
-        OR (o.\"membershipSnapshot\" ->> 'corporateCustomerName') LIKE ${pattern}
-      )`);
+    if (query.fulfillmentMode) conditions.push(sql`o."fulfillmentMode" = ${query.fulfillmentMode}`);
+    if (query.updatedFrom && query.updatedBefore) {
+      conditions.push(sql`o."updatedAt" >= ${new Date(query.updatedFrom)} AND o."updatedAt" < ${new Date(query.updatedBefore)}`);
     }
+    const keyword = query.keyword?.trim();
+    const pattern = keyword ? `%${keyword.replace(/[\\%_]/g, "\\$&")}%` : undefined;
+    const orderMatches = pattern ? sql`(
+        o."orderNo" LIKE ${pattern}
+        OR o."customerName" LIKE ${pattern}
+        OR o."payerSubjectCustomerId" LIKE ${pattern}
+        OR EXISTS (SELECT 1 FROM rental_order_lines line WHERE line."orderId" = o.id AND line."itemGroupName" LIKE ${pattern})
+        OR (o."membershipSnapshot" ->> 'corporateCustomerName') LIKE ${pattern}
+      )` : empty;
+    // 仅运单号命中时，限制同单中展现和计数的运单。订单字段命中时保留该单所有符合条件的运单。
+    // 与控制器的事件投影同序。先取同方向、同号的末条，再筛选日期和履约状态。
+    const shipmentTypes = query.shipment === "outbound" ? ["outbound_dispatched", "customer_signed"]
+      : query.shipment === "return" ? ["customer_handoff", "warehouse_received"] : RENTAL_CARRIER_SHIPMENT_EVENT_TYPES;
+    const matchingShipments = query.shipment ? sql`SELECT * FROM (
+      SELECT DISTINCT ON (e."trackingNumber", (e.type IN ('customer_handoff','warehouse_received')))
+        e.type, e."trackingNumber", e."occurredAt"
+      FROM rental_carrier_shipment_events e
+      WHERE e."tenantId"=o."tenantId" AND e."workspaceId"=o."workspaceId" AND e."orderId"=o.id AND e.type IN (${join([...shipmentTypes])})
+      ORDER BY e."trackingNumber", (e.type IN ('customer_handoff','warehouse_received')), e."occurredAt" DESC, e."createdAt" DESC, e.id DESC
+    ) latest WHERE TRUE
+      ${query.shipmentUpdatedFrom && query.shipmentUpdatedBefore ? sql`AND latest."occurredAt" >= ${new Date(query.shipmentUpdatedFrom)}
+        AND latest."occurredAt" < ${new Date(query.shipmentUpdatedBefore)}` : empty}
+      ${pattern ? sql`AND (${orderMatches} OR latest."trackingNumber" LIKE ${pattern})` : empty}` : undefined;
+    if (matchingShipments) conditions.push(sql`o."fulfillmentMode" = 'carrier_shipping'`);
+    else if (pattern) conditions.push(orderMatches);
     // 区间按**当前**归还时间：续租过的订单实际占用到 effectiveEndAt。
     if (query.from) conditions.push(sql`COALESCE(o.\"effectiveEndAt\", o.\"endAt\") > ${new Date(query.from)}`);
     if (query.to) conditions.push(sql`o.\"startAt\" < ${new Date(query.to)}`);
@@ -1152,18 +1163,41 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       else if (query.assignment === "locked") conditions.push(sql`${assigned} > 0 AND ${assigned} >= ${required} AND ${locked} >= ${required}`);
     }
 
-    const where = join(conditions, " AND ");
+    const scope = join(conditions, " AND ");
+    // PG 以 text 绑定字符串参数；只转换参数，保留订单状态列的枚举索引。
+    const filteredOrders = query.status ? sql`${scope} AND o."status" = ${query.status}::"RentalOrderV1Status"` : scope;
+    const where = matchingShipments ? sql`${filteredOrders} AND EXISTS (${matchingShipments}
+      ${query.shipmentStatus ? sql`AND latest.type = ${query.shipmentStatus}` : empty})` : filteredOrders;
+    // 普通列表复用一次分组，分别得到状态切换时的可选数量和当前筛选命中的摘要。
+    const includeAlternatives = Boolean(query.status && !matchingShipments && query.take !== undefined);
     const paging = query.take !== undefined ? sql`LIMIT ${query.take} OFFSET ${query.skip ?? 0}` : empty;
     const orderBy = rentalOrderListSort(query);
-    const [countRows, idRows, groups] = await Promise.all([
+    // 运单与订单不是一一对应。概览按授权范围和其他筛选计数，切换履约状态不改变其余状态的可选数量。
+    const shipmentSummary = matchingShipments && query.take !== undefined
+      ? this.store.$queryRaw<Array<{ type: NonNullable<RentalOrderListQuery["shipmentStatus"]>; count: bigint }>>(sql`
+        SELECT shipment.type, COUNT(*) AS count FROM "rental_orders" o ${joins}
+        CROSS JOIN LATERAL (${matchingShipments}) shipment WHERE ${filteredOrders} GROUP BY shipment.type`)
+      : undefined;
+    const [countRows, idRows, groups, shipments] = await Promise.all([
       this.store.$queryRaw<Array<{ total: bigint | number }>>(sql`SELECT COUNT(*) AS total FROM \"rental_orders\" o ${joins} WHERE ${where}`),
       this.store.$queryRaw<Array<{ id: string }>>(sql`SELECT o.\"id\" FROM \"rental_orders\" o ${joins} WHERE ${where} ORDER BY ${orderBy} ${paging}`),
       this.store.$queryRaw<Array<{ status: string; count: bigint | number; pendingFeeCount: bigint | number }>>(sql`SELECT o.\"status\" AS status, COUNT(*) AS count,
         SUM(CASE WHEN o."feeReviews" @> '[{"status":"pending"}]'::jsonb THEN 1 ELSE 0 END) AS "pendingFeeCount"
-        FROM \"rental_orders\" o ${joins} WHERE ${where} GROUP BY o.\"status\"`)
+        FROM "rental_orders" o ${joins} WHERE ${includeAlternatives ? scope : where} GROUP BY o."status"`),
+      shipmentSummary
     ]);
     const total = Number(countRows[0]?.total ?? 0);
-    const summary = { statusBreakdown: groups.map(row => ({ status: row.status as RentalCoreOrderStatus, count: Number(row.count) })), pendingFeeCount: groups.reduce((sum, row) => sum + Number(row.pendingFeeCount), 0) };
+    const selectedGroups = includeAlternatives ? groups.filter(row => row.status === query.status) : groups;
+    const statusCount = (row: typeof groups[number]) => ({ status: row.status as RentalCoreOrderStatus, count: Number(row.count) });
+    const summary: RentalOrderListSummary = {
+      statusBreakdown: selectedGroups.map(statusCount),
+      pendingFeeCount: selectedGroups.reduce((sum, row) => sum + Number(row.pendingFeeCount), 0)
+    };
+    if (includeAlternatives) summary.availableStatuses = groups.map(statusCount);
+    if (shipments) {
+      summary.shipmentCounts = { outbound_dispatched: 0, customer_signed: 0, customer_handoff: 0, warehouse_received: 0 };
+      for (const row of shipments) summary.shipmentCounts[row.type] = Number(row.count);
+    }
     const ids = idRows.map((row) => row.id);
     if (!ids.length) return { items: [], total, summary };
     const rows = await this.store.rentalOrder.findMany({

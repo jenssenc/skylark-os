@@ -13,6 +13,10 @@
 import {
   aiGoalSpecEquals,
   aiPlanGraphOrder,
+  AI_AUDIO_MODEL_STEP_CODE,
+  AI_IMAGE_MODEL_STEP_CODE,
+  AI_TEXT_MODEL_STEP_CODE,
+  AI_TEXT_CAPABILITY_PROBE_STEP_CODE,
   isAiGoalPlan,
   isAiGoalPlanBoundToRun,
   isAiPlanGraphSuccessor,
@@ -35,6 +39,10 @@ export interface RegisteredPlanCapability {
   readonly preconditions: readonly string[];
   /** Whether a commit/draft capability declares original reconcileRead recovery. */
   readonly hasReconcileRead: boolean;
+  /** The registered tool catalogue classifies additional Gateway tools. */
+  readonly modelCall?: boolean;
+  /** The Core has registered this exact capability version as a review boundary. */
+  readonly approvalGate?: boolean;
 }
 
 export interface RegisteredPlanCheckpoint {
@@ -80,6 +88,7 @@ export type PlanGraphGuardrailErrorCode =
   | 'PARTIAL_REPLAN_FROZEN_NODE_TAMPERED'
   | 'PARTIAL_REPLAN_GOAL_MUTATED'
   | 'PARTIAL_REPLAN_REVISION_CONFLICT'
+  | 'PARTIAL_REPLAN_DEPENDENCY_UNVERIFIED'
   | 'RUN_BINDING_MISMATCH';
 
 export interface PlanGraphGuardrailIssue {
@@ -125,6 +134,8 @@ export interface PartialReplanInput {
   readonly catalogue: RegisteredPlanCapabilityCatalogue;
   /** Optional explicit checkpoint IDs already attested by verified prior receipts. */
   readonly attestedCheckpoints?: ReadonlySet<string>;
+  /** Only original unchanged gates revalidated for the proposed action by the host. */
+  readonly revalidatedApprovalGates?: ReadonlySet<string>;
 }
 
 export type PartialReplanResult =
@@ -152,6 +163,9 @@ function capabilityKey(coreId: string, id: string, version: string): string {
   return JSON.stringify([coreId, id, version]);
 }
 
+const gatewayTools = new Set<string>([AI_TEXT_MODEL_STEP_CODE, AI_IMAGE_MODEL_STEP_CODE,
+  AI_AUDIO_MODEL_STEP_CODE, AI_TEXT_CAPABILITY_PROBE_STEP_CODE]);
+
 function collectAncestors(graph: AiPlanGraphDraft): Map<string, Set<string>> {
   const byId = new Map(graph.nodes.map(node => [node.id, node]));
   const memo = new Map<string, Set<string>>();
@@ -178,6 +192,7 @@ function computeRemainingLimits(
   limits: AiTaskPlanLimitsDraft,
   usage: TaskCumulativeResourceSnapshot,
   plannedCount: number,
+  plannedCalls: number,
   issues: PlanGraphGuardrailIssue[],
 ) {
   const remainingSteps = limits.maxSteps - usage.completedSteps - plannedCount;
@@ -186,12 +201,10 @@ function computeRemainingLimits(
   const remainingOutputBytes = limits.maxOutputBytes - usage.outputBytes;
 
   if (
-    usage.completedSteps < 0 ||
-    usage.usedCalls < 0 ||
-    usage.elapsedMs < 0 ||
-    usage.outputBytes < 0 ||
+    [usage.completedSteps, usage.usedCalls, usage.elapsedMs, usage.outputBytes, usage.unresolvedUnknownCount]
+      .some(value => !Number.isSafeInteger(value) || value < 0) ||
     remainingSteps < 0 ||
-    remainingCalls <= 0 ||
+    remainingCalls < plannedCalls ||
     remainingMs <= 0 ||
     remainingOutputBytes <= 0
   ) {
@@ -203,7 +216,7 @@ function computeRemainingLimits(
 
   return {
     steps: Math.max(0, remainingSteps),
-    calls: Math.max(0, remainingCalls),
+    calls: Math.max(0, remainingCalls - plannedCalls),
     totalMs: Math.max(0, remainingMs),
     outputBytes: Math.max(0, remainingOutputBytes),
   };
@@ -216,6 +229,7 @@ export function validatePlanGraphGuardrails(input: {
   readonly catalogue: RegisteredPlanCapabilityCatalogue;
   readonly cumulativeUsage: TaskCumulativeResourceSnapshot;
   readonly attestedCheckpoints?: ReadonlySet<string>;
+  readonly revalidatedApprovalGates?: ReadonlySet<string>;
 }): PlanGraphValidationResult {
   const { plan, catalogue, cumulativeUsage, attestedCheckpoints } = input;
   const issues: PlanGraphGuardrailIssue[] = [];
@@ -243,11 +257,21 @@ export function validatePlanGraphGuardrails(input: {
 
   const capIndex = new Map<string, RegisteredPlanCapability>();
   for (const cap of catalogue.capabilities) {
-    capIndex.set(capabilityKey(cap.coreId, cap.id, cap.version), cap);
+    const key = capabilityKey(cap.coreId, cap.id, cap.version);
+    if (capIndex.has(key)) return { ok: false, issues: [{ code: 'UNREGISTERED_CAPABILITY', detail: '能力登记存在重复版本' }] };
+    capIndex.set(key, cap);
   }
-  const checkpointSet = new Set(catalogue.checkpoints.map(cp => JSON.stringify([cp.coreId, cp.id])));
+  const checkpoints = new Map<string, RegisteredPlanCheckpoint>();
+  const checkpointNames = new Map<string, number>();
+  for (const checkpoint of catalogue.checkpoints) {
+    const key = JSON.stringify([checkpoint.coreId, checkpoint.id]);
+    if (checkpoints.has(key)) return { ok: false, issues: [{ code: 'CORE_RIGID_CHECKPOINT_BYPASSED', detail: '同一 Core 检查点登记重复' }] };
+    checkpoints.set(key, checkpoint);
+    checkpointNames.set(checkpoint.id, (checkpointNames.get(checkpoint.id) ?? 0) + 1);
+  }
   const nodeById = new Map(plan.graph.nodes.map(node => [node.id, node]));
   const ancestorsByNode = collectAncestors(plan.graph);
+  let plannedCalls = 0;
 
   for (const node of plan.graph.nodes) {
     if (node.disposition === 'superseded') continue;
@@ -261,6 +285,7 @@ export function validatePlanGraphGuardrails(input: {
       continue;
     }
 
+    if (node.disposition === 'planned' && (cap.modelCall || gatewayTools.has(cap.tool.code))) plannedCalls++;
     if (
       cap.effectLevel !== node.effectLevel ||
       cap.tool.code !== node.tool.code ||
@@ -282,9 +307,16 @@ export function validatePlanGraphGuardrails(input: {
     }
 
     const ancestors = ancestorsByNode.get(node.id) ?? new Set<string>();
-    const ancestorNodes = [...ancestors].map(id => nodeById.get(id)).filter((n): n is AiPlanNodeDraft => Boolean(n));
+    // A saved gate explains its original execution. A fresh action can use it
+    // only after the host has matched the original approval to this action.
+    const ancestorNodes = [...ancestors].map(id => nodeById.get(id)!).filter(ancestor =>
+      ancestor.kind !== 'approval_gate' || node.disposition === 'retained' || ancestor.disposition === 'planned'
+      || input.revalidatedApprovalGates?.has(JSON.stringify([ancestor.id, node.id])));
 
-    // Rigid Core approval gate: mandatory_proposal or core_commit MUST require original approval AND have an approval_gate ancestor
+    // A node label alone cannot designate a registered review boundary.
+    if (node.kind === 'approval_gate' && cap.approvalGate !== true) {
+      issues.push({ code: 'MANDATORY_APPROVAL_BYPASSED', nodeId: node.id, detail: '该能力版本未登记为审批关口' });
+    }
     if (cap.approvalPolicy === 'mandatory_proposal' || node.kind === 'core_commit' || node.effectLevel === 'commit') {
       if (node.approval !== 'original_proposal_required') {
         issues.push({
@@ -293,9 +325,8 @@ export function validatePlanGraphGuardrails(input: {
           detail: '强制审批或 Core 提交动作禁止绕过 original_proposal_required 门禁',
         });
       }
-      const hasApprovalAncestor = ancestorNodes.some(
-        ancestor => ancestor.kind === 'approval_gate' && ancestor.disposition !== 'superseded',
-      );
+      const hasApprovalAncestor = ancestorNodes.some(ancestor => ancestor.kind === 'approval_gate'
+        && ancestor.capability.coreId === cap.coreId);
       if (node.kind === 'core_commit' && !hasApprovalAncestor) {
         issues.push({
           code: 'MANDATORY_APPROVAL_BYPASSED',
@@ -307,17 +338,10 @@ export function validatePlanGraphGuardrails(input: {
 
     // Rigid Core checkpoints: every declared precondition checkpoint must be listed on the node
     // AND satisfied either by an attested prior checkpoint or by an active non-superseded ancestor node.
-    const ancestorCheckpointIds = new Set<string>();
-    const ancestorCapabilityIds = new Set<string>();
-    for (const ancestor of ancestorNodes) {
-      if (ancestor.disposition === 'superseded') continue;
-      for (const cp of ancestor.checkpoints) ancestorCheckpointIds.add(cp);
-      ancestorCapabilityIds.add(ancestor.capability.id);
-    }
-
     for (const requiredCheckpoint of cap.preconditions) {
       const cpKey = JSON.stringify([cap.coreId, requiredCheckpoint]);
-      if (!checkpointSet.has(cpKey) || !node.checkpoints.includes(requiredCheckpoint)) {
+      const cpMeta = checkpoints.get(cpKey);
+      if (!cpMeta || !node.checkpoints.includes(requiredCheckpoint)) {
         issues.push({
           code: 'CORE_RIGID_CHECKPOINT_BYPASSED',
           nodeId: node.id,
@@ -325,13 +349,13 @@ export function validatePlanGraphGuardrails(input: {
         });
         continue;
       }
-      const cpMeta = catalogue.checkpoints.find(c => c.coreId === cap.coreId && c.id === requiredCheckpoint);
-      const satisfiedByAttestation = attestedCheckpoints?.has(requiredCheckpoint) === true;
-      const satisfiedByAncestorCheckpoint = ancestorCheckpointIds.has(requiredCheckpoint);
-      const satisfiedByAncestorCapability = Boolean(
-        cpMeta?.satisfiedByCapabilityIds?.some(capId => ancestorCapabilityIds.has(capId)),
-      );
-      if (!satisfiedByAttestation && !satisfiedByAncestorCheckpoint && !satisfiedByAncestorCapability) {
+      // A model can name a checkpoint on any node. Only the registered Core
+      // producer or a trusted attestation for this Core can satisfy it.
+      const attested = attestedCheckpoints?.has(cpKey) || (checkpointNames.get(requiredCheckpoint) === 1
+        && attestedCheckpoints?.has(requiredCheckpoint));
+      const produced = ancestorNodes.some(ancestor => ancestor.capability.coreId === cap.coreId
+        && cpMeta.satisfiedByCapabilityIds?.includes(ancestor.capability.id));
+      if (!attested && !produced) {
         issues.push({
           code: 'CORE_RIGID_CHECKPOINT_BYPASSED',
           nodeId: node.id,
@@ -382,6 +406,7 @@ export function validatePlanGraphGuardrails(input: {
     plan.goal.budgetCeiling.limits,
     cumulativeUsage,
     compiledExecutionSlice.length,
+    plannedCalls,
     issues,
   );
 
@@ -446,16 +471,30 @@ export function preparePartialReplan(input: PartialReplanInput): PartialReplanRe
     });
   }
 
-  // Explicitly ensure no unknown or succeeded node appears in executionNodeIds of the new Run
-  const statusByNode = new Map(observedStatuses.map(obs => [obs.nodeId, obs.status]));
-  const plannedSet = new Set(proposed.graph.executionNodeIds);
-  for (const obs of observedStatuses) {
-    if (obs.status !== 'pending' && plannedSet.has(obs.nodeId)) {
-      issues.push({
-        code: 'PARTIAL_REPLAN_FROZEN_NODE_TAMPERED',
-        nodeId: obs.nodeId,
-        detail: `节点状态为 ${obs.status}，禁止重新加入新一轮执行切片`,
-      });
+  if (issues.length) return { ok: false, issues };
+  // Retaining an old locator does not satisfy a new dependency. Independent
+  // branches can still advance while a separate original result is unknown.
+  const observations = new Map(observedStatuses.map(item => [item.nodeId, item]));
+  const retained = new Set(proposed.graph.nodes.filter(node => node.disposition === 'retained').map(node => node.id));
+  const ancestors = collectAncestors(proposed.graph);
+  const outstanding = observedStatuses.filter(item => item.status === 'unknown');
+  const succeeded = observedStatuses.filter(item => item.status === 'succeeded');
+  if (outstanding.length > cumulativeUsage.unresolvedUnknownCount || succeeded.length > cumulativeUsage.completedSteps) {
+    issues.push({ code: 'CUMULATIVE_BUDGET_EXCEEDED', detail: '原任务资源快照遗漏了已完成步骤或待核结果' });
+  }
+  const priorRegistrations = new Set(previous.graph.nodes.map(node => node.binding.registrationRef));
+  for (const node of proposed.graph.nodes) {
+    if (node.disposition !== 'planned') continue;
+    if (priorRegistrations.has(node.binding.registrationRef)) {
+      issues.push({ code: 'RUN_BINDING_MISMATCH', nodeId: node.id, detail: '新步骤不能复用原任务已登记的动作定位' });
+    }
+    for (const id of ancestors.get(node.id) ?? []) {
+      if (!retained.has(id)) continue;
+      const original = observations.get(id);
+      if (original?.status !== 'succeeded' || typeof original.originalReceiptRef !== 'string' || !original.originalReceiptRef.trim()) {
+        issues.push({ code: 'PARTIAL_REPLAN_DEPENDENCY_UNVERIFIED', nodeId: node.id, detail: '前置步骤仍缺少已核实的原成果' });
+        break;
+      }
     }
   }
 
@@ -468,18 +507,18 @@ export function preparePartialReplan(input: PartialReplanInput): PartialReplanRe
     catalogue,
     cumulativeUsage,
     attestedCheckpoints,
+    revalidatedApprovalGates: input.revalidatedApprovalGates,
   });
   if (!guardrails.ok) {
     return { ok: false, issues: guardrails.issues };
   }
 
-  const prevIds = new Set(previous.graph.nodes.map(node => node.id));
   const frozenNodeIds: string[] = [];
   const supersededNodeIds: string[] = [];
   const newlyPlannedNodeIds: string[] = [];
 
   for (const node of proposed.graph.nodes) {
-    if (node.disposition === 'retained' || (prevIds.has(node.id) && statusByNode.get(node.id) !== 'pending' && node.disposition !== 'superseded')) {
+    if (node.disposition === 'retained') {
       frozenNodeIds.push(node.id);
     } else if (node.disposition === 'superseded') {
       supersededNodeIds.push(node.id);

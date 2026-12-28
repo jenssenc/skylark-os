@@ -1,3 +1,24 @@
+.heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+.heading > :first-child { flex: 1 1 auto; min-width: 0; }
+.heading > button { flex: none; }
+.heading :global(.uxd-section-tabs) { margin-bottom: 0; border-bottom: 0; }
+.heading :global(.uxd-section-tabs > [data-overflow]) { box-shadow: none; }
+.overview:not([hidden]) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+}
+.overview > button[aria-pressed="true"] { background: var(--surface-muted); }
+.overview > .metrics { margin-inline-start: auto; }
+.count { font-variant-numeric: tabular-nums; font-weight: var(--rental-list-summary-value-weight); }
+
 .metrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); margin: 0; padding: 0; color: var(--rental-content-secondary); font-size: var(--rental-list-summary-size); line-height: var(--rental-list-summary-line-height); }
 .metrics > div { display: inline-flex; align-items: baseline; gap: var(--space-1); }
 .metrics > div + div::before { content: "·"; margin-inline-end: var(--space-1); color: var(--text-muted); }

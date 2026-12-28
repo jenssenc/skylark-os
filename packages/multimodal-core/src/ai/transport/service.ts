@@ -106,7 +106,9 @@ export class MultimodalTransportTools {
         cost: row.cost, score: row.score, issues: [...new Set([...row.issues, ...row.legs.flatMap(leg => leg.issues)])],
         legs: row.legs.map(leg => ({ route: leg.route, legIndex: leg.legIndex, mode: leg.mode, from: leg.from, to: leg.to, fromTitle: leg.fromTitle, toTitle: leg.toTitle,
           departureAt: leg.departureAt, arrivalAt: leg.arrivalAt, readyAt: leg.readyAt, schedule: leg.schedule, trip: leg.trip, state: leg.state })) }));
-      return { orderId: source.orderId, orderRevision: source.orderRevision, enterpriseId: source.enterpriseId, projectId: source.projectId,
+      return { orderId: source.orderId, orderNumber: source.orderNumber, orderRevision: source.orderRevision, enterpriseId: source.enterpriseId, projectId: source.projectId,
+        readyFrom: source.readyFrom, requestedArrivalAt: source.requestedArrivalAt, originalSalesAmount: source.originalSalesAmount,
+        sourceReferences: source.references,
         promisedArrivalAt: source.promisedArrivalAt, evaluatedAt: source.evaluatedAt, basisHash: source.basisHash, coverage: source.coverage, issues: source.issues,
         ranking: { sort: source.request.sort, weights: source.request.weights, preference: source.request.preference ?? null },
         page: transportSourcePage(rows, value.offset, Math.min(value.limit, this.integration.limits.maxSourceRows)),

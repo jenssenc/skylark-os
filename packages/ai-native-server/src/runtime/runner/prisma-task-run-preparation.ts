@@ -16,6 +16,7 @@ import { type AiTaskPreparationDefinition, type AiTaskPreparationTicket } from '
 import { taskPreparationDefinitionSchema, type AiTaskControlResourceOrigin } from './task-run-preparation.ports';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
 import { readOriginalRunTimeCharges, taskOverheadNonEffectChargeIds } from './prisma-task-run-overhead';
+import { savedPlanResourcePolicy } from './persisted-plan-resource-policy.source';
 
 type Db = Pick<PrismaClient, 'aiTask' | 'aiRun' | 'aiStep' | 'aiTaskRunPlan' | 'aiTaskExecutionCharge' | 'aiTaskInputReceipt' | 'aiTaskInputRequest'>
   & Partial<Pick<PrismaClient, 'aiTaskRunPreparation'>>;
@@ -170,12 +171,8 @@ export class PrismaTaskRunPreparation {
       if (proof.authorityHash !== row.authorityHash || proof.policyVersion !== row.policyVersion
         || Date.parse(proof.expiresAt) <= this.wall().getTime()) throw denied();
     }
-    const stable = { version: 'saved-plan-resource-1', taskId, runId: resourceOrigin.runId,
-      steps: resourceOrigin.steps, limits: resourceOrigin.limits };
     await this.scope(lease, this.nativeScope && originalOnly, native);
-    return { version: stable.version, fingerprint: requestFingerprint(stable), limits: {
-      steps: BigInt(resourceOrigin.limits.maxSteps), calls: BigInt(resourceOrigin.limits.maxCalls),
-      active_ms: BigInt(resourceOrigin.limits.maxTotalMs), output_bytes: BigInt(resourceOrigin.limits.maxOutputBytes) } };
+    return savedPlanResourcePolicy(taskId, resourceOrigin);
   }
   async begin(leaseValue: AiTaskRunnerLease, provided: AiTaskPreparationDefinition | undefined, maximumMs: number,
     budget: AiTaskExecutionBudgetPort, signal?: AbortSignal): Promise<AiTaskPreparationTicket> {

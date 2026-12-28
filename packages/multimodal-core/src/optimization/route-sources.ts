@@ -9,7 +9,7 @@ import type { RouteLeg, TransportRecord } from "../transport-resources/contracts
 import type { Trip } from "../waybills/contracts";
 import type { OptimizationContext } from "./ports";
 import type { OptimizationReference } from "./contracts";
-import type { PreviewRouteSearch } from "./route-contracts";
+import { routeContractWindow, type PreviewRouteSearch } from "./route-contracts";
 import type { RouteSearchServices } from "./route-ports";
 import { forecastPages } from "./forecast-source-utils";
 import { forecastQuantity } from "./forecast-demand-source";
@@ -45,9 +45,9 @@ export async function readRouteSources(context: OptimizationContext, enterpriseI
   if (order.kind !== "transport" || order.payload.kind !== "transport" || order.state !== "customer_confirmed") planConflict("线路观察须沿原已确认运输合同");
   const contract = order.projectScope ? await original.orders.projects.contractScopeIn(context, order) : null, service = order.projectScope?.service;
   if (service && !["full_transport", "transport_segment"].includes(service.category)) planConflict("独立作业服务不生成运输线路");
-  const from = service?.from ?? order.payload.origin.node, to = service?.to ?? order.payload.destination.node;
-  if (!from || !to || from.id === to.id) planConflict("原合同尚无明确的运输起讫节点，须在原业务核定");
-  const readyFrom = service?.fromAt ?? order.payload.readyFrom, until = service?.untilAt ?? order.payload.requestedArrivalAt;
+  const window = routeContractWindow(order);
+  if (!window) planConflict("原合同尚无明确的运输起讫节点，须在原业务核定");
+  const { from, to, readyFrom, until } = window;
   const sources: unknown[] = [order, contract?.project ?? null, ...(preference ? [preference] : [])], references: OptimizationReference[] = [routeRef("order", order)], edges: RouteEdge[] = [], schedules: TransportRecord[] = [];
   let complete = true;
   for (const kind of ["reference_route", "service_route", "schedule"] as const) {

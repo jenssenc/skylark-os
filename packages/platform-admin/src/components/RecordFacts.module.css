@@ -17,6 +17,7 @@
 .facts[data-layout="rows"] { grid-template-columns: minmax(0, 1fr); }
 .facts[data-layout="rows"] > div { justify-content: space-between; padding-block: 15px; }
 .facts[data-layout="rows"] > div + div { border-top: 1px solid var(--border-subtle); }
+.facts[data-layout="rows"] dt { width: auto; max-width: 42%; text-wrap: balance; }
 .facts[data-layout="rows"] dd { text-align: end; font-weight: 550; }
 @container record-facts (max-width: 520px) {
   .facts[data-layout="inline"] { grid-template-columns: minmax(0, 1fr); }

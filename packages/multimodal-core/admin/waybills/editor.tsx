@@ -13,6 +13,7 @@ import { DirectorySelect } from "../transport-resources/fields";
 import { dateField, destination, documentTypes, modeLabels, noteField, numericField, options, permit, quantityField, ReferenceSelect, textField, useWaybillOperation, useWaybillsNavigation, WaybillFeedback, WaybillRecordChoice } from "./shared";
 
 import { readReceivingWaybillSource } from "./receiving-source";
+import { PickupReceiptLines } from "../handovers/facts";
 import { readRailwayDocumentSource } from "./railway-request-forms";
 import { packedBoxCargoKey, packedWaybillCargoDraft, packedWaybillCargoInput, readPackedWaybillBoxes, type SelectedWaybillBox } from "./packed-box-source";
 
@@ -241,7 +242,7 @@ function WaybillEditor() {
   const railwayChanged = Boolean(railwaySource && railwayBaseline.current && railwayBaseline.current !== railwaySource.fingerprint);
   const receivingAllowed = Boolean(tenantId) && session.isCurrent("multimodal") && can("handovers:read") && can("waybills:read");
   const receiving = useQuery({ queryKey: [...queryKey, "waybill-receiving-source", enterpriseId, params.receivingKind, params.receivingId],
-    enabled: fromReceiving && receivingAllowed, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+    enabled: fromReceiving && receivingAllowed, staleTime: 0, refetchOnMount: "always", retry: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       if (!tenantId || !session.isCurrent("multimodal") || !can("handovers:read") || !can("waybills:read")) throw new Error("当前原实收不可读取");
       return readReceivingWaybillSource(request, { tenantId, enterpriseId, kind: params.receivingKind, id: params.receivingId, canReadPlans: can("plans:read") }, signal);
     } });
@@ -384,10 +385,12 @@ function WaybillEditor() {
       {receivingChanged && <Alert type="warning" title="原实收或执行依据已有变化" description="本页输入仍保留，请返回原实收重新核定后办理。" />}
       {fromReceiving && receiving.data && !unavailable && <Alert type="info" title="沿原实收准备下段运单"
         description={receiving.data.reference
-          ? `合同 ${receiving.data.reference.orderId} · 计划版本 ${receiving.data.reference.planVersion} · 原批次 ${receiving.data.reference.flowId}。保存仅建立草稿，后续仍需配载、原装车实绩和实际装载。`
+          ? `合同 ${receiving.data.reference.orderId} · 计划版本 ${receiving.data.reference.planVersion} · 原批次 ${receiving.data.reference.flowId}。计划流向显示计划量。请核对原实收后填写本单承运量，配载时按起点实存核定可领用量。`
           : `合同 ${receiving.data.task.orderNumber} · 委托版本 ${receiving.data.task.commissionVersion}。原实收未记录下段批次，请从原委托选择并填写承运量。切换批次会清空本次货物输入，实际可用量仍在配载时核对。`} />}
+      {fromReceiving && !unavailable && receiving.data?.record.kind === "pickup_handover" &&
+        <PickupReceiptLines receipt={receiving.data.record.value} />}
       {kind === "trip" && <TripFields enterpriseId={enterpriseId} disabled={disabled} />}{kind === "waybill" && <BillFields splitting={!editing && !reverse} enterpriseId={enterpriseId} tenantId={tenantId}
-        canReadBoxes={canReadBoxes} disabled={disabled} task={task.data} fixedBatch={!!params.sourceFlowId} onFlowChange={changeReceivingFlow} />}
+        canReadBoxes={canReadBoxes} disabled={disabled} task={task.data} fixedBatch={Boolean(params.sourceFlowId || fromReceiving && receiving.data?.reference)} onFlowChange={changeReceivingFlow} />}
       {kind === "document" && <DocumentFields enterpriseId={enterpriseId} disabled={disabled} railwayWaybill={fromRailway ? railwaySource?.bill : undefined} />}
     </CorePage>
   </Form>;

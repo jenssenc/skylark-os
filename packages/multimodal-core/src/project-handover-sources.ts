@@ -6,6 +6,7 @@ import { MultimodalError } from "./contracts";
 import { ProjectHandoverParams, ProjectHandoverPreparation, ProjectHandoverQuery, StationTaskPositions, StationTaskPositionsQuery } from "./project-handover-contracts";
 import { positionAvailability, quantity } from "./transport-plans/rules";
 import type { MultimodalHandoversService } from "./handovers/service";
+import { projectReworkOptionsIn } from "./handovers/project-quality/service";
 export async function readProjectHandoverPreparation(service: MultimodalHandoversService, principal: CorePrincipal, inputParams: unknown, inputQuery: unknown) {
   const scope = ProjectHandoverParams.parse(inputParams), raw = z.record(z.unknown()).parse(inputQuery ?? {});
   for (const key of ["offset", "limit"]) if (typeof raw[key] === "string" && /^\d+$/.test(raw[key] as string)) raw[key] = Number(raw[key]);
@@ -53,6 +54,13 @@ export async function readStationTaskPositions(service: MultimodalHandoversServi
     if (transfer && (transfer.receiverEnterpriseId !== scope.enterpriseId || transfer.sourceEnterpriseId !== source.waybill.operatorEnterpriseId
       || requestFingerprint(transfer.source) !== requestFingerprint(source.project!.reference)))
       throw new MultimodalError("denied", "原存储的项目双边执行依据不符");
+    if (query.process === "rework") {
+      const options = await projectReworkOptionsIn(workflow, context, stay);
+      await workflow.enterprise(context, scope.enterpriseId, "handovers:read");
+      return StationTaskPositions.parse({ stayId: stay.id, stayRevision: stay.revision, node: stay.node, projectTransfer: transfer,
+        process: query.process, arrived: Boolean(source.waybill.arrivedAt), offset: query.offset, limit: query.limit,
+        total: options.length, positions: options.slice(query.offset, query.offset + query.limit) });
+    }
     const incoming = query.process === "unload", facts = await workflow.cargoFacts(context, stay.orderId);
     const projectLoadPositions = transfer && query.process === "load" ? service.tasks.projectLoadPositionIds(stay, facts) : undefined;
     const positions = facts.positions.filter(value => {

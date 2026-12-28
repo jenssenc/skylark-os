@@ -1,6 +1,28 @@
 /** 官网装配边界的有限名称映射；不新建Runtime、认证或业务路由，原动作及收据仍由原端口处理。 */
 import { ClientError, type ClientAccessPort, type ClientContribution, type ClientDestination, type ClientOperationReference,
   type ClientOperationResult, type ClientOperationStore } from "@rental-os/platform-client-contracts";
+import { invoiceRequestKey } from "./finance/results";
+import { surplusKey } from "./finance/surplus";
+import { aftercareGroup } from "./transport/aftercare-result";
+
+// 不同入口可处理同一原对象。只比较端口产生的定位，不解析定位授予任何业务权限。
+function originalGroup(value: ClientOperationReference) {
+  if (/^(?:multimodal[.])?customer-communications-subscriptions?$/.test(value.routeId)
+    && ["toggle-topic", "enable", "disable"].includes(value.actionId)) return "subscription";
+  if (/^(?:multimodal\.)?customer-communications-support-(reply|close|reopen)$/u.test(value.routeId)
+    && ["reply", "close", "reopen"].includes(value.actionId)) return "support";
+  switch (value.actionId) {
+    case "confirm-transport-delivery": case "verify-transport-delivery-proxy": case "dispute-transport-delivery-proxy": return "delivery";
+    case "save-address": case "default-address": case "delete-address": return "address";
+    case "confirm-statement": case "dispute-statement": case "decide-statement-lines": return "statement";
+    case "request-quote-negotiation": case "accept-quote": return "quote";
+    case "authorize-project-coordinator": case "revoke-project-coordinator": return "coordination";
+    case "submit-demand": case "withdraw-demand": case "save-demand-lines": case "save-demand-addresses": return "demand";
+    case "save-recurring-template": case "activate-recurring-template": case "pause-recurring-template":
+    case "end-recurring-template": case "generate-recurring-drafts": return "template";
+    default: return aftercareGroup(value.actionId);
+  }
+}
 
 /** 旧业务端口保留原路由/原收据；仅在唯一官网装配边界满足公共Runtime的Core命名空间。 */
 export function namespaceMultimodalWebsite(contribution: ClientContribution, access: ClientAccessPort, operations: ClientOperationStore) {
@@ -52,7 +74,15 @@ export function namespaceMultimodalWebsite(contribution: ClientContribution, acc
         if (value.coreId !== contribution.coreId || originals.has(value.routeId)) return value;
         return names.has(value.routeId) ? reference(value, true) : value;
       }); },
-      save: (scope, value) => operations.save(scope, reference(value, false)),
+      async save(scope, value) {
+        const original = reference(value, false), group = originalGroup(original), invoice = invoiceRequestKey(original), surplus = surplusKey(original);
+        // 公共 pending 已核当前路由。持久化前再查跨页的相反决定，原号读取和移除不受此限制。
+        if ((group || invoice || surplus) && (await operations.read(scope)).some(prior => prior.coreId === original.coreId
+          && prior.operationKey !== original.operationKey && (surplus ? surplusKey(prior) === surplus : invoice ? invoiceRequestKey(prior) === invoice
+            : prior.targetId === original.targetId && originalGroup(prior) === group)))
+          throw new ClientError("operation_pending");
+        await operations.save(scope, original);
+      },
       async remove(scope, value) {
         const original = reference(value, false), stored = (await operations.read(scope)).find(candidate => candidate.coreId === value.coreId
           && candidate.operationKey === value.operationKey && candidate.actionId === value.actionId && candidate.targetId === value.targetId

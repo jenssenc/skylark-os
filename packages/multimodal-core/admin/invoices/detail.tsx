@@ -1,12 +1,12 @@
 /** 票据详情分列原申请、真实原票、业务匹配和税务事件；只显示原Core金额及独立状态。 */
 import { useFinanceObserver } from "../directory-shared";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
 import { Alert, Button, CorePage, Form, Input, ListSection, QueryState, Select, Table, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { DataTableMoney, RecordDetailLayout, RecordDetailStack, RecordFacts } from "@rental-os/platform-admin/ui";
-import { canRecordInvoiceRedInformation, InvoiceDetailSchema, InvoiceId, InvoiceObservationSchema, InvoiceRequestExportSchema, InvoiceRequestSchema, RedInvoiceQuotaSchema, unresolvedInvoiceEvents } from "../../src/invoices/contracts";
-import { InvoiceQuotaReadSchema } from "../../src/invoices/quota-read-contracts";
+import { canRecordInvoiceRedInformation, InvoiceDetailSchema, InvoiceId, InvoiceObservationSchema, InvoiceRequestExportSchema, InvoiceRequestSchema, unresolvedInvoiceEvents } from "../../src/invoices/contracts";
+import { invoiceRequestQuota } from "./request-line-quota";
 import { invoiceCorrectionFromBookAction } from "./correction-request-source";
 import { invoiceAction, invoiceEventLabels, invoiceEventOutcomes, invoiceForms, type InvoiceFormKind } from "./form";
 import { invoiceRequestSplitAction } from "./request-splits";
@@ -30,7 +30,9 @@ function activeIncomingMatch({ book, document, matches, legallyVoided }: z.infer
   return match;
 }
 export function InvoiceDetailPage({ files }: { files?: InvoiceAdminFiles }) {
-  const { params } = useInvoiceNavigation(), { queryKey } = useCoreRequest();
+  const { params, can } = useInvoiceNavigation(), { queryKey } = useCoreRequest(), session = useCoreSession();
+  if (!session.data || !session.isCurrent("multimodal") || !can("invoices:read"))
+    return <Alert type="warning" title="当前无法读取本企业票据，请核对岗位和读取权限" />;
   // 身份或范围切换同时释放原下载寿命和导出内容，不能只更换查询缓存。
   return <InvoiceDetail key={JSON.stringify([queryKey, params])} files={files} />;
 }
@@ -39,35 +41,54 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
   const session = useCoreSession(), tenantId = session.data?.tenantId;
   const [exported, setExported] = useState<z.infer<typeof InvoiceRequestExportSchema>>(), lifetime = useRef(new AbortController());
   const [downloadError, setDownloadError] = useState<unknown>(), [downloading, setDownloading] = useState(false);
-  useEffect(() => () => lifetime.current.abort(), []);
-  const query = useQuery<Detail>({ queryKey: [...queryKey, "invoice-detail", enterpriseId, kind, recordId], queryFn: async ({ signal }) => {
+  const mayRead = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("invoices:read");
+  const query = useQuery<Detail>({ queryKey: [...queryKey, "invoice-detail", enterpriseId, kind, recordId],
+    gcTime: 0, refetchOnMount: "always", retry: false, queryFn: async ({ signal }) => {
+    if (!mayRead()) throw new Error("当前票据读取权限已变化");
     if (!["requests", "books", "observations"].includes(kind)) throw new Error("票据记录类型无效");
-    const result = await request(invoicePath(enterpriseId, `${kind}/${recordId}`), { signal });
+    const result = await request(invoicePath(enterpriseId, `${kind}/${InvoiceId.parse(recordId)}`), { signal });
+    signal.throwIfAborted();
     const detail: Detail = kind === "requests" ? { kind, value: InvoiceRequestSchema.parse(result) } : kind === "observations" ? { kind, value: InvoiceObservationSchema.parse(result) }
       : { kind: "books", value: InvoiceDetailSchema.parse(result) };
     const original = detail.kind === "books" ? detail.value.book : detail.value;
-    if (original.enterpriseId !== enterpriseId || original.id !== recordId) throw new Error("票据详情与原企业或记录不一致");
+    if (!mayRead() || original.tenantId !== tenantId || original.enterpriseId !== enterpriseId || original.id !== recordId
+      || detail.kind === "books" && (detail.value.document.id !== detail.value.book.documentId || detail.value.document.tenantId !== tenantId))
+      throw new Error("票据详情与当前企业、原记录或读取权限不一致");
     return detail;
   } });
-  const value = query.error ? undefined : query.data, blocked = !value || query.isFetching;
-  const readable = Boolean(tenantId) && session.isCurrent("multimodal") && can("invoices:read"), ready = readable && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle";
+  const ready = mayRead() && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
+  const value = ready ? query.data : undefined, blocked = !value;
+  // 刷新或撤权时终止旧版本的读取。后续下载使用新信号，旧请求只能结束自己的状态。
+  useLayoutEffect(() => {
+    const controller = new AbortController(); lifetime.current = controller;
+    setExported(undefined); setDownloadError(undefined); setDownloading(false);
+    return () => controller.abort();
+  }, [request, value]);
+  const download = async (attachment: Parameters<InvoiceAdminFiles["download"]>[0]) => {
+    const { signal } = lifetime.current;
+    if (!files || blocked || downloading || signal.aborted || !mayRead()) return;
+    setDownloading(true); setDownloadError(undefined);
+    try { await files.download(attachment, { enterpriseId, signal }); }
+    catch (error) { if (!signal.aborted) setDownloadError(error); }
+    finally { if (!signal.aborted) setDownloading(false); }
+  };
   const currentIncomingMatch = ready && value?.kind === "books" && value.value.book.tenantId === tenantId
     && value.value.book.enterpriseId === enterpriseId && value.value.book.id === recordId ? activeIncomingMatch(value.value) : undefined;
   const linkedRequest = ready && value?.kind === "requests" && value.value.tenantId === tenantId && value.value.documentId ? value.value : undefined;
   const linkedBook = useQuery({ queryKey: [...queryKey, "invoice-request-book", enterpriseId, linkedRequest?.id, linkedRequest?.revision],
-    enabled: Boolean(linkedRequest), queryFn: async ({ signal }) => {
+    enabled: Boolean(linkedRequest), gcTime: 0, staleTime: 0, refetchOnMount: "always", retry: false, queryFn: async ({ signal }) => {
       if (!linkedRequest) throw new Error("当前原申请没有已登记票据");
       const result = await request(invoicePath(enterpriseId, "books"), { params: { requestId: linkedRequest.id, offset: 0, limit: 2 }, signal });
       signal.throwIfAborted();
       if (!session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("当前原票读取权限已变化");
       return invoiceBookForRequest(result, linkedRequest);
     } });
+  const book = linkedRequest && linkedBook.isSuccess && linkedBook.isFetchedAfterMount && !linkedBook.isPlaceholderData && linkedBook.fetchStatus === "idle" ? linkedBook.data : undefined;
   const observer = useFinanceObserver();
   const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: "返回票据", slot: "navigation", to: destination("invoices-enterprise", { enterpriseId }) },
-    { id: "refresh", kind: "command", label: "刷新原记录", slot: "tools", intent: "refresh", execute: () => query.refetch({ throwOnError: true }) }];
+    { id: "refresh", kind: "command", label: "刷新原记录", slot: "tools", intent: "refresh", disabled: query.isFetching || downloading, execute: () => query.refetch({ throwOnError: true }) }];
   const action = (id: InvoiceFormKind) => actions.push({ id, kind: "navigate", label: invoiceForms[id].title, permissions: permit(invoiceForms[id].permission), disabled: blocked, to: invoiceAction(enterpriseId, id, recordId) });
   if (value?.kind === "requests") {
-    const book = linkedRequest && linkedBook.isSuccess && !linkedBook.isPlaceholderData && linkedBook.fetchStatus === "idle" ? linkedBook.data : undefined;
     if (book) actions.push({ id: "view-issued-invoice", kind: "navigate", label: book.state === "quarantined" ? "核对已登记真票" : "查看原票账簿",
       permissions: permit("invoices:read"), to: destination("invoice-detail", { enterpriseId, kind: "books", recordId: book.id }) });
     if (query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") {
@@ -90,9 +111,18 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
     if (["approved", "issuing", "unknown", "completed"].includes(application.state)) actions.push({ id: "export", kind: "command",
       label: forIssuance ? "导出开具准备资料" : "导出原申请资料", intent: "review", permissions: permit("invoices:read"),
       disabled: blocked || !ready || application.tenantId !== tenantId,
-      execute: async () => { const output = InvoiceRequestExportSchema.parse(await request(invoicePath(enterpriseId, `requests/${recordId}/export`), { signal: lifetime.current.signal }));
-        lifetime.current.signal.throwIfAborted();
-        if (!session.isCurrent("multimodal") || !can("invoices:read") || output.usage && output.usage.requestRevision !== application.revision)
+      execute: async () => {
+        const { signal } = lifetime.current;
+        if (!mayRead()) throw new Error("当前申请读取权限已变化");
+        setExported(undefined);
+        const output = InvoiceRequestExportSchema.parse(await request(invoicePath(enterpriseId, `requests/${recordId}/export`), { signal }));
+        signal.throwIfAborted();
+        const content = JSON.parse(output.content), original = InvoiceRequestSchema.parse(content.request);
+        if (!mayRead() || JSON.stringify(original) !== JSON.stringify(application) || output.externalOperationId !== application.externalOperationId
+          || Boolean(output.usage) !== Boolean(content.usage)
+          || output.usage && (output.usage.requestRevision !== application.revision || content.usage?.kind !== output.usage.kind
+            || content.usage.requestRevision !== application.revision || content.usage.exportedAt !== output.usage.exportedAt
+            || output.usage.kind === "issue_preparation" && (!forIssuance || !can("invoices:review"))))
           throw new Error("当前原申请或读取权限已变化，请刷新后重新导出");
         setExported(output);
         const url = URL.createObjectURL(new Blob([output.content], { type: output.mediaType }));
@@ -143,7 +173,8 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
       { key: "buyer", label: "购买方", value: invoice?.header.buyer.legalName ?? "—" },
       { key: "amount", label: kind === "observations" ? "待核含税额" : kind === "requests" ? "申请含税额" : "票面含税额", value: invoice ? money(invoice.amounts.gross) : "—" },
       { key: "id", label: "记录编号", value: recordId }]}>
-    <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {query.fetchStatus === "paused" && <Alert type="warning" title="原票据读取已暂停，请恢复连接后再核对" />}
+    <QueryState loading={query.fetchStatus !== "paused" && (query.isPending || query.isFetching)} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
       {value?.kind === "observations" && <RecordDetailStack>
         <ListSection title="同号异文原提交"><Alert type={value.value.state === "pending" ? "warning" : "info"} title={value.value.state === "pending" ? "受影响费用暂停继续开具" : "已保留核实依据"}
           description="这份提交与原税务号码的既有登记不同，保留原始内容和附件；原票及原申请占用保持独立。" />
@@ -156,12 +187,7 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
             { title: "未税额", key: "net", render: (_, row) => money(row.amounts.net) }, { title: "税额", key: "tax", render: (_, row) => money(row.amounts.tax) }, { title: "含税额", key: "gross", render: (_, row) => money(row.amounts.gross) }]} /></ListSection>
         <ListSection title="本次提交原附件">{Boolean(downloadError) && <Alert type="error" title="原文件读取失败" description={enterpriseOperationFailure(downloadError)} />}
           <Table rowKey="attachmentId" pagination={false} dataSource={value.value.registration.attachments} columns={[{ title: "原始文件", dataIndex: "fileName" },
-            { title: "操作", key: "download", render: (_, attachment) => <Button disabled={!files || blocked || downloading} onClick={async () => {
-              setDownloading(true); setDownloadError(undefined);
-              try { await files!.download(attachment, { enterpriseId, signal: lifetime.current.signal }); }
-              catch (error) { if (!lifetime.current.signal.aborted) setDownloadError(error); }
-              finally { if (!lifetime.current.signal.aborted) setDownloading(false); }
-            }}>读取原文件</Button> }]} /></ListSection>
+            { title: "操作", key: "download", render: (_, attachment) => <Button disabled={!files || blocked || downloading} onClick={() => download(attachment)}>读取原文件</Button> }]} /></ListSection>
         {value.value.resolution && <ListSection title="差异核实结果"><RecordFacts items={[{ key: "book", label: "核实的本企业账簿", value: value.value.resolution.bookId },
           { key: "reference", label: "外部核实引用", value: value.value.resolution.externalReference }, { key: "evidence", label: "核实依据", value: value.value.resolution.evidence, wide: true },
           { key: "transcription", label: "录入更正版本", value: value.value.resolution.transcriptionId ?? "确认原登记正确" },
@@ -169,7 +195,8 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
       </RecordDetailStack>}
       {value?.kind === "requests" && <RecordDetailStack>
         {linkedRequest && <QueryState loading={linkedBook.isFetching} error={linkedBook.error} onRetry={() => linkedBook.refetch({ throwOnError: true })}>
-          {linkedBook.isSuccess && linkedBook.data === null && <Alert type="info" title="已保存原票引用，当前范围未读到本企业对应账簿" />}
+          {linkedBook.fetchStatus === "paused" && <Alert type="info" title="原票账簿读取已暂停，恢复连接后请重新核对" />}
+          {book === null && <Alert type="info" title="已保存原票引用，当前范围未读到本企业对应账簿" />}
         </QueryState>}
         <ListSection title="原申请与占用依据"><RecordFacts items={[{ key: "taxChannel", label: "开票渠道", value: value.value.header.channel }, { key: "lines", label: "申请明细", value: value.value.lines.length + " 行" },
           { key: "net", label: "未税额", value: money(value.value.amounts.net) }, { key: "tax", label: "税额", value: money(value.value.amounts.tax) },
@@ -203,12 +230,7 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
           { title: "未税额", key: "net", render: (_, row) => money(row.amounts.net) }, { title: "税额", key: "tax", render: (_, row) => money(row.amounts.tax) }, { title: "含税额", key: "gross", render: (_, row) => money(row.amounts.gross) }
         ]} /></ListSection>
         <ListSection title="真实票据文件">{Boolean(downloadError) && <Alert type="error" title="原文件读取失败" description={enterpriseOperationFailure(downloadError)} />}<Table rowKey="attachmentId" pagination={false} dataSource={value.value.document.attachments} columns={[
-          { title: "原始文件", dataIndex: "fileName" }, { title: "操作", key: "download", render: (_, attachment) => <Button disabled={!files || blocked || downloading} onClick={async () => {
-            setDownloading(true); setDownloadError(undefined);
-            try { await files!.download(attachment, { enterpriseId, signal: lifetime.current.signal }); }
-            catch (error) { if (!lifetime.current.signal.aborted) setDownloadError(error); }
-            finally { if (!lifetime.current.signal.aborted) setDownloading(false); }
-          }}>读取原文件</Button> }
+          { title: "原始文件", dataIndex: "fileName" }, { title: "操作", key: "download", render: (_, attachment) => <Button disabled={!files || blocked || downloading} onClick={() => download(attachment)}>读取原文件</Button> }
         ]} /></ListSection>
         <ListSection title="隔离原票红字更正"><Table rowKey="id" pagination={false} dataSource={value.value.corrections} columns={[
           { title: "原蓝票", dataIndex: "blueDocumentId" }, { title: "真实红票", dataIndex: "redDocumentId" }, { title: "核实依据", dataIndex: "evidence" }
@@ -251,30 +273,35 @@ function InvoiceDetail({ files }: { files?: InvoiceAdminFiles }) {
   </RecordDetailLayout>;
 }
 export function InvoiceQuotaPanel({ enterpriseId }: { enterpriseId: string }) {
-  const { queryKey } = useCoreRequest();
+  const { queryKey } = useCoreRequest(), { can } = useInvoiceNavigation(), session = useCoreSession();
+  if (!session.isCurrent("multimodal") || !can("invoices:read")) return null;
   return <InvoiceQuotaForm key={JSON.stringify([queryKey, enterpriseId])} enterpriseId={enterpriseId} />;
 }
 function InvoiceQuotaForm({ enterpriseId }: { enterpriseId: string }) {
   const { request, queryKey } = useCoreRequest(), [form] = Form.useForm<{ kind: string; id: string }>(), [target, setTarget] = useState<{ kind: string; id: string }>();
-  const query = useQuery({ queryKey: [...queryKey, "invoice-quota", enterpriseId, target], enabled: Boolean(target), queryFn: async ({ signal }) => {
-    const value = await request(invoicePath(enterpriseId, `${target!.kind}/${target!.id}`), { signal });
-    const quota = target!.kind === "quotas" ? InvoiceQuotaReadSchema.parse(value) : RedInvoiceQuotaSchema.parse(value);
-    if (("chargeId" in quota ? quota.chargeId : quota.allocationId) !== target!.id) throw new Error("票据额度与原费用或蓝票分配不一致");
-    return quota;
+  const kind = Form.useWatch("kind", form), id = Form.useWatch("id", form);
+  const selected = Boolean(target && target.kind === kind && target.id === id);
+  const query = useQuery({ queryKey: [...queryKey, "invoice-quota", enterpriseId, target], enabled: selected,
+    gcTime: 0, staleTime: 0, retry: false, refetchOnMount: "always", queryFn: async ({ signal }) => {
+    if (!target) throw new Error("请选择要核对的原记录");
+    const value = await request(invoicePath(enterpriseId, `${target.kind}/${target.id}`), { signal });
+    signal.throwIfAborted();
+    return invoiceRequestQuota(value, { kind: target.kind === "quotas" ? "blue" : "red", id: target.id }).value;
   } });
   const editor = useCoreForm({ form, permissions: permit("invoices:read"), onSave: async values => {
     const id = InvoiceId.parse(values.id); if (!["quotas", "red-quotas"].includes(values.kind)) throw new Error("额度类型无效");
     if (target?.kind === values.kind && target.id === id) await query.refetch({ throwOnError: true });
     else setTarget({ kind: values.kind, id });
   } });
-  const value = query.isSuccess && !query.error && !query.isPlaceholderData && !query.isFetching && query.fetchStatus === "idle" ? query.data : undefined;
+  const value = selected && query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   return <ListSection title="蓝票与红冲额度核对"><Form form={form} layout="vertical" {...editor.formProps}>
     <Form.Item name="kind" label="额度类型" rules={[{ required: true }]}><Select options={[{ value: "quotas", label: "费用可开蓝票额度" }, { value: "red-quotas", label: "原蓝票分配可红冲额度" }]} /></Form.Item>
     <Form.Item name="id" label="原实际费用或蓝票分配编号" rules={[{ required: true }]}><Input /></Form.Item>
     <Button disabled={editor.busy} onClick={async () => editor.submit(await form.validateFields())}>核对原额度</Button>
     {Boolean(editor.error) && <Alert type="error" title="请核对原记录编号及额度类型" />}
-    {target && query.fetchStatus === "paused" && <Alert type="warning" title="额度尚未重新核实" description="当前读取已暂停，请恢复连接后重试。" />}
-    {target && <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{value && <RecordFacts items={[
+    {target && !selected && <Alert type="info" title="额度类型或原编号已更改，请重新核对" />}
+    {selected && query.fetchStatus === "paused" && <Alert type="warning" title="额度尚未重新核实" description="当前读取已暂停，请恢复连接后重试。" />}
+    {selected && query.fetchStatus !== "paused" && <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{value && <RecordFacts items={[
       { key: "source", label: "chargeId" in value ? "本次核对费用" : "本次核对蓝票分配", value: "chargeId" in value ? value.chargeId : value.allocationId },
       { key: "base", label: "原业务或蓝票含税额", value: money("eligible" in value ? value.eligible.gross : value.original.gross) },
       ...("blue" in value ? [{ key: "blue", label: "有效蓝票原含税额", value: money(value.blue.gross) }] : []), { key: "red", label: "实际已红冲", value: money(value.red.gross) },

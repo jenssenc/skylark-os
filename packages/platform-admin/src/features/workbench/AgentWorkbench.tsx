@@ -5,6 +5,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { coreNavigationEntries, corePageKey, corePageText } from "@rental-os/core-contracts";
 import { usePlatformApplication, type PlatformAgentPageProps } from "../../application-context";
 import { useCoreSession } from "../../core/useCoreSession";
+import { useOriginalTaskReadLifetime } from "../../core/useOriginalTaskReadLifetime";
 import { useLocale } from "../../app/locale";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import { AGENT_CAPABILITIES_PATH, canManageAgentCapabilities } from "../agent-capabilities/client";
@@ -20,7 +21,7 @@ import { WorkEntries } from "./WorkEntries";
 import { AgentTaskCollection, supportsTaskDelivery } from './AgentTaskCollection';
 import { useAgentTaskCollectionCoreSelection, useAgentTaskCollectionViewLink } from './agent-task-collection-location';
 import { agentTaskSourcesForView, agentWorkbenchScopeCoreIds } from './agent-task-collection-scope';
-import { agentTaskContainerKeyForCore, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
+import { agentTaskContainerKeyForCore, canReadAgentMandates, resolveAgentTaskDestination, visibleAgentTaskSources } from './agent-task-sources';
 import { AssistantWorkScope, useAgentWorkspaceControls, useAssistantTaskScene, type RolePreferences } from "./AgentResultWorkspace";
 import { AgentDemoConversation } from "./AgentDemo";
 import { useMemo, useState, useSyncExternalStore } from "react";
@@ -54,7 +55,7 @@ function useManualPages(roleId?: string) {
     const page = pages.get(key), scope = container(link), id = manualPageKey(role, link);
     if (!page || scope === null || destinations.get(key) !== page.path) return [];
     const current = () => epoch === runtime.currentSessionEpoch() && pages.get(key) === page && container(link) === scope
-      && role.skills.some(skill => skill.coreId === coreId && directory.isCurrent(skill))
+      && role.skills.some(skill => skill.coreId === coreId && directory.matchesPageScope(skill, pageId))
       && cores.canAccess(coreId, page.definition.permissions);
     if (!current()) return [];
     return [{ ...link, id, key, roleId: role.id, title: corePageText(page.definition.title, locale),
@@ -231,8 +232,8 @@ export function AgentTaskViewSwitch({ view, chosen = "*" }: { view: PersonalView
       { value: "recent", label: en ? "Recent" : "最近打开" }]}
     onChange={next => {
       if (next === view) return;
-      const target = viewLink(next);
-      navigate(target.to + (role ? "&role=" + encodeURIComponent(role) : ""), { state: target.state });
+      const target = viewLink(next, role);
+      navigate(target.to, { state: target.state });
     }} />;
 }
 
@@ -246,6 +247,11 @@ function PinAction({ role }: { role: AssistantProfile }) {
 
 function RoleMark({ role }: { role: AssistantProfile }) {
   return <span className="agent-role-mark" data-icon={role.icon}><AssistantMark icon={role.icon} size={34} /></span>;
+}
+
+function OpenBusinessWorkbench() {
+  const navigate = useNavigate(), en = useLocale().locale === "en-US";
+  return <Button onClick={() => navigate("/work")}>{en ? "Open business workbench" : "进入业务工作台"}</Button>;
 }
 
 /** The directory and role home use the same authorized projection. Only a
@@ -274,6 +280,7 @@ export function AssistantDirectory({ compact = false }: { compact?: boolean }) {
         title={visible.length ? en ? "No assistants in this view" : "此分类没有助手" : en ? "No assistants available in this scope." : "当前没有可用的岗位助手。"}
         action={visible.length ? <Button onClick={() => setMode("all")}>{en ? "Show all assistants" : "查看全部助手"}</Button> : undefined} />}
     </QueryState>
+    {!compact && !visible.length && <OpenBusinessWorkbench />}
     {!compact && visible.length > 0 && <div className="agent-role-filter">
       <Segmented<string> aria-label={en ? "Assistant directory" : "助手分类"} value={mode} onChange={setMode} options={[
         { value: "all", label: en ? "All" : "全部" }, { value: "pinned", label: en ? "Pinned" : "已固定" },
@@ -486,7 +493,7 @@ function BusinessRecordLinks({ role, manual }: {
     const current = () => scope !== null && epoch === runtime.currentSessionEpoch()
       && pages.get(entry.key) === page && cores.isCurrent(coreId) && scopeKey(coreId, pageId) === scope
       && cores.canAccess(coreId, page.definition.permissions) && role.skills.some(skill =>
-        skill.coreId === coreId && skill.requiredPages.includes(pageId) && directory.isCurrent(skill));
+        skill.coreId === coreId && skill.requiredPages.includes(pageId) && directory.matchesPageScope(skill, pageId));
     return [{ ...entry, available: current(), open() {
       if (!current()) { refresh(n => n + 1); return; }
       const href = coreWorkLocation(entry, { coreId, pageId }, pages, target => target === page && current());
@@ -518,12 +525,14 @@ function OriginalRecords({ roleId }: { roleId: string }) {
     <p className="agent-desk-hint">{en ? "Assistant deliverables are unavailable here. Open a business page to check the original record."
       : "当前未接入助手成果。你可以到业务页核对原始记录，办理结果以原单据为准。"}</p>
     <h2>{en ? "Business records" : "查找业务记录"}</h2>
-    <QueryState loading={directory.isPending || cores.isPending} error={directory.errors[0] ?? cores.error}
-      onRetry={directory.refetch}>
+    <QueryState loading={directory.isPending || cores.isPending && cores.fetchStatus !== "paused"}
+      error={cores.error ?? (cores.isPending && cores.fetchStatus === "paused" ? true : directory.errors[0])}
+      onRetry={cores.error || cores.isPending ? () => cores.refetch() : directory.refetch}>
       {roles.length ? roles.map(role => <BusinessRecordLinks key={role.id} role={role} />) :
-        <Button onClick={() => navigate(roleId ? "/agent?view=deliveries" : "/agent?view=new")}>
-          {roleId ? en ? "Clear assistant filter" : "清除助手筛选" : en ? "All assistants" : "查看全部助手"}</Button>}
+        roleId && <Button onClick={() => navigate("/agent?view=deliveries")}>
+          {en ? "Clear assistant filter" : "清除助手筛选"}</Button>}
     </QueryState>
+    {!roles.length && <OpenBusinessWorkbench />}
   </section>;
 }
 
@@ -541,10 +550,12 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
   const { pages, preparationFor, agentTaskSources } = usePlatformApplication(), cores = useCoreSession();
   const runtime = useAdminRuntime(), session = useAdminSession();
   const Panel = preparationFor?.(skill);
-  const assignment = skill.tools?.some(tool => tool.effectLevel === "commit") && agentTaskSources?.find(source =>
+  const taskSource = agentTaskSources?.find(source =>
     source.coreId === skill.coreId && source.taskBinding?.presetId === skill.id
       && source.taskBinding.templateVersion === skill.configuration?.templateVersion);
-  const transfer = usePreparationPage(skill);
+  const assignment = taskSource && skill.tools?.some(tool => tool.effectLevel === "commit");
+  const readTask = taskSource && skill.tools?.length === 1 && skill.tools[0].effectLevel === "read";
+  const transfer = usePreparationPage(skill), lifetime = useOriginalTaskReadLifetime(runtime);
   const navigate = useNavigate(), { locale } = useLocale(), en = locale === "en-US";
   const [conflict, setConflict] = useState(false);
   const value = workspace.draft, example = corePageText(skill.prompt, locale);
@@ -552,17 +563,19 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
   const back = assistantPath(role.id), key = agentCapabilityKey(skill);
   const current = () => role.skills.includes(skill) && directory.isCurrent(skill) && (!skill.configuration || !!Panel);
   const openOriginal = async (taskId: string) => {
-    if (!assignment || !pages || !current() || document.hidden) throw Error("AI_SCOPE_CHANGED");
-    const destination = await resolveAgentTaskDestination(assignment, { taskId }, { pages, presets: [],
+    if (!taskSource?.taskBinding || !pages || !current() || !transfer.current()) throw Error("AI_SCOPE_CHANGED");
+    const { scene } = taskSource.taskBinding;
+    const destination = await resolveAgentTaskDestination(taskSource, { taskId, sceneCode: scene.code, sceneVersion: scene.version }, { pages, presets: [],
       isCapabilityCurrent: directory.isCurrent, canReadPage: cores.canReadPage, subjectId: session.user?.id,
-      signal: runtime.currentSessionSignal(), current: () => current() && !document.hidden && directory.matchesPageScope(skill, assignment.pageId) });
+      signal: runtime.currentSessionSignal(), current: () => transfer.current() && lifetime.current() && current()
+        && directory.matchesPageScope(skill, taskSource.pageId) });
     navigate(destination());
   };
   const openPage = (pageId: string, params: Record<string, string>, reference?: unknown) => {
     if (!pages || !current() || !directory.matchesPageScope(skill, pageId)) return;
     const href = coreWorkLocation(skill, { coreId: skill.coreId, pageId, params }, pages,
       page => page.definition.purpose !== "original_read" && cores.canAccess(skill.coreId, page.definition.permissions));
-    if (!href || !current() || document.hidden) return;
+    if (!href || !current() || !transfer.current()) return;
     if (reference === undefined) navigate(href);
     else transfer.open(pageId, href, reference);
   };
@@ -601,10 +614,17 @@ function PrepareSkillGoal({ role, skill }: { role: AssistantProfile; skill: Agen
     {Panel && skill.configuration && current() && <>
       <AgentCapabilityScope skill={skill} />
       <Panel configuration={skill.configuration} returned={transfer.returned} draft={workspace.contextDraft}
-        assignment={assignment ? { goal: value, openOriginal } : undefined}
+        readTask={readTask ? { goal: value, openOriginal } : undefined}
+        assignment={assignment ? { goal: value, openOriginal, startTurn(goal, fields) {
+          if (!workspace.contextDraft || !current() || !transfer.current() || document.hidden || goal.length > 4000) return false;
+          workspace.contextDraft.update(() => fields);
+          change(goal);
+          return true;
+        } } : undefined}
         isCurrent={current} openPage={openPage} />
     </>}
     <p className="agent-desk-hint">{assignment ? en ? "Review the proposal in My tasks before any business action." : "交办后，在「我的任务」审阅方案并决定是否批准。"
+      : readTask ? en ? "Open the original task in My tasks. Confirm any changes on the business page." : "在「我的任务」查看原方案，业务变更需回原页面确认。"
       : Panel ? en ? "This skill checks records. Follow up manually on the business page." : "当前技能可核对业务资料。跟进待办由你在原业务页办理。"
       : en ? "Draft only. No model or task will run. Reopen this draft in My tasks until you refresh or sign out."
       : "这里只准备目标，不会调用模型或执行任务。离开后可从「我的任务」继续编辑，刷新或退出会清除草稿。"}</p>
@@ -645,10 +665,10 @@ export function AssistantDesk({ id }: { id: string }) {
   const directory = useAgentCapabilityDirectory(), en = locale === "en-US";
   const taskScene = useAssistantTaskScene();
   const role = workspace.assistants?.find(item => item.id === id);
-  if (!role) return <QueryState loading={directory.isPending} error={directory.errors[0]} onRetry={directory.refetch}>
+  if (!role) return <><QueryState loading={directory.isPending} error={directory.errors[0]} onRetry={directory.refetch}>
     <Empty description={en ? "Assistant unavailable" : "这位助手当前不可用"}>
       <Button onClick={() => navigate("/agent?view=new")}>{en ? "All assistants" : "查看全部助手"}</Button></Empty>
-  </QueryState>;
+  </QueryState><OpenBusinessWorkbench /></>;
   const shortcuts = role.skills.filter(skill => !workspace.skillPreferences?.hidden.has(agentCapabilityKey(skill)));
   const preference = workspace.rolePreferences?.get(role);
   const choice = selection || preference?.skill;
@@ -874,19 +894,25 @@ export function PersonalWork({ section }: { section: "deliveries" | "mandates" }
   const options = usePlatformApplication(), en = useLocale().locale === "en-US", navigate = useNavigate();
   const cores = useCoreSession(), { businessNames } = useAgentWorkspaceControls();
   const [params] = useSearchParams(), roleId = workRole(params);
-  const [chosen, choose] = useState("*");
+  const [chosen, choose] = useAgentTaskCollectionCoreSelection(section);
+  const viewLink = useAgentTaskCollectionViewLink(chosen);
   const outputs = section === "deliveries";
   const sources = agentTaskSourcesForView(options.agentTaskSources ?? [], "tasks")
     .filter(source => outputs ? supportsTaskDelivery(source) : !!source.mandates);
   const connected = sources.length > 0;
-  const ids = [...new Set(visibleAgentTaskSources(sources, options.pages ?? new Map(), cores.canAccess, "*", cores.canReadPage)
-    .map(source => source.coreId))];
+  const pages = options.pages ?? new Map();
+  const visible = outputs ? visibleAgentTaskSources(sources, pages, cores.canAccess, "*", cores.canReadPage)
+    : sources.filter(source => canReadAgentMandates(source, pages, cores));
+  const ids = [...new Set(visible.map(source => source.coreId))];
   const lost = chosen !== "*" && !ids.includes(chosen);
   return <main className="platform-agent-workbench agent-personal-work">
     <header className="agent-role-heading"><div><h1>{outputs ? en ? "Deliverables" : "工作成果" : en ? "Standing instructions" : "持续委托"}</h1>
       {connected && <p>{outputs ? en ? "Review recent work and check the original records." : "查看近期交付的分析、方案、草稿和业务收据。"
         : en ? "Review ongoing work, its limits and the next trigger." : "管理已授权的长期工作，查看上次结果、下次触发条件和执行范围。"}</p>}</div>
-      <Button onClick={() => navigate("/agent?view=tasks" + (roleId ? "&role=" + encodeURIComponent(roleId) : ""))}>{en ? "My tasks" : "我的任务"}</Button></header>
+      <Button onClick={() => {
+        const target = viewLink("tasks", roleId);
+        navigate(target.to, { state: target.state });
+      }}>{en ? "My tasks" : "我的任务"}</Button></header>
     {connected && (ids.length > 1 || chosen !== "*") && <div className="agent-work-scope">
       <Select<string> aria-label={en ? "Business" : "业务范围"} value={chosen} onChange={next => {
         if (next === "*" || ids.includes(next)) choose(next);
@@ -1006,6 +1032,8 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
     }
   }
   const connected = Boolean(options.agentTaskSources?.length);
+  const hasAssistant = workspace.assistants?.some(role => role.skills.some(item => capabilitySource.isCurrent(item)));
+  const coreReadPaused = cores.isPending && cores.fetchStatus === "paused";
   return <main className={`platform-agent-workbench${compose ? " agent-conversation" : home ? " agent-home-page" : " agent-tasks-page"}`} aria-label={titles[view]}>
     {home && !compose && <HomeAssignment />}
     {capability && !Chat && <header className="agent-capability-heading"><h1>{corePageText(capability.title, locale)}</h1>
@@ -1048,11 +1076,13 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
         </div>
       </div>
       <div className="agent-shortcuts">
+        <OpenBusinessWorkbench />
         <Button type="text" onClick={() => navigate("/agent?view=attention")}>{text("等我决定", "Decisions")}<ArrowRightOutlined /></Button>
         <Button type="text" onClick={() => navigate("/agent?view=tasks")}>{text("查看我的任务", "View my tasks")}<ArrowRightOutlined /></Button>
       </div>
     </section> : null}
-    {view !== "new" && !compose && <QueryState loading={cores.isPending} error={cores.error} onRetry={cores.refetch}>
+    {view !== "new" && !compose && !home && (cores.error || coreReadPaused) && <OpenBusinessWorkbench />}
+    {view !== "new" && !compose && <QueryState loading={cores.isPending && !coreReadPaused} error={cores.error ?? coreReadPaused} onRetry={cores.refetch}>
       {view === "home" ? <>
         {connected && <section className="agent-results" aria-label={text("任务进展", "Task progress")}>
           <AgentTaskCollection view="home" summary chosen={chosen} />
@@ -1100,15 +1130,18 @@ export function AgentWorkbench({ view = "home", conversationId, admissionKey, ta
         <div className="agent-section-heading"><AgentTaskViewSwitch view={view} chosen={chosen} />{connected && scope}</div>
         {connected && view === "tasks" && !scopeUnavailable && <UnsentWork chosen={chosen} />}
         {scopeUnavailable && connected ? <Empty description={unavailableLabel} /> : connected ?
-          <WorkFilters><AgentTaskCollection view={view} chosen={chosen} /></WorkFilters> :
+          <WorkFilters><AgentTaskCollection view={view} chosen={chosen} />
+            {!requestedRole && view === "attention" && reviews && <WorkEntries chosen={chosen} kinds={["approvals"]} />}
+          </WorkFilters> :
           <WorkFilters local>
             {view === "tasks" && <UnsentWork chosen={chosen} />}
             <section className="agent-offline-work">
               <EmptyScene scene="empty" compact title={view === "attention" ? text("暂时无法核对助手审批", "Assistant approvals unavailable")
                 : view === "recent" ? text("暂时无法查看最近任务", "Recent tasks unavailable") : text("暂时无法查看已提交的任务", "Submitted tasks unavailable")}
-                description={text("当前环境未接入助手任务记录。可先选择助手整理目标，已办理的业务请到原单据核对。",
-                  "Task history is not connected. Draft a goal with an assistant or check the original business record.")}
-                action={!requestedRole && view === "attention" && reviews ? undefined : <Button type="primary" onClick={() => navigate(requestedRole ? assistantPath(requestedRole)
+                description={text("当前环境未接入助手任务记录。请到业务页核对原单据。",
+                  "Task history is not connected. Check the original records on the business page.")}
+                action={!requestedRole && view === "attention" && reviews ? undefined : !hasAssistant && view !== "recent" ? <OpenBusinessWorkbench />
+                  : <Button type="primary" onClick={() => navigate(requestedRole ? assistantPath(requestedRole)
                   : view === "recent" ? "/work?view=pages" : "/agent?view=new")}>
                   {requestedRole ? text("返回助手", "Back to assistant") : view === "recent"
                     ? text("最近访问的业务页", "Recently visited business pages") : text("选择助手准备目标", "Draft a goal with an assistant")}

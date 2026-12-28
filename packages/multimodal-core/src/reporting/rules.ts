@@ -39,6 +39,32 @@ export function activePeriods(values: PeriodData[], cutoff?: string) {
   const replaced = new Set(confirmed.map(value => value.replacesId));
   return confirmed.filter(value => !replaced.has(value.id));
 }
+// 期间列表和利润共用逐类排重口径。任一行不明确时不能把其余已知行相加冒充该类合计。
+function periodTotals(period: PeriodData) {
+  const totals = new Map<PeriodData["items"][number]["category"], bigint>();
+  for (const category of PeriodCategory.options) {
+    const items = period.items.filter(item => item.category === category);
+    if (items.length && items.every(item => item.amount !== null && item.coreExclusionConfirmed))
+      totals.set(category, items.reduce((sum, item) => sum + signedCents(item.amount!), 0n));
+  }
+  return totals;
+}
+export function confirmedPeriodAmounts(period: PeriodData) {
+  if (period.state !== "confirmed" || !period.confirmedAt) return;
+  const totals = periodTotals(period);
+  const amount = (category: PeriodData["items"][number]["category"], covered: boolean) => {
+    const value = totals.get(category);
+    return covered && value !== undefined ? signedMoney(value) : null;
+  };
+  const gain = totals.get("other_gain"), loss = totals.get("other_loss");
+  return {
+    externalRevenue: amount("external_revenue", period.coverage.revenue),
+    externalCost: amount("external_cost", period.coverage.cost),
+    expenses: amount("period_expense", period.coverage.expenses),
+    taxesPaid: amount("tax_paid", period.coverage.taxes),
+    otherPnl: period.coverage.otherPnl && gain !== undefined && loss !== undefined ? signedMoney(gain - loss) : null
+  };
+}
 export function periodProfit(period: PeriodData | undefined, core: CoreFinancialSummary, query: ReportQuery) {
   const missing: string[] = [];
   if (!period || period.from !== query.from || period.until !== query.until || period.timeZone !== query.timeZone || Object.keys(query.filter).length)
@@ -48,12 +74,8 @@ export function periodProfit(period: PeriodData | undefined, core: CoreFinancial
   if (!reconciled) missing.push("期间资料在截止时尚未确认或核对后业务来源已变化，须保留原版并追加更正确认");
   if (!Object.values(period.coverage).every(Boolean)) missing.push("收入、成本、期间费用、税费及其他损益尚未全部确认完整");
   if (core.revenueNet === null || core.cost === null || core.missing.length) missing.push("Core业务收入与成本存在待齐资料");
-  const totals = new Map<string, bigint>();
-  for (const category of PeriodCategory.options) {
-    const items = period.items.filter(item => item.category === category);
-    if (!items.length || items.some(item => item.amount === null || !item.coreExclusionConfirmed)) missing.push(`补充期间项目${category}尚未明确金额或排除Core重复`);
-    else totals.set(category, items.reduce((sum, item) => sum + signedCents(item.amount!), 0n));
-  }
+  const totals = periodTotals(period);
+  for (const category of PeriodCategory.options) if (!totals.has(category)) missing.push(`补充期间项目${category}尚未明确金额或排除Core重复`);
   const taxes = reconciled && period.coverage.taxes && totals.has("tax_paid") ? signedMoney(totals.get("tax_paid")!) : null;
   if (missing.length) return { value: null, taxes, missing };
   return { value: signedMoney(signedCents(core.revenueNet!) - signedCents(core.cost!) + totals.get("external_revenue")! - totals.get("external_cost")!
@@ -134,7 +156,34 @@ export function operationalMetrics(dataset: ReportingDataset, query: ReportQuery
       [...firstReceipts.missing, ...(weights.some(row => !row.region) ? ["部分首接位置缺少原区域，已单列待核"] : [])])
   ];
 }
-export function resourceReports(dataset: ReportingDataset, query: ReportQuery, policies?: ReadonlyMap<string, PerformancePolicy>): Pick<ReportOutput, "capacities" | "modeRows" | "transferRows" | "performance"> {
+function stationGroups(activities: NonNullable<ReportingDataset["stationActivities"]>) {
+  const groups = new Map<string, { result: NonNullable<ReportOutput["stationGroups"]>[number]; elapsed: bigint; amount: Exact | null }>();
+  for (const { row, task } of activities) {
+    if (!task) continue;
+    const key = JSON.stringify([row.references[0].enterpriseId, row.station.id, row.station.revision, task.process, row.unit]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { elapsed: 0n, amount: null, result: { station: row.station, process: task.process, perHour: task.perHour, unreported: 0,
+        unit: row.unit, planned: 0, finished: 0, pending: 0, cancelled: 0, overruns: 0, workingHours: "", handled: null, references: [] } };
+      groups.set(key, group);
+    }
+    const { result } = group;
+    if (result.perHour !== task.perHour || result.station.title !== row.station.title) reportingConflict("同一场站修订的名称或处理能力不一致");
+    if (task.planned) result.planned++;
+    if (task.finished) result.finished++;
+    if (task.pending) result.pending++;
+    if (task.cancelled) result.cancelled++;
+    if (task.overrun) result.overruns++;
+    group.elapsed += BigInt(task.workingMs);
+    if (row.value === null) result.unreported++;
+    else group.amount = add(group.amount ?? exact(0n), decimal(row.value));
+    result.references.push(...row.references);
+  }
+  return Array.from(groups.values(), ({ result, amount, elapsed }) => ({ ...result,
+    workingHours: fixed(exact(elapsed, 3600000n), 2, "half_up"), handled: amount && fixed(amount, 6, "half_up") }));
+}
+
+export function resourceReports(dataset: ReportingDataset, query: ReportQuery, policies?: ReadonlyMap<string, PerformancePolicy>): Pick<ReportOutput, "capacities" | "modeRows" | "transferRows" | "stationGroups" | "performance"> {
   const candidates = new Map(dataset.businesses.map(value => [businessKey(value.enterpriseId, value.business), value]));
   const capacities = dataset.capacities.filter(value => (!query.filter.mode || value.mode === query.filter.mode)
     && Date.parse(value.window.from) < Date.parse(query.until) && Date.parse(value.window.until) > Date.parse(query.from)).map(value => {
@@ -154,12 +203,24 @@ export function resourceReports(dataset: ReportingDataset, query: ReportQuery, p
       [{ label: "实际里程公里", value: value.actualDistanceKm }, { label: "吨公里", value: value.actualDistanceKm !== null && value.actualTonnes !== null ? fixed(multiply(decimal(value.actualDistanceKm), decimal(value.actualTonnes)), 6, "half_up") : null },
         { label: "实际空载", value: value.empty === null ? null : value.empty ? "是" : "否" }, { label: `实际消耗 ${value.fuelUnit ?? "单位待核"}`, value: value.fuelQuantity }]));
   const duration = (start: string | null, end: string | null) => start && end && Date.parse(end) >= Date.parse(start) ? signedFixed(exact(BigInt(Date.parse(end) - Date.parse(start)), 3600000n)) : null;
-  const transferRows = dataset.transfers.filter(value => (inside(value.enteredAt, query) || inside(value.exitedAt, query))
-    && matchesBusiness(candidates.get(businessKey(value.reference.enterpriseId, value.business)), query)).map(value => reportRow(`${value.reference.enterpriseId}:${value.reference.id}`, value.nodeId, value.handledTonnes, "吨", value.reference, value.exitedAt ?? value.enteredAt, null,
+  const { mode, ...businessFilter } = query.filter;
+  const showTransfers = !mode || mode === "transfer";
+  const activities = showTransfers ? dataset.stationActivities ?? [] : [];
+  const transferRows = dataset.transfers.filter(value => showTransfers && (inside(value.enteredAt, query) || inside(value.exitedAt, query))
+    && matchesBusiness(candidates.get(businessKey(value.reference.enterpriseId, value.business)), { ...query, filter: businessFilter })).map(value => reportRow(`${value.reference.enterpriseId}:${value.reference.id}`, value.nodeId, value.handledTonnes, "吨", value.reference, value.exitedAt ?? value.enteredAt, null,
       [{ label: "停留小时", value: duration(value.enteredAt, value.exitedAt) }, { label: "实际处理小时", value: duration(value.processingStartedAt, value.processingEndedAt) },
         { label: `容量占用 ${value.occupancyUnit ?? "单位待核"}`, value: value.occupancy }, { label: "已核异常", value: value.confirmedException ? "有" : "无" }]));
   const performance: ReportOutput["performance"] = [];
-  const performanceFacts = dataset.performance.filter(value => inside(value.at, query) && matchesBusiness(value.business ? candidates.get(businessKey(value.reference.enterpriseId, value.business)) : undefined, query));
+  for (const item of activities) transferRows.push(item.row);
+  const performanceFacts = dataset.performance.filter(value => {
+    if (!inside(value.at, query)) return false;
+    if (!value.mode) return matchesBusiness(value.business ? candidates.get(businessKey(value.reference.enterpriseId, value.business)) : undefined, query);
+    if (mode && value.mode !== mode) return false;
+    if (!Object.keys(businessFilter).length) return true;
+    // 同趟某份合同命中即可，一车多单只计一个任务，空车也可按运输方式查询。
+    const linked = value.businesses ?? (value.business ? [value.business] : []);
+    return linked.some(business => matchesBusiness(candidates.get(businessKey(value.reference.enterpriseId, business)), { ...query, filter: businessFilter }));
+  });
   const groups = new Set(performanceFacts.map(value => `${value.reference.enterpriseId}:${value.subjectKind}:${value.subjectId}`));
   for (const group of groups) {
     const values = performanceFacts.filter(value => `${value.reference.enterpriseId}:${value.subjectKind}:${value.subjectId}` === group),
@@ -169,7 +230,8 @@ export function resourceReports(dataset: ReportingDataset, query: ReportQuery, p
     const onTimeRate = percent(BigInt(knownTime.filter(value => value.onTime).length), BigInt(knownTime.length)), completionRate = percent(BigInt(values.filter(value => value.completed).length), samples);
     const averageRating = ratings.length ? signedFixed(exact(BigInt(ratings.reduce((sum, value) => sum + value.rating!, 0)), BigInt(ratings.length))) : null;
     if (values.some(value => ["disputed", "unknown"].includes(value.safety) || ["disputed", "unknown"].includes(value.damage))) missing.push("争议或未核事件不扣分，综合分待确认");
-    if (knownTime.length !== values.length || ratings.length !== values.length) missing.push("准时或评价样本不完整");
+    if (knownTime.length !== values.length) missing.push("准时率只计入已有实际到达时间的任务");
+    if (ratings.length !== values.length) missing.push("缺少可归属该对象的评价");
     const policy = policies?.get(values[0].reference.enterpriseId), weights = policies ? policy?.weights ?? null : dataset.weights;
     if (!weights) missing.push("企业绩效权重尚未配置");
     else if (compare(Object.values(weights).map(decimal).reduce(add, exact(0n)), exact(1n)) !== 0) reportingConflict("绩效权重合计须为1");
@@ -185,5 +247,5 @@ export function resourceReports(dataset: ReportingDataset, query: ReportQuery, p
     performance.push(ReportPerformanceSummary.parse({ enterpriseId: values[0].reference.enterpriseId, policyId: policy?.id ?? null, subjectId: values[0].subjectId, subjectKind: values[0].subjectKind, sampleCount: values.length, onTimeRate, completionRate,
       confirmedSafetyEvents, confirmedDamageEvents, averageRating, weightedScore: score, weights, missing, references: values.map(value => value.reference) }));
   }
-  return { capacities, modeRows, transferRows, performance };
+  return { capacities, modeRows, transferRows, stationGroups: stationGroups(activities), performance };
 }

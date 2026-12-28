@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactN
 import { QRCodeCanvas } from "@rc-component/qrcode";
 import {
   Building2,
+  CalendarClock,
   ClipboardCheck,
   Globe,
   Handshake,
@@ -22,6 +23,7 @@ import { Badge } from "@/registry/components/badge/badge";
 import { Button } from "@/registry/components/button/button";
 import { ThemeSwitch, type Theme } from "@/registry/components/theme-switch/theme-switch";
 import type { ClientDestination, ClientRoute, ClientView } from "@rental-os/platform-client-contracts";
+import { PublicPortalContent } from "@rental-os/multimodal-core/portal-contracts";
 import { clientScopeKey } from "@rental-os/platform-client-contracts";
 import { clientHash, readClientHash } from "@rental-os/platform-client-web";
 import type { ClientShellProps } from "@rental-os/platform-client-web/customer";
@@ -47,12 +49,12 @@ const CORE_PATH = "/api/cores/multimodal";
 type ExtendedPublicRoute =
   | { kind: "home" }
   | { kind: "tracking"; orderNo?: string; code?: string }
-  | { kind: "quick_sign"; deliveryCode?: string }
+  | { kind: "quick_sign" }
   | { kind: "register" }
   | PortalPublicRoute;
 
 function isClientHash(hash: string): boolean {
-  return /^#\/multimodal\.[a-z0-9.-]+(?:\?[^#]*)?$/u.test(hash);
+  return hash === "#/" || /^#\/multimodal\.[a-z0-9.-]+(?:\?[^#]*)?$/u.test(hash);
 }
 
 function readExtendedRoute(
@@ -63,21 +65,8 @@ function readExtendedRoute(
   if (pathname === "/" || pathname === "") {
     return { kind: "home" };
   }
-  if (pathname === `${BASE_PATH}/tracking`) {
-    const params = new URLSearchParams(search);
-    return {
-      kind: "tracking",
-      orderNo: params.get("orderNo") ?? undefined,
-      code: params.get("code") ?? undefined,
-    };
-  }
-  if (pathname === `${BASE_PATH}/quick-sign`) {
-    const params = new URLSearchParams(search);
-    return {
-      kind: "quick_sign",
-      deliveryCode: params.get("code") ?? undefined,
-    };
-  }
+  if (pathname === BASE_PATH + "/tracking") return { kind: "tracking" };
+  if (pathname === BASE_PATH + "/quick-sign") return { kind: "quick_sign" };
   if (pathname === `${BASE_PATH}/register`) {
     return { kind: "register" };
   }
@@ -93,12 +82,19 @@ function PublicTargetView({
   http: ReturnType<typeof createPortalPublicHttp>;
   onBack(): void;
 }) {
+  const [generation, reload] = useState(0);
   const [state, setState] = useState<{ status: "loading" } | { status: "available"; url: string; provider: string } | { status: "unavailable" }>({ status: "loading" });
 
   useEffect(() => {
     const controller = new AbortController();
     setState({ status: "loading" });
-    void http.readTarget({ id: target.id, revision: target.revision }, controller.signal).then(result => {
+    // 目标回读只返回原号与版本，须先核这一版正文的发布类型，避免把外链当作安装包。
+    void http.get(`/public/portal/content/${target.id}`, { archive: false, revision: target.revision }, controller.signal).then(value => {
+      const content = PublicPortalContent.parse(value);
+      if (content.archived || !content.targetAvailable || content.contentKind !== target.kind || content.target !== target.kind)
+        throw new Error("原版本目标不可用");
+      return http.readTarget({ id: target.id, revision: target.revision }, controller.signal);
+    }).then(result => {
       if (controller.signal.aborted) return;
       const record = result as { status?: string; url?: string; provider?: string };
       if (record.status === "available" && typeof record.url === "string" && typeof record.provider === "string") {
@@ -110,7 +106,7 @@ function PublicTargetView({
       if (!controller.signal.aborted) setState({ status: "unavailable" });
     });
     return () => controller.abort();
-  }, [http, target.id, target.revision]);
+  }, [http, target.id, target.revision, target.kind, generation]);
 
   return (
     <section className="mm-section">
@@ -119,19 +115,20 @@ function PublicTargetView({
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
             <div>
               <Badge tone="neutral">版本 {target.revision}</Badge>
-              <h1 style={{ margin: "8px 0 0", fontSize: 22 }}>{target.kind === "download" ? "版本下载核对" : "已核准外部服务"}</h1>
+              <h1 style={{ margin: "8px 0 0", fontSize: 22 }}>{target.kind === "download" ? "版本下载核对" : "外部服务核对"}</h1>
             </div>
             <Button type="button" variant="secondary" size="sm" onClick={onBack}>返回官网首页</Button>
           </div>
           {state.status === "loading" && <p role="status" style={{ margin: 0, color: "var(--text-secondary)" }}>正在核对当前发布状态…</p>}
           {state.status === "unavailable" && (
             <Alert tone="warning" title="当前链接暂不可用">
-              该资源已下架或链接已过期，请返回首页选择其他服务。
+              暂时无法核实原发布版本及目标地址。可重试，或返回官网查看其他版本。
+              <Button type="button" variant="secondary" size="sm" onClick={() => reload(current => current + 1)}>重新核对</Button>
             </Alert>
           )}
           {state.status === "available" && (
             <div style={{ display: "grid", gap: 12 }}>
-              <p style={{ margin: 0, color: "var(--text-secondary)" }}>提供方：{state.provider}</p>
+              <p style={{ margin: 0, color: "var(--text-secondary)" }}>提供方：{state.provider} · 即将访问 {new URL(state.url).hostname}</p>
               <div>
                 <a className="mm-primary-link-btn" href={state.url} referrerPolicy="no-referrer" rel="noreferrer">
                   {target.kind === "download" ? "继续下载" : "继续访问"}
@@ -207,6 +204,13 @@ function WebsiteBody({
   }, [theme]);
 
   useEffect(() => {
+    // 旧的分享地址不触发查询，也不把单号或核验信息继续带进导航历史。
+    if ((route?.kind === "tracking" || route?.kind === "quick_sign") && window.location.search && zone === "public") {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, [route, zone]);
+
+  useEffect(() => {
     activeRef.current = true;
     const syncFromWindow = () => {
       mountEpoch.current += 1;
@@ -244,12 +248,12 @@ function WebsiteBody({
     [resolvedOrigin],
   );
 
-  const navigatePublic = (path: string) => {
+  const navigatePublic = (path: string, next?: ExtendedPublicRoute) => {
     mountEpoch.current += 1;
     window.history.pushState(null, "", path);
     setZone("public");
     const parsed = new URL(path, resolvedOrigin);
-    setRoute(readExtendedRoute(urls, parsed.pathname, parsed.search));
+    setRoute(next ?? readExtendedRoute(urls, parsed.pathname, parsed.search));
     window.scrollTo({ top: 0, behavior: "instant" });
   };
 
@@ -257,18 +261,10 @@ function WebsiteBody({
     navigatePublic(urls.href(location));
   };
 
-  const navigateTracking = (initial?: { orderNo?: string; code?: string }) => {
-    const query = new URLSearchParams();
-    if (initial?.orderNo) query.set("orderNo", initial.orderNo);
-    if (initial?.code) query.set("code", initial.code);
-    const suffix = query.toString();
-    navigatePublic(`${BASE_PATH}/tracking${suffix ? `?${suffix}` : ""}`);
-  };
+  const navigateTracking = (initial?: { orderNo?: string; code?: string }) =>
+    navigatePublic(BASE_PATH + "/tracking", { kind: "tracking", orderNo: initial?.orderNo, code: initial?.code });
 
-  const navigateQuickSign = (deliveryCode?: string) => {
-    const suffix = deliveryCode ? `?code=${encodeURIComponent(deliveryCode)}` : "";
-    navigatePublic(`${BASE_PATH}/quick-sign${suffix}`);
-  };
+  const navigateQuickSign = () => navigatePublic(BASE_PATH + "/quick-sign");
 
   const enterClient = (destination?: ClientDestination) => {
     mountEpoch.current += 1;
@@ -397,7 +393,8 @@ function WebsiteBody({
         { label: "空运航班查询", description: "货运航班时刻、起降机场与可用舱位", icon: <Plane size={28} strokeWidth={1.6} /> },
         { label: "水运船期查询", description: "船公司航次、挂靠港与截港时间", icon: <Ship size={28} strokeWidth={1.6} /> },
         { label: "铁运班列查询", description: "国内与跨境货运班列及车皮箱位", icon: <Train size={28} strokeWidth={1.6} /> },
-        { label: "全部公开班期", description: "公路、铁路、水运与空运班期查询", icon: <Truck size={28} strokeWidth={1.6} /> },
+        { label: "公路班次查询", description: "公路干线班次与企业线路", icon: <Truck size={28} strokeWidth={1.6} /> },
+        { label: "全部公开班期", description: "公路、铁路、水运与空运班期查询", icon: <CalendarClock size={28} strokeWidth={1.6} /> },
       ],
     },
     {
@@ -431,6 +428,7 @@ function WebsiteBody({
         { label: "空运航班查询" },
         { label: "水运船期查询" },
         { label: "铁运班列查询" },
+        { label: "公路班次查询" },
       ],
     },
     {
@@ -461,6 +459,7 @@ function WebsiteBody({
     if (dest.label.includes("空运航班")) return navigateSection({ section: "schedules", mode: "air" });
     if (dest.label.includes("水运船期")) return navigateSection({ section: "schedules", mode: "water" });
     if (dest.label.includes("铁运班列")) return navigateSection({ section: "schedules", mode: "rail" });
+    if (dest.label.includes("公路班次")) return navigateSection({ section: "schedules", mode: "road" });
     if (dest.label.includes("公开班期") || dest.section === "schedules") return navigateSection({ section: "schedules" });
     if (dest.label.includes("业务服务")) return navigateSection({ section: "service" });
     if (dest.label.includes("合作企业")) return navigateSection({ section: "enterprise" });
@@ -523,32 +522,34 @@ function WebsiteBody({
               if (target) enterClient({routeId:target.id,params:{}});
             }}
             clientAuthenticated={snapshot.session.status === "authenticated"}
+            clientName={snapshot.session.status === "authenticated" && !snapshot.sessionBusy ? snapshot.session.displayName : undefined}
           />
         ) : route?.kind === "tracking" ? (
           <PortalTrackingPage
+            key={currentEpoch}
             initialOrderNo={route.orderNo}
             initialCode={route.code}
             onBackHome={returnToHome}
-            onEnterClientTracking={() => enterClient()}
+            onEnterClientTracking={() => enterClient({ routeId: "multimodal.transport-orders" })}
             onOpenQuickSign={() => navigateQuickSign()}
           />
         ) : route?.kind === "quick_sign" ? (
           <PortalQuickSignPage
-            initialDeliveryCode={route.deliveryCode}
             onBackHome={returnToHome}
-            onEnterClient={() => enterClient()}
+            onEnterClient={() => enterClient({ routeId: "multimodal.transport-exception-orders" })}
           />
         ) : route?.kind === "register" ? (
           <PortalRegisterPage key={owner??snapshot.session.status} applicant={applicant}
             onBackHome={returnToHome} onEnterLogin={() => {returnToApplication.current=!owner;enterClient();}} />
         ) : publicHost ? (
           <PortalDirectoryPage
+            key={currentEpoch}
             host={publicHost}
             onBackHome={returnToHome}
             onOpenQuickSign={() => navigateQuickSign()}
           />
         ) : route?.kind === "target" ? (
-          <PublicTargetView target={route.target} http={publicHttp} onBack={returnToHome} />
+          <PublicTargetView key={currentEpoch} target={route.target} http={publicHttp} onBack={returnToHome} />
         ) : (
           <section className="mm-section">
             <div className="mm-container" style={{ maxWidth: 680 }}>

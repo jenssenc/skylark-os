@@ -14,6 +14,7 @@ R2通过`confirmations[精确code]`传原`TaskRegisteredExecutor`，`resolve`只
 | --- | --- |
 | T03/T04 | orders.page/get、plans.receivedCommission/projects.overview；明确装配后可读本人项目及逐合同客户金额/计划投影 |
 | T05 | containers.track；明确装配后可调用customerTransport.read的本人合同进度，保留原来源，不补GPS/签收 |
+| T06 | routes.preview 按货主已确认的合同修订比较线路、逐段时间与已核实的采购成本，保存观察和采用计划由原业务办理 |
 | T07 | 原趟次读取waybills.tripCapacities及safety.readiness；明确装配后也可读取capacities.observe的资源时段观察，均不预留 |
 | T08 | 明确装配后的原企业询价／报价读取、billing.calculate及benefits.preview；不保存报价或占券 |
 | T09/T10/T11 | orders.demands.save/quotes.save、plans.plans.save/projects.plans.save |
@@ -145,7 +146,19 @@ prepare读取当前受托企业的原pending委托，核准确版本、已发出
 
 `RouteCompareInput`复用[原线路查询合同](../../optimization/route-contracts.ts)。中心仅在当前Task已装配同Native `services.routes.preview` 后设置`routeComparison: "operator_confirmed_contract"`；未设置时贡献仍为原12项R0/R1，不注册T06。设置后为13项R0/R1、13项R2定义，T06/version=1/R0保持原身份。缺服务时拒绝，不返回空成功；客户受众在读取前拒绝，不用企业采购条件填客户销售投影。
 
-`compareRoutes`调用[MultimodalRouteSearchService](../../optimization/route-service.ts)原权限和合同范围，按原Task的maxSourceRows裁剪本页候选及逐段摘要，保留总数、分页、来源时点/摘要、未知成本和待核条件。调用前后及release后共三次复权，原发布/权益/用途门禁仍由authority和release负责。只返回具名`route-search-create`普通入口，不保存观察、不生成计划或资源占用。当前仅已确认合同内的企业查询，询价前范围和客户公开销售视图仍缺。
+`compareRoutes` 调用[原线路服务](../../optimization/route-service.ts)，按原合同和当前权限读取。原 Task 的 `maxSourceRows` 限制单页候选及逐段摘要。线路、时刻、趟次和委托的原引用保留在服务端，回读时重新核权。缺少成本依据的候选显示待核。调用前后及释放成果后都复核原授权。
+
+[组合工作台](workbench.ts)将 `freight-plan` 绑定到 `multimodal.carrier` v1 的单项 T06。企业管理者在「多式联运设置」启用线路比较，成员还须获得对应技能、企业及合同权限。与[独立宿主](../../../../../apps/multimodal-api/README.md)共用[工具发布](carrier-publication.ts)和[原请求、计划及计量](carrier-requests.ts)。混合发布保留其他工具的预算与期限。
+
+交办号贯穿目标登记、创建与关闭。未创建的登记可以关闭，关闭与创建在同一原请求上互斥。若交办或发布失联，先查询原号。未查到时可明确关闭该号，服务端用原操作记录拒绝迟到提交。已经提交的操作仍按原登记或发布版本核对。
+
+运行前核对任务、运行和合同修订。中断后先读原运行，只有核明未开始的步骤才可明确继续。已发布计划沿原输入和累计计量办理。本人可取消尚未派发的空闲比较，已计入的准备耗时保留。步骤、调用、活动耗时和输出按原账显示，预占和待核都占用上限。在途和结果待核的步骤只核原记录。
+
+[运输任务](../../../admin/freight-task.tsx)展示最多 20 个候选。成员确认保存时，线路服务按原成果号和依据摘要复验。核对原收据后可进入原计划草稿、确认和采用页面。运单、轨迹、签收与异常各自按原企业权限读取。[执行进度](../../../admin/freight-progress.tsx)按合同列出已保存的到达观察、当时的计划版本和覆盖范围。要了解当前预计时间，需在原业务页重新观察。返回时复核原任务、成果修订与所选候选。
+
+[运输异常巡检](watch.ts)单独登记 `freight-exceptions`。通过[组合宿主](../../../../../apps/crm-api/README.md#运输助手)启用后，[持续委托入口](../../../admin/freight-watch.tsx)按责任企业和合同联合定位。成员须具备企业、订单及签收异常读权。每轮核对当前任职、原合同、技能分配、权益及企业上限，在同一事务内复核履约依据。每份委托每天最多一轮，每轮按一次只读调用计量，周期还受成员确认的上限和当前企业配置约束。
+
+巡检沿原履约状态区分签收、异常、处置、首接与末段退回、变更、理赔及应急。项目合同解除或交付终止后按原运输核清结论显示。读取原轮次时重新核权，依据变化时提示复核。成员按原业务权限进入签收与异常工作台，办理结果以原业务收据为准。
 
 `TRANSPORT_TOOL_GAPS`保留T06询价前范围/客户销售投影、T08客户公开试价与未保存报价的候选优惠来源、T14获权附件提取、T33正式接单，以及T49/50的当前Task、持久化和宿主接点。T33不能映射询价受理，已完成本方受理的订单应读原结果。T03独立运营全局读权、T04完整下一步及账票结算解释、T05企业最新ETA及客户ETA/异常的完整来源和T09业务员代录仍须各原权威补齐；两种项目实物读取的真实Task装配仍待完成。
 

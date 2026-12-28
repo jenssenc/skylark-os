@@ -6,6 +6,7 @@ import { InvoiceId, InvoiceRequestSchema, SaveInvoiceRequest, type InvoiceReques
 import type { InvoiceAccess, InvoiceStore, InvoiceSources } from "../ports";
 import { invoiceConflict, invoiceQuota, sameInvoiceAmounts } from "../ledger";
 import { assertInvoiceRequestOriginalScope } from "../documents";
+import { invoiceCustomerContextIn } from "../context";
 import { CommitInvoiceRequestSplit, PrepareInvoiceRequestSplit, InvoiceRequestSplitFamily,
   CustomerInvoiceRequestSplitFamily, type StoredInvoiceRequestSplitReceipt, type InvoiceRequestSplitPreparation,
   type InvoiceRequestSplitReceipt, type InvoiceRequestSplitLookup, type InvoiceRequestSplitFamilyLookup,
@@ -14,21 +15,19 @@ import { assertStoredInvoiceRequestSplit, publicInvoiceRequestSplit } from "./in
 import { prepareInvoiceSplitIn } from "./selection";
 import type { InvoiceRequestSplitContext, InvoiceRequestSplitJoined, InvoiceRequestSplitOptions } from "./ports";
 
+type SplitReadContext = InvoiceRequestSplitContext & { memberRevision?: number };
 const denied = (): never => { throw new MultimodalError("denied", "当前身份无权读取或办理该原分票范围"); };
 export class InvoiceRequestSplitService {
   constructor(private readonly options: InvoiceRequestSplitOptions) {}
   private async context(principal: CorePrincipal, store: InvoiceStore, access: InvoiceAccess, enterpriseId: string,
-    customerId?: string): Promise<InvoiceRequestSplitContext> {
+    customerId?: string, memberRevision?: number): Promise<SplitReadContext> {
     InvoiceId.parse(enterpriseId);
     if (principal.tenantId !== access.tenantId || principal.subjectId !== access.userId) return denied();
     if (customerId) {
-      InvoiceId.parse(customerId);
-      if (principal.audience !== "client" || !access.invoicePermissions?.includes("invoices:self")) return denied();
-      const enterprise = await store.find(enterpriseId), party = await store.directory.party(enterpriseId, customerId),
-        member = (await store.directory.customerMembers(enterpriseId, customerId)).find(value => value.userId === access.userId && value.active);
-      if (!enterprise || enterprise.tenantId !== access.tenantId || !party || party.tenantId !== access.tenantId
-        || party.enterpriseId !== enterpriseId || party.kind !== "customer" || party.state === "deleted" || !member) return denied();
-      return { store, access, enterprise, principal };
+      if (principal.audience !== "client") return denied();
+      const current = await invoiceCustomerContextIn(store, access, enterpriseId, customerId);
+      if (memberRevision !== undefined && current.memberRevision !== memberRevision) return denied();
+      return { ...current, principal };
     }
     if (principal.audience !== "operator") return denied();
     const context = await this.options.runner.context(store, access, enterpriseId);
@@ -48,7 +47,7 @@ export class InvoiceRequestSplitService {
     if (request.purpose !== "business" || request.colour !== "blue" || request.counterpartyId !== customerId) return denied();
     for (const line of request.lines) {
       const basis = line.basis, charge = await context.store.settlements.charge(context.enterprise.id, line.chargeId);
-      if (!basis || line.rawOriginal || line.originalAllocationId || !charge || charge.tenantId !== context.access.tenantId
+      if (!basis || line.rawOriginal || line.originalAllocationId || !charge || charge.id !== line.chargeId || charge.tenantId !== context.access.tenantId
         || charge.enterpriseId !== context.enterprise.id || charge.counterpartyId !== customerId || charge.direction !== "receivable"
         || basis.tenantId !== context.access.tenantId || basis.enterpriseId !== context.enterprise.id || basis.counterpartyId !== customerId
         || basis.direction !== "outgoing" || basis.chargeId !== line.chargeId) return denied();
@@ -60,7 +59,7 @@ export class InvoiceRequestSplitService {
       }
     }
   }
-  private async currentFamily(context: InvoiceRequestSplitContext, joined: InvoiceRequestSplitJoined,
+  private async currentFamily(context: SplitReadContext, joined: InvoiceRequestSplitJoined,
     input: StoredInvoiceRequestSplitReceipt, customerId?: string) {
     const receipt = assertStoredInvoiceRequestSplit(input), links = await joined.repository.links(context.enterprise.id, receipt.operationId);
     if (links.length !== receipt.children.length || links.some((link, index) => link.parentRequestId !== receipt.parentRequestId
@@ -75,7 +74,7 @@ export class InvoiceRequestSplitService {
     }
     // 先读全关系，再对当次原文和当前关联逐业务复权，历史金额不由当前对象替换。
     for (const request of [receipt.original, receipt.parent, ...receipt.children, ...current]) await this.readable(context, request, customerId);
-    await this.context(context.principal, context.store, context.access, context.enterprise.id, customerId);
+    await this.context(context.principal, context.store, context.access, context.enterprise.id, customerId, context.memberRevision);
     return { receipt, current };
   }
   /** 通知按当前收件人读权核整票族；原办理人收据接口继续单独核actor。 */
@@ -173,12 +172,15 @@ export class InvoiceRequestSplitService {
       return publicInvoiceRequestSplit(receipt);
     });
   }
-  private async familyIn(context: InvoiceRequestSplitContext, parentRequestId: string, customerId?: string) {
+  private async familyIn(context: SplitReadContext, parentRequestId: string, customerId?: string) {
     const joined = this.joined(context), parent = await context.store.invoices.request(context.enterprise.id, parentRequestId);
-    if (!parent) return denied();
+    if (!parent || parent.id !== parentRequestId) return denied();
     await this.readable(context, InvoiceRequestSchema.parse(parent), customerId);
     const operationId = await joined.repository.parentOperation(context.enterprise.id, parentRequestId);
-    if (!operationId) { await this.context(context.principal, context.store, context.access, context.enterprise.id, customerId); return { status: "absent" as const }; }
+    if (!operationId) {
+      await this.context(context.principal, context.store, context.access, context.enterprise.id, customerId, context.memberRevision);
+      return { status: "absent" as const };
+    }
     const original = await joined.repository.operation(operationId);
     if (original.status !== "recorded" || original.receipt.enterpriseId !== context.enterprise.id || original.receipt.parentRequestId !== parentRequestId)
       return invoiceConflict("原分票关系没有对应的独立原收据");

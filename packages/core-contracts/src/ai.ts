@@ -1,6 +1,7 @@
 /** Core AI 运行时贡献和企业配置上限。只校验可信装配的声明，不授予身份、工具或执行权。
  * 原输入/输出 schema、Core 业务检查、Task/Gateway 资源账和审批仍由各自权威执行。 */
 import { z } from "zod";
+export * from "./ai-read-mandate";
 import { CorePageTextSchema } from "./admin";
 import { CoreIdSchema, corePermissionCode, type CoreManifest } from "./manifest";
 import { CoreReleaseVersionSchema } from "./version";

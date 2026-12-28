@@ -1,9 +1,9 @@
 /** 只读原逆向委托的交接、场站与保管；取消前的共同项目锁由原委托服务取得，不创建占用或操作账。 */
 import { createHash } from "node:crypto";
 import { compare, decimal, exact } from "../billing/decimal";
-import { PickupHandoverSchema } from "../handovers/contracts";
+import { assertPickupHandoverConfirmationIn, assertPickupHandoverCorrectionRequestIn, assertProjectPickupReversalIn } from "../handovers/pickup-history";
 import { isReverseHandoverExecution } from "../handovers/execution-contracts";
-import { HandoverSchema, ReverseHandover, type Handover } from "../handovers/contracts";
+import { HandoverSchema, PickupHandoverSchema, ReverseHandover, type Handover } from "../handovers/contracts";
 import type { HandoversRepository } from "../handovers/ports";
 import { StationStaySchema } from "../handovers/station-contracts";
 import type { CargoHold, CargoMovement, CargoPosition, CargoReservation, Commission } from "../transport-plans/contracts";
@@ -120,6 +120,8 @@ export async function projectPickupCommissionCustodyIn(context: PlansContext, co
   if (!repository?.records || !repository.version || !repository.operation || !commission.projectScope)
     return { status: "not_connected" as const, hasExecution: false, hasReservations: false };
   let hasExecution = false, hasReservations = false;
+  let movements: ProjectMovement[] | undefined;
+  const history = { access: context.access, store: { handovers: repository } };
   for (const raw of await repository.records(commission.orderId, "pickup_handover")) {
     const value = PickupHandoverSchema.parse(raw), ref = value.receiverExecution;
     if (isReverseHandoverExecution(ref) || ref.basis.kind !== "commission" || ref.basis.id !== commission.id) continue;
@@ -127,6 +129,18 @@ export async function projectPickupCommissionCustodyIn(context: PlansContext, co
       || value.operatorEnterpriseId !== commission.enterpriseId || value.receiverEnterpriseId !== commission.supplierEnterpriseId
       || ref.projectId !== commission.projectScope.projectId || ref.orderId !== commission.orderId || ref.planId !== commission.planId || ref.basis.version !== commission.version)
       planConflict("原节点交接与采购委托的合同、双方企业或版本不符");
+    // 申请、拒绝及撤回会推进交接版本，原实收收据仍指向双签时的版本。只有核实冲回才能释放委托。
+    if (value.state === "reversed" || value.state === "correction_requested" || value.correction) {
+      movements ??= await context.store.transportPlans.projects.records(commission.projectScope.projectId, "movement");
+      if (value.state === "reversed") {
+        await assertProjectPickupReversalIn(history, value, movements);
+        continue;
+      }
+      await assertPickupHandoverConfirmationIn(history, value, movements);
+      await assertPickupHandoverCorrectionRequestIn(history, value);
+      hasExecution = true;
+      continue;
+    }
     if (!["submitted", "confirmed"].includes(value.state)) continue;
     const submitted = value.state === "submitted", operationId = submitted ? value.submissionOperationId : value.decisionOperationId,
       actorId = submitted ? value.submittedBy : value.decidedBy, enterpriseId = submitted ? value.operatorEnterpriseId : value.receiverEnterpriseId,

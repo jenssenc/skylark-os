@@ -1,9 +1,10 @@
 /** 签收与异常普通客户贡献；仅登记原客户业务适配，页面寿命、表单保护及原操作恢复由公共宿主提供。 */
 import type { ClientAction, ClientContribution, ClientRoute } from "@rental-os/platform-client-contracts";
+import { EXCEPTIONS_CLIENT_ROUTES, type ExceptionsClientPort } from "@rental-os/multimodal-core/client-exceptions";
 import { action, field, route, text } from "./index";
 import { deliveryRecordWithBatchReturn } from "./delivery-progress";
-import { deliveryContinuation } from "./delivery-continuation";
-export interface MultimodalExceptionsClientPort {
+import { authorityContinuation, deliveryContinuation } from "./delivery-continuation";
+export interface MultimodalExceptionsClientPort extends Pick<ExceptionsClientPort, "insuranceSupplement" | "prepareInsuranceSupplement"> {
   home: ClientRoute["load"]; workspace: ClientRoute["load"]; record: ClientRoute["load"]; fulfillment: ClientRoute["load"];
   report: ClientRoute["load"]; authority: ClientRoute["load"]; revoke: ClientRoute["load"]; confirm: ClientRoute["load"]; decide: ClientRoute["load"];
   prepareReport: ClientAction["prepare"]; prepareAuthority: ClientAction["prepare"]; prepareRevoke: ClientAction["prepare"];
@@ -23,6 +24,7 @@ export interface MultimodalExceptionsClientPort {
   prepareIncidentSave: ClientAction["prepare"]; prepareIncidentEdit: ClientAction["prepare"]; prepareIncidentSubmit: ClientAction["prepare"]; prepareIncidentWithdraw: ClientAction["prepare"];
 }
 export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): ClientContribution["routes"] {
+  const supplement = EXCEPTIONS_CLIENT_ROUTES.insuranceSupplement;
   const evidence = field("evidence", "本次办理依据与说明", "Evidence and explanation", true, true);
   const incidentFields = (required: boolean) => [
     field("category", "异常类别（拒收／短少／破损／延误／损失待核／退回／其他）", "Incident category", required),
@@ -58,7 +60,7 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
     ]),
     route("transport-claim-submit", text("向责任企业提出索赔", "Submit claim to responsible carrier"), port.claimSubmit, false, [
       action("transport-claim-submit", "submit-transport-claim", text("提交本合同索赔材料", "Submit contract claim evidence"), [
-        field("cargoLines", "索赔货物每行：上方序号｜数量（沿原单位）", "Cargo number | claimed quantity in original unit", true, true),
+        field("cargoLines", "索赔货物与数量", "Cargo number | claimed quantity in original unit", true, true, 2400),
         field("requestedAmount", "申请金额（CNY，两位小数）", "Requested amount in CNY"), field("reason", "索赔理由", "Reason", true, true),
         field("originEvidence", "本人申请及身份依据", "Claimant evidence", true, true), evidence,
         field("deadlineAt", "原约定索赔截止（含时区，未知留空）", "Original claim deadline with timezone, if known", false),
@@ -73,17 +75,23 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
       action("transport-claim-withdraw", "withdraw-transport-claim", text("撤回本人原索赔", "Withdraw my original claim"), [evidence], port.prepareClaimWithdraw, port)
     ]),
     route("transport-insurance-coverage", text("逐段保险覆盖", "Insurance coverage by segment"), port.insuranceCoverage),
+    ...(supplement ? [route(supplement, text("补交保险材料", "Supplement an insurance case"), port.insuranceSupplement, false, [
+      action(supplement, "supplement-transport-insurance", text("向合同企业提交补件", "Submit materials to the carrier"), [
+        field("material", "补件内容", "Additional materials", true, true),
+        field("evidence", "材料及提交依据", "Supporting evidence and basis for submission", true, true)
+      ], port.prepareInsuranceSupplement, port)
+    ])] : []),
     route("transport-insurance-draft", text("登记已有保单", "Register existing insurance policy"), port.insuranceDraft, false, [
       action("transport-insurance-draft", "save-transport-insurance", text("保存保单草稿待核验", "Save policy draft for verification"), [
         field("policyNumber", "原保单号", "Policy number"), field("insuranceType", "险种", "Insurance type"),
         field("insurer", "保险人名称", "Insurer"), field("insurerEvidence", "保险人主体依据", "Insurer identity evidence", true, true),
         field("policyholder", "投保人名称", "Policyholder"), field("policyholderEvidence", "投保人主体依据", "Policyholder identity evidence", true, true),
         field("insured", "被保险人名称", "Insured party"), field("insuredEvidence", "被保险人主体依据", "Insured identity evidence", true, true),
-        field("insuredValue", "保险价值（CNY，最多两位小数）", "Insured value in CNY"),
+        field("insuredValue", "保险价值（元，保留两位小数）", "Insured value in CNY, two decimals"),
         field("issuedAt", "原件签发时间（含时区）", "Issue time with timezone"), field("validFrom", "保险开始（含时区）", "Coverage starts with timezone"),
         field("validUntil", "保险截止（含时区）", "Coverage ends with timezone"),
         field("planNumber", "上方计划序号", "Plan number shown above"), field("segmentNumbers", "该计划覆盖段序号（逗号分隔）", "Covered segment numbers separated by commas"),
-        field("cargoLines", "覆盖货物每行：序号｜数量（沿原单位）", "One cargo line: number | quantity in original unit", true, true),
+        field("cargoLines", "覆盖货物与数量", "One cargo line: number | quantity in original unit", true, true, 2400),
         field("shareCoverage", "项目统一保单须填“同意”，仅共享最小覆盖摘要", "Enter 同意 for project coverage sharing", false),
         field("deductible", "免赔条款（无免赔也须按原件填写）", "Deductible terms", true, true), field("exclusions", "除外条款", "Exclusions", true, true),
         field("claimInstructions", "理赔资料、时效及原依据", "Claims documents, time limits and evidence", true, true), field("policyEvidence", "保单原件依据", "Policy evidence", true, true)
@@ -97,7 +105,7 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
         field("kind", "申请类型（改线／改派／调整分批／调整交付时间／变更货物／取消或终止／退回）", "Requested change type"),
         field("lineNumbers", "本次货物序号（逗号分隔）", "Cargo numbers, separated by commas"),
         field("requestedArrivalAt", "拟交付时间（调整时间时填写，含时区）", "Requested delivery time with timezone", false),
-        field("cargoChanges", "货物变更每行：序号｜拟改合同量｜具体变更内容", "Cargo changes: number | requested quantity | details", false, true),
+        field("cargoChanges", "货物变更内容", "Cargo changes: number | requested quantity | details", false, true, 203000),
         field("description", "变更原因与拟安排", "Reason and proposed arrangements", true, true), evidence
       ], port.prepareChangeSave, port)
     ]),
@@ -119,7 +127,7 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
         field("description", "实际情况", "What happened", true, true), evidence
       ], port.prepareReport, port)
     ]),
-    route("transport-receipt-authority", text("确认收货授权", "Confirm receipt authority"), port.authority, false, [
+    route("transport-receipt-authority", text("确认收货授权", "Confirm receipt authority"), authorityContinuation(port), false, [
       action("transport-receipt-authority", "grant-receipt-authority", text("确认本项收货授权", "Confirm this receipt authority"), [
         field("signerName", "收货人姓名", "Recipient name", true, false, 160),
         field("pickupCredentialType", "自提才填：证件类型（身份证／驾驶证／护照）", "Pickup only: identity_card / driver_license / passport", false, false, 24),
@@ -140,17 +148,17 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
       action("transport-delivery-confirm", "confirm-transport-delivery", text("确认本批实际签收与差异", "Confirm actual receipt and discrepancies"), [
         field("actualLines", "逐行填写：序号｜实收｜拒收｜短少｜实收中破损｜实测净重｜实测体积｜本行货况依据。每行一条，数量0须明填；未测净重或体积填-。", "One line each: number | received | refused | shortage | damaged received | measured net weight | volume m3 | cargo evidence. Enter explicit zeroes; use - for unmeasured dimensions.", true, true, 18000),
         field("weightUnit", "计量重量单位（kg／tonne，有实收必填）", "Measured weight unit: kg / tonne", false),
-        field("measuredAt", "实际计量时间（含时区，有实收必填）", "Measurement time with timezone", false),
-        field("measurementSource", "本批计量来源（有实收必填）", "Measurement source", false, false, 160),
-        field("measurementReference", "本批原计量凭证号（有实收必填）", "Original measurement reference", false, false, 160),
-        field("measurementEvidence", "本批计量凭证（有实收必填）", "Measurement evidence", false, true),
+        field("measuredAt", "实际计量时间（有实收或计量时必填）", "Measurement time with timezone", false),
+        field("measurementSource", "本批计量来源（有实收或计量时必填）", "Measurement source", false, false, 160),
+        field("measurementReference", "本批原计量凭证号（有实收或计量时必填）", "Original measurement reference", false, false, 160),
+        field("measurementEvidence", "本批计量凭证（有实收或计量时必填）", "Measurement evidence", false, true),
         field("signedAt", "实际签收时间（含时区）", "Actual signing time with timezone"),
         field("signatureEvidence", "本次签收依据", "Receipt evidence", true, true), field("identityEvidence", "本人收货身份依据", "Recipient identity evidence", true, true), evidence
       ], port.prepareConfirm, port)
     ]),
     route("transport-origin-return-confirm", text("确认起点货物已收回", "Confirm cargo returned at origin"), port.originReturn, false, [
       action("transport-origin-return-confirm", "confirm-origin-return", text("确认本批已实际收回", "Confirm actual return receipt"), [
-        field("returnLines", "逐行填写：序号｜实际收回量｜实测净重｜实测体积｜货况依据。每行一条；未测净重或体积填-。", "One line each: number | actual returned quantity | measured net weight | volume m3 | cargo evidence. Use - for unmeasured dimensions.", true, true, 18000),
+        field("returnLines", "实际收回量、计量和货况", "One line each: number | actual returned quantity | measured net weight | volume m3 | cargo evidence. Use - for unmeasured dimensions.", true, true, 207000),
         field("weightUnit", "计量重量单位（kg／tonne）", "Weight unit: kg / tonne"),
         field("measuredAt", "实际计量时间（含时区）", "Measurement time with timezone"),
         field("measurementSource", "计量来源", "Measurement source", true, false, 160),
@@ -163,7 +171,7 @@ export function exceptionsClientRoutes(port: MultimodalExceptionsClientPort): Cl
     ]),
     route("transport-reverse-return-confirm", text("核实最终接收人已收回货物", "Confirm the final receiver has received returned cargo"), port.reverseReturn, false, [
       action("transport-reverse-return-confirm", "confirm-reverse-return", text("确认本批已实际收回", "Confirm actual return receipt"), [
-        field("returnLines", "逐行填写：序号｜实际收回量｜实测净重｜实测体积｜货况依据。每行一条；未测净重或体积填-。", "One line each: number | actual returned quantity | measured net weight | volume m3 | cargo evidence. Use - for unmeasured dimensions.", true, true, 18000),
+        field("returnLines", "实际收回量、计量和货况", "One line each: number | actual returned quantity | measured net weight | volume m3 | cargo evidence. Use - for unmeasured dimensions.", true, true, 207000),
         field("weightUnit", "计量重量单位（kg／tonne）", "Weight unit: kg / tonne"),
         field("measuredAt", "实际计量时间（含时区）", "Measurement time with timezone"),
         field("measurementSource", "计量来源", "Measurement source", true, false, 160),

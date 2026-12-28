@@ -67,6 +67,57 @@ export function allocationRefundHeld(id: string, refunds: Refund[], excludingId?
   return refunds.filter(value => activeRefund(value) && value.id !== excludingId).flatMap(value => value.allocations)
     .filter(value => value.allocationId === id).reduce((sum, value) => sum + moneyCents(value.amount), 0n);
 }
+type RevenueAmount = Pick<RevenueRecognition, "amountNet" | "regions">;
+
+export function assertRevenueRegions({ amountNet, regions }: RevenueAmount) {
+  if (!regions) return;
+  const seen = new Set<string>();
+  let total = 0n;
+  for (const line of regions) {
+    if (seen.has(line.region)) settlementConflict("同一笔收入的同一归属地区只能列一次");
+    seen.add(line.region);
+    requirePositiveAmount(line.amountNet);
+    total += moneyCents(line.amountNet);
+  }
+  if (total !== moneyCents(amountNet)) settlementConflict("归属地区的未税金额合计须等于本次收入净额");
+}
+
+// 冲减只消耗原确认未冲完的地区份额。多地区部分冲减的分配须由财务明确。
+export function reversalRegions(original: RevenueRecognition, reversals: RevenueRecognition[], input: RevenueAmount) {
+  if (!original.regions) {
+    if (input.regions || reversals.some(row => row.regions)) settlementConflict("原收入未确认地区归属，冲减不能另行指定地区");
+    return;
+  }
+  assertRevenueRegions(original);
+  const remaining = new Map(original.regions.map(line => [line.region, moneyCents(line.amountNet)]));
+  const deduct = (row: RevenueAmount) => {
+    if (!row.regions) return settlementConflict("原收入已确认地区，冲减须有对应的归属金额");
+    assertRevenueRegions(row);
+    for (const line of row.regions) {
+      const balance = (remaining.get(line.region) ?? 0n) - moneyCents(line.amountNet);
+      if (balance < 0n) settlementConflict("冲减地区或金额超出原收入在该地区的剩余净额");
+      if (balance === 0n) remaining.delete(line.region);
+      else remaining.set(line.region, balance);
+    }
+  };
+  for (const row of reversals) {
+    if (row.kind !== "reverse" || row.originalId !== original.id || row.performanceId !== original.performanceId
+      || row.chargeId !== original.chargeId || row.enterpriseId !== original.enterpriseId || row.tenantId !== original.tenantId)
+      settlementConflict("地区冲减记录与原收入不一致");
+    deduct(row);
+  }
+  if (input.regions) {
+    deduct(input);
+    return input.regions;
+  }
+  const available = [...remaining.entries()];
+  if (available.length === 1 && moneyCents(input.amountNet) <= available[0][1])
+    return [{ region: available[0][0], amountNet: input.amountNet }];
+  if (available.reduce((sum, [, amount]) => sum + amount, 0n) !== moneyCents(input.amountNet))
+    settlementConflict("跨地区收入部分冲减须逐项填写本次冲减地区和净额");
+  return available.map(([region, amount]) => ({ region, amountNet: positiveMoney(amount) }));
+}
+
 export function revenueNet(revenues: RevenueRecognition[]) {
   const sum = revenues.reduce((total, value) => total + (value.kind === "recognize" ? 1n : -1n) * moneyCents(value.amountNet), 0n);
   if (sum < 0n) settlementConflict("收入冲减超过原确认净额"); return sum;
@@ -74,20 +125,36 @@ export function revenueNet(revenues: RevenueRecognition[]) {
 export function chargeBalance(charge: Charge, adjustments: ChargeAdjustment[], revenues: RevenueRecognition[], allocations: SettlementAllocation[], refunds: Refund[] = []) {
   const amounts = chargeAmounts(charge, adjustments), net = netAllocated(allocations), recognized = revenueNet(revenues);
   if (recognized > moneyCents(amounts.net) || revenues.some(value => value.chargeId !== charge.id) || allocations.some(value => value.chargeId !== charge.id)) settlementConflict("费用与收入或核销范围不一致");
-  const refundable = allocations.filter(value => value.kind === "allocate").reduce((sum, value) => sum + allocationRemaining(value, allocations) - allocationRefundHeld(value.id, refunds), 0n);
-  if (refundable < 0n) settlementConflict("退款占用超过原核销余额");
+  const refundable = allocations.filter(value => value.kind === "allocate").reduce((sum, value) => {
+    const remaining = allocationRemaining(value, allocations) - allocationRefundHeld(value.id, refunds);
+    if (remaining < 0n) settlementConflict("退款占用超过原核销余额");
+    return sum + remaining;
+  }, 0n);
   return ChargeBalanceSchema.parse({ chargeId: charge.id, amounts, recognizedNet: positiveMoney(recognized), settledGross: positiveMoney(net),
     outstandingGross: signedMoney(moneyCents(amounts.gross) - net), refundableAllocationGross: positiveMoney(refundable) });
 }
 export function movementBalance(movement: MoneyMovement, allocations: SettlementAllocation[], refunds: Refund[]) {
   if (allocations.some(value => value.movementId !== movement.id || value.tenantId !== movement.tenantId || value.enterpriseId !== movement.enterpriseId)
-    || refunds.some(value => value.movementId !== movement.id || value.tenantId !== movement.tenantId || value.enterpriseId !== movement.enterpriseId)) settlementConflict("款项、核销或退款范围不符");
+    || refunds.some(value => value.movementId !== movement.id || value.accountId !== movement.accountId
+      || value.tenantId !== movement.tenantId || value.enterpriseId !== movement.enterpriseId)) settlementConflict("款项、核销或退款范围不符");
+  if (new Set(refunds.map(value => value.id)).size !== refunds.length) settlementConflict("同一原退款不能重复计入款项");
   const confirmed = movement.state === "confirmed" ? moneyCents(movement.amount) : 0n, allocated = netAllocated(allocations);
   const succeeded = refunds.filter(value => value.state === "succeeded"), held = refunds.filter(activeRefund);
   const refunded = succeeded.reduce((sum, value) => sum + moneyCents(value.amount), 0n), reserved = held.reduce((sum, value) => sum + moneyCents(value.amount), 0n);
   const unallocatedHeld = held.reduce((sum, value) => sum + moneyCents(value.unallocatedAmount), 0n);
+  // 银行总额足够并不代表每一笔原核销仍可退。反向流水已扣成功退款，在途只占原行一次。
+  const originals = new Map(allocations.filter(row => row.kind === "allocate").map(row => [row.id, row]));
+  for (const original of originals.values()) {
+    if (allocationRefundHeld(original.id, held) > allocationRemaining(original, allocations)) settlementConflict("退款占用超过原核销余额");
+  }
   for (const refund of refunds) {
-    const selected = refund.allocations.reduce((sum, line) => sum + moneyCents(line.amount), 0n) + moneyCents(refund.unallocatedAmount);
+    if (new Set(refund.allocations.map(line => line.allocationId)).size !== refund.allocations.length) settlementConflict("退款重复引用原核销");
+    requirePositiveAmount(refund.amount);
+    const selected = refund.allocations.reduce((sum, line) => {
+      if (!originals.has(line.allocationId)) settlementConflict("退款缺少本款项原正向核销");
+      requirePositiveAmount(line.amount);
+      return sum + moneyCents(line.amount);
+    }, moneyCents(refund.unallocatedAmount));
     if (selected !== moneyCents(refund.amount)) settlementConflict("退款金额与原核销选择不平");
     if (refund.state === "succeeded") {
       const reversed = allocations.filter(value => value.refundId === refund.id);

@@ -4,20 +4,25 @@ import { ClientError, type ClientDestination, type ClientRoute } from "@rental-o
 import { PortalReference, PublicPortalSchedule } from "@rental-os/multimodal-core/portal-contracts";
 import { PORTAL_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-portal";
 import { PUBLISHING_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-publishing";
+import { CUSTOMER_COMMUNICATION_ROUTES } from "@rental-os/multimodal-core/client-communications";
 import { TRANSPORT_CLIENT_ROUTES } from "../transport";
 import type { PortalPublicHost, PortalPublicLocation } from "./public";
 import { normalizePortalPublicLocation, portalPublicRevision, type PortalPublicUrls } from "./urls";
 
 const id = PortalReference.shape.id, noParams = z.object({}).strict();
 const version = z.string().transform(portalPublicRevision);
+// 目录入口必须把企业与同一发布版本一起交给需求端口，旧版独立企业入口继续核对企业号。
+const draftParams = z.union([z.object({ enterpriseId: id }).strict(),
+  z.object({ targetEnterpriseId: id, contentId: id, contentRevision: version }).strict()]);
 const clientParams = {
   [PORTAL_CLIENT_ROUTES.application]: z.object({ id, revision: version }).strict(),
-  [PORTAL_CLIENT_ROUTES.comments]: z.object({ id }).strict(),
-  [PORTAL_CLIENT_ROUTES.comment]: z.object({ id, commentId: id }).strict(),
+  [PORTAL_CLIENT_ROUTES.comments]: z.object({ id, revision: version.optional() }).strict(),
+  [PORTAL_CLIENT_ROUTES.comment]: z.object({ id, commentId: id, revision: version.optional() }).strict(),
   [PORTAL_CLIENT_ROUTES.preferences]: noParams,
-  [TRANSPORT_CLIENT_ROUTES.transportDraft]: z.object({ enterpriseId: id }).strict(),
-  [TRANSPORT_CLIENT_ROUTES.serviceDraft]: z.object({ enterpriseId: id }).strict(),
+  [TRANSPORT_CLIENT_ROUTES.transportDraft]: draftParams,
+  [TRANSPORT_CLIENT_ROUTES.serviceDraft]: draftParams,
   [PUBLISHING_CLIENT_ROUTES.news]: z.object({ categoryId: id }).strict(),
+  [CUSTOMER_COMMUNICATION_ROUTES.subscriptions]: noParams,
   "transport-booking-request": z.object({ id, version: version.pipe(PublicPortalSchedule.shape.version) }).strict()
 };
 /** registeredRoutes 必须是原唯一官网装配实际登记后的集合；缺项保持 route_missing。 */

@@ -3,8 +3,8 @@
  * sources own business facts and their ACL. No dispatch, transition or ledger. */
 import { z } from 'zod';
 import { callAiTaskRunnerDependency } from '@rental-os/platform-server/ai-runtime';
-import { aiPlanGraphOrder, type AiGoalSpecDraft, type AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
-import { AI_GOAL_VERIFICATION_VERSION, aiTaskGoalVerificationState, createAiGoalCriterionVerificationValidator,
+import type { AiGoalSpecDraft, AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
+import { AI_GOAL_VERIFICATION_VERSION, aiGoalCriterionNodeIndex, aiTaskGoalVerificationState, createAiGoalCriterionVerificationValidator,
   isAiTaskGoalVerification, isAiTaskGoalVerificationRead, type AiGoalCriterionEvidenceDraft,
   type AiGoalCriterionVerificationDraft, type AiTaskGoalVerificationDraft, type AiTaskGoalVerificationReadDraft }
   from '@rental-os/platform-contracts/ai-goal-verification';
@@ -13,7 +13,7 @@ import { aiTaskOriginalGoalPlan, aiTaskOriginalGoalSpec, isAiTaskPlanObservation
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import { AiTaskRepositoryError } from '../task-errors';
 import type { TaskPersistenceRepository } from './task-persistence.repository';
-import { AiTaskResultRepository, type AiTaskResultProjection } from './runner/ai-task-result.repository';
+import { AiTaskResultRepository, type AiTaskResultProjection, type AiTaskResultSourceAuthority } from './runner/ai-task-result.repository';
 
 type Criterion = AiGoalSpecDraft['completionCriteria'][number];
 type Tasks = Pick<TaskPersistenceRepository, 'resolveAccess'>;
@@ -48,7 +48,6 @@ const selectorSchema = z.object({
 const toolSchema = z.object({ code: id, version: id }).strict();
 const selectorKey = (selector: Selector) => JSON.stringify([selector.capability.coreId, selector.capability.id,
   selector.capability.version, selector.kind, selector.evidencePolicy, selector.verificationSource ?? null]);
-const capabilityKey = (value: Criterion['capability']) => JSON.stringify([value.coreId, value.id, value.version]);
 const planHash = ({ observedAt: _at, ...plans }: AiTaskPlanObservationDraft) => hash(plans);
 const unavailable = () => new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
 const changed = () => new AiTaskRepositoryError('AI_REVISION_CONFLICT');
@@ -73,9 +72,10 @@ export class TaskGoalVerificationReader {
   private readonly results: AiTaskResultRepository;
   constructor(db: TaskGoalVerificationDatabase, private readonly tasks: Tasks,
     private readonly readPlans: (query: AiTaskGoalVerificationReadDraft) => Promise<AiTaskPlanObservationDraft>,
-    sources: readonly TaskGoalEvidenceSource[], private readonly clock: () => Date = () => new Date()) {
+    sources: readonly TaskGoalEvidenceSource[], private readonly clock: () => Date = () => new Date(),
+    resultSources?: AiTaskResultSourceAuthority) {
     if (typeof readPlans !== 'function' || !Array.isArray(sources)) throw unavailable();
-    this.results = new AiTaskResultRepository(db, tasks, clock);
+    this.results = new AiTaskResultRepository(db, tasks, clock, resultSources);
     for (const source of sources) {
       const parsed = selectorSchema.safeParse(source?.selector), tool = source?.tool === undefined ? undefined : toolSchema.safeParse(source.tool);
       if (!parsed.success || (tool && !tool.success) || typeof source?.read !== 'function') throw unavailable();
@@ -124,11 +124,7 @@ export class TaskGoalVerificationReader {
     const criteria: AiGoalCriterionVerificationDraft[] = [], revalidate: Array<{ index: number; read: () => Promise<AiGoalCriterionVerificationDraft> }> = [];
     const goal = aiTaskOriginalGoalSpec(plans), goalPlan = aiTaskOriginalGoalPlan(plans);
     if (state === 'observed' && goal && goalPlan) {
-      const nodes = new Map(goalPlan.graph.nodes.map(node => [node.id, node])), latest = new Map<string, AiPlanNodeDraft>();
-      for (const id of aiPlanGraphOrder(goalPlan.graph)!) {
-        const node = nodes.get(id)!;
-        if (node.disposition !== 'superseded') latest.set(capabilityKey(node.capability), node);
-      }
+      const latestNode = aiGoalCriterionNodeIndex(plans, goalPlan.graph);
       const steps = new Map(plans.runs.flatMap(run => run.plan.state === 'observed'
         ? run.plan.steps.map(step => [`${run.runId}\0${step.registrationRef}`, step] as const) : []));
       const validate = createAiGoalCriterionVerificationValidator(plans), last = plans.runs.at(-1)?.plan;
@@ -137,7 +133,7 @@ export class TaskGoalVerificationReader {
         const source = this.sources.get(selectorKey(criterion));
         if (!source) { criteria.push(item(criterion.id, 'unavailable')); continue; }
         const input = source.evidenceKind === 'original_input_core_receipt';
-        const node = input ? null : latest.get(capabilityKey(criterion.capability)) ?? null;
+        const node = input ? null : latestNode(criterion.capability) ?? null;
         const step = node ? steps.get(`${node.binding.runId}\0${node.binding.registrationRef}`) ?? null : null;
         if (!input) {
           if (last?.state !== 'observed' || !last.goalPlan || !node) { criteria.push(item(criterion.id, 'pending')); continue; }

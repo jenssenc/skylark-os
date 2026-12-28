@@ -200,6 +200,19 @@ export class WaybillsWorkflow {
       if (actor !== receipt.enterpriseId) waybillDenied("原收据的承运关系不符");
     }
     const reference = receipt.records[0];
+    if (receipt.action === "finish_trip") {
+      // 旧收据只含趟次和容量。若同次结束运单，按原修订核对，不从当前零余量反推历史。
+      for (const ref of receipt.records.filter(row => row.kind === "waybill")) {
+        const before = await context.store.waybills.version("waybill", ref.id, ref.revision - 1);
+        const after = await context.store.waybills.version("waybill", ref.id, ref.revision);
+        if (reference.kind !== "trip" || reference.state !== "completed" || ref.state !== "completed"
+          || !before || !after || before.state !== "arrived" || before.reverseExecution || before.tripId !== reference.id
+          || before.tenantId !== receipt.tenantId || before.operatorEnterpriseId !== receipt.enterpriseId
+          || after.revision !== ref.revision || before.revision + 1 !== ref.revision
+          || JSON.stringify({ ...before, revision: ref.revision, state: "completed", updatedAt: after.updatedAt, updatedBy: after.updatedBy }) !== JSON.stringify(after))
+          waybillDenied("结束趟次收据缺少同次运单的准确前后版本");
+      }
+    }
     if (receipt.action === "load_waybill" && reference.kind === "waybill") {
       const current = await this.get(context, "waybill", reference.id);
       if (current.directLoad) {

@@ -5,12 +5,19 @@ import type { AgentTaskPlanProps } from '@rental-os/platform-admin/core';
 import { AI_ORIGINAL_TASK_PLAN_ARTIFACT_RENDERER } from '@rental-os/platform-contracts/ai-task-plan';
 import { AI_CONVERSATION_DRAFT_VERSION, validateAiConversationAdmissionDraft, validateAiConversationTurnDraft,
   type AiConversationTurnObservationDraft, type AiTaskSnapshotDraft } from '@rental-os/shared';
-import { taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
+import { taskCenterModelResults, taskCenterSnapshotKey, validateTaskCenterSnapshot } from '@rental-os/rental-legacy-ai-admin/source/ai-native/task-center-reader';
 import { displaySame } from '@rental-os/rental-legacy-ai-admin/source/ai-native/workbench-display-host';
 import { useRentalAssistant } from '../host';
 import { TaskSavedPlans } from '../../task-center/TaskSavedPlans';
 
 export type ConversationPlanResultReference = Parameters<NonNullable<AgentTaskPlanProps['resultNavigation']>['canOpen']>[0];
+
+/** Resolve the reverse link from a saved result against the current Task.
+ * A plan must not focus a step when another run also claims that result. */
+export function conversationModelPlanStep(snapshot: AiTaskSnapshotDraft, reference: { runId: string; resultId: string }) {
+  const result = taskCenterModelResults(snapshot).find(item => item.runId === reference.runId && item.resultId === reference.resultId);
+  return result && snapshot.steps.find(step => step.stepId === result.stepId);
+}
 
 /** Match the registration against the exact original Task observation before
  * offering a route to an independent result or approval reader. */
@@ -37,9 +44,10 @@ export function conversationPlanResultTarget(snapshot: AiTaskSnapshotDraft | und
   reference: ConversationPlanResultReference): { kind: 'model'; reference: { runId: string; resultId: string } }
   | { kind: 'receipt'; step: { runId: string; stepId: string; stepRevision: number } } | null {
   const step = registeredPlanStep(snapshot, turn, reference);
-  if (!step) return null;
+  if (!step || !snapshot) return null;
   const { registration } = reference.step;
   if (step.kind === 'model' && registration.resultId && step.resultId === registration.resultId
+    && conversationModelPlanStep(snapshot, { runId: step.runId, resultId: registration.resultId }) === step
     && (!reference.evidence || reference.evidence.kind === 'source_revalidated_result'))
     return { kind: 'model', reference: { runId: step.runId, resultId: registration.resultId } };
   if (step.kind === 'confirmation' && step.status !== 'pending' && step.status !== 'running'

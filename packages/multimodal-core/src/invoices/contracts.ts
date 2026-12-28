@@ -59,6 +59,8 @@ export const InvoiceRequestSchema = z.object({ ...stamp, colour: InvoiceColour, 
   redConfirmation: RedConfirmation.nullable(), externalOperationId: InvoiceId.nullable(), externalReference: z.string().trim().min(1).max(191).nullable(),
   resultEvidence: BillingEvidence.nullable(), documentId: InvoiceId.nullable(), evidence: BillingEvidence, reissue: InvoiceReissueReference.optional() }).strict();
 export type InvoiceRequest = z.infer<typeof InvoiceRequestSchema>;
+/** 申请在途占用与登记真票是两个事实。已外发但结果未知，仍须保留原申请占用。 */
+export const invoiceHeld = (value: InvoiceRequest) => ["approved", "issuing", "unknown"].includes(value.state);
 export function redInformationSettled(value: InvoiceRequest["redConfirmation"]) {
   return value !== null && value.state === (value.required ? "confirmed" : "not_required");
 }

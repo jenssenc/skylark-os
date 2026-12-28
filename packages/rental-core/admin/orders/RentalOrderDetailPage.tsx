@@ -1,11 +1,13 @@
 /** Rental 订单详情沿原状态、快照、资金和原操作收据办理，宿主提供当前身份与受控导航。 */
 import { useRentalOrderContext, rentalOrderSessionScope, rentalOrderSessionIdentity } from "./page-context";
+import { createRentalOrderApi } from "./client";
 import { rentalOrderLocation } from "./pages";
-import { RecordDisclosure } from "@rental-os/platform-admin/ui";
+import { RecordDisclosure, RecordFacts } from "@rental-os/platform-admin/ui";
 import { DataTableStatus, ListSection, SaveButton, Tabs } from "@rental-os/platform-admin/ui";
 import { ArrowLeftOutlined, CheckCircleOutlined, MinusCircleOutlined, PlusOutlined, RetweetOutlined, SafetyCertificateOutlined, UploadOutlined } from "@rental-os/platform-admin/ui";
 import { RentalCoreOrderStatus, formatRentalMoney, rentalCurrencySymbol, type AdjustRentalInspectionExceptionRequest, type ApplyRentalOrderChangeRequest, type CorrectRentalInspectionUsageRequest, type CreateRentalInspectionRequest, type PreviewRentalOrderChangeRequest, type RecordRentalInspectionExceptionCustomerResponseRequest, type RentalAllocation, type RentalDeliveryAddressSnapshot, type RentalFundingAction, type RentalFundingInstrument, type RentalInspectionTemplate, type RentalOfflinePaymentMethod, type RentalOrderExtension, type RentalOrderExtensionPreview, type RentalOrderFeeReview, type RentalOrderServiceOccurrence, type RentalReservation, type RentalServiceExecutionAction, type UpdateRentalServiceOccurrenceRequest, type RentalWorkOrder, type RentalStockDisposition, type RentalOrderChangePreview } from "@rental-os/rental-core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
 import { Card, Descriptions, InputNumber, Space, Typography } from "antd";
 import { App, Modal } from "@rental-os/platform-admin/ui";
 import { Checkbox } from "@rental-os/platform-admin/ui";
@@ -42,6 +44,42 @@ import { createRentalReturnReferences } from "./return-operation-reference";
 
 function serviceReferenceStorage() {
   try { return window.sessionStorage; } catch { return undefined; }
+}
+
+// 后台续租的原操作键由订单与 ISO 归还时刻确定。只保留定位键，客户备注和试算金额留在本次表单。
+type ExtensionReference = { key: string };
+function parseExtensionReference(value: unknown, prefix: string): ExtensionReference | null {
+  if (!value || typeof value !== "object" || Object.keys(value).length !== 1 || !("key" in value)
+    || typeof value.key !== "string" || !value.key.startsWith(prefix)) return null;
+  const at = value.key.slice(prefix.length);
+  return Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at ? { key: value.key } : null;
+}
+
+function extensionRejection(error: unknown) {
+  if (!isAxiosError(error) || error.response?.status !== 409) return;
+  // 同键仍在处理也会返回 409。仅原流程已明确拒绝的冲突允许回到时间表单。
+  const reason = error.response.data?.message;
+  if (typeof reason !== "string") return;
+  if (reason.startsWith("订单由 ") && reason.endsWith(" 办理中，或办理凭证已过期，请重新接手"))
+    return "订单办理人或办理凭证已变化，请重新接手后试算。";
+  if (reason === "客户已交承运商，计租已停止，不能再续租；费用将于仓库验收时统一核算")
+    return "客户已交寄，计租已停止，无法继续续租。";
+  if (reason.startsWith("续租资格校验未通过：")) return "续租资格校验未通过，请核对证件与申请租期。";
+  if (reason === "会员存在未关闭风险，不能自动生效保证金减免续租" || reason === "原保证金减免缺少风控依据，续租须人工核定"
+    || reason === "商品风险等级已变化，不能生效原保证金减免续租" || reason === "当前会员风险无法核实，续租须人工核定"
+    || reason === "当前会员风险读取不可用，不能生效保留保证金减免的续租") return "保证金减免需重新核定，请核对会员和商品风险。";
+  if (reason === "原企业预约关系已变化，不能将后继新关系当作原订单授权") return "企业预约关系已变化，请核对原订单授权。";
+  if (reason === "续租缺少有效的原变更批准" || reason === "续租原价格、规则或品类已变化，须重新试算与批准"
+    || reason === "新增企业支出的变更批准尚未接通，原订单批准不能重复使用") return "缺少有效的续租变更批准，请核对企业审批。";
+  if (reason === "承运寄送订单须在客户签收起租后才能续租" || /^只有待.+或租用中的订单可以续租$/.test(reason)
+    || reason === "已有部分归还，不能按整单自动续租，请人工处理剩余商品") return "当前履约阶段不允许整单续租，请核对订单。";
+  if (reason === "本单已分配的资产与后续订单（含准备/周转缓冲）时间冲突，不能续租"
+    || reason === "续租与后续租赁（含准备/周转缓冲）库存冲突，请调整归还时间"
+    || reason === "品类版本在续租期间已变化，请重新试算"
+    || reason === "订单归还时间已变化，请重新试算续租费用") return "租期或库存已变化，请调整归还时间后重新试算。";
+  if (/^本订单的续租次数已达规则上限 [0-9]+ 次$/.test(reason)) return "本订单已达到续租次数上限。";
+  if (/^累计延长 [0-9]+ 天，超过规则上限 [0-9]+ 天$/.test(reason)) return "累计延长天数已超出上限，请调整归还时间。";
+  if (reason === "当前经营空间的规则不允许续租" || reason === "原订单规则不允许续租") return "当前规则不允许续租。";
 }
 
 type ServiceExecutionValues = { executedQuantity?: number; result?: string; reason?: string; customerConfirmed?: boolean;
@@ -253,6 +291,16 @@ function RentalOrderDetailContent() {
   const serviceAuthVerified = context.session.sessionVerified;
   const serviceScope = serviceAuthVerified && serviceAuthWorkspace && serviceAuthUser?.id ? currentServiceExecutionScope() : "";
   const serviceEpoch = currentSessionEpoch();
+  const extensionPrefix = `order.extend:${id}:`;
+  const extensionStorageKey = serviceScope && id ? `rental.extension.v1:${encodeURIComponent(serviceScope)}:${encodeURIComponent(id)}` : "";
+  const readExtensionReference = () => context.references.read(serviceReferenceStorage(), extensionStorageKey,
+    value => parseExtensionReference(value, extensionPrefix));
+  const [extensionOperation, setExtensionOperation] = useState(readExtensionReference);
+  const [originalExtensionEnd, setOriginalExtensionEnd] = useState<string>();
+  const [extensionCheckOpen, setExtensionCheckOpen] = useState(false);
+  const [extensionError, setExtensionError] = useState<string>();
+  const extensionPending = extensionOperation.pending;
+  const canStartExtension = canExtend && !extensionPending && !extensionOperation.blocked;
   const [serviceExecution, setServiceExecution] = useState<{ occurrence: RentalOrderServiceOccurrence; action: RentalServiceExecutionAction;
     orderId: string; operationKey: string; scope: string; epoch: number }>();
   const serviceExecutionCommand = useRef<ServiceExecutionCommand | undefined>(undefined);
@@ -521,7 +569,7 @@ function RentalOrderDetailContent() {
     },
     onError: () => message.error(t("操作失败，请检查当前余额、动作顺序和订单范围"))
   });
-  const refreshExtensions = async () => { await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "extensions"] }),
+  const refreshExtensions = async () => { await Promise.all([refresh(),
     queryClient.invalidateQueries({ queryKey: ["rental-core", "asset-schedule"] })]); };
   const refreshChanges = async () => { await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "changes"] }), queryClient.invalidateQueries({ queryKey: ["rental-core", "order", id, "funding"] })]); };
   /**
@@ -555,7 +603,7 @@ function RentalOrderDetailContent() {
   });
   const extensionPreviewGeneration = useRef(0);
   useEffect(() => () => { extensionPreviewGeneration.current += 1; }, []);
-  const invalidateExtensionPreview = () => { extensionPreviewGeneration.current += 1; setExtensionPreview(undefined); };
+  const invalidateExtensionPreview = () => { extensionPreviewGeneration.current += 1; setExtensionPreview(undefined); setExtensionError(undefined); };
   useEffect(() => {
     // 原订单事实更新后，保留输入但重新试算；旧请求不能回填已变化的租期。
     extensionPreviewGeneration.current += 1; setExtensionPreview(undefined);
@@ -570,21 +618,93 @@ function RentalOrderDetailContent() {
     onSuccess: ({ data, generation, newEndAt }) => {
       if (generation === extensionPreviewGeneration.current && extensionForm.getFieldValue("newEndAt")?.toISOString() === newEndAt) setExtensionPreview(data);
     },
-    onError: async () => { invalidateExtensionPreview(); await refreshExtensions(); message.error(t("试算失败：请检查新归还时间、后续占用及缓冲、原订单价格与优惠快照")); }
+    onError: async (error, values) => {
+      if (!inspectionIsCurrent() || extensionForm.getFieldValue("newEndAt")?.toISOString() !== values.newEndAt.toISOString()) return;
+      invalidateExtensionPreview();
+      setExtensionError(t(extensionRejection(error) ?? "试算失败：请检查新归还时间、后续占用及缓冲、原订单价格与优惠快照"));
+      await refreshExtensions();
+    }
   });
+  const matchesExtension = (row: RentalOrderExtension, reference: ExtensionReference) =>
+    row.orderId === id && row.tenantId === context.session.tenant?.tenantId && row.workspaceId === serviceAuthWorkspace
+    && row.idempotencyKey === reference.key && extensionPrefix + row.newEndAt === reference.key
+    && Boolean(row.id) && ["effective", "pending_payment", "cancelled", "expired"].includes(row.status);
+  const clearExtension = (reference: ExtensionReference) => {
+    try { context.references.clear(serviceReferenceStorage(), extensionStorageKey, reference); }
+    finally { if (inspectionIsCurrent()) setExtensionOperation(readExtensionReference()); }
+  };
   const applyExtension = useMutation({
-    mutationFn: (values: { newEndAt: Dayjs; memo?: string }) => {
-      if (!extensionPreview || extensionPreview.newEndAt !== values.newEndAt.toISOString()) throw new Error(t("归还时间已变化，请重新试算"));
-      return rentalCoreApi.requestOrderExtension(id, { newEndAt: values.newEndAt.toISOString(), memo: values.memo });
+    mutationFn: async (values: { newEndAt: Dayjs; memo?: string }) => {
+      const newEndAt = values.newEndAt.toISOString();
+      if (!inspectionIsCurrent() || !canStartExtension || !extensionPreview || extensionPreview.orderId !== id
+        || extensionPreview.newEndAt !== newEndAt || !order.data || order.isError || order.isFetching
+        || extensionPreview.originalEndAt !== (order.data.effectiveEndAt ?? order.data.endAt)) throw new Error(t("归还时间已变化，请重新试算"));
+      const existing = readExtensionReference();
+      if (existing.pending || existing.blocked) throw new Error(t("请先核对原续租申请"));
+      const reference = { key: extensionPrefix + newEndAt };
+      context.references.retain(serviceReferenceStorage(), extensionStorageKey, reference);
+      setOriginalExtensionEnd(extensionPreview.originalEndAt);
+      try {
+        // 原单次传输关闭身份刷新后的自动重发，继续沿原续租 API 和同一幂等键办理。
+        const result = await createRentalOrderApi(context.requestOriginal).requestOrderExtension(id, { newEndAt, memo: values.memo });
+        if (result.order.id !== id || !matchesExtension(result.extension, reference)) throw new Error(t("续租结果待核"));
+        clearExtension(reference);
+        return result;
+      } catch (error) {
+        const response = isAxiosError(error) ? error.response : undefined;
+        if (response && ([400, 403, 404, 422].includes(response.status) || response.status === 409 &&
+          (response.data?.rejectedExtensionKey === reference.key || (!response.data?.rejectedExtensionKey && extensionRejection(error))))) {
+          clearExtension(reference);
+        }
+        throw error;
+      }
     },
     onSuccess: async (data) => {
+      if (!inspectionIsCurrent()) return;
       setExtensionOpen(false);
-      setExtensionPreview(undefined);
+      invalidateExtensionPreview();
       extensionForm.resetFields();
       await refreshExtensions();
+      if (!inspectionIsCurrent()) return;
+      if (data.extension.status === "cancelled" || data.extension.status === "expired") {
+        message.info(t(data.extension.status === "cancelled" ? "原续租已取消" : "原续租已过期"));
+        return;
+      }
       message.success(t(data.extension.status !== "effective" ? "续租申请已创建，补差价后生效" : data.extension.pricingSnapshot?.refundReview ? "续租已生效，负差额待退款审核" : data.extension.payableAmount === 0 ? "续租已生效，无需补款" : "续租已生效，差额记入月结"));
     },
-    onError: async () => { invalidateExtensionPreview(); await refreshExtensions(); message.error(t("续租失败：请检查订单状态、后续库存占用与规则上限")); }
+    onError: async error => {
+      if (!inspectionIsCurrent()) return;
+      invalidateExtensionPreview();
+      const original = readExtensionReference();
+      setExtensionOperation(original);
+      if (original.pending || original.blocked) {
+        setExtensionOpen(false);
+        setExtensionCheckOpen(Boolean(original.pending));
+        return;
+      }
+      setExtensionError(t(extensionRejection(error) ?? "续租失败：请检查订单状态、后续库存占用与规则上限"));
+      await refreshExtensions();
+    }
+  });
+  const recoverExtension = useMutation({
+    mutationFn: async () => {
+      const reference = readExtensionReference().pending;
+      if (!inspectionIsCurrent() || !reference || reference.key !== extensionPending?.key) throw new Error(t("请先核对原续租申请"));
+      const response = await extensions.refetch({ throwOnError: true });
+      const rows = response.data?.filter(row => matchesExtension(row, reference));
+      // 无匹配、读取暂停、旧缓存均不证明未提交。只允许同一订单和原键的已确认记录解除待核。
+      if (!inspectionIsCurrent() || !response.isSuccess || response.fetchStatus !== "idle" || rows?.length !== 1) throw new Error(t("续租结果待核"));
+      clearExtension(reference);
+      return rows[0];
+    },
+    onSuccess: async row => {
+      if (!inspectionIsCurrent()) return;
+      setExtensionCheckOpen(false);
+      setDetailView({ id, tab: "records" });
+      extensionForm.resetFields();
+      message.info(t("原续租状态为{status}", { status: t({ effective: "已生效", pending_payment: "待补款", cancelled: "已取消", expired: "已过期" }[row.status]) }));
+      await refreshExtensions();
+    }
   });
   const payExtension = useMutation({
     mutationFn: (extensionId: string) => rentalCoreApi.payOrderExtension(id, extensionId),
@@ -925,7 +1045,7 @@ function RentalOrderDetailContent() {
     identity: usageCorrection ? JSON.stringify([id, usageCorrection.inspectionId, usageCorrection.fieldCode]) : undefined,
     disabled: !canOperate, onSave: values => correctUsage.mutateAsync(values) });
   const extensionEditor = useOrderEditor({ form: extensionForm, identity: extensionOpen ? id : undefined,
-    disabled: !canExtend || !extensionPreview, onSave: values => applyExtension.mutateAsync(values) });
+    disabled: !canStartExtension || !extensionPreview, onSave: values => applyExtension.mutateAsync(values) });
   const extensionRefundEditor = useOrderEditor({ form: extensionRefundForm,
     identity: extensionRefundReview ? JSON.stringify([id, extensionRefundReview.id]) : undefined,
     disabled: !canReviewFees, onSave: values => reviewExtensionRefund.mutateAsync(values) });
@@ -1128,9 +1248,13 @@ function RentalOrderDetailContent() {
     action={servicePendingReference && <ActionButton label={t("读取原服务收据")} pending={recoverService.isPending} disabled={executeService.isPending}
       onAction={() => recoverService.mutateAsync({ reference: servicePendingReference, epoch: serviceEpoch })} />} />}
   <OrderQuickActionNotice orderId={id} ready={!order.isFetching && !order.isError} />
+  {extensionOperation.blocked && canExtend && <Alert showIcon type="warning" title={t("无法读取原续租操作编号，已暂停新申请。")}/>}
+  {extensionPending && <Alert showIcon type="warning" title={t("续租结果待核")}
+    description={t("请先核对原续租申请")}
+    action={<Button disabled={order.isFetching || order.isError} onClick={() => setExtensionCheckOpen(true)}>{t("查看原提交")}</Button>} />}
   <OrderExtensionPreparationNotice order={detail} ready={!order.isFetching && !order.isError}
-    canPrepare={canExtend && !extensionOpen && !extensionEditor.busy} onPrepare={proposal => {
-      if (!inspectionIsCurrent() || !canExtend || extensionOpen || extensionEditor.busy || order.isFetching || order.isError
+    canPrepare={canStartExtension && !extensionOpen && !extensionEditor.busy} onPrepare={proposal => {
+      if (!inspectionIsCurrent() || !canStartExtension || extensionOpen || extensionEditor.busy || order.isFetching || order.isError
         || detail.id !== proposal.orderId || detail.status !== proposal.status || detail.fulfillmentMode !== proposal.fulfillmentMode
         || Date.parse(detail.effectiveEndAt ?? detail.endAt) !== Date.parse(proposal.originalEndAt)) return false;
       extensionForm.resetFields(); invalidateExtensionPreview();
@@ -1148,7 +1272,7 @@ function RentalOrderDetailContent() {
         <CorePageActions slot="content:handover" />
         {canReturn && !isCarrierShipping && detail.status === RentalCoreOrderStatus.Renting && (detail.allocations.filter((allocation) => allocation.status === "picked_up").length > 1 || detail.allocations.some((allocation) => allocation.status === "picked_up" && allocation.quantity > 1)) && <Button disabled={inspectionPreparing || inspectionClosing || operationLock.isPending} onClick={() => setPartialReturnOpen(true)}>{t(detail.ruleSnapshot?.fulfillment?.returnInspectionRequired ? "部分归还检查" : "部分归还")}</Button>}
         <CorePageActions slot="content:settle" />
-        {canExtend && [RentalCoreOrderStatus.ReadyForPickup, RentalCoreOrderStatus.Renting].includes(detail.status) && (!isCarrierShipping || (detail.status === RentalCoreOrderStatus.Renting && carrierSignedRecorded && !carrierHandoffRecorded)) && <Button data-order-action="extend" icon={<RetweetOutlined />} onClick={() => { extensionForm.resetFields(); setExtensionPreview(undefined); extensionForm.setFieldsValue({ newEndAt: dayjs(detail.effectiveEndAt ?? detail.endAt).add(1, "day") }); setExtensionOpen(true); }}>{t("续租 / 延期")}</Button>}
+        {canStartExtension && [RentalCoreOrderStatus.ReadyForPickup, RentalCoreOrderStatus.Renting].includes(detail.status) && (!isCarrierShipping || (detail.status === RentalCoreOrderStatus.Renting && carrierSignedRecorded && !carrierHandoffRecorded)) && <Button data-order-action="extend" icon={<RetweetOutlined />} onClick={() => { extensionForm.resetFields(); invalidateExtensionPreview(); extensionForm.setFieldsValue({ newEndAt: dayjs(detail.effectiveEndAt ?? detail.endAt).add(1, "day") }); setExtensionOpen(true); }}>{t("续租 / 延期")}</Button>}
         {canOperate && detail.status === RentalCoreOrderStatus.Renting && exchangeableAllocations.length > 0 && <Button onClick={() => { postPickupExchangeForm.resetFields(); postPickupExchangeForm.setFieldsValue({ priceBasis: "original_order_price", originalDisposition: "return_to_warehouse", customerConfirmed: false }); setPostPickupExchangePreview(undefined); setExchangeTarget(undefined); setPostPickupExchangeOpen(true); }}>{t("办理换货")}</Button>}
         {canOperate && [RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) && (detail.lines.filter((line) => (line.cancelledQuantity ?? 0) < line.quantity).length > 1 || detail.lines.some((line) => ["quantity", "consumable"].includes(line.inventoryMode) && line.quantity - (line.cancelledQuantity ?? 0) > 1) || cancelableServiceCount > 0) && <Button onClick={() => { partialCancelForm.resetFields(); setPartialCancelPreview(undefined); setPartialCancelOpen(true); }}>{t("部分取消商品 / 服务")}</Button>}
         {canCancel && [RentalCoreOrderStatus.Draft, RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) && <Button data-order-action="cancel" danger onClick={() => setCancelOpen(true)}>{t("取消并按规则计费")}</Button>}
@@ -1405,7 +1529,9 @@ function RentalOrderDetailContent() {
           { title: t("结算方式"), render: (_, row) => <DataTableStatus variant="soft" tone={row.settlementMode === "monthly" ? "info" : "warning"}>{t(row.settlementMode === "monthly" ? "企业月结" : "客户补款")}</DataTableStatus> },
           { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={row.status === "effective" ? "success" : row.status === "pending_payment" ? "warning" : "neutral"}>{t({ pending_payment: "待补款", effective: "已生效", cancelled: "已取消", expired: "已过期" }[row.status])}</DataTableStatus> },
           { title: t("价格版本"), render: (_, row) => row.priceVersion ?? "—" },
-          { title: t("操作"), align: "right", render: (_, row) => row.status === "pending_payment" ? <Button type="link" loading={payExtension.isPending} onClick={() => payExtension.mutate(row.id)}>{t("确认补款")}</Button> : row.pricingSnapshot?.refundReview?.status === "pending" && canReviewFees ? <Button type="link" onClick={() => { setExtensionRefundReview(row); extensionRefundForm.setFieldsValue({ decision: "approved", reason: "" }); }}>{t("审核退款差额")}</Button> : "—" }
+          { title: t("操作"), align: "right", render: (_, row) => extensionPending && row.idempotencyKey === extensionPending.key
+            ? <Button type="link" onClick={() => setExtensionCheckOpen(true)}>{t("核对原结果")}</Button>
+            : row.status === "pending_payment" ? <Button type="link" loading={payExtension.isPending} onClick={() => payExtension.mutate(row.id)}>{t("确认补款")}</Button> : row.pricingSnapshot?.refundReview?.status === "pending" && canReviewFees ? <Button type="link" onClick={() => { setExtensionRefundReview(row); extensionRefundForm.setFieldsValue({ decision: "approved", reason: "" }); }}>{t("审核退款差额")}</Button> : "—" }
         ]} />
       </ListSection>}{Boolean(changes.data?.length) && <ListSection title={t("订单变更记录")} extra={<DataTableStatus variant="soft" tone="info">{t("原订单与原报价快照保留")}</DataTableStatus>}>
         <Table rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => changes.refetch()} loading={changes.isLoading} refreshing={changes.isFetching} dataSource={changes.data ?? []} columns={[
@@ -1447,14 +1573,30 @@ function RentalOrderDetailContent() {
         {inspection.stage === "return" && <Card size="small" title={t("异常与损坏建议（可选)")}><Alert type="info" showIcon title={t("检查员只记录事实和建议损失额，不会直接向客户计费。")} style={{ marginBottom: 12 }} /><Form.Item name="exceptionCode" label={t("异常编码")}><Input placeholder="damage / missing_item / cleaning" /></Form.Item><Form.Item name="exceptionDescription" label={t("异常说明")}><Input.TextArea rows={2} /></Form.Item><Form.Item name="exceptionAllocationId" label={t("关联实物/分配项")} extra={t("不选择时按本批全部归还资源处理")}><Select allowClear placeholder={t("选择本次归还的具体资源")} options={(detail?.allocations ?? []).filter((allocation) => allocation.status === "picked_up" && (!inspectionReturnItems?.length || inspectionReturnItems.some((item) => item.allocationId === allocation.id))).map((allocation) => ({ value: allocation.id, label: `${allocation.assetNo ?? groups.data?.find((group) => group.id === allocation.itemGroupId)?.name ?? t("数量库存")} · ${allocation.id}` }))} /></Form.Item><Form.Item name="exceptionChargeAmount" label={t("建议损失金额")}><InputNumber min={0} precision={2} prefix={symbol} style={{ width: "100%" }} /></Form.Item></Card>}
       </Form>}
      </Modal>
-     <Modal presentation="side" title={t("续租 / 延期")} open={extensionOpen} onCancel={() => extensionEditor.dismiss(() => { setExtensionOpen(false); invalidateExtensionPreview(); })} destroyOnHidden width={640}
+     <Modal presentation="side" title={t("续租结果待核")} open={extensionCheckOpen && !!extensionPending && !!detail && !order.isError}
+       destroyOnHidden width={640} onCancel={() => setExtensionCheckOpen(false)} cancelText={t("返回原单")}
+       okText={t("核对原结果")} okButtonProps={{ disabled: order.isFetching || extensions.isFetching || recoverExtension.isPending }}
+       confirmLoading={recoverExtension.isPending} onConfirm={() => recoverExtension.mutateAsync()}>
+       {extensionPending && detail && !order.isError && <div className={detailStyles.stack}>
+         <Alert type="warning" showIcon title={t("暂时无法确认续租是否生效。")}
+           description={t("保留原操作编号，仅核对原结果。确认前请勿重复提交或要求客户付款。")}/>
+         <RecordFacts items={[
+           { key: "order", label: t("原订单"), value: detail.orderNo },
+           { key: "original", label: t("提交前应还"), value: originalExtensionEnd ? dayjs(originalExtensionEnd).format("YYYY-MM-DD HH:mm") : t("待核实") },
+           { key: "requested", label: t("申请归还"), value: dayjs(extensionPending.key.slice(extensionPrefix.length)).format("YYYY-MM-DD HH:mm") },
+           { key: "operation", label: t("操作编号"), value: extensionPending.key, wide: true },
+         ]}/>
+         {recoverExtension.isError && <Alert type="warning" title={t("尚未核实原续租记录，请稍后再核对。")}/>}
+       </div>}
+     </Modal>
+     <Modal presentation="side" title={t("续租 / 延期")} open={extensionOpen && canStartExtension} onCancel={() => extensionEditor.dismiss(() => { setExtensionOpen(false); invalidateExtensionPreview(); })} destroyOnHidden width={640}
       footer={[
         <Button key="cancel" onClick={() => extensionEditor.dismiss(() => { setExtensionOpen(false); invalidateExtensionPreview(); })}>{t("取消")}</Button>,
-        <Button key="preview" loading={previewExtension.isPending} disabled={extensionEditor.busy || !canExtend}
+        <Button key="preview" loading={previewExtension.isPending} disabled={extensionEditor.busy || !canStartExtension}
           onClick={() => runPreview(extensionEditor.key, async () => previewExtension.mutateAsync(await extensionEditor.validate()))}>
           {t("试算费用")}
         </Button>,
-        <Button key="submit" type="primary" disabled={!extensionPreview || extensionEditor.busy}
+        <Button key="submit" type="primary" disabled={!extensionPreview || !canStartExtension || extensionEditor.busy || previewExtension.isPending || order.isFetching || order.isError}
           loading={extensionEditor.busy || applyExtension.isPending}
           onClick={() => void extensionEditor.confirm().catch(() => undefined)}>
           {extensionPreview?.paymentRequired ? t("提交申请（待补款）") : t("提交并生效")}
@@ -1465,7 +1607,8 @@ function RentalOrderDetailContent() {
         <Form.Item label={t("当前归还时间")}>
           <Input disabled value={dayjs(detailEndAt).format("YYYY-MM-DD HH:mm")} />
         </Form.Item>
-        <Form.Item name="newEndAt" label={t("新的归还时间")} rules={[{ required: true, message: t("请选择新的归还时间") }]}>
+        <Form.Item name="newEndAt" label={t("新的归还时间")} extra={extensionError && <Alert type="warning" showIcon title={extensionError} />}
+          rules={[{ required: true, message: t("请选择新的归还时间") }]}>
           {/* 换时间就作废上一次试算：让"金额"和"时间"不可能对不上。 */}
           <DatePicker showTime format="YYYY-MM-DD HH:mm" style={{ width: "100%" }} onChange={invalidateExtensionPreview} disabledDate={(current) => current.isBefore(dayjs(detailEndAt), "day")} />
         </Form.Item>

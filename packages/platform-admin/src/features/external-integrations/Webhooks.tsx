@@ -1,11 +1,12 @@
 /** Webhook配置、运输和业务回执分别呈现；unknown只提供原结果查询，不给重复业务执行按钮。 */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDownLeft, ArrowUpRight, GitBranch, Plus } from "lucide-react";
+import { ArrowDownLeft, ArrowUpRight, GitBranch, Plus, RefreshCw, Send } from "lucide-react";
 import { WebhookConnectionDefinitionSchema, webhookEventSource, type WebhookConnectionDefinition, type WebhookSubscription } from "@rental-os/core-contracts/external-webhooks";
 import type { WebhookOverview, WebhookDeliverySummary, WebhookReceiptSummary } from "@rental-os/platform-contracts/external-webhooks";
 import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, Drawer, EmptyScene, Form, FormSection, Input, RecordFacts, SaveButton, Segmented, Select, Table, useCompactList, type DataTableStatusTone } from "../../components/ui";
 import { QueryState } from "../../shell";
+import { useLocale } from "../../app/locale";
 import { useAdminRuntime } from "../../runtime";
 import { UnsavedChangesGuard } from "../../components/UnsavedChangesGuard";
 import { type WebhookRow, useExternalIntegrationsApi } from "./client";
@@ -96,15 +97,23 @@ function KeyEditor({ row, onSaved, onClose }: { row: WebhookRow; onSaved(secret?
 }
 export function Webhooks() {
   const text = useExternalText(), api = useExternalIntegrationsApi(), runtime = useAdminRuntime(), command = useExternalCommand();
-  const narrow = useCompactList();
+  const { narrow, compact, toggle } = useCompactList();
+  const { locale } = useLocale();
+  const receiptLookup = useExternalCommand(true, "read_original_result");
+  const [lookupId, setLookupId] = useState<string>();
   const [view, setView] = useState("connections"), [editor, setEditor] = useState<WebhookRow | "new">(), [keyEditor, setKeyEditor] = useState<WebhookRow>();
-  const [selectedDelivery, setSelectedDelivery] = useState<WebhookDeliverySummary | null>(null);
+  const [selectedDelivery, setSelectedDelivery] = useState<string | null>(null);
   const [secret, setSecret] = useState<{ id: string; value: string }>(), [cursors, setCursors] = useState<Record<string, string[]>>({});
   const cursor = cursors[view]?.at(-1), epoch = runtime.currentSessionEpoch();
   const overview = useQuery({ queryKey: ["external", epoch, "webhooks"], queryFn: ({ signal }) => api.webhooks(signal), refetchOnWindowFocus: false, meta: { liveRefresh: false } });
   const deliveries = useQuery({ queryKey: ["external", epoch, "deliveries", cursor], queryFn: ({ signal }) => api.deliveries(signal, cursor), enabled: view === "deliveries", refetchOnWindowFocus: false, meta: { liveRefresh: false } });
   const receipts = useQuery({ queryKey: ["external", epoch, "receipts", cursor], queryFn: ({ signal }) => api.receipts(signal, cursor), enabled: view === "receipts", refetchOnWindowFocus: false, meta: { liveRefresh: false } });
-  const refresh = async () => { await overview.refetch({ throwOnError: true }); if (view === "deliveries") await deliveries.refetch({ throwOnError: true }); if (view === "receipts") await receipts.refetch({ throwOnError: true }); };
+  const refresh = async () => {
+    const reads: Promise<unknown>[] = [overview.refetch({ throwOnError: true })];
+    if (view === "deliveries") reads.push(deliveries.refetch({ throwOnError: true }));
+    if (view === "receipts") reads.push(receipts.refetch({ throwOnError: true }));
+    await Promise.all(reads);
+  };
   const saved = async (issued?: { id: string; value: string }) => { setEditor(undefined); setKeyEditor(undefined); setSecret(issued); await refresh(); };
   if (editor && overview.data) return <WebhookEditor row={editor === "new" ? undefined : editor} overview={overview.data} onSaved={saved} onClose={() => setEditor(undefined)} />;
   if (keyEditor) return <KeyEditor row={keyEditor} onSaved={saved} onClose={() => setKeyEditor(undefined)} />;
@@ -113,9 +122,9 @@ export function Webhooks() {
     denied: "权限拒绝", expired: "已过期", manual: "待人工核对", pending: "业务待处理", succeeded: "业务成功", failed: "业务失败", not_observed: "业务未检查" } as Record<string, string>)[value] ?? value, value.replaceAll("_", " "));
   const stateTone = (value: string): DataTableStatusTone => {
     if (["accepted", "succeeded"].includes(value)) return "success";
-    if (["sending", "queued", "pending"].includes(value)) return "info";
-    if (["retry_wait", "unknown", "manual"].includes(value)) return "warning";
-    if (["rejected", "denied", "expired", "failed"].includes(value)) return "error";
+    if (["sending", "queued"].includes(value)) return "info";
+    if (["retry_wait", "unknown", "manual", "pending"].includes(value)) return "warning";
+    if (["rejected", "denied", "failed"].includes(value)) return "error";
     return "neutral";
   };
   const recoveryLabel = (value: WebhookDeliverySummary["recovery"]) => {
@@ -123,12 +132,64 @@ export function Webhooks() {
     if (value === "bounded_transport_retry") return text("有限运输重试", "Bounded transport retry");
     return text("无需重试", "No retry");
   };
-  const activeDelivery = selectedDelivery
-    ? deliveries.data?.items.find(item => item.id === selectedDelivery.id) ?? selectedDelivery
-    : null;
+  // 连接可在投递后改名，旧版本只显示原连接编号。
+  const targetName = (row: WebhookDeliverySummary | WebhookReceiptSummary) => {
+    const match = overview.isSuccess && overview.data.items.find(item => item.id === row.connectionId && item.version === row.targetVersion);
+    return match ? match.definition.name : row.connectionId;
+  };
+  const receivedTime = new Intl.DateTimeFormat(locale, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const receivedAt = (row: WebhookReceiptSummary) => <time dateTime={row.receivedAt} title={row.receivedAt}>{receivedTime.format(new Date(row.receivedAt))}</time>;
+  const receiptStatus = (row: WebhookReceiptSummary) => {
+    const status = row.state === "accepted" ? "pending" : row.state;
+    return <DataTableStatus variant="soft" tone={stateTone(status)}>{state(status)}</DataTableStatus>;
+  };
+  const activeDelivery = view === "deliveries" && deliveries.isSuccess && selectedDelivery
+    ? deliveries.data.items.find(item => item.id === selectedDelivery) : undefined;
+  // 核对只读取该投递的原回执。超时可按同一编号重查，不能解除推进投递或编辑连接的写入锁。
+  const lookupDisabled = command.busy || receiptLookup.busy || !deliveries.isSuccess || deliveries.isFetching;
+  const readReceipt = (row: WebhookDeliverySummary) => receiptLookup.run(async () => {
+    if (lookupDisabled || row.recovery !== "read_original_result") throw new Error("receipt_lookup_unavailable");
+    setLookupId(row.id);
+    const result = await api.reconcileWebhook(row.id);
+    if (!result || typeof result !== "object" || !("id" in result) || result.id !== row.id
+      || !("state" in result) || result.state !== "observed") throw new Error("receipt_not_observed");
+  }, async () => { await deliveries.refetch({ throwOnError: true }); });
+  const connectionName = (row: WebhookRow) => {
+    const inbound = row.definition.direction === "inbound";
+    return <div className={styles.identityCell}>
+      <span className="uxd-symbol" data-tone={row.enabled ? (inbound ? "jade" : undefined) : "violet"} aria-hidden="true">
+        {inbound ? <ArrowDownLeft size={16} /> : <ArrowUpRight size={16} />}
+      </span>
+      <DataTableText primary={row.definition.name} secondary={`${row.id} · v${row.version}`} />
+    </div>;
+  };
+  const direction = (row: WebhookRow) => text(row.definition.direction === "inbound" ? "入站" : "出站", row.definition.direction);
+  const connectionState = (row: WebhookRow) => <DataTableStatus variant="soft" tone={row.enabled ? "success" : "neutral"}>
+    {text(row.enabled ? "已启用" : "已停用", row.enabled ? "Enabled" : "Disabled")}
+  </DataTableStatus>;
+  const connectionActions = (row: WebhookRow) => <div className={styles.actions}>
+    <Button type="link" style={{ paddingInline: 4 }} disabled={command.locked || !overview.isSuccess}
+      onClick={() => { setSecret(undefined); setEditor(row); }}>{text("查看与编辑", "View and edit")}</Button>
+    <Button type="link" style={{ paddingInline: 4 }} disabled={command.locked || !overview.isSuccess}
+      onClick={() => { setSecret(undefined); setKeyEditor(row); }}>{text("签名密钥", "Signing key")}</Button>
+    <ConfirmAction tone={row.enabled ? "danger" : "neutral"} disabled={command.locked || !overview.isSuccess}
+      label={text(row.enabled ? "停用" : "启用", row.enabled ? "Disable" : "Enable")}
+      onConfirm={() => command.run(() => api.enableWebhook(row, !row.enabled), refresh)} />
+  </div>;
+  const deliveryActions = (row: WebhookDeliverySummary) => <div className={styles.actions}>
+    <Button type="link" size="small" style={{ paddingInline: 4 }} disabled={!deliveries.isSuccess} onClick={() => setSelectedDelivery(row.id)}>
+      {text("查看详情", "Details")}
+    </Button>
+    {row.recovery === "read_original_result" && <ActionButton variant="secondary"
+      label={text("查询原结果", "Read original result")} successLabel={text("已查到回执", "Receipt found")} disabled={lookupDisabled} onAction={() => readReceipt(row)} />}
+    {lookupId === row.id && !activeDelivery && <CommandError value={receiptLookup.error} />}
+  </div>;
+  const receiptAction = (row: WebhookReceiptSummary) => ["accepted", "unknown"].includes(row.state)
+    && <ConfirmAction tone="neutral" disabled={command.locked || !receipts.isSuccess || receipts.isFetching} label={text(row.recovery === "read_original_result" ? "核对原结果" : "处理已接收报文", row.recovery === "read_original_result" ? "Read original result" : "Process received message")}
+      onConfirm={() => command.run(() => api.processWebhook(row.id), refresh)} />;
   return <div className={styles.stack}><CommandError value={command.error} />{secret && <OnceSecret {...secret} onClose={() => setSecret(undefined)} />}
     <div className={styles.sectionBar}>
-      <Segmented aria-label="Webhook" value={view} onChange={value => { setSecret(undefined); setView(String(value)); }}
+      <Segmented aria-label="Webhook" value={view} onChange={value => { setSecret(undefined); setSelectedDelivery(null); setView(String(value)); }}
         options={[
           { value: "connections", label: text("连接配置", "Connections") },
           { value: "deliveries", label: text("出站投递", "Outbound deliveries") },
@@ -136,34 +197,26 @@ export function Webhooks() {
         ]} />
       <div className={styles.actions}>
         <ActionButton variant="secondary" label={text("刷新原记录", "Refresh original records")} onAction={refresh} />
-        {view === "deliveries" && <ConfirmAction tone="neutral" label={text("推进一轮投递", "Advance one delivery cycle")} disabled={command.locked} onConfirm={() => command.run(api.advanceWebhooks, refresh)} />}
-        {view === "connections" && <Button type="primary" icon={<Plus size={15} />} disabled={!overview.data?.connectors.length} onClick={() => { setSecret(undefined); setEditor("new"); }}>{text("新建连接", "New connection")}</Button>}
+        {view === "deliveries" && <ConfirmAction tone="neutral" label={text("推进一轮投递", "Advance one delivery cycle")} disabled={command.locked || lookupDisabled} onConfirm={() => command.run(api.advanceWebhooks, refresh)} />}
+        {view === "connections" && <Button type="primary" icon={<Plus size={15} />} disabled={command.locked || !overview.isSuccess || !overview.data.connectors.length} onClick={() => { setSecret(undefined); setEditor("new"); }}>{text("新建连接", "New connection")}</Button>}
       </div>
     </div>
     {view === "connections" ? <QueryState loading={overview.isPending} error={overview.error} onRetry={refresh}>
       {!overview.data?.connectors.length && <Alert type="info" title={text("当前宿主未装配Webhook连接器", "No Webhook connector is installed")} />}
       <Table<WebhookRow> rowKey="id" dataSource={overview.data?.items ?? []} pagination={false}
-        onRefresh={() => refresh()} refreshing={overview.isFetching}
+        onRefresh={refresh} refreshing={overview.isFetching}
         locale={{ emptyText: <EmptyScene compact scene="empty" title={text("还没有 Webhook 连接", "No Webhook connections")} /> }}
+        toolbarAction={toggle} fixedColumns={compact} compactRow={compact ? row => <div className={styles.compactRow}>
+          {connectionName(row)}
+          <div className={styles.rowHead}>{direction(row)}{connectionState(row)}</div>
+          {connectionActions(row)}
+        </div> : undefined}
         columns={[
-          {
-            title: text("连接", "Connection"),
-            render: (_, row) => {
-              const inbound = row.definition.direction === "inbound";
-              return <div className={styles.identityCell}>
-                <span className="uxd-symbol" data-tone={row.enabled ? (inbound ? "jade" : undefined) : "violet"} aria-hidden="true">
-                  {inbound ? <ArrowDownLeft size={16} /> : <ArrowUpRight size={16} />}
-                </span>
-                <DataTableText primary={row.definition.name} secondary={`${row.id} · v${row.version}`} />
-              </div>;
-            }
-          },
-          { title: text("方向", "Direction"), render: (_, row) => text(row.definition.direction === "inbound" ? "入站" : "出站", row.definition.direction) },
-          { title: text("状态", "Status"), render: (_, row) => <DataTableStatus variant="soft" tone={row.enabled ? "success" : "neutral"}>{text(row.enabled ? "已启用" : "已停用", row.enabled ? "Enabled" : "Disabled")}</DataTableStatus> },
-          { title: text("操作", "Actions"), render: (_, row) => <div className={styles.actions}><Button type="link" style={{ paddingInline: 4 }} onClick={() => { setSecret(undefined); setEditor(row); }}>{text("查看与编辑", "View and edit")}</Button>
-            <Button type="link" style={{ paddingInline: 4 }} onClick={() => { setSecret(undefined); setKeyEditor(row); }}>{text("签名密钥", "Signing key")}</Button>
-            <ConfirmAction tone={row.enabled ? "danger" : "neutral"} disabled={command.locked} label={text(row.enabled ? "停用" : "启用", row.enabled ? "Disable" : "Enable")}
-              onConfirm={() => command.run(() => api.enableWebhook(row, !row.enabled), refresh)} /></div> }]} />
+          { title: text("连接", "Connection"), render: (_, row) => connectionName(row) },
+          { title: text("方向", "Direction"), render: (_, row) => direction(row) },
+          { title: text("状态", "Status"), render: (_, row) => connectionState(row) },
+          { title: text("操作", "Actions"), render: (_, row) => connectionActions(row) }
+        ]} />
       <section className={styles.policyCard} aria-label={text("编辑连接会产生新版本并停用连接", "Editing creates a new disabled version")}>
         <div className={styles.policyCardHead}>
           <GitBranch size={16} aria-hidden="true" />
@@ -177,46 +230,73 @@ export function Webhooks() {
           <ArrowUpRight size={14} aria-hidden="true" />
         </button>
       </div>
-    </QueryState> : <QueryState loading={list.isPending} error={list.error} onRetry={refresh}>
+    </QueryState> : <QueryState loading={list.isPending} error={list.error} transitionKey={view} onRetry={refresh}>
       <p className={styles.note}>{text("已接收表示报文已持久保存，业务完成以原结果为准。结果待核时只查询原键。", "Accepted means durable receipt. Business completion comes from the original result. Unknown outcomes are queried by their original key.")}</p>
-      {view === "deliveries" ? <Table<WebhookDeliverySummary> rowKey="id" dataSource={deliveries.data?.items ?? []} pagination={false} columns={[
-        { title: text("投递编号", "Delivery ID"), dataIndex: "id" }, { title: text("目标版本", "Target version"), dataIndex: "targetVersion" },
+      {view === "deliveries" ? <Table<WebhookDeliverySummary> rowKey="id" dataSource={deliveries.data?.items ?? []} pagination={false}
+        onRefresh={refresh} refreshing={deliveries.isFetching}
+        locale={{ emptyText: text("暂无出站投递", "No outbound deliveries") }}
+        toolbarAction={toggle} fixedColumns={compact} compactRow={compact ? row => <div className={styles.compactRow}>
+          <div className={styles.rowHead}>
+            <strong>{row.id}</strong>
+            <DataTableStatus variant="soft" tone={stateTone(row.state)}>{state(row.state)}</DataTableStatus>
+          </div>
+          <span className={styles.note}>{targetName(row)} · v{row.targetVersion} · {text("尝试", "Attempts")} {row.attempt}</span>
+          <div className={styles.rowHead}>
+            <span>{text("业务结果", "Business result")}</span>
+            <DataTableStatus variant="soft" tone={stateTone(row.business)}>{state(row.business)}</DataTableStatus>
+          </div>
+          {deliveryActions(row)}
+        </div> : undefined} columns={[
+        { title: text("投递编号", "Delivery ID"), dataIndex: "id", render: (_, row) => <DataTableText primary={row.id} secondary={targetName(row)} /> },
+        { title: text("目标版本", "Target version"), dataIndex: "targetVersion", render: (_, row) => `v${row.targetVersion}` },
         { title: text("运输状态", "Transport"), render: (_, row) => <DataTableStatus variant="soft" tone={stateTone(row.state)}>{state(row.state)}</DataTableStatus> },
         { title: text("业务结果", "Business result"), render: (_, row) => <DataTableStatus variant="soft" tone={stateTone(row.business)}>{state(row.business)}</DataTableStatus> },
         { title: text("尝试", "Attempts"), dataIndex: "attempt" },
         {
           title: text("操作", "Actions"),
-          render: (_, row) => <div className={styles.actions}>
-            <Button type="link" size="small" style={{ paddingInline: 4 }} onClick={() => setSelectedDelivery(row)}>{text("查看详情", "Details")}</Button>
-            {row.recovery === "read_original_result" && <ActionButton variant="secondary"
-              label={text("查询原结果", "Read original result")} disabled={command.locked} onAction={() => command.run(() => api.reconcileWebhook(row.id), refresh)} />}
-          </div>,
+          render: (_, row) => deliveryActions(row),
         }
-      ]} /> : <Table<WebhookReceiptSummary> rowKey="id" dataSource={receipts.data?.items ?? []} pagination={false} columns={[
+      ]} /> : <Table<WebhookReceiptSummary> rowKey="id" dataSource={receipts.data?.items ?? []} pagination={false}
+        onRefresh={refresh} refreshing={receipts.isFetching}
+        locale={{ emptyText: text("暂无入站回执", "No inbound receipts") }}
+        toolbarAction={toggle} fixedColumns={compact} compactRow={compact ? row => <div className={styles.compactRow}>
+          <strong>{row.id}</strong>
+          <div className={styles.rowHead}>
+            {receivedAt(row)}{receiptStatus(row)}
+          </div>
+          <div className={styles.rowHead}>
+            <span>{targetName(row)} · v{row.targetVersion}</span>{receiptAction(row)}
+          </div>
+        </div> : undefined} columns={[
         { title: text("回执编号", "Receipt ID"), dataIndex: "id" },
-        { title: text("业务状态", "Business state"), render: (_, row) => <DataTableStatus variant="soft" tone={stateTone(row.state)}>{state(row.state)}</DataTableStatus> },
-        { title: text("接收时间", "Received"), dataIndex: "receivedAt" }, { title: text("操作", "Actions"), render: (_, row) => ["accepted", "unknown"].includes(row.state)
-          && <ConfirmAction tone="neutral" disabled={command.locked} label={text(row.recovery === "read_original_result" ? "核对原结果" : "处理已接收报文", row.recovery === "read_original_result" ? "Read original result" : "Process received message")}
-            onConfirm={() => command.run(() => api.processWebhook(row.id), refresh)} /> }
+        { title: text("连接", "Connection"), dataIndex: "connectionId", render: (_, row) => targetName(row) },
+        { title: text("业务状态", "Business state"), dataIndex: "state", render: (_, row) => receiptStatus(row) },
+        { title: text("接收时间", "Received"), dataIndex: "receivedAt", render: (_, row) => receivedAt(row) },
+        { title: text("操作", "Actions"), render: (_, row) => receiptAction(row) }
       ]} />}
       <Pager next={list.data?.nextCursor} previous={Boolean(cursor)} onPrevious={() => setCursors(value => ({ ...value, [view]: value[view]?.slice(0, -1) ?? [] }))}
         onNext={() => { if (list.data?.nextCursor) setCursors(value => ({ ...value, [view]: [...(value[view] ?? []), list.data!.nextCursor!] })); }} />
     </QueryState>}
     <Drawer open={Boolean(activeDelivery)} onClose={() => setSelectedDelivery(null)} destroyOnHidden
-      placement={narrow ? "bottom" : "right"} size={narrow ? "85vh" : 520}
-      title={text("出站投递详情", "Outbound delivery details")}
+      placement={narrow ? "bottom" : "right"} size={520} style={narrow ? { height: "min(85dvh, 640px)" } : undefined}
+      title={activeDelivery?.recovery === "read_original_result" ? text("核对原投递结果", "Check original delivery result") : text("出站投递详情", "Outbound delivery details")}
       footer={activeDelivery?.recovery === "read_original_result"
-        ? <ActionButton variant="secondary" label={text("查询原结果", "Read original result")} disabled={command.locked}
-            onAction={() => command.run(() => api.reconcileWebhook(activeDelivery.id), refresh)} />
+        ? <ActionButton variant="primary" icon={<RefreshCw size={16} />} style={narrow ? { width: "100%" } : undefined}
+            label={text("查询原结果", "Read original result")} successLabel={text("已查到回执", "Receipt found")}
+            disabled={lookupDisabled} onAction={() => readReceipt(activeDelivery)} />
         : undefined}>
       {activeDelivery && <div className={styles.stack}>
+        {activeDelivery.id === lookupId && <CommandError value={receiptLookup.error} />}
+        <div className={styles.identityCell}>
+          <span className="uxd-symbol" aria-hidden="true"><Send size={16} /></span>
+          <DataTableText primary={targetName(activeDelivery)} secondary={activeDelivery.id} />
+        </div>
         <RecordFacts layout="rows" items={[
-          { key: "id", label: "投递编号", value: activeDelivery.id },
-          { key: "connectionId", label: "连接编号", value: activeDelivery.connectionId },
-          { key: "eventId", label: "事件编号", value: activeDelivery.eventId },
           { key: "targetVersion", label: "目标版本", value: `v${activeDelivery.targetVersion}` },
           { key: "state", label: "运输状态", value: <DataTableStatus variant="soft" tone={stateTone(activeDelivery.state)}>{state(activeDelivery.state)}</DataTableStatus> },
           { key: "business", label: "业务结果", value: <DataTableStatus variant="soft" tone={stateTone(activeDelivery.business)}>{state(activeDelivery.business)}</DataTableStatus> },
+          { key: "connectionId", label: "连接编号", value: activeDelivery.connectionId },
+          { key: "eventId", label: "事件编号", value: activeDelivery.eventId },
           { key: "attempt", label: "尝试次数", value: activeDelivery.attempt },
           { key: "lastStatus", label: "最近状态码", value: activeDelivery.lastStatus ?? "—" },
           { key: "recovery", label: "恢复方式", value: recoveryLabel(activeDelivery.recovery) },

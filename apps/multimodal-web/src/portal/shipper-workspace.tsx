@@ -1,4 +1,23 @@
+import { SHIPPER_OVERVIEW } from "../profile";
+import { AddressReview, profileChanges } from "../profile/fields";
+import { bookParams } from "../profile/pages";
+import { benefitOwners } from "../profile/benefit-owners";
+import { membershipAction, membershipReview, organizationResult, roster } from "../profile/organization";
+import { PendingOperations } from "./pending-operations";
+import { aftercareRecovery } from "./aftercare-recovery";
+import { pendingReceiptLabel, receiptAction, resultTarget } from "../transport/delivery-result";
+import { financialAction, financialResult, pendingFinanceMessage, pendingInvoice } from "../finance/results";
+import { aftercareAction, aftercareResult } from "../transport/aftercare-result";
+import { aftercareReview } from "../transport/aftercare-review";
+import { coordinationReview, pendingCoordination } from "../transport/project-coordination";
+import { coordinationAction, coordinationResult } from "../transport/project-coordination-result";
+import { deliveryReview } from "../transport/delivery-review";
+import { negotiationText } from "../quote-negotiation";
+import { TRANSPORT_CLIENT_ROUTES } from "../transport";
+import { QUOTE_NEGOTIATION_ROUTE } from "@rental-os/multimodal-core/client-quote-negotiation";
+import { portalInitialValues } from "./portal-fields";
 import { ShippingPrompt } from "./shipping-assistant";
+import { financeReview } from "../finance/review";
 import { AssistantGuide } from "./assistant-guide";
 import { WebsiteMark, useWebsiteChannel, useWebsiteOverlayProps } from "./channel";
 /** 多式联运认证货主中心工作台：基于 UIArc 组件体系重构侧栏导航、工作台概览、结构化记录卡片与抽屉式业务表单，完整保留 ClientView 会话与原操作幂等寿命。 */
@@ -17,6 +36,7 @@ import {
 import {
   Bell,
   CalendarClock,
+  ClipboardCheck,
   ChevronRight,
   Compass,
   CreditCard,
@@ -28,12 +48,14 @@ import {
   LogOut,
   MapPin,
   Menu,
+  Newspaper,
   MessageSquareWarning,
   Package,
   RefreshCw,
   Repeat,
   Search,
   Sparkles,
+  Ticket,
   UserCheck,
 } from "lucide-react";
 import { DiagonalArrowIcon, MoveLeftIcon } from "./animated-icons";
@@ -70,6 +92,8 @@ import {
   type ClientView,
 } from "@rental-os/platform-client-contracts";
 import { bindClientBrowser, clientHash } from "@rental-os/platform-client-web";
+import { PUBLISHING_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-publishing";
+import { CUSTOMER_COMMUNICATION_ROUTES } from "@rental-os/multimodal-core/client-communications";
 import { PORTAL_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-portal";
 import type {
   ClientActionFieldContext,
@@ -114,6 +138,14 @@ const NAV_GROUPS: NavGroupSpec[] = [
         matchPrefixes: ["transport-order", "service-delivery", "order-", "delivery-", "exception", "claim-", "waybill-", "tracking"],
       },
       {
+        shortId: "transport-exception-orders",
+        label: "签收与售后",
+        icon: <ClipboardCheck size={16} />,
+        matchPrefixes: ["transport-exception", "transport-fulfillment", "transport-delivery-", "transport-receipt-",
+          "transport-incident-", "transport-change-", "transport-claim-", "transport-insurance-", "transport-emergency-",
+          "transport-origin-return", "transport-reverse-return", "transport-disposition-", "customer-service-evaluation"],
+      },
+      {
         shortId: "transport-demands",
         label: "我的需求",
         icon: <FileText size={16} />,
@@ -144,6 +176,12 @@ const NAV_GROUPS: NavGroupSpec[] = [
     title: "账务",
     items: [
       {
+        shortId: benefitOwners,
+        label: "优惠与积分",
+        icon: <Ticket size={16} />,
+        matchPrefixes: ["finance-benefit", "finance-points-ledger", "finance-suggestion-rewards"],
+      },
+      {
         shortId: "customer-finance",
         label: "我的账单",
         icon: <CreditCard size={16} />,
@@ -159,7 +197,7 @@ const NAV_GROUPS: NavGroupSpec[] = [
         shortId: "customer-communications-inbox",
         label: "系统消息",
         icon: <Inbox size={16} />,
-        matchPrefixes: ["customer-communications-message", "inbox-", "message-announcement"],
+        matchPrefixes: ["customer-communications-message", "message-inbox-", "message-original-announcement"],
       },
       {
         shortId: "customer-communications-support",
@@ -183,7 +221,13 @@ const NAV_GROUPS: NavGroupSpec[] = [
         shortId: "profile-account",
         label: "账户资料",
         icon: <UserCheck size={16} />,
-        matchPrefixes: ["profile-account-", "profile-customer-"],
+        matchPrefixes: ["profile-account-", "profile-customer-contact"],
+      },
+      {
+        shortId: "profile-customer-relationships",
+        label: "我的货主身份",
+        icon: <UserCheck size={16} />,
+        matchPrefixes: ["profile-customer-"],
       },
       {
         shortId: "profile-address-books",
@@ -192,10 +236,16 @@ const NAV_GROUPS: NavGroupSpec[] = [
         matchPrefixes: ["profile-address", "transport-address"],
       },
       {
+        shortId: PORTAL_CLIENT_ROUTES.content,
+        label: "资讯与互动",
+        icon: <Newspaper size={16} />,
+        matchPrefixes: ["portal-article", "portal-comment", "portal-own-comment"],
+      },
+      {
         shortId: PORTAL_CLIENT_ROUTES.applications,
         label: "合作申请",
         icon: <Handshake size={16} />,
-        matchPrefixes: ["portal-"],
+        matchPrefixes: ["portal-cooperation"],
       },
     ],
   },
@@ -204,24 +254,34 @@ const NAV_GROUPS: NavGroupSpec[] = [
 const SECONDARY_SUB_TABS: Record<string, { shortId: string; label: string }[]> = {
   "customer-communications-subscriptions": [
     { shortId: "customer-communications-subscriptions", label: "业务事件通知" },
-    { shortId: "message-report-subscriptions", label: "周期报告订阅" },
-    { shortId: "message-news-subscriptions", label: "新闻分类订阅" },
+    { shortId: PUBLISHING_CLIENT_ROUTES.reports, label: "周期报告订阅" },
+    { shortId: PUBLISHING_CLIENT_ROUTES.news, label: "新闻分类订阅" },
   ],
-  [PORTAL_CLIENT_ROUTES.applications]: [
-    { shortId: PORTAL_CLIENT_ROUTES.applications, label: "合作申请" },
+  [PORTAL_CLIENT_ROUTES.content]: [
+    { shortId: PORTAL_CLIENT_ROUTES.content, label: "新闻与资讯" },
     { shortId: PORTAL_CLIENT_ROUTES.myComments, label: "我的评论" },
     { shortId: PORTAL_CLIENT_ROUTES.reports, label: "我的举报" },
     { shortId: PORTAL_CLIENT_ROUTES.preferences, label: "资讯偏好" },
   ],
 };
 const PORTAL_PARENT_ROUTES: Readonly<Record<string, string>> = {
-  [PORTAL_CLIENT_ROUTES.comments]: PORTAL_CLIENT_ROUTES.myComments,
-  [PORTAL_CLIENT_ROUTES.comment]: PORTAL_CLIENT_ROUTES.myComments,
+  [PORTAL_CLIENT_ROUTES.article]: PORTAL_CLIENT_ROUTES.content,
+  [PORTAL_CLIENT_ROUTES.comments]: PORTAL_CLIENT_ROUTES.content,
+  [PORTAL_CLIENT_ROUTES.comment]: PORTAL_CLIENT_ROUTES.content,
   [PORTAL_CLIENT_ROUTES.ownComment]: PORTAL_CLIENT_ROUTES.myComments,
   [PORTAL_CLIENT_ROUTES.application]: PORTAL_CLIENT_ROUTES.applications,
   [PORTAL_CLIENT_ROUTES.cooperation]: PORTAL_CLIENT_ROUTES.applications,
   [PORTAL_CLIENT_ROUTES.task]: PORTAL_CLIENT_ROUTES.applications,
+  [PUBLISHING_CLIENT_ROUTES.report]: PUBLISHING_CLIENT_ROUTES.reports,
+  [PUBLISHING_CLIENT_ROUTES.reportControls]: PUBLISHING_CLIENT_ROUTES.reports,
+  [PUBLISHING_CLIENT_ROUTES.reportControl]: PUBLISHING_CLIENT_ROUTES.reports,
+  [PUBLISHING_CLIENT_ROUTES.reportDeliveries]: PUBLISHING_CLIENT_ROUTES.reports,
+  [PUBLISHING_CLIENT_ROUTES.createReport]: PUBLISHING_CLIENT_ROUTES.reports,
 };
+
+function subscriptionRoute(id: string) {
+  return id === PUBLISHING_CLIENT_ROUTES.news || id === CUSTOMER_COMMUNICATION_ROUTES.subscriptions || id === CUSTOMER_COMMUNICATION_ROUTES.subscription;
+}
 
 function stripNamespace(routeId: string | undefined): string {
   if (!routeId) return "";
@@ -251,6 +311,75 @@ function splitDetailSegments(detail: string | undefined): string[] {
     .filter(Boolean);
 }
 
+/** 每版报价单独核对。未归类的同次原字段也要保留，避免新条款被默认忽略。 */
+function QuoteReview({ facts, disabled }: { facts: ClientItem[]; disabled: boolean }) {
+  const groups = [
+    { label: "签约双方、报价版本与有效期", match: /^(seller|buyer|quote-version|validity|state)$/ },
+    { label: "本份额的货物、数量与服务范围", match: /^(plan|project-mode|contract-scope|included-service-|route|quote-arrival|[0-9a-f]{8}-)/ },
+    { label: "价格行、计费方式、优惠与价税", match: /^(fee-|total|quote-currency)/ },
+    { label: "收款账户、付款节点与开票约定", match: /^(account|invoice|payment-|quote-due-|quote-payment)/ },
+    { label: "签署、生效与交付条件", match: /^(quote-signature|quote-completion|delivery-method|trunk-formation|use-term-)/ },
+    { label: "保险、复磅、损耗与赔偿", match: /^(insurance|compensation|measurement-tolerance-)/ },
+    { label: "与上版的差异", match: /^quote-change-/ },
+    { label: "其他原始约定与资料", match: /.*/ },
+  ];
+  const sections = groups.map(group => ({ ...group, items: [] as ClientItem[] }));
+  for (const item of facts) sections.find(group => group.match.test(item.id))!.items.push(item);
+  return <>
+    <Alert tone="info" title="本次仅确认这一份合同">
+      请逐项核对。订舱、成团、保单和收发授权以原约定与各自的办理结果为准。未列明的条件请先向签约企业核实。
+    </Alert>
+    {sections.filter(section => section.items.length).map(section => <section key={section.label} className="mm-ws-line-card">
+      <strong>{section.label}</strong>
+      <dl className="mm-ws-kv-grid">
+        {section.items.map(item => <div className="mm-ws-kv-cell" key={item.id}>
+          <dt className="mm-ws-kv-label">{item.title}</dt>
+          <dd className="mm-ws-kv-value mm-tabular" style={{ whiteSpace:"pre-line", overflowWrap:"anywhere" }}>
+            {[item.status, item.detail].filter(Boolean).join(" · ")}
+          </dd>
+        </div>)}
+      </dl>
+      <label><input type="checkbox" required disabled={disabled} /> 已核对{section.label}</label>
+    </section>)}
+  </>;
+}
+
+/** 只复述当前受权页面的原核对项，勾选不替代服务端的版本、范围及成交校验。 */
+function ActionReview({ actionId, page, disabled }: { actionId: string; page: ClientPageData; disabled: boolean }) {
+  if (actionId === "configure-single-lead" || actionId === "configure-multi-direct") {
+    const single = actionId === "configure-single-lead";
+    return <Alert tone="info" title={single ? "单主承运 · 全程一份主合同" : "多直接合同 · 逐段签约"}>
+      {single ? "各段运输包含在全程范围内，无需逐段重复成交。" : "各段分别核对卖方、报价、付款和开票。未成交的运输段仍需落实。"}
+      {page.description}
+    </Alert>;
+  }
+  const quote = actionId === "accept-quote";
+  if (!quote && actionId !== "submit-demand") return null;
+  const facts = page.items.filter(item => !item.destination);
+  if (quote) return <QuoteReview facts={facts} disabled={disabled} />;
+  return <section className="mm-ws-line-card">
+    <strong>核对本次询价</strong>
+    {page.description && <p>{page.description}</p>}
+    <dl className="mm-ws-kv-grid">
+      {facts.map(item => (
+        <div className="mm-ws-kv-cell" key={item.id}>
+          <dt className="mm-ws-kv-label">{item.title}</dt>
+          <dd className="mm-ws-kv-value mm-tabular">{[item.status, item.detail].filter(Boolean).join(" · ")}</dd>
+        </div>
+      ))}
+    </dl>
+    <label><input type="checkbox" required disabled={disabled} /> 我已核对需求内容和询价对象，同意提交本次询价。</label>
+  </section>;
+}
+
+function CopyOperation({ value }: { value: string }) {
+  const [label, setLabel] = useState("复制操作号");
+  return <Button type="button" size="sm" variant="secondary" onClick={async () => {
+    try { await navigator.clipboard.writeText(value); setLabel("操作号已复制"); }
+    catch { setLabel("请长按上方操作号复制"); }
+  }}>{label}</Button>;
+}
+
 function ActionFormSurface({
   shortRouteId,
   action,
@@ -277,8 +406,44 @@ function ActionFormSurface({
   blocked(): boolean;
 }) {
   const { view, locale, disabled, generation, routeId } = context;
+  const [draft, setDraft] = useState(() => portalInitialValues(action.id, context));
+  const review = useMemo(() => financialAction(action.id) ? financeReview(action.id, context.page, context.request, draft)
+    : membershipAction(action.id) ? membershipReview(action.id, context.page, context.request, draft)
+    : coordinationAction(action.id) ? coordinationReview(action.id, context.page, context.request, draft)
+    : aftercareAction(action.id) ? aftercareReview(action.id, context.page, context.request, draft)
+    : deliveryReview(action.id, context.page, context.request, draft), [action.id, context.page, context.request, draft]);
+  const timedQuote = action.id === "accept-quote" || action.id === "request-quote-negotiation";
+  const offerExpiry = review && "expiresAt" in review && typeof review.expiresAt === "number" ? review.expiresAt : undefined;
+  const expiry = timedQuote ? Date.parse(context.page.items.find(row => row.id === "validity")?.detail ?? "")
+    : action.id === "authorize-project-coordinator" && draft.validUntil ? Date.parse(draft.validUntil) : offerExpiry;
+  const [pastDeadline, markExpired] = useState(false);
+  useEffect(() => {
+    if (expiry === undefined) { markExpired(false); return; }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      const remaining = expiry - Date.now();
+      markExpired(!Number.isFinite(remaining) || remaining <= 0);
+      if (remaining > 0) timer = setTimeout(check, Math.min(remaining, 2147483647));
+    };
+    check();
+    return () => clearTimeout(timer);
+  }, [expiry]);
   const overlayProps = useWebsiteOverlayProps();
-  const [draft, setDraft] = useState<Record<string, string>>({});
+  // 仅认可当前页和客户核过的这一份输入。任何改动、拒绝后重读或切换批次均须重新确认。
+  const [checked, setChecked] = useState<{ page: ClientPageData; values: typeof draft }>();
+  const reviewed = checked?.page === context.page && checked.values === draft;
+  const awaitingReview = review && (Boolean(review.problem) || !reviewed);
+  const changes = profileChanges(action, context.page, draft);
+  const modified = (values: Readonly<Record<string, string>>) => {
+    const profile = profileChanges(action, context.page, values);
+    return profile ? Object.keys(profile.values).length > 0 : Object.values(values).some(Boolean);
+  };
+  const negotiating = action.id === "request-quote-negotiation";
+  const message = negotiating ? negotiationText(draft) : "";
+  const needsSelection = (action.id === "save-news-subscription" && !(
+    draft.enabled === "停用" || draft.enabled === "订阅" && draft.categoryIds)) ||
+    (negotiating && (!draft.request?.trim() || message.length > 2000)) ||
+    (action.id === "save-preferences" && !draft.enabled) || (action.id === "progress-cooperation" && !draft.state);
   const [activity, setActivity] = useState<ClientEditorActivity>({ dirty: false, busy: false });
   const fields = useRef(new Map<string, ClientEditorActivity>());
   const alive = useRef(true);
@@ -294,6 +459,7 @@ function ActionFormSurface({
 
   const current = () =>
     alive.current &&
+    !view.getSnapshot().sessionBusy &&
     view.getSnapshot().generation === generation &&
     view.getSnapshot().destination?.routeId === routeId;
 
@@ -306,7 +472,7 @@ function ActionFormSurface({
     };
     setActivity(next);
     report(action.id, {
-      dirty: (touched.current && Object.values(nextDraft).some(Boolean)) || next.dirty,
+      dirty: (touched.current && modified(nextDraft)) || next.dirty,
       busy: next.busy,
     });
   };
@@ -326,7 +492,8 @@ function ActionFormSurface({
 
   const update = (patch: Readonly<Record<string, string>>, life?: ClientLifetime, silentInit = false) => {
     life?.assertCurrent();
-    if (!currentEditor() || contextRef.current.disabled || blocked() || submitting.current) {
+    if (!currentEditor() || contextRef.current.disabled || blocked() || submitting.current
+      || aftercareAction(action.id) && (view.getSnapshot().page.data !== context.page || currentDraft.current !== draft)) {
       if (life) throw new ClientError("stale");
       return;
     }
@@ -348,7 +515,7 @@ function ActionFormSurface({
     const child = [...fields.current.values()];
     if (submitting.current || child.some(v => v.busy)) return;
     if (
-      (Object.values(currentDraft.current).some(Boolean) || child.some(v => v.dirty)) &&
+      ((touched.current && modified(currentDraft.current)) || child.some(v => v.dirty)) &&
       !window.confirm("当前表单有未保存的填写内容，确定放弃吗？")
     ) {
       return;
@@ -365,8 +532,15 @@ function ActionFormSurface({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    const profile = profileChanges(action, context.page, currentDraft.current);
+    if (profile && (!profile.valid || currentDraft.current !== draft)) return;
+    if (review && (awaitingReview || currentDraft.current !== draft || view.getSnapshot().page.data !== context.page)) return;
+    if (expiry !== undefined && (!Number.isFinite(expiry) || Date.now() >= expiry)) {
+      markExpired(true);
+      return;
+    }
     if (
-      !currentEditor() ||
+      !currentEditor() || needsSelection ||
       contextRef.current.disabled ||
       blocked() ||
       submitting.current ||
@@ -375,13 +549,18 @@ function ActionFormSurface({
       return;
     }
     submitting.current = true;
+    if (review) setChecked(undefined);
     publish();
     void view
-      .execute(action.id, { ...currentDraft.current })
+      .execute(action.id, { ...(profile?.values ?? currentDraft.current) })
       .then(() => {
         if (!current()) return;
         const result = view.getSnapshot().feedback;
-        if (result?.status === "recorded" && result.reference.actionId === action.id && result.reference.routeId === routeId) {
+        if (shortRouteId.startsWith("profile-") && result?.status === "error" && ["denied", "anonymous"].includes(result.code)) {
+          void view.reload();
+          return;
+        }
+        if ((result?.status === "recorded" || result?.status === "unknown") && result.reference.actionId === action.id && result.reference.routeId === routeId) {
           currentDraft.current = {};
           touched.current = false;
           setDraft({});
@@ -403,18 +582,26 @@ function ActionFormSurface({
 
   const formInner = (
     <form className="mm-form-stack" aria-busy={activity.busy} onSubmit={handleSubmit} style={{ paddingTop: inline ? 0 : 8 }}>
-      {(!action.fields || action.fields.length === 0) && (
+      {(action.id === "delete-address" || action.id === "default-address") && (
+        <AddressReview page={context.page} deleting={action.id === "delete-address"} disabled={disabled || activity.busy} />
+      )}
+      {(!action.fields || action.fields.length === 0) && !review && !["delete-address", "default-address"].includes(action.id) && (
         <Alert tone="info" title="确认执行本次操作">
-          该操作无需额外填写文本字段，点击下方「确认提交」即可对当前业务对象执行。
+          请核对当前对象及操作内容，确认后再办理。
         </Alert>
       )}
 
+        {pastDeadline && timedQuote && <Alert tone="warning" title="暂不能提交本版报价">
+          按本机时间已到截止时间或有效期无法核实。请刷新并核对新报价，议价不会延长有效期。
+        </Alert>}
+        <ActionReview actionId={action.id} page={context.page} disabled={disabled || activity.busy || pastDeadline} />
         <ShipperStructuredFields
           shortRouteId={shortRouteId}
           action={action}
           draft={draft}
           disabled={disabled}
           busy={activity.busy}
+          otherFieldBusy={name => submitting.current || [...fields.current].some(([field, value]) => name !== field && value.busy)}
           locale={locale}
           pageItems={pageItems}
           context={context}
@@ -428,8 +615,27 @@ function ActionFormSurface({
           }}
           onNavigate={onNavigate}
         />
+        {review && <section className="mm-ws-line-card mm-receipt-review" aria-label="提交前复看">
+          <strong>提交前复看</strong>
+          {(financialAction(action.id) || aftercareAction(action.id)) && context.page.description && action.id !== "decide-statement-lines" && <div>{context.page.description}</div>}
+          {context.page.items.filter(item => ["delivery-identity", "delivery-place", "delivery-offer-time", "delivery-payment-check", "signer", "contract"].includes(item.id)).map(item =>
+            <div key={item.id}>{item.title} · {item.detail}</div>)}
+          {review.lines?.length ? <ol>{review.lines.map((line, index) => <li key={index}>{line}</li>)}</ol> : null}
+          {draft.signedAt && <div>签收时间 · {new Date(draft.signedAt).toLocaleString("zh-CN", { hour12: false })}（本机时间）</div>}
+          {draft.evidence && action.id !== "submit-transport-claim" && <div>办理说明 · {draft.evidence}</div>}
+          {pastDeadline && !timedQuote ? <p role="status">{offerExpiry !== undefined ? "所选优惠已过期，请重新读取当前规则。" : "授权截止时间已过或无法核实，请更正后重新核对。"}</p>
+          : review.problem ? <p role="status">{review.problem}</p> : <label>
+            <input type="checkbox" required checked={reviewed} disabled={disabled || activity.busy}
+              onChange={event => setChecked(event.currentTarget.checked ? { page: context.page, values: draft } : undefined)} />
+            <span>{review.confirm}</span>
+          </label>}
+        </section>}
+        {negotiating && <Alert tone={message.length > 2000 ? "warning" : "info"} title={"议价原文预览（" + message.length + " / 2000）"}>
+          <div style={{ whiteSpace:"pre-wrap", overflowWrap:"anywhere" }}>{message || "请填写议价诉求与原因。"}</div>
+          {message.length > 2000 ? "请缩短诉求及补充条件后再提交。" : "提交后等待销售答复，原报价的价格和有效期保持不变。"}
+        </Alert>}
 
-      {feedback && (feedback.status === "error" || feedback.status === "rejected") && (
+      {feedback && (!inline || !subscriptionRoute(shortRouteId)) && (feedback.status === "error" || feedback.status === "rejected") && (
         <Alert tone="danger" title="未能完成提交">
           {feedback.status === "error" ? clientErrorText(feedback.code, locale) : feedback.message}
         </Alert>
@@ -441,8 +647,8 @@ function ActionFormSurface({
             取消
           </Button>
         )}
-        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy}>
-          {inline ? action.label[locale] : "确认提交"}
+        <Button type="submit" variant="primary" size="md" loading={activity.busy} disabled={disabled || activity.busy || needsSelection || awaitingReview || pastDeadline || changes?.valid === false}>
+          {action.label[locale]}
         </Button>
       </div>
     </form>
@@ -453,7 +659,7 @@ function ActionFormSurface({
       <section className="mm-ws-section-card">
         <div className="mm-ws-section-head">
           <h2>{action.label[locale]}</h2>
-          <p>填写并确认本次办理内容，提交后将自动生成可核对的原操作回执。</p>
+          <p>{subscriptionRoute(shortRouteId) ? "保存后请核对当前设置。若结果待核，请按原操作号查询。" : "核对后再提交。若未收到结果，请按原操作号查询。"}</p>
         </div>
         {formInner}
       </section>
@@ -490,18 +696,23 @@ export function MultimodalShipperWorkspace({
   const overlayProps = useWebsiteOverlayProps();
   const state = useSyncExternalStore(view.subscribe, view.getSnapshot, view.getSnapshot);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [showOverview, setShowOverview] = useState<boolean>(() => {
-    if (typeof window === "undefined") return true;
-    const h = window.location.hash;
-    return !h || h === "#" || h === "#/";
-  });
+  const showOverview = !state.destination || (stripNamespace(state.destination.routeId) === SHIPPER_OVERVIEW && state.page.status !== "error");
   const [prompt,setPrompt]=useState<{generation:number; text:string}>();
   useEffect(()=>{setPrompt(old=>old?.generation===state.generation?old:undefined);},[state.generation]);
   const [searchDraft, setSearchDraft] = useState(state.request.search ?? "");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [activeActionId, setActiveActionId] = useState<string | null>(null);
 
+  // 操作后页面会先卸载再重读。若原表单已经卸载，仍要收起这次提交的抽屉。
+  useLayoutEffect(() => {
+    const result = state.feedback;
+    if ((result?.status === "recorded" || result?.status === "unknown") && result.reference.routeId === state.destination?.routeId) {
+      setActiveActionId(id => id === result.reference.actionId ? null : id);
+    }
+  }, [state.feedback, state.destination?.routeId]);
+
   const editors = useRef(new Map<string, ClientEditorActivity>());
+  const pendingButton = useRef<HTMLButtonElement>(null);
   const editorGeneration = useRef(state.generation);
   const retainedPage = useRef<{ generation: number; data?: ClientPageData }>({ generation: state.generation });
   const [, bumpActivity] = useState(0);
@@ -519,6 +730,27 @@ export function MultimodalShipperWorkspace({
     retainedPage.current.data = state.page.data;
   }
   const editorPage = retainedPage.current.data;
+  // 拒绝后原视图会重读页面。仅在该次读取期间保留表单，原依据改变就重新核对。
+  const currentShortId = stripNamespace(state.destination?.routeId);
+  const unavailable = state.feedback?.status === "error" && state.feedback.code === "unavailable";
+  const subscriptionError = unavailable && subscriptionRoute(currentShortId);
+  const quoteError = unavailable && (currentShortId === TRANSPORT_CLIENT_ROUTES.quote || currentShortId === QUOTE_NEGOTIATION_ROUTE);
+  const aftercareError = unavailable
+    && view.runtime.routes.some(route => route.id === state.destination?.routeId && route.actions?.some(action => aftercareAction(action.id) || receiptAction(action.id)));
+  const retainingRejected = state.page.status === "loading" && (state.feedback?.status === "rejected" || subscriptionError || quoteError || aftercareError);
+
+  // 准备阶段的版本冲突没有写入收据。只重读这次失败对应的页面，不能按新状态重做旧选择。
+  const rechecked = useRef<typeof state.feedback>(undefined);
+  useLayoutEffect(() => {
+    const { feedback, generation } = state;
+    if (feedback?.status !== "error" || rechecked.current === feedback || state.busy || state.page.status !== "ready") return;
+    const live = view.getSnapshot();
+    if (live.generation !== generation || live.feedback !== feedback || live.page.data !== state.page.data) return;
+    if (!subscriptionError && !quoteError && !aftercareError && !(currentShortId === CUSTOMER_COMMUNICATION_ROUTES.message && feedback.code === "unavailable")
+      && !["denied", "anonymous", "disabled", "route_missing"].includes(feedback.code)) return;
+    rechecked.current = feedback;
+    void view.reload();
+  }, [view, state, subscriptionError, quoteError, aftercareError, currentShortId]);
 
   useEffect(() => {
     setSearchDraft(state.request.search ?? "");
@@ -564,12 +796,6 @@ export function MultimodalShipperWorkspace({
         window.history.replaceState(null, "", dest ? clientHash(dest) : "#/");
         return;
       }
-      const nextHash = window.location.hash;
-      if (!nextHash || nextHash === "#" || nextHash === "#/") {
-        setShowOverview(true);
-      } else {
-        setShowOverview(false);
-      }
     };
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
       const val = activityRef.current();
@@ -592,13 +818,13 @@ export function MultimodalShipperWorkspace({
     if (!canLeave()) return;
     setMobileNavOpen(false);
     if (!destination) {
-      setShowOverview(true);
-      window.history.replaceState(null, "", "#/");
-      return;
+      const routeId = toFullRouteId(SHIPPER_OVERVIEW, view.runtime.routes);
+      if (!routeId) return;
+      destination = { routeId };
     }
-    setShowOverview(false);
     const hash = clientHash(destination);
-    window.location.hash = hash;
+    // 与对话发货共用一次导航。写 hash 再手动 navigate 会触发第二次读取并清空刚打开的编辑器。
+    if (window.location.hash !== hash) window.history.pushState(null, "", hash);
     view.navigate(destination);
   };
 
@@ -609,7 +835,10 @@ export function MultimodalShipperWorkspace({
   };
 
   const currentRoute = view.runtime.routes.find(item => item.id === state.destination?.routeId);
-  const currentShortId = stripNamespace(currentRoute?.id ?? state.destination?.routeId);
+  const recovery = state.page.status === "error" && state.page.error === "unavailable"
+    ? aftercareRecovery(state.destination, view.runtime.routes) : undefined;
+  const addressStopped = currentShortId === "profile-address" && state.feedback?.status === "recorded"
+    && state.feedback.reference.actionId === "delete-address" && state.feedback.reference.targetId === state.request.params.id;
 
   // Locate active navigation group & primary nav item
   const activeNavMatch = useMemo(() => {
@@ -628,7 +857,11 @@ export function MultimodalShipperWorkspace({
     return undefined;
   }, [currentShortId]);
 
-  const pageActions =
+  const invoicePending = currentShortId === "finance-invoice-request" && pendingInvoice(state.request, state.pending);
+  const coordinationPending = currentShortId === "transport-project-coordinator" && editorPage && pendingCoordination(editorPage, state.request, state.pending);
+  const aftercarePending = state.pending.some(ref => (aftercareAction(ref.actionId) || receiptAction(ref.actionId))
+    && ref.targetId === state.request.params.id && ref.routeId === state.destination?.routeId);
+  const pageActions = invoicePending || coordinationPending || aftercarePending ? [] :
     currentRoute?.actions?.filter(
       action =>
         action.id !== "toggle-topic" &&
@@ -642,7 +875,7 @@ export function MultimodalShipperWorkspace({
 
   // Separate pagination items and header shortcut items from real business records
   const { businessItems, headerShortcuts, prevItem, nextItem, statusOptions, showStatusBar } = useMemo(() => {
-    const rawItems = state.page.data?.items ?? [];
+    const rawItems = (retainingRejected ? editorPage : state.page.data)?.items ?? [];
     let prev: ClientItem | undefined;
     let next: ClientItem | undefined;
     const nonPageItems: ClientItem[] = [];
@@ -671,7 +904,7 @@ export function MultimodalShipperWorkspace({
       statusOptions: [...statuses],
       showStatusBar: allowStatusBar && statuses.size > 1,
     };
-  }, [state.page.data?.items, currentShortId]);
+  }, [state.page.data, editorPage, retainingRejected, currentShortId]);
 
   const subTabs = activeNavMatch ? SECONDARY_SUB_TABS[activeNavMatch.item.shortId] : undefined;
   const currentSectionRoute = PORTAL_PARENT_ROUTES[currentShortId] ?? currentShortId;
@@ -766,6 +999,15 @@ export function MultimodalShipperWorkspace({
   );
 
   const activeAction = pageActions.find(a => a.id === activeActionId);
+  const pendingTopic = state.pending.some(ref => ref.actionId === "toggle-topic");
+  const receipt = state.feedback && state.feedback.status !== "error" &&
+    (receiptAction(state.feedback.reference.actionId) || financialAction(state.feedback.reference.actionId) || membershipAction(state.feedback.reference.actionId)
+      || aftercareAction(state.feedback.reference.actionId) || coordinationAction(state.feedback.reference.actionId)) ? state.feedback : undefined;
+  const saved = receipt && resultTarget(receipt);
+  const financial = receipt && financialResult(receipt);
+  const aftercare = receipt && aftercareResult(receipt);
+  const coordination = receipt && coordinationResult(receipt);
+  const organization = receipt && organizationResult(receipt);
 
   return (
     <ShippingPrompt.Provider value={currentShortId==="transport-draft" && prompt?.generation===state.generation?prompt.text:""}>
@@ -862,11 +1104,65 @@ export function MultimodalShipperWorkspace({
                       : "操作已记录"
                 }
               >
-                {state.feedback.status === "error"
+                {quoteError
+                  ? state.page.status === "ready" ? "未能按原条件办理。已重读本版报价，请核对当前状态。若销售已改价，请返回我的报价查看新版本。"
+                    : state.page.status === "loading" ? "正在核对原报价及可办理状态。" : "暂时无法核对原报价，请重新读取。"
+                  : aftercareError
+                  ? state.page.status === "ready" ? "未能按原条件办理。已重读当前记录，请核对数量、版本和办理状态后再决定。"
+                    : state.page.status === "loading" ? "正在核对原记录和办理状态。" : "暂时无法核对原记录，请重新读取。"
+                  : subscriptionError
+                  ? state.page.status === "ready" ? "未能保存原选择。已重新读取本人订阅，请按下方当前设置核对。"
+                    : state.page.status === "loading" ? "未能保存原选择，正在重新读取本人订阅。" : "未能核对当前订阅，请刷新后再查看。"
+                  : state.feedback.status === "error"
                   ? clientErrorText(state.feedback.code, locale)
                   : state.feedback.status === "unknown"
-                    ? "网络应答尚未确认，系统已保留原操作号，请点击下方「读取原结果」核对，不会重复提交。"
+                    ? pendingFinanceMessage(state.feedback) ?? "原操作结果尚未确认，请继续用原操作号查询。也可回到工作台，查看本机待核操作。"
                     : state.feedback.message}
+                {state.feedback.status !== "error" && <div className="mm-tabular" style={{ overflowWrap:"anywhere" }}>
+                  操作号 {state.feedback.reference.operationKey}
+                </div>}
+                {receipt && <div style={{ display: "grid", gap: 8, overflowWrap: "anywhere" }}>
+                  {saved && <div>{saved.kind === "delivery" ? "交付批次" : "收货授权"} {saved.id} · 原修订 {saved.revision}</div>}
+                  {financial && <div>{financial.summary}</div>}
+                  {organization && <div>成员关系第 {organization.revision} 版 · 办理时间 {organization.updatedAt}</div>}
+                  {aftercare && <div>{aftercare.label} {aftercare.id} · 原修订 {aftercare.revision}</div>}
+                  {coordination && <div>项目 {coordination.projectId} · 原修订 {coordination.revision}</div>}
+                  {!saved && aftercare?.id !== receipt.reference.targetId && pendingReceiptLabel(receipt.reference) && <div>{pendingReceiptLabel(receipt.reference)}</div>}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <CopyOperation key={receipt.reference.operationKey} value={receipt.reference.operationKey} />
+                    {organization && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => goShort(roster, { enterpriseId: organization.enterpriseId, partyId: organization.partyId })}>查看原单位当前名单</Button>}
+                    {receipt.status === "recorded" && ["request-link", "withdraw-link"].includes(receipt.reference.actionId) &&
+                      <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("profile-customer-links")}>查看本人关联申请</Button>}
+                    {coordination && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => goShort("transport-project", { id: coordination.shareId })}>核对本项目当前授权与答复</Button>}
+                    {financial && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => goShort(financial.route, financial.params)}>{financial.label}</Button>}
+                    {aftercare && <>
+                      <Button type="button" size="sm" disabled={activity().busy}
+                        onClick={() => goShort("transport-exception", { kind: aftercare.kind, id: aftercare.id, orderId: aftercare.orderId })}>
+                        {receipt.reference.actionId === "supplement-transport-insurance" ? "返回原异常核对补件与保险进度" : "核对本次" + aftercare.label}</Button>
+                      <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                        onClick={() => goShort("transport-order", { id: aftercare.orderId })}>返回原运输订单</Button>
+                    </>}
+                    {receipt.status === "unknown" && <Button type="button" size="sm" disabled={activity().busy}
+                      onClick={() => { if (canLeave()) void view.readReceipt(receipt.reference); }}>按原号核对</Button>}
+                    {saved && <>
+                      <Button type="button" size="sm" disabled={activity().busy} onClick={() => goShort("transport-exception",
+                        { kind: saved.kind, id: saved.id, ...(saved.kind === "delivery" ? { orderId: saved.orderId } : {}) })}>
+                        {saved.kind === "authority" ? "查看本次授权" : receipt.reference.actionId === "dispute-transport-delivery-proxy"
+                          ? "查看本批纸签与争议" : "核对本批实收与差异"}</Button>
+                      {saved.kind === "authority" && <Button type="button" size="sm" disabled={activity().busy}
+                        onClick={() => saved.fromDeliveryId ? goShort("transport-exception", { id: saved.fromDeliveryId, kind: "delivery", orderId: saved.orderId })
+                          : goShort("transport-exceptions", { id: saved.orderId, kind: "delivery" })}>
+                        {saved.fromDeliveryId ? "返回原批次核对授权" : "查看原合同交付批次"}</Button>}
+                      <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                        onClick={() => goShort("transport-fulfillment", { id: saved.orderId })}>核对净交付与未决事项</Button>
+                      <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                        onClick={() => goShort("transport-order", { id: saved.orderId })}>返回原运输订单</Button>
+                    </>}
+                  </div>
+                </div>}
               </Alert>
             </div>
           )}
@@ -874,7 +1170,9 @@ export function MultimodalShipperWorkspace({
           {state.receiptError && (
             <div style={{ marginBottom: 20 }}>
               <Alert tone="warning" title="原业务回执暂未读取成功">
-                原操作结果暂时无法核对，请稍后点击「读取原结果」重试。
+                原操作结果暂时无法核对，已暂停本页提交。请确认当前身份与权限后重新读取。
+                <Button type="button" size="sm" variant="secondary" disabled={activity().busy}
+                  onClick={() => { if (canLeave()) void view.reload(); }}>重新读取</Button>
               </Alert>
             </div>
           )}
@@ -885,6 +1183,9 @@ export function MultimodalShipperWorkspace({
                 <strong style={{ fontSize: 14, color: "var(--foreground)" }}>待核对的原业务操作（{state.pending.length}）</strong>
                 <Badge tone="warning" size="sm">幂等保护中</Badge>
               </div>
+              {invoicePending && <p>本申请有待核结果，请先查询原操作号，再修订、提交或撤回申请。</p>}
+              {coordinationPending && <p>本项目还有待核的协调操作。请先查询原操作号，再发出邀请或撤销原授权。</p>}
+              {aftercarePending && <p>本次办理结果待核。请先查询原操作号，勿重复提交或改作其他决定。</p>}
               <div style={{ display: "grid", gap: 8 }}>
                 {state.pending.map(reference => (
                   <div key={reference.operationKey} className="mm-ws-pending-row">
@@ -892,8 +1193,9 @@ export function MultimodalShipperWorkspace({
                       <div style={{ fontSize: 13.5, fontWeight: 600 }}>
                         {currentRoute?.actions?.find(a => a.id === reference.actionId)?.label[locale] ?? reference.actionId}
                       </div>
-                      <div className="mm-tabular" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                        对象：{reference.targetId} · 操作号：{reference.operationKey.slice(0, 12)}…
+                      <div className="mm-tabular" style={{ fontSize: 12, color: "var(--text-muted)", overflowWrap: "anywhere" }}>
+                        {pendingReceiptLabel(reference) && <div>{pendingReceiptLabel(reference)}</div>}
+                        {reference.targetId === state.request.params.id && "当前对象 · "}操作号 {reference.operationKey}
                       </div>
                     </div>
                     <Button
@@ -902,7 +1204,7 @@ export function MultimodalShipperWorkspace({
                       size="sm"
                       disabled={activity().busy}
                       onClick={() => {
-                        if (!activityRef.current().busy) void view.readReceipt(reference);
+                        if (canLeave()) void view.readReceipt(reference);
                       }}
                     >
                       读取原结果
@@ -921,25 +1223,33 @@ export function MultimodalShipperWorkspace({
                     <h1 style={{ margin: "0 0 8px", fontSize: "clamp(22px, 2.6vw, 28px)", fontWeight: 650, letterSpacing: "-0.02em" }}>
                       欢迎回来，{displayName}
                     </h1>
+                    <p className="mm-guide-scope">{[tenantName, workspaceName, session.status === "authenticated" && session.locationName].filter(Boolean).join(" · ")}</p>
                   </div>
-                  <div>
+                  <div className="mm-guide-actions">
+                    <Button type="button" variant="secondary" size="md" onClick={() => goShort("profile-customer-relationships")}>
+                      <UserCheck size={15} /> 查看货主身份与权限
+                    </Button>
                     <Button type="button" variant="secondary" size="md" onClick={onOpenPublicSchedules}>
                       <Compass size={15} /> 检索公开班期
                     </Button>
                   </div>
                 </div>
                 <AssistantGuide key={state.generation} available={route=>route==="register" ? Boolean(onOpenApplications) : Boolean(toFullRouteId(route,view.runtime.routes))}
-                  workspace={{view,navigate:go,startDraft:text=>{
+                  workspace={{view,navigate:go,focusPending:()=>{
+                    pendingButton.current?.scrollIntoView({ block: "center" });
+                    pendingButton.current?.focus({ preventScroll: true });
+                  },startDraft:text=>{
                     const routeId=toFullRouteId("transport-draft",view.runtime.routes);
                     if (!routeId || !canLeave() || state.sessionBusy || view.getSnapshot().generation!==state.generation) return;
                     // 一次导航只交给紧接着的草稿，发货资料不进 URL、历史记录或本地存储。
                     window.history.pushState(null,"",clientHash({routeId}));
-                    setShowOverview(false);
                     setPrompt({text,generation:state.generation+1});
                     view.navigate({routeId});
                   }}}
                   open={route=>{ if(route==="register"){ if(canLeave()) onOpenApplications?.(); } else goShort(route); }} />
               </section>
+
+              <PendingOperations key={state.generation} view={view} buttonRef={pendingButton} />
 
               <section>
                 <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-muted)", marginBottom: 12 }}>
@@ -1061,6 +1371,11 @@ export function MultimodalShipperWorkspace({
                         <MoveLeftIcon size={15} /> 返回{parentNavLabel}
                       </Button>
                     )}
+                    {currentShortId === PORTAL_CLIENT_ROUTES.applications && onOpenPublicOpportunities && (
+                      <Button type="button" variant="secondary" size="sm" onClick={() => { if (canLeave()) onOpenPublicOpportunities(); }}>
+                        浏览合作机会 <DiagonalArrowIcon size={14} />
+                      </Button>
+                    )}
                     <h1 style={{ margin: 0, fontSize: "clamp(20px, 2.4vw, 26px)", fontWeight: 650, letterSpacing: "-0.02em" }}>
                       {state.page.data?.title ?? currentRoute?.label[locale] ?? "业务详情"}
                     </h1>
@@ -1150,7 +1465,9 @@ export function MultimodalShipperWorkspace({
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <SearchField
                           label="关键词筛选"
-                          placeholder="输入编号、标题或关键词"
+                          placeholder={currentShortId === roster ? "完整 KH 申请号、姓名、尾号或岗位"
+                            : currentShortId === benefitOwners ? "按货主或服务企业筛选本页"
+                            : ["profile-customer-organizations", "profile-customer-relationships"].includes(currentShortId) ? "按单位、服务企业或岗位筛选本页" : "输入编号、标题或关键词"}
                           value={searchDraft}
                           onValueChange={setSearchDraft}
                         />
@@ -1173,20 +1490,26 @@ export function MultimodalShipperWorkspace({
                 </div>
               )}
 
-              {state.page.status === "error" && (
+              {state.page.status === "error" && addressStopped && (
+                <EmptyState icon={<MapPin size={22} />} title="原地址已停用" description="已确认单据保留历史快照。编辑中的需求请重新选择地址。"
+                  action={<Button type="button" variant="primary" onClick={() => goShort("profile-addresses", bookParams(state.request))}>返回所属地址簿</Button>} />
+              )}
+              {state.page.status === "error" && !addressStopped && (
                 <EmptyState
                   icon={<MessageSquareWarning size={22} />}
-                  title={state.page.error === "denied" ? "暂未开通该业务模块权限" : "当前页面未能完成读取"}
+                  title={state.page.error === "denied" ? "当前身份暂时无法查看此项业务" : "当前页面未能完成读取"}
                   description={
                     state.page.error === "denied"
-                      ? "当前账号尚未分配此业务模块的客户访问范围，请联系所属企业管理员或平台运营完成权限配置。"
-                      : clientErrorText(state.page.error ?? "unavailable", locale)
+                      ? "请核对当前登录身份、所属组织和这份业务记录的访问权限。"
+                      : recovery?.description ?? clientErrorText(state.page.error ?? "unavailable", locale)
                   }
                   action={
-                    <div style={{ display: "flex", gap: 10 }}>
-                      <Button type="button" variant="primary" size="sm" onClick={() => view.navigate(state.destination)}>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                      <Button type="button" variant="primary" size="sm" disabled={activity().busy} onClick={() => { if (canLeave()) void view.reload(); }}>
                         重新读取
                       </Button>
+                      {recovery?.links.map(({ title, destination }) => <Button type="button" variant="secondary" size="sm" key={title}
+                        onClick={() => go(destination)}>{title}</Button>)}
                       <Button type="button" variant="secondary" size="sm" onClick={() => go(undefined)}>
                         返回工作台
                       </Button>
@@ -1195,8 +1518,10 @@ export function MultimodalShipperWorkspace({
                 />
               )}
 
-              {state.page.status === "ready" && (
-                <>
+              {recovery && !state.pending.length && <PendingOperations key={state.generation} view={view} buttonRef={pendingButton} aftercareOnly />}
+
+              {(state.page.status === "ready" || retainingRejected) && (
+                <div style={{ display: retainingRejected ? "none" : "contents" }}>
                   {currentShortId==="profile-account" && onOpenApplications && (
                     <Button type="button" variant="secondary" size="sm" onClick={()=>{
                       if(canLeave())onOpenApplications();
@@ -1211,7 +1536,13 @@ export function MultimodalShipperWorkspace({
                     busy={activity().busy}
                     onNavigate={go}
                     onNavigateShort={goShort}
-                    onExecuteAction={(actionId, values) => view.execute(actionId, values)}
+                    onExecuteAction={view.writable && !state.receiptError && !pendingTopic
+                      ? async (actionId, values) => {
+                        const live = view.getSnapshot();
+                        if (live.generation !== state.generation || live.page.status !== "ready" || live.page.data !== state.page.data
+                          || live.busy || live.receiptError || live.pending.some(ref => ref.actionId === actionId)) return;
+                        await view.execute(actionId, values);
+                      } : undefined}
                     headerShortcuts={headerShortcuts}
                     onOpenPublicSchedules={onOpenPublicSchedules}
                     onOpenPublicOpportunities={onOpenPublicOpportunities}
@@ -1220,9 +1551,10 @@ export function MultimodalShipperWorkspace({
                     onOpenFirstAction={pageActions[0] ? () => setActiveActionId(pageActions[0].id) : undefined}
                   />
 
-                  {currentRoute && editorPage && isInlineFormRoute(currentShortId, pageActions.length, businessItems.length) && pageActions[0] && (
+                  {currentRoute && editorPage && isInlineFormRoute(currentShortId, pageActions.length, businessItems.length) && pageActions[0]
+                    && !clientActionPending(pageActions[0], state.request, state.pending) && (
                     <ActionFormSurface
-                      key={`inline-${pageActions[0].id}`}
+                      key={JSON.stringify([state.generation, pageActions[0].id, editorPage.actionBasis])}
                       shortRouteId={currentShortId}
                       action={pageActions[0]}
                       open
@@ -1286,7 +1618,7 @@ export function MultimodalShipperWorkspace({
                       </Button>
                     </div>
                   )}
-                </>
+                </div>
               )}
 
               {currentRoute && editorPage && (
@@ -1311,7 +1643,7 @@ export function MultimodalShipperWorkspace({
               )}
 
               {currentRoute && editorPage && activeAction && !isInlineFormRoute(currentShortId, pageActions.length, businessItems.length) && (
-                <Fragment key={activeAction.id}>
+                <Fragment key={JSON.stringify([state.generation, activeAction.id, editorPage.actionBasis])}>
                   <ActionFormSurface
                     shortRouteId={currentShortId}
                     action={activeAction}

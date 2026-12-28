@@ -20,6 +20,7 @@ import { RENTAL_DATA_READABLE } from "./data";
 import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { memberProjectionKey } from "./application-member-authority";
+import { rentalOrderDueAt } from "./carrier-shipment";
 import type { RentalReceiptCommitted } from "./postgres-idempotency";
 import { createRentalCompletionServices, lockRentalServiceMember } from "./collaboration-services";
 export { RentalServiceCompletionReadSchema } from "./collaboration-services";
@@ -38,6 +39,26 @@ const allowed = (user: SystemUserRow, permission: string) => user.permissions.in
 export const RENTAL_MEMBER_ORDER_PROJECTION_V1 = Object.freeze({ coreId: RENTAL_CORE_ID,
   implementationVersion: RENTAL_CORE_VERSION, objectType: "order", containerType: RENTAL_WORKSPACE_CONTAINER_TYPE,
   fields: Object.freeze(["status", "completedAt", "startAt", "actualRentalStartAt", "endAt", "effectiveEndAt", "carrierRentalDueAt"]) });
+
+/** 仅消费已获权的成员投影。已结束履约与时间依据不足分别处理，归还时间沿原订单规则。 */
+export function rentalMemberOrderReturn(fields: Readonly<Record<string, unknown>>) {
+  const { status, completedAt, startAt, endAt, effectiveEndAt, actualRentalStartAt, carrierRentalDueAt } = fields;
+  const unknown = { state: "unverified" } as const;
+  if (typeof status !== "string") return unknown;
+  if (["return_inspection", "settling", "completed", "cancelled", "no_show", "draft"].includes(status))
+    return { state: "not_pending" } as const;
+  const valid = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
+  if (!["reserved", "pickup_overdue", "ready_for_pickup", "renting"].includes(status) || completedAt !== null
+    || !valid(startAt) || !valid(endAt) || effectiveEndAt !== null && !valid(effectiveEndAt)
+    || actualRentalStartAt !== null && !valid(actualRentalStartAt) || carrierRentalDueAt !== null && !valid(carrierRentalDueAt)) return unknown;
+  // V1 的实际起租和承运归还字段只由承运签收产生，未签收时与普通预约均使用当前约定结束时间。
+  const carrier = actualRentalStartAt !== null || carrierRentalDueAt !== null;
+  if (Date.parse(effectiveEndAt ?? endAt) <= Date.parse(startAt)) return unknown;
+  const at = carrier ? rentalOrderDueAt({ fulfillmentMode: "carrier_shipping", startAt, endAt,
+    effectiveEndAt, actualRentalStartAt, carrierRentalDueAt }) : effectiveEndAt ?? endAt;
+  return { state: "pending", at } as const;
+}
+
 export interface RentalCompletionSource {
   reference: CoreObjectReference; eventId: string; receipt: { type: string; id: string }; occurredAt: string; factsHash: string;
 }
@@ -161,18 +182,18 @@ export function createRentalServiceCompletion(input: {
         withOrder(tx, request.actor.tenantId, user, reference, request.purpose, request.intent, request.fields, work));
     }
   };
-  const memberObject: CollaborationObjectParticipant<Tx> = { ...RENTAL_MEMBER_ORDER_PROJECTION_V1,
+  const memberReader = (principals: typeof input.tenantPrincipals): CollaborationObjectParticipant<Tx> => ({ ...RENTAL_MEMBER_ORDER_PROJECTION_V1,
     async withObject(tx, request, work) {
       request = structuredClone(request);
       const reference = CollaborationReferenceSchema.parse(request.reference), workspaceId = reference.container?.id;
-      if (!input.tenantPrincipals || request.actor.audience !== "operator" || request.intent !== "read" || request.purpose !== "business"
+      if (!principals || request.actor.audience !== "operator" || request.intent !== "read" || request.purpose !== "business"
         || reference.coreId !== RENTAL_CORE_ID || reference.objectType !== "order" || reference.tenantId !== request.actor.tenantId
         || reference.container?.type !== RENTAL_WORKSPACE_CONTAINER_TYPE || !workspaceId
         || new Set(request.fields).size !== request.fields.length
         || request.fields.some(field => !RENTAL_MEMBER_ORDER_PROJECTION_V1.fields.includes(field)))
         throw new ForbiddenException("Rental成员对象读取未装配或超出原范围");
       const principal = { tenantId: request.actor.tenantId, subjectId: request.actor.userId, audience: "operator" as const };
-      const lease = await input.tenantPrincipals.lock(tx, principal, principal.tenantId);
+      const lease = await principals.lock(tx, principal, principal.tenantId);
       const result = await withWorkspaceMember(tx, request.actor, lease.user, workspaceId, "business", user => {
         if (user.id !== principal.subjectId || user.tenantId !== principal.tenantId || !user.isActive
           || user.mustChangePassword || user.isSaasAdmin) throw new ForbiddenException("当前订单空间主体不一致");
@@ -181,7 +202,8 @@ export function createRentalServiceCompletion(input: {
       await core(tx, request.actor, await lease.revalidate(), "business");
       return result;
     }
-  };
+  });
+  const memberObject = memberReader(input.tenantPrincipals);
   async function completion(tx: Tx, tenantId: string, value: CoreEventEnvelope) {
     if (value.tenantId !== tenantId || value.coreId !== RENTAL_CORE_ID) throw new ForbiddenException("原完成事件不属于当前范围");
     const rows = await tx.$queryRaw<Array<{ receiptReference: string | null }>>`SELECT "receiptReference" FROM automation_events
@@ -251,7 +273,7 @@ export function createRentalServiceCompletion(input: {
         ...rentalCorePermissionCodes({ tenantUser, workspaceUser, workspaceId, audience: "operator" })])] };
     });
   } });
-  return { manifest: input.manifest, events, authority, definition, object, memberObject, services,
+  return { manifest: input.manifest, events, authority, definition, object, memberObject, memberReader, services,
     trigger: { coreId: RENTAL_CORE_ID, type: "order.settled", version: 1 }, committed, confirm, principals,
     assertAccess: (tx: Tx, actor: AutomationActor, purpose: AutomationObservationPurpose) =>
       withAutomationDelegate(tx, input.identities, actor, user => core(tx, actor, user, purpose)),

@@ -3,11 +3,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AlertTriangle, ArrowLeft, Blocks, Building2, Link2, Link2Off, ListChecks, Network, RefreshCw, SlidersHorizontal } from "lucide-react";
-import { CollaborationIdSchema, SaveCollaborationMappingSchema, type CollaborationMapping, type CollaborationReference, type CollaborationRun } from "@rental-os/core-contracts/collaboration";
+import { CollaborationIdSchema, SaveCollaborationMappingSchema, type CollaborationMapping, type CollaborationReference, type CollaborationRun, type SaveCollaborationMapping } from "@rental-os/core-contracts/collaboration";
 import { useLocale } from "../../app/locale";
+import { formSnapshotFingerprint } from "../../app/serverFormSnapshot";
 import { usePlatformApplication } from "../../application-context";
 import { PageHeading, QueryState, resolveAdminBrandName } from "../../shell";
-import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, EmptyScene, Form, Input, ListSection, Result, SaveButton, Select, Switch, Table, Tabs } from "../../components/ui";
+import { ActionButton, Alert, Button, ConfirmAction, DataTableStatus, DataTableText, EmptyScene, Form, Input, ListSection, Modal, Result, SaveButton, Select, Switch, Table, Tabs, useCompactList } from "../../components/ui";
+import { RecordFacts } from "../../components/RecordFacts";
 import { UnsavedChangesGuard } from "../../core";
 import { useAdminRuntime, useAdminSession } from "../../runtime";
 import { COLLABORATION_PAGE_PATH, canManageCollaboration, useCollaborationApi, type MappingQuery, type MappingSaveResult } from "./client";
@@ -21,7 +23,7 @@ function formatLocalTime(value: string | null | undefined) {
 }
 
 function useText() { const { locale } = useLocale(); return (zh: string, en: string) => locale === "en-US" ? en : zh; }
-function useCommand(failureText?: string) {
+function useCommand(failureText?: string, onObjectDenied?: (objectId?: string) => void) {
   const runtime = useAdminRuntime(), epoch = runtime.currentSessionEpoch(), text = useText();
   const pending = useRef<Promise<unknown> | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState<string>();
   const lifetime = useRef(0), mounted = useRef(true), session = runtime.getSession();
@@ -32,16 +34,27 @@ function useCommand(failureText?: string) {
     return mounted.current && runtime.currentSessionEpoch() === epoch && value.sessionVerified && canManageCollaboration(value.user)
       && JSON.stringify([value.tenant?.tenantId, value.user?.tenantId, value.user?.id]) === subject;
   }, [epoch, runtime, subject]);
-  const run = <T,>(action: (assertCurrent: () => void) => Promise<T>, accept?: (value: T) => void | Promise<void>) => {
+  const run = <T,>(action: (assertCurrent: () => void) => Promise<T>, accept?: (value: T) => void | Promise<void>, objectId?: string) => {
     if (pending.current) return pending.current;
     if (!isCurrent()) return Promise.reject(new Error("session_changed"));
     const started = lifetime.current, active = () => isCurrent() && lifetime.current === started;
     const assertCurrent = () => { if (!active()) throw new Error("session_changed"); };
     setBusy(true); setError(undefined);
     const request = action(assertCurrent).then(async value => { assertCurrent(); await accept?.(value); return value; })
-      .catch(error => { if (active()) setError(error instanceof Error && error.message === "mapping_input_invalid"
-        ? text("请修正标出的字段；本次尚未提交。", "Correct the marked fields; this request has not been submitted.")
-        : failureText ?? text("请求未完成。读取原记录核对后继续。", "The request did not finish. Read the original record before continuing.")); throw error; })
+      .catch(error => {
+        if (active()) {
+          const status = error?.response?.status;
+          if (onObjectDenied && (status === 401 || status === 403 || status === 404 || error?.message === "mapping_revision_unavailable")) {
+            onObjectDenied(status === 401 ? undefined : objectId);
+            setError(text("当前对象不存在或已无权读取，请核对来源与权限。", "The object is missing or unavailable. Check the source and access."));
+          } else {
+            setError(error instanceof Error && error.message === "mapping_input_invalid"
+              ? text("请修正标出的字段，本次尚未提交。", "Correct the marked fields before submitting.")
+              : failureText ?? text("请求未完成。读取原记录核对后继续。", "The request did not finish. Read the original record before continuing."));
+          }
+        }
+        throw error;
+      })
       .finally(() => { pending.current = null; if (active()) setBusy(false); });
     pending.current = request; return request;
   };
@@ -65,21 +78,70 @@ type MappingFields = { definition: string; sourceId: string; sourceRevision: str
 function readMappingOperation(key: string) {
   try { return localStorage.getItem(key); } catch { return undefined; }
 }
-function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
+function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationRun; recheckSource?: () => void }) {
   const api = useCollaborationApi(), runtime = useAdminRuntime(), text = useText();
-  const command = useCommand(text("请求未完成。", "The request did not finish."));
+  const command = useCommand(text("请求未完成。", "The request did not finish."), discardDeniedMapping);
   const catalog = useQuery({ queryKey: ["collaboration", runtime.currentSessionEpoch(), "catalog"], queryFn: ({ signal }) => api.catalog(signal) });
-  const [form] = Form.useForm<MappingFields>(), [rows, setRows] = useState<CollaborationMapping[]>([]), [editing, setEditing] = useState<CollaborationMapping>();
+  const [form] = Form.useForm<MappingFields>(), [rows, setRows] = useState<CollaborationMapping[]>([]);
+  const [editor, setEditor] = useState<{ mapping: CollaborationMapping; baseline: string }>();
+  const [replacement, setReplacement] = useState<CollaborationMapping | "new">();
+  const editorPanel = useRef<HTMLDivElement>(null);
+  const mappingList = useCompactList(), historyList = useCompactList();
+  const editing = editor?.mapping;
+  const fields = Form.useWatch([], { form, preserve: true });
+  // 独立读取只需来源条件。已有关系的来源修订也是保存依据，修改后仍须保护。
+  const dirty = editor ? formSnapshotFingerprint(fields) !== editor.baseline
+    : Boolean(fields?.targetId || fields?.targetRevision || fields?.targetContainer || fields?.reason || fields?.active === false);
   const [history, setHistory] = useState<CollaborationMapping[]>([]), [message, setMessage] = useState<string>();
   const [messageTone, setMessageTone] = useState<"info" | "success" | "warning">("info");
   const [mappingPage, setMappingPage] = useState<{ query: MappingQuery; previous: Array<string | undefined>; next: string | null }>();
   const [historyPage, setHistoryPage] = useState<{ id: string; before?: number; previous: Array<number | undefined>; next: number | null }>();
+  function clearHistory() {
+    setHistory([]);
+    setHistoryPage(undefined);
+  }
+  function clearResults() {
+    clearHistory();
+    setRows([]);
+    setMappingPage(undefined);
+    setMessage(undefined);
+  }
+  function discardDeniedMapping(id?: string) {
+    if (id && id !== editing?.id) {
+      // 另一条关联的历史被拒，不应丢弃当前修正草稿。
+      clearHistory();
+      setRows(current => current.filter(row => row.id !== id));
+      setMessage(undefined);
+      return;
+    }
+    // 移除从受限对象载入的内容。原操作仍按原号核对，独立新建的输入继续保留。
+    clearResults();
+    setReplacement(undefined);
+    if (editing) {
+      setEditor(undefined);
+      form.resetFields();
+      // 只保留核对键。恢复后可从获权列表重新载入，不能把空表单锁到旧来源。
+      setSubmission(current => current && { operationId: current.operationId });
+    }
+    recheckSource?.();
+  }
   const scope = runtime.getSession(), operationScope = JSON.stringify([scope.tenant?.tenantId, scope.user?.id, "collaboration-mapping"]);
   const operationKey = `zelo:${operationScope}`;
   const [pendingOperation, setPendingOperation] = useState(() => readMappingOperation(operationKey));
   const [unconfirmedReceipt, setUnconfirmedReceipt] = useState<string>();
-  const [dirty, setDirty] = useState(false);
-  const saveBlocked = pendingOperation !== null;
+  // 本页提交快照只留在内存。另一页核销共享键后，本页仍可按原号核对并接回正确修订。
+  const [submission, setSubmission] = useState<{ operationId: string; snapshot?: string }>();
+  const receiptId = submission?.operationId ?? pendingOperation;
+  const saveBlocked = pendingOperation !== null || Boolean(submission);
+  const lockSource = Boolean(editing || submission?.snapshot) || command.busy;
+  const [review, setReview] = useState<SaveCollaborationMapping>();
+  const decision = useRef<((confirmed: boolean) => void) | null>(null);
+  const finishReview = (confirmed: boolean) => {
+    decision.current?.(confirmed);
+    decision.current = null;
+    setReview(undefined);
+  };
+  useEffect(() => () => decision.current?.(false), []);
   useEffect(() => {
     const refresh = () => { if (command.isCurrent()) setPendingOperation(readMappingOperation(operationKey)); };
     const onStorage = (event: StorageEvent) => { if (event.key === operationKey || event.key === null) refresh(); };
@@ -108,10 +170,29 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
       objectId: values.targetId, revision: values.targetRevision, ...(definition.target.containerType && values.targetContainer
         ? { container: { type: definition.target.containerType, id: values.targetContainer } } : {}) } satisfies CollaborationReference };
   };
-  const query = async () => {
+  const verifyEditor = async (assertCurrent: () => void) => {
+    if (!editing) return;
+    // 历史游标为排他边界，核对载入的准确版本及其双端读权。
+    const original = await api.history(editing.id, editing.revision + 1);
+    assertCurrent();
+    if (!original.rows.some(row => row.id === editing.id && row.revision === editing.revision)) {
+      throw new Error("mapping_revision_unavailable");
+    }
+  };
+  const readPage = async (applied: MappingQuery, assertCurrent: () => void) => {
+    const result = await api.mappings(applied);
+    assertCurrent();
+    if (editing && !result.rows.some(row => row.id === editing.id && row.revision === editing.revision)) {
+      await verifyEditor(assertCurrent);
+    }
+    return { applied, result };
+  };
+  const query = async (assertCurrent: () => void) => {
+    clearResults();
     const values = await form.validateFields(["definition", "sourceId", "sourceRevision", "sourceContainer"]), { source, definition } = references(values);
     const applied = { source, definitionId: definition.id, definitionVersion: definition.version };
-    return { applied, result: await api.mappings(applied) };
+    assertCurrent();
+    return readPage(applied, assertCurrent);
   };
   const releaseOperation = (id: string, assertCurrent: () => void) => {
     // 仅当前会话、当前原键接受结果；另一标签已开始的新操作不能被迟到结果清掉。
@@ -121,121 +202,233 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
     return true;
   };
   const showMapping = (mapping: CollaborationMapping, notice: string) => {
-    setRows([mapping]); setMappingPage(undefined); setHistory([]); setHistoryPage(undefined);
+    setRows([mapping]); setMappingPage(undefined); clearHistory();
     setMessageTone("success"); setMessage(notice);
   };
   const checkReceipt = () => command.run(async assertCurrent => {
-    const id = readPending();
+    const shared = readPending();
+    if (!submission && shared !== pendingOperation) return;
+    const id = submission?.operationId ?? shared;
     if (id === null) return;
-    const value = await api.receipt(id);
+    const value = await api.receipt(id).catch(async error => {
+      const status = error?.response?.status;
+      if (submission || (status !== 403 && status !== 404)) throw error;
+      assertCurrent();
+      // 共享键可能来自另一标签的其他关联，不能用其收据拒绝推断本页草稿失权。
+      clearResults();
+      setReplacement(undefined);
+      await verifyEditor(assertCurrent);
+      setMessageTone("warning");
+      setMessage(text("暂时无法读取另一页的原收据，请核对权限后按原编号重试。",
+        "The receipt from another tab is unavailable. Check access and retry with the original ID."));
+      return undefined;
+    });
     assertCurrent();
+    if (!value) return;
     if (value.operationId !== id) throw new Error("mapping_receipt_mismatch");
     const mapping = value.mapping;
     if (value.state === "recorded" && mapping) {
       await withOperationLock(assertCurrent, () => {
-        if (releaseOperation(id, assertCurrent)) showMapping(mapping, text("已核对原关联结果。可在列表中选择修正。", "Original mapping confirmed. Edit it from the list if needed."));
+        const released = releaseOperation(id, assertCurrent);
+        if (submission?.operationId === id) {
+          // 仅推进本次保存的编辑基准。等待核对期间继续填写的内容仍是草稿。
+          if (submission.snapshot) setEditor({ mapping, baseline: submission.snapshot });
+          setSubmission(undefined);
+        } else if (!released) return;
+        showMapping(mapping, text("已核对原关联结果。可在列表中选择修正。", "Original mapping confirmed. Edit it from the list if needed."));
       });
-    } else if (readPending() === id) {
+    } else if (submission?.operationId === id || readPending() === id) {
       setUnconfirmedReceipt(id);
     }
   });
+  const followedReceipt = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    // 另一页核销后仅回查一次本页原收据。共享键消失本身不能证明保存成功。
+    if (!submission || command.busy || pendingOperation === undefined || pendingOperation === submission.operationId
+      || followedReceipt.current === submission.operationId) return;
+    followedReceipt.current = submission.operationId;
+    void checkReceipt().catch(() => undefined);
+  }, [submission, pendingOperation, command.busy, checkReceipt]);
   const acceptPage = (applied: MappingQuery, previous: Array<string | undefined>, result: Awaited<ReturnType<typeof api.mappings>>) => {
     setRows(result.rows); setMappingPage({ query: applied, previous, next: result.nextCursor }); setMessageTone(result.conflict ? "warning" : "info");
     setMessage(result.conflict ? text("本页有多个有效关联，请核对全部页并修正多余关系。", "This page has multiple active mappings. Review all pages and correct extra mappings.")
       : text("这里只显示当前获权的一页。未见冲突不表示此来源没有其他有效关联。", "This is one authorized page. No conflict on this page does not exclude other active mappings."));
   };
-  const mappingMove = (cursor: string | undefined, previous: Array<string | undefined>) => command.run(async () => {
+  const mappingMove = (cursor: string | undefined, previous: Array<string | undefined>) => command.run(async assertCurrent => {
     if (!mappingPage) throw new Error("mapping_query_unavailable");
-    const applied = { ...mappingPage.query, cursor }; return { applied, result: await api.mappings(applied) };
+    clearHistory();
+    return readPage({ ...mappingPage.query, cursor }, assertCurrent);
   }, value => acceptPage(value.applied, previous, value.result));
   const historyMove = (id: string, before: number | undefined, previous: Array<number | undefined>) => command.run(
-    () => api.history(id, before), value => { setHistory(value.rows); setHistoryPage({ id, before, previous, next: value.nextRevision }); });
-  const save = async (values: MappingFields) => command.run(assertCurrent =>
-    withOperationLock(assertCurrent, async () => {
+    () => {
+      if (id !== historyPage?.id) clearHistory();
+      return api.history(id, before);
+    }, value => { setHistory(value.rows); setHistoryPage({ id, before, previous, next: value.nextRevision }); }, id);
+  const save = async (values: MappingFields) => command.run(async assertCurrent => {
+    if (submission || readPending() !== null) return "original_operation_pending" as const;
+    const snapshot = formSnapshotFingerprint(values);
+    const { source, target, definition } = references(values), operationId = crypto.randomUUID();
+    const parsed = SaveCollaborationMappingSchema.safeParse({ operationId, id: editing?.id, expectedRevision: editing?.revision ?? 0,
+      definitionId: definition.id, definitionVersion: definition.version, source, target, active: values.active, reason: values.reason });
+    if (!parsed.success) {
+      const fields: Record<string, keyof MappingFields> = { "source.objectId": "sourceId", "source.revision": "sourceRevision",
+        "source.container.id": "sourceContainer", "target.objectId": "targetId", "target.revision": "targetRevision",
+        "target.container.id": "targetContainer", reason: "reason", active: "active", definitionId: "definition" };
+      form.setFields(parsed.error.issues.map(issue => ({ name: fields[issue.path.join(".")] ?? "definition",
+        errors: [text("请按正式字段限制填写有效值，文本不能仅为空白。", "Enter a valid value within the field limits; text cannot be blank.")] })));
+      throw new Error("mapping_input_invalid");
+    }
+    // 核对的是校验后的原请求，等待用户期间不占用跨标签页的操作锁。
+    if (editing?.active && !parsed.data.active) {
+      const confirmed = await new Promise<boolean>(resolve => {
+        decision.current = resolve;
+        setReview(parsed.data);
+      });
+      if (!confirmed) return "cancelled" as const;
+    }
+    return withOperationLock(assertCurrent, async () => {
       if (readPending() !== null) return "original_operation_pending" as const;
-      const { source, target, definition } = references(values), operationId = crypto.randomUUID();
-      const parsed = SaveCollaborationMappingSchema.safeParse({ operationId, id: editing?.id, expectedRevision: editing?.revision ?? 0,
-        definitionId: definition.id, definitionVersion: definition.version, source, target, active: values.active, reason: values.reason });
-      if (!parsed.success) {
-        const fields: Record<string, keyof MappingFields> = { "source.objectId": "sourceId", "source.revision": "sourceRevision",
-          "source.container.id": "sourceContainer", "target.objectId": "targetId", "target.revision": "targetRevision",
-          "target.container.id": "targetContainer", reason: "reason", active: "active", definitionId: "definition" };
-        form.setFields(parsed.error.issues.map(issue => ({ name: fields[issue.path.join(".")] ?? "definition",
-          errors: [text("请按正式字段限制填写有效值，文本不能仅为空白。", "Enter a valid value within the field limits; text cannot be blank.")] })));
-        throw new Error("mapping_input_invalid");
-      }
+      if (formSnapshotFingerprint(form.getFieldsValue(true)) !== snapshot) throw new Error("mapping_input_changed");
       localStorage.setItem(operationKey, operationId); setPendingOperation(operationId);
+      setSubmission({ operationId, snapshot });
       const result: MappingSaveResult = await api.save(parsed.data);
       if (releaseOperation(result.operationId, assertCurrent)) {
+        setSubmission(undefined);
         if (result.state === "not_submitted") {
+          if (result.statusCode === 403 || result.statusCode === 404) discardDeniedMapping();
           setMessageTone("warning"); setMessage(text("本次关联确定未提交。请读取当前关联或修正对象版本，再主动保存。", "This mapping was not submitted. Read the current mapping or correct object revisions, then save explicitly."));
         } else {
-          setEditing(result.mapping);
-          setDirty(false);
+          setEditor({ mapping: result.mapping, baseline: snapshot });
           showMapping(result.mapping, text("关联已保存。既有协作继续保留原目标与版本。", "Mapping saved. Existing collaborations retain their original target and version."));
         }
       }
       return result;
-    })).then(result => {
+    });
+  }).then(result => {
+    if (result === "cancelled") throw new DOMException("Cancelled", "AbortError");
     if (result === "original_operation_pending") throw new Error(result);
     // 已处理的确定拒绝仍是保存失败，不能让原SaveButton将未保存草稿标为已保存。
     if (result && typeof result === "object" && "state" in result && result.state === "not_submitted") throw new Error("mapping_not_submitted");
     return result;
   });
-  const edit = (row: CollaborationMapping) => { setEditing(row); setHistory([]); setHistoryPage(undefined); form.setFieldsValue({ definition: `${row.definitionId}@${row.definitionVersion}`,
-    sourceId: row.source.objectId, sourceRevision: row.source.revision, sourceContainer: row.source.container?.id,
-    targetId: row.target.objectId, targetRevision: row.target.revision, targetContainer: row.target.container?.id, active: row.active, reason: "" }); };
+  const changeEditor = (row: CollaborationMapping | "new", confirmed = false) => {
+    if (saveBlocked || command.busy || !command.isCurrent()) return;
+    if (dirty && !confirmed) { setReplacement(row); return; }
+    setReplacement(undefined);
+    if (row === "new") {
+      clearResults();
+      setEditor(undefined);
+      form.resetFields();
+    } else {
+      clearHistory();
+      const values: MappingFields = { definition: `${row.definitionId}@${row.definitionVersion}`,
+        sourceId: row.source.objectId, sourceRevision: row.source.revision, sourceContainer: row.source.container?.id,
+        targetId: row.target.objectId, targetRevision: row.target.revision, targetContainer: row.target.container?.id, active: row.active, reason: "" };
+      form.setFieldsValue(values);
+      setEditor({ mapping: row, baseline: formSnapshotFingerprint(values) });
+    }
+    editorPanel.current?.scrollIntoView?.({ block: "start" });
+  };
+  const mappingActions = (row: CollaborationMapping) => <div className={styles.actions}>
+    <Button type="link" disabled={saveBlocked || command.busy} onClick={() => changeEditor(row)}>{text("修正", "Edit")}</Button>
+    <ActionButton variant="secondary" label={text("历史", "History")} disabled={command.busy} onAction={() => historyMove(row.id, undefined, [])} />
+  </div>;
   return <div className={styles.stack}>
     <UnsavedChangesGuard dirty={dirty} busy={command.busy} />
+    <Modal open={Boolean(replacement)} title={text("放弃当前关联的未保存修改？", "Discard unsaved mapping changes?")}
+      onCancel={() => setReplacement(undefined)} onOk={() => { if (replacement) changeEditor(replacement, true); }}
+      cancelText={text("继续编辑", "Keep editing")} okButtonProps={{ danger: true, disabled: saveBlocked || command.busy }}
+      okText={replacement === "new" ? text("放弃并新建", "Discard and start new") : text("放弃并载入", "Discard and load")}>
+      {replacement === "new" ? text("将清空当前填写的关联信息。", "The current mapping draft will be cleared.")
+        : replacement && <RecordFacts layout="rows" items={[
+          { key: "mapping", label: text("将载入的关联", "Mapping to load"), value: replacement.id + " · v" + replacement.revision },
+          { key: "source", label: text("来源", "Source"), value: replacement.source.objectId },
+          { key: "target", label: text("目标", "Target"), value: replacement.target.objectId }
+        ]} />}
+    </Modal>
+    <Modal open={Boolean(review)} destroyOnHidden title={text("停用这条关联？", "Disable this mapping?")}
+      onCancel={() => finishReview(false)} onOk={() => finishReview(true)} okButtonProps={{ danger: true, disabled: saveBlocked }}
+      okText={text("确认停用", "Disable mapping")} cancelText={text("取消", "Cancel")}>
+      {review && <div className={styles.stack}>
+        <strong className={styles.reference}>{review.id} · v{review.expectedRevision}</strong>
+        <RecordFacts layout="rows" items={[
+          { key: "source", label: text("来源", "Source"), value: review.source.objectId + " · v" + review.source.revision },
+          { key: "target", label: text("目标", "Target"), value: review.target.objectId + " · v" + review.target.revision },
+          { key: "reason", label: text("原因", "Reason"), value: review.reason }
+        ]} />
+        <p>{text("后续协作将停用这条关联。既有协作保留当时的目标和版本。",
+          "Future collaborations will skip this mapping. Existing collaborations keep their original targets and revisions.")}</p>
+      </div>}
+    </Modal>
     {command.error && <Alert type="error" title={command.error} />}{message && <Alert type={messageTone} title={message} />}
     {pendingOperation === undefined && <Alert type="warning" title={text("无法读取本机的原操作记录，暂不能保存关联。", "The original operation record is unavailable in this browser. Saving is disabled.")} />}
-    {pendingOperation != null && <Alert type="warning" title={unconfirmedReceipt === pendingOperation
+    {receiptId != null && <Alert type="warning" title={unconfirmedReceipt === receiptId
       ? text("原结果仍未知，请保留当前操作。", "The original result is still unknown. Keep this operation.")
       : text("关联请求结果待核，已保留原操作编号", "The original mapping request needs verification")}
       description={<ActionButton label={text("核对原结果", "Read original result")} disabled={command.busy} onAction={checkReceipt} />} />}
     <QueryState loading={catalog.isPending} error={catalog.error} onRetry={() => catalog.refetch()}>
     {choices.length === 0 ? <Alert type="info" title={text("尚无同时可用的协作Core", "No authorized Core pair is available")}
-      description={text("安装双方Core并完成成员授权后，这里显示正式协作。", "Install both Cores and grant membership to see their registered collaborations.")} /> : <>
+      description={text("安装双方Core并完成成员授权后，这里显示正式协作。", "Install both Cores and grant membership to see their registered collaborations.")} /> : <div className={styles.stack}>
       <Alert type="info" title={text("明确选择双方对象", "Choose both objects explicitly")}
         description={text("姓名、电话或邮箱不会自动建立客户或关系。填写原对象编号和当前版本。", "Names, phone numbers and email addresses never create customers or mappings automatically. Use original IDs and current revisions.")} />
-      <div className={styles.formCard}>
+      <div className={styles.formCard} ref={editorPanel}>
+      {editing && <strong className={styles.reference}>{text("正在修正", "Editing")} {editing.id} · v{editing.revision}</strong>}
       <Form form={form} layout="vertical" initialValues={{ active: true, ...(sourceRun ? {
         definition: `${sourceRun.definitionId}@${sourceRun.definitionVersion}`, sourceId: sourceRun.source.objectId,
         sourceRevision: sourceRun.source.revision, sourceContainer: sourceRun.source.container?.id
-      } : {}) }} disabled={command.busy} onValuesChange={() => setDirty(true)}
-        onFinish={values => { if (!saveBlocked) void save(values).catch(() => undefined); }}>
-        <div className={styles.fields}><Form.Item name="definition" label={text("协作", "Collaboration")} rules={required}><Select disabled={Boolean(editing) || command.busy}
+      } : {}) }} disabled={command.busy} scrollToFirstError={{ focus: true }}
+        onFinish={values => { if (!saveBlocked && !command.busy) void save(values).catch(() => undefined); }}>
+        <div className={styles.fields}><Form.Item name="definition" label={text("协作", "Collaboration")} rules={required}><Select disabled={lockSource}
           options={choices.map(value => ({ label: `${value.title} · v${value.version}`, value: `${value.id}@${value.version}` }))} /></Form.Item>
-          <Form.Item name="sourceId" label={text("来源对象编号", "Source object ID")} rules={required}><Input disabled={Boolean(editing) || command.busy} /></Form.Item>
+          <Form.Item name="sourceId" label={text("来源对象编号", "Source object ID")} rules={required}><Input disabled={lockSource} /></Form.Item>
           <Form.Item name="sourceRevision" label={text("来源当前版本", "Current source revision")} rules={required}><Input /></Form.Item>
-          <Form.Item name="sourceContainer" label={text("来源经营空间（适用时）", "Source workspace (when applicable)")}><Input disabled={Boolean(editing) || command.busy} /></Form.Item>
+          <Form.Item name="sourceContainer" label={text("来源经营空间（适用时）", "Source workspace (when applicable)")}><Input disabled={lockSource} /></Form.Item>
           <Form.Item name="targetId" label={text("目标客户编号", "Target customer ID")} rules={required}><Input /></Form.Item>
           <Form.Item name="targetRevision" label={text("目标当前版本", "Current target revision")} rules={required}><Input /></Form.Item>
           <Form.Item name="targetContainer" label={text("目标范围（适用时）", "Target scope (when applicable)")}><Input /></Form.Item></div>
         <Form.Item name="reason" label={text("建立或修正原因", "Reason for this mapping change")} rules={required}><Input maxLength={300} /></Form.Item>
         <Form.Item name="active" label={text("允许后续协作采用", "Allow future collaborations")} valuePropName="checked"><Switch /></Form.Item>
-        <div className={styles.actions}><SaveButton form={form} disabled={saveBlocked || command.busy} onSave={save} label={text("保存显式关联", "Save mapping")} />
-          <ActionButton variant="secondary" label={text("读取此来源关联", "Read source mappings")} onAction={() => command.run(query, value => {
+        <div className={styles.actions}><SaveButton form={form} focusFirstError disabled={saveBlocked || command.busy} onSave={save} label={text("保存显式关联", "Save mapping")} />
+          <ActionButton variant="secondary" disabled={command.busy} label={text("读取此来源关联", "Read source mappings")} onAction={() => command.run(query, value => {
             acceptPage(value.applied, [], value.result); })} />
-          <Button disabled={saveBlocked || command.busy || dirty} onClick={() => { setEditing(undefined); form.resetFields(); setHistory([]); setHistoryPage(undefined); }}>{text("建立另一条关联", "New mapping")}</Button></div>
+          <Button disabled={saveBlocked || command.busy} onClick={() => changeEditor("new")}>{text("建立另一条关联", "New mapping")}</Button></div>
       </Form>
       </div>
       <ListSection title={text("显式关联", "Mappings")}><Table<CollaborationMapping> rowKey="id" dataSource={rows} pagination={false} sorting={false}
-        locale={{ emptyText: <EmptyScene scene="empty" title={text("尚未读取或建立显式关联", "No explicit mappings loaded")} description={text("填写来源信息后点击“读取此来源关联”，或直接保存一条新关联。", "Read mappings for a source or save a new explicit mapping above.")} /> }}
+        toolbarAction={mappingList.toggle} fixedColumns={mappingList.compact} compactRow={mappingList.compact ? row => <div className={styles.stack}>
+          <strong className={styles.reference}>{row.id} · v{row.revision}</strong>
+          <RecordFacts layout="inline" items={[
+            { key: "source", label: text("来源", "Source"), value: row.source.objectId + " · v" + row.source.revision },
+            { key: "target", label: text("目标", "Target"), value: row.target.objectId + " · v" + row.target.revision },
+            { key: "state", label: text("状态", "State"), value: row.active ? text("有效", "Active") : text("已停用", "Disabled") }
+          ]} />
+          {mappingActions(row)}
+        </div> : undefined}
+        locale={{ emptyText: mappingPage
+          ? <EmptyScene scene="empty" title={text("本页没有可见关联", "No visible mappings on this page")}
+              description={mappingPage.next ? text("可继续查看下一页。", "Check the next page.") : text("请核对来源信息，或建立新关联。", "Review the source or create a new mapping.")} />
+          : <EmptyScene scene="empty" title={text("尚未读取或建立显式关联", "No explicit mappings loaded")} description={text("填写来源信息后点击“读取此来源关联”，或直接保存一条新关联。", "Read mappings for a source or save a new explicit mapping above.")} /> }}
         columns={[
         { title: text("关联编号", "Mapping ID"), dataIndex: "id", render: (value: string) => <strong className={styles.reference}>{value}</strong> },
         { title: text("来源及版本", "Source & rev"), render: (_, row) => `${row.source.objectId} · v${row.source.revision}` },
         { title: text("目标及版本", "Target & rev"), render: (_, row) => `${row.target.objectId} · v${row.target.revision}` },
         { title: text("关联版本", "Revision"), dataIndex: "revision" },
         { title: text("状态", "State"), render: (_, row) => <DataTableStatus variant="soft" tone={row.active ? "success" : "neutral"}>{row.active ? text("有效", "Active") : text("已停用", "Disabled")}</DataTableStatus> },
-        { title: text("操作", "Actions"), render: (_, row) => <div className={styles.actions}><Button type="link" disabled={saveBlocked || command.busy || dirty} onClick={() => edit(row)}>{text("修正", "Edit")}</Button>
-          <ActionButton variant="secondary" label={text("历史", "History")} disabled={command.busy} onAction={() => historyMove(row.id, undefined, [])} /></div> }
+        { title: text("操作", "Actions"), render: (_, row) => mappingActions(row) }
       ]} />{mappingPage && <div className={styles.pagerRow} aria-label={text("关联翻页", "Mapping pages")}>
         <ActionButton variant="secondary" label={text("关联上一页", "Previous mappings")} disabled={command.busy || !mappingPage.previous.length}
           onAction={() => mappingMove(mappingPage.previous.at(-1), mappingPage.previous.slice(0, -1))} />
         <ActionButton variant="secondary" label={text("关联下一页", "Next mappings")} disabled={command.busy || !mappingPage.next}
           onAction={() => mappingMove(mappingPage.next!, [...mappingPage.previous, mappingPage.query.cursor])} /></div>}</ListSection>
-      {historyPage && <ListSection title={text("获权历史版本", "Authorized history")}><Table<CollaborationMapping> rowKey="revision" dataSource={history} pagination={false} sorting={false} columns={[
+      {historyPage && <ListSection title={text("获权历史版本", "Authorized history")}><Table<CollaborationMapping> rowKey="revision" dataSource={history} pagination={false} sorting={false}
+        toolbarAction={historyList.toggle} fixedColumns={historyList.compact} compactRow={historyList.compact ? row => <RecordFacts layout="inline" items={[
+          { key: "revision", label: text("版本", "Revision"), value: row.revision },
+          { key: "target", label: text("目标", "Target"), value: row.target.objectId },
+          { key: "reason", label: text("原因", "Reason"), value: row.reason },
+          { key: "actor", label: text("操作人", "Changed by"), value: row.updatedBy },
+          { key: "time", label: text("时间", "Time"), value: formatLocalTime(row.updatedAt) }
+        ]} /> : undefined}
+        columns={[
         { title: text("版本", "Revision"), dataIndex: "revision" }, { title: text("目标", "Target"), render: (_, row) => row.target.objectId },
         { title: text("原因", "Reason"), dataIndex: "reason" }, { title: text("操作人", "Changed by"), dataIndex: "updatedBy" },
         { title: text("时间", "Time"), dataIndex: "updatedAt", render: (value: string) => formatLocalTime(value) }
@@ -244,7 +437,7 @@ function MappingPanel({ sourceRun }: { sourceRun?: CollaborationRun }) {
           onAction={() => historyMove(historyPage.id, historyPage.previous.at(-1), historyPage.previous.slice(0, -1))} />
         <ActionButton variant="secondary" label={text("历史下一页", "Next history")} disabled={command.busy || historyPage.next === null}
           onAction={() => historyMove(historyPage.id, historyPage.next!, [...historyPage.previous, historyPage.before])} /></div></ListSection>}
-    </>}
+    </div>}
   </QueryState></div>;
 }
 /** 仅从原协作的受权来源读取候选；用户明确确认后仍由原服务核全局唯一性和未派发状态。 */
@@ -412,7 +605,7 @@ function Overview() {
             <span className={styles.sectionHint}>{text("来源信息已从当前获权协作带入。明确填写目标，保存后返回协作确认采用。", "Source details come from the authorized collaboration. Choose the target explicitly, then return to confirm the mapping.")}</span>
           </div>
         </div>
-        <MappingPanel key={source.data.run.id} sourceRun={source.data.run} /></>}</QueryState>
+        <MappingPanel key={source.data.run.id} sourceRun={source.data.run} recheckSource={() => void source.refetch()} /></>}</QueryState>
       : <>
         <div className={styles.sectionHead}>
           <div className={styles.sectionTitle}>

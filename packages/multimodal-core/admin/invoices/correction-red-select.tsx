@@ -39,20 +39,23 @@ function CorrectionPicker({ blue, value, disabled, onChange }: Props) {
   const [offset, setOffset] = useState(0), [candidateId, setCandidateId] = useState<string>();
   const selectedId = candidateId ?? value, { enterpriseId } = blue.book;
   const allowed = session.isCurrent("multimodal") && can("invoices:read") && blue.book.tenantId === session.data?.tenantId;
-  const page = useQuery({ queryKey: [...queryKey, "invoice-correction-candidates", enterpriseId, blue.book.counterpartyId, blue.book.direction, offset], enabled: allowed,
+  const options = { gcTime: 0, staleTime: 0, refetchOnMount: "always", retry: false, meta: { liveRefresh: false } } as const;
+  const page = useQuery({ ...options, queryKey: [...queryKey, "invoice-correction-candidates", enterpriseId, blue.book.counterpartyId, blue.book.direction, offset], enabled: allowed,
     queryFn: async ({ signal }) => correctionRedPage(await request(invoicePath(enterpriseId, "books"), {
       params: { counterpartyId: blue.book.counterpartyId, direction: blue.book.direction, offset, limit: 20 }, signal
     }), blue) });
-  const pageReady = allowed && page.isSuccess && !page.isPlaceholderData && !page.isFetching && page.fetchStatus === "idle";
+  const pageReady = allowed && page.isSuccess && page.isFetchedAfterMount && !page.isPlaceholderData && page.fetchStatus === "idle";
   const candidate = pageReady ? page.data?.rows.find(book => book.id === selectedId) : undefined;
-  const detail = useQuery({ queryKey: [...queryKey, "invoice-correction-red-selection", enterpriseId, blue.book.id, blue.book.revision, candidate?.id, candidate?.revision], enabled: Boolean(candidate),
+  const detail = useQuery({ ...options, queryKey: [...queryKey, "invoice-correction-red-selection", enterpriseId, blue.book.id, blue.book.revision, candidate?.id, candidate?.revision], enabled: Boolean(candidate),
     queryFn: async ({ signal }) => {
       if (!candidate) throw new Error("请先从当前原票据列表选择记录");
       const source = correctionRedSource(await request(invoicePath(enterpriseId, `books/${candidate.id}`), { signal }), blue, candidate.id);
+      signal.throwIfAborted();
       if (!session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("当前原票据读取权限已变化");
+      if (source.book.revision !== candidate.revision) throw new Error("候选红票已有新版本，请刷新原票据列表后核对");
       return source;
     } });
-  const ready = Boolean(candidate) && detail.isSuccess && !detail.isPlaceholderData && !detail.isFetching && detail.fetchStatus === "idle";
+  const ready = Boolean(candidate) && detail.isSuccess && detail.isFetchedAfterMount && !detail.isPlaceholderData && detail.fetchStatus === "idle";
   const red = ready ? detail.data : undefined;
   if (!allowed) return <Alert type="info" title="需要当前票据读取权限才能选择真实红票" />;
   return <>
@@ -66,6 +69,7 @@ function CorrectionPicker({ blue, value, disabled, onChange }: Props) {
         }} />
       {pageReady && !page.data?.rows.length && <Alert type="info" title="当前范围没有已登记票据" />}
     </QueryState>
+    <Button disabled={disabled || page.fetchStatus !== "idle"} onClick={() => page.refetch({ throwOnError: true })}>刷新候选票据</Button>
     <Button disabled={disabled || !pageReady || !offset} onClick={() => { setOffset(offset - 20); setCandidateId(undefined); }}>上一页</Button>
     <Button disabled={disabled || !pageReady || offset + 20 >= (page.data?.total ?? 0)} onClick={() => { setOffset(offset + 20); setCandidateId(undefined); }}>下一页</Button>
     <Alert type="info" title="先读取候选票面，再明确选入" description="本列表保留同往来方原记录及总数；只有明确关联本张蓝票的真实红票才能选入，更正金额仍由原服务核实。" />

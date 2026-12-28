@@ -6,6 +6,8 @@ import { policyAuditProjection } from "./optimization/policy-ports";
 import { policyInterventionAuditProjection } from "./optimization/policy-intervention-postgres";
 import { forecastAuditProjection } from "./optimization/forecast-ports";
 import { routeSearchAuditProjection } from "./optimization/route-ports";
+import { routeCargo } from "./optimization/route-sources";
+import { routeContractWindow, validRouteWeights } from "./optimization/route-contracts";
 import { routePlanAuditProjection } from "./optimization/route-plan-ports";
 import { routePreferenceAuditProjection } from "./optimization/route-preference-ports";
 import { isPlanEtaOperationReceipt, isOptimizationOperationReceipt, isPolicyOperationReceipt, isPolicyInterventionOperationReceipt, isCapacityForecastOperationReceipt, isRouteSearchOperationReceipt, isRoutePlanOperationReceipt, isRoutePreferenceOperationReceipt, isRefundChangeApprovalOperationReceipt, isProcurementReceivableOperationReceipt, isAdditionalChargeOperationReceipt, isDirectCostBasisOperationReceipt, isRefundFollowupOperationReceipt, isRevenueStageApprovalOperationReceipt } from "./service";
@@ -13,6 +15,8 @@ import { isPlanEtaOperationReceipt, isOptimizationOperationReceipt, isPolicyOper
 import { serviceAudit, type ServiceIdentityHttpApplication } from "@rental-os/platform-server/service-identities";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { PublicAccountTaskAuthority } from "@rental-os/ai-native-server/public-tenant-task-authority";
+import type { FreightRequest } from "./ai/transport/workbench-contracts";
+import type { OptimizationReference } from "./optimization/contracts";
 import { createTransportDraftReceiptSource, type TransportDraftReceiptReadScope } from "./ai/transport/draft-receipts";
 import { createOperatorTransportNativeSource } from "./operator-transport-native";
 import { CustomerTransportQuery } from "./orders/customer-transport/contracts";
@@ -42,7 +46,7 @@ import type { CoreDeploymentAvailability } from "@rental-os/core-host";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import { PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction,
   type PlatformCoreUsers, type PlatformCoreTermPolicy } from "@rental-os/platform-core-host";
-import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
+import { PlatformPrincipalAuthority, isDelegatedOperatorRead, type PlatformPrincipalLease } from "@rental-os/platform-server/principal";
 import { PlatformClientPrincipalAuthority } from "@rental-os/platform-server/client-auth";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
@@ -129,6 +133,7 @@ import { INVOICE_PERMISSIONS } from "./invoices/contracts";
 import { invoiceAuditProjection } from "./invoices/receipts";
 import { REPORTING_PERMISSIONS } from "./reporting/contracts";
 import { reportingAuditProjection } from "./reporting/receipts";
+import { createSupervisionEventSource } from "./reporting/supervision-events";
 import { operationsCaseDraftAuditProjection } from "./reporting/operations-cases/receipts";
 import { createCoreAutomationDelegation, type CoreAutomationDelegation, type AutomationEventHandoff, type AutomationIdentityReader } from "@rental-os/platform-server/automation";
 export { combineMultimodalAutomation } from "./communications/platform";
@@ -290,6 +295,8 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
       };
       const user = await authorize();
       return { ...projectUser(user, client ? "client" : "operator"),
+        ...(!client && request.permission === "reporting:supervision-note" && permitted(user, "supervision:read") && user.dataScope === "all"
+          ? { supervisionSigner: { name: user.displayName, organizationName: user.organizationId ? user.organizationName ?? null : null } } : {}),
         customerAvailable: async id => customerAvailable(user.tenantId, id, await input.users.findUserById(id, tx),
           target => clientPermissions.some(permission => permitted(target, permission)), async target => {
             await access.requireMember(tx, target, MULTIMODAL_CORE_ID);
@@ -378,8 +385,13 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
       if (isRefundApplicationOperationReceipt(receipt)) return input.audit.recordCoreBusinessReceipt(tx, { coreId: MULTIMODAL_CORE_ID,
         tenantId: receipt.tenantId, userId: receipt.actorId, operationId: receipt.operationId, fingerprint: receipt.fingerprint,
         ...refundApplicationAuditProjection(receipt) });
-      if (isOperationsCaseReceipt(receipt)) return input.audit.recordCoreBusinessReceipt(tx, { coreId: MULTIMODAL_CORE_ID, tenantId: receipt.enterprise.tenantId,
-        userId: receipt.actorId, operationId: receipt.operationId, fingerprint: receipt.fingerprint, ...operationsCaseDraftAuditProjection(receipt) });
+      if (isOperationsCaseReceipt(receipt)) {
+        const { actorId, fingerprint, ...draftReceipt } = receipt;
+        return input.audit.recordCoreBusinessReceipt(tx, {
+          coreId: MULTIMODAL_CORE_ID, tenantId: draftReceipt.enterprise.tenantId, userId: actorId,
+          operationId: draftReceipt.operationId, fingerprint, ...operationsCaseDraftAuditProjection(draftReceipt)
+        });
+      }
       if (isSupportDraftOperationReceipt(receipt)) return input.audit.recordCoreBusinessReceipt(tx, supportReplyDraftAuditProjection(receipt));
       if (isStatementDisputeOperationReceipt(receipt)) return input.audit.recordCoreBusinessReceipt(tx, { coreId: MULTIMODAL_CORE_ID,
         tenantId: receipt.tenantId, userId: receipt.actorId, operationId: receipt.operationId, fingerprint: receipt.fingerprint,
@@ -494,6 +506,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
         if (!enterprise || enterprise.tenantId !== current.tenantId || enterprise.state !== "active" || !scoped || !member
           || !["administrator", "business", "operations"].includes(member.role)) throw new MultimodalError("denied", "目标客服不具备该企业当前受理关系");
       } else if (current.dataScope !== "all" || !current.communicationPermissions.includes("support:assign")) throw new MultimodalError("denied", "目标账号没有公共客服受理权");
+      return { displayName: user.displayName };
     })
   }, {
     websiteBrandIn: readAppearance && (({ tenantId, store }) => withMultimodalNative(store as import("./service").MultimodalRepository, async native => {
@@ -570,7 +583,15 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
         throw new MultimodalError("state_conflict", "原承运商查询路由尚未挂载");
     }
   }, input.prepaid, input.sms, input.knowledge, {
-    accounts,
+    accounts, supervisionNotifications: !!input.communications,
+    replyOperator: (context, userId) => withMultimodalNative(context.store as import("./service").MultimodalRepository, async native => {
+      const tx = native as Tx, user = await input.users.findUserById(userId, tx);
+      if (!user || user.tenantId !== context.access.tenantId) return undefined;
+      try {
+        const current = await accessForUser(tx, user, "business", "operator", "reporting:supervision-reply");
+        return { name: user.displayName, access: current };
+      } catch (error) { if (error instanceof ForbiddenException) return undefined; throw error; }
+    }),
     evaluations: { auditIn: ({ store }, receipt) => input.audit.recordCoreBusinessReceipt(
       multimodalNative(store) as Tx, customerEvaluationAuditProjection(receipt)) }
   });
@@ -592,7 +613,8 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
       repository: (tx, tenantId) => createPostgresMultimodalRepository(tx, tenantId, false),
       nativeIn: store => multimodalNative(store as import("./service").MultimodalRepository) as Tx,
       ...createInvoiceSplitFamilyReadPort(service.invoiceRequestSplits) });
-    const eventSource = (kind: string) => ["notification", "report-subscription"].includes(kind) ? {
+    const supervisionSource = createSupervisionEventSource(sourceInput);
+    const eventSource = (kind: string) => kind === "supervision-case" ? supervisionSource : ["notification", "report-subscription"].includes(kind) ? {
       confirm: (tx: Tx, event: import("@rental-os/core-contracts/events").CoreEventEnvelope, reference: string) => confirmPublishingEvent(sourceInput.repository(tx, event.tenantId).publishing, event, reference).then(() => undefined),
       recipients: (tx: Tx, event: import("@rental-os/core-contracts/events").CoreEventEnvelope) => service.publishing.eventRecipientsIn(sourceInput.repository(tx, event.tenantId).publishing, readPublishingEvent(event)!)
     } : kind === "invoice-request-split" ? invoiceSplitSource : kind === "project-plan" ? projectSource : kind === "route-plan" ? routePlanSource : ["content", "cooperation"].includes(kind) ? portalSource : ["grant", "binding", "seal", "tracking"].includes(kind) ? containersSource : isExceptionEventKind(kind) ? exceptionSource : ["handover", "pickup-handover", "quality", "task"].includes(kind) ? handoversSource : ["waybill", "booking"].includes(kind) ? waybillsSource : ["plan", "reverse-plan", "commission"].includes(kind) ? plansSource : ordersSource;
@@ -741,6 +763,98 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
   };
   const operatorTransportNative = createOperatorTransportNativeSource({ principals, services: service,
     authorize: executionAuthority.authorize, withNativeIn: reportNativeSource.withNativeIn });
+  /** 委托只允许原责任企业成员核对自己的合同。后台没有请求会话，须核对本事务的正式委托租约。 */
+  async function freightWatchIn(tx: Tx, signed: PlatformPrincipalLease, purpose: "read" | "run" | "observe") {
+    const actor = signed.principal;
+    const lease = isDelegatedOperatorRead(tx, signed) ? signed : await principals.lock(tx, actor, actor.tenantId);
+    const verify = async () => {
+      const user = await lease.revalidate();
+      requireTenantScope(user);
+      if (actor.audience !== "operator" || user.tenantId !== actor.tenantId || user.id !== actor.subjectId)
+        throw new MultimodalError("denied", "委托办理人已变更");
+      const current = await accessForUser(tx, user, purpose === "read" ? "original_receipt" : "business", "operator", "enterprise:read");
+      if (purpose !== "read" && (current.globalRead || current.operationsRead || !current.orderPermissions.includes("orders:read")
+        || !current.exceptionPermissions.includes("exceptions:read"))) throw new MultimodalError("denied", "请使用责任企业成员身份核对运输异常");
+      if (purpose === "run") await access.requireNewBusiness(tx, user.tenantId);
+      return current;
+    };
+    const current = await verify();
+    const original = async () => {
+      if (purpose === "read") throw new MultimodalError("denied", "原收据不能读取运输合同");
+      await lockMultimodalTenant(tx, actor.tenantId, false);
+      return { principal: actor, access: current, store: createPostgresMultimodalRepository(tx, actor.tenantId, false) };
+    };
+    return {
+      revalidate: verify,
+      async targets(search: string, offset: number) {
+        const context = await original();
+        const page = await context.store.orders.watchCandidates(current, search, offset);
+        const items = [];
+        for (const row of page.rows) {
+          if (row.kind !== "order" || row.value.state !== "customer_confirmed" || row.value.kind !== "transport"
+            || row.value.payload.kind !== "transport") throw new MultimodalError("state_conflict", "原合同资料已变更");
+          const order = row.value;
+          await service.orders.assertReadIn(context, row, "enterprise", order.enterpriseId);
+          await service.exceptions.workflow.owner(context, order, order.enterpriseId, "exceptions:read");
+          const company = await context.store.find(order.enterpriseId);
+          if (company?.state !== "active") throw new MultimodalError("denied", "责任企业已停用");
+          items.push({ objectId: order.enterpriseId + ":" + order.id, revision: String(order.revision),
+            label: order.internalNumber + " · " + company.legalName });
+        }
+        await verify();
+        return { items, nextOffset: page.nextOffset };
+      },
+      async observe({ enterpriseId, orderId }: { enterpriseId: string; orderId: string }) {
+        const context = await original();
+        const order = await service.exceptions.workflow.order(context, orderId);
+        await service.orders.assertReadIn(context, { kind: "order", value: order }, "enterprise", enterpriseId);
+        await service.exceptions.workflow.owner(context, order, enterpriseId, "exceptions:read");
+        const company = await context.store.find(enterpriseId);
+        if (company?.state !== "active" || order.state !== "customer_confirmed")
+          throw new MultimodalError("denied", "责任企业或合同当前不可巡检");
+        const { status, updatedAt } = await service.exceptions.fulfillmentObservationIn(context, orderId);
+        if (status.orderId !== orderId) throw new MultimodalError("state_conflict", "履约记录与原合同不符");
+        await verify();
+        return { revision: String(order.revision), label: order.internalNumber,
+          hash: requestFingerprint({ tenantId: actor.tenantId, enterpriseId, orderId, revision: order.revision, updatedAt, status }),
+          counts: { open: status.openIncidentIds.length, deliveries: status.pendingDeliveryIds.length,
+            originReturns: status.pendingOriginReturnDispositionIds?.length ?? 0,
+            uncollectedReturns: status.pendingUncollectedReturnDispositionIds?.length ?? 0,
+            ...(status.projectReleaseStatus && { projectReleaseStatus: status.projectReleaseStatus }),
+            ...(status.deliveryTerminationStatus && { deliveryTerminationStatus: status.deliveryTerminationStatus }),
+            dispositions: status.pendingDispositionIds.length, changes: status.pendingChangeRequestIds.length,
+            claims: status.pendingClaimIds.length, emergencies: status.pendingEmergencyIds.length, complete: status.fulfillmentComplete } };
+      },
+    };
+  }
+  /** 方案正文和原合同同事务复权。只有当时的合同版本才可以补显示货物。 */
+  const readFreightBasisIn = async (native: Tx, subject: { tenantId: string; userId: string }, request: FreightRequest,
+    result?: { projectId: string | null; references: OptimizationReference[] }) => {
+    const principal = principals.current(), { enterpriseId, query } = request;
+    if (principal.audience !== "operator" || principal.tenantId !== subject.tenantId || principal.subjectId !== subject.userId)
+      throw new MultimodalError("denied", "当前原任务与承运成员不符");
+    const access = await executionAuthority.authorize(native, { principal, permission: "optimization:read", purpose: "business", write: false });
+    if (access.supervisionRead) throw new MultimodalError("denied", "请从承运企业的办理身份核对方案");
+    await lockMultimodalTenant(native, principal.tenantId, false);
+    const store = createPostgresMultimodalRepository(native, principal.tenantId, false);
+    const context = { principal, store, access: { ...access, principal } };
+    const tenantId = subject.tenantId;
+    const order = await store.orders.get("order", query.orderId);
+    if (!order || order.kind !== "transport" || order.payload.kind !== "transport")
+      throw new MultimodalError("denied", "原运输合同不可读");
+    await service.routeSearches.assertSourcesIn(context, { tenantId, enterpriseId, preview: { tenantId, enterpriseId,
+      orderId: order.id, request: query, projectId: result ? result.projectId : order.projectScope?.projectId ?? null,
+      references: result?.references ?? [] } });
+    // 历史查看核原偏好版本。新的比较还须核当前版本，不能静默换用新权重。
+    const preference = query.preference ? await store.routePreferences.get(enterpriseId) : null;
+    const currentPreference = !query.preference || preference?.id === query.preference.id && preference.tenantId === tenantId
+      && preference.enterpriseId === enterpriseId && preference.revision === query.preference.revision;
+    await access.revalidate();
+    if (order.revision !== query.expectedOrderRevision || order.state !== "customer_confirmed") return null;
+    const window = routeContractWindow(order);
+    const cargo = routeCargo(order).map(({ lineId, title, quantity, unit }) => ({ lineId, title, quantity, unit }));
+    return { cargo, window, executable: !!window && cargo.length > 0 && currentPreference && validRouteWeights(query) };
+  };
   // 单站绑定来自宿主，公开读取不构造后台成员或客户身份。
   const readWebsiteTransaction = async <Result>(tenantCode: string,
     readIn: (context: PortalReadContext, code: string, native: Tx) => Promise<Result>) => {
@@ -806,7 +920,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
     });
   };
   return { websiteChannel, websiteContent, websiteTracking, websiteMedia, service, principals, clientPrincipals, httpPrincipals, customerTransportIn, authorizeCustomerTransportIn,
-    operatorTransportDraftReceipts, operatorTransportNative,
+    operatorTransportDraftReceipts, operatorTransportNative, readFreightBasisIn, freightWatchIn,
     customerProjectExplanationIn, authorizeCustomerProjectExplanationIn,
     customerProjectTransportIn, authorizeCustomerProjectTransportIn,
     communications: communicationPlatform, carrierServiceIdentities,

@@ -14,7 +14,7 @@ import type { RentalFundingReleaseDto } from "./order-request.dto";
 import { RENTAL_EXCHANGE_INSPECTION_SCHEMAS } from "./http-openapi-rental-exchange-inspection-preparation.schemas";
 import { ENTERPRISE_COMPONENT_SCHEMAS } from "./http-openapi-enterprise-schemas";
 import { ENTERPRISE_ORDER_DELEGATION_SCHEMAS } from "./http-openapi-enterprise-order-delegation-schemas";
-import { RENTAL_ORDER_COMPONENT_SCHEMAS } from "./http-openapi-rental-order-schemas";
+import { RENTAL_ORDER_COMPONENT_SCHEMAS, shipmentBillingStageSchema } from "./http-openapi-rental-order-schemas";
 import { RENTAL_ASSET_SCHEDULE_SCHEMAS } from "./http-openapi-asset-schedule";
 import { RENTAL_ACQUISITION_SCHEMAS } from "./http-openapi-asset-acquisitions";
 import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
@@ -1129,6 +1129,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ),
   RentalCarrierShipmentEventSummary: objectOf(
     {
+      billingStage: shipmentBillingStageSchema,
       id: stringSchema, tenantId: stringSchema, workspaceId: stringSchema, orderId: stringSchema,
       type: { type: "string", enum: ["outbound_dispatched", "customer_signed", "customer_handoff", "warehouse_received"] },
       occurredAt: { type: "string", format: "date-time" }, carrierName: stringSchema, trackingNumber: stringSchema,

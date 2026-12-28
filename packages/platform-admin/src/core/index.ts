@@ -4,6 +4,7 @@ export { CoreAgentReference, type CoreAgentReferenceProps } from "./BusinessAgen
 export type { CoreAdminActionSlot, CoreAdminPageAction, CorePageHost } from "./CorePage";
 export { useCoreRequest } from "./useCoreRequest";
 export { useCoreForm } from "./useCoreForm";
+export { useCoreViewLifetime } from "./useCoreViewLifetime";
 export { CoreList } from "./CoreList";
 export type { CoreListQuery } from "./CoreList";
 export { CoreTenantGrantPanel, CoreMemberAssignmentPanel, CoreDeploymentAdmissionPanel } from "./CoreAccessPanel";
@@ -27,6 +28,7 @@ export { useAgentPreparationReturn } from './AgentPreparationNavigation';
 export { useOriginalTaskReadRecorder, useAgentConversationTaskReadRecorder } from './useOriginalTaskReadRecorder';
 export type { AgentTaskLocator, AgentTaskNavigationState } from './AgentTaskNavigation';
 export { AgentTaskPlan } from './AgentTaskPlan';
+export { OriginalTaskWorkspace, type AgentWorkspaceAttention } from '../features/workbench/AgentResultWorkspace';
 export type { AgentTaskPlanProps } from './AgentTaskPlan';
 export type { AgentTaskPlanSource } from './useAgentTaskPlan';
 export { AgentGoalVerificationSummary } from './AgentTaskPlanPresentation';
@@ -53,6 +55,7 @@ export type {
   AgentRegisteredRouteLocator,
   AgentSchemeComparisonArtifact,
   AgentSchemeComparisonOption,
+  AgentStructuredArtifactBinding,
   AgentStructuredArtifactCallbacks,
   AgentStructuredArtifactViewRole,
   AgentStructuredDraftArtifact,

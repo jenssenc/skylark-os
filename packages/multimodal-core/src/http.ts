@@ -1,4 +1,6 @@
 import { MULTIMODAL_MEDIA_HTTP } from "./attachments/media-http";
+import { freightHttp } from "./ai/transport/workbench-contracts";
+import { freightWatchHttp } from "./ai/transport/watch-contracts";
 import { MULTIMODAL_ATTACHMENT_HTTP } from "./attachments/http";
 import { MULTIMODAL_CARRIERS_HTTP } from "./integrations/carriers/http";
 import { MULTIMODAL_CARRIER_SOURCES_HTTP } from "./integrations/carrier-sources/http";
@@ -85,7 +87,9 @@ const legacyHttp: typeof MULTIMODAL_MEDIA_HTTP & typeof MULTIMODAL_ATTACHMENT_HT
   ...enterpriseHttp, ...MULTIMODAL_CONTAINERS_HTTP, ...MULTIMODAL_HANDOVERS_HTTP, ...MULTIMODAL_STATIONS_HTTP, ...MULTIMODAL_SETTLEMENT_HTTP, ...MULTIMODAL_SETTLEMENT_CLIENT_HTTP, ...MULTIMODAL_INVOICE_HTTP, ...INVOICE_IMPORT_HTTP, ...MULTIMODAL_INVOICE_CLIENT_HTTP, ...MULTIMODAL_REPORTING_HTTP, ...MULTIMODAL_DIRECTORY_HTTP, ...MULTIMODAL_TRANSPORT_HTTP, ...MULTIMODAL_BILLING_HTTP, ...MULTIMODAL_RESOURCE_SAFETY_HTTP, ...MULTIMODAL_COMMUNICATION_HTTP, ...MULTIMODAL_BENEFITS_HTTP, ...MULTIMODAL_BENEFITS_CLIENT_HTTP,
   ...MULTIMODAL_ORDERS_HTTP, ...MULTIMODAL_PLANS_HTTP, ...MULTIMODAL_PROJECT_PLANS_HTTP, ...MULTIMODAL_PROJECT_HANDOVER_HTTP, ...MULTIMODAL_WAYBILLS_HTTP, ...MULTIMODAL_BOOKINGS_HTTP, customerOrderReceipt
 };
-export const MULTIMODAL_HTTP: Omit<typeof legacyHttp, keyof typeof MULTIMODAL_SUBDOMAIN_HTTP> & typeof MULTIMODAL_SUBDOMAIN_HTTP = { ...legacyHttp, ...MULTIMODAL_SUBDOMAIN_HTTP };
+export const MULTIMODAL_HTTP: Omit<typeof legacyHttp, keyof typeof MULTIMODAL_SUBDOMAIN_HTTP> & typeof MULTIMODAL_SUBDOMAIN_HTTP & typeof freightHttp & typeof freightWatchHttp = {
+  ...legacyHttp, ...MULTIMODAL_SUBDOMAIN_HTTP, ...freightHttp, ...freightWatchHttp
+};
 /** HTTP登记与OpenAPI共用规范操作名，避免不同命名使真实宿主拒绝固定包。 */
 export const multimodalHttpRouteId = (id: string) => id.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
 export function createMultimodalHttpContribution() {

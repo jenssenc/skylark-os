@@ -1,6 +1,6 @@
 /** 安全维护及检验的同源合同；技术凭证来自责任方，本模块不操作硬件、不替代专业安全结论。 */
 import { z } from "zod";
-import { TransportEvidence, TransportMode, TransportReference, TransportRevision, TransportSource } from "../transport-resources/contracts";
+import { TransportEvidence, TransportHistoryQuery, TransportMode, TransportReference, TransportRevision, TransportSource } from "../transport-resources/contracts";
 import { InspectionMaterialDraft } from "./material-contracts";
 
 const Id = z.string().uuid(), PlatformId = z.string().min(1).max(191), At = z.string().datetime();
@@ -89,8 +89,13 @@ export type SafetyAction = z.infer<typeof SafetyAction>;
 export const DecideSafetyRecord = z.object({ operationId: Id, expectedRevision: TransportRevision, action: SafetyAction, evidence: TransportEvidence,
   occurredAt: At.nullable(), reviewInspection: TransportReference.nullable() }).strict();
 export const SafetyQuery = z.object({ enterpriseId: Id.optional(), kind: SafetyKind, state: SafetyState.optional(), targetId: Id.optional(),
+  versionScope: z.literal("active").optional(), standardPurpose: InspectionStandard.shape.purpose.optional(),
+  targetKind: z.enum(["transport", "equipment"]).optional(), inspectionOutcome: InspectionOutcome.optional(), performedFrom: At.optional(),
   search: z.string().trim().max(160).optional(), offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
 export type SafetyQuery = z.infer<typeof SafetyQuery>;
+export const SafetyHistoryQuery = TransportHistoryQuery.extend({
+  revision: TransportRevision.optional(), versionScope: SafetyQuery.shape.versionScope
+});
 export const SafetyPage = z.object({ rows: z.array(SafetyRecordSchema), total: z.number().int().min(0) }).strict();
 export const SafetyReceiptSchema = z.object({ operationId: Id, action: z.enum(["save", ...SafetyAction.options]), safety: SafetyRecordSchema }).strict();
 export type SafetyReceipt = z.infer<typeof SafetyReceiptSchema>;

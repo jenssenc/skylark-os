@@ -3,23 +3,27 @@ import { randomUUID } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "../../contracts";
-import { ReportingId, type ReportReference, type SupervisionCase } from "../contracts";
+import { ReportingId, SupervisionIssuance, type ReportReference, type SupervisionCase } from "../contracts";
 import { ReportingSupervisionService, type ReportingWorkflow } from "../governance";
 import type { ReportingAccess, ReportingContext, ReportingEnterpriseReader, ReportingSources } from "../ports";
 import { decodeReportingResult, ReportingReceiptSchema } from "../receipts";
 import { readReportingReferenceIn } from "../references";
-import { PreparedSupervisionSubmission, PrepareSupervisionSubmission, SubmitSupervision, SupervisionSubmissionDetail, SupervisionSubmissionResult, SupervisionTerms } from "./contracts";
+import type { MultimodalReportingService } from "../service";
+import { PreparedSupervisionSubmission, PrepareSupervisionSubmission, SubmitSupervision, SupervisionSubmissionDetail, SupervisionSubmissionResult,
+  SupervisionTerms, supervisionSelectionFromCommand } from "./contracts";
 import type { SupervisionSubmissionExecution, SupervisionSubmissionStore } from "./ports";
 type Context = ReportingContext & { store: SupervisionSubmissionStore };
 const denied = (): never => { throw new MultimodalError("denied", "当前政府监管身份或事项范围未授权"); };
 const conflict = (message: string): never => { throw new MultimodalError("state_conflict", message); };
 export class SupervisionSubmissionService {
   constructor(readonly execution: SupervisionSubmissionExecution, private readonly visible: ReportingEnterpriseReader,
-    private readonly sources: Pick<ReportingSources, "reference"> & Partial<Pick<ReportingSources, "attachment">>, private readonly clock: () => Date = () => new Date()) {}
+    private readonly sources: Pick<ReportingSources, "reference"> & Partial<Pick<ReportingSources, "attachment" | "supervisionEvent">>,
+    private readonly clock: () => Date = () => new Date(), private readonly reporting?: Pick<MultimodalReportingService, "supervisionMetricIn">) {}
   private async context(principal: CorePrincipal, store: SupervisionSubmissionStore, access: ReportingAccess, enterpriseId: string, government = true): Promise<Context> {
     ReportingId.parse(enterpriseId);
     if (principal.audience !== "operator" || access.userId !== principal.subjectId || access.tenantId !== principal.tenantId || !access.reportingPermissions?.includes("reporting:read")) return denied();
-    if (government && (!access.supervisionRead || access.dataScope !== "all" || !access.reportingPermissions.includes("reporting:supervision-note"))) return denied();
+    if (access.supervisionRead && access.dataScope !== "all") return denied();
+    if (government && (!access.supervisionRead || !access.reportingPermissions.includes("reporting:supervision-note"))) return denied();
     // 此入口选择已授予的监管身份；兼任运营的企业集合不能覆盖监管范围，也不能回写原access。
     if (access.supervisionRead) access = { ...access, operationsRead: false, operationsPermissions: [], operationsEnterpriseIds: [] };
     const enterprise = await this.visible(store, enterpriseId, access);
@@ -68,8 +72,19 @@ export class SupervisionSubmissionService {
     const selection = PrepareSupervisionSubmission.parse(input), context = await this.context(principal, store, access, selection.enterpriseId);
     if (selection.kind === "request") {
       if (Date.parse(selection.dueAt) <= this.clock().getTime()) conflict("说明期限须晚于当前提交时间");
-      const fact = await this.reference(context, selection.reference), command = SubmitSupervision.parse({ ...selection, sourceVersion: fact.sourceVersion, sourceHash: requestFingerprint(fact) });
+      const fact = await this.reference(context, selection.reference), sourceHash = requestFingerprint(fact);
+      // 兼容原无材料清单的命令。新签发同时绑定人、单位、用途、材料、期限及预览的原件。
+      if (selection.requirements && !access.supervisionSigner) return conflict("当前宿主未提供监管签发人，请核对原账号");
+      if (selection.metric && !selection.requirements) return conflict("按指标签发须说明用途和所需最少材料");
+      const source = selection.metric && await this.reporting?.supervisionMetricIn(context, principal, selection.reference, selection.metric);
+      if (selection.metric && !source) return conflict("尚未接入原监管指标来源");
+      const issuance = selection.requirements ? SupervisionIssuance.parse({ requirements: selection.requirements, signer: access.supervisionSigner,
+        ...(source && { metric: source.basis }) }) : undefined;
+      const command = SubmitSupervision.parse({ ...selection, sourceVersion: fact.sourceVersion, sourceHash,
+        ...(issuance && { issuanceHash: requestFingerprint({ tenantId: access.tenantId, userId: access.userId, selection, sourceHash,
+          signer: issuance.signer, ...(source && { metric: source.fingerprint }) }) }) });
       return PreparedSupervisionSubmission.parse({ command, preview: { enterpriseId: context.enterprise.id, responsibleEnterprise: context.enterprise.legalName,
+        ...(issuance && { issuance }),
         reference: selection.reference, sourceVersion: fact.sourceVersion, dueAt: selection.dueAt, caseId: null, caseRevision: null, question: selection.question,
         replyEventId: null, replyText: null, replyEvidence: null, replyAttachmentCount: 0, correctionCount: 0, decision: "request", text: selection.question, evidence: selection.evidence, businessExecution: false } });
     }
@@ -77,6 +92,7 @@ export class SupervisionSubmissionService {
     if (record.revision !== selection.expectedRevision) throw new MultimodalError("revision_conflict", "企业回复已变化，请重新确认");
     return PreparedSupervisionSubmission.parse({ command: { ...selection, replyEventId: reply.id, replyHash: requestFingerprint(original) }, preview: {
       enterpriseId: context.enterprise.id, responsibleEnterprise: context.enterprise.legalName, reference: record.reference, sourceVersion: record.sourceVersion,
+      ...(terms?.issuance && { issuance: terms.issuance }),
       dueAt: terms?.dueAt ?? null, caseId: record.id, caseRevision: record.revision, question: record.question, replyEventId: reply.id, replyText: reply.text,
       replyEvidence: reply.evidence, replyAttachmentCount: reply.attachments.length, correctionCount: reply.corrections.length,
       decision: selection.decision, text: selection.text, evidence: selection.evidence, businessExecution: false } });
@@ -105,15 +121,14 @@ export class SupervisionSubmissionService {
   async submitIn(principal: CorePrincipal, store: SupervisionSubmissionStore, access: ReportingAccess, input: unknown) {
     const command = SubmitSupervision.parse(input), context = await this.context(principal, store, access, command.enterpriseId), existing = await this.observeIn(principal, store, access, command);
     if (existing.status === "recorded") return existing.receipt;
-    const selection = command.kind === "request" ? (({ sourceVersion: _version, sourceHash: _hash, ...rest }) => rest)(command)
-      : (({ replyEventId: _id, replyHash: _hash, ...rest }) => rest)(command);
-    const current = await this.prepareIn(principal, store, access, selection);
-    if (requestFingerprint(current.command) !== requestFingerprint(command)) throw new MultimodalError("revision_conflict", "原对象或企业回复已变化，请重新预览");
+    const current = await this.prepareIn(principal, store, access, supervisionSelectionFromCommand(command));
+    if (requestFingerprint(current.command) !== requestFingerprint(command)) throw new MultimodalError("revision_conflict", "签发材料、原对象或企业回复已变化，请重新预览");
     const service = new ReportingSupervisionService(this.workflow(context, principal, command));
     const receipt = command.kind === "request" ? await service.open(principal, command.enterpriseId, { operationId: command.operationId, reference: command.reference, question: command.question, evidence: command.evidence })
       : await service.review(principal, command.enterpriseId, command.caseId, { operationId: command.operationId, expectedRevision: command.expectedRevision, decision: command.decision, text: command.text, evidence: command.evidence });
     if (receipt.reporting.kind !== "supervision_case") return conflict("原监管服务未返回事项收据");
     if (command.kind === "request") await store.supervisionTerms.append(SupervisionTerms.parse({ tenantId: access.tenantId, enterpriseId: command.enterpriseId,
+      ...(current.preview.issuance && { issuance: current.preview.issuance }),
       caseId: receipt.reporting.value.id, operationId: command.operationId, dueAt: command.dueAt, sourceHash: command.sourceHash, requestedBy: access.userId, requestedAt: receipt.reporting.value.createdAt }));
     return this.result(context, command.operationId, receipt.reporting.value);
   }
@@ -127,7 +142,10 @@ export class SupervisionSubmissionService {
   detail(principal: CorePrincipal, enterpriseId: string, caseId: string) {
     ReportingId.parse(caseId); return this.execution.run({ principal, permission: "reporting:read", purpose: "business" }, async (store, access) => {
       const context = await this.context(principal, store, access, enterpriseId, false), detail = await new ReportingSupervisionService(this.workflow(context, principal)).get(principal, enterpriseId, caseId);
-      return SupervisionSubmissionDetail.parse({ ...detail, terms: await store.supervisionTerms.get(enterpriseId, caseId) ?? null });
+      const terms = await store.supervisionTerms.get(enterpriseId, caseId) ?? null;
+      await access.revalidate?.();
+      await this.context(principal, store, access, enterpriseId, false);
+      return SupervisionSubmissionDetail.parse({ ...detail, terms });
     });
   }
 }

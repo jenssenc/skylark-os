@@ -4,12 +4,101 @@ import { compare, decimal, exact, fromMoney } from "../billing/decimal";
 import type { Order } from "../orders/contracts";
 import type { CargoLine, Commission } from "../transport-plans/contracts";
 import { expectPlanRevision } from "../transport-plans/context";
-import { planConflict, positive } from "../transport-plans/rules";
-import { ExceptionAction } from "./contracts";
-import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, ClaimPreparationSchema, ClaimRequestFields, DecideTransportClaim, OfferTransportClaim, RegisterClaimDecision,
+import { planConflict, positive, quantity, sumQuantity } from "../transport-plans/rules";
+import { ExceptionAction, type Incident } from "./contracts";
+import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, ClaimPreparationQuery, ClaimPreparationSchema, ClaimRequestFields, DecideTransportClaim, OfferTransportClaim, OperatorClaimPreparation, RegisterClaimDecision,
   ReferencedClaimPolicyQuery, ReferencedClaimPolicyRecord, SubmitSupplierRecovery, SubmitTransportClaim, TransportClaimSchema, type ClaimFeeBasis, type TransportClaim } from "./claim-contracts";
 import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import type { ExceptionsContext } from "./ports";
+import type { InsurancePolicy } from "./insurance-contracts";
+
+export function claimPolicy(order: Order, policy: InsurancePolicy) {
+  if (policy.tenantId !== order.tenantId || policy.customerUserId !== order.customerUserId || !policy.verification
+    || !["documented", "cancelled"].includes(policy.state)) return false;
+  if (policy.orderId === order.id) return policy.enterpriseId === order.enterpriseId;
+  return policy.scope === "project" && policy.shareCoverageWithProject && Boolean(order.projectScope)
+    && policy.projectId === order.projectScope?.projectId;
+}
+
+async function claimPolicyVersionIn(context: ExceptionsContext, order: Order, reference: NonNullable<TransportClaim["policy"]>) {
+  const policy = await context.store.exceptions.version("policy", reference.id, reference.revision);
+  if (!policy || policy.id !== reference.id || policy.revision !== reference.revision || !claimPolicy(order, policy))
+    return planConflict("理赔引用须来自本合同或明示共享项目的准确已核保单版本；引用不自动判定保险责任");
+  return policy;
+}
+
+/** 当前版本只作复权和归属核对。企业跨合同只能取共享条款，货主还须获权读取登记合同。 */
+export async function referencedPolicyIn(workflow: ExceptionsWorkflow, context: ExceptionsContext, order: Order,
+  reference: NonNullable<TransportClaim["policy"]>) {
+  const current = await workflow.get(context, "policy", reference.id);
+  const customer = context.principal.audience === "client";
+  if (customer || current.orderId === order.id)
+    await workflow.assertReadIn(context, { kind: "policy", value: current }, customer ? undefined : order.enterpriseId);
+  if (!claimPolicy(order, current)) return exceptionDenied("原保单不在当前合同或项目共享范围内");
+  const historical = await claimPolicyVersionIn(context, order, reference);
+  if (current.id !== historical.id || current.revision < historical.revision || current.tenantId !== historical.tenantId
+    || current.enterpriseId !== historical.enterpriseId || current.orderId !== historical.orderId || current.customerUserId !== historical.customerUserId
+    || current.projectId !== historical.projectId || current.scope !== historical.scope || current.shareCoverageWithProject !== historical.shareCoverageWithProject
+    || historical.projectId !== order.projectScope?.projectId)
+    return planConflict("原保单历史与当前获权合同或项目范围不符");
+  return historical;
+}
+
+/** 拒绝或要求改约也有回复时间。候选和正式追偿都须沿本合同真正接受过的委托。 */
+function recoveryCommission(order: Order, value: Commission): value is Commission & { supplier: NonNullable<Commission["supplier"]> } {
+  return value.tenantId === order.tenantId && value.orderId === order.id && value.enterpriseId === order.enterpriseId
+    && value.arrangement === "delegated" && Boolean(value.supplier && value.issuedAt && value.respondedAt)
+    && ["accepted", "cancel_pending", "cancelled"].includes(value.state)
+    && value.projectScope?.projectId === order.projectScope?.projectId && value.projectScope?.scopeId === order.projectScope?.scopeId;
+}
+
+export function intersectCargo(lines: CargoLine[], source: CargoLine[]): CargoLine[] {
+  return lines.flatMap(({ lineId, unit, quantity }) => {
+    const other = source.find(line => line.lineId === lineId && line.unit === unit);
+    if (!other) return [];
+    const maximum = compare(decimal(quantity), decimal(other.quantity)) <= 0 ? quantity : other.quantity;
+    return compare(decimal(maximum), exact(0n)) > 0 ? [{ lineId, unit, quantity: maximum }] : [];
+  });
+}
+
+/** 分仓、分批可能在同一货物行留下多个位置。只合计原异常逐位置的数量，未逐行登记时沿原合同核量。 */
+export function claimScope(order: Order, incident: Incident) {
+  const payload = order.payload;
+  if (payload.kind !== "transport" || incident.orderId !== order.id || incident.tenantId !== order.tenantId
+    || incident.enterpriseId !== order.enterpriseId || incident.customerUserId !== order.customerUserId
+    || incident.projectId !== order.projectScope?.projectId) planConflict("索赔须来自本运输合同的原异常");
+  const cargo = order.allocations.map(allocation => {
+    const original = payload.cargo.find(line => line.lineId === allocation.lineId);
+    if (!original || original.unit !== allocation.unit) planConflict("索赔须有原合同货物和一致的计量单位");
+    return { ...allocation, unit: original.unit, title: original.title };
+  });
+  if (new Set(incident.affected.map(line => line.positionId)).size !== incident.affected.length)
+    planConflict("原异常存在重复货位，请核对原交接依据");
+  const affected = cargo.flatMap(({ lineId, unit }) => {
+    const rows = incident.affected.filter(line => line.lineId === lineId && line.unit === unit);
+    return rows.length ? [{ lineId, unit, quantity: quantity(sumQuantity(rows, line => line.quantity)) }] : [];
+  });
+  const limits = incident.affected.length ? intersectCargo(cargo, affected) : cargo;
+  return { cargo: cargo.filter(line => limits.some(value => value.lineId === line.lineId)), affected, limits };
+}
+
+function recoveryCargo(limits: CargoLine[], related: TransportClaim, commission: Commission) {
+  return intersectCargo(intersectCargo(limits, related.cargo), commission.cargo);
+}
+
+function assertClaimCargo(lines: CargoLine[], limits: CargoLine[], message: string) {
+  if (new Set(lines.map(line => line.lineId)).size !== lines.length) planConflict("索赔须定位互不重复的原合同货物");
+  for (const line of lines) {
+    const limit = limits.find(value => value.lineId === line.lineId && value.unit === line.unit);
+    if (!limit || compare(positive(line.quantity, line.unit), decimal(limit.quantity)) > 0) planConflict(message);
+  }
+}
+
+function currentClaims(claims: TransportClaim[], order: Order, incidentId: string) {
+  return claims.filter(value => value.tenantId === order.tenantId && value.enterpriseId === order.enterpriseId
+    && value.orderId === order.id && value.customerUserId === order.customerUserId && value.projectId === order.projectScope?.projectId
+    && value.incidentId === incidentId && value.state !== "withdrawn" && value.state !== "rejected");
+}
 
 export class TransportClaims {
   constructor(readonly workflow: ExceptionsWorkflow) {}
@@ -34,23 +123,6 @@ export class TransportClaims {
         : { kind: original.customer.entityKind, legalName: original.customer.legalName, registrationCode: original.customer.registrationCode,
           enterpriseId: null, directoryPartyId: original.customer.id, revision: original.customer.revision } };
   }
-  private cargo(order: Order, lines: CargoLine[]) {
-    if (order.payload.kind !== "transport" || new Set(lines.map(value => value.lineId)).size !== lines.length) planConflict("索赔须定位互不重复的原合同货物");
-    for (const line of lines) {
-      const original = order.payload.kind === "transport" ? order.payload.cargo.find(value => value.lineId === line.lineId) : undefined,
-        allocation = order.allocations.find(value => value.lineId === line.lineId);
-      if (!original || !allocation || original.unit !== line.unit || compare(positive(line.quantity, line.unit), decimal(allocation.quantity)) > 0) planConflict("索赔货物不能超本合同分配或改变原计量单位");
-    }
-  }
-  private async policy(context: ExceptionsContext, order: Order, reference: TransportClaim["policy"]) {
-    if (!reference) return;
-    const policy = await context.store.exceptions.version("policy", reference.id, reference.revision);
-    if (!policy || policy.id !== reference.id || policy.revision !== reference.revision
-      || policy.tenantId !== order.tenantId || policy.customerUserId !== order.customerUserId || !policy.verification
-      || !(policy.orderId === order.id || policy.scope === "project" && policy.shareCoverageWithProject && policy.projectId === order.projectScope?.projectId))
-      planConflict("理赔引用须来自本合同或明示共享项目的准确已核保单版本；引用不自动判定保险责任");
-    return policy;
-  }
   /** 只沿本人当前索赔及两份合同读权读取原引用修订，覆盖共享本身不授予保单正文读权。 */
   referencedPolicy(principal: CorePrincipal, claimId: string, input: unknown) {
     const query = ReferencedClaimPolicyQuery.parse(input), { workflow } = this;
@@ -61,37 +133,39 @@ export class TransportClaims {
       expectPlanRevision(claim, query.expectedClaimRevision);
       if (!claim.policy) planConflict("本索赔未引用保单");
       const order = await workflow.order(context, claim.orderId);
-      const current = await workflow.get(context, "policy", claim.policy.id);
-      await workflow.assertReadIn(context, { kind: "policy", value: current });
-      const historical = await this.policy(context, order, claim.policy);
-      if (!historical || !["documented", "cancelled"].includes(historical.state) || !["documented", "cancelled"].includes(current.state)
-        || current.id !== historical.id || current.revision < historical.revision || current.tenantId !== historical.tenantId
-        || current.enterpriseId !== historical.enterpriseId || current.orderId !== historical.orderId || current.customerUserId !== historical.customerUserId
-        || current.projectId !== historical.projectId || current.scope !== historical.scope || current.shareCoverageWithProject !== historical.shareCoverageWithProject
-        || historical.orderId !== order.id && (!order.projectScope || historical.projectId !== order.projectScope.projectId))
-        planConflict("原保单历史与当前获权合同或项目范围不符");
-      return ReferencedClaimPolicyRecord.parse({ kind: "policy", value: historical });
+      const value = await referencedPolicyIn(workflow, context, order, claim.policy);
+      return ReferencedClaimPolicyRecord.parse({ kind: "policy", value });
     });
   }
-  async preparationIn(context: ExceptionsContext, order: Order, incidentId: string, enterpriseId: string | null) {
+  async preparationIn(context: ExceptionsContext, order: Order, incidentId: string, enterpriseId: string | null, view?: "application") {
     const incident = await this.workflow.get(context, "incident", incidentId);
-    if (incident.orderId !== order.id) planConflict("索赔准备须来自本合同原异常");
-    const policies = await context.store.exceptions.policies(order.id, order.projectScope?.projectId ?? null), commissions = enterpriseId
-      ? (await context.store.transportPlans.records(order.id, "commission")).filter(value => value.arrangement === "delegated" && value.issuedAt && value.respondedAt && value.supplier) : [],
-      claims = enterpriseId ? (await context.store.exceptions.records(order.id, "claim")).filter(value => value.direction === "customer_compensation" && value.incidentId === incident.id && value.state === "confirmed") : [];
-    return ClaimPreparationSchema.parse({ incidentId, incidentRevision: incident.revision, orderId: order.id,
-      cargo: order.allocations.map(value => ({ ...value, unit: order.payload.kind === "transport" ? order.payload.cargo.find(line => line.lineId === value.lineId)?.unit : undefined,
-        title: order.payload.kind === "transport" ? order.payload.cargo.find(line => line.lineId === value.lineId)?.title : undefined })),
-      policies: policies.filter(value => value.verification && value.state !== "withdrawn"
-        && (value.orderId === order.id || value.shareCoverageWithProject && value.projectId === order.projectScope?.projectId))
-        .map(value => ({ id: value.id, revision: value.revision, policyNumber: value.policyNumber })),
-      commissions: commissions.map(value => ({ id: value.id, revision: value.revision, title: value.segment.title, supplier: value.supplier!.legalName })),
-      confirmedClaims: claims.map(value => ({ id: value.id, revision: value.revision, amount: value.offer!.amount })) });
+    const { cargo, affected, limits } = claimScope(order, incident);
+    const policies = await context.store.exceptions.policies(order.id, order.projectScope?.projectId ?? null);
+    const claims = enterpriseId ? currentClaims(await context.store.exceptions.records(order.id, "claim"), order, incidentId) : [];
+    const confirmed = claims.filter(value => value.direction === "customer_compensation" && value.state === "confirmed"
+      && value.offer && value.decision?.decision === "accept");
+    // 占用按异常和原供应商判定。同一供应商的另一份委托也不能重复形成追偿。
+    const occupied = new Set(claims.filter(value => value.direction === "supplier_recovery").map(value => value.counterparty.directoryPartyId));
+    const commissions = enterpriseId ? (await context.store.transportPlans.records(order.id, "commission"))
+      .filter(value => recoveryCommission(order, value)).filter(value => !occupied.has(value.supplier.id)) : [];
+    const preparation = ClaimPreparationSchema.parse({ incidentId, incidentRevision: incident.revision, orderId: order.id, cargo,
+      policies: policies.filter(value => claimPolicy(order, value)).map(value => ({ id: value.id, revision: value.revision, policyNumber: value.policyNumber })),
+      commissions: commissions.map(value => ({ id: value.id, revision: value.revision, title: value.segment.title, supplier: value.supplier.legalName })),
+      confirmedClaims: confirmed.map(value => ({ id: value.id, revision: value.revision, amount: value.offer!.amount })) });
+    if (!enterpriseId || view !== "application") return preparation;
+    const recoveries = confirmed.flatMap(claim => commissions.flatMap(commission => {
+      const eligible = recoveryCargo(limits, claim, commission);
+      return eligible.length ? [{ claimId: claim.id, commissionId: commission.id, cargo: eligible }] : [];
+    }));
+    return OperatorClaimPreparation.parse({ ...preparation, application: { affected, recoveries,
+      existing: claims.map(value => ({ id: value.id, revision: value.revision, direction: value.direction,
+        counterparty: value.counterparty.legalName, state: value.state })) } });
   }
-  preparation(principal: CorePrincipal, enterpriseId: string | null, incidentId: string) {
+  preparation(principal: CorePrincipal, enterpriseId: string | null, incidentId: string, input: unknown = {}) {
+    const { view } = ClaimPreparationQuery.parse(input);
     return this.workflow.execution.run({ principal, permission: enterpriseId ? "exceptions:read" : "orders:self", purpose: "business" }, async (store, access) => {
       const context = this.workflow.context(principal, { store, access }), incident = await this.workflow.get(context, "incident", incidentId), order = await this.workflow.order(context, incident.orderId);
-      await this.authority(context, order, enterpriseId); return this.preparationIn(context, order, incidentId, enterpriseId);
+      await this.authority(context, order, enterpriseId); return this.preparationIn(context, order, incidentId, enterpriseId, view);
     });
   }
   submit(principal: CorePrincipal, enterpriseId: string | null, input: unknown) { return this.start(principal, enterpriseId, "customer_compensation", SubmitTransportClaim.parse(input)); }
@@ -100,30 +174,27 @@ export class TransportClaims {
     return this.workflow.change(principal, enterpriseId, enterpriseId ? "exceptions:manage" : "orders:self", "submit_claim", command.incidentId, command, async context => {
       const incident = await this.workflow.get(context, "incident", command.incidentId), order = await this.workflow.order(context, incident.orderId);
       await this.authority(context, order, enterpriseId, true); expectPlanRevision(incident, command.expectedIncidentRevision);
-      this.amount(command.requestedAmount); this.cargo(order, command.cargo); await this.policy(context, order, command.policy);
+      const { limits } = claimScope(order, incident);
+      this.amount(command.requestedAmount);
+      assertClaimCargo(command.cargo, limits, "索赔数量不能超过本合同分配或原异常涉及量，计量单位须一致");
+      if (command.policy) await claimPolicyVersionIn(context, order, command.policy);
       if (order.state !== "customer_confirmed") planConflict("索赔须依原已确认合同；已终止责任须先核其正式保留依据");
       if (command.deadlineAt && Date.parse(command.deadlineAt) < Date.parse(incident.occurredAt)) planConflict("所登记索赔时效不能早于实际异常；期限依据不能由系统猜测");
-      if (incident.affected.length && command.cargo.some(line => !incident.affected.some(value => value.lineId === line.lineId && value.unit === line.unit))) planConflict("索赔须定位原异常所涉货物");
+      const existing = currentClaims(await context.store.exceptions.records(order.id, "claim"), order, incident.id);
       let commission = null, related = null;
       if (direction === "supplier_recovery") {
         if (!enterpriseId || !command.commissionId || !command.relatedClaimId) return exceptionDenied("追偿须由本合同责任企业关联原客户赔付和真实委托");
-        related = await this.workflow.get(context, "claim", command.relatedClaimId); expectPlanRevision(related, command.expectedRelatedClaimRevision!);
-        if (related.orderId !== order.id || related.incidentId !== incident.id || related.direction !== "customer_compensation" || related.state !== "confirmed" || !related.offer)
+        related = existing.find(value => value.id === command.relatedClaimId);
+        expectPlanRevision(related, command.expectedRelatedClaimRevision!);
+        if (!related || related.direction !== "customer_compensation" || related.state !== "confirmed" || !related.offer || related.decision?.decision !== "accept")
           planConflict("供应商追偿须关联本合同同异常已确认客户赔付，不自动向多个企业重复索赔");
         commission = await context.store.transportPlans.get("commission", command.commissionId); expectPlanRevision(commission, command.expectedCommissionRevision!);
-        if (!commission || commission.tenantId !== order.tenantId || commission.orderId !== order.id || commission.enterpriseId !== order.enterpriseId
-          || commission.arrangement !== "delegated" || !commission.supplier || !commission.issuedAt || !commission.respondedAt
-          || !["accepted", "cancel_pending", "cancelled"].includes(commission.state)) planConflict("追偿必须具有真实已接受委托关系，不能由协调关系伪造采购责任");
-        for (const line of command.cargo) {
-          const original = commission.cargo.find(value => value.lineId === line.lineId && value.unit === line.unit);
-          const claimed = related.cargo.find(value => value.lineId === line.lineId && value.unit === line.unit);
-          if (!original || !claimed || compare(decimal(line.quantity), decimal(original.quantity)) > 0 || compare(decimal(line.quantity), decimal(claimed.quantity)) > 0) planConflict("追偿货物超原委托或关联客户赔付范围");
-        }
-        if (commission.projectScope?.projectId !== order.projectScope?.projectId || commission.projectScope?.scopeId !== order.projectScope?.scopeId) planConflict("原委托与合同项目范围不符");
+        if (!commission || !recoveryCommission(order, commission)) planConflict("追偿须关联本合同和项目范围内已接受的真实采购委托");
+        assertClaimCargo(command.cargo, recoveryCargo(limits, related, commission), "追偿货物超原委托或关联客户赔付范围");
       }
-      const parties = await this.parties(context, order, commission?.supplier ?? undefined), existing = await context.store.exceptions.records(order.id, "claim");
-      if (existing.some(value => value.incidentId === incident.id && value.direction === direction && value.counterparty.directoryPartyId === parties.counterparty.directoryPartyId
-        && !["rejected", "withdrawn"].includes(value.state))) planConflict("同原异常及对方已有未终止索赔，须沿原申请处理，不另建重复债权");
+      const parties = await this.parties(context, order, commission?.supplier ?? undefined);
+      if (existing.some(value => value.direction === direction && value.counterparty.directoryPartyId === parties.counterparty.directoryPartyId))
+        planConflict("同原异常及对方已有未终止索赔，须沿原申请处理，不另建重复债权");
       const value = TransportClaimSchema.parse({ ...ClaimRequestFields.strip().parse(command), ...this.workflow.stamp(context, order, order.enterpriseId), ...parties,
         project: order.projectScope ?? null, direction, requesterEnterpriseId: enterpriseId, state: "submitted", incidentId: incident.id, incidentRevision: incident.revision,
         incidentOccurredAt: incident.occurredAt, relatedClaimId: related?.id ?? null, commissionId: commission?.id ?? null, commissionRevision: commission?.revision ?? null,
@@ -209,7 +280,8 @@ export class TransportClaims {
       await this.workflow.assertReadIn(context, { kind: "claim", value }, enterpriseId ?? undefined);
       if (value.state !== "confirmed") return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision: value.revision, status: "not_ready", charges: [], evidence: "尚未取得双方确认的金额方案，没有据此确认费用。" });
       if (!this.workflow.dependencies.claimFinance) return ClaimFinanceStatusSchema.parse({ claimId: id, claimRevision: value.revision, status: "not_connected", charges: [], evidence: "原赔付/追偿费用参加者未接通；业务金额确认不表示已入账、已赔付或已收回。" });
-      const basis = await this.feeBasisIn(context, value.enterpriseId, id, value.revision), status = ClaimFinanceStatusSchema.parse(await this.workflow.dependencies.claimFinance.readIn(context, basis));
+      const basis = await this.feeBasisIn(context, value.enterpriseId, id, value.revision);
+      const status = ClaimFinanceStatusSchema.parse(await this.workflow.dependencies.claimFinance.readIn(context, basis, "progress"));
       if (status.claimId !== id || status.claimRevision !== value.revision) planConflict("原费用观察不是本次精确索赔版本"); return status;
     });
   }

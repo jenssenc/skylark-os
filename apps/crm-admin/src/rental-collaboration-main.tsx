@@ -6,7 +6,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { MotionGlobalConfig } from "motion/react";
 import { registerCoreAdminPages, type CoreRegisteredPage } from "@rental-os/core-contracts";
-import { createPlatformAdminApplication, type PlatformAdminApplicationOptions, type PlatformAgentContribution } from "@rental-os/platform-admin/application";
+import { createPlatformAdminApplication, lazyAdminPage, type PlatformAdminApplicationOptions, type PlatformAgentContribution } from "@rental-os/platform-admin/application";
 import { createPublicPlatformModelSettingsPage } from "@rental-os/ai-native-admin/platform-model-settings/public-application";
 import { createPublicTenantModelSettingsPage } from "@rental-os/ai-native-admin/tenant-model-settings/public-application";
 import { useCoreSession, type CoreRouteComponent } from "@rental-os/platform-admin/core";
@@ -16,7 +16,7 @@ import { AnimatedIcon, type AnimatedIconName } from "@rental-os/platform-admin/u
 import { applyMotionPreference, isMotionReduced } from "@rental-os/platform-admin/motion";
 import { CollaborationPage } from "@rental-os/platform-admin/collaboration";
 import { AutomationPage } from "@rental-os/platform-admin/automation";
-import { FederationSettingsPage, FederationLoginPage, EnterpriseAccountPage } from "@rental-os/platform-admin/external-integrations";
+import { ExternalIntegrationsPage, FederationSettingsPage, FederationLoginPage, EnterpriseAccountPage } from "@rental-os/platform-admin/external-integrations";
 import { createRentalAdminContribution, createRentalBrowserAdminHost, createRentalNavigation,
   createRentalNavigationPresentation, createRentalShell, rentalPublicManagement,
   rentalPublicPageContent, createRentalWorkSources } from "@rental-os/rental-core/admin";
@@ -86,11 +86,14 @@ if (preview) {
       throw new Error("预览必须来自所选 Core 且只能准备工作目标");
     agentContributions.push(entry);
   }
-} else if (aiRuntime && crm?.contribution.agentPreparation) {
-  const entry = crm.contribution.agentPreparation(pages);
-  if (entry.coreId !== crm.manifest.id || !entry.preparations?.length || entry.conversation || entry.taskSources || entry.previewGoals)
-    throw new Error("客户资料核对必须绑定已装配的 CRM 只读技能");
-  agentContributions.push({ ...entry, taskSources: crm.contribution.agentTaskSources?.(session.runtime) });
+} else if (aiRuntime) {
+  for (const selected of [crm, multimodal]) {
+    if (!selected?.manifest.entries.ai || !selected.contribution.agentPreparation) continue;
+    const entry = selected.contribution.agentPreparation(pages);
+    if (entry.coreId !== selected.manifest.id || !entry.preparations?.length || entry.conversation || entry.taskSources || entry.previewGoals)
+      throw new Error("岗位核对必须绑定已装配的同一 Core 技能");
+    agentContributions.push({ ...entry, taskSources: selected.contribution.agentTaskSources?.(session.runtime) });
+  }
 }
 const navigation = createRentalNavigation(pages, session);
 const profileApi = createRentalOrderApi(session.request);
@@ -142,6 +145,14 @@ function useCoreWorkspaces(): ReturnType<NonNullable<PlatformAdminApplicationOpt
     },
   } };
 }
+// 普通组合具有连接器与接口文档。服务身份、Webhook 和经营账单由同一选装模块提供。
+const external = import.meta.env.VITE_EXTERNAL_INTEGRATIONS_ENABLED === "true";
+function IntegrationDirectory() {
+  return <ExternalIntegrationsPage sections={[
+    ...(external ? ["services", "webhooks"] as const : []), "connectors", "api",
+    ...(sessionOptions.federation ? ["federation"] as const : [])
+  ]} />;
+}
 previous?.app?.dispose();
 const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, pages,
   // The selected AI host already owns /settings/ai through its guarded workspace alias.
@@ -156,6 +167,12 @@ const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand:
   agentCapabilitySource: preview ? "preview" : "configured",
   agentDemo: preview,
   workSources: [...createRentalWorkSources(), ...(crm?.workSources ?? [])],
+  externalIntegrationsPage: IntegrationDirectory,
+  ...(external ? { commerce: {
+    tenantPage: lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceTenantPage)),
+    operatorPage: lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceOperatorPage)),
+    onboardingPage: lazyAdminPage(() => import("@rental-os/platform-admin/commerce").then(m => m.CommerceOnboardingPage))
+  } } : {}),
   ...(sessionOptions.federation ? { federationSettingsPage: FederationSettingsPage, federationLoginPage: FederationLoginPage,
     enterpriseAccountPage: EnterpriseAccountPage } : {}),
   coreRouteAliases: navigation.aliases, getCoreContainer: navigation.getCoreContainer,

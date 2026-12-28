@@ -56,6 +56,8 @@ type MetadataObservationOptions = {
 export interface AiTaskListAuthority extends MetadataObservationOptions {
   /** A collaboration inbox pages goals, not individual executions. Set by the host only. */
   collaborationRootsOnly?: true;
+  /** Restrict a shared scene to tasks whose persisted metadata policy names this permission. */
+  metadataPermission?: string;
   /** Resolve a fresh server identity for the list action; caller scope is not authority. */
   resolveList(input: { status?: string; sceneCode?: string }): Promise<AiExecutionContext>;
   /** A composition may require the existing per-task metadata action policy as well. */
@@ -75,13 +77,14 @@ function encodeCursor(updatedAt: string, id: string, binding: string) {
 const validDate = (value: unknown): value is Date => value instanceof Date && Number.isFinite(value.getTime());
 const contextKey = ({ authorizedAt: _at, requestId: _request, ...rest }: AiExecutionContext) => requestFingerprint(rest);
 
-function checkedMetadataPolicy(row: MetadataPolicyRow) {
+function checkedMetadataPolicy(row: MetadataPolicyRow, required?: string) {
   const policies = row.actionPolicies;
   if (!row.scopeId || !Array.isArray(policies) || policies.length !== 1) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
   const policy = policies[0];
   if (!policy || policy.scopeId !== row.scopeId || policy.taskId !== row.id || policy.operation !== 'read_metadata'
     || !Number.isSafeInteger(policy.revision) || policy.revision < 1 || !validDate(policy.expiresAt)
     || !Array.isArray(policy.requiredPermissions) || !policy.requiredPermissions.length || policy.requiredPermissions.length > 64
+    || required !== undefined && !policy.requiredPermissions.includes(required)
     || policy.requiredPermissions.some(code => typeof code !== 'string' || !code.length || code.length > 191)
     || new Set(policy.requiredPermissions).size !== policy.requiredPermissions.length) throw new AiTaskRepositoryError('AI_RESOURCE_UNAVAILABLE');
   return { scopeId: row.scopeId, revision: policy.revision, expiresAt: policy.expiresAt.toISOString(), permissionSet: requestFingerprint(policy.requiredPermissions) };
@@ -98,6 +101,9 @@ export class AiTaskListRepository {
     if (!parsed.success) throw new AiTaskRepositoryError('AI_INVALID_INPUT');
     const observePolicy = (options.observePersistedMetadataPolicy ?? this.authority.observePersistedMetadataPolicy) === true;
     if (observePolicy && !this.authority.authorizeMetadata) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
+    const permission = this.authority.metadataPermission;
+    if (permission !== undefined && (!observePolicy || !taskId.safeParse(permission).success))
+      throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
     const input = parsed.data, filterHash = requestFingerprint(filters(input));
     let cursor: { updatedAt: Date; id: string; binding?: string } | undefined;
     if (input.cursor) {
@@ -128,8 +134,14 @@ export class AiTaskListRepository {
     const roots = this.authority.collaborationRootsOnly;
     const ownerScopeWhere: Prisma.AiTaskWhereInput = roots ? { ...owner,
       rootCollaborations: { some: { scopeKind: 'TENANT', ownerId: access.actorId } } } : owner;
-    const binding = requestFingerprint([roots ? 'owner-collaboration-list' : 'owner-task-list', access.bindingKey, filterHash]);
-    if (roots && cursor && !cursor.binding) throw new AiTaskRepositoryError('AI_INVALID_INPUT');
+    // Apply the same server-side subset to the page, lookahead and anchor. Per-task authorization still runs.
+    const actionPolicies: Prisma.AiTaskWhereInput['actionPolicies'] = {
+      ...(permission && { some: { operation: 'read_metadata', requiredPermissions: { array_contains: [permission] } } }),
+      none: { operation: 'read_metadata', expiresAt: { lte: readStarted } }
+    };
+    const binding = requestFingerprint([roots ? 'owner-collaboration-list' : 'owner-task-list', access.bindingKey, filterHash,
+      ...(permission ? [permission] : [])]);
+    if ((roots || permission) && cursor && !cursor.binding) throw new AiTaskRepositoryError('AI_INVALID_INPUT');
     if (cursor?.binding !== undefined && cursor.binding !== binding)
       throw new AiTaskRepositoryError('AI_INVALID_INPUT');
     const authorizeMetadata = async (id: string) => {
@@ -148,21 +160,22 @@ export class AiTaskListRepository {
     const anchorId = cursor && (cursor.binding === undefined || this.authority.authorizeMetadata) ? cursor.id : undefined;
     const requireAnchor = async (id: string) => {
       let anchors: MetadataPolicyRow[];
-      try { anchors = await this.db.aiTask.findMany({ where: { ...ownerScopeWhere, contractVersion: AI_TASK_DRAFT_VERSION, id },
+      try { anchors = await this.db.aiTask.findMany({ where: { ...ownerScopeWhere, contractVersion: AI_TASK_DRAFT_VERSION, id,
+        ...(permission && { actionPolicies }) },
         select: observePolicy ? { id: true, ...metadataPolicySelect } : { id: true }, take: 2 }); }
       catch { throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE'); }
       if (!Array.isArray(anchors) || anchors.length > 1 || anchors.some(row => row.id !== id))
         throw new AiTaskRepositoryError('AI_STORAGE_UNAVAILABLE');
       if (!anchors.length) throw new AiTaskRepositoryError('AI_REVISION_CONFLICT');
       await authorizeMetadata(id);
-      return observePolicy ? checkedMetadataPolicy(anchors[0]) : undefined;
+      return observePolicy ? checkedMetadataPolicy(anchors[0], permission) : undefined;
     };
     const initialAnchor = anchorId ? await requireAnchor(anchorId) : undefined;
     const where: Prisma.AiTaskWhereInput = {
       ...ownerScopeWhere, contractVersion: AI_TASK_DRAFT_VERSION,
       // Only a known expired policy can be excluded here. Missing evidence
       // still reaches the normal fail-closed per-task check.
-      ...(observePolicy ? { actionPolicies: { none: { operation: 'read_metadata', expiresAt: { lte: readStarted } } } } : {}),
+      ...(observePolicy ? { actionPolicies } : {}),
       ...(input.status ? { status: input.status.toUpperCase() as Prisma.AiTaskWhereInput['status'] } : {}),
       ...(input.statuses ? { status: { in: input.statuses.map(value => value.toUpperCase()) as import('@prisma/client').AiTaskStatus[] } } : {}),
       ...(input.taskIds ? { id: { in: input.taskIds } } : {}),
@@ -187,7 +200,7 @@ export class AiTaskListRepository {
       const items = rows.map(row => ({ taskId: row.id, status: statusSchema.parse(row.status.toLowerCase()), revision: row.revision,
         sceneCode: row.sceneCode, sceneVersion: row.sceneVersion, createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(), cancelRequestedAt: row.cancelRequestedAt?.toISOString() ?? null }));
-      return { items, policies: observePolicy ? rows.map(checkedMetadataPolicy) : null };
+      return { items, policies: observePolicy ? rows.map(row => checkedMetadataPolicy(row, permission)) : null };
     };
     const observed = await readWindow();
     if (this.authority.authorizeMetadata) for (const row of observed.items) await authorizeMetadata(row.taskId);

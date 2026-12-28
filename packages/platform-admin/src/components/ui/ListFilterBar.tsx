@@ -44,7 +44,10 @@ export function splitListControls(children: ReactNode): { navigation: ReactNode[
   for (const child of Children.toArray(children)) {
     if (isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment) {
       const nested = splitListControls(child.props.children);
-      navigation.push(...nested.navigation); filters.push(...nested.filters);
+      // React assigns positional keys independently inside each fragment. Keep
+      // that scope when splitting, or adjacent fields share a measurement slot.
+      if (nested.navigation.length) navigation.push(<Fragment key={child.key}>{nested.navigation}</Fragment>);
+      if (nested.filters.length) filters.push(<Fragment key={child.key}>{nested.filters}</Fragment>);
     } else if (isValidElement(child) && child.type === Tabs) navigation.push(child);
     else filters.push(child);
   }
@@ -163,7 +166,8 @@ export function ListFilterBar({ children }: { children: ReactNode }) {
   const ownsPopupTarget = (target: EventTarget | null) => target instanceof Node &&
     [...(panel.current?.querySelectorAll("[aria-controls]") ?? [])].some(control =>
       control.getAttribute("aria-controls")?.split(/\s+/u).some(id => document.getElementById(id)?.contains(target)));
-  const item = (entry: Entry, inPanel = false) => <div key={entry.key} data-filter-kind={entry.kind} data-adaptive-select={!entry.width && simpleSelect(entry) ? "" : undefined} data-filter-active={entry.active || undefined}
+  const item = (entry: Entry, inPanel = false) => <div key={entry.key} data-filter-kind={entry.kind} data-filter-width={entry.width}
+    data-adaptive-select={!entry.width && simpleSelect(entry) ? "" : undefined} data-filter-active={entry.active || undefined}
     ref={node => { if (node) slots.current.set(entry.key, node); else slots.current.delete(entry.key); }}
     style={!inPanel ? { width: entry.kind === "category" && layout ? layout.category / categories.length : entry.kind === "search" && layout ? layout.search : entry.width ? LIST_WIDTH[entry.width] : simpleSelect(entry) ? selectWidths[entry.key] ?? ADMIN_LIST_METRICS.adaptiveSelectMin : undefined } : undefined}
     className={inPanel ? styles.filterPanelField : styles.filterSlot} role={inPanel ? "group" : undefined} aria-label={inPanel ? entry.label : undefined}>
@@ -178,7 +182,10 @@ export function ListFilterBar({ children }: { children: ReactNode }) {
         <SlidersHorizontal size={16} aria-hidden="true" /><span className={styles.moreSearchText}>{t("更多搜索")}</span>
         {activeCount > 0 && <span className={styles.filterCount} aria-label={t("{count} 个已选条件", { count: activeCount })}>{activeCount}</span>}
       </Button></PopoverTrigger>
-      <PopoverContent ref={panel} side="bottom" align="start" className={styles.filterPopover} aria-label={t("更多搜索")}
+      <PopoverContent ref={panel} data-list-filter-panel="" side="bottom" align="start" className={styles.filterPopover} aria-label={t("更多搜索")}
+        onEscapeKeyDown={event => {
+          if (panel.current?.querySelector(".arc-range-calendar[data-open]")) event.preventDefault();
+        }}
         onInteractOutside={event => { if (ownsPopupTarget(event.target)) event.preventDefault(); }}>
         <div className={styles.filterPanelFields}>{collapsed.map(entry => item(entry, true))}</div>
         {resets.length > 0 && <div className={styles.filterPanelFooter}>{resets.map(entry => item(entry, true))}</div>}

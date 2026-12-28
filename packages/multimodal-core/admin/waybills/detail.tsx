@@ -6,12 +6,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Button, CoreList, CorePage, DataTableText, Form, Input, ListSection, QueryState, Select, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { FormSection, ListFilterBar, ListFilterItem, RecordDetailLayout, Segmented } from "@rental-os/platform-admin/ui";
 import { AssignWaybill, LoadWaybill, TripCapacityOptions, TripOccurrence, WaybillAction, WaybillCargoOptions, WaybillDocumentsProjection, WaybillRecordSchema, WaybillsPage, WaybillsQuery, type Trip, type Waybill, type WaybillReceipt, type WaybillRecord } from "../../src/waybills/contracts";
-import { waybillKinds, transportUnit, dateField, destination, documentTypes, noteField, OccurrenceFields, options, permit, quantityField, textField, unitLabels, useWaybillOperation, useWaybillsNavigation, WaybillFacts, WaybillFeedback, WaybillRecordChoice, waybillStates } from "./shared";
+import { waybillKinds, transportUnit, GoodsPositionField, selectedGoodsPosition, dateField, destination, documentTypes, noteField, OccurrenceFields, options, permit, quantityField, textField, unitLabels, useWaybillOperation, useWaybillsNavigation, WaybillFacts, WaybillFeedback, WaybillRecordChoice, waybillStates } from "./shared";
 import { BookingDetailPage } from "./bookings";
 import { TransportQuantity } from "../../src/transport-resources/contracts";
 import { RailwayRequestView } from "../../src/waybills/rail-requests/contracts";
-import { quantity, sumQuantity } from "../../src/transport-plans/rules";
+import { positive, quantity, sumQuantity } from "../../src/transport-plans/rules";
+import { compare, decimal } from "../../src/billing/decimal";
 import { waybillCommissionOrigin } from "./commission-origin";
+import { InsuranceCoveragePanel } from "../exceptions/insurance";
 import { WaybillHandoverResults } from "./handover-results";
 
 type Values = Record<string, unknown>;
@@ -111,6 +113,48 @@ export function readWaybillAssignmentCapacity(input: unknown, trip: Trip) {
   const capacity = TripCapacityOptions.parse(input);
   if (capacity.tripId !== trip.id || capacity.revision !== trip.revision) throw new Error("趟次版本已变化，请重新核对所选趟次");
   return capacity;
+}
+
+type CargoOptions = ReturnType<typeof WaybillCargoOptions.parse>;
+
+function readAssignmentCargo(input: unknown, bill: Waybill) {
+  const source = WaybillCargoOptions.parse(input), from = bill.sender.node;
+  if (source.waybillId !== bill.id || source.revision !== bill.revision || !from)
+    throw new Error("运单或起点版本已变化，请重新读取本运单");
+  const positions = new Set<string>();
+  for (const row of source.rows) {
+    if (positions.has(row.positionId) || row.node.id !== from.id || row.node.version !== from.version)
+      throw new Error("领用位置重复或起点版本与运单不符，请重新核对");
+    positions.add(row.positionId);
+  }
+  // 同一份请车可能分配给多张运单，当前只展示本单货物行。
+  return { ...source, rows: source.rows.filter(row => bill.cargo.some(line => line.lineId === row.lineId && line.unit === row.unit)
+    && !/^0(?:\.0+)?$/.test(row.available)) };
+}
+
+function assignmentQuantity(position: Pick<CargoOptions["rows"][number], "unit" | "available">, value: unknown) {
+  const parsed = TransportQuantity.safeParse(value);
+  if (!parsed.success) throw new Error("请填写领用量，最多六位小数");
+  if (compare(positive(parsed.data, position.unit), decimal(position.available)) > 0)
+    throw new Error("本次领用量超过该位置可用的 " + position.available + " " + transportUnit(position.unit));
+  return parsed.data;
+}
+
+function assignmentLines(bill: Waybill, cargo: CargoOptions, values: unknown) {
+  if (!Array.isArray(values) || !values.length) throw new Error("请添加本次领用位置");
+  const positions = new Set<string>();
+  const lines = values.map(value => {
+    const row = selectedGoodsPosition(cargo.rows, value?.positionId, value?.expectedRevision);
+    if (positions.has(row.positionId)) throw new Error("同一位置只能领用一次，请合并本次领用量");
+    positions.add(row.positionId);
+    return { positionId: row.positionId, expectedRevision: value.expectedRevision, lineId: row.lineId, quantity: assignmentQuantity(row, value.quantity) };
+  });
+  for (const item of bill.cargo) {
+    const total = sumQuantity(lines.filter(line => line.lineId === item.lineId), line => line.quantity);
+    if (compare(total, decimal(item.quantity)) !== 0)
+      throw new Error(item.title + " 的合计领用量须等于本运单的 " + item.quantity + " " + transportUnit(item.unit));
+  }
+  return lines;
 }
 
 type RailwayRequestForAssignment = ReturnType<typeof RailwayRequestView.parse>;
@@ -236,18 +280,25 @@ function WaybillDetail() {
   } });
   const selectedRailwayRequest = railway.isSuccess && railway.fetchStatus === "idle" && !railway.isPlaceholderData && railway.data?.bookingId === bookingId
     && canReadAssignment() ? railway.data : undefined;
-  const cargo = useQuery({ queryKey: [...queryKey, "waybill-cargo-options", enterpriseId, recordId, bulk, bookingId, selectedRailwayRequest?.revision],
+  const cargoKey = [...queryKey, "waybill-cargo-options", enterpriseId, recordId, billForAssignment?.revision, bulk, bookingId, selectedRailwayRequest?.revision];
+  const cargo = useQuery({ queryKey: cargoKey,
     enabled: canReadAssignment() && (!bulk || selectedRailwayRequest?.bookingState === "confirmed"),
-    meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+    staleTime: 0, retry: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+      if (!billForAssignment || !canReadAssignment()) throw new Error("当前没有本运单配载权限");
       if (bulk) {
         const originalRequest = selectedRailwayRequest?.request;
-        if (!selectedRailwayRequest || !originalRequest || selectedRailwayRequest.bookingState !== "confirmed" || !billForAssignment || !canReadAssignment())
+        if (!selectedRailwayRequest || !originalRequest || selectedRailwayRequest.bookingState !== "confirmed")
           throw new Error("须读取本运单当前已确认的原请车预留");
-        return WaybillCargoOptions.parse({ waybillId: recordId, revision: billForAssignment.revision, rows: selectedRailwayRequest.goodsOptions.map(value => ({ positionId: value.positionId,
-          revision: value.revision, batchId: value.batchId, lineId: value.lineId, title: value.title, unit: value.unit, available: value.available, node: originalRequest.source.from })) });
+        return readAssignmentCargo({ waybillId: recordId, revision: billForAssignment.revision,
+          rows: selectedRailwayRequest.goodsOptions.map(({ quantity: _total, ...row }) => ({ ...row, node: originalRequest.source.from }))
+        }, billForAssignment);
       }
-      return WaybillCargoOptions.parse(await request(`/enterprises/${enterpriseId}/waybills/${recordId}/cargo-options`, { signal }));
+      const input = await request(`/enterprises/${enterpriseId}/waybills/${recordId}/cargo-options`, { signal });
+      if (!canReadAssignment()) throw new Error("当前配载权限已变化");
+      return readAssignmentCargo(input, billForAssignment);
     } });
+  const selectedCargo = canReadAssignment() && cargo.isSuccess && cargo.fetchStatus === "idle" && !cargo.isPlaceholderData
+    && cargo.data.waybillId === recordId && cargo.data.revision === billForAssignment?.revision ? cargo.data : undefined;
   const tripId = Form.useWatch("tripId", form) as string | undefined;
   const assignmentTrip = useQuery({ queryKey: [...queryKey, "waybill-assignment-trip", enterpriseId, recordId, billForAssignment?.revision, tripId],
     enabled: Boolean(tripId) && canReadAssignment(), staleTime: 0, refetchOnMount: "always", retry: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
@@ -277,7 +328,7 @@ function WaybillDetail() {
     boxCarriers = capacityRows.filter(row => row.target.id !== scheduleId),
     needsBoxes = capacityRows.some(row => row.dimensions.some(dimension => dimension.unit === "teu")),
     declaredBoxIds = new Set(billForAssignment?.cargo.flatMap(line => line.containerIds)),
-    boxes = cargo.data?.boxes, boxSourcesReady = Boolean(boxes && boxes.length && boxes.length === declaredBoxIds.size
+    boxes = selectedCargo?.boxes, boxSourcesReady = Boolean(boxes && boxes.length && boxes.length === declaredBoxIds.size
       && new Set(boxes.map(box => box.container.id)).size === boxes.length && boxes.every(box => declaredBoxIds.has(box.container.id)));
   const nextCapacityBasis = selectedTrip && selectedCapacity && (!bulk || railAssignment && selectedRailBatch) && (!chooseBoxWagons || selectedWagons?.length)
     ? JSON.stringify([selectedTrip.id, selectedCapacity.revision, bulk
@@ -290,15 +341,24 @@ function WaybillDetail() {
     capacityBasis.current = nextCapacityBasis;
   }, [selectedCapacity, nextCapacityBasis, chooseWagons, selectedWagons, scheduleId, form]);
   // 只在准备结束趟次时核对原运单。局部页可以证明有未完成项，最终放行仍由服务端逐单核实。
-  const finishCheck = useQuery({ queryKey: [...queryKey, "finish-trip-waybills", enterpriseId, recordId, value?.revision],
+  const finishKey = [...queryKey, "finish-trip-waybills", enterpriseId, recordId, value?.revision];
+  const finishCheck = useQuery({ queryKey: finishKey,
     enabled: action === "finish" && record?.kind === "trip" && record.value.state === "arrived" && !operation.receipt,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const page = WaybillsPage.parse(await request(`/enterprises/${enterpriseId}/transport-execution`,
-        { params: { kind: "waybill", tripId: recordId, offset: 0, limit: 100 }, signal }));
-      if (page.rows.length !== Math.min(100, page.total) || page.rows.some(row => row.kind !== "waybill" || row.value.tripId !== recordId))
+        { params: { kind: "waybill", tripId: recordId, summary: "finish", offset: 0, limit: 100 }, signal }));
+      if (page.rows.length !== Math.min(100, page.total) || page.rows.some(row => row.kind !== "waybill" || row.value.tripId !== recordId
+        || row.value.operatorEnterpriseId !== enterpriseId))
         throw new Error("趟次关联运单不一致，请刷新后核对");
-      return { more: page.total > page.rows.length, pending: page.rows.flatMap(row => row.kind === "waybill"
-        && !["completed", "cancelled", "deleted"].includes(row.value.state) ? [row.value] : []) };
+      const pending: Waybill[] = [], cleared: string[] = [];
+      for (const row of page.rows) {
+        if (row.kind !== "waybill" || ["completed", "cancelled", "deleted"].includes(row.value.state)) continue;
+        const bill = row.value;
+        if (bill.state === "arrived" && page.finishAfterLoss?.some(ref => ref.id === bill.id && ref.revision === bill.revision))
+          cleared.push(bill.number);
+        else pending.push(bill);
+      }
+      return { more: page.total > page.rows.length, pending, cleared };
     } });
   const finishBlocked = action === "finish" && (!finishCheck.data || finishCheck.isFetching || Boolean(finishCheck.error) || finishCheck.data.pending.length > 0);
   const available: Record<string, string> = {};
@@ -327,10 +387,17 @@ function WaybillDetail() {
       throw new Error("原办理版本已变化或正在读取，请核对当前资料后重新选择动作");
     const action = selection.action, values = form.getFieldsValue(true),
       base = { operationId: crypto.randomUUID(), expectedRevision: selection.revision, evidence: values.evidence };
+    if (action === "finish") {
+      const checked = client.getQueryState(finishKey);
+      if (finishBlocked || checked?.status !== "success" || checked.fetchStatus !== "idle" || checked.data !== finishCheck.data)
+        throw new Error("请重新核对本趟运单及保管余量");
+    }
     const path = `/enterprises/${enterpriseId}/${kind === "waybill" ? "waybills" : "trips"}/${recordId}/${action}`;
     if (action === "assign") {
-      if (!canReadAssignment() || !selectedTrip || values.tripId !== selectedTrip.id || !selectedCapacity || !nextCapacityBasis
-        || capacityBasis.current !== nextCapacityBasis || !cargo.data || cargo.error || cargo.isFetching || cargo.data.revision !== record.value.revision)
+      const latestCargo = client.getQueryState<CargoOptions>(cargoKey);
+      if (!billForAssignment || !canReadAssignment() || !selectedTrip || values.tripId !== selectedTrip.id || !selectedCapacity || !nextCapacityBasis
+        || capacityBasis.current !== nextCapacityBasis || !selectedCargo || latestCargo?.status !== "success"
+        || latestCargo.fetchStatus !== "idle" || latestCargo.data !== selectedCargo)
         throw new Error("请核对本运单的货物、原趟次及同版本容量后分派");
       if (bulk && (!selectedRailwayRequest || values.bookingId !== selectedRailwayRequest.bookingId || !railAssignment || !selectedWagons?.length
         || !selectedRailBatch || values.railwayAllocationOperationId !== selectedRailBatch.operationId))
@@ -354,8 +421,7 @@ function WaybillDetail() {
       return operation.execute(path, AssignWaybill.parse({ ...base, tripId: selectedTrip.id, bookingId: values.bookingId ?? null, ...(bulk ? { railwayAllocationOperationId: values.railwayAllocationOperationId } : {}),
         expectedTripRevision: selectedTrip.revision, capacities: capacityValues,
         ...(assignmentBoxes && { boxPlacements: assignmentBoxes.map(({ teu: _teu, ...placement }) => placement) }),
-        allocations: (values.allocations as Array<{ positionId: string; quantity: string }>).map(allocation => { const position = cargo.data!.rows.find(value => value.positionId === allocation.positionId);
-          return { ...allocation, expectedRevision: position?.revision, lineId: position?.lineId }; }) }));
+        allocations: assignmentLines(billForAssignment, selectedCargo, values.allocations) }));
     }
     if (["load", "unload", "depart", "arrive"].includes(action)) {
       const occurrence = { ...values.occurrence as object, evidence: values.evidence };
@@ -490,7 +556,7 @@ function WaybillDetail() {
     confirmation: editor.dirty ? "清除尚未提交的办理输入？已记录的原业务不受影响。" : undefined,
     execute: async () => { form.resetFields(); setSelection(undefined); capacityBasis.current = undefined; editor.markClean(); } });
   else if (action && available[action]) actions.push({ id: "execute", kind: "command", label: available[action], permissions: permit(permission),
-    disabled: finishBlocked || disabled || action === "assign" && (!nextCapacityBasis || needsBoxes && !boxSourcesReady), pending: editor.busy, emphasis: "primary",
+    disabled: finishBlocked || disabled || action === "assign" && (!nextCapacityBasis || !selectedCargo?.rows.length || needsBoxes && !boxSourcesReady), pending: editor.busy, emphasis: "primary",
     confirmation: `确认${available[action]}？请核对实际对象、数量、时间及原凭证。到达不代替交接，已装载占用不会因计划到期自动释放。`, execute: async () => { const result = await editor.submit(await form.validateFields()); editor.markClean(); return result; } });
   return <Form form={form} layout="vertical" {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={editor.busy || operation.busy} />
     <RecordDetailLayout title={title} status={value ? executionStatus(value.state, record?.kind === "waybill" ? record.arrivalRoute : undefined) : undefined} onBack={() => navigate(back.pageId, back.params)}
@@ -516,6 +582,9 @@ function WaybillDetail() {
       </ListSection> : <TripWaybills key={enterpriseId + ":" + record.value.id} enterpriseId={enterpriseId} trip={record.value} disabled={sourceNavigationDisabled} />)}
       {currentSource && record?.kind === "waybill" && !record.value.reverseExecution && ["arrived", "handover", "completed"].includes(record.value.state)
         && <WaybillHandoverResults bill={record.value} enterpriseId={enterpriseId} sourceKey={detailKey} navigationDisabled={sourceNavigationDisabled} />}
+      {currentSource && record?.kind === "waybill" && record.value.enterpriseId === enterpriseId && can("exceptions:read")
+        && !record.value.reverseExecution && !["draft", "cancelled", "deleted"].includes(record.value.state)
+        && <InsuranceCoveragePanel enterpriseId={enterpriseId} orderId={record.value.orderId} waybill={record.value} />}
       {kind === "waybill" && <ListSection title="本运单承运原始单据"><QueryState loading={documents.isPending} error={documents.error} onRetry={() => documents.refetch({ throwOnError: true })}>
         <Table rowKey="id" pagination={false} dataSource={documents.data?.rows ?? []} columns={[{ title: "原单号", dataIndex: "number" }, { title: "类型", dataIndex: "documentType", render: value => documentTypes[value as keyof typeof documentTypes] },
           { title: "真实签发方", dataIndex: "issuer" }, { title: "本单分配", key: "cargo", render: (_, value) => value.allocations.flatMap(value => value.cargo).map(line => `${line.quantity} ${transportUnit(line.unit)}`).join("、") }]} />
@@ -529,8 +598,11 @@ function WaybillDetail() {
         {action === "finish" && <QueryState loading={finishCheck.isPending} error={finishCheck.error} onRetry={() => finishCheck.refetch({ throwOnError: true })}>
           {!finishCheck.error && finishCheck.data && (finishCheck.data.pending.length
             ? <Alert type="warning" title="本趟还有未结束运单" description={finishCheck.data.pending.slice(0, 5)
-              .map(bill => bill.number + " · " + waybillStates[bill.state]).join("、") + "。请先完成卸货交接或核对取消结果。"} />
+              .map(bill => bill.number + " · " + waybillStates[bill.state]).join("、") + "。请先核对卸货交接、损失处置或取消结果。"} />
             : <Alert type="info" title={finishCheck.data.more ? "仅核对前 100 份运单，提交时将核对全部运单" : "结束趟次将释放本趟占用的资源"} />)}
+          {!finishCheck.error && Boolean(finishCheck.data?.cleared.length) && <Alert type="info" title="损失处置后保管量已清零"
+            description={finishCheck.data?.cleared.join("、") + " 将随本趟结束。损失量单独记账，合同履约仍按原单核对。"} />}
+          <Button disabled={disabled || finishCheck.isFetching} onClick={() => finishCheck.refetch()}>重新核对本趟运单</Button>
         </QueryState>}
         {action && <>{noteField(["evidence"], "办理依据", disabled || finishBlocked)}
           {["load", "unload", "depart", "arrive"].includes(action) && <><OccurrenceFields disabled={disabled} />{dateField(["occurrence", "occurredAt"], "实际发生时间", disabled)}</>}
@@ -558,12 +630,30 @@ function WaybillDetail() {
               <Select mode="multiple" disabled={disabled} options={railAssignment?.wagons.map(value => ({ value: value.id,
                 label: selectedCapacity?.rows.find(row => row.target.id === value.id)?.title ?? "原车皮" })) ?? []} />
             </Form.Item>}
-            <QueryState loading={cargo.isPending && (!bulk || selectedRailwayRequest?.bookingState === "confirmed")} error={cargo.error}
-              onRetry={() => cargo.refetch({ throwOnError: true })}>{null}</QueryState>
-            <Form.List name="allocations">{(fields, { add, remove }) => <>{fields.map(field => <FormSection key={field.key} title={`实际货物领用 ${field.name + 1}`}>
-              <Form.Item name={[field.name, "positionId"]} label="起点实存" rules={[{ required: true }]}><Select disabled={disabled || !cargo.data || Boolean(cargo.error)} options={cargo.data?.rows.map(value => ({ value: value.positionId, label: `${value.title} · 批次 ${value.batchId} · 可用 ${value.available} ${value.unit}` }))} /></Form.Item>
-              {quantityField([field.name, "quantity"], "本次领用量", disabled)}<Button disabled={disabled} onClick={() => remove(field.name)}>移除此领用</Button>
-            </FormSection>)}<Button disabled={disabled || !cargo.data || fields.length >= 100} onClick={() => add({ positionId: undefined, quantity: null })}>添加领用位置</Button></>}</Form.List>
+            <QueryState loading={cargo.isFetching} error={cargo.error} onRetry={() => cargo.refetch({ throwOnError: true })}>{null}</QueryState>
+            {selectedCargo && !selectedCargo.rows.length && <Alert type="info" title="本运单暂无可领用的起点实存"
+              description="请核对本批实收、冻结和已预留数量。" />}
+            <Form.List name="allocations">{(fields, { add, remove }) => <>{fields.map(field => <FormSection key={field.key} title={"实际货物领用 " + (field.name + 1)}>
+              <GoodsPositionField list="allocations" index={field.name} rows={selectedCargo?.rows ?? []} disabled={disabled || !selectedCargo} />
+              <Form.Item noStyle shouldUpdate>{({ getFieldValue }) => {
+                const line = getFieldValue(["allocations", field.name]);
+                const row = selectedCargo?.rows.find(value => value.positionId === line?.positionId);
+                const changed = selectedCargo && line?.positionId && (!row || row.revision !== line.expectedRevision);
+                return <>
+                  {changed && <Alert type="warning" title="原实存已变化，请重新选择位置并核对数量" />}
+                  <Form.Item name={[field.name, "quantity"]} label={row ? "本次领用量（" + transportUnit(row.unit) + "）" : "本次领用量"}
+                    rules={[{ required: true, message: "请填写本次领用量" }, { validator: async (_, value) => {
+                      if (row && value) assignmentQuantity(row, value);
+                    } }]}>
+                    <Input disabled={disabled || !row || Boolean(changed)} inputMode="decimal" placeholder="填写本次领用量" />
+                  </Form.Item>
+                </>;
+              }}</Form.Item>
+              <Button disabled={disabled} onClick={() => remove(field.name)}>移除此领用</Button>
+            </FormSection>)}<Button disabled={disabled || !selectedCargo || fields.length >= Math.min(100, selectedCargo.rows.length)}
+              onClick={() => add({ positionId: undefined, quantity: null })}>添加领用位置</Button></>}</Form.List>
+            {(!bulk || bookingId) && <Button disabled={disabled || cargo.isFetching || railway.isFetching}
+              onClick={() => bulk ? railway.refetch() : cargo.refetch()}>重新核对起点实存</Button>}
             {selectedTrip && <QueryState loading={capacities.isPending || capacities.isFetching} error={capacities.error}
               onRetry={async () => {
                 const current = await assignmentTrip.refetch({ throwOnError: true });

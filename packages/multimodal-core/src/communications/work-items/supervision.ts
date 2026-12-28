@@ -1,17 +1,21 @@
-/** 监管来源是原case/event/唯一收据；未接MM20公开事件时明确not_connected，不伪造站内送达。 */
+/** 普通事项、要求消息与后续催办使用同一轮的原待办。本人收件状态单独从站内事件核对。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "../../contracts";
 import { decodeReportingResult } from "../../reporting/receipts";
+import { mayHandleReply, replyAssignmentsIn } from "../../reporting/reply-work";
+import { supervisionEvent } from "../../reporting/supervision-events";
+import type { CommunicationEvent } from "../contracts";
 import type { MultimodalOperationIndex } from "../../operation-index";
 import type { EventOrigin, EventWorkItem } from "./contracts";
 import { eventWorkItem } from "./identifiers";
 import type { EventContext, EventServices } from "./ports";
 import { readSupervisionEventReceiptIn } from "./receipt-sources";
 export async function supervisionEventItems(context: EventContext, origin: Extract<EventOrigin, { kind: "supervision" }>, services: EventServices,
-  index: MultimodalOperationIndex): Promise<EventWorkItem[]> {
+  index: MultimodalOperationIndex, delivery?: (event: CommunicationEvent) => Promise<EventWorkItem["delivery"]>): Promise<EventWorkItem[]> {
   if (context.principal.audience !== "operator" || context.access.supervisionRead || context.access.operationsRead
     || !context.access.reportingPermissions?.includes("reporting:supervision-reply")) return [];
-  await services.core.reporting.authorizeReportIn(context.store, context.access, context.principal, origin.enterpriseId);
+  const scope = await services.core.reporting.authorizeReportIn(context.store, context.access, context.principal, origin.enterpriseId);
+  if (!mayHandleReply(scope)) return [];
   const receipt = await readSupervisionEventReceiptIn(context, origin.operationId, index);
   const result = decodeReportingResult(receipt.reporting, context.access.tenantId, origin.enterpriseId);
   if (!result || result.kind !== "supervision_case" || result.value.state !== "awaiting_reply") throw new MultimodalError("state_conflict", "原监管收据不是企业说明要求");
@@ -30,10 +34,14 @@ export async function supervisionEventItems(context: EventContext, origin: Extra
   if (!projection || projection.tenantId !== context.access.tenantId || projection.enterpriseId !== origin.enterpriseId
     || projection.sourceVersion !== fixed.sourceVersion || requestFingerprint(projection.reference) !== requestFingerprint(current.reference))
     throw new MultimodalError("denied", "监管原对象或精确来源版本当前不可读");
+  const owner = (await replyAssignmentsIn(scope, [current])).get(current.id);
+  if (owner && owner.assigneeId !== context.access.userId) return [];
+  const responsibility = current.state === "closed" ? "closed" : current.state === "awaiting_review" ? "supervision_review"
+    : owner ? "mine" : "unclaimed";
   return [eventWorkItem({ scenario: "supervision", origin, tenantId: context.access.tenantId, audience: "operator", enterpriseId: origin.enterpriseId,
     source: { kind: "supervision_case", id: fixed.id, revision: fixed.revision, operationId: origin.operationId,
       occurredAt: events[0].updatedAt, fingerprint: requestFingerprint({ operationId: origin.operationId, fixed, event: events[0] }) },
     target: { kind: "supervision_case", id: fixed.id, revision: fixed.revision }, intent: "supervision_reply", currentRevision: current.revision,
-    currentState: current.state, state: current.state !== "awaiting_reply" ? "resolved" : current.revision !== fixed.revision ? "changed" : "pending",
-    delivery: { state: "not_connected", messageId: null } })];
+    responsibility, currentState: current.state, state: current.state !== "awaiting_reply" ? "resolved" : current.revision !== fixed.revision ? "changed" : "pending",
+    delivery: delivery ? await delivery(supervisionEvent(origin.operationId, fixed)) : { state: "not_connected", messageId: null } })];
 }

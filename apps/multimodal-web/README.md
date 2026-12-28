@@ -1,5 +1,9 @@
 # 多式联运官网接点
 
+[运输准入](src/access.ts)与[页面动作](src/transport/index.ts)共用声明，读取、提交和原操作回查仍由客户会话与各业务端口逐次核验。拆分份额、周期模板、按原合同复制需求使用同一套准入。新建草稿先核本人需求读权，复制只生成待核草稿。
+
+货主从原需求核对时窗和询价对象，选择线路后按设备时区逐段填写发到时间。单主承运按全程范围办理，多直接合同逐段办理。[报价核对](src/transport/project-inquiry.ts)展示该次本人报价的版本、服务份额、签署要求、付款节点和完成条件。确认只作用于该报价。断线后从原操作读取结果，再查看原合同的生效、签署及履行状态。
+
 这是独立多式联运货主网站，不改名或复用 Rental 的业务网站。[正式客户端装配](src/application.tsx)已组合[运输客户贡献](src/transport/index.ts)，提供本人需求草稿、提交／撤回、报价接受、签署凭证和服务回执入口。[浏览器入口](src/browser.tsx)使用公共客户会话，已接入同一Core的当前本人读取和原结果权威；源码接线不代表实际宿主和业务全链已验收。
 
 `createMultimodalWebsite` 必须得到真实 `ClientSessionPort`、`ClientAccessPort`、原操作定位存储和本 Core 的 client 业务贡献，再通过原 `createClientRuntime`／`createClientView`／`CustomerWebsite` 工作。它不创建登录、token 存储、QueryClient 或业务规则，不提供恒真／模拟身份适配。
@@ -22,7 +26,13 @@
 
 与组合后台一起开发时，由[同仓开发入口](../../scripts/dev-workspace.cjs)准备共同源码根并启动同一个 API。官网使用 `npm run dev -w @rental-os/multimodal-web -- --mode monorepo`，继承该入口的 `ZELO_SOURCE_DEVELOPMENT`、`CORE_DEPLOYMENT_LOCK`、`API_PORT` 和 `API_PROXY_TARGET`。该模式读取同一工作区的公共登录、客户外壳及页面源码；编译合同仍由原入口统一重建。工作区、部署锁或 API 地址不一致时拒绝启动，不另开一套 API。
 
-同版[独立API](../multimodal-api/README.md)及显式选装本Core的[组合宿主](../crm-api/README.md)都登记正式客户Guard。需要原公共账号、租户Core授权、成员分配和业务绑定；进入已成交企业业务还须本Core客户成员关系。地址簿及本人账户经正式client-profile出口接入同一CustomerWebsite/Session/Access，原账户修改能力未接时不开放编辑。官网公共内容、完整履约、消息发布及Agent继续按原模块接入；已有客户端装配仍待实际宿主核验，不能当作整官网完成。
+同版[独立API](../multimodal-api/README.md)及显式选装本Core的[组合宿主](../crm-api/README.md)都登记正式客户Guard。需要原公共账号、租户Core授权、成员分配和业务绑定。进入已成交企业业务还须本Core客户成员关系。
+
+[本人账户和地址簿](src/profile/index.ts)沿正式 client-profile 出口接入同一 CustomerWebsite、会话和授权。[资料页](src/profile/pages.ts)按原客户读取区分个人与组织，收发用途随原查询分页，关键词只匹配本页已显示的资料。原账户手机号掩码展示。身份资料修改须原服务提供可编辑字段和写入能力，业务电话、邮箱、昵称和通讯地址由独立的业务联系资料入口维护，不改变登录或找回方式。
+
+[货主身份与成员](src/profile/organization.ts)按本次获权范围展示单位、岗位和可办业务。申请人可从本人列表核对原件后撤回。组织管理员按申请号核对加入，或从当前名单核对移除。预览失效后只能按原操作号确认办理结果，原收据可返回对应单位重读名单。原客户入口尚未提供主动邀请、改岗和在办业务移交。
+
+[编辑表单](src/profile/fields.tsx)只在当前页保留原值，用同一版本的地区要求核对输入，清除可选项要单独确认。地址变更、停用和默认设置均沿原操作号核对，同一地址结果未明时阻止再提交。停用后凭本人原收据确认，历史单据保留原快照。
 
 [原优惠与取消返还](src/finance/benefit-returns.ts)通过正式 `client-benefit-returns` 出口读取原占用及已保存返还，页面和准入共用原客户服务。原合同只给最小占用定位，URL 不授读取权；当次券恢复与当前可用性、退费基数与资金退款分别展示，没有新增写动作。
 
@@ -32,7 +42,23 @@
 
 客服建议详情从原本人已获权工单的企业、客户和建议号导航到建议奖励页；[页面](src/application.tsx)与[准入](src/access.ts)消费同一个正式 `client-benefits` 目的地。奖励页仍重新核本人范围，建议采纳不代表积分或券已发放，导航不新增发奖动作。
 
-纸签核验页在正式附件能力已装配时提供[查看原件](src/transport/receipt-file.ts)入口。文件定位只取本次已获权预览的明确原文件、交付批次及实际录入企业；目标页再次核当前本人及原文件权限，客户仅查看或下载，不开放代录上传。旧历史缺明确原件时显示不可用；文件证明可用不代表用户已阅或已确认签收，最终实收仍须走原异体核验动作。
+多直接合同的[项目协调授权](src/transport/project-coordination.ts)分别展示所选合同企业和当前授权企业。再次邀请会替换原授权，撤销作用于整个项目的当前授权。进入时核原份额和所选合同，提交依据使用项目原修订。两种操作共用[原收据](src/transport/project-coordination-result.ts)，仅沿收据中的来源份额返回原项目。当前协调方、有效期与企业答复须重新读取。
+
+现场签收从本人运输合同、签收与售后、货主助手进入[待签批次](src/transport/delivery-progress.ts)。待签列表按原履约结果中的批次翻页，旧定位消失时回到当前首页。缺授权时在[原合同办理](src/transport/delivery-continuation.ts)后返回同批复核。签收、纸签通过和争议共用批次待核保护，失应答只按原号读[原收据](src/transport/delivery-result.ts)。原结果核对动作、批次和决定方向，当前净交付与未决差异另沿合同核实。短信核验未接入，普通客户会话仍只可按本人授权办理。
+
+[售后逐行填写](src/transport/aftercare-fields.tsx)沿[当次原记录](src/transport/aftercare-input.ts)定位合同货物、保险计划与覆盖段。索赔保留原货物序号，限定本次异常涉及的范围。起点交还、逆向收回的实收量和计量由货主逐项填写，数量与方案不符时先退回核对。提交前[复看](src/transport/aftercare-review.ts)随页面依据或本次输入变化而失效。
+
+[索赔量核对](src/transport/claim-quantity.ts)按原异常合计同一货物行、同单位的不同货位，申请量还受原合同分配量限制。原异常未登记逐行数量时按合同量核对，不推定全部受损。异常页从本人合同的客户赔付列表逐页查回[原申请](src/transport/claim-continuation.ts)，可直接核对进度和逐段保险覆盖。未终止申请沿原记录办理。查询失败时保留异常和补件，申请页须重新核对完整列表。详情分列[原索赔量、赔付方案及同修订费用](src/transport/claim-origins.ts)，客户运费账单和实际赔付另核。
+
+[售后原操作回查](src/transport/aftercare-result.ts)将本次对客记录与原运输合同一起返回。签收及售后在派发前复核原页版本，已记录的结果在返回前按原号复核本人收据、合同、对象、修订和决定方向，原表单失效不影响核对。草稿提交、撤回或修订失去应答时，同一对象的其他决定等原号查明后再办理。业务确认后的费用、实际退回和到账分别以原记录为准。
+
+[签收与售后](src/transport/delivery-progress.ts)按合同分列签收批次、异常、处置、保单、索赔和应急等原记录。从消息和待办打开详情时，按当次读取的责任合同复核定位。应急后补决定可沿[原异常引用](src/transport/delivery-follow-up.ts)复核运单、当时的引用修订及当前处理记录。引用换版时可从合同重查，旧入口不代办或替换历史依据。
+
+从原异常查看保险人回复与本人材料，按该异常提供的报案入口[向合同企业补件](src/transport/insurance-continuation.ts)。补件按原异常和案件复核修订。提交后从原操作号回到原异常，即使保险人后续已核准，也只核对原回执。企业内部材料不进入客户页面。
+
+列表或办理页暂时无法读取时，[回查入口](src/portal/aftercare-recovery.ts)只定位已注册的原合同、履约待办或原对象，目标页重新核权。未决事项不能代替完整历史。已有申请暂时无法核对时暂停新申请，提交结果不明时可从[本机待核操作](src/portal/pending-operations.tsx)按原号查询，不重发命令。
+
+纸签核验页在正式附件能力已装配时提供[查看原件](src/transport/receipt-file.ts)入口。文件定位只取本次已获权预览的明确原文件、交付批次及实际录入企业，目标页再次核当前本人及原文件权限。客户仅查看或下载，不开放代录上传。缺原件入口或对应授权时只保留争议补证，最终实收须走原异体核验动作。
 
 [本人消息原业务](src/messages/origins.ts)沿正式客户读口进入需求、报价、原订单、班期/铁路申请及签收异常；父订单和本单财务定位均来自已核权的原对象，缺来源不猜关联。[账单逐行入口](src/messages/statement-orders.tsx)在点击时重读原账单版本和对应费用，再核同一本人订单；原服务回执、订单与[投诉工单](src/messages/support-links.tsx)可往返原业务。投诉提交或失应答核回后只从原收据找到原工单，签收、费用异议、退款和赔偿各自仍由原业务办理。
 

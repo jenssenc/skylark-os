@@ -1,25 +1,30 @@
 /** 续租前核对原客户和订单。选择仅在本人工作区内交接，每次重读均核对整组依据。 */
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { AgentPreparationProps } from "@rental-os/platform-admin/application";
+import { LinkedRecordLookup, MappingCandidate } from "@rental-os/platform-admin/collaboration";
 import { CoreAgentReference, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useOriginalTaskReadExpiry, useCoreSession, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminRuntime, useAdminSession } from "@rental-os/platform-admin/runtime";
-import { clearSettingsReference, readSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
-import { ActionButton, Alert, Button, ConfirmAction, DataTableText, DatePicker, Input, ListFilterBar, ListSection, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CrmCustomerPageSchema, CrmCustomerSchema, CrmCustomerTaskReceiptLookupSchema, CrmIdSchema,
-  CRM_FOLLOWUP_PRESET, CrmRenewalAssignmentSchema, CrmRenewalAssignmentLookupSchema, CrmRenewalAssignmentReceiptSchema,
+import { clearSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
+import { ActionButton, Alert, Button, Checkbox, ConfirmAction, DataTableText, DatePicker, Input, ListFilterBar, ListSection, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
+import { CRM_CORE_ID, CrmCustomerPageSchema, CrmCustomerSchema, CrmCustomerTaskReceiptLookupSchema, CrmIdSchema, renewalCurrentFollowup,
+  CRM_FOLLOWUP_PRESET, CrmRenewalAssignmentSchema, CrmRenewalAssignmentReceiptSchema,
   CrmRenewalKnowledgeCatalogSchema, type CrmRenewalKnowledgeCatalog, type CrmRenewalKnowledgeRef,
-  CrmRenewalPreparationReviewSchema, type CrmRenewalPreparationReview, type CrmRenewalPreparation,
+  CrmRenewalPreparationSchema, CrmRenewalPreparationReviewSchema, matchesCrmRenewalRoles, type CrmRenewalPreparationReview, type CrmRenewalPreparation,
   CrmRenewalReviewSchema, CrmRenewalReferenceSchema, type CrmCustomer, type CrmCustomerTaskReceipt,
   type CrmRenewalReview, type CrmRenewalSelection } from "@rental-os/crm-core/contracts";
 import { taskTimeFromZone } from "./task-schedule-time";
+import { renewalAssignmentJournal } from "./renewal-work";
+import { RenewalConversations, selectedConversation } from "./renewal-conversations";
 
 type Order = CrmRenewalReview["orders"][number];
+type LocatedOrder = NonNullable<CrmRenewalSelection["locatedOrder"]>;
+type OrderLookup = { order: LocatedOrder; current(): boolean; lifetime: AbortSignal };
 type TimeField = CrmRenewalSelection["timeField"];
 type Props = {
   customerId: string;
   revision: number;
   timeZone: string;
-  read(query: { expectedRevision: number; selection?: CrmRenewalSelection }, signal: AbortSignal): Promise<unknown>;
+  read(query: { expectedRevision: number; selection?: CrmRenewalSelection; locatedOrder?: LocatedOrder }, signal: AbortSignal): Promise<unknown>;
   resume?: CrmRenewalSelection;
   fixedSelection?: CrmRenewalSelection;
   onVerified?(selection: CrmRenewalSelection): void;
@@ -31,7 +36,7 @@ type Props = {
 export function RenewalReview({ customerId, revision, timeZone, read, resume, fixedSelection, onVerified, onManualFollowup, manualLabel, assignmentControls }: Props) {
   const { locale } = useLocale();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
-  const [review, setReview] = useState<CrmRenewalReview>();
+  const [review, setReview] = useState<CrmRenewalReview & { locatedOrder?: LocatedOrder }>();
   const [range, setRange] = useState<Pick<CrmRenewalSelection, "from" | "until">>();
   const [timeField, setTimeField] = useState<TimeField>("endAt");
   const [selected, select] = useState<string[]>([]);
@@ -43,6 +48,7 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
   const manual = useRef(onManualFollowup);
   useLayoutEffect(() => { manual.current = onManualFollowup; });
   useOriginalTaskReadExpiry(deadline, () => {
+    request.current?.abort(); request.current = undefined; setPending(false);
     setReview(undefined); setChecked(undefined); select([]); setDeadline(Infinity);
     setFailure(text("订单资料需要重新核对。", "Check the orders again to refresh these details."));
   });
@@ -70,16 +76,24 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
     const date = order[timeField];
     return Boolean(range && date && date >= range.from && date < range.until);
   };
-  const verify = async (selection?: CrmRenewalSelection, open = false) => {
+  const verify = async (selection?: CrmRenewalSelection, open = false, background = false, lookup?: OrderLookup) => {
     if (request.current || document.hidden) throw Error("Renewal review unavailable");
     const controller = new AbortController();
+    const signal = lookup ? AbortSignal.any([controller.signal, lookup.lifetime]) : controller.signal;
     request.current = controller;
     const started = performance.now();
-    setFailure(undefined); setPending(true); setReview(undefined); setChecked(undefined); setDeadline(Infinity);
+    setFailure(undefined); setPending(true);
+    // 查找期间保留搜索来源，换页、换空间或撤权时由原来源终止这次点查。
+    if (lookup) select([]);
+    if (!background && !lookup) { setReview(undefined); setChecked(undefined); setDeadline(Infinity); }
     try {
-      const result = CrmRenewalReviewSchema.parse(await read({ expectedRevision: revision, selection }, controller.signal));
-      if (controller.signal.aborted || document.hidden) throw new DOMException("Review cancelled", "AbortError");
+      const result = CrmRenewalReviewSchema.parse(await read({ expectedRevision: revision, selection, locatedOrder: lookup?.order }, signal));
+      if (signal.aborted || document.hidden || lookup && !lookup.current()) throw new DOMException("Review cancelled", "AbortError");
       const keys = new Set(result.orders.map(order => order.hash));
+      const locatedOrder = lookup?.order ?? selection?.locatedOrder;
+      if (locatedOrder && (result.mappingCoverage !== "partial" || result.orders.length !== 1
+        || result.orders[0].orderId !== locatedOrder.orderId || result.orders[0].workspaceId !== locatedOrder.workspaceId))
+        throw Error("Renewal link unavailable");
       if (result.customerId !== customerId || result.revision !== revision || keys.size !== result.orders.length
         || selection && (result.observationHash !== selection.observationHash || keys.size !== selection.orders.length
           || selection.orders.some(key => !keys.has(key)) || result.orders.some(order => {
@@ -87,19 +101,21 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
             return !date || date < selection.from || date >= selection.until;
           }))) throw Error("Renewal review mismatch");
       const until = started + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
-      if (performance.now() >= until) throw Error("Renewal review expired");
-      setReview(result); setChecked(selection); select([]);
+      if (performance.now() >= until || background && performance.now() >= deadline) throw Error("Renewal review expired");
+      setReview({ ...result, locatedOrder }); setChecked(selection); select([]);
       setDeadline(until);
       if (selection) setTimeField(selection.timeField);
-      setRange(selection ? { from: selection.from, until: selection.until } : undefined);
-      if (selection) {
+      if (!lookup) setRange(selection ? { from: selection.from, until: selection.until } : undefined);
+      if (selection && !background) {
         if (open) manual.current?.(selection);
         else onVerified?.(selection);
       }
     } catch (error) {
-      if (!controller.signal.aborted) {
+      if (!signal.aborted) {
+        if (!lookup) { setReview(undefined); setChecked(undefined); setDeadline(Infinity); }
         const status = (error as { response?: { status?: number } })?.response?.status;
-        setFailure(status === 409 ? text("客户或订单已变化，请重新读取后再选择。", "Records changed. Reload and select again.")
+        setFailure(lookup ? text("无法核实这笔订单与客户的唯一有效关联，请核对经营空间和双方权限。", "Check the workspace, access and unique customer link for this order.")
+          : status === 409 ? text("客户或订单已变化，请重新读取后再选择。", "Records changed. Reload and select again.")
           : status === 403 || status === 404 ? text("当前无法查看这些依据，请核对客户和订单权限。", "Check access to the customer and orders.")
           : text("暂时无法核对续租依据，请稍后重试。", "Renewal records are unavailable. Try again later."));
       }
@@ -108,6 +124,11 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
       if (request.current === controller) { request.current = undefined; setPending(false); }
     }
   };
+  // 仅在助手的选定订单仍展示时复查同一组来源。重新读取不能触发交办、重开审批或续用旧政策。
+  useOriginalTaskReadExpiry(checked && onVerified ? deadline - 5000 : Infinity, () => {
+    if (checked && navigator.onLine && !document.hidden && !request.current && performance.now() < deadline)
+      void verify(checked, false, true).catch(() => {});
+  });
   const refresh = () => verify(fixedSelection);
   const missingDates = review?.orders.filter(row => !row[timeField]).length ?? 0;
   const verifiedDates = checked && review?.orders.map(row => row[checked.timeField]).filter(date => date !== null).sort();
@@ -122,8 +143,16 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
     {failure && <Alert type="warning" title={failure} />}
     {review && <>
       <p>{text("客户版本", "Customer revision")} {revision} · {text("核对时间", "Checked")} {at(review.observedAt)} · {timeZone}</p>
-      {review.mappingCoverage === "partial" && <Alert type="warning"
-        title={text("部分关联无法核实，请人工补查。", "Some links could not be verified. Review them manually.")} />}
+      {review.mappingCoverage === "partial" && <>
+        <Alert type="warning" title={review.locatedOrder
+          ? text("本次只核对指定订单，未覆盖其他关联。", "Only the selected order was checked. Other links are outside this review.")
+          : text("本次未覆盖全部关联，请补查其他订单。", "Coverage is partial. Check other linked orders separately.")} />
+        {!checked && !fixedSelection && <LinkedRecordLookup coreId="rental" workSourceId="orders"
+          onSelect={(orderId, container, current, lifetime) => {
+            if (!container || !current() || lifetime.aborted || pending) return;
+            void verify(undefined, false, false, { order: { orderId, workspaceId: container.id }, current, lifetime }).catch(() => {});
+          }} />}
+      </>}
       {missingDates > 0 && <Alert type="info" title={text(
         `${missingDates} 笔订单缺少「${fields[timeField]}」时间，可改选时间依据或查原订单。`,
         `${missingDates} orders lack a date for “${fields[timeField]}”. Choose another date basis or check the orders.`)} />}
@@ -144,9 +173,9 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
               } catch { setFailure(text("该时区的日期范围无效，请重新选择。", "Select valid dates for this time zone.")); }
             }} />
         </ListFilterBar>}
-        <Table<Order> rowKey="hash" dataSource={review.orders} pagination={false} scroll={{ x: "max-content" }}
+        <Table<Order> key={review.observationHash} rowKey="hash" dataSource={review.orders} pagination={false} scroll={{ x: "max-content" }}
           onRefresh={refresh} rowSelection={checked ? undefined : { selectedRowKeys: selected,
-            getCheckboxProps: row => ({ disabled: !inRange(row) }),
+            getCheckboxProps: row => ({ disabled: pending || !inRange(row) }),
             onChange: (_, rows) => select(rows.filter(inRange).map(row => row.hash)) }}
           columns={[
             { title: text("订单 / 空间", "Order / workspace"), render: (_, row) => <DataTableText primary={row.orderId} secondary={row.workspaceId} /> },
@@ -171,9 +200,10 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
         </> : <ListFilterBar>
           <span>{range ? text("只可选择范围内有时间依据的订单", "Only orders with dates in range can be selected")
             : text("选择时间范围，再勾选本次跟进的订单", "Choose dates and select orders to follow up")}</span>
-          <ActionButton disabled={!selected.length || !range} label={text("复核所选订单", "Verify selected orders")} onAction={async () => {
+          <ActionButton disabled={pending || !selected.length || !range} label={text("复核所选订单", "Verify selected orders")} onAction={async () => {
             if (!range || !selected.length) throw Error("Renewal selection unavailable");
-            await verify({ observationHash: review.observationHash, orders: selected, timeField, ...range });
+            await verify({ observationHash: review.observationHash, orders: selected, timeField, ...range,
+              ...(review.locatedOrder && { locatedOrder: review.locatedOrder }) });
           }} />
         </ListFilterBar>}
       </>}
@@ -184,8 +214,20 @@ export function RenewalReview({ customerId, revision, timeZone, read, resume, fi
 type Customer = Pick<CrmCustomer, "id" | "name" | "revision" | "ownerId">;
 type CustomerPage = { offset: number; rows: Customer[]; more: boolean };
 
-const storage = () => { try { return window.localStorage; } catch { return undefined; } };
-const assignmentReference = CrmRenewalAssignmentSchema.pick({ operationId: true });
+// 原技能的内存草稿只携带定位和本人的选择。政策正文、预检摘要和批准资格均须重新取得。
+const assignmentOptions = CrmRenewalPreparationSchema.pick({ mode: true, knowledge: true, specialists: true });
+type Options = ReturnType<typeof assignmentOptions.parse>;
+function sameSelection(value: unknown, customer: Customer, selection: CrmRenewalSelection) {
+  const original = CrmRenewalReferenceSchema.safeParse(value).data;
+  return !!original && !original.operationId && original.customerId === customer.id && original.expectedRevision === customer.revision
+    && original.selection.observationHash === selection.observationHash && original.selection.from === selection.from
+    && original.selection.locatedOrder?.workspaceId === selection.locatedOrder?.workspaceId
+    && original.selection.locatedOrder?.orderId === selection.locatedOrder?.orderId
+    && original.selection.until === selection.until && original.selection.timeField === selection.timeField
+    && original.selection.orders.length === selection.orders.length
+    && original.selection.orders.every((order, index) => order === selection.orders[index]);
+}
+
 type AssignmentReceipt = ReturnType<typeof CrmRenewalAssignmentReceiptSchema.parse>;
 
 export const renewalRoleNames = {
@@ -203,78 +245,152 @@ export function RenewalLimits({ review }: { review: CrmRenewalPreparationReview 
   const seconds = (ms: number) => (ms / 1000).toLocaleString(locale) + (en ? " s" : " 秒");
   return <RecordFacts items={[
     { key: "roles", label: en ? "Assigned roles" : "参与岗位", value: review.roles.map(role => renewalRoleNames[role][en ? 1 : 0]).join(" · ") },
+    { key: "analysis", label: en ? "Planned model calls" : "计划模型调用", value: review.roles.length === 1
+      ? (en ? "One analysis by the sales assistant" : "销售助手分析 1 次")
+      : (en ? (review.roles.length - 1) + " specialist calls and one summary" : "专业分析 " + (review.roles.length - 1) + " 次，销售助手汇总 1 次") },
+    ...(review.supplementsPerRole ? [{ key: "supplements", label: en ? "Second checks" : "补充核对",
+      value: en ? "One per specialist on request, within this budget" : "汇总前可要求每个专业岗位补充一次，计入本次预算" }] : []),
+    ...(review.organizationModel ? [{ key: "route", label: en ? "Organization model" : "企业指定模型",
+      value: review.organizationModel.model + " · v" + review.organizationModel.routeRevision }] : []),
     { key: "model", label: en ? "Model limit" : "模型预算上限", value: renewalQuantity(review.modelLimit, locale) },
     { key: "resources", label: en ? "Task limits" : "任务资源上限", value: en
       ? review.resources.steps + " steps · " + review.resources.calls + " calls"
       : review.resources.steps + " 步 · " + review.resources.calls + " 次调用" },
+    { key: "active", label: en ? "Active time / output limit" : "执行时长 / 输出上限",
+      value: seconds(review.resources.active_ms) + " / " + review.resources.output_bytes.toLocaleString(locale) + " B" },
     { key: "deadline", label: en ? "Time limit / queue limit" : "总时限 / 排队上限", value: seconds(review.maxWallMs) + " / " + seconds(review.maxQueueMs) },
     { key: "policy", label: en ? "Policy expiry" : "政策到期", value: new Date(review.policyExpiresAt).toLocaleString(locale) + " · v" + review.policyRevision },
   ]} />;
 }
 
-function AssignmentConfirmation({ command, until, current, assign }: {
+const formatLocator = (locator: CrmRenewalKnowledgeRef["locator"], en: boolean) => locator.kind === "page"
+  ? (en ? "Page " + locator.page + ", para " + locator.paragraph : "第 " + locator.page + " 页 · 第 " + locator.paragraph + " 段")
+  : (en ? "Section " + locator.sectionId + ", para " + locator.paragraph : "章节 " + locator.sectionId + " · 第 " + locator.paragraph + " 段");
+
+export function RenewalExcerpts({ items }: { items: CrmRenewalPreparationReview["knowledge"] }) {
+  const en = useLocale().locale === "en-US";
+  if (!items?.length) return null;
+  return <ListSection title={en ? "Policy excerpts" : "政策知识片段"}>
+    {items.map(item => <div key={JSON.stringify([item.workspaceId, item.documentId, item.documentVersion, item.chunkId])}>
+      <DataTableText primary={[item.workspaceId, item.documentId, item.locator && formatLocator(item.locator, en)].filter(Boolean).join(" · ")}
+        secondary={item.documentVersion + " · " + item.chunkId} />
+      {item.excerpt && <blockquote>{item.excerpt}</blockquote>}
+    </div>)}
+  </ListSection>;
+}
+
+type Specialists = NonNullable<CrmRenewalPreparation["specialists"]>;
+const specialistTasks = {
+  customer_analysis: ["核对客户类型和阶段", "Check customer type and stage"],
+  rental_analysis: ["核对所选订单的租期和遗漏", "Check selected rental periods and gaps"],
+  policy_knowledge: ["核对所选政策片段的适用条件", "Check how the selected policy excerpts apply"],
+};
+
+function AssignmentConfirmation({ command, until, current, assign, remember }: {
   command: CrmRenewalPreparation; until: number; current(): boolean;
-  assign(reviewedHash: string, expires: number): Promise<void>;
+  remember(selected?: Specialists): void;
+  assign(draft: CrmRenewalPreparation, reviewedHash: string, expires: number): Promise<void>;
 }) {
   const runtime = useAdminRuntime(), { locale } = useLocale(), en = locale === "en-US";
-  const [checked, setChecked] = useState<{ review: CrmRenewalPreparationReview; expires: number }>();
+  const [checked, setChecked] = useState<{ review: CrmRenewalPreparationReview; expires: number;
+    draft: CrmRenewalPreparation; signal: AbortSignal }>();
+  const [editing, setEditing] = useState<{ options: Specialists; selected: Specialists; expires: number }>();
   const [failed, setFailed] = useState(false);
   const flight = useRef<AbortController | undefined>(undefined);
   useLayoutEffect(() => () => flight.current?.abort(), []);
-  useOriginalTaskReadExpiry(checked?.expires ?? Infinity, () => setChecked(undefined));
-  const prepare = async () => {
+  const clear = () => {
+    flight.current?.abort();
+    setChecked(undefined); setEditing(undefined); setFailed(false);
+  };
+  useOriginalTaskReadExpiry(checked?.expires ?? editing?.expires ?? Infinity, clear);
+  const prepare = async (specialists = command.specialists) => {
     if (!current() || document.hidden || performance.now() >= until) throw Error("AI_SCOPE_CHANGED");
     setFailed(false);
+    const draft = specialists ? { ...command, specialists } : command;
     const controller = new AbortController(), started = performance.now();
     flight.current?.abort(); flight.current = controller;
     const signal = AbortSignal.any([controller.signal, runtime.currentSessionSignal()]);
     try {
       const review = CrmRenewalPreparationReviewSchema.parse(await runtime.request("/cores/crm/agent/renewals/prepare",
-        { method: "post", data: command, signal, retryAuthentication: false }));
-      const expires = Math.min(until, started + Date.parse(review.policyExpiresAt) - Date.parse(review.checkedAt));
-      if (!current() || document.hidden || signal.aborted || performance.now() >= expires || review.mode !== command.mode
-        || review.roles[0] !== "coordinator" || (review.roles.length === 1) !== (command.mode === "single")) throw Error("AI_SCOPE_CHANGED");
-      setChecked({ review, expires });
+        { method: "post", data: draft, signal, retryAuthentication: false }));
+      const readUntil = Math.min(Date.parse(review.policyExpiresAt), review.visibleUntil ? Date.parse(review.visibleUntil) : Infinity);
+      const expires = Math.min(until, started + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, started + readUntil - Date.parse(review.checkedAt));
+      const selected = command.knowledge ?? [];
+      const excerpts = review.knowledge ?? [];
+      if (excerpts.length !== selected.length || selected.some((ref, index) => {
+        const item = excerpts[index];
+        return !item.excerpt || item.workspaceId !== ref.scope.workspaceId || item.documentId !== ref.documentId
+          || item.documentVersion !== ref.documentVersion || item.chunkId !== ref.chunkId;
+      })) throw Error("AI_SOURCES_CHANGED");
+      if (!current() || document.hidden || signal.aborted || performance.now() >= expires || !matchesCrmRenewalRoles(draft, review))
+        throw Error("AI_SCOPE_CHANGED");
+      if (editing) remember(specialists);
+      setEditing(undefined);
+      setChecked({ review, expires, draft, signal });
     } catch (error) {
       if (!signal.aborted) setFailed(true);
       throw error;
     }
   };
-  return checked ? <div className="crm-uxd-stack">
-    <RenewalLimits review={checked.review} />
-    <p>{command.knowledge?.length
-      ? (en
-        ? `Use the selected orders, customer record and ${command.knowledge.length} published knowledge excerpts. Review the proposal before creating a follow-up.`
-        : `本次使用所选订单、客户档案和 ${command.knowledge.length} 份已发布政策知识片段。创建本人待办前须审阅并批准具体内容。`)
-      : (en
-        ? "Use the selected orders and customer record. No policy documents selected. Review the proposal before creating a follow-up."
-        : "本次使用所选订单和客户档案，尚未选择政策知识。创建本人待办前须审阅并批准具体内容。")}</p>
-    <ConfirmAction label={en ? "Assign follow-up plan" : "交办跟进计划"} prompt={en ? "Register this assignment?" : "按所选订单和上述预算登记任务？"}
-      onConfirm={() => assign(checked.review.reviewedHash, checked.expires)} />
-  </div> : <>
+  if (!checked) return <>
     {failed && <Alert type="warning" title={en ? "Check access, order versions and the tenant collaboration policy."
       : "无法核对交办条件，请检查本人权限、订单版本和租户协作政策。"} />}
-    <ActionButton label={en ? "Review roles and limits" : "核对岗位与预算"} onAction={prepare} />
+    {editing && <ListSection title={en ? "Specialist checks" : "选择本次需要的专业分析"}>
+      {editing.options.map(role => <Checkbox key={role} checked={editing.selected.includes(role)} onChange={event => {
+        flight.current?.abort();
+        setEditing({ ...editing, selected: editing.options.filter(name => name === role ? event.target.checked : editing.selected.includes(name)) });
+      }}>{specialistTasks[role][en ? 1 : 0]}</Checkbox>)}
+      {!editing.selected.length && <span>{en ? "Choose a check or switch to Sales assistant." : "请至少选择一项，或切换为销售助手办理。"}</span>}
+    </ListSection>}
+    <ActionButton disabled={editing?.selected.length === 0} label={en ? "Review roles and limits" : "核对岗位与预算"}
+      onAction={() => prepare(editing?.selected)} />
+    {!editing && command.specialists && <span>{command.specialists.map(role => renewalRoleNames[role][en ? 1 : 0]).join(" · ")}</span>}
+    {(editing || command.specialists) && <Button onClick={() => { clear(); remember(); }}>{en ? "Reset roles" : "重选分工"}</Button>}
   </>;
+  const options = checked.review.roles.filter(role => role !== "coordinator");
+  return <div className="crm-uxd-stack">
+    <RenewalLimits review={checked.review} />
+    {options.length > 1 && <Button onClick={() => {
+      if (checked.signal.aborted || document.hidden || !current() || performance.now() >= checked.expires) return;
+      flight.current?.abort();
+      setChecked(undefined);
+      setEditing({ options, selected: options, expires: checked.expires });
+    }}>{en ? "Choose specialist checks" : "调整专业分工"}</Button>}
+    {checked.draft.specialists && <Button onClick={() => { clear(); remember(); }}>{en ? "Reset roles" : "重选分工"}</Button>}
+    <RenewalExcerpts items={checked.review.knowledge} />
+    <p>{en ? "The organization model receives your goal, customer type and stage, selected order references, dates and status. "
+      : "企业指定模型将按岗位接收交办目标、客户类型与阶段，以及所选订单标识、时间和状态。"}
+      {command.knowledge?.length ? (en ? "It also receives the published excerpts shown above. " : "模型还会收到上方已发布的知识摘录。")
+        : (en ? "No policy excerpts selected. " : "本次未选政策摘录。")}
+      {en ? "Creating a personal follow-up requires your approval." : "创建本人待办前须审阅并批准具体内容。"}</p>
+    <ConfirmAction label={en ? "Assign follow-up plan" : "交办跟进计划"} prompt={en ? "Register this assignment?" : "按所选订单和上述预算登记任务？"}
+      onConfirm={async () => {
+        if (checked.signal.aborted || !current() || document.hidden || performance.now() >= checked.expires) throw Error("AI_SCOPE_CHANGED");
+        await assign(checked.draft, checked.review.reviewedHash, checked.expires);
+      }} />
+  </div>;
 }
 
 type KnowledgeItem = CrmRenewalKnowledgeCatalog["items"][number];
+type KnowledgeCursor = { after?: string; afterChunk?: CrmRenewalKnowledgeRef };
 const knowledgeKey = (source: CrmRenewalKnowledgeRef) =>
   JSON.stringify([source.scope.workspaceId, source.documentId, source.documentVersion, source.chunkId, source.aclRevision]);
 
-function KnowledgeSelection({ selected, onChange, current }: {
-  selected: readonly CrmRenewalKnowledgeRef[];
-  onChange(next: CrmRenewalKnowledgeRef[]): void;
+function KnowledgeSelection({ current, selected, setSelected, children }: {
+  selected: CrmRenewalKnowledgeRef[];
+  setSelected(items: CrmRenewalKnowledgeRef[]): void;
+  children: ReactNode;
   current(): boolean;
 }) {
   const runtime = useAdminRuntime(), { locale } = useLocale(), en = locale === "en-US";
+  const [pages, setPages] = useState<KnowledgeCursor[]>([{}]);
   const [catalog, setCatalog] = useState<CrmRenewalKnowledgeCatalog>();
   const [deadline, setDeadline] = useState(Infinity);
   const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
   const flight = useRef<AbortController | undefined>(undefined);
   const clear = () => {
     flight.current?.abort(); flight.current = undefined;
-    setCatalog(undefined); setDeadline(Infinity); setBusy(false);
+    setCatalog(undefined); setPages([{}]); setDeadline(Infinity); setBusy(false);
   };
   useOriginalTaskReadExpiry(deadline, clear);
   useLayoutEffect(() => {
@@ -282,104 +398,159 @@ function KnowledgeSelection({ selected, onChange, current }: {
     document.addEventListener("visibilitychange", hide);
     return () => { document.removeEventListener("visibilitychange", hide); flight.current?.abort(); };
   }, []);
-  const load = async (workspaceId?: string) => {
+  const load = async (workspaceId?: string, history: KnowledgeCursor[] = [{}]) => {
     if (!current() || document.hidden) throw Error("AI_SCOPE_CHANGED");
     flight.current?.abort();
     const controller = new AbortController(), started = performance.now();
+    const switched = workspaceId !== catalog?.selectedWorkspaceId;
+    if (switched) setCatalog(undefined);
     flight.current = controller; setBusy(true); setFailed(false);
     const signal = AbortSignal.any([controller.signal, runtime.currentSessionSignal()]);
     try {
       const data = CrmRenewalKnowledgeCatalogSchema.parse(await runtime.request("/cores/crm/agent/renewals/knowledge-sources", {
-        method: "post", data: workspaceId ? { workspaceId } : {}, signal
+        method: "post", data: workspaceId ? { workspaceId, ...history[history.length - 1] } : {}, signal
       }));
-      const until = started + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
-      if (signal.aborted || !current() || document.hidden || performance.now() >= until) throw Error("AI_SCOPE_CHANGED");
-      setCatalog(data); setDeadline(until);
+      const windowMs = data.readWindow ? Date.parse(data.readWindow.visibleUntil) - Date.parse(data.readWindow.checkedAt) : Infinity;
+      const until = started + Math.min(ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, windowMs);
+      if (signal.aborted || !current() || document.hidden || !(performance.now() < until)) throw Error("AI_SCOPE_CHANGED");
+      if (workspaceId && !data.unavailable && data.selectedWorkspaceId !== workspaceId
+        || data.items.some(item => item.source.scope.workspaceId !== data.selectedWorkspaceId)) throw Error("AI_SCOPE_CHANGED");
+      setCatalog(data); setPages(data.unavailable ? [{}] : history);
+      // 仅续期本页目录。已选引用没有正文，交办前由 prepare 跨页复核全部原版本及 ACL。
+      setDeadline(until);
     } catch (error) {
-      if (!signal.aborted) setFailed(true);
+      if (flight.current === controller) { clear(); setFailed(true); }
       throw error;
     } finally {
       if (flight.current === controller) { flight.current = undefined; setBusy(false); }
     }
   };
   const selectedKeys = new Set(selected.map(knowledgeKey));
-  const formatLocator = (source: CrmRenewalKnowledgeRef) => source.locator.kind === "page"
-    ? (en ? `Page ${source.locator.page}, para ${source.locator.paragraph}` : `第 ${source.locator.page} 页 · 第 ${source.locator.paragraph} 段`)
-    : (en ? `Section ${source.locator.sectionId}, para ${source.locator.paragraph}` : `章节 ${source.locator.sectionId} · 第 ${source.locator.paragraph} 段`);
   const activeCatalog = catalog && deadline > performance.now() && current() ? catalog : undefined;
+  const workspace = activeCatalog?.selectedWorkspaceId ?? undefined;
+  const next = activeCatalog?.nextAfter ? { after: activeCatalog.nextAfter, afterChunk: activeCatalog.nextChunk } : undefined;
   return <div className="crm-uxd-stack">
     <ListFilterBar>
       <ActionButton variant="secondary" disabled={busy}
         label={activeCatalog ? (en ? "Refresh policy excerpts" : "刷新政策知识片段") : (en ? "Select policy excerpts (optional)" : "选择政策知识片段（可选）")}
-        onAction={() => load(activeCatalog?.selectedWorkspaceId ?? undefined)} />
+        onAction={() => load(workspace, pages)} />
       {selected.length > 0 && <>
         <span>{en ? `Selected ${selected.length} / 6` : `已选 ${selected.length} / 6 份`}</span>
-        <Button disabled={busy} onClick={() => onChange([])}>{en ? "Clear selection" : "清空知识选择"}</Button>
+        <ConfirmAction disabled={busy} label={en ? "Clear selection" : "清空知识选择"}
+          prompt={en ? "Remove all selected policy references from this assignment?" : "移除本次交办中已选的全部政策片段？"}
+          onConfirm={async () => { if (current() && !document.hidden) setSelected([]); }} />
       </>}
     </ListFilterBar>
     {failed && <Alert type="warning" title={en ? "Could not load authorized policy excerpts." : "暂时无法读取当前有权引用的政策知识片段。"} />}
-    {activeCatalog && (activeCatalog.unavailable ? <Alert type="info"
-      title={en ? "Workspace knowledge reader is not enabled on this host." : "当前宿主尚未接入经营空间知识读取，可继续按订单办理。"} />
-      : <div className="crm-uxd-stack">
+    {activeCatalog && <div className="crm-uxd-stack">
         {activeCatalog.workspaces.length > 0 && <ListFilterBar>
           <Select<string> aria-label={en ? "Knowledge workspace" : "知识所属经营空间"}
-            value={activeCatalog.selectedWorkspaceId ?? undefined}
+            value={workspace} disabled={busy}
             options={activeCatalog.workspaces.map(item => ({ value: item.id, label: item.name }))}
             onChange={workspaceId => { void load(workspaceId).catch(() => {}); }} />
         </ListFilterBar>}
-        {!activeCatalog.items.length ? <Alert type="info"
-          title={en ? "No authorized published policy excerpts in this workspace." : "当前空间没有您有权引用的已发布政策知识片段。"} />
+        {activeCatalog.unavailable ? <Alert type="warning"
+          title={en ? "Access or source changed. Refresh or choose a workspace." : "知识读取暂不可用，请刷新或重新选择经营空间。"} />
+          : !activeCatalog.items.length ? <Alert type="info"
+          title={en ? "No selectable excerpts on this page." : "本页暂无可选的政策片段。"} />
           : <Table<KnowledgeItem> rowKey={row => knowledgeKey(row.source)} dataSource={[...activeCatalog.items]}
             pagination={false} scroll={{ x: "max-content" }}
             rowSelection={{
               selectedRowKeys: [...selectedKeys],
-              getCheckboxProps: row => ({ disabled: !selectedKeys.has(knowledgeKey(row.source)) && selected.length >= 6 }),
+              getCheckboxProps: row => ({ disabled: busy || !selectedKeys.has(knowledgeKey(row.source)) && selected.length >= 6 }),
               onChange: (_, rows) => {
-                const currentWorkspace = activeCatalog.selectedWorkspaceId;
-                const otherWorkspaces = selected.filter(item => item.scope.workspaceId !== currentWorkspace);
-                const next = [...otherWorkspaces, ...rows.map(row => row.source)].slice(0, 6);
-                onChange(next);
+                if (busy || !current() || performance.now() >= deadline) return;
+                const pageKeys = new Set(activeCatalog.items.map(item => knowledgeKey(item.source)));
+                const retained = selected.filter(item => !pageKeys.has(knowledgeKey(item)));
+                const additions = rows.filter(item => pageKeys.has(knowledgeKey(item.source))).map(item => item.source);
+                setSelected([...retained, ...additions].slice(0, 6));
               }
             }}
             columns={[
               { title: en ? "Document" : "文档标题", render: (_, row) => <DataTableText primary={row.title} secondary={row.source.documentId + " · " + row.source.documentVersion} /> },
-              { title: en ? "Excerpt" : "片段位置", render: (_, row) => <DataTableText primary={formatLocator(row.source)} secondary={row.source.chunkId} /> },
+              { title: en ? "Excerpt" : "片段位置", render: (_, row) => <DataTableText primary={formatLocator(row.source.locator, en)} secondary={row.source.chunkId} /> },
             ]} />}
-        {activeCatalog.truncated && <p>{en ? "Showing the first bounded page of authorized excerpts." : "仅展示首批有界片段，请按需筛选。"}</p>}
-      </div>)}
+        {activeCatalog.partial && <Alert type="warning" title={en ? "Some documents could not be verified." : "部分文档暂时无法核实。"} />}
+        {(pages.length > 1 || next) && <ListFilterBar>
+          <ActionButton variant="secondary" disabled={busy || pages.length === 1} label={en ? "Previous" : "上一页"}
+            onAction={() => load(workspace, pages.slice(0, -1))} />
+          <span>{en ? "Page " + pages.length : "第 " + pages.length + " 页"}</span>
+          {next && <ActionButton variant="secondary" disabled={busy} label={en ? "Next" : "下一页"}
+            onAction={() => load(workspace, [...pages, next])} />}
+        </ListFilterBar>}
+      </div>}
+    {selected.length > 0 && !activeCatalog && <span>{en ? "Review roles and limits to recheck the selected excerpts."
+      : "核对岗位与预算时，将重新核实所选政策片段。"}</span>}
+    {!busy && children}
+  </div>;
+}
+
+function AssignmentOptions({ customer, selection, goal, until, assign, configuration, draft, isCurrent }: {
+  customer: Customer; selection: CrmRenewalSelection; goal: string; until: number;
+  assign(command: CrmRenewalPreparation, reviewedHash: string, expires: number): Promise<void>;
+} & Pick<AgentPreparationProps, "configuration" | "draft" | "isCurrent">) {
+  const en = useLocale().locale === "en-US";
+  const [options, setOptions] = useState<Options>(() => {
+    const fields = draft?.read();
+    if (sameSelection(fields?.renewal, customer, selection)) {
+      const saved = assignmentOptions.safeParse(fields?.renewalOptions);
+      if (saved.success) return saved.data;
+    }
+    return { mode: "single" };
+  });
+  const remember = (next: Options) => {
+    if (!isCurrent() || document.hidden || performance.now() >= until) return;
+    setOptions(next);
+    draft?.update(fields => sameSelection(fields?.renewal, customer, selection) ? { ...fields, renewalOptions: next } : fields);
+  };
+  const { mode, knowledge = [], specialists } = options;
+  const continuation = selectedConversation(draft);
+  const command = { customerId: customer.id, expectedRevision: customer.revision, selection, configuration, goal, mode,
+    ...(continuation && { continuation }),
+    ...(knowledge.length ? { knowledge } : {}) };
+  return <div className="crm-uxd-stack"><ListFilterBar>
+    <Select<Options["mode"]> aria-label={en ? "Assignment mode" : "办理方式"} value={mode}
+      onChange={mode => remember({ mode, knowledge })} options={[
+        { value: "single", label: en ? "Sales assistant" : "销售助手办理" },
+        { value: "multi", label: en ? "Multiple assistants" : "多助手协作" },
+      ]} />
+    {!goal && <span>{en ? "Enter a goal first" : "请先填写任务目标"}</span>}
+  </ListFilterBar>
+    <KnowledgeSelection current={isCurrent} selected={knowledge} setSelected={knowledge => remember({ ...options, knowledge })}>
+      {goal && navigator.locks && <AssignmentConfirmation key={JSON.stringify(command)}
+        command={specialists ? { ...command, specialists } : command} current={isCurrent} until={until}
+        remember={specialists => remember({ ...options, specialists })} assign={assign} />}
+    </KnowledgeSelection>
   </div>;
 }
 
 /** 仅将原交办号带过刷新。恢复时使用本人查询，旧浏览器状态不能重发目标。 */
-function useRenewalAssignment({ assignment, configuration, isCurrent }: AgentPreparationProps) {
-  const runtime = useAdminRuntime(), session = useAdminSession(), { locale } = useLocale();
+function useRenewalAssignment({ assignment, configuration, isCurrent, draft: context }: AgentPreparationProps) {
+  const runtime = useAdminRuntime(), { locale } = useLocale();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
-  const key = JSON.stringify(["core-operation", session.tenant?.tenantId, session.user?.id, CRM_CORE_ID, "renewal-assignment"]);
-  const read = () => readSettingsReference(storage(), key, value => assignmentReference.safeParse(value).data ?? null);
+  const { keyForMember, status: read, storage, receipt: original } = renewalAssignmentJournal(runtime);
+  const key = keyForMember();
   const [journal, setJournal] = useState(read);
   const [receipt, setReceipt] = useState<AssignmentReceipt>();
-  const [mode, setMode] = useState<"single" | "multi">("single");
-  const [knowledge, setKnowledge] = useState<CrmRenewalKnowledgeRef[]>([]);
   const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
   const live = useRef<AbortController | undefined>(undefined);
   useLayoutEffect(() => {
-    if (!assignment) return;
+    if (!assignment || !key) return;
     const refresh = () => {
       live.current?.abort();
       live.current = document.hidden ? undefined : new AbortController();
-      setJournal(read()); setReceipt(undefined); setKnowledge([]); setBusy(false); setFailed(false);
+      setJournal(read()); setReceipt(undefined); setBusy(false); setFailed(false);
     };
-    const changed = (event: StorageEvent) => { if (!event.key || event.key === key) refresh(); };
+    const unsubscribe = original.subscribe(refresh);
     refresh();
     document.addEventListener("visibilitychange", refresh);
-    window.addEventListener("storage", changed);
     return () => {
       live.current?.abort(); live.current = undefined;
       document.removeEventListener("visibilitychange", refresh);
-      window.removeEventListener("storage", changed);
+      unsubscribe();
     };
   }, [key, Boolean(assignment)]);
-  if (!assignment) return;
+  if (!assignment || !key) return;
   const path = "/cores/crm/agent/renewals";
   const run = async (work: (signal: AbortSignal) => Promise<AssignmentReceipt>) => {
     if (!live.current || !isCurrent() || busy || document.hidden) throw Error("AI_SCOPE_CHANGED");
@@ -387,7 +558,8 @@ function useRenewalAssignment({ assignment, configuration, isCurrent }: AgentPre
     setBusy(true); setFailed(false);
     try {
       const observed = await work(signal);
-      if (signal.aborted || !isCurrent() || document.hidden) throw Error("AI_SCOPE_CHANGED");
+      if (signal.aborted || !isCurrent() || document.hidden || keyForMember() !== key
+        || original.pending() !== observed.operationId) throw Error("AI_SCOPE_CHANGED");
       setReceipt(observed);
     } catch (error) {
       if (!signal.aborted) setFailed(true);
@@ -396,47 +568,38 @@ function useRenewalAssignment({ assignment, configuration, isCurrent }: AgentPre
       if (!signal.aborted) { setBusy(false); setJournal(read()); }
     }
   };
-  const lookup = async (operationId: string, signal: AbortSignal) => {
-    const result = CrmRenewalAssignmentLookupSchema.parse(await runtime.request(path + "/operations/" + encodeURIComponent(operationId) + "/receipt", { signal }));
-    if (result.state !== "registered" || result.receipt.operationId !== operationId) throw Error("AI_RESULT_UNKNOWN");
-    return result.receipt;
-  };
   const pending = journal.pending;
   const controls = (customer: Customer, selection: CrmRenewalSelection, until: number) => {
     if (busy || receipt || journal.blocked || pending) return null;
     const goal = assignment.goal.trim();
-    const draft: CrmRenewalPreparation = { customerId: customer.id, expectedRevision: customer.revision, selection, configuration, goal, mode,
-      ...(knowledge.length ? { knowledge } : {}) };
-    const assign = (reviewedHash: string, expires: number) => run(async signal => navigator.locks.request(key, { ifAvailable: true }, async lock => {
+    const assign = (draft: CrmRenewalPreparation, reviewedHash: string, expires: number) => run(async signal => navigator.locks.request(key, { ifAvailable: true }, async lock => {
       const prior = read();
-      if (!lock || prior.pending || prior.blocked || !isCurrent() || signal.aborted || document.hidden || performance.now() >= expires)
+      if (!lock || prior.pending || prior.blocked || keyForMember() !== key || !isCurrent() || signal.aborted || document.hidden || performance.now() >= expires
+        || JSON.stringify(draft.continuation) !== JSON.stringify(selectedConversation(context)))
         throw Error("AI_SCOPE_CHANGED");
       const reference = { operationId: crypto.randomUUID() };
       const command = CrmRenewalAssignmentSchema.parse({ ...reference, ...draft, reviewedHash });
+      const submitted = context?.read();
+      const settle = context?.captureSubmittedText?.(assignment.goal);
       retainSettingsReference(storage(), key, reference);
       try {
         const result = CrmRenewalAssignmentReceiptSchema.parse(await runtime.request(path + "/assign", {
           method: "post", data: command, signal, retryAuthentication: false }));
-        if (result.operationId !== reference.operationId || result.mode !== mode) throw Error("AI_RESULT_UNKNOWN");
+        if (result.operationId !== reference.operationId || result.mode !== command.mode) throw Error("AI_RESULT_UNKNOWN");
+        // 只清理服务端已受理的版本，等候期间的新输入保留在原草稿。
+        settle?.(submitted);
         return result;
       } catch (error) {
         const response = (error as { response?: { status: number; data?: { code?: string } } }).response;
-        if (response?.status === 400 && response.data?.code === "input_invalid" || response?.status === 409 && response.data?.code === "assignment_rejected")
+        // 通用输入异常也可能来自写入后的回读。只有明确的写前拒绝可解除本次交办号。
+        if (response?.status === 409 && response.data?.code === "assignment_rejected")
           clearSettingsReference(storage(), key, reference);
         throw error;
       }
     }));
-    return <div className="crm-uxd-stack"><ListFilterBar>
-      <Select<"single" | "multi"> aria-label={text("办理方式", "Assignment mode")} value={mode} onChange={setMode} options={[
-        { value: "single", label: text("销售助手办理", "Sales assistant") },
-        { value: "multi", label: text("多助手协作", "Multiple assistants") },
-      ]} />
-      {!goal && <span>{text("请先填写任务目标", "Enter a goal first")}</span>}
-    </ListFilterBar>
-      <KnowledgeSelection selected={knowledge} onChange={setKnowledge} current={isCurrent} />
-      {goal && navigator.locks && <AssignmentConfirmation key={JSON.stringify(draft)} command={draft}
-        current={isCurrent} until={until} assign={assign} />}
-    </div>;
+    return <AssignmentOptions key={JSON.stringify([customer.id, customer.revision, selection])}
+      customer={customer} selection={selection} goal={goal} until={until} assign={assign}
+      configuration={configuration} draft={context} isCurrent={isCurrent} />;
   };
   return { controls, status: <>
     {busy && <span role="status">{text("正在核对交办结果…", "Checking the assignment…")}</span>}
@@ -444,14 +607,17 @@ function useRenewalAssignment({ assignment, configuration, isCurrent }: AgentPre
     {(journal.blocked || !navigator.locks) && <Alert type="warning" title={text("当前浏览器无法安全保存交办号。", "This browser cannot safely retain an assignment reference.")} />}
     {!busy && pending && !receipt && <Alert type="warning" title={text("原交办结果待核对", "Assignment result pending")}
       description={pending.operationId} action={<ActionButton label={text("核对原任务", "Check original task")}
-        onAction={() => run(signal => lookup(pending.operationId, signal))} />} />}
+        onAction={() => run(signal => original.read(pending.operationId, signal))} />} />}
     {receipt && <Alert type="success" title={text("已登记跟进任务", "Follow-up registered")} description={receipt.taskId}
       action={<span className="crm-uxd-row-actions"><ActionButton label={text("查看原任务", "Open original task")} disabled={busy}
         onAction={async () => { await assignment.openOriginal(receipt.taskId); }} />
-        <Button onClick={() => {
-          clearSettingsReference(storage(), key, { operationId: receipt.operationId });
-          setReceipt(undefined); setJournal(read());
-        }}>{text("另办一项", "New assignment")}</Button></span>} />}
+        <ActionButton variant="secondary" label={text("另办一项", "New assignment")} disabled={busy || !navigator.locks}
+          onAction={() => navigator.locks.request(key, { ifAvailable: true }, lock => {
+            if (!lock || !live.current || !isCurrent() || document.hidden || keyForMember() !== key
+              || original.pending() !== receipt.operationId) throw Error("AI_SCOPE_CHANGED");
+            clearSettingsReference(storage(), key, { operationId: receipt.operationId });
+            setReceipt(undefined); setJournal(read());
+          })} /></span>} />}
   </> };
 }
 
@@ -459,7 +625,15 @@ function useRenewalAssignment({ assignment, configuration, isCurrent }: AgentPre
 export function RenewalPreparation(props: AgentPreparationProps) {
   const cores = useCoreSession();
   const scope = cores.data?.cores.filter(entry => [CRM_CORE_ID, "rental"].includes(entry.core.id));
-  return <CustomerSelection key={JSON.stringify(scope)} {...props} />;
+  // 只有主动切换才重置当前选择。受理后清除已提交草稿时原收据仍须展示。
+  const [generation, setGeneration] = useState(0);
+  const assignment = props.assignment;
+  return <CustomerSelection key={JSON.stringify([scope, generation])} {...props} returned={generation ? undefined : props.returned}
+    assignment={assignment && { ...assignment, startTurn(goal, fields) {
+      if (!assignment.startTurn?.(goal, fields)) return false;
+      setGeneration(value => value + 1);
+      return true;
+    } }} />;
 }
 
 function CustomerSelection(props: AgentPreparationProps) {
@@ -471,6 +645,7 @@ function CustomerSelection(props: AgentPreparationProps) {
   const [term, setTerm] = useState("");
   const [page, setPage] = useState<CustomerPage>();
   const [customer, setCustomer] = useState<Customer>();
+  const [linkRevision, setLinkRevision] = useState(0);
   const [receipt, setReceipt] = useState<CrmCustomerTaskReceipt>();
   const [deadline, setDeadline] = useState(Infinity);
   const original = CrmRenewalReferenceSchema.safeParse(draft?.read()?.renewal).data;
@@ -480,7 +655,7 @@ function CustomerSelection(props: AgentPreparationProps) {
     const origin = CrmRenewalReferenceSchema.safeParse(returned.reference).data;
     if (!origin) return;
     const renewal = CrmRenewalReferenceSchema.parse({ ...origin, operationId: returned.operationId ?? origin.operationId });
-    draft?.update(() => ({ renewal }));
+    draft?.update(fields => ({ continuation: fields?.continuation, renewal }));
   }, [returned]);
   const [busy, setBusy] = useState(false), [failed, setFailed] = useState(false);
   const flight = useRef<AbortController | undefined>(undefined);
@@ -496,10 +671,29 @@ function CustomerSelection(props: AgentPreparationProps) {
   }, []);
   const current = () => !document.hidden && isCurrent() && cores.canAccess("rental", []);
   const canReadReceipt = () => !document.hidden && isCurrent() && cores.canAccess(CRM_CORE_ID, [{ resource: "task", action: "read" }]);
-  const search = async (offset = 0, restore?: "customer" | "receipt") => {
+  const openReceipt = async () => {
+    if (!receipt || !original || operation !== receipt.operationId || flight.current || !canReadReceipt()
+      || performance.now() >= deadline) throw Error("Original receipt unavailable");
+    const controller = new AbortController();
+    flight.current = controller; setBusy(true); setFailed(false);
+    const signal = AbortSignal.any([runtime.currentSessionSignal(), controller.signal]);
+    try {
+      const path = "/cores/crm/customers/" + encodeURIComponent(receipt.customerId) + "/tasks/operations/" + encodeURIComponent(operation);
+      const result = renewalCurrentFollowup(await runtime.request(path + "/current", { signal }), receipt);
+      if (signal.aborted || !canReadReceipt() || performance.now() >= deadline) throw Error("Original receipt unavailable");
+      openPage("customer-tasks", { customerId: result.current.customerId }, original);
+    } catch (error) {
+      if (!signal.aborted) setFailed(true);
+      throw error;
+    } finally {
+      if (flight.current === controller) { flight.current = undefined; setBusy(false); }
+    }
+  };
+  const search = async (offset = 0, restore?: "customer" | "receipt" | "revalidate") => {
     if (flight.current || !(restore === "receipt" ? canReadReceipt() : current())) throw Error("Customer search unavailable");
-    clear();
-    const controller = new AbortController(), limit = 10;
+    const background = restore === "revalidate";
+    if (!background) clear();
+    const controller = new AbortController(), limit = 10, until = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
     flight.current = controller; setBusy(true);
     const signal = AbortSignal.any([runtime.currentSessionSignal(), controller.signal]);
     try {
@@ -508,50 +702,60 @@ function CustomerSelection(props: AgentPreparationProps) {
       if (restore === "receipt" && original && path && operation) {
         const result = CrmCustomerTaskReceiptLookupSchema.parse(await runtime.request(
           path + "/tasks/operations/" + encodeURIComponent(operation), { signal }));
-        if (signal.aborted || !canReadReceipt() || result.status !== "recorded" || result.receipt.action !== "created"
+        if (signal.aborted || !canReadReceipt() || performance.now() >= until || result.status !== "recorded"
+          || result.receipt.action !== "created" || result.receipt.revision !== 1
           || result.receipt.customerId !== original.customerId || result.receipt.operationId !== operation)
           throw Error("Original receipt unavailable");
         setReceipt(result.receipt);
-        setDeadline(performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS);
+        setDeadline(until);
         return;
       }
-      const result = restore === "customer" && path
+      const result = restore && path
         ? { rows: [CrmCustomerSchema.parse(await runtime.request(path, { signal }))], total: 1 }
         : CrmCustomerPageSchema.parse(await runtime.request("/cores/crm/customers/query", {
           method: "post", data: { search: term.trim() || undefined, offset, limit }, signal,
         }));
-      if (signal.aborted || !current() || result.rows.length > limit || result.rows.some(row => row.archived || row.mergedIntoId
+      if (signal.aborted || !current() || performance.now() >= until || result.rows.length > limit || result.rows.some(row => row.archived || row.mergedIntoId
         || row.tenantId !== session.tenant?.tenantId)) throw Error("Customer scope changed");
       const rows = result.rows.map(({ id, name, revision, ownerId }) => ({ id, name, revision, ownerId }));
-      if (restore === "customer") {
-        if (rows[0].id !== original?.customerId || rows[0].revision !== original.expectedRevision) throw Error("Original customer changed");
+      if (restore) {
+        if (rows[0].id !== original?.customerId || rows[0].revision !== original.expectedRevision
+          || background && (performance.now() >= deadline || rows[0].ownerId !== customer?.ownerId)) throw Error("Original customer changed");
         setCustomer(rows[0]);
       }
+      // 复核单个客户只能续用这一个对象，原搜索页中的其他姓名随原窗口撤下。
       setPage({ offset, more: offset + limit < result.total, rows });
-      setDeadline(performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS);
+      setDeadline(until);
     } catch (error) {
-      if (!signal.aborted) setFailed(true);
+      if (!signal.aborted) { clear(); setFailed(true); }
       throw error;
     } finally {
       if (flight.current === controller) { flight.current = undefined; setBusy(false); }
     }
   };
+  const hasSelection = customer && original && !operation && customer.id === original.customerId && customer.revision === original.expectedRevision;
+  useOriginalTaskReadExpiry(hasSelection ? deadline - 5000 : Infinity, () => {
+    if (hasSelection && !flight.current && current() && navigator.onLine && performance.now() < deadline)
+      void search(0, "revalidate").catch(() => {});
+  });
   const ownTasks = customer && customer.ownerId === session.user?.id && cores.canAccess(CRM_CORE_ID, [{ resource: "task", action: "read" }]);
   return <section className="crm-uxd-stack" aria-label={text("核对客户与订单", "Review customer and orders")}>
     {followup?.status}
+    {assignment && !operation && <RenewalConversations {...props} assignment={assignment} />}
     {original && <ListFilterBar>
       {operation && <ActionButton disabled={busy || !canReadReceipt()} label={text("核对人工待办原收据", "Check manual task receipt")}
         onAction={() => search(0, "receipt")} />}
       <ActionButton disabled={busy || !current()} variant="secondary" label={text("重新读取原客户", "Reload original customer")}
         onAction={() => search(0, "customer")} />
-      <Button disabled={busy} onClick={() => { clear(); draft?.update(() => undefined); }}>
-        {text("移除本次引用", "Remove reference")}</Button>
+      <ConfirmAction disabled={busy} label={text("移除本次引用", "Remove reference")}
+        prompt={operation ? text("移除本页的原待办定位？", "Remove this page’s task reference?")
+          : text("移除已选择的客户、订单、岗位分工和知识引用？", "Remove the selected customer, orders, roles and policy references?")}
+        onConfirm={async () => { if (isCurrent()) { clear(); draft?.update(fields => fields?.continuation ? { continuation: fields.continuation } : undefined); } }} />
     </ListFilterBar>}
     {receipt && original && <Alert type="success" title={text("CRM 已记录本人手动创建的待办", "Manual task recorded by CRM")}
       description={text("待办", "Task") + " · " + receipt.taskId + " · " + text("版本", "Revision") + " " + receipt.revision
         + " · " + text("原操作", "Operation") + " · " + receipt.operationId}
-      action={<Button onClick={() => openPage("customer-tasks", { customerId: receipt.customerId },
-        { ...original, operationId: receipt.operationId })}>{text("查看原待办和历史", "View task and history")}</Button>} />}
+      action={<ActionButton disabled={busy} onAction={openReceipt} label={text("查看原待办和历史", "View task and history")} />} />}
     {failed && <Alert type="warning" title={text("原资料或收据未能核实，请检查权限和版本后重试。", "Check access and revisions, then retry the original read.")} />}
     {!cores.canAccess("rental", []) ? <Alert type="info" title={text("核对关联订单需要当前租赁业务的访问权限。",
       "Rental access is required to review linked orders.")} /> : <>
@@ -562,14 +766,14 @@ function CustomerSelection(props: AgentPreparationProps) {
     </ListFilterBar>
     {page && <ListFilterBar>
       {page.rows.length > 0 ? <Select<string> aria-label={text("选择客户", "Choose customer")} placeholder={text("选择客户", "Choose customer")}
-        value={customer?.id} options={page.rows.map(row => ({ value: row.id, label: row.name + " · " + row.id }))}
+        disabled={busy} value={customer?.id} options={page.rows.map(row => ({ value: row.id, label: row.name + " · " + row.id }))}
         onChange={id => setCustomer(page.rows.find(row => row.id === id))} />
         : <span role="status">{text("没有符合条件的客户", "No matching customers")}</span>}
-      {page.offset > 0 && <ActionButton variant="secondary" label={text("上一页", "Previous")} onAction={() => search(page.offset - 10)} />}
-      {page.more && <ActionButton variant="secondary" label={text("下一页", "Next")} onAction={() => search(page.offset + 10)} />}
+      {page.offset > 0 && <ActionButton variant="secondary" disabled={busy} label={text("上一页", "Previous")} onAction={() => search(page.offset - 10)} />}
+      {page.more && <ActionButton variant="secondary" disabled={busy} label={text("下一页", "Next")} onAction={() => search(page.offset + 10)} />}
       {customer && <Button onClick={() => openPage("customer-detail", { customerId: customer.id })}>{text("查看客户", "Open customer")}</Button>}
     </ListFilterBar>}
-    {customer && <RenewalReview key={customer.id} customerId={customer.id} revision={customer.revision} timeZone={timeZone}
+    {customer && <RenewalReview key={customer.id + ":" + linkRevision} customerId={customer.id} revision={customer.revision} timeZone={timeZone}
       resume={original?.customerId === customer.id && original.expectedRevision === customer.revision ? original.selection : undefined}
       read={async (query, signal) => {
         if (!current()) throw Error("Renewal access changed");
@@ -581,13 +785,23 @@ function CustomerSelection(props: AgentPreparationProps) {
         return result;
       }} onVerified={selection => {
         // 原收据和客户选择分别核权。只有本人明确移除后，才可用另一笔选择覆盖原收据定位。
-        if (current() && !operation) draft?.update(() => ({ renewal: {
-          customerId: customer.id, expectedRevision: customer.revision, selection,
-        } }));
+        if (current() && !operation) draft?.update(fields => sameSelection(fields?.renewal, customer, selection)
+          ? fields : { continuation: fields?.continuation, renewal: { customerId: customer.id, expectedRevision: customer.revision, selection } });
       }} manualLabel={text("前往客户待办", "Open customer tasks")}
       assignmentControls={ownTasks && followup ? (selection, until) => followup.controls(customer, selection, until) : undefined}
       onManualFollowup={ownTasks && !operation && !assignment ? selection => openPage("customer-tasks", { customerId: customer.id },
         { customerId: customer.id, expectedRevision: customer.revision, selection }) : undefined} />}
+    {customer && !operation && cores.canAccess(CRM_CORE_ID, [{ resource: "customer", action: "link" }]) &&
+      <MappingCandidate definitionId="rental.service-followup" definitionVersion={1}
+        source={{ coreId: "rental", workSourceId: "orders", objectType: "order" }}
+        target={{ coreId: CRM_CORE_ID, objectType: "customer", objectId: customer.id, revision: String(customer.revision) }}
+        fieldLabels={{ source: { status: text("订单状态", "Order status"), completedAt: text("结算时间", "Settled") },
+          target: { name: text("客户名称", "Customer"), kind: text("客户类型", "Type"), lifecycle: text("经营阶段", "Lifecycle") } }}
+        current={current} onRecorded={() => {
+          // 原范围随映射版本失效，必须重新读取后由本人选择本次订单。
+          setLinkRevision(value => value + 1);
+          if (original?.customerId === customer.id) draft?.update(fields => fields?.continuation ? { continuation: fields.continuation } : undefined);
+        }} />}
     {assignment && customer && !ownTasks && <Alert type="info" title={text("只能为本人负责的客户交办跟进。", "Only customers you own can be assigned for follow-up.")} />}
     {operation && <p>{text("本次已有原待办。请先核对收据，另办时移除本次引用。",
       "A task is already linked. Check its receipt or remove the reference to start a separate review.")}</p>}

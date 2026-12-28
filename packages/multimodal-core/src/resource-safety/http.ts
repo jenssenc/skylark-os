@@ -1,8 +1,7 @@
 /** 安全维护HTTP合同由中心纳入原注册、Guard及OpenAPI；安全核对是只读，不能直接提交调度。 */
 import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
-import { TransportHistoryQuery } from "../transport-resources/contracts";
-import { DecideSafetyRecord, SaveSafetyRecord, SafetyGate, SafetyImpactLookup, SafetyPage, SafetyQuery, SafetyReadinessQuery, SafetyReceiptSchema, SafetyRecordSchema } from "./contracts";
+import { DecideSafetyRecord, SaveSafetyRecord, SafetyGate, SafetyHistoryQuery, SafetyImpactLookup, SafetyPage, SafetyQuery, SafetyReadinessQuery, SafetyReceiptSchema, SafetyRecordSchema } from "./contracts";
 import type { MultimodalResourceSafetyService } from "./service";
 const record = z.object({ recordId: z.string().uuid() }).strict(), resource = z.object({ resourceId: z.string().uuid() }).strict();
 const business = { purpose: "business", startsNewBusiness: false } as const;
@@ -10,7 +9,7 @@ const semantic = "同一原事务核当前企业成员、岗位与数据范围�
 export const MULTIMODAL_RESOURCE_SAFETY_HTTP = {
   safetyPage: { ...business, method: "GET", path: "resource-safety-pages", permission: "resource-safety:read", summary: "查询当前受权安全维护资料", query: SafetyQuery, response: SafetyPage },
   safetyGet: { ...business, method: "GET", path: "resource-safety/:recordId", permission: "resource-safety:read", summary: "读取安全资料原事实", params: record, response: SafetyRecordSchema },
-  safetyHistory: { ...business, method: "GET", path: "resource-safety/:recordId/versions", permission: "resource-safety:read", summary: "读取安全资料不可覆盖的版本历史", params: record, query: TransportHistoryQuery, response: SafetyPage },
+  safetyHistory: { ...business, method: "GET", path: "resource-safety/:recordId/versions", permission: "resource-safety:read", summary: "查询安全资料版本历史或指定的原版本", params: record, query: SafetyHistoryQuery, response: SafetyPage },
   safetySave: { ...business, method: "POST", path: "resource-safety", permission: "resource-safety:manage", summary: "保存检查、维修、工作或场站安全草稿", body: SaveSafetyRecord.describe(semantic), response: SafetyReceiptSchema },
   safetyDecide: { ...business, method: "POST", path: "resource-safety/:recordId/actions", permission: "resource-safety:manage", summary: "启用计划、记录检查及维修执行事实", params: record,
     body: DecideSafetyRecord.extend({ action: z.enum(["activate", "record", "retire", "delete_draft", "start", "complete"]) }).describe(semantic), response: SafetyReceiptSchema },
@@ -22,7 +21,7 @@ export const MULTIMODAL_RESOURCE_SAFETY_HTTP = {
 function paging(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
   const query = { ...input } as Record<string, unknown>;
-  for (const key of ["offset", "limit"]) if (typeof query[key] === "string" && /^\d+$/.test(query[key] as string)) query[key] = Number(query[key]);
+  for (const key of ["offset", "limit", "revision"]) if (typeof query[key] === "string" && /^\d+$/.test(query[key] as string)) query[key] = Number(query[key]);
   return query;
 }
 export function createResourceSafetyHttpHandlers(service: MultimodalResourceSafetyService) {

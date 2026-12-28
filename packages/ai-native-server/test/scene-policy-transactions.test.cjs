@@ -9,9 +9,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { fixture, bodies, reference, load, shared, runtime, requestFingerprint } = require('./original-scene-transactions.test.cjs');
 const { composeRequestBoundScenePlanPolicies, composeRequestBoundOriginalTaskActionPolicies } =
-  load('packages/ai-native-server/src/runtime/scenes/request-bound-scenes.application.ts');
-const { PrismaTaskPlanPolicyRepository } = load('packages/ai-native-server/src/runtime/runner/prisma-task-plan-policy.repository.ts');
-const { composeTaskActionPolicyManagement } = load('packages/ai-native-server/src/runtime/task-action-policy-management.composition.ts');
+  load('packages/rental-legacy-ai-server/src/runtime/scenes/request-bound-scenes.application.ts');
+const { PrismaTaskPlanPolicyRepository } = load('packages/rental-legacy-ai-server/src/runtime/runner/prisma-task-plan-policy.repository.ts');
+const { composeTaskActionPolicyManagement } = load('packages/rental-legacy-ai-server/src/runtime/task-action-policy-management.composition.ts');
 const { CoreAccessError } = load('packages/core-host/src/access.ts');
 const root = path.resolve(__dirname, '../../..');
 const temporary = path.join(root, 'output/.tmp/dev2-original-scene-transactions');

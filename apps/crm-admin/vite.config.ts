@@ -63,7 +63,7 @@ export default defineConfig(({ mode, command }) => {
     ? `import { createCrmAdmin, createCrmWorkSources } from "@rental-os/crm-core/admin"; export const crm = { manifest: ${JSON.stringify(crm.manifest)}, contribution: createCrmAdmin({ renewalPolicy: ${aiRuntime} }), workSources: createCrmWorkSources() };`
     : "export const crm = null;";
   const multimodalModule = multimodalPin
-    ? `import { createMultimodalAdmin } from "@rental-os/multimodal-core/admin"; export const multimodal = { manifest: ${JSON.stringify(multimodalPin.manifest)}, contribution: createMultimodalAdmin() };`
+    ? `import { createMultimodalAdmin } from "@rental-os/multimodal-core/admin"; export const multimodal = { manifest: ${JSON.stringify(multimodalPin.manifest)}, contribution: createMultimodalAdmin({ freight: ${aiRuntime && Boolean(multimodalPin.manifest.entries.ai)} }) };`
     : "export const multimodal = null;";
   return {
     envDir: false,

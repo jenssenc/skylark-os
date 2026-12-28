@@ -3,6 +3,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { ExecutionRequest } from "../service";
 import type { TransportAccess, TransportRepository } from "../transport-resources/ports";
 import type { TransportReference } from "../transport-resources/contracts";
+import type { WaybillRecord } from "../waybills/contracts";
 import type { ResourceSafetyPermission, SafetyQuery, SafetyRecord, SafetyReceipt, SafetyImpactLookup } from "./contracts";
 
 export interface ResourceSafetyAccess extends TransportAccess { resourceSafetyPermissions: readonly ResourceSafetyPermission[] }
@@ -21,9 +22,10 @@ export interface ResourceSafetyRepository {
   operation(operationId: string): Promise<SafetyOperation>;
   saveReceipt(receipt: StoredSafetyReceipt): Promise<void>;
 }
+export type SafetyTransportRead = (enterpriseId: string, record: Extract<WaybillRecord, { kind: "trip" | "waybill" }>) => Promise<void>;
 export interface ResourceSafetyStore extends TransportRepository {
   resourceSafety: ResourceSafetyRepository;
-  transportImpacts?: { forResource(resourceId: string, access: ResourceSafetyAccess): Promise<SafetyImpactLookup> };
+  transportImpacts?: { forResource(resourceId: string, access: ResourceSafetyAccess, assertRead?: SafetyTransportRead): Promise<SafetyImpactLookup> };
 }
 export interface ResourceSafetyExecution {
   run<Result>(request: Omit<ExecutionRequest, "permission"> & { principal: CorePrincipal; permission: ResourceSafetyPermission },

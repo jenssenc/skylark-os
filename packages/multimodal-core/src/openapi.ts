@@ -6,6 +6,7 @@ import { AttachmentUploadReceipt, AttachmentUploadLookup } from "./attachments/h
 /** API说明与受控路由使用同一schema；信封沿原平台。 */
 import { coreOpenApiSchema, CoreOpenApiContributionSchema, type CoreOpenApiContribution } from "@rental-os/core-contracts";
 import { MULTIMODAL_HTTP, multimodalHttpRouteId } from "./http";
+import { AI_TASK_METADATA_SCHEMAS } from "@rental-os/platform-contracts";
 import { MULTIMODAL_SUBDOMAIN_MODULES, multimodalSubdomainOpenApiSchema } from "./subdomains/registry";
 import { appendSubdomainServiceOpenApi } from "./subdomains/service-openapi";
 import { z } from "zod";
@@ -57,6 +58,11 @@ import { TransportEventDraftReceipt } from "./waybills/event-drafts/contracts";
 
 /** 公共转换器不解释任意refine；这里只显式投影本Core已知约束，运行时仍使用原schema完整校验。 */
 function multimodalOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
+  if (schema === MULTIMODAL_HTTP.freightQuery.body) return structuredClone(AI_TASK_METADATA_SCHEMAS.AiTaskMetadataQueryDraft);
+  if (schema === MULTIMODAL_HTTP.freightQuery.response) return structuredClone(AI_TASK_METADATA_SCHEMAS.AiTaskMetadataPageDraft);
+  // 委托列表分页与按原号定位各用严格请求体，不能合并成均可省略的字段。
+  if (schema === MULTIMODAL_HTTP.watchQuery.body)
+    return { anyOf: MULTIMODAL_HTTP.watchQuery.body.options.map(value => coreOpenApiSchema(value)) };
   const subdomain = multimodalSubdomainOpenApiSchema(schema);
   if (subdomain) return subdomain;
   if (schema === AttachmentUploadReceipt || schema === AttachmentUploadLookup) {

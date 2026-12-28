@@ -8,7 +8,8 @@ import { CardBadge, CardFacts, CardSection, ListFilterItem, RecordDetailLayout, 
 import { Button as NativeButton } from "@rental-os/platform-admin/native-ui";
 import { EnterpriseSchema, type Party, type Qualification, type SettlementAccount, type CustomerMember } from "@rental-os/multimodal-core/contracts";
 import { MULTIMODAL_HTTP as HTTP } from "@rental-os/multimodal-core/http";
-import { EnterpriseEntry, EnterprisePickerList, useMultimodalListState } from "./transport-resources/shared";
+import { EnterprisePickerList, useMultimodalListState } from "./transport-resources/shared";
+import { EnterpriseBusinessEntry as EnterpriseEntry } from "./enterprise-workspace";
 import {
   CardDividerRow,
   CardMetaList,

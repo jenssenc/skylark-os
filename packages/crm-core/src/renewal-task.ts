@@ -1,6 +1,7 @@
 /** 续租的唯一业务写动作沿原客户待办服务；批准消费和CRM收据使用调用者的同一Native。
  * 本模块不批准、不重建身份/动作键、不开始事务。丢失提交应答只能查原收据。 */
 import type { CorePrincipal } from "@rental-os/core-contracts";
+import type { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CreateCrmCustomerTaskSchema, type CrmCustomerTaskReceipt } from "./customer-task-contracts";
 import { CrmError, CrmIdSchema } from "./contracts";
@@ -14,13 +15,17 @@ export interface CrmRenewalTaskApproval<Tx> {
   replay(transaction: Tx, receipt: Readonly<CrmCustomerTaskReceipt>): Promise<void>;
 }
 export function createCrmRenewalTaskParticipant<Tx extends PlatformCoreTransaction>(
-  input: Parameters<typeof createCrmCustomerAuthority<Tx>>[0]
+  input: Parameters<typeof createCrmCustomerAuthority<Tx>>[0] & { principals: PlatformPrincipalAuthority<Tx> }
 ) {
   const authority = createCrmCustomerAuthority(input);
   const participant = createPostgresCrmCustomerTaskParticipant({ audit: input.audit, authorize: (tx, request) =>
     authority.authorize(tx, { principal: request.principal, action: request.action === "process" ? "update" : request.action,
       purpose: request.purpose, mutation: request.action !== "read" }, "task", request.action === "create" ? ["crm:task:process"] : []) });
   return Object.freeze({
+    readDraftOn<T>(tx: Tx, principal: CorePrincipal, customerId: string, read: () => Promise<T>) {
+      if (principal.audience !== "operator") throw new CrmError("denied", "仅限本人核对跟进草稿");
+      return participant.readForCustomer(tx, principal, CrmIdSchema.parse(customerId), read);
+    },
     verifyAssignmentOn(tx: Tx, principal: CorePrincipal, customerId: string) {
       return participant.join(tx, tasks => tasks.verifyAssignment(structuredClone(principal), customerId));
     },

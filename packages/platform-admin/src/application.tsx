@@ -18,7 +18,7 @@ import type { PlatformAgentLandingReaders } from "./features/workbench/history-d
 import { validateCoreWorkSources } from "./core/work-sources";
 import { agentCapabilityKey, validateAgentCapabilities } from "./features/workbench/agent-capabilities";
 import { assembleAgentContributions } from "./features/workbench/agent-contributions";
-import { validateAgentTaskSources, visibleAgentTaskSources } from './features/workbench/agent-task-sources';
+import { canReadAgentMandates, validateAgentTaskSources, visibleAgentTaskSources } from './features/workbench/agent-task-sources';
 import { useAgentCapabilityDirectory } from "./features/workbench/agent-capability-context";
 import { AdminLoginPage } from "./features/auth/LoginPage";
 import { LoadingState, PageHeading, QueryState, WorkspaceRouteReady } from "./shell";
@@ -68,6 +68,7 @@ const PasswordChangeGate = lazyAdminPage(() => import("./features/auth/PasswordC
 const AccountAppearancePage = lazyAdminPage(() => import("./SettingsPage").then(m => m.AccountAppearancePage));
 const SelfProfilePage = lazyAdminPage(() => import("./SettingsPage").then(m => m.SelfProfilePage));
 const TenantProfilePage = lazyAdminPage(() => import("./SettingsPage").then(m => m.TenantProfilePage));
+const TenantSetupPage = lazyAdminPage(() => import("./features/platform-settings/TenantSetupPage").then(m => m.TenantSetupPage));
 const CoreAccessPage = lazyAdminPage(() => import("./CoreAccessPage").then(m => m.CoreAccessPage));
 const AgentCapabilitiesPage = lazyAdminPage(() => import("./features/agent-capabilities/AgentCapabilitiesPage").then(m => m.AgentCapabilitiesPage));
 const CorePackagesPage = lazyAdminPage(() => import("./features/core-packages/CorePackagesPage").then(m => m.CorePackagesPage));
@@ -288,11 +289,13 @@ function AgentWorkspace() {
   const demo = agentDemo && search.get("demo") === "multimodal" ? "multimodal" : undefined;
   if (!agentPage && !demo) {
     const availability = directory.availability(capabilityId?.split(":", 1)[0], capabilityId);
-    const hasTaskEntry = visibleAgentTaskSources(agentTaskSources ?? [], pages ?? new Map(), cores.canAccess, '*', cores.canReadPage).length > 0;
+    const directoryPages = pages ?? new Map();
+    const hasTaskEntry = visibleAgentTaskSources(agentTaskSources ?? [], directoryPages, cores.canAccess, '*', cores.canReadPage).length > 0;
+    const hasMandateEntry = agentTaskSources?.some(source => canReadAgentMandates(source, directoryPages, cores));
     const capability = capabilityId && directory.data.find(item => agentCapabilityKey(item) === capabilityId && directory.isCurrent(item));
     const missingSelection = capabilityId && !capability
       || conversationId && (!agentWorkspaceChat || !capability || !capability.configuration || !capability.conversationScene);
-    const noCapabilityEntry = !taskList && !directory.data.length && view !== "new" && !hasTaskEntry;
+    const noCapabilityEntry = !taskList && !directory.data.length && view !== "new" && !hasTaskEntry && !hasMandateEntry;
     if (noCapabilityEntry && !missingSelection && !view && !search.has("task") && !search.has("admission")
       && availability.state !== "failed" && availability.state !== "loading") return <Navigate to="/work" replace />;
     if (missingSelection || noCapabilityEntry) {
@@ -307,6 +310,7 @@ function AgentWorkspace() {
           <Alert type="info" title={message} />
         </QueryState>
         {hasTaskEntry && <Button onClick={() => navigate("/agent?view=tasks")}>{en ? "View my tasks" : "查看我的任务"}</Button>}
+        {hasMandateEntry && <Button onClick={() => navigate("/agent?view=mandates")}>{en ? "View mandates" : "查看持续委托"}</Button>}
         {business}
       </>;
     }
@@ -541,6 +545,7 @@ export function createPlatformAdminApplication(input: ApplicationOptions) {
     ...(options.clientAuthorizationPage ? [{ path: clientAuthorizationPath, element: <ClientAuthorization /> }] : []),
     { path: "/settings/appearance", element: <AccountAppearancePage /> },
     { path: "/settings/tenant", element: <TenantSetting federationAvailable={Boolean(FederationSettingsPage)} /> }, { path: "/settings/tenant-appearance", element: <AccountAppearancePage /> },
+    { path: "/settings/tenant-setup", element: <TenantSetupPage /> },
     { path: TENANT_INTEGRATIONS_ROUTE.path, element: <TenantIntegrationsPage /> },
     ...(TenantAiPage ? [{ path: TENANT_AI_SETTINGS_PATH, element: <TenantAiSettings><TenantAiPage /></TenantAiSettings> }] : []),
     { path: "/settings/dispatch", element: <TenantDispatchPage {...options.publicPageContent?.dispatch} /> },

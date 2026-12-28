@@ -10,10 +10,17 @@ function subscribe(notify: () => void) {
   return () => media.removeEventListener("change", notify);
 }
 
+const subscribeNothing = () => () => {};
+
+export function useNarrowListScreen(enabled = true) {
+  return useSyncExternalStore(enabled ? subscribe : subscribeNothing,
+    () => enabled && window.matchMedia(phone).matches, () => false);
+}
+
 /** Change presentation only. The same table keeps its current query, columns and pager. */
 export function useCompactList() {
   const { t } = useLocale();
-  const narrow = useSyncExternalStore(subscribe, () => window.matchMedia(phone).matches, () => false);
+  const narrow = useNarrowListScreen();
   const [full, setFull] = useState(false);
   const label = t(full ? "紧凑列表" : "完整表格");
   const toggle = narrow && <Button type="text" onClick={() => setFull(value => !value)}

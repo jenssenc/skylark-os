@@ -26,6 +26,10 @@ node apps/multimodal-api/dist/prepare-deployment.js <固定底座发行JSON> <�
 
 客户入口显式选择同版公共`PlatformClientAuthModule`、`withPlatformClientGuard`及`composePlatformClientCoreHttpAccess`，复用同一账号仓储、数据库、Auth算法和生命周期。客户与operator仍使用各自的正式主体锁；客户仅取得本人业务权限，企业成员及对象范围由Core再次核验。仅签发会话不分配Core或企业权。原公开认证路径为`/api/platform/client-auth`，业务走已登记的client路由；参见[官网装配](../multimodal-web/README.md)。普通入口未装配 AI、支付、短信及真实外部系统。
 
+### 周期报告与定时发布
+
+在负责本库自动化执行的多式联运宿主上显式设置 `MULTIMODAL_AUTOMATION_WORKER_ENABLED=true`，才会在权限登记完成后启动[原平台作业](../../packages/platform-server/src/modules/automation/worker.ts)。[宿主装配](src/assembly.ts)与报告订阅、官网定时发布共享同一套调度和持久队列，每五秒检查一次。[宿主关闭](src/lifecycle.ts)时停止领取并等本轮处理结束后再断库。默认关闭时仍可保存和确认订阅，计划发布后须由启用作业的宿主实际推进。投递结果以获权读取的原报告及本人站内收据为准。
+
 ### 货主任务选装数据
 
 从[公共 AI 制备入口](../../scripts/prepare-platform-public-ai.cjs)取得固定零 Core 锁和含客户账号迁移的 `ai-native` 数据包，再和含查运任务入口的同版多式联运标准包一起交给[选装制备](src/client-ai-data.ts)。在当前专用构建树准备相容 SDK 并完成普通宿主依赖构建后，先编译数据制备命令：
@@ -53,10 +57,12 @@ T04 的 `customer_project` 输入接受本人来源份额、项目修订、章�
 
 ### 承运商工具发布
 
+独立 API 的[承运商平台适配](src/operator-ai-transport-publication.ts)与[多 Core 协作宿主](../crm-api/src/multimodal-collaboration-ai.ts)分别提供同版 `CarrierTaskPlatform`。发布、关闭和任务登记使用当前平台事务中的原操作收据。宿主核对 `ai.native.use` 目录项，Core 仍按当前租户的订阅状态和有效权益判断能否新办。核对失联操作时沿用原租户、办理人、操作号与动作，缺少收据来源时保留待核状态。
+
 同一选装入口通过[承运商发布参加者](src/operator-ai-transport-publication.ts)及[原operator路由](src/operator-ai-transport-publication-http.ts)登记 `GET /api/platform/multimodal/carrier-task-publication`、同路径 `POST` 和 `POST /operation`。当前完整租户配置管理员明确选择 `multimodal.carrier` v1 的已声明 R0／R1 工具、期限和累计资源政策，沿原计划政策与操作审计保存；缺政策默认不发布，客户、受限空间和未经授权的配置请求不能进入。
 
 该配置不授予企业／合同／字段读写权，不执行工具、不自动启动 Task，也不登记 R2／R3 模型动作。原 Task 创建及执行仍须当前权益、已绑定的实际工具来源和成果门禁；缺任何参加者保持不可用。发布或撤回均按原修订及原操作号核对，历史回执读取原保存快照，响应不确定或查无回执都不能换号重发。货主原六条任务接口及其单独发布政策保持，普通未选装 AI 的宿主不新增依赖。
 
 ### 承运商任务执行与恢复
 
-同一选装宿主通过[承运商任务服务](src/operator-ai-transport.ts)与[承运商任务 HTTP 入口](src/operator-ai-transport-http.ts)登记七条受控 operator 路由：`POST /api/platform/multimodal/carrier-tasks/{prepare,preparation-receipt,create,creation-receipt,execute,recover,result}`。入口复用原 operator Guard、`createPublicTenantTaskAuthority`、商业权益锁、`operatorTransportNative` 10 项原服务桥和 `operatorTransportDraftReceipts` 草稿收据核对。未装配的服务（线路搜索、资源窗容量、自动化政策）保持 fail-closed 拒绝，不注册 R2/R3 模型执行；R1 草稿步骤的成果回读与中断恢复均在同 Native 复核原操作收据及完整计量，不换号重发。
+同一选装宿主通过[承运商任务 HTTP 入口](src/operator-ai-transport-http.ts)登记七条受控 operator 路由 `POST /api/platform/multimodal/carrier-tasks/{prepare,preparation-receipt,create,creation-receipt,execute,recover,result}`。入口复用原 operator Guard、`createPublicTenantTaskAuthority`、商业权益锁和同一事务的运输服务。[承运商任务服务](../../packages/multimodal-core/src/ai/transport/carrier-requests.ts)与组合工作台共用工具发布、原任务和计量。T06 按确认合同读取线路，回读历史方案时复核当时的引用和当前对象权限。R1 草稿步骤回读与恢复须核清原操作收据及完整计量。资源窗容量、自动化政策和 R2/R3 执行仍受原装配限制。

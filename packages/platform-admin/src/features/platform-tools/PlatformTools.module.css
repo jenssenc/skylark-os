@@ -9,6 +9,49 @@
   flex: none;
 }
 
+.recordHeading,
+.compactRecord {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.compactRecord {
+  padding-block: var(--space-3);
+}
+
+.recordActions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.compactRecord .recordActions {
+  grid-column: 1 / -1;
+}
+
+.recordDrawer :global(.arc-drawer-footer) {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 639px) {
+  .recordDrawer:global([data-rental-arc-drawer][data-side="right"]) {
+    max-width: 100vw;
+    width: 100vw !important;
+    border-radius: 0;
+  }
+
+  .recordDrawer :global(.arc-drawer-footer) button {
+    flex: 1;
+  }
+}
+
 .toolbarHint {
   display: inline-flex;
   align-items: center;

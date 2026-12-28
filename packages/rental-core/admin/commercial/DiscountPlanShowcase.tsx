@@ -4,12 +4,13 @@
  * 接入后端时保留本组件的 rows 结构，替换数据来源和按钮回调即可。
  */
 import { useEffect, useMemo, useState } from "react";
-import { App, Typography } from "antd";
+import { Typography } from "antd";
 import { motion } from "motion/react";
 import { ArrowRight, CalendarRange, History, PencilLine, Power, Send, ShieldCheck } from "lucide-react";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import {
   Accordion,
+  App,
   ListFilterBar,
   ListFilters,
   ListSection,

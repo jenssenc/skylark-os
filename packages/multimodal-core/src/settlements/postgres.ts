@@ -10,9 +10,10 @@ import { ChargeAdjustmentSchema, ChargeDueSchema, ChargeSchema, CloseoutSchema, 
   type BusinessReference, type Charge, type ChargeAdjustment, type ChargeDue, type Closeout, type CostAllocation, type FeeSourceReference,
   type MoneyMovement, type ReconciliationDraft, type Refund, type RevenueRecognition, type SettlementAllocation, type SettlementQuery, type Statement, type StatementRepositoryQuery, type TradeLink } from "./contracts";
 import type { SettlementRepository } from "./ports";
-import { isNoReceivableCharge, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "./ledger";
+import { assertRevenueRegions, isNoReceivableCharge, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "./ledger";
 import { assertChargeDue } from "./charge-due";
 import { validRetainedFixedTotals } from "./charge-quantity-changes";
+import { assertClaimInvoiceReviews } from "./claim-finance/authority";
 import { PostgresPaymentOrderRepository } from "./payment-orders/postgres";
 import type { SettlementReadScope } from "./list-scope/contracts";
 import { settlementListPredicate, type SettlementListKind } from "./list-scope/postgres";
@@ -95,9 +96,25 @@ export class PostgresSettlementRepository implements SettlementRepository {
       ${query.direction ? sql`AND direction=${query.direction}` : empty} ${query.businessId ? sql`AND business_id=${query.businessId}` : empty}`, scope);
   }
   charge(enterpriseId: string, id: string) { return this.find("charge", ChargeSchema, enterpriseId, sql`id=${id}`); }
+  async receivableRevision(enterpriseId: string, id: string, revision: number) {
+    // 重新准备同一来源及追加差额都可能复用同一版费用。仅相同正文可合并。
+    const rows = await this.tx.$queryRaw<Array<{ charge: unknown }>>(sql`
+      SELECT DISTINCT "settlement_result" -> 'value' AS "charge" FROM "multimodal_operations"
+      WHERE "tenant_id"=${this.tenantId} AND "enterprise_id"=${enterpriseId}
+        AND "settlement_result" ->> 'kind' = 'charge'
+        AND "settlement_result" #>> '{value,id}' = ${id}
+        AND "settlement_result" #>> '{value,revision}' = ${String(revision)}
+      LIMIT 2`);
+    if (!rows.length) return;
+    const charge = ChargeSchema.parse(rows[0].charge);
+    if (rows.length !== 1 || charge.tenantId !== this.tenantId || charge.enterpriseId !== enterpriseId || charge.id !== id
+      || charge.revision !== revision || charge.direction !== "receivable") return settlementConflict("应收费用与原修订收据不一致");
+    return charge;
+  }
   chargeBySource(enterpriseId: string, source: FeeSourceReference) { return this.find("charge", ChargeSchema, enterpriseId, sql`source_kind=${source.kind} AND source_id=${source.id} AND source_line=${source.lineId}`); }
   async saveCharge(value: Charge, expectedRevision: number) {
     ChargeSchema.parse(value); requireBalancedAmounts(value.amounts);
+    assertClaimInvoiceReviews(value);
     if (value.noReceivable && !isNoReceivableCharge(value)) return settlementConflict("无应收核定只可保存准确的原非入账零额费用");
     if (!validRetainedFixedTotals(value)) return settlementConflict("维持总价须保留本费用连续的原核价记录");
     if (!expectedRevision && value.state !== "draft") throw new MultimodalError("state_conflict", "新费用须先保存待确认依据");
@@ -106,7 +123,12 @@ export class PostgresSettlementRepository implements SettlementRepository {
       if (previous.state === "confirmed") {
         if (value.state !== "confirmed") throw new MultimodalError("state_conflict", "已确认费用不能退回草稿");
         const history = previous.retainedFixedTotals ?? [], next = value.retainedFixedTotals ?? [];
-        if (next.length === history.length + 1) {
+        const reviews = value.claimInvoiceReviews ?? [], before = previous.claimInvoiceReviews ?? [];
+        if (reviews.length === before.length + 1) {
+          if (reviews.at(-1)?.chargeRevision !== value.revision || JSON.stringify(before) !== JSON.stringify(reviews.slice(0, -1)))
+            return settlementConflict("理赔票据适用性须追加本次复核，不得覆盖原依据");
+          this.unchanged(previous, value, ["claimInvoiceReviews"]);
+        } else if (next.length === history.length + 1) {
           if (next.at(-1)?.chargeRevision !== value.revision || JSON.stringify(history) !== JSON.stringify(next.slice(0, -1)))
             return settlementConflict("维持总价须追加本次核定，不得覆盖原核价");
           this.unchanged(previous, value, ["retainedFixedTotals"]);
@@ -184,6 +206,7 @@ export class PostgresSettlementRepository implements SettlementRepository {
   revenue(enterpriseId: string, id: string) { return this.find("revenue", RevenueRecognitionSchema, enterpriseId, sql`id=${id}`); }
   appendRevenue(value: RevenueRecognition) {
     RevenueRecognitionSchema.parse(value); requirePositiveAmount(value.amountNet);
+    assertRevenueRegions(value);
     return this.save("revenue", value, 0, [[sql`charge_id`, value.chargeId], [sql`performance_id`, value.performanceId], [sql`original_id`, value.originalId], [sql`kind`, value.kind], [sql`recognized_at`, new Date(value.recognizedAt)]]);
   }
   movements(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope) {
@@ -264,6 +287,25 @@ export class PostgresSettlementRepository implements SettlementRepository {
     });
   }
   statement(enterpriseId: string, id: string) { return this.find("statement", StatementSchema, enterpriseId, sql`id=${id}`); }
+  async statementSubmissions(enterpriseId: string, ids: readonly string[]) {
+    const operations = new Map<string, string>();
+    if (!ids.length) return operations;
+    // 提交后两方确认均为空。后续单方确认也可能是 pending，不能据此推迟出账时间。
+    const rows = await this.tx.$queryRaw<Array<{ id: string; operationId: string }>>(sql`
+      SELECT "settlement_result" #>> '{value,id}' AS "id", "operation_id" AS "operationId"
+      FROM "multimodal_operations"
+      WHERE "tenant_id"=${this.tenantId} AND "enterprise_id"=${enterpriseId}
+        AND "settlement_result" ->> 'kind' = 'statement'
+        AND "settlement_result" #>> '{value,id}' IN (${join([...ids])})
+        AND "settlement_result" #>> '{value,state}' = 'pending'
+        AND "settlement_result" #> '{value,ownerConfirmation}' = 'null'::jsonb
+        AND "settlement_result" #> '{value,counterpartyConfirmation}' = 'null'::jsonb`);
+    for (const row of rows) {
+      if (operations.has(row.id)) settlementConflict("原账单存在多份提交收据");
+      operations.set(row.id, row.operationId);
+    }
+    return operations;
+  }
   statementsForCharge(enterpriseId: string, chargeId: string) {
     return this.list("statement", StatementSchema, enterpriseId, sql`id IN (SELECT statement_id FROM "multimodal_statement_items" WHERE tenant_id=${this.tenantId} AND enterprise_id=${enterpriseId} AND charge_id=${chargeId})`);
   }

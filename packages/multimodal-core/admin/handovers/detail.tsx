@@ -1,10 +1,12 @@
 /** 详情沿当前企业回读，每次命令携原版本；未知只核原号，不按超时重做。 */
 import { receivingWaybillAction } from "../waybills/receiving-source";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, CorePage, Form, ListSection, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { RecordDetailLayout, RecordDetailStack } from "@rental-os/platform-admin/ui";
 import { HandoverRecordKind, HandoverRecordSchema, HandoversPage } from "../../src/handovers/contracts";
+import { isReverseHandoverExecution } from "../../src/handovers/execution-contracts";
+import { compare, decimal } from "../../src/billing/decimal";
 import { MULTIMODAL_HANDOVERS_HTTP } from "../../src/handovers/http";
 import { sameSharedBoxArrival } from "../../src/handovers/whole-box-contracts";
 import { Id } from "../../src/enterprise-contracts";
@@ -23,11 +25,22 @@ export function HandoverDetailPage() {
 function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; kind: HandoverRecordKind }) {
   const attachments = useWeighingAttachmentActivity();
   const { request, queryKey } = useCoreRequest(), { can, navigate } = useHandoverNavigation(), session = useCoreSession(), [form] = Form.useForm<Values>(), [action, setAction] = useState<string>(), [actionRevision, setActionRevision] = useState<number>();
-  const operation = useHandoverOperation(enterpriseId, kind, id), query = useQuery({ queryKey: [...queryKey, "handover-detail", enterpriseId, kind, id], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-    const value = HandoverRecordSchema.parse(await request(recordPath(enterpriseId, kind, id), { signal })); if (value.kind !== kind || value.value.id !== id) throw new Error("当前资料与原页面不符"); return value;
+  const operation = useHandoverOperation(enterpriseId, kind, id);
+  const recorded = operation.receipt?.records.find(row => row.kind === kind && row.id === id);
+  const query = useQuery({ queryKey: [...queryKey, "handover-detail", enterpriseId, kind, id], meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+    const value = HandoverRecordSchema.parse(await request(recordPath(enterpriseId, kind, id), { signal }));
+    if (value.kind !== kind || value.value.id !== id) throw new Error("当前资料与原页面不符");
+    if (recorded && value.value.revision < recorded.revision) throw new Error("当前资料尚未更新到收据版本，请重新读取");
+    return value;
   } });
+  // 原收据可以同时包含交接与存储。无论直接办理或核对恢复，都从本对象重读详情。
+  const { refetch } = query;
+  useEffect(() => {
+    if (operation.receipt) void refetch();
+  }, [operation.receipt, refetch]);
   const { allowed, active } = useEnterpriseWorkAccess(enterpriseId, "dispatch");
-  const record = query.error || query.isPlaceholderData ? undefined : query.data;
+  const waitingForReceipt = Boolean(recorded && query.data && query.data.value.revision < recorded.revision);
+  const record = query.error || query.isPlaceholderData || waitingForReceipt ? undefined : query.data;
   const commands = allowed && record ? availableCommands(record, enterpriseId, session.data?.subjectId, can) : [], command = commands.find(value => value.id === action);
   const shared = command?.id === "confirm" && record?.kind === "handover" ? record.value.wholeBoxTransfer?.sharedArrival : undefined;
   const boxQuery = useQuery({ queryKey: [...queryKey, "handover-shared-box", enterpriseId, id, record?.value.revision], enabled: Boolean(shared) && !operation.receipt && !operation.unknown,
@@ -40,21 +53,29 @@ function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
       return rows;
     } });
   const boxMembers = shared && !boxQuery.isFetching && !boxQuery.error ? boxQuery.data : undefined, awaitingBox = Boolean(shared && !boxMembers);
-  const changedRevision = Boolean(action && record && actionRevision !== record.value.revision);
+  const changedRevision = Boolean(!operation.receipt && action && record && actionRevision !== record.value.revision);
   const disabled = !record || query.isFetching || operation.busy || operation.unknown || !operation.ready || Boolean(operation.receipt) || changedRevision;
   const editor = useCoreForm({ form, permissions: permit(command?.route.permission ?? "handovers:read"), disabled: disabled || awaitingBox || attachments.busy || !command, onSave: async (values: Values) => {
     if (!record || !command || disabled || awaitingBox || attachments.busy) throw new Error("当前原状态不可办理");
     return operation.execute(`/${command.route.path.replace(":enterpriseId", enterpriseId).replace(":id", id)}`, commandPayload(command, record, values, boxMembers));
   } });
+  const readCurrent = async () => {
+    await refetch({ throwOnError: true });
+    operation.prepareNext();
+    form.resetFields();
+    setAction(undefined);
+    editor.markClean();
+  };
+  const reading = query.isFetching || editor.busy || operation.busy;
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: "返回交接与场站列表", slot: "navigation", to: destination("handovers-enterprise", { enterpriseId }) }];
   if (operation.unknown) actions.push({ id: "reconcile", kind: "command", label: "核对原办理", execute: async () => { const receipt = await operation.reconcile(); editor.markClean(); return receipt; } });
-  else if (operation.receipt) actions.push({ id: "reload", kind: "command", label: "读取当前版本", execute: async () => { await query.refetch({ throwOnError: true }); operation.prepareNext(); form.resetFields(); setAction(undefined); editor.markClean(); } });
+  else if (operation.receipt) actions.push({ id: "reload", kind: "command", label: "读取当前版本", disabled: reading, execute: readCurrent });
   else {
     actions.push({ id: "refresh", kind: "command", label: "刷新当前资料", disabled: editor.dirty || attachments.dirty || attachments.busy || editor.busy || operation.busy, execute: async () => { await query.refetch({ throwOnError: true }); form.resetFields(); setAction(undefined); editor.markClean(); } });
     if (allowed && record && (active || (kind !== "station" && kind !== "stay")) && !(record.kind === "handover" && record.value.directTarget) && record.value.operatorEnterpriseId === enterpriseId
       && (record.value.state === "draft" || record.kind === "station" && record.value.state === "suspended")) actions.push({ id: "edit", kind: "navigate", label: "修改草稿", permissions: permit(kind === "quality" ? "handovers:inspect" : "handovers:manage"), to: destination("handovers-edit", { enterpriseId, kind, recordId: id }), disabled });
     if (command) actions.push({ id: "apply", kind: "command", label: command.label, emphasis: "primary", permissions: permit(command.route.permission), disabled: disabled || awaitingBox || attachments.busy, pending: editor.busy,
-      confirmation: `确认${command.label}？请核对实际数量、时间、原版本和凭证。`, confirmTone: command.dangerous ? "danger" : undefined,
+      confirmation: `${command.label}？请核对实际数量、时间、原版本和凭证。`, confirmTone: command.dangerous ? "danger" : undefined,
       execute: async () => editor.submit(await form.validateFields()) });
     if (action) actions.push({ id: "clear-command", kind: "command", label: "清除本次输入", disabled: !record || operation.busy || attachments.busy || editor.busy || !operation.ready,
       confirmation: editor.dirty || attachments.dirty ? "清除尚未提交的本次办理输入？已记录的原业务不受影响。" : undefined,
@@ -81,10 +102,28 @@ function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
     to: destination("handovers-detail", { enterpriseId, kind: "handover", recordId: record.value.handoverId }) });
   if (record?.kind === "task") actions.push({ id: "task-stay", kind: "navigate", label: "原存储关系", disabled: editor.busy || operation.busy,
     to: destination("handovers-detail", { enterpriseId, kind: "stay", recordId: record.value.stayId }) });
+  if (allowed && record?.kind === "task" && record.value.process === "rework" && record.value.qualityId && record.value.operatorEnterpriseId === enterpriseId) {
+    const task = record.value, qualityId = record.value.qualityId;
+    const locked = editor.busy || editor.dirty || operation.busy || attachments.dirty || attachments.busy;
+    actions.push({ id: "rework-quality", kind: "navigate", label: "原返工检验", permissions: permit("handovers:read"), disabled: locked,
+      to: destination("handovers-detail", { enterpriseId, kind: "quality", recordId: qualityId }) });
+    if (task.projectTransfer && (task.state === "completed" || task.state === "cancelled" && task.completed.length)) {
+      actions.push({ id: "rework-recheck", kind: "navigate", label: "返工后复检", permissions: permit("handovers:inspect"), disabled: locked,
+        to: destination("project-quality-recheck", { enterpriseId, orderId: task.projectTransfer.receiver.orderId, qualityId }) });
+    }
+  }
   if (allowed && active && record && session.data?.tenantId && session.isCurrent("multimodal") && can("handovers:read") && can("waybills:read") && can("waybills:manage")
     && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle") {
     const next = receivingWaybillAction(record, { tenantId: session.data.tenantId, enterpriseId });
     if (next) actions.push({ ...next, disabled: disabled || editor.busy || editor.dirty || attachments.busy || attachments.dirty });
+  }
+  if (record?.kind === "pickup_handover" && record.value.state === "confirmed" && record.value.operatorEnterpriseId === enterpriseId
+    && !isReverseHandoverExecution(record.value.receiverExecution) && can("exceptions:read") && can("handovers:read")
+    && record.value.lines.some(line => record.value.accepted.some(actual => actual.positionId === line.positionId
+      && compare(decimal(line.quantity), decimal(actual.acceptedQuantity)) > 0))) {
+    actions.push({ id: "pickup-shortages", kind: "navigate", label: "核对交出短少", disabled: reading || operation.unknown || editor.dirty || attachments.busy || attachments.dirty,
+      permissions: [...permit("exceptions:read"), ...permit("handovers:read")],
+      to: destination("exceptions-pickup-shortages", { enterpriseId, orderId: record.value.orderId, handoverId: id }) });
   }
   const receiving = record?.kind === "handover" && record.value.state === "confirmed" && record.value.receiverEnterpriseId === enterpriseId ? record.value
     : record?.kind === "stay" && record.value.state === "received" && record.value.operatorEnterpriseId === enterpriseId ? record.value : undefined;
@@ -99,18 +138,21 @@ function Detail({ enterpriseId, id, kind }: { enterpriseId: string; id: string; 
   if (transfer && (record!.value.enterpriseId === enterpriseId || transfer.receiverEnterpriseId === enterpriseId && transfer.receiver.basis.kind === "direct_contract"))
     actions.push({ id: "project", kind: "navigate", label: "本方项目计划", permissions: permit("plans:read"), disabled: editor.busy || operation.busy,
       to: destination("transport-project-plans", { enterpriseId, projectId: transfer.receiver.projectId }) });
-  if (record?.kind === "handover" && record.value.state === "confirmed" && record.value.receiverEnterpriseId === enterpriseId && record.value.destinationPositionIds.length) {
-    const orderId = record.value.projectTransfer?.receiver.orderId ?? (record.value.reverseTransfer?.source.projectId ? record.value.reverseTransfer.receiver.orderId : undefined);
-    if (allowed && orderId) actions.push({ ...projectQualityAction(enterpriseId, orderId), disabled: disabled || editor.busy });
+  if (allowed && (record?.kind === "handover" || record?.kind === "pickup_handover") && record.value.state === "confirmed"
+    && record.value.receiverEnterpriseId === enterpriseId && record.value.destinationPositionIds.length) {
+    const orderId = record.kind === "pickup_handover"
+      ? (isReverseHandoverExecution(record.value.receiverExecution) ? undefined : record.value.orderId)
+      : record.value.projectTransfer?.receiver.orderId ?? (record.value.reverseTransfer?.source.projectId ? record.value.reverseTransfer.receiver.orderId : undefined);
+    if (orderId) actions.push({ ...projectQualityAction(enterpriseId, orderId), disabled: disabled || editor.busy || editor.dirty || attachments.dirty || attachments.busy });
   }
   if (allowed && !disabled && record?.kind === "quality" && record.value.state === "recorded" && record.value.evaluation?.outcome !== "passed" && record.value.holdId && record.value.operatorEnterpriseId === enterpriseId) actions.push({ id: "recheck", kind: "navigate", label: "安排复检", permissions: permit("handovers:inspect"), to: destination("handovers-prepare", { enterpriseId, kind: "quality", sourceId: id }) });
-  // 写命令只经页头公共确认执行；表单回车不旁路确认直接写入。
-  return <Form form={form} layout="vertical" disabled={disabled || editor.busy} onValuesChange={editor.formProps.onValuesChange}><UnsavedChangesGuard dirty={editor.dirty || attachments.dirty || operation.unknown} busy={editor.busy || attachments.busy || operation.busy} />
+  // 字段与写命令单独锁定，收据、原号核对和返回始终在锁定范围外。回车不能跳过页头确认。
+  return <Form form={form} layout="vertical" onValuesChange={editor.formProps.onValuesChange}><UnsavedChangesGuard dirty={editor.dirty || attachments.dirty || operation.unknown} busy={editor.busy || attachments.busy || operation.busy} />
     <RecordDetailLayout title={record ? recordTitle(record) : "交接与场站资料"} onBack={() => navigate("handovers-enterprise", { enterpriseId })}
       header={<CorePage<Values> title={record ? recordTitle(record) : "交接与场站资料"} actions={actions}>{null}</CorePage>}>
-      <HandoverFeedback operation={operation} error={editor.error} />
+      <HandoverFeedback operation={operation} error={action && editor.error} current={{ kind, id, reading, readCurrent }} />
       {changedRevision && <Alert type="warning" title="原办理版本已变化" description="本次输入未提交。请清除本次输入并核对当前资料后重新选择动作。" />}
-      <QueryState loading={query.isPending || query.isPlaceholderData} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{record && <RecordDetailStack>
+      <QueryState loading={query.isPending || query.isPlaceholderData || (waitingForReceipt && !query.error)} error={query.error} onRetry={() => refetch({ throwOnError: true })}>{record && <RecordDetailStack>
         {!operation.receipt && !operation.unknown && commands.length > 0 && <ListSection title="本次办理"><Select aria-label="选择办理动作" value={action} disabled={disabled || editor.dirty || attachments.dirty || attachments.busy || editor.busy} options={commands.map(value => ({ value: value.id, label: value.label }))} onChange={next => {
           setAction(next); setActionRevision(record.value.revision); form.resetFields();
           if (next === "confirm" && (record.kind === "handover" || record.kind === "pickup_handover")) {

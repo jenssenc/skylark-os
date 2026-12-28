@@ -1,10 +1,10 @@
 /** 蓝票保留原金额，红票抵减一次；蓝票与原蓝票行的红冲占用分别计算，未知外发不释放。 */
 import type { BillingTotals } from "../billing/contracts";
-import { add, compare, decimal, divide, exact, money, multiply, fromMoney } from "../billing/decimal";
+import { compare, decimal, exact, standardTaxAmounts } from "../billing/decimal";
 import { moneyCents, positiveMoney, requireBalancedAmounts, requirePositiveAmount, settlementConflict, signedMoney } from "../settlements/ledger";
-import { InvoiceQuotaSchema, RedInvoiceQuotaSchema, type InvoiceAllocation, type InvoiceBasis, type InvoiceBook, type InvoiceObservation, type InvoiceRequest } from "./contracts";
+import { invoiceHeld, InvoiceQuotaSchema, RedInvoiceQuotaSchema, type InvoiceAllocation, type InvoiceBasis, type InvoiceBook, type InvoiceObservation, type InvoiceRequest } from "./contracts";
+export { invoiceHeld };
 export const invoiceConflict = settlementConflict;
-export const invoiceHeld = (value: InvoiceRequest) => ["approved", "issuing", "unknown"].includes(value.state);
 export const amountFields = ["net", "tax", "gross"] as const;
 export function sumInvoiceAmounts(values: BillingTotals[]): BillingTotals {
   for (const value of values) requireBalancedAmounts(value);
@@ -15,13 +15,11 @@ export const withinInvoiceAmounts = (value: BillingTotals, limit: BillingTotals)
 export function validateInvoiceAmounts(value: BillingTotals, tax: InvoiceBasis["tax"], external = false, priceBasis?: InvoiceBasis["priceBasis"]) {
   requireBalancedAmounts(value); requirePositiveAmount(value.gross);
   if (tax.treatment === "standard") {
-    if (tax.rate === null || compare(decimal(tax.rate), exact(1n)) > 0) invoiceConflict("普通计税须为已核实的0至1税率");
+    if (tax.rate === null || compare(decimal(tax.rate), exact(1n)) > 0) return invoiceConflict("普通计税须为已核实的0至1税率");
     if (!external) {
-      if (!priceBasis) invoiceConflict("原开票依据未保存含税或未税计价口径，须核实后追加版本，不能套用当前配置");
-      const valid = priceBasis === "inclusive"
-        ? money(divide(fromMoney(value.gross), add(exact(1n), decimal(tax.rate!))), tax.rounding) === value.net
-        : money(multiply(fromMoney(value.net), decimal(tax.rate!)), tax.rounding) === value.tax;
-      if (!valid) invoiceConflict("申请价税与原计价税基、精度和舍入快照不符");
+      if (!priceBasis) return invoiceConflict("原开票依据未保存含税或未税计价口径，须核实后追加版本，不能套用当前配置");
+      const expected = standardTaxAmounts(priceBasis === "inclusive" ? value.gross : value.net, priceBasis, tax.rate, tax.rounding);
+      if (!sameInvoiceAmounts(expected, value)) invoiceConflict("申请价税与原计价税基、精度和舍入快照不符");
     }
   } else {
     if (tax.rate !== null) invoiceConflict("特殊或免税口径不能套用普通税率");

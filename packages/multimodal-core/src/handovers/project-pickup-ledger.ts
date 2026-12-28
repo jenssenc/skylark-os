@@ -1,11 +1,12 @@
 /** 节点双签只移动原合同/项目数量账；冻结、差异、位置和原收据由调用方同 Native 提交。 */
-import { compare, decimal, exact, subtract } from "../billing/decimal";
+import { add, compare, decimal, exact, subtract } from "../billing/decimal";
 import { expectPlanRevision } from "../transport-plans/context";
 import { planConflict, positive, positionAvailability, quantity } from "../transport-plans/rules";
-import type { ProjectPlanRecord, ProjectPosition, ProjectHold } from "../transport-plans/project-contracts";
+import type { ProjectPlanRecord, ProjectPosition, ProjectHold, ProjectMovement } from "../transport-plans/project-contracts";
 import type { HandoversContext } from "./ports";
 import type { PickupHandover } from "./contracts";
 import type { HandoverCargoTransactions } from "./ledger";
+import { assertPickupHandoverConfirmationIn } from "./pickup-history";
 import { assertProjectPickupCapacityIn, projectPickupFactsIn, projectPickupPosition, type ProjectPickupScope } from "./project-pickup-context";
 const lineAt = (position: ProjectPosition, amount = position.quantity) => ({ positionId: position.id, batchId: position.batchId,
   lineId: position.lineId, unit: position.unit, quantity: amount });
@@ -106,10 +107,69 @@ export class ProjectPickupCargo {
       }
     }
     if (!from.length) planConflict("未实收任何货物请拒绝交接，不能生成空保管转移");
-    const movement: import("../transport-plans/project-contracts").ProjectMovement = { ...scope.projects.workflow.stamp(context, scope.receiver.project.id),
+    const movement: ProjectMovement = { ...scope.projects.workflow.stamp(context, scope.receiver.project.id),
       state: "recorded", contractId: scope.receiver.order.id, actorEnterpriseId: scope.receiver.executorEnterpriseId, operationId, movementType: "handover", from, to, reversedMovementId: null,
       source: { kind: "handover", id: value.id, revision: value.revision + 1 }, occurredAt, evidence, measurement: null };
     changes.push({ kind: "movement", value: movement }); await this.save(context, scope, changes);
     return { movementId: movement.id, destinationPositionIds: to.map(line => line.positionId), holdIds };
+  }
+
+  /** 申请只核对，确认时在同一事务锁定交出和实收位置后再核一次，防止其间发生领用。 */
+  async correctionIn(context: HandoversContext, scope: ProjectPickupScope, value: PickupHandover) {
+    await context.store.transportPlans.projects.lockPositions([...value.lines.map(line => line.positionId), ...value.destinationPositionIds]);
+    const facts = await projectPickupFactsIn(context, scope);
+    const movement = await assertPickupHandoverConfirmationIn(context, value, facts.movements);
+    if (facts.movements.some(row => row.reversedMovementId === movement.id)) planConflict("节点实收已经更正");
+    const positions = new Map(facts.positions.map(row => [row.id, row]));
+    const sources = value.lines.map(line => {
+      const source = positions.get(line.positionId);
+      if (!source || !projectPickupPosition(scope, source)) planConflict("原节点交出位置的合同或保管关系已变化");
+      const original = movement.from.find(row => row.positionId === source.id);
+      if (original && (original.batchId !== source.batchId || original.lineId !== source.lineId || original.unit !== source.unit))
+        planConflict("节点交出位置与原实收移动的货物批次不符");
+      return { source, original };
+    });
+    const targets = movement.to.map((line, index) => {
+      const target = positions.get(line.positionId), source = positions.get(movement.from[index].positionId);
+      if (!target || !source || target.contractId !== value.orderId || target.custodianEnterpriseId !== value.receiverEnterpriseId
+        || target.location.kind !== "node" || target.location.node.id !== value.node.id || target.location.node.version !== value.node.version
+        || target.receivingFlowId !== scope.receiver.flow.id || target.receivingCommissionId !== scope.receiver.commission!.id
+        || target.sourceFlowId !== source.sourceFlowId || target.batchId !== line.batchId || target.lineId !== line.lineId || target.unit !== line.unit)
+        planConflict("节点实收位置与原委托、批次或保管企业不符");
+      if (compare(decimal(target.quantity), decimal(line.quantity)) !== 0
+        || facts.reservations.some(row => row.positionId === target.id && row.state !== "released")
+        || facts.movements.some(row => row.id !== movement.id && row.from.some(part => part.positionId === target.id))
+        || facts.holds.some(row => row.positionId === target.id && row.state === "frozen" && row.sourceId !== value.id))
+        planConflict("节点实收已有下游领用、数量移动或其他隔离，不能直接更正");
+      return target;
+    });
+    const holds = facts.holds.filter(row => row.sourceId === value.id && row.state === "frozen");
+    if (holds.length !== value.holdIds.length) planConflict("原交接差异隔离已变化，须核对后续处置");
+    for (const hold of holds) {
+      const position = positions.get(hold.positionId);
+      if (!value.holdIds.includes(hold.id) || !position || hold.contractId !== value.orderId || hold.responsibleEnterpriseId !== position.custodianEnterpriseId
+        || hold.lineId !== position.lineId || hold.unit !== position.unit || ![...value.lines, ...movement.to].some(row => row.positionId === position.id))
+        planConflict("节点更正只能释放本次实收涉及的短少或货况隔离");
+    }
+    return { movement, sources, targets, holds };
+  }
+
+  async reverseIn(context: HandoversContext, scope: ProjectPickupScope, value: PickupHandover, operationId: string, occurredAt: string, evidence: string) {
+    const { movement, sources, targets, holds } = await this.correctionIn(context, scope, value);
+    const changes: ProjectPlanRecord[] = [];
+    for (const target of targets) changes.push({ kind: "position", value: { ...this.touch(context, scope, target), quantity: "0" } });
+    for (const { source, original } of sources) {
+      // 短少量始终留在原位，只加回确实移走的实收量。零实收行也须推进解除隔离后的位置版本。
+      const restored = original ? quantity(add(decimal(source.quantity), decimal(original.quantity))) : source.quantity;
+      changes.push({ kind: "position", value: { ...this.touch(context, scope, source), quantity: restored } });
+    }
+    for (const hold of holds) changes.push({ kind: "hold", value: this.release(context, scope, hold, evidence) });
+    const reverse: ProjectMovement = { ...scope.projects.workflow.stamp(context, scope.receiver.project.id),
+      state: "recorded", actorEnterpriseId: value.receiverEnterpriseId, contractId: value.orderId, operationId, movementType: "handover",
+      from: movement.to, to: movement.from, reversedMovementId: movement.id, source: { kind: "handover", id: value.id, revision: value.revision + 1 },
+      occurredAt, evidence, measurement: null };
+    changes.push({ kind: "movement", value: reverse });
+    await this.save(context, scope, changes);
+    return reverse.id;
   }
 }

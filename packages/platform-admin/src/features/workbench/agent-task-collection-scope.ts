@@ -3,7 +3,7 @@
 import type { CoreRegisteredPage, CoreScopeReference } from '@rental-os/core-contracts';
 import type { useCoreSession } from '../../core/useCoreSession';
 import { supportsAgentTaskAttention } from './agent-task-attention-source';
-import { agentTaskSourceIsMine, visibleAgentTaskSources, type PlatformAgentTaskSource } from './agent-task-sources';
+import { agentTaskSourceIsMine, canReadAgentMandates, visibleAgentTaskSources, type PlatformAgentTaskSource } from './agent-task-sources';
 import type { AgentTaskPagePosition } from './agent-task-collection-location';
 
 export type AgentTaskCollectionView = 'home' | 'tasks' | 'attention' | 'recent';
@@ -20,15 +20,19 @@ export interface AgentTaskSourceBinding {
   readonly generation: number;
 }
 
-export function agentTaskSourcesForView(sources: readonly PlatformAgentTaskSource[], view: AgentTaskCollectionView) {
-  return view === 'home' || view === 'tasks' ? sources.filter(agentTaskSourceIsMine) : sources;
+export function agentTaskSourcesForView(sources: readonly PlatformAgentTaskSource[], _view: AgentTaskCollectionView) {
+  // Decisions and recent visits are personal task views too. Organizational
+  // supervision keeps its own registered read page and field projection.
+  return sources.filter(agentTaskSourceIsMine);
 }
 
 export function agentWorkbenchScopeCoreIds(menuCoreIds: readonly string[], sources: readonly PlatformAgentTaskSource[],
-  pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>, cores: Pick<ReturnType<typeof useCoreSession>, 'canAccess' | 'canReadPage'>,
+  pages: ReadonlyMap<string, CoreRegisteredPage<unknown>>, cores: Pick<ReturnType<typeof useCoreSession>, 'canAccess' | 'canReadPage' | 'data' | 'isCurrent'>,
   view: AgentTaskCollectionView | 'new'): string[] {
   const forView = view === 'new' ? [] : agentTaskSourcesForView(sources, view);
   const taskSources = visibleAgentTaskSources(view === 'attention' ? forView.filter(supportsAgentTaskAttention) : forView,
     pages, cores.canAccess, '*', cores.canReadPage);
-  return [...new Set([...menuCoreIds, ...taskSources.map(source => source.coreId)])].sort((left, right) => left.localeCompare(right));
+  const mandates = view === 'home' ? forView.filter(source => canReadAgentMandates(source, pages, cores)) : [];
+  return [...new Set([...menuCoreIds, ...taskSources.map(source => source.coreId), ...mandates.map(source => source.coreId)])]
+    .sort((left, right) => left.localeCompare(right));
 }

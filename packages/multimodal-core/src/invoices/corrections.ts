@@ -7,13 +7,15 @@ import { InvoiceBookSchema, InvoiceCorrectionSchema, InvoiceRequestSchema, redIn
   type InvoiceBook, type InvoiceDocument, type InvoiceRequest } from "./contracts";
 import type { InvoiceContext, InvoiceContextRunner } from "./context";
 import { invoiceBookDocument } from "./documents";
-import { matchingHeader } from "./matching";
+import { assertInvoiceOriginalResolved, assertLinkedRequest, matchingHeader } from "./matching";
+import { hasInvoiceExternalFactIn } from "./requests";
 import { amountFields, assertInvoiceQuota, invoiceConflict, invoiceHeld, sameInvoiceAmounts, sumInvoiceAmounts, validateInvoiceAmounts } from "./ledger";
 export class InvoiceCorrectionService {
   constructor(private readonly runner: InvoiceContextRunner) {}
   private async original(context: InvoiceContext, bookId: string) {
     Id.parse(bookId); const repository = context.store.invoices, book = await repository.book(context.enterprise.id, bookId);
-    if (!book || book.state !== "quarantined" || book.activeMatchId) invoiceConflict("只可处理尚未进入费用分配的隔离原票");
+    if (!book || book.id !== bookId || book.tenantId !== context.access.tenantId || book.enterpriseId !== context.enterprise.id
+      || book.state !== "quarantined" || book.activeMatchId) invoiceConflict("只可处理尚未进入费用分配的隔离原票");
     const document = await invoiceBookDocument(repository, book!);
     if (!document || document.tenantId !== context.access.tenantId || document.colour !== "blue" || await repository.documentVoided(document.id)) invoiceConflict("须为未依法作废的真实隔离蓝票");
     return { book: book!, document: document! };
@@ -31,6 +33,7 @@ export class InvoiceCorrectionService {
   }
   private async prepareLines(context: InvoiceContext, bookId: string, selections: z.infer<typeof SaveInvoiceCorrectionRequest>["lines"], excludingRequestId?: string) {
     const { book, document } = await this.original(context, bookId);
+    await assertInvoiceOriginalResolved(context.store.invoices, context.enterprise.id, document.id);
     const known = (await context.store.invoices.corrections(context.enterprise.id, bookId)).filter(value => value.blueBookId === bookId);
     if ((await context.store.invoices.documentRedIds(document.id)).some(id => !known.some(value => value.redDocumentId === id)))
       invoiceConflict("原税票已有尚未在本企业核实的真实红票，须先核明原结果再申请红冲");
@@ -52,10 +55,17 @@ export class InvoiceCorrectionService {
     const parsed = SaveInvoiceCorrectionRequest.parse(input);
     return this.runner.change(principal, enterpriseId, "invoices:prepare", "invoice-correction-request", parsed, async context => {
       const previous = parsed.id ? await context.store.invoices.request(enterpriseId, parsed.id) : undefined;
-      if (parsed.id && !previous) throw new MultimodalError("not_found", "原纠错申请不存在");
+      if (parsed.id && (!previous || previous.id !== parsed.id || previous.enterpriseId !== enterpriseId || previous.tenantId !== context.access.tenantId))
+        throw new MultimodalError("not_found", "原纠错申请不存在");
       this.runner.expected(previous, parsed.expectedRevision);
       if (previous && (previous.purpose !== "correction" || !["draft", "returned"].includes(previous.state))) invoiceConflict("只有尚未外发的原纠错草稿可以重新准备");
+      if (previous) {
+        await this.runner.assertResultAccess(context, { kind: "request", value: previous });
+        if (previous.lines.some(line => line.rawOriginal?.bookId !== parsed.bookId) || await hasInvoiceExternalFactIn(context, previous))
+          invoiceConflict("原纠错申请不能换接其他蓝票，已有外发或真实票据依据时须核对原结果");
+      }
       const { book, document, lines } = await this.prepareLines(context, parsed.bookId, parsed.lines, previous?.id);
+      if (previous && previous.counterpartyId !== book.counterpartyId) invoiceConflict("原纠错申请的往来方与本企业原蓝票不符");
       const value = InvoiceRequestSchema.parse({ ...this.runner.stamp(context, previous), purpose: "correction", colour: "red", counterpartyId: book.counterpartyId,
         header: document.header, lines, amounts: sumInvoiceAmounts(lines.map(line => line.amounts)), state: "draft", redConfirmation: null,
         externalOperationId: null, externalReference: null, resultEvidence: null, documentId: null, evidence: parsed.evidence });
@@ -66,8 +76,9 @@ export class InvoiceCorrectionService {
     const first = value.lines[0].rawOriginal;
     if (value.purpose !== "correction" || value.colour !== "red" || !first || value.lines.some(line => line.basis !== null || line.originalAllocationId !== null || line.rawOriginal?.bookId !== first.bookId))
       invoiceConflict("原纠错申请的原票行快照不完整");
-    const { lines } = await this.prepareLines(context, first!.bookId, value.lines.map(line => ({ chargeId: line.chargeId, documentLineId: line.rawOriginal!.line.lineId, amounts: line.amounts })), value.id);
-    if (JSON.stringify(lines) !== JSON.stringify(value.lines)) invoiceConflict("原票纠错依据已变化，须退回重审");
+    const { book, document, lines } = await this.prepareLines(context, first!.bookId, value.lines.map(line => ({ chargeId: line.chargeId, documentLineId: line.rawOriginal!.line.lineId, amounts: line.amounts })), value.id);
+    if (book.counterpartyId !== value.counterpartyId || JSON.stringify(document.header) !== JSON.stringify(value.header)
+      || JSON.stringify(lines) !== JSON.stringify(value.lines)) invoiceConflict("原票纠错依据已变化，须退回重审");
   }
   resolve(principal: CorePrincipal, enterpriseId: string, bookId: string, input: unknown) {
     const parsed = ResolveInvoiceCorrection.parse(input);
@@ -75,18 +86,17 @@ export class InvoiceCorrectionService {
       const { book: blue, document: original } = await this.original(context, bookId), repository = context.store.invoices;
       this.runner.expected(blue, parsed.expectedRevision);
       const red = await repository.book(enterpriseId, parsed.redBookId);
-      if (!red || red.state !== "quarantined" || red.activeMatchId || red.counterpartyId !== blue.counterpartyId || red.direction !== blue.direction) invoiceConflict("须关联本企业同一对方尚未匹配的真实红票");
+      if (!red || red.id !== parsed.redBookId || red.tenantId !== context.access.tenantId || red.enterpriseId !== enterpriseId
+        || red.state !== "quarantined" || red.activeMatchId || red.counterpartyId !== blue.counterpartyId || red.direction !== blue.direction) invoiceConflict("须关联本企业同一对方尚未匹配的真实红票");
       this.runner.expected(red, parsed.expectedRedRevision);
       const document = await invoiceBookDocument(repository, red!);
       if (!document || document.tenantId !== context.access.tenantId || document.colour !== "red") invoiceConflict("更正结果须为真实红票");
-      for (const documentId of [original.id, document!.id]) if ((await repository.documentObservations(enterpriseId, documentId)).some(value => value.state === "pending"))
-        invoiceConflict("原蓝红票仍有同号内容差异，须先核实原票内容");
-      const headerKey = (value: InvoiceDocument) => JSON.stringify([value.header.seller.kind, value.header.seller.legalName, value.header.seller.taxId,
-        value.header.buyer.kind, value.header.buyer.legalName, value.header.buyer.taxId, value.header.currency, value.header.invoiceType, value.header.channel]);
-      if (headerKey(original) !== headerKey(document!)) invoiceConflict("更正红票须保留原蓝票销购主体、币种和渠道");
+      for (const documentId of [original.id, document!.id]) await assertInvoiceOriginalResolved(repository, enterpriseId, documentId);
+      if (!matchingHeader(original.header, document!.header)) invoiceConflict("更正红票须保留原蓝票销购主体、币种和渠道");
       const request = red!.requestId ? await repository.request(enterpriseId, red!.requestId) : undefined;
       if (red!.requestId && (!request || request.purpose !== "correction" || request.colour !== "red" || !invoiceHeld(request)
         || request.documentId !== document!.id || !matchingHeader(request.header, document!.header))) invoiceConflict("该红票须核对同一原纠错申请占用、主体和真实结果，不能转接其他申请");
+      if (request) assertLinkedRequest(red!, request);
       if (request && !redInformationSettled(request.redConfirmation)) invoiceConflict("请先核明原纠错申请的红字信息确认，真实红票及原占用继续保留");
       const lines: z.infer<typeof InvoiceCorrectionSchema>["lines"] = [];
       for (const originalLine of original.lines) {
@@ -125,6 +135,7 @@ export class InvoiceCorrectionService {
       const blueRequest = fullyReversed && blue.requestId ? await repository.request(enterpriseId, blue.requestId) : undefined;
       if (fullyReversed && blue.requestId && (!blueRequest || blueRequest.purpose !== "business" || blueRequest.colour !== "blue" || blueRequest.documentId !== original.id))
         invoiceConflict("完整红冲只能结束本张原蓝票关联的开具请求，原申请与结果关系尚待核实");
+      if (blueRequest) assertLinkedRequest(blue, blueRequest);
       if (blueRequest && invoiceHeld(blueRequest) && (!matchingHeader(blueRequest.header, original.header)
         || !sameInvoiceAmounts(blueRequest.amounts, original.amounts)) && !parsed.discrepancyEvidence)
         invoiceConflict("完整红冲票面与原蓝票申请不一致，须核明原申请完整结果后才结束剩余占用");

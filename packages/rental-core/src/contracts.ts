@@ -764,6 +764,8 @@ export interface RentalCarrierShipmentEvent {
   workspaceId: string;
   orderId: string;
   type: RentalCarrierShipmentEventType;
+  /** 整单签收、交寄凭证核实的计租阶段，仅在读取时提供。依据不足、时间冲突或旧宿主省略。 */
+  billingStage?: "awaiting_signature" | "started" | "stopped";
   occurredAt: string;
   carrierName: string;
   trackingNumber: string;
@@ -6176,11 +6178,20 @@ export interface RentalAssignmentState {
     readonly version: "rental-fulfillment-issue-1";
     readonly code: "resource_shortage" | "assigned_resource_unavailable" | "configuration_unavailable" | "allocation_incomplete";
   };
-  history: Array<{ id: string; at: string; actor: string; action: string; reason?: string; before: RentalAllocation[]; after: RentalAllocation[] }>;
+  history: Array<{
+    id: string; at: string; actor: string; action: string; reason?: string;
+    /** 新版后台在本次提交中携带的关联号和提交前修订。旧记录及自动分配可缺省。 */
+    submissionId?: string; expectedRevision?: number;
+    before: RentalAllocation[]; after: RentalAllocation[];
+  }>;
   operationLock?: { ownerId: string; ownerName: string; token: string; expiresAt: string };
 }
 
 export interface ManageRentalAllocationRequest {
+  /** 只用于在原订单历史中定位提交，不替代原幂等键、授权或修订校验。 */
+  submissionId?: string;
+  /** 人工核对的原时段。续租会改变有效归还时刻，分配修订可能仍相同。 */
+  expectedPeriod?: { startAt: string; endAt: string };
   action: "preassign" | "lock" | "unlock" | "release" | "reassign";
   expectedRevision: number;
   selections?: Array<{ reservationId: string; itemGroupId?: string; assetIds?: string[]; quantity?: number }>;
@@ -6409,15 +6420,24 @@ export type RentalOrderSortField = (typeof RENTAL_ORDER_SORT_FIELDS)[number];
  * （兼容既有调用方），给了任一分页参数才返回 `RentalOrderPage` 信封。
  */
 export interface RentalOrderListQuery {
+  fulfillmentMode?: RentalFulfillmentMode;
+  /** 按订单最后更新时刻筛选。成对传入含时区时间，含起点、不含终点，与租期及承运事件独立。 */
+  updatedFrom?: string;
+  updatedBefore?: string;
   /** 仅筛选有对应承运事件的寄送订单，按订单分页。 */
   shipment?: "all" | "outbound" | "return";
+  /** 仅匹配同订单、同方向、同运单号的最新承运事件。 */
+  shipmentStatus?: RentalCarrierShipmentEventType;
+  /** 按同方向同运单号的最后一次承运事件筛选。随 shipment 成对传入含时区的完整时间戳，起点含、终点不含。 */
+  shipmentUpdatedFrom?: string;
+  shipmentUpdatedBefore?: string;
   /** 宿主已校验的门店筛选，仅与原地点/dataScope范围求交，不授予访问权。 */
   locationId?: string;
   page?: number;
   /** 缺省 `RENTAL_ORDER_LIST_DEFAULT_PAGE_SIZE`，上限 `RENTAL_ORDER_LIST_MAX_PAGE_SIZE`。 */
   pageSize?: number;
   status?: RentalCoreOrderStatus;
-  /** 订单号、客户名、企业主体名（会员快照）或付款主体客户 id 的模糊匹配。 */
+  /** 订单号、下单时的商品名、客户名、企业主体名（会员快照）或付款主体客户 id 的模糊匹配。 */
   keyword?: string;
   /**
    * 租期区间：订单的**当前**归还时间（`effectiveEndAt ?? endAt`）晚于 `from`
@@ -6435,7 +6455,11 @@ export interface RentalOrderListQuery {
 
 export interface RentalOrderPage {
   /** Only for paged shipment reads. No evidence files or operator identity. */
-  shipments?: Pick<RentalCarrierShipmentEvent, "orderId" | "type" | "occurredAt" | "trackingNumber" | "carrierName">[];
+  shipments?: Array<Pick<RentalCarrierShipmentEvent, "orderId" | "type" | "occurredAt" | "trackingNumber" | "carrierName" | "billingStage">>;
+  /** 回显服务端实际使用的时间范围，供新页面识别尚未支持时间筛选的宿主。 */
+  shipmentWindow?: { from: string; before: string };
+  /** 服务端已实际应用的履约状态。 */
+  shipmentStatus?: RentalCarrierShipmentEventType;
   items: RentalOrder[];
   page: number;
   pageSize: number;
@@ -6444,6 +6468,10 @@ export interface RentalOrderPage {
 }
 
 export interface RentalOrderListSummary {
+  /** 仅寄送查询返回。按运单跨页计数，保留除 shipmentStatus 外的全部筛选。 */
+  shipmentCounts?: Record<RentalCarrierShipmentEventType, number>;
+  /** 普通分页列表已筛选状态时，提供其余条件下各状态的跨页数量。 */
+  availableStatuses?: RentalOrderListSummary["statusBreakdown"];
   statusBreakdown: { status: RentalCoreOrderStatus; count: number }[];
   pendingFeeCount: number;
 }

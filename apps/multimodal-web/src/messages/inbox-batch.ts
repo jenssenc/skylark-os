@@ -4,7 +4,7 @@ import { ClientError, type ClientAction, type ClientItem, type ClientLifetime, t
   type ClientPageRequest, type ClientRoute, type ClientScope } from "@rental-os/platform-client-contracts";
 import { createCustomerCommunicationClientRoutes, CUSTOMER_COMMUNICATION_ROUTES as inbox,
   type CustomerCommunicationClientRequest } from "@rental-os/multimodal-core/client-communications";
-import { INBOX_DATES_ROUTE, inboxReceivedRange } from "./inbox-received-range";
+import { INBOX_DATES_ROUTE, inboxReceivedRange, messageTime } from "./inbox-received-range";
 
 export const INBOX_BATCH_ROUTE = "message-inbox-batch";
 const destinations = { archive: "message-inbox-batch-archive", clear: "message-inbox-batch-clear" } as const;
@@ -143,7 +143,7 @@ export function customerInboxBatchRoutes(http: CustomerCommunicationClientReques
     const items: ClientItem[] = [{ id: "inbox", title: "返回消息列表", destination: { routeId: range ? INBOX_DATES_ROUTE : inbox.inbox, params: filters } }];
     for (const row of rows) {
       const next = ids.has(row.id) ? live.filter(value => value.id !== row.id) : [...live, Snapshot.parse(row)];
-      items.push({ id: row.id, title: `${ids.has(row.id) ? "取消选择" : "选择"}：${row.title}`, detail: row.receivedAt,
+      items.push({ id: row.id, title: `${ids.has(row.id) ? "取消选择" : "选择"}：${row.title}`, detail: messageTime(row.receivedAt),
         status: ids.has(row.id) ? "已选" : undefined, destination: { routeId: INBOX_BATCH_ROUTE, params: { ...filters, selected: selectionParam(next) } } });
     }
     for (const item of page.items) if ((item.id === "previous" || item.id === "next") && item.destination?.routeId === inbox.inbox) {
@@ -163,9 +163,9 @@ export function customerInboxBatchRoutes(http: CustomerCommunicationClientReques
       const allowed = !stale && live.length > 0 && !(operation === "archive" && filters.state === "archived");
       const items: ClientItem[] = [{ id: "choose-again", title: "返回批量选择",
         destination: { routeId: INBOX_BATCH_ROUTE, params: { ...filters, selected: selectionParam(live) } } }];
-      if (!allowed) return { title: labels[operation], description: "当前页已没有完整的原选择，请返回列表核对。", items, emptyText: "没有可确认的消息。" };
-      for (const target of live) items.push({ id: target.id, title: rows.find(row => row.id === target.id)!.title, detail: target.receivedAt });
-      return { title: `核对${labels[operation]}`, description: `${range?.description ?? ""}仅处理下列 ${live.length} 条本人接收记录；接收截止 ${cutoff(live)}。${operation === "clear"
+      if (!allowed) return { title: labels[operation], description: "当前页已没有完整的原选择，请返回列表核对。", items, availableActionIds: [], emptyText: "没有可确认的消息。" };
+      for (const target of live) items.push({ id: target.id, title: rows.find(row => row.id === target.id)!.title, detail: messageTime(target.receivedAt) });
+      return { title: `核对${labels[operation]}`, description: `${range?.description ?? ""}仅处理下列 ${live.length} 条本人接收记录；接收截止 ${messageTime(cutoff(live))}。${operation === "clear"
         ? "确认后这些消息不再出现在本人的消息列表，其他收件人和业务证据不受影响。" : "归档后可在已归档列表移回收件箱。"}`,
         items, emptyText: "没有可确认的消息。", actionBasis: JSON.stringify(live) };
     }

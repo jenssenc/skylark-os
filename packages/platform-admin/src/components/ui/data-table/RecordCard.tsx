@@ -117,8 +117,12 @@ function PreviewContent({ owner, kind, hasMedia, children }: { owner: string; ki
 export function CardMetric({ value, label, suffix }: { value: ReactNode; label: ReactNode; suffix?: ReactNode }) {
   return <div className={styles.metric}><div className={styles.metricValue}>{value}{suffix && <span className={styles.metricSuffix}>{suffix}</span>}</div><div className={styles.secondary}>{label}</div></div>;
 }
-export function CardFacts({ items }: { items: Array<{ label: string; value: ReactNode }> }) {
-  return <dl className={styles.facts}>{items.map((item, index) => <div key={`${item.label}-${index}`}><dt>{item.label}</dt><dd>{item.value}</dd></div>)}</dl>;
+export function CardFacts({ items }: { items: Array<{ label: string; value: ReactNode; fullWidth?: boolean }> }) {
+  return <dl className={styles.facts}>{items.map((item, index) => (
+    <div key={`${item.label}-${index}`} style={item.fullWidth ? { gridColumn: "1 / -1" } : undefined}>
+      <dt>{item.label}</dt><dd>{item.value}</dd>
+    </div>
+  ))}</dl>;
 }
 export function CardSection({ title, children }: { title: string; children: ReactNode }) {
   return <section className={styles.section}><h4>{title}</h4>{children}</section>;

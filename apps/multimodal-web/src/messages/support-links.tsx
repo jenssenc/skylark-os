@@ -117,6 +117,9 @@ export async function readCustomerSupportLinks(http: OrdersClientRequest, routeI
     const kind = TransportComplaintKind.safeParse(request.params.kind);
     if (!kind.success) return [];
     const subject = await transportExceptionOrderSubject(http, id, kind.data, scope, lifetime, displayed);
+    // 分批签收和异常页本身已有原合同入口。客服缺权时也保留该入口，避免额外显示同一订单。
+    if (displayed?.items.some(({ destination }) => destination && localName(destination.routeId) === transport.order
+      && destination.params?.id === subject.source.id)) return complaintLinks(http, subject, scope, lifetime);
     return orderWithComplaintLinks(http, subject, scope, lifetime);
   }
   if (route !== routes.detail) throw new ClientError("denied");

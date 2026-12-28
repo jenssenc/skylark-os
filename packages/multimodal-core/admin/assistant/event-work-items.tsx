@@ -23,9 +23,9 @@ export function EventWorkItemsPanel(props: EventWorkItemsProps) {
             : view.state === "waiting_assignment" || view.state === "not_applicable" ? <>
               <Alert type="info" title={view.state === "waiting_assignment" ? text.waiting : text.empty}
                 description={view.state === "waiting_assignment" ? text.waitingDetail : text.emptyDetail} />
-              {props.openOrigin ? <Button htmlType="button" disabled={disabled} onClick={event => {
+              {props.openOrigin && <Button htmlType="button" disabled={disabled} onClick={event => {
                 event.stopPropagation(); void controls.run(props.openOrigin!);
-              }}>{text.origin}</Button> : <p role="status">{text.noNavigation}</p>}
+              }}>{text.origin}</Button>}
             </> : view.value?.items.map(item => {
               const display = eventWorkItemPresentation(item, locale), navigate = props.navigation?.[item.target.kind];
               return <ListSection key={item.key} title={display.title} extra={<>
@@ -37,7 +37,7 @@ export function EventWorkItemsPanel(props: EventWorkItemsProps) {
                 {display.note && <Alert type={item.state === "changed" ? "warning" : "info"} title={display.note} />}
                 <RecordFacts items={[
                   { key: "target", label: text.target, value: `${text[item.target.kind]} · ${item.target.id}` },
-                  { key: "responsibility", label: text.responsibility, value: eventWorkItemResponsibility(props, item) ?? text.responsibilityMissing },
+                  { key: "responsibility", label: text.responsibility, value: eventWorkItemResponsibility(props, item, locale) ?? text.responsibilityMissing },
                   { key: "business-state", label: text.businessState, value: eventWorkItemBusinessState(item, locale) },
                   { key: "current-revision", label: text.currentRevision, value: item.currentRevision },
                   { key: "source", label: text.source, value: `${text[item.source.kind]} · ${item.source.id}` },
@@ -47,7 +47,6 @@ export function EventWorkItemsPanel(props: EventWorkItemsProps) {
                   { key: "delivery", label: text.delivery, value: display.delivery },
                 ]} />
                 <p>{display.deliveryDetail}</p>
-                {!navigate && <p role="status">{text.noNavigation}</p>}
               </ListSection>;
             })}
     </QueryState>

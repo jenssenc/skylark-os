@@ -12,8 +12,33 @@ import { uncollectedCustodian } from "./uncollected-reverse-source";
 import type { ExceptionsContext } from "./ports";
 import { ExceptionCargoScope, type ExceptionCargoRecord, type ExceptionMovement, type ExceptionPosition } from "./cargo-scope";
 import { assertCompleteSealedReceipt, deliveryBoxScopeIn } from "./sealed-delivery";
+import { pickupShortagesIn } from "./pickup-shortage";
 
 export class ExceptionCargoTransactions extends ExceptionCargoScope {
+  async transferPickupShortageIn(context: ExceptionsContext, order: Order, incidentId: string,
+    source: Omit<NonNullable<Incident["pickupShortage"]>, "reportOperationId" | "originalHoldId">, occurredAt: string, evidence: string) {
+    if (!order.projectScope) return planConflict("须从本项目原交接转办短少");
+    const original = await context.store.handovers.get("pickup_handover", source.handoverId);
+    if (!original || original.orderId !== order.id || !original.lines.some(line => line.positionId === source.positionId))
+      return planConflict("短少须来自本合同原交出行");
+    await this.lock(context, order, [source.positionId]);
+    const { pickup, rows } = await pickupShortagesIn(this, context, order.enterpriseId, source.handoverId);
+    expectPlanRevision(pickup, source.expectedRevision);
+    const row = rows.find(item => item.positionId === source.positionId);
+    if (!row || row.incidentId || row.hold.state !== "frozen" || row.hold.revision !== 1 || !pickup.receivedAt
+      || Date.parse(occurredAt) < Date.parse(pickup.receivedAt)) return planConflict("请核对原双签时间及尚未转办的短少量");
+    expectPlanRevision(row.position, source.expectedPositionRevision);
+    // 先锁原位，等量换到异常名下。任何一步失败都回滚，短少绝不短暂成为可发货量。
+    const hold = this.freeze(context, order, row.position, row.shortage, incidentId, "交出短少待调查");
+    await this.save(context, order, [
+      { kind: "hold", value: this.release(context, order, row.hold, evidence) },
+      { kind: "hold", value: hold },
+      { kind: "position", value: this.touch(context, order, row.position) }
+    ]);
+    return { originalHoldId: row.hold.id, affected: { positionId: row.position.id, lineId: row.position.lineId,
+      unit: row.unit, quantity: row.shortage, holdId: hold.id } };
+  }
+
   private line(position: ExceptionPosition, amount = position.quantity) {
     return { positionId: position.id, batchId: position.batchId, lineId: position.lineId, unit: position.unit, quantity: amount };
   }

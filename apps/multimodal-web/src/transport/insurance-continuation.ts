@@ -1,4 +1,4 @@
-/** 本人保单登记的原号定位与撤回后续读；原件核验、真实撤保和理赔仍由原业务分别办理。 */
+/** 本人保单登记、撤回及按原异常补件。原件核验、真实撤保和理赔仍由原业务分别办理。 */
 import { z } from "zod";
 import { ClientError, type ClientItem, type ClientLifetime, type ClientOperationReference, type ClientPageRequest,
   type ClientRoute, type ClientScope } from "@rental-os/platform-client-contracts";
@@ -22,6 +22,8 @@ const PolicySource = z.object({ kind: z.literal("policy"), value: z.object({ id:
   revision: Revision, state: z.enum(["draft", "documented", "cancelled", "withdrawn"]), scope: z.enum(["contract", "project"]),
   projectId: Id.optional(), shareCoverageWithProject: z.boolean(), withdrawalEvidence: z.string().nullable() }) });
 const FormSource = z.object({ id: Id, orderId: Id, revision: Revision, kind: z.literal("policy"), state: z.literal("draft") });
+const SupplementSource = z.object({ id: Id, orderId: Id, revision: Revision, kind: z.literal("incident"),
+  state: z.literal("open"), insuranceCaseId: Id });
 
 async function readPolicy(http: OrdersClientRequest, factory: InsuranceClientFactory, id: string, scope: ClientScope, lifetime: ClientLifetime,
   navigation?: Parameters<InsuranceClientFactory>[1]) {
@@ -104,7 +106,22 @@ export function withCustomerInsuranceContinuation(factory: InsuranceClientFactor
       if (basis.data.revision !== value.revision) throw new ClientError("stale");
       return { ...page, items: [...page.items, original, ...links] };
     };
-    return { ...port, insuranceWithdraw, record: (request, scope, lifetime) => request.params.kind === "policy"
+    const insuranceSupplement: ClientRoute["load"] = async (request, scope, lifetime) => {
+      const page = await port.insuranceSupplement(request, scope, lifetime);
+      lifetime.assertCurrent();
+      // 补件只属于本次读取的一宗报案。同一异常下的其他案件不能沿用当前表单。
+      const basis = SupplementSource.parse(JSON.parse(page.actionBasis ?? "null"));
+      if (basis.id !== request.params.id || basis.insuranceCaseId !== request.params.caseId
+        || page.items.filter(row => row.id === "insurance-" + basis.insuranceCaseId).length !== 1) throw new ClientError("unavailable");
+      const links: ClientItem[] = [
+        { id: "insurance-incident", title: "查看原异常与保险进度", detail: "异常号 " + basis.id + " · 修订 " + basis.revision,
+          destination: { routeId: routes.record, params: { id: basis.id, kind: "incident", orderId: basis.orderId } } },
+        { id: "insurance-order", title: "核对责任合同", detail: "合同号 " + basis.orderId,
+          destination: { routeId: orderRoute, params: { id: basis.orderId } } }
+      ];
+      return { ...page, items: [...page.items, ...links] };
+    };
+    return { ...port, insuranceWithdraw, insuranceSupplement, record: (request, scope, lifetime) => request.params.kind === "policy"
       ? read(request, scope, lifetime).then(({ page }) => page) : port.record(request, scope, lifetime) };
   };
 }

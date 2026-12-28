@@ -21,9 +21,10 @@ export interface CrmBinding {
 }
 type RenewalObservation = Awaited<ReturnType<CollaborationMemberReads<Tx>["readTargetOn"]>> & { hash: string };
 export interface CrmHostConnection {
+  renewalWatch?: { onApplicationBootstrap(): void; onModuleDestroy(): Promise<void> };
   /** Original member-read capability, never a cross-Core execution permit. */
   renewalReads?: {
-    readOn(tx: Tx, principal: PlatformPrincipal, customerId: string): Promise<RenewalObservation>;
+    readOn(tx: Tx, principal: PlatformPrincipal, customerId: string, lookup?: unknown): Promise<RenewalObservation>;
     revalidateOn(tx: Tx, principal: PlatformPrincipal, observation: RenewalObservation): Promise<RenewalObservation>;
   };
   cores: AutomationCoreParticipants<Tx>;

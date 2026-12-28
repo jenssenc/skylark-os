@@ -3,12 +3,21 @@ import { add, compare, decimal, exact, subtract } from "../billing/decimal";
 import { planConflict, positionAvailability, quantity } from "../transport-plans/rules";
 import { reversePositionCustody } from "../transport-plans/contract-reverse-custody";
 import { reverseCommissionExecutionReference, type ReverseExecutionScope } from "../transport-plans/reverse-execution-scope";
-import type { RetainedOriginCustody } from "../transport-plans/reverse-cargo";
+import type { RetainedOriginCustody, ReversePosition } from "../transport-plans/reverse-cargo";
 import { isReverseHandoverExecution, type HandoverExecutionReference } from "./execution-contracts";
 import type { ProjectExecutionStage } from "../transport-plans/project-execution-scope";
 import type { HandoversWorkflow } from "./context";
 import type { HandoversContext } from "./ports";
 import type { PickupHandover } from "./contracts";
+
+/** 从已核对版本的原账位置截取双签所需的最小货物依据。 */
+export function pickupSourceSnapshot(lines: PickupHandover["lines"], positions: readonly ReversePosition[]) {
+  return lines.map(({ positionId, expectedRevision }) => {
+    const position = positions.find(row => row.id === positionId);
+    if (!position || position.revision !== expectedRevision) planConflict("交出位置与原货物版本不符");
+    return { positionId, batchId: position.batchId, lineId: position.lineId, unit: position.unit };
+  });
+}
 
 export async function pickupHandoverScopeIn(workflow: HandoversWorkflow, context: HandoversContext, reference: HandoverExecutionReference,
   stage: ProjectExecutionStage = "read") {

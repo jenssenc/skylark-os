@@ -3,7 +3,8 @@ import { useId, useState } from "react";
 import { ClientError, type ClientRoute } from "@rental-os/platform-client-contracts";
 import { clientHash } from "@rental-os/platform-client-web";
 import type { ClientPageSupplementContext } from "@rental-os/platform-client-web/customer";
-import { createCustomerCommunicationClientRoutes, CUSTOMER_COMMUNICATION_ROUTES as messages,
+import { websiteCommunicationRoutes } from "./inbox-settings";
+import { CUSTOMER_COMMUNICATION_ROUTES as messages,
   type CustomerCommunicationClientRequest } from "@rental-os/multimodal-core/client-communications";
 import { INBOX_BATCH_ROUTE, inboxFilters } from "./inbox-batch";
 import { INBOX_DATES_ROUTE, inboxReceivedRange } from "./inbox-received-range";
@@ -19,11 +20,11 @@ export function customerInboxDatesRoute(http: CustomerCommunicationClientRequest
       const filters = inboxFilters(request);
       if (request.search) delete filters.offset;
       const { offset: _offset, ...returnFilters } = filters;
-      const original = createCustomerCommunicationClientRoutes({ request(path, input, life) {
+      const original = websiteCommunicationRoutes({ request(path, input, life) {
         life.assertCurrent();
         if (path !== "/my/messages/inbox" || input.method !== "get") throw new ClientError("denied");
         return http.request(path, { ...input, query: { ...input.query, ...range.query } }, life);
-      } }).find(route => route.id === messages.inbox);
+      } }, {}).find(route => route.id === messages.inbox);
       if (!original) throw new ClientError("unavailable");
       const page = await original.load({ params: filters, search: "" }, scope, lifetime);
       lifetime.assertCurrent();

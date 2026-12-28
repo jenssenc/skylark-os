@@ -34,9 +34,15 @@ export const TradeLinkSchema = z.object({ id: SettlementId, tenantId: PlatformId
 export type TradeLink = z.infer<typeof TradeLinkSchema>;
 const RetainedFixedTotal = z.object({ operationId: SettlementId, chargeRevision: Revision, actorId: PlatformId, recordedAt: z.string().datetime(),
   revisedFixedTotal: RevisedFixedTotal, evidence: BillingEvidence }).strict();
+// 理赔税票是否适用由原财务岗另核。应收应付、免税和核销均不能替代该判据。
+const ClaimInvoiceBasis = z.object({ applicability: z.enum(["required", "not_applicable"]),
+  reference: z.string().trim().min(1).max(191), evidence: BillingEvidence, amounts: BillingTotals }).strict();
+const ClaimInvoiceReview = ClaimInvoiceBasis.extend({ operationId: SettlementId, chargeRevision: Revision,
+  claimRevision: Revision, actorId: PlatformId, recordedAt: z.string().datetime() }).strict();
 export const ChargeSchema = z.object({ ...stamp, tradeId: SettlementId, business: BusinessReference, source: FeeSourceReference,
   project: FinancialProjectSnapshot.nullable().optional(),
   claim: ClaimFeeBasisSchema.optional(),
+  claimInvoiceReviews: z.array(ClaimInvoiceReview).min(1).optional(),
   contractPricing: ContractChargePricing.optional(),
   segmentId: SettlementId.nullable(), waybillId: SettlementId.nullable(), jobId: SettlementId.nullable(), counterpartyId: SettlementId,
   direction: SettlementDirection, seller: LegalPartySnapshot, buyer: LegalPartySnapshot, currency: z.literal("CNY"),
@@ -59,7 +65,9 @@ export const ConfirmChargeDue = z.object({ operationId: SettlementId, expectedRe
   decision: z.literal("confirm_due"), basis: ChargeDueBasis, evidence: BillingEvidence }).strict();
 export const ConfirmRetainedFixedTotal = z.object({ operationId: SettlementId, expectedRevision: Revision, decision: z.literal("retain_fixed_total"),
   revisedFixedTotal: RevisedFixedTotal, evidence: BillingEvidence }).strict();
-export const DecideCharge = z.discriminatedUnion("decision", [DecideActualCharge, ConfirmChargeDue, ConfirmRetainedFixedTotal]);
+export const ReviewClaimInvoice = ClaimInvoiceBasis.extend({ decision: z.literal("review_claim_invoice"),
+  operationId: SettlementId, expectedRevision: Revision, expectedClaimRevision: Revision }).strict();
+export const DecideCharge = z.discriminatedUnion("decision", [DecideActualCharge, ConfirmChargeDue, ConfirmRetainedFixedTotal, ReviewClaimInvoice]);
 export const ChargeDueSchema = z.object({ ...stamp, chargeId: SettlementId, chargeRevision: Revision, tradeId: SettlementId,
   previousId: SettlementId.nullable(), dueAt: z.string().datetime(), basis: ChargeDueBasis, evidence: BillingEvidence }).strict();
 export type ChargeDue = z.infer<typeof ChargeDueSchema>;
@@ -90,14 +98,16 @@ const DeductibleInvoiceReferences = z.array(DeductibleInvoiceReference).min(1).m
 export const DeductibleInvoiceBasis = z.object({ references: DeductibleInvoiceReferences, matchedTaxLimit: BillingMoney }).strict();
 export const SetDeductibleTax = z.object({ operationId: SettlementId, expectedRevision: Revision, deductibleTax: BillingMoney,
   evidence: BillingEvidence, invoiceEvidence: DeductibleInvoiceReferences.optional() }).strict();
+// 归属随本次收入净额和确认依据留存。早期记录没有分摊，不能从运输起讫地补造。
+const RevenueRegions = z.array(z.object({ region: z.string().trim().min(1).max(160), amountNet: BillingMoney }).strict()).min(1).max(100);
 export const RevenueRecognitionSchema = z.object({ ...stamp, chargeId: SettlementId, kind: z.enum(["recognize", "reverse"]),
   originalId: SettlementId.nullable(), performanceId: SettlementId, amountNet: BillingMoney, recognizedAt: z.string().datetime(), evidence: BillingEvidence,
-  performanceBasis: RevenuePerformanceBasis.optional() }).strict();
+  performanceBasis: RevenuePerformanceBasis.optional(), regions: RevenueRegions.optional() }).strict();
 export type RevenueRecognition = z.infer<typeof RevenueRecognitionSchema>;
 export const RecognizeRevenue = z.object({ operationId: SettlementId, chargeId: SettlementId, performanceId: SettlementId,
-  amountNet: BillingMoney, recognizedAt: z.string().datetime(), evidence: BillingEvidence }).strict();
+  amountNet: BillingMoney, recognizedAt: z.string().datetime(), evidence: BillingEvidence, regions: RevenueRegions.optional() }).strict();
 export const ReverseRevenue = z.object({ operationId: SettlementId, originalId: SettlementId, amountNet: BillingMoney,
-  recognizedAt: z.string().datetime(), evidence: BillingEvidence }).strict();
+  recognizedAt: z.string().datetime(), evidence: BillingEvidence, regions: RevenueRegions.optional() }).strict();
 
 export const MoneyMovementFields = z.object({ counterpartyId: SettlementId, business: BusinessReference.nullable(), kind: z.enum(["receipt", "payment"]),
   claim: z.object({ id: SettlementId, revision: Revision }).strict().optional(),
@@ -203,6 +213,9 @@ export const CloseoutDetails = z.object({ sourceVersion: z.string().min(1).max(1
   exceptions: z.array(z.object({ id: SettlementId, state: z.string().min(1).max(80), summary: z.string().max(2000), financialImpact: BillingMoney.nullable() }).strict()).max(1000),
   invoiceObligations: z.array(z.object({ chargeId: SettlementId, direction: z.enum(["outgoing", "incoming"]), remainingGross: SignedSettlementMoney.nullable(),
     state: z.string().min(1).max(80), evidence: BillingEvidence }).strict()).max(1000),
+  claimInvoices: z.array(z.object({ chargeId: SettlementId, claimId: SettlementId, claimRevision: Revision,
+    direction: ClaimFeeBasisSchema.shape.direction, chargeRevision: Revision, amounts: BillingTotals,
+    review: ClaimInvoiceReview.nullable() }).strict()).min(1).max(1000).optional(),
   attachments: z.array(z.object({ attachmentId: PlatformId, fileName: z.string().min(1).max(255) }).strict()).max(200) }).strict();
 export type CloseoutDetails = z.infer<typeof CloseoutDetails>;
 
@@ -230,6 +243,8 @@ export const CloseoutSchema = z.object({ ...stamp, business: BusinessReference, 
   fulfillmentComplete: z.boolean().nullable(), documentsComplete: z.boolean().nullable(), invoicesComplete: z.boolean().nullable(),
   reasons: z.array(z.string()).max(500), balances: z.array(ChargeBalanceSchema), movements: z.array(MovementBalanceSchema),
   details: CloseoutDetails.nullable(), contractFees: CloseoutContractFees.optional(), additionalFees: z.array(CloseoutAdditionalFee).nonempty().optional(),
+  /** 已核清的独立服务另存财务依据。旧版仍按整份报告核对，不从今天的账补算。 */
+  financialFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   sourceFingerprint: z.string().regex(/^[0-9a-f]{64}$/), evidence: BillingEvidence }).strict();
 export type Closeout = z.infer<typeof CloseoutSchema>;
 export const CloseoutFinancialBlocker = z.object({ reason: z.string(),
@@ -246,7 +261,8 @@ export const CloseoutLineSummary = z.object({
   gross: SignedSettlementMoney.nullable(), settled: SignedSettlementMoney.nullable(),
   outstanding: SignedSettlementMoney.nullable(), excess: SignedSettlementMoney.nullable(),
   invoices: z.object({ balanced: z.number().int().nonnegative(), outstanding: z.number().int().nonnegative(),
-    pending: z.number().int().nonnegative(), redRequired: z.number().int().nonnegative(), unknown: z.number().int().nonnegative() }).strict()
+    pending: z.number().int().nonnegative(), redRequired: z.number().int().nonnegative(), unknown: z.number().int().nonnegative(),
+    notApplicable: z.number().int().positive().optional() }).strict()
 }).strict();
 export type CloseoutLineSummary = z.infer<typeof CloseoutLineSummary>;
 /** 本企业在项目中的合同核对结果。仅已保存报告才有编号和版本，不合并不同主体的余额。 */

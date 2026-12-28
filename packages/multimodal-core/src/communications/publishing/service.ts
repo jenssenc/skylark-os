@@ -5,7 +5,8 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { AI_PROPOSAL_DRAFT_VERSION } from "@rental-os/platform-contracts";
 import { MultimodalError } from "../../contracts";
-import { ChangeReportSubscription, GeneratedReport, NotificationDraft, NotificationControlQuery, NotificationPage, NotificationPreview, NotificationVersionQuery, NotificationReview,
+import { parseReportCalendarWindow, parseReportVersionPage, ReportScheduleCheck, ReportScheduleQuery, ReportVersionQuery, type ReportCalendarSlot, type ReportCalendarWindow } from "./contracts";
+import { ChangeReportSubscription, GeneratedReport, ReportCalendar, type ReportCalendarEntry, reportSummaryText, NotificationDraft, NotificationControlQuery, NotificationPage, NotificationPreview, NotificationVersionQuery, NotificationReview,
   NotificationSourceSnapshot, NoticeCategoryCatalog, NoticeCategoryQuery, NoticeRecipientQuery, NotificationRecipient, PreviewView, PublishedMessage, PublishingCatalog, PublishingEvent, PublishingReceipt,
   ReportJobBinding, ReportRun, ReportSubscription, ReportSubscriptionControl, ReportSubscriptionCriteria, ReviewNotification, SubmitNotificationReview, ReturnNotificationReview, SaveReportSubscription, SendNotification, WithdrawNotification,
   NewsSubscription, NewsSubscriptionControl, NewsSubscriptionView, SaveNewsSubscription, ReportSubscriptionCatalog, notificationControlOf, parseNotificationControlPage, parseNotificationPreviewView, parseNotificationVersionPage,
@@ -598,18 +599,97 @@ export class MultimodalPublishingService {
         throw new Error("原新闻订阅设置与收据不符");
     } catch (error) { rethrowMultimodalPostgresFailure(error); throw new MultimodalError("operation_conflict", "原新闻订阅尚不能完整核对，请保留原操作号"); }
   }
+  private async visibleSubscriptions(context: PublishingContext) {
+    this.reportSources(context);
+    const rows: ReportSubscription[] = [];
+    for (const record of await context.store.publishing.subscriptions(context.access.userId, audience(context))) {
+      const value = this.ownedSubscription(context, record);
+      try { await this.reportAuthority(context, value.criteria); }
+      catch (error) { if (error instanceof MultimodalError && ["denied", "not_found"].includes(error.code)) continue; throw error; }
+      rows.push(value);
+    }
+    return rows;
+  }
   reportSubscriptions(principal: CorePrincipal) {
     return this.read(principal, "messages:read", async context => {
-      this.reportSources(context);
-      const rows: ReportSubscription[] = [];
-      for (const record of await context.store.publishing.subscriptions(context.access.userId, audience(context))) {
-        const value = this.ownedSubscription(context, record);
-        try { await this.reportAuthority(context, value.criteria); }
-        catch (error) { if (error instanceof MultimodalError && ["denied", "not_found"].includes(error.code)) continue; throw error; }
-        rows.push(value);
-      }
+      const rows = await this.visibleSubscriptions(context);
       return { rows, total: rows.length };
     });
+  }
+  /** 原设置和实际计划分开核对。调用方已核生成范围，作业领取和交付时仍各自复权。 */
+  private async subscriptionSchedule(context: PublishingContext, subscription: ReportSubscription, now: Date, range?: ReportCalendarWindow) {
+    if (!context.access.communicationPermissions.includes("messages:manage"))
+      return { issue: "permission_required", next: null, occurrences: [] } as const;
+    if (!this.jobs) return { issue: "not_connected", next: null, occurrences: [] } as const;
+    const repository = context.store.publishing;
+    await this.readOriginalReportSubscription(context, subscription);
+    await assertRecordedReportConfirmation(repository, subscription);
+    return repository.reportSchedule(subscription, now, range);
+  }
+  reportScheduleCheck(principal: CorePrincipal, id: string, input: unknown) {
+    const { currentRevision } = ReportScheduleQuery.parse(input);
+    return this.read(principal, "messages:read", async context => {
+      if (principal.audience !== "operator") denied();
+      const subscription = await this.ownSubscription(context, id);
+      expected(subscription.revision, currentRevision);
+      const now = this.clock();
+      const checked = { id, currentRevision, checkedAt: now.toISOString() };
+      const result = (status: Exclude<ReportScheduleCheck["status"], "scheduled">) => ReportScheduleCheck.parse({ ...checked, status });
+      if (subscription.state !== "active") return result(subscription.state);
+      if (!this.reporting) return result("not_connected");
+      // 失去企业权限后仍能核对本人设置并自行暂停。拒绝时不回显来源、规则或受限数据。
+      try { await this.reportAuthority(context, subscription.criteria); }
+      catch (error) {
+        if (error instanceof MultimodalError && ["denied", "not_found"].includes(error.code)) return result("permission_required");
+        throw error;
+      }
+      const plan = await this.subscriptionSchedule(context, subscription, now);
+      if (plan.issue) return result(plan.issue);
+      return ReportScheduleCheck.parse({ ...checked, status: "scheduled", nextScheduledFor: plan.next });
+    });
+  }
+  reportCalendar(principal: CorePrincipal, input: unknown = {}) {
+    const range = parseReportCalendarWindow(input);
+    return this.read(principal, "messages:read", async context => {
+      if (principal.audience !== "operator") denied();
+      const subscriptions = await this.visibleSubscriptions(context), repository = context.store.publishing;
+      if (!subscriptions.length) return { rows: [], total: 0 };
+      const latest = await repository.latestReportDeliveries(context.access.userId, audience(context));
+      const rows: ReportCalendarEntry[] = [], now = this.clock();
+      for (const subscription of subscriptions) {
+        const schedule = subscription.state === "active" ? await this.subscriptionSchedule(context, subscription, now, range) : null;
+        const candidate = latest.get(subscription.id);
+        let lastDelivery: ReportCalendarEntry["lastDelivery"] = null;
+        if (candidate) {
+          const { receipt, report } = await this.deliveryReceipt(context, subscription, candidate.operationId);
+          if (await this.visibleDelivery(context, subscription, receipt, report)) {
+            lastDelivery = { generatedAt: candidate.generatedAt, cutoff: report.query.cutoff, subscriptionRevision: receipt.communications.revision,
+              reportId: report.source.id, state: "in_app_recorded" };
+          }
+        }
+        const slots = range && await this.calendarSlots(context, subscription, range, schedule?.occurrences ?? [], now);
+        rows.push({ ...subscription, nextScheduledFor: schedule?.next ?? null, lastDelivery, ...(slots && { slots }) });
+      }
+      return ReportCalendar.parse({ rows, total: rows.length });
+    });
+  }
+  private async calendarSlots(context: PublishingContext, subscription: ReportSubscription, range: ReportCalendarWindow,
+    planned: readonly string[], now: Date) {
+    const slots = new Map<string, ReportCalendarSlot>();
+    for (const cutoff of planned) slots.set(cutoff, { cutoff, due: Date.parse(cutoff) <= now.getTime(), delivery: null });
+    if (Date.parse(range.from) > now.getTime()) return [...slots.values()];
+    const query = parseReportDeliveryQuery({ subscriptionRevision: subscription.revision, from: range.from,
+      until: new Date(Date.parse(range.until) - 1).toISOString() });
+    const ids = await context.store.publishing.reportDeliveryOperations(subscription.id, subscription.userId, subscription.audience, query);
+    for (const operationId of ids) {
+      const { receipt, report, original } = await this.deliveryReceipt(context, subscription, operationId);
+      const { cutoff } = report.query;
+      if (cutoff < range.from || cutoff >= range.until || slots.get(cutoff)?.delivery) return conflict("报告日历的原截止重复或超出所选期间");
+      if (await this.visibleDelivery(context, subscription, receipt, report)) {
+        slots.set(cutoff, { cutoff, due: true, delivery: { reportId: report.source.id, subscriptionRevision: original.revision, criteria: original.criteria } });
+      }
+    }
+    return [...slots.values()].sort((a, b) => a.cutoff.localeCompare(b.cutoff));
   }
   private subscriptionControl(context: PublishingContext, input: ReportSubscription): ReportSubscriptionControl {
     const value = this.ownedSubscription(context, input);
@@ -634,6 +714,47 @@ export class MultimodalPublishingService {
       return { subscription: value, previewHash: reportSubscriptionHash(value), channels: publishingChannels() };
     });
   }
+  reportVersions(principal: CorePrincipal, id: string, input: unknown) {
+    const query = ReportVersionQuery.parse(input);
+    return this.read(principal, "messages:read", async context => {
+      if (principal.audience !== "operator") denied();
+      const subscription = await this.ownSubscription(context, id);
+      expected(subscription.revision, query.currentRevision);
+      await this.reportAuthority(context, subscription.criteria);
+      const rows: ReportSubscription[] = [];
+      const first = subscription.revision - query.offset;
+      for (let revision = first; revision > Math.max(0, first - query.limit); revision--) {
+        const version = await context.store.publishing.subscriptionVersion(id, revision);
+        if (!version || version.id !== id || version.revision !== revision || version.criteria.enterpriseId !== subscription.criteria.enterpriseId
+          || revision === subscription.revision && !same(subscription, version)) return conflict("原订阅版本缺失或不一致，请核对原操作");
+        this.ownedSubscription(context, version);
+        await this.reportAuthority(context, version.criteria);
+        const result = await context.store.publishing.operation(version.operationId);
+        if (result.status !== "recorded" || result.receipt.actorId !== subscription.userId) return conflict("缺少本人原订阅操作收据");
+        const { actorId: _actor, fingerprint: _fingerprint, ...receipt } = result.receipt;
+        parseReportSubscriptionOriginalReceipt(version, { status: "recorded", receipt });
+        if (version.state === "active") await context.store.publishing.assertOriginalReportJob(version);
+        rows.push(version);
+      }
+      return parseReportVersionPage(subscription, { id, currentRevision: subscription.revision, rows, total: subscription.revision }, query);
+    });
+  }
+  private async deliveryReceipt(context: PublishingContext, subscription: ReportSubscription, operationId: string) {
+    const original = await context.store.publishing.operation(operationId);
+    if (original.status !== "recorded") return conflict("原周期报告投递结果缺失，请核对原操作");
+    const { actorId, fingerprint: _fingerprint, ...receipt } = original.receipt;
+    if (actorId !== context.access.userId || receipt.operationId !== operationId) denied("原周期报告结果不属于本人操作");
+    const value = parseReportDeliveryReceipt(subscription, receipt);
+    const version = await this.readSubscriptionReceiptVersion(context, subscription, value);
+    return { receipt: value, report: value.communications.report!, original: version };
+  }
+  private async visibleDelivery(context: PublishingContext, subscription: ReportSubscription, receipt: PublishingReceipt, report: GeneratedReport) {
+    // 改订阅不改旧报告查询，原报告当前投影失权时连生成时间也不带出。
+    try { await this.reportProjection(context, report); }
+    catch (error) { if (error instanceof MultimodalError && ["denied", "not_found"].includes(error.code)) return false; throw error; }
+    await this.assertRecordedRecipients(context, receipt.communications.eventId!, [{ userId: subscription.userId, audience: subscription.audience }]);
+    return true;
+  }
   reportDeliveries(principal: CorePrincipal, id: string, input: unknown) {
     const query = parseReportDeliveryQuery(input);
     return this.read(principal, "messages:read", async context => {
@@ -645,27 +766,18 @@ export class MultimodalPublishingService {
       if (candidates.length > 1000 || new Set(candidates).size !== candidates.length) conflict("原报告投递候选超过可核范围或重复，请缩小截止条件");
       const verified: Array<{ receipt: PublishingReceipt; report: GeneratedReport }> = [], periods = new Set<string>();
       for (const operationId of candidates) {
-        const original = await context.store.publishing.operation(operationId);
-        if (original.status !== "recorded") return conflict("原周期报告投递结果缺失，请核对原操作");
-        const { actorId, fingerprint: _fingerprint, ...receipt } = original.receipt;
-        if (actorId !== context.access.userId || receipt.operationId !== operationId) denied("原周期报告结果不属于本人操作");
-        const value = parseReportDeliveryReceipt(subscription, receipt), report = value.communications.report!;
-        await this.readSubscriptionReceiptVersion(context, subscription, value);
+        const { receipt, report } = await this.deliveryReceipt(context, subscription, operationId);
         if (query.from && Date.parse(report.query.cutoff) < Date.parse(query.from) || query.until && Date.parse(report.query.cutoff) > Date.parse(query.until))
           conflict("原报告投递与截止筛选不一致");
         // 唯一事实先于当前可见性；不能因某份报告失权而隐藏同一订阅期间的重复结果。
         const period = JSON.stringify([report.query.from, report.query.until]);
         if (periods.has(period)) throw new MultimodalError("operation_conflict", "同一订阅周期存在重复原投递结果，请保留原操作号核对");
         periods.add(period);
-        verified.push({ receipt: value, report });
+        verified.push({ receipt, report });
       }
       const rows: PublishingReceipt[] = [];
       for (const { receipt, report } of verified) {
-        // 改订阅不改旧报告查询；原MM13当前投影失权的报告不进入可读总数。
-        try { await this.reportProjection(context, report); }
-        catch (error) { if (error instanceof MultimodalError && ["denied", "not_found"].includes(error.code)) continue; throw error; }
-        await this.assertRecordedRecipients(context, receipt.communications.eventId!, [{ userId: subscription.userId, audience: subscription.audience }]);
-        rows.push(receipt);
+        if (await this.visibleDelivery(context, subscription, receipt, report)) rows.push(receipt);
       }
       return parseReportDeliveryPage(subscription, { subscriptionId: id, subscriptionRevision: subscription.revision,
         rows: rows.slice(query.offset, query.offset + query.limit), total: rows.length }, query);
@@ -808,6 +920,17 @@ export class MultimodalPublishingService {
     if (value.communications.action === "report.generated")
       await this.assertRecordedRecipients(context, value.communications.eventId!, [{ userId: receipt.actorId, audience: value.communications.actorAudience }]);
   }
+  /** 只从已核实的本人原投递定位收件行。暂停后仍以当时的快照和当前读取权为准。 */
+  async reportDeliveryIn(context: PublishingContext, operationId: string) {
+    this.require(context, "messages:read");
+    const original = await context.store.publishing.operation(operationId);
+    if (original.status !== "recorded" || original.receipt.operationId !== operationId
+      || original.receipt.communications.action !== "report.generated") return denied("无法核对本人原报告投递");
+    await this.assertReceipt(context, original.receipt);
+    const { report, eventId } = original.receipt.communications;
+    if (!report || !eventId) return conflict("原报告或接收事件缺失，请核对原投递");
+    return { reportId: report.source.id, eventId };
+  }
   originalReceipt(principal: CorePrincipal, operationId: string) {
     return this.read(principal, "messages:read", async context => {
       const result = await context.store.publishing.operation(operationId); if (result.status !== "recorded") return { status: "unavailable" as const };
@@ -847,7 +970,7 @@ export class MultimodalPublishingService {
     if (!recipients.some(value => value.userId === context.access.userId && value.audience === audience(context))) denied();
     if (originalDelivery.reportDelivery) {
       const report = await this.reportProjection(context, originalDelivery.reportDelivery.report);
-      return PublishedMessage.parse({ state: "available", title: report.title, text: report.summary, topic: "delivery", category: "periodic_report", importance: "normal", source: report.source, corrected: false });
+      return PublishedMessage.parse({ state: "available", title: report.title, text: reportSummaryText(report), topic: "delivery", category: "periodic_report", importance: "normal", source: report.source, corrected: false });
     }
     const historical = originalDelivery.notification, current = await context.store.publishing.notification(event.record.id);
     if (!historical?.publication || !current?.publication || !this.sources.recipient) return conflict("原发布版本或接收权限来源不存在");

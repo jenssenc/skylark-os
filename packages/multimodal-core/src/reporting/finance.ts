@@ -3,15 +3,27 @@ import { createHash } from "node:crypto";
 import { InvoiceBookSourceMissingError, invoiceBookDocumentSource, invoiceBookMatchAt } from "../invoices/documents";
 import { invoiceReportVersion } from "./financial-references";
 import { readChargeDue } from "../settlements/charge-due";
-import { activeDirectCosts, chargeAmounts, moneyCents, netAllocated, settlementConflict, signedMoney } from "../settlements/ledger";
-import type { Charge, ChargeAdjustment, CostAllocation } from "../settlements/contracts";
+import { allocationsAtCutoff, receivableAtCutoff } from "./receivables";
+import { activeDirectCosts, assertRevenueRegions, chargeAmounts, moneyCents, netAllocated, settlementConflict, signedMoney } from "../settlements/ledger";
+import type { Charge, ChargeAdjustment, CostAllocation, RevenueRecognition } from "../settlements/contracts";
 import { CostTaxBasisSchema, type CostTaxBasis } from "../settlements/charge-history";
 import { CostPeriodProjection } from "../settlements/cost-periods/contracts";
+import { directCostBasisLabels, directCostCategoryLabels } from "../settlements/direct-cost-basis/contracts";
 import { CoreFinancialSummary, type CoreFinancialSummary as FinancialSummary, type ReportQuery, type ReportReference, type ReportRow } from "./contracts";
 import type { ReportingBusinessFact, ReportingDataset } from "./sources";
 import type { ReportingStore } from "./ports";
 import { businessKey, coverageMissing, inside, knownBy, matchesBusiness, reportReference, reportRow } from "./rules";
-export interface FinancialData { summary: FinancialSummary; revenueRows: ReportRow[]; receivableRows: ReportRow[]; costRows: ReportRow[]; invoiceRows: ReportRow[] }
+export interface FinancialData { summary: FinancialSummary; revenueRows: ReportRow[]; regionalRows: ReportRow[]; receivableRows: ReportRow[];
+  review: { businesses: ReportingBusinessFact[]; cost: string | null; missing: string[] };
+  draftRows: ReportRow[]; draftComplete: boolean; costRows: ReportRow[]; invoiceRows: ReportRow[] }
+
+// 趋势和客户统计每次确认只记一笔。地区统计按已核净额拆行，冲减沿原地区减记。
+function regionalRevenue(entry: RevenueRecognition, row: ReportRow): ReportRow[] {
+  assertRevenueRegions(entry);
+  if (!entry.regions) return [{ ...row, region: null }];
+  return entry.regions.map((line, index) => ({ ...row, key: entry.id + ":" + index, region: line.region,
+    value: entry.kind === "reverse" ? "-" + line.amountNet : line.amountNet }));
+}
 async function* financialPages<T extends { id: string; tenantId: string; enterpriseId: string }>(tenantId: string, enterpriseId: string,
   read: (offset: number, limit: number) => Promise<{ rows: T[]; total: number }>) {
   const limit = 100, seen = new Set<string>();
@@ -57,13 +69,23 @@ export async function collectFinancial(store: ReportingStore, enterpriseIds: rea
   readCostTaxBasis?: (charge: Charge, adjustments: readonly ChargeAdjustment[]) => Promise<CostTaxBasis>,
   readCostPeriods?: (charge: Charge, adjustments: readonly ChargeAdjustment[]) => Promise<CostPeriodProjection | undefined>): Promise<FinancialData> {
   const businesses = new Map(dataset.businesses.map(value => [businessKey(value.enterpriseId, value.business), value])), revenueRows: ReportRow[] = [], receivableRows: ReportRow[] = [],
-    costRows: ReportRow[] = [], invoiceRows: ReportRow[] = [], missing = coverageMissing(dataset, "businesses"), fingerprints: unknown[] = [];
+    regionalRows: ReportRow[] = [], costRows: ReportRow[] = [], invoiceRows: ReportRow[] = [], missing = coverageMissing(dataset, "businesses"), fingerprints: unknown[] = [];
   let revenue = 0n, cost = 0n, outstanding = 0n, tax = 0n, estimated = 0n;
+  const draftRows: ReportRow[] = [];
+  let draftComplete = dataset.coverage.businesses === "complete";
   let revenueComplete = dataset.coverage.businesses === "complete", receivableComplete = revenueComplete,
     costComplete = revenueComplete, taxComplete = revenueComplete, costHistoryComplete = revenueComplete;
+  // 原合同不提供期间确认。区分尚待企业核对的范围与已经明确不齐、不能靠人工确认消除的缺项。
+  const reviewBusinesses = new Map<string, ReportingBusinessFact>();
+  const reviewMissing = new Set<string>();
+  const scopeMissing = new Set<string>();
   const costCompleteness = (business: ReportingBusinessFact | undefined) => {
-    if (!business || business.costComplete !== true) { costComplete = false; missing.push("业务成本尚未确认齐全"); }
-    if (!business || business.incomeCostBasisCompatible !== true) { costComplete = false; missing.push("收入与成本期间归属口径尚未核对"); }
+    if (!business) return;
+    reviewBusinesses.set(businessKey(business.enterpriseId, business.business), business);
+    if (business.costComplete === null) scopeMissing.add("业务成本尚未确认齐全");
+    if (business.incomeCostBasisCompatible === null) scopeMissing.add("收入与成本期间归属口径尚未核对");
+    if (business.costComplete === false) { costComplete = false; missing.push("业务成本尚未确认齐全"); }
+    if (business.incomeCostBasisCompatible === false) { costComplete = false; missing.push("收入与成本期间归属口径尚未核对"); }
   };
   const businessKnown = (business: ReportingBusinessFact | undefined) => {
     if (business) return true;
@@ -78,9 +100,31 @@ export async function collectFinancial(store: ReportingStore, enterpriseIds: rea
   for (const enterpriseId of enterpriseIds) {
     const repository = store.settlements;
     for await (const rows of financialPages(dataset.tenantId, enterpriseId, (offset, limit) => repository.charges(enterpriseId, { offset, limit }))) {
-      for (const charge of rows) {
-        if (charge.state !== "confirmed" || !charge.confirmedAt || !knownBy(charge.createdAt, query.cutoff) || !knownBy(charge.confirmedAt, query.cutoff)) continue;
+      for (const current of rows) {
+        if (!knownBy(current.createdAt, query.cutoff)) continue;
+        const charge = current.direction === "receivable" ? await receivableAtCutoff(repository, current, query.cutoff) : current;
+        if (!charge) {
+          draftComplete = false;
+          if (current.confirmedAt && knownBy(current.confirmedAt, query.cutoff)) {
+            revenueComplete = receivableComplete = false;
+            missing.push("缺少截止时的原应收费用修订，须核对原报告");
+          }
+          continue;
+        }
         const business = businesses.get(businessKey(enterpriseId, charge.business));
+        if (inside(charge.occurredAt, query) && charge.state === "draft" && matchesBusiness(business, query))
+          reviewMissing.add(charge.direction === "payable" ? "本期应付费用仍有草稿" : "本期应收费用仍有草稿");
+        if (charge.direction === "receivable" && charge.state === "draft") {
+          if (!business) { draftComplete = false; continue; }
+          if (!matchesBusiness(business, query)) continue;
+          const draft = reportRow("draft:" + charge.id, charge.chargeName, charge.amounts.gross, charge.currency,
+            reportReference(enterpriseId, "charge", charge.id, charge.revision), charge.updatedAt, business.originRegion,
+            [{ label: "原业务", value: charge.business.id }, { label: "口径", value: "草稿含税额，未入应收" }]);
+          draft.receivable = { category: "draft", counterpartyId: charge.counterpartyId };
+          draftRows.push(draft);
+          continue;
+        }
+        if (charge.state !== "confirmed" || !charge.confirmedAt || !knownBy(charge.confirmedAt, query.cutoff)) continue;
         if (!businessKnown(business)) continue;
         if (!matchesBusiness(business, query)) continue;
         const adjustments = chargeRecords(charge, await repository.adjustments(enterpriseId, charge.id)).filter(value => knownBy(value.createdAt, query.cutoff) && knownBy(value.occurredAt, query.cutoff));
@@ -131,17 +175,26 @@ export async function collectFinancial(store: ReportingStore, enterpriseIds: rea
           for (const entry of revenues) {
             const amount = moneyCents(entry.amountNet) * (entry.kind === "reverse" ? -1n : 1n); revenue += amount;
             fingerprints.push(["revenue", enterpriseId, entry]);
-            revenueRows.push(reportRow(entry.id, charge.chargeName, signedMoney(amount), "CNY", reportReference(enterpriseId, "revenue", entry.id, entry.revision), entry.recognizedAt, business?.originRegion ?? null,
-              [{ label: "客户", value: charge.counterpartyId }, { label: "线路", value: business?.routeId ?? null }, { label: "原费用", value: charge.id }]));
+            const row = reportRow(entry.id, charge.chargeName, signedMoney(amount), "CNY", reportReference(enterpriseId, "revenue", entry.id, entry.revision), entry.recognizedAt,
+              entry.regions?.length === 1 ? entry.regions[0].region : null,
+              [{ label: "客户", value: charge.counterpartyId }, { label: "线路", value: business?.routeId ?? null }, { label: "原费用", value: charge.id },
+                { label: "收入方向", value: entry.kind === "reverse" ? "冲减" : "确认" },
+                { label: "地区归属", value: entry.regions ? entry.regions.length + " 个已确认地区" : "未归属" }]);
+            revenueRows.push(row);
+            regionalRows.push(...regionalRevenue(entry, row));
             costCompleteness(business);
           }
-          const allocations = chargeRecords(charge, await repository.allocations(enterpriseId, { chargeId: charge.id })).filter(value => knownBy(value.createdAt, query.cutoff));
+          const entries = chargeRecords(charge, await repository.allocations(enterpriseId, { chargeId: charge.id }));
+          const allocations = await allocationsAtCutoff(repository, entries, query.cutoff);
           fingerprints.push(["allocations", enterpriseId, charge.id, allocations]);
-          const amount = moneyCents(amounts.gross) - netAllocated(allocations); outstanding += amount;
+          const allocated = netAllocated(allocations), amount = moneyCents(amounts.gross) - allocated;
+          outstanding += amount;
           const due = await readChargeDue(repository, charge, query.cutoff), dueAt = due?.dueAt ?? charge.dueAt;
           if (due) fingerprints.push(["charge-due", enterpriseId, charge.id, due]);
           const row = reportRow(charge.id, charge.chargeName, signedMoney(amount), "CNY", reference, dueAt, business?.originRegion ?? null,
-            dueAt === null ? [{ label: "结算期限", value: "到期日待核实" }] : undefined);
+            [{ label: "原业务", value: charge.business.id }, { label: "净应收（元）", value: amounts.gross }, { label: "净核销（元）", value: signedMoney(allocated) }]);
+          row.receivable = { category: amount < 0n ? "excess" : amount > 0n ? "outstanding" : "settled", counterpartyId: charge.counterpartyId };
+          if (dueAt === null) row.facts.push({ label: "结算期限", value: "到期日待核实" });
           for (const entry of allocations) row.references.push(reportReference(enterpriseId, "allocation", entry.id, entry.revision));
           receivableRows.push(row);
         } else if (chargeInPeriod) {
@@ -182,7 +235,10 @@ export async function collectFinancial(store: ReportingStore, enterpriseIds: rea
           fingerprints.push(["direct-cost", enterpriseId, entry, allocation]);
           costCompleteness(business); cost += moneyCents(allocation.amount);
           if (entry.taxStatus === "estimated" && moneyCents(allocation.amount) > 0n) { costComplete = false; estimated += moneyCents(allocation.amount); missing.push("部分自营成本仍为暂估"); }
-          costRows.push(reportRow(`${entry.id}:${allocation.business.id}`, entry.category, allocation.amount, "CNY", reportReference(enterpriseId, "cost", entry.id, entry.revision), entry.occurredAt, business?.originRegion ?? null));
+          costRows.push(reportRow(`${entry.id}:${allocation.business.id}`, directCostCategoryLabels[entry.category], allocation.amount, "CNY",
+            reportReference(enterpriseId, "cost", entry.id, entry.revision), entry.occurredAt, business?.originRegion ?? null,
+            [{ label: "分摊依据", value: directCostBasisLabels[entry.basis] },
+              { label: "税务口径", value: entry.amount === "0.00" ? "已归零" : entry.taxStatus === "estimated" ? "含税暂估" : "已核可抵税额" }]));
         }
     }
     for await (const rows of financialPages(dataset.tenantId, enterpriseId, (offset, limit) => store.invoices.books(enterpriseId, { offset, limit }))) {
@@ -217,10 +273,14 @@ export async function collectFinancial(store: ReportingStore, enterpriseIds: rea
   if (Object.keys(query.filter).length && dataset.coverage.businesses !== "complete") missing.push("筛选范围所需订单维度未齐，已知行不代表全范围金额");
   fingerprints.push(["businesses", dataset.coverage.businesses, dataset.businesses.filter(value => matchesBusiness(value, query))
     .sort((left, right) => businessKey(left.enterpriseId, left.business).localeCompare(businessKey(right.enterpriseId, right.business)))]);
-  const uniqueMissing = [...new Set(missing)].sort(), fingerprint = createHash("sha256").update(JSON.stringify([query.from, query.until, query.timeZone, query.filter, [...enterpriseIds].sort(),
+  const uniqueMissing = [...new Set([...missing, ...scopeMissing])].sort(), fingerprint = createHash("sha256").update(JSON.stringify([query.from, query.until, query.timeZone, query.filter, [...enterpriseIds].sort(),
     [...fingerprints].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))), uniqueMissing])).digest("hex");
   // 不完整的已知明细仍供下钻；总额必须有完整范围，空明细不能替代未知金额。
-  return { summary: CoreFinancialSummary.parse({ revenueNet: revenueComplete ? signedMoney(revenue) : null, cost: costComplete ? signedMoney(cost) : null,
+  if (!draftComplete) reviewMissing.add("本期费用修订或原业务范围未齐");
+  const review = { businesses: [...reviewBusinesses.values()], cost: costComplete ? signedMoney(cost) : null,
+    missing: [...new Set([...missing, ...reviewMissing])].sort() };
+  return { review, summary: CoreFinancialSummary.parse({ revenueNet: revenueComplete ? signedMoney(revenue) : null, cost: scopeMissing.size ? null : review.cost,
     receivableGross: receivableComplete ? signedMoney(outstanding) : null, invoiceTax: taxComplete ? signedMoney(tax) : null,
-    estimatedCost: costHistoryComplete ? signedMoney(estimated) : null, missing: uniqueMissing, fingerprint }), revenueRows, receivableRows, costRows, invoiceRows };
+    estimatedCost: costHistoryComplete ? signedMoney(estimated) : null, missing: uniqueMissing, fingerprint }),
+    revenueRows, regionalRows, receivableRows, draftRows, draftComplete, costRows, invoiceRows };
 }

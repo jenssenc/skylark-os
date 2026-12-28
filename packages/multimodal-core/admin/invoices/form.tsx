@@ -9,7 +9,7 @@ import type { z } from "zod";
 import dayjs, { type Dayjs } from "dayjs";
 import { Alert, Button, CorePage, Form, Input, QueryState, Select, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { DatePicker, FormSection, RecordFacts } from "@rental-os/platform-admin/ui";
-import { canRecordInvoiceRedInformation, ConfirmRedInformation, PrepareInvoiceDecision, ReviewInvoiceDecision, InvoiceAttachment, InvoiceDetailSchema, InvoiceId, InvoiceRequestSchema, MatchInvoice, MatchCorrectedInvoice,
+import { canRecordInvoiceRedInformation, redInformationSettled, ConfirmRedInformation, PrepareInvoiceDecision, ReviewInvoiceDecision, InvoiceAttachment, InvoiceDetailSchema, InvoiceId, InvoiceRequestSchema, MatchInvoice, MatchCorrectedInvoice,
   InvoiceObservationSchema, RecordInvoiceEvent, RegisterExternalInvoice, ResolveInvoiceCorrection, ResolveInvoiceObservation, SaveInvoiceCorrectionRequest, SaveInvoiceRequest, unresolvedInvoiceEvents, type InvoicePermission } from "../../src/invoices/contracts";
 import { InvoiceReceiptSchema } from "../../src/invoices/receipts";
 import { enterpriseOperationFailure, useEnterpriseOperation } from "../operations";
@@ -38,15 +38,15 @@ function decisionOptions(request: ReturnType<typeof InvoiceRequestSchema.parse> 
   const { state, externalOperationId, documentId, colour, redConfirmation } = request;
   const reversible = !externalOperationId && !documentId && !request.externalReference;
   if (prepare) {
-    if (state === "draft") result.submit = "提交申请";
+    if (reversible && state === "draft") result.submit = "提交申请";
     if (reversible && ["draft", "returned", "submitted", "approved"].includes(state)) result.withdraw = "撤回尚未外发申请";
     return result;
   }
   if (reversible && (state === "submitted" || state === "approved")) result.return = "退回重审";
-  if (state === "submitted") result.approve = "审核并占用额度";
-  if (state === "approved" && (colour === "blue" || (redConfirmation && redConfirmation.state !== "pending")))
+  if (reversible && state === "submitted") result.approve = "审核并占用额度";
+  if (reversible && state === "approved" && (colour === "blue" || redInformationSettled(redConfirmation)))
     result.start_external = "登记开始官方渠道办理";
-  if (state === "approved" && request.externalReference) result.unknown = "按原受理引用核实结果";
+  if (state === "approved" && (request.externalReference || externalOperationId)) result.unknown = "按原受理引用核实结果";
   if ((state === "issuing" || state === "unknown") && externalOperationId) {
     result.unknown = "原外发结果尚未核实";
     if (!documentId) result.confirm_failed = "已取得确定失败依据";
@@ -76,8 +76,9 @@ export const invoiceEventLabels = { ...recordableInvoiceEventLabels, download: "
 export const invoiceEventOutcomes = { confirmed: "已确认", failed: "已核实失败", unknown: "尚未核明" };
 type Values = Record<string, unknown>;
 type Name = (string | number)[];
-const queryReady = (query: { isSuccess: boolean; isPlaceholderData: boolean; fetchStatus: string }) =>
-  query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle";
+const sourceOptions = { gcTime: 0, staleTime: 0, retry: false, refetchOnMount: "always", meta: { liveRefresh: false } } as const;
+const queryReady = (query: { isSuccess: boolean; isFetchedAfterMount: boolean; isPlaceholderData: boolean; fetchStatus: string }) =>
+  query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && query.fetchStatus === "idle";
 const bookVersions = (values: z.infer<typeof InvoiceDetailSchema>[] | undefined) =>
   JSON.stringify(values?.map(({ book }) => [book.id, book.revision]) ?? []);
 function normalize(value: unknown, key = ""): unknown {
@@ -92,7 +93,10 @@ export function InvoiceFormPage(props: { files?: InvoiceAdminFiles }) {
   return useFinanceObserver() ? <FinanceObserverNotice pageId="invoices-enterprise" /> : <EnterpriseInvoiceFormPage {...props} />;
 }
 function EnterpriseInvoiceFormPage(_props: { files?: InvoiceAdminFiles }) {
-  const { params } = useInvoiceNavigation(), { queryKey } = useCoreRequest(); return <InvoiceForm key={JSON.stringify([queryKey, params])} />;
+  const { params, can } = useInvoiceNavigation(), { queryKey } = useCoreRequest(), session = useCoreSession();
+  if (!session.data || !session.isCurrent("multimodal") || !can("invoices:read"))
+    return <Alert type="warning" title="当前无法读取本企业票据，请核对岗位和读取权限" />;
+  return <InvoiceForm key={JSON.stringify([queryKey, params])} />;
 }
 function InvoiceForm() {
   const { params, can, navigate } = useInvoiceNavigation(), { enterpriseId } = params, fromCharge = params.action === "request-from-charge", fromStatement = params.action === "request-from-statement",
@@ -111,7 +115,7 @@ function InvoiceForm() {
     return invoiceRedRegistrationSource(result, { tenantId, enterpriseId, bookId });
   };
   const redRegistrationQuery = useQuery({ queryKey: [...queryKey, "invoice-register-red-from-book", enterpriseId, params.recordId],
-    enabled: fromRedRegistration && redRegistrationReadable, meta: { liveRefresh: false }, refetchOnMount: "always", queryFn: ({ signal }) => readRedRegistration(signal) });
+    enabled: fromRedRegistration && redRegistrationReadable, ...sourceOptions, queryFn: ({ signal }) => readRedRegistration(signal) });
   const redRegistrationReady = redRegistrationReadable && queryReady(redRegistrationQuery), [redRegistrationBaseline, setRedRegistrationBaseline] = useState<string>();
   const redRegistrationChanged = Boolean(redRegistrationBaseline && redRegistrationQuery.data && redRegistrationBaseline !== redRegistrationQuery.data.fingerprint);
   useEffect(() => {
@@ -126,36 +130,44 @@ function InvoiceForm() {
     return invoiceStatementRequestSource(await request(`/enterprises/${encodeURIComponent(enterpriseId)}/settlements/statements/${statementId}`, { signal }), { tenantId, enterpriseId, statementId });
   };
   const statementQuery = useQuery({ queryKey: [...queryKey, "invoice-request-from-statement", enterpriseId, params.recordId], enabled: fromStatement && statementReadable,
-    meta: { liveRefresh: false }, queryFn: ({ signal }) => readStatement(signal) });
+    ...sourceOptions, queryFn: ({ signal }) => readStatement(signal) });
   const statementReady = statementReadable && queryReady(statementQuery), [statementBaseline, setStatementBaseline] = useState<string>();
   const statementChanged = Boolean(statementBaseline && statementQuery.data && statementBaseline !== invoiceStatementVersion(statementQuery.data));
   useEffect(() => {
     if (fromStatement && statementReady && statementQuery.data && !statementBaseline) setStatementBaseline(invoiceStatementVersion(statementQuery.data));
   }, [fromStatement, statementReady, statementQuery.data, statementBaseline]);
-  const chargeQuery = useQuery({ queryKey: [...queryKey, "invoice-request-from-charge", enterpriseId, params.recordId],
-    enabled: fromCharge && Boolean(tenantId) && can("invoices:read"), meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      if (!tenantId) throw new Error("当前租户身份尚未就绪"); const chargeId = InvoiceId.parse(params.recordId);
-      return invoiceChargeRequestBasis(await request(invoicePath(enterpriseId, `basis/${chargeId}`), { signal }), { tenantId, enterpriseId, chargeId });
-    } });
-  const chargeReady = Boolean(tenantId) && can("invoices:read") && chargeQuery.isSuccess && !chargeQuery.isPlaceholderData && chargeQuery.fetchStatus === "idle";
-  const registrationQuery = useQuery({ queryKey: [...queryKey, "invoice-registration-from-request", enterpriseId, params.recordId],
-    enabled: fromRequest && Boolean(tenantId) && can("invoices:read"), meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      if (!tenantId) throw new Error("当前租户身份尚未就绪"); const requestId = InvoiceId.parse(params.recordId);
-      return invoiceRequestRegistration(await request(invoicePath(enterpriseId, `requests/${requestId}`), { signal }), { tenantId, enterpriseId, requestId });
-    } });
-  const registrationReady = Boolean(tenantId) && can("invoices:read") && registrationQuery.isSuccess && !registrationQuery.isPlaceholderData && registrationQuery.fetchStatus === "idle";
-  const blueQuery = useQuery({ queryKey: [...queryKey, "invoice-red-from-book", enterpriseId, params.recordId],
-    enabled: fromBlue && Boolean(tenantId) && can("invoices:read"), meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      if (!tenantId) throw new Error("当前租户身份尚未就绪"); const bookId = InvoiceId.parse(params.recordId);
-      return invoiceRedRequestSource(await request(invoicePath(enterpriseId, `books/${bookId}`), { signal }), { tenantId, enterpriseId, bookId });
-    } });
-  const blueReady = Boolean(tenantId) && can("invoices:read") && blueQuery.isSuccess && !blueQuery.isPlaceholderData && blueQuery.fetchStatus === "idle";
-  const payableQuery = useQuery({ queryKey: [...queryKey, "invoice-register-from-payable", enterpriseId, params.recordId],
-    enabled: fromPayable && Boolean(tenantId) && can("settlements:read"), meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      if (!tenantId) throw new Error("当前租户身份尚未就绪"); const chargeId = InvoiceId.parse(params.recordId);
-      return invoicePayableRegistration(await request(`/enterprises/${encodeURIComponent(enterpriseId)}/settlements/charges/${chargeId}`, { signal }), { tenantId, enterpriseId, chargeId });
-    } });
-  const payableReady = Boolean(tenantId) && can("settlements:read") && payableQuery.isSuccess && !payableQuery.isPlaceholderData && payableQuery.fetchStatus === "idle";
+  // 原费用、申请或蓝票只定位本次表单。首次填写后锁定来源版本，保存前重读，不以刷新结果替换已填材料。
+  const hasSource = fromCharge || fromRequest || fromBlue || fromPayable;
+  const mayReadSource = () => session.isCurrent("multimodal") && can("invoices:read") && (!fromPayable || can("settlements:read"));
+  const readSource = async (signal: AbortSignal) => {
+    if (!tenantId || !hasSource || !mayReadSource()) throw new Error("当前无法读取原费用或票据");
+    const id = InvoiceId.parse(params.recordId), scope = { tenantId, enterpriseId };
+    const path = fromPayable ? `/enterprises/${encodeURIComponent(enterpriseId)}/settlements/charges/${id}`
+      : invoicePath(enterpriseId, `${fromCharge ? "basis" : fromBlue ? "books" : "requests"}/${id}`);
+    const raw = await request(path, { signal });
+    signal.throwIfAborted();
+    if (!mayReadSource()) throw new Error("原费用或票据的读取权限已变化");
+    if (fromPayable) {
+      const source = invoicePayableRegistration(raw, { ...scope, chargeId: id });
+      const { charge, adjustments, balance } = source.detail;
+      return { kind: "payable" as const, ...source, version: JSON.stringify([charge.revision, charge.tradeId, adjustments.map(row => row.id).sort(), balance.amounts]) };
+    }
+    if (fromRequest) {
+      const source = invoiceRequestRegistration(raw, { ...scope, requestId: id });
+      return { kind: "request" as const, ...source, version: String(source.request.revision) };
+    }
+    if (fromBlue) {
+      const source = invoiceRedRequestSource(raw, { ...scope, bookId: id });
+      return { kind: "blue" as const, ...source, version: JSON.stringify([source.book.revision, source.book.activeMatchId]) };
+    }
+    const basis = invoiceChargeRequestBasis(raw, { ...scope, chargeId: id });
+    return { kind: "charge" as const, basis, version: JSON.stringify([basis.chargeRevision, basis.sourceVersion]) };
+  };
+  const sourceQuery = useQuery({ queryKey: [...queryKey, "invoice-form-source", enterpriseId, params.action, params.recordId],
+    enabled: hasSource && mayReadSource(), ...sourceOptions,
+    queryFn: ({ signal }) => readSource(signal) });
+  const source = hasSource && mayReadSource() && queryReady(sourceQuery) ? sourceQuery.data : undefined;
+  const registration = source?.kind === "request" || source?.kind === "payable" ? source.fields : undefined;
   const payableStatementReadable = Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read");
   const readPayableStatement = async (signal?: AbortSignal) => {
     if (!tenantId || !session.isCurrent("multimodal") || !can("settlements:read")) throw new Error("请先取得当前采购账单读取权限");
@@ -165,7 +177,7 @@ function InvoiceForm() {
     return invoiceStatementRegistrationSource(result, { tenantId, enterpriseId, statementId });
   };
   const payableStatementQuery = useQuery({ queryKey: [...queryKey, "invoice-register-from-payable-statement", enterpriseId, params.recordId],
-    enabled: fromPayableStatement && payableStatementReadable, meta: { liveRefresh: false }, queryFn: ({ signal }) => readPayableStatement(signal) });
+    enabled: fromPayableStatement && payableStatementReadable, ...sourceOptions, queryFn: ({ signal }) => readPayableStatement(signal) });
   const payableStatementReady = payableStatementReadable && queryReady(payableStatementQuery);
   const [payableStatementBaseline, setPayableStatementBaseline] = useState<string>();
   const payableStatementChanged = Boolean(payableStatementBaseline && payableStatementQuery.data
@@ -174,7 +186,7 @@ function InvoiceForm() {
     if (fromPayableStatement && payableStatementReady && payableStatementQuery.data && !payableStatementBaseline)
       setPayableStatementBaseline(invoiceStatementRegistrationVersion(payableStatementQuery.data.statement));
   }, [fromPayableStatement, payableStatementReady, payableStatementQuery.data, payableStatementBaseline]);
-  const [baseline, setBaseline] = useState<{ revision: number; pairedReds: string }>();
+  const [baseline, setBaseline] = useState<{ revision: number; pairedReds: string; sourceVersion?: string }>();
   const [linkedBaselines, setLinkedBaselines] = useState<Record<string, { revision: number }>>({});
   const lifetime = useRef(new AbortController()), [attachmentScope, setAttachmentScope] = useState<string>();
   const [attachmentActivities, setAttachmentActivities] = useState<Record<string, AttachmentActivity>>({});
@@ -197,21 +209,20 @@ function InvoiceForm() {
   const currentAttachmentScope = JSON.stringify([invoiceAttachmentScope(attachmentOrigin), direction, counterpartyId]);
   const changedAttachmentScope = Boolean(attachmentScope && attachmentScope !== currentAttachmentScope);
   const redBookId = Form.useWatch("redBookId", form);
-  const redQuery = useQuery({ queryKey: [...queryKey, "invoice-correction-red", enterpriseId, redBookId], enabled: kind === "correction" && invoiceReadable && InvoiceId.safeParse(redBookId).success,
-    queryFn: async ({ signal }) => { const value = InvoiceDetailSchema.parse(await request(invoicePath(enterpriseId, `books/${encodeURIComponent(redBookId as string)}`), { signal }));
-      if (value.book.id !== redBookId || value.book.enterpriseId !== enterpriseId || value.book.tenantId !== tenantId
-        || !session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("红票与原企业记录或当前读取权限不一致"); return value; } });
   const originalBookDraft = Form.useWatch("bookId", form), originalBookId = fromOriginal ? params.recordId : originalBookDraft;
-  const originalQuery = useQuery({ queryKey: [...queryKey, "invoice-observation-book", enterpriseId, originalBookId], enabled: ["correction-request", "observation", "transcription"].includes(kind) && InvoiceId.safeParse(originalBookId).success
-      && (kind !== "correction-request" || Boolean(tenantId) && can("invoices:read")),
+  const originalQuery = useQuery({ queryKey: [...queryKey, "invoice-observation-book", enterpriseId, originalBookId, kind],
+    enabled: invoiceReadable && ["correction-request", "observation", "transcription"].includes(kind) && InvoiceId.safeParse(originalBookId).success,
+    ...sourceOptions,
     queryFn: async ({ signal }) => { const value = InvoiceDetailSchema.parse(await request(invoicePath(enterpriseId, `books/${encodeURIComponent(originalBookId as string)}`), { signal }));
-      if (value.book.id !== originalBookId || value.book.enterpriseId !== enterpriseId) throw new Error("原票与当前企业记录不一致");
+      signal.throwIfAborted();
+      if (!session.isCurrent("multimodal") || !can("invoices:read") || value.book.id !== originalBookId || value.book.enterpriseId !== enterpriseId || value.book.tenantId !== tenantId
+        || value.document.id !== value.book.documentId || value.document.tenantId !== tenantId) throw new Error("原票与当前企业记录不一致");
       if (kind === "correction-request") {
         if (!tenantId || !session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("当前原票读取权限已变化");
         return invoiceCorrectionRequestSource(value, { tenantId, enterpriseId, bookId: InvoiceId.parse(originalBookId) });
       }
       return value; } });
-  const originalReady = Boolean(tenantId) && can("invoices:read") && session.isCurrent("multimodal") && queryReady(originalQuery)
+  const originalReady = invoiceReadable && queryReady(originalQuery)
     && originalQuery.data?.book.tenantId === tenantId && originalQuery.data?.book.id === originalBookId;
   const [correctionOriginal, setCorrectionOriginal] = useState<{ bookId: string; revision: number }>();
   const correctionChanged = Boolean(kind === "correction-request" && correctionOriginal && originalQuery.data
@@ -223,21 +234,38 @@ function InvoiceForm() {
   }, [kind, originalReady, originalQuery.data, originalBookId, correctionOriginal]);
   useEffect(() => { const controller = new AbortController(); lifetime.current = controller; return () => controller.abort(); }, []);
   const loads = recordId !== "new" && Boolean(definition) && kind !== "register";
-  const needsInvoiceRead = reviewingRequest || kind === "request" && loads || kind === "correction" || kind === "match" || kind === "event";
-  const query = useQuery({ queryKey: [...queryKey, "invoice-form", enterpriseId, kind, recordId], enabled: loads && (!needsInvoiceRead || invoiceReadable), meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-    const response = await request(invoicePath(enterpriseId, `${definition.group}/${recordId}`), { signal });
+  const query = useQuery({ queryKey: [...queryKey, "invoice-form", enterpriseId, kind, recordId], enabled: loads && invoiceReadable,
+    ...sourceOptions, queryFn: async ({ signal }) => {
+    const response = await request(invoicePath(enterpriseId, `${definition.group}/${InvoiceId.parse(recordId)}`), { signal });
+    signal.throwIfAborted();
     const original = definition.group === "requests" ? { kind: "request" as const, value: InvoiceRequestSchema.parse(response) }
       : definition.group === "observations" ? { kind: "observation" as const, value: InvoiceObservationSchema.parse(response) } : { kind: "book" as const, value: InvoiceDetailSchema.parse(response) };
     const record = original.kind === "book" ? original.value.book : original.value;
-    if (record.id !== recordId || record.enterpriseId !== enterpriseId || (["request", "match", "event"].includes(kind) && record.tenantId !== tenantId))
+    if (!session.isCurrent("multimodal") || !can("invoices:read") || record.id !== recordId || record.enterpriseId !== enterpriseId || record.tenantId !== tenantId
+      || original.kind === "book" && (original.value.document.tenantId !== tenantId || original.value.document.id !== original.value.book.documentId))
       throw new Error("票据资料与当前企业原记录不一致");
+    if (kind === "corrected-match" && (original.kind !== "book" || original.value.book.state !== "quarantined" || original.value.book.activeMatchId
+      || original.value.document.colour !== "blue" || original.value.legallyVoided)) throw new Error("请回原蓝票核对当前更正及匹配状态");
     if (reviewingRequest && original.kind === "request") {
       if (!tenantId || !session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("请先取得当前原申请的读取权限");
       invoiceRequestReviewSource(original.value, { tenantId, enterpriseId, requestId: recordId });
     }
     return original;
   } });
-  const reissueDraft = kind === "request" && query.data?.kind === "request" ? query.data.value.reissue : undefined;
+  const currentInvoice = loads && invoiceReadable && queryReady(query) ? query.data : undefined;
+  const correctionBlue = kind === "correction" && currentInvoice?.kind === "book" ? currentInvoice.value : undefined;
+  const redQuery = useQuery({ ...sourceOptions,
+    queryKey: [...queryKey, "invoice-correction-red", enterpriseId, recordId, correctionBlue?.book.revision, redBookId],
+    enabled: Boolean(correctionBlue) && InvoiceId.safeParse(redBookId).success,
+    queryFn: async ({ signal }) => {
+      if (!correctionBlue) throw new Error("请先核对本企业原蓝票");
+      const id = InvoiceId.parse(redBookId), raw = await request(invoicePath(enterpriseId, `books/${id}`), { signal });
+      signal.throwIfAborted();
+      if (!session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("当前红票读取权限已变化");
+      return correctionRedSource(raw, correctionBlue, id);
+    } });
+  const currentRed = correctionBlue && queryReady(redQuery) && redQuery.data?.book.id === redBookId ? redQuery.data : undefined;
+  const reissueDraft = kind === "request" && currentInvoice?.kind === "request" ? currentInvoice.value.reissue : undefined;
   const reissueBookId = fromReissue ? params.recordId : reissueDraft?.redBookId;
   const reissuePermission = invoiceReadable && can("invoices:prepare");
   const readReissue = async (signal?: AbortSignal) => {
@@ -254,16 +282,16 @@ function InvoiceForm() {
     return { ...original.reissue, identityNumber: original.document.identityNumber, sourceKey };
   };
   const reissueQuery = useQuery({ queryKey: [...queryKey, "invoice-red-reissue", enterpriseId, reissueBookId, reissueDraft],
-    enabled: Boolean(reissueBookId) && reissuePermission, meta: { liveRefresh: false }, refetchOnMount: "always", queryFn: ({ signal }) => readReissue(signal) });
+    enabled: Boolean(reissueBookId) && reissuePermission, ...sourceOptions, queryFn: ({ signal }) => readReissue(signal) });
   const reissueReady = reissuePermission && queryReady(reissueQuery), [reissueBaseline, setReissueBaseline] = useState<string>();
   const reissueChanged = Boolean(reissueBaseline && reissueQuery.data && reissueBaseline !== reissueQuery.data.sourceKey);
   useEffect(() => {
     if (reissueReady && reissueQuery.data && !reissueBaseline) setReissueBaseline(reissueQuery.data.sourceKey);
   }, [reissueReady, reissueQuery.data, reissueBaseline]);
-  const pendingEvents = resolvingEvent && invoiceReadable && queryReady(query) && query.data?.kind === "book" ? unresolvedInvoiceEvents(query.data.value) : [];
+  const pendingEvents = resolvingEvent && currentInvoice?.kind === "book" ? unresolvedInvoiceEvents(currentInvoice.value) : [];
   const selectedEventId = Form.useWatch("resolvesEventId", form);
   const selectedEvent = pendingEvents.find(event => event.id === selectedEventId);
-  const matchBook = kind === "match" && query.data?.kind === "book" && query.data.value.document.colour === "blue" && query.data.value.book.requestId ? query.data.value.book : undefined;
+  const matchBook = kind === "match" && currentInvoice?.kind === "book" && currentInvoice.value.document.colour === "blue" && currentInvoice.value.book.requestId ? currentInvoice.value.book : undefined;
   const readMatchRequest = async (signal?: AbortSignal) => {
     if (!matchBook?.requestId || !session.isCurrent("multimodal") || !can("invoices:read")) throw new Error("请先取得当前原申请读取权限");
     const raw = await request(invoicePath(enterpriseId, `requests/${matchBook.requestId}`), { signal });
@@ -272,45 +300,64 @@ function InvoiceForm() {
     return invoiceRequestForBlueMatch(raw, matchBook);
   };
   const matchRequestQuery = useQuery({ queryKey: [...queryKey, "invoice-book-request", enterpriseId, matchBook?.id, matchBook?.requestId, matchBook?.revision],
-    enabled: Boolean(matchBook) && invoiceReadable && queryReady(query), meta: { liveRefresh: false }, refetchOnMount: "always", queryFn: ({ signal }) => readMatchRequest(signal) });
-  const matchRequestReady = Boolean(matchBook) && invoiceReadable && queryReady(query) && !query.isFetching && queryReady(matchRequestQuery) && !matchRequestQuery.isFetching;
+    enabled: Boolean(matchBook) && invoiceReadable && queryReady(query), ...sourceOptions, queryFn: ({ signal }) => readMatchRequest(signal) });
+  const matchRequestReady = Boolean(matchBook) && queryReady(matchRequestQuery);
   const [matchRequestRevision, setMatchRequestRevision] = useState<number>();
   const matchRequestChanged = matchRequestRevision !== undefined && Boolean(matchRequestQuery.data && matchRequestQuery.data.revision !== matchRequestRevision);
   useEffect(() => {
     if (matchRequestReady && matchRequestQuery.data && matchRequestRevision === undefined) setMatchRequestRevision(matchRequestQuery.data.revision);
   }, [matchRequestReady, matchRequestQuery.data, matchRequestRevision]);
   const matchRequest = matchRequestReady && !matchRequestChanged ? matchRequestQuery.data : undefined;
-  const pairedRedIds = kind === "corrected-match" && query.data?.kind === "book" ? query.data.value.corrections.filter(value => value.blueBookId === recordId).map(value => value.redBookId).sort() : [];
-  const pairedReds = useQuery({ queryKey: [...queryKey, "invoice-corrected-reds", enterpriseId, recordId, pairedRedIds], enabled: kind === "corrected-match" && pairedRedIds.length > 0,
-    meta: { liveRefresh: false }, queryFn: async ({ signal }) => Promise.all(pairedRedIds.map(async id => {
-      const value = InvoiceDetailSchema.parse(await request(invoicePath(enterpriseId, `books/${encodeURIComponent(id)}`), { signal }));
-      if (value.book.id !== id || value.book.enterpriseId !== enterpriseId) throw new Error("关联红票与当前企业记录不一致"); return value;
-    })) });
+  const pairedBlue = kind === "corrected-match" && currentInvoice?.kind === "book" ? currentInvoice.value : undefined;
+  // 红票分配行按数组索引填写。按原账簿稳定排序，换版后不能将旧金额显示到新加入的红票下。
+  const corrections = pairedBlue?.corrections.filter(row => row.blueBookId === recordId).sort((a, b) => a.redBookId.localeCompare(b.redBookId)) ?? [];
+  const pairedRedIds = corrections.map(row => row.redBookId);
+  const pairedReds = useQuery({ queryKey: [...queryKey, "invoice-corrected-reds", enterpriseId, recordId, pairedBlue?.book.revision, pairedRedIds],
+    enabled: !!pairedBlue && pairedRedIds.length > 0, ...sourceOptions,
+    queryFn: async ({ signal }) => {
+      if (!pairedBlue || new Set(pairedRedIds).size !== pairedRedIds.length) throw new Error("请重新核对原蓝票的更正关系");
+      return Promise.all(corrections.map(async row => {
+        if (row.tenantId !== tenantId || row.enterpriseId !== enterpriseId || row.blueDocumentId !== pairedBlue.document.id)
+          throw new Error("原更正记录与本企业蓝票不一致");
+        const value = InvoiceDetailSchema.parse(await request(invoicePath(enterpriseId, `books/${row.redBookId}`), { signal }));
+        signal.throwIfAborted();
+        const { book, document } = value;
+        if (!session.isCurrent("multimodal") || !can("invoices:read") || book.tenantId !== tenantId || book.enterpriseId !== enterpriseId
+          || book.id !== row.redBookId || book.documentId !== row.redDocumentId || book.counterpartyId !== pairedBlue.book.counterpartyId
+          || book.direction !== pairedBlue.book.direction || book.state !== "corrected" || book.activeMatchId || value.legallyVoided
+          || document.id !== row.redDocumentId || document.tenantId !== tenantId || document.colour !== "red"
+          || document.lines.some(line => line.originalDocumentId !== row.blueDocumentId || !row.lines.some(item => item.originalLineId === line.originalLineId)))
+          throw new Error("关联红票与原蓝票、更正行或销购主体不一致，请返回原账簿核对");
+        return value;
+      }));
+    } });
+  const redsReady = !!pairedBlue && pairedRedIds.length > 0 && queryReady(pairedReds) && !!pairedReds.data;
   const revision = query.data?.kind === "book" ? query.data.value.book.revision : query.data?.value.revision ?? 0;
-  const redInformationRequest = kind === "red-information" && invoiceReadable && queryReady(query) && query.data?.kind === "request" ? query.data.value : undefined;
+  const redInformationRequest = kind === "red-information" && currentInvoice?.kind === "request" ? currentInvoice.value : undefined;
   const redInformationInFlight = Boolean(redInformationRequest && ["issuing", "unknown"].includes(redInformationRequest.state));
   const keepRedConfirmationRequired = redInformationInFlight && redInformationRequest?.redConfirmation?.required === true;
   const deciding = kind === "decision" || kind === "prepare-decision";
-  const choices = decisionOptions(query.data?.kind === "request" ? query.data.value : undefined, kind === "prepare-decision");
+  const choices = decisionOptions(currentInvoice?.kind === "request" ? currentInvoice.value : undefined, kind === "prepare-decision");
   const noDecision = deciding && !Object.keys(choices).length;
-  const unavailable = noDecision || !definition || needsInvoiceRead && !invoiceReadable || loads && (!query.data || !queryReady(query))
+  const unavailable = noDecision || !definition || !invoiceReadable || loads && !currentInvoice
     || kind === "event" && !loads || resolvingEvent && !pendingEvents.length
     || kind === "red-information" && (!redInformationRequest || !canRecordInvoiceRedInformation(redInformationRequest))
     || fromRedRegistration && (!redRegistrationReady || !redRegistrationQuery.data || !redRegistrationBaseline || redRegistrationChanged)
-    || fromCharge && (!chargeQuery.data || !chargeReady)
+    || hasSource && !source
     || fromStatement && (!statementQuery.data || !statementReady || !statementBaseline || statementChanged)
-    || fromRequest && (!registrationQuery.data || !registrationReady)
-    || fromBlue && (!blueQuery.data || !blueReady)
     || Boolean(reissueBookId && (!reissueReady || !reissueBaseline || reissueChanged))
-    || fromPayable && (!payableQuery.data || !payableReady)
     || fromPayableStatement && (!payableStatementQuery.data || !payableStatementReady || !payableStatementBaseline || payableStatementChanged)
     || fromOriginal && (!originalReady || !correctionOriginal)
     || correctionChanged
     || Boolean(matchBook && (!matchRequest || matchRequestRevision === undefined))
-    || kind === "corrected-match" && (!pairedRedIds.length || !pairedReds.data || !queryReady(pairedReds));
+    || kind === "corrected-match" && !redsReady;
   const redBaseline = typeof redBookId === "string" ? linkedBaselines[redBookId] : undefined;
   const originalBaseline = typeof originalBookId === "string" ? linkedBaselines[originalBookId] : undefined;
+  const missingLink = kind === "correction" && (!currentRed || !redBaseline)
+    || ["observation", "transcription"].includes(kind) && (!originalReady || !originalBaseline)
+    || kind === "correction-request" && (!originalReady || !correctionOriginal || correctionOriginal.bookId !== originalBookId);
   const changed = Boolean(baseline && loads && query.data && baseline.revision !== revision
+    || baseline && source && baseline.sourceVersion !== source.version
     || baseline && kind === "corrected-match" && pairedReds.data && baseline.pairedReds !== bookVersions(pairedReds.data)
     || redBaseline && redQuery.data && redBaseline.revision !== redQuery.data.book.revision
     || originalBaseline && originalQuery.data && originalBaseline.revision !== originalQuery.data.book.revision);
@@ -325,12 +372,19 @@ function InvoiceForm() {
     }
   }, [kind, redBookId, redQuery.data, redQuery.isSuccess, redQuery.isPlaceholderData, redQuery.fetchStatus,
     originalBookId, originalQuery.data, originalQuery.isSuccess, originalQuery.isPlaceholderData, originalQuery.fetchStatus]);
-  const editor = useCoreForm({ form, permissions: permit(definition?.permission ?? "invoices:read"), disabled: !baseline || unavailable || changed || attachmentBusy || !operation.ready || operation.busy || operation.unknown || Boolean(operation.receipt),
+  const editor = useCoreForm({ form, permissions: permit(definition?.permission ?? "invoices:read"), disabled: !baseline || unavailable || changed || missingLink || attachmentBusy || !operation.ready || operation.busy || operation.unknown || Boolean(operation.receipt),
     onSave: async values => {
-      if (!baseline || unavailable || changed || attachmentBusy) throw new Error("请先核对当前票据版本和原文件；来源变化后须重新办理");
+      if (!baseline || unavailable || changed || missingLink || attachmentBusy) throw new Error("请先核对当前票据版本和原文件；来源变化后须重新办理");
       if (deciding && !Object.prototype.hasOwnProperty.call(choices, String(values.decision)))
         throw new Error("当前申请已不能执行该动作，请返回原申请核实");
       const fields = normalize({ ...form.getFieldsValue(true), ...values }) as Values;
+      if (hasSource) {
+        const refreshed = await sourceQuery.refetch({ throwOnError: true });
+        lifetime.current.signal.throwIfAborted();
+        if (!mayReadSource() || !queryReady(refreshed) || !refreshed.data || refreshed.data.version !== baseline.sourceVersion) {
+          throw new Error("原费用或票据已有变化，请核对后重新办理");
+        }
+      }
       if (kind === "event") {
         if (!invoiceReadable || !can("invoices:tax-facts")) throw new Error("当前无权办理原票据事实");
         if (resolvingEvent) {
@@ -350,9 +404,12 @@ function InvoiceForm() {
               if (!session.isCurrent("multimodal") || !can("settlements:read") || !can("invoices:read") || !can("invoices:prepare")) throw new Error("当前账单或开票办理权限已变化"); }
           });
         }
+        if (fromCharge && (source?.kind !== "charge" || fields.colour !== "blue"
+          || !(fields.lines as Array<{ chargeId: string }>).some(line => line.chargeId === source.basis.chargeId)))
+          throw new Error("请保留本次申请的原销售费用，其他费用可按相同销购条件合并");
         if (fromBlue) {
-          if (!blueReady || !blueQuery.data || fields.colour !== "red") throw new Error("请先核对本企业原蓝票及分配");
-          fields.lines = invoiceRedRequestLines(fields.lines, blueQuery.data);
+          if (source?.kind !== "blue" || fields.colour !== "red") throw new Error("请先核对本企业原蓝票及分配");
+          fields.lines = invoiceRedRequestLines(fields.lines, source);
         }
         if (reissueBookId) {
           if (!reissueReady || fields.colour !== "blue") throw new Error("请先核对本企业原红票，再准备蓝票申请");
@@ -372,13 +429,12 @@ function InvoiceForm() {
       if (kind === "decision" || kind === "prepare-decision") fields.externalReference = kind === "decision"
         && ["start_external", "unknown", "confirm_failed"].includes(fields.decision as string) ? fields.externalReference || null : null;
       if (kind === "correction") {
-        if (!invoiceReadable || !queryReady(redQuery) || !redQuery.data || query.data?.kind !== "book"
-          || redQuery.data.book.id !== fields.redBookId || redBookId !== fields.redBookId || !redBaseline) throw new Error("请先读取当前真实红票记录");
-        correctionRedSource(redQuery.data, query.data.value, redQuery.data.book.id);
+        if (!currentRed || currentRed.book.id !== fields.redBookId || !redBaseline || currentRed.book.revision !== redBaseline.revision)
+          throw new Error("请先读取当前真实红票记录");
         fields.expectedRedRevision = redBaseline.revision;
       }
       if (kind === "observation" || kind === "transcription") {
-        if (!queryReady(originalQuery) || !originalQuery.data || originalQuery.data.book.id !== fields.bookId || originalBookId !== fields.bookId || !originalBaseline) throw new Error("请先读取本企业同一真实原票账簿");
+        if (!originalReady || !originalQuery.data || originalQuery.data.book.id !== fields.bookId || originalBookId !== fields.bookId || !originalBaseline) throw new Error("请先读取本企业同一真实原票账簿");
         fields.expectedBookRevision = originalBaseline.revision;
       }
       if (kind === "register") {
@@ -414,8 +470,8 @@ function InvoiceForm() {
           });
         }
         if (fromRequest || fromPayable) {
-          const original = fromRequest ? registrationQuery.data?.fields : payableQuery.data?.fields, selected = fields.affectedChargeIds as string[];
-          if (!(fromRequest ? registrationReady : payableReady) || !original || fields.requestId !== original.requestId || fields.direction !== original.direction || fields.counterpartyId !== original.counterpartyId
+          const original = registration, selected = fields.affectedChargeIds as string[];
+          if (!original || fields.requestId !== original.requestId || fields.direction !== original.direction || fields.counterpartyId !== original.counterpartyId
             || !Array.isArray(selected) || selected.length !== original.affectedChargeIds.length || original.affectedChargeIds.some(id => !selected.includes(id)))
             throw new Error("本次登记须保留原申请或应付费用的方向、往来方和完整关联，请回原记录核对");
         }
@@ -446,7 +502,9 @@ function InvoiceForm() {
       const command = definition.schema.parse({ ...fields, operationId: crypto.randomUUID(), ...(kind === "register" ? {} : { expectedRevision: baseline.revision }),
         ...(["request", "correction-request"].includes(kind) && recordId !== "new" ? { id: recordId } : {}) });
       const { operationId: _operationId, ...body } = command;
-      lifetime.current.signal.throwIfAborted(); return operation.execute(invoicePath(enterpriseId, definition.path.replace(":recordId", recordId)), body);
+      lifetime.current.signal.throwIfAborted();
+      if (!session.isCurrent("multimodal") || !can("invoices:read") || !can(definition.permission)) throw new Error("当前票据办理权限已变化，请重新核对");
+      return operation.execute(invoicePath(enterpriseId, definition.path.replace(":recordId", recordId)), body);
     } });
   const baseLocked = !baseline || unavailable || changed || editor.busy || !operation.ready || operation.busy || operation.unknown || Boolean(operation.receipt) || !can(definition?.permission ?? "invoices:read");
   const locked = baseLocked || attachmentBusy;
@@ -457,14 +515,16 @@ function InvoiceForm() {
       lines: existing.lines.map(line => ({ chargeId: line.chargeId, amounts: line.amounts, documentLineId: line.rawOriginal?.line.lineId })) }
         : { ...(fromOriginal && originalQuery.data ? { bookId: originalQuery.data.book.id } : {}), lines: [] }
       : kind === "request" ? existing ? { colour: existing.colour, lines: existing.lines.map(({ chargeId, amounts, originalAllocationId }) => ({ chargeId, amounts, originalAllocationId })), evidence: existing.evidence }
-      : { colour: fromBlue ? "red" : "blue", lines: fromBlue || fromReissue ? [{}] : fromCharge && chargeQuery.data ? [{ chargeId: chargeQuery.data.chargeId, originalAllocationId: null }] : [] } : kind === "register" ? fromRedRegistration && redRegistrationQuery.data ? redRegistrationQuery.data.fields : fromPayableStatement && payableStatementQuery.data ? payableStatementQuery.data.fields : fromRequest && registrationQuery.data ? registrationQuery.data.fields : fromPayable && payableQuery.data ? payableQuery.data.fields : { colour: "blue", direction: "outgoing", requestId: null, affectedChargeIds: [], attachments: [], lines: [],
+      : { colour: fromBlue ? "red" : "blue", lines: fromBlue || fromReissue ? [{}] : source?.kind === "charge" ? [{ chargeId: source.basis.chargeId, originalAllocationId: null }] : [] }
+      : kind === "register" ? fromRedRegistration && redRegistrationQuery.data ? redRegistrationQuery.data.fields
+      : fromPayableStatement && payableStatementQuery.data ? payableStatementQuery.data.fields : registration ?? { colour: "blue", direction: "outgoing", requestId: null, affectedChargeIds: [], attachments: [], lines: [],
         header: { currency: "CNY", agencyEvidence: null, seller: { kind: "organization", addressAndPhone: "", bankDetails: "" }, buyer: { kind: "organization", addressAndPhone: "", bankDetails: "" } } }
       : kind === "match" ? { lines: [], discrepancyEvidence: null } : kind === "corrected-match" ? { lines: [], reds: pairedReds.data?.map(() => ({ lines: [] })) }
       : kind === "decision" || kind === "prepare-decision" ? { externalReference: null } : kind === "red-information" ? { confirmation: {
         required: existing?.redConfirmation?.required, deadline: existing?.redConfirmation?.deadline ?? null } }
       : query.data?.kind === "observation" ? { bookId: query.data.value.bookId } : {};
-    form.setFieldsValue(values); setBaseline({ revision, pairedReds: bookVersions(pairedReds.data) }); editor.markClean(); initialized.current = true;
-  }, [query.data, pairedReds.data, chargeQuery.data, registrationQuery.data, blueQuery.data, payableQuery.data, payableStatementQuery.data, redRegistrationQuery.data, unavailable]);
+    form.setFieldsValue(values); setBaseline({ revision, pairedReds: bookVersions(pairedReds.data), sourceVersion: source?.version }); editor.markClean(); initialized.current = true;
+  }, [query.data, pairedReds.data, source, payableStatementQuery.data, redRegistrationQuery.data, unavailable]);
   const text = (name: Name, label: string, required = true, fixed = false) => <Form.Item name={name} label={label} rules={[{ required }]}><Input disabled={locked || fixed} /></Form.Item>;
   const select = (name: Name, label: string, choices: Record<string, string>, required = true, fixed = false) => <Form.Item name={name} label={label} rules={[{ required }]}><Select options={options(choices)} disabled={locked || fixed} allowClear={!required} /></Form.Item>;
   const amount = (name: Name, label: string) => <Form.Item name={name} label={label} rules={[{ required: true }, { pattern: /^(0|[1-9]\d{0,23})(\.\d{1,2})?$/, message: "填写非负金额，最多两位小数" }]}><Input inputMode="decimal" disabled={locked} /></Form.Item>;
@@ -475,17 +535,17 @@ function InvoiceForm() {
     {text(["header", name, "legalName"], "票面主体名称")}{text(["header", name, "taxId"], "税务识别号", name === "seller")}{text(["header", name, "taxpayerIdentity"], "税务身份")}
     {text(["header", name, "addressAndPhone"], "票面地址及电话", false)}{text(["header", name, "bankDetails"], "票面开户行及账户", false)}</FormSection>;
   const receipt = operation.receipt ? InvoiceReceiptSchema.parse(operation.receipt) : undefined;
-  const reviewedRequest = reviewingRequest && query.data?.kind === "request"
-    && queryReady(query) && !query.isFetching && !query.error && tenantId && session.isCurrent("multimodal") && can("invoices:read")
-    ? query.data.value : undefined;
+  const reviewedRequest = reviewingRequest && currentInvoice?.kind === "request" ? currentInvoice.value : undefined;
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: loads ? (definition.group === "requests" ? "返回原申请" : definition.group === "books" ? "返回原账簿" : "返回原差异") : "返回票据", slot: "navigation",
     to: loads ? destination("invoice-detail", { enterpriseId, kind: definition.group, recordId }) : destination("invoices-enterprise", { enterpriseId }) }];
-  if (resolvingEvent && invoiceReadable && query.data?.kind === "book" && queryReady(query)) actions.push({ id: "event-original-book", kind: "navigate", label: "返回原票", slot: "navigation",
-    permissions: permit("invoices:read"), to: destination("invoice-detail", { enterpriseId, kind: "books", recordId: query.data.value.book.id }) });
-  const sourceRequest = fromRequest && registrationReady ? registrationQuery.data?.request : matchRequest;
-  if (sourceRequest && invoiceReadable && sourceRequest.tenantId === tenantId) actions.push({ id: "source-request", kind: "navigate", label: "返回原申请", slot: "navigation",
-    permissions: permit("invoices:read"), to: destination("invoice-detail", { enterpriseId, kind: "requests", recordId: sourceRequest.id }) });
-  if (fromRedRegistration) actions.push({ id: "red-registration-original", kind: "navigate", label: "返回原蓝票", slot: "navigation", permissions: permit("invoices:read"),
+  if (resolvingEvent && currentInvoice?.kind === "book") actions.push({ id: "event-original-book", kind: "navigate", label: "返回原票", slot: "navigation",
+    permissions: permit("invoices:read"), to: destination("invoice-detail", { enterpriseId, kind: "books", recordId: currentInvoice.value.book.id }) });
+  if (fromCharge || fromPayable) actions.push({ id: "source-charge", kind: "navigate", label: "返回原费用", slot: "navigation", permissions: permit("settlements:read"),
+    to: destination("settlement-detail", { enterpriseId, kind: "charges", recordId: params.recordId }) });
+  const sourceRequestId = fromRequest ? InvoiceId.safeParse(params.recordId).data : matchRequest?.id;
+  if (sourceRequestId && invoiceReadable) actions.push({ id: "source-request", kind: "navigate", label: "返回原申请", slot: "navigation",
+    permissions: permit("invoices:read"), to: destination("invoice-detail", { enterpriseId, kind: "requests", recordId: sourceRequestId }) });
+  if (fromRedRegistration || fromBlue) actions.push({ id: "red-registration-original", kind: "navigate", label: "返回原蓝票", slot: "navigation", permissions: permit("invoices:read"),
     to: destination("invoice-detail", { enterpriseId, kind: "books", recordId: params.recordId }) });
   if (invoiceReadable && reissueBookId) actions.push({ id: "reissue-red-book", kind: "navigate", label: "查看原红票", slot: "navigation", permissions: permit("invoices:read"),
     to: destination("invoice-detail", { enterpriseId, kind: "books", recordId: reissueBookId }) });
@@ -516,17 +576,16 @@ function InvoiceForm() {
     && receipt.invoice.value.state === "resolved" && receipt.invoice.value.resolution)
     actions.push({ id: "view-resolved-book", kind: "navigate", label: "核对已核实原票并继续办理", permissions: permit("invoices:read"),
       to: destination("invoice-detail", { enterpriseId, kind: "books", recordId: receipt.invoice.value.resolution.bookId }) });
-  const currentRecord = query.data?.kind === "book" ? query.data.value.book : query.data?.value;
+  const currentRecord = currentInvoice?.kind === "book" ? currentInvoice.value.book : currentInvoice?.value;
   if (changed && !receipt && currentRecord) actions.push({ id: "view-current", kind: "navigate", label: "查看当前票据", permissions: permit("invoices:read"),
     to: destination("invoice-detail", { enterpriseId, kind: definition.group, recordId: currentRecord.id }) });
   if (operation.unknown) actions.push({ id: "read-original", kind: "command", label: "核对原提交", intent: "review", execute: async () => { const result = await operation.reconcile(); editor.markClean(); return result; } });
   else if (!receipt && ["correction", "corrected-match", "match", "event", "decision", "observation", "transcription"].includes(kind)) actions.push({ id: "confirm", kind: "command", label: definition?.title ?? "确认", emphasis: "primary",
     confirmation: { default: "按当前原票、费用及已核依据保存本次结果，确认办理？" },
-    execute: async () => editor.submit(await form.validateFields()), permissions: permit(definition?.permission ?? "invoices:read"), disabled: locked });
-  else if (!receipt) actions.push({ id: "save", kind: "save", label: reissueBookId ? "保存蓝票重开草稿" : definition?.title ?? "保存", emphasis: "primary", form, onSave: editor.submit, permissions: permit(definition?.permission ?? "invoices:read"), disabled: locked });
+    execute: async () => editor.submit(await form.validateFields()), permissions: permit(definition?.permission ?? "invoices:read"), disabled: locked || missingLink });
+  else if (!receipt) actions.push({ id: "save", kind: "save", label: reissueBookId ? "保存蓝票重开草稿" : definition?.title ?? "保存", emphasis: "primary", form, onSave: editor.submit, permissions: permit(definition?.permission ?? "invoices:read"), disabled: locked || missingLink });
   return <Form form={form} layout="vertical" {...editor.formProps}><UnsavedChangesGuard dirty={editor.dirty || operation.unknown || attachmentDirty} busy={editor.busy || operation.busy || attachmentBusy} />
     <CorePage<Values> title={resolvingEvent ? "核实原票据待核结果" : definition?.title} actions={actions}>
-      {needsInvoiceRead && !invoiceReadable && <Alert type="warning" title="需要当前票据读取权限才能核对原记录" />}
       {fromRedRegistration && <>
         {!redRegistrationReadable && <Alert type="warning" title="需要当前原蓝票读取权限" />}
         <QueryState loading={redRegistrationReadable && (redRegistrationQuery.isPending || redRegistrationQuery.isFetching)} error={redRegistrationQuery.error}
@@ -537,12 +596,21 @@ function InvoiceForm() {
         {redRegistrationQuery.fetchStatus === "paused" && <Alert type="info" title="原蓝票读取已暂停，恢复连接后重新核对" />}
         {redRegistrationChanged && !receipt && <Alert type="warning" title="原蓝票已有变化" description="已保留填写内容，请返回原蓝票核对当前版本后重新办理。" />}
       </>}
-      {loads && <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>}
-      {fromCharge && <QueryState loading={chargeQuery.isPending || chargeQuery.isFetching} error={chargeQuery.error} onRetry={() => chargeQuery.refetch({ throwOnError: true })}>
-        {chargeQuery.data && chargeReady && <Alert type="info" title={`原费用：${chargeQuery.data.serviceName}`}
+      {loads && (query.fetchStatus === "paused" ? <Alert type="info" title="原票据读取暂停，恢复连接后请重新核对" />
+        : <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{null}</QueryState>)}
+      {hasSource && (!mayReadSource() ? <Alert type="warning" title="当前无法读取原费用或票据，请核对岗位权限" />
+        : sourceQuery.fetchStatus === "paused" ? <Alert type="info" title="原记录读取暂停，恢复连接后请重新核对" />
+        : <QueryState loading={sourceQuery.isPending || sourceQuery.isFetching} error={sourceQuery.error} onRetry={() => sourceQuery.refetch({ throwOnError: true })}>
+        {source?.kind === "charge" && <Alert type="info" title={`原费用：${source.basis.serviceName}`}
           description="已带入原销售费用，请按本行当前额度填写或采用完整价税余额。保存只生成申请草稿。" />}
-        <Button onClick={() => navigate("invoice-basis", { enterpriseId, recordId: params.recordId })}>核对本费用开票依据</Button>
-      </QueryState>}
+        {source?.kind === "payable" && <Alert type="info" title={`原应付费用：${source.detail.charge.chargeName}`}
+          description={`当前费用含税 CNY ${source.detail.balance.amounts.gross}，仅供核对。已带入原供应商及费用；票面主体、号码、日期、价税、明细与文件须按真实来票核实，登记后再匹配。`} />}
+        {source?.kind === "blue" && <Alert type="info" title={`原蓝票 ${source.document.identityNumber}`}
+          description="选择原蓝票费用分配，再按本行可红冲余额填写本次价税。保存只生成红冲申请草稿，红字确认、真实红票与退款分别办理。" />}
+        {source?.kind === "request" && <Alert type="info" title={`原申请价税合计 CNY ${source.request.amounts.gross}`}
+          description="已带入原申请关联和待核抬头。请按官方原票核对并填写真实号码、日期、明细、价税和文件；登记后仍须匹配费用。" />}
+        {source?.kind === "charge" && <Button onClick={() => navigate("invoice-basis", { enterpriseId, recordId: params.recordId })}>核对本费用开票依据</Button>}
+      </QueryState>)}
       {fromStatement && <>
         {!statementReadable && <Alert type="warning" title="当前没有读取原账单及票据的权限" />}
         <QueryState loading={statementReadable && (statementQuery.isPending || statementQuery.isFetching)} error={statementQuery.error} onRetry={() => statementQuery.refetch({ throwOnError: true })}>
@@ -552,10 +620,6 @@ function InvoiceForm() {
         {statementQuery.fetchStatus === "paused" && <Alert type="info" title="原账单读取暂停，恢复连接后重新核对" />}
         {statementChanged && !receipt && <Alert type="warning" title="原账单已有变化" description="已保留填写内容，请返回原账单核对当前版本后重新办理。" />}
       </>}
-      {fromPayable && <QueryState loading={payableQuery.isPending || payableQuery.isFetching} error={payableQuery.error} onRetry={() => payableQuery.refetch({ throwOnError: true })}>
-        {payableQuery.data && payableReady && <Alert type="info" title={`原应付费用：${payableQuery.data.detail.charge.chargeName}`}
-          description={`当前费用含税 CNY ${payableQuery.data.detail.balance.amounts.gross}，仅供核对。已带入原供应商及费用；票面主体、号码、日期、价税、明细与文件须按真实来票核实，登记后再匹配。`} />}
-      </QueryState>}
       {fromPayableStatement && <>
         {!payableStatementReadable && <Alert type="warning" title="当前没有读取原采购账单的权限" />}
         <QueryState loading={payableStatementReadable && (payableStatementQuery.isPending || payableStatementQuery.isFetching)} error={payableStatementQuery.error}
@@ -566,10 +630,6 @@ function InvoiceForm() {
         {payableStatementQuery.fetchStatus === "paused" && <Alert type="info" title="原采购账单读取暂停，恢复连接后重新核对" />}
         {payableStatementChanged && !receipt && <Alert type="warning" title="原采购账单已有变化" description="已保留填写内容，请返回原账单核对当前版本。" />}
       </>}
-      {fromBlue && <QueryState loading={blueQuery.isPending || blueQuery.isFetching} error={blueQuery.error} onRetry={() => blueQuery.refetch({ throwOnError: true })}>
-        {blueQuery.data && blueReady && <Alert type="info" title={`原蓝票 ${blueQuery.data.document.identityNumber}`}
-          description="选择原蓝票费用分配，再按本行可红冲余额填写本次价税。保存只生成红冲申请草稿，红字确认、真实红票与退款分别办理。" />}
-      </QueryState>}
       {reissueBookId && <>
         {reissuePermission ? <QueryState loading={reissueQuery.isPending || reissueQuery.isFetching} error={reissueQuery.error} onRetry={() => reissueQuery.refetch({ throwOnError: true })}>
           {reissueReady && reissueQuery.data && <Alert type="info" title={`已核原红票 ${reissueQuery.data.identityNumber}`}
@@ -577,17 +637,13 @@ function InvoiceForm() {
         </QueryState> : <Alert type="warning" title="当前无权读取原红票或准备蓝票申请" />}
         {reissueChanged && !receipt && <Alert type="warning" title="原红票依据已变化" description="填写内容已保留，请返回原红票核对后重新办理。" />}
       </>}
-      {fromRequest && <QueryState loading={registrationQuery.isPending || registrationQuery.isFetching} error={registrationQuery.error} onRetry={() => registrationQuery.refetch({ throwOnError: true })}>
-        {registrationQuery.data && registrationReady && <Alert type="info" title={`原申请价税合计 CNY ${registrationQuery.data.request.amounts.gross}`}
-          description="已带入原申请关联和待核抬头。请按官方原票核对并填写真实号码、日期、明细、价税和文件；登记后仍须匹配费用。" />}
-      </QueryState>}
-      {changed && !receipt && <Alert type="warning" title="票据来源已有新版本" description="本页材料仍绑定首次读取的版本。请核对当前原票及关联红票后重新办理；未保存输入和待核原操作继续保留。" />}
+      {changed && !receipt && <Alert type="warning" title="票据来源已有新版本" description="填写内容仍对应首次读取的版本，请回原记录核对后重新办理。已有待核操作请按原号查回。" />}
       {matchBook && invoiceReadable && <QueryState loading={matchRequestQuery.isFetching} error={matchRequestQuery.error} onRetry={() => matchRequestQuery.refetch({ throwOnError: true })}>
         {matchRequest && <Alert type="info" title={`原开票申请含税 CNY ${matchRequest.amounts.gross} · ${matchRequest.lines.length} 笔费用`}
           description="逐行核对申请价税与实际票面。只有确认匹配后才转换原占用；若实际结果不同，请先核实并填写差异依据。" />}
         {matchRequestChanged && <Alert type="warning" title="原开票申请已变化" description="本次填写已保留，请回原票重新核对后再办理。" />}
       </QueryState>}
-      {kind === "corrected-match" && <QueryState loading={pairedReds.isFetching} error={pairedReds.error} onRetry={() => pairedReds.refetch({ throwOnError: true })}>
+      {pairedBlue && <QueryState loading={pairedReds.isFetching} error={pairedReds.error} onRetry={() => pairedReds.refetch({ throwOnError: true })}>
         <Alert type="info" title="蓝票与全部更正红票一起匹配" description="按原票各行完整金额填写费用分配。原蓝票和红票各计一次，保存时核对剩余业务金额并转换原申请占用。" />
         {!pairedRedIds.length && <Alert type="warning" title="请先核实真实更正红票" />}
       </QueryState>}
@@ -596,15 +652,17 @@ function InvoiceForm() {
         description={`原操作号 ${receipt.operationId}`} />}
       {receipt?.invoice.kind === "observation" && <Button onClick={() => navigate("invoice-detail", { enterpriseId, kind: "observations", recordId: receipt.invoice.value.id })}>查看原差异记录</Button>}
       {operation.unknown && <Alert type="warning" title="本次提交结果待核" description={`保留原操作号 ${operation.operationId}，请核对原结果。`} />}
-      {Boolean(operation.failure || editor.error) && <Alert type="error" title="尚未确认办理成功" description={enterpriseOperationFailure(operation.failure || editor.error)} />}
+      {!receipt && Boolean(operation.failure || editor.error) && <Alert type="error" title="尚未确认办理成功" description={enterpriseOperationFailure(operation.failure || editor.error)} />}
+      {[reissueQuery, matchRequestQuery, pairedReds, redQuery, originalQuery].some(source => source.fetchStatus === "paused")
+        && <Alert type="info" title="关联票据读取已暂停，恢复连接后请重新核对" />}
       <FormSection title="办理内容">
         {reviewedRequest && <InvoiceRequestReview value={reviewedRequest} />}
         {["observation", "transcription"].includes(kind) && <><Alert type="info" title={kind === "transcription" ? "按官方原票更正人工录入" : "确认既有登记内容正确"}
           description={kind === "transcription" ? "将本次差异提交保存为新的录入版本。首次原文、附件及核实过程保留；仍须核对真实费用后匹配，不能借此修改官方税票。" : "先核对官方原票及本企业账簿，记录确认原登记内容的外部依据。官方原票本身有误时继续红字更正流程。"} />
           {text(["bookId"], "已核实的本企业原票账簿编号")}{text(["externalReference"], "官方原票核实引用")}
-          {InvoiceId.safeParse(originalBookId).success && <QueryState loading={originalQuery.isPending} error={originalQuery.error} onRetry={() => originalQuery.refetch({ throwOnError: true })}>
-            {originalQuery.data && <Alert type="info" title={`原票 ${originalQuery.data.document.identityNumber}`} description={`真实金额 CNY ${originalQuery.data.document.amounts.gross}，待核差异和原附件将继续保留。`} />}</QueryState>}</>}
-        {kind === "request" && select(["colour"], "申请类型", { blue: "开具蓝票", red: "原蓝票红冲" }, true, fromBlue || fromStatement || Boolean(reissueBookId))}
+          {InvoiceId.safeParse(originalBookId).success && <QueryState loading={originalQuery.isPending || originalQuery.isFetching} error={originalQuery.error} onRetry={() => originalQuery.refetch({ throwOnError: true })}>
+            {originalReady && originalQuery.data && <Alert type="info" title={`原票 ${originalQuery.data.document.identityNumber}`} description={`真实金额 CNY ${originalQuery.data.document.amounts.gross}，待核差异和原附件将继续保留。`} />}</QueryState>}</>}
+        {kind === "request" && select(["colour"], "申请类型", { blue: "开具蓝票", red: "原蓝票红冲" }, true, fromBlue || fromCharge || fromStatement || Boolean(reissueBookId))}
       {kind === "correction-request" && <>
         {text(["bookId"], "被更正的隔离蓝票账簿编号", true, fromOriginal)}
         {InvoiceId.safeParse(originalBookId).success && <QueryState loading={originalQuery.isPending || originalQuery.isFetching} error={originalQuery.error}
@@ -614,17 +672,16 @@ function InvoiceForm() {
         </QueryState>}
       </>}
         {kind === "correction" && <><Form.Item name="redBookId" label="本次实际更正红票" rules={[{ required: true }]}>
-          {query.data?.kind === "book" && queryReady(query) && !query.isFetching && !query.error
-            ? <InvoiceCorrectionRedSelect blue={query.data.value} disabled={locked} /> : <Input disabled />}
+          {correctionBlue ? <InvoiceCorrectionRedSelect blue={correctionBlue} disabled={locked} /> : <Input disabled />}
         </Form.Item>
-          {InvoiceId.safeParse(redBookId).success && <QueryState loading={redQuery.isPending} error={redQuery.error} onRetry={() => redQuery.refetch({ throwOnError: true })}>
-            {redQuery.data && <Alert type="info" title={`原红票 ${redQuery.data.document.identityNumber}`} description={`真实金额 CNY ${redQuery.data.document.amounts.gross}，将按原蓝票行核实更正。`} />}</QueryState>}</>}
+          {correctionBlue && InvoiceId.safeParse(redBookId).success && <QueryState loading={redQuery.isPending || redQuery.isFetching} error={redQuery.error} onRetry={() => redQuery.refetch({ throwOnError: true })}>
+            {currentRed && <Alert type="info" title={`原红票 ${currentRed.document.identityNumber}`} description={`真实金额 CNY ${currentRed.document.amounts.gross}，将按原蓝票行核实更正。`} />}</QueryState>}</>}
         {["match", "corrected-match", "correction"].includes(kind) && text(["discrepancyEvidence"], "原申请与实际开具差异处理依据（须已核明完整结果）", false)}
         {noDecision && query.isSuccess && <Alert type="info" title="当前申请无可办理动作，请返回原申请" />}
         {kind === "prepare-decision" && !noDecision && select(["decision"], "办理动作", choices)}
         {kind === "decision" && !noDecision && <>{select(["decision"], "办理动作", choices)}
           {recordsOfficialReference && text(["externalReference"], "官方渠道原受理或结果引用",
-            decision === "confirm_failed" || decision === "start_external" && !reviewedRequest?.externalReference)}</>}
+            decision === "confirm_failed" || decision === "start_external")}</>}
         {kind === "red-information" && <>
           {redInformationInFlight && <Alert type="info" title="补录原红字确认" description="沿原外发号记录官方事实。保存只更新红字确认，红票仍须另行核对匹配。" />}
           {redInformationRequest && !canRecordInvoiceRedInformation(redInformationRequest) && <Alert type="info" title="该申请没有可补录的红字确认事项" />}
@@ -686,14 +743,14 @@ function InvoiceForm() {
         </FormSection>}</Form.List>
       </>}
       {["correction", "correction-request", "observation", "transcription"].includes(kind) && <>
-        {query.data?.kind === "book" && !query.error && <InvoiceFormAttachments references={query.data.value.document.attachments} origin={{ enterpriseId, bookId: query.data.value.book.id, requestId: query.data.value.book.requestId, chargeIds: query.data.value.book.affectedChargeIds }}
+        {currentInvoice?.kind === "book" && <InvoiceFormAttachments references={currentInvoice.value.document.attachments} origin={{ enterpriseId, bookId: currentInvoice.value.book.id, requestId: currentInvoice.value.book.requestId, chargeIds: currentInvoice.value.book.affectedChargeIds }}
           readOnly disabled={baseLocked} onActivityChange={value => activity("book", value)} />}
-        {kind === "correction" && redQuery.data && !redQuery.error && !redQuery.isFetching && <InvoiceFormAttachments references={redQuery.data.document.attachments} origin={{ enterpriseId, bookId: redQuery.data.book.id, requestId: redQuery.data.book.requestId, chargeIds: redQuery.data.book.affectedChargeIds }}
+        {currentRed && <InvoiceFormAttachments references={currentRed.document.attachments} origin={{ enterpriseId, bookId: currentRed.book.id, requestId: currentRed.book.requestId, chargeIds: currentRed.book.affectedChargeIds }}
           readOnly disabled={baseLocked} onActivityChange={value => activity("red", value)} />}
-        {originalQuery.data && !originalQuery.error && !originalQuery.isFetching && <InvoiceFormAttachments references={originalQuery.data.document.attachments}
+        {originalReady && originalQuery.data && <InvoiceFormAttachments references={originalQuery.data.document.attachments}
           origin={{ enterpriseId, bookId: originalQuery.data.book.id, requestId: originalQuery.data.book.requestId, chargeIds: originalQuery.data.book.affectedChargeIds }}
           readOnly disabled={baseLocked} onActivityChange={value => activity("original", value)} />}
-        {query.data?.kind === "observation" && !query.error && <InvoiceFormAttachments references={query.data.value.registration.attachments} origin={{ enterpriseId, requestId: query.data.value.registration.requestId, chargeIds: query.data.value.registration.affectedChargeIds }}
+        {currentInvoice?.kind === "observation" && <InvoiceFormAttachments references={currentInvoice.value.registration.attachments} origin={{ enterpriseId, requestId: currentInvoice.value.registration.requestId, chargeIds: currentInvoice.value.registration.affectedChargeIds }}
           readOnly disabled={baseLocked} onActivityChange={value => activity("observation", value)} />}
       </>}
       {["request", "correction-request", "register", "match", "corrected-match"].includes(kind) && <Form.List name="lines">{(fields, controls) => <FormSection title={kind === "register" ? "真实票据明细" : kind === "corrected-match" ? "蓝票原完整金额分配" : "费用逐行价税"}>
@@ -721,12 +778,12 @@ function InvoiceForm() {
               <Select disabled={locked} allowClear options={(reissueReady ? reissueQuery.data?.charges ?? [] : []).map(charge => ({ value: charge.id, label: charge.name }))}
                 onChange={() => { form.setFieldValue(["lines", item.name, "amounts"], undefined);
                   editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true)); }} />
-            </Form.Item> : fromBlue ? <InvoiceRedRequestLine source={blueReady ? blueQuery.data : undefined} line={item.name} disabled={locked} onSelect={value => {
+            </Form.Item> : fromBlue ? <InvoiceRedRequestLine source={source?.kind === "blue" ? source : undefined} line={item.name} disabled={locked} onSelect={value => {
               form.setFieldValue(["lines", item.name, "chargeId"], value.chargeId);
               form.setFieldValue(["lines", item.name, "originalAllocationId"], value.originalAllocationId);
               form.setFieldValue(["lines", item.name, "amounts"], undefined);
               editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true));
-            }} /> : kind === "match" && query.data?.kind === "book" ? <InvoiceMatchLine enterpriseId={enterpriseId} book={query.data.value.book} document={query.data.value.document}
+            }} /> : kind === "match" && currentInvoice?.kind === "book" ? <InvoiceMatchLine enterpriseId={enterpriseId} book={currentInvoice.value.book} document={currentInvoice.value.document}
               originalRequest={matchRequest} allowOtherCharges={hasDiscrepancy && !matchRequest?.reissue}
               line={item.name} disabled={locked} onAmounts={value => {
                 form.setFieldValue(["lines", item.name, "amounts"], value); editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true));
@@ -734,8 +791,8 @@ function InvoiceForm() {
                 source={originalReady ? originalQuery.data : undefined} line={item.name} disabled={locked} onSourceChange={() => {
                   form.setFieldValue(["lines", item.name, "amounts"], undefined);
                   editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true));
-                }} /> : kind === "corrected-match" && query.data?.kind === "book" ? <CorrectedInvoiceMatchLine enterpriseId={enterpriseId}
-                blue={{ book: query.data.value.book, document: query.data.value.document }} line={item.name} disabled={locked} onAmounts={value => {
+                }} /> : kind === "corrected-match" && currentInvoice?.kind === "book" ? <CorrectedInvoiceMatchLine enterpriseId={enterpriseId}
+                blue={{ book: currentInvoice.value.book, document: currentInvoice.value.document }} line={item.name} disabled={locked} onAmounts={value => {
                   form.setFieldValue(["lines", item.name, "amounts"], value); editor.formProps.onValuesChange?.({ lines: form.getFieldValue("lines") }, form.getFieldsValue(true));
                 }} /> : <>{["correction-request", "corrected-match"].includes(kind) && text([item.name, "documentLineId"], "原票据行号")}{kind === "request"
               ? <Form.Item name={[item.name, "chargeId"]} label="原已确认费用" rules={[{ required: true }]}><ConfirmedChargeSelect enterpriseId={enterpriseId} direction="receivable" disabled={locked} /></Form.Item>
@@ -746,11 +803,11 @@ function InvoiceForm() {
           }} />}
           {amounts([item.name])}<Button disabled={locked} onClick={() => controls.remove(item.name)}>移除此行</Button></FormSection>)}
         <Button disabled={locked || fields.length >= (kind === "match" ? 200 : 100)} onClick={() => controls.add()}>增加一行</Button></FormSection>}</Form.List>}
-      {kind === "corrected-match" && pairedReds.data?.map((red, index) => <FormSection key={red.book.id} title={`真实红票 ${red.document.identityNumber}`}>
+      {redsReady && !changed && pairedReds.data?.map((red, index) => <FormSection key={red.book.id} title={`真实红票 ${red.document.identityNumber}`}>
         <Alert type="info" title={`原红票金额 CNY ${red.document.amounts.gross}`} description={red.document.lines.map(line => `${line.lineId}：${line.serviceName}，CNY ${line.amounts.gross}，原蓝票行 ${line.originalLineId}`).join("；")} />
         <Form.List name={["reds", index, "lines"]}>{(fields, controls) => <>
           {fields.map(item => <FormSection key={item.key} title={`红票分配${item.name + 1}`}>
-            <CorrectedInvoiceMatchLine enterpriseId={enterpriseId} blue={query.data?.kind === "book" ? { book: query.data.value.book, document: query.data.value.document } : undefined}
+            <CorrectedInvoiceMatchLine enterpriseId={enterpriseId} blue={pairedBlue}
               red={{ book: red.book, document: red.document, index }} line={item.name} disabled={locked} onAmounts={value => {
                 form.setFieldValue(["reds", index, "lines", item.name, "amounts"], value);
                 editor.formProps.onValuesChange?.({ reds: form.getFieldValue("reds") }, form.getFieldsValue(true));

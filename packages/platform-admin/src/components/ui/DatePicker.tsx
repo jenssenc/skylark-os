@@ -83,7 +83,8 @@ function RangePicker(props: RangePickerProps) {
   // Open-ended ranges keep both endpoint contracts in one anchored editor. They
   // must not expand a 36px query row into a form that overlaps its neighbours.
   return <div ref={root} className={`arc-date-range ${props.className ?? ""}`} style={props.style} data-size={props.size ?? componentSize} data-inline-clear={inlineClear || undefined}><ArcLocale>
-    {simple ? <ArcRangePicker locale={locale} label={t("日期范围")} placeholder={props.placeholder?.[0] ?? t("选择日期")} value={draft[0] && draft[1] ? { start: draft[0].toDate(), end: draft[1].toDate() } : null}
+    {simple ? <ArcRangePicker className="arc-range-calendar" locale={locale} label={t("日期范围")} placeholder={props.placeholder?.[0] ?? t("选择日期")} value={draft[0] && draft[1] ? { start: draft[0].toDate(), end: draft[1].toDate() } : null}
+      boundary={() => root.current?.closest<HTMLElement>("[data-list-filter-panel]") ?? null}
       minDate={props.minDate?.toDate()} maxDate={props.maxDate?.toDate()}
       presets={(props.presets ?? []).filter(preset => typeof preset.value === "function" || (preset.value[0] && preset.value[1])).map(preset => ({ label: String(preset.label), range: () => { const pair = typeof preset.value === "function" ? preset.value() : preset.value; return { start: (pair[0] ?? dayjs()).toDate(), end: (pair[1] ?? dayjs()).toDate() }; } }))}
       onChange={range => emit([dayjs(range.start), dayjs(range.end)])} /> : <div className="arc-range-advanced"><Popover open={open} onOpenChange={setOpen}>

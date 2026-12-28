@@ -4,7 +4,7 @@ import { Id, MultimodalError } from "../contracts";
 import { InvoiceBookSchema, InvoiceRequestSchema, MatchCorrectedInvoice, type InvoiceBook, type InvoiceDocument, type InvoiceMatch } from "./contracts";
 import type { InvoiceContext, InvoiceContextRunner } from "./context";
 import { assertInvoiceQuota, invoiceConflict, invoiceHeld, invoiceQuota, sameInvoiceAmounts, sumInvoiceAmounts } from "./ledger";
-import { buildInvoiceMatch, matchingHeader } from "./matching";
+import { assertLinkedRequest, buildInvoiceMatch, matchingHeader } from "./matching";
 import { invoiceBookDocument } from "./documents";
 import { assertInvoiceReissueMatch } from "./reissue";
 export class InvoiceCorrectedMatchService {
@@ -21,7 +21,7 @@ export class InvoiceCorrectedMatchService {
     Id.parse(bookId); const parsed = MatchCorrectedInvoice.parse(input);
     return this.runner.change(principal, enterpriseId, "invoices:match", `invoice-corrected-match:${bookId}`, parsed, async context => {
       const repository = context.store.invoices, blue = await repository.book(enterpriseId, bookId);
-      if (!blue) throw new MultimodalError("not_found", "原蓝票账簿不存在或不可见");
+      if (!blue || blue.id !== bookId) throw new MultimodalError("not_found", "原蓝票账簿不存在或不可见");
       this.runner.expected(blue, parsed.expectedRevision);
       if (blue.state !== "quarantined" || blue.activeMatchId) invoiceConflict("此入口只办理尚未进入业务分配的部分红冲蓝票");
       const original = await this.document(context, blue, "blue"), corrections = (await repository.corrections(enterpriseId, blue.id)).filter(value => value.blueBookId === blue.id);
@@ -39,13 +39,14 @@ export class InvoiceCorrectedMatchService {
       const related: Array<{ book: InvoiceBook; match: InvoiceMatch }> = [];
       for (const selection of parsed.reds) {
         const correction = corrections.find(value => value.redBookId === selection.bookId)!, red = await repository.book(enterpriseId, selection.bookId);
-        if (!red || red.state !== "corrected" || red.activeMatchId || red.documentId !== correction.redDocumentId
+        if (!red || red.id !== selection.bookId || red.state !== "corrected" || red.activeMatchId || red.documentId !== correction.redDocumentId
           || red.counterpartyId !== blue.counterpartyId || red.direction !== blue.direction) invoiceConflict("更正红票不属于当前未分配的原蓝红链");
         this.runner.expected(red, selection.expectedRevision);
         const document = await this.document(context, red!, "red");
         if (red!.requestId) {
           const request = await repository.request(enterpriseId, red!.requestId);
-          if (!request || request.purpose !== "correction" || request.state !== "completed" || request.documentId !== document.id)
+          if (request) assertLinkedRequest(red!, request);
+          if (!request || request.purpose !== "correction" || request.colour !== "red" || request.state !== "completed" || !matchingHeader(request.header, document.header))
             invoiceConflict("真实更正红票须已核明其原申请占用转换");
         }
         for (const line of correction.lines) if (!sameInvoiceAmounts(line.amounts, sumInvoiceAmounts(document.lines
@@ -65,6 +66,7 @@ export class InvoiceCorrectedMatchService {
       if (blue.requestId && (!request || request.purpose !== "business" || request.colour !== "blue" || !invoiceHeld(request)
         || request.documentId !== original.id || !matchingHeader(request.header, original.header))) invoiceConflict("原蓝票申请须仍保留同一外发结果的有效占用");
       if (request) {
+        assertLinkedRequest(blue, request);
         assertInvoiceReissueMatch(request, blueMatch.allocations.map(line => line.chargeId));
         if (request.lines.some(line => line.originalAllocationId !== null || line.rawOriginal !== null)
           || !sameInvoiceAmounts(sumInvoiceAmounts(request.lines.map(line => line.amounts)), request.amounts)) invoiceConflict("原蓝票申请的逐行开具依据不完整");
