@@ -21,8 +21,11 @@ function setup() {
     getAuthSession: async () => state.active ? { id: 'session-a', userId: state.user.id, audience: 'operator', currentWorkspaceId: state.workspace } : undefined,
     findUserById: async () => state.user, findWorkspaceScopedUser: async () => state.user, listUserWorkspaces: async () => []
   }, { get: name => name === 'AUTH_TOKEN_SECRET' ? 'synthetic-token-signing-only' : undefined });
-  const credentials = { current: async () => ({ authorization: `Bearer ${auth.signAccessToken({ sub: state.user.id, tid: state.user.tenantId,
-    sid: 'session-a', wid: state.workspace, aud: 'operator', exp: Math.floor(Date.now() / 1000) + 60 })}`, requestId: 'synthetic-request', audience: state.audience }) };
+  // One request keeps its bearer across Guard awaits, even at a second boundary.
+  // Session, permissions and audience still come from the mutable fixture on each read.
+  const authorization = `Bearer ${auth.signAccessToken({ sub: state.user.id, tid: state.user.tenantId,
+    sid: 'session-a', wid: state.workspace, aud: 'operator', exp: Math.floor(Date.now() / 1000) + 60 })}`;
+  const credentials = { current: async () => ({ authorization, requestId: 'synthetic-request', audience: state.audience }) };
   const guard = new ApiAuthGuard(auth, undefined, undefined, undefined, { rentalOrder: { findFirst: async () => ({ id: 'order-a' }) } });
   const invocation = new AiOrderRouteContextAuthority(guard, credentials, 'order-a');
   const authority = new PlatformModelConfigurationAuthority(guard, credentials, 'synthetic-profile', invocation);
