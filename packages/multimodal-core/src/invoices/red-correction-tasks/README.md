@@ -22,7 +22,7 @@
 
 - 原 [charges.decide/adjust](../../settlements/charges.ts) 的已确认费用变化后。
 - 原 [basis.confirm](../basis.ts) 保存新确认依据后。
-- 原 [registry.match](../registry.ts)、[corrected-match](../corrected-match.ts) 及合法作废事件改变有效分配后。
+- 原 [registry.match](../registry.ts)、[corrected-match](../corrected-match.ts) 及合法作废事件改变有效分配后。重新匹配前按本企业各原账簿留取费用范围，配对时逐张核对蓝票和全部红票。写入后[按费用去重](changes.ts)，对移出和移入的原费用同时重核红冲差额。
 - 原 [registry.registerIn](../registry.ts)、[corrections.resolve](../corrections.ts)、[transcriptions](../transcriptions.ts) 及 [requests.decideIn](../requests.ts) 改变隔离或在途状态后，对完整受影响费用观察。
 
 这些钩子必须在原动作获权执行分支、原仓储变更之后和提交之前调用，失败随原事务回滚；操作号复用原动作。原收据重放分支只复权并返回历史收据，不再次执行观察、换号或创建待办。多笔费用各自关联同一原操作，不新建操作账。

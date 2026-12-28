@@ -3,18 +3,32 @@ import { randomUUID } from "node:crypto";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "../../contracts";
 import type { Charge } from "../../settlements/contracts";
-import { InvoiceId, InvoiceRequestSchema, SaveInvoiceRequest, type InvoiceBook, type InvoiceResult } from "../contracts";
+import { InvoiceId, InvoiceRequestSchema, MatchCorrectedInvoice, SaveInvoiceCorrectionRequest, SaveInvoiceRequest, type InvoiceBook, type InvoiceResult } from "../contracts";
 import type { InvoiceContext, InvoiceContextRunner } from "../context";
 import { readInvoiceChargeIn } from "../read-authority";
 import type { InvoiceSources } from "../ports";
 import { hasInvoiceExternalFactIn } from "../requests";
 
 export async function previousInvoiceChargeIds(context: InvoiceContext, action: string, input: unknown): Promise<readonly string[]> {
-  if (action !== "invoice-request-save") return [];
-  const command = SaveInvoiceRequest.parse(input);
+  // 匹配会替换账簿费用索引。红票移出原费用可能重新产生超额，配对时蓝红双方都须留取原范围。
+  const match = /^(invoice-match|invoice-corrected-match):(.+)$/u.exec(action);
+  if (match) {
+    const books = new Set([InvoiceId.parse(match[2])]);
+    if (match[1] === "invoice-corrected-match") for (const red of MatchCorrectedInvoice.parse(input).reds) books.add(red.bookId);
+    const ids = new Set<string>();
+    for (const id of books) {
+      const book = await context.store.invoices.book(context.enterprise.id, id);
+      if (!book || book.id !== id || book.tenantId !== context.access.tenantId || book.enterpriseId !== context.enterprise.id)
+        throw new MultimodalError("not_found", "本企业票据账簿不存在或不可见");
+      for (const chargeId of book.affectedChargeIds) ids.add(chargeId);
+    }
+    return [...ids];
+  }
+  if (action !== "invoice-request-save" && action !== "invoice-correction-request") return [];
+  const command = action === "invoice-request-save" ? SaveInvoiceRequest.parse(input) : SaveInvoiceCorrectionRequest.parse(input);
   if (!command.id) return [];
   const request = await context.store.invoices.request(context.enterprise.id, command.id);
-  if (!request || request.tenantId !== context.access.tenantId || request.enterpriseId !== context.enterprise.id)
+  if (!request || request.id !== command.id || request.tenantId !== context.access.tenantId || request.enterpriseId !== context.enterprise.id)
     throw new MultimodalError("denied", "原申请改版缺少本企业前驱费用范围");
   return request.lines.map(line => line.chargeId);
 }

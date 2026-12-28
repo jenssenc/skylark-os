@@ -65,7 +65,7 @@ export interface InvoiceExecution {
   run<Result>(request: Omit<ExecutionRequest, "permission"> & { permission: InvoicePermission }, work: (store: InvoiceStore, access: InvoiceAccess) => Promise<Result>): Promise<Result>;
 }
 export type InvoiceEnterpriseReader = (store: EnterpriseRepository, id: string, access: EnterpriseAccess) => Promise<Enterprise>;
-/** 只参加新获权写入；旧收据回放不再观察。前驱费用用于保留被草稿改版移出的原范围。 */
+/** 只参加新获权写入。前驱费用保留草稿改版及蓝红票重新匹配前的范围，旧收据回放不再观察。 */
 export interface InvoiceChangeParticipant {
   beforeIn?(context: InvoiceContext, change: { permission: InvoicePermission; action: string; input: unknown }): Promise<readonly string[]>;
   afterIn(context: InvoiceContext, change: { permission: InvoicePermission; action: string; receipt: InvoiceStoredReceipt; previousChargeIds: readonly string[] }): Promise<void>;

@@ -6,12 +6,16 @@ import type { InvoiceContext, InvoiceContextRunner } from "./context";
 import { assertInvoiceQuota, invoiceConflict, invoiceHeld, invoiceQuota, sameInvoiceAmounts, sumInvoiceAmounts } from "./ledger";
 import { assertLinkedRequest, buildInvoiceMatch, matchingHeader } from "./matching";
 import { invoiceBookDocument } from "./documents";
+import { readInvoiceChargesIn } from "./read-authority";
 import { assertInvoiceReissueMatch } from "./reissue";
 export class InvoiceCorrectedMatchService {
   constructor(private readonly runner: InvoiceContextRunner) {}
   private async document(context: InvoiceContext, book: InvoiceBook, colour: "blue" | "red"): Promise<InvoiceDocument> {
+    if (book.tenantId !== context.access.tenantId || book.enterpriseId !== context.enterprise.id)
+      throw new MultimodalError("not_found", "本企业票据账簿不存在或不可见");
+    await readInvoiceChargesIn(context, this.runner.sources, book);
     const repository = context.store.invoices, document = await invoiceBookDocument(repository, book);
-    if (book.tenantId !== context.access.tenantId || book.enterpriseId !== context.enterprise.id || !document || document.tenantId !== context.access.tenantId
+    if (!document || document.tenantId !== context.access.tenantId
       || document.colour !== colour || await repository.documentVoided(book.documentId)) invoiceConflict("配对须来自本企业未依法作废的真实蓝红票");
     if ((await repository.documentObservations(context.enterprise.id, book.documentId)).some(value => value.state === "pending"))
       invoiceConflict("原票仍有未核明的同号内容差异，不能用费用匹配解除冻结");
