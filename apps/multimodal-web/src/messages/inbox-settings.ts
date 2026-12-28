@@ -8,7 +8,7 @@ import { createCustomerCommunicationClientRoutes, CUSTOMER_COMMUNICATION_ROUTES 
 const topic = z.string().min(1).max(64);
 const setting = z.object({ topic, revision: z.number().int().nonnegative(), enabled: z.boolean() });
 const settings = z.array(setting);
-const message = z.object({ id: z.string().uuid(), revision: z.number().int().positive(),
+const message = z.object({ id: z.string().uuid(), revision: z.number().int().positive(), eventId: z.string().min(1).max(128),
   receivedAt: z.string().datetime(),
   readAt: z.string().datetime().nullable(), archivedAt: z.string().datetime().nullable(),
   state: z.enum(["available", "withdrawn", "expired"]).optional(), importance: z.enum(["normal", "important"]).optional(),
@@ -60,7 +60,14 @@ export function websiteCommunicationRoutes(http: CustomerCommunicationClientRequ
         const context = messageContext(value);
         const items = page.items.map(item => (item.id === "received" || item.id === "occurred") && item.detail
           ? { ...item, detail: messageTime(item.detail) } : item);
-        return { ...page, items: context ? [...items, { id: "source-reference", title: "消息来源", detail: context }] : items,
+        // 个人收件号、源事件号和业务版本各自独立。撤回或失效后不沿旧通知暴露业务定位。
+        if (context) {
+          items.push({ id: "source-reference", title: "消息来源", detail: context });
+          items.push({ id: "message-reference", title: "收件记录号", detail: value.id });
+          if (/^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)*$/u.test(value.eventId))
+            items.push({ id: "event-reference", title: "源事件号", detail: value.eventId });
+        }
+        return { ...page, items,
           availableActionIds: [value.readAt ? "unread" : "read", value.archivedAt ? "restore" : "archive", "clear"]
           .filter(id => page.availableActionIds?.includes(id) !== false) };
       }

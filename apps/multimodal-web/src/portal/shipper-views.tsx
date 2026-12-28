@@ -627,6 +627,7 @@ function MessageDetailView({
   const occurredItem = items.find(i => i.id === "occurred");
   const sourceLink = items.find(i => i.id === "source" && i.destination);
   const notices = items.filter(i => i.id === "delivery" || i.id === "source-unavailable" || i.id === "source-reference");
+  const references = items.filter(i => i.id === "message-reference" || i.id === "event-reference");
 
   return (
     <article className="mm-ws-section-card" style={{ gap: 18 }}>
@@ -646,6 +647,10 @@ function MessageDetailView({
       </div>
 
       {notices.map(item => <p key={item.id} className="mm-ws-section-note" style={{ overflowWrap: "anywhere" }}>{item.title} · {item.detail}</p>)}
+      {references.length > 0 && <details className="mm-ws-section-note" style={{ overflowWrap: "anywhere" }}>
+        <summary>核对收件与来源编号</summary>
+        {references.map(item => <p key={item.id} className="mm-tabular">{item.title} · {item.detail}</p>)}
+      </details>}
       {sourceLink?.destination && (
         <div style={{ paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}>
           <Button type="button" variant="primary" size="sm" onClick={() => onNavigate(sourceLink.destination!)}>
