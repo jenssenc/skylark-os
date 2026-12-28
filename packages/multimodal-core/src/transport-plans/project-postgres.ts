@@ -52,9 +52,10 @@ export class PostgresProjectPlansRepository implements ProjectPlansRepository {
   }
   async save(record: ProjectPlanRecord, expectedRevision: number) {
     ProjectPlanRecordSchema.parse(record); const { kind, value } = record; this.write(value.tenantId);
+    // 本人签收和退回实收均由货主确认，交出企业另记在交出凭证上。
     if (record.kind === "movement" && record.value.actorEnterpriseId === null
-      && (record.value.source.kind !== "exception" || record.value.movementType !== "deliver"))
-      throw new Error("无企业办理方的项目数量移动只允许原客户签收，不能伪造经营执行身份");
+      && (record.value.source.kind !== "exception" || !["deliver", "return"].includes(record.value.movementType)))
+      throw new Error("无企业办理方的项目数量移动只允许原客户签收或确认退回实收");
     if (value.revision !== expectedRevision + 1 || expectedRevision > 0 && ["batch", "movement"].includes(kind)) throw new Error("项目原批次和移动不可覆盖，修订须连续");
     const version = kind === "plan" ? record.value.version : null, active = kind === "plan" && value.state === "confirmed" ? value.projectId : null,
       draft = kind === "plan" && value.state === "draft" ? value.projectId : null;
