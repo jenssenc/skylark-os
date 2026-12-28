@@ -35,6 +35,8 @@
     "src/delegation/index.ts",
     "src/delegation/prisma-delegation-mandate.store.ts",
     "src/delegation/read-round.ts",
+    "src/delegation/read-watch.ts",
+    "src/delegation/read-mandates.ts",
     "src/execution-context-validation.ts",
     "src/gateway-admission.ts",
     "src/knowledge-persistence.ts",

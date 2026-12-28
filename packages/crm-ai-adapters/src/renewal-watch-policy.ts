@@ -1,7 +1,6 @@
 /** 企业只收窄销售助手的只读巡检。独立于模型设置和本人原委托，沿租户配置事务按版本保存。 */
 import type { Prisma } from '@prisma/client';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
-import type { AiDelegationMandateDraft } from '@rental-os/platform-contracts/ai-delegation-mandate';
 import { CrmError, CrmRenewalWatchPolicySchema, type CrmRenewalWatchPolicy,
   type CrmRenewalWatchPolicyChange } from '@rental-os/crm-core/contracts';
 
@@ -38,11 +37,4 @@ export async function saveWatchPolicyOn(tx: Tx, context: { tenantId: string; act
   await tx.systemParameterSet.create({ data: { tenantId, module: parameter, versionNo: revision,
     status: 'EFFECTIVE', operator: actorId, content } });
   return { revision, replayed: false };
-}
-
-export function watchCallLimit({ limits }: CrmRenewalWatchPolicy,
-  mandate: Pick<AiDelegationMandateDraft, 'triggerAllowlist' | 'budget'>) {
-  const trigger = mandate.triggerAllowlist[0];
-  if (mandate.triggerAllowlist.length !== 1 || !(trigger.kind === 'schedule' ? limits.schedule : limits.settlement)) return 0;
-  return Math.min(mandate.budget.period.maxCalls, limits.periodCalls[mandate.budget.periodWindow]);
 }

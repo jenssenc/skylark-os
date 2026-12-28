@@ -18,7 +18,7 @@ import { CrmRenewalPolicyChangeSchema, CrmRenewalPolicyLimitsSchema, CrmRenewalW
   CrmRenewalTaskRecordSchema, CrmError, crmRenewalBudgetBlocker,
   type CrmRenewalPolicyChange, type CrmRenewalPolicy, type CrmRenewalTaskRecord } from '@rental-os/crm-core/contracts';
 import type { CrmHttpApplication } from '@rental-os/crm-core/nest';
-import type { createRenewalWatch } from './renewal-watch';
+import type { ReadWatchLifecycle } from '@rental-os/ai-native-server/delegation';
 import { readWatchPolicyOn, saveWatchPolicyOn } from './renewal-watch-policy';
 
 type Tx = Prisma.TransactionClient;
@@ -118,7 +118,7 @@ function editableLimits(policy: AiCollaborationPolicyConfiguration) {
 
 export function createRenewalPolicy(input: {
   db: PrismaClient; clock(): Date; authority: Authority;
-  watch?: ReturnType<typeof createRenewalWatch>;
+  watch?: ReadWatchLifecycle;
   crm: Parameters<typeof createCrmRenewalTaskParticipant<Tx>>[0];
   assertDataAvailable(tx: Tx): Promise<void>;
   entitlementOn(tx: Tx, tenantId: string): Promise<number>;

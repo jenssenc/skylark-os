@@ -1,6 +1,17 @@
 /** CRM 研究与续租任务合同。交办登记、人工决定和已核实的 CRM 业务收据分别投影。 */
 import { z } from "zod";
 import { CoreAiConversationBindingSchema } from "@rental-os/core-contracts/ai";
+import {
+  CoreReadMandateDraftSchema, CoreReadMandateItemSchema, CoreReadMandatePageSchema, CoreCreateReadMandateSchema,
+  CoreCreateReadMandateReceiptSchema as CrmCreateRenewalMandateReceiptSchema,
+  CoreReadMandateQuerySchema as CrmRenewalMandateQuerySchema,
+  CoreReadWakeupQuerySchema as CrmRenewalWakeupQuerySchema,
+  CoreReadWakeupPageSchema as CrmRenewalWakeupPageSchema,
+  CoreReadWakeupReceiptSchema as CrmRenewalWakeupReceiptSchema,
+  CoreReadMandateCreationLookupSchema as CrmRenewalMandateCreationLookupSchema,
+  CoreReadMandateTransitionSchema as CrmRenewalMandateTransitionSchema,
+  CoreReadMandateOutcomeSchema as CrmRenewalMandateOutcomeSchema,
+} from "@rental-os/core-contracts/ai";
 import { AI_ERROR_CODES, AI_TASK_STATUSES_DRAFT, AI_STEP_STATUSES_DRAFT, AI_TEXT_MODEL_STEP_CODE, AI_TOOL_DRAFT_VERSION } from "@rental-os/platform-contracts/ai-task";
 import { AI_TASK_DELIVERY_KINDS, type AiTaskAttentionKind } from "@rental-os/platform-contracts";
 import { isAiTaskPlanObservation, type AiTaskPlanObservationDraft } from "@rental-os/platform-contracts/ai-task-plan";
@@ -502,15 +513,13 @@ export const CrmRenewalObservationSchema = CrmRenewalTaskRecordSchema.pick({ tas
 });
 export type CrmRenewalObservation = z.infer<typeof CrmRenewalObservationSchema>;
 
+export {
+  CrmCreateRenewalMandateReceiptSchema, CrmRenewalMandateQuerySchema, CrmRenewalWakeupQuerySchema,
+  CrmRenewalWakeupPageSchema, CrmRenewalWakeupReceiptSchema, CrmRenewalMandateCreationLookupSchema,
+  CrmRenewalMandateTransitionSchema, CrmRenewalMandateOutcomeSchema,
+};
+
 /** 销售助手持续委托（AGW-07）。独立于单次续租任务与浏览器会话，未观察到的原账不按零处理。 */
-const mandateIdSchema = z.string().min(1).max(191).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
-const mandateText = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\u0000-\u001f\u007f]+$/);
-const mandateTriggerReadSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("schedule"), scheduleId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/) }).strict(),
-  z.object({ kind: z.literal("domain_event"), coreId: z.string().min(1).max(64).regex(/^[a-z][a-z0-9-]*$/),
-    eventType: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/),
-    eventVersion: z.number().int().min(1).max(100) }).strict(),
-]);
 export const CRM_RENEWAL_WATCH_PURPOSE = ["核对本人负责客户的关联订单，统计未来 7 天内约定到期的订单。",
   "Check my customer's linked orders for end dates in the next 7 days."] as const;
 export const CRM_RENEWAL_WATCH_TRIGGERS = [
@@ -535,152 +544,21 @@ export const CrmRenewalWatchPolicyChangeSchema = z.object({ expectedRevision: po
   limits: CrmRenewalWatchLimitsSchema }).strict();
 export type CrmRenewalWatchPolicy = z.infer<typeof CrmRenewalWatchPolicySchema>;
 export type CrmRenewalWatchPolicyChange = z.infer<typeof CrmRenewalWatchPolicyChangeSchema>;
-const mandateQuotaSchema = z.object({
-  maxCalls: z.number().int().min(1).max(1000000),
-  maxInputTokens: z.number().int().nonnegative().max(100000000),
-  maxOutputTokens: z.number().int().nonnegative().max(100000000),
-  maxMoneyMinorUnits: z.number().int().nonnegative().optional(),
-  currencyCode: z.string().regex(/^[A-Z]{3}$/).optional(),
-}).strict();
-const mandateScopeSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("tenant"), tenantId: mandateIdSchema }).strict(),
-  z.object({ kind: z.literal("container"), tenantId: mandateIdSchema,
-    coreId: z.string().min(1).max(64).regex(/^[a-z][a-z0-9-]*$/),
-    containerType: mandateIdSchema, containerId: mandateIdSchema }).strict(),
-]);
-export const CrmRenewalMandateDraftSchema = z.object({
-  contractVersion: z.literal("ai-delegation-mandate-1"),
-  mandateId: mandateIdSchema,
-  tenantId: mandateIdSchema,
-  scope: mandateScopeSchema,
-  target: z.object({ tenantId: mandateIdSchema, coreId: z.literal("crm"), objectType: z.literal("customer"),
-    objectId: CrmIdSchema, revision: mandateIdSchema }).strict().optional(),
-  revision: CrmRevisionSchema,
-  title: mandateText(160),
-  purpose: mandateText(500),
-  principal: z.object({ userId: mandateIdSchema, audience: z.enum(["operator", "staff"]),
-    rolePolicyDigest: payloadHash, grantAuditRef: mandateIdSchema }).strict(),
-  presetRef: z.object({ coreId: z.string().min(1).max(64).regex(/^[a-z][a-z0-9-]*$/),
-    presetId: mandateIdSchema, templateVersion: mandateIdSchema, templateDigest: payloadHash }).strict(),
-  autonomyBoundary: z.enum(["read", "simulate", "draft", "commit"]),
-  allowedCapabilities: z.array(z.object({ id: mandateIdSchema, version: mandateIdSchema }).strict()).min(1).max(64),
-  triggerAllowlist: z.array(mandateTriggerReadSchema).min(1).max(32),
-  budget: z.object({ periodWindow: z.enum(["hourly", "daily", "weekly", "monthly"]),
-    perWakeup: mandateQuotaSchema, period: mandateQuotaSchema }).strict(),
-  concurrency: z.object({ maxActiveRuns: z.number().int().min(1).max(100),
-    maxTotalPendingTasks: z.number().int().min(1).max(1000),
-    coalesceWindowMs: z.number().int().min(0).max(86400000),
-    maxCoalescedEventsPerBatch: z.number().int().min(1).max(64) }).strict(),
-  validFrom: timestamp,
-  expiresAt: timestamp,
-  status: z.enum(["active", "paused", "revoked", "expired"]),
-  pauseReason: z.string().max(300).nullable(),
-  revokedAt: timestamp.nullable(),
-  createdAt: timestamp,
-  updatedAt: timestamp,
-}).strict();
-const mandateRound = z.object({ runId: mandateIdSchema, taskId: mandateIdSchema,
-  review: z.enum(["result", "sources_changed"]).optional(),
-  roundStatus: z.enum(["succeeded", "partial", "waiting_human", "failed", "unknown"]),
-  receiptSummary: z.string().min(1).max(300), finishedAt: timestamp.nullable() }).strict();
-export const CrmRenewalWakeupReceiptSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("observed"), mandateId: mandateIdSchema, eventKey: mandateIdSchema,
-    wakeupId: mandateIdSchema, dispatchKey: mandateIdSchema, round: mandateRound }).strict(),
-  z.object({ status: z.literal("unknown"), retryable: z.literal(false) }).strict(),
-]);
-export const CrmRenewalMandateItemSchema = z.object({
-  targetLabel: CrmCustomerNameSchema.optional(),
-  canResume: z.boolean().optional(),
-  coverage: z.object({ from: timestamp, through: timestamp, nextAt: timestamp.nullable(), firstDeadline: timestamp.nullable().optional(),
-    awaiting: z.number().int().nonnegative(), missed: z.number().int().nonnegative(), unverified: z.number().int().nonnegative(),
-    interrupted: z.number().int().nonnegative().optional(), historyTruncated: z.boolean().optional(),
-    firstGapAt: timestamp.nullable(), partial: z.boolean() }).strict().optional(),
-  mandate: CrmRenewalMandateDraftSchema,
-  waitState: z.enum(["waiting_event", "waiting_schedule", "waiting_budget", "waiting_human_approval", "waiting_external_receipt",
-    "running_round", "unknown_reconcile_required", "stopped"]),
-  nextWakeupSummary: z.string().min(1).max(300),
-  activeRunningCount: z.number().int().nonnegative(),
-  waitingCount: z.number().int().nonnegative(),
-  lastRound: mandateRound.nullable(),
-  hasMoreWakeups: z.boolean().optional(),
-  budgetUsage: z.object({ observed: z.boolean(),
-    effectivePeriodCalls: watchCalls.nullable().optional(),
-    period: z.object({ start: timestamp, end: timestamp }).strict().optional(),
-    periodCallsUsed: z.number().int().nonnegative().nullable(),
-    periodInputTokensUsed: z.number().int().nonnegative().nullable(),
-    periodOutputTokensUsed: z.number().int().nonnegative().nullable(),
-    periodMoneyMinorUnitsUsed: z.number().int().nonnegative().nullable(),
-    currencyCode: z.string().regex(/^[A-Z]{3}$/).nullable() }).strict(),
-  recentWakeups: z.array(z.object({ wakeupId: mandateIdSchema, eventKey: mandateIdSchema, occurredAt: timestamp,
-    disposition: z.enum(["dispatched", "coalesced", "duplicate_ignored", "reconcile_required", "blocked_self_trigger",
-      "rejected_unmatched_trigger", "rejected_mandate_inactive", "rejected_mandate_expired",
-      "rejected_principal_unauthorized", "rejected_budget_exhausted", "rejected_budget_unavailable",
-      "rejected_slot_busy", "rejected_pending_limit", "unavailable"]),
-    dispatchKey: mandateIdSchema.optional(), summary: z.string().min(1).max(300) }).strict()).max(20),
-  pendingUnknownOperation: z.object({ operationId: mandateIdSchema, expectedRevision: CrmRevisionSchema,
-    action: z.enum(["pause", "resume", "revoke"]), submittedAt: timestamp }).strict().nullable().optional(),
-}).strict();
-export const CrmRenewalMandateQuerySchema = z.union([
-  z.object({ statusFilter: z.enum(["all", "active_waiting", "paused", "ended"]),
-    cursor: z.string().min(1).max(512).nullable().optional() }).strict(),
-  z.object({ statusFilter: z.literal("all"), mandateId: mandateIdSchema }).strict(),
-]);
-export const CrmRenewalWakeupQuerySchema = z.object({ revision: CrmRevisionSchema, beforeEventKey: mandateIdSchema.optional() }).strict();
-export const CrmRenewalWakeupPageSchema = z.object({ mandateId: mandateIdSchema, revision: CrmRevisionSchema,
-  items: CrmRenewalMandateItemSchema.shape.recentWakeups.max(10), hasMore: z.boolean() }).strict();
-export const CrmRenewalMandatePageSchema = z.object({
-  checkedAt: timestamp.optional(),
-  items: z.array(CrmRenewalMandateItemSchema).max(20),
-  nextCursor: z.string().min(1).max(512).nullable(),
-  hostReady: z.boolean(),
-  watchEnabled: z.boolean().optional(),
-  watchPolicy: CrmRenewalWatchPolicySchema.optional(),
-}).strict();
-export const CrmCreateRenewalMandateSchema = z.object({
-  operationId: mandateIdSchema,
+
+export const CrmRenewalMandateDraftSchema = CoreReadMandateDraftSchema.extend({
+  target: CoreReadMandateDraftSchema.shape.target.unwrap().extend({
+    coreId: z.literal("crm"), objectType: z.literal("customer"), objectId: CrmIdSchema,
+  }).optional(),
+});
+export const CrmRenewalMandateItemSchema = CoreReadMandateItemSchema.extend({
+  targetLabel: CrmCustomerNameSchema.optional(), mandate: CrmRenewalMandateDraftSchema,
+});
+export const CrmRenewalMandatePageSchema = CoreReadMandatePageSchema.extend({
+  items: z.array(CrmRenewalMandateItemSchema).max(20), watchPolicy: CrmRenewalWatchPolicySchema.optional(),
+});
+export const CrmCreateRenewalMandateSchema = CoreCreateReadMandateSchema.extend({
   target: z.object({ objectId: CrmIdSchema, revision: z.string().regex(/^[1-9][0-9]{0,14}$/) }).strict(),
-  title: mandateText(160),
   purpose: z.enum(CRM_RENEWAL_WATCH_PURPOSE),
   trigger: CrmRenewalMandateTriggerSchema,
-  periodWindow: z.enum(["hourly", "daily", "weekly", "monthly"]),
-  perWakeupCalls: z.literal(1),
-  periodCalls: z.number().int().min(1).max(200),
-  perWakeupInputTokens: z.literal(0),
-  periodInputTokens: z.literal(0),
-  perWakeupOutputTokens: z.literal(0),
-  periodOutputTokens: z.literal(0),
-  maxActiveRuns: z.literal(1),
-  maxTotalPendingTasks: z.number().int().min(1).max(20),
-  coalesceWindowMs: z.number().int().min(0).max(3600000),
-  maxCoalescedEventsPerBatch: z.number().int().min(1).max(20),
-  expiresAt: timestamp,
-}).strict();
+});
 export type CrmCreateRenewalMandate = z.infer<typeof CrmCreateRenewalMandateSchema>;
-const mandateCreated = z.object({ status: z.literal("ok"), mandateId: mandateIdSchema, operationId: mandateIdSchema,
-  revision: z.literal(1), replayed: z.boolean() }).strict();
-export const CrmCreateRenewalMandateReceiptSchema = z.discriminatedUnion("status", [
-  mandateCreated,
-  z.object({ status: z.literal("rejected"), reason: z.string().min(1).max(128) }).strict(),
-]);
-export const CrmRenewalMandateCreationLookupSchema = z.discriminatedUnion("status", [
-  mandateCreated,
-  z.object({ status: z.literal("unknown"), operationId: mandateIdSchema, retryable: z.literal(false) }).strict(),
-]);
-export const CrmRenewalMandateTransitionSchema = z.object({
-  expectedRevision: CrmRevisionSchema,
-  operationId: mandateIdSchema,
-  action: z.enum(["pause", "resume", "revoke"]),
-  reason: mandateText(300),
-}).strict();
-export const CrmRenewalMandateOutcomeSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("observed"), tenantId: mandateIdSchema, mandateId: mandateIdSchema,
-    operationId: mandateIdSchema, action: z.enum(["pause", "resume", "revoke"]),
-    revision: CrmRevisionSchema, outcome: z.enum(["paused", "active", "revoked"]) }).strict(),
-  z.object({ status: z.literal("unknown"), operationId: mandateIdSchema,
-    retryable: z.literal(false), nextAction: z.literal("reconcile") }).strict(),
-  z.object({ status: z.literal("unavailable") }).strict(),
-  z.object({ status: z.literal("not_observed") }).strict(),
-  z.object({ status: z.literal("rejected"), tenantId: mandateIdSchema, mandateId: mandateIdSchema,
-    operationId: mandateIdSchema, action: z.enum(["pause", "resume", "revoke"]),
-    expectedRevision: CrmRevisionSchema, reason: z.string().min(1).max(128) }).strict(),
-]);
