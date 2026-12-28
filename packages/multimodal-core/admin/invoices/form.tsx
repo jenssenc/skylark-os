@@ -337,6 +337,7 @@ function InvoiceForm() {
   const redInformationInFlight = Boolean(redInformationRequest && ["issuing", "unknown"].includes(redInformationRequest.state));
   const keepRedConfirmationRequired = redInformationInFlight && redInformationRequest?.redConfirmation?.required === true;
   const deciding = kind === "decision" || kind === "prepare-decision";
+  const originalReference = kind === "decision" && currentInvoice?.kind === "request" ? currentInvoice.value.externalReference : null;
   const choices = decisionOptions(currentInvoice?.kind === "request" ? currentInvoice.value : undefined, kind === "prepare-decision");
   const noDecision = deciding && !Object.keys(choices).length;
   const unavailable = noDecision || !definition || !invoiceReadable || loads && !currentInvoice
@@ -427,7 +428,7 @@ function InvoiceForm() {
       }
       if (["match", "corrected-match", "correction"].includes(kind)) fields.discrepancyEvidence ||= null;
       if (kind === "decision" || kind === "prepare-decision") fields.externalReference = kind === "decision"
-        && ["start_external", "unknown", "confirm_failed"].includes(fields.decision as string) ? fields.externalReference || null : null;
+        && ["start_external", "unknown", "confirm_failed"].includes(fields.decision as string) ? originalReference || fields.externalReference || null : null;
       if (kind === "correction") {
         if (!currentRed || currentRed.book.id !== fields.redBookId || !redBaseline || currentRed.book.revision !== redBaseline.revision)
           throw new Error("请先读取当前真实红票记录");
@@ -680,8 +681,9 @@ function InvoiceForm() {
         {noDecision && query.isSuccess && <Alert type="info" title="当前申请无可办理动作，请返回原申请" />}
         {kind === "prepare-decision" && !noDecision && select(["decision"], "办理动作", choices)}
         {kind === "decision" && !noDecision && <>{select(["decision"], "办理动作", choices)}
-          {recordsOfficialReference && text(["externalReference"], "官方渠道原受理或结果引用",
-            decision === "confirm_failed" || decision === "start_external")}</>}
+          {recordsOfficialReference && (originalReference
+            ? <Alert type="info" title="本次沿用原申请的官方引用" description="如有单独的失败回执号，请连同核实结果填入“真实依据与处理说明”。" />
+            : text(["externalReference"], "官方渠道原受理或结果引用", decision === "confirm_failed" || decision === "start_external"))}</>}
         {kind === "red-information" && <>
           {redInformationInFlight && <Alert type="info" title="补录原红字确认" description="沿原外发号记录官方事实。保存只更新红字确认，红票仍须另行核对匹配。" />}
           {redInformationRequest && !canRecordInvoiceRedInformation(redInformationRequest) && <Alert type="info" title="该申请没有可补录的红字确认事项" />}

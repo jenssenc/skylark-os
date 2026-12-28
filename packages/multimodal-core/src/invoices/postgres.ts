@@ -113,6 +113,7 @@ export class PostgresInvoiceRepository implements InvoiceRepository {
       if (JSON.stringify(previous.reissue) !== JSON.stringify(value.reissue)) throw new MultimodalError("state_conflict", "原蓝票重开的红冲来源不能改写");
       if (!updateLines) this.immutable(previous, value, ["state", "redConfirmation", "externalOperationId", "externalReference", "resultEvidence", "documentId"]);
       if (previous.externalOperationId && previous.externalOperationId !== value.externalOperationId) throw new MultimodalError("state_conflict", "外发操作号不能变更或清除");
+      if (previous.externalReference && previous.externalReference !== value.externalReference) throw new MultimodalError("state_conflict", "原官方引用不能变更或清除");
     }
     await this.save("request", value, expectedRevision, [[sql`counterparty_id`, value.counterpartyId], [sql`colour`, value.colour], [sql`state`, value.state],
       [sql`external_operation_id`, value.externalOperationId], [sql`document_id`, value.documentId]]);
