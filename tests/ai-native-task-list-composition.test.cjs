@@ -1,13 +1,13 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 require('./fixtures/ai-native/contract-consumer.cjs').blockNetwork(test);
-require('ts-node').register({ transpileOnly: false, compilerOptions: { module: 'commonjs', moduleResolution: 'node', target: 'es2022', experimentalDecorators: true, emitDecoratorMetadata: true } });
-const Module = require('node:module'), path = require('node:path'), original = Module._resolveFilename;
-Module._resolveFilename = function(request, parent, ...rest) { return request === '@rental-os/shared' ? path.resolve(__dirname, '../packages/shared/src/index.ts') : original.call(this, request, parent, ...rest); };
-const { AuthService } = require('../apps/api/src/modules/auth/auth.service');
-const { composePersistedTaskList } = require('../apps/api/src/modules/ai-native/task-list.composition');
+const path = require('node:path');
+const loader = require('../scripts/controller-sources.cjs').createControllerSourceLoader(path.resolve(__dirname, '..'));
+const runtime = name => loader.load(path.resolve(__dirname, '../packages/rental-legacy-ai-server/src/runtime', name + '.ts'));
+const { AuthService } = runtime('rental-adapters/auth.service');
+const { composePersistedTaskList } = runtime('task-list.composition');
 const { user } = require('./fixtures/ai-native/authorization-baseline.cjs');
-const { aiPersistenceScopeColumns } = require('../apps/api/src/modules/ai-native/persistence-scope');
+const { aiPersistenceScopeColumns } = runtime('persistence-scope');
 const now = new Date('2026-10-06T00:00:00Z');
 function harness() {
   const state = { user: user(), session: true, member: true, policy: true, workspace: 'workspace-a', duringRead: null, duringPolicy: null, queries: [], policyReads: [], deniedTasks: [],
@@ -15,7 +15,9 @@ function harness() {
   const auth = new AuthService({ getAuthSession: async () => state.session ? { id: 'session-a', userId: state.user.id, audience: 'operator', currentWorkspaceId: state.workspace } : undefined,
     findUserById: async () => state.user, findWorkspaceScopedUser: async () => state.member ? state.user : undefined, listUserWorkspaces: async () => [] },
     { get: key => key === 'AUTH_TOKEN_SECRET' ? 'synthetic-list-secret' : undefined });
-  const credentials = { current: async () => ({ requestId: 'list-request', audience: 'operator', authorization: `Bearer ${auth.signAccessToken({ sub: state.user.id, tid: state.user.tenantId, sid: 'session-a', aud: 'operator', exp: Math.floor(Date.now() / 1000) + 600 })}` }) };
+  const token = auth.signAccessToken({ sub: state.user.id, tid: state.user.tenantId, sid: 'session-a', aud: 'operator',
+    wid: state.workspace, exp: Math.floor(Date.now() / 1000) + 600 });
+  const credentials = { current: async () => ({ requestId: 'list-request', audience: 'operator', authorization: 'Bearer ' + token }) };
   const scope = { id: 'scope-a', ...aiPersistenceScopeColumns({ kind: 'workspace', tenantId: 'tenant-a', workspaceId: 'workspace-a' }) };
   const db = {
     aiScope: { findFirst: async ({ where }) => Object.entries(where).every(([key, value]) => scope[key] === value) ? structuredClone(scope) : null },
@@ -28,7 +30,8 @@ test('actual AuthService, scope and persisted per-task metadata policy compose o
   const h = harness(), result = await h.repository.readPage({ limit: 5 });
   assert.equal(result.items[0].status, 'waiting_external'); assert.equal(h.state.queries[0].where.ownerId, 'operator-a');
   assert.deepEqual(h.state.policyReads[0].scopeId_taskId_operation, { scopeId: 'scope-a', taskId: 'task-a', operation: 'read_metadata' });
-  assert.equal(h.state.policyReads.length, 2);
+  // 查询与交付前两轮各自复核同一策略，每轮覆盖读取及返回前的两次检查。
+  assert.equal(h.state.policyReads.length, 4);
   // Unknown belongs to a step/outcome, not the persisted Task status enum.
   const queryCount = h.state.queries.length;
   await assert.rejects(h.repository.readPage({ status: 'unknown' }), e => e.code === 'AI_INVALID_INPUT');
@@ -51,7 +54,8 @@ test('pagination sentinel needs its own persisted policy before returning a curs
   const h = harness(); h.state.rows.push({ ...h.state.rows[0], id: 'task-b' });
   const result = await h.repository.readPage({ limit: 1 });
   assert.equal(result.items.length, 1); assert.ok(result.nextCursor);
-  assert.deepEqual(h.state.policyReads.map(query => query.scopeId_taskId_operation.taskId), ['task-a', 'task-a', 'task-b', 'task-b']);
+  const pass = ['task-a', 'task-a', 'task-b', 'task-b'];
+  assert.deepEqual(h.state.policyReads.map(query => query.scopeId_taskId_operation.taskId), [...pass, ...pass]);
 });
 for (const taskId of ['task-a', 'task-b']) test(`missing policy for ${taskId} refuses the whole page, including its cursor`, async () => {
   const h = harness(); h.state.rows.push({ ...h.state.rows[0], id: 'task-b' }); h.state.deniedTasks = [taskId];
