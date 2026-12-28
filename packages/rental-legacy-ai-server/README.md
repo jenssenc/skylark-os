@@ -1,5 +1,7 @@
 # AI Native 服务端
 
+平台模型设置和财务使用公共包的 [public-platform-model-settings](../ai-native-server/src/public-platform-model-settings.ts) 与 [public-platform-finance](../ai-native-server/src/public-platform-finance.ts)。原导入沿用同一控制器和注入标识。[Rental 额度服务](src/runtime/budget/ai-credit.service.ts)继续校验当前会话、锁定目标租户并核对用量，平台审批与原决定查询共用公共实现。升级时须同时重建两个包与选装宿主。
+
 [正文存储](src/runtime/privacy/prisma-ai-body-storage.ts)复用公共包的字段处理和事务绑定，保留 Rental 的视图标识和原始 SQL 材料绑定。知识的版本、索引、缓存和结构化记忆复用[公共实现](../ai-native-server/src/knowledge-persistence.ts)。来源权限、业务事实、Nest 注入标识与恢复凭证仍归当前宿主。
 
 请成套构建本包和同版本公共 AI 服务。[租户配置仓储](src/runtime/tenant-model-profile.repository.ts)与[平台连接](src/runtime/platform-model-connection.ts)沿用 Rental 的授权和原事务，配置、Profile 与原操作收据从公共 `model-configuration` 引用。Responses 和 Messages 由公共 `model-adapters` 编解码。[输入计数](src/runtime/input-counting/count-tokens.protocol.ts)只接受非流式请求，原工具结果也沿用该限制。供应商调用、工具权限和用量入账仍由原宿主控制。任务转换与检查点共用公共校验，断线只停止等待，恢复时须核对原操作。

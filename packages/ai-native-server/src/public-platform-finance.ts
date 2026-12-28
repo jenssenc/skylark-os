@@ -30,6 +30,18 @@ import { assertPlatformFinanceScope } from './configuration/platform-finance-sco
 
 export { createPlatformFinanceOpenApi, withPublicPlatformFinanceHttpAccess } from './configuration/platform-finance-http-policy';
 
+// Server composition only. Both hosts supply current authority and their own
+// transaction participant. These exports register no routes or dispatch rights.
+export { assertPlatformFinanceScope, platformFinanceHttpSchemas, platformFinancePermission,
+  createPublicPlatformBudgetSettings, createPublicPlatformCredit, PlatformReviewedGatewayPriceService };
+export { createPlatformBudgetSettings } from './runtime/budget/platform-budget-settings.service';
+export { reviewedGatewayPriceInput, reviewedGatewayPriceReadInput } from './runtime/budget/reviewed-gateway-price-input';
+export { id as creditId, key as creditOperationKey, currency as creditCurrency, amount as creditAmountInput,
+  decisionSchema as creditDecisionSchema, digest as creditDigest, fail as failCredit, iso as creditIso,
+  requestInclude as creditRequestInclude, present as presentCreditRequest, snapshotCommand as snapshotCreditCommand,
+  platformCreditQueueInput, platformCreditReceiptInput, readCreditCurrencies, readPlatformCreditQueue,
+  readPlatformCreditReceipt, decidePlatformCredit, type AiCreditDecisionTarget } from './runtime/budget/platform-credit-administration';
+
 type Database = Parameters<typeof createPublicPlatformBudgetSettings>[0]['db'] & ConstructorParameters<typeof PlatformReviewedGatewayPriceService>[0]
   & Parameters<typeof createPublicPlatformCredit>[0]['db'];
 export interface PublicPlatformFinanceHost {

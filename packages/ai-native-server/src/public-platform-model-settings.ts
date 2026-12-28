@@ -25,6 +25,14 @@ import { PLATFORM_AI_MODEL_VIEW, PLATFORM_AI_MODEL_MANAGE, platformModelSettings
 export { AiPlatformModelSettingsController, AI_NATIVE_PLATFORM_MODEL_SETTINGS_REQUESTS };
 export { createPlatformModelSettingsOpenApi, PLATFORM_AI_MODEL_SETTINGS_PERMISSIONS } from './configuration/platform-model-settings-policy';
 
+// The compatibility host uses the same request binding, transport, validators
+// and observation reads with its own current-session and configuration ports.
+export { bindPlatformAiRequest, withPlatformAiHttpAccess, PLATFORM_AI_MODEL_VIEW, PLATFORM_AI_MODEL_MANAGE,
+  platformModelSettingsRoute, platformModelDirectoryQuery, platformModelProfileId, validPlatformSettingsInput,
+  validPlatformSettingsRead, validPlatformSettingsSaved, readPlatformModelDirectory, readPlatformCapabilityEvidence,
+  type PlatformModelSettingsHttpPorts, type PlatformModelSettingsHttpRequest, type PlatformSettingsEvidenceDatabase };
+export { PLATFORM_AI_MODEL_SETTINGS_OPERATIONS } from './configuration/platform-model-settings-policy';
+
 /** Extend the existing ingress registration with only these five SaaS actions. */
 export function withPublicPlatformModelSettingsHttpAccess(original?: RegisteredCoreHttpAccess): RegisteredCoreHttpAccess {
   return withPlatformAiHttpAccess((method, path) => platformModelSettingsRoute(method, path)?.permission, original);

@@ -254,6 +254,11 @@ jobs:
             tests/ai-native-memory-lane-b-preferences.test.cjs \
             tests/ai-native-memory-lane-b-resume.test.cjs \
             tests/ai-native-gateway-routing.test.cjs \
+            tests/ai-native-platform-config-authority.test.cjs \
+            tests/ai-native-platform-model-config.test.cjs \
+            tests/ai-native-c01-budget.test.cjs \
+            tests/ai-native-c02-budget.test.cjs \
+            tests/ai-native-task-money-limit.test.cjs \
             tests/ai-native-retention-pages.test.cjs \
             tests/ai-native-b03-composition-factory.test.cjs \
             tests/ai-native-budget-gateway-adapter.test.cjs \

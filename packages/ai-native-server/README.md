@@ -1,5 +1,7 @@
 # Zelo 公共 AI 服务端
 
+[平台模型设置](src/public-platform-model-settings.ts)统一管理控制器、注入标识、权限映射和能力观测。[平台财务](src/public-platform-finance.ts)提供预算配置、费率审核与额度原单处理。服务端宿主负责绑定当前主体和原数据源，在同一事务内复核写入权限与目标租户。导入这些接口不会注册路由、发起模型调用或授予额度。
+
 选装宿主用 [createAiBodyStorageHost](src/runtime/public-rental-adapter-ports.ts) 绑定自己的正文视图标识。编解码、字段清单和原事务绑定共用[正文存储实现](src/runtime/privacy/prisma-ai-body-storage.ts)。跨宿主或不同编解码器的视图不能混用。恢复清单只复用[分页格式和签验逻辑](src/platform-retention.ts)，仍须由对应宿主核验本次恢复的范围和凭证。
 
 通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
