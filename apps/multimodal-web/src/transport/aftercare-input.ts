@@ -46,7 +46,7 @@ export function claimSubmission(http: OrdersClientRequest): ClientRoute["load"] 
     life.assertCurrent();
     const links: ClientItem[] = [
       { id: "claim-incident", title: "核对原异常和处理记录", detail: "异常号 " + id + " · 修订 " + revision,
-        destination: { routeId: claimRoutes.record, params: { kind: "incident", id } } },
+        destination: { routeId: claimRoutes.record, params: { kind: "incident", id, orderId } } },
       { id: "claim-order", title: "查看本次责任合同", detail: "合同号 " + orderId, destination: { routeId: "transport-order", params: { id: orderId } } },
       { id: "claim-history", title: "本合同全部客户赔付", destination: { routeId: claimRoutes.workspace, params: { id: orderId, kind: "claim" } } }
     ];

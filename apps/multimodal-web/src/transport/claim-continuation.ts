@@ -57,7 +57,8 @@ export async function incidentClaims(http: OrdersClientRequest, factory: ClaimCl
       if (value.incidentRevision > incident.revision || value.incidentOccurredAt !== incident.occurredAt
         || item?.destination?.routeId !== routes.record || item.destination.params?.kind !== "claim" || item.destination.params.id !== value.id)
         throw new ClientError("unavailable");
-      const entry = { ...item, title: "查看原索赔与赔付费用", status: states[value.state], detail: "索赔号 " + value.id + " · 修订 " + value.revision };
+      const entry = { ...item, title: "查看原索赔与赔付费用", status: states[value.state], detail: "索赔号 " + value.id + " · 修订 " + value.revision,
+        destination: { ...item.destination, params: { ...item.destination.params, orderId } } };
       if (value.state !== "withdrawn" && value.state !== "rejected") return { active: true, items: [entry, ...history] };
       history.push(entry);
     }
