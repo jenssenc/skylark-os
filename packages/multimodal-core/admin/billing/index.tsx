@@ -194,9 +194,9 @@ function BillingDetailPage({ kind }: { kind: BillingKind }) {
   const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: "返回列表", slot: "navigation", to: destination(`billing-${kind}`, { enterpriseId }) },
     { id: "refresh", kind: "command", label: "刷新资料", intent: "refresh", slot: "tools", disabled: deciding, execute: () => query.refetch({ throwOnError: true }) }];
   if (value && !deciding) {
-    if (!observer && (kind === "charges" || value.state === "draft")) actions.push({ id: "edit", kind: "navigate", label: "编辑资料", permissions: permit("billing:manage"), disabled: blocked,
+    if (!observer && value.state === "draft") actions.push({ id: "edit", kind: "navigate", label: "编辑资料", permissions: permit("billing:manage"), disabled: blocked,
       to: destination(`billing-${kind}-edit`, { enterpriseId, recordId, baseId: "none" }) });
-    else if (!observer) actions.push({ id: "successor", kind: "navigate", label: "新建后继版本", permissions: permit("billing:manage"), disabled: blocked,
+    else if (!observer) actions.push({ id: "successor", kind: "navigate", label: kind === "charges" ? "复制为新收费项" : "新建后继版本", permissions: permit("billing:manage"), disabled: blocked,
       to: destination(`billing-${kind}-edit`, { enterpriseId, recordId: "new", baseId: recordId }) });
     if (!observer && value.state !== "retired") actions.push({ id: "decide", kind: "open", label: kind === "charges" ? "启停管理" : value.state === "draft" ? "发布审核" : "停止新使用",
       permissions: permit(kind === "charges" ? "billing:manage" : "billing:publish"), disabled: blocked, open: () => { operation.prepareNext(); setDeciding(true); } });

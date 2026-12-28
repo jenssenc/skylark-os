@@ -37,10 +37,11 @@ function BillingLookupOptions({ enterpriseId, kind, value, onChange, disabled }:
     } });
   const ready = allowed && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle";
   const choices = (ready ? query.data.rows : []).map(row => ({ value: row.id,
-    label: `${row.name} · ${row.code}${"version" in row ? ` · v${row.version}` : ""} · ${stateLabels[row.state]}`, disabled: false }));
+    label: `${row.name} · ${row.code}${"version" in row ? ` · v${row.version}` : ""} · ${stateLabels[row.state]}`,
+    disabled: row.state === "inactive" || row.state === "retired" }));
   if (value && !choices.some(option => option.value === value)) choices.push({ value, label: `已保存关联 · ${value}`, disabled: true });
   return <><Select value={value} disabled={disabled || !ready} showSearch filterOption={false}
-    onChange={(next: string) => { if (!disabled && ready && query.data.rows.some(row => row.id === next)) onChange?.(next); }}
+    onChange={(next: string) => { if (!disabled && ready && choices.some(option => option.value === next && !option.disabled)) onChange?.(next); }}
     onSearch={next => { setSearch(next); setOffset(0); }} loading={query.isFetching} options={choices}
     placeholder={allowed ? "按名称或编码搜索" : "当前账号缺少计费读取权限"} />
     <Button disabled={disabled || !ready || offset === 0} onClick={() => setOffset(offset - 20)}>上一页</Button>
@@ -56,21 +57,25 @@ export function BillingEditorPage({ kind }: { kind: BillingKind }) {
 }
 function BillingEditorForm({ kind }: { kind: BillingKind }) {
   const { params, can } = useBillingNavigation(), { enterpriseId, recordId } = params;
-  const { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Values>();
+  const { request, queryKey } = useCoreRequest(), [form] = Form.useForm<Values>(), session = useCoreSession();
   const [baseline, setBaseline] = useState<{ value: RecordValue | undefined }>();
   const operation = useEnterpriseOperation(enterpriseId), isNew = recordId === "new", successorId = params.baseId === "none" ? null : params.baseId ?? null;
-  const sourceId = isNew ? successorId : recordId;
+  const sourceId = isNew ? successorId : recordId, copyCharge = isNew && kind === "charges" && Boolean(sourceId);
   const query = useQuery<RecordValue>({ queryKey: [...queryKey, "billing-editor", enterpriseId, kind, sourceId], enabled: Boolean(sourceId),
     queryFn: async ({ signal }) => {
       const value = billingRecordSchema[kind].parse(await request(billingPath(enterpriseId, kind, sourceId!), { signal }));
-      if (value.enterpriseId !== enterpriseId || value.id !== sourceId) throw new Error("计费资料与原企业记录不一致");
+      if (value.tenantId !== session.data?.tenantId || value.enterpriseId !== enterpriseId || value.id !== sourceId) throw new Error("计费资料与原企业记录不一致");
       return value;
     }, meta: { liveRefresh: false } });
   const enterprise = useQuery({ queryKey: [...queryKey, "enterprise", enterpriseId], queryFn: async ({ signal }) => EnterpriseSchema.parse(await request(`/enterprises/${enterpriseId}`, { signal })) });
   // 刷新只揭示冲突，不能把新修订号套在仍含旧内容的表单上。
   const previous = baseline?.value, changed = Boolean(previous && query.data && previous.revision !== query.data.revision);
-  const unavailable = !enterprise.data || Boolean(enterprise.error) || enterprise.isFetching || Boolean(sourceId) && (!query.data || Boolean(query.error) || query.isFetching);
-  const immutable = !isNew && kind !== "charges" && previous?.state !== "draft";
+  const unavailable = !session.isCurrent("multimodal") || !session.data?.tenantId || !can("billing:read") || !can("billing:manage")
+    || !enterprise.isSuccess || enterprise.isPlaceholderData || enterprise.fetchStatus !== "idle"
+    || enterprise.data.tenantId !== session.data.tenantId || enterprise.data.id !== enterpriseId
+    || Boolean(sourceId) && (!query.isSuccess || query.isPlaceholderData || query.fetchStatus !== "idle"
+      || query.data.tenantId !== session.data.tenantId || query.data.enterpriseId !== enterpriseId || query.data.id !== sourceId);
+  const immutable = !isNew && previous?.state !== "draft";
   const save = async (values: Values) => {
     if (!baseline || unavailable || immutable || changed) throw new Error("请先读取当前可编辑版本");
     const common = { operationId: crypto.randomUUID(), expectedRevision: isNew ? 0 : previous!.revision, ...(isNew ? {} : { id: recordId }) };
@@ -99,6 +104,7 @@ function BillingEditorForm({ kind }: { kind: BillingKind }) {
       : { currency: "CNY", minimumAmount: null, volumetricKgPerCubicMetre: null, storage: null, validUntil: null };
     if (previous && "validFrom" in previous) initial.period = [dayjs(previous.validFrom), previous.validUntil ? dayjs(previous.validUntil) : null];
     if (isNew && previous) initial.evidence = "";
+    if (copyCharge) initial.code = "";
     delete initial.validFrom; delete initial.validUntil;
     if (previous && "pricing" in previous) {
       initial.priceKind = previous.pricing.kind;
@@ -122,19 +128,21 @@ function BillingEditorForm({ kind }: { kind: BillingKind }) {
     execute: async () => { const value = await operation.reconcile(); editor.markClean(); return value; } });
   else if (result) actions.push({ id: "saved", kind: "navigate", label: "查看保存结果", emphasis: "primary", to: destination(`billing-${kind}-detail`, { enterpriseId, recordId: result.billing.value.id }) });
   else if (!immutable) actions.push({ id: "save", kind: "save", label: "保存草稿", form, onSave: editor.submit, emphasis: "primary", permissions: permit("billing:manage"), disabled: locked || !operation.ready });
-  if (changed && sourceId && !operation.unknown && !operation.receipt) actions.push({ id: "current", kind: "navigate", label: "查看当前版本", to: destination(`billing-${kind}-detail`, { enterpriseId, recordId: sourceId }) });
+  if ((changed || immutable && previous) && sourceId && !operation.unknown && !operation.receipt) actions.push({ id: "current", kind: "navigate", label: "查看当前版本", to: destination(`billing-${kind}-detail`, { enterpriseId, recordId: sourceId }) });
   return <Form form={form} layout="vertical" {...editor.formProps}>
     <UnsavedChangesGuard dirty={editor.dirty || operation.unknown} busy={busy} />
     <CorePage<Values> actions={actions} summary={enterprise.data?.legalName}>
       <QueryState loading={enterprise.isPending || Boolean(sourceId) && query.isPending} error={enterprise.error || query.error}
         onRetry={async () => { await enterprise.refetch({ throwOnError: true }); if (sourceId) await query.refetch({ throwOnError: true }); }}>{null}</QueryState>
       {successorId && previous && "version" in previous && <Alert type="info" title={`根据 v${previous.version} 建立后继草稿`} description={`原版本 ${at(previous.publishedAt)}；新草稿须另行发布。`} />}
+      {copyCharge && previous && <Alert type="info" title={`复制收费项 ${previous.code}`} description="请填写新的编码和配置依据。启用后，在计费规则的后继版本中选择新收费项并设置生效时间。" />}
+      {immutable && previous && <Alert type="warning" title="只有草稿可编辑" description="请返回当前版本，从详情页办理变更。" />}
       {changed && !result && <Alert type="warning" title="原计费资料已有新修订" description={`本页仍保留修订${previous!.revision}的输入；当前为修订${query.data!.revision}，请查看当前版本后重新办理。`} />}
       {result && <Alert type="success" title="计费资料已保存" />}
       {operation.unknown && <Alert type="warning" title="提交结果待核对" description={`请保留原操作号 ${operation.operationId}，核对后再办理。`} />}
       {!operation.unknown && Boolean(operation.failure || editor.error) && <Alert type="error" title="资料未保存" description={enterpriseOperationFailure(operation.failure || editor.error)} />}
       <FormSection title={kind === "rules" ? "基础信息与关联" : kindLabels[kind]}>
-        <Form.Item name="code" label="编码" rules={[{ required: true }, { pattern: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, message: "使用字母、数字、点、短横线或下划线" }]}><Input disabled={locked || Boolean(previous)} /></Form.Item>
+        <Form.Item name="code" label="编码" rules={[{ required: true }, { pattern: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, message: "使用字母、数字、点、短横线或下划线" }]}><Input disabled={locked || Boolean(previous) && !copyCharge} /></Form.Item>
         {text("name", "名称")}
         {kind === "charges" && <>{select("category", "收费类别", categoryLabels)}
           <Form.Item name="serviceScope" label="需核验的服务资格" normalize={value => value ?? null} extra="不适用运输或作业资格的收费可留空；发布仍核销售方主体证明。"><Select disabled={locked} allowClear options={options(scopeLabels)} /></Form.Item>

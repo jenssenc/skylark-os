@@ -142,6 +142,7 @@ export class MultimodalBillingService {
     const parsed = SaveChargeDefinition.parse(input);
     return this.change(principal, enterpriseId, "billing:manage", "charge-save", parsed, true, async context => {
       const previous = parsed.id ? await this.charge(context, parsed.id) : undefined; this.expected(previous, parsed.expectedRevision);
+      if (previous && previous.state !== "draft") conflict("已启用过的收费项只能启停。变更科目或适用范围须新建收费项并发布后继计费规则");
       const duplicate = this.codeSource(context, await context.store.billing.chargeByCode(enterpriseId, parsed.code), parsed.code);
       if (duplicate && duplicate.id !== previous?.id) conflict("收费项编码已使用，请读取原收费项");
       if (previous && previous.code !== parsed.code) conflict("收费项编码不能修改，请停用原项并新增");
@@ -232,7 +233,11 @@ export class MultimodalBillingService {
     return this.change(principal, enterpriseId, "billing:manage", "rule-save", parsed, true, async context => {
       const previous = parsed.id ? await this.rule(context, parsed.id) : undefined; this.expected(previous, parsed.expectedRevision);
       if (previous && (previous.state !== "draft" || previous.code !== parsed.code || parsed.baseVersionId !== null)) conflict("已发布规则不能覆盖，请新建后继版本");
-      requireValid(validatePricingRule(parsed)); await this.charge(context, parsed.chargeDefinitionId); const tax = await this.tax(context, parsed.taxProfileId);
+      requireValid(validatePricingRule(parsed));
+      const charge = await this.charge(context, parsed.chargeDefinitionId), tax = await this.tax(context, parsed.taxProfileId);
+      // 旧草稿可保留原引用，不能借复制或换版新增对停用资料的引用。发布另核当前可用性。
+      if (charge.state === "inactive" && previous?.chargeDefinitionId !== charge.id) conflict("收费项已停用，请选择其他收费项");
+      if (tax.state === "retired" && previous?.taxProfileId !== tax.id) conflict("税务版本已停用，请选择其他税务版本");
       if ((parsed.direction === "sales") !== (tax.sellerPartyId === null)) conflict("对客规则须使用本企业税务配置，采购规则须使用真实供应商税务配置");
       const value: PricingRule = { ...PricingRuleFields.strip().parse(parsed), ...this.stamp(context, previous),
         version: previous?.version ?? this.nextVersion(this.codeSource(context, await context.store.billing.latestRule(enterpriseId, parsed.code), parsed.code), parsed.baseVersionId),
@@ -280,6 +285,11 @@ export class MultimodalBillingService {
   private async verifyCurrent(context: Context, rule: PricingRule, snapshot: PricingSnapshot, now: Date) {
     const charge = await this.charge(context, rule.chargeDefinitionId), tax = await this.tax(context, rule.taxProfileId);
     if (charge.state !== "active" || tax.state !== "published" || !activeAt(tax, now)) conflict("收费项或税务版本已停止新使用");
+    // 旧数据可能曾原地改科目或资格。启停本身只改变修订和办理依据，不影响原映射。
+    const original = snapshot.charge;
+    if (charge.code !== original.code || charge.category !== original.category || charge.serviceScope !== original.serviceScope
+      || charge.revenueAccount !== original.revenueAccount || charge.expenseAccount !== original.expenseAccount)
+      conflict("收费项的科目、类别或服务资格与发布快照不一致，请核对并发布后继计费规则");
     if (rule.publishedAt !== snapshot.publishedAt || rule.publishedBy !== snapshot.publishedBy || rule.revision < snapshot.publishedRevision
       || JSON.stringify(PricingRuleFields.strip().parse(rule)) !== JSON.stringify(PricingRuleFields.parse(snapshot.rule)))
       conflict("原计费规则与发布快照不一致，请核实单价、税基和舍入规则");
