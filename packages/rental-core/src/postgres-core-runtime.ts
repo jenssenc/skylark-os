@@ -2057,6 +2057,28 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     return corporate.readOrderRentCash(tenantId, workspaceId, id, tx);
   }
 
+  async orderAssetAccounting(tenantId: string, id: string) {
+    const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
+    const funding = this.funding;
+    if (!this.factStore.orderAssetAccounting || !this.configStore.readReadinessConfiguration || !funding)
+      throw new ServiceUnavailableException("经营核对的原订单、时区或资金来源未装配");
+    const readZone = async () => {
+      const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId);
+      const timeZone = config.businessSettings?.calendar.timeZone;
+      if (!timeZone || !isValidTimeZone(timeZone) || config.tenantId !== tenantId || config.workspaceId !== workspaceId)
+        throw new ConflictException("经营核对需要有效的营业时区");
+      if (identity !== requestFingerprint(getRequestIdentity()) || workspaceId !== this.workspaceOf(tenantId))
+        throw new ForbiddenException("经营核对期间身份或范围变化");
+      return timeZone;
+    };
+    const zone = await readZone();
+    const snapshot = await this.factStore.orderAssetAccounting(tenantId, id, zone,
+      async (tenant, workspace, order, tx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }));
+    if (zone !== await readZone()) throw new ConflictException("经营时区已变化，请重新核对");
+    return snapshot;
+  }
+
   confirmedOriginalRentCash(tenantId: string, id: string) {
     this.workspaceOf(tenantId);
     const funding = this.funding;
@@ -2085,28 +2107,6 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     this.workspaceOf(tenantId);
     if (!tx || !this.factStore.confirmExtensionRentAttribution) throw new ServiceUnavailableException("原续租归属事务未装配");
     return this.factStore.confirmExtensionRentAttribution(tenantId, id, extensionId, input, tx);
-  async orderAssetAccounting(tenantId: string, id: string) {
-    const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
-    const funding = this.funding;
-    if (!this.factStore.orderAssetAccounting || !this.configStore.readReadinessConfiguration || !funding)
-      throw new ServiceUnavailableException("经营核对的原订单、时区或资金来源未装配");
-    const readZone = async () => {
-      const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId);
-      const timeZone = config.businessSettings?.calendar.timeZone;
-      if (!timeZone || !isValidTimeZone(timeZone) || config.tenantId !== tenantId || config.workspaceId !== workspaceId)
-        throw new ConflictException("经营核对需要有效的营业时区");
-      if (identity !== requestFingerprint(getRequestIdentity()) || workspaceId !== this.workspaceOf(tenantId))
-        throw new ForbiddenException("经营核对期间身份或范围变化");
-      return timeZone;
-    };
-    const zone = await readZone();
-    const snapshot = await this.factStore.orderAssetAccounting(tenantId, id, zone,
-      async (tenant, workspace, order, tx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
-        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }));
-    if (zone !== await readZone()) throw new ConflictException("经营时区已变化，请重新核对");
-    return snapshot;
-  }
-
   }
   verifyExtensionRentReceipt(tenantId: string, id: string, receipt?: Exclude<import("./extension-rent-attribution").ExtensionRentReceipt, { status: "unknown" }>) {
     this.workspaceOf(tenantId);
