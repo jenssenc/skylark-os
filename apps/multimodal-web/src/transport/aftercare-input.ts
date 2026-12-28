@@ -5,7 +5,8 @@ import { createExceptionsClientPort } from "@rental-os/multimodal-core/client-ex
 import type { OrdersClientRequest } from "@rental-os/multimodal-core/client-orders";
 import { cargoUnit } from "./delivery-review";
 import { affectedPositions, claimCargo } from "./claim-quantity";
-import { claimRoutes, claimSubmitAction, incidentClaims } from "./claim-continuation";
+import { claimRoutes, claimSubmitAction } from "./claim-continuation";
+import { incidentClaims } from "./claim-history";
 
 const id = z.string().uuid(), revision = z.number().int().positive();
 const line = z.object({ lineId: id, quantity: z.string(), unit: z.string() });

@@ -1,7 +1,7 @@
 /** 原签收差异、应急保全及处置方案的双向入口。只读同源关联并复权，不裁定责任或办理签收。 */
 import { z } from "zod";
 import { withDeliverySource } from "./delivery-source";
-import { incidentClaims } from "./claim-continuation";
+import { incidentClaimProgress } from "./claim-history";
 import { affectedLabel, affectedPositions, groupAffected } from "./claim-quantity";
 import { ClientError, type ClientItem } from "@rental-os/platform-client-contracts";
 import { type createExceptionsClientPort, EXCEPTIONS_CLIENT_ROUTES } from "@rental-os/multimodal-core/client-exceptions";
@@ -150,16 +150,9 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
           detail: groups ? "原异常未逐行登记数量，请按原合同和实际损失核对。" : "原货位或计量单位无法核对，请联系责任企业。" }];
         // 从原索赔返回时由上层按引用修订复核。其他入口先找本异常已有申请，不能从异常状态猜测索赔进度。
         const { orderId } = source.value;
-        const claims = params.claimOriginId ? undefined : await incidentClaims(http, factory, source.value, scope, lifetime).catch(error => {
-          lifetime.assertCurrent();
-          if (error instanceof ClientError && ["denied", "anonymous", "stale"].includes(error.code)
-            || error instanceof Error && error.name === "AbortError") throw error;
-          // 独立保留异常和补件入口。进入申请页仍须重新核对完整列表。
-          return null;
-        });
+        const claims = params.claimOriginId ? undefined : await incidentClaimProgress(http, factory, source.value, scope, lifetime);
         lifetime.assertCurrent();
-        const progress = claims === null ? [{ id: "claim-progress-unavailable", title: "本次未能核对索赔进度",
-          detail: "请重查原申请。提交后结果不明时只查原操作号。" }] : claims?.items ?? [];
+        const progress = claims?.items ?? [];
         // 复用同次客户投影的公开回复标题。补件有独立修订，不能用最后一条材料代替保险人进度。
         const insurance = new Map<string, string>();
         const rows = new Map(page.items.map(item => [item.id, item]));
@@ -182,7 +175,7 @@ export function withCustomerDeliveryFollowUp(factory: ExceptionsFactory): Except
               return [status ? { ...item, status } : item];
             }
             return groups && !claims?.active
-              ? [{ ...item, title: claims === null ? "重新核对本异常的索赔记录" : "核对本异常的索赔记录或提出申请" }] : [];
+              ? [{ ...item, title: claims && claims.active === undefined ? "重新核对本异常的索赔记录" : "核对本异常的索赔记录或提出申请" }] : [];
           })];
       }
       if (source.kind === "incident" && source.value.deliveryId) items.push({ ...entry("delivery", source.value.deliveryId, "返回原交付批次与签收"),
