@@ -4,7 +4,7 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import { MultimodalError } from "../../contracts";
 import { BusinessReference } from "../../settlements/contracts";
 import { assertClaimChargeIdentity } from "../../settlements/claim-finance/authority";
-import type { SettlementAccess, SettlementSources, SettlementStore } from "../../settlements/ports";
+import type { SettlementAccess, SettlementCloseoutFact, SettlementSources, SettlementStore } from "../../settlements/ports";
 import { InvoiceId } from "../contracts";
 import { InvoiceContextRunner, type InvoiceContext } from "../context";
 import { sameInvoiceAmounts } from "../ledger";
@@ -153,11 +153,17 @@ export class InvoiceRedCorrectionTaskService<Native extends object> {
     const finalAuthority = await this.options.sources.business?.(context.store, context.access, context.enterprise.id, business);
     if (!finalAuthority) throw new MultimodalError("denied", "结清票据检查的当前原销售业务权威已失效");
     if (requestFingerprint(finalAuthority) !== requestFingerprint(authority)) return conflict("结清核对期间原销售业务来源已变化");
-    const assessment = InvoiceFinancialCloseoutAssessment.parse({ business, complete: facts.every(value => value.complete),
-      blocked: incoming.pending || facts.some(value => value.blocked), charges: facts,
-      reasons: [...new Set([...facts.filter(value => value.blocked).flatMap(value => value.missing.map(reason => `${value.chargeId}：${reason}`)),
-        ...(incoming.pending ? [incomingCorrectionPending] : [])])] });
-    return { assessment, incoming: incoming.revisions };
+    const invoiceReview: NonNullable<SettlementCloseoutFact["invoiceReview"]> = [];
+    for (const value of facts) if (value.blocked) invoiceReview.push({ chargeId: value.chargeId, direction: "receivable",
+      requiresRedCorrection: value.requiresRedCorrection, reasons: value.missing.map(reason => `${value.chargeId}：${reason}`) });
+    for (const chargeId of new Set([...incoming.pending, ...incoming.missing])) {
+      const reasons = incoming.pending.has(chargeId) ? [incomingCorrectionPending] : [];
+      if (incoming.missing.has(chargeId)) reasons.push(`${chargeId}：缺少本企业来票原文或有效更正，须先核实原票及红冲情况`);
+      invoiceReview.push({ chargeId, direction: "payable", requiresRedCorrection: false, reasons });
+    }
+    const assessment = InvoiceFinancialCloseoutAssessment.parse({ business, complete: !incoming.missing.size && facts.every(value => value.complete),
+      blocked: invoiceReview.length > 0, charges: facts, reasons: [...new Set(invoiceReview.flatMap(item => item.reasons))] });
+    return { assessment, incoming: incoming.revisions, invoiceReview };
   }
   async assertFinancialSettlementIn(context: InvoiceContext, business: unknown) {
     const facts = await this.financialCloseoutIn(context, business);
@@ -175,13 +181,24 @@ export class InvoiceRedCorrectionTaskService<Native extends object> {
         || original.tenantId !== access.tenantId || original.enterpriseId !== enterpriseId || original.business.kind !== business.kind || original.business.id !== business.id)
         throw new MultimodalError("denied", "红冲结单来源必须沿原仓储、身份和准确业务");
       if (original.details && original.details.sourceVersion !== original.sourceVersion) return conflict("原结单明细和来源版本不一致");
-      const { assessment: invoices, incoming } = await this.closeoutFactsIn(context, business);
+      const { assessment: invoices, incoming, invoiceReview } = await this.closeoutFactsIn(context, business);
       const sourceVersion = requestFingerprint({ originalVersion: original.sourceVersion,
         invoiceSources: [...invoices.charges].sort((a, b) => a.chargeId.localeCompare(b.chargeId)).map(value => [value.chargeId, value.sourceFingerprint]),
         ...(incoming.length ? { incomingCorrections: incoming } : {}) });
-      return { ...original, sourceVersion, financialSourceComplete: original.financialSourceComplete && invoices.complete && !invoices.blocked,
+      // 仅细化本次获权的原行。可开依据失效时，已确认费用仍能证明最低超额，但不能给出可开余额。
+      const reviews = new Map(invoiceReview.map(item => [item.chargeId, item]));
+      const details = original.details && { ...original.details, sourceVersion,
+        invoiceObligations: original.details.invoiceObligations.map(row => {
+          const review = reviews.get(row.chargeId);
+          if (review?.requiresRedCorrection && row.direction === "outgoing" && row.state === "basis_pending")
+            return { ...row, state: "red_required", evidence: "原有效蓝票扣除红冲后仍超过已确认费用，须核实原红冲待办。当前开票依据待重新确认，剩余票额待核。" };
+          if (review?.direction === "payable" && row.direction === "incoming" && row.state === "balanced")
+            return { ...row, state: "difference_pending", evidence: "当前分配金额已核平，原来票或更正依据仍待核实。" };
+          return row;
+        }) };
+      return { ...original, sourceVersion, invoiceReview, financialSourceComplete: original.financialSourceComplete && invoices.complete && !invoices.blocked,
         reasons: [...new Set([...original.reasons, ...invoices.reasons])],
-        ...(original.details ? { details: { ...original.details, sourceVersion } } : {}) };
+        ...(details ? { details } : {}) };
     };
   }
 }

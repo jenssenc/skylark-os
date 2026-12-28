@@ -15,7 +15,7 @@ const ordered = <T extends { id: string }>(values: T[]) => [...values].sort((lef
 /** 结单只消费本方已记账费用关联的来票更正状态，不向结单返回原票面或税务资料。 */
 export async function readIncomingCloseoutCorrectionsIn(runner: InvoiceContextRunner, context: InvoiceContext, charges: Charge[]) {
   const { store, access, enterprise } = context, revisions = [];
-  let pending = false;
+  const pending = new Set<string>(), missing = new Set<string>();
   for (const charge of ordered(charges).filter(value => value.state === "confirmed" && value.direction === "payable")) {
     const books = ordered(await store.invoices.chargeBooks(enterprise.id, charge.id));
     if (new Set(books.map(book => book.id)).size !== books.length) throw new MultimodalError("state_conflict", "结单来票账簿重复");
@@ -34,12 +34,18 @@ export async function readIncomingCloseoutCorrectionsIn(runner: InvoiceContextRu
           if (error instanceof InvoiceBookSourceMissingError) return undefined;
           throw error;
         });
-        if (!own) continue;
+        if (!own) {
+          // 旧账簿可能只关联另一方的首录。未取得本方票面时连票色也无法核实，不能按无更正放行。
+          missing.add(charge.id);
+          corrections.push({ bookId: book.id, documentId: book.documentId, kind: "missing_original",
+            state: book.state, matchId: book.activeMatchId, transcriptionId: book.activeTranscriptionId });
+          continue;
+        }
         if (own.id !== book.documentId || own.tenantId !== access.tenantId || own.registeredEnterpriseId !== enterprise.id)
           throw new MultimodalError("denied", "结单不能使用其他企业来票原文");
         if (own.colour !== "red") continue;
       }
-      pending ||= !voided && book.state === "quarantined";
+      if (!voided && book.state === "quarantined") pending.add(charge.id);
       corrections.push({ bookId: book.id, documentId: book.documentId, kind: voided ? "legal_void" : "red",
         state: book.state, matchId: book.activeMatchId, transcriptionId: book.activeTranscriptionId });
     }
@@ -49,7 +55,7 @@ export async function readIncomingCloseoutCorrectionsIn(runner: InvoiceContextRu
       revisions.push({ chargeId: charge.id, corrections });
     }
   }
-  return { revisions, pending };
+  return { revisions, pending, missing };
 }
 
 export async function assessRedTaskIn(runner: InvoiceContextRunner, context: InvoiceContext, chargeId: string): Promise<RedTaskAssessment> {
