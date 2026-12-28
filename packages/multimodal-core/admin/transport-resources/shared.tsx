@@ -13,6 +13,7 @@ import {
   ListFilterItem,
   SearchField,
   Select,
+  useCompactList,
   type ListCard,
 } from "@rental-os/platform-admin/ui";
 import { EnterprisePage, type Enterprise } from "@rental-os/multimodal-core/contracts";
@@ -157,12 +158,13 @@ export function EnterprisePickerList({
 }
 
 /** 服务端列表仅在回车或清空时查询；字段草稿不进入业务请求。 */
-export function AppliedListSearch({ label, placeholder, value, onApply, onEdit, maxLength = 160 }: {
-  label: string; placeholder: string; value: string; onApply: (value: string) => void; onEdit?: () => void; maxLength?: number;
+export function AppliedListSearch({ label, placeholder, value, onApply, onEdit, maxLength = 160, compactPlaceholder }: {
+  label: string; placeholder: string; value: string; onApply: (value: string) => void; onEdit?: () => void; maxLength?: number; compactPlaceholder?: string;
 }) {
+  const { narrow } = useCompactList();
   const [input, setInput] = useState(value);
   useEffect(() => { setInput(value); }, [value]);
   const apply = (next: string) => { const search = next.trim().slice(0, maxLength); setInput(search); if (search !== value) onApply(search); };
-  return <SearchField label={label} placeholder={`${placeholder}，回车搜索`} value={input}
+  return <SearchField label={label} placeholder={narrow && compactPlaceholder ? compactPlaceholder : `${placeholder}，回车搜索`} value={input}
     onValueChange={next => { setInput(next); onEdit?.(); if (!next && value) onApply(""); }} onSearch={apply} />;
 }
