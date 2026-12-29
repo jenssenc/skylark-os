@@ -1605,6 +1605,10 @@ export class CrmController {
   customerPromiseInbox(@Body() body: unknown) {
     return this.invoke(who => this.matterRuntime().promises(who, body));
   }
+  @Post(CRM_HTTP.leadPromiseInbox.path) @HttpCode(200)
+  leadPromiseInbox(@Body() body: unknown) {
+    return this.invoke(who => this.matterRuntime().leadPromises(who, body));
+  }
   @Get(CRM_HTTP.customerMatterRecord.path)
   customerMatterRecord(@Param() params: unknown) {
     return this.invoke(who => {

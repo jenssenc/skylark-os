@@ -1,21 +1,23 @@
-/** 今日经营中的本人承诺清单。每页一次授权查询，跳转只携带原记录定位，内容及版本由详情重读。 */
+/** 今日经营与待办提醒复用原承诺。客户、线索各走各的授权查询，跳转后由原详情重读。 */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, isCoreVersionSupported, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CrmPromiseInboxPageSchema, type CrmPromiseInboxQuery, type CrmPromiseInboxRow } from "@rental-os/crm-core/contracts";
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema,
+  type CrmPromiseInboxQuery, type CrmPromiseInboxRow, type CrmLeadPromiseInboxRow } from "@rental-os/crm-core/contracts";
 import { matterTime } from "./customer-matter-editor";
 
-export function CrmPromiseInbox() {
+export function CrmPromiseInbox({ objectType = "customer" }: { objectType?: "customer" | "lead" } = {}) {
   const host = useCorePageHost(), { tenant, user } = useAdminSession();
-  if (!tenant?.tenantId || !user?.id || !host.canAccess(CRM_CORE_ID, [{ resource: "customer", action: "read" }])) return null;
-  const account = JSON.stringify([host.lifetimeKey, tenant.tenantId, user.id]);
-  return <Inbox key={account} account={account} />;
+  if (!tenant?.tenantId || !user?.id || !host.binding || !isCoreVersionSupported(host.binding.dataVersion,
+    { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION }) || !host.canAccess(CRM_CORE_ID, [{ resource: objectType, action: "read" }])) return null;
+  const account = JSON.stringify([host.lifetimeKey, tenant.tenantId, user.id, objectType]);
+  return <Inbox key={account} account={account} lead={objectType === "lead"} />;
 }
 
-function Inbox({ account }: { account: string }) {
+function Inbox({ account, lead }: { account: string; lead: boolean }) {
   const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const host = useCorePageHost(), { request, queryKey } = useCoreRequest();
   const [filter, setFilter] = useState<CrmPromiseInboxQuery["filter"]>("pending");
@@ -23,32 +25,35 @@ function Inbox({ account }: { account: string }) {
   const after = pages.at(-1);
   const query = useQuery({ queryKey: [...queryKey, "promise-inbox", account, filter, after], retry: false, gcTime: 0,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      const page = CrmPromiseInboxPageSchema.parse(await request("/customer-promises/query", {
-        method: "post", data: { filter, limit: 5, after }, signal, retryAuthentication: false }));
+      const response = await request(lead ? "/lead-promises/query" : "/customer-promises/query", {
+        method: "post", data: { filter, limit: 5, after }, signal, retryAuthentication: false });
+      const page = lead ? CrmLeadPromiseInboxPageSchema.parse(response) : CrmPromiseInboxPageSchema.parse(response);
       if (filter === "overdue" && page.rows.some(row => row.dueAt >= page.asOf)) throw Error("Unexpected promise deadline");
       return page;
     } });
   const page = query.isSuccess && !query.isFetching ? query.data : undefined;
-  const target = host.pages.get(corePageKey(CRM_CORE_ID, "customer-matter"));
-  const open = (row: CrmPromiseInboxRow) => {
-    if (!target || !host.canAccess(CRM_CORE_ID, target.definition.permissions)) return;
-    host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId: "customer-matter",
-      params: { customerId: row.customerId, matterId: row.id, revision: String(row.revision) } }));
+  const pageId = lead ? "lead-matter" : "customer-matter", target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
+  const open = (row: CrmPromiseInboxRow | CrmLeadPromiseInboxRow) => {
+    if (!target || lead !== ("leadId" in row) || !host.canAccess(CRM_CORE_ID, target.definition.permissions)) return;
+    const params = { matterId: row.id, revision: String(row.revision) };
+    host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId,
+      params: "leadId" in row ? { ...params, leadId: row.leadId } : { ...params, customerId: row.customerId } }));
   };
-  return <section className="crm-uxd-card" aria-label={t("我的答复承诺", "My commitments")}>
-    <h3 className="crm-uxd-card-title">{t("我的答复承诺", "My commitments")}</h3>
+  const title = lead ? t("我的线索答复承诺", "My lead commitments") : t("我的客户答复承诺", "My customer commitments");
+  return <section className="crm-uxd-card" aria-label={title}>
+    <h3 className="crm-uxd-card-title">{title}</h3>
     <div className="crm-uxd-row-actions">
       {(["pending", "overdue"] as const).map(value => <Button key={value} aria-pressed={filter === value}
         type={filter === value ? "primary" : "default"} onClick={() => { setFilter(value); setPages([]); }}>
         {value === "pending" ? t("全部待答复", "All pending") : t("仅超期", "Overdue only")}</Button>)}
       <Button disabled={query.isFetching} onClick={() => pages.length ? setPages([]) : void query.refetch()}>{t("重新读取", "Refresh")}</Button>
     </div>
-    {query.isError && <Alert type="warning" title={t("未能读取承诺，请核对客户权限和数据版本后重试。", "Check access and data version, then retry.")} />}
+    {query.isError && <Alert type="warning" title={t("未能读取承诺，请核对当前权限和数据版本后重试。", "Check access and data version, then retry.")} />}
     {query.isFetching && <p role="status">{t("正在核对答复期限…", "Checking deadlines…")}</p>}
     {page && <>
       {page.rows.length === 0 && <p>{t("本页没有符合条件的承诺", "No matching commitments on this page")}</p>}
       {page.rows.map(row => <article className="crm-followup-item" key={row.id}>
-        <strong>{row.customerName}</strong>
+        <strong>{"leadName" in row ? row.leadName : row.customerName}</strong>
         <p>{row.reply}</p>
         <time dateTime={row.dueAt}>{row.dueAt < page.asOf ? t("已超期", "Overdue") : t("约定答复", "Due")} · {matterTime(row.dueAt, row.timeZone)}</time>
         <div className="crm-uxd-row-actions"><Button disabled={!target || !host.canAccess(CRM_CORE_ID, target.definition.permissions)}

@@ -381,7 +381,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     authorizeTasks: (tx, { principal, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", task: { action: "read" } })
       : customerAuthority.authorize(tx, { principal, action: "read", purpose: "business", mutation: false }, "task"),
-    authorize: (tx, { principal, action, purpose, scope }) => scope?.objectType === "lead"
+    authorize: (tx, { principal, action, purpose, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action, purpose })
       : customerAuthority.authorize(tx, { principal, action, purpose, mutation: action === "update", customerMatter: true })
   }));

@@ -12,7 +12,7 @@ import { CRM_CORE_ID, CrmIdSchema, AssignCrmLeadSchema, ClaimCrmLeadSchema, Crea
   ReturnCrmLeadToPoolSchema, UpdateCrmLeadSchema, AppendCrmLeadCorrectionSchema, HandoffCrmLeadHistorySchema, ArchiveCrmLeadSchema, UnarchiveCrmLeadSchema, CRM_MAX_PENDING_LEAD_TASKS, CrmLeadTaskPageSchema, CrmLeadTaskDispositionPlanSchema,
   type CrmLead, type CrmLeadPoolEntry, type CrmLeadVersion, type CrmLeadTask, type CrmLeadTaskDisposition } from "@rental-os/crm-core/contracts";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
-import { CustomerMatters } from "./customer-matters";
+import { CustomerMatters, CrmLeadMatterPage } from "./customer-matters";
 import { LeadOperationNotice, useLeadOperation } from "./lead-operation";
 import { CrmExportPreparation, crmExportPermissions, useCrmExportAccess } from "./exports";
 import type { z } from "zod";
@@ -516,6 +516,7 @@ export function crmLeadPages(): CoreAdminContribution<ComponentType>["pages"] {
     { id: "lead-pool", path: "/leads/pool", title: { default: "线索公海", translations: { "en-US": "Lead pool" } }, permissions: permissions("read"), component: scoped(LeadPool) },
     { id: "lead-create", path: "/leads/new", title: { default: "新建线索", translations: { "en-US": "Create lead" } }, permissions: permissions("read"), component: scoped(LeadEditor) },
     { id: "lead-detail", path: "/leads/:leadId", title: { default: "线索详情", translations: { "en-US": "Lead details" } }, permissions: permissions("read"), component: scoped(LeadDetail) },
+    { id: "lead-matter", path: "/leads/:leadId/matters/:matterId/:revision", title: { default: "线索事项", translations: { "en-US": "Lead request" } }, permissions: permissions("read"), component: CrmLeadMatterPage },
     { id: "lead-edit", path: "/leads/:leadId/edit", title: { default: "修改线索", translations: { "en-US": "Edit lead" } }, permissions: permissions("read"), component: scoped(LeadEditor) }
   ];
 }

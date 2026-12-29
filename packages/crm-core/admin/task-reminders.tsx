@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation, type CoreAdminContribution, type CorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { OriginalTaskAttentionInbox } from "@rental-os/platform-admin/notifications";
+import { CrmPromiseInbox } from "./promise-inbox";
 import { Alert, Button, DataTableText, ListSection, QueryState, Table } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CRM_DATA_READABLE, CrmTaskReminderPageSchema, CrmTaskReminderSchema, CrmPendingTaskPageSchema,
   type CrmPendingTask, type CrmTaskReminder } from "@rental-os/crm-core/contracts";
@@ -91,6 +92,7 @@ function ReminderList() {
   return <CorePage actions={[{ id: "refresh", kind: "command", intent: "review", label: text("重新读取", "Reload"),
     disabled, execute: async () => { setUncertain(false); await query.refetch(); } }]}>
     {uncertain && <Alert type="warning" title={text("已读操作未确认，请核对当前状态", "Read status was not confirmed. Check the current status.")} />}
+    <CrmPromiseInbox objectType={host.page.definition.id === "lead-task-reminders" ? "lead" : "customer"} />
     <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch()}>
       {!query.error && query.data && <>
         {!query.data.workerConfigured && <Alert type="info" title={text("当前宿主未启用提醒生成", "Reminder generation is disabled in this host")} />}
