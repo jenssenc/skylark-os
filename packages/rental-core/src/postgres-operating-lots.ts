@@ -27,6 +27,11 @@ const uuid = z.string().uuid(), invalid = () => new ServiceUnavailableException(
 const decode = (value: unknown) => { try { return typeof value === "string" ? JSON.parse(value) : value; } catch { throw invalid(); } };
 type Row = { id: string; tenantId: string; workspaceId: string; itemGroupId: string; locationId: string; revision: number;
   quantity: number; effectiveFrom: Date; effectiveTo: Date | null; createdBy: string; body: unknown };
+type RootRow = { id: string; acquisitionId: string; claimId: string; quantity: number; body: unknown };
+type LotScope<Tx extends RentalCoreFactTransaction> = ReturnType<RentalOperatingLotRepository<Tx>["scope"]>;
+function verifyPortions(record: OperatingLot, portions: OperatingLot["portions"]) {
+  if (!isDeepStrictEqual(portions, [...record.portions].sort((a,b) => a.rootId.localeCompare(b.rootId)))) throw invalid();
+}
 export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> {
   constructor(private readonly store: RentalCoreFactStorage<Tx>, private readonly contacts: RentalCoreFactContacts<Tx>,
     private readonly source: (tx: Tx, tenantId: string, id: string, revision: number, claimId: string) => Promise<OperatingLotSource>) {}
@@ -63,13 +68,16 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     const record = this.parse(rows[0]); scope.visible(record);
     const portions = await tx.$queryRaw<Array<{ rootId: string; quantity: number }>>(sql`SELECT "rootId",quantity FROM rental_operating_lot_portions
       WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "lotId"=${id} ORDER BY "rootId"`);
-    if (!isDeepStrictEqual(portions, [...record.portions].sort((a,b) => a.rootId.localeCompare(b.rootId)))) throw invalid();
+    verifyPortions(record, portions);
     return record;
   }
-  private async roots(tx: Tx, scope: ReturnType<RentalOperatingLotRepository<Tx>["scope"]>, record: OperatingLot) {
-    const roots = await tx.$queryRaw<Array<{ id: string; acquisitionId: string; claimId: string; quantity: number; body: unknown }>>(sql`
+  private async roots(tx: Tx, scope: LotScope<Tx>, record: OperatingLot) {
+    const roots = await tx.$queryRaw<RootRow[]>(sql`
       SELECT id,"acquisitionId","claimId",quantity,body FROM rental_operating_lot_roots WHERE "tenantId"=${scope.tenantId}
       AND "workspaceId"=${scope.workspaceId} AND id IN (${join(record.portions.map(part => part.rootId))}) ORDER BY id`);
+    return this.verifyRoots(scope, record, roots);
+  }
+  private verifyRoots(scope: LotScope<Tx>, record: OperatingLot, roots: RootRow[]) {
     if (roots.length !== record.portions.length) throw invalid();
     return roots.map(row => {
       const parsed = OperatingLotRootSchema.safeParse(decode(row.body)); if (!parsed.success) throw invalid(); const root = parsed.data;
@@ -81,8 +89,14 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     });
   }
   /** 只在同租户/空间内部核数量与边界，不将相邻批次详情泄露给当前对象的读取者。 */
-  private async lineage(tx: Tx, scope: ReturnType<RentalOperatingLotRepository<Tx>["scope"]>, record: OperatingLot) {
+  private async lineage(tx: Tx, scope: LotScope<Tx>, record: OperatingLot,
+    batch?: { lots: ReadonlyMap<string, OperatingLot>; roots: ReturnType<RentalOperatingLotRepository<Tx>["verifyRoots"]> }) {
     const related = async (ids: string[]) => {
+      if (batch) return ids.map(id => {
+        const value = batch.lots.get(id);
+        if (!value) throw invalid();
+        return value;
+      });
       const rows = await tx.$queryRaw<Row[]>(sql`SELECT * FROM rental_operating_lots WHERE "tenantId"=${scope.tenantId}
         AND "workspaceId"=${scope.workspaceId} AND id IN (${join(ids)}) ORDER BY id`);
       if (rows.length !== ids.length) throw invalid();
@@ -100,7 +114,7 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     };
     if (!record.parentIds.length) {
       if (record.portions.length !== 1 || record.portions[0].rootId !== record.id) throw invalid();
-      const [root] = await this.roots(tx, scope, record);
+      const [root] = batch?.roots ?? await this.roots(tx, scope, record);
       if (root.quantity !== record.quantity || root.recordedAt !== record.recordedAt || root.recordedBy !== record.recordedBy
         || Date.parse(record.effectiveFrom) < Date.parse(root.source.receiptRecordedAt)
         || Date.parse(record.effectiveFrom) > Date.parse(record.recordedAt)) throw invalid();
@@ -270,6 +284,57 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       if(rows.length>51)throw invalid(); const records=rows.slice(0,50).map(row=>{const record=this.parse(row);scope.visible(record);return record;});
       await scope.current(); return { rows:records, after:after??null, nextAfter:rows.length>50?records.at(-1)!.id:null };
     },{isolationLevel:"RepeatableRead"});
+  }
+  /** 仅用于同一只读快照的经营期间。先验本批权限，再补齐拆并两侧的邻接批次。旁支只作数量核验，不返回。 */
+  async timeSources(tx: Tx, tenantId: string, ids: readonly string[]) {
+    const scope = this.scope(tx, tenantId);
+    await scope.current();
+    const requested = [...new Set(ids)];
+    if (!requested.length || requested.length > 100 || requested.some(id => !uuid.safeParse(id).success))
+      throw new BadRequestException("历史批次标识或数量无效");
+    const lots = new Map<string, OperatingLot>();
+    const load = async (keys: string[]) => {
+      const missing = [...new Set(keys)].filter(id => !lots.has(id));
+      if (!missing.length) return;
+      const rows = await tx.$queryRaw<Row[]>(sql`SELECT * FROM rental_operating_lots WHERE "tenantId"=${tenantId}
+        AND "workspaceId"=${scope.workspaceId} AND id IN (${join(missing)})`);
+      for (const row of rows) lots.set(row.id, this.parse(row));
+      if (rows.length !== missing.length || missing.some(id => !lots.has(id))) throw invalid();
+    };
+    await load(requested);
+    const records = requested.map(id => lots.get(id)!);
+    records.forEach(scope.visible);
+    const parts = await tx.$queryRaw<Array<{ lotId: string; rootId: string; quantity: number }>>(sql`
+      SELECT "lotId","rootId",quantity FROM rental_operating_lot_portions WHERE "tenantId"=${tenantId}
+      AND "workspaceId"=${scope.workspaceId} AND "lotId" IN (${join(requested)}) ORDER BY "lotId","rootId"`);
+    const byLot = new Map<string, OperatingLot["portions"]>();
+    for (const { lotId, rootId, quantity } of parts) {
+      const portions = byLot.get(lotId) ?? [];
+      portions.push({ rootId, quantity });
+      byLot.set(lotId, portions);
+    }
+    for (const lot of records) verifyPortions(lot, byLot.get(lot.id) ?? []);
+    const rootIds = [...new Set(parts.map(part => part.rootId))];
+    const roots = await tx.$queryRaw<RootRow[]>(sql`SELECT id,"acquisitionId","claimId",quantity,body FROM rental_operating_lot_roots
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id IN (${join(rootIds)})`);
+    const byRoot = new Map(roots.map(row => [row.id, row]));
+    if (byRoot.size !== rootIds.length || roots.length !== rootIds.length) throw invalid();
+    await load(records.flatMap(row => row.parentIds.concat(row.childIds)));
+    // 任一父批应指向同一组子批，任一子批也应指向同一组父批。复用单件读口的双向一致性与份额守恒校验。
+    await load(records.flatMap(row => [
+      ...(row.parentIds.length ? lots.get(row.parentIds[0])!.childIds : []),
+      ...(row.childIds.length ? lots.get(row.childIds[0])!.parentIds : [])
+    ]));
+    for (const record of records) {
+      const verified = this.verifyRoots(scope, record, record.portions.map(part => {
+        const root = byRoot.get(part.rootId);
+        if (!root) throw invalid();
+        return root;
+      }));
+      await this.lineage(tx, scope, record, { lots, roots: verified });
+    }
+    await scope.current();
+    return records;
   }
   /** 原交接可以早于拆并。新归集与拆并、处置共用批次行锁。 */
   async rentSource(tx: Tx, tenantId: string, id: string, lock: boolean, mapping: boolean) {

@@ -1,8 +1,13 @@
 /** 将原库存流水和状态事件还原为经营区间。每个来源保留原键，不能跨过断链延续上一个余额。 */
+import { ServiceUnavailableException } from "@nestjs/common";
 import { assetUtilizationBounds, type AssetTimeFact, type AssetTimeGap, type AssetTimeGapReason,
   type AssetTimeKind, type AssetUtilizationWindow } from "./asset-utilization";
 import { bufferedRentalPeriod } from "./occupancy";
 import type { RentalRuleConfig } from "./contracts";
+
+export class UtilizationReadLimit extends ServiceUnavailableException {
+  constructor(source: string) { super(`${source}超过读取上限，请缩小经营期间或对象范围`); }
+}
 
 export class UtilizationHistory {
   readonly facts: AssetTimeFact[] = [];
@@ -178,7 +183,13 @@ export function readStockTimeline(history: UtilizationHistory, locationId: strin
   } else emit(previous, history.end);
 }
 
-export interface AssetSiteChange { at: number; locationId: string; sourceId: string; fromLocationId?: string }
+export interface AssetSiteChange {
+  at: number;
+  locationId: string;
+  sourceId: string;
+  fromLocationId?: string;
+  restriction?: { kind: "control" | "maintenance"; start: number; end: number };
+}
 interface CurrentAsset { updatedAt: Date; locationId: string; status: string }
 export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: string | null; toStatus: string; source: string; sourceId: string | null }
 export interface AssetOrderEvidence { reservationOrders: ReadonlySet<string>; pickupOrders: ReadonlySet<string> }
@@ -244,18 +255,53 @@ function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start
   return timeline.filter((site, index) => site.locationId !== timeline[index - 1]?.locationId);
 }
 
+/** 在途时可以紧急停租。创建地点只证明登记当时的归属，签收后的限制仍随同一实物继续。 */
+function readRestrictions(history: UtilizationHistory, sites: AssetSiteChange[], timeline: ReturnType<typeof assetSites>,
+  activeFrom: number, activeUntil: number, locations?: ReadonlySet<string>) {
+  let splits = 0;
+  for (const { restriction, sourceId, at } of sites) {
+    if (!restriction) continue;
+    const { kind, start, end } = restriction;
+    if (!(at <= start && start <= end)) {
+      history.gap("source_conflict", at, history.end, sourceId);
+      continue;
+    }
+    const until = Math.min(end, activeUntil);
+    let from = Math.max(start, activeFrom);
+    if (from >= until) continue;
+    // 延期、计划开始和工单实际开工的顺序与登记顺序不同，逐条定位首个晚于起点的交接。
+    let lo = 0, hi = timeline.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (timeline[mid].at <= from) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; from < until; i++) {
+      // 原件条数有限，多份同时生效的限制跨越多次交接时，拆出的额外时间段也须受控。
+      if (i > lo && ++splits > 10000) throw new UtilizationReadLimit("跨地点管控与养护区间");
+      const to = Math.min(until, timeline[i]?.at ?? until);
+      const locationId = timeline[i - 1]?.locationId ?? null;
+      if (!locations || locationId && locations.has(locationId)) history.add(kind, sourceId, locationId, from, to);
+      else history.gap("location_missing", from, to);
+      from = to;
+    }
+  }
+}
+
 /** 地点只从交接、调拨、签收等原时点向后延续。仅全空间读取可以在地点未知时核实单件的在册时间。 */
 export function readAssetTimeline(history: UtilizationHistory, states: readonly AssetStateEntry[], sites: AssetSiteChange[],
   activatedAt: number | null, exitedAt: number | null, locations: ReadonlySet<string> | undefined, orders: AssetOrderEvidence,
   current?: CurrentAsset) {
   const until = Math.min(history.end, exitedAt ?? history.end);
+  const start = Math.max(activatedAt ?? history.start, history.start);
+  const timeline = assetSites(history, sites, start, until, current);
+  readRestrictions(history, sites, timeline, start, until, locations);
   if (activatedAt === null) {
     history.gap("activation_missing", history.start, until);
     return;
   }
   if (exitedAt !== null && exitedAt < activatedAt) history.gap("source_conflict", exitedAt, activatedAt);
   if (activatedAt >= until || until <= history.start) return;
-  const start = Math.max(activatedAt, history.start);
   const transitions = assetTransitions(states, history.start);
   const first = transitions[0]?.first;
   if (states.filter(row => row.source === "onboarding").length > 1) history.gap("source_conflict", start, until);
@@ -264,7 +310,6 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
     return;
   }
   history.gap("status_missing", start, Math.min(until, first.createdAt.getTime()));
-  const timeline = assetSites(history, sites, start, until, current);
   let site = 0;
   for (const [i, transition] of transitions.entries()) {
     const state = transition.last, next = transitions[i + 1];

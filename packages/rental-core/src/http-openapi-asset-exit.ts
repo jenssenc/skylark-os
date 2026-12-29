@@ -45,9 +45,10 @@ const cashFields = { ...payment, ...audit, id: uuid, action: enumeration(["recei
 const cash = objectOf({ ...cashFields, adjustableAmount: money, correctsReversalId: uuid, balanceAfter: funds },
   [...Object.keys(cashFields), "balanceAfter"], false);
 const returnLink = obj({ id: uuid, revision, acquisitionRevision: revision, operationId, recordedAt: at,
+  locationId: id, targetLocationId: nullable(id), recipient: text(200),
   exitId: uuid, exitRevision: revision, targetId: id, rootId: nullable(uuid), physicalId: id, handedOverAt: at, quantity: qty
 } satisfies Record<keyof AssetExitReturnLink, SchemaObject>);
-const share = obj({ returnedQuantity: balance, remainingQuantity: balance, linkedQuantity: balance, entries: arr(returnLink),
+const share = obj({ returnedQuantity: balance, remainingQuantity: balance, linkedQuantity: balance, availableQuantity: nullable(balance), entries: arr(returnLink),
   options: nullable(arr(obj({ rootId: nullable(uuid), availableQuantity: qty })))
 } satisfies Record<keyof AssetExitPurchaseShare, SchemaObject>);
 const origin = obj({ acquisitionId: uuid, acquisitionRevision: revision, lineId: uuid, claimId: uuid, receiptId: id, locationId: id,
@@ -63,7 +64,7 @@ export const RENTAL_EXIT_SCHEMAS: Record<string, SchemaObject> = {
   AssetExitSource: source, AssetExitRecord: record,
   AssetExitList: obj({ ...observation, rows: { ...arr(ref("AssetExitRecord")), maxItems: 50 }, after: nullable(uuid), nextAfter: nullable(uuid), timeZone: text(100) }),
   AssetExitView: obj({ ...observation, origins: nullable(arr(origin)), record: ref("AssetExitRecord"), conflicts, timeZone: text(100), cash: nullable(arr(cash)),
-    purchaseHandover: nullable(obj({ linkedQuantity: balance, availableQuantity: nullable(balance) })),
+    purchaseHandover: nullable(obj({ linkedQuantity: balance, unlinkedQuantity: balance, availableQuantity: nullable(balance) })),
     quantities: obj({ remainingAfterHandover: nullable(balance), exitedQuantity: balance, remainingQuantity: balance }),
     history: arr(obj({ ...audit, timeZone: text(100), operationId, action, status, reason: text(500), conflicts })) }),
   AssetExitCommand: { description: "propose 使用新 UUID 和修订 0。check、cancel、reject 仅填通用字段。approve 指定审批时限，dispose 引用审批修订，receive 核原收款或沿 correctsReversalId 更正重登，reverse/refund 指向已核原笔。",

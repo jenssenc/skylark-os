@@ -886,10 +886,20 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       profiles.set(id, row);
       return row;
     };
-    const periods = (queries: readonly AssetUtilizationQuery[]) => readAssetUtilizationBatch(tx, this.contacts, tenantId, queries, asOf, {
-      assetWhere: ids => this.assetVisibilityWhere(tx, tenantId, this.contacts.getRequestWorkspaceId()!, ids),
-      orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts), workWhere: () => this.workOrderVisibilityWhere(), lot
-    });
+    const periods = async (queries: readonly AssetUtilizationQuery[]) => {
+      const ids = [...new Set(queries.flatMap(row => row.kind === "lot" && !lots.has(row.lotId) ? [row.lotId] : []))];
+      if (ids.length > 1) {
+        const repository = this.lotRepository();
+        for (let i = 0; i < ids.length; i += 100) {
+          const batch = await repository.timeSources(tx, tenantId, ids.slice(i, i + 100));
+          for (const row of batch) lots.set(row.id, row);
+        }
+      }
+      return readAssetUtilizationBatch(tx, this.contacts, tenantId, queries, asOf, {
+        assetWhere: ids => this.assetVisibilityWhere(tx, tenantId, this.contacts.getRequestWorkspaceId()!, ids),
+        orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts), workWhere: () => this.workOrderVisibilityWhere(), lot
+      });
+    };
     return { member, periods };
   }
 
@@ -897,7 +907,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     const input = parseTimeReport(value, exporting);
     return this.store.$transaction(tx => readAssetTimeReport(tx, this.contacts, tenantId, input, zone,
       () => requestRentalOrderVisibilityWhere(this.contacts), this.utilizationSources(tx, tenantId, input.observedAt).periods),
-    { isolationLevel: "RepeatableRead" });
+    { isolationLevel: "RepeatableRead", timeout: 30_000 });
   }
 
   assetUtilizationBatch(tenantId: string, queries: readonly AssetUtilizationQuery[], asOf: string,

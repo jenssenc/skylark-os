@@ -135,7 +135,10 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
       })}
     </>}>
       <ExitSource source={source} />
-      {origins && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions) && (origins.length ?
+    </ListSection>
+    {origins && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions) &&
+      <ListSection title={t("原接收关联")} extra={t("截至时点") + " · " + at(view.observedAt)}>
+        {origins.length ?
         <Table rowKey="claimId" dataSource={origins} pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("取得凭证"), render: (_, row) => <DataTableText primary={link({ coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id,
             params: { acquisitionId: row.acquisitionId } }, row.sourceReference, { claimId: row.claimId }) ?? row.sourceReference}
@@ -143,15 +146,16 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
           { title: t("凭证行"), render: (_, row) => <DataTableText primary={row.lineId} secondary={row.acquisitionId} /> },
           { title: t("凭证数量"), render: (_, row) => row.lineQuantity + " " + (row.unit ?? t("待核实")) },
           { title: t("本行已关联接收"), render: (_, row) => row.receivedQuantity + " " + (row.unit ?? t("待核实")) },
-          { title: t("原接收份额"), render: (_, row) => <DataTableText primary={row.claimId} secondary={row.receiptId} /> },
-          { title: t("原凭证修订"), dataIndex: "acquisitionRevision" },
-          { title: t("地点"), dataIndex: "locationId" }, { title: t("关联数量"), render: (_, row) => units(row.quantityInTarget) },
+          { title: t("原接收份额"), render: (_, row) => <DataTableText primary={row.claimQuantity + " " + (row.unit ?? t("待核实"))} secondary={row.claimId} /> },
+          { title: t("原接收来源"), render: (_, row) => <DataTableText primary={row.receiptId} secondary={t("原凭证修订") + " " + row.acquisitionRevision} /> },
+          { title: t("地点"), dataIndex: "locationId" },
+          { title: t(target.kind === "lot" ? "本批次份额" : "关联数量"), render: (_, row) => units(row.quantityInTarget) },
           { title: t("实际交接数量"), render: (_, row) => disposition ? units(row.disposedQuantity) : "—" },
           { title: t("登记时间"), render: (_, row) => at(row.linkedAt) },
           { title: t("操作"), render: (_, row) => link(assetExitLocation(), t("资产退出"), {
             claimId: row.claimId, ...(historical && { asOf: view.observedAt }) }) }
-        ]} /> : <p>{t("暂未查到匹配的原接收份额")}</p>)}
-    </ListSection>
+        ]} /> : <p>{t("暂未查到匹配的原接收份额")}</p>}
+      </ListSection>}
     {approval && <ListSection title={t("审批与实物交接")} extra={control({ view, action: "dispose" })}>
       <RecordFacts items={[
         { key: "approver", label: t("批准人"), value: approval.approvedBy }, { key: "version", label: t("批准修订"), value: approval.revision },

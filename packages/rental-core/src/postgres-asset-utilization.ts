@@ -265,9 +265,8 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       }
       const period = assetControlPeriod(row);
       if (!row.locationId || locations && !locations.includes(row.locationId)) throw denied();
-      sites.push({ sourceId: row.id, locationId: row.locationId, at: Date.parse(row.createdAt) });
-      if (!period) continue;
-      history.add("control", row.id, row.locationId, Date.parse(period.startAt), Date.parse(period.endAt));
+      sites.push({ sourceId: row.id, locationId: row.locationId, at: Date.parse(row.createdAt),
+        restriction: period && { kind: "control", start: Date.parse(period.startAt), end: Date.parse(period.endAt) } });
     }
     readAssetTimeline(history, states, sites, profile?.activatedAt ? Date.parse(profile.activatedAt) : null,
       provenExit ? exit.handedOverAt.getTime() : null, authorized, orders[i], asset.updatedAt <= asOf ? asset : undefined);
@@ -358,7 +357,8 @@ async function readMaintenance(tx: RentalCoreFactTransaction, { tenantId, worksp
   }
   for (const work of works) {
     const { history, sites } = members.get(work.assetId!)!;
-    sites.push({ sourceId: work.id, locationId: work.locationId, at: work.createdAt.getTime() });
+    const site: AssetSiteChange = { sourceId: work.id, locationId: work.locationId, at: work.createdAt.getTime() };
+    sites.push(site);
     // 管控可提前开工单，待处理不代表实物已开始养护。隔离起点由原状态历史单独提供。
     if (!work.startedAt) {
       if (work.status !== "pending" && work.status !== "cancelled")
@@ -368,6 +368,6 @@ async function readMaintenance(tx: RentalCoreFactTransaction, { tenantId, worksp
     if (work.startedAt.getTime() >= history.end) continue;
     const until = work.status === "completed" || work.status === "cancelled" ? work.reviewedAt?.getTime() : history.end;
     if (until === undefined) history.gap("history_missing", work.startedAt.getTime(), history.end, work.id);
-    else history.add("maintenance", work.id, work.locationId, work.startedAt.getTime(), until);
+    else site.restriction = { kind: "maintenance", start: work.startedAt.getTime(), end: until };
   }
 }

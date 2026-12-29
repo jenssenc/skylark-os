@@ -6,8 +6,10 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { assetUtilizationBounds, calculateAssetUtilization, type AssetTimeRange, type AssetTimeFact, type AssetTimeGap,
   type AssetUtilization, type AssetUtilizationQuery, type AssetUtilizationTarget, type AssetUtilizationWindow,
   type CompositionUtilizationView } from "./asset-utilization";
-import { UtilizationHistory } from "./asset-utilization-history";
+import { UtilizationHistory, UtilizationReadLimit } from "./asset-utilization-history";
 import type { CompositionMemberSource, FixedCompositionEvent } from "./fixed-compositions";
+
+export { UtilizationReadLimit };
 
 type Period = { index: number; window: AssetUtilizationWindow; target: AssetUtilizationTarget; start: number; end: number };
 export interface UtilizationRead {
@@ -45,10 +47,6 @@ export function utilizationReads(queries: readonly AssetUtilizationQuery[], asOf
 }
 
 /** 只有合读触及来源上限才拆批；每一子批仍在同一事务，单一期间越界向调用方明确报错。 */
-export class UtilizationReadLimit extends ServiceUnavailableException {
-  constructor(source: string) { super(`${source}超过读取上限，请缩小经营期间或对象范围`); }
-}
-
 export async function readBounded<T extends UtilizationRead>(batch: T[], run: (items: T[]) => Promise<void>): Promise<void> {
   try {
     await run(batch);
@@ -118,9 +116,9 @@ export function collectUtilization(read: UtilizationRead, unit: string, results:
   const facts = periods.length === 1 ? [history.facts] : partition<AssetTimeFact>(history.facts, periods);
   const gaps = periods.length === 1 ? [history.gaps] : partition<AssetTimeGap>(history.gaps, periods);
   for (const [i, { index, window, target }] of periods.entries()) {
-    // 全空间可证在册但无地点的时间，只在按店投影时标为缺口，不把本店未知解释成零在册。
+    // 全空间可证在册或受限但无地点的时间，只在按店投影时标为缺口。
     const missing = target.kind === "asset" && target.locationId ? facts[i].flatMap(fact =>
-      fact.kind === "registered" && fact.locationId === null ? [{ reason: "location_missing" as const,
+      fact.locationId === null ? [{ reason: "location_missing" as const,
         startAt: fact.startAt, endAt: fact.endAt }] : []) : [];
     results[index] = calculateAssetUtilization(target, unit, window, facts[i], missing.length ? gaps[i].concat(missing) : gaps[i]);
   }

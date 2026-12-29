@@ -73,5 +73,6 @@ export function usePurchaseReturnOperation(context: RentalCatalogPageContext) {
         description={[t(returnActions[pending.action]), pending.claimId, pending.operationId].join(" · ")}
         action={<ActionButton label={t("核对原操作")} pending={busy} onAction={async () => complete(await operation.run())} />} />
     : blocked ? <Alert type="warning" title={t("无法可靠保存原操作")} /> : null);
-  return { ...access, check: operation.check, queryKey, submit, recovery, denied, busy, blocked: blocked || busy || denied || !!pending };
+  return { ...access, check: operation.check, protect: operation.protect, queryKey, submit, recovery, pending,
+    denied, busy, blocked: blocked || busy || denied || !!pending };
 }

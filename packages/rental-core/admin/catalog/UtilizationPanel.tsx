@@ -23,7 +23,13 @@ const issues: Record<AssetTimeGapReason, string> = {
 };
 export { states as utilizationStates, issues as utilizationIssues };
 
-const measures = ["rented", "registered", "idle", ...ASSET_TIME_KINDS.filter(key => key !== "registered" && key !== "rented")] as const;
+export const primaryDurations = [
+  { key: "rented", label: "实际出租数量时长" },
+  { key: "registered", label: "在册数量时长" },
+  { key: "idle", label: "可证闲置时长" }
+] as const;
+const measures = [...primaryDurations, ...ASSET_TIME_KINDS.filter(key => key !== "registered" && key !== "rented")
+  .map(key => ({ key, label: labels[key] }))];
 type Duration = string | number | null;
 
 function millis(value: Duration) {
@@ -55,11 +61,11 @@ export function UtilizationTimes({ data }: { data: Pick<AssetUtilization, "quant
   const { t, locale } = useLocale(), duration = useUtilizationDuration();
   const exact = (value: Duration) => millis(value)?.toLocaleString(locale) ?? t("待核实");
   return <>
-    <RecordFacts items={measures.map(key => ({ key, label: t(labels[key]), value: duration(data.quantityMillis[key]) }))} />
+    <RecordFacts items={measures.map(({ key, label }) => ({ key, label: t(label), value: duration(data.quantityMillis[key]) }))} />
     <RecordDisclosure title={t("核对毫秒原值")}>
       <RecordFacts items={[
         ...(data.coveredMillis === undefined ? [] : [{ key: "covered", label: t("历史覆盖时长") + " · ms", value: exact(data.coveredMillis) }]),
-        ...measures.map(key => ({ key, label: t(labels[key]) + " · " + data.unit + " × ms", value: exact(data.quantityMillis[key]) }))
+        ...measures.map(({ key }) => ({ key, label: t(labels[key]) + " · " + data.unit + " × ms", value: exact(data.quantityMillis[key]) }))
       ]} />
     </RecordDisclosure>
   </>;
@@ -206,11 +212,11 @@ export function UtilizationDetails({ data, canRead, report = false }: {
       : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.controls.id };
     const definition = host.pages.get(corePageKey(page.coreId, page.pageId))?.definition;
     if (!definition || !host.canAccess(page.coreId, definition.permissions)) return row.sourceId;
-    return <Button type="link" onClick={() => {
+    return <>{compact && <div>{row.sourceId}</div>}<Button type="link" onClick={() => {
       if (!canRead() || !host.canAccess(page.coreId, definition.permissions) || !data.sources.includes(row)) return;
       const filter = row.kind === "control" ? "?" + new URLSearchParams({ assetId: target.assetId, controlId: row.sourceId }) : "";
       host.navigate(resolveCorePageLocation(host.pages, page) + filter);
-    }}>{row.sourceId}</Button>;
+    }}>{compact ? t("查看详情") : row.sourceId}</Button></>;
   };
   const formatter = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (time: string) => formatter.format(new Date(time));

@@ -65,8 +65,8 @@ async function subjects(tx: RentalCoreFactTransaction, context: Scope, filter: A
     : sql`SELECT a.id,a."assetNo" AS label FROM rental_assets a WHERE ${visible} AND a."createdAt"<${postgresUtc(new Date(endAt))}
       ${own ? sql`AND EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
         AND w."assetId"=a.id AND (w."createdBy"=${actor} OR w."assigneeId"=${actor}))` : sql``}`;
-  const rows = await tx.$queryRaw<{ id: string; label: string }[]>(sql`${query} ORDER BY a.id LIMIT 101`);
-  if (rows.length > 100) throw new ConflictException("一次最多核对一百个历史对象，请缩小范围");
+  const rows = await tx.$queryRaw<{ id: string; label: string }[]>(sql`${query} ORDER BY a.id LIMIT 1001`);
+  if (rows.length > 1000) throw new ConflictException("一次最多核对一千个历史对象，请缩小范围");
   return rows.map(({ id, label }): Subject => ({ target: kind === "lot" ? { kind, lotId: id }
     : { kind, assetId: id, ...(locationId ? { locationId } : {}) }, label }));
 }
@@ -111,29 +111,37 @@ export async function readAssetTimeReport<Tx extends RentalCoreFactTransaction>(
   const timeZone = await getZone(tx), windows = periods(input, timeZone);
   const startAt = windows[0].startAt, endAt = windows[windows.length - 1].endAt;
   const targets = await subjects(tx, context, filter, startAt, endAt);
-  if (targets.length * windows.length > 1200) throw new ConflictException("一次最多核对一千二百个对象月，请缩小范围");
-  const queries = targets.flatMap(({ target }) => windows.map(window => ({ ...target, startAt: window.startAt, endAt: window.endAt })));
-  const results = queries.length ? await read(queries) : [];
-  if (results.length !== queries.length) throw new ServiceUnavailableException("原经营时间明细不完整");
-  const sources: string[] = [];
-  const rows = results.map((result, index): AssetTimeReportRow => {
-    const { target, label } = targets[Math.floor(index / windows.length)], window = windows[index % windows.length];
-    if (result.window.startAt !== window.startAt || result.window.endAt !== window.endAt || result.window.asOf !== observedAt
-      || requestFingerprint(result.target) !== requestFingerprint(target)) throw new ServiceUnavailableException("经营时间原件与查询范围不符");
-    // 只绑定有业务含义的来源，不依赖数据库在同一时点返回多条记录的顺序。
-    sources.push(requestFingerprint([result.sources.map(requestFingerprint).sort(), result.gaps.map(requestFingerprint).sort()]));
-    return { ...window, target, label, unit: result.unit, status: result.status, quantityMillis: result.quantityMillis,
-      utilizationPercent: result.utilizationPercent, rawPercent: result.rawPercent, coveredMillis: result.coveredMillis,
-      overlap: result.slices.some(slice => slice.overlap), issues: [...new Set(result.gaps.map(gap => gap.reason))].sort() };
-  });
+  if (targets.length * windows.length > 12_000) throw new ConflictException("一次最多核对一万二千个对象月，请缩小范围");
+  const offset = (page - 1) * pageSize;
+  const selected = input.detailRow ? offset + input.detailRow - 1 : -1;
+  if (selected >= targets.length * windows.length) throw badQuery();
+  const sources: string[] = [], rows: AssetTimeReportRow[] = [];
+  let original: AssetUtilization | undefined;
+  // 同一批内一次读取各对象的连续月份。跨批只保存汇总、原件摘要和所选行，避免将全年逐笔区间都留到导出。
+  const batchSize = Math.min(100, Math.floor(1200 / windows.length));
+  for (let first = 0; first < targets.length; first += batchSize) {
+    const batch = targets.slice(first, first + batchSize);
+    const queries = batch.flatMap(({ target }) => windows.map(window => ({ ...target, startAt: window.startAt, endAt: window.endAt })));
+    const results = await read(queries);
+    if (results.length !== queries.length) throw new ServiceUnavailableException("原经营时间明细不完整");
+    for (const [index, result] of results.entries()) {
+      const { target, label } = batch[Math.floor(index / windows.length)], window = windows[index % windows.length];
+      if (!result || result.window.startAt !== window.startAt || result.window.endAt !== window.endAt || result.window.asOf !== observedAt
+        || requestFingerprint(result.target) !== requestFingerprint(target)) throw new ServiceUnavailableException("经营时间原件与查询范围不符");
+      if (rows.length === selected) original = result;
+      // 只绑定有业务含义的来源，不依赖数据库在同一时点返回多条记录的顺序。
+      sources.push(requestFingerprint([result.sources.map(requestFingerprint).sort(), result.gaps.map(requestFingerprint).sort()]));
+      rows.push({ ...window, target, label, unit: result.unit, status: result.status, quantityMillis: result.quantityMillis,
+        utilizationPercent: result.utilizationPercent, rawPercent: result.rawPercent, coveredMillis: result.coveredMillis,
+        overlap: result.slices.some(slice => slice.overlap), issues: [...new Set(result.gaps.map(gap => gap.reason))].sort() });
+    }
+  }
   const groups = groupRows(rows, windows, startAt, endAt);
   const previewToken = requestFingerprint({ tenantId, workspaceId, actor: identity.userId, audience: identity.audience,
     dataScope, locations, filter, observedAt, timeZone, rows, sources, groups });
   await context.current();
   if (input.previewToken && previewToken !== input.previewToken) throw new ConflictException("历史利用率的范围或来源已变化，请重新查询");
   // 先完整核对原版，再从同一批已核的原件取明细，禁止另一次查单件时换成今天的观察时点。
-  const offset = (page - 1) * pageSize;
-  const original = input.detailRow ? results[offset + input.detailRow - 1] : undefined;
   if (input.detailRow && !original) throw badQuery();
   return { filter, observedAt, timeZone, startAt, endAt, previewToken, canExport, page, pageSize: exporting ? rows.length : pageSize,
     total: rows.length, groups, rows: exporting ? rows : rows.slice(offset, offset + pageSize), detail: original ? { ...original, timeZone } : null };

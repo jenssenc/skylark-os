@@ -82,7 +82,7 @@ export function exitClaimFilter(origin: Claim) {
 /** 仅详情核采购退回。复用采购办理的逐根限额及原收据，清单筛选只核来源，避免逐行重读其它交接。 */
 async function readPurchaseShare<Tx extends RentalCoreFactTransaction>(tx: Tx, acquisitions: RentalAssetAcquisitionRepository<Tx>,
   exits: RentalAssetExitRepository<Tx>, record: AssetExitRecord, origin: Claim, locations: readonly string[] | undefined,
-  observedAt: string, historical: boolean): Promise<AssetExitOrigin["purchase"]> {
+  observedAt: string, historical: boolean, unlinkedQuantity: number): Promise<AssetExitOrigin["purchase"]> {
   const { claim, basis, line } = origin;
   const { tenantId, fields, disposition } = record;
   if (!disposition || fields.type !== "retire" && fields.type !== "return_to_owner" || !fields.recipient
@@ -94,38 +94,46 @@ async function readPurchaseShare<Tx extends RentalCoreFactTransaction>(tx: Tx, a
     || !historical && (source.record.revision !== basis.revision || source.receivedQuantity !== origin.receivedQuantity)) throw exitInvalid();
   const { handovers, returnedQuantity } = await purchaseHandovers(tx, source, exits, locations, false, undefined, historical);
   await source.current();
-  const entries = handovers.entries.filter(row => row.recordedAt <= observedAt).map(row => {
+  const entries = handovers.entries.filter(row => Date.parse(row.recordedAt) <= Date.parse(observedAt)).map(row => {
     const { id, revision, acquisitionRevision, operationId, recordedAt, quantity, handover } = row;
-    const { exitId, exitRevision, targetId, rootId, physicalId, handedOverAt } = handover;
+    const { exitId, exitRevision, targetId, rootId, physicalId, handedOverAt, recipient, locationId, targetLocationId } = handover;
     if (acquisitionRevision > basis.revision || exitId === record.id && (physicalId !== disposition.sourceId
-      || exitRevision !== disposition.revision || targetId !== fields.target.id || handedOverAt !== disposition.handedOverAt)) throw exitInvalid();
-    return { id, revision, acquisitionRevision, operationId, recordedAt, quantity, exitId, exitRevision, targetId, rootId, physicalId, handedOverAt };
+      || exitRevision !== disposition.revision || targetId !== fields.target.id || handedOverAt !== disposition.handedOverAt
+      || locationId !== fields.target.locationId || targetLocationId !== fields.targetLocationId || recipient !== fields.recipient)) throw exitInvalid();
+    return { id, revision, acquisitionRevision, operationId, recordedAt, quantity, exitId, exitRevision, targetId, rootId,
+      physicalId, handedOverAt, recipient, locationId, targetLocationId };
   });
   const returned = entries.reduce((total, row) => total + row.quantity, 0);
   const linkedQuantity = entries.reduce((total, row) => row.exitId === record.id ? total + row.quantity : total, 0);
-  if (!historical && returned !== returnedQuantity || returned > claim.quantity || linkedQuantity > disposition.quantity) throw exitInvalid();
+  if (!historical && returned !== returnedQuantity || returned > claim.quantity || linkedQuantity + unlinkedQuantity > disposition.quantity)
+    throw exitInvalid();
   const options = historical ? null : handovers.options.filter(row => row.exitId === record.id)
     .map(({ rootId, availableQuantity }) => ({ rootId, availableQuantity }));
-  return { entries, returnedQuantity: returned, remainingQuantity: claim.quantity - returned, linkedQuantity, options };
+  const remainingQuantity = claim.quantity - returned;
+  const availableQuantity = options && Math.min(unlinkedQuantity, remainingQuantity,
+    options.reduce((total, option) => total + option.availableQuantity, 0));
+  return { entries, returnedQuantity: returned, remainingQuantity, linkedQuantity, availableQuantity, options };
 }
 
-/** 同一张交接可以同时作为多个原接收及根份额的候选。每份先受原接收余量限制，整单再受交接余量限制。 */
+/** 根份额和接收份额共用同一张交接。不暴露其它来源的编号或数量，原表占用只用于限制候选及核对完整性。 */
+async function handoverBalance(tx: RentalCoreFactTransaction, record: AssetExitRecord, observedAt: string) {
+  const { disposition, tenantId, workspaceId, id } = record;
+  if (!disposition) return 0;
+  const rows = await tx.$queryRaw<Array<{ taken: bigint }>>(sql`SELECT COALESCE(SUM(quantity),0) AS taken
+    FROM rental_asset_purchase_returns WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+      AND "exitId"=${id} AND action='handover' AND "recordedAt"<=${new Date(observedAt)}`);
+  const left = disposition.quantity - Number(rows[0]?.taken);
+  if (!Number.isSafeInteger(left) || left < 0 || left > disposition.quantity) throw exitInvalid();
+  return left;
+}
+
 export function exitPurchaseHandover(record: AssetExitRecord, origins: AssetExitOrigin[] | null, historical: boolean): AssetExitView["purchaseHandover"] {
-  if (!record.disposition || !origins?.some(row => row.purchase) || origins.some(row => !row.purchase)
+  if (!record.disposition || !origins?.some(row => row.purchase)
     || origins.reduce((total, row) => total + row.quantityInTarget, 0) !== record.source.quantity) return null;
-  let linkedQuantity = 0, capacity = 0;
-  for (const origin of origins) {
-    const { linkedQuantity: used, remainingQuantity, options } = origin.purchase!;
-    if (used > origin.quantityInTarget) throw exitInvalid();
-    linkedQuantity += used;
-    const byRoot = options?.reduce((total, option) => total + option.availableQuantity, 0) ?? 0;
-    capacity += Math.min(remainingQuantity, byRoot);
-  }
-  const left = record.disposition.quantity - linkedQuantity;
-  if (left < 0) throw exitInvalid();
-  // 全部交接量均已逐笔关联后，可确定部分合批中每个来源实际交回的数量，包括零。
-  if (!left) for (const origin of origins) origin.disposedQuantity = origin.purchase!.linkedQuantity;
-  return { linkedQuantity, availableQuantity: historical ? null : Math.min(left, capacity) };
+  const linkedQuantity = origins.reduce((total, row) => total + (row.purchase?.linkedQuantity ?? 0), 0);
+  const unlinkedQuantity = record.disposition.quantity - linkedQuantity;
+  const capacity = origins.reduce((total, row) => total + (row.purchase?.availableQuantity ?? 0), 0);
+  return { linkedQuantity, unlinkedQuantity, availableQuantity: historical ? null : Math.min(unlinkedQuantity, capacity) };
 }
 
 export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, acquisitions: RentalAssetAcquisitionRepository<Tx>,
@@ -135,6 +143,9 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
   const origins: AssetExitOrigin[] = [];
   const portions = subject.portions ?? [];
   const claimIds = new Set(portions.map(part => part.source.claimId));
+  const purchaseExit = detail && disposition && record.source.acquisitionSources.includes("purchased")
+    && (record.fields.type === "retire" || record.fields.type === "return_to_owner") && record.fields.recipient;
+  const unlinkedQuantity = purchaseExit ? await handoverBalance(tx, record, observedAt) : null;
   if (target.kind === "asset" && subject.registrationId) {
     const rows = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_asset_acquisition_claims
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "sourceType"='asset_onboarding'
@@ -145,7 +156,10 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
   for (const claimId of required ? [required.claim.id] : claimIds) {
     try {
       const origin = required ?? await readExitClaim(tx, acquisitions, tenantId, workspaceId, claimId, observedAt);
-      if (!origin) continue;
+      if (!origin) {
+        if (target.kind === "lot") throw exitInvalid();
+        continue;
+      }
       const { claim, line, id, revision, basis, receivedQuantity } = origin;
       let quantity = 0;
       if (target.kind === "asset") {
@@ -171,10 +185,14 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
       if (!quantity || quantity > claim.quantity || record.source.itemGroupId !== line.itemGroupId) throw exitInvalid();
       // 部分合批没有逐根出库依据。只能显示来源构成，绝不能把整笔处置款或交接量复制给每个来源。
       const attributable = disposition && Date.parse(claim.recordedAt) <= Date.parse(disposition.handedOverAt);
-      const purchase = detail ? await readPurchaseShare(tx, acquisitions, detail.exits, record, origin, locations, observedAt, detail.historical) : null;
+      const purchase = detail && unlinkedQuantity !== null ? await readPurchaseShare(tx, acquisitions, detail.exits,
+        record, origin, locations, observedAt, detail.historical, unlinkedQuantity) : null;
       if (purchase && purchase.linkedQuantity > quantity) throw exitInvalid();
-      const disposedQuantity = purchase?.linkedQuantity === quantity ? quantity : !attributable ? null : quantity === record.source.quantity ? disposition.quantity
-        : disposition.quantity === record.source.quantity ? quantity : null;
+      let disposedQuantity: number | null = null;
+      if (unlinkedQuantity === 0 && purchase) disposedQuantity = purchase.linkedQuantity;
+      else if (purchase?.linkedQuantity === quantity) disposedQuantity = quantity;
+      else if (attributable && quantity === record.source.quantity) disposedQuantity = disposition.quantity;
+      else if (attributable && disposition.quantity === record.source.quantity) disposedQuantity = quantity;
       origins.push({ acquisitionId: id, acquisitionRevision: revision, lineId: line.id, claimId,
         documentRevision: basis.revision, supplierName: basis.fields.supplierName, sourceReference: basis.fields.sourceReference,
         lineQuantity: line.quantity, receivedQuantity, claimQuantity: claim.quantity, unit: line.unit ?? null, purchase,
@@ -184,6 +202,10 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
       if (!required && (error instanceof ForbiddenException || error instanceof NotFoundException)) return null;
       throw error;
     }
+  }
+  if (unlinkedQuantity !== null && disposition && (!required || claimIds.size === 1)) {
+    const linked = origins.reduce((total, row) => total + (row.purchase?.linkedQuantity ?? 0), 0);
+    if (linked + unlinkedQuantity !== disposition.quantity) throw exitInvalid();
   }
   return origins;
 }
