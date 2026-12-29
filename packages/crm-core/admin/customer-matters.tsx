@@ -10,6 +10,7 @@ import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSch
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
 import { MatterTaskLink } from "./customer-matter-tasks";
+import { MatterActivityEvidence } from "./customer-matter-activity";
 import { actions, MatterEditor, matterTime, outcomeNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -27,10 +28,11 @@ function accessLost(error: unknown) {
   const status = (error as { response?: { status?: number } })?.response?.status;
   return status === 401 || status === 403 || refusal(error) === "access";
 }
-function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
+function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Labels; current: CrmMatterScope }) {
   const commitment = row.commitment, settlement = commitment?.settlement;
   return <>
     <p>{t("期望结果", "Expected")} · {row.expected}</p>
+    {row.source.activity && <MatterActivityEvidence reference={row.source.activity} current={current} />}
     {row.requestedBy && <p>{t("客户期望期限", "Requested by")} · {matterTime(row.requestedBy, row.timeZone)}</p>}
     {row.state === "open" && <p>{row.checkAt <= asOf ? t("已到检查时间", "Check due") : t("下次检查", "Next check")} · {matterTime(row.checkAt, row.timeZone)}</p>}
     {row.marketingPause && <>
@@ -49,11 +51,12 @@ function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
       <p>{t("承诺人及依据", "Made by and evidence")} · {commitment.madeBy} · {commitment.evidence}</p>
       {settlement && <p>{settlement.by} · {matterTime(settlement.at, commitment.timeZone)}
         {settlement.outcome === "fulfilled" && settlement.at > commitment.dueAt && <strong> · {t("逾期答复", "Replied late")}</strong>} · {settlement.evidence}</p>}
+      {settlement?.activity && <MatterActivityEvidence reference={settlement.activity} current={current} />}
     </> : <p>{t("客户请求，尚未登记我方承诺", "Customer request, no commitment recorded")}</p>}
     {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {row.resolution.by} · {matterTime(row.resolution.at, row.timeZone)}</p>}
   </>;
 }
-function Revision({ version, t }: { version: CrmMatterVersion; t: Labels }) {
+function Revision({ version, t, current }: { version: CrmMatterVersion; t: Labels; current: CrmMatterScope }) {
   const { matter, action, actorId, at, reason, agreement } = version;
   return <article className="crm-followup-item">
     <strong>v{matter.revision} · {label(t, versionNames[action])} · {actorId}</strong>
@@ -62,7 +65,7 @@ function Revision({ version, t }: { version: CrmMatterVersion; t: Labels }) {
     {matter.crmTasks?.map(task => <p key={task.scope.objectType + task.id}>{t("当时关联的待办", "Linked task")} · {task.id} · v{task.revision}</p>)}
     {version.previousDeadline && <p>{t("本次改约前", "Previous deadline")} · {matterTime(version.previousDeadline.dueAt, version.previousDeadline.timeZone)}</p>}
     {reason && <p>{reason}</p>}{agreement && <p>{t("客户同意依据", "Agreement")} · {agreement}</p>}
-    <Facts row={matter} asOf={at} t={t} />
+    <Facts row={matter} asOf={at} t={t} current={current} />
   </article>;
 }
 
@@ -322,7 +325,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         return <article className="crm-followup-item" key={row.id}>
           <strong>{row.request} · v{row.revision} · {row.state === "open" ? t("未结", "Open") : t("已解决", "Resolved")}</strong>
           <span>{row.id} · {t("负责人", "Owner")} {row.ownerId === userId ? t("本人", "Me") : row.ownerId}</span>
-          <Facts row={row} asOf={summary.asOf} t={t} />
+          <Facts row={row} asOf={summary.asOf} t={t} current={scope} />
           {row.crmTasks?.map(task => <MatterTaskLink key={task.scope.objectType + task.id} task={task} current={scope} />)}
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
@@ -338,8 +341,10 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         {Boolean(before || pinned) && <Button onClick={() => select(selected)}>{t("最新修订", "Latest revision")}</Button>}
         {history.isError ? <Button onClick={() => void history.refetch()}>{t("未核到对应修订，重新读取", "Revision unavailable. Retry")}</Button>
           : !history.data || history.isFetching ? <p role="status">{t("读取中…", "Loading…")}</p> : <>
-            {history.data.entries.slice(0, 1).map(({ matter: row }) => <p key={row.source.id}>{t("原沟通", "Source")} · {row.source.channel === "meeting" ? t("面谈", "Meeting") : row.source.channel === "call" ? t("电话", "Call") : t("消息", "Message")} · {row.source.recordedBy} · {row.source.id} · {matterTime(row.source.occurredAt, row.timeZone)} · {row.source.words}</p>)}
-            {history.data.entries.map(version => <Revision key={version.matter.revision} version={version} t={t} />)}
+            {history.data.entries.slice(0, 1).map(({ matter: row }) => <p key={row.source.id}>{t("原沟通", "Source")} · {row.source.channel === "meeting" ? t("面谈", "Meeting")
+              : row.source.channel === "call" ? t("电话", "Call") : row.source.channel === "communication" ? t("沟通", "Communication") : t("消息", "Message")}
+              {" · "}{row.source.recordedBy} · {row.source.id} · {matterTime(row.source.occurredAt, row.timeZone)} · {row.source.words}</p>)}
+            {history.data.entries.map(version => <Revision key={version.matter.revision} version={version} t={t} current={scope} />)}
             {history.data.next && <Button onClick={() => { setPinned(undefined); setBefore(history.data.next); }}>{t("更早的修订", "Earlier revisions")}</Button>}
           </>}
       </section>}
