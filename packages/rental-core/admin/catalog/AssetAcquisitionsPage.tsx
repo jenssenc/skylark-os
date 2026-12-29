@@ -81,7 +81,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
   const canReadCost = () => canRead() && live.current.host.canAccess("rental", [{ resource: "asset.cost", action: "view" }]);
   const claim = canReadCost() && search.getAll("claimId").length === 1 ? record?.links.find(row => row.id === search.get("claimId")) : undefined;
   const canReturn = record?.status === "confirmed" && record.fields.source === "purchased" && purchase.read();
-  const selectedTab = tab === "returns" && !canReturn ? "links" : tab ?? (canReturn && returnId ? "returns"
+  const canViewBasis = record?.status === "confirmed" && canReadCost();
+  const selectedTab = (tab === "returns" && !canReturn) || (tab === "costBasis" && !canViewBasis) ? "links" : tab ?? (canReturn && returnId ? "returns"
     : claim ? claim.status === "active" && record?.status === "confirmed" ? "costBasis" : "links" : "lines");
   const listSnapshot = useRef(rows); listSnapshot.current = list.isFetching ? undefined : rows;
   const timeZone = data?.timeZone ?? rows?.timeZone ?? options?.timeZone;
@@ -213,7 +214,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
             if (!page || !live.current.host.canAccess(target.coreId, page.definition.permissions)) return;
             live.current.host.navigate(`${resolveCorePageLocation(live.current.host.pages, target)}?${new URLSearchParams({ acquisitionId: record.id })}`);
           }}>{t("查看或登记经营批次")}</Button>}
-          <Tabs className="uxd-section-tabs" activeKey={selectedTab} onChange={setTab} items={[
+          {/* 退回与成本在切换后才取得原始行。按内容撑开页签，以免后方的附件区覆盖异步表格。 */}
+          <Tabs className="uxd-section-tabs" aria-label={t("取得凭证详情")} destroyOnHidden={false} activeKey={selectedTab} onChange={setTab} items={[
             { key: "lines", label: t("凭证行"), children: lineTable(record) },
             { key: "links", label: t("原接收关联"), children: <Table rowKey="id" dataSource={record.links} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
               { title: t("原接收来源"), render: (_value, row) => row.source.assetNo ?? row.source.label },
@@ -236,7 +238,7 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
             ]} /> },
             ...(canReturn ? [{ key: "returns", label: t("采购退回"), children: selectedTab === "returns" && !detail.isFetching &&
               <PurchaseReturnPanel key={record.revision} context={context} work={purchase} record={record} initialId={returnId} /> }] : []),
-            ...(record.status === "confirmed" && canReadCost() ? [{
+            ...(canViewBasis ? [{
               key: "costBasis", label: t("取得成本依据"), children: selectedTab === "costBasis" && !detail.isFetching &&
                 <AcquisitionCostBasisPanel key={record.revision} record={record} claimId={claim?.id} api={api} scopeKey={scopeKey} formatTime={format} openCost={openCost}
                   assertCurrent={() => {
