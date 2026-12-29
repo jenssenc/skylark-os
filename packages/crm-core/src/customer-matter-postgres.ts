@@ -7,6 +7,8 @@ import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema 
 import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } from "./customer-matter-service";
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { resolveCrmCustomerId } from "./customer-merge-location";
+import { readCrmCustomerTaskContext } from "./customer-task-postgres";
+import { PostgresCrmLeadTasks } from "./lead-task-postgres";
 import { lockCrmLeadParent } from "./lead-postgres";
 import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
 import { columns, decode, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
@@ -15,6 +17,7 @@ const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) :
 
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
+  authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business"; scope?: never }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
@@ -28,7 +31,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const customers = new PostgresCrmCustomerRepository(tx, tenantId, async () => { throw Error("Matter cannot update customer"); });
     const record = objectType === "lead" ? await lockCrmLeadParent(tx, tenantId, userId, current, mutation)
       : await customers.customer(current, userId);
-    let targetLease: { revalidate(): Promise<void> } | undefined;
+    let targetLease: { revalidate(): Promise<void> } | undefined, taskLease: typeof targetLease;
     if (!record || record.tenantId !== tenantId || record.id !== current || record.ownerId !== userId || mutation && record.archived)
       throw new CrmError("not_found", "当前主关联不可用或不允许更新");
     const where = sql`"tenant_id"=${tenantId} AND ${parent(scope)}`;
@@ -78,6 +81,27 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           if (version.matter.id !== id || version.matter.revision !== Number(row.revision)) throw new CrmError("state_conflict", "事项历史与原修订不符");
           return version;
         });
+      },
+      async checkTasks(references) {
+        if (!mutation || references.some(ref => ref.scope.objectType !== objectType || ref.scope.objectId !== current))
+          throw new CrmError("state_conflict", "只能引用本次客户或线索的待办");
+        const access = await input.authorizeTasks(tx, request);
+        if (!access.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId)
+          throw new CrmError("denied", "当前待办读取资格已变化");
+        taskLease = access;
+        const tasks = "conversionId" in record ? new PostgresCrmLeadTasks(tx, tenantId, current, userId, async () => record,
+          async () => { throw new CrmError("denied", "引用待办不能改变待办"); }) : undefined;
+        // 一次分项可复用同一待办。锁定原版本，待办正文、处理结果与提醒均不复制到事项。
+        const observed = new Map<string, number>();
+        for (const reference of [...references].sort((a, b) => a.id.localeCompare(b.id))) {
+          if (!observed.has(reference.id)) {
+            const task = await (tasks ? tasks.read(reference.id) : readCrmCustomerTaskContext(tx, tenantId, current, userId, reference.id));
+            if (!task || task.assigneeId !== userId || task.state !== "pending")
+              throw new CrmError("revision_conflict", "待办归属或状态已变化，请重新核对");
+            observed.set(task.id, task.revision);
+          }
+          if (observed.get(reference.id) !== reference.revision) throw new CrmError("revision_conflict", "待办已变化，请重新核对");
+        }
       },
       async write(version) { await writeCrmMatterVersion(tx, tenantId, version); },
       async locate(receipt) {
@@ -133,6 +157,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       }
     };
     const result = await work(unit);
+    await taskLease?.revalidate();
     await targetLease?.revalidate();
     await lease.revalidate();
     return result;

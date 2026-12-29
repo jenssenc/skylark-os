@@ -8,6 +8,7 @@ import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
+import { MatterTaskLink } from "./customer-matter-tasks";
 import { actions, MatterEditor, matterTime, outcomeNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
@@ -56,6 +57,7 @@ function Revision({ version, t }: { version: CrmMatterVersion; t: Labels }) {
     <strong>v{matter.revision} · {label(t, versionNames[action])} · {actorId}</strong>
     <time dateTime={at}>{matterTime(at, matter.timeZone)}</time>
     <p>{matter.request} · {t("负责人", "Owner")} {matter.ownerId}</p>
+    {matter.crmTasks?.map(task => <p key={task.scope.objectType + task.id}>{t("当时关联的待办", "Linked task")} · {task.id} · v{task.revision}</p>)}
     {reason && <p>{reason}</p>}{agreement && <p>{t("客户同意依据", "Agreement")} · {agreement}</p>}
     <Facts row={matter} asOf={at} t={t} />
   </article>;
@@ -294,6 +296,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           <strong>{row.request} · v{row.revision} · {row.state === "open" ? t("未结", "Open") : t("已解决", "Resolved")}</strong>
           <span>{row.id} · {t("负责人", "Owner")} {row.ownerId === userId ? t("本人", "Me") : row.ownerId}</span>
           <Facts row={row} asOf={summary.asOf} t={t} />
+          {row.crmTasks?.map(task => <MatterTaskLink key={task.scope.objectType + task.id} task={task} current={scope} />)}
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
@@ -319,6 +322,6 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); if (!busy && originalId.trim()) void reconcile(originalId); } }} />
       <Button onClick={() => void reconcile(originalId)} disabled={busy || !originalId.trim()}>{t("按号查收据", "Find receipt")}</Button>
     </div>}
-    {edit && !denied && <MatterEditor edit={edit} busy={busy} issue={issue} disabled={!canEdit} onClose={() => { setEdit(undefined); if (stale) void refresh(); }} onSubmit={save} />}
+    {edit && !denied && <MatterEditor edit={edit} scope={scope} busy={busy} issue={issue} disabled={!canEdit} onClose={() => { setEdit(undefined); if (stale) void refresh(); }} onSubmit={save} />}
   </section>;
 }

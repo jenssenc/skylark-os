@@ -1,7 +1,7 @@
 /** 本人未完待办与已生成提醒分别读取；处理进入原业务页，已读按原提醒编号保存。 */
 import { useRef, useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { resolveCorePageLocation, type CoreAdminContribution, type CorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, resolveCorePageLocation, type CoreAdminContribution, type CorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { OriginalTaskAttentionInbox } from "@rental-os/platform-admin/notifications";
 import { Alert, Button, DataTableText, ListSection, QueryState, Table } from "@rental-os/platform-admin/ui";
@@ -20,7 +20,7 @@ function PendingTasks() {
       method: "post", data: { after }, signal
     })) });
   const to = (row: CrmPendingTask): CorePageLocation => row.kind === "customer"
-    ? { coreId: CRM_CORE_ID, pageId: "customer-tasks", params: { customerId: row.customerId } }
+    ? { coreId: CRM_CORE_ID, pageId: "customer-task-record", params: { customerId: row.customerId, taskId: row.taskId } }
     : { coreId: CRM_CORE_ID, pageId: "customer-opportunity", params: { customerId: row.customerId, opportunityId: row.parentId } };
   const canOpen = (row: CrmPendingTask) => host.canAccess(CRM_CORE_ID, row.kind === "customer" ? permissions
     : [...permissions, { resource: "opportunity", action: "read" }]);
@@ -79,10 +79,14 @@ function ReminderList() {
     }
   };
   const to = (row: CrmTaskReminder): CorePageLocation => row.kind === "lead"
-    ? { coreId: CRM_CORE_ID, pageId: "lead-tasks", params: { leadId: row.parentId } } : row.kind === "customer"
-    ? { coreId: CRM_CORE_ID, pageId: "customer-tasks", params: { customerId: row.customerId } }
+    ? { coreId: CRM_CORE_ID, pageId: "lead-task-record", params: { leadId: row.parentId, taskId: row.taskId } } : row.kind === "customer"
+    ? { coreId: CRM_CORE_ID, pageId: "customer-task-record", params: { customerId: row.customerId, taskId: row.taskId } }
     : { coreId: CRM_CORE_ID, pageId: "customer-opportunity", params: { customerId: row.customerId, opportunityId: row.parentId } };
   const disabled = query.isFetching || saving;
+  const canOpen = (row: CrmTaskReminder) => {
+    const target = host.pages.get(corePageKey(CRM_CORE_ID, to(row).pageId));
+    return target && host.canAccess(CRM_CORE_ID, target.definition.permissions);
+  };
 
   return <CorePage actions={[{ id: "refresh", kind: "command", intent: "review", label: text("重新读取", "Reload"),
     disabled, execute: async () => { setUncertain(false); await query.refetch(); } }]}>
@@ -99,7 +103,7 @@ function ReminderList() {
               primary={row.state === "processed" ? text("已处理", "Resolved") : text("待处理", "Pending")}
               secondary={row.readAt ? text("已读", "Read") : text("未读", "Unread")} /> },
             { title: text("操作", "Actions"), render: (_, row) => <>
-              <Button disabled={disabled} onClick={() => host.navigate(resolveCorePageLocation(host.pages, to(row)))}>{text("查看待办", "Open task")}</Button>
+              <Button disabled={disabled || !canOpen(row)} onClick={() => { if (canOpen(row)) host.navigate(resolveCorePageLocation(host.pages, to(row))); }}>{text("查看待办", "Open task")}</Button>
               {!row.readAt && <Button disabled={disabled} onClick={() => void markRead(row.id)}>{text("标为已读", "Mark as read")}</Button>}
             </> }
           ]} />
