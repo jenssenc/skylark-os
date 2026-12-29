@@ -100,10 +100,15 @@ async function ensureClient(mode, options = {}) {
   }
   const { samePrismaSchema } = require('./build-selected-prisma.cjs');
   const schema = path.join(client, 'schema.prisma');
+  const declaration = path.join(client, 'index.d.ts');
+  const ready = () => [path.join(client, 'index.js'), declaration, schema].every(file => fs.existsSync(file))
+    && samePrismaSchema(fs.readFileSync(schema, 'utf8'), expected);
   write(input, expected);
-  if (!fs.existsSync(path.join(client, 'index.js')) || !samePrismaSchema(fs.readFileSync(schema, 'utf8'), expected))
+  if (!ready()) {
     await run(['node_modules/prisma/build/index.js', 'generate', '--schema', input], offline);
-  return path.join(client, 'index.d.ts');
+    if (!ready()) throw Error('宿主 Client 生成后材料缺失或与源码不符：' + mode);
+  }
+  return declaration;
 }
 /** 源码选择只来自明确工作区；已有开发锁的 Core 不得因删工作区而消失或重排。 */
 function sourceCoreSelection() {
@@ -347,11 +352,24 @@ async function build() {
   const selection = sourceCoreSelection();
   dependencies();
   const { signature, snapshot, groups } = sourceBuildInputs(selection), sources = snapshot(), buildInputSha256 = signature(sources);
-  const publicClient = await ensureClient('platform');
-  const rentalClient = await ensureClient('rental');
-  const rentalAiClient = await ensureClient('rental-ai-public', { schemaPath: 'prisma-development-schema/ai/schema.prisma', clientDir: 'generated/client-ai' });
-  const inputs = compilationInputs(selection, groups, sources);
-  const proof = {};
+  // 首次生成可能补齐同一个 Prisma 引擎，三个模式仍串行。没有上次编译收据时，
+  // 只提前编译两份不读生成物的公共合同，限制生成期间的内存竞争。
+  const plan = { clients: { requires: [] } };
+  for (const [name, { requires }] of Object.entries(groups)) {
+    const independent = !selection.previousCompilation && (name === 'contracts' || name === 'coreContracts');
+    plan[name] = { requires: independent ? requires : ['clients', ...requires] };
+  }
+  let publicClient, rentalClient, rentalAiClient, inputs;
+  const outputs = {};
+  async function prepareClients() {
+    const begin = Date.now();
+    publicClient = await ensureClient('platform');
+    rentalClient = await ensureClient('rental');
+    rentalAiClient = await ensureClient('rental-ai-public', { schemaPath: 'prisma-development-schema/ai/schema.prisma', clientDir: 'generated/client-ai' });
+    inputs = compilationInputs(selection, groups, sources);
+    console.log('[源码准备] Client 与编译输入核对 ' + (Date.now() - begin) + ' ms');
+    return false; // 是否重编仍取决于包含 Client 实际字节的输入摘要。
+  }
   async function compile([directory, config = 'tsconfig.json', mode]) {
     console.log('[源码构建] ' + directory + '/' + config);
     const project = path.join(directory, config);
@@ -365,22 +383,23 @@ async function build() {
     } else await run(['node_modules/typescript/bin/tsc', '-p', project], offline);
   }
   async function group(name, upstreamChanged) {
+    if (name === 'clients') return prepareClients();
     const begin = Date.now();
     const { stages } = groups[name], previous = selection.previousCompilation?.[name];
-    const reusable = !upstreamChanged && !process.env.RENTAL_PRISMA_CLIENT && !process.env.RENTAL_PRISMA_LEGACY
-      && previous?.input === inputs[name] && previous.output && previous.output === groupOutput(stages);
+    const reusable = previous && !upstreamChanged && !process.env.RENTAL_PRISMA_CLIENT && !process.env.RENTAL_PRISMA_LEGACY
+      && previous.input === inputs[name] && previous.output && previous.output === groupOutput(stages);
     if (!reusable) for (const stage of stages) await compile(stage);
     const output = reusable ? previous.output : groupOutput(stages);
     if (!output) throw Error('同仓编译缺少产物：' + name);
-    proof[name] = { input: inputs[name], output };
+    outputs[name] = output;
     if (stages.length) console.log('[源码分组] ' + name + (reusable ? ' 已核对并复用 ' : ' 已编译 ') + stages.length + ' 项，' + (Date.now() - begin) + ' ms');
     return !reusable;
   }
-  await compileGroups(groups, group);
+  await compileGroups(plan, group);
   selection.requireUnchanged();
   if (signature() !== buildInputSha256) throw Error('编译期间源码输入已变化，停止发布开发锁与准备收据。');
   // 每次用新进程读取刚编译的正式工厂，避免 Node 模块缓存保留上一版清单。
-  const compiled = hash(JSON.stringify(Object.keys(groups).map(name => proof[name])));
+  const compiled = hash(JSON.stringify(Object.keys(groups).map(name => ({ input: inputs[name], output: outputs[name] }))));
   const built = Date.now();
   await run(['scripts/dev-workspace.cjs', 'materialize', '--build-input-sha256', buildInputSha256, '--compiled-sha256', compiled], offline);
   if (signature() !== buildInputSha256) throw Error('准备期间源码输入已变化，不能沿该准备结果启动。');
