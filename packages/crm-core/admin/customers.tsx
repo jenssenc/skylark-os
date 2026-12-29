@@ -8,6 +8,7 @@ import { DataTableStatus, FormSection, Modal, RecordFacts, useCompactList, type 
 import "./crm-admin.css";
 import { isTransientRefreshError, useAdminSession } from "@rental-os/platform-admin/runtime";
 import { CrmExportPreparation, crmExportPermissions, useCrmExportAccess } from "./exports";
+import { CustomerMatters } from "./customer-matters";
 import { useRecordOperation, type RecordOperation } from "./record-operation";
 import { contactPointPermissions } from "./contact-points";
 import { customerAccessPermissions } from "./customer-access";
@@ -471,6 +472,7 @@ function CustomerEditor({ customerId, tenantId, userId }: { customerId?: string;
             <div className={customerId && query.data ? "crm-uxd-detail-grid" : "crm-uxd-stack"}>
               <div className="crm-uxd-main-col">
                 {showSummary && <CustomerFollowUp customer={query.data} userId={userId} />}
+                {customerId && own && query.data && <CustomerMatters objectType="customer" objectId={customerId} readOnly={query.data.archived} />}
                 <FormSection title={text("客户资料", "Customer details")} description={text("新客户由你负责；企业联系人和联系偏好将在对应入口维护。", "You own new customers. Contacts and contact preferences use their dedicated workflows.")}>
                   <div className="crm-uxd-form-grid">
                     <Form.Item name="kind" label={text("客户类型", "Customer type")} rules={[{ required: true }]}>

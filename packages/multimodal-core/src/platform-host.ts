@@ -1,4 +1,6 @@
 export { bindMultimodalPlatformFacts, type MultimodalPlatformFact, type MultimodalPlatformFacts } from "./platform-facts";
+import { createMultimodalCustomerObject } from "./customer-collaboration";
+export { MULTIMODAL_CUSTOMER_PROJECTION_V1 } from "./customer-collaboration";
 import { readMultimodalPlatformFact } from "./platform-facts";
 import { planEtaAuditProjection } from "./optimization/eta-ports";
 import { optimizationAuditProjection } from "./optimization/ports";
@@ -198,6 +200,8 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
   database: CoreHostSqlClient<Tx> & Pick<Tx, "$queryRaw">; users: PlatformCoreUsers<Tx>;
   audit: PlatformCoreBusinessAudit<Tx>; term: PlatformCoreTermPolicy<Tx>; deployment: CoreDeploymentAvailability;
   deploymentForTransaction: (transaction: Tx) => CoreDeploymentAvailability;
+  /** 原关联收据也须在同一事务核对本 Core 成员分配。未选装时不提供此读口。 */
+  requireOriginalCustomerMember?: (tx: Tx, tenantId: string, userId: string) => Promise<void>;
   /** 仅租户对外品牌，使用读取官网渠道的原事务。 */
   websiteAppearanceIn?: (tx: Tx, tenantId: string) => Promise<Pick<TenantAppearanceProfile, "brandName" | "brandLogoUrl" | "faviconUrl" | "themeColor">>;
   /** 读取本宿主唯一公共服务身份实例的路由及原租约；缺省不开放连接启用或结果读取。 */
@@ -920,6 +924,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
     });
   };
   return { websiteChannel, websiteContent, websiteTracking, websiteMedia, service, principals, clientPrincipals, httpPrincipals, customerTransportIn, authorizeCustomerTransportIn,
+    customerObject: createMultimodalCustomerObject<Tx>(service.directory, executionAuthority.authorize, input.requireOriginalCustomerMember),
     operatorTransportDraftReceipts, operatorTransportNative, readFreightBasisIn, freightWatchIn,
     customerProjectExplanationIn, authorizeCustomerProjectExplanationIn,
     customerProjectTransportIn, authorizeCustomerProjectTransportIn,
