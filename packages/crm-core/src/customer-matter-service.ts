@@ -94,6 +94,9 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
     case "correct":
       next.request = change.request;
       next.expected = change.expected;
+      // 旧调用省略期限时保留原值。客户期望变化独立留版，不改已经作出的答复承诺。
+      if (change.requestedBy === null) delete next.requestedBy;
+      else if (change.requestedBy !== undefined) next.requestedBy = change.requestedBy;
       break;
     case "pause_marketing":
       if (current.marketingPause && !current.marketingPause.released) throw new CrmError("state_conflict", "本事项已暂停营销，请核对原依据");

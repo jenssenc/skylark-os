@@ -33,6 +33,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const [zone, setZone] = useState(() => (action === "reschedule" || action === "settle" ? row?.commitment?.timeZone : undefined) ?? row?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
   const [activity, setActivity] = useState<ActivityChoice>();
   const [items, setItems] = useState<Item[]>(() => [{ ...blank(), request: row?.request ?? "", expected: row?.expected ?? "",
+    requestedBy: row?.requestedBy ? taskWallTime(row.requestedBy, row.timeZone) : "",
     checkAt: row ? taskWallTime(row.checkAt, row.timeZone) : "" }]);
   const [at, setAt] = useState(""), [channel, setChannel] = useState(""), [words, setWords] = useState("");
   const [reason, setReason] = useState(""), [basis, setBasis] = useState(""), [outcome, setOutcome] = useState("");
@@ -67,7 +68,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at), references: reviews.length ? reviews : undefined,
         taskFollowup: row?.crmTasks?.length ? taskFollowup : undefined }
-      : action === "correct" ? { request: item.request, expected: item.expected, reason }
+      : action === "correct" ? { request: item.request, expected: item.expected,
+        requestedBy: item.requestedBy ? time(item.requestedBy, row?.requestedBy) : null, reason }
       : action === "progress" ? { reason, checkAt: time(item.checkAt, row?.checkAt), clearBlocker: clearBlocker || undefined,
         blocker: !clearBlocker && (row?.blocker || waiting.length || blocker.trim()) ? blocker : undefined,
         waitingFor: !clearBlocker && (waiting.length || row?.waitingFor) ? waiting : undefined, reference: reference(item), crmTask: item.crmTask }
@@ -108,7 +110,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
           {field(t("客户要求", "Request"), item.request, request => update(index, { request }), "text", 240)}
           {field(t("期望结果", "Expected result"), item.expected, expected => update(index, { expected }))}
         </>}
-        {action === "create" && field(t("客户期望期限（可选）", "Requested by (optional)"), item.requestedBy, requestedBy => update(index, { requestedBy }), "time")}
+        {(action === "create" || action === "correct") && field(t("客户期望期限（可选）", "Requested by (optional)"), item.requestedBy, requestedBy => update(index, { requestedBy }), "time")}
         {["create", "progress", "reopen"].includes(action) && field(t("下次检查", "Next check"), item.checkAt, checkAt => update(index, { checkAt }), "time")}
         {(action === "create" || action === "progress") && <>
           <MatterTaskChoice scope={scope} value={item.crmTask} disabled={locked} onChange={crmTask => update(index, { crmTask })} />
@@ -132,6 +134,9 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
         </>}
         {(item.promised || action === "promise" || action === "reschedule") && field(t("约定答复期限", "Agreed deadline"), item.dueAt, dueAt => update(index, { dueAt }), "time")}
       </div>)}
+      {action === "correct" && row?.commitment && !row.commitment.settlement &&
+        <p>{t("客户期望变化后，原答复承诺继续生效。双方同意改期时请另行登记改约依据。",
+          "The response commitment remains in effect. Record an agreed deadline change separately.")}</p>}
       {action === "create" && items.length < 10 && <Button disabled={locked} onClick={() => setItems([...items, blank()])}>{t("从这次沟通再拆一项", "Add another request from this conversation")}</Button>}
       {action === "progress" && <>
         {row?.blocker && <Checkbox checked={clearBlocker} disabled={locked} onChange={event => setClearBlocker(event.target.checked)}>
