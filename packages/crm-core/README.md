@@ -2,6 +2,8 @@
 
 ## 客户事项与答复承诺
 
+本人客户和线索详情共用[事项面板](admin/customer-matters.tsx)和[分项登记表单](admin/customer-matter-editor.tsx)。逐项核对原沟通、期限、时区和处置依据。改约保留最初期限与双方约定，收据可打开原修订历史。写入前按企业、本人和主关联保留操作号，结果未明时只核原收据，切换身份后重新授权。
+
 [平台工厂](src/platform-host.ts)提供 `customerMatters`。[HTTP 合同](src/customer-matter-http.ts)同时供 [Nest](src/nest.ts) 与 [OpenAPI](src/openapi.ts) 消费。在 `customers/:objectId/matters` 或 `leads/:objectId/matters` 下，用 `GET summary` 取承诺摘要，`POST query` 分页，根路径 POST 登记，`POST records/:matterId/change` 按版本办理，`POST records/:matterId/history` 查原依据，`GET operations/:operationId` 核本人收据。读写分别复用原客户或线索的读取和修改权限，基础资料共享不会扩大事项权限。
 
 [事项合同](src/customer-matter-contracts.ts)与[领域服务](src/customer-matter-service.ts)区分客户原话、期望期限、我方明确答应的回复、实际答复及问题解决。一次沟通可选多项，按同一来源号分开追踪，每项同时保留一项有效答复承诺。进度答复后仍需单独核实解决依据。原任务或单据编号只用于人工核对，不能据此读取其他岗位资料、派单或确认行业履约。
