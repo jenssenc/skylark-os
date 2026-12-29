@@ -123,9 +123,14 @@ export interface WaitlistInsight {
   period: WaitlistPeriod;
   timeZone: string;
   groups: Array<{ source: "instant" | "intent"; currency: RentalCurrency; taxRate: number; quotes: number; quoted: number;
-    orders: number; ordered: number | null; cancelled: number; cancelledAmount: number | null }>;
+    orders: number; ordered: number | null; cancelled: number; cancelledAmount: number | null;
+    /** 未撤单只看原成交。已核净现金按有归属的原流水单独统计，包括撤单后的实退。 */
+    retainedOrders: number; retainedAmount: number | null; cashOrders: number; attributedCash: number | null }>;
   demands: Array<{ intentId: string; status: WaitlistStatus; revision: number; requestedAt: string; lastCheckedAt: string | null;
-    missingAt: string | null; recoveredAt: string | null; expectedAt: string | null; shortages: WaitlistShortage[]; lines: number }>;
+    missingAt: string | null; recoveredAt: string | null; expectedAt: string | null; lines: number;
+    /** 同一库存池仅列一次。原数量为首次缺件量，恢复取末次缺件后首次观察到的原样整单。 */
+    shortages: Array<WaitlistShortage & { firstMissingAt: string; lastMissingAt: string;
+      lastMissingQuantity: number | null; recoveredAt: string | null }> }>;
   trades: Array<{ source: "instant" | "intent"; intentId: string | null; quoteId: string; kind: WaitlistCandidate["kind"];
     quoted: number; currency: RentalCurrency; taxRate: number; orderId: string | null; ordered: number | null;
     cancelled: boolean; gaps: string[]; assets: Array<{ assetId: string; month: string; rent: number }>;

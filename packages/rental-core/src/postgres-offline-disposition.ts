@@ -7,6 +7,17 @@ import { sumMoney } from "./money";
 const actions = ["deposit.offline.refund", "deposit.offline.capture", "rental.offline.refund"];
 type Scope = { tenantId: string; workspaceId: string; orderId: string };
 
+/** 删除排队先取与收款登记、退款确认相同的订单锁。未采用的附件仍可按原文件流程清理。 */
+export async function assertOfflineProofRemovable(tx: RentalFundingTransaction, tenantId: string, orderId: string, evidenceFileAssetId: string) {
+  const [order] = await tx.$queryRaw<Array<{ workspaceId: string }>>`
+    SELECT "workspaceId" FROM rental_orders WHERE id=${orderId} AND "tenantId"=${tenantId} FOR UPDATE`;
+  if (!order?.workspaceId) throw new ConflictException("原凭证的订单范围待核对");
+  const scope = { tenantId, orderId, workspaceId: order.workspaceId };
+  if (await tx.rentalOfflinePaymentRegistration.findFirst({ where: { ...scope, evidenceFileAssetId }, select: { id: true } }))
+    throw new ConflictException("该凭证已关联线下收款登记，不能删除");
+  await assertUnusedDispositionProof(tx, scope, evidenceFileAssetId);
+}
+
 export async function assertUnusedDispositionProof(tx: RentalFundingTransaction, scope: Scope, evidenceFileAssetId: string) {
   const { tenantId, workspaceId, orderId } = scope;
   if (await tx.operationLog.findFirst({ where: { tenantId, workspaceId, rentalOrderId: orderId, action: { in: actions },

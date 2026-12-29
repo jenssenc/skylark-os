@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { QueryState } from "@rental-os/platform-admin/core";
-import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
+import { ActionButton, Alert, Button, ConfirmAction, DatePicker, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack,
   RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
 import dayjs from "dayjs";
 import type { WaitlistClient } from "./WaitlistOrderSource";
@@ -213,10 +213,13 @@ export function WaitlistStatisticsPanel({ client, scope, places, items, open }: 
             { key: "instantSearches", label: t("当次找货查询"), value: data.instantSearches },
             { key: "instantQuotes", label: t("当次找货报价"), value: data.instantQuotes }, { key: "instantOrders", label: t("当次找货成交"), value: data.instantOrders }
           ]} />
-          <Table rowKey="itemGroupId" dataSource={data.shortages} pagination={{ pageSize: 10 }} columns={[
-            { title: t("商品"), render: (_, row) => items.find(item => item.value === row.itemGroupId)?.label ?? row.itemGroupId },
-            { title: t("缺件意向数"), dataIndex: "intents" }, { title: t("缺件数量"), render: (_, row) => row.missingQuantity ?? t("待核实") }
-          ]} />
+          <ListSection title={t("截至时点仍在等待的最近缺件")}>
+            <Table rowKey="itemGroupId" dataSource={data.shortages} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+              locale={{ emptyText: t("等待中的意向暂无最近缺件记录。已恢复或已结束等待的历史缺件另计。") }} columns={[
+                { title: t("商品"), render: (_, row) => items.find(item => item.value === row.itemGroupId)?.label ?? row.itemGroupId },
+                { title: t("缺件意向数"), dataIndex: "intents" }, { title: t("缺件数量"), render: (_, row) => row.missingQuantity ?? t("待核实") }
+              ]} />
+          </ListSection>
         </RecordDetailStack>}
       </QueryState>}
   </RecordDetailStack>;

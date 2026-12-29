@@ -10,6 +10,9 @@ import type { WaitlistQuote, WaitlistReceipt } from "./waitlist";
 function personalKey(scope: WaitScope, customerId: string, operationId: string) {
   return hash([scope.tenantId, scope.workspaceId, "client", customerId, operationId]);
 }
+function tradeKey(scope: WaitScope, customerId: string, operationId: string) {
+  return "waitlist:" + personalKey(scope, customerId, operationId);
+}
 export function waitKey(actor: WaitActor, operationId: string) {
   return actor.client ? personalKey(actor, actor.actorId, operationId)
     : hash([actor.tenantId, actor.workspaceId, "employee", actor.actorId, operationId]);
@@ -50,16 +53,32 @@ const orderEvidence = sql`
   LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=s."tenantId" AND r."workspaceId"=s."workspaceId" AND r."orderId"=o.id
     AND r.action='rental.order.create' AND r."idempotencyKey"=s."orderKey" AND r.status='succeeded'
     AND r."requestHash"=s."orderRequest"->>'fingerprint' AND r.response->>'orderId'=o.id`;
-export const waitOrderSource = sql`${waitSelectionSource} ${orderEvidence}`;
+const waitOrderSource = sql`${waitSelectionSource} ${orderEvidence}`;
 // 汇总不能让缺少有效报价或观察的选择在内连接中消失。逐单回读和补关联仍要求完整来源。
 export const waitConversionSource = sql`${selectionSource(sql`LEFT JOIN`)} ${orderEvidence}`;
 function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
-  const reference = "waitlist:" + personalKey(scope, customerId, operationId);
+  const reference = tradeKey(scope, customerId, operationId);
   return hash({ version: "client-quote-original-1", tenantId: scope.tenantId,
     workspaceId: scope.workspaceId, customerId, customerType: "personal", reference });
 }
 export function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
   return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
+}
+/** 在统计的同一快照内按已获权的报价号分批复核。请求只在服务端算摘要，不随整份统计清单常驻或返回。 */
+export async function verifyWaitTradeKeys(tx: WaitTx, scope: WaitScope, sources: readonly { quoteId: string; orderId: string | null }[]) {
+  for (let start = 0; start < sources.length; start += 256) {
+    const batch = sources.slice(start, start + 256);
+    const orders = new Map(batch.map(s => [s.quoteId, s.orderId]));
+    const rows = await tx.$queryRaw<Array<QuoteProof & { quoteId: string; customerId: string; quoteOperationId: string;
+      orderKey: string | null; orderOperationId: string | null }>>(sql`SELECT s."quoteId",s."customerId",s."quoteOperationId",
+      s."orderKey",s."orderOperationId",q.request,q."originalOperationKey",q."originalInputHash"
+      FROM rental_waitlist_selections s JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
+      WHERE s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
+        AND s."quoteId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...orders.keys()])} AS JSONB)))`);
+    if (rows.length !== batch.length || rows.some(row => !originalQuote(row, scope, row.customerId, row.quoteOperationId)
+      || (orders.get(row.quoteId) !== null && (!row.orderOperationId || row.orderKey !== tradeKey(scope, row.customerId, row.orderOperationId)))))
+      throw new ConflictException("候补原报价或原建单操作依据不一致，暂不能汇总");
+  }
 }
 /** 只比较同一修订（或同一次临时观察）的原样正式报价。回读时只核原比较号，不能改用后来的报价。 */
 export async function waitQuoteComparison(tx: WaitTx, actor: WaitActor, quote: WaitlistQuote) {
@@ -88,7 +107,7 @@ export async function waitTradeStarted(tx: WaitTx, actor: WaitActor, operationId
     UNION ALL SELECT 1 FROM rental_quotes WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
       AND "originalOperationKey"=${quoteKey(actor, actorId, operationId)}
     UNION ALL SELECT 1 FROM rental_order_idempotency_records WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
-      AND action='rental.order.create' AND "idempotencyKey"=${"waitlist:" + waitKey(actor, operationId)}
+      AND action='rental.order.create' AND "idempotencyKey"=${tradeKey(actor, actorId, operationId)}
   ) AS started`);
   return row?.started !== false;
 }
@@ -120,9 +139,29 @@ export const waitIntentConverted = sql`i."orderId"=s."orderId" AND i.status='con
     AND h.revision=s.revision+1 AND h.action='order' AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId"
     AND h.source IN ('personal','system') AND h."delegationId" IS NULL
     AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId")`;
+/** 列表只投影本页已获原订单读权、已完整关联的订单。中断或歧义仍由详情核原键，不能猜测关联。 */
+export async function listedWaitOrders(tx: WaitTx, scope: WaitScope, visible: ReadonlySet<string>) {
+  const result = new Map<string, string>();
+  if (!visible.size) return result;
+  const rows = await tx.$queryRaw<Array<QuoteProof & { intentId: string; customerId: string; orderId: string;
+    quoteOperationId: string; orderKey: string; orderOperationId: string }>>(sql`SELECT s."intentId",s."customerId",s."orderId",
+    s."quoteOperationId",s."orderKey",s."orderOperationId",q.request,q."originalInputHash",q."originalOperationKey"
+    ${waitOrderSource} ${waitIntentSource}
+    WHERE s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
+      AND s."orderId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...visible])} AS JSONB)))
+      AND r."orderId"=s."orderId" AND s."orderOperationId" IS NOT NULL AND ${waitIntentConverted}
+      AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections other WHERE other."tenantId"=s."tenantId"
+        AND other."workspaceId"=s."workspaceId" AND other."intentId"=s."intentId" AND other."quoteId"<>s."quoteId"
+        AND (other."orderKey" IS NOT NULL OR other."orderId" IS NOT NULL))`);
+  for (const row of rows) {
+    if (originalQuote(row, scope, row.customerId, row.quoteOperationId)
+      && row.orderKey === tradeKey(scope, row.customerId, row.orderOperationId)) result.set(row.intentId, row.orderId);
+  }
+  return result;
+}
 export async function waitOrderProof(tx: WaitTx, scope: WaitScope, customerId: string, operationId: string, request?: unknown) {
   const { tenantId, workspaceId } = scope;
-  const key = "waitlist:" + personalKey(scope, customerId, operationId);
+  const key = tradeKey(scope, customerId, operationId);
   // 订单显式保存原建单时刻；幂等收据的 createdAt 则可能取决于写入会话时区，只用来核键、状态和原结果。
   const [proof] = await tx.$queryRaw<OrderProof[]>(sql`SELECT s."quoteId",s."quoteOperationId",s."intentId",s.revision,
     r."orderId",o."createdAt",s."convertedAt",q.request,q."originalInputHash",q."originalOperationKey",

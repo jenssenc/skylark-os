@@ -488,6 +488,11 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           }))
           throw new ServiceUnavailableException("试算与原清单或当前空间依据不一致");
         const evidence = compatibleWaitlistPlan(context, groups, plan, quote, limit);
+        if (evidence === "incomplete") {
+          complete = false;
+          reasons.add("器材组合超出本次核对范围，请收窄清单后再查");
+          continue;
+        }
         if (!evidence) {
           reasons.add("部分方案的规格、附件适配或品类能力依据不足");
           continue;
@@ -517,8 +522,12 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         if (!inventory.available) {
           const missing = shortageLines(plan, deficits, groups);
           if (pendingReturn) reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
-          if (!deficits.length) reasons.add("无法证明所选套装完整可用");
-          else if (!quote.serviceSnapshots.length || services?.available) shortage = true;
+          if (!deficits.length) {
+            complete = false;
+            reasons.add("无法证明所选套装完整可用");
+            continue;
+          }
+          if (!quote.serviceSnapshots.length || services?.available) shortage = true;
           // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
           if (plan.kind === "original") shortages.push(...missing);
           if (incomplete && (!quote.serviceSnapshots.length || services?.available))

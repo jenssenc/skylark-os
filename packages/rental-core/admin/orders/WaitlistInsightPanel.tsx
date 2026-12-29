@@ -12,6 +12,7 @@ import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { RENTAL_ORDER_PAGES } from "./pages";
 import { OrderMoney } from "./OrderDetailSummary";
+import { knownMoney } from "./orderDetailPresentation";
 
 type Insight = Awaited<ReturnType<WaitlistClient["insight"]>>;
 type Options = { value: string; label: string }[];
@@ -51,9 +52,13 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   if (!canRead()) return null;
   if (!open) return <div><Button onClick={() => setOpen(true)}>{t("联合核对")}</Button></div>;
   const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
-  const at = (value: string | null) => value ? new Date(value).toLocaleString(locale, { timeZone: data?.timeZone }) : t("未提供");
+  const missing = t("未提供");
+  // 旧版联合核对没有逐池观察时点和已核小计。缺项保留未知，零笔、零元按原值显示。
+  const at = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value))
+    ? new Date(value).toLocaleString(locale, { timeZone: data?.timeZone }) : missing;
+  const count = (value: number | null | undefined) => value != null && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString(locale) : missing;
   const tax = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 6 });
-  const amount = (value: number | null, currency: string) => value == null ? t("未提供") : <OrderMoney value={value} currency={currency} />;
+  const amount = (value: number | null | undefined, currency: string) => knownMoney(value) ? <OrderMoney value={value} currency={currency} /> : missing;
   const intent = (id: string) => <Button type="link" onClick={() => {
     if (canRead()) openIntent(id);
   }}>{id}</Button>;
@@ -74,19 +79,25 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
           { key: "group", label: t("商品"), value: items.find(row => row.value === period.itemGroupId)?.label ?? period.itemGroupId ?? t("全部商品") }
         ]} />
         <ListSection title={t("按来源、币种与税率核对")}>
+          <p>{t("未撤单成交额按原订单计。净现金仅汇总已核实归属的订单，含撤单后的实退。")}</p>
           <Table rowKey={row => JSON.stringify([row.source, row.currency, row.taxRate])} dataSource={data.groups} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
             { title: t("来源"), render: (_, row) => t(sources[row.source]) }, { title: t("币种"), dataIndex: "currency" },
             { title: t("税率"), render: (_, row) => tax.format(row.taxRate) },
             { title: t("报价数"), dataIndex: "quotes" }, { title: t("应付报价"), render: (_, row) => amount(row.quoted, row.currency) },
             { title: t("成交订单"), dataIndex: "orders" }, { title: t("原成交金额"), render: (_, row) => amount(row.ordered, row.currency) },
-            { title: t("成交后撤单"), dataIndex: "cancelled" }, { title: t("撤单金额"), render: (_, row) => amount(row.cancelledAmount, row.currency) }
+            { title: t("成交后撤单"), dataIndex: "cancelled" }, { title: t("撤单金额"), render: (_, row) => amount(row.cancelledAmount, row.currency) },
+            { title: t("未撤单订单数"), render: (_, row) => count(row.retainedOrders) },
+            { title: t("未撤单原成交额"), render: (_, row) => amount(row.retainedAmount, row.currency) },
+            { title: t("已核净现金订单数"), render: (_, row) => count(row.cashOrders) },
+            { title: t("已核归属净现金小计"), render: (_, row) => amount(row.attributedCash, row.currency) }
           ]} />
         </ListSection>
         <ListSection title={t("整单需求与缺件恢复")}>
+          <p>{t("展开查看各缺件池的历史记录。恢复时间是最近一次缺件后首次观察到原清单可满足的时点，实际库存以重新查货为准。")}</p>
           <Table rowKey="intentId" dataSource={data.demands} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
             { title: t("候补编号"), render: (_, row) => intent(row.intentId) },
             { title: t("候补状态"), render: (_, row) => t(waitlistStatuses[row.status]) }, { title: t("修订"), dataIndex: "revision" },
-            { title: t("整单行数"), dataIndex: "lines" }, { title: t("缺件行数"), render: (_, row) => row.shortages.length },
+            { title: t("整单行数"), dataIndex: "lines" }, { title: t("历史缺件池数"), render: (_, row) => row.shortages.length },
             { title: t("登记时间"), render: (_, row) => at(row.requestedAt) }, { title: t("首次观察缺件"), render: (_, row) => at(row.missingAt) },
             { title: t("预计恢复"), render: (_, row) => at(row.expectedAt) }, { title: t("首次观察到恢复"), render: (_, row) => at(row.recoveredAt) },
             { title: t("最近核对"), render: (_, row) => at(row.lastCheckedAt) }
@@ -94,7 +105,12 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
             <Table rowKey={line => JSON.stringify([line.lineId, line.itemGroupId, line.reason])} dataSource={row.shortages} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
               { title: t("需求行"), dataIndex: "lineId" }, { title: t("商品"), render: (_, line) => <DataTableText
                 primary={items.find(item => item.value === line.itemGroupId)?.label ?? line.itemGroupId} secondary={line.itemGroupId} /> },
-              { title: t("缺件数量"), render: (_, line) => line.missingQuantity ?? t("未提供") }, { title: t("原因"), render: (_, line) => t(line.reason) }
+              { title: t("首次观察缺件"), render: (_, line) => at(line.firstMissingAt) },
+              { title: t("首次缺量"), render: (_, line) => count(line.missingQuantity) },
+              { title: t("最近观察缺件"), render: (_, line) => at(line.lastMissingAt) },
+              { title: t("最近缺量"), render: (_, line) => count(line.lastMissingQuantity) },
+              { title: t("原清单恢复观察时间"), render: (_, line) => at(line.recoveredAt) },
+              { title: t("原因"), render: (_, line) => t(line.reason) }
             ]} /> }} />
         </ListSection>
         <ListSection title={t("原报价、订单与经营归属")}>

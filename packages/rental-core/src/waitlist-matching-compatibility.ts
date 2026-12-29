@@ -82,6 +82,8 @@ export interface WaitlistEquipmentReview {
 }
 type Part = RentalCapabilityEquipmentLine & Pick<WaitlistLine, "lineId" | "parentLineId" | "requirements">
   & { needsCompanion: boolean };
+const maxEquipmentSlots = 128;
+const maxCombinations = 32;
 
 function fitsOverrides(part: Part, unit: Unit) {
   if (part.attributes.role !== "body" || !part.requirements) return true;
@@ -109,9 +111,13 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
       required.set(part.itemGroupId, (required.get(part.itemGroupId) ?? 0) + part.quantity);
   }
   function verify(units: readonly Unit[]): EquipmentResult {
+    if (Date.now() >= deadline) return "incomplete";
     // 只有规则明确点名单件时才按编号区分。等价单件仍逐一取用，不能把三十几台同一改装型号耗成三十几次搜索。
     const pools = new Map<string, Map<string, Unit[]>>();
+    const seen = new Set<string>();
     for (const unit of units) {
+      if (!unit.id || seen.has(unit.id) || !required.has(unit.itemGroupId)) return "incomplete";
+      seen.add(unit.id);
       const pool = pools.get(unit.itemGroupId) ?? new Map<string, Unit[]>();
       const key = explicit.has(unit.id) ? "id:" + unit.id : JSON.stringify(unit.attributes);
       const equivalent = pool.get(key) ?? [];
@@ -121,11 +127,8 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
     }
     const choices: Array<{ part: Part; spare: number; pool: Unit[][] }> = [];
     const selected = parts.filter(part => part.inventoryMode !== RentalInventoryMode.Serialized);
-    let total = selected.length;
     for (const part of parts) {
       if (part.inventoryMode !== RentalInventoryMode.Serialized) continue;
-      total += part.quantity;
-      if (total > 128) return "incomplete";
       const pool = Array.from(pools.get(part.itemGroupId)?.values() ?? []).filter(rows => fitsOverrides(part, rows[0]));
       const spare = pool.reduce((count, rows) => count + rows.length, 0) - part.quantity;
       if (spare < 0) return "incompatible";
@@ -138,7 +141,7 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
     // 多行争用同一批实物可能始终凑不齐一整套。部分组合也计入枚举预算。
     let attempts = 0, probes = 0;
     function search(position: number, first: number): EquipmentResult {
-      if (attempts >= 32 || Date.now() >= deadline) return "incomplete";
+      if (attempts >= maxCombinations || Date.now() >= deadline) return "incomplete";
       if (position === slots.length) {
         attempts++;
         if (evaluateCameraCompatibility(selected, config).length) return "incompatible";
@@ -154,7 +157,7 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
       }
       const { part, last, pool } = slots[position];
       for (let index = first; index < pool.length; index++) {
-        if (++probes > 32 * 128) return "incomplete";
+        if (++probes > maxCombinations * maxEquipmentSlots || Date.now() >= deadline) return "incomplete";
         const unit = pool[index].at(-1);
         if (!unit) continue;
         const candidate = { ...part, quantity: 1, assetId: unit.id, attributes: { ...part.attributes, ...unit.attributes } };
@@ -175,7 +178,7 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
 }
 
 export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: Map<string, RentalItemGroup>,
-  plan: WaitlistPlan, quote: RentalQuoteSnapshotV1, deadline: number): { basis: string[]; review?: WaitlistEquipmentReview } | null {
+  plan: WaitlistPlan, quote: RentalQuoteSnapshotV1, deadline: number): { basis: string[]; review?: WaitlistEquipmentReview } | "incomplete" | null {
   if (quote.capabilityDecisions?.some(row => row.decision !== "allow")) return null;
   const fields = context.category.businessModel.assetFields;
   const camera = quote.capabilitySnapshot?.find(row => row.code === "camera_compatibility");
@@ -242,14 +245,22 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   }
   // 报价 Hook 看到套装父行。候补还须复核本次实际出库的必需件与散租件组合。
   if (!camera) return { basis: [...evidence] };
-  const parts = equipment.flatMap((row, index) => {
+  // 单件逐一占位，数量型按一条器材行计。先限制展开规模，避免在配对和单件读取后才发现超限。
+  const parts: Part[] = [];
+  let slots = 0;
+  for (const [index, row] of equipment.entries()) {
+    if (Date.now() >= deadline) return "incomplete";
     const { lineId, parentLineId, requirements } = plan.selections[index].original;
     const items = row.inventoryMode !== RentalInventoryMode.Bundle ? [row] : buildCapabilityEquipment(groups,
       groups.get(row.itemGroupId)!.bundleComponents.filter(part => !part.optional)
         .map(part => ({ itemGroupId: part.itemGroupId, quantity: row.quantity * part.quantity })), fields);
-    return items.map(item => ({ ...item, lineId, parentLineId, needsCompanion: needsCompanion.has(index),
-      requirements: row.inventoryMode === RentalInventoryMode.Bundle ? undefined : requirements }));
-  });
+    for (const item of items) {
+      slots += item.inventoryMode === RentalInventoryMode.Serialized ? item.quantity : 1;
+      if (slots > maxEquipmentSlots || !Number.isSafeInteger(item.quantity) || item.quantity < 1) return "incomplete";
+      parts.push({ ...item, lineId, parentLineId, needsCompanion: needsCompanion.has(index),
+        requirements: row.inventoryMode === RentalInventoryMode.Bundle ? undefined : requirements });
+    }
+  }
   if (equipment.some(row => row.inventoryMode === RentalInventoryMode.Bundle)
     && evaluateCameraCompatibility(parts, camera.config).length) return null;
   const review = parts.some(row => row.inventoryMode === RentalInventoryMode.Serialized)

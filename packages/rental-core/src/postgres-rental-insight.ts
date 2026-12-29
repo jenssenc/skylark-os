@@ -25,31 +25,59 @@ const narrow = () => new ConflictException("联合核对的原件较多，请缩
 const iso = (at: Date | null) => at?.toISOString() ?? null;
 
 async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }: Range): Promise<Demand[]> {
-  // 按首次可证缺件查同一修订的首次原样恢复。替代、改期、仅预占释放均不能代替原样恢复。
-  const rows = await tx.$queryRaw<Array<Pick<Demand,"intentId" | "revision" | "status" | "lines" | "shortages"> & {
-    requestedAt: Date; lastCheckedAt: Date | null; missingAt: Date | null; recoveredAt: Date | null }>>(sql`${base}, observations AS (
-      SELECT c.id,o."observedAt",o."demandKey",o.result,o.id AS observation FROM cohort c
-      JOIN rental_waitlist_observations o ON o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
-        AND o."customerId"=c."customerId" AND o."intentId"=c.id AND o."observedAt"<=${postgresUtc(at)}
-        AND o.revision=CASE WHEN c.status='converted' THEN c.revision-1 ELSE c.revision END
+  // 同一排队期内只合并清单完全相同的观察。修改联系偏好、暂停和转单保留已观察的缺件。
+  type Pool = Demand["shortages"][number];
+  type Entry = Pick<Demand,"intentId" | "revision" | "status" | "lines"> & {
+    requestedAt: Date; lastCheckedAt: Date | null; missingAt: Date | null; recoveredAt: Date | null;
+    firstPart: Pick<Pool, "lineId" | "itemGroupId" | "reason" | "missingQuantity"> | null;
+    firstAt: Date | null; lastAt: Date | null; lastQuantity: number | null; restoredAt: Date | null;
+  };
+  const rows = await tx.$queryRaw<Entry[]>(sql`${base}, selected AS (
+      SELECT * FROM cohort ORDER BY "createdAt" DESC,id LIMIT 1001
+    ), observations AS (
+      SELECT c.id,o."observedAt",o.id AS observation,o.result->'shortages' AS parts,
+        o.result->>'status'='available' AND o.result->'candidates' @> '[{"kind":"original"}]'::jsonb AS original
+      FROM selected c JOIN rental_waitlist_observations o ON o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
+        AND o."customerId"=c."customerId" AND o."intentId"=c.id AND o."observedAt"<=${postgresUtc(at)} AND o.revision<=c.revision
         ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}
+      JOIN rental_waitlist_revisions v ON v."tenantId"=o."tenantId" AND v."workspaceId"=o."workspaceId"
+        AND v."intentId"=o."intentId" AND v.revision=o.revision AND v.snapshot->>'queuedAt'=c.snapshot->>'queuedAt'
+        AND v.snapshot#>'{fields,demand}'=c.snapshot#>'{fields,demand}'
+    ), checks AS (
+      SELECT *,MIN("observedAt") FILTER (WHERE original) OVER (PARTITION BY id ORDER BY "observedAt"
+        RANGE BETWEEN INTERVAL '1 millisecond' FOLLOWING AND UNBOUNDED FOLLOWING) AS restored
+      FROM observations
+    ), summary AS (
+      SELECT id,MAX("observedAt") AS checked,MIN("observedAt") FILTER (WHERE jsonb_array_length(parts)>0) AS missing,
+        MIN(restored) FILTER (WHERE jsonb_array_length(parts)>0) AS recovered FROM checks GROUP BY id
     ), deficits AS (
-      SELECT DISTINCT ON (id) id,"observedAt","demandKey",result->'shortages' AS shortages FROM observations
-      WHERE jsonb_array_length(result->'shortages')>0 ORDER BY id,"observedAt",observation
-    ), restored AS (
-      SELECT d.id,MIN(o."observedAt") AS recovered FROM deficits d JOIN observations o ON o.id=d.id
-        AND o."demandKey"=d."demandKey" AND o."observedAt">d."observedAt"
-        AND o.result->'candidates' @> '[{"kind":"original"}]'::jsonb GROUP BY d.id
-    ) SELECT c.id AS "intentId",c.status,c.revision,c."createdAt" AS "requestedAt",l.at AS "lastCheckedAt",
-        d."observedAt" AS "missingAt",r.recovered AS "recoveredAt",coalesce(d.shortages,'[]'::jsonb) AS shortages,
-        jsonb_array_length(c.snapshot#>'{fields,demand,lines}') AS lines
-      FROM cohort c LEFT JOIN deficits d ON d.id=c.id LEFT JOIN restored r ON r.id=c.id
-      LEFT JOIN (SELECT id,MAX("observedAt") AS at FROM observations GROUP BY id) l ON l.id=c.id
-      ORDER BY c."createdAt" DESC,c.id LIMIT 1001`);
-  if (rows.length > 1000) throw narrow();
-  // 预约结束时间不证明届时可出租，原供给没有承诺恢复时间时保留未知。
-  return rows.map(row => ({ ...row, requestedAt: row.requestedAt.toISOString(), lastCheckedAt: iso(row.lastCheckedAt),
-    missingAt: iso(row.missingAt), recoveredAt: iso(row.recoveredAt), expectedAt: null }));
+      SELECT id,"observedAt",observation,part,restored,part->>'itemGroupId' AS pool
+      FROM checks CROSS JOIN LATERAL jsonb_array_elements(parts) part
+    ), pools AS (
+      SELECT DISTINCT ON (id,pool) id,pool,"observedAt" AS last_at,restored,(part->>'missingQuantity')::double precision AS quantity,
+        first_value(part) OVER history AS first_part,first_value("observedAt") OVER history AS first_at
+      FROM deficits WINDOW history AS (PARTITION BY id,pool ORDER BY "observedAt",observation)
+      ORDER BY id,pool,"observedAt" DESC,observation DESC
+    ) SELECT c.id AS "intentId",c.status,c.revision,c."createdAt" AS "requestedAt",s.checked AS "lastCheckedAt",
+        s.missing AS "missingAt",s.recovered AS "recoveredAt",jsonb_array_length(c.snapshot#>'{fields,demand,lines}') AS lines,
+        p.first_part AS "firstPart",p.first_at AS "firstAt",p.last_at AS "lastAt",p.quantity AS "lastQuantity",p.restored AS "restoredAt"
+      FROM selected c LEFT JOIN summary s ON s.id=c.id LEFT JOIN pools p ON p.id=c.id
+      ORDER BY c."createdAt" DESC,c.id,p.first_at,p.pool`);
+  const demands = new Map<string, Demand>();
+  for (const row of rows) {
+    const { intentId, revision, status, lines, firstPart } = row;
+    // 预约结束、预计修好和替代有货均不证明原清单届时能恢复。
+    const demand: Demand = demands.get(intentId) ?? { intentId, revision, status, lines, shortages: [],
+      requestedAt: row.requestedAt.toISOString(), lastCheckedAt: iso(row.lastCheckedAt),
+      missingAt: iso(row.missingAt), recoveredAt: iso(row.recoveredAt), expectedAt: null };
+    if (firstPart && row.firstAt && row.lastAt) demand.shortages.push({ lineId: firstPart.lineId,
+      itemGroupId: firstPart.itemGroupId, reason: firstPart.reason, missingQuantity: firstPart.missingQuantity,
+      firstMissingAt: row.firstAt.toISOString(), lastMissingAt: row.lastAt.toISOString(),
+      lastMissingQuantity: row.lastQuantity, recoveredAt: iso(row.restoredAt) });
+    demands.set(intentId, demand);
+  }
+  if (demands.size > 1000) throw narrow();
+  return [...demands.values()];
 }
 
 async function selections(tx: WaitTx, actor: WaitActor, { base, at, instant, locations }: Range) {
@@ -74,10 +102,10 @@ async function selections(tx: WaitTx, actor: WaitActor, { base, at, instant, loc
 
 function groupTrades(rows: Trade[]) {
   const groups = new Map<string, WaitlistInsight["groups"][number]>();
-  for (const { source, currency, taxRate, quoted, ordered, cancelled } of rows) {
+  for (const { source, currency, taxRate, quoted, ordered, cancelled, attributedCash } of rows) {
     const key = JSON.stringify([source,currency,taxRate]);
     const group = groups.get(key) ?? { source, currency, taxRate, quotes: 0, quoted: 0, orders: 0, ordered: null,
-      cancelled: 0, cancelledAmount: null };
+      cancelled: 0, cancelledAmount: null, retainedOrders: 0, retainedAmount: null, cashOrders: 0, attributedCash: null };
     group.quotes++;
     group.quoted = sumMoney([group.quoted, quoted]);
     if (ordered !== null) {
@@ -86,6 +114,13 @@ function groupTrades(rows: Trade[]) {
       if (cancelled) {
         group.cancelled++;
         group.cancelledAmount = sumMoney([group.cancelledAmount ?? 0, ordered]);
+      } else {
+        group.retainedOrders++;
+        group.retainedAmount = sumMoney([group.retainedAmount ?? 0, ordered]);
+      }
+      if (attributedCash !== null) {
+        group.cashOrders++;
+        group.attributedCash = sumMoney([group.attributedCash ?? 0, attributedCash]);
       }
     }
     groups.set(key, group);

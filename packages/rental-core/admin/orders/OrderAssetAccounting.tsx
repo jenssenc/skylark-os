@@ -1,4 +1,5 @@
 /** 金额及自然月均来自原单经营读口，同一笔租金的服务、登记和现金视图分别核对。 */
+import { useSearchParams } from "react-router-dom";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, RecordFacts, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { rentCashTargetKey, type AssetAccounting, type AssetAccountingLine, type AssetCashPortion } from "@rental-os/rental-core";
@@ -19,10 +20,34 @@ function accountingLineKey(line: AssetAccountingLine) {
   return line.reductionCode ? JSON.stringify(["reduction", line.reductionCode, line.quoteLine]) : rentCashTargetKey(line);
 }
 
+function cashEntryKey(line: AssetAccountingLine, part: AssetCashPortion) {
+  return JSON.stringify([accountingLineKey(line), part.eventId, part.allocationId ?? part.eventId, part.reversalId]);
+}
+
+// 期间链接只定位已获权的原单。跨月用服务月分开，冲销和多笔收款用各自的原分录键分开。
+function findOrderEntry(snapshot: AssetAccounting, params: URLSearchParams) {
+  const key = params.get("entry"), month = params.get("month"), metric = params.get("metric");
+  const assetId = params.get("fromAsset"), recordedAt = params.get("recordedAt");
+  for (const line of snapshot.lines) {
+    const asset = line.assets.find(row => row.assetId === assetId);
+    if (!asset) continue;
+    if (metric === "rent" && accountingLineKey(line) === key && line.recordedAt === recordedAt) {
+      const slice = asset.months.find(row => row.month === month);
+      if (slice) return { line, asset, month: slice.month, amount: slice.amount, part: undefined };
+    }
+    const part = asset.cashEntries?.find(row => row.metric === metric && row.recordedAt === recordedAt && cashEntryKey(line, row) === key);
+    if (part && Number.isFinite(Date.parse(part.occurredAt)) && businessDateKey(part.occurredAt, snapshot.timeZone).slice(0, 7) === month)
+      return { line, asset, month, amount: part.amount, part };
+  }
+}
+
 export function OrderAssetAccounting({ snapshot, pendingReason }: {
   snapshot: AssetAccounting; pendingReason(quoteLine: number, reason: string): string;
 }) {
   const { t, locale } = useLocale();
+  const [params] = useSearchParams();
+  const fromPeriod = params.has("fromAsset");
+  const located = fromPeriod ? findOrderEntry(snapshot, params) : undefined;
   const { getSession, session, runtime } = useRentalOrderContext();
   const scope = rentalOrderSessionIdentity(session, runtime.currentSessionEpoch());
   const check = () => {
@@ -37,7 +62,7 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
     const instant = basis === "recorded" ? part.recordedAt : part.occurredAt;
     if (!Number.isFinite(Date.parse(instant))) return t("待核实");
     // 按原分录键定位，不能用金额或发生时间猜测同单的多笔实收。
-    const key = JSON.stringify([accountingLineKey(line), part.eventId, part.allocationId ?? part.eventId, part.reversalId]);
+    const key = cashEntryKey(line, part);
     return <><AssetPeriodLink subject={asset} month={businessDateKey(instant, timeZone).slice(0, 7)} check={check}
       metric={part.metric} basis={basis} origin={{ orderId: snapshot.orderId, key }} /><br />{at(instant)}</>;
   };
@@ -48,6 +73,9 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
     return t(line.target.kind === "exchange" ? "换货租金" : "续租租金") + " · " + line.target.id;
   };
   const cashValue = (line: AssetAccountingLine, amount?: number) => line.reductionCode ? t("不适用") : money(amount);
+  const rentMonth = (line: AssetAccountingLine, asset: LineAsset, month: string, basis: "current" | "recorded") =>
+    <AssetPeriodLink subject={asset} month={month} metric="rent" basis={basis} check={check}
+      origin={{ orderId: snapshot.orderId, key: accountingLineKey(line) }} />;
   const lines = <Table<AssetAccountingLine> rowKey={accountingLineKey} dataSource={snapshot.lines} pagination={{ pageSize: 10 }}
     scroll={{ x: "max-content" }} columns={[
       { title: t("租金来源"), render: (_, row) => source(row) },
@@ -68,12 +96,11 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
         (Boolean(asset.cashEntries?.length) || !!asset.cash && asset.cashEntries == null), expandedRowRender: asset => <>
         {asset.months.length > 0 &&
         <Table rowKey="month" dataSource={asset.months} pagination={false} scroll={{ x: "max-content" }} columns={[
-          { title: t("服务月份"), dataIndex: "month" },
+          { title: t("服务月份"), render: (_, part) => rentMonth(line, asset, part.month, "current") },
+          { title: t("登记月份"), render: () => rentMonth(line, asset, line.recordedMonth, "recorded") },
           { title: t(rentSubject(asset)?.kind === "lot" ? "计租内数量加权小时" : "计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
           { title: t("舍入尾差"), render: (_, part) => money(part.roundingCent / 100) },
-          { title: t("已确认归属"), render: (_, part) => money(part.amount) },
-          { title: t("操作"), render: (_, part) => <AssetPeriodLink subject={asset} month={part.month} metric="rent" check={check}
-            origin={{ orderId: snapshot.orderId, key: accountingLineKey(line) }} /> }
+          { title: t("已确认归属"), render: (_, part) => money(part.amount) }
         ]} />}
         {!line.reductionCode && (asset.cashEntries?.length ? <Table<AssetCashPortion> rowKey={part => JSON.stringify([part.eventId, part.allocationId, part.reversalId])}
           dataSource={asset.cashEntries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
@@ -109,6 +136,19 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
     <p className={styles.note}>{t("截至")} <time dateTime={snapshot.observedAt}>{at(snapshot.observedAt)}</time>
       {" · "}{t("时区")} <bdi translate="no" dir="ltr" className={styles.timeZone}>{timeZone}</bdi> · {currency}</p>
     {snapshot.issues.length > 0 && <Alert type="warning" title={snapshot.issues.map(key => t(issues[key])).join(" · ")} />}
+    {fromPeriod && (located ? <Alert type="info" title={t("原单当前分录")}
+      description={<RecordFacts items={[
+        { key: "asset", label: t("资产或批次"), value: <RentAssetLink asset={located.asset} /> },
+        { key: "line", label: t("报价行"), value: located.line.quoteLine + " · " + source(located.line) },
+        { key: "amount", label: t(accountingMetrics[located.part?.metric ?? "rent"]), value: money(located.amount) },
+        { key: "period", label: t(located.part ? "资金发生月" : "服务月份"), value: located.part
+          ? cashDate(located.line, located.asset, located.part, "current") : rentMonth(located.line, located.asset, located.month, "current") },
+        { key: "recorded", label: t("登记月份"), value: located.part ? cashDate(located.line, located.asset, located.part, "recorded")
+          : rentMonth(located.line, located.asset, located.line.recordedMonth, "recorded") },
+        ...(located.part ? [{ key: "event", label: t("原资金流水号"), value: located.part.eventId }] : []),
+        ...(located.part?.allocationId ? [{ key: "allocation", label: t("现金归属记录号"), value: located.part.allocationId }] : []),
+        ...(located.part?.reversalId ? [{ key: "reversal", label: t("原核销冲销流水号"), value: located.part.reversalId }] : [])
+      ]} />} /> : <Alert type="warning" title={t("当前原单未匹配到该期间分录，请核对原版本和后续调整。")}/>) }
     <RecordFacts items={[
       { key: "original", label: t("原始净租金"), value: money(snapshot.originalNet) },
       { key: "assigned", label: t("原租金已归属"), value: money(snapshot.confirmedOriginal) },

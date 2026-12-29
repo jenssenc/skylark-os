@@ -13,6 +13,7 @@ import { effectiveStatus, requireActive, waitNoticeSource, waitOrderBound, waitR
 import { assertPlaces, waitCustomer, waitCustomerSource, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { recordObservation, matchInput, type WaitMatcher } from "./waitlist-trade";
+import { waitCarrierBasis } from "./postgres-waitlist-scan";
 import { WAITLIST_NOTIFY, type WaitlistCandidate, type WaitlistCommand, type WaitlistBatch, type WaitlistMatch } from "./waitlist";
 
 export const waitEvent = "waitlist.available";
@@ -262,7 +263,7 @@ export class WaitNotifications {
       if (receipt.state === "committed") return batchReceipt(this.store, tx, actor, receipt);
     });
     if (previous) return previous;
-    const { rows, policy, priceSequence } = await this.store.access.run(actor, async tx => {
+    const { rows, policy, priceSequence, carrier } = await this.store.access.run(actor, async tx => {
       const policy = await checkInterval(tx, actor, locationId);
       const scope = await waitFilter(this.store, tx, actor);
       const preview = await tx.$queryRaw<Array<WaitRow & { opportunityId: string; previewSize: number; previewSource: string }>>(sql`
@@ -277,7 +278,9 @@ export class WaitNotifications {
       const version = await tx.rentalPriceVersion.findFirst({ where: { tenantId, workspaceId },
         orderBy: { sequence: "desc" }, select: { sequence: true } });
       if (!version) throw changed();
-      return { rows: preview, policy, priceSequence: version.sequence };
+      const carrier = await waitCarrierBasis(tx, actor, preview);
+      if (preview.some(row => !carrier.has(row.id))) throw changed();
+      return { rows: preview, policy, priceSequence: version.sequence, carrier };
     });
     const channel = await this.channel(tenantId);
     if (!channel) throw new ConflictException("候补短信渠道或有效模板未就绪");
@@ -313,7 +316,7 @@ export class WaitNotifications {
           || !current.fields.consent?.sms || !contact.phone || current.contactHash !== this.store.access.contactKey(actor, current.customerId, contact.phone)
           || !await waitFrequency(tx, current, policy)) throw changed();
         // 机会起点不随确认平移，实际发送依据单独定位到本次复查。
-        const evidence = { ...result, priceSequence };
+        const evidence = { ...result, priceSequence, carrierDigest: carrier.get(row.id) };
         if (!await waitPriceCurrent(tx, actor, evidence)) throw changed();
         const observation = await recordObservation(tx, matchInput(current), evidence, actorId, "preview");
         // 补扫可使前次预览过期。确认已逐项重查，派发时应从这次观察继续核供给变化。

@@ -234,7 +234,8 @@ function assetSites(history: UtilizationHistory, sites: AssetSiteChange[], start
   const last = timeline.at(-1);
   if (last && current && current.updatedAt.getTime() >= last.at && current.updatedAt.getTime() <= until
     && current.locationId !== last.locationId) last.locationId = null;
-  return timeline;
+  // 先核完整交接链，再合并连续的同店观察。工单或归还本身仍各自保留原件和时间。
+  return timeline.filter((site, index) => site.locationId !== timeline[index - 1]?.locationId);
 }
 
 /** 地点只从交接、调拨、签收等原时点向后延续。仅全空间读取可以在地点未知时核实单件的在册时间。 */

@@ -107,9 +107,10 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
   events.sort((a, b) => a.at - b.at || a.delta - b.delta);
   const active = counts(), issues = new Map<AssetTimeGapReason, number>();
   const totals = { registered: 0n, rented: 0n, reserved: 0n, buffer: 0n, maintenance: 0n, control: 0n, transit: 0n, disabled: 0n };
-  let rawRegisteredMillis = 0n, rawRentedMillis = 0n;
+  let duplicateRentalMillis = 0n;
   let coveredMillis = 0, idleMillis: bigint | null = 0n, conflict = false;
   const serialized = target.kind === "asset";
+  let startAt = iso(start);
   for (let i = 0, from = start; from < end;) {
     while (i < events.length && events[i].at === from) {
       const event = events[i++];
@@ -122,19 +123,28 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
         else issues.delete(event.issue);
       }
     }
-    const until = events[i]?.at ?? end, duration = BigInt(until - from);
-    rawRegisteredMillis += BigInt(active.registered) * duration;
-    rawRentedMillis += BigInt(active.rented) * duration;
+    const until = events[i]?.at ?? end, endAt = iso(until), duration = BigInt(until - from);
     const quantities = { ...active }, problems = [...issues.keys()];
     const report = (reason: AssetTimeGapReason, sourceId?: string) => {
       if (problems.includes(reason)) return;
       problems.push(reason);
-      gaps.push({ startAt: iso(from), endAt: iso(until), reason, ...(sourceId && { sourceId }) });
+      gaps.push({ startAt, endAt, reason, ...(sourceId && { sourceId }) });
     };
-    if (serialized) {
-      if (active.registered > 1) report("source_conflict");
-      if (active.rented > 1) report("overlapping_rent");
-      for (const kind of kinds) quantities[kind] = Math.min(1, active[kind]);
+    if (serialized && active.registered > 1) report("source_conflict");
+    if (serialized && active.rented > 1) {
+      report("overlapping_rent");
+      // 单件时间按并集计量，重复交接的额外份数只进入异常原始比值。
+      duplicateRentalMillis += BigInt(active.rented - 1) * duration;
+    }
+    let held = 0, overlap = false;
+    for (const kind of kinds) {
+      if (!active[kind]) continue;
+      const quantity = serialized ? 1 : active[kind];
+      quantities[kind] = quantity;
+      totals[kind] += quantity === 1 ? duration : BigInt(quantity) * duration;
+      if (kind === "registered") continue;
+      if (held > 0 || serialized && active[kind] > 1) overlap = true;
+      held = Math.max(held, quantity);
     }
     // 批次归属只证明被点明的份额。未映射的余量不能按闲置填满，全部有据的区间仍可单独覆盖。
     if (target.kind === "lot" && quantities.rented < quantities.registered) report("lot_untraced", target.lotId);
@@ -142,18 +152,16 @@ export function calculateAssetUtilization(target: AssetUtilizationTarget, unit: 
     if (problems.some(reason => conflicts.has(reason))) conflict = true;
     if (!problems.length) coveredMillis += until - from;
     // 数量池的同时限制可能指向同一件。没有共同实物依据就不把差额判作闲置。
-    const busy = kinds.filter(kind => kind !== "registered" && quantities[kind] > 0);
-    const overlap = busy.length > 1 || (serialized && busy.some(kind => active[kind] > 1));
-    const held = busy.length ? Math.max(...busy.map(kind => quantities[kind])) : 0;
     const idle = problems.length || (!serialized && overlap) || held > quantities.registered ? null : quantities.registered - held;
     if (idle === null) idleMillis = null;
-    else if (idleMillis !== null) idleMillis += BigInt(idle) * duration;
-    for (const kind of kinds) totals[kind] += BigInt(quantities[kind]) * duration;
-    slices.push({ startAt: iso(from), endAt: iso(until), quantities, idle, overlap, issues: problems });
+    else if (idleMillis !== null && idle > 0) idleMillis += BigInt(idle) * duration;
+    slices.push({ startAt, endAt, quantities, idle, overlap, issues: problems });
     from = until;
+    startAt = endAt;
   }
-  const rawPercent = rawRegisteredMillis > 0n && gaps.every(gap => gap.reason === "over_capacity" || gap.reason === "overlapping_rent")
-    ? Number((rawRentedMillis * 10_000n + rawRegisteredMillis / 2n) / rawRegisteredMillis) / 100 : null;
+  const rawRentedMillis = totals.rented + duplicateRentalMillis;
+  const rawPercent = totals.registered > 0n && gaps.every(gap => gap.reason === "over_capacity" || gap.reason === "overlapping_rent")
+    ? Number((rawRentedMillis * 10_000n + totals.registered / 2n) / totals.registered) / 100 : null;
   const partialLot = target.kind === "lot" && totals.rented > 0n;
   const status = conflict ? "conflict" : coveredMillis === 0 && !partialLot ? "missing" : coveredMillis < end - start ? "partial"
     : totals.registered === 0n ? "not_applicable" : "complete";

@@ -146,6 +146,8 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "原付款成本来源已变化": "The cost underlying the payment changed",
   "资金发生时间待核": "Cash movement time pending verification",
   "现金归属记录号": "Cash attribution entry ID",
+  "原单当前分录": "Current entry on the original order",
+  "当前原单未匹配到该期间分录，请核对原版本和后续调整。": "The current order has no matching entry. Check the original period and subsequent adjustments.",
   "原核销冲销流水号": "Original allocation reversal ID",
   "折旧政策待登记": "Depreciation policy pending",
   "折旧成本依据已变化": "The depreciation cost basis changed",

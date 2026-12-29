@@ -29,13 +29,13 @@ function relatedEntry(metric: Metric, entry: AssetPeriodEntry) {
 }
 
 /** 组合和成员沿原件定位。先查受权的接收成本，取得凭证号和采购号分别使用。 */
-export function usePeriodSource(context: RentalCatalogPageContext, check: () => void) {
+export function usePeriodSource(context: RentalCatalogPageContext, check: () => void, target?: AssetPeriodView["target"]) {
   const host = useCorePageHost(), { t } = useLocale();
   const access = (to: CorePageLocation) => {
     const page = host.pages.get(corePageKey(to.coreId, to.pageId));
     return !!page && host.canAccess(to.coreId, page.definition.permissions);
   };
-  return (source: AssetPeriodEntry["source"], id: string) => {
+  return (source: AssetPeriodEntry["source"], id: string, entry?: AssetPeriodEntry) => {
     let to: CorePageLocation | undefined;
     if (source === "order") to = rentalOrderLocation(id);
     if (source === "work_order") to = rentalWorkOrderLocation(id);
@@ -55,7 +55,18 @@ export function usePeriodSource(context: RentalCatalogPageContext, check: () => 
     }
     return to && access(to) ? <Button type="link" onClick={() => {
       check();
-      if (to && access(to)) host.navigate(resolveCorePageLocation(host.pages, to) + (source === "order" ? "?tab=finance" : ""));
+      if (!to || !access(to)) return;
+      const path = resolveCorePageLocation(host.pages, to);
+      if (source !== "order") return host.navigate(path);
+      const params = new URLSearchParams({ tab: "finance" });
+      if (target && entry?.source === source && entry.sourceId === id) {
+        params.set("fromAsset", target.kind === "lot" ? "lot:" + target.id : target.id);
+        params.set("metric", entry.metric);
+        params.set("month", entry.month);
+        params.set("entry", entry.key);
+        params.set("recordedAt", entry.recordedAt);
+      }
+      host.navigate(path + "?" + params);
     }}>{id}</Button> : id;
   };
 }
@@ -67,7 +78,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
   check(): void; open(edit: PeriodEdit): void; disabled: boolean;
 }) {
   const { t, locale } = useLocale();
-  const link = usePeriodSource(context, check);
+  const link = usePeriodSource(context, check, view.target);
   const host = useCorePageHost();
   const { current, closed, adjusted, payback, depreciation, policy } = view;
   const isLot = view.target.kind === "lot";
@@ -136,7 +147,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
     }
   }
   const entries = (rows: AssetPeriodEntry[]) => <Table rowKey={itemKey} dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
-    { title: t("原始来源"), render: (_, row) => <>{t(periodOrigins[row.source])} · {link(row.source, row.sourceId)}</> },
+    { title: t("原始来源"), render: (_, row) => <>{t(periodOrigins[row.source])} · {link(row.source, row.sourceId, row)}</> },
     { title: t("修订"), dataIndex: "revision" }, { title: t("核算项"), render: (_, row) => t(metrics[row.metric]) },
     { title: t("金额"), render: (_, row) => money(row.amount) },
     { title: t("归属月份"), render: (_, row) => <DataTableText primary={row.month} secondary={at(row.occurredAt)} /> },

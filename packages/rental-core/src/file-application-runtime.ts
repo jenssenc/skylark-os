@@ -27,6 +27,7 @@ import { RentalEnterprisePaymentProofFileParticipant } from "./file-application-
 import { RentalFileApplicationParticipant, RentalStaffFileStorageApplication, isRentalStaffFileBinding, type RentalFileWorkspaceAuthority } from "./file-application-participant";
 import { assertRentalBusinessTenantAccessAfterLock, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { ENTERPRISE_PAYMENT_PROOF_SCENE } from "./enterprise-workflows";
+import { assertOfflineProofRemovable } from "./postgres-offline-disposition";
 import { RENTAL_EXCHANGE_INSPECTION_MEDIA_SCENE } from "./exchange-inspection-preparation";
 import type { StaffUploadObservationRequest, StaffUploadObservationResponse } from "./staff-upload-observation";
 import type { RentalFileCleanupAuthority } from "./application-file-cleanup-authority";
@@ -103,13 +104,19 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
   /** 在资金事务的订单锁内检查凭证。原文件权限、上传完成状态与订单范围缺一不可。 */
   async assertOfflinePaymentProof(tx: Prisma.TransactionClient, tenantId: string, workspaceId: string, orderId: string, fileId: string) {
     if (!this.fileAccess) throw new ServiceUnavailableException("线下凭证读取授权未配置");
+    // 与原文件清理及上传完成保持会话在前、文件在后的锁序。
+    const [session] = await tx.$queryRaw<Array<{ provider: string }>>(prismaRuntime.sql`
+      SELECT provider FROM file_upload_sessions WHERE "tenantId"=${tenantId} AND "fileAssetId"=${fileId}
+        AND status='completed' AND "completedAt" IS NOT NULL FOR SHARE
+    `);
+    if (!session) throw new ConflictException("须提供本订单同空间已完成的线下凭证");
     const [file] = await tx.$queryRaw<Array<{ id: string; businessType: string; businessId: string; uploadScene: string;
       metadata: Prisma.JsonValue; storageProvider: string; storageKey: string; checksum: string | null; tenantId: string }>>(prismaRuntime.sql`
       SELECT f.id, f."businessType", f."businessId", f."uploadScene", f.metadata, f."storageProvider", f."storageKey", f.checksum, f."tenantId"
-      FROM "FileAsset" f JOIN file_upload_sessions s ON s."fileAssetId"=f.id AND s."tenantId"=f."tenantId"
-        AND s.status='completed' AND s."completedAt" IS NOT NULL AND s.provider=f."storageProvider"
+      FROM "FileAsset" f
       WHERE f.id=${fileId} AND f."tenantId"=${tenantId} AND f."businessModule"='rental-core' AND f."businessType"='rental_order'
-        AND f."businessId"=${orderId} AND f."uploadScene"='offline-payment-proof' AND f.status='active' FOR SHARE OF f, s
+        AND f."businessId"=${orderId} AND f."uploadScene"='offline-payment-proof' AND f.status='active'
+        AND f."storageProvider"=${session.provider} FOR SHARE
     `);
     if (!file || !file.metadata || typeof file.metadata !== "object" || Array.isArray(file.metadata)
       || file.metadata.workspaceId !== workspaceId) throw new ConflictException("须提供本订单同空间已完成的线下凭证");
@@ -823,6 +830,8 @@ export class RentalFileStorageApplication<Revision extends FileKnowledgeRevision
               throw new ConflictException("原删除文件业务归属已变化");
             }
             await this.assertBusinessReference(tenantId, asset.businessType, asset.businessId ?? "", deletion.owner?.workspaceId, tx);
+            if (asset.businessType === "rental_order" && asset.uploadScene === "offline-payment-proof" && asset.businessId)
+              await assertOfflineProofRemovable(tx, tenantId, asset.businessId, asset.id);
           }
           await beforeFileLocks?.();
         }

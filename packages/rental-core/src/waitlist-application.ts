@@ -64,7 +64,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
         const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date;
-          result: WaitlistMatch & { priceSequence?: number }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
+          result: WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
           SELECT p."intentId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
@@ -138,7 +138,8 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         if (input.secrets.fingerprint(canonicalSmsRecipient(recipient)) !== log.recipientFingerprint) return "invalid_source";
         if (!await waitFrequency(tx, row, policy, id)) return "frequency_limited";
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
-        if (!await waitPriceCurrent(tx, scope, entry.result) || !await waitSupplyUnchanged(tx, row, entry.observedAt)) return "supply_changed";
+        if (!await waitPriceCurrent(tx, scope, entry.result)
+          || !await waitSupplyUnchanged(tx, row, candidate, entry.result.carrierDigest)) return "supply_changed";
         return { providerTemplateCode: entry.providerTemplateCode, variableKeys };
       } catch (error) {
         if (error instanceof ForbiddenException || error instanceof NotFoundException

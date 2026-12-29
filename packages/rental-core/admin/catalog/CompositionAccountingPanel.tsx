@@ -80,7 +80,7 @@ export function CompositionAccountingPanel({ context, data, check, refresh }: {
     check();
     if (!member || !canRead() || snapshot.current !== member) throw new Error(t("固定组合页面已失效"));
   };
-  const source = usePeriodSource(context, checkMember);
+  const source = usePeriodSource(context, checkMember, member?.source);
   const clock = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (iso: string) => clock.format(new Date(iso));
   const period = RENTAL_CATALOG_PAGES.period;
@@ -96,7 +96,7 @@ export function CompositionAccountingPanel({ context, data, check, refresh }: {
     <Table dataSource={rows.map((row, position) => ({ ...row, position }))} rowKey="position"
       pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
       { title: t("核算项"), render: (_, row) => t(accountingMetrics[row.entry.metric]) },
-      { title: t("原始来源"), render: (_, { entry }) => <>{t(periodOrigins[entry.source])} · {source(entry.source, entry.sourceId)}</> },
+      { title: t("原始来源"), render: (_, { entry }) => <>{t(periodOrigins[entry.source])} · {source(entry.source, entry.sourceId, entry)}</> },
       { title: t("原始记录"), render: (_, { entry }) => entry.key + " · " + t("修订") + " " + entry.revision },
       { title: t("金额"), render: (_, { entry }) => member?.currency ? <OrderMoney value={entry.amount} currency={member.currency} /> : t("待核实") },
       { title: t("税口径"), render: (_, { entry }) => t(reportTaxes[entry.taxBasis]) },

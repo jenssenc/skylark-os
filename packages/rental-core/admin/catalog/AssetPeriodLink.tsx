@@ -36,7 +36,8 @@ export function AssetPeriodLink(props: PeriodLinkProps) {
   if (!canRead()) return monthLabel;
   const tab = payments ? "payments" : basis === "recorded" ? "recorded" : "preview";
   const label = t(payments ? "成本与支出" : "经营核对");
-  return <Button type="link" title={basis ? label + " · " + t(basis === "recorded" ? "登记月份" : "资金发生月") : undefined} onClick={() => {
+  const calendar = basis === "recorded" ? "登记月份" : metric === "rent" ? "服务月份" : "资金发生月";
+  return <Button type="link" title={basis ? label + " · " + t(calendar) : undefined} onClick={() => {
     check();
     if (!canRead()) return;
     const params = new URLSearchParams({ month, type: subject.kind, tab });

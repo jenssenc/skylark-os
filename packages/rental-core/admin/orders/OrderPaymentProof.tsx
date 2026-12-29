@@ -6,6 +6,7 @@ import type { FileAssetSummary } from "@rental-os/platform-contracts/files";
 import { rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { originalEvidencePutTarget } from "./original-exchange-inspection-media";
 import { returnOperationHash } from "./return-operation-reference";
+import { canReadOfflineProof } from "./offline-funding";
 import styles from "./OrderDetail.module.css";
 
 const accepted = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
@@ -21,9 +22,7 @@ export function OrderPaymentProof({ orderId, value, onChange, disabled, onBusy, 
   const [files, setFiles] = useState<FileUploadItem[]>([]), [list, setList] = useState<FileAssetSummary[]>();
   const [notice, setNotice] = useState("");
   const [simulation, setSimulation] = useState<string>();
-  const canUpload = session.hasPermission("system:integration:manage");
-  const canList = canUpload && (session.hasPermission("rental-os:order:view") || session.hasPermission("rental-os:order:offline-payment"))
-    && (session.hasPermission("rental-os:finance:view") || session.hasPermission("rental-os:finance:reconcile"));
+  const canManageFiles = session.hasPermission("system:integration:manage") && canReadOfflineProof(session);
   const owner = useRef<AbortController | null>(null), working = useRef(false);
   useLayoutEffect(() => {
     const current = new AbortController();
@@ -31,13 +30,20 @@ export function OrderPaymentProof({ orderId, value, onChange, disabled, onBusy, 
     return () => current.abort();
   }, [orderId]);
 
+  const useReference = (id: string) => {
+    if (working.current || disabled) return;
+    setFiles([]);
+    setNotice("");
+    onChange?.(id);
+  };
+
   const run = async (file?: File) => {
     const active = owner.current;
     if (!active || disabled || working.current) return;
     const current = () => {
       check();
       const auth = getSession();
-      if (active.signal.aborted || !auth.hasPermission("system:integration:manage") || (!file && !canList))
+      if (active.signal.aborted || !auth.hasPermission("system:integration:manage") || !canReadOfflineProof(auth))
         throw new DOMException("", "AbortError");
     };
     working.current = true;
@@ -95,16 +101,17 @@ export function OrderPaymentProof({ orderId, value, onChange, disabled, onBusy, 
   };
   return <div className={styles.proofControls}>
     <Input aria-label={t("已完成的本单线下凭证引用")} placeholder={t("输入原凭证编号")} maxLength={191} disabled={disabled}
-      value={value ?? ""} onChange={event => onChange?.(event.target.value)} />
-    {canList && <>
+      value={value ?? ""} onChange={event => useReference(event.target.value)} />
+    {canManageFiles && <>
       <ActionButton label={t("刷新同单凭证")} disabled={disabled} onAction={() => run()} />
       {list?.length === 0 && <p className={styles.note}>{t("尚无可读取的同单线下凭证")}</p>}
       {!!list?.length && <Select aria-label={t("选择同单凭证")} placeholder={t("选择同单凭证")} disabled={disabled}
         showSearch={{ optionFilterProp: "label" }} value={list.some(row => row.id === value) ? value : undefined}
         options={list.map(row => ({ value: row.id, label: [row.storageProvider === "local_mock" && t("模拟凭证"), row.fileName, row.id].filter(Boolean).join(" · ") }))}
-        onChange={id => { setSimulation(list.find(row => row.id === id)?.storageProvider === "local_mock" ? id : undefined); onChange?.(id); }} />}
-    </>}
-    {canUpload && <>
+        onChange={id => {
+          setSimulation(list.find(row => row.id === id)?.storageProvider === "local_mock" ? id : undefined);
+          useReference(id);
+        }} />}
       <FileUpload label={t("选择线下凭证")} description={t("图片或 PDF，最大 20 MiB。上传完成后自动填入编号。")}
         accept={accepted.join(",")} multiple={false} maxSize={20 * 1024 * 1024} disabled={disabled} value={files}
         onChange={next => { setFiles(next); setNotice(""); if (next.length) onChange?.(""); }} />

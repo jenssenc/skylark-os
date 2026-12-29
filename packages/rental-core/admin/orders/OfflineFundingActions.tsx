@@ -8,7 +8,7 @@ import { ActionButton, Alert, App, Button, Checkbox, Form, Input, Modal, Select 
 import { createRentalOrderApi } from "./client";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { createRentalReturnReferences, type ReturnOperationReference } from "./return-operation-reference";
-import { dispositionInput, dispositionLimit, dispositionRejection, offlineSources, sameOfflineReceipt, validProofId,
+import { canReadOfflineProof, dispositionInput, dispositionLimit, dispositionRejection, offlineSources, sameOfflineReceipt, validProofId,
   type Disposition, type OfflineAccount, type OfflineValues } from "./offline-funding";
 import { OrderPaymentProof } from "./OrderPaymentProof";
 import { useOrderEditor } from "./useOrderEditor";
@@ -24,6 +24,7 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
   const { t, locale } = useLocale(), { message } = App.useApp();
   const [form] = Form.useForm<OfflineValues>();
   const [action, setAction] = useState<Action>();
+  const [verified, setVerified] = useState<{ eventId: string; ref: ReturnOperationReference }>();
   const [notice, setNotice] = useState("");
   const [uploading, setUploading] = useState(false);
   const [, redraw] = useState(0);
@@ -57,9 +58,11 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
     return { ...journal.readReturnOperation(storage, scope, order.id, account), storage };
   };
   const { pending, blocked } = read();
+  const canReadProof = canReadOfflineProof(session);
   const sources = offlineSources(order, session, funding, account);
   const receipts = sources.filter(knownMethod);
-  const selected = (action === "capture" ? sources : receipts).find(row => row.id === sourceId);
+  const choices = action === "capture" ? sources : receipts;
+  const selected = choices.find(row => row.id === sourceId);
   const limit = dispositionLimit(funding, account, action ?? "refund");
   const max = selected ? Math.min(limit, selected.amount) : limit;
   const rental = account === "rental";
@@ -69,10 +72,8 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
   const close = () => { setAction(undefined); setNotice(""); form.resetFields(); };
   const open = (mode: Action) => {
     check();
-    const eligible = mode === "capture" ? sources : receipts;
     setNotice("");
     setAction(mode);
-    form.setFieldsValue({ sourceEventId: eligible.length === 1 ? eligible[0].id : undefined, confirmed: false });
   };
   const observed = async (ref: ReturnOperationReference, event: RentalFundingEvent | undefined) => {
     if (!event || !(await sameOfflineReceipt(ref, event, session))) throw new Error(t("尚未核实原线下流水，请稍后按原操作号再查"));
@@ -80,10 +81,11 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
     const state = read();
     if (state.pending?.key !== ref.key) throw new Error(t("原操作已变化，请重新核对"));
     journal.clearReturnOperation(state.storage, ref);
-    redraw(n => n + 1);
+    setVerified({ eventId: event.id, ref });
     if (action) close();
     message.success(t("已核实原操作") + " · " + money(event.amount) + " · " + event.id);
-    await refresh();
+    try { await refresh(); }
+    catch { if (active.current) message.warning(t("线下处置已记录，请重新读取资金核对余额")); }
   };
   const recover = async () => {
     check();
@@ -97,11 +99,14 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
 
   const submit = async (values: OfflineValues) => {
     check();
-    if (!locks || !storage || !action || uploading || !selected || selected.id !== values.sourceEventId || !values.confirmed
+    if (!locks || !storage || !action || uploading || !canReadOfflineProof(context.getSession())
+      || !selected || selected.id !== values.sourceEventId || values.confirmed !== true
       || !validProofId.test(values.evidenceFileAssetId.trim()) || !values.reason.trim() || values.reason.trim().length > 500
       || !(values.amount > 0 && values.amount <= max) || roundMoney(values.amount) !== values.amount)
       throw new Error(t("请核对原实收、凭证编号、金额和原因"));
     const proof: Disposition = { action, sourceEventId: selected.id, evidenceFileAssetId: values.evidenceFileAssetId.trim() };
+    if (proof.evidenceFileAssetId === verified?.ref.funding?.evidenceFileAssetId)
+      throw new Error(t("该凭证已关联处置记录，请核对原操作"));
     const input = dispositionInput(account, action, selected, values);
     await locks.request(lockKey, { ifAvailable: true }, async lock => {
       check();
@@ -144,7 +149,7 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
     });
   };
   const editor = useOrderEditor({ form, identity: action && JSON.stringify([identity, order.id, account, action]),
-    disabled: loading || uploading || blocked || !!pending,
+    disabled: loading || uploading || blocked || !!pending || !canReadProof,
     onSave: async values => {
       setNotice("");
       try { await submit(values); }
@@ -163,36 +168,48 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
   const canRefund = dispositionLimit(funding, account, "refund") > 0 && receipts.length > 0;
   const canCapture = !rental && dispositionLimit(funding, account, "capture") > 0 && sources.length > 0;
   if (!session.hasPermission("rental-os:order:settle")) return null;
-  if (pending && !editor.busy) return <Alert type="warning" title={t("请核对原线下处置流水")}
+  if (pending && !editor.busy && !uploading) return <Alert type="warning" title={t("请核对原线下处置流水")}
     description={<div className={styles.proofControls}>
       <span>{t("原操作号")} · {pending.key}</span>
-      {pending.funding && <><span>{t("原资金流水号")} · {pending.funding.sourceEventId}</span>
+      {canReadProof && pending.funding && <><span>{t("原资金流水号")} · {pending.funding.sourceEventId}</span>
         <span>{t("凭证引用")} · {pending.funding.evidenceFileAssetId}</span></>}
       <ActionButton label={t("核对原结果")} disabled={loading} onAction={async () => {
-        try { await recover(); } catch (error) { setNotice(t("尚未核实原线下流水，请稍后按原操作号再查")); throw error; }
+        try {
+          if (locks) await locks.request(lockKey, recover);
+          else await recover();
+        } catch (error) { setNotice(t("尚未核实原线下流水，请稍后按原操作号再查")); throw error; }
       }} />
       {notice && <span role="status">{notice}</span>}
     </div>} />;
-  if (!canRefund && !canCapture && !action) return null;
+  if (!canRefund && !canCapture && !action && !verified) return null;
+  if (!canReadProof) return <span className={styles.note}>{t("核实线下处置需要本单凭证读取权限")}</span>;
   if (blocked || !locks) return <Alert type="warning" title={t("当前浏览器无法可靠保留线下处置原操作")} />;
   return <>
+    {verified && <Alert type="success" title={t("已核实原操作")}
+      description={<div className={styles.proofControls}>
+        <span>{t("处置流水号")} · {verified.eventId}</span>
+        {verified.ref.funding && <><span>{t("原资金流水号")} · {verified.ref.funding.sourceEventId}</span>
+          <span>{t("凭证引用")} · {verified.ref.funding.evidenceFileAssetId}</span></>}
+      </div>} />}
     {canRefund && <Button disabled={!ready} onClick={() => open("refund")}>{title("refund")}</Button>}
     {canCapture && <Button disabled={!ready} onClick={() => open("capture")}>{title("capture")}</Button>}
     <Modal presentation="side" open={!!action} title={title(action ?? "refund")} destroyOnHidden
-      onCancel={() => editor.dismiss(close)} closable={!uploading && !editor.busy} cancelButtonProps={{ disabled: uploading || editor.busy }}
+      onCancel={() => { if (!uploading) editor.dismiss(close); }} closable={!uploading && !editor.busy} cancelButtonProps={{ disabled: uploading || editor.busy }}
       confirmLoading={editor.busy} okText={t("核实并登记")} onConfirm={editor.confirm} okButtonProps={{ disabled: !ready || !selected || max <= 0 }}>
       <div className={styles.stack}>
         <Alert type="warning" showIcon title={t(rental ? "只登记已在线下实际退回的租金，本操作不会划款。" : "仅登记已完成的线下退押或核准抵扣，本操作不会划款。")}
           description={order.orderNo + " · " + t(rental ? "待退款" : "押金余额") + " " + money(rental ? limit : funding.deposit.balance)} />
         {notice && <Alert type="error" title={notice} />}
-        <Form form={form} layout="vertical" disabled={!ready} {...editor.formProps} onValuesChange={(changed, values) => {
+        <Form form={form} layout="vertical" disabled={!ready} clearOnDestroy
+          initialValues={{ sourceEventId: choices.length === 1 ? choices[0].id : undefined, confirmed: false }}
+          {...editor.formProps} onValuesChange={(changed, values) => {
           if (!("confirmed" in changed)) form.setFieldValue("confirmed", false);
           if ("sourceEventId" in changed) form.setFieldValue("amount", undefined);
           editor.formProps.onValuesChange?.(changed, values);
         }}>
           <Form.Item name="sourceEventId" label={t(rental ? "原线下租金实收" : "原线下押金实收")} rules={[{ required: true }]}>
             <Select showSearch={{ optionFilterProp: "label" }} placeholder={t("选择原实收流水")}
-              options={(action === "capture" ? sources : receipts).map(row => ({ value: row.id,
+              options={choices.map(row => ({ value: row.id,
                 label: [new Date(row.at).toLocaleString(locale), showMethod(row), money(row.amount), row.id].join(" · ") }))} />
           </Form.Item>
           {selected && <p className={styles.location}>{t("原资金流水号")} · {selected.id}<br />
@@ -201,7 +218,7 @@ export function OfflineFundingActions({ order, account, funding, loading, refres
             rules={[{ required: true }, { validator: async (_, amount) => {
               if (!(amount > 0 && amount <= max) || roundMoney(amount) !== amount) throw new Error(t("请填写精确到分且不超过原实收和当前余额的金额"));
             } }]}>
-            <InputNumber disabled={!ready || !selected} min={0.01} prefix={rentalCurrencySymbol(order.currency)} style={{ width: "100%" }} />
+            <InputNumber disabled={!ready || !selected} step={0.01} prefix={rentalCurrencySymbol(order.currency)} style={{ width: "100%" }} />
           </Form.Item>
           <Form.Item name="evidenceFileAssetId" label={t("已完成的本单线下凭证引用")} rules={[{ required: true, pattern: validProofId, message: t("请输入本单已完成的原凭证编号") }]}>
             <OrderPaymentProof orderId={order.id} disabled={!ready} onBusy={setUploading} check={check} />

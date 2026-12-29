@@ -9,7 +9,7 @@ import { assertQuoteReadAccess } from "./server-quote-access";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitNoticeSource, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
-import { originalQuote, waitConversionSource, waitIntentConverted, waitIntentSource, waitOrderProof } from "./postgres-waitlist-order";
+import { listedWaitOrders, originalQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource, waitOrderProof } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_NOTICE_REASONS } from "./waitlist";
 import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
@@ -110,6 +110,7 @@ async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, insta
       ${actor.locations ? sql`AND (v.id IS NULL OR v.places <@ CAST(${locations} AS JSONB))` : sql``} LIMIT 10001`);
   if (totals.length > 10000) throw new ConflictException("候补成交原件较多，请缩短统计期间或选择地点和型号");
   if (totals.some(row => row.verified !== true)) throw new ConflictException("候补成交与原建单收据待核对，暂不能汇总");
+  await verifyWaitTradeKeys(tx, actor, totals);
   return totals;
 }
 export class WaitRead {
@@ -214,9 +215,10 @@ export class WaitRead {
       const rows = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i WHERE ${where}
         ORDER BY i."queuedAt",i.id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`);
       const [count] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT COUNT(*)::int AS total FROM rental_waitlist_intents i WHERE ${where}`);
-      const orders = await visibleOrders(tx, actor, rows.flatMap(row => row.orderId ? [row.orderId] : []));
+      const visible = await visibleOrders(tx, actor, rows.flatMap(row => row.orderId ? [row.orderId] : []));
+      const orders = await listedWaitOrders(tx, actor, visible);
       return { page, pageSize, total: count.total, items: rows.map(row => ({ ...viewIntent(row, !actor.client, at),
-        orderId: row.orderId && orders.has(row.orderId) ? row.orderId : undefined })) };
+        orderId: orders.get(row.id) })) };
     }, "RepeatableRead");
   }
   detail(actor: WaitActor, id: string, { page = 1, pageSize = 20 }: WaitlistPaging = {}): Promise<WaitlistDetail> {
