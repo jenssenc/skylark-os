@@ -204,7 +204,13 @@ export type ChargeCollection = z.infer<typeof ChargeCollection>;
 export const MovementBalanceSchema = z.object({ movementId: SettlementId, confirmedAmount: BillingMoney, refundedAmount: BillingMoney,
   allocatedAmount: BillingMoney, availableAmount: BillingMoney, reservedRefundAmount: BillingMoney, refundableAmount: BillingMoney }).strict();
 export type MovementBalance = z.infer<typeof MovementBalanceSchema>;
+export const CloseoutDocumentLine = z.object({ kind: z.enum(["through", "carrier"]), sourceId: SettlementId,
+  lineId: SettlementId, label: z.string().min(1), unit: z.string().min(1), expected: BillingDecimal,
+  covered: BillingDecimal.nullable(), state: z.enum(["covered", "missing", "short", "excess", "review", "operator"]),
+  documents: z.array(z.object({ id: SettlementId, revision: Revision, number: z.string().min(1) }).strict()) }).strict();
+export type CloseoutDocumentLine = z.infer<typeof CloseoutDocumentLine>;
 export const CloseoutDetails = z.object({ sourceVersion: z.string().min(1).max(191),
+  documentLines: z.array(CloseoutDocumentLine).optional(),
   quantities: z.array(z.object({ cargoId: SettlementId, unit: z.string().min(1).max(80), contracted: BillingDecimal, firstReceived: BillingDecimal.nullable(),
     title: z.string().min(1).optional(), received: BillingDecimal.optional(), handedOver: BillingDecimal.optional(),
     terminatedDelivery: BillingDecimal.optional(), requiredDelivery: BillingDecimal.optional(),

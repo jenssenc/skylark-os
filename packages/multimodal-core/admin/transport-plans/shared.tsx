@@ -14,9 +14,9 @@ export const planUnit = (unit: string) => unit === "container" ? "箱" : unitLab
 export { at, destination, modeLabels, options, permit, unitLabels } from "../transport-resources/shared";
 export { dateField, noteField, quantityField, textField, ReferenceSelect } from "../transport-resources/fields";
 export const usePlansNavigation = useTransportNavigation;
-export const planKinds: Record<PlanRecordKind, string> = { plan: "运输计划", reverse_plan: "逆向运输计划", batch: "货物批次", position: "货物位置", movement: "货物移动", reservation: "出库预留", hold: "货物隔离", commission: "分段委托", document: "联运单证草稿" };
-export const planStates: Record<string, string> = { draft: "草稿", confirmed: "已确认", superseded: "历史计划", recorded: "已登记", reserved: "有效预留", released: "已解除", consumed: "已转装载", frozen: "已隔离",
-  pending: "待对方接受", accepted: "已接受", rejected: "已拒绝", change_requested: "对方建议变更", cancel_pending: "取消待确认", cancelled: "已取消" };
+export const planKinds: Record<PlanRecordKind, string> = { plan: "运输计划", reverse_plan: "逆向运输计划", batch: "货物批次", position: "货物位置", movement: "货物移动", reservation: "出库预留", hold: "货物隔离", commission: "分段委托", document: "联运单证" };
+export const planStates: Record<string, string> = { draft: "草稿", pending_review: "签发待核验", returned: "已退回补正", confirmed: "已确认", superseded: "历史计划", recorded: "已登记", reserved: "有效预留", released: "已解除", consumed: "已转装载", frozen: "已隔离",
+  pending: "待对方接受", accepted: "已接受", rejected: "已拒绝", change_requested: "对方建议变更", cancel_pending: "取消待确认", cancelled: "已取消", invalidated: "原件已失效" };
 export function usePlanOperation(recordId?: string, enterpriseId?: string) {
   return useMultimodalOriginalOperation({ module: "transport-plans", receipt: PlansReceiptSchema.parse, lookup: PlansReceiptLookup.parse,
     identity: receipt => ({ id: receipt.records.find(value => value.id === recordId)?.id ?? receipt.records[0].id, tenantId: receipt.tenantId, enterpriseId: receipt.enterpriseId }) }, recordId, enterpriseId);
@@ -97,7 +97,7 @@ export function planRecordTitle(record: PlanRecord) {
     case "movement": return movementNames[record.value.movementType];
     case "reservation": return record.value.waybillId ? "运单预留" : record.value.bookingId ? "班期预留" : "计划预留";
     case "hold": return record.value.sourceId ? "业务隔离" : "人工隔离";
-    case "document": return record.value.proposedNumber || "待拟单号";
+    case "document": return record.value.state === "draft" ? record.value.proposedNumber || "待拟单号" : record.value.registration.number;
   }
 }
 
@@ -129,7 +129,7 @@ export function PlanRecordFacts({ record }: { record: PlanRecord }) {
     {record.kind === "batch" && <ListSection title="批次来源"><RecordFacts items={[{ key: "title", label: "名称", value: record.value.title }, { key: "sources", label: "来源数量", value: record.value.sources.map(value => `${value.batchId}：${value.quantity} ${planUnit(record.value.unit)}`).join("；") || "原合同首接", wide: true }]} /></ListSection>}
     {(record.kind === "reservation" || record.kind === "hold") && <ListSection title="货物占用"><RecordFacts items={[{ key: "quantity", label: "数量", value: `${record.value.quantity} ${planUnit(record.value.unit)}` },
       { key: "position", label: "原位置", value: record.value.positionId }, { key: "evidence", label: "依据", value: "reason" in record.value ? record.value.reason : record.value.evidence, wide: true }]} /></ListSection>}
-    {record.kind === "document" && <ListSection title="联运单证草稿"><RecordFacts items={[{ key: "issuer", label: "拟签发主体", value: record.value.issuerLegalName }, { key: "number", label: "拟单证编号", value: record.value.proposedNumber || "待拟定" },
-      { key: "received", label: "实际接收量", value: record.value.receivedCargo.map(line => `${line.quantity} ${planUnit(line.unit)}`).join("、") || "尚未收货" }, { key: "state", label: "效力", value: "尚未签发，电子签章未接入" }]} /></ListSection>}
+    {record.kind === "document" && <ListSection title="联运单证"><RecordFacts items={[{ key: "issuer", label: "签发主体", value: record.value.issuerLegalName }, { key: "number", label: record.value.state === "draft" ? "拟单证编号" : "登记单证号", value: planRecordTitle(record) },
+      { key: "received", label: "实际接收量", value: record.value.receivedCargo.map(line => `${line.quantity} ${planUnit(line.unit)}`).join("、") || "尚未收货" }, { key: "state", label: "签发依据", value: record.value.state === "draft" ? "尚未签发" : record.value.registration.originalReference }]} /></ListSection>}
   </RecordDetailStack>;
 }

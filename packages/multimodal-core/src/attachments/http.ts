@@ -10,7 +10,24 @@ export const AttachmentUploadReceipt = z.object({ sessionId: z.string(), fileAss
 export const AttachmentUploadLookup = AttachmentUploadReceipt.nullable();
 const DownloadReference = z.object({ fileAssetId: z.string(), provider: z.string(), mode: z.literal("provider"),
   downloadUrl: z.string().url(), expiresAt: z.string().datetime() }).strict();
+const documentFile = { method: "POST", audience: "operator", permission: "plans:read", purpose: "business",
+  startsNewBusiness: false, scenes: ["transport_document"] } as const;
 export const MULTIMODAL_ATTACHMENT_HTTP = {
+  transportDocumentFileList: { ...documentFile, path: "attachments/transport-documents/files", summary: "读取本单证可见原件",
+    action: "list", body: AttachmentList, response: AttachmentFilePage },
+  transportDocumentFileUpload: { ...documentFile, permission: "plans:manage", startsNewBusiness: true,
+    path: "attachments/transport-documents/uploads", summary: "准备联运单证原件上传", action: "createUpload", body: AttachmentUpload, response: AttachmentUploadReceipt },
+  transportDocumentFileObserve: { ...documentFile, path: "attachments/transport-documents/upload-observation", summary: "核对原联运单证上传",
+    action: "readUpload", body: AttachmentOriginalUpload, response: AttachmentUploadReceipt },
+  transportDocumentFileObserveKey: { ...documentFile, path: "attachments/transport-documents/upload-key-observation", summary: "按原操作查联运单证上传",
+    action: "readUploadKey", body: AttachmentOriginalUploadKey, response: AttachmentUploadLookup },
+  transportDocumentFileComplete: { ...documentFile, permission: "plans:manage", path: "attachments/transport-documents/upload-completion",
+    summary: "冻结联运单证原文件", action: "completeUpload", body: AttachmentCompletion,
+    response: z.object({ status: z.literal("active"), proof: AttachmentProof }).strict() },
+  transportDocumentFileInspect: { ...documentFile, path: "attachments/transport-documents/inspect", summary: "核实联运单证原件版本",
+    action: "inspect", body: AttachmentDownload, response: AttachmentProof },
+  transportDocumentFileDownload: { ...documentFile, path: "attachments/transport-documents/download", summary: "按当前权限下载联运单证原件",
+    action: "download", body: AttachmentDownload, response: DownloadReference },
   attachmentInvoiceList: { method: "POST", path: "attachments/invoices/files", audience: "operator", permission: "invoices:read", purpose: "business",
     startsNewBusiness: false, summary: "读取当前对象获权文件列表", body: AttachmentList, response: AttachmentFilePage, action: "list", scenes: ["invoice_business","invoice_request","invoice_book"] },
   attachmentCloseoutList: { method: "POST", path: "attachments/closeouts/files", audience: "operator", permission: "settlements:read", purpose: "business",

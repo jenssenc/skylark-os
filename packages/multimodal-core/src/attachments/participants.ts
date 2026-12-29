@@ -6,6 +6,8 @@ import { createMerchantAttachmentParticipants } from "./merchant";
 import { createPortalAttachmentSources, type PortalAttachmentDependencies } from "./portal";
 import type { AttachmentContexts, AttachmentFileApplication, AttachmentFiles, AttachmentOwner, DeliveryAttachmentDependencies, SupportAttachmentDependencies, WeighingAttachmentDependencies } from "./ports";
 import { createDeliveryAttachmentParticipants } from "./delivery";
+import type { TransportDocumentAttachmentDependencies } from "./ports";
+import { createTransportDocumentAttachments } from "./transport-document";
 import { createSupportAttachmentParticipants } from "./support";
 import { createWeighingAttachmentParticipants } from "./weighing";
 import { MERCHANT_VERIFICATION_FILE_BINDING } from "../integrations/merchant-verification/files";
@@ -16,6 +18,7 @@ export function createMultimodalAttachmentParticipants<Native>(input: {
   contexts: AttachmentContexts<Native>; files: AttachmentFiles<Native>;
   finance: FinanceAttachmentDependencies<Native>; portal: PortalAttachmentDependencies<Native>;
   delivery?: DeliveryAttachmentDependencies<Native>;
+  transportDocument?: TransportDocumentAttachmentDependencies<Native>;
   weighing?: WeighingAttachmentDependencies<Native>;
   support?: SupportAttachmentDependencies<Native>;
   customerVerification?: AttachmentSceneAuthority<Native>;
@@ -23,9 +26,11 @@ export function createMultimodalAttachmentParticipants<Native>(input: {
   const merchant = createMerchantAttachmentParticipants(input.contexts, input.files);
   const finance = createFinanceAttachmentSources(input.files, input.finance), portal = createPortalAttachmentSources(input.files, input.portal);
   const delivery = input.delivery ? createDeliveryAttachmentParticipants(input.contexts, input.files, input.delivery) : undefined;
+  const document = input.transportDocument ? createTransportDocumentAttachments(input.contexts, input.files, input.transportDocument) : undefined;
   const weighing = input.weighing ? createWeighingAttachmentParticipants(input.contexts, input.files, input.weighing) : undefined;
   const support = input.support ? createSupportAttachmentParticipants(input.contexts, input.files, input.support) : undefined;
   const authorities = [merchant.authority,
+    ...(document ? [document.authority] : []),
     ...(input.customerVerification ? [createAttachmentAuthority("customer_verification",input.contexts,input.customerVerification)] : []),
     ...(["invoice_business", "invoice_request", "invoice_book", "closeout_business"] as const).map(scene => createAttachmentAuthority(scene, input.contexts, finance)),
     ...(["portal_content", "portal_application", "portal_cooperation"] as const).map(scene => createAttachmentAuthority(scene, input.contexts, portal)),
@@ -33,12 +38,14 @@ export function createMultimodalAttachmentParticipants<Native>(input: {
   const listFiles = createAttachmentListReader(input.contexts, input.files, authorities, (context, target) => target.scene === "merchant"
     ? assertMerchantEnterprise(context, target.id, "payment-integrations:read")
     : target.scene === "delivery_receipt" ? delivery ? delivery.authorizeTargetIn(context, target, false) : attachmentUnavailable("原纸签文件上下文")
+    : target.scene === "transport_document" ? document ? document.authorizeTargetIn(context, target, false) : attachmentUnavailable("原联运单证文件上下文")
     : target.scene === "handover_weighing" ? weighing ? weighing.authorizeTargetIn(context, target, false) : attachmentUnavailable("原双磅文件上下文")
     : target.scene === "support_case" ? support ? support.authorizeTargetIn(context, target, false) : attachmentUnavailable("原客服附件上下文")
     : target.scene === "customer_verification" ? attachmentDenied("认证原件只能逐份核对")
     : target.scene.startsWith("invoice_") || target.scene === "closeout_business" ? finance.authorizeTargetIn(context, target, false) : portal.authorizeTargetIn(context, target, false));
   const application = (value: AttachmentFileApplication) => new MultimodalAttachmentApplication(input.contexts, input.files, value, authorities, undefined, listFiles);
   return { authorities, ledgerAuthority: createAttachmentLedgerAuthority(input.contexts, input.files, authorities), merchantFiles: merchant.source,
+    verifySignedFileIn: document?.verifySignedFileIn,
     invoiceSources: { attachment: finance.invoiceAttachment }, settlementSources: { attachment: finance.settlementAttachment }, portalFiles: portal.source,
     /** 公共Application完成场景登记后再传回原实例；此处没有另一个上传器。 */
     application,

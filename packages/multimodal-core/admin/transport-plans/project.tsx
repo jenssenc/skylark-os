@@ -474,6 +474,10 @@ function ProjectWorkspace({ enterpriseId, projectId }: { enterpriseId: string; p
       ? { id: "back", kind: "navigate", label: "返回原运单", slot: "navigation", permissions: permit("waybills:read"),
         to: destination("waybills-detail", { enterpriseId, kind: "waybill", recordId: params.sourceWaybillId }) }
       : { id: "back", kind: "navigate", label: "企业运输", slot: "navigation", to: destination("transport-plans-enterprise", { enterpriseId }) }];
+  if (data?.mode === "SINGLE_LEAD" && activeOwn.length === 1 && data.projectId === projectId) actions.push({
+    id: "through-documents", kind: "navigate", label: "联运单证", permissions: permit("plans:read"),
+    disabled: editor.dirty || editor.busy || operation.unknown || operation.busy || query.fetchStatus !== "idle" || !query.isSuccess,
+    to: destination("transport-plans-documents", { enterpriseId, orderId: activeOwn[0].orderId, recordId: "new" }) });
   if (canManage && data?.visibility === "coordination") actions.push({ id: "edit", kind: "navigate", label: draft ? "编辑共同计划" : latest ? "准备后继计划" : "编辑首版共同计划", permissions: permit("plans:manage"),
     to: destination("transport-project-plan-edit", { enterpriseId, projectId, recordId: draft?.id ?? latest?.id ?? "new", mode: draft ? "edit" : "new" }) });
   if (operation.unknown) actions.push({ id: "recover", kind: "command", label: "读取原办理结果", execute: async () => { const value = await operation.reconcile(); editor.markClean(); return value; } });

@@ -51,6 +51,15 @@ export class PostgresTransportPlansRepository implements TransportPlansRepositor
     const record = PlanRecordSchema.parse(rows[0].body);
     return this.decode({ ...rows[0], supplierEnterpriseId: record.kind === "commission" ? record.value.supplierEnterpriseId : null }).value as PlanRecordOf<Kind>;
   }
+  async documentNumberInUse(enterpriseId: string, documentId: string, number: string) {
+    // 原写事务已持有租户锁。曾核实的签发号随历史版本保留，退补且未生效的登记不占号。
+    const rows = await this.tx.$queryRaw<{ id: string }[]>(sql`SELECT c."id" FROM "multimodal_plan_records" c
+      JOIN "multimodal_plan_versions" v ON v."tenant_id"=c."tenant_id" AND v."id"=c."id" AND v."kind"=c."kind"
+      WHERE c."tenant_id"=${this.tenantId} AND c."enterprise_id"=${enterpriseId} AND c."kind"='document' AND c."id"<>${documentId}
+        AND normalize(btrim(v."body" #>> '{value,registration,number}'), NFKC)=${number.normalize("NFKC").trim()}
+        AND (v."body" #>> '{value,state}'='recorded' OR (v."revision"=c."revision" AND c."state"='pending_review')) LIMIT 1`);
+    return rows.length > 0;
+  }
   async records<Kind extends PlanRecordKind>(orderId: string, kind: Kind): Promise<PlanRecordOf<Kind>[]> {
     const rows = await this.tx.$queryRaw<Indexed[]>(sql`SELECT ${columns}${reverseColumns(kind)} FROM "multimodal_plan_records" c JOIN "multimodal_plan_versions" v
       ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision WHERE c.tenant_id=${this.tenantId} AND c.order_id=${orderId} AND c.kind=${kind} ORDER BY c.id`);

@@ -7,6 +7,7 @@ import { expectPlanRevision, plansOperationFingerprint, PlansWorkflow } from "./
 import type { PlansContext } from "./ports";
 import { planConflict, validatePlan } from "./rules";
 import type { PlansCargo } from "./cargo";
+import { documentCargo, type TransportDocuments } from "./documents";
 
 export interface PlanConfirmationPreparation {
   kind: "legacy"; plan: TransportPlan; basePlan: TransportPlan | null;
@@ -14,7 +15,7 @@ export interface PlanConfirmationPreparation {
 }
 
 export class PlansVersions {
-  constructor(readonly workflow: PlansWorkflow, readonly cargo: PlansCargo) {}
+  constructor(readonly workflow: PlansWorkflow, readonly cargo: PlansCargo, private readonly documents?: TransportDocuments) {}
   private async preserve(context: PlansContext, previous: TransportPlan, next: TransportPlan) {
     const { workflow } = this;
     if (!workflow.dependencies.executionFacts) planConflict("原运单执行观察尚未接入，不能确认替换已有计划");
@@ -127,9 +128,25 @@ export class PlansVersions {
   document(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const command = SaveTransportDocumentDraft.parse(input), { workflow } = this;
     return workflow.change(principal, enterpriseId, "plans:manage", "save_document", command.id ?? command.orderId, command, false, async context => {
-      const order = await workflow.order(context, enterpriseId, command.orderId), enterprise = await context.store.find(enterpriseId), plan = await workflow.get(context, "plan", command.planId);
+      const order = await workflow.contract(context, enterpriseId, command.orderId), enterprise = await context.store.find(enterpriseId);
       const previous = command.id ? await workflow.get(context, "document", command.id) : undefined; expectPlanRevision(previous, command.expectedRevision);
-      if (plan.enterpriseId !== enterpriseId || plan.orderId !== order.id || plan.state !== "confirmed" || previous && (previous.enterpriseId !== enterpriseId || previous.orderId !== order.id)) planConflict("单证草稿须引用本合同已确认计划");
+      if (previous && (previous.enterpriseId !== enterpriseId || previous.orderId !== order.id || previous.state !== "draft"))
+        planConflict("仅可编辑本合同尚未登记的单证草稿");
+      if (order.projectScope) {
+        if (!this.documents || order.projectScope.mode !== "SINGLE_LEAD") return planConflict("分段直签沿各合同承运原单办理，不能建立全程单证");
+        const source = await this.documents.sourceIn(context, enterpriseId, order.id, command.id);
+        if (command.planId !== source.planId || command.expectedPlanRevision !== source.planRevision)
+          throw new MultimodalError("revision_conflict", "项目计划已变化，请重新核实单证范围");
+        const value: TransportDocumentDraft = { ...workflow.stamp(context, enterpriseId, order.id, previous), state: "draft",
+          planId: source.planId, planRevision: source.planRevision, issuerLegalName: source.issuerLegalName, proposedNumber: command.proposedNumber,
+          receivedCargo: documentCargo(source.receipts), receiptMovementIds: source.receipts.map(row => row.movementId),
+          evidence: command.evidence, signatureConnection: "not_connected" };
+        await context.store.transportPlans.save({ kind: "document", value }, command.expectedRevision);
+        return workflow.result(context, command.operationId, "save_document", enterpriseId, [{ kind: "document", value }]);
+      }
+      const plan = await workflow.get(context, "plan", command.planId);
+      if (command.expectedPlanRevision !== undefined) expectPlanRevision(plan, command.expectedPlanRevision);
+      if (plan.enterpriseId !== enterpriseId || plan.orderId !== order.id || plan.state !== "confirmed") planConflict("单证草稿须引用本合同已确认计划");
       const ledger = await this.cargo.ledgerIn(context, enterpriseId, order.id), movements = await context.store.transportPlans.records(order.id, "movement");
       const value: TransportDocumentDraft = { ...workflow.stamp(context, enterpriseId, order.id, previous), state: "draft", planId: plan.id, planRevision: plan.revision,
         issuerLegalName: enterprise!.legalName, proposedNumber: command.proposedNumber,

@@ -69,6 +69,8 @@ function PlanDetail({ supplier }: { supplier: boolean }) {
   const back = supplier ? destination("transport-plans-enterprise", { enterpriseId }) : value ? destination("transport-plans-order", { enterpriseId, orderId: value.orderId }) : destination("transport-plans");
   const navigationUnavailable = unavailable || !query.isSuccess || query.fetchStatus !== "idle" || query.isPlaceholderData || editor.busy || editor.dirty;
   const actions: CoreAdminPageAction<Values>[] = [{ id: "back", kind: "navigate", label: supplier ? "受托任务" : "运输工作台", slot: "navigation", to: back }];
+  if (record?.kind === "document") actions.push({ id: "through-document", kind: "navigate", label: "签发登记与历史", permissions: permit("plans:read"),
+    disabled: navigationUnavailable, to: destination("transport-plans-documents", { enterpriseId, orderId: record.value.orderId, recordId }) });
   if (operation.unknown) actions.push({ id: "reconcile", kind: "command", label: "核对原办理", execute: async () => { const result = await operation.reconcile(); editor.markClean(); return result; } });
   else if (operation.receipt) actions.push({ id: "reload", kind: "command", label: "读取当前版本继续办理", execute: async () => { await query.refetch({ throwOnError: true }); operation.prepareNext(); form.resetFields(); setAction(undefined); editor.markClean(); } });
   else {

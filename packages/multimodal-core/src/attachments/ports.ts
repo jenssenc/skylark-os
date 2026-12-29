@@ -8,6 +8,8 @@ import type { PortalAccess, PortalReadContext, PortalStore } from "../portal/por
 import type { OrdersRepository } from "../orders/ports";
 import type { MerchantVerificationAccess, MerchantVerificationRepository } from "../integrations/merchant-verification/ports";
 import type { AttachmentTarget } from "./contracts";
+import type { PlansContext } from "../transport-plans/ports";
+import type { MultimodalTransportPlansService } from "../transport-plans/service";
 import type { ExceptionsContext } from "../exceptions/ports";
 import type { ExceptionsWorkflow } from "../exceptions/context";
 import type { HandoversContext } from "../handovers/ports";
@@ -28,6 +30,12 @@ export interface AttachmentContext<Native> {
   selection?: Pick<AttachmentOwner, "merchantRecordId" | "invoiceBookId" | "cooperationId">;
 }
 export interface AttachmentPortalContext<Native> { native: Native; read: PortalReadContext }
+export interface TransportDocumentAttachmentDependencies<Native> {
+  plans: Pick<MultimodalTransportPlansService, "workflow" | "assertReadIn">;
+  contextIn(original: AttachmentContext<Native> | PlansContext, write: boolean): {
+    attachment: AttachmentContext<Native>; plans: PlansContext;
+  };
+}
 export interface AttachmentContexts<Native> {
   authorityKey(tenantId: string): string;
   withActor<T>(native: Native | undefined, write: boolean, work: (context: AttachmentContext<Native>) => Promise<T>, startsNewBusiness?: boolean): Promise<T>;

@@ -92,6 +92,18 @@ export class PlansWorkflow {
         const source = ReversePlanSourceSchema.parse(await this.dependencies.reverseTransport!.sourceIn(context, reverse.source.pickupId));
         if (JSON.stringify(source) !== JSON.stringify(reverse.source)) planDenied("当前原接回范围不能读取此逆向计划收据");
       }
+      if (reference.kind === "document" && receipt.action !== "save_document") {
+        await this.enterprise(context, receipt.enterpriseId, "plans:read");
+        const original = await context.store.transportPlans.version("document", reference.id, reference.revision);
+        const order = await context.store.orders.get("order", receipt.orderId);
+        if (!order || order.tenantId !== receipt.tenantId || order.enterpriseId !== receipt.enterpriseId || order.kind !== "transport"
+          || !original || original.tenantId !== receipt.tenantId || original.orderId !== order.id || original.enterpriseId !== receipt.enterpriseId
+          || original.id !== reference.id || original.state !== reference.state || original.revision !== reference.revision)
+          return planDenied("原联运单证收据与合同或历史修订不符");
+        const operationId = original.state === "pending_review" ? original.registration.operationId
+          : original.state === "invalidated" ? original.invalidation.operationId : original.state === "draft" ? null : original.review.operationId;
+        if (operationId !== receipt.operationId) return planDenied("单证收据与本次办理不符");
+      }
     }
   }
   change<Input extends { operationId: string }>(principal: CorePrincipal, enterpriseId: string, permission: PlanPermission, action: PlansReceipt["action"],

@@ -23,7 +23,7 @@ export interface CloseoutDetailsOptions<Native extends object> {
   nativeIn(context: Pick<SettlementContext, "store" | "access">): Native;
   contextIn(store: SettlementStore, access: SettlementAccess): CloseoutDetailsContext;
   orders(): Pick<MultimodalOrdersService, "assertReadIn">;
-  plans(): Pick<MultimodalTransportPlansService, "assertReadIn">;
+  plans(): Pick<MultimodalTransportPlansService, "assertReadIn"> & Partial<Pick<MultimodalTransportPlansService, "documents">>;
   waybills(): Pick<MultimodalWaybillsService, "assertReadIn">;
   exceptions(): Pick<MultimodalExceptionsService, "assertReadIn" | "fulfillmentIn" | "cargo">;
 }
