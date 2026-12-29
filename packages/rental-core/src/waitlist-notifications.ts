@@ -47,10 +47,14 @@ export async function waitSmsVariables(tx: WaitTx, { tenantId, workspaceId }: Wa
     expiresAt: expiresAt.toISOString(), entry: waitNoticeEntry(opportunityId, serviceCode) };
 }
 const labels = ["items", "period", "observedAt", "expiresAt", "entry"];
-/** 按位置传值的短信渠道必须遵循原模板正文顺序，JSONB 对象的字段顺序不是模板顺序。 */
+/** 渠道按正文顺序取值，会去重并把未提供的值变成空串。预览和派发均拒绝错位或缺值的模板。 */
 export function waitSmsKeys(body: string, schema: Record<string, unknown>) {
-  const keys = [...new Set(Array.from(body.matchAll(/\{\{(\w+)\}\}/gu), match => match[1]))];
-  if (keys.length > 20 || !labels.every(key => keys.includes(key)) || !keys.every(key => Object.hasOwn(schema, key))) return;
+  if (typeof body !== "string" || !schema || typeof schema !== "object" || Array.isArray(schema)) return;
+  const slot = /\{\{(\w+)\}\}/gu;
+  const keys = Array.from(body.matchAll(slot), match => match[1]);
+  if (keys.length !== labels.length || !labels.every(key => keys.includes(key) && Object.hasOwn(schema, key))
+    || /\{\{|\}\}/u.test(body.replace(slot, "")) || Object.entries(schema).some(([key, rule]) => !rule || typeof rule !== "object"
+      || !("required" in rule) || typeof rule.required !== "boolean" || rule.required && !labels.includes(key))) return;
   return keys;
 }
 const changed = () => new ConflictException("候补批次或方案已变化，请重新预览");
@@ -117,13 +121,17 @@ export class WaitNotifications {
     const template = templates[0];
     if (templates.length !== 1 || !/^[A-Za-z0-9_.-]{1,191}$/u.test(template.providerTemplateCode ?? "")
       || !waitSmsKeys(template.body, template.variableSchema)
-      || Object.entries(template.variableSchema).some(([key,v]) => v.required && !labels.includes(key))
       || !await this.sms.hasEnabledProvider(tenantId)) return;
     return { context, template };
   }
   private async evaluate(actor: WaitActor, row: WaitRow, result: WaitlistMatch, policy: RentalWaitlistPolicy, template?: RentalNotificationTemplateV1) {
     const { tenantId, workspaceId, actorId } = actor;
     return this.store.access.run(actor, async tx => {
+      // 员工代改持客户锁再锁意向；预览和确认也沿同一顺序，不能持意向等客户。
+      const contact = row.fields.consent?.sms && result.status === "available" ? await waitCustomer(tx, actor, row.customerId).catch(error => {
+        if (error instanceof ForbiddenException) return undefined;
+        throw error;
+      }) : undefined;
       const current = await waitRow(tx, actor, row.id, true);
       await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
       // 逐项查货在事务外进行。已过期、暂停或改过条件的单项不能写回旧观察，也不应挡住后续合格者。
@@ -168,10 +176,6 @@ export class WaitNotifications {
       const [opp] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities WHERE "tenantId"=${tenantId}
         AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND supply=${supply} FOR UPDATE`);
       if (!opp || opp.revision !== row.revision || opp.logId || opp.expiresAt.getTime()<=Date.now()) return { reason: "no_new_opportunity" };
-      const contact = await waitCustomer(tx, actor, row.customerId).catch(error => {
-        if (error instanceof ForbiddenException) return undefined;
-        throw error;
-      });
       const reason = !current.fields.consent?.sms ? "not_consented" : !contact?.phone ? "contact_unavailable"
         : this.store.access.contactKey(actor,row.customerId,contact.phone) !== row.contactHash ? "contact_changed"
         : !template ? "channel_unavailable" : !await waitFrequency(tx, row, policy) ? "frequency_limited" : undefined;
@@ -295,20 +299,26 @@ export class WaitNotifications {
       verified.push({ row, result });
     }
     return this.store.access.run(actor, tx => this.store.command(tx, actor, operationId, request, async () => {
-      // 同地点批次在确认阶段串行，地点锁在供给读完后才取得，不占用库存。
+      // 登记新意向会先锁客户、再由地点外键取锁。按稳定顺序锁定本批客户，再取地点锁；
+      // 实际办理仍按预览的队列顺序，不能用取锁顺序重排或越过单项复验。
+      const contacts = new Map<string, Awaited<ReturnType<typeof waitCustomer>>>();
+      for (const customerId of [...new Set(verified.map(({ row }) => row.customerId))].sort())
+        contacts.set(customerId, await waitCustomer(tx, actor, customerId));
       const places = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_fulfillment_locations WHERE "tenantId"=${tenantId}
-        AND "workspaceId"=${workspaceId} AND id=${locationId} AND status='enabled' FOR UPDATE`);
+        AND "workspaceId"=${workspaceId} AND id=${locationId} AND status='enabled' FOR NO KEY UPDATE`);
       if (!places.length) throw changed();
       await checkInterval(tx, actor, locationId, policy);
       const batchId = randomUUID();
       for (const { row, result } of verified) {
+        const contact = contacts.get(row.customerId);
         const current = await waitRow(tx, actor, row.id, true);
+        if (!contact || current.customerId !== row.customerId) throw changed();
         requireActive(current, row.revision);
         await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
         const [op] = await tx.$queryRaw<Opportunity[]>(sql`SELECT * FROM rental_waitlist_opportunities WHERE "tenantId"=${tenantId}
           AND "workspaceId"=${workspaceId} AND "intentId"=${row.id} AND id=${row.opportunityId} AND "previewKey"=${batchKey}
           AND "previewBy"=${actorId} AND "logId" IS NULL AND reason IS NULL AND supply=${current.supply} FOR UPDATE`);
-        const candidate = waitNoticeCandidate(result), contact = await waitCustomer(tx, actor, current.customerId);
+        const candidate = waitNoticeCandidate(result);
         const observed = new Date(result.observedAt);
         if (!op || !candidate || current.orderBound || !current.available || current.supply !== row.supply
           || op.revision !== current.revision || op.previewSize !== verified.length || op.observedAt > observed

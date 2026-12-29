@@ -56,6 +56,7 @@ export function AssetAccountingPage(context: RentalCatalogPageContext) {
     // 原订单定位只随首次钻取生效，换月、切换口径及更改核算项后查看对应的完整明细。
     next.delete("fromOrder");
     next.delete("entry");
+    next.delete("serviceMonth");
     for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
     setParams(next, { replace: true });
   };
@@ -116,6 +117,7 @@ function Accounting({ context, target, month, params, change }: Props) {
     const next = new URLSearchParams(params);
     next.delete("fromOrder");
     next.delete("entry");
+    next.delete("serviceMonth");
     next.set("month", selectedMonth);
     if (tab) next.set("tab", tab);
     else next.delete("tab");
@@ -208,7 +210,7 @@ function Accounting({ context, target, month, params, change }: Props) {
               { key: "activated", label: t("启用时间"), value: at(view.activatedAt) }, { key: "exited", label: t("退出时间"), value: at(view.exitedAt) }
             ]} />
             <AssetPeriodLedger context={context} view={view} tabKey={params.get("tab")} metricKey={params.get("metric")}
-              fromOrder={params.get("fromOrder")} entryKey={params.get("entry")}
+              fromOrder={params.get("fromOrder")} entryKey={params.get("entry")} serviceMonth={params.get("serviceMonth")}
               selectTab={(tab, selected = month, metric) => change({ tab, month: selected, metric })}
               can={can} disabled={disabled} check={() => check(view)} open={edit => {
               check(edit.view);

@@ -216,6 +216,14 @@ export class WaitStore {
     const source = actor.client ? "personal" : "delegated";
     const action = "action" in input ? input.action : "intentId" in input ? "revise" : "register";
     return this.access.run(actor, tx => this.command(tx, actor, operationId, { action, input }, async () => {
+      // 员工不能凭请求中的客户号先锁他人主档。先核委托，取客户锁和意向锁后仍核当前范围及修订。
+      if (!actor.client) {
+        const sourceRow = "intentId" in input ? await waitRow(tx, actor, input.intentId) : undefined;
+        if (sourceRow && sourceRow.customerId !== customerId) throw new NotFoundException("候补不存在");
+        const terms = sourceRow?.fields ?? ("fields" in input ? input.fields : undefined);
+        if (!terms) throw new NotFoundException("候补不存在");
+        await this.access.delegate(tx, actor, customerId, waitLocations(terms.demand), grant);
+      }
       // 空队列也有稳定互斥点；不同设备或不同员工同刻登记，按客户串行判断有效重复。
       await tx.$queryRaw(sql`SELECT id FROM customer_profiles WHERE "tenantId"=${tenantId} AND id=${customerId} FOR UPDATE`);
       const prev = "intentId" in input ? await waitRow(tx, actor, input.intentId, true) : undefined;

@@ -76,7 +76,11 @@ Page({
     this.query = query;
     this.unsubscribe = sessionEvents.on(event => {
       if (event.type === "refreshed" && this.owner?.current()) return;
-      if (event.type === "service-changed" && event.serviceCode === this.switchingTo && this.visible && this.data.busy) return;
+      if (event.type === "service-changed" && event.serviceCode === this.switchingTo && this.visible && this.data.busy) {
+        // 会话先换发，原清单随后才完成保护检查。这段时间立即撤下旧空间内容。
+        this.setData({ ...initial(), busy: true });
+        return;
+      }
       this.invalidate(); this.setData({ ...initial(), loading: false, error: "会话已变化，请重新进入我的候补" });
     });
   },
@@ -224,21 +228,28 @@ Page({
     const target = this.data.workspaces.find(row => row.code === service);
     const principal = principalVersion();
     if (!this.current(generation) || this.data.busy || !session || !target) return;
+    // 只有明确指向原空间的回跳可以携带意向。手动切换服务只保留旧提醒的机会定位。
+    const destination: Record<string, string> = this.data.mode === "switch" ? { ...this.query, service, page: "1" }
+      : { service, opportunityId: this.data.opportunity, page: "1" };
     this.switchingTo = service;
     this.setData({ busy: true, error: "" });
     try {
       const switched = await ensureServiceForOrder(service, target.name);
-      if (!this.visible || generation !== this.generation || !switched) return;
+      if (!this.visible || generation !== this.generation) return;
+      if (!switched && this.current(generation)) return;
       const next = currentSession();
-      if (principalVersion() !== principal || next?.tenantCode !== session.tenantCode || next.customer.customerType !== "personal"
+      if (!switched || principalVersion() !== principal || next?.tenantCode !== session.tenantCode || next.customer.customerType !== "personal"
         || next.customer.customerId !== session.customer.customerId || next.serviceCode !== service)
         throw new Error("服务或本人身份已变化，请重新进入我的候补");
-      // 只有明确指向原空间的回跳可以携带意向。手动切换服务只保留旧提醒的机会定位。
-      this.query = this.data.mode === "switch" ? { ...this.query, service, page: "1" }
-        : { service, opportunityId: this.data.opportunity, page: "1" };
+      this.query = destination;
       await this.load();
     } catch (error) {
-      if (this.visible && generation === this.generation) this.fail(error);
+      if (!this.visible || generation !== this.generation) return;
+      if (this.owner?.current()) this.fail(error);
+      else {
+        this.invalidate();
+        this.setData({ ...initial(), loading: false, mode: "denied", error: "服务或租赁清单已变化，请从候补清单重新进入。" });
+      }
     } finally {
       if (this.visible && generation === this.generation) {
         this.switchingTo = "";

@@ -31,7 +31,7 @@ import { OrderExtensionPreparationNotice } from "./OrderExtensionPreparationNoti
 import { OrderDocumentsPanel } from "./OrderDocumentsPanel";
 import { TableRefreshProvider } from "@rental-os/platform-admin/ui";
 import { CarrierShipmentPanel } from "./CarrierShipmentPanel";
-import { FEE_REVIEW_STATUS_COLORS, FEE_REVIEW_TYPE_LABELS, feeReviewStatusText, feeReviewAmountCeiling, feeReviewAmountError, hasPendingFeeReview } from "./orderFeeReview";
+import { FEE_REVIEW_STATUS_COLORS, FEE_REVIEW_TYPE_LABELS, feeReviewStatusText, feeReviewApprovalHint, feeReviewAmountCeiling, feeReviewAmountError, hasPendingFeeReview } from "./orderFeeReview";
 import { OrderDetailSummary, OrderMoney } from "./OrderDetailSummary";
 import { WaitlistOrderSource } from "./WaitlistOrderSource";
 import { OrderRentBasisPanel } from "./OrderRentBasisPanel";
@@ -595,15 +595,18 @@ function RentalOrderDetailContent() {
         reason: values.reason,
         amount: values.decision === "approved" && values.amount !== undefined ? Number(values.amount) : undefined
       }),
-    onSuccess: async (_data, values) => {
+    onSuccess: async (updated, values) => {
+      const decided = updated.feeReviews?.find(row => row.id === feeReview?.id && row.status === values.decision);
       setFeeReview(undefined);
       feeReviewForm.resetFields();
       await refresh();
-      // ORDER-CLOSE-02：批准只代表核定金额，不等于实际收退款；驳回也必须明确显示为驳回，
-      // 不能复用“批准”文案让操作员误以为已经产生资金事件。
-      message.success(t(values.decision === "approved"
-        ? "费用已批准：应收/应退已按核定金额调整，实际收退款仍需在资金区单独办理"
-        : "费用已驳回：该费用不按本次事项计入，实际收退款仍需按资金事件办理"));
+      if (values.decision === "rejected") {
+        message.success(t("费用已驳回：该费用不按本次事项计入，实际收退款仍需按资金事件办理"));
+      } else if (decided && knownMoney(decided.decidedAmount)) {
+        message.success(t(feeReviewStatusText(decided)));
+      } else {
+        message.info(t("请在裁定历史中核对本次认定金额"));
+      }
     },
     onError: async (error: Error) => {
       // 冲突多半是已被他人裁定或被新续租替代：刷新到最新状态再让用户重新判断，
@@ -983,7 +986,7 @@ function RentalOrderDetailContent() {
   const refundService = useMutation({
     mutationFn: (values: { reason: string; paymentMethod?: RentalOfflinePaymentMethod }) => {
       const occurrence = serviceRefund;
-      if (!occurrence?.occurrenceId || occurrence.refundAmount === undefined) throw new Error(t("服务退款事实不完整"));
+      if (!occurrence?.occurrenceId || !knownMoney(occurrence.refundAmount) || occurrence.refundAmount <= 0) throw new Error(t("服务退款事实不完整"));
       return rentalCoreApi.refundServiceOccurrence(id, occurrence.occurrenceId, {
         amount: Number(occurrence.refundAmount),
         idempotencyKey: crypto.randomUUID(),
@@ -1111,6 +1114,12 @@ function RentalOrderDetailContent() {
   });
   const feeReviews = detail?.feeReviews ?? [];
   const pendingFeeReviews = feeReviews.filter((row) => row.status === "pending");
+  const reviewAmount = Form.useWatch("amount", feeReviewForm);
+  const zeroReview = feeReview?.suggestedAmount === 0 || reviewAmount === 0;
+  const refundReview = feeReview && feeReview.type !== "overdue";
+  // 依据是按归还批次冻结的有序文本。同一审核单可有多条内容相同的原始依据。
+  const reviewBasis = (review: RentalOrderFeeReview) => (review.basis ?? []).map((text, index) =>
+    <span key={review.id + ":" + index}>{text}</span>);
   const pendingInspectionCount = (inspections.data ?? []).reduce((count, record) => count + record.exceptions.filter(row => row.reviewStatus === "pending" || row.reviewStatus === "approved" && Number(row.approvedChargeAmount ?? 0) > 0 && row.customerResponseStatus !== "confirmed").length, 0);
   const pendingExtensionRefundCount = (extensions.data ?? []).filter(row => row.pricingSnapshot?.refundReview?.status === "pending").length;
   const orderHasPendingFee = hasPendingFeeReview(detail ?? {});
@@ -1342,7 +1351,9 @@ function RentalOrderDetailContent() {
               const executed = serviceOccurrenceExecutedQuantity(row);
               return <Space orientation="vertical" size={2}><DataTableStatus variant="soft" tone={SERVICE_EXECUTION_STATUS_TONES[status]}>{t(SERVICE_EXECUTION_STATUS_LABELS[status])}</DataTableStatus>{total > 1 && <span style={{ color: "var(--text-secondary)" }}>{t("已执行")} {executed} / {total}</span>}<span style={{ color: "var(--text-secondary)" }}>{row.actualStartAt ? `${t("开始")} ${new Date(row.actualStartAt).toLocaleString()}` : t("未记录实际开始")}</span>{row.actualEndAt && <span style={{ color: "var(--text-secondary)" }}>{t("结束")} {new Date(row.actualEndAt).toLocaleString()}</span>}</Space>;
             }},
-            { title: t("退款"), width: 150, render: (_, row) => row.refundStatus && row.refundStatus !== "none"
+            { title: t("退款"), width: 150, render: (_, row) => row.refundStatus === "approved_pending_refund" && row.refundAmount === 0
+              ? <DataTableStatus variant="soft" tone="neutral">{t("已批准，仅记录零元裁定")}</DataTableStatus>
+              : row.refundStatus && row.refundStatus !== "none"
               ? <DataTableStatus variant="soft" tone={row.refundStatus === "pending_review" || row.refundStatus === "approved_pending_refund" ? "warning" : row.refundStatus === "refunded" ? "success" : row.refundStatus === "included_in_order_change" ? "info" : "neutral"}>{row.refundStatus === "pending_review" ? `${t("待审核")} ${money(row.refundAmount)}` : row.refundStatus === "approved_pending_refund" ? `${t("已核减，待退款")} ${money(row.refundAmount)}` : row.refundStatus === "refunded" ? `${t("已退款")} ${money(row.refundAmount)}` : row.refundStatus === "included_in_order_change" ? `${t("已纳入订单变更")} ${money(row.refundAmount)}` : t("已驳回")}</DataTableStatus>
               : "-" },
             { title: t("容量"), width: 130, render: (_, row) => row.requiresCapacity
@@ -1353,6 +1364,7 @@ function RentalOrderDetailContent() {
               const status = row.executionStatus ?? "not_started";
               const canRecordForOrder = SERVICE_EXECUTION_ORDER_STATUSES.includes(detail.status);
               const canStartForOrder = SERVICE_START_ORDER_STATUSES.includes(detail.status);
+              const canRefund = canSettleFunding && row.refundStatus === "approved_pending_refund" && knownMoney(row.refundAmount) && row.refundAmount > 0;
               const actions: Array<{ action: RentalServiceExecutionAction; label: string; danger?: boolean }> = canRecordForOrder && status === "not_started"
                 ? [
                     ...(canStartForOrder ? [{ action: "start" as const, label: t("开始") }] : []),
@@ -1376,9 +1388,9 @@ function RentalOrderDetailContent() {
                         : t("暂无可用操作");
               return <Space wrap>
                 {canOperate && actions.map((item) => <Button key={item.action} type={item.action === "complete" ? "primary" : "link"} danger={item.danger} size="small" disabled={serviceReferenceBlocked || Boolean(servicePendingReference) || executeService.isPending || recoverService.isPending} onClick={() => { if (serviceReferenceBlocked || servicePendingReference || serviceExecutionCommand.current) return; serviceExecutionForm.resetFields(); setServiceExecution({ occurrence: row, action: item.action, orderId: id, operationKey: crypto.randomUUID(), scope: serviceScope, epoch: serviceEpoch }); }}>{item.label}</Button>)}
-                {canSettleFunding && row.refundStatus === "approved_pending_refund" && <Button key="refund" type="primary" size="small" onClick={() => { serviceRefundForm.resetFields(); setServiceRefund(row); }}>{t("办理退款")}</Button>}
-                {canOperate && !actions.length && !(canSettleFunding && row.refundStatus === "approved_pending_refund") && <span style={{ color: "var(--text-secondary)" }}>{terminalHint}</span>}
-                {!canOperate && !(canSettleFunding && row.refundStatus === "approved_pending_refund") && <span style={{ color: "var(--text-secondary)" }}>{t("无操作权限")}</span>}
+                {canRefund && <Button key="refund" type="primary" size="small" onClick={() => { serviceRefundForm.resetFields(); setServiceRefund(row); }}>{t("办理退款")}</Button>}
+                {canOperate && !actions.length && !canRefund && <span style={{ color: "var(--text-secondary)" }}>{terminalHint}</span>}
+                {!canOperate && !canRefund && <span style={{ color: "var(--text-secondary)" }}>{t("无操作权限")}</span>}
               </Space>;
             } }
           ]}
@@ -1421,16 +1433,17 @@ function RentalOrderDetailContent() {
         <Alert
           type="info"
           showIcon
-          title={t("裁定只决定应收金额；批准退款表示应收已核减、等待实际退款，实际收退款仍要在下方资金区按资金权限单独办理。")}
-
+          title={t("零元审批仅记录裁定。实际收退款由具备资金权限的人员在资金区单独办理。")}
         />
         {feeReviews.length ? <Table<RentalOrderFeeReview> rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} onRefresh={() => order.refetch()} loading={order.isLoading} refreshing={order.isFetching} dataSource={feeReviews} columns={[
           { title: t("类型"), dataIndex: "type", render: (value) => t(FEE_REVIEW_TYPE_LABELS[value as RentalOrderFeeReview["type"]] ?? String(value)) },
           { title: t("来源"), render: () => t("订单费用审核") },
-          { title: t("建议金额"), dataIndex: "suggestedAmount", render: (value) => value === null ? t("金额待核定") : money(Number(value)) },
-          { title: t("依据"), dataIndex: "basis", render: (value) => <Space orientation="vertical" size={0}>{((value as string[]) ?? []).map((row) => <span key={row}>{t(row)}</span>)}</Space> },
-          { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={softToneFromColor(FEE_REVIEW_STATUS_COLORS[row.status])}>{t(feeReviewStatusText(row))}</DataTableStatus> },
-          { title: t("裁定额"), dataIndex: "decidedAmount", render: (value, row) => row.status === "pending" ? "-" : money(Number(value ?? 0)) },
+          { title: t("建议金额"), dataIndex: "suggestedAmount", render: (value) => knownMoney(value) ? money(value) : t("金额待核定") },
+          { title: t("依据"), dataIndex: "basis", render: (_, row) => <Space orientation="vertical" size={0}>{reviewBasis(row)}</Space> },
+          { title: t("状态"), render: (_, row) => <DataTableStatus variant="soft" tone={softToneFromColor(FEE_REVIEW_STATUS_COLORS[row.status])}>
+            {t(row.status === "approved" && !knownMoney(row.decidedAmount) ? "已批准，裁定金额待核实" : feeReviewStatusText(row))}
+          </DataTableStatus> },
+          { title: t("裁定额"), dataIndex: "decidedAmount", render: (value, row) => row.status === "pending" ? "-" : money(value) },
           { title: t("原因"), dataIndex: "reason", render: (value) => value ?? "-" },
           { title: t("操作者"), dataIndex: "reviewedBy", render: (value) => value ?? "-" },
           { title: t("时间"), render: (_, row) => new Date(row.reviewedAt ?? row.createdAt).toLocaleString() },
@@ -2092,23 +2105,17 @@ function RentalOrderDetailContent() {
         showIcon
         title={feeReview?.suggestedAmount === null ? t("金额待核定") : `${t("规则建议金额")} ${money(feeReview?.suggestedAmount)}`}
         description={<Space orientation="vertical" size={0}>
-          {(feeReview?.basis ?? []).map((row) => <span key={row}>{row}</span>)}
+          {feeReview && reviewBasis(feeReview)}
           {feeReview?.suggestedAmount === null && <span>{t(feeReview.type === "overdue" ? "原规则费用上限" : "原快照最大核减额")} {feeReviewAmountCeiling(feeReview) === undefined ? t("不可用") : money(feeReviewAmountCeiling(feeReview))}</span>}
-          <span>
-            {feeReview?.type === "refund_due"
-               ? t("批准只表示退款/释放已获认可，本单不动账；押金、预授权与多收租金的实际退款/释放要到资金区由具备资金权限的人员办理。")
-               : feeReview?.type === "early_return_refund" || feeReview?.type === "service_refund"
-                 ? t("批准后只核减应收并生成待退款；实际退款要到资金区由具备资金权限的人员办理。")
-                 : t("批准后按认定额计入应收；实际收款要到资金区单独登记。")}
-          </span>
+          {feeReview && <span>{t(feeReviewApprovalHint(feeReview.type, zeroReview))}</span>}
         </Space>}
         style={{ marginBottom: 16 }}
       />
       <Form form={feeReviewForm} disabled={feeReviewEditor.busy} layout="vertical" {...feeReviewEditor.formProps}>
         <Form.Item name="decision" label={t("裁定结论")} rules={[{ required: true }]}>
           <Select options={[
-            { value: "approved", label: t(["early_return_refund", "service_refund", "refund_due"].includes(feeReview?.type ?? "") ? "批准退款 / 释放" : "批准计费") },
-            { value: "rejected", label: t(["early_return_refund", "service_refund", "refund_due"].includes(feeReview?.type ?? "") ? "驳回，不退款" : "驳回，不计费") }
+            { value: "approved", label: t(zeroReview ? "批准零元裁定" : refundReview ? "批准退款 / 释放" : "批准计费") },
+            { value: "rejected", label: t(refundReview ? "驳回，不退款" : "驳回，不计费") }
           ]} />
         </Form.Item>
         <Form.Item noStyle shouldUpdate={(before, after) => before.decision !== after.decision}>
@@ -2120,7 +2127,7 @@ function RentalOrderDetailContent() {
                   ? feeReview.type === "overdue"
                     ? "套装整单归还后，按原计价、实际组件和各批归还凭据统一填写认定额；不得超过原规则费用上限，确认零也须显式填写。"
                     : "金额尚待核定，必须按原计价、优惠及已核减记录填写认定额；不得超过原快照最大核减额，确认零也须显式填写。"
-                  : "不填按建议金额。认定额不得超过建议额——超出部分属于另立一笔异常费用，须走检查异常流程并留下自己的依据。")}
+                  : "认定额不得超过建议额。额外费用请在检查异常流程中另行登记依据。")}
                 rules={[
                   { required: true, message: t("请填写认定金额") },
                   {

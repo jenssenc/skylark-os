@@ -10,7 +10,7 @@ import { loadCatalog } from "../../core/catalogStore";
 import { clockCalibrated, serverNow } from "../../core/clock";
 import { describeError } from "../../core/errors";
 import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
-import { isApiError } from "../../core/http";
+import { ApiError, isApiError } from "../../core/http";
 import { actionKey, pendingActionKey, releaseActionKey } from "../../core/keys";
 import { chargeLabel, extensionLabel, fulfillmentLabel } from "../../core/labels";
 import { cachedMerchant } from "../../core/merchant";
@@ -70,7 +70,7 @@ interface OrderData {
   preAuthText: string;
   overdue: boolean;
   showCancel: boolean;
-  cancelPreview?: { charge: number; calculatedAt: string };
+  cancelPreview: { charge: number; calculatedAt: string } | null;
   cancelReason: string;
   cancelReasons: string[];
   cancelLoading: boolean;
@@ -156,6 +156,7 @@ Page({
     preAuthText: "",
     overdue: false,
     showCancel: false,
+    cancelPreview: null,
     cancelReason: "",
     cancelReasons: CANCEL_REASONS,
     cancelLoading: false,
@@ -203,6 +204,7 @@ Page({
   orderId: "" as string,
   serviceCode: "" as string,
   loadVersion: 0,
+  cancelPreviewVersion: 0,
   exchangeLoadVersion: 0,
   exchangeApprovalRows: [] as EnterpriseExchangeApprovalView[],
   feeInspectionId: "" as string,
@@ -357,12 +359,18 @@ Page({
   onLoad(options: Record<string, string | undefined>) {
     this.aiFactsUnsubscribe?.();
     this.aiFactsUnsubscribe = sessionEvents.on(event => {
-      this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
       this.withdrawEntryActions();
       this.disposeClientTask();
-      if (event.type === "refreshed") return;
+      // 同一会员、同一服务的续期可能由本次来源查询触发。保留查询入口和在途请求，重新核对结果。
+      if (event.type === "refreshed") {
+        this.setData({ sourceText: "", sourceIntent: "" });
+        return;
+      }
+      this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
       this.loadVersion++; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
       this.setData({ view: blockedState("本人或服务已变化", "请重新核对订单所属服务。", "回订单列表", "none"),
+        cancelLoading: false, cancelSubmitting: false, cancelPreview: null, cancelReason: "", cancelError: "", pendingCancelKey: false,
+        feeSubmitting: false, feeReason: "", feeError: "", feeItems: [], feePendingKey: false,
         order: null, funding: null, fulfillment: null, serviceName: "", showCancel: false, showGuide: false, showFee: false });
       this.setData({ aiNativeOrderProjection: null, aiOrderFactsExpanded: false, exchangeRequests: [], exchangeLoadError: "", exchangeLoading: false, exchangeBlocked: true, exchangePending: false, showExchangeConsent: false, exchangeConsentReason: "", exchangeConsentTarget: undefined, exchangeConfirming: false });
     });
@@ -385,7 +393,9 @@ Page({
   // Default-off lifecycle hooks are intentionally cleanup-only. They do not attach a host,
   // read AI data, or start polling until a server capability is wired in a later release.
   onHide() {
-    this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
+    this.cancelPreviewVersion++;
+    this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "",
+      showCancel: false, cancelLoading: false, cancelPreview: null, showFee: false });
     this.withdrawEntryActions();
     this.disposeClientTask();
     this.aiOrderFactsActive = false; this.loadVersion++; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
@@ -415,7 +425,11 @@ Page({
     this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
     this.withdrawEntryActions();
     const principal = principalVersion(), session = currentSession();
-    if (!this.orderId || !session) return;
+    if (!session) return;
+    if (!this.orderId) {
+      this.setData({ view: blockedState("缺少原订单编号", "请从本人订单重新进入。", "回订单列表", "none") });
+      return;
+    }
     const token = ++this.loadVersion; this.exchangeLoadVersion++; this.exchangeApprovalRows = [];
     this.setData({ exchangeRequests: [], exchangeLoadError: "", exchangeLoading: false, exchangeBlocked: true, exchangePending: false, showExchangeConsent: false, exchangeConsentReason: "", exchangeConsentTarget: undefined, exchangeConfirming: false });
     try {
@@ -481,7 +495,7 @@ Page({
   /** This reader cannot clear unknown command references or grant new spending. */
   async onBookingSource() {
     const version = this.loadVersion, id = this.orderId;
-    if (!this.data.sourceAvailable || this.data.sourceBusy || this.data.order?.id !== id) return;
+    if (!this.aiOrderFactsActive || !this.data.sourceAvailable || this.data.sourceBusy || this.data.order?.id !== id) return;
     let session: ReturnType<typeof captureWaitlist>;
     try { session = captureWaitlist(); } catch { return toast("请以原账户重新进入订单"); }
     const current = () => session.current() && session.serviceCode === this.serviceCode && version === this.loadVersion
@@ -502,7 +516,7 @@ Page({
   },
 
   onOpenIntent() {
-    if (this.data.sourceIntent && this.data.sourceAvailable && this.data.order?.id === this.orderId && this.data.view.status === "ready"
+    if (this.aiOrderFactsActive && this.data.sourceIntent && this.data.sourceAvailable && this.data.order?.id === this.orderId && this.data.view.status === "ready"
       && currentSession()?.customer.customerType === "personal" && this.serviceCode === currentServiceCode())
       navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: this.serviceCode }));
   },
@@ -698,10 +712,15 @@ Page({
     });
   },
 
+  // 登录或服务切换会推进上下文代次。旧回调不能清除当前会员的原操作号。
+  currentOrder(version = contextVersion()) {
+    return this.aiOrderFactsActive && this.data.view.status === "ready" && this.data.order?.id === this.orderId
+      && isSignedIn() && version === contextVersion() && currentServiceCode() === this.serviceCode;
+  },
+
   onAction(event: WechatMiniprogram.TouchEvent) {
     const code = String(event.currentTarget.dataset.code ?? "");
-    if (!this.aiOrderFactsActive || this.data.view.status !== "ready" || this.data.order?.id !== this.orderId
-      || !isSignedIn() || currentServiceCode() !== this.serviceCode) return;
+    if (!this.currentOrder()) return;
     switch (code) {
       case "pay":
         navigate(buildUrl(ROUTES.pay, { id: this.orderId, service: this.serviceCode }));
@@ -723,14 +742,21 @@ Page({
 
   /* ---------- 取消 ---------- */
   async openCancel() {
+    const version = contextVersion();
+    if (!this.currentOrder(version)) return;
+    const request = ++this.cancelPreviewVersion;
     // 上一次确认结果未知：沿用原幂等键并锁定原因，不允许改内容换键重试。
     const pending = pendingActionKey("order.cancel", this.orderId);
-    this.setData({ showCancel: true, cancelLoading: true, cancelError: "", cancelPreview: undefined, cancelReason: pending?.fingerprint ?? "", pendingCancelKey: Boolean(pending) });
+    this.setData({ showCancel: true, cancelLoading: true, cancelError: "", cancelPreview: null, cancelReason: pending?.fingerprint ?? "", pendingCancelKey: Boolean(pending) });
+    const current = () => this.currentOrder(version) && this.data.showCancel && this.cancelPreviewVersion === request;
     try {
       const preview = await previewCancellation(this.orderId);
+      if (!current()) return;
+      if (preview?.orderId !== this.orderId || preview.currency !== this.data.order?.currency || !Number.isFinite(preview.cancellationCharge))
+        throw new Error("取消费用与原订单不一致，请重新核对");
       this.setData({ cancelLoading: false, cancelPreview: { charge: preview.cancellationCharge, calculatedAt: preview.calculatedAt } });
     } catch (error) {
-      this.setData({ cancelLoading: false, cancelError: describeError(error).message });
+      if (current()) this.setData({ cancelLoading: false, cancelError: describeError(error).message });
     }
   },
 
@@ -750,7 +776,8 @@ Page({
   },
 
   async onConfirmCancel() {
-    if (this.data.cancelSubmitting || !this.data.cancelPreview) return;
+    const version = contextVersion();
+    if (!this.currentOrder(version) || !this.data.showCancel || this.data.cancelLoading || this.data.cancelSubmitting || !this.data.cancelPreview) return;
     const pending = pendingActionKey("order.cancel", this.orderId);
     const reason = (pending?.fingerprint ?? this.data.cancelReason).trim();
     if (!reason) {
@@ -761,12 +788,15 @@ Page({
     const key = pending?.key ?? actionKey("order.cancel", this.orderId, reason);
     try {
       const result = await cancelOrder(this.orderId, reason, key);
+      if (!this.currentOrder(version)) return;
+      if (result?.order?.id !== this.orderId) throw new ApiError("INVALID_RESPONSE", "取消结果与原订单不一致");
       releaseActionKey("order.cancel", this.orderId);
       this.setData({ showCancel: false, pendingCancelKey: false });
       toast(result.replayed ? "订单此前已取消" : "订单已取消；退款以资金状态为准", { duration: 3000 });
       await this.load();
     } catch (error) {
-      if (isApiError(error, "TIMEOUT") || isApiError(error, "NETWORK") || isApiError(error, "SERVER")) {
+      if (!this.currentOrder(version)) return;
+      if (isApiError(error, "TIMEOUT") || isApiError(error, "NETWORK") || isApiError(error, "SERVER") || isApiError(error, "INVALID_RESPONSE")) {
         this.setData({ cancelError: "取消结果未知：请刷新订单查看；如仍可取消，再次确认会使用同一凭证与原因，不会重复取消。", pendingCancelKey: true });
       } else if (isApiError(error, "CONFLICT")) {
         releaseActionKey("order.cancel", this.orderId);
@@ -777,7 +807,7 @@ Page({
         this.setData({ cancelError: describeError(error).message, pendingCancelKey: false });
       }
     } finally {
-      this.setData({ cancelSubmitting: false });
+      if (version === contextVersion()) this.setData({ cancelSubmitting: false });
     }
   },
 
@@ -792,6 +822,7 @@ Page({
 
   /* ---------- MP-11 费用确认与异议 ---------- */
   onFeeAction(event: WechatMiniprogram.TouchEvent) {
+    if (!this.currentOrder()) return;
     const inspectionId = String(event.currentTarget.dataset.inspection ?? "");
     const exceptionIndex = Number(event.currentTarget.dataset.index ?? 0);
     const mode = String(event.currentTarget.dataset.mode ?? "confirm") === "dispute" ? "dispute" : "confirm";
@@ -827,7 +858,8 @@ Page({
   },
 
   async onSubmitFee() {
-    if (this.data.feeSubmitting) return;
+    const version = contextVersion();
+    if (!this.currentOrder(version) || !this.data.showFee || this.data.feeSubmitting) return;
     const decision: "confirmed" | "disputed" = this.data.feeMode === "dispute" ? "disputed" : "confirmed";
     const reason = decision === "disputed" ? this.data.feeReason.trim() : this.data.feeReason.trim() || "确认无异议";
     if (decision === "disputed" && !reason) {
@@ -840,12 +872,16 @@ Page({
     this.setData({ feeSubmitting: true, feeError: "" });
     try {
       const result = await respondToFee(this.orderId, this.feeInspectionId, this.feeExceptionIndex, { decision, reason }, key);
+      if (!this.currentOrder(version)) return;
+      if (result?.item?.inspectionId !== this.feeInspectionId || result.item.exceptionIndex !== this.feeExceptionIndex)
+        throw new ApiError("INVALID_RESPONSE", "费用结果与原检查项不一致");
       releaseActionKey("order.fee-response", id);
       this.setData({ showFee: false, feePendingKey: false });
       toast(result.replayed ? "该费用此前已处理" : decision === "disputed" ? "已提交异议，商户会尽快处理" : "已确认该费用", { duration: 2500 });
       await this.load();
     } catch (error) {
-      if (isApiError(error, "TIMEOUT") || isApiError(error, "NETWORK") || isApiError(error, "SERVER")) {
+      if (!this.currentOrder(version)) return;
+      if (isApiError(error, "TIMEOUT") || isApiError(error, "NETWORK") || isApiError(error, "SERVER") || isApiError(error, "INVALID_RESPONSE")) {
         this.setData({ feeError: "提交结果未知：请刷新订单查看；如仍待处理，再次提交会沿用同一凭证与内容，不会重复处理。", feePendingKey: true });
       } else if (isApiError(error, "CONFLICT")) {
         releaseActionKey("order.fee-response", id);
@@ -855,7 +891,7 @@ Page({
         this.setData({ feeError: describeError(error).message, feePendingKey: false });
       }
     } finally {
-      this.setData({ feeSubmitting: false });
+      if (version === contextVersion()) this.setData({ feeSubmitting: false });
     }
   },
 

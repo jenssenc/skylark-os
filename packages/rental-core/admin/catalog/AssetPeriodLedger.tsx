@@ -71,8 +71,8 @@ export function usePeriodSource(context: RentalCatalogPageContext, check: () => 
   };
 }
 
-export function AssetPeriodLedger({ context, view, can, check, open, disabled, tabKey, metricKey, fromOrder, entryKey, selectTab }: {
-  fromOrder: string | null; entryKey: string | null;
+export function AssetPeriodLedger({ context, view, can, check, open, disabled, tabKey, metricKey, fromOrder, entryKey, serviceMonth, selectTab }: {
+  fromOrder: string | null; entryKey: string | null; serviceMonth: string | null;
   tabKey: string | null; metricKey: string | null; selectTab(tab: string, month?: string, metric?: Metric): void;
   context: RentalCatalogPageContext; view: AssetPeriodView; can(action: AssetPeriodAction): boolean;
   check(): void; open(edit: PeriodEdit): void; disabled: boolean;
@@ -169,7 +169,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
     const scoped = metric ? rows.filter(entry => relatedEntry(metric, entry)) : rows;
     const focused = fromOrder !== null && (tab === "preview" || tab === "recorded");
     const shown = focused ? scoped.filter(row => row.source === "order" && row.sourceId === fromOrder
-      && (entryKey === null || row.key === entryKey)) : scoped;
+      && (entryKey === null || row.key === entryKey) && (serviceMonth === null || row.month === serviceMonth)) : scoped;
     return <ListSection title={t("归属明细")} controls={
       <Select allowClear aria-label={t("核算项")} placeholder={t("全部核算项")} value={metric}
         options={Object.entries(metrics).map(([value, label]) => ({ value, label: t(label) }))} onChange={selectMetric} />}>

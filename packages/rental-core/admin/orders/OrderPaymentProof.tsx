@@ -30,7 +30,7 @@ export function OrderPaymentProof({ orderId, value, onChange, disabled, onBusy, 
     return () => current.abort();
   }, [orderId]);
 
-  const useReference = (id: string) => {
+  const chooseReference = (id: string) => {
     if (working.current || disabled) return;
     setFiles([]);
     setNotice("");
@@ -101,7 +101,7 @@ export function OrderPaymentProof({ orderId, value, onChange, disabled, onBusy, 
   };
   return <div className={styles.proofControls}>
     <Input aria-label={t("已完成的本单线下凭证引用")} placeholder={t("输入原凭证编号")} maxLength={191} disabled={disabled}
-      value={value ?? ""} onChange={event => useReference(event.target.value)} />
+      value={value ?? ""} onChange={event => chooseReference(event.target.value)} />
     {canManageFiles && <>
       <ActionButton label={t("刷新同单凭证")} disabled={disabled} onAction={() => run()} />
       {list?.length === 0 && <p className={styles.note}>{t("尚无可读取的同单线下凭证")}</p>}
@@ -110,7 +110,7 @@ export function OrderPaymentProof({ orderId, value, onChange, disabled, onBusy, 
         options={list.map(row => ({ value: row.id, label: [row.storageProvider === "local_mock" && t("模拟凭证"), row.fileName, row.id].filter(Boolean).join(" · ") }))}
         onChange={id => {
           setSimulation(list.find(row => row.id === id)?.storageProvider === "local_mock" ? id : undefined);
-          useReference(id);
+          chooseReference(id);
         }} />}
       <FileUpload label={t("选择线下凭证")} description={t("图片或 PDF，最大 20 MiB。上传完成后自动填入编号。")}
         accept={accepted.join(",")} multiple={false} maxSize={20 * 1024 * 1024} disabled={disabled} value={files}

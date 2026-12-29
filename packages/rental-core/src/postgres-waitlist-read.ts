@@ -33,10 +33,22 @@ async function visibleOrders(tx: WaitTx, actor: WaitActor, ids: string[]) {
 }
 interface Notice {
   id: string; revision: number; observedAt: Date; expiresAt: Date; reason: string | null; logId: string | null;
-  dispatchedAt: Date | null; nextAttemptAt: Date | null;
+  dispatchedAt: Date | null; nextAttemptAt: Date | null; evidence: boolean;
   openedAt: Date | null; acceptedAt: Date | null; deliveredAt: Date | null; status: string | null;
 }
-const noticeRows = sql`SELECT p.id,p.revision,p."intentId",o."observedAt",p."expiresAt",p.reason,p."logId",
+// 受理时点取原发送结果，送达还要有原渠道回执。查询回执未知时可保留已核受理，不从打开反推送达。
+const noticeEvidence = sql`(
+  (p."logId" IS NULL AND p."queuedAt" IS NULL AND p."dispatchedAt" IS NULL
+    AND p."acceptedAt" IS NULL AND p."deliveredAt" IS NULL AND p."openedAt" IS NULL)
+  OR (l.id IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."acceptedAt" IS NOT DISTINCT FROM l."sentAt"
+    AND (p."dispatchedAt" IS NOT NULL OR (l.status IN ('queued','failed') AND p."openedAt" IS NULL))
+    AND ((l."sentAt" IS NULL AND l.status IN ('queued','failed','delivery_uncertain'))
+      OR (l."sentAt" IS NOT NULL AND l.provider IN ('aliyun_sms','tencent_sms')
+        AND l.status IN ('sent','delivery_pending','delivered','delivery_failed','delivery_uncertain')))
+    AND (p."deliveredAt" IS NOT NULL)=(l.status='delivered')
+    AND (l.status NOT IN ('delivered','delivery_pending','delivery_failed') OR NULLIF(trim(l."providerMessageId"),'') IS NOT NULL))
+)`;
+const noticeRows = sql`SELECT p.id,p.revision,p."intentId",o."observedAt",p."expiresAt",p.reason,p."logId",${noticeEvidence} AS evidence,
   p."openedAt",p."acceptedAt",p."deliveredAt",p."dispatchedAt",l.status,l."nextAttemptAt",i.revision AS "currentRevision"
   FROM rental_waitlist_opportunities p
   JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
@@ -45,7 +57,7 @@ const noticeRows = sql`SELECT p.id,p.revision,p."intentId",o."observedAt",p."exp
   JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId" AND i."workspaceId"=p."workspaceId" AND i.id=p."intentId" AND i."customerId"=p."customerId"
   LEFT JOIN rental_notification_logs l ON ${waitNoticeSource}`;
 function noticeView(row: Notice, currentRevision: number): WaitlistOpportunity {
-  if (row.logId && !row.status || (!row.logId || !row.dispatchedAt) && (row.openedAt || row.acceptedAt || row.deliveredAt)) {
+  if (!row.evidence) {
     return { opportunityId: row.id, revision: row.revision, observedAt: row.observedAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
       status: "unknown", reason: "invalid_source" };
   }
@@ -254,7 +266,8 @@ export class WaitRead {
       const [stages] = await tx.$queryRaw<(Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered"> & { incomplete: boolean })[]>(sql`${base}
         SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${postgresUtc(at)})::int AS accepted,
           COALESCE(bool_or(p."customerId"<>c."customerId" OR
-            (p."queuedAt"<=${postgresUtc(at)} AND l.id IS NULL) OR
+            (LEAST(p."queuedAt",p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt",l."sentAt")<=${postgresUtc(at)}
+              AND ${noticeEvidence} IS NOT TRUE) OR
             (LEAST(p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt")<=${postgresUtc(at)} AND
               (l.id IS NULL OR p."dispatchedAt" IS NULL OR p."dispatchedAt">${postgresUtc(at)}))),false) AS incomplete,
           COUNT(*) FILTER (WHERE p."deliveredAt"<=${postgresUtc(at)})::int AS delivered,COUNT(*) FILTER (WHERE p."openedAt"<=${postgresUtc(at)})::int AS opened

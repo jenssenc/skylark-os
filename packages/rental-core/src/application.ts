@@ -123,7 +123,7 @@ export function createRentalApplication(input: {
     throw new Error("启用 AI 的 Rental 应用缺少原出箱、事务事件或通知草稿读取器");
   }
   const { database, configuration, participants } = input;
-  const authSource = new RentalPostgresAuthenticationRepository(database, input.authSessionExtension);
+  const authSource = new RentalPostgresAuthenticationRepository(database, input.authSessionExtension, "postgres");
   const tenantAppearance = new TenantAppearanceProfileService(database);
   const accountAppearance = new AccountAppearanceService(database);
   const subscriptions = new SubscriptionService(database, {

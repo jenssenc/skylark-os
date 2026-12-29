@@ -19,7 +19,7 @@ export function rentSubject({ assetId, lotId }: RentSubject): AssetPeriodTarget 
 
 type PeriodLinkProps = { month: string; check(): void } & ({ assetId: string } | { subject: RentSubject }) & (
   | { payments: true; basis?: never; metric?: never; origin?: never }
-  | { payments?: false; basis?: "current" | "recorded"; metric?: AssetPeriodMetric; origin?: { orderId: string; key?: string } }
+  | { payments?: false; basis?: "current" | "recorded"; metric?: AssetPeriodMetric; origin?: { orderId: string; key?: string; serviceMonth?: string } }
 );
 
 export function AssetPeriodLink(props: PeriodLinkProps) {
@@ -45,6 +45,8 @@ export function AssetPeriodLink(props: PeriodLinkProps) {
     if (origin) {
       params.set("fromOrder", origin.orderId);
       if (origin.key) params.set("entry", origin.key);
+      // 同一报价行的多个服务月可以在一个月登记，分录键本身只标识报价行。
+      if (basis === "recorded" && origin.serviceMonth) params.set("serviceMonth", origin.serviceMonth);
     }
     host.navigate(resolveCorePageLocation(host.pages, target) + "?" + params.toString());
   }}>{monthLabel ?? label}</Button>;

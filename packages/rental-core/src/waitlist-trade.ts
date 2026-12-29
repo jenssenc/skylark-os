@@ -48,6 +48,14 @@ interface Selection extends WaitScope {
   orderOperationId: string | null; orderKey: string | null; orderRequest: { fingerprint: string } | null;
 }
 const conflict = () => new ConflictException("原候选或报价依据已变化，请回原清单重新选择");
+// 当次找货没有可置为 converted 的意向行。已成交或仍在核对原单的观察不能在另一标签继续报新价。
+// 只封这一份本人观察；重新找货产生的新观察仍可选。原号回读先于这里，不受后续成交影响。
+async function assertInstantAvailable(tx: WaitTx, actor: WaitActor, observationId: string) {
+  const [linked] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT s."quoteId" AS id FROM rental_waitlist_selections s
+    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
+      AND s."observationId"=${observationId} AND (s."orderKey" IS NOT NULL OR s."orderId" IS NOT NULL) LIMIT 1`);
+  if (linked) throw conflict();
+}
 function samePlan(a: WaitlistCandidate, b: WaitlistCandidate) {
   return a.candidateId === b.candidateId && a.kind === b.kind && hash(a.request) === hash(b.request)
     && hash(a.differences) === hash(b.differences) && hash(a.basis) === hash(b.basis);
@@ -59,12 +67,18 @@ export class WaitTrade {
     if (!customerId) throw new ForbiddenException("缺少受托客户");
     let input: WaitlistMatchInput;
     if ("intentId" in source) {
-      const row = await waitRow(tx, actor, source.intentId, lock);
+      // 员工查货先核委托和客户再锁意向，与代改的客户→意向锁序一致。
+      const row = await waitRow(tx, actor, source.intentId, lock && !!actor.client);
       if (row.customerId !== customerId) throw new NotFoundException("候补不存在");
       if (row.orderBound && !row.orderId) throw new ConflictException("原建单关联待核对，请查看原操作结果");
       requireActive(row, source.expectedRevision); input = matchInput(row);
     } else input = { tenantId, workspaceId, customerId, demand: source.demand };
     await this.store.access.demand(tx, actor, customerId, input.demand, grant);
+    if (lock && !actor.client && "intentId" in source) {
+      const current = await waitRow(tx, actor, source.intentId, true);
+      if (current.customerId !== customerId || current.orderBound || hash(matchInput(current)) !== hash(input)) throw conflict();
+      requireActive(current, source.expectedRevision);
+    }
     return input;
   }
   async search(actor: WaitActor, source: WaitlistSearch, grant?: WaitlistDelegated) {
@@ -112,6 +126,7 @@ export class WaitTrade {
           AND result->'candidates' @> CAST(${JSON.stringify([{ candidateId: input.candidateId }])} AS JSONB) LIMIT 2`);
       const candidate = rows[0]?.result.candidates.find(c => c.candidateId === input.candidateId);
       if (rows.length !== 1 || !candidate || candidate.observedAt !== input.observedAt || !(Date.parse(candidate.expiresAt) > Date.now())) throw conflict();
+      if (!original.intentId) await assertInstantAvailable(tx, actor, rows[0].id);
       return { original, candidate, observationId: rows[0].id };
     });
     await this.confirmChoice(actor, source, original, candidate);
@@ -122,6 +137,7 @@ export class WaitTrade {
         const check = await this.store.access.enter(tx, actor);
         const active = await this.source(tx, actor, source, undefined, true);
         if (hash(active) !== hash(original)) throw conflict();
+        if (!active.intentId) await assertInstantAvailable(tx, actor, observationId);
         const quote = await save();
         if (candidate.candidateId !== hash({ input: original, kind: candidate.kind, request: candidate.request, terms: waitlistQuoteTerms(quote) })
           || !quote.currency || quote.request.customerId !== customerId || !(Date.parse(candidate.expiresAt) > Date.now())
@@ -159,6 +175,7 @@ export class WaitTrade {
       else {
         const demand = demandSchema.safeParse(row.demand);
         if (row.intentId !== null || row.revision !== null || !demand.success) throw conflict();
+        await assertInstantAvailable(tx, actor, row.observationId);
         source = { demand: demand.data };
       }
       const original = await this.source(tx, actor, source);

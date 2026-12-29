@@ -1,4 +1,5 @@
 /** 只有候补分析和经营收益均获授权才按需读取。分组、成交与缺件各用原身份，不在页面分摊或累计整单金额。 */
+import { useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
@@ -24,17 +25,19 @@ export function samePeriod(a: WaitlistPeriod, b: WaitlistPeriod) {
     && Date.parse(a.asOf) === Date.parse(b.asOf) && a.locationId === b.locationId && a.itemGroupId === b.itemGroupId;
 }
 
-export function WaitlistInsightPanel({ client, period, scope, items, places, open, setOpen, openIntent }: {
+export function WaitlistInsightPanel({ client, period, scope, items, places, open, tradeIntent, setOpen, openIntent }: {
   client: WaitlistClient; period: WaitlistPeriod; scope: string; items: Options; places: Options;
-  open: boolean; setOpen(value: boolean): void; openIntent(id: string): void;
+  open: boolean; tradeIntent: string | null; setOpen(value: boolean, tradeIntent?: string): void; openIntent(id: string): void;
 }) {
   const { getSession, runtime, navigation } = useRentalOrderContext();
   const { t, locale } = useLocale(), host = useCorePageHost();
+  const tradeTitle = useRef<HTMLSpanElement>(null);
   const canRead = () => {
     const session = getSession();
     return session.authenticated && session.sessionVerified && rentalOrderSessionIdentity(session, runtime.currentSessionEpoch()) === scope
       && session.hasPermission("rental-os:member:view") && session.hasPermission("rental-os:order:view")
-      && session.hasPermission("rental-core:waitlist:analyze") && session.hasPermission("rental-core:asset:profit:view")
+      && session.hasPermission("rental-core:waitlist:view") && session.hasPermission("rental-core:waitlist:analyze")
+      && session.hasPermission("rental-core:asset:profit:view")
       && host.canAccess("rental", RENTAL_ORDER_PAGES.waitlist.permissions)
       && host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions);
   };
@@ -52,6 +55,14 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   if (!canRead()) return null;
   if (!open) return <div><Button onClick={() => setOpen(true)}>{t("联合核对")}</Button></div>;
   const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
+  // 只收窄同一份受权快照的报价表。缺件池和期间小计不参与整单成交的关联或计数。
+  const selected = tradeIntent === null ? undefined : data?.demands.find(row => row.intentId === tradeIntent);
+  const trades = tradeIntent === null ? data?.trades : data?.trades.filter(row => row.source === "intent" && row.intentId === selected?.intentId);
+  const showTrades = (id?: string) => {
+    if (!canRead()) return;
+    setOpen(true, id);
+    tradeTitle.current?.focus();
+  };
   const missing = t("未提供");
   // 旧版联合核对没有逐池观察时点和已核小计。缺项保留未知，零笔、零元按原值显示。
   const at = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value))
@@ -96,6 +107,8 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
           <p>{t("展开查看各缺件池的历史记录。恢复时间是最近一次缺件后首次观察到原清单可满足的时点，实际库存以重新查货为准。")}</p>
           <Table rowKey="intentId" dataSource={data.demands} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
             { title: t("候补编号"), render: (_, row) => intent(row.intentId) },
+            { title: t("成交关联"), render: (_, row) => <Button type="link" onClick={() => showTrades(row.intentId)}>
+              {t("核对本条报价与订单")}</Button> },
             { title: t("候补状态"), render: (_, row) => t(waitlistStatuses[row.status]) }, { title: t("修订"), dataIndex: "revision" },
             { title: t("整单行数"), dataIndex: "lines" }, { title: t("历史缺件池数"), render: (_, row) => row.shortages.length },
             { title: t("登记时间"), render: (_, row) => at(row.requestedAt) }, { title: t("首次观察缺件"), render: (_, row) => at(row.missingAt) },
@@ -113,8 +126,12 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
               { title: t("原因"), render: (_, line) => t(line.reason) }
             ]} /> }} />
         </ListSection>
-        <ListSection title={t("原报价、订单与经营归属")}>
-          <Table rowKey="quoteId" dataSource={data.trades} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+        <ListSection title={<span ref={tradeTitle} tabIndex={-1}>{t("原报价、订单与经营归属")}</span>}
+          titlePlacement="above" extra={tradeIntent !== null && <Button onClick={() => showTrades()}>{t("显示全部报价")}</Button>}>
+          {selected && <div>{t("候补编号")} · {intent(selected.intentId)}</div>}
+          <Table key={JSON.stringify([tradeIntent, period])} rowKey="quoteId" dataSource={trades} pagination={{ pageSize: 10 }}
+            locale={{ emptyText: tradeIntent === null ? t("暂无数据") : t("当前核对范围内没有这条候补的报价记录。") }}
+            scroll={{ x: "max-content" }} columns={[
             { title: t("来源"), render: (_, row) => row.intentId ? intent(row.intentId) : t(sources[row.source]) },
             { title: t("采用方案"), render: (_, row) => t(planLabels[row.kind]) }, { title: t("报价单"), dataIndex: "quoteId" },
             { title: t("币种"), dataIndex: "currency" }, { title: t("税率"), render: (_, row) => tax.format(row.taxRate) },

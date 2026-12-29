@@ -63,10 +63,10 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 原投递 fence 已按 retry_due_notifications 锁定同一工作区并复核配置。
         // 再核停新、部署、租期和绑定；不能在配置读取期间把执行器换成另一作业。
         await authority.assertParentCurrent({ ...scope, ...scan, jobId: scan.id }, tx);
-        const [entry] = await tx.$queryRaw<Array<{ intentId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date;
+        const [entry] = await tx.$queryRaw<Array<{ intentId: string; customerId: string; revision: number; approvedBy: string; supply: number; observedAt: Date; expiresAt: Date;
           result: WaitlistMatch & { priceSequence?: number; carrierDigest?: string | null }; previewSource: string; present: boolean; policy: unknown; providerTemplateCode: string;
           body: string; variableSchema: Record<string,unknown> }>>(sql`
-          SELECT p."intentId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
+          SELECT p."intentId",p."customerId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
           JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
             AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
@@ -105,9 +105,11 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope, tx);
         const locations = permitted.mode === "selected" ? permitted.locationIds : undefined;
         if (!canManageWorkspaceWideNotifications(user.dataScope, locations)) return "authority_changed";
+        await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,entry.customerId,userId,user.dataScope,locations);
+        const contact = await waitCustomer(tx, scope, entry.customerId);
         const row = await waitRow(tx, scope, entry.intentId, true);
+        if (row.customerId !== entry.customerId) return "invalid_source";
         if (locations && waitLocations(row.fields.demand).some(place => !locations.includes(place))) return "authority_changed";
-        await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,row.customerId,userId,user.dataScope,locations);
         if (row.orderBound || row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
           || !row.fields.consent?.sms || !row.checkedAt) return "intent_changed";
         // available 标记连续供给轮次，不保证排队后仍可成交。本人或受托员工的较新观察
@@ -120,7 +122,6 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
               AND "observedAt"=${postgresUtc(new Date(row.observation.observedAt))} LIMIT 2`);
           if (latest.length !== 1 || previewSource(latest[0].result, template, policy) !== entry.previewSource) return "supply_changed";
         }
-        const contact = await waitCustomer(tx, scope, row.customerId);
         if (!contact.phone) return "contact_unavailable";
         const variables = log.variables, candidate = waitNoticeCandidate(entry.result);
         if (!candidate || candidate.observedAt !== entry.result.observedAt || !variables

@@ -73,9 +73,9 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
     return t(line.target.kind === "exchange" ? "换货租金" : "续租租金") + " · " + line.target.id;
   };
   const cashValue = (line: AssetAccountingLine, amount?: number) => line.reductionCode ? t("不适用") : money(amount);
-  const rentMonth = (line: AssetAccountingLine, asset: LineAsset, month: string, basis: "current" | "recorded") =>
-    <AssetPeriodLink subject={asset} month={month} metric="rent" basis={basis} check={check}
-      origin={{ orderId: snapshot.orderId, key: accountingLineKey(line) }} />;
+  const rentMonth = (line: AssetAccountingLine, asset: LineAsset, serviceMonth: string, basis: "current" | "recorded") =>
+    <AssetPeriodLink subject={asset} month={basis === "recorded" ? line.recordedMonth : serviceMonth} metric="rent" basis={basis} check={check}
+      origin={{ orderId: snapshot.orderId, key: accountingLineKey(line), serviceMonth }} />;
   const lines = <Table<AssetAccountingLine> rowKey={accountingLineKey} dataSource={snapshot.lines} pagination={{ pageSize: 10 }}
     scroll={{ x: "max-content" }} columns={[
       { title: t("租金来源"), render: (_, row) => source(row) },
@@ -97,7 +97,7 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
         {asset.months.length > 0 &&
         <Table rowKey="month" dataSource={asset.months} pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("服务月份"), render: (_, part) => rentMonth(line, asset, part.month, "current") },
-          { title: t("登记月份"), render: () => rentMonth(line, asset, line.recordedMonth, "recorded") },
+          { title: t("登记月份"), render: (_, part) => rentMonth(line, asset, part.month, "recorded") },
           { title: t(rentSubject(asset)?.kind === "lot" ? "计租内数量加权小时" : "计租内实际持有小时"), render: (_, part) => (part.weightMillis / 3600000).toLocaleString(locale, { maximumFractionDigits: 6 }) },
           { title: t("舍入尾差"), render: (_, part) => money(part.roundingCent / 100) },
           { title: t("已确认归属"), render: (_, part) => money(part.amount) }
@@ -144,7 +144,7 @@ export function OrderAssetAccounting({ snapshot, pendingReason }: {
         { key: "period", label: t(located.part ? "资金发生月" : "服务月份"), value: located.part
           ? cashDate(located.line, located.asset, located.part, "current") : rentMonth(located.line, located.asset, located.month, "current") },
         { key: "recorded", label: t("登记月份"), value: located.part ? cashDate(located.line, located.asset, located.part, "recorded")
-          : rentMonth(located.line, located.asset, located.line.recordedMonth, "recorded") },
+          : rentMonth(located.line, located.asset, located.month, "recorded") },
         ...(located.part ? [{ key: "event", label: t("原资金流水号"), value: located.part.eventId }] : []),
         ...(located.part?.allocationId ? [{ key: "allocation", label: t("现金归属记录号"), value: located.part.allocationId }] : []),
         ...(located.part?.reversalId ? [{ key: "reversal", label: t("原核销冲销流水号"), value: located.part.reversalId }] : [])

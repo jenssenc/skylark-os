@@ -163,12 +163,13 @@ export function WaitlistStatisticsPanel({ client, scope, places, items, open }: 
     asOf: params.get("asOf") ?? initial.asOf, locationId: params.get("statLocation") ?? undefined,
     itemGroupId: params.get("statProduct") ?? undefined
   };
-  const setPeriod = (value: WaitlistPeriod, insight = false) => {
+  const setPeriod = (value: WaitlistPeriod, insight = false, tradeIntent?: string) => {
     const next = new URLSearchParams(params);
     next.set("registeredFrom", value.from);
     next.set("registeredBefore", value.before);
     next.set("asOf", value.asOf);
-    for (const [key, id] of Object.entries({ statLocation: value.locationId, statProduct: value.itemGroupId, insight: insight ? "1" : undefined })) {
+    for (const [key, id] of Object.entries({ statLocation: value.locationId, statProduct: value.itemGroupId,
+      insight: insight ? "1" : undefined, tradeIntent })) {
       if (id) next.set(key, id);
       else next.delete(key);
     }
@@ -197,7 +198,8 @@ export function WaitlistStatisticsPanel({ client, scope, places, items, open }: 
     </ListFilterBar>
     <p>{t("登记区间")} · {Intl.DateTimeFormat().resolvedOptions().timeZone} · {t("含起不含止")}</p>
     {valid && <WaitlistInsightPanel client={client} scope={scope} period={period} items={items} places={places}
-      open={params.get("insight") === "1"} setOpen={value => setPeriod(period, value)} openIntent={open} />}
+      open={params.get("insight") === "1"} tradeIntent={params.get("tradeIntent")}
+      setOpen={(value, id) => setPeriod(period, value, id)} openIntent={open} />}
     {!valid ? <Alert type="warning" title={t("请核对登记区间与截至时点")} /> :
       <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
         {data && <RecordDetailStack>
