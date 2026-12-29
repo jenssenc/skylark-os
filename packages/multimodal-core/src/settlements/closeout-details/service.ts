@@ -8,6 +8,7 @@ import { settlementConflict } from "../ledger";
 import { assertClaimChargeIdentity, readClaimInvoiceReview } from "../claim-finance/authority";
 import type { CloseoutDetailsOptions, CloseoutDetailsParticipant } from "./ports";
 import { transportDetailsIn } from "./transport";
+import { assertWorkReadIn } from "./operations";
 import { invoiceDetailsIn } from "./invoices";
 import { serviceDetailsIn } from "./service-contract";
 
@@ -60,6 +61,7 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     return { ...(correctionVersion ? { correctionVersion } : {}),
       ...(transportWaybills ? { transportWaybills } : {}),
       details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
+      ...("operations" in observed.transport ? { operations: observed.transport.operations } : {}),
       ...("documentLines" in observed.transport ? { documentLines: observed.transport.documentLines } : {}),
       exceptions: observed.transport.exceptions, invoiceObligations: observed.invoices.invoiceObligations,
       ...(invoices.claimInvoices ? { claimInvoices: invoices.claimInvoices } : {}), attachments: [] }),
@@ -74,6 +76,10 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     const order = await joined.store.orders.get("order", business.id);
     if (!order || order.id !== business.id || order.kind !== business.kind || order.tenantId !== access.tenantId || order.enterpriseId !== id) return deny();
     await options.orders().assertReadIn(joined, { kind: "order", value: order }, "enterprise", id);
+    if (details.operations) {
+      if (business.kind !== "transport") return deny();
+      await assertWorkReadIn(joined, order, details.operations.items, options.handovers?.());
+    }
     const belongs = (row: { tenantId: string; orderId: string; enterpriseId: string }) =>
       row.tenantId === access.tenantId && row.enterpriseId === id && row.orderId === business.id;
     const serviceIds = new Set<string>(), bills = new Set(details.documents.filter(doc => doc.kind === "waybill").map(doc => doc.id));

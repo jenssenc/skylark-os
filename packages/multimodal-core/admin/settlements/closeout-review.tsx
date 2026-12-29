@@ -4,7 +4,7 @@ import { BusinessReference, CloseoutSchema, CloseoutViewSchema, FeeSourceReferen
 import { Alert, Button, Table } from "@rental-os/platform-admin/core";
 import { DataTableMoney, FormSection, RecordFacts } from "@rental-os/platform-admin/ui";
 import { columnRole, ShortCode } from "../list-ui";
-import { closeoutDesks, SettlementStatus, useSettlementNavigation } from "./shared";
+import { closeoutDesks, workDesks, SettlementStatus, useSettlementNavigation } from "./shared";
 import { useFinanceObserver } from "../directory-shared";
 import type { CloseoutLineSummary, CloseoutPrepaidReview } from "../../src/settlements/contracts";
 
@@ -83,6 +83,15 @@ function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
       actual: details ? `已列 ${details.documents.length} 份，${details.documents.filter(row => (row.kind === "delivery" || row.kind === "service_delivery") && ["offered", "proxy_pending_verify", "proxy_disputed", "submitted", "disputed"].includes(row.state)).length} 份回单待确认或有异议` : "未取得单证明细",
       state: state(report.documentsComplete), next: "核实应备范围并补齐原件" }
   ];
+  if (!service) {
+    const operations = details?.operations?.items ?? [];
+    const issues = operations.filter(item => item.status === "pending" || item.status === "review");
+    rows.push({ name: "作业材料", desk: issues.length ? [...new Set(issues.map(item => workDesks[item.role]))].join("、") : "运输调度",
+      expected: "交接、磅单、验封、检验、场站作业和库位释放",
+      actual: operations.length ? `已列 ${operations.length} 项，${issues.length} 项待办` : "未列获权作业记录",
+      state: !operations.length ? "待核" : issues.length ? "待处理" : "已核",
+      next: issues[0]?.next ?? "按原合同逐项核对应备范围" });
+  }
   for (const side of ["sales", "procurement"] as const) {
     const sales = side === "sales", notApplicable = !sales && service && fees?.procurementRead === "not_applicable";
     const known = sales ? fees?.salesRead : fees?.procurementRead === "read";

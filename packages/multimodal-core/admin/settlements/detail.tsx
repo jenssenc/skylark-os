@@ -3,6 +3,7 @@ import { columnRole, RowAction, RowActions, ShortCode } from "../list-ui";
 import { ContractFulfillmentItems, exceptionStates } from "../exceptions/shared";
 import { documentTypes, transportUnit, waybillStates } from "../waybills/shared";
 import type { Closeout } from "../../src/settlements/contracts";
+import { workDesks, workTopics, workResults } from "./shared";
 import { ProjectPlansOverview } from "../../src/transport-plans/project-contracts";
 import { FulfillmentStatusSchema } from "../../src/exceptions/contracts";
 import { useFinanceObserver } from "../directory-shared";
@@ -492,6 +493,19 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
       ...(!service ? [{ title: "退回", dataIndex: "returned", render: amount }, { title: "损失", dataIndex: "lost", render: amount }] : []),
       { title: service ? "待验收" : "待履行", dataIndex: "remaining", render: amount }
     ]} /></ListSection>
+    {!!details.operations?.items.length && can("handovers:read") && <ListSection title="交接与场站作业材料">
+      <Table rowKey={row => `${row.kind}:${row.id}:${row.topic}`} dataSource={details.operations.items} pagination={{ pageSize: 10 }} columns={[
+        { title: "材料 / 版本", key: "topic", ...columnRole.primary(168), render: (_, item) => `${workTopics[item.topic]} · v${item.revision}` },
+        { title: "原记录", key: "record", ...columnRole.code(136), render: (_, item) => <ShortCode value={item.id} /> },
+        { title: "责任方", key: "role", ...columnRole.compact(96), render: (_, item) => workDesks[item.role] },
+        { title: "核对", key: "result", ...columnRole.status(105), render: (_, item) => workResults[item.status] },
+        { title: "已记录", dataIndex: "basis", ...columnRole.text(218) },
+        { title: "待办", key: "next", ...columnRole.text(206), render: (_, item) => item.next ?? "—" },
+        { title: "修订时间", key: "time", ...columnRole.dateTime(154), render: (_, item) => at(item.updatedAt) },
+        { title: "操作", key: "open", ...columnRole.actions(108), render: (_, item) => <RowAction disabled={disabled}
+          onClick={() => navigate("handovers-detail", { enterpriseId, kind: item.kind, recordId: item.id })}>查原作业</RowAction> }
+      ]} />
+    </ListSection>}
     {!!details.documentLines?.length && <ListSection title="实收批次与分段单证核对">
       <Table rowKey={row => `${row.kind}:${row.sourceId}:${row.lineId}`} dataSource={details.documentLines} pagination={{ pageSize: 10 }} columns={[
         { title: "批次 / 运单与货物", dataIndex: "label", ...columnRole.primary(208) },
@@ -551,6 +565,11 @@ function reportEntries(report: Closeout) {
     if (row.received !== undefined || row.handedOver !== undefined) put("交接", row.cargoId, "本段交接", `实收 ${qty(row.received)}，已交下段 ${qty(row.handedOver)}`);
     if (row.terminatedDelivery !== undefined || row.requiredDelivery !== undefined) put("终止", row.cargoId, "交付义务", `终止 ${qty(row.terminatedDelivery)}，仍应交 ${qty(row.requiredDelivery)}`);
   }
+  for (const item of report.details?.operations?.items ?? []) {
+    put("交接作业", item.id, workTopics[item.topic],
+      `v${item.revision} · ${workResults[item.status]} · ${item.basis}${item.next ? "，" + workDesks[item.role] + "需" + item.next : ""}`,
+      JSON.stringify([item.kind, item.id, item.topic]));
+  }
   for (const doc of report.details?.documents ?? []) {
     put("单证", doc.id, reportDocumentNames.get(doc.kind) ?? "其他单证",
       `版本 ${doc.version}，${reportDocumentState(doc)}`, JSON.stringify([doc.kind, doc.id]));
@@ -608,6 +627,7 @@ function SettlementCloseout() {
   const readable = mayRead();
   const locator = BusinessReference.safeParse({ kind: params.projectId ? "transport" : params.businessKind, id: params.businessId });
   const invoiceReadable = can("invoices:read");
+  const workReadable = can("handovers:read");
   const initialBusiness = locator.success ? locator.data : undefined;
   const [scope, setScope] = useState<z.infer<typeof BusinessReference> | undefined>(initialBusiness);
   const [comparedId, setComparedId] = useState<string | null>();
@@ -617,9 +637,9 @@ function SettlementCloseout() {
   useEffect(() => {
     setDownloading(false); setDownloadError(undefined);
     return () => { currentDownload.current?.abort(); currentDownload.current = null; };
-  }, [readable, invoiceReadable]);
+  }, [readable, invoiceReadable, workReadable]);
   const query = useQuery({ retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
-    queryKey: [...queryKey, "settlement-closeout", enterpriseId, scope, params.projectId, params.businessId, invoiceReadable], enabled: readable && Boolean(scope), queryFn: async ({ signal }) => {
+    queryKey: [...queryKey, "settlement-closeout", enterpriseId, scope, params.projectId, params.businessId, invoiceReadable, workReadable], enabled: readable && Boolean(scope), queryFn: async ({ signal }) => {
     if (!scope || !mayRead()) throw new Error("请先选定当前可读的结单业务");
     let orderRevision: number | undefined;
     if (params.projectId) {

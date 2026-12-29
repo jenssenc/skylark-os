@@ -111,6 +111,29 @@ export class HandoverWeighings {
     }
     return result;
   }
+  /** 原合同结单沿同一事务核对两次冻结的磅单。只返回材料状态，不向结单提供文件。 */
+  async reviewedPairsIn(context: HandoversContext, enterpriseId: string, handover: Handover) {
+    await this.workflow.assertReadIn(context, { kind: "handover", value: handover }, enterpriseId);
+    const tickets = handover.lines.filter(line => line.originWeighing);
+    const comparisons = handover.weighingComparisons ?? [];
+    if (!tickets.length || tickets.length !== comparisons.length || tickets.length !== handover.accepted.filter(row => row.receiptFileId).length
+      || new Set(tickets.map(line => line.positionId)).size !== tickets.length) return false;
+    for (const line of tickets) {
+      const pair = comparisons.find(item => item.positionId === line.positionId);
+      const accepted = handover.accepted.find(item => item.positionId === line.positionId);
+      if (!pair || !accepted || accepted.receiptFileId !== pair.arrival.receiptFileId
+        || JSON.stringify(line.originWeighing) !== JSON.stringify(pair.origin)
+        || JSON.stringify(accepted.measurement) !== JSON.stringify(pair.arrival.measurement)) return false;
+      for (const stage of ["origin", "arrival"] as const) {
+        const ticket = pair[stage];
+        const locator = this.locator(handover, line.positionId, pair.lineId, stage, ticket.receiptFileId);
+        const file = await this.documentIn(context, handover, locator, ticket);
+        if (file.status !== "available") return false;
+      }
+    }
+    return true;
+  }
+
   private async previewIn(context: HandoversContext, handover: Handover, accepted: HandoverAcceptedLine[]): Promise<HandoverWeighingPreview> {
     const source = await this.sourceIn(context, handover), rows: HandoverWeighingPreview["rows"] = [];
     for (const line of handover.lines) {

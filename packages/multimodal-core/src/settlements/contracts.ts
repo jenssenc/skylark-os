@@ -209,7 +209,16 @@ export const CloseoutDocumentLine = z.object({ kind: z.enum(["through", "carrier
   covered: BillingDecimal.nullable(), state: z.enum(["covered", "missing", "short", "excess", "review", "operator", "expired", "file_pending"]),
   documents: z.array(z.object({ id: SettlementId, revision: Revision, number: z.string().min(1), validUntil: z.string().datetime().optional() }).strict()) }).strict();
 export type CloseoutDocumentLine = z.infer<typeof CloseoutDocumentLine>;
+/** 作业材料只存获权的原记录定位和核对结果，人员、库位、照片与磅单仍由原域提供。 */
+export const CloseoutWorkItem = z.object({ kind: z.enum(["handover", "pickup_handover", "stay", "task", "quality"]),
+  id: SettlementId, revision: Revision, state: z.string().min(1).max(80), updatedAt: z.string().datetime(),
+  topic: z.enum(["transfer", "weighing", "box", "storage", "work", "inspection"]),
+  role: z.enum(["sender", "receiver", "station", "inspection"]),
+  status: z.enum(["matched", "pending", "review", "superseded"]),
+  basis: z.string().min(1).max(500), next: z.string().min(1).max(500).optional() }).strict();
+export type CloseoutWorkItem = z.infer<typeof CloseoutWorkItem>;
 export const CloseoutDetails = z.object({ sourceVersion: z.string().min(1).max(191),
+  operations: z.object({ items: z.array(CloseoutWorkItem) }).strict().optional(),
   documentLines: z.array(CloseoutDocumentLine).optional(),
   quantities: z.array(z.object({ cargoId: SettlementId, unit: z.string().min(1).max(80), contracted: BillingDecimal, firstReceived: BillingDecimal.nullable(),
     title: z.string().min(1).optional(), received: BillingDecimal.optional(), handedOver: BillingDecimal.optional(),
@@ -307,6 +316,8 @@ export const ProjectCloseoutScope = z.object({ tenantId: PlatformId, enterpriseI
   projectRevision: Revision, mode: z.enum(["SINGLE_LEAD", "MULTI_DIRECT"]),
   contracts: z.array(z.object({ orderId: SettlementId, orderRevision: Revision }).strict()).nonempty() }).strict();
 export const ProjectCloseoutRow = ProjectCloseoutScope.shape.contracts.element.extend({
+  operationalReview: z.object({ total: z.number().int().positive(),
+    pending: z.array(CloseoutWorkItem.pick({ role: true, topic: true, next: true })) }).strict().optional(),
   report: CloseoutSchema.pick({ fulfillmentComplete: true, documentsComplete: true, invoicesComplete: true, financialState: true }),
   latest: CloseoutSchema.pick({ id: true, version: true }).nullable(), originalReportChanged: z.boolean(),
   financialReview: CloseoutFinancialReview, lineSummary: z.array(CloseoutLineSummary).max(4)
