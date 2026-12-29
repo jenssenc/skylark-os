@@ -147,6 +147,7 @@
     "src/runtime/privacy/platform-retention-restore.ts",
     "src/runtime/privacy/platform-retention.ts",
     "src/runtime/privacy/prisma-ai-body-storage.ts",
+    "src/runtime/privacy/restore-permit.ts",
     "src/runtime/privacy/retention-http.contract.ts",
     "src/runtime/privacy/retention-manifest-pages.ts",
     "src/runtime/privacy/retention-page-observation.ts",

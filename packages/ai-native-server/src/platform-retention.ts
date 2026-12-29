@@ -13,8 +13,10 @@ import { PlatformRetentionOperations } from './runtime/privacy/platform-retentio
 
 export { AiRetentionUnknown, aiRetentionReceiptSchema, aiRetentionReceiptsSchema } from './runtime/privacy/retention-receipt';
 export { platformRetentionCleanupSchema } from './runtime/privacy/platform-retention';
-export { AiPlatformRetentionRestoreVerifier, type AiPlatformRetentionRestorePermit } from './runtime/privacy/platform-retention-restore';
-export { retentionPublicKeyHash } from './runtime/privacy/retention-restore';
+export { AiPlatformRetentionRestoreVerifier, type AiPlatformRetentionRestorePermit, platformRetentionKinds,
+  createPlatformRetentionRestoreHost } from './runtime/privacy/platform-retention-restore';
+export { retentionPublicKeyHash, type AiRestorePermit, retentionKinds,
+  createWorkspaceRetentionRestoreHost } from './runtime/privacy/retention-restore';
 export { PlatformRetentionOperations, type PlatformRetentionHost, type PlatformRetentionIdentity } from './runtime/privacy/platform-retention';
 export { createAiTaskBodyErasure } from './runtime/privacy/task-body-erasure';
 export { aiTaskHasUnresolvedEffects } from './runtime/task-unresolved-effects';
@@ -22,7 +24,7 @@ export { retentionHttpRequest, retentionHttpResponse, platformRetentionHttpReque
   from './runtime/privacy/retention-http.contract';
 export { logInterruptedRetention, retentionCandidate, retentionPageObservation, logRetentionPage }
   from './runtime/privacy/retention-page-observation';
-/** Only the page format is shared. Each verifier still issues and checks its own permits. */
+/** Signed pages are portable. Each host verifies them into its own private permit registry. */
 export { signManifestPages, verifyManifestPages } from './runtime/privacy/retention-manifest-pages';
 
 type Tx = Prisma.TransactionClient;

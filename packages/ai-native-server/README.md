@@ -2,7 +2,7 @@
 
 [平台模型设置](src/public-platform-model-settings.ts)统一管理控制器、注入标识、权限映射和能力观测。[平台财务](src/public-platform-finance.ts)提供预算配置、费率审核与额度原单处理。服务端宿主负责绑定当前主体和原数据源，在同一事务内复核写入权限与目标租户。导入这些接口不会注册路由、发起模型调用或授予额度。
 
-选装宿主用 [createAiBodyStorageHost](src/runtime/public-rental-adapter-ports.ts) 绑定自己的正文视图标识。编解码、字段清单和原事务绑定共用[正文存储实现](src/runtime/privacy/prisma-ai-body-storage.ts)。跨宿主或不同编解码器的视图不能混用。恢复清单只复用[分页格式和签验逻辑](src/platform-retention.ts)，仍须由对应宿主核验本次恢复的范围和凭证。
+选装宿主用 [createAiBodyStorageHost](src/runtime/public-rental-adapter-ports.ts) 绑定自己的正文视图标识。编解码、字段清单和原事务绑定共用[正文存储实现](src/runtime/privacy/prisma-ai-body-storage.ts)。跨宿主或不同编解码器的视图不能混用。恢复清单通过[公共出口](src/platform-retention.ts)复用[签名、验签和许可检查](src/runtime/privacy/restore-permit.ts)，平台与工作空间分别保留自己的清单格式和许可。
 
 通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
 
@@ -242,7 +242,10 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 - [approval-persistence](src/approval-persistence.ts) 和 [runtime/public-approval-persistence](src/runtime/public-approval-persistence.ts) 复用原提案版本、批准、单次消费、CAS 与原收据。宿主提供原对象权限和同事务业务参加者。
 - [knowledge-persistence](src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。
-- [platform-retention](src/platform-retention.ts) 和 [runtime/platform-retention-http](src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。`createPlatformRetentionController` 沿用公共请求标识。`createHostPlatformRetentionController` 要求宿主显式绑定自己的请求标识。不同宿主各自核实当前权限，恢复许可互不通用。
+- [platform-retention](src/platform-retention.ts) 和 [runtime/platform-retention-http](src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。`createPlatformRetentionController` 沿用公共请求标识。`createHostPlatformRetentionController` 要求宿主显式绑定自己的请求标识。不同宿主各自核实当前权限。
+
+  公共 `PlatformRetentionOperations` 只接受同包 `AiPlatformRetentionRestoreVerifier` 验签产生的许可。自有重放服务通过 `platform-retention` 的 `createPlatformRetentionRestoreHost` 或 `createWorkspaceRetentionRestoreHost` 创建独立实例，配对使用该实例的 `Verifier` 和 `requirePermit`。即使公钥相同，跨实例、跨范围或复制的许可也不能用于重放。两种清单验签时都核对 30 天备份期限，使用许可时复核当前范围、公钥摘要和 60 秒签发窗口。平台还会在逐条重放时复核备份期限。恢复后仍须逐范围核验。
+
 - [task-observation](src/task-observation.ts) 按当前权限读取原 Task、事件及保存计划；[runtime/public-rental-adapter-ports](src/runtime/public-rental-adapter-ports.ts) 提供 Core 适配需要的窄事务与结果端口，其源码仅依赖公共合同与服务。
 
 `TaskPlanObservationReader` 使用原 `read_metadata`、`read_events`、`read_step_terminal` 权威包围一次 RepeatableRead，只读原 Task／Run／Step 和 `AiTaskRunPlan`。保存计划按原哈希校验，登记状态按原 actionId／工具版本关联；不读取或执行动作输入、模型结果和审批正文，不从当前配置补造历史计划或资源额度。原正文保留标记只显示内容已清理。运行／步骤超出合同窗口时返回 `limit_exceeded`，不交付局部成功。原人类目标由所属 Core 在当前原输入 ACL 下独立供给，不能从模型回答或预设目标回填。
