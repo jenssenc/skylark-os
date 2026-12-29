@@ -8,6 +8,7 @@ import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } fr
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { resolveCrmCustomerId } from "./customer-merge-location";
 import { readCrmCustomerTaskContext } from "./customer-task-postgres";
+import { readCrmManualActivityContext } from "./manual-activity-postgres";
 import { PostgresCrmLeadTasks } from "./lead-task-postgres";
 import { lockCrmLeadParent } from "./lead-postgres";
 import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
@@ -18,6 +19,7 @@ const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) :
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
   authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+  authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
     scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
@@ -32,7 +34,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const customers = new PostgresCrmCustomerRepository(tx, tenantId, async () => { throw Error("Matter cannot update customer"); });
     const record = objectType === "lead" ? await lockCrmLeadParent(tx, tenantId, userId, current, mutation)
       : await customers.customer(current, userId);
-    let targetLease: { revalidate(): Promise<void> } | undefined, taskLease: typeof targetLease;
+    let targetLease: { revalidate(): Promise<void> } | undefined, taskLease: typeof targetLease, activityLease: typeof targetLease;
     if (!record || record.tenantId !== tenantId || record.id !== current || record.ownerId !== userId || mutation && record.archived)
       throw new CrmError("not_found", "当前主关联不可用或不允许更新");
     const where = sql`"tenant_id"=${tenantId} AND ${parent(scope)}`;
@@ -86,6 +88,18 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           if (version.matter.id !== id || version.matter.revision !== Number(row.revision)) throw new CrmError("state_conflict", "事项历史与原修订不符");
           return version;
         });
+      },
+      async checkActivity(reference, occurredAt, channel) {
+        if (!mutation || reference.scope.objectType !== objectType || reference.scope.objectId !== current)
+          throw new CrmError("state_conflict", "只能引用本次客户或线索的销售活动");
+        const access = await input.authorizeActivity?.(tx, request);
+        if (!access?.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId)
+          throw new CrmError("denied", "当前不能引用销售活动");
+        activityLease = access;
+        const activity = await readCrmManualActivityContext(tx, tenantId, scope, reference.id);
+        if (!activity || activity.revoked || activity.revision !== reference.revision || activity.occurredAt !== occurredAt
+          || channel !== undefined && activity.kind !== channel)
+          throw new CrmError("revision_conflict", "原活动已变化或与本次沟通不符，请核对原记录");
       },
       async checkTasks(references) {
         if (!mutation || references.some(ref => ref.scope.objectType !== objectType || ref.scope.objectId !== current))
@@ -173,6 +187,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     };
     const result = await work(unit);
     await taskLease?.revalidate();
+    await activityLease?.revalidate();
     await targetLease?.revalidate();
     await lease.revalidate();
     return result;

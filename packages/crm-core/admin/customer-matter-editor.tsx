@@ -5,6 +5,7 @@ import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
   type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
+import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
 
 export type MatterEdit = { parent: number } & ({ action: "create" } | { action: ChangeCrmMatter["action"]; row: CrmMatter });
@@ -25,7 +26,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
 }) {
   const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const row = edit.action === "create" ? undefined : edit.row, action = edit.action;
-  const [zone, setZone] = useState(() => (action === "reschedule" ? row?.commitment?.timeZone : undefined) ?? row?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [zone, setZone] = useState(() => (action === "reschedule" || action === "settle" ? row?.commitment?.timeZone : undefined) ?? row?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [activity, setActivity] = useState<ActivityChoice>();
   const [items, setItems] = useState<Item[]>(() => [{ ...blank(), request: row?.request ?? "", expected: row?.expected ?? "",
     checkAt: row ? taskWallTime(row.checkAt, row.timeZone) : "" }]);
   const [at, setAt] = useState(""), [channel, setChannel] = useState(""), [words, setWords] = useState("");
@@ -35,25 +37,27 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const update = (index: number, patch: Partial<Item>) => setItems(list => list.map((v, i) => i === index ? { ...v, ...patch } : v));
   function command(): MatterCommand {
     const timeZone = CrmTimeZoneSchema.parse(zone.trim());
-    const time = (value: string) => taskTimeFromZone(value, timeZone);
+    const time = (value: string, prior?: string) => taskTimeFromZone(value, timeZone, prior);
+    const link = activity && { scope, id: activity.id, revision: activity.revision };
     const commitment = (item: Item) => ({ reply: item.reply, evidence: item.evidence, dueAt: time(item.dueAt), timeZone });
     const reference = (item: Item) => item.kind ? { kind: item.kind, reference: item.reference, revision: Number(item.revision) } : undefined;
     const original = { operationId: crypto.randomUUID(), expectedParentRevision: edit.parent, expectedRevision: row?.revision };
     if (action === "create") return CreateCrmMattersSchema.parse({ operationId: original.operationId, expectedParentRevision: edit.parent,
-      source: { channel, occurredAt: time(at), words }, items: items.map(item => ({ request: item.request, expected: item.expected,
+      source: { channel: activity?.kind ?? channel, occurredAt: activity?.occurredAt ?? time(at), words, activity: link },
+      items: items.map(item => ({ request: item.request, expected: item.expected,
         requestedBy: item.requestedBy ? time(item.requestedBy) : undefined, timeZone, checkAt: time(item.checkAt), reference: reference(item), crmTask: item.crmTask,
         marketingPause: item.pause ? { basis: item.pause, reason: item.pauseReason } : undefined,
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
     const fields = action === "promise" ? { commitment: commitment(item) }
       : action === "reschedule" ? { reason, agreement: basis, dueAt: time(item.dueAt), timeZone }
-      : action === "settle" ? { outcome, evidence: basis, at: time(at) }
+      : action === "settle" ? { outcome, evidence: basis, at: activity?.occurredAt ?? time(at), activity: link }
       : action === "pause_marketing" ? { marketingPause: { basis: item.pause, reason: item.pauseReason } }
       : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at) }
       : action === "correct" ? { request: item.request, expected: item.expected, reason }
-      : action === "progress" ? { reason, checkAt: time(item.checkAt), blocker: blocker.trim() || undefined, reference: reference(item), crmTask: item.crmTask }
-      : { reason, checkAt: time(item.checkAt) };
+      : action === "progress" ? { reason, checkAt: time(item.checkAt, row?.checkAt), blocker: blocker.trim() || undefined, reference: reference(item), crmTask: item.crmTask }
+      : { reason, checkAt: time(item.checkAt, row?.checkAt) };
     return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
   }
   function submit() {
@@ -77,11 +81,12 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
+      {(action === "create" || action === "settle") && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
       {action === "create" && <>
-        {choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
+        {!activity && choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
         {field(t("客户原话", "Customer's words"), words, setWords, "note", 1000)}
       </>}
-      {["create", "settle", "resolve"].includes(action) && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
+      {!activity && ["create", "settle", "resolve"].includes(action) && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
       {items.map((item, index) => <div key={index} className="crm-uxd-stack">
         {action === "create" && <div className="crm-uxd-row-actions"><strong>{t("事项", "Request")} {index + 1}</strong>
           {items.length > 1 && <Button disabled={locked} onClick={() => setItems(items.filter((_, i) => i !== index))}>{t("移除此项", "Remove")}</Button>}</div>}

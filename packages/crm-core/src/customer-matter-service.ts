@@ -7,7 +7,7 @@ import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySch
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema, type CrmLeadPromiseInboxRow, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary, type CrmMatterTask,
-  type CrmMatterVersion } from "./customer-matter-contracts";
+  type CrmMatterVersion, type CrmMatterActivity } from "./customer-matter-contracts";
 
 export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
 export interface CrmMatterUnit {
@@ -17,6 +17,7 @@ export interface CrmMatterUnit {
   summary(asOf: string): Promise<CrmMatterSummary>;
   history(id: string, before: number | undefined, limit: number): Promise<CrmMatterVersion[]>;
   checkTasks(references: readonly CrmMatterTask[]): Promise<void>;
+  checkActivity(reference: CrmMatterActivity, occurredAt: string, channel?: CrmMatter["source"]["channel"]): Promise<void>;
   write(version: CrmMatterVersion): Promise<void>;
   locate(receipt: CrmMatterReceipt): Promise<{ destination?: CrmMatterDestination } | undefined>;
   original(operationId: string): Promise<{ receipt: CrmMatterReceipt; fingerprint: string } | undefined>;
@@ -59,7 +60,7 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
     case "settle":
       if (!active) throw new CrmError("state_conflict", "当前没有待处置的承诺");
       recorded(change.at, now, current.source.occurredAt);
-      next.commitment = { ...active, settlement: { by, at: change.at, outcome: change.outcome, evidence: change.evidence } };
+      next.commitment = { ...active, settlement: { by, at: change.at, outcome: change.outcome, evidence: change.evidence, activity: change.activity } };
       break;
     case "progress":
       next.checkAt = change.checkAt;
@@ -183,6 +184,11 @@ export class CrmCustomerMatterService {
         return original.receipt;
       }
       requireRevision(unit.parentRevision, command.expectedParentRevision);
+      // 原沟通与实际答复各有独立依据。收据重读不重做选择，也不回传原活动正文。
+      if ("items" in command && command.source.activity)
+        await unit.checkActivity(command.source.activity, command.source.occurredAt, command.source.channel);
+      if ("action" in command && command.action === "settle" && command.activity)
+        await unit.checkActivity(command.activity, command.at);
       const references = "items" in command ? command.items.flatMap(item => item.crmTask ? [item.crmTask] : [])
         : command.action === "progress" && command.crmTask ? [command.crmTask] : [];
       if (references.length) await unit.checkTasks(references);

@@ -13,14 +13,19 @@ export const CrmMatterResponsibilitySchema = z.object({ id, revision, state: z.e
   nextAt: instant.nullable(), promiseAt: instant.nullable(), marketingPaused: z.boolean() }).strict();
 export const CrmMatterTransferSchema = z.object({ id, expectedRevision: revision }).strict();
 const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.string().max(128).regex(/^[a-zA-Z0-9_.-]+$/), revision }).strict();
-export const CrmMatterTaskSchema = z.object({ scope: CrmMatterScopeSchema, id, revision }).strict();
+const origin = z.object({ scope: CrmMatterScopeSchema, id, revision }).strict();
+export const CrmMatterTaskSchema = origin;
 export type CrmMatterTask = z.infer<typeof CrmMatterTaskSchema>;
-const source = z.object({ channel: z.enum(["call", "meeting", "message"]), occurredAt: instant, words: text(1000) }).strict();
+export const CrmMatterActivitySchema = origin;
+export type CrmMatterActivity = z.infer<typeof CrmMatterActivitySchema>;
+const source = z.object({ channel: z.enum(["call", "meeting", "message", "communication"]), occurredAt: instant,
+  words: text(1000), activity: CrmMatterActivitySchema.optional() }).strict();
 const promise = z.object({ reply: note, evidence: note, dueAt: instant, timeZone: zone }).strict();
 const observation = z.object({ at: instant, evidence: note }).strict();
 const pause = z.object({ basis: z.enum(["dispute", "uncertain"]), reason: note }).strict();
 export const CrmMatterMarketingPauseSchema = pause.extend({ at: instant, by: member, released: observation.extend({ by: member }).optional() });
-const settlement = observation.extend({ outcome: z.enum(["fulfilled", "withdrawn", "unfulfilled"]), by: member });
+const settlement = observation.extend({ outcome: z.enum(["fulfilled", "withdrawn", "unfulfilled"]), by: member,
+  activity: CrmMatterActivitySchema.optional() });
 const commitment = promise.extend({ madeBy: member, originalDueAt: instant, originalTimeZone: zone, recordedAt: instant,
   settlement: settlement.optional() });
 const request = z.object({ request: text(240), expected: note, requestedBy: instant.optional(), timeZone: zone,
@@ -38,7 +43,7 @@ const change = z.object({ operationId: id, expectedRevision: revision, expectedP
 export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
   change.extend({ action: z.literal("promise"), commitment: promise }),
   change.extend({ action: z.literal("reschedule"), dueAt: instant, timeZone: zone, reason: note, agreement: note }),
-  change.extend({ action: z.literal("settle"), outcome: settlement.shape.outcome, at: instant, evidence: note }),
+  change.extend({ action: z.literal("settle"), ...settlement.omit({ by: true }).shape }),
   change.extend({ action: z.literal("progress"), reason: note, checkAt: instant, blocker: note.optional(), reference: reference.optional(), crmTask: CrmMatterTaskSchema.optional() }),
   change.extend({ action: z.literal("correct"), request: request.shape.request, expected: note, reason: note }),
   change.extend({ action: z.literal("pause_marketing"), marketingPause: pause }),
