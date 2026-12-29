@@ -26,6 +26,13 @@ function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
     <p>{t("期望结果", "Expected")} · {row.expected}</p>
     {row.requestedBy && <p>{t("客户期望期限", "Requested by")} · {matterTime(row.requestedBy, row.timeZone)}</p>}
     {row.state === "open" && <p>{row.checkAt <= asOf ? t("已到检查时间", "Check due") : t("下次检查", "Next check")} · {matterTime(row.checkAt, row.timeZone)}</p>}
+    {row.marketingPause && <>
+      <p><strong>{row.marketingPause.released ? t("本项营销暂停已解除", "This hold was released") : t("本项已登记营销暂停", "Marketing hold recorded")}</strong>
+        {" · "}{row.marketingPause.basis === "dispute" ? t("服务争议", "Service dispute") : t("影响范围待核", "Scope review")} · {row.marketingPause.reason}</p>
+      <p>{row.marketingPause.by} · {matterTime(row.marketingPause.at, row.timeZone)}</p>
+      {row.marketingPause.released && <p>{t("解除依据", "Release evidence")} · {row.marketingPause.released.evidence} · {row.marketingPause.released.by}
+        {" · "}{matterTime(row.marketingPause.released.at, row.timeZone)}</p>}
+    </>}
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
     {row.reference && <p>{row.reference.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")} · {row.reference.reference} v{row.reference.revision} · {t("仅记录引用", "Reference only")}</p>}
     {commitment ? <>
@@ -230,6 +237,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
           <span>{row.id} · {t("负责人", "Owner")} {row.ownerId === userId ? t("本人", "Me") : row.ownerId}</span>
           <Facts row={row} asOf={summary.asOf} t={t} />
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
+            {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
               {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}{start("resolve")}</>}</>)}
           </div>

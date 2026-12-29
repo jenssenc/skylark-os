@@ -10,12 +10,13 @@ export type MatterCommand = ReturnType<typeof CreateCrmMattersSchema.parse> | Ch
 export const actions = {
   create: ["登记客户事项", "Record requests"], promise: ["登记我方承诺", "Record our commitment"], reschedule: ["双方改约", "Change by agreement"],
   settle: ["登记承诺结果", "Record outcome"], progress: ["更新进度", "Update progress"], correct: ["更正事项", "Correct request"],
+  pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
   resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
 } as const;
 export const outcomeNames = { fulfilled: ["已实际答复", "Replied"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
 export function matterTime(at: string, zone: string) { return taskWallTime(at, zone).replace("T", " ").replace(/:00[.]000$/, "").replace(/[.]000$/, "") + " · " + zone; }
 const blank = () => ({ request: "", expected: "", requestedBy: "", checkAt: "", promised: false, reply: "", evidence: "", dueAt: "",
-  kind: "", reference: "", revision: "" });
+  kind: "", reference: "", revision: "", pause: "", pauseReason: "" });
 type Item = ReturnType<typeof blank>;
 export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }: {
   edit: MatterEdit; busy: boolean; issue?: string; disabled: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
@@ -39,11 +40,14 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
     if (action === "create") return CreateCrmMattersSchema.parse({ operationId: original.operationId, expectedParentRevision: edit.parent,
       source: { channel, occurredAt: time(at), words }, items: items.map(item => ({ request: item.request, expected: item.expected,
         requestedBy: item.requestedBy ? time(item.requestedBy) : undefined, timeZone, checkAt: time(item.checkAt), reference: reference(item),
+        marketingPause: item.pause ? { basis: item.pause, reason: item.pauseReason } : undefined,
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
     const fields = action === "promise" ? { commitment: commitment(item) }
       : action === "reschedule" ? { reason, agreement: basis, dueAt: time(item.dueAt), timeZone }
       : action === "settle" ? { outcome, evidence: basis, at: time(at) }
+      : action === "pause_marketing" ? { marketingPause: { basis: item.pause, reason: item.pauseReason } }
+      : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at) }
       : action === "correct" ? { request: item.request, expected: item.expected, reason }
       : action === "progress" ? { reason, checkAt: time(item.checkAt), blocker: blocker.trim() || undefined, reference: reference(item) }
@@ -69,7 +73,7 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
     <div className="crm-uxd-stack" onKeyDown={event => { if (event.key === "Enter") event.stopPropagation(); }}>
       {row && <p>{row.request} · v{row.revision}</p>}
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
-      {action !== "correct" && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
+      {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
         : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
       {action === "create" && <>
         {choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
@@ -91,6 +95,13 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
           {item.kind && <>{field(t("原编号", "Original ID"), item.reference, reference => update(index, { reference }), "text", 128)}
             {field(t("原修订", "Original revision"), item.revision, revision => update(index, { revision }), "text", 16)}</>}
         </>}
+        {(action === "create" || action === "pause_marketing") && <>
+          {choose(t("相关营销", "Marketing"), item.pause || (action === "create" ? "none" : ""), value => update(index, { pause: value === "none" ? "" : value }), [
+            ...(action === "create" ? [["none", t("本项不新增暂停", "No new hold")]] : []),
+            ["dispute", t("服务争议未清，暂停营销", "Pause for a service dispute")],
+            ["uncertain", t("影响范围待核，暂停营销", "Pause pending scope review")]])}
+          {item.pause && field(t("暂停依据", "Reason for hold"), item.pauseReason, pauseReason => update(index, { pauseReason }))}
+        </>}
         {action === "create" && choose(t("答复责任", "Response"), item.promised ? "yes" : "no", value => update(index, { promised: value === "yes" }),
           [["no", t("仅记录客户请求", "Request only")], ["yes", t("本人已明确答应回复", "I committed to reply")]])}
         {(item.promised || action === "promise") && <>
@@ -105,6 +116,13 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
       {action === "settle" && choose(t("承诺结果", "Outcome"), outcome, setOutcome, Object.entries(outcomeNames).map(([k, labels]) => [k, labels[locale === "en-US" ? 1 : 0]]))}
       {action === "reschedule" && field(t("客户同意改约的依据", "Evidence of consent"), basis, setBasis)}
       {action === "settle" && field(t("实际答复或处置依据", "Reply or evidence"), basis, setBasis)}
+      {action === "release_marketing" && <>
+        <p>{row?.marketingPause?.reason}</p>
+        <p>{t("仅解除本事项的限制。其他事项、退订及联系许可仍需核对，不会自动补发。", "Only this hold is released. Other holds, opt-outs and permissions still apply. No messages are resent.")}</p>
+        {field(t("争议已清或不再影响营销的核实依据", "Evidence that the dispute is cleared or no longer affects marketing"), basis, setBasis)}
+      </>}
+      {action === "resolve" && row?.marketingPause && !row.marketingPause.released &&
+        <p>{t("结案后仍保留本项营销暂停，核实后可单独解除。", "This hold stays in effect after resolution until explicitly released.")}</p>}
       {action === "resolve" && field(t("解决依据（涉及原单须先核实原结果）", "Resolution evidence (verify the original result first)"), basis, setBasis)}
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}

@@ -11,6 +11,7 @@ import { CRM_DATA_VERSION, CrmError, CrmIdSchema, CrmMemberIdSchema, CrmPipeline
 import type { CrmAccess, CrmExecution, CrmExecutionRequest, CrmRepository, CrmStoredReceipt } from "./ports";
 import { readCrmCurrentPhysicalData } from "./data-plan";
 export { readCrmCurrentPhysicalData as readCrmPhysicalData, readCrmSettingsPhysicalData } from "./data-plan";
+export { readCrmMatterMarketingPause } from "./customer-matter-marketing";
 export { createPostgresCrmMatterExecution } from "./customer-matter-postgres";
 
 export type CrmSqlTransaction = CoreHostSqlTransaction;
