@@ -6,7 +6,7 @@ import type { PlatformPrincipalAuthority } from "@rental-os/platform-server/prin
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CrmError } from "./contracts";
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmError } from "./contracts";
 import type { CrmCustomerAccess, CrmCustomerExecutionRequest } from "./customer-ports";
 
 export type CrmCustomerMergePurpose = "business" | "original_receipt";
@@ -19,6 +19,7 @@ export interface CrmCustomerMergeAccess {
   outreachRunsAvailable?: boolean;
   outreachRulesAvailable?: boolean;
   outreachPendingFeedbackAvailable?: boolean;
+  mattersAvailable?: boolean;
   maintenanceAvailable?: boolean;
   maintenanceDateMergeAvailable?: boolean;
   readMaintenanceDates?: boolean;
@@ -75,6 +76,7 @@ export function createCrmCustomerMergeAuthority<Tx extends PlatformCoreTransacti
       outreachRunsAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.40" }),
       outreachRulesAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.41" }),
       outreachPendingFeedbackAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.43" }),
+      mattersAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION }),
       maintenanceAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.8.0" }),
       maintenanceDateMergeAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.10.0" }),
       resultsAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.33" }),

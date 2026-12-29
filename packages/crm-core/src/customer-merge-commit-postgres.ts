@@ -14,6 +14,7 @@ import { CrmOpportunityTaskSchema } from "./opportunity-task-contracts";
 import { CrmManualActivitySchema, CrmManualActivityVersionSchema } from "./manual-activity-contracts";
 import { CrmStoredCustomerMergeResultSchema, type CommitCrmCustomerMerge, type CrmStoredCustomerMergePreview,
   type CrmCustomerMergePreferenceConflict, type CrmStoredCustomerMergeResult } from "./customer-merge-contracts";
+import { crmMatterResponsibility, lockCrmMatterResponsibilities, moveCrmMatters } from "./customer-matter-records";
 import { commitCrmMergeMaintenanceDates, verifyCrmMergeMaintenanceDates } from "./maintenance-date-merge";
 
 const json = (value: unknown) => typeof value === "string" ? JSON.parse(value) : value;
@@ -118,6 +119,20 @@ export async function commitCrmCustomerReferences(tx: CoreHostSqlTransaction, in
     const ref = references.find(ref => ref.recordType === kind && ref.id === row.id && ref.customerId === source.id);
     if (!ref || ref.revision !== Number(row.revision) || ref.contentHash !== row.hash) throw new CrmError("revision_conflict", "引用与原合并预览不一致");
   };
+  const matterRefs = references.filter(row => row.recordType === "customer-matter" && row.customerId === source.id);
+  if (matterRefs.length) {
+    const matters = await lockCrmMatterResponsibilities(tx, tenantId, { objectType: "customer", objectId: source.id }, userId, true);
+    const expected = new Map(matterRefs.map(ref => [ref.id, ref]));
+    if (matters.length !== matterRefs.length || matters.some(matter => expected.get(matter.id)?.revision !== matter.revision
+      || expected.get(matter.id)?.contentHash !== requestFingerprint(matter)))
+      throw new CrmError("revision_conflict", "客户事项与原合并预览不一致");
+    const scope = { objectType: "customer" as const, objectId: target.id };
+    await moveCrmMatters(tx, tenantId, matters, { scope, actorId: userId, ownerId: userId, at, action: "merged", reason: preview.reason });
+    for (const matter of matters) {
+      const before = { ...crmMatterResponsibility(matter), scope: matter.scope };
+      changes.push({ recordType: "customer-matter", id: matter.id, before, after: { ...before, scope, revision: matter.revision + 1 } });
+    }
+  }
   const fields = { ...target };
   for (const key of ["name", "sourceId", "lifecycle", "region", "industry"] as const) Object.assign(fields, { [key]: command.fieldChoices[key] === "source" ? source[key] : target[key] });
   fields.tags = command.fieldChoices.tags === "union" ? [...new Set([...target.tags, ...source.tags])]

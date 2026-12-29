@@ -6,7 +6,7 @@ import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
-  type CrmMatter, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary,
+  type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary,
   type CrmMatterVersion } from "./customer-matter-contracts";
 
 export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
@@ -17,6 +17,7 @@ export interface CrmMatterUnit {
   summary(asOf: string): Promise<CrmMatterSummary>;
   history(id: string, before: number | undefined, limit: number): Promise<CrmMatterVersion[]>;
   write(version: CrmMatterVersion): Promise<void>;
+  locate(receipt: CrmMatterReceipt): Promise<{ destination?: CrmMatterDestination } | undefined>;
   original(operationId: string): Promise<{ receipt: CrmMatterReceipt; fingerprint: string } | undefined>;
   save(receipt: CrmMatterReceipt, fingerprint: string): Promise<void>;
 }
@@ -146,8 +147,9 @@ export class CrmCustomerMatterService {
     return this.run(principal, scope, "read", async unit => {
       const original = await unit.original(CrmIdSchema.parse(operationId));
       if (!original) return { status: "unavailable" as const };
-      for (const result of original.receipt.results) if (!await unit.read(result.id)) return { status: "unavailable" as const };
-      return { status: "recorded" as const, receipt: original.receipt };
+      const location = await unit.locate(original.receipt);
+      if (!location) return { status: "unavailable" as const };
+      return { status: "recorded" as const, receipt: original.receipt, ...location };
     }, "original_receipt");
   }
   create(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {

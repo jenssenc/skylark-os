@@ -127,6 +127,14 @@ export class CrmCustomerMergeService<Tx extends CoreHostSqlTransaction> implemen
       const result = await commitCrmCustomerReferences(tx, { tenantId: access.tenantId, userId: access.userId, preview, command, fingerprint,
         mergeId: CrmIdSchema.parse(this.id()), at: this.clock().toISOString() });
       const after = await store.observe(result.receipt.sourceId, result.receipt.targetId, access, true);
+      // 同一目标可已有自己的责任。合并只给来源事项追加一次修订，不丢失承诺或解除暂停。
+      const expected = current.references.filter(row => row.recordType === "customer-matter");
+      const moved = new Map(after.references.filter(row => row.recordType === "customer-matter").map(row => [row.id, row]));
+      if (expected.length !== moved.size || expected.some(row => {
+        const retained = moved.get(row.id), revision = row.customerId === current.source.id ? row.revision + 1 : row.revision;
+        return !row.matter || !retained?.matter || retained.customerId !== current.target.id || retained.revision !== revision
+          || requestFingerprint(retained.matter) !== requestFingerprint({ ...row.matter, revision });
+      })) throw new CrmError("state_conflict", "合并后的事项、承诺期限或暂停状态与预览不符");
       await this.input.auditMerged(tx, result);
       await verifyCrmMergeRetainedFacts(tx, result);
       const final = await store.observe(result.receipt.sourceId, result.receipt.targetId, access, true);

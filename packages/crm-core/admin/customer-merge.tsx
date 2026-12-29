@@ -31,7 +31,7 @@ const blockerText: Record<CrmCustomerMergeBlocker, [string, string]> = {
 };
 const fields = { name: ["名称", "Name"], sourceId: ["来源", "Source"], lifecycle: ["经营阶段", "Lifecycle"], region: ["地区", "Region"],
   industry: ["行业", "Industry"], tags: ["标签", "Tags"] } as const;
-const references = { "maintenance-date": ["到期依据", "Expiry basis"], contact: ["联系人关系", "Contact relationship"], "contact-point": ["联系点与偏好", "Contact points and preferences"],
+const references = { "customer-matter": ["客户事项与承诺", "Customer request and commitment"], "maintenance-date": ["到期依据", "Expiry basis"], contact: ["联系人关系", "Contact relationship"], "contact-point": ["联系点与偏好", "Contact points and preferences"],
   opportunity: ["商机", "Opportunity"], activity: ["手工活动", "Manual activity"], "customer-task": ["客户待办", "Customer task"],
   "opportunity-task": ["商机待办", "Opportunity task"], attachment: ["附件关联", "Attachment binding"], "lead-conversion": ["原线索转化", "Original lead conversion"],
   "lead-record": ["原线索交接记录", "Original lead record handoff"] } as const;
@@ -316,6 +316,13 @@ function Preview({ previewId }: { previewId: string }) {
           rowKey={row => JSON.stringify([row.recordType, row.customerId, row.parentId, row.id])} dataSource={preview.references} pagination={false} columns={[
             { key: "type", title: text("记录类型", "Record type"), render: (_, row) => text(references[row.recordType][0], references[row.recordType][1]) },
             { key: "customer", title: text("当前客户", "Current customer"), render: (_, row) => row.customerId === preview.source?.id ? preview.source.name : preview.target?.name },
+            ...(preview.references.some(row => row.matter) ? [{ key: "matter", title: text("事项去向与责任", "Request destination and responsibilities"),
+              render: (_: unknown, row: NonNullable<CrmCustomerMergePreview["references"]>[number]) => row.matter && <>
+              <div>{row.customerId === preview.source?.id ? text("并入", "Move to") : text("保留在", "Keep on")} {preview.target?.name} · {row.matter.state === "open" ? text("未结", "Open") : text("已结", "Resolved")}</div>
+              {row.matter.nextAt && <div>{text("下次核对", "Next review")} · {row.matter.nextAt}</div>}
+              {row.matter.promiseAt && <div>{text("承诺答复", "Reply due")} · {row.matter.promiseAt}</div>}
+              {row.matter.marketingPaused && <div>{text("保留营销暂停", "Keep marketing on hold")}</div>}
+            </> }] : []),
             { key: "id", title: text("原记录编号", "Original record ID"), dataIndex: "id" }, { key: "revision", title: text("修订", "Revision"), dataIndex: "revision" }
           ]} /></ListSection>}
         {preview.status === "restricted" || preview.status === "stale" || preview.status === "expired" ? <Alert type="warning"

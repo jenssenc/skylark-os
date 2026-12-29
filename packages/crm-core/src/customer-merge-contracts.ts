@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
 import { CrmCustomerSchema, CrmPartySchema } from "./customer-contracts";
+import { CrmMatterResponsibilitySchema } from "./customer-matter-contracts";
 import { CrmFileIdSchema } from "./attachment-contracts";
 import { CrmContactChannelSchema, CrmContactPurposeSchema, CrmContactDecisionSchema } from "./contact-point-contracts";
 
@@ -28,11 +29,12 @@ export const CrmCustomerMergePreferenceConflictSchema = z.object({ sourcePointId
 }).strict();
 export type CrmCustomerMergePreferenceConflict = z.infer<typeof CrmCustomerMergePreferenceConflictSchema>;
 export const CrmCustomerMergeReferenceTypeSchema = z.enum([
-  "contact", "contact-point", "opportunity", "activity", "customer-task", "opportunity-task", "attachment", "lead-conversion", "lead-record", "maintenance-date"
+  "contact", "contact-point", "opportunity", "activity", "customer-task", "opportunity-task", "attachment", "lead-conversion", "lead-record", "maintenance-date", "customer-matter"
 ]);
 export const CrmCustomerMergeReferenceSchema = z.object({
   recordType: CrmCustomerMergeReferenceTypeSchema, id: z.union([CrmIdSchema, CrmFileIdSchema]), customerId: CrmIdSchema,
   revision: CrmRevisionSchema, parentId: CrmIdSchema.optional(), contentHash: hash,
+  matter: CrmMatterResponsibilitySchema.optional(),
   maintenanceDate: z.object({ title: z.string().min(1).max(160), expiresAt: z.string().datetime({ precision: 3 }),
     source: z.string().min(1).max(120) }).strict().optional()
 }).strict();

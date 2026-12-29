@@ -3,6 +3,7 @@ import { sqltag as sql, join, type Sql } from "@prisma/client/runtime/library";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmError } from "./contracts";
+import { columns as matterColumns, crmMatterResponsibility, decode as decodeMatter, type Row as MatterRow } from "./customer-matter-records";
 import { readCrmMergeMaintenanceDates } from "./maintenance-date-merge";
 import { CrmCustomerSchema, CrmPartySchema, type CrmCustomer } from "./customer-contracts";
 import { CRM_CUSTOMER_MERGE_MAX_REFERENCES, CRM_CUSTOMER_MERGE_PREVIEW_AGE_MS, CrmCustomerMergeReferenceSchema,
@@ -117,10 +118,10 @@ export class PostgresCrmCustomerMergeRepository<Tx extends CoreHostSqlTransactio
         OR EXISTS(SELECT 1 ${activityJoin} WHERE ${activityScope} AND (NOT ${access.activities} OR NOT ${activityOwner}))
         OR EXISTS(SELECT 1 FROM "crm_customer_tasks" WHERE "tenant_id"=${tenant} AND "customer_id" IN ${ids} AND (NOT ${access.tasks} OR "assignee_id"<>${user}))
         OR EXISTS(SELECT 1 FROM "crm_opportunity_tasks" t INNER JOIN "crm_opportunities" o ON o."tenant_id"=t."tenant_id" AND o.id=t."opportunity_id"
-          WHERE ${opportunities} AND (NOT ${access.tasks} OR NOT ${access.opportunities} OR o."owner_id"<>${user} OR NOT ((t.value #>> '{assigneeId}')IS NOT DISTINCT FROM${user})))
+          WHERE ${opportunities} AND (NOT ${access.tasks} OR NOT ${access.opportunities} OR o."owner_id"<>${user} OR (t.value #>> '{assigneeId}') IS DISTINCT FROM ${user}))
         OR EXISTS(SELECT 1 ${attachmentJoin} WHERE ${attachmentScope} AND (NOT ${access.attachments} OR NOT ${attachmentOwner}))
         OR EXISTS(SELECT 1 FROM "crm_lead_conversions" c INNER JOIN "crm_leads" l ON l."tenant_id"=c."tenant_id" AND l.id=c."lead_id"
-          WHERE c."tenant_id"=${tenant} AND c."customer_id" IN ${originalIds} AND (NOT ${access.leads} OR NOT (l."owner_idIS" NOT DISTINCT FROM${user}) OR NOT (COALESCE(l."history_owner_id",l."owner_id")IS NOT DISTINCT FROM${user})))) AS inaccessible,
+          WHERE c."tenant_id"=${tenant} AND c."customer_id" IN ${originalIds} AND (NOT ${access.leads} OR l."owner_id" IS DISTINCT FROM ${user} OR COALESCE(l."history_owner_id",l."owner_id") IS DISTINCT FROM ${user}))) AS inaccessible,
       (${source.kind === "person" || target.kind === "person"} AND EXISTS(SELECT 1 FROM "crm_contact_relations"
         WHERE "tenant_id"=${tenant} AND "person_id" IN (${source.partyId},${target.partyId}) AND "customer_id" NOT IN ${ids})) AS "personScope",
       EXISTS(SELECT 1 FROM "crm_contact_relations" a INNER JOIN "crm_contact_relations" b ON b."tenant_id"=a."tenant_id"
@@ -161,17 +162,35 @@ export class PostgresCrmCustomerMergeRepository<Tx extends CoreHostSqlTransactio
       if (yes(maintenance.triggers) || yes(maintenance.unmappedDates) || yes(maintenance.dates) && !access.maintenanceDateMergeAvailable)
         blockers.push("maintenance_reference");
     }
+    if (access.mattersAvailable) {
+      // 交接前已结的事项可能仍属原负责人。只报告不可覆盖的引用，不能靠合并打开旧资料。
+      const [restriction] = await this.tx.$queryRaw<Array<{ restricted: boolean }>>(sql`SELECT EXISTS(
+        SELECT 1 FROM "crm_customer_matters" WHERE "tenant_id"=${tenant} AND "customer_id" IN ${originalIds}
+        AND ("owner_id"<>${user} OR "customer_id" NOT IN ${ids})) AS restricted`);
+      if (!restriction || restriction.restricted && postMerge) throw new CrmError("state_conflict", "合并后的事项归属与主记录不一致");
+      if (restriction.restricted && !blockers.includes("reference_access")) blockers.push("reference_access");
+      const matters = await this.tx.$queryRaw<MatterRow[]>(sql`SELECT ${matterColumns} FROM "crm_customer_matters"
+        WHERE "tenant_id"=${tenant} AND "customer_id" IN ${ids} AND "owner_id"=${user}
+        ORDER BY "customer_id",id LIMIT ${CRM_CUSTOMER_MERGE_MAX_REFERENCES - references.length + 1} FOR UPDATE`);
+      for (const row of matters) {
+        const matter = decodeMatter(row, { objectType: "customer", objectId: row.customerId! });
+        references.push({ recordType: "customer-matter", id: matter.id, customerId: matter.scope.objectId,
+          revision: matter.revision, contentHash: requestFingerprint(matter), matter: crmMatterResponsibility(matter) });
+      }
+    }
     if (access.maintenanceDateMergeAvailable) {
       const dates = await readCrmMergeMaintenanceDates(this.tx, tenant, sourceId, targetId, access, postMerge);
       if (dates.restricted && !blockers.includes("reference_access")) blockers.push("reference_access");
       if (dates.writeRestricted && !blockers.includes("write_access")) blockers.push("write_access");
       references.push(...dates.references);
+    }
+    if (access.maintenanceDateMergeAvailable || access.mattersAvailable) {
       if (references.length > CRM_CUSTOMER_MERGE_MAX_REFERENCES) throw new CrmError("state_conflict", "当前获权引用超过完整合并核定范围");
       const key = (ref: CrmCustomerMergeReference) => `${ref.recordType}\0${ref.customerId}\0${ref.id}\0${ref.parentId ?? ""}`;
       references.sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
     }
     if (!blockers.includes("write_access") && references.some(ref => ref.customerId === sourceId && (
-      ref.recordType === "contact" && !access.writeContacts || ref.recordType === "contact-point" && !access.writePoints
+      ref.recordType === "customer-matter" && !access.canCommit || ref.recordType === "contact" && !access.writeContacts || ref.recordType === "contact-point" && !access.writePoints
       || ref.recordType === "opportunity" && !access.writeOpportunities || ref.recordType === "activity" && !ref.parentId && !access.writeActivities
       || ["customer-task", "opportunity-task"].includes(ref.recordType) && !access.writeTasks))) blockers.push("write_access");
     const fields = ["name", "sourceId", "lifecycle", "region", "industry", "tags"] as const;
