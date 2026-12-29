@@ -4,7 +4,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError, type Enterprise, type Permission, type Receipt } from "./contracts";
 import { SaveParty, PartyDecision, LinkCarrier, LinkCustomer, PartyQuery, SaveQualification, VerifyQualification, SaveAccount, VerifyAccount,
   SetCustomerMember, type Party, type Qualification, type SettlementAccount, type CustomerMember } from "./directory-contracts";
-import type { EnterpriseAccess, EnterpriseExecution, EnterpriseRepository } from "./service";
+import type { EnterpriseAccess, EnterpriseExecution, EnterpriseRepository, MultimodalAccess } from "./service";
 import { hasCustomerAccess, linkPredecessor, pendingLink } from "./portal/account-applications/member-links";
 import type { LinkStore } from "./portal/account-applications/link-store";
 import type { CustomerRegistration } from "./portal/account-applications/contracts";
@@ -45,6 +45,24 @@ export class MultimodalDirectoryService {
   async assertReadIn(store: EnterpriseRepository, access: EnterpriseAccess, enterpriseId: string, permission: "parties:read") {
     const context = { store, access, enterprise: await this.visible(store, enterpriseId, access) };
     await this.authorize(context, permission);
+  }
+  /** 协作只代表本企业成员。平台运营和监管读权不能替代企业关系，也不能据此确认关联。 */
+  async collaborationCustomerIn(store: EnterpriseRepository, access: MultimodalAccess, enterpriseId: string, partyId: string,
+    intent: "read" | "link", original: boolean) {
+    if (!access.enterpriseRead || access.globalRead || access.supervisionRead || access.admissionRead || access.operationsRead
+      || original && intent !== "read") throw new MultimodalError("denied", "当前身份不可用于客户协作");
+    const enterprise = await this.visible(store, enterpriseId, access);
+    const context = { store, access, enterprise };
+    if (enterprise.id !== enterpriseId || enterprise.tenantId !== access.tenantId
+      || (enterprise.state !== "active" && !(original && enterprise.state === "suspended")))
+      throw new MultimodalError("denied", "当前物流企业不可用于客户协作");
+    await this.authorize(context, "parties:read");
+    if (intent === "link") await this.authorize(context, "parties:manage", true);
+    const party = await this.party(context, partyId);
+    if (party.id !== partyId || party.tenantId !== access.tenantId || party.enterpriseId !== enterprise.id
+      || party.kind !== "customer" || (party.state !== "active" && !(original && party.state === "inactive")))
+      throw new MultimodalError("denied", "原客户超出本企业协作范围");
+    return { revision: String(party.revision), legalName: party.legalName, entityKind: party.entityKind };
   }
   private async authorize(context: Context, permission: Permission, write = false) {
     const { store, access, enterprise } = context;
