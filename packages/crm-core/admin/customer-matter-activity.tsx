@@ -69,25 +69,50 @@ export function MatterActivityEvidence({ reference, current }: { reference: CrmM
   const scope = reference.scope.objectType === "lead" ? reference.scope : current;
   const { request, t, allowed, key, base, matches } = useActivity(scope);
   const [open, setOpen] = useState(false);
+  const [inspectOriginal, setInspectOriginal] = useState(false);
   const result = useQuery({ queryKey: [...key, "evidence", reference], enabled: open && allowed, gcTime: 0, retry: false,
+    staleTime: 0,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const data = await request(`${base}/records/${encodeURIComponent(reference.id)}/history`,
         { method: "post", data: { limit: 1 }, signal, retryAuthentication: false });
       const { entries } = CrmManualActivityHistorySchema.parse(data), row = entries[0]?.activity;
       if (entries.length !== 1 || !row || !matches(row) || row.id !== reference.id || row.revision < reference.revision)
         throw Error("Activity evidence mismatch");
-      return { revision: row.revision, revoked: row.revoked, summary: !row.revoked && row.revision === reference.revision ? row.summary : undefined };
+      return { revision: row.revision, revoked: row.revoked, summary: !row.revoked ? row.summary : undefined };
+    } });
+  const row = open && allowed && result.isSuccess && !result.isFetching ? result.data : undefined;
+  const original = useQuery({ queryKey: [...key, "referenced-evidence", reference],
+    enabled: Boolean(row && inspectOriginal && row.revision > reference.revision), gcTime: 0, retry: false, staleTime: 0,
+    meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+      // 历史读口先核当前活动权限，再返回指定原版。客户合并只改变当前定位，引用时的主关联保持原样。
+      if (reference.revision >= Number.MAX_SAFE_INTEGER) throw Error("Activity revision unavailable");
+      const { entries } = CrmManualActivityHistorySchema.parse(await request(`${base}/records/${encodeURIComponent(reference.id)}/history`,
+        { method: "post", data: { before: reference.revision + 1, limit: 1 }, signal, retryAuthentication: false }));
+      const activity = entries[0]?.activity;
+      if (entries.length !== 1 || !activity || activity.id !== reference.id || activity.revision !== reference.revision || activity.revoked
+        || activity.scope.objectType !== reference.scope.objectType || activity.scope.objectId !== reference.scope.objectId)
+        throw Error("Referenced activity mismatch");
+      return activity.summary;
     } });
   if (!allowed) return <p>{t("当前无权核对原活动", "Activity unavailable")}</p>;
-  const row = open && result.isSuccess && !result.isFetching ? result.data : undefined;
   return <div className="crm-uxd-stack">
-    <div><Button aria-expanded={open} onClick={() => setOpen(!open)}>
+    <div><Button aria-expanded={open} onClick={() => { setOpen(!open); setInspectOriginal(false); }}>
       {open ? t("收起原活动", "Hide activity") : t("核对原活动", "Check original activity")} · v{reference.revision}</Button></div>
     {open && result.isFetching && <p role="status">{t("正在核对…", "Checking…")}</p>}
-    {open && result.isError && <Alert type="warning" title={t("原活动暂不可核实", "Cannot verify this activity")}
-      action={<Button onClick={() => void result.refetch()}>{t("重新核对", "Retry")}</Button>} />}
-    {row && (row.summary ? <p>{row.summary}</p> : <Alert type="warning" title={row.revoked
-      ? t("原活动已撤销，请重新核实依据", "Activity revoked. Verify the evidence again.")
-      : t("活动已有新修订，请核对最新记录", "Activity changed. Review the current record.") + " · v" + row.revision} />)}
+    {open && (result.isError || inspectOriginal && original.isError) && <Alert type="warning" title={t("原活动暂不可核实", "Cannot verify this activity")}
+      action={<Button onClick={() => void (result.isError ? result.refetch() : original.refetch())}>{t("重新核对", "Retry")}</Button>} />}
+    {row && !(inspectOriginal && original.isError) && <>
+      {(row.revoked || row.revision !== reference.revision) && <Alert type="warning" title={(row.revoked
+        ? t("原活动已撤销，请重新核实依据", "Activity revoked. Verify the evidence again.")
+        : t("活动已有新修订，请核对最新记录", "Activity changed. Review the current record.")) + " · v" + row.revision} />}
+      {row.summary && <p>{t("核到的活动内容", "Activity as read")} · v{row.revision} · {row.summary}</p>}
+      {row.revision > reference.revision && <>
+        <div><Button aria-expanded={inspectOriginal} disabled={original.isFetching} onClick={() => setInspectOriginal(!inspectOriginal)}>
+          {inspectOriginal ? t("收起引用时版本", "Hide referenced version") : t("查看引用时版本", "Read referenced version")} · v{reference.revision}</Button></div>
+        {inspectOriginal && (original.isFetching ? <p role="status">{t("正在核对引用时版本…", "Checking referenced version…")}</p>
+          : original.isSuccess && <><p>{t("引用时的活动内容", "Referenced activity")} · v{reference.revision} · {original.data}</p>
+            <p>{t("该内容是历史依据，请同时核对上方活动变更。", "This is historical evidence. Review the activity changes above.")}</p></>)}
+      </>}
+    </>}
   </div>;
 }
