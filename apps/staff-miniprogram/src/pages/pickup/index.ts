@@ -198,10 +198,13 @@ Page({
     if (funding) {
       // 读服务端权威待收（含线上支付已入账、退款回冲、待补款续租），与提交时的 assertReadyForPickup 同源。
       const rentalOutstanding = funding.rental.due;
-      const depositReady = funding.deposit.requiredAmount <= 0 || funding.deposit.collected - funding.deposit.refunded >= funding.deposit.requiredAmount;
-      const preauthReady = funding.preauthorization.requiredAmount <= 0 || funding.preauthorization.frozen - funding.preauthorization.released >= funding.preauthorization.requiredAmount;
-      const ready = rentalOutstanding <= 0.009 && depositReady && preauthReady;
-      gates.push({ key: "funding", label: "资金到位", tone: ready ? "success" : "warning", status: ready ? "已收妥" : "待满足", hint: ready ? "租金与押金已按快照收妥" : "仍有应收未收齐，见订单资金区" });
+      const depositReady = funding.deposit.balance >= funding.deposit.requiredAmount;
+      const preauthReady = funding.preauthorization.balance >= funding.preauthorization.requiredAmount;
+      const credit = funding.rental.creditSettlement === true;
+      const ready = (credit ? funding.rental.pendingExtensionAmount <= 0 : rentalOutstanding <= 0.009) && depositReady && preauthReady;
+      gates.push({ key: "funding", label: "资金到位", tone: ready ? (credit ? "neutral" : "success") : "warning",
+        status: ready ? (credit ? "企业账期" : "已收妥") : "待满足",
+        hint: !ready ? "请核对保证金、预授权和待收款项" : credit ? "租金按企业账期办理，提交时复核原授信" : "租金与押金已按快照收妥" });
     } else {
       gates.push({ key: "funding", label: "资金到位", tone: "neutral", status: "提交时校验", hint: "资金状态由服务端在提交时复核" });
     }

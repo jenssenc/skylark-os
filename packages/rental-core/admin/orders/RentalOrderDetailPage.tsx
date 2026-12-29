@@ -501,7 +501,8 @@ function RentalOrderDetailContent() {
     onError: (error: Error) => message.error(error.message || t("恢复领取失败，请检查资产与库存是否仍可用"))
   });
   const handover = useMutation({ mutationFn: async (stage: "pickup" | "return") => { const token = operationToken ?? (await rentalCoreApi.operationLock(id, "acquire")).token; setOperationToken(token); return rentalCoreApi.handoverOrder(id, stage, token); }, onSuccess: async () => { setOperationToken(undefined); await refresh(); message.success(t("交接已完成")); }, onError: () => message.error(t("当前规则要求检查，或订单状态不允许直接交接")) });
-  const settle = useMutation({ mutationFn: () => rentalCoreApi.settleOrder(id), onSuccess: async () => { await refresh(); message.success(t("订单已结算并关闭")); }, onError: () => message.error(t("结算失败，请先处理全部押金和预授权余额")) });
+  const settle = useMutation({ mutationFn: () => rentalCoreApi.settleOrder(id), onSuccess: async () => { await refresh(); message.success(t("订单已结算并关闭")); },
+    onError: async () => { message.error(t("未能确认结算结果，请核对原订单、审核事项和资金余额。")); await refresh(); } });
   const substitute = useMutation({ mutationFn: (values: { toItemGroupId: string }) => rentalCoreApi.substituteBundleComponent(id, { ...substitution!, toItemGroupId: values.toItemGroupId }), onSuccess: async () => { setSubstitution(undefined); substitutionForm.resetFields(); await refresh(); message.success(t("套装组成已替换并重新预占")); }, onError: () => message.error(t("替换失败，请检查替代组、订单状态和候选库存")) });
   // Clear only after the original server receipt; a lost response keeps the
   // same batch across manual retries, modal close and page reload.
@@ -1135,9 +1136,12 @@ function RentalOrderDetailContent() {
   const preauthorizationRequirement = fundingBalance?.preauthorization.requiredAmount ?? Number(detail?.preAuthAmount ?? 0) + pendingPreauthorizationAmount;
   // 服务端关单会同时检查费用审核、续租退款审核、检查异常和三本资金账。
   // 页面必须展示同一组阻断原因，否则按钮可点却必然 409，运营只能靠猜。
+  // 只采用原资金摘要明确核定的账期，未结租金转入应收，退款和保证金继续按原门槛核验。
+  const creditSettlement = fundingBalance?.rental.creditSettlement === true;
   const settleBlockers = [
     !fundingBalance ? (funding.isLoading ? "正在读取资金余额" : "资金余额读取失败") : undefined,
     extensions.isLoading || inspections.isLoading ? "正在读取结算审核状态" : undefined,
+    extensions.isError || inspections.isError ? "结算审核状态读取失败，请刷新记录" : undefined,
     orderHasPendingFee ? "有待裁定的费用事项" : undefined,
     (extensions.data ?? []).some((row) => row.status === "effective" && row.pricingSnapshot?.refundReview?.status === "pending")
       ? "有待审核的续租退款差额" : undefined,
@@ -1150,7 +1154,7 @@ function RentalOrderDetailContent() {
     // 没有实际履约字段，不能因缺省值而永久阻断历史订单结算。
     (detail?.serviceSnapshots ?? []).some((row) => Boolean(row.occurrenceId) && ["not_started", "in_progress"].includes(row.executionStatus ?? "not_started"))
       ? "有未收口的增值服务（需先完成、取消或记录失败）" : undefined,
-    fundingBalance && fundingBalance.rental.balance > 0.005 ? "租金及费用尚未收齐" : undefined,
+    fundingBalance && !creditSettlement && fundingBalance.rental.balance > 0.005 ? "租金及费用尚未收齐" : undefined,
     fundingBalance && fundingBalance.rental.balance < -0.005 ? "仍有租金退款待办理" : undefined,
     fundingBalance && depositRequirement > 0 && fundingBalance.deposit.collected + 0.005 < depositRequirement
       ? "押金尚未足额收取" : undefined,
@@ -1253,7 +1257,7 @@ function RentalOrderDetailContent() {
       presentation: { control: "button" },
       label: { default: t("结算并关闭订单") },
       permissions: [{ resource: "order", action: "settle" }],
-      pending: settle.isPending, disabled: settleBlockers.length > 0,
+      pending: settle.isPending, disabled: settleBlockers.length > 0 || funding.isFetching || order.isFetching || inspections.isFetching || extensions.isFetching,
       disabledReason: settleBlockers.length ? { default: `${t("服务端会拒绝关单：")}${settleBlockers.join(locale === "en-US" ? ", " : "、")}` } : undefined,
       execute: () => settle.mutateAsync()
     });
@@ -1313,6 +1317,8 @@ function RentalOrderDetailContent() {
     {pendingExtensionRefundCount > 0 && <Button type="text" onClick={() => setDetailView({ id, tab: "records" })}>{t("续租退款待审核")} · {pendingExtensionRefundCount}</Button>}
   </div>
   {detail.assignment?.issue && <Alert type="error" showIcon title={detail.assignment.issue} />}
+  {detail.status === RentalCoreOrderStatus.Settling && creditSettlement && fundingBalance.rental.balance > 0.005 &&
+    <Alert type="info" showIcon title={t("企业账期结算")} description={t("结算后，未收租金及费用将计入企业应收。回款后按原账核销。")}/>}
   {detail.status === RentalCoreOrderStatus.Settling && settleBlockers.length > 0 && <Alert type="warning" showIcon title={t("结算前还需处理")} description={<ul>{settleBlockers.map(reason => <li key={reason}>{t(reason)}</li>)}</ul>} />}
   <Tabs className="uxd-section-tabs" aria-label={t("订单详情分区")} activeKey={detailView.id === id ? detailView.tab : "fulfillment"} onChange={tab => setDetailView({ id, tab })} items={[
     { key: "fulfillment", label: t("履约与商品"), children: <div className={detailStyles.stack}><ListSection title={t("商品明细")}><Table rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.lines} columns={[{ title: t("商品"), dataIndex: "itemGroupName" }, { title: t("数量"), dataIndex: "quantity", render: (value, row) => <Space size={6} wrap><span>{value}</span>{row.cancelledQuantity ? <DataTableStatus variant="soft" tone="neutral">{t("已取消")} {row.cancelledQuantity}</DataTableStatus> : null}</Space> }, { title: t("租金"), dataIndex: "amount", render: (value) => money(Number(value)) }]} /></ListSection><div id="rental-order-allocation" tabIndex={-1} data-order-action={canOperate && [RentalCoreOrderStatus.Reserved, RentalCoreOrderStatus.ReadyForPickup].includes(detail.status) ? "allocation" : undefined}><OrderAllocationPanel key={detail.id} order={detail} /></div><details><summary>{t("资源拆分与归还记录")}</summary><ListSection>{detail.allocations.length ? <Table<RentalAllocation> rowKey="id" pagination={false} scroll={{ x: "max-content" }} dataSource={detail.allocations} columns={[

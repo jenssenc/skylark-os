@@ -26,6 +26,7 @@ export function OrderDetailSummary({ order, funding, fundingState, deliveryAddre
     : ["renting", "ready_for_pickup"].includes(order.status) ? "info" : "neutral";
   const date = (at?: string) => at && dayjs(at).isValid() ? dayjs(at).format("YYYY-MM-DD HH:mm") : "—";
   const end = plannedReturnAt(order);
+  const dueLabel = t(fundingState === "ready" && funding?.rental.creditSettlement === true ? "企业账期待收" : "当前待收");
   const pickup = order.fulfillmentLocationSnapshot, returned = order.returnLocationSnapshot;
   const sameLocation = Boolean(pickup.id && pickup.id === returned.id && pickup.name === returned.name
     && pickup.operator.id === returned.operator.id && pickup.operator.name === returned.operator.name);
@@ -61,8 +62,8 @@ export function OrderDetailSummary({ order, funding, fundingState, deliveryAddre
       {deliveryAddress && <div className={styles.address}><span className={styles.label}>{t("收货地址")}</span><div>{deliveryAddress}</div></div>}
     </div>
     <aside className={styles.balance} aria-label={t("租金与费用摘要")}>
-      <div className={styles.balanceTop}><span className={styles.label}>{t("当前待收")}</span>{fundingState === "ready" && funding?.balanceBasis === "simulated" && <span className={styles.secondary}>{t("模拟资金")}</span>}</div>
-      <span data-copilot-field="due" data-copilot-label={t("当前待收")}><OrderMoney value={fundingState === "ready" ? funding?.rental.due : undefined} currency={order.currency} prominent /></span>
+      <div className={styles.balanceTop}><span className={styles.label}>{dueLabel}</span>{fundingState === "ready" && funding?.balanceBasis === "simulated" && <span className={styles.secondary}>{t("模拟资金")}</span>}</div>
+      <span data-copilot-field="due" data-copilot-label={dueLabel}><OrderMoney value={fundingState === "ready" ? funding?.rental.due : undefined} currency={order.currency} prominent /></span>
       {fundingState === "ready" && knownMoney(funding?.rental.pendingExtensionAmount) && funding!.rental.pendingExtensionAmount > 0 && <span className={styles.secondary}>{t("含续租待补")} · <OrderMoney value={funding!.rental.pendingExtensionAmount} currency={order.currency} /></span>}
       {fundingState === "ready" ? <dl className={styles.balanceFacts}>
         <div><dt>{t("当前应收")}</dt><dd><OrderMoney value={funding?.rental.payable} currency={order.currency} /></dd></div>

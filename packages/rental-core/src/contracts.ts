@@ -4322,6 +4322,8 @@ export interface RentalFundingBalance {
   rental: { payable: number; collected: number; refunded: number; securityCaptured: number;
     /** Original corporate payment allocations, not extra cash events. Old responses may omit it. */
     corporatePaid?: number;
+    /** 本单原确认或原账证明的企业账期。仅区分应收与当场收取，不能当作已付或免除保证金。 */
+    creditSettlement?: boolean;
     balance: number; pendingExtensionAmount: number; due: number };
   /** pendingExtensionAmount 是尚未生效续租申请带来的新增资金要求；due 为当前待收押金（requiredAmount - collected，已下限 0），服务端计算。 */
   deposit: { collected: number; captured: number; refunded: number; balance: number; requiredAmount: number; pendingExtensionAmount: number; due: number };

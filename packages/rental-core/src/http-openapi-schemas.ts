@@ -729,6 +729,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
     simulationAllowed: booleanSchema,
     rental: objectOf({ payable: numberSchema, collected: numberSchema, refunded: numberSchema, securityCaptured: numberSchema,
       corporatePaid: { type: "number", description: "Original corporate repayment allocations reconciled to their aggregate payment; not extra cash. Legacy responses may omit it." },
+      creditSettlement: { type: "boolean", description: "True only for an original corporate credit settlement. The outstanding rental balance remains due. Security, refunds and pending extensions are checked separately." },
       balance: { type: "number", description: "Signed remaining receivable after original cash, security captures and corporate allocations; negative means unresolved overpayment." },
       pendingExtensionAmount: numberSchema, due: { type: "number", minimum: 0, description: "Server-computed current rental cash demand, including pending payable extensions." } },
       ["payable", "collected", "refunded", "securityCaptured", "balance", "pendingExtensionAmount", "due"]),

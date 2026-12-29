@@ -37,23 +37,25 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
   constructor(private readonly prisma: RentalFundingStorage<TTransaction>, private readonly contacts: RentalFundingRequestContext,
     private readonly receivables?: RentalFundingReceivables<TTransaction>) {}
 
-  private async corporatePaid(tenantId: string, workspaceId: string, orderId: string,
-    order: Pick<FundingOrder, "membershipSnapshot" | "payerSubjectCustomerId" | "contractSubjectCustomerId" | "currency">, tx?: TTransaction) {
-    if ((order.membershipSnapshot as { enterpriseContractAndPayer?: boolean } | null)?.enterpriseContractAndPayer !== true) return 0;
+  private async corporateFunding(tenantId: string, workspaceId: string, orderId: string,
+    order: Pick<FundingOrder, "membershipSnapshot" | "payerSubjectCustomerId" | "contractSubjectCustomerId" | "currency">,
+    tx?: TTransaction): Promise<{ corporatePaid: number; creditSettlement?: boolean }> {
+    if ((order.membershipSnapshot as { enterpriseContractAndPayer?: boolean } | null)?.enterpriseContractAndPayer !== true) return { corporatePaid: 0 };
     if (!this.receivables) throw new ConflictException("企业回款应收投影不可用，不能假定尚未付款");
-    return this.receivables.corporatePaid(tenantId, workspaceId, orderId, order, tx);
+    if (this.receivables.corporateFunding) return this.receivables.corporateFunding(tenantId, workspaceId, orderId, order, tx);
+    return { corporatePaid: await this.receivables.corporatePaid(tenantId, workspaceId, orderId, order, tx) };
   }
 
   private async orderFundingContext(tenantId: string, workspaceId: string, orderId: string,
     order: Pick<FundingOrder, "membershipSnapshot" | "payerSubjectCustomerId" | "contractSubjectCustomerId" | "currency">,
     tx?: TTransaction, realOnly = false) {
-    const corporatePaid = await this.corporatePaid(tenantId, workspaceId, orderId, order, tx);
+    const { corporatePaid, creditSettlement } = await this.corporateFunding(tenantId, workspaceId, orderId, order, tx);
     const corporate = (order.membershipSnapshot as { enterpriseContractAndPayer?: boolean } | null)?.enterpriseContractAndPayer === true;
     // Real repayment allocations cannot be combined with mock cash, even in a
     // development workspace. Cash-only reads for the corporate domain stay separate.
     const context = await this.loadBalanceContext(tx ?? this.prisma, tenantId, workspaceId, orderId,
       realOnly || corporatePaid > 0, Boolean(tx && corporate));
-    return { ...context, corporatePaid };
+    return { ...context, corporatePaid, creditSettlement };
   }
 
   private async loadOrderScope(
@@ -195,11 +197,12 @@ export class RentalFundingService<TTransaction extends RentalFundingTransaction 
       depositDelta: Number(row.depositDelta),
       preAuthDelta: Number(row.preAuthDelta)
     })));
-    const { events, accountingEvents, balanceBasis, simulationAllowed, corporatePaid } = await this.orderFundingContext(
+    const { events, accountingEvents, balanceBasis, simulationAllowed, corporatePaid, creditSettlement } = await this.orderFundingContext(
       tenantId, workspaceId, orderId, order, tx, options.realOnly);
     const ledgers = deriveFundingLedgers(accountingEvents);
     const cashBase = rentalPaymentBalance(Number(order.finalPayableAmount), accountingEvents);
-    const rentalBase = { ...cashBase, corporatePaid, balance: roundMoney(cashBase.balance - corporatePaid) };
+    const rentalBase = { ...cashBase, corporatePaid, ...(creditSettlement === undefined ? {} : { creditSettlement }),
+      balance: roundMoney(cashBase.balance - corporatePaid) };
     const depositRequired = Number(order.depositAmount) + effective.depositAmount + pending.depositAmount;
     return {
       orderId, balanceBasis, simulationAllowed,

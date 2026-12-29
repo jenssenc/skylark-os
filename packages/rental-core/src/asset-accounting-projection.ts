@@ -136,7 +136,10 @@ export function projectOrderAccounting(order: RentalOrder, original: OrderRentBa
   const assetsByLine = new Map<string, RentCashAsset[]>();
   if (summary) {
     if (cash.status === "attributed") assetsByLine.set(rentCashTargetKey(cash), cash.assets);
-    else for (const row of cash.reconciliation?.lines ?? []) assetsByLine.set(rentCashTargetKey(row), row.assets);
+    else for (const row of cash.reconciliation?.lines ?? []) {
+      if (row.voided && !row.assets.length) issues.add("cash_timing_unknown");
+      assetsByLine.set(rentCashTargetKey(row), row.assets);
+    }
   }
   const parts = cashPartsByLine(cash);
   const lines: AssetAccountingLine[] = bases.map(row => {
