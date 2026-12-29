@@ -378,7 +378,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     audit: customerAuthority.audit
   }));
   const customerMatters = new CrmCustomerMatterService(createPostgresCrmMatterExecution({ database: input.database, audit: input.audit,
-    authorize: (tx, { principal, action, purpose, scope }) => scope.objectType === "lead"
+    authorize: (tx, { principal, action, purpose, scope }) => scope?.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action, purpose })
       : customerAuthority.authorize(tx, { principal, action, purpose, mutation: action === "update", customerMatter: true })
   }));

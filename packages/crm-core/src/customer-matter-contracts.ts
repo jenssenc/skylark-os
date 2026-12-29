@@ -1,5 +1,6 @@
 /** 客户原话、员工明确作出的答复承诺、实际答复与解决依据分开记录。引用不授予原任务或单据权限。 */
 import { z } from "zod";
+import { CrmCustomerNameSchema } from "./customer-contracts";
 import { CrmIdSchema as id, CrmMemberIdSchema as member, CrmRevisionSchema as revision,
   CrmTaskReminderTimeSchema as instant, CrmTimeZoneSchema as zone } from "./contract-values";
 
@@ -54,5 +55,15 @@ export const CrmMatterSummarySchema = z.object({ asOf: instant, openCount: z.num
 export type CrmMatterSummary = z.infer<typeof CrmMatterSummarySchema>;
 export const CrmMatterPageSchema = z.object({ rows: z.array(CrmMatterSchema).max(50), summary: CrmMatterSummarySchema,
   next: CrmMatterQuerySchema.shape.after, parentRevision: revision, archived: z.boolean() }).strict();
+// 同一承诺只有一个当前期限。翻页只接收定位字段，主体、负责人和核对时间均由服务端取得。
+const promiseCursor = z.object({ dueAt: instant, id }).strict();
+export const CrmPromiseInboxQuerySchema = z.object({ filter: z.enum(["pending", "overdue"]),
+  limit: z.number().int().min(1).max(50), after: promiseCursor.optional() }).strict();
+export type CrmPromiseInboxQuery = z.infer<typeof CrmPromiseInboxQuerySchema>;
+export const CrmPromiseInboxRowSchema = promiseCursor.extend({ customerId: id, customerName: CrmCustomerNameSchema,
+  revision, reply: note, timeZone: zone });
+export type CrmPromiseInboxRow = z.infer<typeof CrmPromiseInboxRowSchema>;
+export const CrmPromiseInboxPageSchema = z.object({ asOf: instant, rows: z.array(CrmPromiseInboxRowSchema).max(50),
+  next: promiseCursor.optional() }).strict();
 export const CrmMatterHistoryQuerySchema = z.object({ before: revision.optional(), limit: z.number().int().min(1).max(50) }).strict();
 export const CrmMatterHistorySchema = z.object({ entries: z.array(CrmMatterVersionSchema).max(50), next: revision.optional() }).strict();

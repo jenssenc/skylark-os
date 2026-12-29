@@ -2,6 +2,8 @@
 
 ## 客户事项与答复承诺
 
+在 CRM 已授权页面中嵌入 [CrmPromiseInbox](admin/promise-inbox.tsx)，可从 `@rental-os/crm-core/admin` 具名导入，无需传身份或客户列表。服务端 `customerMatters.promises(principal, query)` 对应 `POST /api/cores/crm/customer-promises/query`。传 `filter`（`pending` 含超期，`overdue` 只看超期）、`limit`（1 至 50），翻页把 `next` 原样作为 `after`。每页一次关联查询，同时限定当前企业、本人的有效客户及本人的未结承诺，按约定时间与事项号顺序返回。点开 `customer-matter` 后用客户号、事项号重新核对原记录，入口修订过期时须先核对当前版本。
+
 本人客户和线索详情共用[事项面板](admin/customer-matters.tsx)和[分项登记表单](admin/customer-matter-editor.tsx)。逐项核对原沟通、期限、时区和处置依据。改约保留最初期限与双方约定，收据可打开原修订历史。写入前按企业、本人和主关联保留操作号，结果未明时只核原收据，切换身份后重新授权。
 
 [平台工厂](src/platform-host.ts)提供 `customerMatters`。[HTTP 合同](src/customer-matter-http.ts)同时供 [Nest](src/nest.ts) 与 [OpenAPI](src/openapi.ts) 消费。在 `customers/:objectId/matters` 或 `leads/:objectId/matters` 下，用 `GET summary` 取承诺摘要，`POST query` 分页，根路径 POST 登记，`POST records/:matterId/change` 按版本办理，`POST records/:matterId/history` 查原依据，`GET operations/:operationId` 核本人收据。读写分别复用原客户或线索的读取和修改权限，基础资料共享不会扩大事项权限。

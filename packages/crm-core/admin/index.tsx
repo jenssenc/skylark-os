@@ -15,6 +15,7 @@ import { CRM_CORE_ID, CRM_CORE_VERSION, CrmConfigurationSchema, CrmCurrencySchem
   CrmReceiptLookupSchema, CrmSettingsInputSchema, CrmSettingsReceiptSchema, CrmTimeZoneSchema,
   UpdateCrmSettingsSchema, initialCrmPipeline, type CrmSettingsInput } from "@rental-os/crm-core/contracts";
 import { crmCustomerPages } from "./customers";
+export { CrmPromiseInbox } from "./promise-inbox";
 import { crmCustomerArchivePages } from "./customer-archive";
 import { crmContactPage } from "./contacts";
 import { crmContactPointPages } from "./contact-points";
