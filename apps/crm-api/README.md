@@ -62,6 +62,12 @@ API通过[所选参加者装配](src/automation-participants.ts)登记同一锁�
 
 [触达意图与逐次审核](../../packages/crm-core/README.md#触达意图与逐次审核)由同一Core实例提供本人关系内的固定邮件内容、审核及原收据接口。意图至少需要数据 `0.1.37`，[派发与频控](../../packages/crm-core/README.md#触达派发与频控)至少需要 `0.1.38`。单CRM以 `CRM_OUTREACH_SMTP_ENABLED=true` 显式选装底座SMTP运输适配，缺省关闭，触达控制另默认总停发；配置需当前默认邮箱已通过原真实连接测试及当前显式权限。派发只在原短事务提交后进行，围栏/unknown不换键、账户或通道重发，SMTP受理不表示送达。[有界模板授权](../../packages/crm-core/README.md#触达模板与有界授权)由同一Core实例装配，需要数据 `0.1.39`。固定授权可准备逐次审核或自动批准的原意图，派发前重核原授权及当前使用/批准/发送资格；没有新发送账。[有限持续触达](../../packages/crm-core/README.md#有限持续触达)由同一实例的原委托、意图及派发围栏持续消费，需要数据 `0.1.40`；当前人类明确建立的排期由下述Worker选装。[公共触达规则](../../packages/crm-core/README.md#公共触达规则)沿同一个公共Automation实例和同一CRM参加者建立原有限委托，至少需要数据0.1.41。单/双Core都登记真实动作及其原执行保留观察，缺实际通道不能发布。单CRM须选装同一个公共规则Worker和有限触达Worker；可选双Core尚未装配SMTP及有限触达Worker。[受信反馈](../../packages/crm-core/README.md#受信邮件反馈)消费公共服务身份与同一CRM实例，原邮件关联、退订及停止同事务；Agent可信生产入口、真实邮箱连接器及通道联验仍缺。
 
+## 移除预检
+
+单 CRM 和 CRM＋多式联运复用公共 `POST /api/platform/core-host/removal/read`。具备租户管理权限的 SaaS 管理员可按 `coreId` 核对本次部署中的一个 Core。[宿主](src/core-removal.ts)补充绑定、协作、文件、自动化、服务和回调依赖，最后重读部署准入。[公共检查器](../../packages/core-host/src/removal.ts)汇合原 Core 的业务依赖并判断是否阻断。移除预检不会停用业务、重试原操作或删除数据。
+
+单装仍检查旧组合的关联。当前默认入口没有覆盖历史 Agent 运行、等待、审批与未决调用的权威，返回 `agent_history_unavailable` 并阻断。选装宿主可经 `composeCrmApplication` 的 `agentRemoval` 提供同一 Core 的完整依赖观察。独立文件来源缺少全局观察、公共作业或回调找不到可靠归属、来源读取失败时，须另核原记录。租约到期或停用不能替代排空。
+
 ## CRM 与多式联运
 
 仅安装 CRM 和多式联运时，使用两份完整固定包、同一公共 Client 和一份部署锁。两包均须声明租户范围。组合入口沿 [CRM 宿主](src/assembly.ts) 和 [受控选择器](src/companion.ts) 装配 [多式联运](src/multimodal-package.ts)，不加载 Rental、旧 AI 入口或租赁数据库 Client。启动和权限登记会核对包摘要、完整清单、服务入口和运行版本。选中但缺包、锁与实际安装不符或缺少必要参加者时拒绝启动。

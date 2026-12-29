@@ -7,7 +7,7 @@ import { createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues, ty
 import { createPostgresCoreDeploymentObservation } from "@rental-os/core-host/postgres-deployment";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
 import {
-  composePlatformCoreAdmission, composePlatformCoreBindings, composePlatformCoreManagement,
+  composePlatformCoreAdmission, composePlatformCoreBindings, composePlatformCoreManagement, composePlatformCoreRemovalReader,
   composePlatformCoreManagementReads, createPlatformCoreCatalogueReader, composePlatformCoreSessionReader,
   composePlatformCoreScopeReader, composePlatformCoreHttpAccess, composePlatformCorePackageAssembly, composePlatformCoreAiConfiguration,
   createPlatformCorePackageAudit, PlatformCoreAccess, type CoreHostHttpApplication
@@ -33,6 +33,7 @@ import { createPlatformCollaboration, createCollaborationRetention } from "@rent
 import type { CrmCompanion } from "./companion";
 import { createCrmTransportReads, withMultimodalCustomerLink } from "./multimodal-customer-link";
 import { composeSelectedAutomationParticipants } from "./automation-participants";
+import { createCrmCoreRemovalSource, type CrmAgentRemovalReader } from "./core-removal";
 
 export type CrmCorePackageOptions = Pick<
   Parameters<typeof composePlatformCorePackageAssembly<PublicDatabaseTransaction>>[0],
@@ -45,7 +46,7 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   packageOptions: CrmCorePackageOptions = {}, integrations?: () => TenantIntegrationService, reminderWorkerConfigured = false,
   importWorkerConfigured = false, automationWorkerConfigured = false, outreachSmtpConfigured = false, outreachWorkerConfigured = false, outreachFeedbackConfigured = false, acquisitionIngressConfigured = false,
   discovery: { sources?: readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[]; workerEnabled?: boolean } = {},
-  fileAssets?: CrmHostFileAssetPort, selectedCompanion?: CrmCompanion) {
+  fileAssets?: CrmHostFileAssetPort, selectedCompanion?: CrmCompanion, agentRemoval?: CrmAgentRemovalReader) {
   const platformData = createCrmPlatformData<PublicDatabaseTransaction>();
   database = bindCrmPlatformDataClient(database, platformData);
   const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock, selectedCompanion ? "crm-multimodal" : "crm");
@@ -151,7 +152,10 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
     aiConfiguration, aiCapabilities: aiConfiguration.members,
     management: {
       admission: composePlatformCoreAdmission(shared), management: composePlatformCoreManagement(shared),
-      bindings, registered: createPlatformCoreCatalogueReader(selected), reads: composePlatformCoreManagementReads(shared)
+      bindings, registered: createPlatformCoreCatalogueReader(selected), reads: composePlatformCoreManagementReads(shared),
+      removal: composePlatformCoreRemovalReader({ ...selected, platform: createCrmCoreRemovalSource({
+        database, collaboration, externalFiles: Boolean(fileAssets), agent: agentRemoval
+      }) })
     },
     session: composePlatformCoreSessionReader(selected),
     scope: composePlatformCoreScopeReader({ ...shared, catalogue }), http: catalogue.http,
