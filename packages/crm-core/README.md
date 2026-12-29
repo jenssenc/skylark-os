@@ -2,6 +2,8 @@
 
 ## 客户事项与答复承诺
 
+[平台工厂](src/platform-host.ts)提供 `customerMatters`。[HTTP 合同](src/customer-matter-http.ts)同时供 [Nest](src/nest.ts) 与 [OpenAPI](src/openapi.ts) 消费。在 `customers/:objectId/matters` 或 `leads/:objectId/matters` 下，用 `GET summary` 取承诺摘要，`POST query` 分页，根路径 POST 登记，`POST records/:matterId/change` 按版本办理，`POST records/:matterId/history` 查原依据，`GET operations/:operationId` 核本人收据。读写分别复用原客户或线索的读取和修改权限，基础资料共享不会扩大事项权限。
+
 [事项合同](src/customer-matter-contracts.ts)与[领域服务](src/customer-matter-service.ts)区分客户原话、期望期限、我方明确答应的回复、实际答复及问题解决。一次沟通可选多项，按同一来源号分开追踪，每项同时保留一项有效答复承诺。进度答复后仍需单独核实解决依据。原任务或单据编号只用于人工核对，不能据此读取其他岗位资料、派单或确认行业履约。
 
 [002 追加迁移](migrations/002-customer-matters.sql)将数据版本升至 `0.16.0`，保留 001 和设置三表的原观察口径。新包可读数据范围为 `[0.1.0,0.17.0)`，旧绑定不启用事项。升级前须核对宿主锁、固定迁移与[物理观察](src/data-plan.ts)。升级后旧包不接受新数据版本，回退须使用兼容的已验证包或恢复升级前备份，不能删表或重写原迁移。

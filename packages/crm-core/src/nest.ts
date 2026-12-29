@@ -13,6 +13,7 @@ import type { CrmCustomerAccessService } from "./customer-access-service";
 import { CrmContactService } from "./contact-service";
 import { CrmContactPointService } from "./contact-point-service";
 import { CrmManualActivityService } from "./manual-activity-service";
+import { CrmCustomerMatterService } from "./customer-matter-service";
 import { CrmCustomerTaskService } from "./customer-task-service";
 import { CrmCustomerHistoryService } from "./customer-history-service";
 import { CrmCustomerHandoffService } from "./customer-handoff-service";
@@ -124,6 +125,7 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
   customerAccess?: CrmCustomerAccessService;
   opportunities?: CrmOpportunityService;
   manualActivities?: CrmManualActivityService;
+  customerMatters?: CrmCustomerMatterService;
   customerTasks?: CrmCustomerTaskService;
   customerHistory?: CrmCustomerHistoryService;
   customerHandoff?: CrmCustomerHandoffService;
@@ -218,7 +220,8 @@ export class CrmController {
     @Inject(CrmMaintenanceService) private readonly maintenance: CrmHttpApplication["maintenance"] | null = null,
     @Inject(CrmAgentGoalService) private readonly agentGoals: CrmHttpApplication["agentGoals"] | null = null,
     @Inject(renewalReviewToken) private readonly renewalReview: CrmHttpApplication["renewalReview"] | null = null,
-    @Inject(renewalTasksToken) private readonly renewalTasks: CrmHttpApplication["renewalTasks"] | null = null) {}
+    @Inject(renewalTasksToken) private readonly renewalTasks: CrmHttpApplication["renewalTasks"] | null = null,
+    @Inject(CrmCustomerMatterService) private readonly customerMatters: CrmCustomerMatterService | null = null) {}
   private renewalRuntime() {
     if (!this.renewalTasks) throw new ServiceUnavailableException("当前宿主未装配续租任务");
     return this.renewalTasks;
@@ -1594,6 +1597,94 @@ export class CrmController {
       return this.customerHistory.list(who, CRM_HTTP.customerHistory.params.parse(params).customerId, body);
     });
   }
+  private matterRuntime() {
+    if (!this.customerMatters) throw new ServiceUnavailableException("当前宿主未装配客户事项");
+    return this.customerMatters;
+  }
+  @Get(CRM_HTTP.customerMatterSummary.path)
+  customerMatterSummary(@Param() params: unknown) {
+    return this.invoke(who => {
+      const { objectId } = CRM_HTTP.customerMatterSummary.params.parse(params);
+      return this.matterRuntime().summary(who, { objectType: "customer", objectId });
+    });
+  }
+  @Post(CRM_HTTP.customerMatterList.path) @HttpCode(200)
+  customerMatterList(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId } = CRM_HTTP.customerMatterList.params.parse(params);
+      return this.matterRuntime().list(who, { objectType: "customer", objectId }, body);
+    });
+  }
+  @Post(CRM_HTTP.customerMatterCreate.path) @HttpCode(200)
+  customerMatterCreate(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId } = CRM_HTTP.customerMatterCreate.params.parse(params);
+      return this.matterRuntime().create(who, { objectType: "customer", objectId }, body);
+    });
+  }
+  @Post(CRM_HTTP.customerMatterChange.path) @HttpCode(200)
+  customerMatterChange(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.customerMatterChange.params.parse(params);
+      return this.matterRuntime().change(who, { objectType: "customer", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.customerMatterHistory.path) @HttpCode(200)
+  customerMatterHistory(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.customerMatterHistory.params.parse(params);
+      return this.matterRuntime().history(who, { objectType: "customer", objectId }, matterId, body);
+    });
+  }
+  @Get(CRM_HTTP.customerMatterReceipt.path)
+  customerMatterReceipt(@Param() params: unknown) {
+    return this.invoke(who => {
+      const { objectId, operationId } = CRM_HTTP.customerMatterReceipt.params.parse(params);
+      return this.matterRuntime().receipt(who, { objectType: "customer", objectId }, operationId);
+    });
+  }
+  @Get(CRM_HTTP.leadMatterSummary.path)
+  leadMatterSummary(@Param() params: unknown) {
+    return this.invoke(who => {
+      const { objectId } = CRM_HTTP.leadMatterSummary.params.parse(params);
+      return this.matterRuntime().summary(who, { objectType: "lead", objectId });
+    });
+  }
+  @Post(CRM_HTTP.leadMatterList.path) @HttpCode(200)
+  leadMatterList(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId } = CRM_HTTP.leadMatterList.params.parse(params);
+      return this.matterRuntime().list(who, { objectType: "lead", objectId }, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterCreate.path) @HttpCode(200)
+  leadMatterCreate(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId } = CRM_HTTP.leadMatterCreate.params.parse(params);
+      return this.matterRuntime().create(who, { objectType: "lead", objectId }, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterChange.path) @HttpCode(200)
+  leadMatterChange(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.leadMatterChange.params.parse(params);
+      return this.matterRuntime().change(who, { objectType: "lead", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterHistory.path) @HttpCode(200)
+  leadMatterHistory(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.leadMatterHistory.params.parse(params);
+      return this.matterRuntime().history(who, { objectType: "lead", objectId }, matterId, body);
+    });
+  }
+  @Get(CRM_HTTP.leadMatterReceipt.path)
+  leadMatterReceipt(@Param() params: unknown) {
+    return this.invoke(who => {
+      const { objectId, operationId } = CRM_HTTP.leadMatterReceipt.params.parse(params);
+      return this.matterRuntime().receipt(who, { objectType: "lead", objectId }, operationId);
+    });
+  }
   private customerTaskRuntime() {
     if (!this.customerTasks) throw new ServiceUnavailableException("当前宿主未装配客户待办");
     return this.customerTasks;
@@ -2069,7 +2160,8 @@ export class CrmHttpModule {
     customerAccess?: CrmCustomerAccessService, opportunities?: CrmOpportunityService, manualActivities?: CrmManualActivityService,
     customerTasks?: CrmCustomerTaskService, customerHistory?: CrmCustomerHistoryService, reminderInbox?: CrmHttpApplication["reminderInbox"],
     customerHandoff?: CrmCustomerHandoffService, leads?: CrmLeadService, leadContactPoints?: CrmLeadContactPointService,
-    leadConversion?: CrmLeadConversionService, leadTasks?: CrmLeadTaskService, leadRecordHistory?: CrmHttpApplication["leadRecordHistory"], duplicates?: CrmDuplicateService, imports?: CrmImportRuntime, exports?: CrmExportRuntime, customerMerges?: CrmCustomerMergeApplication, customerArchives?: CrmCustomerArchiveService, automationRules?: CrmHttpApplication["automationRules"], automationExecutions?: CrmHttpApplication["automationExecutions"], outreach?: CrmOutreachService, outreachDelivery?: CrmHttpApplication["outreachDelivery"], outreachTemplates?: CrmOutreachTemplateService, outreachRuns?: CrmHttpApplication["outreachRuns"], outreachRules?: CrmHttpApplication["outreachRules"], outreachFeedback?: CrmHttpApplication["outreachFeedback"], acquisition?: CrmHttpApplication["acquisition"], acquisitionDiscovery?: CrmHttpApplication["acquisitionDiscovery"], leadOutreach?: CrmLeadOutreachService, leadOutreachDelivery?: CrmHttpApplication["leadOutreachDelivery"], leadOutreachTemplates?: CrmLeadOutreachTemplateService, leadOutreachRuns?: CrmHttpApplication["leadOutreachRuns"], segments?: CrmHttpApplication["segments"], maintenance?: CrmHttpApplication["maintenance"], agentGoals?: CrmHttpApplication["agentGoals"]): DynamicModule {
+    leadConversion?: CrmLeadConversionService, leadTasks?: CrmLeadTaskService, leadRecordHistory?: CrmHttpApplication["leadRecordHistory"], duplicates?: CrmDuplicateService, imports?: CrmImportRuntime, exports?: CrmExportRuntime, customerMerges?: CrmCustomerMergeApplication, customerArchives?: CrmCustomerArchiveService, automationRules?: CrmHttpApplication["automationRules"], automationExecutions?: CrmHttpApplication["automationExecutions"], outreach?: CrmOutreachService, outreachDelivery?: CrmHttpApplication["outreachDelivery"], outreachTemplates?: CrmOutreachTemplateService, outreachRuns?: CrmHttpApplication["outreachRuns"], outreachRules?: CrmHttpApplication["outreachRules"], outreachFeedback?: CrmHttpApplication["outreachFeedback"], acquisition?: CrmHttpApplication["acquisition"], acquisitionDiscovery?: CrmHttpApplication["acquisitionDiscovery"], leadOutreach?: CrmLeadOutreachService, leadOutreachDelivery?: CrmHttpApplication["leadOutreachDelivery"], leadOutreachTemplates?: CrmLeadOutreachTemplateService, leadOutreachRuns?: CrmHttpApplication["leadOutreachRuns"], segments?: CrmHttpApplication["segments"], maintenance?: CrmHttpApplication["maintenance"], agentGoals?: CrmHttpApplication["agentGoals"],
+    customerMatters?: CrmCustomerMatterService): DynamicModule {
     return { module: CrmHttpModule, controllers: [CrmController], providers: [
       { provide: CrmSettingsService, useValue: service }, { provide: principalToken, useValue: principals },
       { provide: CrmCustomerService, useValue: customers }, { provide: CrmTimelineService, useValue: timeline },
@@ -2078,6 +2170,7 @@ export class CrmHttpModule {
       { provide: customerAccessToken, useValue: customerAccess ?? null },
       { provide: CrmOpportunityService, useValue: opportunities ?? null },
       { provide: CrmManualActivityService, useValue: manualActivities ?? null },
+      { provide: CrmCustomerMatterService, useValue: customerMatters ?? null },
       { provide: CrmCustomerTaskService, useValue: customerTasks ?? null },
       { provide: CrmCustomerHistoryService, useValue: customerHistory ?? null }, { provide: reminderInboxToken, useValue: reminderInbox ?? null },
       { provide: CrmCustomerHandoffService, useValue: customerHandoff ?? null }, { provide: CrmLeadService, useValue: leads ?? null },
@@ -2118,6 +2211,7 @@ export class CrmHttpModule {
       { provide: customerAccessToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.customerAccess ?? null },
       { provide: CrmOpportunityService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.opportunities ?? null },
       { provide: CrmManualActivityService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.manualActivities ?? null },
+      { provide: CrmCustomerMatterService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.customerMatters ?? null },
       { provide: CrmCustomerTaskService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.customerTasks ?? null },
       { provide: CrmCustomerHistoryService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.customerHistory ?? null },
       { provide: CrmCustomerHandoffService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.customerHandoff ?? null },
