@@ -25,7 +25,7 @@ export interface CloseoutDetailsOptions<Native extends object> {
   orders(): Pick<MultimodalOrdersService, "assertReadIn">;
   plans(): Pick<MultimodalTransportPlansService, "assertReadIn"> & Partial<Pick<MultimodalTransportPlansService, "documents">>;
   waybills(): Pick<MultimodalWaybillsService, "assertReadIn">;
-  exceptions(): Pick<MultimodalExceptionsService, "assertReadIn" | "fulfillmentIn" | "cargo">;
+  exceptions(): Pick<MultimodalExceptionsService, "assertReadIn" | "fulfillmentIn" | "cargo"> & Partial<Pick<MultimodalExceptionsService, "deliveries">>;
 }
 export interface CloseoutDetailsParticipant {
   assertReadIn: NonNullable<SettlementSources["closeoutDetailsRead"]>;

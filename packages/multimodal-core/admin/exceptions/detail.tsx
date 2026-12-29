@@ -158,7 +158,8 @@ function Detail() {
     if (can("exceptions:manage") && record.value.operatorEnterpriseId === enterpriseId && record.value.customerPickup && record.value.release && !record.value.pickupCheck)
       available.verifyPickup = "现场核对提货人车";
     if (can("exceptions:manage") && (owner || record.value.operatorEnterpriseId === enterpriseId)) available.nonCollection = "登记本批未提货";
-    if (can("exceptions:manage") && !record.value.wholeBoxTransfer && (!record.value.customerPickup || record.value.pickupCheck)) available.proxyRecord = "代录纸质回单待核";
+    if (can("exceptions:manage") && record.value.release !== null && !record.value.wholeBoxTransfer
+      && (!record.value.customerPickup || record.value.pickupCheck)) available.proxyRecord = "代录纸质回单待核";
   }
   if (record?.kind === "delivery" && record.value.state === "proxy_disputed" && record.value.proxy?.recordedEnterpriseId === enterpriseId && can("exceptions:manage")) available.proxyRecord = "原录入人补证重新提交代录";
   if (owner && can("exceptions:confirm")) {
@@ -421,6 +422,8 @@ function Detail() {
       {record?.kind === "delivery" && <QueryState loading={preparation.isPending} error={preparation.error} onRetry={() => preparation.refetch({ throwOnError: true })}>{null}</QueryState>}
       {record?.kind === "disposition" && <QueryState loading={disposition.isPending} error={disposition.error} onRetry={() => disposition.refetch({ throwOnError: true })}>{null}</QueryState>}
       {supervisionEnabled && !source && <QueryState loading={supervision.isPending} error={supervision.error} onRetry={() => supervision.refetch({ throwOnError: true })}>{null}</QueryState>}
+      {!operation.receipt && record?.kind === "delivery" && record.value.state === "offered" && record.value.release === null &&
+        <Alert type="info" title="本批待签发放货指令" description="由合同责任企业核对收货授权并签发放货指令。自提批次还需保管方核对人车，完成后可代录纸签。" />}
       {!operation.receipt && actionOptions.length > 0 && <ListSection title="本次办理">
         <Select aria-label="签收异常办理动作" value={action} options={actionOptions} disabled={operation.busy || operation.unknown || editor.busy || editor.dirty || attachmentActivity.busy || attachmentActivity.dirty || query.isFetching}
           onChange={next => { setAction(next); form.resetFields(); editor.markClean(); }} />

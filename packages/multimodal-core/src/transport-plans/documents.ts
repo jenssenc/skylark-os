@@ -126,6 +126,11 @@ function linkedCarriage(source: TransportDocumentSource, receipts: Batch[], comm
 export class TransportDocuments {
   constructor(private readonly workflow: PlansWorkflow, private readonly projects: MultimodalProjectPlansService) {}
 
+  isExpired(original: Registered) {
+    const until = original.registration.validUntil;
+    return !!until && Date.parse(until) < this.workflow.clock().getTime();
+  }
+
   async assertFileIn(context: PlansContext, original: Registered) {
     const file = original.registration.originalFile;
     if (!file) return;
@@ -243,9 +248,13 @@ export class TransportDocuments {
       if (selected.size !== command.movementIds.length || selected.size !== receipts.length)
         return planConflict("本次须逐项选择原合同尚未被其他单证占用的实收批次");
       const issuedAt = Date.parse(command.issuedAt);
+      if (command.validUntil && Date.parse(command.validUntil) <= issuedAt)
+        return planConflict("单证有效期截止须晚于实际签发时间");
       if (issuedAt > workflow.clock().getTime() || issuedAt < Date.parse(source.confirmedAt) || receipts.some(row => Date.parse(row.receivedAt) > issuedAt))
         return planConflict("签发时间须在计划确认及所选批次实收后，且不能在未来");
       if (previous) {
+        if (command.purpose === "supplement" && previous.registration.validUntil && issuedAt > Date.parse(previous.registration.validUntil))
+          return planConflict("原件在补充签发时已过有效期，请依据新签发原件办理换版");
         if (issuedAt < Date.parse(previous.registration.issuedAt) || previous.registration.originalReference === command.originalReference)
           return planConflict("须提供不早于原签发的本次新凭据");
         if (command.purpose === "supplement" && (previous.receiptMovementIds.some(key => !selected.has(key)) || selected.size <= previous.receiptMovementIds.length))
@@ -265,6 +274,7 @@ export class TransportDocuments {
         registration: { operationId: command.operationId, submittedAt: stamp.updatedAt, submittedBy: stamp.updatedBy, sourceVersion: command.sourceVersion,
           purpose: command.purpose, number: command.number, originalReference: command.originalReference, method: command.method,
           ...(command.originalFile ? { originalFile: command.originalFile } : {}),
+          ...(command.validUntil ? { validUntil: command.validUntil } : {}),
           signedBy: command.signedBy, issuedAt: command.issuedAt, evidence: command.evidence, previousRevision: priorRevision,
           orderRevision: source.orderRevision, planVersion: source.planVersion, projectId: source.projectId, origin: source.origin,
           destination: source.destination, receipts, carriage } });

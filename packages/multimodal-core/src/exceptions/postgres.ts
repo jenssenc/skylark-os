@@ -4,7 +4,7 @@ import { isMultimodalUniqueViolation as duplicate } from "../postgres-errors";
 import { multimodalSql as sql } from "../postgres-sql";
 import { createHash } from "node:crypto";
 import { EnterpriseSchema, type Enterprise } from "../enterprise-contracts";
-import { decodeExceptionReceipt, readExceptionOperation, saveIndependentExceptionReceipt } from "./operations";
+import { decodeExceptionReceipt, readDeliveryReceipts, readExceptionOperation, saveIndependentExceptionReceipt } from "./operations";
 export { decodeExceptionReceipt, decodeIndependentExceptionReceipt, type ExceptionOperationRow } from "./operations";
 import { MultimodalError } from "../contracts";
 import type { MultimodalSqlTransaction } from "../postgres";
@@ -178,6 +178,9 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
     } catch (error) { if (duplicate(error)) throw new MultimodalError("revision_conflict", "原签收异常版本或同范围保单已存在"); throw error; }
   }
   operation(operationId: string) { return readExceptionOperation(this.tx, this.tenantId, operationId); }
+  deliveryReceipts(enterpriseId: string, orderId: string) {
+    return readDeliveryReceipts(this.tx, this.tenantId, enterpriseId, orderId);
+  }
   async saveReceipt(value: StoredExceptionsReceipt) {
     this.write(value.tenantId); const { actorId, fingerprint, ...receipt } = value, enterprise = await this.original.enterprise(receipt.enterpriseId);
     decodeExceptionReceipt(this.tenantId, receipt.operationId, { actorId, fingerprint, enterpriseId: receipt.enterpriseId, result: enterprise, exceptionResult: receipt });

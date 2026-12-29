@@ -206,8 +206,8 @@ export const MovementBalanceSchema = z.object({ movementId: SettlementId, confir
 export type MovementBalance = z.infer<typeof MovementBalanceSchema>;
 export const CloseoutDocumentLine = z.object({ kind: z.enum(["through", "carrier"]), sourceId: SettlementId,
   lineId: SettlementId, label: z.string().min(1), unit: z.string().min(1), expected: BillingDecimal,
-  covered: BillingDecimal.nullable(), state: z.enum(["covered", "missing", "short", "excess", "review", "operator"]),
-  documents: z.array(z.object({ id: SettlementId, revision: Revision, number: z.string().min(1) }).strict()) }).strict();
+  covered: BillingDecimal.nullable(), state: z.enum(["covered", "missing", "short", "excess", "review", "operator", "expired", "file_pending"]),
+  documents: z.array(z.object({ id: SettlementId, revision: Revision, number: z.string().min(1), validUntil: z.string().datetime().optional() }).strict()) }).strict();
 export type CloseoutDocumentLine = z.infer<typeof CloseoutDocumentLine>;
 export const CloseoutDetails = z.object({ sourceVersion: z.string().min(1).max(191),
   documentLines: z.array(CloseoutDocumentLine).optional(),
@@ -216,7 +216,11 @@ export const CloseoutDetails = z.object({ sourceVersion: z.string().min(1).max(1
     terminatedDelivery: BillingDecimal.optional(), requiredDelivery: BillingDecimal.optional(),
     delivered: BillingDecimal.nullable(), returned: BillingDecimal.nullable(), lost: BillingDecimal.nullable(), remaining: BillingDecimal.nullable() }).strict()).max(1000),
   documents: z.array(z.object({ id: SettlementId, kind: z.string().min(1).max(80), state: z.string().min(1).max(80), version: z.string().min(1).max(80),
-    number: z.string().min(1).optional() }).strict()).max(1000),
+    number: z.string().min(1).optional(),
+    receipt: z.object({ status: z.enum(["matched", "original_pending", "authority_pending", "release_pending", "pickup_pending", "file_pending"]),
+      method: z.enum(["customer_platform", "external_receipt"]).nullable(), signedAt: z.string().datetime().nullable(),
+      releaseRevision: Revision.nullable(), pickupRevision: Revision.nullable(), authorityRevision: Revision.nullable(),
+      fileVersion: z.string().datetime().nullable() }).strict().optional() }).strict()).max(1000),
   exceptions: z.array(z.object({ id: SettlementId, state: z.string().min(1).max(80), summary: z.string().max(2000), financialImpact: BillingMoney.nullable() }).strict()).max(1000),
   invoiceObligations: z.array(z.object({ chargeId: SettlementId, direction: z.enum(["outgoing", "incoming"]), remainingGross: SignedSettlementMoney.nullable(),
     state: z.string().min(1).max(80), evidence: BillingEvidence }).strict()).max(1000),

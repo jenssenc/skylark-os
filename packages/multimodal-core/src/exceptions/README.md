@@ -1,5 +1,9 @@
 # 签收与异常
 
+[纸签代录](delivery-proxies.ts)先核本批放货指令、指定授权和实际签署时间。自提还须核验提货人车。签署后撤销的授权仅按原放货版本追溯撤销前的纸签，撤销后的新签署没有该资格。旧批次缺放货字段时保留原核对入口。
+
+[已签回单核对](deliveries.ts)由[合同结单](../settlements/closeout-details/transport.ts)在原事务内调用。[签收收据](operations.ts)按原企业、合同、批次和修订定位，整批拒收也能按收据核查。历史运单、收货授权、放货、自提和纸签原件各有独立的核对结论。回单材料有缺口时保留已签事实和原数量。
+
 [origin-return.ts](origin-return.ts)办理原项目首接散货在起点交还货主：企业沿原异常提出`origin_return`方案，货主同意方案后，在原客户入口逐行填写实际收回量及真实计量。`originReturns.confirm`同Native核本人、异体身份、准确原位置、已释放预留、冻结与当前在箱关系，单次转到原项目`returned`位置；企业不能调用普通execute代确认。已装载须先实际卸回，已有发到或跨合同交接的批次仍走原逆向，不重建首接。
 
 [原来源核验](origin-return-source.ts)导出`createOriginReturnCargoParticipant(scope)`供PM给`dependencies.originReturnCargo`接同一Native中的真实containers仓储；缺接点或仍在箱即拒绝，不能以空成功补生产来源。新增客户POST `my/transport/dispositions/:id/confirm-origin-return`及`transport-origin-return-confirm`普通客户路由；HTTP/Nest按子域贡献装配，当前没有连接真实宿主或执行SQL。原号恢复沿既有本人异常收据入口，并由[历史核验](origin-return-receipts.ts)检查原方案、本人及准确数量前后版本。

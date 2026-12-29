@@ -33,6 +33,7 @@ export interface ExceptionsRepository {
   page(query: OperatorExceptionsQuery & { claimIncidentId?: string }, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }): Promise<{ rows: ExceptionRecord[]; total: number }>;
   save(record: ExceptionRecord, expectedRevision: number): Promise<void>;
   operation(operationId: string): Promise<{ status: "absent" } | { status: "other" } | { status: "recorded"; receipt: StoredExceptionsReceipt }>;
+  deliveryReceipts?(enterpriseId: string, orderId: string): Promise<StoredExceptionsReceipt[]>;
   saveReceipt(receipt: StoredExceptionsReceipt): Promise<void>;
 }
 export interface ExceptionEvent { tenantId: string; enterpriseId: string; actorEnterpriseId: string | null; orderId: string; requesterUserId: string; projectId?: string;
