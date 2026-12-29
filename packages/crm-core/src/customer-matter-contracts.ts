@@ -49,6 +49,7 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
 export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
 const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing"]);
 export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
+  previousDeadline: promise.pick({ dueAt: true, timeZone: true }).optional(),
   action: z.union([action, z.enum(["transferred", "converted", "merged"])]), reason: note.optional(), agreement: note.optional() }).strict();
 export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
 export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
@@ -81,5 +82,9 @@ export const CrmPromiseInboxRowSchema = promiseCursor.extend({ customerId: id, c
 export type CrmPromiseInboxRow = z.infer<typeof CrmPromiseInboxRowSchema>;
 export const CrmPromiseInboxPageSchema = z.object({ asOf: instant, rows: z.array(CrmPromiseInboxRowSchema).max(50),
   next: promiseCursor.optional() }).strict();
+export const CrmLeadPromiseInboxRowSchema = CrmPromiseInboxRowSchema.omit({ customerId: true, customerName: true })
+  .extend({ leadId: id, leadName: CrmCustomerNameSchema });
+export type CrmLeadPromiseInboxRow = z.infer<typeof CrmLeadPromiseInboxRowSchema>;
+export const CrmLeadPromiseInboxPageSchema = CrmPromiseInboxPageSchema.extend({ rows: z.array(CrmLeadPromiseInboxRowSchema).max(50) });
 export const CrmMatterHistoryQuerySchema = z.object({ before: revision.optional(), limit: z.number().int().min(1).max(50) }).strict();
 export const CrmMatterHistorySchema = z.object({ entries: z.array(CrmMatterVersionSchema).max(50), next: revision.optional() }).strict();

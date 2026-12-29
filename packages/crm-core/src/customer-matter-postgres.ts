@@ -18,7 +18,8 @@ const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) :
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
   authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
-  authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business"; scope?: never }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+  authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -55,10 +56,11 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
         return rows.map(checked);
       },
       async summary(asOf) {
+        // next_at 取检查与承诺的较早者。单计到期检查时只比较合同内固定毫秒精度的 UTC 时间。
         const [stats] = await tx.$queryRaw<Array<{ openCount: number; checksDue: number; promiseCount: number;
           overduePromises: number; nextAt: Date | null; other: number }>>(sql`SELECT COUNT(*)::int AS "openCount",
           (COUNT(*) FILTER (WHERE "owner_id"<>${userId}))::int AS other, MIN("next_at") AS "nextAt",
-          (COUNT(*) FILTER (WHERE "next_at"<=${utc(asOf)}))::int AS "checksDue", COUNT("promise_at")::int AS "promiseCount",
+          (COUNT(*) FILTER (WHERE (value->>'checkAt') COLLATE "C"<=${asOf}))::int AS "checksDue", COUNT("promise_at")::int AS "promiseCount",
           (COUNT(*) FILTER (WHERE "promise_at"<${utc(asOf)}))::int AS "overduePromises"
           FROM "crm_customer_matters" WHERE ${where} AND state='open'`);
         if (!stats || stats.other !== 0) throw new CrmError("state_conflict", "请先核对事项交接范围");
@@ -162,28 +164,32 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     await lease.revalidate();
     return result;
   }, { isolationLevel: "ReadCommitted" }),
-    // 清单只查本人负责的当前客户。与事项在同一语句内核对归属，过滤先于游标和条数限制。
-    promises: (principal, { filter, after, limit }, asOf) => input.database.$transaction(async tx => {
-      const lease = await input.authorize(tx, { principal, action: "read", purpose: "business" });
+    // 两个入口分别按主关联核权。先查唯一当前责任人，再分页，转化后原线索不继续提醒。
+    promises: (principal, { filter, after, limit }, asOf, objectType) => input.database.$transaction(async tx => {
+      const lease = await input.authorize(tx, { principal, action: "read", purpose: "business", scope: { objectType } });
       const { tenantId, userId } = lease;
       if (!lease.mattersAvailable || tenantId !== principal.tenantId || userId !== principal.subjectId)
         throw new CrmError("denied", "当前成员或数据版本不能查询本人承诺");
-      const found = await tx.$queryRaw<Array<Row & { customerId: string; customerName: string }>>(sql`
+      const customer = objectType === "customer";
+      const found = await tx.$queryRaw<Array<Row & { parentId: string; parentName: string }>>(sql`
         SELECT m.id, m."customer_id" AS "customerId", m."lead_id" AS "leadId", m."owner_id" AS "ownerId", m.state,
-          m.revision, m."next_at" AS "nextAt", m."promise_at" AS "promiseAt", m.value, c.name AS "customerName"
-        FROM "crm_customer_matters" m INNER JOIN "crm_customers" c ON c."tenant_id"=m."tenant_id" AND c.id=m."customer_id"
+          m.revision, m."next_at" AS "nextAt", m."promise_at" AS "promiseAt", m.value, c.id AS "parentId", c.name AS "parentName"
+        FROM "crm_customer_matters" m INNER JOIN ${customer ? sql`"crm_customers"` : sql`"crm_leads"`} c
+          ON c."tenant_id"=m."tenant_id" AND c.id=${customer ? sql`m."customer_id"` : sql`m."lead_id"`}
         WHERE m."tenant_id"=${tenantId} AND m."owner_id"=${userId} AND m.state='open' AND m."promise_at" IS NOT NULL
-          AND c."owner_id"=${userId} AND c.archived=FALSE AND c.value->'mergedIntoId' IS NULL
+          AND c."owner_id"=${userId} AND c.archived=FALSE
+          AND ${customer ? sql`c.value->'mergedIntoId' IS NULL` : sql`c.state IN ('new','following') AND c.value->>'state'=c.state`}
           AND c.value->>'tenantId'=c."tenant_id" AND c.value->>'id'=c.id AND c.value->>'ownerId'=c."owner_id"
           AND c.value->>'archived'='false' AND c.value->>'name'=c.name
           ${filter === "overdue" ? sql`AND m."promise_at"<${utc(asOf)}` : empty}
           ${after ? sql`AND (m."promise_at",m.id)>(${utc(after.dueAt)},${after.id})` : empty}
         ORDER BY m."promise_at",m.id LIMIT ${limit + 1}`);
       const result = found.map(row => {
-        const matter = decode(row, { objectType: "customer", objectId: row.customerId }), promise = matter.commitment;
+        const matter = decode(row, { objectType, objectId: row.parentId }), promise = matter.commitment;
         if (!promise || promise.settlement || matter.state !== "open" || matter.ownerId !== userId)
           throw new CrmError("state_conflict", "承诺状态和事项不一致，请核对原记录");
-        return { id: matter.id, revision: matter.revision, customerId: row.customerId, customerName: row.customerName,
+        const owner = customer ? { customerId: row.parentId, customerName: row.parentName } : { leadId: row.parentId, leadName: row.parentName };
+        return { id: matter.id, revision: matter.revision, ...owner,
           reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
       });
       await lease.revalidate();

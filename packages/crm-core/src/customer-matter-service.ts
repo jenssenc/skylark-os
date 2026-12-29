@@ -4,7 +4,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
-  CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
+  CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema, type CrmLeadPromiseInboxRow, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary, type CrmMatterTask,
   type CrmMatterVersion } from "./customer-matter-contracts";
@@ -23,7 +23,7 @@ export interface CrmMatterUnit {
   save(receipt: CrmMatterReceipt, fingerprint: string): Promise<void>;
 }
 export interface CrmMatterExecution {
-  promises(principal: CorePrincipal, query: CrmPromiseInboxQuery, asOf: string): Promise<CrmPromiseInboxRow[]>;
+  promises(principal: CorePrincipal, query: CrmPromiseInboxQuery, asOf: string, objectType: CrmMatterScope["objectType"]): Promise<(CrmPromiseInboxRow | CrmLeadPromiseInboxRow)[]>;
   run<T>(request: CrmMatterRequest, work: (unit: CrmMatterUnit) => Promise<T>): Promise<T>;
 }
 
@@ -109,12 +109,17 @@ export class CrmCustomerMatterService {
     return this.execution.run({ principal, scope: CrmMatterScopeSchema.parse(scope), action, purpose }, work);
   }
   async promises(principal: CorePrincipal, input: unknown) {
+    return CrmPromiseInboxPageSchema.parse(await this.inbox(principal, input, "customer"));
+  }
+  async leadPromises(principal: CorePrincipal, input: unknown) {
+    return CrmLeadPromiseInboxPageSchema.parse(await this.inbox(principal, input, "lead"));
+  }
+  private async inbox(principal: CorePrincipal, input: unknown, objectType: CrmMatterScope["objectType"]) {
     if (principal.audience !== "operator") throw new CrmError("denied", "仅后台本人可查待答复承诺");
     const query = CrmPromiseInboxQuerySchema.parse(input), asOf = this.now().toISOString();
-    const found = await this.execution.promises(principal, query, asOf);
+    const found = await this.execution.promises(principal, query, asOf, objectType);
     const rows = found.slice(0, query.limit), last = rows.at(-1);
-    return CrmPromiseInboxPageSchema.parse({ asOf, rows,
-      next: found.length > rows.length && last ? { dueAt: last.dueAt, id: last.id } : undefined });
+    return { asOf, rows, next: found.length > rows.length && last ? { dueAt: last.dueAt, id: last.id } : undefined };
   }
   record(principal: CorePrincipal, scope: CrmMatterScope, id: string) {
     return this.run(principal, scope, "read", async unit => {
@@ -159,24 +164,14 @@ export class CrmCustomerMatterService {
     }, "original_receipt");
   }
   create(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {
-    const command = CreateCrmMattersSchema.parse(input);
-    return this.commit(principal, scope, command, undefined, at => {
-      recorded(command.source.occurredAt, at);
-      const source = { ...command.source, id: this.id(), recordedBy: principal.subjectId };
-      return command.items.map(({ commitment, marketingPause, crmTask, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
-        crmTasks: crmTask && [crmTask],
-        id: this.id(), ownerId: principal.subjectId, revision: 1, createdAt: at, updatedAt: at, state: "open",
-        marketingPause: marketingPause && { ...marketingPause, by: principal.subjectId, at },
-        commitment: commitment && promised(commitment, principal.subjectId, at) }));
-    });
+    return this.commit(principal, scope, CreateCrmMattersSchema.parse(input));
   }
   change(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
     const command = ChangeCrmMatterSchema.parse(input);
-    return this.commit(principal, scope, command, CrmIdSchema.parse(id), async (at, unit) =>
-      [advance(await this.current(unit, id), command, principal.subjectId, at)]);
+    return this.commit(principal, scope, command, CrmIdSchema.parse(id));
   }
   private commit(principal: CorePrincipal, scope: CrmMatterScope, command: ChangeCrmMatter | ReturnType<typeof CreateCrmMattersSchema.parse>,
-    target: string | undefined, prepare: (at: string, unit: CrmMatterUnit) => CrmMatter[] | Promise<CrmMatter[]>) {
+    target?: string) {
     const { operationId } = command, actorId = principal.subjectId, action = "action" in command ? command.action : "created";
     const fingerprint = requestFingerprint(["crm.matter", principal.tenantId, actorId, scope, target ?? null, command]);
     return this.run(principal, scope, "update", async unit => {
@@ -190,9 +185,27 @@ export class CrmCustomerMatterService {
       const references = "items" in command ? command.items.flatMap(item => item.crmTask ? [item.crmTask] : [])
         : command.action === "progress" && command.crmTask ? [command.crmTask] : [];
       if (references.length) await unit.checkTasks(references);
-      const at = this.now().toISOString(), matters = await prepare(at, unit);
+      const at = this.now().toISOString();
+      let matters: CrmMatter[], previousDeadline: CrmMatterVersion["previousDeadline"];
+      if ("items" in command) {
+        recorded(command.source.occurredAt, at);
+        const source = { ...command.source, id: this.id(), recordedBy: actorId };
+        matters = command.items.map(({ commitment, marketingPause, crmTask, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
+          crmTasks: crmTask && [crmTask],
+          id: this.id(), ownerId: actorId, revision: 1, createdAt: at, updatedAt: at, state: "open",
+          marketingPause: marketingPause && { ...marketingPause, by: actorId, at },
+          commitment: commitment && promised(commitment, actorId, at) }));
+      } else if (target) {
+        const current = await this.current(unit, target);
+        matters = [advance(current, command, actorId, at)];
+        // 连续改约时，记录这一次替代的有效期限。最初期限不能代表上次双方改定的时间。
+        if (command.action === "reschedule" && current.commitment) {
+          const { dueAt, timeZone } = current.commitment;
+          previousDeadline = { dueAt, timeZone };
+        }
+      } else throw new CrmError("state_conflict", "事项操作与原对象不一致");
       const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, results: matters.map(({ id, revision }) => ({ id, revision })) });
-      for (const matter of matters) await unit.write({ matter, action, actorId, at,
+      for (const matter of matters) await unit.write({ matter, action, actorId, at, previousDeadline,
         reason: "reason" in command ? command.reason : undefined, agreement: "agreement" in command ? command.agreement : undefined });
       await unit.save(receipt, fingerprint);
       return receipt;

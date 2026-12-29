@@ -384,10 +384,11 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     authorizeTasks: (tx, { principal, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", task: { action: "read" } })
       : customerAuthority.authorize(tx, { principal, action: "read", purpose: "business", mutation: false }, "task"),
-    authorize: (tx, { principal, action, purpose, scope }) => scope?.objectType === "lead"
+    authorize: (tx, { principal, action, purpose, scope }) => scope.objectType === "lead"
       ? leadAuthority.authorize(tx, { principal, action, purpose })
       : customerAuthority.authorize(tx, { principal, action, purpose, mutation: action === "update", customerMatter: true },
-        "customer", scope ? [] : ["crm:customer-field-name:read"])
+        // 清单只指定主关联类型，会额外读取客户名称。单件核对使用明确对象，不返回名称。
+        "customer", "objectId" in scope ? [] : ["crm:customer-field-name:read"])
   }));
   const customerTasks = new CrmCustomerTaskService(createPostgresCrmCustomerTaskExecution({ database: input.database, audit: input.audit,
     verifyRenewalOn: input.verifyRenewalOn,

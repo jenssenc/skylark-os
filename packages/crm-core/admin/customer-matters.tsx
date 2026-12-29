@@ -1,11 +1,12 @@
 /** 客户与线索详情共用一个事项入口。身份变化即卸载，浏览器仅保留原操作号，读取失败不能推断未提交。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
+import { corePageKey, isCoreVersionSupported, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema,
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
+  CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
 import { MatterTaskLink } from "./customer-matter-tasks";
@@ -46,7 +47,8 @@ function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
       <p>{t("约定答复", "Due")} · {matterTime(commitment.dueAt, commitment.timeZone)}</p>
       {(commitment.originalDueAt !== commitment.dueAt || commitment.timeZone !== commitment.originalTimeZone) && <p>{t("最初期限", "Original deadline")} · {matterTime(commitment.originalDueAt, commitment.originalTimeZone)}</p>}
       <p>{t("承诺人及依据", "Made by and evidence")} · {commitment.madeBy} · {commitment.evidence}</p>
-      {settlement && <p>{matterTime(settlement.at, row.timeZone)} · {settlement.evidence}</p>}
+      {settlement && <p>{settlement.by} · {matterTime(settlement.at, commitment.timeZone)}
+        {settlement.outcome === "fulfilled" && settlement.at > commitment.dueAt && <strong> · {t("逾期答复", "Replied late")}</strong>} · {settlement.evidence}</p>}
     </> : <p>{t("客户请求，尚未登记我方承诺", "Customer request, no commitment recorded")}</p>}
     {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {matterTime(row.resolution.at, row.timeZone)}</p>}
   </>;
@@ -58,37 +60,45 @@ function Revision({ version, t }: { version: CrmMatterVersion; t: Labels }) {
     <time dateTime={at}>{matterTime(at, matter.timeZone)}</time>
     <p>{matter.request} · {t("负责人", "Owner")} {matter.ownerId}</p>
     {matter.crmTasks?.map(task => <p key={task.scope.objectType + task.id}>{t("当时关联的待办", "Linked task")} · {task.id} · v{task.revision}</p>)}
+    {version.previousDeadline && <p>{t("本次改约前", "Previous deadline")} · {matterTime(version.previousDeadline.dueAt, version.previousDeadline.timeZone)}</p>}
     {reason && <p>{reason}</p>}{agreement && <p>{t("客户同意依据", "Agreement")} · {agreement}</p>}
     <Facts row={matter} asOf={at} t={t} />
   </article>;
 }
 
 type Focus = { matterId: string; revision: number };
-export function CrmCustomerMatterPage() {
+export function CrmCustomerMatterPage() { return <OriginalMatter objectType="customer" />; }
+export function CrmLeadMatterPage() { return <OriginalMatter objectType="lead" />; }
+function OriginalMatter({ objectType }: Pick<CrmMatterScope, "objectType">) {
   const host = useCorePageHost(), { locale } = useLocale();
-  const customer = CrmIdSchema.safeParse(host.params?.customerId), matter = CrmIdSchema.safeParse(host.params?.matterId);
+  const parent = CrmIdSchema.safeParse(objectType === "customer" ? host.params?.customerId : host.params?.leadId);
+  const matter = CrmIdSchema.safeParse(host.params?.matterId);
   const revision = CrmRevisionSchema.safeParse(Number(host.params?.revision));
-  if (!customer.success || !matter.success || !revision.success || String(revision.data) !== host.params?.revision)
+  if (!parent.success || !matter.success || !revision.success || String(revision.data) !== host.params?.revision)
     return <CorePage><Alert type="warning" title={locale === "en-US" ? "Invalid request link" : "事项链接已失效"} /></CorePage>;
-  return <FocusedMatter customerId={customer.data} focus={{ matterId: matter.data, revision: revision.data }} />;
+  return <FocusedMatter objectType={objectType} objectId={parent.data} focus={{ matterId: matter.data, revision: revision.data }} />;
 }
 
-function FocusedMatter({ customerId, focus }: { customerId: string; focus: Focus }) {
+function FocusedMatter({ objectType, objectId, focus }: CrmMatterScope & { focus: Focus }) {
   const { tenant, user } = useAdminSession(), { request, queryKey } = useCoreRequest(), { locale } = useLocale();
+  const customer = objectType === "customer", t = (zh: string, en: string) => locale === "en-US" ? en : zh;
   // 旧转化结果中的客户可能已经并入。先走原资料定位，再按当前本人客户读取指定事项。
-  const current = useQuery({ queryKey: [...queryKey, "matter-customer", tenant?.tenantId, user?.id, customerId],
-    enabled: Boolean(user?.id && tenant?.tenantId), refetchOnWindowFocus: false, retry: false, gcTime: 0, meta: { liveRefresh: false },
+  const current = useQuery({ queryKey: [...queryKey, "matter-parent", tenant?.tenantId, user?.id, objectType, objectId],
+    enabled: Boolean(user?.id && tenant?.tenantId), retry: false, gcTime: 0, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
-      const value = CrmCustomerSchema.parse(await request(`/customers/${encodeURIComponent(customerId)}`, { signal }));
-      if (value.tenantId !== tenant?.tenantId || value.ownerId !== user?.id || value.mergedIntoId) throw Error("Matter owner unavailable");
-      return value.id;
+      const response = await request(`/${customer ? "customers" : "leads"}/${encodeURIComponent(objectId)}`, { signal, retryAuthentication: false });
+      const value = customer ? CrmCustomerSchema.parse(response) : CrmLeadSchema.parse(response);
+      if (value.tenantId !== tenant?.tenantId || value.ownerId !== user?.id || ("mergedIntoId" in value && value.mergedIntoId)
+        || !customer && value.id !== objectId) throw Error("Matter owner unavailable");
+      return { id: value.id, readOnly: value.archived || "state" in value && !["new", "following"].includes(value.state) };
     } });
-  return <CorePage actions={[{ id: "customer", kind: "navigate", label: locale === "en-US" ? "Customer details" : "返回客户资料",
-    to: { coreId: CRM_CORE_ID, pageId: "customer-detail", params: { customerId: current.data ?? customerId } } }]}>
-    {current.isError ? <Alert type="warning" title={locale === "en-US" ? "Check customer access" : "当前客户不可读，请核对权限或归属"}
+  return <CorePage actions={[{ id: "parent", kind: "navigate", label: customer ? t("返回客户资料", "Customer details") : t("返回线索详情", "Lead details"),
+    to: { coreId: CRM_CORE_ID, pageId: customer ? "customer-detail" : "lead-detail",
+      params: customer ? { customerId: current.isSuccess ? current.data.id : objectId } : { leadId: objectId } } }]}>
+    {current.isError ? <Alert type="warning" title={t("当前资料不可读，请核对权限或归属", "Check ownership and access")}
       action={<Button onClick={() => void current.refetch()}>{locale === "en-US" ? "Retry" : "重新读取"}</Button>} />
-      : current.isSuccess ? <CustomerMatters objectType="customer" objectId={current.data} focus={focus} />
-        : <p role="status">{locale === "en-US" ? "Locating customer…" : "正在核对当前客户…"}</p>}
+      : current.isSuccess ? <CustomerMatters objectType={objectType} objectId={current.data.id} focus={focus} readOnly={current.data.readOnly} />
+        : <p role="status">{t("正在核对当前归属…", "Checking ownership…")}</p>}
   </CorePage>;
 }
 
@@ -97,7 +107,11 @@ export function CustomerMatters({ objectType, objectId, readOnly = false, focus,
   readOnly?: boolean; focus?: Focus; redirect?: Redirect;
 }) {
   const { tenant, user } = useAdminSession(), host = useCorePageHost();
+  const { locale } = useLocale();
   if (!tenant?.tenantId || !user?.id || !host.canAccess(CRM_CORE_ID, [{ resource: objectType, action: "read" }])) return null;
+  if (!host.binding || !isCoreVersionSupported(host.binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION }))
+    return focus || redirect ? <Alert type="warning" title={locale === "en-US" ? "Requests unavailable for this data version" : "当前数据版本不能读取事项"}
+      action={redirect && <Button onClick={redirect.open}>{locale === "en-US" ? "Open retained customer" : "进入主客户"}</Button>} /> : null;
   const journalKey = JSON.stringify(["core-operation", tenant.tenantId, user.id, CRM_CORE_ID, "matter", objectType, objectId]);
   const writable = !readOnly && host.canAccess(CRM_CORE_ID, [{ resource: objectType, action: "update" }]);
   return <MatterPanel key={JSON.stringify([host.lifetimeKey, journalKey, writable, focus])} focus={focus} scope={{ objectType, objectId }}

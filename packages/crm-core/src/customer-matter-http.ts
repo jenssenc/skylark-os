@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { CrmIdSchema } from "./contract-values";
 import { CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmMatterQuerySchema, CrmMatterPageSchema, CrmMatterSummarySchema,
-  CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema } from "./customer-matter-contracts";
+  CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema, CrmLeadPromiseInboxPageSchema } from "./customer-matter-contracts";
 
 function routes(resource: "customer" | "lead") {
   const root = resource === "customer" ? "customers/:objectId/matters" : "leads/:objectId/matters";
@@ -22,6 +22,8 @@ const customer = routes("customer"), lead = routes("lead");
 export const CRM_MATTER_HTTP = {
   customerPromiseInbox: { method: "POST", purpose: "business", resource: "customer", permission: "read", startsNewBusiness: false,
     path: "customer-promises/query", summary: "按答复期限查询本人客户的待答复或超期承诺", body: CrmPromiseInboxQuerySchema, response: CrmPromiseInboxPageSchema },
+  leadPromiseInbox: { method: "POST", purpose: "business", resource: "lead", permission: "read", startsNewBusiness: false,
+    path: "lead-promises/query", summary: "按答复期限查询本人线索的待答复或超期承诺", body: CrmPromiseInboxQuerySchema, response: CrmLeadPromiseInboxPageSchema },
   customerMatterRecord: customer.record, leadMatterRecord: lead.record,
   customerMatterSummary: customer.summary, customerMatterList: customer.list, customerMatterCreate: customer.create, customerMatterChange: customer.change,
   customerMatterHistory: customer.history, customerMatterReceipt: customer.receipt,
