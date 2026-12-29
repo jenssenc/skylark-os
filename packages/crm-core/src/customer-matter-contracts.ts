@@ -8,6 +8,10 @@ const text = (limit: number) => z.string().trim().min(1).max(limit).regex(/^[^\u
 const note = text(500);
 export const CrmMatterScopeSchema = z.object({ objectType: z.enum(["customer", "lead"]), objectId: id }).strict();
 export type CrmMatterScope = z.infer<typeof CrmMatterScopeSchema>;
+// 交接和转化只携带版本、待办期限与暂停状态，不向其他岗位提供原话和答复正文。
+export const CrmMatterResponsibilitySchema = z.object({ id, revision, state: z.enum(["open", "resolved"]),
+  nextAt: instant.nullable(), promiseAt: instant.nullable(), marketingPaused: z.boolean() }).strict();
+export const CrmMatterTransferSchema = z.object({ id, expectedRevision: revision }).strict();
 const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.string().max(128).regex(/^[a-zA-Z0-9_.-]+$/), revision }).strict();
 const source = z.object({ channel: z.enum(["call", "meeting", "message"]), occurredAt: instant, words: text(1000) }).strict();
 const promise = z.object({ reply: note, evidence: note, dueAt: instant, timeZone: zone }).strict();

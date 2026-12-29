@@ -118,7 +118,7 @@ function Archive({ customerId, tenantId, userId }: { customerId: string; tenantI
         {!history.data.available && <Alert type="info" title={text("当前宿主未接入原在途上传观察，归档操作不可用", "Archive operations require the host's pending upload observation")} />}
         {canWrite && history.data.available && <Form form={form} layout="vertical" {...editor.formProps} onFinish={() => undefined}>
           <FormSection title={action === "archive" ? text("归档客户", "Archive customer") : text("取消归档", "Restore customer")}>
-            <Alert type="info" title={text("须先结束开放商机并处置全部未完待办。恢复沿原负责人和关系，已并入记录不可恢复。", "Resolve open opportunities and all pending tasks first. Restore the original owner and relationships; merged records cannot be restored.")} />
+            <Alert type="info" title={text("须先处理未结事项、答复承诺、营销暂停、开放商机和未完待办。恢复沿原负责人和关系，已并入记录不可恢复。", "Resolve outstanding requests, commitments, holds, opportunities and tasks first. Restore the original owner and relationships; merged records cannot be restored.")} />
             <Form.Item name="reason" label={text("核定原因", "Reason")} rules={[{ required: true, whitespace: true, max: 240 }]}>
               <Input.TextArea maxLength={240} disabled={blocked || editor.busy} /></Form.Item>
             <ConfirmAction label={action === "archive" ? text("归档客户", "Archive customer") : text("取消归档", "Restore customer")}

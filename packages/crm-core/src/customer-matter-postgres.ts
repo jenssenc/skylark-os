@@ -1,53 +1,17 @@
 /** 主关联行锁贯穿原版本核对、事项写入和审计。仅原收据可定位已并入客户，仍须重核当前本人权限。 */
 import { empty, sqltag as sql } from "@prisma/client/runtime/library";
-import type { CoreHostSqlClient, CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
+import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CRM_CORE_ID, CrmError } from "./contracts";
-import { CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterSummarySchema, CrmMatterVersionSchema,
-  type CrmMatter, type CrmMatterScope, type CrmMatterVersion } from "./customer-matter-contracts";
-import { crmMatterDeadlines, type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } from "./customer-matter-service";
+import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema } from "./customer-matter-contracts";
+import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } from "./customer-matter-service";
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { resolveCrmCustomerId } from "./customer-merge-location";
 import { lockCrmLeadParent } from "./lead-postgres";
 
-const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
-const utc = (at: string | null) => sql`(CAST(${at && new Date(at)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')`;
-const columns = sql`id, "customer_id" AS "customerId", "lead_id" AS "leadId", "owner_id" AS "ownerId",
-  state, revision, "next_at" AS "nextAt", "promise_at" AS "promiseAt", value`;
-type Row = { id: string; revision: number | bigint; ownerId: string; customerId: string | null; leadId: string | null;
-  state: string; nextAt: Date | null; promiseAt: Date | null; value: unknown };
-const parent = (scope: CrmMatterScope) => scope.objectType === "customer" ? sql`"customer_id"=${scope.objectId}` : sql`"lead_id"=${scope.objectId}`;
-function decode(row: Row, scope: CrmMatterScope) {
-  const value = CrmMatterSchema.parse(json(row.value));
-  const { nextAt, promiseAt } = crmMatterDeadlines(value);
-  if (value.scope.objectId !== scope.objectId || value.scope.objectType !== scope.objectType || value.id !== row.id
-    || row.customerId !== (scope.objectType === "customer" ? scope.objectId : null) || row.leadId !== (scope.objectType === "lead" ? scope.objectId : null)
-    || value.ownerId !== row.ownerId || value.revision !== Number(row.revision) || value.state !== row.state
-    || (value.state === "resolved") !== Boolean(value.resolution) || value.state === "resolved" && promiseAt
-    || nextAt !== (row.nextAt?.toISOString() ?? null) || promiseAt !== (row.promiseAt?.toISOString() ?? null))
-    throw new CrmError("state_conflict", "事项主关联、修订或期限与原记录不一致");
-  return value;
-}
+import { columns, decode, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
 
-/** 交接、合并和转化在原事务调用，原收据与修订不随当前主关联改写。 */
-export async function writeCrmMatterVersion(tx: CoreHostSqlTransaction, tenantId: string, input: CrmMatterVersion, previous?: CrmMatter) {
-  const version = CrmMatterVersionSchema.parse(input), value = version.matter;
-  const { id, scope, ownerId, state, revision } = value, { nextAt, promiseAt } = crmMatterDeadlines(value);
-  const customer = scope.objectType === "customer" ? scope.objectId : null, lead = scope.objectType === "lead" ? scope.objectId : null;
-  const prior = previous?.scope ?? scope;
-  if (previous && (previous.id !== id || previous.revision + 1 !== revision) || (version.action === "created") !== (revision === 1))
-    throw new CrmError("revision_conflict", "事项修订不连续");
-  const changed = revision === 1 ? await tx.$executeRaw(sql`INSERT INTO "crm_customer_matters"
-      ("tenant_id",id,"customer_id","lead_id","owner_id",state,revision,"next_at","promise_at",value)
-      VALUES (${tenantId},${id},${customer},${lead},${ownerId},${state},${revision},${utc(nextAt)},${utc(promiseAt)},CAST(${JSON.stringify(value)} AS JSONB))`)
-    : await tx.$executeRaw(sql`UPDATE "crm_customer_matters" SET "customer_id"=${customer},"lead_id"=${lead},"owner_id"=${ownerId},
-      state=${state},revision=${revision},"next_at"=${utc(nextAt)},"promise_at"=${utc(promiseAt)},value=CAST(${JSON.stringify(value)} AS JSONB)
-      WHERE "tenant_id"=${tenantId} AND id=${id} AND ${parent(prior)} AND "owner_id"=${previous?.ownerId ?? ownerId} AND revision=${revision - 1}`);
-  if (changed !== 1) throw new CrmError("revision_conflict", "事项归属或修订已变化");
-  if (await tx.$executeRaw`INSERT INTO "crm_customer_matter_versions" ("tenant_id","matter_id",revision,value)
-    VALUES (${tenantId},${id},${revision},CAST(${JSON.stringify(version)} AS JSONB))` !== 1)
-    throw new CrmError("state_conflict", "未保存事项修订");
-}
+const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
 
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
@@ -68,20 +32,21 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const where = sql`"tenant_id"=${tenantId} AND ${parent(scope)}`;
     const checked = (row: Row) => {
       const value = decode(row, scope);
-      if (value.state === "open" && value.ownerId !== userId) throw new CrmError("state_conflict", "尚有未确认的事项责任，请核对原交接");
+      if (value.ownerId !== userId) throw new CrmError("state_conflict", "尚有未确认的事项责任，请核对原交接");
       return value;
     };
     const unit: CrmMatterUnit = {
       parentRevision: record.revision, archived: record.archived,
       async read(id) {
-        const [row] = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where} AND id=${id} FOR UPDATE`);
+        // 已结束且未交接的历史不随负责人变更自动授权。
+        const [row] = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where} AND id=${id} AND "owner_id"=${userId} FOR UPDATE`);
         return row && checked(row);
       },
       async list({ state, after, limit }) {
         const cursor = !after ? empty : after.nextAt === null ? sql`AND id>${after.id}`
           : sql`AND ("next_at",id)>(${utc(after.nextAt)},${after.id})`;
         const rows = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where}
-          AND state=${state} ${cursor} ORDER BY "next_at",id LIMIT ${limit + 1}`);
+          AND "owner_id"=${userId} AND state=${state} ${cursor} ORDER BY "next_at",id LIMIT ${limit + 1}`);
         return rows.map(checked);
       },
       async summary(asOf) {

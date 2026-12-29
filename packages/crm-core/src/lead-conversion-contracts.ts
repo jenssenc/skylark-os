@@ -1,6 +1,7 @@
 /** 转化意图与原映射独立保存。预览不建客户；提交只消费同一预览和当前获权对象。 */
 import { z } from "zod";
 import { CrmIdSchema, CrmRevisionSchema, CrmTaskReminderTimeSchema } from "./contract-values";
+import { CrmMatterResponsibilitySchema } from "./customer-matter-contracts";
 import { CrmCustomerFieldsSchema, CrmCustomerNameSchema, CrmPartyKindSchema } from "./customer-contracts";
 import { CreateCrmContactSchema } from "./contact-contracts";
 import { CreateCrmOpportunitySchema, CrmOpportunityAccessFieldsSchema } from "./opportunity-contracts";
@@ -50,6 +51,7 @@ export const CrmLeadConversionPreviewSchema = z.object({
   nextContact: z.object({ action: z.enum(["retain", "customer-task"]), dueAt: CrmTaskReminderTimeSchema.nullable() }).strict(),
   tasks: z.array(CrmLeadConversionTaskSelectionSchema.extend({ title: z.string().min(1).max(160),
     dueAt: CrmTaskReminderTimeSchema, remindAt: CrmTaskReminderTimeSchema.optional() })).max(100).default([]),
+  matters: z.array(CrmMatterResponsibilitySchema).optional(),
   history: z.object({ leadId: CrmIdSchema, policy: z.literal("source_permissions"),
     records: z.array(CrmLeadRecordPreviewSchema).max(100).default([]) }).strict()
 }).strict();
@@ -62,6 +64,7 @@ export const CrmLeadConversionResultSchema = z.object({
     targetPointId: CrmIdSchema, targetRevision: CrmRevisionSchema }).strict()).max(50),
   tasks: z.array(z.object({ sourceTaskId: CrmIdSchema, sourceRevision: CrmRevisionSchema, resultRevision: CrmRevisionSchema,
     action: CrmLeadConversionTaskSelectionSchema.shape.action, destination: CrmLeadTaskDestinationSchema.optional() }).strict()).max(100).default([]),
+  matters: z.array(z.object({ id: CrmIdSchema, sourceRevision: CrmRevisionSchema, revision: CrmRevisionSchema }).strict()).optional(),
   recordHandoffs: z.array(CrmLeadRecordMappingSchema).max(100).default([])
 }).strict();
 export type CrmLeadConversionResult = z.infer<typeof CrmLeadConversionResultSchema>;
