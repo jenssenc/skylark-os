@@ -6,7 +6,7 @@ import { closeoutDesks, settlementPath, workDesks, workTopics } from "../settlem
 import { executionStatus } from "../waybills/shared";
 import { AppliedListSearch, modeLabels, useMultimodalListState } from "../transport-resources/shared";
 import { TransportAgentReference, useEnterpriseWorkAccess } from "../directory-shared";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, DataTableText, CoreList, CorePage, Form, ListSection, QueryState, Select, Table, UnsavedChangesGuard, useCoreForm, useCoreRequest, useCoreSession, type CoreAdminPageAction } from "@rental-os/platform-admin/core";
 import { ListFilterBar, ListFilterItem, RecordFacts } from "@rental-os/platform-admin/ui";
@@ -73,27 +73,61 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
   const tenantId = session.data?.tenantId;
   const readable = !!tenantId && session.isCurrent("multimodal") && can("settlements:read");
   const unique = new Set(own.map(item => item.orderId)).size === own.length;
+  const scopeKey = JSON.stringify([queryKey, tenantId, enterpriseId, overview.projectId, overview.projectRevision,
+    readable, unique, opened, locked, can("handovers:read"), own.map(row => [row.orderId, row.orderRevision])]);
+  const exporting = useRef<AbortController | null>(null);
+  const [exportError, setExportError] = useState(false), [saving, setSaving] = useState(false);
+  useLayoutEffect(() => {
+    setSaving(false); setExportError(false);
+    return () => { exporting.current?.abort(); exporting.current = null; };
+  }, [scopeKey]);
+  const readScope = async (signal: AbortSignal, forExport = false) => {
+    const result = ProjectCloseoutView.parse(await request(settlementPath(enterpriseId, `project-closeout/${overview.projectId}`), { signal, ...(forExport ? { retryAuthentication: false } : {}) }));
+    const byOrder = new Map(result.contracts.map(row => [row.orderId, row]));
+    if (result.tenantId !== tenantId || result.enterpriseId !== enterpriseId || result.projectId !== overview.projectId
+      || result.projectRevision !== overview.projectRevision || result.mode !== overview.mode || byOrder.size !== result.contracts.length
+      || byOrder.size !== own.length || own.some(item => byOrder.get(item.orderId)?.orderRevision !== item.orderRevision))
+      throw new Error("项目或合同已更新，请重新读取运输项目");
+    return own.map(contract => {
+      const row = byOrder.get(contract.orderId)!;
+      return { contract, report: row.report, changed: row.originalReportChanged, latest: row.latest,
+        review: row.financialReview, lines: row.lineSummary, work: row.operationalReview, materials: row.materialReview };
+    });
+  };
   const query = useQuery({
     queryKey: [...queryKey, "project-closeout", enterpriseId, overview.projectId, overview.projectRevision, can("handovers:read"), own.map(item => [item.orderId, item.orderRevision])],
     enabled: opened && readable && unique && own.length > 0 && !locked,
     meta: { liveRefresh: false }, gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
-    queryFn: async ({ signal }) => {
-      const result = ProjectCloseoutView.parse(await request(settlementPath(enterpriseId, `project-closeout/${overview.projectId}`), { signal }));
-      const byOrder = new Map(result.contracts.map(row => [row.orderId, row]));
-      if (result.tenantId !== tenantId || result.enterpriseId !== enterpriseId || result.projectId !== overview.projectId
-        || result.projectRevision !== overview.projectRevision || result.mode !== overview.mode || byOrder.size !== result.contracts.length
-        || byOrder.size !== own.length || own.some(item => byOrder.get(item.orderId)?.orderRevision !== item.orderRevision))
-        throw new Error("项目或合同已更新，请重新读取运输项目");
-      return own.map(contract => {
-        const row = byOrder.get(contract.orderId)!;
-        return { contract, report: row.report, changed: row.originalReportChanged, latest: row.latest,
-          review: row.financialReview, lines: row.lineSummary, work: row.operationalReview, materials: row.materialReview };
-      });
-    },
+    queryFn: ({ signal }) => readScope(signal),
   });
   if (!readable || !own.length || !unique) return null;
-  const busy = locked || query.isFetching;
+  const busy = locked || query.isFetching || saving;
   const rows = opened && query.isSuccess && !query.isPlaceholderData && !query.error ? query.data : undefined;
+  const saveReport = async () => {
+    if (!rows || exporting.current || busy) return;
+    const controller = new AbortController();
+    exporting.current = controller; setSaving(true); setExportError(false);
+    try {
+      // 以服务端复权后的整组本方合同为准。筛选、分页和协调方可见的其他合同均不改变导出范围。
+      const current = await readScope(controller.signal, true);
+      controller.signal.throwIfAborted();
+      if (!session.isCurrent("multimodal") || !can("settlements:read") || JSON.stringify(current) !== JSON.stringify(rows))
+        throw new Error("原报告已变化");
+      const report = { documentType: "本企业项目结单核对报告", tenantId, enterpriseId, projectId: overview.projectId,
+        projectRevision: overview.projectRevision, mode: overview.mode, generatedAt: new Date().toISOString(),
+        contracts: current.map(({ contract, ...facts }) => ({ orderId: contract.orderId, orderRevision: contract.orderRevision,
+          number: contract.number, scopeTitle: contract.scopeTitle, ...facts })) };
+      const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }));
+      try {
+        const link = document.createElement("a"); link.href = url;
+        link.download = `multimodal-project-${overview.projectId}-${enterpriseId}.json`; link.click();
+      } finally { URL.revokeObjectURL(url); }
+    } catch {
+      if (!controller.signal.aborted) setExportError(true);
+    } finally {
+      if (exporting.current === controller) { exporting.current = null; setSaving(false); }
+    }
+  };
   const filters = [["all", "本方全部"], ["unconfirmed", "待结清"], ["reopened", "重新待办"], ["settled", "已结清"]] as const;
   const issues = { all: "全部事项", fulfillment: "履约未齐", documents: "单证未齐", work: "作业材料待办", invoices: "票据未齐", changed: "依据已变", missing: "未保存报告", red: "需红冲", balance: "有收付差额" };
   const workDesk = Object.prototype.hasOwnProperty.call(workDesks, desk);
@@ -121,15 +155,19 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
   return <ListSection title={overview.mode === "SINGLE_LEAD" ? "主合同结单" : "本企业分段结单"}>
     <RowActions>
       {!opened ? <RowAction disabled={locked} onClick={() => apply({ opened: true })}>核对本方结单（{own.length}）</RowAction> : <>
-        <RowAction disabled={busy} onClick={() => void query.refetch()}>重新核对</RowAction>
+        <RowAction disabled={busy} onClick={() => { setExportError(false); void query.refetch(); }}>重新核对</RowAction>
+        <RowAction disabled={busy || !rows} onClick={saveReport}>导出本方全部合同报告</RowAction>
         <RowAction onClick={() => apply({ opened: false })}>收起核对</RowAction>
       </>}
     </RowActions>
     {opened && !locked && <QueryState loading={!rows && query.isPending} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
+    {exportError && <Alert type="warning" title="未导出项目报告，请重新核对本方合同、报告版本和当前权限。" />}
     {rows && <>
     <RecordFacts items={[
       { key: "all", label: "本方合同", value: rows.length },
       { key: "done", label: "履约完成", value: rows.filter(row => row.report.fulfillmentComplete === true).length },
+      { key: "archived", label: "材料已归档", value: rows.filter(row => row.materials?.archivedVersion).length },
+      { key: "invoices", label: "票据已齐", value: rows.filter(row => row.report.invoicesComplete === true).length },
       { key: "work", label: "作业待办合同", value: rows.some(row => row.work) ? rows.filter(row => row.work?.pending.length).length : "待核" },
       { key: "settled", label: "财务已结", value: rows.filter(row => row.review.state === "settled").length },
       { key: "reopen", label: "重新待办", value: rows.filter(row => row.review.state === "reopened").length }
