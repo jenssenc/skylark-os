@@ -23,6 +23,25 @@ export type CrmCustomer = z.infer<typeof CrmCustomerSchema>;
 // 续租准备只接受原版本和用户明确勾选的来源。日期字段由用户指定，不推定续租资格或应还日。
 const renewalHash = z.string().regex(/^[a-f0-9]{64}$(?![\s\S])/);
 const renewalTime = z.string().datetime({ precision: 3 });
+/** 选择键只定位本次可见合同，不能据此推导企业关系或取得运输读权。
+ * 只显示原单确认、异常、签收的有限摘要。计数缺失表示覆盖不足。 */
+export const CrmTransportQuerySchema = z.object({ expectedRevision: CrmRevisionSchema, selection: renewalHash.optional() }).strict();
+const coverage = z.enum(["complete", "partial"]), transportTime = z.string().datetime();
+const transportCount = z.number().int().nonnegative().safe().nullable();
+export const CrmTransportChoiceSchema = z.object({ selection: renewalHash, internalNumber: z.string().trim().min(1).max(80),
+  orderRevision: CrmRevisionSchema, acceptedAt: transportTime }).strict();
+export const CrmTransportSummarySchema = z.object({ selection: renewalHash, enterpriseId: z.string().uuid(), orderId: z.string().uuid(),
+  orderRevision: CrmRevisionSchema, orderUpdatedAt: transportTime, acceptedAt: transportTime, mappingRevision: CrmRevisionSchema,
+  incidentCoverage: coverage, openIncidents: transportCount, incidentState: z.enum(["open", "resolved"]).nullable(),
+  incidentCategory: z.enum(["refusal", "shortage", "damage", "delay", "loss", "return", "other"]).nullable(),
+  incidentOccurredAt: transportTime.nullable(), incidentResolvedAt: transportTime.nullable(),
+  deliveryCoverage: coverage, pendingDeliveries: transportCount, disputedDeliveries: transportCount,
+  deliveryState: z.enum(["offered", "proxy_pending_verify", "proxy_disputed", "confirmed", "cancelled"]).nullable(),
+  signedAt: transportTime.nullable()
+}).strict();
+export const CrmTransportReviewSchema = z.object({ customerId: CrmIdSchema, revision: CrmRevisionSchema, observedAt: renewalTime,
+  coverage, contracts: z.array(CrmTransportChoiceSchema).max(10), selected: CrmTransportSummarySchema.nullable() }).strict();
+export type CrmTransportReview = z.infer<typeof CrmTransportReviewSchema>;
 export const CrmRenewalOrderLookupSchema = z.object({
   workspaceId: z.string().min(1).max(191), orderId: z.string().min(1).max(191),
 }).strict();
@@ -53,6 +72,8 @@ export const CrmRenewalReviewSchema = z.object({
     revision: renewalTime, mappingRevision: CrmRevisionSchema, status: z.string().min(1).max(64),
     startAt: renewalTime.nullable(), actualRentalStartAt: renewalTime.nullable(), completedAt: renewalTime.nullable(),
     endAt: renewalTime.nullable(), effectiveEndAt: renewalTime.nullable(), carrierRentalDueAt: renewalTime.nullable(),
+    returnDue: z.union([z.object({ state: z.literal("pending"), at: renewalTime }).strict(),
+      z.object({ state: z.enum(["not_pending", "unverified"]) }).strict()]).optional(),
   }).strict()).max(10),
 }).strict();
 export type CrmRenewalReview = z.infer<typeof CrmRenewalReviewSchema>;

@@ -1,4 +1,5 @@
 import { createCrmPlatformData } from "./crm-platform-data";
+import { createCustomerTransportReview } from "./crm-transport";
 /** 已选 CRM 的固定包、唯一绑定和原协作参加者。未选择时不加载；不另造业务服务或自动发布规则。 */
 import { PlatformCoreAccess } from "@rental-os/platform-core-host";
 import * as rentalCollaboration from "@rental-os/rental-core/collaboration";
@@ -23,6 +24,7 @@ class BoundCrmHost implements CrmBinding {
   readonly coreId = "crm";
   renewalReview?: CrmHttpApplication["renewalReview"];
   returnWindow?: CrmHttpApplication["returnWindow"];
+  transportReview?: CrmHttpApplication["transportReview"];
   renewalTasks?: RenewalTasks;
   researchTasks?: CrmHttpApplication["researchTasks"];
   constructor(readonly host: CrmPlatformHost<Tx>) {}
@@ -92,6 +94,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
   return { setup,
     connect(binding, input, aiCipher) {
       if (!handoff || !bound || binding !== bound || connection) throw new Error("CRM协作须连接同宿主唯一原绑定");
+      const connected = bound;
       connection = collaboration.createCrmServiceCollaboration<Tx>({ ...input, manifest: fixed.manifest, handoff,
         object: bound.host.collaborationObjects, timeline: bound.host.timeline, serviceReads: bound.host.serviceReads });
       if (!connection.services) throw new Error("固定CRM组合缺少显式服务事实读口");
@@ -146,7 +149,9 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
           }
           const observation = await renewalReads.readOn(tx, member, customerId, review.selection?.locatedOrder ?? review.locatedOrder);
           await lease?.revalidate();
-          return collaboration.projectCrmRenewalReview(observation, customerId, review);
+          // 仅手工核对补充原应还判断。已冻结的助手资料继续沿原输出及其摘要。
+          return collaboration.projectCrmRenewalReview(observation, customerId, review,
+            !query.configuration && !review.selection ? rentalCollaboration.rentalMemberOrderReturn : undefined);
         };
         reviewOn = review;
         bound.renewalReview = (...args) => input.database.$transaction(tx => review(tx, ...args), { isolationLevel: "ReadCommitted" });
@@ -157,7 +162,12 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
         events: [automation.eventRetention],
         executions: [automation.executionRetention, outreachAutomation.executionRetention, segmentAutomation.executionRetention]
       } : undefined;
-      return { ...connection, services: connection.services, renewalReads, automation: jobs, renewalWatch: bound.renewalTasks?.watch };
+      return { ...connection, services: connection.services, renewalReads, automation: jobs, renewalWatch: bound.renewalTasks?.watch,
+        attachTransport(reads) {
+          if (bound !== connected || connected.transportReview) throw new Error("运输核对须沿原 CRM 绑定装配一次");
+          connected.transportReview = createCustomerTransportReview<Tx>(reads,
+            work => input.database.$transaction(work, { isolationLevel: "ReadCommitted" }));
+        } };
     },
     openapi: { manifest: fixed.manifest, contribution: core.createCrmOpenApi() },
     serviceOpenapi: { coreId: "crm", operation: "service.recorded", schema: coreOpenApiSchema(collaboration.CrmServiceRecordedReadSchema) },
@@ -167,7 +177,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
         const binding = options.useFactory(host);
         if (!(binding instanceof BoundCrmHost)) throw new Error("CRM HTTP缺少由同一适配器创建的原绑定");
         return { ...binding.host, renewalReview: binding.renewalReview, renewalTasks: binding.renewalTasks,
-          returnWindow: binding.returnWindow, researchTasks: binding.researchTasks };
+          returnWindow: binding.returnWindow, researchTasks: binding.researchTasks, transportReview: binding.transportReview };
       } });
     }
   };

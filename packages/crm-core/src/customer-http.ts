@@ -1,10 +1,13 @@
 /** 客户HTTP合同与政策同源。列表查询通过POST读取以保持严格数值schema；不创建业务。 */
 import { z } from "zod";
-import { CrmReturnWindowQuerySchema, CrmReturnWindowSchema } from "./customer-contracts";
+import { CrmReturnWindowQuerySchema, CrmReturnWindowSchema, CrmTransportQuerySchema, CrmTransportReviewSchema } from "./customer-contracts";
 import { CrmIdSchema, CrmRenewalQuerySchema, CrmRenewalReviewSchema } from "./contracts";
 import { CreateCrmCustomerSchema, CrmCustomerOptionsSchema, CrmCustomerPageSchema, CrmCustomerQuerySchema, CrmCustomerReceiptLookupSchema,
   CrmCustomerReceiptSchema, CrmCustomerSchema, UpdateCrmCustomerSchema } from "./customer-contracts";
 export const CRM_CUSTOMER_HTTP = {
+  customerTransportReview: { method: "POST", path: "customers/:customerId/transport-review", resource: "customer", permission: "read",
+    purpose: "business", startsNewBusiness: false, summary: "选择本企业已确认的运输合同并按原权限核对异常与签收",
+    params: z.object({ customerId: CrmIdSchema }).strict(), body: CrmTransportQuerySchema, response: CrmTransportReviewSchema },
   returnWindow: { method: "POST", path: "customers/return-window", resource: "customer", permission: "read",
     purpose: "business", startsNewBusiness: false, body: CrmReturnWindowQuerySchema, response: CrmReturnWindowSchema,
     summary: "核对本人客户已关联订单的原应还时间及覆盖范围" },

@@ -1,33 +1,16 @@
 /** 首页按当前成员重读原工作。阅读不保存委托、联系客户或确认审批。 */
 import { useState, useSyncExternalStore, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
 import type { z } from "zod";
+import { Reading, useLabels, subscribe, visible } from "./record-reading";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
-import { CorePage, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useCoreSession, useLocale,
-  useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
-import { Button, Input, QueryState } from "@rental-os/platform-admin/ui";
+import { CorePage, useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
+import { Button, Input } from "@rental-os/platform-admin/ui";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { CRM_CORE_ID, CrmPendingTaskPageSchema, CrmReturnWindowSchema } from "@rental-os/crm-core/contracts";
 import { CrmOpportunityDuePageSchema } from "@rental-os/crm-core/opportunity-contracts";
 import { CrmPromiseInbox } from "./promise-inbox";
 import "./crm-admin.css";
 
-const visible = () => !document.hidden && navigator.onLine;
-function subscribe(refresh: () => void) {
-  document.addEventListener("visibilitychange", refresh);
-  window.addEventListener("online", refresh);
-  window.addEventListener("offline", refresh);
-  return () => {
-    document.removeEventListener("visibilitychange", refresh);
-    window.removeEventListener("online", refresh);
-    window.removeEventListener("offline", refresh);
-  };
-}
-function useLabels() {
-  const { locale } = useLocale();
-  return { text: (zh: string, en: string) => locale === "en-US" ? en : zh,
-    time: (iso: string) => new Date(iso).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) };
-}
 function PageLink({ pageId, params, children }: { pageId: string; params?: Record<string, string>; children: ReactNode }) {
   const host = useCorePageHost(), target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
   if (!target || !host.canAccess(CRM_CORE_ID, target.definition.permissions)) return null;
@@ -35,29 +18,6 @@ function PageLink({ pageId, params, children }: { pageId: string; params?: Recor
     {children}</Button>;
 }
 
-function Reading<T>({ title, path, body, schema, children, filters }: {
-  title: string; path: string; body: object; schema: z.ZodType<T>; children(data: T): ReactNode; filters?: ReactNode;
-}) {
-  const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), { text } = useLabels();
-  const query = useQuery({ queryKey: [...queryKey, "briefing", host.lifetimeKey, path, body], retry: false, gcTime: 0,
-    refetchOnMount: "always", refetchOnWindowFocus: "always", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      const deadline = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
-      const data = schema.parse(await request(path, { method: "post", data: body, signal, retryAuthentication: false }));
-      if (signal.aborted || !visible() || performance.now() >= deadline) throw new Error("CRM observation expired");
-      return { data, deadline };
-    } });
-  const deadline = query.data?.deadline ?? Infinity;
-  const reload = () => query.refetch();
-  useOriginalTaskReadExpiry(deadline, () => { if (visible() && query.isSuccess && !query.isFetching) void reload(); });
-  return <section className="crm-uxd-card" aria-label={title}>
-    <div className="crm-followup-head"><h2 className="crm-uxd-card-title">{title}</h2>
-      <Button onClick={reload} disabled={query.isFetching}>{text("重新核对", "Recheck")}</Button></div>
-    {filters}
-    <QueryState loading={query.isFetching} error={query.error} onRetry={reload}>
-      {query.isSuccess && !query.isFetching && performance.now() < deadline && children(query.data.data)}
-    </QueryState>
-  </section>;
-}
 
 function Returns() {
   const { text, time } = useLabels();
@@ -119,7 +79,7 @@ function MyTasks() {
       {data.rows.map(row => <article className="crm-followup-item" key={[row.kind, row.parentId, row.taskId].join(":")}>
         <strong>{row.title}</strong>
         <div className="crm-followup-head"><time dateTime={row.dueAt}>{row.dueAt < data.asOf && text("已逾期 · ", "Overdue · ")}{time(row.dueAt)}</time>
-          {row.kind === "customer" ? <PageLink pageId="customer-tasks" params={{ customerId: row.customerId }}>{text("客户待办", "Customer tasks")}</PageLink>
+          {row.kind === "customer" ? <PageLink pageId="customer-task-record" params={{ customerId: row.customerId, taskId: row.taskId }}>{text("查看待办", "View task")}</PageLink>
             : <PageLink pageId="customer-opportunity" params={{ customerId: row.customerId, opportunityId: row.parentId }}>{text("商机跟进", "Review deal")}</PageLink>}
         </div></article>)}
       {data.next && <PageLink pageId="my-tasks">{text("查看全部待办", "All tasks")}</PageLink>}

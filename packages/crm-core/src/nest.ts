@@ -122,6 +122,8 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
       eventKey: string): Promise<z.infer<typeof CRM_HTTP.renewalWakeupReceipt.response>>;
   };
   returnWindow?(principal: CorePrincipal, query: z.infer<typeof CRM_HTTP.returnWindow.body>): Promise<z.infer<typeof CRM_HTTP.returnWindow.response>>;
+  transportReview?(principal: CorePrincipal, customerId: string, query: z.infer<typeof CRM_HTTP.customerTransportReview.body>):
+    Promise<z.infer<typeof CRM_HTTP.customerTransportReview.response>>;
   renewalReview?(principal: CorePrincipal, customerId: string, query: z.infer<typeof CRM_HTTP.customerRenewalReview.body>): Promise<CrmRenewalReview>;
   contactPoints?: CrmContactPointService;
   attachments?: CrmAttachmentRuntime;
@@ -167,6 +169,7 @@ const principalToken = Symbol("crm.principal"), applicationToken = Symbol("crm.a
 const customerAccessToken = Symbol("crm.customerAccess");
 const renewalReviewToken = Symbol("crm.renewalReview");
 const returnWindowToken = Symbol("crm.returnWindow");
+const transportReviewToken = Symbol("crm.transportReview");
 const renewalTasksToken = Symbol("crm.renewalTasks");
 const researchTasksToken = Symbol("crm.researchTasks");
 const reminderInboxToken = Symbol("crm.reminderInbox");
@@ -228,7 +231,8 @@ export class CrmController {
     @Inject(renewalTasksToken) private readonly renewalTasks: CrmHttpApplication["renewalTasks"] | null = null,
     @Inject(returnWindowToken) private readonly readReturns: CrmHttpApplication["returnWindow"] | null = null,
     @Inject(CrmCustomerMatterService) private readonly customerMatters: CrmCustomerMatterService | null = null,
-    @Inject(researchTasksToken) private readonly researchTasks: CrmHttpApplication["researchTasks"] | null = null) {}
+    @Inject(researchTasksToken) private readonly researchTasks: CrmHttpApplication["researchTasks"] | null = null,
+    @Inject(transportReviewToken) private readonly readTransport: CrmHttpApplication["transportReview"] | null = null) {}
   private renewalRuntime() {
     if (!this.renewalTasks) throw new ServiceUnavailableException("当前宿主未装配续租任务");
     return this.renewalTasks;
@@ -1952,6 +1956,18 @@ export class CrmController {
       return this.readReturns(who, CRM_HTTP.returnWindow.body.parse(body));
     });
   }
+  @Post(CRM_HTTP.customerTransportReview.path) @HttpCode(200)
+  customerTransportReview(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(async who => {
+      if (!this.readTransport) throw new ServiceUnavailableException("当前宿主未装配运输合同核对");
+      if (who.audience !== "operator") throw new CrmError("denied", "仅限获权成员核对运输合同");
+      const route = CRM_HTTP.customerTransportReview, { customerId } = route.params.parse(params), query = route.body.parse(body);
+      const result = route.response.safeParse(await this.readTransport(who, customerId, query));
+      if (!result.success || result.data.customerId !== customerId || result.data.revision !== query.expectedRevision
+        || result.data.selected?.selection !== query.selection) throw new ServiceUnavailableException("请重新核对当前运输合同");
+      return result.data;
+    });
+  }
   @Post(CRM_HTTP.customerRenewalReview.path) @HttpCode(200)
   customerRenewalReview(@Param() params: unknown, @Body() body: unknown) {
     return this.invoke(who => {
@@ -2251,6 +2267,7 @@ export class CrmHttpModule {
       { provide: CrmAgentGoalService, useValue: agentGoals ?? null },
       { provide: renewalReviewToken, useValue: null },
       { provide: returnWindowToken, useValue: null },
+      { provide: transportReviewToken, useValue: null },
       { provide: researchTasksToken, useValue: null },
       { provide: renewalTasksToken, useValue: null }
     ] };
@@ -2299,6 +2316,7 @@ export class CrmHttpModule {
       { provide: CrmAgentGoalService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.agentGoals ?? null },
       { provide: renewalReviewToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.renewalReview ?? null },
       { provide: returnWindowToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.returnWindow ?? null },
+      { provide: transportReviewToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.transportReview ?? null },
       { provide: researchTasksToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.researchTasks ?? null },
       { provide: renewalTasksToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.renewalTasks ?? null },
       { provide: reminderInboxToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.reminderInbox ?? null },

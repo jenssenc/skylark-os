@@ -82,7 +82,8 @@ export function selectCrmRenewalOrders(observation: Observation, input: CrmRenew
 }
 
 /** 只投影原订单的状态与时间。隐藏订单、映射管理字段和客户正文均不进入浏览器响应。 */
-export function projectCrmRenewalReview(observation: Observation, customerId: string, input: unknown) {
+export function projectCrmRenewalReview(observation: Observation, customerId: string, input: unknown,
+  orderReturn?: Parameters<typeof createCrmReturnWindow>[0]["orderReturn"]) {
   const { expectedRevision, selection, locatedOrder } = CrmRenewalQuerySchema.parse(input);
   if (locatedOrder && (selection || locatedOrder.orderId !== observation.locatedOrder?.orderId
     || locatedOrder.workspaceId !== observation.locatedOrder.workspaceId)) throw new CrmError("state_conflict", "请重新核对所选订单");
@@ -96,7 +97,7 @@ export function projectCrmRenewalReview(observation: Observation, customerId: st
       orderId: source.reference.objectId, revision: source.reference.revision, mappingRevision: mapping.revision,
       status: source.fields.status, startAt: source.fields.startAt, actualRentalStartAt: source.fields.actualRentalStartAt,
       completedAt: source.fields.completedAt, endAt: source.fields.endAt, effectiveEndAt: source.fields.effectiveEndAt,
-      carrierRentalDueAt: source.fields.carrierRentalDueAt })) });
+      carrierRentalDueAt: source.fields.carrierRentalDueAt, ...(orderReturn ? { returnDue: orderReturn(source.fields) } : {}) })) });
 }
 
 export function createCrmRenewalMappingReader<Tx extends PlatformCoreTransaction>(input: {

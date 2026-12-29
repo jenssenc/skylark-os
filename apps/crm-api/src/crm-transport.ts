@@ -1,0 +1,62 @@
+/** 只在 CRM 组合宿主使用。原授权读口负责业务判断，浏览器只传当前客户和短名单的选择键。
+ * 选择后重新查名单和原合同，不信任先前的企业、货主、价格或履约状态。 */
+import { ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
+import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
+import type { AutomationIdentityTransaction } from "@rental-os/platform-server/automation";
+import type { PlatformPrincipal } from "@rental-os/platform-contracts";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import type { CrmHttpApplication } from "@rental-os/crm-core/nest";
+import { CrmError, CrmTransportReviewSchema, CrmTransportSummarySchema } from "@rental-os/crm-core/contracts";
+import type { createCrmTransportReads } from "./multimodal-customer-link";
+
+type Contract = { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string };
+type Transport<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction> = NonNullable<ReturnType<typeof createCrmTransportReads<Tx>>> & {
+  listOn?(tx: Tx, principal: PlatformPrincipal, query: { customerId: string; expectedRevision: number }):
+    Promise<{ coverage: "complete" | "partial"; rows: readonly Contract[] }>;
+};
+const changed = () => new CrmError("revision_conflict", "客户或运输依据已变化，请重新选择合同");
+const unavailable = () => new ServiceUnavailableException("当前无法核实运输依据，请返回原业务核对");
+
+export function createCustomerTransportReview<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction>(
+  reads: Transport<Tx>, transaction: <T>(read: (tx: Tx) => Promise<T>) => Promise<T>
+): NonNullable<CrmHttpApplication["transportReview"]> | undefined {
+  if (typeof reads.listOn !== "function") return undefined;
+  return async (who, customerId, { expectedRevision, selection }) => {
+    if (who.audience !== "operator") throw new ForbiddenException();
+    const principal = { ...who, audience: who.audience };
+    return transaction(async tx => {
+      const query = { customerId, expectedRevision };
+      const page = await reads.listOn!(tx, principal, query);
+      if (page.rows.length > 10 || new Set(page.rows.map(row => row.orderId)).size !== page.rows.length) throw unavailable();
+      const contracts = page.rows.map(row => ({ internalNumber: row.internalNumber, orderRevision: row.orderRevision,
+        acceptedAt: row.acceptedAt, selection: requestFingerprint({ principal, query, row }) }));
+      let selected = null;
+      if (selection) {
+        const row = page.rows[contracts.findIndex(value => value.selection === selection)];
+        if (!row) throw changed();
+        const { enterpriseId, partyId, orderId, orderRevision } = row;
+        const original = await reads.readOn(tx, principal, { ...query, enterpriseId, partyId, orderId });
+        const { source, target, mapping } = await reads.revalidateOn(tx, principal, original);
+        if (target.reference.objectId !== customerId || target.reference.revision !== String(expectedRevision)
+          || source.reference.container?.id !== enterpriseId || source.reference.objectId !== partyId
+          || source.fields.orderId !== orderId || source.fields.orderRevision !== orderRevision
+          || source.fields.acceptedAt !== row.acceptedAt) throw changed();
+        const { orderUpdatedAt, acceptedAt, incidentCoverage, openIncidents, incidentState, incidentCategory, incidentOccurredAt,
+          incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt } = source.fields;
+        const summary = CrmTransportSummarySchema.safeParse({ selection, enterpriseId, orderId, orderRevision, orderUpdatedAt,
+          acceptedAt, mappingRevision: mapping.revision, incidentCoverage, openIncidents, incidentState, incidentCategory,
+          incidentOccurredAt, incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt });
+        if (!summary.success || (incidentCoverage === "complete") !== (openIncidents !== null)
+          || (deliveryCoverage === "complete") !== (pendingDeliveries !== null)
+          || (deliveryCoverage === "complete") !== (disputedDeliveries !== null)
+          || (deliveryState === "confirmed") !== (signedAt !== null) || (incidentState === "resolved") !== (incidentResolvedAt !== null)
+          || (incidentState === null) !== (incidentOccurredAt === null) || (incidentState === null) !== (incidentCategory === null)) throw unavailable();
+        selected = summary.data;
+      }
+      const result = CrmTransportReviewSchema.safeParse({ customerId, revision: expectedRevision, observedAt: new Date().toISOString(),
+        coverage: page.coverage, contracts, selected });
+      if (!result.success) throw unavailable();
+      return result.data;
+    });
+  };
+}
