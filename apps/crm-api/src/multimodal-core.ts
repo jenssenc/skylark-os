@@ -1,8 +1,6 @@
 /** 显式可选的多式联运装配；固定包核验后使用原宿主身份、事务和准入，不创建第二实例或自动授权。 */
-import { dirname, resolve } from "node:path";
-import { coreDeploymentHostVersions, registerCoreHttpRoutes } from "@rental-os/core-contracts";
-import { requireCorePackagePin } from "@rental-os/core-contracts/install";
-import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
+import { registerCoreHttpRoutes } from "@rental-os/core-contracts";
+import { requireMultimodalPackage, requireOriginalCustomerMember } from "./multimodal-package";
 import type { RentalHostCoreContext, RentalHostCoreSetup } from "@rental-os/rental-api/additional-cores";
 import type { composeMultimodalPlatformHost } from "@rental-os/multimodal-core/platform-host";
 import type { MultimodalHttpApplication } from "@rental-os/multimodal-core/nest";
@@ -29,21 +27,13 @@ export function prepareMultimodalHost(lock: Parameters<PrepareMultimodalHost>[0]
   bindAgent?: (context: RentalHostCoreContext, host: Host, manifest: import("@rental-os/core-contracts").CoreManifest) => {
     contribution: CoreAiContribution; connect(...args: Parameters<Connect>): Freight;
   }): ReturnType<PrepareMultimodalHost> {
-  const pin = lock.cores.find(value => value.manifest.id === "multimodal");
-  if (!pin) throw new Error("固定部署锁未选择多式联运");
-  const entry = require.resolve("@rental-os/multimodal-core");
-  const fixed = requireCorePackagePin(resolve(dirname(entry), ".."), pin, coreDeploymentHostVersions(lock));
-  // 静态代码选择正式出口；清单和请求不能提供任意模块地址。未选择时不加载可选包。
-  const core: typeof import("@rental-os/multimodal-core") = require("@rental-os/multimodal-core");
-  const data: typeof import("@rental-os/multimodal-core/data") = require("@rental-os/multimodal-core/data");
-  const adapter: typeof import("@rental-os/multimodal-core/platform-host") = require("@rental-os/multimodal-core/platform-host");
+  const fixed = requireMultimodalPackage(lock);
+  const { entry, adapter } = fixed;
   const setup: RentalHostCoreSetup<MultimodalBinding> = { coreId: "multimodal", entry,
-    dataPlan: { data: fixed.manifest.data,
-      migrationNames: fixed.manifest.data.migrations.map(m => corePrismaMigrationName("multimodal", m.id)),
-      readPhysical: data.readMultimodalPhysicalData }, http: core.createMultimodalHttpContribution(),
+    dataPlan: fixed.dataPlan, http: fixed.http,
     bind(context) {
       if (!context.deploymentForTransaction) throw new Error("多式联运缺少原事务内的当前部署准入");
-      const host = adapter.composeMultimodalPlatformHost<Tx>({ ...context,
+      const host = adapter.composeMultimodalPlatformHost<Tx>({ ...context, requireOriginalCustomerMember,
         deploymentForTransaction: context.deploymentForTransaction,
         ...(handoff ? { communications: { manifest: fixed.manifest, handoff } } : {}),
         users: { findUserById(id, tx) {
@@ -59,7 +49,7 @@ export function prepareMultimodalHost(lock: Parameters<PrepareMultimodalHost>[0]
   return { setup, combineAutomation: adapter.combineMultimodalAutomation<Tx>,
     clientRegistered: (method: string, path: string) => Boolean(registered.registry.resolve(method, path, "client")
       || PLATFORM_CLIENT_AUTH_HTTP.some(route => route.method === method && route.path === path)),
-    openapi: { manifest: fixed.manifest, contribution: core.createMultimodalOpenApi() },
+    openapi: fixed.openapi, customerProjection: adapter.MULTIMODAL_CUSTOMER_PROJECTION_V1,
     registerHttp<Host>(options: MultimodalHttpFactory<Host>) {
       const { MultimodalHttpModule }: typeof import("@rental-os/multimodal-core/nest") = require("@rental-os/multimodal-core/nest");
       return MultimodalHttpModule.registerFactory({ ...options, useFactory: (host: Host) => {

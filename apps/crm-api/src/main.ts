@@ -6,16 +6,17 @@ import { NestFactory } from "@nestjs/core";
 import { CoreDeploymentLockSchema } from "@rental-os/core-contracts";
 import { requestIdentityMiddleware } from "@rental-os/platform-server";
 import { crmApplicationModule } from "./app.module";
-import { crmListenOptions, requireCrmRuntime } from "./configuration";
+import { crmDeploymentMode, crmListenOptions, requireCrmRuntime } from "./configuration";
 
 async function bootstrap() {
   if (!process.env.DATABASE_URL || !process.env.AUTH_TOKEN_SECRET || !process.env.CORE_DEPLOYMENT_LOCK)
     throw new Error("CRM 宿主须配置DATABASE_URL、AUTH_TOKEN_SECRET与固定CORE_DEPLOYMENT_LOCK路径");
   const lock = CoreDeploymentLockSchema.parse(JSON.parse(readFileSync(process.env.CORE_DEPLOYMENT_LOCK, "utf8")));
-  requireCrmRuntime(lock);
+  const mode = crmDeploymentMode(process.argv.slice(2));
+  requireCrmRuntime(lock, process.versions.node, mode);
   process.env.PLATFORM_DATA_SOURCE = "postgresql";
   const { port, trustProxyHops } = crmListenOptions(process.env);
-  const app = await NestFactory.create(crmApplicationModule(lock));
+  const app = await NestFactory.create(crmApplicationModule(lock, undefined, mode));
   try {
     // 只按部署方声明的代理跳数解析客户端地址；缺省不采信转发头。
     if (trustProxyHops > 0) app.getHttpAdapter().getInstance().set("trust proxy", trustProxyHops);

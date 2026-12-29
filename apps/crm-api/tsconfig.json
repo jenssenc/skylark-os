@@ -23,6 +23,8 @@
     "dist",
     "dist-collaboration",
     "dist-collaboration-ai",
+    "dist-multimodal",
+    "src/multimodal-package.ts",
     "src/crm-collaboration-core.ts",
     "src/crm-collaboration-ai.ts",
     "src/crm-host-selection.ts",

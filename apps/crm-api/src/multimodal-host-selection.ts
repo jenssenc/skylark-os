@@ -13,13 +13,15 @@ export interface MultimodalBinding {
   readonly freightWatch?: { onApplicationBootstrap(): void; onModuleDestroy(): Promise<void> };
   connectFreight?(cipher: Pick<import("@rental-os/platform-server").SecretBox, "encrypt" | "decrypt">,
     subscriptions: Pick<import("@rental-os/platform-server").SubscriptionService, "lockCategoryCommercialContextInPostgresTransaction">): void;
-  readonly host: { readonly communications?: { cores: AutomationCoreParticipants<Tx>;
+  readonly host: { readonly customerObject?: import("@rental-os/core-contracts/collaboration").CollaborationObjectParticipant<Tx>;
+    readonly communications?: { cores: AutomationCoreParticipants<Tx>;
     outbound: AutomationOutboundHandoff<Tx>; retention: AutomationEventRetention<Tx> } };
 }
 export type MultimodalHttpFactory<Host> = Pick<ModuleMetadata, "imports"> & Pick<FactoryProvider, "inject"> & {
   useFactory(host: Host): MultimodalBinding;
 };
 export interface MultimodalHostSelection {
+  readonly customerProjection?: import("@rental-os/platform-server/collaboration").CollaborationMemberProjection;
   setup: RentalHostCoreSetup<MultimodalBinding>;
   combineAutomation(original: AutomationCoreParticipants<Tx>, selected: AutomationCoreParticipants<Tx>): AutomationCoreParticipants<Tx>;
   clientRegistered(method: string, path: string): boolean;

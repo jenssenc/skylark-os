@@ -1,6 +1,7 @@
+/** CRM 与显式选装的多式联运共用 Guard/ALS、数据库、事件运行时和权限目录。 */
 import { composeCrmServiceAuthority } from "./service-participants";
-/** 单 CRM Nest 装配：公共 Guard/ALS、数据库与权限目录复用原实例，CRM 提供业务入口。 */
 import { Module, type ExecutionContext } from "@nestjs/common";
+import { isObservable, lastValueFrom } from "rxjs";
 import { APP_INTERCEPTOR, ModuleRef } from "@nestjs/core";
 import { ConfigModule, ConfigService } from "@nestjs/config";
 import { CoreDeploymentLockSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
@@ -19,7 +20,10 @@ import { PlatformDatabaseClient, PlatformDatabaseModule, type PublicDatabaseTran
 import { CrmHttpModule } from "@rental-os/crm-core/nest";
 import { createCrmOpenApi } from "@rental-os/crm-core";
 import { composeCrmApplication } from "./assembly";
-import { selectCrmDeployment } from "./configuration";
+import { selectCrmDeployment, type CrmDeploymentMode } from "./configuration";
+import { prepareCrmCompanion } from "./companion";
+import { PlatformClientAuthModule, PlatformClientAuthService, createPlatformClientAuthOpenApi, withPlatformClientGuard } from "@rental-os/platform-server/client-auth";
+import { PlatformCollaborationModule, createPlatformCollaborationOpenApi, withPlatformCollaborationHttpAccess } from "@rental-os/platform-server/collaboration";
 import { CrmApplicationLifecycle } from "./lifecycle";
 import { CrmTaskReminderWorker } from "./task-reminder-worker";
 import { CrmImportWorker } from "./import-worker";
@@ -27,8 +31,10 @@ import { createCrmServiceFeedbackOpenApi } from "./service-feedback-openapi";
 import type { CrmAcquisitionDiscoverySource } from "@rental-os/crm-core/platform-host";
 
 export function crmApplicationModule(input: CoreDeploymentLock,
-  discoverySourceFactory?: (identities: () => ServiceIdentityHttpApplication<PublicDatabaseTransaction>["management"]) => readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[]) {
-  const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock);
+  discoverySourceFactory?: (identities: () => ServiceIdentityHttpApplication<PublicDatabaseTransaction>["management"]) => readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[],
+  mode: CrmDeploymentMode = "crm") {
+  const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock, mode);
+  const companion = prepareCrmCompanion(lock, mode);
   const reminderWorkerConfigured = process.env.CRM_TASK_REMINDERS_ENABLED === "true";
   const importWorkerConfigured = process.env.CRM_IMPORT_WORKER_ENABLED === "true";
   const automationWorkerConfigured = process.env.CRM_AUTOMATION_WORKER_ENABLED === "true";
@@ -50,14 +56,14 @@ export function crmApplicationModule(input: CoreDeploymentLock,
     useFactory: (database: PlatformDatabaseClient, config: ConfigService, modules: ModuleRef) => composeCrmApplication(database, lock, {
       storageDirectory: config.get<string>("CORE_PACKAGE_STORAGE_ROOT")
     }, () => modules.get(TenantIntegrationService, { strict: false }), reminderWorkerConfigured, importWorkerConfigured, automationWorkerConfigured, outreachSmtpConfigured, outreachWorkerConfigured, outreachFeedbackConfigured, acquisitionIngressConfigured,
-      { sources: discoverySources, workerEnabled: discoveryWorkerConfigured })
+      { sources: discoverySources, workerEnabled: discoveryWorkerConfigured }, undefined, companion)
   }], exports: [assembledToken] })
   class CrmDependenciesModule {}
   const coreModule = CoreHostModule.register({ imports: [CrmDependenciesModule], inject: [assembledToken],
     useFactory: (assembly: Assembly) => assembly.application,
     permissions: { inject: [assembledToken, PlatformDatabaseClient],
       useFactory: (_assembly: Assembly, database: PlatformDatabaseClient) => new CoreHostPermissionStartup({ database,
-        manifests: [pin.manifest] }) } });
+        manifests: lock.cores.map(item => item.manifest) }) } });
   @Module({ imports: [PlatformDatabaseModule, coreModule, CrmDependenciesModule], providers: [{
     provide: CrmApplicationLifecycle, inject: [PlatformDatabaseClient, CoreHostPermissionStartup, assembledToken],
     useFactory: (database: PlatformDatabaseClient, permissions: CoreHostPermissionStartup, assembly: Assembly) =>
@@ -70,21 +76,28 @@ export function crmApplicationModule(input: CoreDeploymentLock,
     useFactory: (assembly: Assembly) => assembly.crm });
   const packagesModule = CorePackageAssemblyModule.register({ imports: [CrmDependenciesModule], inject: [assembledToken],
     useFactory: (assembly: Assembly) => assembly.packages });
-  const openApi = createPlatformCorePackageOpenApi(createPlatformCoreOpenApi(createPlatformOpenApi({ commerce: serviceIdentityConfigured }), [
-    { manifest: pin.manifest, contribution: createCrmOpenApi() }
+  const coreDocument = createPlatformCorePackageOpenApi(createPlatformCoreOpenApi(createPlatformOpenApi({ commerce: serviceIdentityConfigured }), [
+    { manifest: pin.manifest, contribution: createCrmOpenApi() }, ...companion ? [companion.openapi] : []
   ]));
+  const openApi = companion ? createPlatformCollaborationOpenApi(createPlatformClientAuthOpenApi(coreDocument)) : coreDocument;
   const platformModule = PlatformServerModule.register({
-    imports: [PlatformDatabaseModule, coreModule, businessModule, packagesModule, CrmLifecycleModule],
+    imports: [PlatformDatabaseModule, coreModule, businessModule, packagesModule, CrmLifecycleModule, CrmDependenciesModule],
     inject: [PlatformDatabaseClient], useFactory: (database: PlatformDatabaseClient) => database,
-    guardProvider: { provide: "crm.request-guard", inject: [PlatformAuthGuard, CrmApplicationLifecycle],
-      useFactory: (guard: PlatformAuthGuard, lifecycle: CrmApplicationLifecycle) => ({
-        canActivate: (context: ExecutionContext) => lifecycle.runRequest(() => serviceIdentityConfigured
-          ? withServiceIdentityGuard(guard, requireFeedbackServices()).canActivate(context) : guard.canActivate(context))
+    guardProvider: { provide: "crm.request-guard", inject: [PlatformAuthGuard, CrmApplicationLifecycle, ModuleRef, assembledToken],
+      useFactory: (guard: PlatformAuthGuard, lifecycle: CrmApplicationLifecycle, modules: ModuleRef, assembly: Assembly) => ({
+        canActivate: (context: ExecutionContext) => lifecycle.runRequest(async () => {
+          const ordinary = assembly.clientHttp ? withPlatformClientGuard(guard,
+            modules.get(PlatformClientAuthService, { strict: false }), assembly.clientHttp) : guard;
+          const active = serviceIdentityConfigured ? withServiceIdentityGuard(ordinary, requireFeedbackServices()) : ordinary;
+          const result = active.canActivate(context);
+          return isObservable(result) ? lastValueFrom(result) : result;
+        })
       }) },
     coreHttpProvider: { provide: "crm.core-http", inject: [CORE_HOST_APPLICATION, CORE_PACKAGE_ASSEMBLY],
       useFactory: (application: CoreHostHttpApplication, packages: CorePackageAssembly) => {
         const ordinary = createPlatformCorePackageAssemblyHttpAccess(packages, createPlatformCoreHttpAccess(application));
-        return serviceIdentityConfigured ? withServiceIdentityHttpAccess(ordinary) : ordinary;
+        const selected = companion ? withPlatformCollaborationHttpAccess(ordinary) : ordinary;
+        return serviceIdentityConfigured ? withServiceIdentityHttpAccess(selected) : selected;
       } },
     ...(serviceIdentityConfigured ? { commerce: { allowSelfService: false, allowLocalHttp: false,
       serviceIdentityAuthorities: [serviceIdentityCommerceAuthority()] } } : {}),
@@ -108,7 +121,19 @@ export function crmApplicationModule(input: CoreDeploymentLock,
       }
     }
   }) : undefined;
-  @Module({ imports: [CrmLifecycleModule, platformModule, ...(feedbackModule ? [feedbackModule] : [])],
+  const selectedModules = companion ? [
+    companion.registerHttp({ imports: [CrmDependenciesModule], inject: [assembledToken], useFactory: assembly => assembly.companion }),
+    PlatformClientAuthModule.register({ imports: [platformModule, PlatformDatabaseModule], provider: {
+      inject: [PlatformAuthenticationRepository, ConfigService, PlatformDatabaseClient],
+      useFactory: (authentication: PlatformAuthenticationRepository, config: ConfigService, database: PlatformDatabaseClient) =>
+        new PlatformClientAuthService(authentication, config, undefined, undefined, database) } }),
+    PlatformCollaborationModule.register<PublicDatabaseTransaction>({ imports: [CrmDependenciesModule], provider: {
+      provide: "crm.collaboration", inject: [assembledToken], useFactory: (assembly: Assembly) => {
+        if (!assembly.collaboration) throw new Error("企业客户关联未绑定原协作实例");
+        return assembly.collaboration;
+      } } })
+  ] : [];
+  @Module({ imports: [CrmLifecycleModule, platformModule, ...selectedModules, ...(feedbackModule ? [feedbackModule] : [])],
     providers: [{ provide: APP_INTERCEPTOR, useExisting: CrmApplicationLifecycle }] })
   class CrmApplicationModule {}
   return CrmApplicationModule;

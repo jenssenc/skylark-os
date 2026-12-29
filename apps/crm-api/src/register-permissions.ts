@@ -5,17 +5,21 @@ import { CoreDeploymentLockSchema } from "@rental-os/core-contracts";
 import { registerPlatformCorePermissions } from "@rental-os/platform-core-host";
 import { PlatformDatabaseClient } from "@rental-os/platform-api/database";
 import { requireCrmDeploymentPackage } from "./deployment-package";
-import { requireCrmRuntime, selectCrmDeployment } from "./configuration";
+import { crmDeploymentMode, requireCrmRuntime, selectCrmDeployment } from "./configuration";
+import { prepareCrmCompanion } from "./companion";
 
 async function register() {
   if (!process.env.DATABASE_URL || !process.env.CORE_DEPLOYMENT_LOCK)
     throw new Error("CRM权限登记须配置独立DATABASE_URL与固定CORE_DEPLOYMENT_LOCK路径");
   const lock = CoreDeploymentLockSchema.parse(JSON.parse(readFileSync(process.env.CORE_DEPLOYMENT_LOCK, "utf8")));
-  requireCrmRuntime(lock);
-  const { manifest } = requireCrmDeploymentPackage(selectCrmDeployment(lock), lock.platform.versions);
+  const mode = crmDeploymentMode(process.argv.slice(2));
+  requireCrmRuntime(lock, process.versions.node, mode);
+  const { manifest } = requireCrmDeploymentPackage(selectCrmDeployment(lock, mode), lock.platform.versions);
+  const companion = prepareCrmCompanion(lock, mode);
+  const manifests = companion ? [manifest, companion.manifest] : [manifest];
   const database = new PlatformDatabaseClient();
   try {
-    const result = await database.$transaction(tx => registerPlatformCorePermissions(tx, [manifest]), { isolationLevel: "Serializable" });
+    const result = await database.$transaction(tx => registerPlatformCorePermissions(tx, manifests), { isolationLevel: "Serializable" });
     process.stdout.write(JSON.stringify({ status: "registered", ...result }) + "\n");
   } finally { await database.$disconnect(); }
 }
