@@ -309,6 +309,9 @@ jobs:
             tests/ai-native-b15-presentation.test.cjs \
             tests/ai-native-b16-proposal.test.cjs \
             tests/ai-native-history-context-baseline.test.cjs \
+            tests/ai-native-protocol-input.test.cjs tests/ai-native-protocol-output.test.cjs \
+            tests/ai-native-protocol-cancellation.test.cjs tests/ai-native-protocol-stream.test.cjs \
+            tests/ai-native-public-gateway.test.cjs \
             tests/ai-native-model-egress.test.cjs \
             tests/ai-native-model-task-host.test.cjs \
             tests/ai-native-outbound-differential.test.cjs \

@@ -15,4 +15,12 @@ function modelEgressFactorySource() {
   if (!source) throw new Error('Shared model egress factory declaration missing');
   return loader.load(source);
 }
-module.exports = { loadRental, modelEgressFactorySource };
+// An explicitly selected independent host must pass its own checkout checks.
+// Runtime imports and type consumers must use the same package.
+function selectRentalRuntime() {
+  const independent = Object.hasOwn(process.env, 'AI_NATIVE_TEST_SOURCE_ROOT');
+  const load = independent ? require('./rental-compatibility-source.cjs').load : loadRental;
+  const runtime = independent ? '@rental-os/ai-native-server/runtime/' : '@rental-os/rental-legacy-ai-server/runtime/';
+  return { independent, load, runtime, loadRuntime: name => load(runtime + name) };
+}
+module.exports = { loadRental, modelEgressFactorySource, selectRentalRuntime };

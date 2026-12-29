@@ -1,8 +1,7 @@
 import { z } from "zod";
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { modelResponseContainsSecret } from './model-response-secret';
-import { normalizeTenantModelBaseUrl } from "./tenant-model-config.service";
-import { ModelAdapterError, ModelGatewayError, modelProtocolRequestSchema, type AdapterStreamEvent, type ModelAdapter, type ModelFeature, type ModelProtocolRequest, type ModelProtocolInvocation } from '@rental-os/platform-server/ai-gateway';
+import { ModelAdapterError, ModelGatewayError, normalizeModelBaseUrl, modelProtocolRequestSchema, type AdapterStreamEvent, type ModelAdapter, type ModelFeature, type ModelProtocolRequest, type ModelProtocolInvocation } from '@rental-os/platform-server/ai-gateway';
 import { MODEL_REQUEST_BYTES } from './model-response-limits';
 import { ChatCompletionsStream, chatCompletionsUsageSchema, chatCompletionsUsage } from "./chat-completions-stream";
 import { modelEgressEvidence, type ModelJsonTransport } from './model-egress.transport';
@@ -19,8 +18,10 @@ const responseSchema = z.object({
   usage: chatCompletionsUsageSchema.optional()
 });
 
-/** OpenAI-compatible Chat Completions protocol. No fixed supplier or model. */
-export class ChatCompletionsProtocolAdapter<Tool = never> implements ModelAdapter<Tool> {
+/** Shared Chat Completions codec. A host with independent evidence for a frozen
+ * intent must not start advertising a new text hash on an existing budget call.
+ * Native tool results always retain their own input binding. */
+export class ChatCompletionsCodec<Tool = never> implements ModelAdapter<Tool> {
   readonly provider = "openai_chat_completions";
   get evidenceMode(): 'live' | 'mock' { return modelEgressEvidence(this.transport); }
   get structuredSchemaHash(): string | undefined { return this.policy.structuredSchemaHash; }
@@ -82,7 +83,7 @@ export class ChatCompletionsProtocolAdapter<Tool = never> implements ModelAdapte
   private wireHash(body: string) {
     return requestFingerprint({ methodVersion: 'chat-completions-wire-1', protocol: this.provider, body });
   }
-  inputBoundHash(input: Readonly<ModelProtocolRequest>, stream: boolean) {
+  protected textInputHash(input: Readonly<ModelProtocolRequest>, stream: boolean) {
     const request = modelProtocolRequestSchema.parse(structuredClone(input));
     if (request.features?.some(feature => feature === 'image' || feature === 'audio'))
       throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
@@ -100,7 +101,7 @@ export class ChatCompletionsProtocolAdapter<Tool = never> implements ModelAdapte
     const body = this.generationBody(input, selected, true);
     if (expectedInputBoundHash !== undefined && this.wireHash(body) !== expectedInputBoundHash)
       throw new ModelGatewayError('CONFIG_INVALID');
-    const baseUrl = normalizeTenantModelBaseUrl(connection.baseUrl), decoder = new ChatCompletionsStream(credential, 1_048_576, selected);
+    const baseUrl = normalizeModelBaseUrl(connection.baseUrl), decoder = new ChatCompletionsStream(credential, 1_048_576, selected);
     let headers = false, recorded = false;
     const recordKnownUsage = async () => {
       const usage = decoder.accountingUsage();
@@ -161,7 +162,7 @@ export class ChatCompletionsProtocolAdapter<Tool = never> implements ModelAdapte
     const features = input.features ?? [];
     if (features.includes('streaming')) throw new ModelGatewayError('CAPABILITY_UNSUPPORTED');
     const selected = this.policy.selected(features);
-    const baseUrl = normalizeTenantModelBaseUrl(connection.baseUrl);
+    const baseUrl = normalizeModelBaseUrl(connection.baseUrl);
     const body = native ? this.nativeBody(input, native) : this.generationBody(input, selected, false);
     if (expectedInputBoundHash !== undefined && (native ? nativeToolResultInputHash(this.provider, body) : this.wireHash(body)) !== expectedInputBoundHash)
       throw new ModelGatewayError('CONFIG_INVALID');
@@ -193,5 +194,12 @@ export class ChatCompletionsProtocolAdapter<Tool = never> implements ModelAdapte
     if (modelResponseContainsSecret(extras, credential)) throw new ModelGatewayError('INVALID_RESPONSE');
     return { text, ...extras, usage: parsed.data.usage ? chatCompletionsUsage(parsed.data.usage) : undefined,
       ...(selected.nativeToolResults && calls.length ? { nativeToolCalls: structuredClone(calls) } : {}) };
+  }
+}
+
+/** Public text quotes bind the exact serialized request, including streaming options. */
+export class ChatCompletionsProtocolAdapter<Tool = never> extends ChatCompletionsCodec<Tool> {
+  inputBoundHash(input: Readonly<ModelProtocolRequest>, stream: boolean) {
+    return this.textInputHash(input, stream);
   }
 }

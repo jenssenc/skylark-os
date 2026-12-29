@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { modelResponseContainsSecret, ModelResponseSecretGuard } from './model-response-secret';
 import type { ModelProtocolPolicy } from './model-protocol-policy';
 import type { ModelProtocolMedia, ModelJsonTransport } from './chat-completions.protocol';
-import { normalizeTenantModelBaseUrl } from './tenant-model-config.service';
 import { modelEgressEvidence } from './model-egress.transport';
 import { messagesGenerationInputHash, responsesGenerationInputHash } from './input-counting/count-tokens.protocol';
 import { MODEL_REQUEST_BYTES, MODEL_RESPONSE_BYTES } from './model-response-limits';
@@ -15,7 +14,7 @@ import { requestFingerprint } from '@rental-os/platform-contracts/request-finger
 import { encodeNativeToolResultBody, nativeToolResultInputHash } from './native-tool-result.encoding';
 import type { ResolvedNativeToolResult } from '@rental-os/platform-server/ai-gateway';
 import type { NativeAdapterResult } from '@rental-os/platform-server/ai-gateway';
-import { ModelAdapterError, ModelGatewayError, modelProtocolRequestSchema, modelReasoningEvidenceSchema,
+import { ModelAdapterError, ModelGatewayError, normalizeModelBaseUrl, modelProtocolRequestSchema, modelReasoningEvidenceSchema,
   type AdapterResult, type AdapterStreamEvent, type ModelAdapter, type ModelFeature,
   type ModelProtocolInvocation, type ModelProtocolRequest, type ModelUsage, type ProtocolToolCall } from '@rental-os/platform-server/ai-gateway';
 
@@ -382,7 +381,7 @@ abstract class NativeMessagesProtocolAdapter<Tool> implements ModelAdapter<Tool>
       : (this.provider === 'openai_responses' ? responsesGenerationInputHash(body) : messagesGenerationInputHash(body)) !== value.expectedInputBoundHash))
       throw new ModelGatewayError('CONFIG_INVALID');
     if (Buffer.byteLength(body) > MODEL_REQUEST_BYTES) throw new ModelGatewayError('INVALID_REQUEST');
-    const base = normalizeTenantModelBaseUrl(connection.baseUrl);
+    const base = normalizeModelBaseUrl(connection.baseUrl);
     // Both accept a versioned base; Messages also accepts the API root. Never
     // append /v1 twice or accept a request-selected arbitrary endpoint.
     const url = this.provider === 'openai_responses' ? `${base}/responses` : `${base}${new URL(base).pathname.endsWith('/v1') ? '' : '/v1'}/messages`;

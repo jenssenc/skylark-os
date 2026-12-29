@@ -1,12 +1,11 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const { blockNetwork, compileConsumer } = require('./fixtures/ai-native/contract-consumer.cjs'); blockNetwork(test);
-// Private protocol and Rental tool assertions use the selected compatibility package.
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
-const { ChatCompletionsAdapter } = load('@rental-os/ai-native-server/runtime/chat-completions.adapter');
-const { ModelEgressTransport } = load('@rental-os/ai-native-server/runtime/model-egress.transport');
-const { ModelGatewayService } = load('@rental-os/ai-native-server/runtime/model-gateway.service');
-const { AI_TOOL_DRAFT_VERSION } = require('./fixtures/ai-native/local-shared.cjs');
+const { load, loadRuntime, runtime } = require('./fixtures/ai-native/rental-workspace-source.cjs').selectRentalRuntime();
+const { ChatCompletionsAdapter } = loadRuntime('chat-completions.adapter');
+const { ModelEgressTransport } = loadRuntime('model-egress.transport');
+const { ModelGatewayService } = loadRuntime('model-gateway.service');
+const { AI_TOOL_DRAFT_VERSION } = load('@rental-os/shared');
 const egress = require('./fixtures/ai-native/model-egress.cjs'), wire = require('./fixtures/ai-native/chat-protocol.cjs');
 const connection = { baseUrl: 'https://synthetic.example.test/v1' }, secret = 'synthetic-secret';
 const input = signal => ({ callId: 'cancel-1', model: 'model-1', messages: [{ role: 'user', content: 'Synthetic' }], maxOutputTokens: 20, signal });
@@ -43,5 +42,6 @@ for (const feature of ['tools', 'structuredOutput']) test(`legacy text gateway r
 });
 
 test('strict noEmit still compiles adapter, transport and legacy gateway together', () => {
-  assert.deepEqual(compileConsumer('import { ChatCompletionsAdapter } from "@rental-os/ai-native-server/runtime/chat-completions.adapter"; import { ModelEgressTransport } from "@rental-os/ai-native-server/runtime/model-egress.transport"; import { ModelGatewayService } from "@rental-os/ai-native-server/runtime/model-gateway.service";', process.env.AI_NATIVE_TEST_SOURCE_ROOT), []);
+  assert.deepEqual(compileConsumer(`/// <reference types="node" />
+import { ChatCompletionsAdapter } from "${runtime}chat-completions.adapter"; import { ModelEgressTransport } from "${runtime}model-egress.transport"; import { ModelGatewayService } from "${runtime}model-gateway.service";`, process.env.AI_NATIVE_TEST_SOURCE_ROOT), []);
 });

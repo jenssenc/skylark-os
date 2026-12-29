@@ -1,9 +1,8 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert/strict');
 const base = require('./fixtures/ai-native/contract-consumer.cjs'); base.blockNetwork(test);
-const { createControllerSourceLoader } = require('../scripts/controller-sources.cjs');
-const publicLoader = createControllerSourceLoader(require('node:path').resolve(__dirname, '..'));
-const publicLoad = name => publicLoader.load(publicLoader.resolveSource(__filename, name, true));
+const { loadRental: publicLoad, selectRentalRuntime } = require('./fixtures/ai-native/rental-workspace-source.cjs');
+const { loadRuntime } = selectRentalRuntime();
 const { PublicAiGatewayService, PublicAiGatewayModule } = publicLoad('@rental-os/platform-server/ai-gateway');
 const { ModelGatewayError } = publicLoad('@rental-os/platform-server/ai-gateway');
 const { isGatewayResult, isGatewayEvent } = publicLoad('@rental-os/platform-server/ai-gateway').createGatewayContractValidators();
@@ -11,7 +10,7 @@ const intent = () => ({ draftVersion: 'ain-c03-draft-2', requestId: 'request-1',
 const scenes = [{ sceneCode: 'order.explain', routeScene: 'chat', maxOutputTokens: 100 }];
 test('public media rechecks current attachment after reservation before dispatch', async () => {
   const {createHash}=require('node:crypto');
-  const {AuthorizedGatewayMediaAttachmentResolver}=require('./fixtures/ai-native/rental-compatibility-source.cjs').load('@rental-os/ai-native-server/runtime/gateway-media-attachment.resolver');
+  const {AuthorizedGatewayMediaAttachmentResolver}=loadRuntime('gateway-media-attachment.resolver');
   for(const revoked of [false,true]) {
     const f=setup(),bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZioAAAAASUVORK5CYII=', 'base64'),hash=createHash('sha256').update(bytes).digest('hex');
     let active=true,checks=0;
@@ -53,8 +52,7 @@ test('core native successor consumes the original Task result through one guarde
   // unified Gateway must own routing/admission/dispatch/recording throughout.
   for (const mode of ['normal', 'missing_transport', 'missing_resolver', 'changed_before_dispatch', 'changed_after_dispatch', 'configuration_changed', 'extra_text', 'native_unknown']) {
     const f = setup('tenant_managed'), calls = { ordinary: 0, native: 0, resolved: 0 }, receipts = [], reservations = [];
-    f.ports.toolPolicy = require('./fixtures/ai-native/rental-compatibility-source.cjs')
-      .load('@rental-os/ai-native-server/runtime/gateway-tool-policy').rentalGatewayToolResultPolicy;
+    f.ports.toolPolicy = loadRuntime('gateway-tool-policy').rentalGatewayToolResultPolicy;
     const scene = { ...scenes[0], orderExplainTool: true, nativeToolResults: true };
     const firstIntent = intent(); firstIntent.requiredFeatures = ['text', 'tools'];
     const ordinary = f.ports.transport.invoke;

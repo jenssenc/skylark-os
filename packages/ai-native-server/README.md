@@ -6,7 +6,7 @@
 
 通用编排、审批、预算与原结果读取沿公共 AI Native 接口演进。Rental 的现有请求工厂保留兼容和缺陷修复。已提交或结果未知的操作仅按原业务键核对，禁止由另一运行时接手重发。
 
-`model-configuration` 提供配置校验、原连接、Profile 仓储与原操作收据。宿主须核实当前权限，在原事务内提交，按原主体和工作空间核对保存结果。`model-adapters` 提供 Responses 和 Messages 编解码、流式解析、用量校验与计数材料生成。宿主提供已授权工具、选择计数范围并控制实际调用，材料摘要不能替代用量收据。`task-transitions` 和 `task-steps` 校验转换条件及检查点，提交仍须原租约、修订和授权。`request-binding` 的 `withRequestAbort` 只停止等待。断线后须按原操作核对执行结果。
+`model-configuration` 提供配置校验、原连接、Profile 仓储与原操作收据。宿主须核实当前权限，在原事务内提交，按原主体和工作空间核对保存结果。`model-adapters` 提供 Chat Completions、Responses 和 Messages 编解码、流式解析、用量校验与计数材料生成。`createPublicModelAdapters` 对 Chat 文本按实际报文核对摘要。既有独立认证宿主通过 `createIntentBoundModelAdapters` 和 `ChatCompletionsCodec` 保留按原意图认证的文本上界，原生工具结果仍按回传报文核对。宿主提供已授权工具、选择计数范围并控制实际调用，材料摘要不能替代用量收据。`task-transitions` 和 `task-steps` 校验转换条件及检查点，提交仍须原租约、修订和授权。`request-binding` 的 `withRequestAbort` 只停止等待。断线后须按原操作核对执行结果。
 
 选装宿主须配套构建公共包和兼容包。知识、批准消费与预算参加者分别从 [knowledge-persistence](src/knowledge-persistence.ts)、[public-approval-persistence](src/runtime/public-approval-persistence.ts) 和 [public-budget-ledger](src/runtime/budget/public-budget-ledger.ts) 引用原类型。预算的 `isOriginalBudgetLifecycleAction` 仅分类既有预留动作，每次处理仍核原关联、权限与凭据。[task-observation](src/task-observation.ts) 的 `projectAiTaskWireEvent` 仅投影已获准的事件行，读取与正文擦除使用同一字段清单。它不查询数据库，也不判定访问权。
 

@@ -2,12 +2,10 @@
  * AIN-C01/C02 草案 schema：只并入 OpenAPI components，不公布可调用 paths。
  * JSON 结构校验不是身份验证、资源授权或业务校验；没有任何执行 handler。
  */
-import { AI_EXECUTION_CONTEXT_SCHEMAS } from "@rental-os/platform-contracts/ai-gateway";
+import { AI_EXECUTION_CONTEXT_SCHEMAS, aiLeafToOpenApi30, type AiOpenApiSchema as SchemaObject } from "@rental-os/platform-contracts/ai-gateway";
 import { AI_TASK_FACT_SCHEMA } from '@rental-os/platform-contracts/ai-task';
 import { AI_CONTRACT_DRAFT_VERSION, AI_ERROR_CODES, AI_TOOL_CODES, AI_TOOL_DRAFT_VERSION } from "@rental-os/shared";
-import { aiLeafToOpenApi30 } from '@rental-os/rental-core/http-openapi';
 import type { AiToolContractDraft } from "@rental-os/shared";
-import type { SchemaObject } from "@rental-os/rental-core/http-openapi";
 
 const ref = (name: string): SchemaObject => ({ $ref: `#/components/schemas/${name}` });
 const choice = (...values: string[]): SchemaObject => ({ type: "string", enum: values });

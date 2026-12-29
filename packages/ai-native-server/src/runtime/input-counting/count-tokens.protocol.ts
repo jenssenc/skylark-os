@@ -9,8 +9,7 @@
 import { z } from 'zod';
 import type { ModelProtocolPolicy } from '../model-protocol-policy';
 import type { ModelJsonTransport } from '../model-egress.transport';
-import { normalizeTenantModelBaseUrl } from '../tenant-model-config.service';
-import { ModelGatewayError, modelProtocolRequestSchema, resolvedNativeToolResultSchema, type ResolvedNativeToolResult,
+import { ModelGatewayError, normalizeModelBaseUrl, modelProtocolRequestSchema, resolvedNativeToolResultSchema, type ResolvedNativeToolResult,
   type ModelProtocolRequest } from '@rental-os/platform-server/ai-gateway';
 import { MODEL_REQUEST_BYTES } from '../model-response-limits';
 import { ModelResponseSecretGuard } from '../model-response-secret';
@@ -174,7 +173,7 @@ export function messagesGenerationInputHash(body: string) {
  * already serialized and bound before admission dispatch. */
 export function anthropicCountTokensRequest(material: Readonly<CountTokensMaterial>, baseUrl: string): CountTokensRequest {
   if (material.pathname !== '/messages/count_tokens') throw new ModelGatewayError('CONFIG_INVALID');
-  const base = normalizeTenantModelBaseUrl(baseUrl);
+  const base = normalizeModelBaseUrl(baseUrl);
   const url = `${base}${new URL(base).pathname.endsWith('/v1') ? '' : '/v1'}${material.pathname}`;
   return { url, headers: { 'x-api-key': '', 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' },
     body: material.body, requestHash: countTokensMaterialHash(material) };
@@ -182,7 +181,7 @@ export function anthropicCountTokensRequest(material: Readonly<CountTokensMateri
 
 export function responsesCountTokensRequest(material: Readonly<CountTokensMaterial>, baseUrl: string): CountTokensRequest {
   if (material.pathname !== '/responses/input_tokens') throw new ModelGatewayError('CONFIG_INVALID');
-  return { url: normalizeTenantModelBaseUrl(baseUrl) + material.pathname,
+  return { url: normalizeModelBaseUrl(baseUrl) + material.pathname,
     headers: { Authorization: '', 'Content-Type': 'application/json' },
     body: material.body, requestHash: countTokensMaterialHash(material) };
 }
