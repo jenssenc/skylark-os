@@ -41,7 +41,7 @@ function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
         {" · "}{matterTime(row.marketingPause.released.at, row.timeZone)}</p>}
     </>}
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
-    {row.reference && <p>{row.reference.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")} · {row.reference.reference} v{row.reference.revision} · {t("仅记录引用", "Reference only")}</p>}
+    {row.reference && <p>{row.reference.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")} · {row.reference.reference} v{row.reference.revision} · {t("未核到受理或交付结果，仍由本事项负责人跟进", "No verified acceptance or delivery. The request owner remains responsible.")}</p>}
     {commitment ? <>
       <p><strong>{settlement ? label(t, outcomeNames[settlement.outcome]) : commitment.dueAt < asOf ? t("答复已超期", "Reply overdue") : t("我方承诺", "Our commitment")}</strong> · {commitment.reply}</p>
       <p>{t("约定答复", "Due")} · {matterTime(commitment.dueAt, commitment.timeZone)}</p>
@@ -50,7 +50,7 @@ function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
       {settlement && <p>{settlement.by} · {matterTime(settlement.at, commitment.timeZone)}
         {settlement.outcome === "fulfilled" && settlement.at > commitment.dueAt && <strong> · {t("逾期答复", "Replied late")}</strong>} · {settlement.evidence}</p>}
     </> : <p>{t("客户请求，尚未登记我方承诺", "Customer request, no commitment recorded")}</p>}
-    {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {matterTime(row.resolution.at, row.timeZone)}</p>}
+    {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {row.resolution.by} · {matterTime(row.resolution.at, row.timeZone)}</p>}
   </>;
 }
 function Revision({ version, t }: { version: CrmMatterVersion; t: Labels }) {
@@ -127,7 +127,12 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
   const key = [...queryKey, "matters", journalKey], base = `/${scope.objectType === "customer" ? "customers" : "leads"}/${encodeURIComponent(scope.objectId)}/matters`;
   const [state, setState] = useState<CrmMatter["state"]>("open"), [after, setAfter] = useState<CrmMatterQuery["after"]>();
   const [reviewed, setReviewed] = useState(focus?.revision);
-  const [selected, setSelected] = useState<string>(), [before, setBefore] = useState<number>();
+  const [selected, setSelected] = useState<string>(), [before, setBefore] = useState<number>(), [pinned, setPinned] = useState<number>();
+  // 原收据所指的修订可能早于当前历史首页。沿原历史游标只取该版，并核对返回版号。
+  const select = (id?: string, revision?: number) => {
+    setSelected(id); setPinned(revision);
+    setBefore(revision && revision < Number.MAX_SAFE_INTEGER ? revision + 1 : undefined);
+  };
   const [edit, setEdit] = useState<MatterEdit>(), [busy, setBusy] = useState(false), [issue, setIssue] = useState<string>();
   const [received, setReceived] = useState<CrmMatterReceipt & { destination?: CrmMatterDestination }>(), [originalId, setOriginalId] = useState("");
   const [denied, setDenied] = useState(false), [stale, setStale] = useState(false);
@@ -151,16 +156,17 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         throw Error("Matter scope changed");
       return value;
     } });
-  const history = useQuery({ queryKey: [...key, "history", selected, before], enabled: Boolean(selected && page.isSuccess && !denied),
+  const history = useQuery({ queryKey: [...key, "history", selected, before, pinned], enabled: Boolean(selected && page.isSuccess && !denied),
     retry: false, gcTime: 0, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const result = CrmMatterHistorySchema.parse(await request(`${base}/records/${encodeURIComponent(selected!)}/history`,
-        { method: "post", data: { before, limit: 5 }, signal }));
-      if (result.entries.some(row => row.matter.id !== selected)) throw Error("Matter history mismatch");
+        { method: "post", data: { before, limit: pinned ? 1 : 5 }, signal, retryAuthentication: false }));
+      if (result.entries.some(row => row.matter.id !== selected)
+        || pinned && (result.entries.length !== 1 || result.entries[0].matter.revision !== pinned)) throw Error("Matter history mismatch");
       return result;
     } });
   function forget() {
     revoked.current = true;
-    setDenied(true); setReceived(undefined); setSelected(undefined); setEdit(undefined); setIssue(undefined);
+    setDenied(true); setReceived(undefined); select(); setEdit(undefined); setIssue(undefined); setOriginalId("");
     client.removeQueries({ queryKey: key });
   }
   useLayoutEffect(() => {
@@ -192,8 +198,9 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         || scope.objectType === "customer" && moved.size !== receipt.results.length)
       || redirect && destination?.customerId !== redirect.customerId) throw Error("Original operation mismatch");
     if (!live.current || revoked.current) return;
-    setReceived({ ...receipt, destination }); setEdit(undefined); setAfter(undefined); setBefore(undefined);
-    setSelected(receipt.results.find(result => !moved.has(result.id) || destination?.customerId === scope.objectId && scope.objectType === "customer")?.id);
+    setReceived({ ...receipt, destination }); setEdit(undefined); setAfter(undefined);
+    const result = receipt.results.find(row => !moved.has(row.id) || destination?.customerId === scope.objectId && scope.objectType === "customer");
+    select(result?.id, result?.revision);
     if (pending) clear({ operationId: id });
     setStale(false);
     void client.invalidateQueries({ queryKey: key });
@@ -219,8 +226,9 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
   useEffect(() => {
     const id = journal.pending?.operationId;
     if (!id) { inspecting.current = undefined; return; }
-    if (inspecting.current !== id && !busy && !denied) { inspecting.current = id; void reconcile(id); }
-  }, [journal.pending?.operationId, busy, denied]);
+    // 另一窗口留下的原操作不可静默覆盖本窗口正在编辑的内容。
+    if (inspecting.current !== id && !busy && !denied && !edit) { inspecting.current = id; void reconcile(id); }
+  }, [journal.pending?.operationId, busy, denied, edit]);
   const ready = !busy && !journal.blocked && !journal.pending && !denied && !page.isFetching && page.isSuccess;
   const currentRevision = page.data?.rows[0]?.revision;
   const changed = focus && currentRevision && currentRevision !== reviewed;
@@ -257,7 +265,6 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       } else setIssue(t("未保存，请核对实际发生时间、承诺状态和各项依据。", "Not saved. Check event times, commitment status and evidence."));
     }
   });
-  const select = (id?: string) => { setSelected(id); setBefore(undefined); };
   const data = page.isSuccess && !denied ? page.data : undefined;
   const refresh = async () => {
     revoked.current = false;
@@ -289,15 +296,21 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
               params: { customerId: target.customerId, matterId: result.id, revision: String(result.revision) } }))}>
             {t("在当前客户核对", "Review on customer")} · {result.id} · v{result.revision}</Button>;
         }
-        return <Button key={result.id} disabled={!data} onClick={() => select(result.id)}>{result.id} · v{result.revision}</Button>;
+        return <Button key={result.id} disabled={!data} onClick={() => select(result.id, result.revision)}>{t("查看原修订", "Original revision")} · {result.id} · v{result.revision}</Button>;
       })}
     </>} />}
     {issue && !edit && <Alert type="warning" title={issue} />}
     {data && summary && <>
       <p aria-live="polite">{t("未结", "Open")} {summary.openCount} · {t("到期检查", "Checks due")} {summary.checksDue} · {t("待答复", "Pending replies")} {summary.promiseCount} · {t("超期答复", "Overdue replies")} {summary.overduePromises}</p>
       {summary.nextPromise && <p>{t("最近承诺", "Next commitment")} · {summary.nextPromise.reply} · {matterTime(summary.nextPromise.dueAt, summary.nextPromise.timeZone)}</p>}
+      {summary.marketingPauseCount !== undefined && summary.marketingPauseCount > 0 && <Alert type="warning"
+        title={t("当前仍有营销暂停", "Marketing holds still active") + " · " + summary.marketingPauseCount}
+        description={t("含已结事项。请逐项核对，解除其中一项不会恢复其他限制或重发消息。",
+          "Includes resolved requests. Releasing one hold does not remove other restrictions or resend messages.")} />}
       {focus && changed && <Alert type="warning" title={t("原事项已变化，请先核对当前版本。", "The request changed. Review the latest version first.")}
-        description={`v${reviewed} → v${currentRevision}`} action={<Button disabled={!ready} onClick={() => setReviewed(currentRevision)}>{t("已核对当前版本", "Reviewed")}</Button>} />}
+        description={<div className="crm-uxd-row-actions"><span>v{reviewed} → v{currentRevision}</span>
+          <Button disabled={!ready} onClick={() => select(focus.matterId, reviewed)}>{t("查看原修订", "Original revision")}</Button></div>}
+        action={<Button disabled={!ready} onClick={() => setReviewed(currentRevision)}>{t("已核对当前版本", "Reviewed")}</Button>} />}
       {!focus && <div className="crm-uxd-row-actions">{(["open", "resolved"] as const).map(value => <Button key={value} disabled={busy} aria-pressed={state === value}
         type={state === value ? "primary" : "default"} onClick={() => { setState(value); setAfter(undefined); select(); }}>
         {value === "open" ? t("未结事项", "Open") : t("已解决", "Resolved")}</Button>)}</div>}
@@ -322,12 +335,12 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         {data.next && <Button onClick={() => { setAfter(data.next); select(); }}>{t("下一页", "Next")}</Button>}</div>
       {selected && <section className="crm-uxd-stack">
         <div className="crm-uxd-row-actions"><strong>{t("事项历史", "History")} · {selected}</strong><Button onClick={() => select()}>{t("关闭", "Close")}</Button></div>
-        {history.isError ? <Button onClick={() => void history.refetch()}>{t("重读原事项历史", "Retry history")}</Button>
-          : !history.data ? <p role="status">{t("读取中…", "Loading…")}</p> : <>
+        {Boolean(before || pinned) && <Button onClick={() => select(selected)}>{t("最新修订", "Latest revision")}</Button>}
+        {history.isError ? <Button onClick={() => void history.refetch()}>{t("未核到对应修订，重新读取", "Revision unavailable. Retry")}</Button>
+          : !history.data || history.isFetching ? <p role="status">{t("读取中…", "Loading…")}</p> : <>
             {history.data.entries.slice(0, 1).map(({ matter: row }) => <p key={row.source.id}>{t("原沟通", "Source")} · {row.source.channel === "meeting" ? t("面谈", "Meeting") : row.source.channel === "call" ? t("电话", "Call") : t("消息", "Message")} · {row.source.recordedBy} · {row.source.id} · {matterTime(row.source.occurredAt, row.timeZone)} · {row.source.words}</p>)}
             {history.data.entries.map(version => <Revision key={version.matter.revision} version={version} t={t} />)}
-            {before && <Button onClick={() => setBefore(undefined)}>{t("最新修订", "Latest revision")}</Button>}
-            {history.data.next && <Button onClick={() => setBefore(history.data?.next)}>{t("更早的修订", "Earlier revisions")}</Button>}
+            {history.data.next && <Button onClick={() => { setPinned(undefined); setBefore(history.data.next); }}>{t("更早的修订", "Earlier revisions")}</Button>}
           </>}
       </section>}
     </>}
@@ -336,6 +349,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
         onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); if (!busy && originalId.trim()) void reconcile(originalId); } }} />
       <Button onClick={() => void reconcile(originalId)} disabled={busy || !originalId.trim()}>{t("按号查收据", "Find receipt")}</Button>
     </div>}
-    {edit && !denied && <MatterEditor edit={edit} scope={scope} busy={busy} issue={issue} disabled={!canEdit} onClose={() => { setEdit(undefined); if (stale) void refresh(); }} onSubmit={save} />}
+    {edit && !denied && <MatterEditor edit={edit} scope={scope} busy={busy} disabled={!canEdit}
+      issue={!busy && journal.pending ? t("另有操作待核。关闭编辑后按原编号核对。", "Another operation needs review. Close the editor to check it.") : issue}
+      onClose={() => { setEdit(undefined); if (stale) void refresh(); }} onSubmit={save} />}
   </section>;
 }

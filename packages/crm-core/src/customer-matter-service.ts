@@ -81,7 +81,8 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       break;
     case "release_marketing":
       // 结案不等于获准营销，人工核定只解除本事项的限制。其他事项及联系点仍独立生效。
-      if (!current.marketingPause || current.marketingPause.released) throw new CrmError("state_conflict", "本事项没有待解除的营销暂停");
+      if (!current.marketingPause || current.marketingPause.released || now < current.marketingPause.at)
+        throw new CrmError("state_conflict", "请核对当前营销暂停及其生效时间");
       next.marketingPause = { ...current.marketingPause, released: { at: now, by, evidence: change.evidence } };
       break;
     case "resolve":

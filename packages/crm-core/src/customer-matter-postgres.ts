@@ -11,7 +11,7 @@ import { readCrmCustomerTaskContext } from "./customer-task-postgres";
 import { PostgresCrmLeadTasks } from "./lead-task-postgres";
 import { lockCrmLeadParent } from "./lead-postgres";
 import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
-import { columns, decode, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
+import { activeMarketingPause, columns, decode, outstandingMatter, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
 
 const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
 
@@ -58,11 +58,13 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       async summary(asOf) {
         // next_at 取检查与承诺的较早者。单计到期检查时只比较合同内固定毫秒精度的 UTC 时间。
         const [stats] = await tx.$queryRaw<Array<{ openCount: number; checksDue: number; promiseCount: number;
-          overduePromises: number; nextAt: Date | null; other: number }>>(sql`SELECT COUNT(*)::int AS "openCount",
+          overduePromises: number; marketingPauseCount: number; nextAt: Date | null; other: number }>>(sql`SELECT
+          (COUNT(*) FILTER (WHERE state='open'))::int AS "openCount",
+          (COUNT(*) FILTER (WHERE ${activeMarketingPause}))::int AS "marketingPauseCount",
           (COUNT(*) FILTER (WHERE "owner_id"<>${userId}))::int AS other, MIN("next_at") AS "nextAt",
-          (COUNT(*) FILTER (WHERE (value->>'checkAt') COLLATE "C"<=${asOf}))::int AS "checksDue", COUNT("promise_at")::int AS "promiseCount",
+          (COUNT(*) FILTER (WHERE state='open' AND (value->>'checkAt') COLLATE "C"<=${asOf}))::int AS "checksDue", COUNT("promise_at")::int AS "promiseCount",
           (COUNT(*) FILTER (WHERE "promise_at"<${utc(asOf)}))::int AS "overduePromises"
-          FROM "crm_customer_matters" WHERE ${where} AND state='open'`);
+          FROM "crm_customer_matters" WHERE ${where} AND ${outstandingMatter}`);
         if (!stats || stats.other !== 0) throw new CrmError("state_conflict", "请先核对事项交接范围");
         let nextPromise;
         if (stats.promiseCount) {
@@ -73,7 +75,8 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           nextPromise = { id: first.id, revision: first.revision, ownerId: first.ownerId, reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
         }
         return CrmMatterSummarySchema.parse({ asOf, openCount: stats.openCount, checksDue: stats.checksDue, promiseCount: stats.promiseCount,
-          overduePromises: stats.overduePromises, nextAt: stats.nextAt?.toISOString() ?? null, nextPromise });
+          overduePromises: stats.overduePromises, marketingPauseCount: stats.marketingPauseCount,
+          nextAt: stats.nextAt?.toISOString() ?? null, nextPromise });
       },
       async history(id, before, limit) {
         const rows = await tx.$queryRaw<Array<{ revision: bigint | number; value: unknown }>>(sql`SELECT revision,value FROM "crm_customer_matter_versions"
@@ -146,7 +149,17 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
           FROM "crm_customer_matter_operations" WHERE "tenant_id"=${tenantId} AND "actor_id"=${userId} AND "operation_id"=${operationId}`;
         if (!row) return;
         const receipt = CrmMatterReceiptSchema.parse(json(row.result));
-        if (receipt.operationId !== operationId || receipt.results[0].id !== row.matterId) throw new CrmError("state_conflict", "事项收据与原操作不一致");
+        if (receipt.operationId !== operationId || receipt.results[0].id !== row.matterId
+          || new Set(receipt.results.map(item => item.id)).size !== receipt.results.length)
+          throw new CrmError("operation_conflict", "事项收据与原操作不一致");
+        // 一次登记的分项可分别转化、合并。整批核对提交时的原版本，不用当前内容替代当时的依据。
+        const versions = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT v."matter_id" AS id
+          FROM "crm_customer_matter_versions" v JOIN (VALUES ${join(receipt.results.map(result => sql`(${result.id}, ${result.revision}::bigint)`))})
+            AS r(id,revision) ON r.id=v."matter_id" AND r.revision=v.revision
+          WHERE v."tenant_id"=${tenantId} AND v.value->>'actorId'=${userId} AND v.value->>'at'=${receipt.at}
+            AND v.value->>'action'=${receipt.action} AND v.value#>>'{matter,id}'=v."matter_id" AND v.value#>>'{matter,revision}'=v.revision::text
+            AND v.value#>>'{matter,scope,objectType}'=${receipt.scope.objectType} AND v.value#>>'{matter,scope,objectId}'=${receipt.scope.objectId}`);
+        if (versions.length !== receipt.results.length) throw new CrmError("operation_conflict", "尚未核齐原操作对应的全部事项修订");
         return { fingerprint: row.fingerprint, receipt };
       },
       async save(receipt, fingerprint) {

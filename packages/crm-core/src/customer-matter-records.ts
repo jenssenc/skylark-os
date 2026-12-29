@@ -45,19 +45,19 @@ export async function writeCrmMatterVersion(tx: CoreHostSqlTransaction, tenantId
 }
 
 // 结案后尚未解除的营销暂停仍是需明确交接的责任。
-const outstanding = sql`(state='open' OR "promise_at" IS NOT NULL OR
-  (value->'marketingPause' IS NOT NULL AND value#>'{marketingPause,released}' IS NULL))`;
+export const activeMarketingPause = sql`(value->'marketingPause' IS NOT NULL AND value#>'{marketingPause,released}' IS NULL)`;
+export const outstandingMatter = sql`(state='open' OR "promise_at" IS NOT NULL OR ${activeMarketingPause})`;
 
 export async function requireCrmMattersSettled(tx: CoreHostSqlTransaction, tenantId: string, scope: CrmMatterScope) {
   const [row] = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM "crm_customer_matters"
-    WHERE "tenant_id"=${tenantId} AND ${parent(scope)} AND ${outstanding} LIMIT 1 FOR UPDATE`);
+    WHERE "tenant_id"=${tenantId} AND ${parent(scope)} AND ${outstandingMatter} LIMIT 1 FOR UPDATE`);
   if (row) throw new CrmError("state_conflict", "请先处理未结事项、待答复承诺或仍需核定的营销暂停");
 }
 
 export async function lockCrmMatterResponsibilities(tx: CoreHostSqlTransaction, tenantId: string, scope: CrmMatterScope,
   ownerId: string, includeResolved = false) {
   const rows = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters"
-    WHERE "tenant_id"=${tenantId} AND ${parent(scope)} ${includeResolved ? empty : sql`AND ${outstanding}`} ORDER BY id FOR UPDATE`);
+    WHERE "tenant_id"=${tenantId} AND ${parent(scope)} ${includeResolved ? empty : sql`AND ${outstandingMatter}`} ORDER BY id FOR UPDATE`);
   return rows.map(row => {
     const value = decode(row, scope);
     if (value.ownerId !== ownerId) throw new CrmError("state_conflict", "事项归属有待核对，不能扩大接收范围");
