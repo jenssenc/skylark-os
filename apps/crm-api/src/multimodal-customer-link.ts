@@ -4,10 +4,69 @@ import { isDeepStrictEqual } from "node:util";
 import { isCoreVersionSupported, type CoreManifest } from "@rental-os/core-contracts";
 import { registerCoreCollaborations, type CollaborationDefinition, type CollaborationObjectParticipant } from "@rental-os/core-contracts/collaboration";
 import { CoreAccessError } from "@rental-os/core-host";
-import type { PlatformCoreAccess, PlatformCoreTransaction } from "@rental-os/platform-core-host";
+import type { PlatformCoreAccess, PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
+import type { PlatformPrincipal } from "@rental-os/platform-contracts";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import type { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import type { AutomationCoreParticipants, AutomationIdentityTransaction } from "@rental-os/platform-server/automation";
-import type { CollaborationCoreParticipants, CollaborationMemberProjection } from "@rental-os/platform-server/collaboration";
+import { CollaborationMemberReads, type CollaborationCoreParticipants, type CollaborationMemberProjection } from "@rental-os/platform-server/collaboration";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
+
+export type CustomerTransportForOrder<Tx> = (orderId: string) => {
+  memberObject: CollaborationObjectParticipant<Tx>; projection: CollaborationMemberProjection;
+};
+
+/** 只点查一份原合同。两端原成员读口独立核权，不借用映射管理员或自动化执行人的身份。 */
+export function createCrmTransportReads<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction>(input: {
+  relations: CollaborationCoreParticipants<Tx>; principals: PlatformPrincipalAuthority<Tx>;
+  access: PlatformCoreAccess<Tx>; audit: PlatformCoreBusinessAudit<Tx>; forOrder: CustomerTransportForOrder<Tx>;
+}) {
+  const definition = input.relations.registry.resolve("multimodal.customer-link", 1);
+  if (!definition || definition.mode !== "mapping_only" || definition.source.coreId !== "multimodal"
+    || definition.source.objectType !== "party" || definition.source.containerType !== "enterprise"
+    || definition.target.coreId !== "crm" || definition.target.objectType !== "customer" || definition.target.containerType)
+    throw new Error("缺少已登记的物流企业客户映射");
+  // 仅两个固定包均已选择时加载。无 CRM 的租赁与物流组合不能被动导入 CRM。
+  const crm: typeof import("@rental-os/crm-core/collaboration") = require("@rental-os/crm-core/collaboration");
+  const options = { principals: input.principals, access: input.access, audit: input.audit,
+    singleOperatorBindings: process.env.CRM_SINGLE_OPERATOR_BINDINGS };
+  const customer = crm.createCrmMemberCustomerReader<Tx>(options);
+  // 旧 CRM 缺经营归属校验，不能仅凭来源编号或一条活动映射开放履约资料。
+  if (!("requireMapping" in customer) || typeof customer.requireMapping !== "function") return undefined;
+  const denied = () => new ForbiddenException("当前客户、企业关系或运输合同不可用，请重新核对");
+  const readOn = async (tx: Tx, actor: PlatformPrincipal, query: {
+    customerId: string; expectedRevision: number; enterpriseId: string; partyId: string; orderId: string;
+  }) => {
+    const principal = structuredClone(actor), { tenantId } = principal;
+    const { customerId, expectedRevision, enterpriseId, partyId, orderId } = query;
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw denied();
+    const transport = input.forOrder(orderId);
+    const reads = new CollaborationMemberReads<Tx>(input.principals, { definition,
+      sourceProjection: transport.projection, targetProjection: { ...crm.CRM_MEMBER_CUSTOMER_PROJECTION_V1, fields: ["kind"] },
+      memberObjects: [customer, transport.memberObject] });
+    const observed = await reads.readTargetOn(tx, principal,
+      { tenantId, coreId: "crm", objectType: "customer", objectId: customerId, revision: String(expectedRevision) },
+      { tenantId, coreId: "multimodal", objectType: "party", objectId: partyId, revision: "current",
+        container: { type: "enterprise", id: enterpriseId } });
+    const match = observed.sources[0];
+    if (observed.mappingCoverage !== "partial" || observed.sources.length !== 1 || !match
+      || observed.target.reference.revision !== String(expectedRevision) || !isDeepStrictEqual(observed.target, match.target)
+      || match.source.reference.container?.id !== enterpriseId || match.source.reference.objectId !== partyId
+      || match.source.fields.orderId !== orderId) throw denied();
+    // 关系修订、双方对象版本和可见履约记录都在原短事务内复核。点查永不声称覆盖客户全部业务。
+    const current = await reads.revalidateOn(tx, principal, match);
+    const value = { ...current, mappingCoverage: observed.mappingCoverage };
+    return { ...value, hash: requestFingerprint({ principal, value }) };
+  };
+  return { readOn, async revalidateOn(tx: Tx, principal: PlatformPrincipal, original: Awaited<ReturnType<typeof readOn>>) {
+    const previous = structuredClone(original), { source, target } = previous, { orderId } = source.fields;
+    if (!source.reference.container || typeof orderId !== "string") throw denied();
+    const current = await readOn(tx, principal, { customerId: target.reference.objectId, expectedRevision: Number(target.reference.revision),
+      enterpriseId: source.reference.container.id, partyId: source.reference.objectId, orderId });
+    if (requestFingerprint(current) !== requestFingerprint(previous)) throw denied();
+    return current;
+  } };
+}
 
 export function withMultimodalCustomerLink<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction>(input: {
   manifests: readonly CoreManifest[]; automation: AutomationCoreParticipants<Tx>; access: PlatformCoreAccess<Tx>;

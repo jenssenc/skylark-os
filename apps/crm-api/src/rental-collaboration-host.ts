@@ -1,5 +1,5 @@
 import { composeSelectedAutomationParticipants } from "./automation-participants";
-import { withMultimodalCustomerLink } from "./multimodal-customer-link";
+import { createCrmTransportReads, withMultimodalCustomerLink } from "./multimodal-customer-link";
 import { createCrmPlatformData } from "./crm-platform-data";
 /** 多Core协作的共享静态装配；行业包只在宿主相遇，公共底座不导入行业包。
  * 沿Rental唯一Auth/Guard/Client与绑定实例；构造只核固定包，不连接、迁移或自动发布规则。 */
@@ -20,7 +20,7 @@ import { createPlatformConnectors, createConnectorsOpenApi, PlatformConnectorsMo
   SMTP_CONNECTOR, withConnectorsHttpAccess } from "@rental-os/platform-server/connectors";
 import { createFederationSessionBridge, createPlatformFederation, PlatformFederationModule, FederationSessionAuthority,
   federationHttpRoute, withFederationGuard, withFederationHttpAccess, createPlatformFederationOpenApi } from "@rental-os/platform-server/federation";
-import { PlatformCoreAccess } from "@rental-os/platform-core-host";
+import { createPlatformCoreAudit, PlatformCoreAccess } from "@rental-os/platform-core-host";
 import { composePlatformClientCoreHttpAccess } from "@rental-os/platform-core-host/client-access";
 import { PlatformClientAuthModule, PlatformClientAuthService, createPlatformClientAuthOpenApi, withPlatformClientGuard } from "@rental-os/platform-server/client-auth";
 import { createPlatformAutomation, PlatformAutomationModule, createPlatformAutomationOpenApi,
@@ -178,14 +178,17 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
       diagnostics: input.diagnostics, outbound: [...input.outbound ?? [], ...multimodal?.communications ? [multimodal.communications.outbound] : []],
       executionRetention: [retention.execution, ...connection?.automation?.executions ?? []], eventRetention: [retention.event, ...connection?.automation?.events ?? [], ...input.eventRetention ?? [], ...multimodal?.communications ? [multimodal.communications.retention] : []] });
     let relations = connection?.collaboration;
+    let transportReads: ReturnType<typeof createCrmTransportReads<Tx>> | undefined;
     // 旧固定包未提供企业客户参加者时保留原租赁关系，不从自动化对象推测物流读权。
     if (relations && multimodal?.customerObject && multimodalSetup?.customerProjection) {
       const crmCustomer = relations.objects.find(item => item.coreId === "crm" && item.objectType === "customer");
       if (!crmCustomer) throw new Error("协作缺少同一 CRM 客户参加者");
-      relations = withMultimodalCustomerLink<Tx>({ manifests, automation: cores, original: relations,
-        projection: multimodalSetup.customerProjection, customer: multimodal.customerObject, crm: crmCustomer,
-        access: new PlatformCoreAccess(host.coreReadSources.term, host.catalogue.availability,
-          tx => host.coreReadSources.catalogueForTransaction(tx).availability) });
+      const access = new PlatformCoreAccess<Tx>(host.coreReadSources.term, host.catalogue.availability,
+        tx => host.coreReadSources.catalogueForTransaction(tx).availability);
+      relations = withMultimodalCustomerLink<Tx>({ manifests, automation: cores, original: relations, access,
+        projection: multimodalSetup.customerProjection, customer: multimodal.customerObject, crm: crmCustomer });
+      if (crm && multimodal.customerTransportForOrder) transportReads = createCrmTransportReads<Tx>({
+        relations, access, principals: crm.principals, audit: createPlatformCoreAudit<Tx>(), forOrder: multimodal.customerTransportForOrder });
     }
     collaboration = createPlatformCollaboration<Tx>({ database: input.database, principals: source.principals, automation, cores: relations });
     // 默认worker关闭，用户沿原受权advance推进；不建立第二计时器或后台管理员。
@@ -204,7 +207,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
       onApplicationBootstrap() { for (const watch of watches) watch.onApplicationBootstrap(); },
       async onModuleDestroy() { await Promise.all(watches.map(watch => watch.onModuleDestroy())); },
     } : undefined;
-    return { ...host, ...lifecycle, crm, multimodal, clientIdentity, automation, collaboration, federation, renewalReads: connection?.renewalReads, ruleDefinitions: connection?.ruleDefinitions,
+    return { ...host, ...lifecycle, crm, multimodal, clientIdentity, automation, collaboration, federation, transportReads, renewalReads: connection?.renewalReads, ruleDefinitions: connection?.ruleDefinitions,
       serviceIntegration: { participants: { cores: [source.services.authority, ...connection ? [connection.services.authority] : []],
         operations: [...source.services.operations, ...connection?.services.operations ?? []] },
         connectors: [source.services.connector, ...connection ? [connection.services.connector] : []] } };
