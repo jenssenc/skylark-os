@@ -1,11 +1,12 @@
 /** 客户与线索详情共用一个事项入口。身份变化即卸载，浏览器仅保留原操作号，读取失败不能推断未提交。 */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
-import { CRM_CORE_ID, CrmIdSchema, CrmRevisionSchema, CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema,
-  type CrmMatter, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
+import { CRM_CORE_ID, CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema,
+  type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
 import { actions, MatterEditor, matterTime, outcomeNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
@@ -19,6 +20,10 @@ function refusal(error: unknown) {
   if (result?.status === 403 && code === "denied" || result?.status === 404 && code === "not_found") return "access";
   if (result?.status === 409 && code === "revision_conflict") return "stale";
   if (result?.status === 409 && code === "state_conflict" || result?.status === 400 && code === "input_invalid") return "invalid";
+}
+function accessLost(error: unknown) {
+  const status = (error as { response?: { status?: number } })?.response?.status;
+  return status === 401 || status === 403 || refusal(error) === "access";
 }
 function Facts({ row, asOf, t }: { row: CrmMatter; asOf: string; t: Labels }) {
   const commitment = row.commitment, settlement = commitment?.settlement;
@@ -63,22 +68,44 @@ export function CrmCustomerMatterPage() {
   const revision = CrmRevisionSchema.safeParse(Number(host.params?.revision));
   if (!customer.success || !matter.success || !revision.success || String(revision.data) !== host.params?.revision)
     return <CorePage><Alert type="warning" title={locale === "en-US" ? "Invalid request link" : "事项链接已失效"} /></CorePage>;
+  return <FocusedMatter customerId={customer.data} focus={{ matterId: matter.data, revision: revision.data }} />;
+}
+
+function FocusedMatter({ customerId, focus }: { customerId: string; focus: Focus }) {
+  const { tenant, user } = useAdminSession(), { request, queryKey } = useCoreRequest(), { locale } = useLocale();
+  // 旧转化结果中的客户可能已经并入。先走原资料定位，再按当前本人客户读取指定事项。
+  const current = useQuery({ queryKey: [...queryKey, "matter-customer", tenant?.tenantId, user?.id, customerId],
+    enabled: Boolean(user?.id && tenant?.tenantId), refetchOnWindowFocus: false, retry: false, gcTime: 0, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      const value = CrmCustomerSchema.parse(await request(`/customers/${encodeURIComponent(customerId)}`, { signal }));
+      if (value.tenantId !== tenant?.tenantId || value.ownerId !== user?.id || value.mergedIntoId) throw Error("Matter owner unavailable");
+      return value.id;
+    } });
   return <CorePage actions={[{ id: "customer", kind: "navigate", label: locale === "en-US" ? "Customer details" : "返回客户资料",
-    to: { coreId: CRM_CORE_ID, pageId: "customer-detail", params: { customerId: customer.data } } }]}>
-    <CustomerMatters objectType="customer" objectId={customer.data} focus={{ matterId: matter.data, revision: revision.data }} />
+    to: { coreId: CRM_CORE_ID, pageId: "customer-detail", params: { customerId: current.data ?? customerId } } }]}>
+    {current.isError ? <Alert type="warning" title={locale === "en-US" ? "Check customer access" : "当前客户不可读，请核对权限或归属"}
+      action={<Button onClick={() => void current.refetch()}>{locale === "en-US" ? "Retry" : "重新读取"}</Button>} />
+      : current.isSuccess ? <CustomerMatters objectType="customer" objectId={current.data} focus={focus} />
+        : <p role="status">{locale === "en-US" ? "Locating customer…" : "正在核对当前客户…"}</p>}
   </CorePage>;
 }
 
-export function CustomerMatters({ objectType, objectId, readOnly = false, focus }: CrmMatterScope & { readOnly?: boolean; focus?: Focus }) {
+type Redirect = { customerId: string; open(): void };
+export function CustomerMatters({ objectType, objectId, readOnly = false, focus, redirect }: CrmMatterScope & {
+  readOnly?: boolean; focus?: Focus; redirect?: Redirect;
+}) {
   const { tenant, user } = useAdminSession(), host = useCorePageHost();
   if (!tenant?.tenantId || !user?.id || !host.canAccess(CRM_CORE_ID, [{ resource: objectType, action: "read" }])) return null;
   const journalKey = JSON.stringify(["core-operation", tenant.tenantId, user.id, CRM_CORE_ID, "matter", objectType, objectId]);
   const writable = !readOnly && host.canAccess(CRM_CORE_ID, [{ resource: objectType, action: "update" }]);
   return <MatterPanel key={JSON.stringify([host.lifetimeKey, journalKey, writable, focus])} focus={focus} scope={{ objectType, objectId }}
-    userId={user.id} journalKey={journalKey} writable={writable} />;
+    userId={user.id} journalKey={journalKey} writable={writable && !redirect} redirect={redirect} />;
 }
 
-function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: CrmMatterScope; focus?: Focus; userId: string; journalKey: string; writable: boolean }) {
+function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
+  scope: CrmMatterScope; focus?: Focus; userId: string; journalKey: string; writable: boolean; redirect?: Redirect;
+}) {
+  const host = useCorePageHost();
   const { locale } = useLocale(), t: Labels = (...pair) => pair[locale === "en-US" ? 1 : 0];
   const { request, queryKey } = useCoreRequest(), client = useQueryClient(), { journal, reload, retain, clear } = useRecordOperation(journalKey);
   const key = [...queryKey, "matters", journalKey], base = `/${scope.objectType === "customer" ? "customers" : "leads"}/${encodeURIComponent(scope.objectId)}/matters`;
@@ -86,18 +113,25 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
   const [reviewed, setReviewed] = useState(focus?.revision);
   const [selected, setSelected] = useState<string>(), [before, setBefore] = useState<number>();
   const [edit, setEdit] = useState<MatterEdit>(), [busy, setBusy] = useState(false), [issue, setIssue] = useState<string>();
-  const [received, setReceived] = useState<CrmMatterReceipt>(), [originalId, setOriginalId] = useState("");
+  const [received, setReceived] = useState<CrmMatterReceipt & { destination?: CrmMatterDestination }>(), [originalId, setOriginalId] = useState("");
   const [denied, setDenied] = useState(false), [stale, setStale] = useState(false);
+  const revoked = useRef(false), leaving = useRef(false);
   const live = useRef(false), inspecting = useRef<string | undefined>(undefined), running = useRef(false);
   useLayoutEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  useEffect(() => {
+    if (redirect && !journal.pending && !journal.blocked && !received && !leaving.current && !busy && !denied) {
+      leaving.current = true;
+      redirect.open();
+    }
+  }, [redirect, journal.pending, journal.blocked, received, busy, denied]);
   const same = (target: CrmMatterScope) => scope.objectType === target.objectType && scope.objectId === target.objectId;
-  const page = useQuery({ queryKey: [...key, state, after, focus?.matterId], enabled: !denied, gcTime: 0, retry: false,
+  const page = useQuery({ queryKey: [...key, state, after, focus?.matterId], enabled: !denied && !redirect, gcTime: 0, retry: false,
     refetchOnWindowFocus: true, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const value = CrmMatterPageSchema.parse(focus
         ? await request(`${base}/records/${encodeURIComponent(focus.matterId)}`, { signal })
         : await request(base + "/query", { method: "post", data: { state, after, limit: 5 }, signal }));
       if (focus && (value.rows.length !== 1 || value.rows[0].id !== focus.matterId || value.next)
-        || value.rows.some(row => !same(row.scope) || !focus && row.state !== state || row.state === "open" && row.ownerId !== userId))
+        || value.rows.some(row => !same(row.scope) || !focus && row.state !== state || row.ownerId !== userId))
         throw Error("Matter scope changed");
       return value;
     } });
@@ -109,11 +143,12 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
       return result;
     } });
   function forget() {
+    revoked.current = true;
     setDenied(true); setReceived(undefined); setSelected(undefined); setEdit(undefined); setIssue(undefined);
     client.removeQueries({ queryKey: key });
   }
   useLayoutEffect(() => {
-    if (!denied && (refusal(page.error) === "access" || refusal(history.error) === "access")) forget();
+    if (!denied && !redirect && (accessLost(page.error) || accessLost(history.error))) forget();
   }, [page.error, history.error]);
   const lock = async (work: () => Promise<void>) => {
     if (running.current) return;
@@ -133,13 +168,20 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
       }
     } finally { running.current = false; if (live.current) setBusy(false); }
   };
-  function confirm(receipt: CrmMatterReceipt, id: string, pending: boolean) {
-    if (receipt.operationId !== id || !same(receipt.scope)) throw Error("Original operation mismatch");
-    if (!live.current) return;
-    setReceived(receipt); setEdit(undefined); setAfter(undefined); setBefore(undefined); setSelected(receipt.results[0].id);
+  function confirm(receipt: CrmMatterReceipt, id: string, pending: boolean, destination?: CrmMatterDestination) {
+    const moved = new Set(destination?.matterIds);
+    if (receipt.operationId !== id || receipt.scope.objectType !== scope.objectType
+      || !same(receipt.scope) && !(scope.objectType === "customer" && destination?.customerId === scope.objectId)
+      || destination && (moved.size !== destination.matterIds.length || destination.matterIds.some(item => !receipt.results.some(row => row.id === item))
+        || scope.objectType === "customer" && moved.size !== receipt.results.length)
+      || redirect && destination?.customerId !== redirect.customerId) throw Error("Original operation mismatch");
+    if (!live.current || revoked.current) return;
+    setReceived({ ...receipt, destination }); setEdit(undefined); setAfter(undefined); setBefore(undefined);
+    setSelected(receipt.results.find(result => !moved.has(result.id) || destination?.customerId === scope.objectId && scope.objectType === "customer")?.id);
     if (pending) clear({ operationId: id });
     setStale(false);
     void client.invalidateQueries({ queryKey: key });
+    void client.invalidateQueries({ queryKey: [...queryKey, "promise-inbox"] });
   }
   const reconcile = (id: string) => lock(async () => {
     const saved = reload(), operationId = CrmIdSchema.safeParse(id.trim());
@@ -148,12 +190,12 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
     }
     try {
       const result = CrmMatterLookupSchema.parse(await request(`${base}/operations/${encodeURIComponent(operationId.data)}`, { retryAuthentication: false }));
-      if (!live.current) return;
-      if (result.status === "recorded") confirm(result.receipt, operationId.data, Boolean(saved.pending));
+      if (!live.current || revoked.current) return;
+      if (result.status === "recorded") confirm(result.receipt, operationId.data, Boolean(saved.pending), result.destination);
       else setIssue(t("尚未核到原收据，请保留编号交由负责人核对，勿重复提交。", "No receipt yet. Keep the ID for manual review. Do not resubmit."));
     } catch (error) {
       if (live.current) {
-        if (refusal(error) === "access") forget();
+        if (accessLost(error)) forget();
         else setIssue(t("原收据读取未完成，请重试查询。", "Could not read the receipt. Retry the lookup."));
       }
     }
@@ -188,7 +230,10 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
     } catch (error) {
       if (!live.current) return;
       const reason = refusal(error);
-      if (!reason) throw error;
+      if (!reason) {
+        if (accessLost(error)) { forget(); return; }
+        throw error;
+      }
       clear({ operationId });
       if (reason === "access") { forget(); return; }
       if (reason === "stale") {
@@ -199,13 +244,16 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
   const select = (id?: string) => { setSelected(id); setBefore(undefined); };
   const data = page.isSuccess && !denied ? page.data : undefined;
   const refresh = async () => {
+    revoked.current = false;
     setIssue(undefined); setDenied(false); setStale(false); select();
-    await page.refetch();
+    if (!redirect) await page.refetch();
+    else inspecting.current = undefined;
   };
   const summary = data?.summary;
   return <section className="crm-uxd-card" aria-label={t("事项与承诺", "Requests and commitments")}>
     <div className="crm-uxd-row-actions"><h3 className="crm-uxd-card-title">{t("事项与承诺", "Requests and commitments")}</h3>
       <Button disabled={busy || page.isFetching} onClick={() => void refresh()}>{t("重新读取", "Reload")}</Button>
+      {redirect && <Button disabled={busy} onClick={redirect.open}>{t("进入主客户", "Open retained customer")}</Button>}
       {!focus && canEdit && <Button type="primary" onClick={() => { setIssue(undefined); setEdit({ action: "create", parent: data!.parentRevision }); }}>{label(t, actions.create)}</Button>}
     </div>
     {denied ? <Alert type="warning" title={t("无权查看或主关联已变化，请核对当前身份。", "Access or ownership changed. Check your account.")} />
@@ -213,10 +261,20 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
       : page.isFetching && <p role="status">{t("正在读取事项…", "Loading requests…")}</p>}
     {journal.blocked && <Alert type="error" title={t("无法读取本机操作号，已暂停写入。", "Local operation storage unavailable. Writes paused.")} />}
     {journal.pending && <Alert type="warning" title={t("原操作待核，请勿重提", "Unconfirmed operation. Do not resubmit.")} description={journal.pending.operationId}
-      action={<Button disabled={busy} onClick={() => void reconcile(journal.pending!.operationId)}>{t("核对原操作", "Check receipt")}</Button>} />}
+      action={<Button disabled={busy || denied} onClick={() => void reconcile(journal.pending!.operationId)}>{t("核对原操作", "Check receipt")}</Button>} />}
     {received && !denied && <Alert type="success" title={t("已核到原收据", "Original receipt confirmed")} description={<>
       <p>{received.operationId} · {label(t, versionNames[received.action])} · {received.at}</p>
-      {received.results.map(result => <Button key={result.id} disabled={!data} onClick={() => select(result.id)}>{result.id} · v{result.revision}</Button>)}
+      {received.results.map(result => {
+        const target = received.destination, pageId = "customer-matter";
+        if (target?.matterIds.includes(result.id) && (scope.objectType !== "customer" || scope.objectId !== target.customerId)) {
+          const route = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
+          return <Button key={result.id} disabled={!route || !host.canAccess(CRM_CORE_ID, route.definition.permissions)} onClick={() =>
+            host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId,
+              params: { customerId: target.customerId, matterId: result.id, revision: String(result.revision) } }))}>
+            {t("在当前客户核对", "Review on customer")} · {result.id} · v{result.revision}</Button>;
+        }
+        return <Button key={result.id} disabled={!data} onClick={() => select(result.id)}>{result.id} · v{result.revision}</Button>;
+      })}
     </>} />}
     {issue && !edit && <Alert type="warning" title={issue} />}
     {data && summary && <>
@@ -256,7 +314,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus }: { scope: Cr
           </>}
       </section>}
     </>}
-    {!journal.pending && <div className="crm-uxd-row-actions">
+    {!journal.pending && !denied && !redirect && <div className="crm-uxd-row-actions">
       <Input aria-label={t("本人原操作号", "My operation ID")} placeholder={t("本人原操作号", "My operation ID")} value={originalId} maxLength={36} disabled={busy} onChange={e => setOriginalId(e.target.value)}
         onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); if (!busy && originalId.trim()) void reconcile(originalId); } }} />
       <Button onClick={() => void reconcile(originalId)} disabled={busy || !originalId.trim()}>{t("按号查收据", "Find receipt")}</Button>

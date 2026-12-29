@@ -51,8 +51,12 @@ export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
 export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
   results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict();
 export type CrmMatterReceipt = z.infer<typeof CrmMatterReceiptSchema>;
+// 原收据保持提交时的主关联。一次登记可有部分已结事项留在线索，另一些随转化来到客户。
+export const CrmMatterDestinationSchema = z.object({ customerId: id, matterIds: z.array(id).min(1).max(10) }).strict();
+export type CrmMatterDestination = z.infer<typeof CrmMatterDestinationSchema>;
 export const CrmMatterLookupSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("recorded"), receipt: CrmMatterReceiptSchema }).strict(), z.object({ status: z.literal("unavailable") }).strict()
+  z.object({ status: z.literal("recorded"), receipt: CrmMatterReceiptSchema, destination: CrmMatterDestinationSchema.optional() }).strict(),
+  z.object({ status: z.literal("unavailable") }).strict()
 ]);
 export const CrmMatterQuerySchema = z.object({ state: z.enum(["open", "resolved"]), limit: z.number().int().min(1).max(50),
   after: z.object({ nextAt: instant.nullable(), id }).strict().optional() }).strict();

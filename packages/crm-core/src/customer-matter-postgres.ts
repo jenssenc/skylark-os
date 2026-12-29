@@ -1,5 +1,5 @@
 /** 主关联行锁贯穿原版本核对、事项写入和审计。仅原收据可定位已并入客户，仍须重核当前本人权限。 */
-import { empty, sqltag as sql } from "@prisma/client/runtime/library";
+import { empty, join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CRM_CORE_ID, CrmError } from "./contracts";
@@ -8,7 +8,7 @@ import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } fr
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { resolveCrmCustomerId } from "./customer-merge-location";
 import { lockCrmLeadParent } from "./lead-postgres";
-
+import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
 import { columns, decode, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
 
 const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
@@ -25,8 +25,10 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const current = objectType === "customer" && request.purpose === "original_receipt" ? await resolveCrmCustomerId(tx, tenantId, objectId) : objectId;
     if (!current) throw new CrmError("not_found", "无法定位当前主关联");
     const scope = { objectType, objectId: current };
+    const customers = new PostgresCrmCustomerRepository(tx, tenantId, async () => { throw Error("Matter cannot update customer"); });
     const record = objectType === "lead" ? await lockCrmLeadParent(tx, tenantId, userId, current, mutation)
-      : await new PostgresCrmCustomerRepository(tx, tenantId, async () => { throw Error("Matter cannot update customer"); }).customer(current, userId);
+      : await customers.customer(current, userId);
+    let targetLease: { revalidate(): Promise<void> } | undefined;
     if (!record || record.tenantId !== tenantId || record.id !== current || record.ownerId !== userId || mutation && record.archived)
       throw new CrmError("not_found", "当前主关联不可用或不允许更新");
     const where = sql`"tenant_id"=${tenantId} AND ${parent(scope)}`;
@@ -78,6 +80,41 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
         });
       },
       async write(version) { await writeCrmMatterVersion(tx, tenantId, version); },
+      async locate(receipt) {
+        if (request.purpose !== "original_receipt" || receipt.scope.objectType !== objectType) return;
+        if (receipt.scope.objectId !== objectId && (objectType !== "customer" || objectId !== current
+          || await resolveCrmCustomerId(tx, tenantId, receipt.scope.objectId) !== current)) return;
+        const ids = receipt.results.map(item => item.id);
+        const found = async (owner: typeof scope, selected: string[]) => {
+          const rows = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE "tenant_id"=${tenantId}
+            AND "owner_id"=${userId} AND ${parent(owner)} AND id IN (${join(selected)}) ORDER BY id FOR UPDATE`);
+          return new Set(rows.map(row => {
+            const item = decode(row, owner), original = receipt.results.find(result => result.id === item.id);
+            if (!original || item.revision < original.revision) throw new CrmError("state_conflict", "当前事项早于原操作修订");
+            return item.id;
+          }));
+        };
+        const local = await found(scope, ids);
+        if (local.size === ids.length) return current === receipt.scope.objectId ? {} : { destination: { customerId: current, matterIds: ids } };
+        // 仅原线索转化允许一份收据分属两处。须核对原映射，并独立锁定当前有权的最终客户。
+        if (!("conversionId" in record) || record.state !== "converted" || !record.conversionId) return;
+        const [mapped] = await tx.$queryRaw<Array<{ customerId: string; result: unknown }>>`SELECT "customer_id" AS "customerId",value->'result' AS result
+          FROM "crm_lead_conversions" WHERE "tenant_id"=${tenantId} AND "lead_id"=${objectId} AND id=${record.conversionId}`;
+        if (!mapped) return;
+        const mapping = CrmLeadConversionResultSchema.parse(json(mapped.result)), moved = ids.filter(id => !local.has(id));
+        if (mapping.conversionId !== record.conversionId || mapping.customerId !== mapped.customerId || mapping.leadId !== objectId
+          || moved.some(id => !mapping.matters?.some(item => item.id === id))) return;
+        const target = await resolveCrmCustomerId(tx, tenantId, mapping.customerId);
+        if (!target) return;
+        const destination = { objectType: "customer" as const, objectId: target };
+        const access = await input.authorize(tx, { ...request, scope: destination });
+        targetLease = access;
+        if (!access.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId) throw new CrmError("denied", "当前客户读取资格已变化");
+        const customer = await customers.customer(target, userId);
+        if (!customer || customer.id !== target || customer.ownerId !== userId || customer.tenantId !== tenantId
+          || (await found(destination, moved)).size !== moved.length) return;
+        return { destination: { customerId: target, matterIds: moved } };
+      },
       async original(operationId) {
         const [row] = await tx.$queryRaw<Array<{ matterId: string; fingerprint: string; result: unknown }>>`SELECT "matter_id" AS "matterId",fingerprint,result
           FROM "crm_customer_matter_operations" WHERE "tenant_id"=${tenantId} AND "actor_id"=${userId} AND "operation_id"=${operationId}`;
@@ -96,6 +133,7 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
       }
     };
     const result = await work(unit);
+    await targetLease?.revalidate();
     await lease.revalidate();
     return result;
   }, { isolationLevel: "ReadCommitted" }),

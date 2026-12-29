@@ -316,10 +316,8 @@ function CustomerEditor({ customerId, tenantId, userId }: { customerId?: string;
     if (customerId && (query.error && !isTransientRefreshError(query.error)
       || query.isSuccess && !own && editor.dirty)) resetRecord();
   }, [customerId, query.error, query.isSuccess, own, editor.dirty]);
-  useEffect(() => {
-    if (!redirected || !query.data || query.error || query.isFetching || editor.busy || reconciling || journal.pending || journal.blocked || !active.current) return;
-    resetRecord(); navigate(query.data.id);
-  }, [redirected, query.data, query.error, query.isFetching, editor.busy, reconciling, journal.pending, journal.blocked]);
+  const retained = redirected && !query.error && !query.isFetching && !editor.busy && !reconciling && !journal.pending && !journal.blocked
+    ? query.data?.id : undefined;
   useEffect(() => {
     if (!query.data || redirected || query.error || editor.busy || editor.dirty || journal.pending || base?.revision === query.data.revision) return;
     setBase(query.data);
@@ -440,7 +438,9 @@ function CustomerEditor({ customerId, tenantId, userId }: { customerId?: string;
         {query.data?.archived && !query.error && <Alert type="info" title={text("客户已归档，恢复后才能继续经营", "This customer is archived; restore it before resuming business")} />}
         {redirected && <Alert type="info" title={text("客户已并入主记录", "This customer has been merged")}
           description={journal.pending ? text("先核对旧客户的原操作，再进入当前主记录。", "Reconcile the original operation before opening the retained customer.")
-            : text("正在打开当前获权的主客户。", "Opening the currently authorized retained customer.")} />}
+            : text("如有旧事项待核，请先核对原号。", "Check any pending request receipts before continuing.")} />}
+        {retained && customerId && <CustomerMatters objectType="customer" objectId={customerId} readOnly
+          redirect={{ customerId: retained, open: () => { if (active.current) { resetRecord(); navigate(retained); } } }} />}
         <QueryState loading={Boolean(customerId && query.isPending) || options.isPending} error={query.error || options.error}
           onRetry={async () => { await options.refetch(); if (customerId) await query.refetch(); }}>
           {!redirected && <>
