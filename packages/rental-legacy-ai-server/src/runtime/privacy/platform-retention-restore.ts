@@ -1,7 +1,8 @@
-/** Rental PLATFORM permits remain local even when both hosts use the same key. */
-import { createPlatformRetentionRestoreHost } from '@rental-os/ai-native-server/platform-retention';
+/** Bind the original Rental body view once. Signed pages are portable, permits are not. */
+import { createHostPlatformRetention } from '@rental-os/ai-native-server/platform-retention';
+import { AI_BODY_STORAGE } from './ai-body-storage.codec';
 export { platformRetentionKinds, type AiPlatformRetentionRestorePermit } from '@rental-os/ai-native-server/platform-retention';
 
-const host = createPlatformRetentionRestoreHost();
-export class AiPlatformRetentionRestoreVerifier extends host.Verifier {}
-export const { requirePermit: requirePlatformRestorePermit, signManifest: signPlatformRetentionManifest } = host;
+export const rentalRetention: ReturnType<typeof createHostPlatformRetention> = createHostPlatformRetention(AI_BODY_STORAGE);
+export class AiPlatformRetentionRestoreVerifier extends rentalRetention.Verifier {}
+export const { requirePermit: requirePlatformRestorePermit, signManifest: signPlatformRetentionManifest } = rentalRetention;

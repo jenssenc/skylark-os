@@ -9,7 +9,7 @@ import { PLATFORM_AI_MODEL_VIEW, PLATFORM_AI_MODEL_MANAGE } from './configuratio
 import { beginPlatformAiManagementTransaction, createPlatformAiManagementTransactions } from './platform-transactions';
 import { AiTaskRepositoryError } from './task-errors';
 import { createAiTaskBodyErasure } from './runtime/privacy/task-body-erasure';
-import { PlatformRetentionOperations } from './runtime/privacy/platform-retention';
+import { createPlatformRetentionBinding, PlatformRetentionOperations } from './runtime/privacy/platform-retention';
 
 export { AiRetentionUnknown, aiRetentionReceiptSchema, aiRetentionReceiptsSchema } from './runtime/privacy/retention-receipt';
 export { platformRetentionCleanupSchema } from './runtime/privacy/platform-retention';
@@ -33,16 +33,29 @@ const permissionKey = (user: Pick<SystemUserRow, 'permissions'>) => requestFinge
 const denied = () => new AiTaskRepositoryError('AI_ACCESS_DENIED');
 const erasePlatformBodies = createAiTaskBodyErasure([]).erasePlatformTaskBodies;
 
-/** A host registers maintenance separately from ordinary AI use. Missing data,
- * expired sessions and withdrawn scope never become successful cleanup. */
-export function createPublicPlatformRetention(input: {
+type PlatformRetentionInput = {
   db: PrismaClient;
   auth: Pick<PlatformAuthService, 'resolveAccessContext'>;
   principals: Pick<PlatformPrincipalAuthority<Tx>, 'lock'>;
   assertDataAvailable(db: Reader): Promise<void>;
   clock?: () => Date;
   restoreKeyHash?: string;
-}) {
+};
+
+/** A host registers maintenance separately from ordinary AI use. Missing data,
+ * expired sessions and withdrawn scope never become successful cleanup. */
+export function createPublicPlatformRetention(input: PlatformRetentionInput) {
+  return bindRequest(input, PlatformRetentionOperations);
+}
+
+/** Use this pair for the entire lifetime of an independent body storage view. */
+export function createHostPlatformRetention(storageMarker: symbol) {
+  const binding = createPlatformRetentionBinding(storageMarker);
+  return Object.freeze({ ...binding, createPublicPlatformRetention: (input: PlatformRetentionInput) =>
+    bindRequest(input, binding.PlatformRetentionOperations) });
+}
+
+function bindRequest(input: PlatformRetentionInput, Operations: typeof PlatformRetentionOperations) {
   if (typeof input?.assertDataAvailable !== 'function' || typeof input.db?.$transaction !== 'function'
     || typeof input.auth?.resolveAccessContext !== 'function' || typeof input.principals?.lock !== 'function') throw denied();
   const { db, auth, principals } = input;
@@ -66,7 +79,7 @@ export function createPublicPlatformRetention(input: {
       const transactions = createPlatformAiManagementTransactions<Tx>({ principalAuthority: principals, requiredPermission: permission,
         async assertDataAvailable(tx) { assertActive(); await input.assertDataAvailable(tx); assertActive(); },
         assertCurrentUser(user) { if (permissionKey(user) !== key) throw denied(); } });
-      return await work(new PlatformRetentionOperations(db, identity, {
+      return await work(new Operations(db, identity, {
         assertSelectedIdentity(_context, writing) {
           assertActive();
           if (writing && action !== 'maintain') throw denied();

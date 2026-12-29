@@ -244,7 +244,7 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 - [knowledge-persistence](src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。
 - [platform-retention](src/platform-retention.ts) 和 [runtime/platform-retention-http](src/runtime/platform-retention-http.ts) 使用原删除账、正文保护与恢复屏障。观察保持只读，维护在原 Native 事务中末次核权；提交未知按原键读取。`createPlatformRetentionController` 沿用公共请求标识。`createHostPlatformRetentionController` 要求宿主显式绑定自己的请求标识。不同宿主各自核实当前权限。
 
-  公共 `PlatformRetentionOperations` 只接受同包 `AiPlatformRetentionRestoreVerifier` 验签产生的许可。自有重放服务通过 `platform-retention` 的 `createPlatformRetentionRestoreHost` 或 `createWorkspaceRetentionRestoreHost` 创建独立实例，配对使用该实例的 `Verifier` 和 `requirePermit`。即使公钥相同，跨实例、跨范围或复制的许可也不能用于重放。两种清单验签时都核对 30 天备份期限，使用许可时复核当前范围、公钥摘要和 60 秒签发窗口。平台还会在逐条重放时复核备份期限。恢复后仍须逐范围核验。
+  公共 `PlatformRetentionOperations` 只接受同包 `AiPlatformRetentionRestoreVerifier` 验签产生的许可。需要独立正文视图的宿主使用原存储标记调用一次 `createHostPlatformRetention`，配套使用返回的操作类、请求工厂和验签器。自有重放服务通过 `platform-retention` 的 `createPlatformRetentionRestoreHost` 或 `createWorkspaceRetentionRestoreHost` 创建独立实例，配对使用该实例的 `Verifier` 和 `requirePermit`。即使公钥相同，跨实例、跨范围或复制的许可也不能用于重放。两种清单验签时都核对 30 天备份期限，使用许可时复核当前范围、公钥摘要和 60 秒签发窗口。平台还会在逐条重放时复核备份期限。恢复后仍须逐范围核验。
 
 - [task-observation](src/task-observation.ts) 按当前权限读取原 Task、事件及保存计划；[runtime/public-rental-adapter-ports](src/runtime/public-rental-adapter-ports.ts) 提供 Core 适配需要的窄事务与结果端口，其源码仅依赖公共合同与服务。
 

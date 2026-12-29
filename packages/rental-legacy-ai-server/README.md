@@ -283,7 +283,7 @@ Runner 经公共 `task-steps` 校对原登记和步骤回执，由 `task-runner-
 
 [工作空间隐私入口](src/runtime/privacy/retention.controller.ts)及[平台保留 HTTP](src/runtime/platform-retention-http.ts)沿用原清理、收据及收据列表合同，宿主提供当前 Guard 请求范围。[公共平台保留](src/platform-retention.ts)的 `observe` 只读；`maintain` 的清理和正文保护在同一 Native 先锁当前主体及所选数据，再锁 Scope／内容，提交前复核。存在未决财务或业务效果时仍保留正文。清理失应答后读原删除收据，正文保护失应答后可重看同一游标，已保护正文保持原密文。正文保护、恢复清单签发及重放仍由宿主显式调用。平台清理和收据查询复用同版公共 HTTP 控制器工厂。Rental 保留本包的三个注入标识，工作空间清理仍走原控制器。
 
-[平台恢复](src/runtime/privacy/platform-retention-restore.ts)和[工作空间恢复](src/runtime/privacy/retention-restore.ts)分别从同版 `@rental-os/ai-native-server/platform-retention` 创建独立许可集合。签名清单须在目标宿主重新验签，不能沿用公共宿主或另一范围的许可。旧版公共包缺少两个工厂时须配套升级，不能退回跨宿主共用许可。
+[平台恢复](src/runtime/privacy/platform-retention-restore.ts)和[工作空间恢复](src/runtime/privacy/retention-restore.ts)分别从同版 `@rental-os/ai-native-server/platform-retention` 创建独立许可集合。签名清单须在目标宿主重新验签，不能沿用公共宿主或另一范围的许可。平台用原正文存储标记调用一次 `createHostPlatformRetention`。请求工厂、操作类和验签器共用此绑定，仍由 Rental 宿主负责身份选择、事务参加者与受保护的业务工具。旧版公共包缺少所需工厂时须配套升级。
 
 经营政策由[原请求工厂](src/runtime/automation/human-automation-policy-request.composition.ts)进入[政策管理服务](src/runtime/automation/human-automation-policy-management.service.ts)。所选宿主保留最初 Guard 的请求身份，内部配置权限核验先由原 Guard 填充自己的验证作用域，再核当前主体与范围。确认授权和政策写入共用原事务，复用 Auth/Tenant/Core 参加者、政策 CAS 和原操作键，提交前复核当前权限及所有嵌套准备的期限。
 
