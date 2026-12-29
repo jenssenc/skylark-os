@@ -93,7 +93,16 @@ export function createSettlementsClientPort(http: FinanceClientRequest) {
       destination: { routeId: routes.transfer, params: { ...params, accountId: account.id } } })),
     { id: "invoices", title: "本业务发票", destination: { routeId: "finance-invoices", params } },
     { id: "benefits", title: "本客户优惠与积分", destination: { routeId: "finance-benefits", params: target } });
-    return { title: "费用与账单", items, emptyText: "尚无已确认费用或款项；这不表示业务金额为零。" };
+    const saved = value.lastReport;
+    if (saved) items.unshift({ id: "contract-report", title: `本合同第 ${saved.version} 版结单进度`,
+      detail: `保存于 ${saved.savedAt}。当时履约${saved.fulfillmentComplete === null ? "待核" : saved.fulfillmentComplete ? "已完成" : "未完成"}，${saved.archivedVersion ? "材料已在第 " + saved.archivedVersion + " 版归档" : "材料归档待核"}。当前应付及开票请分别核对原账和发票。` });
+    const pending = value.charges.filter(line => !line.outstandingGross.startsWith("-") && line.outstandingGross !== "0.00");
+    const due = pending.flatMap(line => line.dueAt ? [line.dueAt] : []).sort((a, b) => Date.parse(a) - Date.parse(b));
+    const summary = !value.charges.length ? "暂无已确认费用，不能据此认定余额为零。"
+      : pending.length ? `已确认费用中有 ${pending.length} 项待收。${due.length ? "已知最早到期时间 " + due[0] + "。" : ""}${due.length < pending.length ? "部分到期日待核。" : ""}`
+      : "已确认费用暂无正向待收，退款、核销和开票请分别核对。";
+    return { title: "费用与账单", description: (value.enterpriseName ? `当前合同企业：${value.enterpriseName}。` : "") + summary,
+      items, emptyText: "尚无已确认费用或款项；这不表示业务金额为零。" };
   };
   const loadMovement: ClientRoute["load"] = async (request, scope, lifetime) => {
     const value = await movement(request, scope, lifetime), target = financeScope(request), items: ClientItem[] = [

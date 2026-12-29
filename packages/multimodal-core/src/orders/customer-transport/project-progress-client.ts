@@ -44,12 +44,20 @@ export function createCustomerProjectTrackingLoad(http: OrdersClientRequest): Cl
     if (page.projectId !== id || page.offset !== query.offset || query.expectedProjectRevision !== undefined && page.projectRevision !== query.expectedProjectRevision)
       throw new ClientError("unavailable");
     const items: ClientItem[] = [];
-    for (const { number, state, progress, tracking, containerUsage } of page.rows) {
+    for (const { number, state, progress, tracking, containerUsage, billingTarget } of page.rows) {
       const segments = progress.currentPlan?.segments ?? [], planModes = [...new Set(segments.map(value => modes[value.mode]))].join("、");
       const planUntil = segments.map(segment => segment.arrivalUntil).sort((a, b) => Date.parse(b) - Date.parse(a))[0];
       items.push({ id: progress.orderId, title: number, status: state === "cancelled" ? "合同已取消" : undefined,
         detail: `${planModes ? `已确认计划：${planModes}；计划最晚到达 ${planUntil}。` : "暂无当前已确认计划。"}本合同 ${progress.totalWaybills} 份运单，${tracking.total} 条运踪记录。`,
         destination: { routeId: "transport-order", params: { id: progress.orderId } } });
+      if (billingTarget) {
+        const params = { enterpriseId: billingTarget.enterpriseId, customerId: billingTarget.customerId,
+          businessKind: "transport", businessId: progress.orderId };
+        if (billingTarget.settlements) items.push({ id: `finance-${progress.orderId}`, title: `${number} · 费用、付款与结单进度`,
+          destination: { routeId: "finance-business", params } });
+        if (billingTarget.invoices) items.push({ id: `invoices-${progress.orderId}`, title: `${number} · 发票与申请`,
+          destination: { routeId: "finance-invoices", params } });
+      }
       if (containerUsage) items.push(...contractUsageItems(progress.orderId, containerUsage));
       for (const bill of progress.waybills) {
         const times = [bill.loadedAt && `实际装载 ${bill.loadedAt}`, bill.departedAt && `实际发运 ${bill.departedAt}`, bill.arrivedAt && `实际到达 ${bill.arrivedAt}`].filter(Boolean);

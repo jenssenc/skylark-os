@@ -41,7 +41,9 @@ export class CustomerProjectTransportService {
   read(principal: CorePrincipal, projectId: string, input: unknown): Promise<CustomerProjectTransportOverview> {
     if (principal.audience !== "client") throw denied();
     return this.execution.run({ principal, permission: "orders:self", purpose: "business", write: false }, async (store, access) =>
-      CustomerProjectTransportOverview.parse(await this.collectIn({ principal, store, access }, projectId, input, this.usage)));
+      CustomerProjectTransportOverview.parse(await this.collectIn({ principal, store, access }, projectId, input, this.usage, {
+        settlements: access.settlementPermissions.includes("settlements:self"), invoices: access.invoicePermissions.includes("invoices:self")
+      })));
   }
 
   private async projectIn(context: Context, id: string) {
@@ -107,7 +109,8 @@ export class CustomerProjectTransportService {
     return { status, delivery, agreedUseCharges, observed: counts, boxes };
   }
 
-  private async collectIn(context: Context, id: string, input: unknown, usage?: CustomerProjectUsageSource) {
+  private async collectIn(context: Context, id: string, input: unknown, usage?: CustomerProjectUsageSource,
+    billing?: { settlements: boolean; invoices: boolean }) {
     const projectId = Id.parse(id), query = CustomerProjectTransportQuery.parse(input);
     const project = await this.projectIn(context, projectId), ids = project.contractIds;
     if (query.expectedProjectRevision !== undefined && query.expectedProjectRevision !== project.revision) throw stale();
@@ -145,7 +148,10 @@ export class CustomerProjectTransportService {
       const fresh = checkedContract(await context.store.orders.get("order", order.id), current, order.id);
       if (!await this.readable(context, fresh)) continue;
       if (fresh.revision !== order.revision || fresh.enterpriseId !== order.enterpriseId || fresh.customerId !== order.customerId) throw stale();
-      visible.push(row);
+      // 仅给本人普通页面提供定位。账票页面逐合同复权，运踪任务不取得账票范围。
+      const billingTarget = billing && (billing.settlements || billing.invoices) && fresh.customerUserId === context.access.userId
+        ? { ...billing, enterpriseId: fresh.enterpriseId, customerId: fresh.customerId } : undefined;
+      visible.push({ ...row, ...(billingTarget ? { billingTarget } : {}) });
     }
     return { projectId, projectRevision: project.revision, number: project.number, mode: project.mode,
       offset: query.offset, previousOffset: query.offset === 0 ? null : query.offset - pageSize,

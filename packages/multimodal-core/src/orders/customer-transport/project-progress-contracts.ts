@@ -37,6 +37,8 @@ export const CustomerProjectContractUsage = z.discriminatedUnion("status", [
 export type CustomerProjectContractUsage = z.infer<typeof CustomerProjectContractUsage>;
 /** 普通项目页面可附原履约和箱况；任务成果仍使用未扩充的进度合同。 */
 export const CustomerProjectTransportOverview = CustomerProjectTransportProgress.extend({
-  rows: z.array(projectContract.extend({ containerUsage: CustomerProjectContractUsage.optional() }).strict()).max(CUSTOMER_PROJECT_CONTRACT_LIMIT),
+  rows: z.array(projectContract.extend({ containerUsage: CustomerProjectContractUsage.optional(),
+    billingTarget: z.object({ enterpriseId: Id, customerId: Id, settlements: z.boolean(), invoices: z.boolean() }).strict().optional()
+  }).strict()).max(CUSTOMER_PROJECT_CONTRACT_LIMIT),
 }).strict();
 export type CustomerProjectTransportOverview = z.infer<typeof CustomerProjectTransportOverview>;
