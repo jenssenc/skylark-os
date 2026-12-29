@@ -67,18 +67,19 @@ export function WaitlistConversions({ client, scope, period, openIntent, product
   const data = expanded && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   const at = (value?: string) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(locale) : t("未提供");
   const origin = (row: Conversion) => row.intentId ? <>
+    {compact && <div>{row.intentId}</div>}
     <Button type="link" onClick={() => {
       if (allowed() && row.intentId && data?.rows.includes(row)) openIntent(row.intentId);
-    }}>{row.intentId}</Button>
+    }}>{compact ? t("候补详情") : row.intentId}</Button>
     {!intentId && <Button type="link" onClick={() => change({ conversionIntent: row.intentId, conversionSource: "intent", conversionStage: undefined })}>
       {t("仅看这条候补")}</Button>}
   </> : t(sources[row.source]);
-  const quoteLink = (row: Conversion) => <Button type="link" title={t("查看原报价")} onClick={() => {
+  const quoteLink = (row: Conversion) => <>{compact && <div>{row.quoteId}</div>}<Button type="link" title={t("查看原报价")} onClick={() => {
     if (allowed() && data?.rows.includes(row)) setQuote(row);
-  }}>{row.quoteId}</Button>;
-  const order = (row: Conversion) => row.orderId ? <Button type="link" onClick={() => {
+  }}>{compact ? t("查看原报价") : row.quoteId}</Button></>;
+  const order = (row: Conversion) => row.orderId ? <>{compact && <div>{row.orderId}</div>}<Button type="link" onClick={() => {
     if (allowed() && row.orderId && data?.rows.includes(row)) navigation.openOrder(row.orderId);
-  }}>{row.orderId}</Button> : "—";
+  }}>{compact ? t("查看原订单") : row.orderId}</Button></> : "—";
   const state = (row: Conversion) => <DataTableStatus variant="soft" tone={row.stage === "cancelled" ? "warning" : row.stage === "converted" ? "success" : "neutral"}>
     {t(row.cancellation === "payment_timeout" ? "待支付超时自动取消" : row.cancellation === "unknown" ? "已撤单，原因待核" : stages[row.stage])}
   </DataTableStatus>;

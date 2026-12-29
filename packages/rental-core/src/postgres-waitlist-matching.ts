@@ -99,9 +99,16 @@ export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "
 /** 同一取货店的一批方案共用原预占。按双方冻结缓冲筛半开区间，耗材、在租、承运和异常行留给原规则核对。 */
 export async function readWaitlistReservations(tx: Pick<RentalCoreFactTransaction, "$queryRaw">,
   tenantId: string, workspaceId: string, locationId: string, groups: string[], batch: WaitlistStockRead, at: Date, limit: number) {
-  const periods = [batch, ...batch.additional ?? []].map(row => bufferedRentalPeriod(row.startAt, row.endAt, row.ruleSnapshot));
-  // 跨月备选之间的空档不占事实限额，同一预占与多个窗口相交也只返回一次。
-  const windows = join(periods.map(row => sql`(${postgresUtc(new Date(row.startAt))},${postgresUtc(new Date(row.endAt))})`));
+  // 同一时段换型、相邻改期只筛一次原预占。保留不连续窗口间的空档，单份报价仍用自己的冻结缓冲。
+  const periods = [batch, ...batch.additional ?? []].map(row => bufferedRentalPeriod(row.startAt, row.endAt, row.ruleSnapshot))
+    .sort((a, b) => Date.parse(a.startAt) - Date.parse(b.startAt));
+  const spans: typeof periods = [];
+  for (const period of periods) {
+    const last = spans.at(-1);
+    if (!last || Date.parse(period.startAt) > Date.parse(last.endAt)) spans.push(period);
+    else if (Date.parse(period.endAt) > Date.parse(last.endAt)) last.endAt = period.endAt;
+  }
+  const windows = join(spans.map(row => sql`(${postgresUtc(new Date(row.startAt))},${postgresUtc(new Date(row.endAt))})`));
   const consumables = batch.consumableIds ?? groups;
   type Reservation = {
     tenantId: string; workspaceId: string; locationId: string; itemGroupId: string; quantity: number; releasedQuantity: number;
@@ -237,12 +244,13 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     const assetId = control.assetIds[0];
     add({ assetId, orderId: "control:" + assetId, status: "asset_control", startAt: control.startAt, endAt: control.endAt });
   }
-  // 同一批只读一次连续可排实物的必要属性。前后单来自所有地点，证照和附件不得跨方案借用判定结论。
+  // 同一批只读一次连续可排实物的必要属性。按各方案的归还地点、时区、实际租期复核证照和附件。
   const continuous = new Map<string, Asset[]>();
   const fields = new Set<string>(), ids = new Set<string>();
+  const equipmentGroups = new Set<string>();
   const selections = windows.map(window => {
     const period = bufferedRentalPeriod(window.startAt, window.endAt, window.ruleSnapshot);
-    const key = JSON.stringify([period.startAt, period.endAt, window.returnLocationId ?? window.fulfillmentLocationId]);
+    const key = JSON.stringify([period.startAt, period.endAt, window.fulfillmentLocationId, window.returnLocationId ?? window.fulfillmentLocationId]);
     let rows = continuous.get(key);
     if (!rows) {
       const request = { ...window, allocations: [] };
@@ -264,11 +272,12 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     if (documents) fields.add("inspectionExpiry");
     if (window.categoryCode === "vehicle") fields.add("insuranceExpiry");
     const review = window.reviewEquipment;
+    if (review) for (const group of review.required.keys()) equipmentGroups.add(group);
     for (const field of review?.assetFields ?? []) fields.add(field);
     if (documents || review?.assetFields.length) for (const asset of rows) {
       if (documents || review?.required.has(asset.itemGroupId)) ids.add(asset.id);
     }
-    return rows;
+    return { rows, capacityKey: JSON.stringify([key, window.categoryCode, window.timeZone, window.endAt]) };
   });
   const rows = ids.size ? await tx.$queryRaw<Array<{ id: string; attributes: Record<string, unknown> }>>(sql`
     SELECT a.id,jsonb_object_agg(field.code,a.attributes->field.code) AS attributes
@@ -276,15 +285,33 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId} AND a."locationId"=${batch.fulfillmentLocationId}
       AND a.id IN (${join([...ids])}) AND a.attributes ? field.code GROUP BY a.id`) : [];
   const attributes = new Map(rows.map(row => [row.id, row.attributes]));
-  const [capacity, ...additional] = windows.map((window, i) =>
-    windowCapacity(window, selections[i], attributes, occupancy, inTransit));
+  // 同地点同租期的替代方案可复用实物计数。附件关系、指定单件和硬条件依赖各自的整单，必须逐份核实。
+  const counts = new Map<string, ReturnType<typeof windowCapacity>>();
+  const [capacity, ...additional] = windows.map((window, i) => {
+    const { rows, capacityKey } = selections[i];
+    let totals = counts.get(capacityKey);
+    if (!totals) {
+      totals = windowCapacity(window, rows, attributes, occupancy, inTransit, equipmentGroups);
+      counts.set(capacityKey, totals);
+    }
+    const { confirmed, planned, qualified, eligibleUnits } = totals;
+    const review = window.reviewEquipment;
+    let equipment: ReturnType<WaitlistEquipmentReview["verify"]> | undefined;
+    if (review?.required.size && [...review.required].every(([id, quantity]) => (qualified.get(id) ?? 0) >= quantity)) {
+      const fields = new Set(review.assetFields);
+      const selected = [...review.required.keys()].flatMap(id => eligibleUnits.get(id) ?? []);
+      equipment = review.verify(selected.map(({ id, itemGroupId }) => ({ id, itemGroupId,
+        attributes: Object.fromEntries(Object.entries(attributes.get(id) ?? {}).filter(([key]) => fields.has(key))) })));
+    }
+    return { confirmed, planned, qualified, equipment };
+  });
   return { capacity, additional, inTransit };
 }
 
 function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes: Map<string, Record<string, unknown>>,
-  occupancy: Map<string, AssignmentOccupancy[]>, inTransit: ReadonlySet<string>) {
+  occupancy: Map<string, AssignmentOccupancy[]>, inTransit: ReadonlySet<string>, equipmentGroups: ReadonlySet<string>) {
   const confirmed = new Map<string, number>(), planned = new Map<string, number>(), qualified = new Map<string, number>();
-  const eligibleUnits: Asset[] = [];
+  const eligibleUnits = new Map<string, Asset[]>();
   for (const asset of continuous) {
     const id = asset.itemGroupId;
     const values = attributes.get(asset.id);
@@ -295,15 +322,11 @@ function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes:
     confirmed.set(id, (confirmed.get(id) ?? 0) + 1);
     if (!eligible) continue;
     qualified.set(id, (qualified.get(id) ?? 0) + 1);
-    if (window.reviewEquipment?.required.has(id)) eligibleUnits.push(asset);
+    if (equipmentGroups.has(id)) {
+      const units = eligibleUnits.get(id) ?? [];
+      units.push(asset);
+      eligibleUnits.set(id, units);
+    }
   }
-  // 只把原能力实际使用的覆盖项交给本次判定。库存快照与客户方案均不携带单件编号和属性。
-  const review = window.reviewEquipment;
-  let equipment: ReturnType<WaitlistEquipmentReview["verify"]> | undefined;
-  if (review && eligibleUnits.length && [...review.required].every(([id, quantity]) => (qualified.get(id) ?? 0) >= quantity)) {
-    const fields = new Set(review.assetFields);
-    equipment = review.verify(eligibleUnits.map(({ id, itemGroupId }) => ({ id, itemGroupId,
-      attributes: Object.fromEntries(Object.entries(attributes.get(id) ?? {}).filter(([key]) => fields.has(key))) })));
-  }
-  return { confirmed, planned, qualified, equipment };
+  return { confirmed, planned, qualified, eligibleUnits };
 }

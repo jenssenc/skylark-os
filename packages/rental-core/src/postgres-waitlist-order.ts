@@ -6,7 +6,7 @@ import { sumMoney } from "./money";
 import { assertQuoteReadAccess } from "./server-quote-access";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
-import type { WaitlistQuote, WaitlistReceipt } from "./waitlist";
+import type { WaitlistInsight, WaitlistQuote, WaitlistReceipt } from "./waitlist";
 
 function personalKey(scope: WaitScope, customerId: string, operationId: string) {
   return hash([scope.tenantId, scope.workspaceId, "client", customerId, operationId]);
@@ -30,6 +30,10 @@ export function verifyWaitConsumption(tx: object, key: string | null, quoteId: s
   binding.delete(tx);
 }
 interface QuoteProof { request: unknown; originalInputHash: string; originalOperationKey: string }
+export type WaitConversionSelection = Pick<WaitlistInsight["trades"][number], "quoteId" | "intentId" | "kind" | "currency" | "orderId" | "cancelled"> & {
+  instant: boolean; customerId: string; observationId: string; quoteOperationId: string; orderOperationId: string | null;
+  quoted: string; taxRate: string;
+};
 // 报价和建单共用同一来源链。当次找货也必须回到本人原观察，不能认领员工预览。
 // JSONB 包含关系允许字段子集，且不区分数组顺序或重复项；来源核对必须整份候选相等。
 function selectionSource(join: ReturnType<typeof sql>) {
@@ -38,10 +42,15 @@ function selectionSource(join: ReturnType<typeof sql>) {
     AND v."intentId" IS NOT DISTINCT FROM s."intentId" AND v.revision IS NOT DISTINCT FROM s.revision
     AND v."customerId"=s."customerId" AND v."actorId"=s."customerId" AND v.source='personal'
     AND v.result->>'status'='available' AND v.result->>'observedAt'=s.candidate->>'observedAt'
-    AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.result->'candidates')='array'
-      THEN v.result->'candidates' ELSE '[]'::jsonb END) AS choices(plan) WHERE choices.plan=s.candidate)
+    AND v.result->>'observedAt'=to_char(v."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AND v."observedAt"<=s."createdAt"
+    AND s.candidate->>'kind' IN ('original','substitute','location','reschedule')
+    AND (SELECT count(*)=1 AND bool_and(choices.plan=s.candidate)
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(v.result->'candidates')='array'
+        THEN v.result->'candidates' ELSE '[]'::jsonb END) AS choices(plan)
+      WHERE choices.plan->>'candidateId'=s.candidate->>'candidateId')
   ${join} rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
     AND q.request->>'customerId'=s."customerId" AND q.request->>'customerType'='personal'
+    AND q."createdAt"=s."createdAt" AND q."expiresAt">s."createdAt"
     AND q."sourceSnapshot"->>'version'='rental-quote-source-1'
     AND q."sourceSnapshot"->>'audience'='client' AND q."sourceSnapshot"->'actor'->>'kind'='customer'
     AND q."sourceSnapshot"->'actor'->>'id'=s."customerId" AND q."sourceSnapshot"->>'workspaceId'=s."workspaceId"
@@ -66,27 +75,62 @@ function quoteKey(scope: WaitScope, customerId: string, operationId: string) {
 export function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: string, operationId: string) {
   return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
 }
-/** 在统计的同一快照内按已获权的报价号分批复核。请求只在服务端算摘要，不随整份统计清单常驻或返回。 */
-export async function verifyWaitTradeKeys(tx: WaitTx, scope: WaitScope, sources: readonly { quoteId: string; orderId: string | null }[],
-  projection: "counts" | "quotes") {
+/** 只按同一快照里的报价号成批取请求及原本人收据。请求仅在本批计算摘要，不随统计结果保留。 */
+export async function verifyWaitTradeKeys(tx: WaitTx, scope: WaitScope, sources: readonly WaitConversionSelection[]) {
+  const conflict = () => new ConflictException("候补原报价或原建单操作依据不一致，暂不能汇总");
+  type Proof = QuoteProof & Parameters<typeof assertQuoteReadAccess>[0] & {
+    quoteId: string; candidateId: string; revision: number | null; observedAt: Date; demand: unknown;
+    orderKey: string | null; quoteHash: string; orderHash: string | null; valid: boolean | null };
   for (let start = 0; start < sources.length; start += 256) {
     const batch = sources.slice(start, start + 256);
-    const orders = new Map(batch.map(s => [s.quoteId, s.orderId]));
-    const rows = await tx.$queryRaw<Array<QuoteProof & Parameters<typeof assertQuoteReadAccess>[0] & {
-      quoteId: string; customerId: string; quoteOperationId: string;
-      orderKey: string | null; orderOperationId: string | null }>>(sql`SELECT s."quoteId",s."customerId",s."quoteOperationId",
-      s."orderKey",s."orderOperationId",q.request,q."originalOperationKey",q."originalInputHash",q."tenantId"
-      ${projection === "quotes" ? sql`,q."sourceSnapshot",q."serviceSnapshots"` : sql``}
-      FROM rental_waitlist_selections s JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
-      WHERE s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
-        AND s."quoteId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...orders.keys()])} AS JSONB)))`);
-    if (rows.length !== batch.length || rows.some(row => !originalQuote(row, scope, row.customerId, row.quoteOperationId)
-      || (orders.get(row.quoteId) !== null && (!row.orderOperationId || row.orderKey !== tradeKey(scope, row.customerId, row.orderOperationId)))))
-      throw new ConflictException("候补原报价或原建单操作依据不一致，暂不能汇总");
-    // 能看到原清单不等于能看报价。服务落点也可能来自正式报价快照；详情总数和跨页筛选必须先核完整集合。
-    if (projection === "quotes") for (const row of rows) {
-      if (!row.sourceSnapshot || !Array.isArray(row.serviceSnapshots)) throw new ConflictException("候补原报价范围不完整，请核对原单");
+    const keys = batch.map(source => ({ quoteId: source.quoteId,
+      quoteKey: personalKey(scope, source.customerId, source.quoteOperationId),
+      orderKey: source.orderOperationId ? personalKey(scope, source.customerId, source.orderOperationId) : null }));
+    const rows = await tx.$queryRaw<Proof[]>(sql`SELECT s."quoteId",s.revision,s."orderKey",s.candidate->>'candidateId' AS "candidateId",
+      v."observedAt",v.result->'demand' AS demand,q.request,q."originalOperationKey",q."originalInputHash",q."tenantId",
+      q."sourceSnapshot",q."serviceSnapshots",a."requestHash" AS "quoteHash",b."requestHash" AS "orderHash",
+      a.status='succeeded' AND a."orderId" IS NULL AND a.response->>'tenantId'=s."tenantId" AND a.response->>'workspaceId'=s."workspaceId"
+        AND a.response->>'actorId'=s."customerId" AND a.response->>'customerId'=s."customerId" AND a.response->>'requestHash'=a."requestHash"
+        AND a.response#>>'{receipt,state}'='committed' AND a.response#>>'{receipt,action}'='quote'
+        AND a.response#>>'{receipt,operationId}'=s."quoteOperationId" AND a.response#>>'{receipt,quote,quoteId}'=q.id
+        AND a.response#>>'{receipt,intentId}' IS NOT DISTINCT FROM s."intentId"
+        AND a.response#>>'{receipt,revision}' IS NOT DISTINCT FROM s.revision::text
+        AND a.response#>>'{receipt,quote,expiresAt}'=to_char(q."expiresAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        AND a.response#>>'{receipt,quote,currency}'=q.currency
+        AND a.response#>'{receipt,quote,payableAmount}'=to_jsonb(q."payableAmount")
+        AND a.response#>'{receipt,quote,receivableAmount}'=to_jsonb(q."receivableAmount")
+        AND a.response#>'{receipt,quote,depositAmount}'=to_jsonb(q."depositAmount")
+        AND a.response#>'{receipt,quote,preAuthAmount}'=to_jsonb(q."preAuthAmount")
+        AND (b.id IS NULL OR (b.status='succeeded' AND b."orderId" IS NULL AND b.response->>'tenantId'=s."tenantId"
+          AND b.response->>'workspaceId'=s."workspaceId" AND b.response->>'actorId'=s."customerId"
+          AND b.response->>'customerId'=s."customerId" AND b.response->>'requestHash'=b."requestHash"
+          AND b.response#>>'{receipt,operationId}'=s."orderOperationId" AND b.response#>>'{receipt,action}'='order'
+          AND b.response#>>'{receipt,state}'='committed' AND b.response#>>'{receipt,orderId}'=s."orderId"
+          AND b.response#>>'{receipt,intentId}' IS NOT DISTINCT FROM s."intentId"
+          AND b.response#>>'{receipt,revision}' IS NOT DISTINCT FROM (s.revision+1)::text)) AS valid
+      FROM jsonb_to_recordset(CAST(${JSON.stringify(keys)} AS JSONB)) k("quoteId" text,"quoteKey" text,"orderKey" text)
+      JOIN rental_waitlist_selections s ON s."quoteId"=k."quoteId" AND s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
+      JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
+      JOIN rental_waitlist_observations v ON v."tenantId"=s."tenantId" AND v."workspaceId"=s."workspaceId" AND v.id=s."observationId"
+      LEFT JOIN rental_order_idempotency_records a ON a."tenantId"=s."tenantId" AND a."workspaceId"=s."workspaceId"
+        AND a.action='waitlist.command' AND a."idempotencyKey"=k."quoteKey"
+      LEFT JOIN rental_order_idempotency_records b ON b."tenantId"=s."tenantId" AND b."workspaceId"=s."workspaceId"
+        AND b.action='waitlist.command' AND b."idempotencyKey"=k."orderKey"`);
+    if (rows.length !== batch.length) throw conflict();
+    const proofs = new Map(rows.map(row => [row.quoteId, row]));
+    for (const { quoteId, customerId, intentId, quoteOperationId, orderId, orderOperationId } of batch) {
+      const row = proofs.get(quoteId);
+      if (!row?.valid || !row.sourceSnapshot || !Array.isArray(row.serviceSnapshots) || !row.candidateId || !quoteOperationId
+        || (intentId ? !row.revision : !row.demand)
+        || !originalQuote(row, scope, customerId, quoteOperationId)) throw conflict();
       assertQuoteReadAccess(row);
+      const source = intentId ? { intentId, expectedRevision: row.revision } : { demand: row.demand };
+      if (row.quoteHash !== hash({ action: "quote", input: { operationId: quoteOperationId, source,
+        candidateId: row.candidateId, observedAt: row.observedAt.toISOString(), confirmed: true } })) throw conflict();
+      // 断线补关联不补造第二份候补收据。原建单成功收据必须存在；若另有候补收据，必须同号同请求。
+      if (orderId && (!orderOperationId || row.orderKey !== tradeKey(scope, customerId, orderOperationId)
+        || row.orderHash !== null && row.orderHash !== hash({ action: "order", input: {
+          operationId: orderOperationId, quoteId, quoteOperationId, confirmed: true } }))) throw conflict();
     }
   }
 }

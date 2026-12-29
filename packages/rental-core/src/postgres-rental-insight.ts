@@ -1,6 +1,7 @@
 /** 联合经营只消费同一快照内的原查询、报价与已归属金额。缺件和整单分开，避免一张单按缺件数放大。 */
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
+import { z } from "zod";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
 import { isValidTimeZone } from "./business-day";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
@@ -8,9 +9,10 @@ import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./indu
 import { sumMoney } from "./money";
 import { periodAuthority } from "./postgres-asset-accounting";
 import { postgresUtc } from "./postgres-utc";
-import { waitOrderProof } from "./postgres-waitlist-order";
+import type { WaitConversionSelection } from "./postgres-waitlist-order";
 import { WAITLIST_ANALYZE, WAITLIST_VIEW, type WaitlistInsight, type WaitlistPeriod } from "./waitlist";
 import { waitActor, type WaitActor, type WaitTx } from "./waitlist-authority";
+import { waitId } from "./waitlist-validation";
 import type { RentalHttpApplications } from "./http-applications";
 import type { AssetAccounting } from "./asset-accounting";
 
@@ -18,25 +20,69 @@ export type InsightCore = Pick<RentalHttpApplications["core"], "orderAssetAccoun
 type Range = { at: Date; base: ReturnType<typeof sql>; instant: ReturnType<typeof sql>; locations?: string };
 type Demand = WaitlistInsight["demands"][number];
 type Trade = WaitlistInsight["trades"][number];
-type Selection = Pick<Trade,"intentId" | "kind" | "quoteId" | "currency" | "orderId"> & {
-  customerId: string; operationId: string | null; quoted: string; taxRate: string;
-};
 const cannotVerify = () => new ConflictException("候补成交与原订单或原报价不一致，请先核对来源");
 const narrow = () => new ConflictException("联合核对的原件较多，请缩短登记区间或选择地点和型号");
 const iso = (at: Date | null) => at?.toISOString() ?? null;
 
+const requested = z.object({ lineId: waitId, itemGroupId: waitId, quantity: z.number().int().min(1).max(100000) });
+const linesAtRevision = z.array(requested.extend({ parentLineId: waitId.optional() })).min(1).max(100);
+const observedLines = z.array(requested.extend({ unit: z.string().min(1).max(191).nullable(),
+  status: z.enum(["satisfied", "blocked", "unknown"]) }).strict()).min(1).max(100);
+const observedPools = z.array(z.object({ itemGroupId: waitId, lineId: waitId, lineIds: z.array(waitId).min(1).max(100).optional(),
+  missingQuantity: z.number().int().positive().safe().optional() })).min(1);
+type Snapshot = { requested: unknown; inventoryAt: Date | null; inventoryRevision: number | null;
+  inventoryComplete: boolean | null; observed: unknown; parts: unknown; observedAt: string | null };
+
+/** 原行和库存池分开投影。旧观察仅保存首行，保留整池缺量，不能据此为共用行分摊缺量或补算可用库存。 */
+function inventoryAtShortage(row: Snapshot) {
+  const source = linesAtRevision.safeParse(row.requested).data;
+  if (!source || new Set(source.map(line => line.lineId)).size !== source.length) throw cannotVerify();
+  const requestedLines: Demand["requestedLines"] = source.map(line => ({ ...line, unit: null, status: "unknown" }));
+  const inventoryPools: Demand["inventoryPools"] = [];
+  const inventoryAt = iso(row.inventoryAt);
+  const result = { requestedLines, inventoryPools, inventoryAt, inventoryRevision: row.inventoryRevision,
+    inventoryComplete: row.inventoryComplete, lines: requestedLines.length };
+  if (!inventoryAt) return result;
+  const pools = observedPools.safeParse(row.parts).data;
+  if (row.observedAt !== inventoryAt || !pools || !row.inventoryRevision || new Set(pools.map(p => p.itemGroupId)).size !== pools.length)
+    throw cannotVerify();
+  const lines = new Map(requestedLines.map(line => [line.lineId, line]));
+  const affected = new Set<string>();
+  for (const pool of pools) {
+    const ids = pool.lineIds;
+    if (!lines.has(pool.lineId) || ids && (ids[0] !== pool.lineId || new Set(ids).size !== ids.length || ids.some(id => !lines.has(id))))
+      throw cannotVerify();
+    // 旧版只有一行的清单可唯一确定来源。多行的旧说明文字不作结构化依据。
+    const lineIds = ids ?? (lines.size === 1 ? [pool.lineId] : []);
+    for (const id of lineIds) affected.add(id);
+    inventoryPools.push({ itemGroupId: pool.itemGroupId, lineIds, missingQuantity: pool.missingQuantity ?? null });
+  }
+  if (row.observed === null) return { ...result, inventoryComplete: null };
+  const observations = observedLines.safeParse(row.observed).data;
+  if (!observations || observations.length !== lines.size || new Set(observations.map(v => v.lineId)).size !== lines.size
+    || inventoryPools.some(p => !p.lineIds.length)) throw cannotVerify();
+  for (const item of observations) {
+    const line = lines.get(item.lineId);
+    if (!line || item.itemGroupId !== line.itemGroupId || item.quantity !== line.quantity
+      || item.status === "satisfied" && affected.has(item.lineId) || item.status === "blocked" && !affected.has(item.lineId))
+      throw cannotVerify();
+    line.status = item.status;
+    line.unit = item.unit;
+  }
+  return result;
+}
+
 async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }: Range): Promise<Demand[]> {
   // 同一排队期内只合并清单完全相同的观察。修改联系偏好、暂停和转单保留已观察的缺件。
-  type Pool = Demand["shortages"][number];
-  type Entry = Pick<Demand,"intentId" | "revision" | "status" | "lines"> & {
+  type Entry = Pick<Demand,"intentId" | "revision" | "status"> & Snapshot & {
     requestedAt: Date; lastCheckedAt: Date | null; missingAt: Date | null; recoveredAt: Date | null;
-    firstPart: Pick<Pool, "lineId" | "itemGroupId" | "reason" | "missingQuantity"> | null;
-    firstAt: Date | null; lastAt: Date | null; lastQuantity: number | null; restoredAt: Date | null;
+    shortages: Demand["shortages"] | null;
   };
   const rows = await tx.$queryRaw<Entry[]>(sql`${base}, selected AS (
       SELECT * FROM cohort ORDER BY "createdAt" DESC,id LIMIT 1001
     ), observations AS (
       SELECT c.id,o."observedAt",o.id AS observation,o.result->'shortages' AS parts,
+        o.revision,o.result->>'observedAt' AS original_at,o.result->'originalInventory' AS observed,o.result->'complete' AS complete,
         o.result->>'status'='available' AND o.result->'candidates' @> '[{"kind":"original"}]'::jsonb AS original
       FROM selected c JOIN rental_waitlist_observations o ON o."tenantId"=${actor.tenantId} AND o."workspaceId"=${actor.workspaceId}
         AND o."customerId"=c."customerId" AND o."intentId"=c.id AND o."observedAt"<=${postgresUtc(at)} AND o.revision<=c.revision
@@ -51,6 +97,9 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
     ), summary AS (
       SELECT id,MAX("observedAt") AS checked,MIN("observedAt") FILTER (WHERE jsonb_array_length(parts)>0) AS missing,
         MIN(restored) FILTER (WHERE jsonb_array_length(parts)>0) AS recovered FROM checks GROUP BY id
+    ), latest AS (
+      SELECT DISTINCT ON (id) id,"observedAt",revision,parts,original_at,observed,complete FROM observations
+      WHERE jsonb_array_length(parts)>0 ORDER BY id,"observedAt" DESC,observation DESC
     ), deficits AS (
       SELECT id,"observedAt",observation,part,restored,part->>'itemGroupId' AS pool
       FROM checks CROSS JOIN LATERAL jsonb_array_elements(parts) part
@@ -59,46 +108,31 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
         first_value(part) OVER history AS first_part,first_value("observedAt") OVER history AS first_at
       FROM deficits WINDOW history AS (PARTITION BY id,pool ORDER BY "observedAt",observation)
       ORDER BY id,pool,"observedAt" DESC,observation DESC
+    ), histories AS (
+      -- 先按意向汇齐各池历史，再取一次原清单及逐行库存，避免每个缺件池重复传输整份清单。
+      SELECT id,jsonb_agg(jsonb_build_object(
+        'lineId',first_part->>'lineId','itemGroupId',pool,'reason',first_part->>'reason',
+        'firstMissingAt',to_char(first_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'lastMissingAt',to_char(last_at,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'lastMissingQuantity',quantity,'recoveredAt',to_char(restored,'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      ) || CASE WHEN first_part->>'missingQuantity' IS NOT NULL THEN jsonb_build_object('missingQuantity',first_part->'missingQuantity')
+        ELSE '{}'::jsonb END ORDER BY first_at,pool) AS shortages FROM pools GROUP BY id
     ) SELECT c.id AS "intentId",c.status,c.revision,c."createdAt" AS "requestedAt",s.checked AS "lastCheckedAt",
-        s.missing AS "missingAt",s.recovered AS "recoveredAt",jsonb_array_length(c.snapshot#>'{fields,demand,lines}') AS lines,
-        p.first_part AS "firstPart",p.first_at AS "firstAt",p.last_at AS "lastAt",p.quantity AS "lastQuantity",p.restored AS "restoredAt"
-      FROM selected c LEFT JOIN summary s ON s.id=c.id LEFT JOIN pools p ON p.id=c.id
-      ORDER BY c."createdAt" DESC,c.id,p.first_at,p.pool`);
-  const demands = new Map<string, Demand>();
-  for (const row of rows) {
-    const { intentId, revision, status, lines, firstPart } = row;
+        s.missing AS "missingAt",s.recovered AS "recoveredAt",c.snapshot#>'{fields,demand,lines}' AS requested,
+        l."observedAt" AS "inventoryAt",l.revision AS "inventoryRevision",l.original_at AS "observedAt",
+        l.observed,l.parts,l.complete AS "inventoryComplete",h.shortages
+      FROM selected c LEFT JOIN summary s ON s.id=c.id LEFT JOIN histories h ON h.id=c.id LEFT JOIN latest l ON l.id=c.id
+      ORDER BY c."createdAt" DESC,c.id`);
+  if (rows.length > 1000) throw narrow();
+  return rows.map(row => {
+    const { intentId, revision, status, shortages } = row;
+    if (shortages?.some(pool => !pool.lineId || !pool.itemGroupId || !pool.reason
+      || [pool.missingQuantity, pool.lastMissingQuantity].some(n => n != null && (!Number.isSafeInteger(n) || n < 1)))) throw cannotVerify();
     // 预约结束、预计修好和替代有货均不证明原清单届时能恢复。
-    const demand: Demand = demands.get(intentId) ?? { intentId, revision, status, lines, shortages: [],
+    return { intentId, revision, status, ...inventoryAtShortage(row), shortages: shortages ?? [],
       requestedAt: row.requestedAt.toISOString(), lastCheckedAt: iso(row.lastCheckedAt),
       missingAt: iso(row.missingAt), recoveredAt: iso(row.recoveredAt), expectedAt: null };
-    if (firstPart && row.firstAt && row.lastAt) demand.shortages.push({ lineId: firstPart.lineId,
-      itemGroupId: firstPart.itemGroupId, reason: firstPart.reason, missingQuantity: firstPart.missingQuantity,
-      firstMissingAt: row.firstAt.toISOString(), lastMissingAt: row.lastAt.toISOString(),
-      lastMissingQuantity: row.lastQuantity, recoveredAt: iso(row.restoredAt) });
-    demands.set(intentId, demand);
-  }
-  if (demands.size > 1000) throw narrow();
-  return [...demands.values()];
-}
-
-async function selections(tx: WaitTx, actor: WaitActor, { base, at, instant, locations }: Range) {
-  return tx.$queryRaw<Selection[]>(sql`${base} SELECT s."intentId",s."quoteId",s."customerId",s.candidate->>'kind' AS kind,
-      q.currency,q."payableAmount"::text AS quoted,q."taxRate"::text AS "taxRate",
-      CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId",s."orderOperationId" AS "operationId"
-    FROM rental_waitlist_selections s JOIN rental_waitlist_observations o ON o.id=s."observationId"
-      AND o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId" AND o."customerId"=s."customerId"
-      AND o."intentId" IS NOT DISTINCT FROM s."intentId" AND o.revision IS NOT DISTINCT FROM s.revision
-      AND o.source='personal' AND o."actorId"=s."customerId" AND o.result->>'status'='available'
-      AND o.result->'candidates' @> jsonb_build_array(s.candidate)
-    JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
-      AND q.request->>'customerId'=s."customerId" AND q."sourceSnapshot"->>'audience'='client'
-      AND q."sourceSnapshot"->'actor'->>'id'=s."customerId" AND q.request->>'customerType'='personal'
-      AND q."sourceSnapshot"->'actor'->>'kind'='customer' AND q."sourceSnapshot"->>'workspaceId'=s."workspaceId"
-      AND q."sourceSnapshot"->>'tenantId'=s."tenantId"
-    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
-      AND (EXISTS (SELECT 1 FROM cohort c WHERE c.id=s."intentId" AND c."customerId"=s."customerId") OR s."observationId" IN (${instant}))
-      ${actor.locations ? sql`AND o.places <@ CAST(${locations} AS JSONB)` : sql``}
-    ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1001`);
+  });
 }
 
 // 服务月、交接次数和缺件数都不能放大现金。逐件份额由原订单核定，此处只核截至时点及守恒。
@@ -160,7 +194,7 @@ function groupTrades(rows: Trade[]) {
 }
 
 export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: WaitlistPeriod, range: Range,
-  core: InsightCore, visible: (tx: WaitTx, actor: WaitActor, ids: string[]) => Promise<Set<string>>,
+  core: InsightCore, selections: () => Promise<readonly WaitConversionSelection[]>,
   entitlement: RentalIndustryEntitlement<WaitTx>): Promise<WaitlistInsight> {
   const { tenantId, workspaceId } = actor;
   const current = async () => {
@@ -173,18 +207,18 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
   const [setting] = await tx.$queryRaw<{ zone: string }[]>(sql`SELECT settings #>> '{calendar,timeZone}' AS zone FROM rental_tenant_business_settings
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}`);
   if (!setting?.zone || !isValidTimeZone(setting.zone)) throw new ConflictException("联合核对需要有效的营业时区");
-  const demands = await readDemand(tx, actor, range), chosen = await selections(tx, actor, range);
+  // 通过资产与候补两侧准入后，才在本事务取与转化明细相同的已核集合。未成交的报价也须先核原件。
+  const demands = await readDemand(tx, actor, range), chosen = await selections();
   const ids = chosen.flatMap(row => row.orderId ? [row.orderId] : []);
   // 必须在完整可核集合内汇总。超限要求缩小筛选，不能对截断页计算合计。
   if (chosen.length > 1000 || ids.length > 100) throw narrow();
-  if (new Set(ids).size !== ids.length || new Set(chosen.map(s => s.quoteId)).size !== chosen.length) throw cannotVerify();
-  if ((await visible(tx, actor, ids)).size !== ids.length) throw new ForbiddenException("联合核对超出原订单可见范围");
+  if (demands.filter(row => row.status === "converted").length !== chosen.filter(row => !row.instant && row.orderId).length) throw cannotVerify();
   const orders = new Map((await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids } },
     select: { id: true, quoteId: true, customerId: true, payableAmount: true, currency: true, taxRate: true, cancelledAt: true, updatedAt: true }
   })).map(row => [row.id, row]));
   const trades: Trade[] = [];
   for (const item of chosen) {
-    const { quoteId, currency, intentId, kind, orderId, customerId, operationId } = item;
+    const { quoteId, currency, intentId, kind, orderId, customerId } = item;
     const taxRate = Number(item.taxRate);
     if (!RENTAL_CURRENCY_CODES.includes(currency) || !Number.isFinite(taxRate)
       || !["original","substitute","location","reschedule"].includes(kind)) throw cannotVerify();
@@ -193,12 +227,10 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     trades.push(trade);
     if (!orderId) continue;
     const order = orders.get(orderId);
-    const proof = operationId && await waitOrderProof(tx, actor, customerId, operationId);
-    if (!order || !proof || proof.orderId !== orderId || proof.quoteId !== quoteId || proof.intentId !== intentId
-      || proof.createdAt > range.at || order.quoteId !== quoteId || order.customerId !== customerId || order.currency !== currency
-      || order.taxRate.toNumber() !== taxRate) throw cannotVerify();
+    if (!order || order.quoteId !== quoteId || order.customerId !== customerId || order.currency !== currency
+      || order.taxRate.toNumber() !== taxRate || item.cancelled !== (!!order.cancelledAt && order.cancelledAt <= range.at)) throw cannotVerify();
     trade.ordered = sumMoney([order.payableAmount.toNumber()]);
-    trade.cancelled = !!order.cancelledAt && order.cancelledAt <= range.at;
+    trade.cancelled = item.cancelled;
     // 后续履约改变了当前订单时，无从恢复当时的资产分配，不得把今天的明细倒填进历史。
     if (order.updatedAt > range.at) { trade.gaps.push("order_changed_after_cutoff"); continue; }
     const facts = await core.orderAssetAccounting(tenantId, orderId, tx);

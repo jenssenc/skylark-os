@@ -5,11 +5,11 @@ import { getRequestLocationIds } from "@rental-os/platform-server/request-identi
 import { getRentalHumanRequestIdentity } from "./server-fact-context";
 import type { ClientCreateQuoteRequest } from "./client-contracts";
 import type { RentalHttpApplications } from "./http-applications";
-import type { RentalItemGroup, RentalQuoteSnapshotV1 } from "./contracts";
+import type { RentalAvailabilityResult, RentalItemGroup, RentalQuoteSnapshotV1 } from "./contracts";
 import { demandSchema, parseWait, waitLocations } from "./waitlist-validation";
 import { compatibleWaitlistPlan, fitsWaitlistLine } from "./waitlist-matching-compatibility";
 import { bufferedRentalPeriod } from "./occupancy";
-import type { WaitlistCandidate, WaitlistDemand, WaitlistLine, WaitlistMatch, WaitlistShortage } from "./waitlist";
+import type { WaitlistCandidate, WaitlistDemand, WaitlistInventoryLine, WaitlistLine, WaitlistMatch, WaitlistShortage } from "./waitlist";
 
 export interface WaitlistMatchInput {
   tenantId: string;
@@ -335,20 +335,54 @@ type PreparedPlan = Awaited<ReturnType<MatchBusiness["previewWaitlistQuote"]>> &
   evidence: Exclude<ReturnType<typeof compatibleWaitlistPlan>, "incomplete" | null>;
 };
 
+/** 原报价可能合并同型号的多条需求。先核对整行数量，再将同一次库存裁定还原至原清单顺序。 */
+function originalInventoryLines(input: WaitlistMatchInput, plan: WaitlistPlan, quote: RentalQuoteSnapshotV1,
+  inventory: RentalAvailabilityResult, deficits: WaitlistDeficit[]): WaitlistInventoryLine[] {
+  const lines = input.demand.lines.map<WaitlistInventoryLine>(({ lineId, itemGroupId, quantity }) =>
+    ({ lineId, itemGroupId, quantity, unit: null, status: "unknown" }));
+  const remaining = new Map(lines.map(line => [line.lineId, line]));
+  // 原查货事务已逐份比对冻结库存快照。单位只取该份报价的原型号，套装不能借用短缺组件的单位。
+  const basis = quote.inventoryBasis;
+  if (!basis || basis.tenantId !== input.tenantId || basis.workspaceId !== input.workspaceId) return lines;
+  const groups = new Map(basis.groups.map(group => [group.id, group]));
+  const affected = new Set(deficits.flatMap(pool => pool.indexes));
+  for (const [index, stock] of inventory.lines.entries()) {
+    const sources = plan.sourceLines[index].map(id => {
+      const line = remaining.get(id);
+      if (!line || line.itemGroupId !== stock.itemGroupId) throw new ServiceUnavailableException("候补原清单与查货型号不一致");
+      remaining.delete(id);
+      return line;
+    });
+    if (sources.reduce((sum, line) => sum + line.quantity, 0) !== stock.requestedQuantity)
+      throw new ServiceUnavailableException("候补原清单与查货数量不一致");
+    const group = groups.get(stock.itemGroupId);
+    if (group?.tenantId !== input.tenantId || !group.unit?.trim()) continue;
+    for (const line of sources) {
+      line.unit = group.unit;
+      // 单行数量可能足够，但必需组件与散租行争用同一库存池。保留整单核算回写的逐行结果。
+      if (stock.available) line.status = "satisfied";
+      else if (affected.has(index)) line.status = "blocked";
+    }
+  }
+  if (remaining.size) throw new ServiceUnavailableException("候补原清单缺少查货行");
+  return lines;
+}
+
 /** 缺件必须指向实际不足的报价行或其必需件。每个池只准出现一次，避免重复计量或覆盖缺口。 */
-function shortageLines(plan: WaitlistPlan, deficits: WaitlistDeficit[], groups: ReadonlyMap<string, RentalItemGroup>): WaitlistShortage[] {
+function shortageLines(plan: WaitlistPlan, inventory: RentalAvailabilityResult, deficits: WaitlistDeficit[],
+  groups: ReadonlyMap<string, RentalItemGroup>): WaitlistShortage[] {
   const seen = new Set<string>();
   return deficits.map(({ itemGroupId, missingQuantity, indexes }) => {
     if (!itemGroupId || seen.has(itemGroupId) || !Number.isSafeInteger(missingQuantity) || missingQuantity <= 0 || !indexes.length
       || indexes.some(index => {
         const selected = plan.request.lines[index]?.itemGroupId;
-        if (!Number.isInteger(index) || !selected || !plan.sourceLines[index]?.length) return true;
+        if (!Number.isInteger(index) || !selected || !plan.sourceLines[index]?.length || inventory.lines[index]?.available !== false) return true;
         return selected !== itemGroupId && !groups.get(selected)?.bundleComponents.some(part => !part.optional && part.itemGroupId === itemGroupId);
       }))
       throw new ServiceUnavailableException("候补缺件来源不完整");
     seen.add(itemGroupId);
     const ids = [...new Set(indexes.flatMap(index => plan.sourceLines[index]))];
-    return { lineId: ids[0], itemGroupId, missingQuantity,
+    return { lineId: ids[0], lineIds: ids, itemGroupId, missingQuantity,
       reason: ids.length === 1 ? "必要库存不足" : "多行共用库存不足，涉及需求行 " + ids.join("、") };
   });
 }
@@ -431,6 +465,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     const places = new Map(context.locations.filter(row => row.tenantId === tenantId && row.status === "enabled").map(row => [row.id, row]));
     const operators = new Map(context.operators.filter(row => row.tenantId === tenantId && row.status === "enabled").map(row => [row.id, row]));
     const candidates: WaitlistCandidate[] = [], shortages: WaitlistShortage[] = [];
+    let originalInventory: WaitlistInventoryLine[] | undefined;
     const withinBudget = new Set<string>();
     const reasons = new Set<string>();
     const alternatives = new Map<string, string[]>();
@@ -515,18 +550,21 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     };
     function accept({ plan, evidence, quote }: PreparedPlan, supply: Awaited<ReturnType<MatchCore["readWaitlistSupply"]>>, remainingFrom: number) {
       const { fulfillmentLocationId } = plan.request;
-      const { inventory, deficits, services, pendingReturn, documentRestricted, equipment } = supply;
+      const { inventory, physicalInventory = inventory, deficits, services, pendingReturn, documentRestricted, equipment } = supply;
       const period = bufferedRentalPeriod(plan.request.startAt, plan.request.endAt, quote.ruleSnapshot);
-      if (inventory.locationId !== fulfillmentLocationId || inventory.startAt !== period.startAt || inventory.endAt !== period.endAt
-        || inventory.lines.length !== plan.request.lines.length
-        || inventory.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
+      const invalidInventory = (result: RentalAvailabilityResult) => result.locationId !== fulfillmentLocationId
+        || result.startAt !== period.startAt || result.endAt !== period.endAt || result.lines.length !== plan.request.lines.length
+        || result.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
           || row.requestedQuantity !== plan.request.lines[index].quantity || typeof row.available !== "boolean"
           || !Number.isSafeInteger(row.availableQuantity) || row.availableQuantity < 0
           || row.available && row.availableQuantity < row.requestedQuantity)
-        || inventory.available !== inventory.lines.every(row => row.available) || inventory.available && deficits.length
+        || result.available !== result.lines.every(row => row.available) || result.available && deficits.length > 0;
+      if (invalidInventory(inventory) || physicalInventory !== inventory && invalidInventory(physicalInventory)
         || quote.serviceSnapshots.length && typeof services?.available !== "boolean"
         || !(Date.parse(quote.expiresAt) > Date.now()) || Date.parse(plan.request.startAt) <= Date.now())
         throw new ServiceUnavailableException("候补整单库存或服务观察已失效");
+      const missing = shortageLines(plan, physicalInventory, deficits, groups);
+      if (plan.kind === "original") originalInventory = originalInventoryLines(input, plan, quote, physicalInventory, deficits);
       if (quote.serviceSnapshots.length && !services?.available) {
         restricted = true;
         reasons.add("所需服务或运力当前无法承接整单");
@@ -537,7 +575,6 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         return;
       }
       if (!inventory.available) {
-        const missing = shortageLines(plan, deficits, groups);
         if (pendingReturn) reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
         if (!deficits.length) {
           complete = false;
@@ -625,6 +662,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     if (!complete) reasons.add("仅核对了部分方案，尚未查全");
     const status = valid.length ? "available" : failed ? "unavailable" : !complete ? "incomplete"
       : shortage ? "shortage" : restricted ? "restricted" : "unsupported";
-    return { observedAt, status, complete, candidates: valid, shortages, reasons: [...reasons] };
+    return { observedAt, status, complete, candidates: valid, shortages, reasons: [...reasons],
+      ...(originalInventory && { originalInventory }) };
   };
 }

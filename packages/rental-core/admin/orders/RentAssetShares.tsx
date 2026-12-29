@@ -23,7 +23,7 @@ export const pendingAttribution: Record<string, string> = {
 };
 const returnLabels = { return_receipt: "归还实收", carrier_handoff: "承运交寄", return_disposition: "归还处置" };
 
-export function RentAssetLink({ asset }: { asset: { assetId: string; assetNo?: string | null; lotId?: string } }) {
+export function RentAssetLink({ asset, compact = false }: { asset: { assetId: string; assetNo?: string | null; lotId?: string }; compact?: boolean }) {
   const host = useCorePageHost();
   const { t } = useLocale();
   const { getSession, session, runtime } = useRentalOrderContext();
@@ -37,9 +37,9 @@ export function RentAssetLink({ asset }: { asset: { assetId: string; assetNo?: s
   const canOpen = () => page && host.canAccess(location.coreId, page.definition.permissions)
     && rentalOrderSessionIdentity(getSession(), runtime.currentSessionEpoch()) === scope;
   if (!canOpen()) return <>{label}</>;
-  return <Button type="link" onClick={() => {
+  return <>{compact && <div>{label}</div>}<Button type="link" onClick={() => {
     if (canOpen()) host.navigate(resolveCorePageLocation(host.pages, location));
-  }}>{label}</Button>;
+  }}>{compact ? t("查看详情") : label}</Button></>;
 }
 
 export function RentAssetShares({ record, currency, preview = false }: {

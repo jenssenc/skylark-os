@@ -2753,17 +2753,18 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         row.awaitingReturn ? { ...row, ...period } : row) } : snapshot;
       const { confirmed, planned, qualified, equipment } = capacity;
       const inventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, qualified);
-      // 在库且连续可排，但仅因单件的保险或检验日期不足时，归为条件受限，不能虚报缺货规模。
+      // 缺件池和实物逐行结论须取自同一次核算。证照不足可与另一行缺货并存，候选仍按具备证照的容量准入。
+      let physicalInventory = inventory;
       if (!inventory.available && deficits.some(({ itemGroupId }) =>
         (confirmed.get(itemGroupId) ?? 0) > (qualified.get(itemGroupId) ?? 0))) {
         deficits.length = 0;
-        const physicalSupply = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, confirmed);
-        if (physicalSupply.available) return { inventory, deficits, services, equipment, documentRestricted: true, pendingReturn: false };
+        physicalInventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, confirmed);
       }
-      const pendingReturn = !inventory.available && (pending || deficits.some(({ itemGroupId }) =>
+      const documentRestricted = !inventory.available && physicalInventory.available;
+      const pendingReturn = !physicalInventory.available && (pending || deficits.some(({ itemGroupId }) =>
         (planned.get(itemGroupId) ?? 0) > (qualified.get(itemGroupId) ?? 0)))
         && this.computeAvailability({ itemGroups: groups }, snapshot, demand, undefined, planned).available;
-      return { inventory, deficits, services, equipment, pendingReturn, documentRestricted: false };
+      return { inventory, physicalInventory, deficits, services, equipment, pendingReturn, documentRestricted };
     };
     return { required, window, basis, lines: request.lines, requirements, verifyQuote, verifyBooking, evaluate };
   }

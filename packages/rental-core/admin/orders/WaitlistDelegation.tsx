@@ -5,13 +5,14 @@ import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, Checkbox, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
 import { RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentLocation, type WaitlistDemand,
-  type WaitlistMatch, type WaitlistReceipt } from "@rental-os/rental-core";
+  type WaitlistReceipt } from "@rental-os/rental-core";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { createRentalMembershipApi } from "../membership/client";
 import { rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
 import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type DelegatedAction } from "./useWaitlistOperation";
 import { planLabels, type WaitlistClient, type WaitlistDetail } from "./WaitlistOrderSource";
+import { InventoryStatus } from "./WaitlistInventoryImpact";
 import { waitlistMatchLabels, waitlistReason } from "./waitlist-messages";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { delegatedDemand, inputLine, newLine, WaitlistDemandFields, type DelegatedFields, type PickOption } from "./WaitlistDemandFields";
@@ -86,7 +87,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const row = edit.action === "register" ? undefined : edit.original;
   const previous = row?.fields.demand ?? booking?.demand, editing = action === "register" || action === "revise";
   const [form] = Form.useForm<DelegatedFields>();
-  const [result, setResult] = useState<WaitlistMatch>();
+  const [result, setResult] = useState<Awaited<ReturnType<WaitlistClient["search"]>>>();
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
   const attempt = useRef(0);
@@ -237,7 +238,14 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         {!result.complete && <p>{t("尚未查全")}</p>}
         <p>{at(result.observedAt)} · {zone} · {t("查货不锁货，须客户本人重新报价并确认下单。")}</p>
         {result.reasons.map(reason => <p key={reason}>{t(waitlistReason(reason))}</p>)}
-        {result.shortages.map(line => <p key={line.lineId}>{product(line.itemGroupId)} · {t(line.reason)} · {t("缺件数量")} {line.missingQuantity ?? t("待核实")}</p>)}
+        {!!result.originalInventory?.length && <>
+          <strong>{t("原清单库存")}</strong>
+          {result.originalInventory.map(line => <p key={line.lineId}>{product(line.itemGroupId)} × {line.quantity} {line.unit ?? t("单位待核")} {" "}
+            <InventoryStatus status={line.status} />
+          </p>)}
+          <p>{t("逐行状态只反映当时的库存。整单可租性和客户资格须在下单时重新核对。")}</p>
+        </>}
+        {result.shortages.map(pool => <p key={pool.itemGroupId}>{product(pool.itemGroupId)} · {t("整池缺量")} {pool.missingQuantity ?? t("待核实")} · {t(pool.reason)}</p>)}
         {result.candidates.map(({ request, kind, candidateId, differences, expiresAt, basis }) => <section key={candidateId}>
           <strong>{t(planLabels[kind])} · {t("有效期至")} {at(expiresAt)}</strong>
           <p>{request.lines.map(line => [product(line.itemGroupId) + " × " + line.quantity,

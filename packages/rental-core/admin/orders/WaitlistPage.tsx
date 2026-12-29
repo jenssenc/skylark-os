@@ -203,8 +203,10 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
           {last ? <><p>{date(row, last.observedAt)} · {t(matches[last.status])} · {last.reasons.map(reason => t(reason)).join("、")}</p>
             {last.shortages.length > 0 && <Table rowKey={(shortage) => JSON.stringify([shortage.lineId, shortage.itemGroupId, shortage.reason])}
               dataSource={last.shortages} scroll={{ x: "max-content" }} pagination={false} columns={[
-                { title: t("需求行"), dataIndex: "lineId" }, { title: t("缺件商品"), render: (_, line) => product(line.itemGroupId) },
-                { title: t("缺件数量"), render: (_, line) => line.missingQuantity ?? t("待核实") }, { title: t("原因"), render: (_, line) => t(line.reason) }
+                { title: t("涉及需求行"), render: (_, pool) => pool.lineIds?.length ? pool.lineIds.join(" · ")
+                  : demand.lines.length === 1 ? pool.lineId : t("待核实") },
+                { title: t("缺件商品"), render: (_, line) => product(line.itemGroupId) },
+                { title: t("整池缺量"), render: (_, line) => line.missingQuantity ?? t("待核实") }, { title: t("原因"), render: (_, line) => t(line.reason) }
               ]} />}
           </> : <p>{t("尚无观察记录")}</p>}
         </ListSection>

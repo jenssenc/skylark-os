@@ -31,10 +31,17 @@ export interface WaitlistCandidate {
   observedAt: string; expiresAt: string; request: ClientCreateQuoteRequest;
   differences: string[]; basis: string[];
 }
-export interface WaitlistShortage { lineId: string; itemGroupId: string; missingQuantity?: number; reason: string }
+/** lineId 兼容旧读口；共用池的缺量只计一次，不能把首行当成完整来源。 */
+export interface WaitlistShortage { lineId: string; lineIds?: string[]; itemGroupId: string; missingQuantity?: number; reason: string }
+/** 原样清单在同次查货中的库存判定，不承诺整单可租、资格通过或已预留。 */
+export interface WaitlistInventoryLine {
+  lineId: string; itemGroupId: string; quantity: number; unit: string | null;
+  status: "satisfied" | "blocked" | "unknown";
+}
 export interface WaitlistMatch {
   observedAt: string; status: "available" | "shortage" | "unsupported" | "restricted" | "unavailable" | "incomplete";
   complete: boolean; candidates: WaitlistCandidate[]; shortages: WaitlistShortage[]; reasons: string[];
+  originalInventory?: WaitlistInventoryLine[];
 }
 export type WaitlistTarget = { intentId: string; expectedRevision: number };
 export type WaitlistSearch = WaitlistTarget | { demand: WaitlistDemand };
@@ -151,6 +158,10 @@ export interface WaitlistInsight {
     retainedOrders: number; retainedAmount: number | null; cashOrders: number; attributedCash: number | null }>;
   demands: Array<{ intentId: string; status: WaitlistStatus; revision: number; requestedAt: string; lastCheckedAt: string | null;
     missingAt: string | null; recoveredAt: string | null; expectedAt: string | null; lines: number;
+    /** 仅还原同一排队清单末次缺件观察。无原件不按当前商品补单位，不推定其余行有货。 */
+    inventoryAt: string | null; inventoryRevision: number | null; inventoryComplete: boolean | null;
+    requestedLines: Array<WaitlistInventoryLine & { parentLineId?: string }>;
+    inventoryPools: Array<{ itemGroupId: string; lineIds: string[]; missingQuantity: number | null }>;
     /** 同一库存池仅列一次。原数量为首次缺件量，恢复取末次缺件后首次观察到的原样整单。 */
     shortages: Array<WaitlistShortage & { firstMissingAt: string; lastMissingAt: string;
       lastMissingQuantity: number | null; recoveredAt: string | null }> }>;

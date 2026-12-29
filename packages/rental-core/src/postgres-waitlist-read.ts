@@ -9,7 +9,8 @@ import { assertQuoteReadAccess } from "./server-quote-access";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { WaitStore, waitNoticeObservation, waitNoticeSource, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
-import { listedWaitOrders, originalQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource, waitOrderProof } from "./postgres-waitlist-order";
+import { listedWaitOrders, originalQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource,
+  waitOrderProof, type WaitConversionSelection } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_ANALYZE, WAITLIST_NOTICE_REASONS, type WaitlistConversionPage, type WaitlistConversionQuery } from "./waitlist";
 import { readWaitConversions } from "./postgres-waitlist-conversions";
@@ -115,29 +116,55 @@ async function cohort(store: WaitStore, tx: WaitTx, actor: WaitActor, period: Wa
     ${period.itemGroupId ? sql`AND i.items @> CAST(${item} AS JSONB)` : sql``}`;
   return { at, base, instant, locations };
 }
-/** 成交统计和联合经营共用同一截止口径。已消费而未补齐的原单不能按“只有报价”参与汇总。 */
+/** 先选原登记期内可见的来源，再验完整证据。只有未来的成交可还原为截至当日的纯报价；
+ * 原单已消费而选择或意向未关联时，保留原操作待核，不按未成交或成功汇总。 */
 async function conversionSources(tx: WaitTx, actor: WaitActor, { base, at, instant, locations }: Awaited<ReturnType<typeof cohort>>,
-  projection: "counts" | "quotes") {
-  const totals = await tx.$queryRaw<{ instant: boolean; intentId: string | null; quoteId: string; orderId: string | null; cancelled: boolean; verified: boolean | null }[]>(sql`${base}
-    SELECT s."intentId" IS NULL AS instant,s."intentId",s."quoteId",CASE WHEN s."convertedAt"<=${postgresUtc(at)} THEN s."orderId" END AS "orderId",
-      COALESCE(s."convertedAt"<=${postgresUtc(at)} AND o."cancelledAt"<=${postgresUtc(at)},FALSE) AS cancelled,
+  projection: "counts" | "details" | "insight") {
+  const cutoff = postgresUtc(at), limit = projection === "insight" ? 1000 : 10000;
+  const totals = await tx.$queryRaw<Array<WaitConversionSelection & { verified: boolean | null }>>(sql`${base}
+    SELECT s."intentId" IS NULL AS instant,s."intentId",s."quoteId",s."customerId",s."observationId",s."quoteOperationId",
+      s.candidate->>'kind' AS kind,q.currency,q."payableAmount"::text AS quoted,q."taxRate"::text AS "taxRate",
+      CASE WHEN s."convertedAt"<=${cutoff} THEN s."orderId" END AS "orderId",
+      CASE WHEN s."convertedAt"<=${cutoff} THEN s."orderOperationId" END AS "orderOperationId",
+      COALESCE(s."convertedAt"<=${cutoff} AND o."cancelledAt"<=${cutoff},FALSE) AS cancelled,
       CASE WHEN v.id IS NULL OR q.id IS NULL OR q."originalOperationKey" IS NULL OR q."originalInputHash" IS NULL THEN FALSE
-        WHEN s."convertedAt"<=${postgresUtc(at)} THEN r."orderId"=s."orderId" AND o."createdAt"<=${postgresUtc(at)}
-        AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitIntentConverted}))
-        ELSE s."orderId" IS NOT NULL OR q."consumedAt" IS NULL OR q."consumedAt">${postgresUtc(at)} END AS verified
+        WHEN s."intentId" IS NOT NULL AND (c."customerId"<>s."customerId" OR c.revision<s.revision) THEN FALSE
+        -- 订单按租户与报价号索引，但报价号不是订单唯一键。反向发现另一笔或无消费依据的单只能待核。
+        WHEN EXISTS (SELECT 1 FROM rental_orders actual WHERE actual."tenantId"=s."tenantId" AND actual."workspaceId"=s."workspaceId"
+          AND actual."quoteId"=s."quoteId" AND actual."createdAt"<=${cutoff} AND actual.id IS DISTINCT FROM o.id) THEN FALSE
+        WHEN s."convertedAt"<=${cutoff} THEN r."orderId"=s."orderId" AND s."orderOperationId" IS NOT NULL
+          AND o."createdAt" BETWEEN s."createdAt" AND s."convertedAt" AND s."convertedAt"<q."expiresAt"
+          AND q."consumedAt" BETWEEN s."createdAt" AND s."convertedAt" AND o.currency=q.currency AND o."taxRate"=q."taxRate"
+          AND (o.status IN ('cancelled','no_show'))=(o."cancelledAt" IS NOT NULL)
+          AND (o."cancelledAt" IS NULL OR o."cancelledAt">=s."convertedAt")
+          AND (s."intentId" IS NULL OR (c.status='converted' AND c.revision=s.revision+1 AND ${waitIntentConverted}))
+        -- 未补关联的建单也不能回写到它消费报价之前的历史。原单已在截止前消费时则必须核清关联。
+        WHEN s."convertedAt">${cutoff} OR q."consumedAt">${cutoff} THEN TRUE
+        ELSE s."orderKey" IS NULL AND s."orderOperationId" IS NULL AND s."orderRequest" IS NULL
+          AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL END AS verified
     ${waitConversionSource}
     ${waitIntentSource}
-    LEFT JOIN cohort c ON c.id=s."intentId" AND c."customerId"=s."customerId"
-    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${postgresUtc(at)}
-      AND (c.id IS NOT NULL OR s."observationId" IN (${instant}))
+    LEFT JOIN cohort c ON c.id=s."intentId"
+    WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."createdAt"<=${cutoff}
+      AND (c.id IS NOT NULL OR (s."intentId" IS NULL AND s."observationId" IN (${instant})))
       ${actor.locations ? sql`AND (v.id IS NULL OR v.places <@ CAST(${locations} AS JSONB))` : sql``}
-    ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 10001`);
-  if (totals.length > 10000) throw new ConflictException("候补成交原件较多，请缩短统计期间或选择地点和型号");
+    ORDER BY s."createdAt" DESC,s."quoteId" LIMIT ${limit + 1}`);
   const orders = totals.flatMap(row => row.orderId ? [row.orderId] : []);
+  if (totals.length > limit || projection === "insight" && orders.length > 100)
+    throw new ConflictException("候补成交原件较多，请缩短统计期间或选择地点和型号");
+  const linked = totals.filter(row => row.orderId);
   if (totals.some(row => row.verified !== true) || new Set(orders).size !== orders.length
+    || new Set(linked.map(row => row.observationId)).size !== linked.length
     || new Set(totals.map(row => row.quoteId)).size !== totals.length)
-    throw new ConflictException("候补成交与原建单收据待核对，暂不能汇总");
-  await verifyWaitTradeKeys(tx, actor, totals, projection);
+    throw new ConflictException("候补原报价、建单收据或转单关联待核对，暂不能汇总");
+  if ((await visibleOrders(tx, actor, orders)).size !== orders.length)
+    throw new ForbiddenException("原订单可见范围不足，请收窄统计范围");
+  // 统计和联合查询另有分母/需求核对。明细须在分页及按阶段过滤前排除漏失的成交来源。
+  if (projection === "details") {
+    const [count] = await tx.$queryRaw<{ n: number }[]>(sql`${base} SELECT COUNT(*)::int AS n FROM cohort WHERE status='converted'`);
+    if (count.n !== linked.filter(row => !row.instant).length) throw new ConflictException("候补转化与原订单未对齐，请核对来源");
+  }
+  await verifyWaitTradeKeys(tx, actor, totals);
   return totals;
 }
 export class WaitRead {
@@ -180,12 +207,8 @@ export class WaitRead {
     return this.store.access.db.$transaction(async tx => {
       const check = await this.store.access.enter(tx, actor);
       const range = await cohort(this.store, tx, actor, period);
-      const result = await rentalInsight(tx, actor, period, range, this.core, visibleOrders, this.store.access.entitlement);
-      const links = await conversionSources(tx, actor, range, "quotes");
-      const byQuote = new Map(links.map(link => [link.quoteId, link.orderId]));
-      if (byQuote.size !== result.trades.length || result.trades.some(row => byQuote.get(row.quoteId) !== row.orderId)
-        || result.demands.filter(row => row.status === "converted").length !== links.filter(row => !row.instant && row.orderId).length)
-        throw new ConflictException("候补修订和原订单关联尚未对齐，暂不能联合汇总");
+      const result = await rentalInsight(tx, actor, period, range, this.core,
+        () => conversionSources(tx, actor, range, "insight"), this.store.access.entitlement);
       await check();
       return result;
     }, { isolationLevel: "RepeatableRead", timeout: 20000 });
@@ -265,10 +288,7 @@ export class WaitRead {
     if (query.period.locationId) assertPlaces(actor, [query.period.locationId]);
     return this.store.access.run(actor, async tx => {
       const range = await cohort(this.store, tx, actor, query.period);
-      const totals = await conversionSources(tx, actor, range, "quotes");
-      const ids = totals.flatMap(x => x.orderId ? [x.orderId] : []);
-      if ((await visibleOrders(tx, actor, ids)).size !== ids.length)
-        throw new ForbiddenException("原订单可见范围不足，请收窄统计范围");
+      const totals = await conversionSources(tx, actor, range, "details");
       return readWaitConversions(tx, actor, query, totals);
     }, "RepeatableRead");
   }
@@ -297,11 +317,7 @@ export class WaitRead {
       if (stages.incomplete) throw new ConflictException("候补通知来源不完整，请核对原任务");
       // 当次找货沿同一登记时间窗，独立计数。
       const [searches] = await tx.$queryRaw<{ n: number }[]>(sql`SELECT COUNT(*)::int n FROM (${instant}) x`);
-      // 沿原订单权限逐号复验；只取窄投影，超出同步核对范围时不能拿截断的订单计算转化率。
       const totals = await conversionSources(tx, actor, range, "counts");
-      const ids = totals.flatMap(x => x.orderId ? [x.orderId] : []);
-      const orders = await visibleOrders(tx, actor, ids);
-      if (orders.size !== ids.length) throw new ForbiddenException("当前订单范围不覆盖所选候补，请收窄统计范围");
       const cancelledOrders = totals.filter(x => !x.instant && x.cancelled).length;
       const instantCancelledOrders = totals.filter(x => x.instant && x.cancelled).length;
       // 仅联系偏好变更的修订可能还未复查；此时只取该修订明确保留的原时点摘要，不往前猜测另一份需求。

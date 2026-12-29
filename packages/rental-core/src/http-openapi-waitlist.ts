@@ -30,7 +30,7 @@ const filters = { locationId: id, itemGroupId: id, from: at, before: at };
 const list = { ...filters, status: state, reason: status, page: { ...positive, maximum: 100000 }, pageSize: { ...positive, maximum: 100 } };
 const period = obj({ ...filters, asOf: at }, ["from","before","asOf"]);
 const observation = { observedAt: at, status, reasons: arrayOf(text),
-  shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text }, ["lineId","itemGroupId","reason"])) };
+  shortages: arrayOf(obj({ lineId: id, lineIds: arrayOf(id), itemGroupId: id, missingQuantity: positive, reason: text }, ["lineId","itemGroupId","reason"])) };
 const intent = { intentId: id, revision: positive, status: state, fields, createdAt: at, updatedAt: at, queuedAt: at, expiresAt: at,
   source: values("personal","delegated"), reserved: { ...bool, enum: [false] } };
 const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation),
@@ -51,6 +51,7 @@ const rejection = (action: "quote" | "order") => ({ state: values("rejected"), o
   reason: values(action === "quote" ? "selection_changed" : "order_not_accepted"), retryable: { ...bool, enum: [false] } });
 const control = { ...target, action: values("pause","resume","cancel") };
 const nullable = (shape: SchemaObject) => ({ ...shape, nullable: true });
+const inventoryLine = { lineId: id, itemGroupId: id, quantity: positive, unit: nullable(text), status: values("satisfied","blocked","unknown") };
 const grouped = { source: values("instant","intent"), currency: values(...RENTAL_CURRENCY_CODES), taxRate: number, quoted: number, ordered: nullable(number) };
 const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at };
 const stage = values("quoted","converted","cancelled");
@@ -63,8 +64,10 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistNotify: command({ locationId: id, batchKey: { ...text, pattern: "^[a-f0-9]{64}$" } }), WaitlistPeriod: period,
   WaitlistQuoteInput: obj({ ...base, source: search({}), candidateId: id, observedAt: at }), WaitlistOrderInput: obj({ ...base, quoteId: id, quoteOperationId: op }),
   WaitlistList: obj(list, []), WaitlistStaffList: obj({ ...list, customerId: id }, []),
-  WaitlistMatch: obj({ ...observation, complete: bool, candidates: arrayOf(obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
-    observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) }),
+  WaitlistMatch: obj({ ...observation, complete: bool, originalInventory: arrayOf(obj(inventoryLine)),
+    candidates: arrayOf(obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
+    observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) },
+    [...Object.keys(observation),"complete","candidates"]),
   WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt, obj(rejection("quote")), obj(rejection("order")),
     obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
   WaitlistPage: obj({ items: arrayOf(obj(summary,Object.keys(intent))), total: count, page: positive, pageSize: positive }),
@@ -84,6 +87,9 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
       retainedOrders: count, retainedAmount: nullable(number), cashOrders: count, attributedCash: nullable(number) })),
     demands: arrayOf(obj({ intentId: id, status: state, revision: positive, requestedAt: at, lastCheckedAt: nullable(at),
       missingAt: nullable(at), recoveredAt: nullable(at), expectedAt: nullable(at), lines: positive,
+      inventoryAt: nullable(at), inventoryRevision: nullable(positive), inventoryComplete: nullable(bool),
+      requestedLines: arrayOf(obj({ ...inventoryLine, parentLineId: id }, Object.keys(inventoryLine))),
+      inventoryPools: arrayOf(obj({ itemGroupId: id, lineIds: arrayOf(id), missingQuantity: nullable(positive) })),
       shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text,
         firstMissingAt: at, lastMissingAt: at, lastMissingQuantity: nullable(positive), recoveredAt: nullable(at) },
       ["lineId","itemGroupId","reason","firstMissingAt","lastMissingAt","lastMissingQuantity","recoveredAt"])) })),
