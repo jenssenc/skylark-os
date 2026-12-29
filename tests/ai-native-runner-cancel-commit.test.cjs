@@ -1,9 +1,8 @@
 'use strict';
-const { load } = require('./fixtures/ai-native/rental-compatibility-source.cjs');
+const { load, loadRuntime, authorizedRunnerHarness } = require('./fixtures/ai-native/task-authorized-runner.cjs').runnerSources();
 const test = require('node:test'), assert = require('node:assert/strict');
-const { authorizedRunnerHarness } = require('./fixtures/ai-native/task-authorized-runner.cjs');
-const { composeAuthorizedReadonlyPersistentTaskInputRunner } = load('@rental-os/ai-native-server/runtime/runner/authorized-persistent-task-input.composition');
-const { PrismaTaskTakeoverRepository } = load('@rental-os/ai-native-server/runtime/runner/prisma-task-takeover.repository');
+const { composeAuthorizedReadonlyPersistentTaskInputRunner } = loadRuntime('runner/authorized-persistent-task-input.composition');
+const { PrismaTaskTakeoverRepository } = loadRuntime('runner/prisma-task-takeover.repository');
 const { requestFingerprint } = load('@rental-os/platform-contracts/request-fingerprint');
 const cancel = (h, root) => root.taskTransitions.transition({ taskId: 'task-a', expectedRevision: h.state.aiTask[0].revision, to: 'cancel_requested', reason: 'cancel_requested' });
 
@@ -185,9 +184,9 @@ test('cancelled recovery rejects changed original time provenance before reservi
 // does not include its post-read execution-admission check. Storage and this
 // bounded Core page are explicit offline substitutes, not native acceptance.
 async function closedReadCancellation(mode) {
-  const { ApiAuthGuard } = load('@rental-os/ai-native-server/runtime/rental-adapters/api-auth.guard');
+  const { ApiAuthGuard } = loadRuntime('rental-adapters/api-auth.guard');
   const { getRequestIdentity } = load('@rental-os/platform-server/request-identity');
-  const { composePersistedReadonlyBusinessTaskHost } = load('@rental-os/ai-native-server/runtime/runner/persisted-catalog-runner.composition');
+  const { composePersistedReadonlyBusinessTaskHost } = loadRuntime('runner/persisted-catalog-runner.composition');
   const h = await authorizedRunnerHarness({ aiTaskPlanPolicy: [], aiTaskActionInput: [] });
   h.state.aiTaskRunPlan.length = 0;
   h.state.aiTask[0].status = 'QUEUED'; h.state.aiRun[0].status = 'QUEUED';

@@ -7,4 +7,12 @@ const loader = createControllerSourceLoader(path.resolve(__dirname, '../../..'))
 function loadRental(name) {
   return loader.load(loader.resolveSource(__filename, name, true));
 }
-module.exports = { loadRental };
+// The public Gateway and Rental runtime re-export this factory through getters.
+// Replace its definition in the isolated loader so test responses never acquire live transport evidence.
+function modelEgressFactorySource() {
+  const { createNativeModelEgressTransport } = loadRental('@rental-os/platform-server/ai-gateway');
+  const source = loader.declarations.get(createNativeModelEgressTransport);
+  if (!source) throw new Error('Shared model egress factory declaration missing');
+  return loader.load(source);
+}
+module.exports = { loadRental, modelEgressFactorySource };

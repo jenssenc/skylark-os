@@ -101,18 +101,24 @@ export class PrismaTaskRunOverhead {
     recovery: boolean; originalTimeDebt: boolean }>();
   private ledger?: Pick<TaskExecutionBudgetRepository,
     'rotateRunTime' | 'finalizeReleasedRunTime'> & Partial<Pick<TaskExecutionBudgetRepository, 'reserveRecoveryTime' | 'rotateObservedRunTime'>>;
+  private readonly nativeScope: boolean;
+  private readonly meterRecoveryTime: boolean;
   private observeFinalization = false;
   private observeRotation = false;
   private readonly workPlan?: ReturnType<typeof consumeOriginalTaskRunPlanObservation>;
   private readonly pendingContinuations = new Map<string, { expiresAt: number; debts: Map<string, string> }>();
   constructor(private readonly db: Db, private readonly evidence: Evidence,
     private readonly wall: () => Date = () => new Date(), private readonly monotonic: () => number = () => performance.now(),
-    private readonly nativeScope = false,
+    observation: 'native' | 'independent' | 'standalone',
     private readonly diagnostic?: (event: Readonly<{ phase: string; elapsedMs?: number; outcome?: 'returned' | 'failed';
       cause?: string; wallMs?: number; excludedMs?: number; allowanceMs?: number; overAllowance?: boolean }>) => void,
     planObservation?: object) {
+    // Recovery metering and sharing a read transaction are separate commitments.
+    // An independent host must account for recovery without opting into native observations.
+    this.nativeScope = observation === 'native';
+    this.meterRecoveryTime = this.nativeScope || observation === 'independent';
     if (planObservation) {
-      if (!nativeScope) throw unavailable();
+      if (!this.nativeScope) throw unavailable();
       this.workPlan = consumeOriginalTaskRunPlanObservation(planObservation, evidence);
     }
   }
@@ -124,7 +130,7 @@ export class PrismaTaskRunOverhead {
   bindLedger(ledger: NonNullable<PrismaTaskRunOverhead['ledger']>, options?: { observeFinalization: true; observeRotation?: true }) {
     if (this.ledger || typeof ledger?.rotateRunTime !== 'function'
       || typeof ledger?.finalizeReleasedRunTime !== 'function'
-      || this.nativeScope && typeof ledger.reserveRecoveryTime !== 'function'
+      || this.meterRecoveryTime && typeof ledger.reserveRecoveryTime !== 'function'
       || options && (!this.nativeScope || options.observeFinalization !== true
         || options.observeRotation !== undefined && (options.observeRotation !== true || typeof ledger.rotateObservedRunTime !== 'function'))) throw unavailable();
     this.ledger = ledger;
@@ -255,7 +261,7 @@ export class PrismaTaskRunOverhead {
     const at = this.monotonic(), lease = structuredClone(leaseValue);
     if (!Number.isFinite(at) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(segment)
       || maximumMs !== undefined && (!Number.isSafeInteger(maximumMs) || maximumMs < 1)) throw unavailable();
-    const recoveryTime = this.nativeScope && recovery;
+    const recoveryTime = this.meterRecoveryTime && recovery;
     if (recoveryTime && (!isRecoveryTimeLease(lease) || retainStepAllowance || pendingStart)) throw denied();
     const { scopeId, plan, origin } = await this.observePlan(lease, recovery, recoveryTime);
     const key = { scopeId, taskId: lease.taskId, runId: lease.runId };
@@ -386,7 +392,7 @@ export class PrismaTaskRunOverhead {
       || frame.holder !== lease.holderId || frame.fence !== lease.fencingToken || frame.expiresAt !== lease.expiresAt) throw unknown();
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(segment)
       || maximumMs !== undefined && (!Number.isSafeInteger(maximumMs) || maximumMs < 1)) throw unavailable();
-    const recoveryTime = this.nativeScope && frame.recovery;
+    const recoveryTime = this.meterRecoveryTime && frame.recovery;
     if (recoveryTime && (!isRecoveryTimeLease(lease) || retainStepAllowance)) throw denied();
     const assertRun = () => recoveryTime ? this.evidence.assertAccountingRun(lease, undefined, 'recovery_time') : this.evidence.assertHeldRun(lease);
     let scopeId = '', originHash = '', nextId = '', observationComplete = false;
@@ -660,5 +666,14 @@ export class PrismaTaskRunOverhead {
     // writers and every current accounting check retain their own boundaries.
     if (this.nativeScope && !this.evidence.withRunObservation) throw unavailable();
     return this.nativeScope ? this.evidence.withRunObservation!(lease, observe) : observe();
+  }
+}
+
+/** Host-owned accounting reads and lease checks. Binding a ledger does not grant
+ * access to the native plan, rotation or finalization observations. */
+export class IndependentTaskRunOverhead extends PrismaTaskRunOverhead {
+  constructor(db: Db, evidence: Omit<Evidence, 'withRunObservation'>,
+    wall?: () => Date, monotonic?: () => number, meterRecoveryTime = false) {
+    super(db, evidence, wall, monotonic, meterRecoveryTime ? 'independent' : 'standalone');
   }
 }

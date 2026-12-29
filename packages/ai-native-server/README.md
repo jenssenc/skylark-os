@@ -93,6 +93,7 @@
 - `model-configuration` 供宿主接原租户和平台配置服务，写入依赖真实的当前事务参加者。
 - `task-persistence` 复用原 Task/Run 仓储和结果读取。宿主注入当前动作权限、原输入和独立收据权威，使用与原预算账相同的 `createAiTaskTransactionBoundary()`。新建和领取受当次事务约束；原结果继续由宿主按来源和字段权限投影，读取不会启动任务。
 - 保留独立任务策略的宿主可以复用 [Runner 回执适配](src/runtime/runner/ai-task-runner.repository-adapter.ts)、[资源预占与结清](src/runtime/runner/persistent-task-runner-resource-gate.ts)和[原计量读取](src/runtime/runner/prisma-task-resource-recovery.source.ts)。分别由 `task-steps` 与 `task-runner-resources` 导出。宿主仍须传入当前授权、原仓储和原账，恢复租约只允许核对已发生的计时。
+- `task-runner-resources` 还导出[独立宿主计时](src/runtime/runner/prisma-task-run-overhead.ts) `IndependentTaskRunOverhead`、`readOriginalRunTimeCharges` 和 `taskOverheadNonEffectChargeIds`。宿主保留原计划读取、持有者校验和写入事务。第五个构造参数启用恢复计时时，账本必须提供 `reserveRecoveryTime`。启用计时不会接入公共宿主的共享读取事务，也不授予工具或模型调用权限。
 - `task-resource-ledger` 以同一严格事务边界维护 Task 的累计步骤数、调用数、活动耗时和输出字节。注入当前 Scope、已保存的计划上限及原计量证据。宿主须分别核新工作和原结清的权限，并在写入时复用传入事务。此出口可供 Runner 装配；Gateway 继续拥有模型金额账。
 - [本地幂等工具](src/runtime/runner/task-measured-effects.ts)可在服务端登记 `commitWithResult: true`。仅限严格事务工厂、已登记的同库动作和原三项资源预占。工具须在传入的事务中完成业务提交与收据核对，计量仓储在同一事务写入原步骤结果。应答丢失时只读原结果，缺少完整计量时继续待核。
 - `task-runner-resources` 将原计划、准备、预占和计量接到 `createPersistentAiTaskRunner` 的 `plan` 与 `resources`。使用同一严格事务边界和当前请求的 `resourceScopes`，通过 `bindEffectEvidence` 绑定原计量证据。领取恢复与释放租约也使用当次 Task 事务权威。实际工具、步骤转换与唯一 Gateway 仍由宿主显式登记。`taskPreparationDefinitionSchema` 只核准备定义和额度上限。执行仍须核实原 Run、当前政策和有效租约。

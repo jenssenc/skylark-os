@@ -67,4 +67,17 @@ async function authorizedRunnerHarness(extraTables = {}, workspaceLoad) {
     answers: [{ fieldId: 'clarification_text', value: 'Explain the existing order only' }], ...patch });
   return { ...h, identity, authorization, configuration, compose, submit, contract };
 }
-module.exports = { authorizedRunnerHarness };
+// A selected independent host must still pass its own receipt and schema checks.
+// Otherwise the Runner and both fixtures share one same-repository module graph.
+function runnerSources() {
+  const independent = Object.hasOwn(process.env, 'AI_NATIVE_TEST_SOURCE_ROOT');
+  const workspace = independent ? undefined : require('./rental-workspace-source.cjs');
+  const workspaceLoad = workspace?.loadRental;
+  const load = independent ? require('./rental-compatibility-source.cjs').load : workspaceLoad;
+  const runtime = independent ? '@rental-os/ai-native-server/runtime/' : '@rental-os/rental-legacy-ai-server/runtime/';
+  return { load, loadRuntime: name => load(runtime + name),
+    modelEgressFactorySource: independent ? () => load(runtime + 'model-egress.transport') : workspace.modelEgressFactorySource,
+    authorizedRunnerHarness: tables => authorizedRunnerHarness(independent ? tables : { systemParameterSet: [], ...tables }, workspaceLoad),
+    taskInputHarness: (tables, constraints) => taskInputHarness(tables, constraints, workspaceLoad) };
+}
+module.exports = { authorizedRunnerHarness, runnerSources };

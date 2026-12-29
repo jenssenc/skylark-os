@@ -263,6 +263,8 @@ TaskCenter的`workspace`读口由[原任务定位读取器](src/runtime/task-cen
 
 Runner 经公共 `task-steps` 校对原登记和步骤回执，由 `task-runner-resources` 核预占与原收据，计数调用沿 `task-resource-ledger` 绑定同一次派发。Rental 保留任务归属、原租约、同事务复权和资金账权限。
 
+[原运行计时入口](src/runtime/runner/prisma-task-run-overhead.ts)沿用 `PrismaTaskRunOverhead` 名称，复用同版本 `@rental-os/ai-native-server/task-runner-resources` 的独立宿主计时与原账读取。两个装配入口均开启恢复计时。恢复只能按原 Run、有效租约和既有用量或待核记录办理。切换执行策略不会清零原计时，缺少公共出口时须成套更新。
+
 [客户任务授权](src/runtime/scenes/client-task-execution.composition.ts)在同一次读取内核对两份任务与工作空间关联、原 Run 及前中后三次客户资料。当前空间使用该次核验结果，路由仍独立查询配置所属范围。新的操作重新授权。
 
 客户的原任务模型启动、恢复、输入读取/保存、同 Task 续程与输入收据，复用 [客户请求应用](src/runtime/scenes/client-request.application.ts)、[标准客户场景](src/runtime/scenes/standard-client-entry.application.ts)和[原执行组合](src/runtime/scenes/client-task-execution.composition.ts)。事务参加者保留原 ClientAuth/请求身份、本人对象、当前发布与政策；Vault 读取后仍复验当前权限，失效时不发送模型请求。续程沿原任务与累计资源、同一 Gateway 预占/结算；unknown 只按原调用/holder/收据核对。宿主仅挂载明确选定方法，这些工厂方法不自动发布全部旧客户报价或 booking 操作。[客户同事务用例](test/client-selected-transactions.test.cjs)
