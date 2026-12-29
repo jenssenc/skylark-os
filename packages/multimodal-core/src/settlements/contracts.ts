@@ -206,6 +206,8 @@ export const MovementBalanceSchema = z.object({ movementId: SettlementId, confir
   allocatedAmount: BillingMoney, availableAmount: BillingMoney, reservedRefundAmount: BillingMoney, refundableAmount: BillingMoney }).strict();
 export type MovementBalance = z.infer<typeof MovementBalanceSchema>;
 export const CloseoutDocumentLine = z.object({ kind: z.enum(["through", "carrier"]), sourceId: SettlementId,
+  delegated: z.object({ commissionId: SettlementId, version: Revision, revision: Revision,
+    sourceVersion: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional(),
   lineId: SettlementId, label: z.string().min(1), unit: z.string().min(1), expected: BillingDecimal,
   covered: BillingDecimal.nullable(), state: z.enum(["covered", "missing", "short", "excess", "review", "operator", "expired", "file_pending"]),
   documents: z.array(z.object({ id: SettlementId, revision: Revision, number: z.string().min(1), validUntil: z.string().datetime().optional() }).strict()) }).strict();
