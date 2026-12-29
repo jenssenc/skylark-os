@@ -12,6 +12,7 @@ import { CrmCustomerArchiveEventSchema } from "./customer-archive-contracts";
 import { PostgresCrmRepository } from "./postgres";
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { lockCrmServiceMember } from "./collaboration-services";
+import { requireCrmMattersSettled } from "./customer-matter-records";
 import { requireCrmCustomerArchiveDependencies, type CrmPendingRecordUploads } from "./record-archive-dependencies";
 import type { CrmCustomerArchiveExecution, CrmCustomerArchiveRequest, CrmCustomerArchiveUnit } from "./customer-archive-service";
 import type { CrmCustomerAccess, CrmStoredCustomerReceipt } from "./customer-ports";
@@ -56,7 +57,13 @@ export function createPostgresCrmCustomerArchiveExecution<Tx extends PlatformCor
         if (value.mergedIntoId) throw new CrmError("state_conflict", "已并入标识不能归档或取消归档，请进入当前获权主客户");
         return value;
       },
-      async dependencies(id, now) { await requireCrmCustomerArchiveDependencies(tx, tenantId, id, now, input.pendingRecordUploads, lease.outreachIntentsAvailable, lease.outreachDeliveryAvailable, lease.outreachRunsAvailable, lease.outreachRulesAvailable, lease.outreachPendingFeedbackAvailable); observed.add(id); },
+      async dependencies(id, now) {
+        if (request.action === "archive" && lease.mattersAvailable)
+          await requireCrmMattersSettled(tx, tenantId, { objectType: "customer", objectId: id });
+        await requireCrmCustomerArchiveDependencies(tx, tenantId, id, now, input.pendingRecordUploads, lease.outreachIntentsAvailable,
+          lease.outreachDeliveryAvailable, lease.outreachRunsAvailable, lease.outreachRulesAvailable, lease.outreachPendingFeedbackAvailable);
+        observed.add(id);
+      },
       async qualifyOwner(id) { owners.set(id, await owner(id)); },
       async setArchived(previous, inputValue, inputEvent) {
         const next = CrmCustomerSchema.parse(inputValue), event = CrmCustomerArchiveEventSchema.parse(inputEvent);

@@ -1,6 +1,7 @@
 /** 单客户交接方案。预览锁定对象及接收资格；原收据只返回操作结果，不保留客户资料读权。 */
 import { z } from "zod";
 import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
+import { CrmMatterResponsibilitySchema, CrmMatterTransferSchema } from "./customer-matter-contracts";
 import { CrmCustomerNameSchema } from "./customer-contracts";
 
 export const CRM_HANDOFF_MAX_OPPORTUNITIES = 100;
@@ -20,6 +21,7 @@ export const CrmCustomerHandoffPlanSchema = z.object({
   expectedRevision: CrmRevisionSchema, customerOwnerId: CrmMemberIdSchema, reason: note,
   opportunities: z.array(z.object({ opportunityId: CrmIdSchema, expectedRevision: CrmRevisionSchema,
     ownerId: CrmMemberIdSchema }).strict()).max(CRM_HANDOFF_MAX_OPPORTUNITIES),
+  matters: z.array(CrmMatterTransferSchema).optional(),
   tasks: z.array(CrmHandoffTaskDecisionSchema).max(CRM_HANDOFF_MAX_TASKS)
 }).strict();
 export type CrmCustomerHandoffPlan = z.infer<typeof CrmCustomerHandoffPlanSchema>;
@@ -35,6 +37,7 @@ export const CrmCustomerHandoffScopeSchema = z.object({
   tasks: z.array(z.object({ kind: CrmHandoffTaskKindSchema, id: CrmIdSchema, opportunityId: CrmIdSchema.optional(),
     assigneeId: CrmMemberIdSchema, title: z.string().min(1).max(160), revision: CrmRevisionSchema,
     dueAt: z.string().datetime() }).strict()).max(CRM_HANDOFF_MAX_TASKS),
+  matters: z.array(CrmMatterResponsibilitySchema).optional(),
   serviceHandoffRequired: z.boolean()
 }).strict();
 export type CrmCustomerHandoffScope = z.infer<typeof CrmCustomerHandoffScopeSchema>;
@@ -46,6 +49,7 @@ export const CrmCustomerHandoffPreviewSchema = z.object({
 export const CrmCustomerHandoffReceiptSchema = z.object({
   operationId: CrmIdSchema, customerId: CrmIdSchema, revision: CrmRevisionSchema, action: z.literal("handed_over"), at: instant,
   opportunityCount: z.number().int().min(0).max(CRM_HANDOFF_MAX_OPPORTUNITIES),
+  matterCount: z.number().int().nonnegative().optional(),
   taskCount: z.number().int().min(0).max(CRM_HANDOFF_MAX_TASKS)
 }).strict();
 export type CrmCustomerHandoffReceipt = z.infer<typeof CrmCustomerHandoffReceiptSchema>;
