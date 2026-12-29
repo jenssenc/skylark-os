@@ -59,6 +59,7 @@ function QuoteEditor() {
   const { params, can } = useOrdersNavigation(), { enterpriseId, inquiryId, quoteId, mode } = params, { request, queryKey } = useCoreRequest();
   const [form] = Form.useForm<Values>(), initialized = useRef(false), [calculation, setCalculation] = useState<BillingCalculation>(), [previewError, setPreviewError] = useState<unknown>();
   const hasTrunkFormation = Form.useWatch("hasTrunkFormation", form);
+  const hasMaterialDirectory = Form.useWatch("hasMaterialDirectory", form);
   const inquiry = useQuery({ queryKey: [...queryKey, "orders-inquiry", enterpriseId, inquiryId], meta: { liveRefresh: false }, queryFn: async ({ signal }) => readInquiry(await request(`/enterprises/${enterpriseId}/inquiries/${inquiryId}`, { signal }), enterpriseId, inquiryId) });
   const formations = useQuery({ queryKey: [...queryKey, "orders-trunk-choices", enterpriseId, inquiryId], enabled: Boolean(inquiry.data?.share.projectScope), meta: { liveRefresh: false },
     queryFn: async ({ signal }) => TrunkFormationChoices.parse(await request(`/enterprises/${enterpriseId}/inquiries/${inquiryId}/trunk-formation-choices`, { signal })) });
@@ -85,8 +86,8 @@ function QuoteEditor() {
   const unavailable = !available;
   const editor = useCoreForm({ form, permissions: permit("orders:manage"), disabled: unavailable || !hasAccountSource || operation.busy || operation.unknown || !operation.ready || Boolean(operation.receipt), onSave: async values => {
     if (!inquiry.data || !hasAccountSource || unavailable || editing && previous?.state !== "draft") throw new Error("原询价或报价版本不可编辑");
-    const { hasTrunkFormation: enabled, trunkFormationScopeId, trunkFormationDeadline, trunkFormationEvidence, ...complete } = form.getFieldsValue(true);
-    const { trunkFormation: _originalCondition, containerReturnTerms, ...terms } = complete.terms as Record<string, unknown>;
+    const { hasTrunkFormation: enabled, trunkFormationScopeId, trunkFormationDeadline, trunkFormationEvidence, hasMaterialDirectory: includeDirectory, ...complete } = form.getFieldsValue(true);
+    const { trunkFormation: _originalCondition, containerReturnTerms, materialDirectory, ...terms } = complete.terms as Record<string, unknown>;
     const measurementTolerances = Array.isArray(terms.measurementTolerances) ? terms.measurementTolerances.map((value: { lineId: string; maximumDifference: string; evidence: string }) => ({
       lineId: value.lineId, cargoTitle: inquiry.data!.payload.kind === "transport" ? inquiry.data!.payload.cargo.find(line => line.lineId === value.lineId)?.title : undefined,
       basis: "goods_net_mass", method: "origin_net_absolute_delta_v1", unit: "permille", maximumDifference: value.maximumDifference, evidence: value.evidence
@@ -98,6 +99,7 @@ function QuoteEditor() {
     const lines = (complete.lines as Array<Record<string, unknown>>).map(line => ({ ...line, contractPricing: pricingInput(line.contractPricing),
       routeReferences: line.routeReferences ?? [], billingInput: { ...line.billingInput as object, lineId: line.lineId } }));
     const body = SaveQuote.parse({ ...complete, terms: { ...terms, ...(measurementTolerances ? { measurementTolerances } : {}), ...(condition ? { trunkFormation: condition } : {}),
+      ...(includeDirectory ? { materialDirectory } : {}),
       ...(Array.isArray(containerReturnTerms) && containerReturnTerms.length ? { containerReturnTerms } : {}) }, lines, promisedArrivalAt: inquiry.data.payload.kind === "service" ? null : complete.promisedArrivalAt,
       operationId: crypto.randomUUID(), expectedRevision: editing ? previous!.revision : 0,
       ...(editing ? { id: previous!.id } : {}), baseQuoteId: editing ? previous!.baseQuoteId : previous?.id ?? null,
@@ -110,6 +112,7 @@ function QuoteEditor() {
     if (initialized.current || unavailable || operation.unknown || !inquiry.data) return;
     const demandLines = inquiry.data.payload.kind === "transport" ? inquiry.data.payload.cargo : inquiry.data.payload.services;
     form.setFieldsValue({ hasTrunkFormation: Boolean(previous?.terms.trunkFormation), trunkFormationScopeId: previous?.terms.trunkFormation?.trunk.scopeId,
+      hasMaterialDirectory: Boolean(previous?.terms.materialDirectory),
       trunkFormationDeadline: previous?.terms.trunkFormation?.deadline ?? null, trunkFormationEvidence: previous?.terms.trunkFormation?.evidence ?? "",
       ...(previous ? { validUntil: previous.validUntil, planSummary: previous.planSummary, promisedArrivalAt: previous.promisedArrivalAt,
       terms: previous.terms, lines: previous.lines, collectionAccountId: previous.collectionAccount.id } : {
@@ -196,6 +199,25 @@ function QuoteEditor() {
         {[["invoiceAgreement", "开票约定"], ["lossAndCompensation", "损耗与赔偿"], ["insuranceArrangement", "保险安排"], ["completionCondition", "履约完成条件"]].map(([key, label]) => noteField(["terms", key], label, disabled))}
         <Form.Item name={["terms", "customerSignatureRequired"]} label="约定客户签署后生效" valuePropName="checked"><Switch disabled={disabled} /></Form.Item>
         <Form.Item name={["terms", "enterpriseSignatureRequired"]} label="约定企业签署后生效" valuePropName="checked"><Switch disabled={disabled} /></Form.Item>
+      </FormSection>
+      <FormSection title="合同应备材料">
+        <Form.Item name="hasMaterialDirectory" label="本版已约定完整目录" valuePropName="checked"
+          extra="目录随报价提交审核，客户接受后按该版结单。缺少完整约定时保留待核。"><Switch disabled={disabled} /></Form.Item>
+        {hasMaterialDirectory && <>
+          {textField(["terms", "materialDirectory", "reference"], "目录编号或合同条款号", 160, disabled)}
+          {noteField(["terms", "materialDirectory", "evidence"], "本合同材料范围和适用条件（客户可见）", disabled)}
+          <Alert type="info" title={source?.payload.kind === "service" ? "原合同签署及服务验收回执沿原业务核对" : "原签署、承运单证、作业、签收和约定还箱沿原业务核对"}
+            description="需另附的原件按签发方和适用范围逐份列明，结单时逐项核对文件。" />
+          <Form.List name={["terms", "materialDirectory", "originals"]} initialValue={[]}>{(fields, { add, remove }) => <>
+            {fields.map(field => <FormSection key={field.key} title={`另附原件 ${field.name + 1}`}>
+              {textField([field.name, "name"], "材料名称", 160, disabled)}
+              {textField([field.name, "issuer"], "约定签发方", 160, disabled)}
+              {textField([field.name, "scope"], "适用批次、货物或服务范围", 160, disabled)}
+              <Button disabled={disabled} onClick={() => remove(field.name)}>移除此项</Button>
+            </FormSection>)}
+            <Button disabled={disabled || fields.length >= 100} onClick={() => add({ name: "", issuer: "", scope: "" })}>添加另附原件</Button>
+          </>}</Form.List>
+        </>}
       </FormSection>
     </CorePage>
   </Form>;

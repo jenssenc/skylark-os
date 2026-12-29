@@ -371,6 +371,11 @@ export function createOrdersClientPort(http: OrdersClientRequest, options: Order
       const payment = (mode: typeof previous.paymentMode, milestones: typeof previous.paymentMilestones) =>
         `${paymentNames[mode]}：${milestones.map(value => `${value.title} ${value.amount} 元（${value.preDeliveryRequired ? "交付前须核到账" : gateNames[value.gate]}${value.dueAt ? `，${value.dueAt}` : ""}）：${value.terms}`).join("；")}`;
       change("payment", "付款条件变化", payment(previous.paymentMode, previous.paymentMilestones), payment(current.terms.paymentMode, current.terms.paymentMilestones));
+      const before = previous.materialDirectory, after = current.terms.materialDirectory;
+      if (JSON.stringify(before) !== JSON.stringify(after)) {
+        items.push({ id: "quote-material-change", title: "应备材料约定已变化",
+          detail: `原版${before ? "目录「" + before.reference + "」，另附 " + before.originals.length + " 项" : "未列完整目录"}。请逐项核对本版目录及适用范围。` });
+      }
       const prices = { fixed_total: "固定包干", measured: "按实计量", reference_estimate: "参考估价" } as const;
       const fee = (line: typeof previous.lines[number]) => `${line.title} · 原含税 ${line.original.gross} 元，优惠 ${line.discount} 元，报价 ${amounts(line.payable)} · ${line.quantity} ${line.unit} · ${line.pricingKind ? prices[line.pricingKind] : "当时未记录价型"}${line.dueAt ? ` · ${line.pricingKind === "reference_estimate" ? "正式报价期限" : "结算期限"} ${line.dueAt}` : ""}`;
       const currentFee = (line: typeof current.lines[number]) => {
@@ -391,6 +396,15 @@ export function createOrdersClientPort(http: OrdersClientRequest, options: Order
         { id: "compensation", title: "损耗与赔偿", detail: quote.terms.lossAndCompensation }, { id: "insurance", title: "保险安排", detail: quote.terms.insuranceArrangement },
         { id: "account", title: "合同收款账户", detail: `${quote.collectionAccount.accountName} · ${quote.collectionAccount.bankName} · ${quote.collectionAccount.accountNumber}` });
       if (quote.terms.deliveryMethod) items.push({ id: "delivery-method", title: "约定交付方式", detail: CONTRACT_DELIVERY_LABELS[quote.terms.deliveryMethod] });
+      const directory = quote.terms.materialDirectory;
+      if (directory) {
+        items.push({ id: "material-directory", title: `合同应备目录 · ${directory.reference}`, detail: directory.evidence },
+          { id: "material-standard", title: "原业务凭据", detail: quote.payload.kind === "transport"
+            ? "按本合同实际范围核签署、首接和运单、交接作业、签收及约定还箱。"
+            : "按本合同核签署和逐项服务验收回执。" });
+        directory.originals.forEach((row, index) => items.push({ id: `contract-original-${index}`, title: `另附原件 · ${row.name}`,
+          detail: `签发方：${row.issuer}。适用范围：${row.scope}。` }));
+      }
       for (const line of quote.lines) {
         const price = line.basis.pricing.kind === "fixed" ? `固定 ${line.basis.pricing.amount} 元` : line.basis.pricing.kind === "unit" ? `单价 ${line.basis.pricing.unitPrice} 元`
           : `${line.basis.pricing.mode === "graduated" ? "累进分段" : "整量阶梯"}：${line.basis.pricing.tiers.map(value => `至${value.upTo ?? "以上"}，单价${value.unitPrice}`).join("；")}`;

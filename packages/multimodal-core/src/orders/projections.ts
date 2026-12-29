@@ -16,6 +16,7 @@ const CustomerQuoteComparisonLine = CustomerQuoteLine.pick({ lineId: true, title
   .extend({ pricingKind: z.enum(["fixed_total", "measured", "reference_estimate"]).nullable(), dueAt: PaymentMilestone.shape.dueAt }).strict();
 const PreviousPublishedQuote = QuoteSchema.pick({ id: true, version: true, validUntil: true, planSummary: true, promisedArrivalAt: true })
   .extend({ totals: BillingTotals, paymentMode: ContractTerms.shape.paymentMode, paymentMilestones: z.array(PaymentMilestone).min(1).max(20),
+    materialDirectory: ContractTerms.shape.materialDirectory,
     lines: z.array(CustomerQuoteComparisonLine).max(100) }).strict();
 export const CustomerQuoteSchema = QuoteSchema.pick({ id: true, tenantId: true, enterpriseId: true, revision: true, version: true, demandId: true, shareId: true, customerId: true,
   state: true, validUntil: true, planSummary: true, promisedArrivalAt: true, terms: true, customer: true, releasedAt: true, acceptedAt: true, projectScope: true, addressSnapshots: true })
@@ -70,6 +71,7 @@ export function customerPreviousPublishedQuote(quote: Quote): z.infer<typeof Pre
   const { id, version, validUntil, planSummary, promisedArrivalAt, terms } = quote, totals = quoteAcceptedTotals(quote);
   return PreviousPublishedQuote.parse({ id, version, validUntil, planSummary, promisedArrivalAt, totals,
     paymentMode: terms.paymentMode, paymentMilestones: terms.paymentMilestones,
+    ...(terms.materialDirectory ? { materialDirectory: terms.materialDirectory } : {}),
     lines: customerQuoteLines(quote).map(({ lineId, title, unit, quantity, original, discount, payable, contractPricing }) =>
       ({ lineId, title, unit, quantity, original, discount, payable, pricingKind: contractPricing?.kind ?? null,
         dueAt: contractPricing?.kind === "reference_estimate" ? contractPricing.formalQuoteDueAt : contractPricing?.dueAt ?? null })) });
