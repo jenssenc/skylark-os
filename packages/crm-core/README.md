@@ -2,6 +2,8 @@
 
 ## 客户事项与答复承诺
 
+[线索转化](src/lead-conversion-postgres.ts)在本人线索和本人客户均可办理时，随转化预览列出待承接的事项、承诺及暂停。原业务提交时复核同一版本与去向，保留事项编号并追加主关联变更，已结且无暂停的事项仍留原线索。原转化结果中的事项号与修订可在客户侧重新核读。
+
 [客户交接](src/customer-handoff-service.ts)在原预览中列出未结事项及尚未解除的暂停，逐项核定修订、承诺期限和接收人。负责人改变时，原交接事务追加[事项修订](src/customer-matter-records.ts)，不改变承诺人和期限。已结且无暂停的旧事项不会因此开放给新负责人。归档前复核未结责任，线索作废、退回或变更归属时也要先核对去向。
 
 **发送前核对营销暂停。** 登记时可选择服务争议或影响范围待核，后续通过原事项 `pause_marketing`、`release_marketing` 按版本保存依据。解除仅作用于当前事项，结案、实际答复与解除相互独立。发送方从 `@rental-os/crm-core/postgres` 调用 [readCrmMatterMarketingPause](src/customer-matter-marketing.ts)，传入原 ReadCommitted 事务和 `{ tenantId, ownerId, scope: { objectType, objectId }, dataVersion }`，字段来自已核权的发送意图、当前关系与绑定。先锁原客户或线索，再核对同一关系下的所有暂停。营销写入派发记录前必须拦下 `paused: true` 和查询失败，影响范围待核交人工。未暂停仍须逐次核对用途、联系许可、退订和频控。此读口不处理发送、不恢复旧委托或重发，客户主动咨询与必要服务通知沿原合法用途核定。

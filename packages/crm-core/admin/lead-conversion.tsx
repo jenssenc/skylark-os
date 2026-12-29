@@ -49,6 +49,13 @@ function Result({ result }: { result: CrmLeadConversionResult }) {
       return page && host.canAccess(CRM_CORE_ID, page.definition.permissions) ? <Button key={target.pageId}
         onClick={() => host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId: target.pageId, params: target.params }))}>{target.label}</Button> : null;
     })}
+    {result.matters?.map(row => {
+      const target = host.pages.get(corePageKey(CRM_CORE_ID, "customer-matter"));
+      return target && host.canAccess(CRM_CORE_ID, target.definition.permissions) ? <Button key={row.id} onClick={() =>
+        host.navigate(resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId: "customer-matter",
+          params: { customerId: result.customerId, matterId: row.id, revision: String(row.revision) } }))}>
+        {text("核对承接事项", "Review transferred request")} · {row.id} · v{row.sourceRevision} → v{row.revision}</Button> : null;
+    })}
     <LeadHistoryLinks leadId={result.leadId} />
   </ListSection>;
 }
@@ -258,6 +265,15 @@ function Editor({ lead, options, operation, parentUnavailable }: { lead: CrmLead
         { key: "opportunity", label: text("商机", "Opportunity"), value: preview.opportunity.title ?? text("暂不建立", "None") },
         { key: "history", label: text("历史读取", "History access"), value: text("保留原线索，沿原授权读取", "Keep the lead and original authorization") }
       ]} />
+      {preview.matters && <>
+        <p>{text("以下责任随转化交给本人客户，原承诺期限及暂停状态保留。其他已结事项留在线索。", "These responsibilities move to your customer. Deadlines and holds stay in effect. Other resolved requests stay with the lead.")}</p>
+        {preview.matters.map(row => <div key={row.id} className="crm-followup-item">
+          <strong>{row.id} · v{row.revision} → {preview.customer.name}</strong>
+          {row.nextAt && <p>{text("下次核对", "Next review")} · {row.nextAt}</p>}
+          {row.promiseAt && <p>{text("承诺答复", "Reply due")} · {row.promiseAt}</p>}
+          {row.marketingPaused && <p>{text("营销暂停", "Marketing on hold")}</p>}
+        </div>)}
+      </>}
       <LeadHistoryLinks leadId={preview.history.leadId} />
       {preview.history.records.length > 0 && <Table<CrmLeadConversionPreview["history"]["records"][number]> rowKey={row => `${row.record.kind}:${row.record.recordId}`}
         pagination={false} dataSource={preview.history.records} columns={[
