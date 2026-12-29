@@ -183,10 +183,12 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
   }
   if (drafts.some(row => row.state === "pending_review" || row.state === "returned")) documentReasons.push("联运单证仍有待核或退补记录");
   const operations = await workMaterialsIn(context, order, options.handovers?.());
+  const archiveSourceReady = !!operations && !documentReasons.length && documentLines.some(line => line.kind === "carrier")
+    && (order.projectScope?.mode === "MULTI_DIRECT" || documentLines.some(line => line.kind === "through"));
   return { quantities, documentLines, ...(operations?.items.length ? { operations } : {}),
     documents: documents.sort((a, b) => `${a.kind}:${a.id}` < `${b.kind}:${b.id}` ? -1 : 1),
     exceptions: incidents.map(value => ({ id: value.id, state: value.state, summary: value.description.slice(0, 2000), financialImpact: null })),
-    facts: { fulfillment, firstMovements: byId(firstMovements), drafts, waybills, carriers, deliveries, incidents },
+    archiveSourceReady, facts: { fulfillment, firstMovements: byId(firstMovements), drafts, waybills, carriers, deliveries, incidents },
     reasons: [...documentReasons,
       ...(cargo ? ["项目合同首接只计本合同原始收货；跨合同实收、交出及退回仍沿原货物账，不能把交接量算作首接或最终交付"] : [])] };
 }

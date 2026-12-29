@@ -56,9 +56,10 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
       id: row.id, revision: row.revision, state: row.state, planId: row.planId, segmentId: row.segmentId,
       operatorEnterpriseId: row.operatorEnterpriseId, commissionId: row.commissionId, commissionVersion: row.commissionVersion
     })) : undefined;
+    const { archiveSourceReady, ...transport } = observed.transport;
     const sourceVersion = requestFingerprint({ kind: "original-closeout-details-v1", ...observed, invoices,
-      transport: { ...observed.transport, ...closeoutReferenceRows(observed.transport) } });
-    return { ...(correctionVersion ? { correctionVersion } : {}),
+      transport: { ...transport, ...closeoutReferenceRows(observed.transport) } });
+    return { archiveSourceReady, ...(correctionVersion ? { correctionVersion } : {}),
       ...(transportWaybills ? { transportWaybills } : {}),
       details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
       ...("operations" in observed.transport ? { operations: observed.transport.operations } : {}),
@@ -165,7 +166,7 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     // 运输财务只跟踪本合同执行及票据更正，后补蓝票、下载或补传无关单证只换报告版本。
     const financeScope = business.kind === "service" ? [source.sourceVersion, result.correctionVersion]
       : [source.sourceVersion, result.transportWaybills?.filter(row => row.state !== "draft" && row.state !== "deleted"), result.correctionVersion];
-    return { ...source, sourceVersion, ...(result.transportWaybills ? { transportWaybills: result.transportWaybills } : {}),
+    return { ...source, sourceVersion, archiveSourceReady: result.archiveSourceReady, ...(result.transportWaybills ? { transportWaybills: result.transportWaybills } : {}),
       ...(result.correctionVersion ? { financialSourceVersion: requestFingerprint(financeScope) } : {}),
       details: { ...result.details, sourceVersion }, reasons: [...new Set([...source.reasons, ...result.reasons])] };
   } };

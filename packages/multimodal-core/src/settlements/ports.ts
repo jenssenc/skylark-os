@@ -140,6 +140,8 @@ export interface SettlementCloseoutFact {
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
   documentsComplete: boolean | null; invoicesComplete: boolean | null; financialSourceComplete: boolean;
   materials?: Omit<NonNullable<Closeout["materials"]>, "files">;
+  archiveOrder?: { version: string; serviceDocuments: string[] };
+  archiveSourceReady?: boolean;
   reasons: string[]; sourceVersion: string;
   /** 按原财务来源逐层并入核准、对账和红冲依据。 */
   financialSourceVersion?: string;

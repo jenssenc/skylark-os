@@ -193,8 +193,11 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
   const reportAction = Form.useWatch("confirmFinancialSettlement", form);
   const selectedFiles = CloseoutDetails.shape.attachments.safeParse(Form.useWatch("attachments", form));
   const confirmingPrepaid = reportAction === "prepaid";
+  const archiving = reportAction === "archive";
+  const archiveBasis = closeoutValue?.archiveReview?.basis;
+  const canArchive = closeoutReady && !!archiveBasis && !closeoutValue?.archive && !(selectedFiles.success && selectedFiles.data.length);
   const canFinalizePrepaid = scopedCloseout && closeoutReady && Boolean(prepaidReview?.scope && prepaidReview.confirmedVersion === null);
-  const blockedCloseout = kind === "create-closeout" && (reportAction === true && !closeoutCanConfirm || confirmingPrepaid && !canFinalizePrepaid);
+  const blockedCloseout = kind === "create-closeout" && (reportAction === true && !closeoutCanConfirm || confirmingPrepaid && !canFinalizePrepaid || archiving && !canArchive);
   useEffect(() => {
     if (kind === "create-closeout" && closeoutValue && reviewedCloseout?.scope !== currentAttachmentScope)
       setReviewedCloseout({ scope: currentAttachmentScope, fingerprint: closeoutValue.sourceFingerprint, version: reportVersion, prepaidVersion });
@@ -408,6 +411,20 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
         delete fields.costEvidence;
         fields.sourceFingerprint = reviewedCloseout!.fingerprint;
         const basis = closeoutValue.materials;
+        if (fields.confirmFinancialSettlement === "archive") {
+          if (!canArchive || !basis || !archiveBasis) throw new Error("请先保存补件，重新读取并核对归档依据");
+          const rows = (fields.archiveRows as Record<string, Values[]> | undefined)?.[archiveBasis];
+          const originals = basis.directory.originals.map((_, index) => {
+            const row = rows?.[index];
+            if (!row || (!row.validUntil && row.period !== "unlimited")) throw new Error("请明确每份原件的有效期");
+            return { number: row.number, issuedAt: row.issuedAt, validUntil: row.period === "unlimited" ? null : row.validUntil };
+          });
+          fields.confirmFinancialSettlement = false;
+          const serviceFiles = (fields.archiveServiceFiles as Record<string, string[]> | undefined)?.[archiveBasis] ?? [];
+          fields.confirmArchive = { expectedVersion: reviewedCloseout!.version, basis: archiveBasis, originals, serviceFiles };
+        }
+        delete fields.archiveRows;
+        delete fields.archiveServiceFiles;
         const links = fields.materialLinks as Record<string, Record<string, string>> | undefined;
         if (basis) {
           const files = basis.directory.originals.flatMap((_, position) => {
@@ -810,6 +827,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
           <Form.Item name={["business", "id"]} label="原业务编号" rules={[{ required: true }]}><Input readOnly /></Form.Item>
         </> : business()}<Form.Item name="confirmFinancialSettlement" label="报告处理" rules={[{ required: true }]}><Select disabled={locked} options={[
           { value: false, label: "保存阶段报告" },
+          { value: "archive", label: "核对原件并确认履约材料归档", disabled: !canArchive },
           ...(scopedCloseout && (prepaidReview || confirmingPrepaid) ? [{ value: "prepaid", label: "核定本合同最终对客费用，用于预收余款处置", disabled: !canFinalizePrepaid }] : []),
           { value: true, label: "确认财务结清，未完开票义务保留", disabled: !closeoutCanConfirm }
         ]} /></Form.Item></>}
@@ -841,6 +859,24 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
           {closeoutValue && <><CloseoutSettlementReview review={closeoutFinancialReview} enterpriseId={enterpriseId} business={closeoutValue.business} disabled={editor.busy || operation.busy || operation.unknown} />
             <CloseoutReview value={closeoutValue} disabled={editor.busy || operation.busy || operation.unknown} /></>}
         </QueryState> : <Alert type="info" title="填写原业务后读取当前结单依据" />}
+        {!!closeoutValue?.archiveReview?.blockers.length && <Alert type="info" title="归档前待办" description={closeoutValue.archiveReview.blockers.join("；")} />}
+        {archiving && archiveBasis && <FormSection key={archiveBasis} title="确认履约材料归档">
+          <Alert type="warning" title="请按原件核对签发方、适用范围和有效期，在处理说明中记录核验依据。归档不确认财务结清或开票完成。" />
+          {closeoutValue?.archiveReview?.serviceDocuments.map((item, index) => <Form.Item key={index}
+            name={["archiveServiceFiles", archiveBasis, index]} label={`服务约定材料 ${index + 1} · ${item}`} preserve={false} rules={[{ required: true }]}>
+            <Select disabled={locked} options={closeoutValue.materials?.files.map(file => ({ value: file.attachmentId, label: file.fileName }))} />
+          </Form.Item>)}
+          {closeoutValue?.materials?.directory.originals.map((item, index) => {
+            const path = ["archiveRows", archiveBasis, index];
+            return <FormSection key={index} title={`${index + 1}. ${item.name} · ${item.issuer} · ${item.scope}`}>
+              {text([...path, "number"], "签发原件编号")}
+              {date([...path, "issuedAt"], "原件签发时间", true, false)}
+              {select([...path, "period"], "有效期限", { limited: "有截止时间", unlimited: "原件明确无期限" })}
+              <Form.Item noStyle shouldUpdate>{() => form.getFieldValue([...path, "period"]) === "limited"
+                ? date([...path, "validUntil"], "有效截止时间", true, false) : null}</Form.Item>
+            </FormSection>;
+          })}
+        </FormSection>}
         {reportAction === true && attachmentBusiness.success && attachmentBusiness.data.kind === "transport" && <FormSection key={currentAttachmentScope} title="运输财务结清依据">
           <Form.Item name="cutoffReference" label="本合同结算截止凭据编号" preserve={false} rules={[{ required: true, whitespace: true }]}>
             <Input maxLength={160} disabled={locked} />
@@ -869,7 +905,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
             setReviewedCloseout({ scope: currentAttachmentScope, fingerprint: closeoutValue.sourceFingerprint, version: reportVersion, prepaidVersion });
         }}>{closeoutChanged ? "核对并采用当前报告依据" : "重新核对报告依据"}</Button>}
         {changedAttachmentScope && <Alert type="warning" title="结单附件仍关联原业务" description="请移除旧选择，再按当前业务核对选入；已上传文件仍保留在原对象。" />}
-        {attachmentBusiness.success ? <CloseoutFormAttachments key={currentAttachmentScope} enterpriseId={enterpriseId} businessId={attachmentBusiness.data.id} disabled={baseLocked}
+        {attachmentBusiness.success ? <CloseoutFormAttachments key={currentAttachmentScope} enterpriseId={enterpriseId} businessId={attachmentBusiness.data.id} disabled={baseLocked || archiving}
           onActivityChange={setAttachmentActivity} onSelect={async (proof, life) => {
             life.assertCurrent(); if (baseLocked || changedAttachmentScope) throw new Error("请先核对当前结单业务");
             const { reference } = closeoutEvidenceSelection(proof), current = CloseoutDetails.shape.attachments.parse(form.getFieldValue("attachments") ?? []);
