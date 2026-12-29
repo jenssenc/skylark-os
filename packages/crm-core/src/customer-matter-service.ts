@@ -7,7 +7,7 @@ import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySch
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CrmLeadPromiseInboxPageSchema, type CrmLeadPromiseInboxRow, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary, type CrmMatterTask,
-  type CrmMatterVersion, type CrmMatterActivity } from "./customer-matter-contracts";
+  crmMatterReferences, type CrmMatterVersion, type CrmMatterActivity } from "./customer-matter-contracts";
 
 export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
 export interface CrmMatterUnit {
@@ -64,8 +64,27 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       break;
     case "progress":
       next.checkAt = change.checkAt;
-      next.blocker = change.blocker;
-      if (change.reference) next.reference = change.reference;
+      // 只更新下次检查或补一条引用，不能顺带把其他未结责任消掉。
+      if (change.clearBlocker) {
+        if (!current.blocker || change.blocker || change.waitingFor) throw new CrmError("state_conflict", "请核对原阻碍及解除依据");
+        delete next.blocker;
+        delete next.waitingFor;
+      } else {
+        if (change.blocker) next.blocker = change.blocker;
+        if (change.waitingFor) {
+          if (!next.blocker || new Set(change.waitingFor).size !== change.waitingFor.length)
+            throw new CrmError("state_conflict", "等待原因须有实际阻碍，且不能重复");
+          next.waitingFor = change.waitingFor.length ? change.waitingFor : undefined;
+        }
+      }
+      if (change.reference) {
+        const item = change.reference, all = crmMatterReferences(current);
+        const same = (row: typeof item) => row.kind === item.kind && row.reference === item.reference;
+        if (all.some(row => same(row) && row.revision > item.revision))
+          throw new CrmError("revision_conflict", "原引用已有更新版本");
+        next.reference = item;
+        next.otherReferences = all.filter(row => !same(row));
+      }
       if (change.crmTask) {
         const task = change.crmTask;
         // 客户合并沿用待办号。重新选择同一待办只更新引用版本，其他待办与旧版证据仍保留。
@@ -86,13 +105,21 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
         throw new CrmError("state_conflict", "请核对当前营销暂停及其生效时间");
       next.marketingPause = { ...current.marketingPause, released: { at: now, by, evidence: change.evidence } };
       break;
-    case "resolve":
+    case "resolve": {
       if (active) throw new CrmError("state_conflict", "对客承诺尚未处置，不能结案");
+      if (current.blocker || current.waitingFor?.length) throw new CrmError("state_conflict", "请先核对未结阻碍和后续去向");
+      const refs = crmMatterReferences(current), reviews = change.references ?? [];
+      const byReference = new Map(reviews.map(item => [item.kind + ":" + item.reference, item.revision]));
+      if (byReference.size !== reviews.length || refs.length !== reviews.length
+        || refs.some(item => byReference.get(item.kind + ":" + item.reference) !== item.revision))
+        throw new CrmError("state_conflict", "请逐项核对原引用和修订。仍依赖原结果的事项不能结案");
+      if (Boolean(current.crmTasks?.length) !== Boolean(change.taskFollowup))
+        throw new CrmError("state_conflict", "请核对关联待办的后续去向");
       recorded(change.at, now, current.commitment?.settlement?.at ?? current.source.occurredAt);
       next.state = "resolved";
-      next.resolution = { by, at: change.at, evidence: change.evidence };
-      delete next.blocker;
+      next.resolution = { by, at: change.at, evidence: change.evidence, references: change.references, taskFollowup: change.taskFollowup };
       break;
+    }
     case "reopen":
       next.state = "open";
       delete next.resolution;

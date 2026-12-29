@@ -6,12 +6,12 @@ import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input } from "@rental-os/platform-admin/ui";
 import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmCustomerSchema, CrmLeadSchema, CrmIdSchema, CrmRevisionSchema,
-  CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema,
+  CrmMatterHistorySchema, CrmMatterLookupSchema, CrmMatterPageSchema, CrmMatterReceiptSchema, crmMatterReferences,
   type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { useRecordOperation } from "./record-operation";
 import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
-import { actions, MatterEditor, matterTime, outcomeNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
+import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, waitingNames, type MatterCommand, type MatterEdit } from "./customer-matter-editor";
 
 type Labels = (...pair: readonly [string, string]) => string;
 const label = (t: Labels, pair: readonly [string, string]) => t(pair[0], pair[1]);
@@ -43,7 +43,11 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
         {" · "}{matterTime(row.marketingPause.released.at, row.timeZone)}</p>}
     </>}
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
-    {row.reference && <p>{row.reference.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")} · {row.reference.reference} v{row.reference.revision} · {t("未核到受理或交付结果，仍由本事项负责人跟进", "No verified acceptance or delivery. The request owner remains responsible.")}</p>}
+    {row.waitingFor?.length && <p>{row.waitingFor.map(item => label(t, waitingNames[item])).join(" · ")}</p>}
+    {crmMatterReferences(row).map(item => <p key={item.kind + item.reference}>{item.kind === "task" ? t("原任务", "Task") : t("原单据", "Document")}
+      {" · "}{item.reference} v{item.revision} · {row.state === "open"
+        ? t("未核到受理或交付结果，仍由本事项负责人跟进", "No verified acceptance or delivery. The request owner remains responsible.")
+        : t("仅记录引用，原工作独立办理", "Reference only. The original work remains separate.")}</p>)}
     {commitment ? <>
       <p><strong>{settlement ? label(t, outcomeNames[settlement.outcome]) : commitment.dueAt < asOf ? t("答复已超期", "Reply overdue") : t("我方承诺", "Our commitment")}</strong> · {commitment.reply}</p>
       <p>{t("约定答复", "Due")} · {matterTime(commitment.dueAt, commitment.timeZone)}</p>
@@ -54,6 +58,8 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
       {settlement?.activity && <MatterActivityEvidence reference={settlement.activity} current={current} />}
     </> : <p>{t("客户请求，尚未登记我方承诺", "Customer request, no commitment recorded")}</p>}
     {row.resolution && <p>{t("解决依据", "Resolution")} · {row.resolution.evidence} · {row.resolution.by} · {matterTime(row.resolution.at, row.timeZone)}</p>}
+    {row.resolution?.references?.map(item => <p key={item.kind + item.reference}>{item.reference} · v{item.revision} · {label(t, dispositionNames[item.disposition])} · {item.reason}</p>)}
+    {row.resolution?.taskFollowup && <p>{t("待办后续去向", "Follow-up for tasks")} · {row.resolution.taskFollowup}</p>}
   </>;
 }
 function Revision({ version, t, current }: { version: CrmMatterVersion; t: Labels; current: CrmMatterScope }) {
@@ -330,7 +336,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
             {canEdit && (row.marketingPause && !row.marketingPause.released ? start("release_marketing") : row.state === "open" && start("pause_marketing"))}
             {canEdit && (row.state === "resolved" ? start("reopen") : <>{start("progress")}{start("correct")}
-              {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}{start("resolve")}</>}</>)}
+              {pending ? <>{start("reschedule")}{start("settle")}</> : <>{start("promise")}
+                {row.blocker ? <span>{t("请先在更新进度中核对阻碍，再登记解决依据。", "Review outstanding blockers before resolving.")}</span> : start("resolve")}</>}</>)}
           </div>
         </article>;
       })}
