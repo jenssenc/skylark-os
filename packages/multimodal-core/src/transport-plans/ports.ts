@@ -25,6 +25,7 @@ export interface TransportPlansRepository {
   version<Kind extends PlanRecordKind>(kind: Kind, id: string, revision: number): Promise<PlanRecordOf<Kind> | undefined>;
   page(enterpriseId: string, query: PlansQuery, side: "owner" | "supplier", executionOnly?: boolean): Promise<{ rows: PlanRecord[]; total: number }>;
   records<Kind extends PlanRecordKind>(orderId: string, kind: Kind): Promise<PlanRecordOf<Kind>[]>;
+  documentNumberInUse?(enterpriseId: string, documentId: string, number: string): Promise<boolean>;
   save(record: PlanRecord, expectedRevision: number): Promise<void>;
   lockPositions(ids: readonly string[]): Promise<void>;
   operation(operationId: string): Promise<PlansOperation>;
@@ -43,6 +44,9 @@ export interface ApprovedReversePlanChangeSource {
   requiredCustodyContinuations: string[];
 }
 export interface PlansDependencies extends Pick<OrdersDependencies, "billing" | "payments" | "trunkFormation"> {
+  documentCarriageIn?(context: PlansContext, enterpriseId: string, orderId: string): Promise<import("./contracts").TransportDocumentCarriage[]>;
+  verifySignedFileIn?(context: PlansContext, document: PlanRecordOf<"document">, proof: import("../attachments/contracts").AttachmentProof,
+    use: "register" | "review" | "read"): Promise<void>;
   projects?: ProjectPlansDependencies;
   /** 中心转换同一Native视图后读取原MM09接回；来源读取不移动量，可用量仍来自原合同或项目账。 */
   reverseTransport?: {

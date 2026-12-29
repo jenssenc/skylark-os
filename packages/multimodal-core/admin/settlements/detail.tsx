@@ -436,12 +436,14 @@ const obligationStatus = new Map([
   ["basis_partial", "部分已核准"], ["outstanding", "尚未齐备"], ["balanced", "已核平"]
 ]);
 const reportDocumentNames = new Map<string, string>(Object.entries({ ...documentTypes, waybill: "运单", delivery: "签收回单",
-  transport_document_draft: "运输单证草稿", service_delivery: "服务回执" }));
+  transport_document_draft: "运输单证草稿", transport_document: "联运单证", service_delivery: "服务回执" }));
+const signedStates = new Map([["pending_review", "签发待核验"], ["recorded", "已核实签发"], ["returned", "已退回补正"], ["invalidated", "已失效"]]);
+const coverageStates = { covered: "数量相符", missing: "缺单证", short: "分配不足", excess: "超额分配", review: "须核实", operator: "受托方核对" };
 const serviceEvidenceStates = new Map([["submitted", "待验收"], ["accepted", "已验收"], ["disputed", "验收有异议"]]);
 
 function reportDocumentState(doc: NonNullable<Closeout["details"]>["documents"][number]) {
   return (doc.kind === "delivery" ? exceptionStates[doc.state] : doc.kind === "service_delivery" ? serviceEvidenceStates.get(doc.state)
-    : doc.kind === "transport_document_draft" ? "草稿" : waybillStates[doc.state]) ?? "待核";
+    : doc.kind === "transport_document_draft" ? "草稿" : doc.kind === "transport_document" ? signedStates.get(doc.state) : waybillStates[doc.state]) ?? "待核";
 }
 
 function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: boolean }) {
@@ -453,7 +455,8 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
       ? <RowAction disabled={disabled} onClick={() => navigate(page, { enterpriseId, kind: recordKind, recordId })}>查看原件</RowAction> : "—";
     if (kind === "service_delivery") return link("orders-detail", "orders:read", "delivery");
     if (kind === "delivery" || kind === "incident") return link("exceptions-detail", "exceptions:read", kind);
-    if (kind === "transport_document_draft") return link("transport-plans-detail", "plans:read", "document");
+    if (kind === "transport_document_draft" || kind === "transport_document") return can("plans:read")
+      ? <RowAction disabled={disabled} onClick={() => navigate("transport-plans-documents", { enterpriseId, orderId: report.business.id, recordId })}>查看各版</RowAction> : "—";
     if (kind === "waybill") return link("waybills-detail", "waybills:read", "waybill");
     return Object.prototype.hasOwnProperty.call(documentTypes, kind) ? link("waybills-detail", "waybills:read", "document") : "—";
   };
@@ -471,6 +474,19 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
       ...(!service ? [{ title: "退回", dataIndex: "returned", render: amount }, { title: "损失", dataIndex: "lost", render: amount }] : []),
       { title: service ? "待验收" : "待履行", dataIndex: "remaining", render: amount }
     ]} /></ListSection>
+    {!!details.documentLines?.length && <ListSection title="实收批次与分段单证核对">
+      <Table rowKey={row => `${row.kind}:${row.sourceId}:${row.lineId}`} dataSource={details.documentLines} pagination={{ pageSize: 10 }} columns={[
+        { title: "批次 / 运单与货物", dataIndex: "label", ...columnRole.primary(208) },
+        { title: "单证类别", key: "type", render: (_, row) => row.kind === "through" ? "全程单证" : "分段原单" },
+        { title: "应核数量", key: "expected", render: (_, row) => `${row.expected} ${transportUnit(row.unit)}` },
+        { title: "单证数量", key: "covered", render: (_, row) => row.covered === null ? "待核" : `${row.covered} ${transportUnit(row.unit)}` },
+        { title: "核对状态", key: "result", ...columnRole.status(120), render: (_, row) => coverageStates[row.state] },
+        { title: "依据与修订", key: "sources", ...columnRole.text(174), render: (_, row) => row.documents.map(doc => `${doc.number} · v${doc.revision}`).join("、") || "—" },
+        { title: "操作", key: "open", render: (_, row) => row.kind === "carrier" ? open("waybill", row.sourceId)
+          : can("plans:read") && <RowAction disabled={disabled} onClick={() => navigate("transport-plans-documents", {
+            enterpriseId, orderId: report.business.id, recordId: row.documents.length === 1 ? row.documents[0].id : "new"
+          })}>核对单证</RowAction> }
+      ]} /></ListSection>}
     <ListSection title={service ? "验收回执" : "单证与回单"}><Table rowKey={row => `${row.kind}:${row.id}`} dataSource={details.documents} pagination={{ pageSize: 10 }} columns={[
       { title: "单号 / 关联运单", key: "number", ...columnRole.primary(190), render: (_, doc) => doc.number ?? <ShortCode value={doc.id} /> },
       { title: "类型", key: "kind", render: (_, doc) => reportDocumentNames.get(doc.kind) ?? "其他单证" },
@@ -512,6 +528,11 @@ function reportEntries(report: Closeout) {
   }
   for (const doc of report.details?.documents ?? []) put("单证", doc.id, reportDocumentNames.get(doc.kind) ?? "其他单证",
     `版本 ${doc.version}，${reportDocumentState(doc)}`, JSON.stringify([doc.kind, doc.id]));
+  for (const row of report.details?.documentLines ?? []) {
+    const refs = row.documents.map(doc => `${doc.number} v${doc.revision}`).join("、");
+    put("单证数量", row.sourceId, row.label, `${coverageStates[row.state]}，应核 ${row.expected}，单证 ${row.covered ?? "待核"} ${transportUnit(row.unit)} ${refs}`,
+      JSON.stringify([row.kind, row.sourceId, row.lineId]));
+  }
   for (const row of report.details?.exceptions ?? []) put("异常", row.id, "异常事项",
     `${row.summary}，${exceptionStates[row.state] ?? "待核"}，财务影响 ${row.financialImpact === null ? "待核" : row.financialImpact + " 元"}`);
   for (const row of report.contractFees?.rows ?? []) {

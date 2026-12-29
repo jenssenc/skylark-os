@@ -60,6 +60,13 @@ export function connectMultimodalFileHost(service: MultimodalService, contexts: 
     financeContextIn: (store, access, write) => domainContext(store as MultimodalRepository, access as MultimodalAccess, write),
     portalContextIn: (context, use) => ({ ...domainContext(context.store as MultimodalRepository, context.access as MultimodalAccess, true), principal: context.principal, use }),
     portalReadContextIn: read => ({ read, native: multimodalNative(read.store as MultimodalRepository) }),
+    transportDocument: {
+      contextIn: (original, write) => {
+        const store = original.store as MultimodalRepository, access = original.access as MultimodalAccess;
+        return { attachment: { ...domainContext(store, access, write), principal: original.principal },
+          plans: { store, access, principal: original.principal } };
+      }
+    },
     delivery: {
       nativeIn: original => multimodalNative(original.store as MultimodalRepository),
       contextIn: (original, write) => {

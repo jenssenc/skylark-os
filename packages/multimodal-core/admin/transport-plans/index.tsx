@@ -16,6 +16,7 @@ import { destination, permit, PlanOrderChoice, planKinds, planStates, usePlansNa
 import { TransportPlanEditorPage } from "./editor";
 import { CommissionEditorPage } from "./commission-editor";
 import { CargoActionPage } from "./cargo";
+import { TransportDocumentsPage } from "./documents";
 import { PlanDetailPage } from "./detail";
 import { ProjectPlansPage } from "./project";
 import { ProjectPlanEditorPage } from "./project-editor";
@@ -29,9 +30,9 @@ import { ShortCode, CardDividerRow, CardMetaList, CardMetaRow, CardStack, column
 import type { z } from "zod";
 
 function planStateTone(state: string) {
-  if (["active", "confirmed", "accepted", "completed", "approved"].includes(state)) return "success" as const;
-  if (["draft", "proposed", "offered", "in_review", "pending"].includes(state)) return "warning" as const;
-  if (["rejected", "cancelled", "revoked"].includes(state)) return "error" as const;
+  if (["active", "confirmed", "accepted", "completed", "approved", "recorded"].includes(state)) return "success" as const;
+  if (["draft", "proposed", "offered", "in_review", "pending", "pending_review"].includes(state)) return "warning" as const;
+  if (["rejected", "cancelled", "revoked", "returned", "invalidated"].includes(state)) return "error" as const;
   return "neutral" as const;
 }
 
@@ -48,6 +49,7 @@ function PlansHome() {
 }
 const issuedStates = ["pending", "accepted", "rejected", "change_requested", "cancel_pending", "cancelled"];
 const planFilters: Partial<Record<PlanRecordKind, string[]>> = {
+  document: ["draft", "pending_review", "recorded", "returned", "invalidated"],
   plan: ["draft", "confirmed", "superseded"], reverse_plan: ["draft", "confirmed", "superseded"],
   reservation: ["reserved", "consumed", "released"], hold: ["frozen", "released"], commission: ["draft", ...issuedStates],
 };
@@ -126,7 +128,7 @@ const fieldLabels: Record<PlanRecordKind, [string, string, string, string]> = {
   batch: ["批次名称", "货物行", "来源批次", "入批流水"], position: ["所在环节", "批次号", "当前数量", "节点 / 运单 / 凭证"],
   movement: ["移动类型", "来源数量", "去向数量", "实际发生"], reservation: ["预留类型", "批次号", "预留数量", "关联编号"],
   hold: ["隔离类型", "位置编号", "隔离数量", "解除时间"], commission: ["委托段", "执行方", "委托量", "应答时间"],
-  document: ["拟单证号", "拟签发主体", "实收货量", "收货流水数"],
+  document: ["单证号", "签发主体", "实收货量", "收货流水数"],
 };
 function highlights(record: PlanRecord) {
   const code = (value: string) => <ShortCode value={value} />;
@@ -174,6 +176,7 @@ function LegacyOrderPlans() {
       ? { id: "back", kind: "navigate", label: "返回原运单", slot: "navigation", permissions: permit("waybills:read"),
         to: destination("waybills-detail", { enterpriseId, kind: "waybill", recordId: params.sourceWaybillId }) }
       : { id: "back", kind: "navigate", label: "企业运输", slot: "navigation", to: destination("transport-plans-enterprise", { enterpriseId }) },
+    { id: "through-documents", kind: "navigate", label: "联运单证", permissions: permit("plans:read"), to: destination("transport-plans-documents", { enterpriseId, orderId, recordId: "new" }) },
     ...(canPlan && active ? [
       { id: "plan", kind: "navigate" as const, label: "创建首版计划", permissions: permit("plans:manage"), to: destination("transport-plans-edit", { enterpriseId, orderId, recordId: "new", mode: "new" }) },
       { id: "cargo", kind: "navigate" as const, label: "货物与单证办理", permissions: permit("plans:manage"), to: destination("transport-plans-cargo", { enterpriseId, orderId }) },
@@ -239,6 +242,7 @@ export function transportPlansPages(): CoreAdminContribution<ComponentType>["pag
     { id: "transport-reverse-plan-edit", path: "/transport-plans/enterprises/:enterpriseId/orders/:orderId/reverse/pickups/:pickupId/plans/:recordId/:mode", title: "准备原同批逆向计划", parent: "transport-plans", permissions: [...permit("plans:read"), ...permit("plans:manage")], component: ReversePlanEditorPage },
     { id: "transport-reverse-commission-edit", path: "/transport-plans/enterprises/:enterpriseId/orders/:orderId/reverse/plans/:reversePlanId/flows/:flowId/commissions/:recordId/:mode", title: "准备逆向分段委托", parent: "transport-plans", permissions: [...permit("plans:read"), ...permit("plans:manage")], component: CommissionEditorPage },
     { id: "transport-reverse-plan-detail", path: "/transport-plans/enterprises/:enterpriseId/reverse/plans/:recordId", title: "原逆向运输计划", parent: "transport-plans", permissions: permit("plans:read"), component: ReversePlanDetailPage },
+    { id: "transport-plans-documents", path: "/transport-plans/enterprises/:enterpriseId/orders/:orderId/documents/:recordId", title: "联运单证", parent: "transport-plans", permissions: permit("plans:read"), component: TransportDocumentsPage },
     { id: "transport-plans-detail", path: "/transport-plans/enterprises/:enterpriseId/records/:kind/:recordId", title: "运输办理", parent: "transport-plans", permissions: permit("plans:read"), component: PlanDetailPage },
     { id: "transport-plans-edit", path: "/transport-plans/enterprises/:enterpriseId/orders/:orderId/plan/:recordId/:mode", title: "准备运输计划", parent: "transport-plans", permissions: [...permit("plans:read"), ...permit("plans:manage")], component: TransportPlanEditorPage },
     { id: "transport-plans-cargo", path: "/transport-plans/enterprises/:enterpriseId/orders/:orderId/cargo", title: "货物与单证办理", parent: "transport-plans", permissions: [...permit("plans:read"), ...permit("plans:manage")], component: CargoActionPage },

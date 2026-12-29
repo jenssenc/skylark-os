@@ -9,6 +9,7 @@ export function attachmentHttpRoutes(target: AttachmentTarget, audience: "operat
       :{inspect:post("inspect"),download:post("download")};
   }
   const scope = target.scene.startsWith("invoice_") ? "invoices" : target.scene === "merchant" ? "merchants"
+    : target.scene === "transport_document" ? "transport-documents"
     : target.scene === "closeout_business" ? "closeouts" : target.scene === "delivery_receipt" ? "delivery-receipts"
     : target.scene === "handover_weighing" ? "handover-weighing" : target.scene === "support_case" ? "support" : "portal";
   if (audience === "client" && !["invoices", "portal", "delivery-receipts", "support"].includes(scope) || audience === "client" && target.scene === "portal_content"

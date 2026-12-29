@@ -99,6 +99,7 @@ import { createPlanCommunicationSource } from "./plan-communications";
 import { WaybillReceiptSchema, type WaybillPermission } from "./waybills/contracts";
 import type { StoredWaybillReceipt, WaybillsRepository } from "./waybills/ports";
 import { MultimodalWaybillsService } from "./waybills/service";
+import { documentCarriageIn } from "./waybills/documents";
 import type { TransportEventDraftRepository, StoredTransportEventDraftReceipt } from "./waybills/event-drafts/ports";
 import { createTransportEventDraftServices, type TransportEventDraftModuleServices,
   createHandoverWeighingServices, type HandoverWeighingModuleServices,
@@ -850,6 +851,9 @@ export class MultimodalService {
       events: { appendIn: (context, event) => this.communications.appendIn({ store: context.store as MultimodalRepository, access: context.access as MultimodalAccess }, CommunicationEvent.parse(event)) } }, clock);
     this.quoteNegotiation = new QuoteNegotiationService(execution, this.orders);
     this.transportPlans = new MultimodalTransportPlansService(execution, { billing: this.billing, payments: { observeIn: (context, order) => this.settlements.payments.observeIn({ store: context.store as MultimodalRepository, access: context.access }, order) }, executionFacts: createWaybillExecutionFacts(context => context.store as MultimodalRepository),
+      documentCarriageIn: (context, enterpriseId, orderId) => documentCarriageIn(this.waybills, {
+        principal: context.principal, store: context.store as MultimodalRepository, access: context.access as MultimodalAccess
+      }, enterpriseId, orderId),
       trunkFormation: { observeIn: (context, order) => this.orders.trunkFormation.observeIn(context, order) },
       projects: { orders: this.orders.projects, executionFacts: createProjectWaybillExecutionFacts(context => context.store as MultimodalRepository),
         events: { appendIn: (context, event) => this.communications.appendIn({ store: context.store as MultimodalRepository, access: context.access as MultimodalAccess }, projectCommunicationEvent(event)) } },
@@ -967,6 +971,7 @@ export class MultimodalService {
     portalContextIn: PortalAttachmentDependencies<MultimodalSqlTransaction>["contextIn"];
     portalReadContextIn: PortalAttachmentDependencies<MultimodalSqlTransaction>["readContextIn"];
     delivery: Omit<DeliveryAttachmentDependencies<MultimodalSqlTransaction>, "workflow">;
+    transportDocument?: Omit<import("./attachments/ports").TransportDocumentAttachmentDependencies<MultimodalSqlTransaction>, "plans">;
     weighing: Omit<WeighingAttachmentDependencies<MultimodalSqlTransaction>, "workflow">;
     support?: Omit<SupportAttachmentDependencies<MultimodalSqlTransaction>, "communications">;
     portalDelivery?: PortalAttachmentDependencies<MultimodalSqlTransaction>["delivery"];
@@ -982,12 +987,14 @@ export class MultimodalService {
         business: this.financeSources.settlements.business!, customerBusiness: this.financeSources.settlements.customerBusiness!, contextIn: input.financeContextIn },
       portal: { runtime: this.portal.runtime, publicContent: this.portal.publicContent, contextIn: input.portalContextIn, readContextIn: input.portalReadContextIn, delivery: input.portalDelivery },
       delivery: { ...input.delivery, workflow: this.exceptions.workflow }, weighing: { ...input.weighing, workflow: this.handovers.workflow },
+      ...(input.transportDocument ? { transportDocument: { ...input.transportDocument, plans: this.transportPlans } } : {}),
       ...(input.support ? { support: { ...input.support, communications: this.communications } } : {}) });
     const original = input.application(participants.authorities);
     Object.assign(this.financeSources.invoices, participants.invoiceSources);
     Object.assign(this.financeSources.settlements, participants.settlementSources);
     this.portal.runtime.sources.files = participants.portalFiles;
     this.exceptions.workflow.dependencies.deliveryDocuments = participants.deliveryDocuments;
+    if (participants.verifySignedFileIn) this.transportPlans.workflow.dependencies.verifySignedFileIn = participants.verifySignedFileIn;
     this.handovers.workflow.dependencies.weighingDocuments = participants.weighingDocuments;
     if (participants.supportAttachments) this.communications.sources.attachments = participants.supportAttachments;
     if (this.paymentManagement && participants.merchantFiles)

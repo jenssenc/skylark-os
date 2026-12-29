@@ -8,6 +8,7 @@
 
 | 场景 | 原来源与范围 | 领域消费者 |
 | --- | --- | --- |
+| 联运签发原件 | 本企业与单证复合绑定。上传沿计划管理权，其他获权人员只读取原单证已采用的冻结版本。上传、独立复核、历史核对和下载分别核权。 | [联运原件](transport-document.ts) → [签发登记](../transport-plans/documents.ts) |
 | 商户 | 原企业财务权限与逐核验资料引用。未核草稿引用还须出自原制单人或当前上传人；已核材料比对原冻结 proof。选择记录不能自授权。 | 原 MerchantVerificationService.files / downloads |
 | 票据 | 原 InvoiceContextRunner 与当前业务读权；绑定原订单、申请或账簿。非上传人须有本企业原票或连续更正链的准确文件名与摘要，不回退同号票首录企业。 | InvoiceSources.attachment |
 | 客户票据 | 真正 client、invoices:self、当前客户成员、已匹配销项票和全部原应收业务；只释放当前原票包含的文件。 | 原客户票据读取与下载 |

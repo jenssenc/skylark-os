@@ -5,10 +5,11 @@ import { MultimodalError } from "../../contracts";
 import { DeliverySchema, FulfillmentStatusSchema, IncidentSchema } from "../../exceptions/contracts";
 import { effectiveOrderAllocations } from "../../orders/contract-obligations";
 import type { Order } from "../../orders/contracts";
-import { TransportDocumentDraftSchema } from "../../transport-plans/contracts";
+import { TransportDocumentSchema, type TransportDocument } from "../../transport-plans/contracts";
+import { recordedDocumentIn, signedReceiptBatchesIn } from "../../transport-plans/documents";
 import { quantity, sumQuantity } from "../../transport-plans/rules";
-import { CarrierDocumentSchema, WaybillSchema } from "../../waybills/contracts";
-import type { CloseoutDetails } from "../contracts";
+import { CarrierDocumentSchema, WaybillSchema, type CarrierDocument, type Waybill } from "../../waybills/contracts";
+import type { CloseoutDetails, CloseoutDocumentLine } from "../contracts";
 import { settlementConflict } from "../ledger";
 import type { CloseoutDetailsContext, CloseoutDetailsOptions } from "./ports";
 
@@ -19,6 +20,67 @@ export const byId = <T extends { id: string }>(values: T[]): T[] => {
 const exactVersion = (value: unknown, original: unknown) => {
   if (!original || requestFingerprint(value) !== requestFingerprint(original)) settlementConflict("结单明细缺少准确原版本");
 };
+
+/** 同一首接只计一次。补充、换版仍待复核时沿上次生效版核实，待核版不占第二份实收量。 */
+async function throughLinesIn<Native extends object>(context: CloseoutDetailsContext, order: Order, records: TransportDocument[], options: CloseoutDetailsOptions<Native>) {
+  const lines: CloseoutDocumentLine[] = [];
+  if (order.projectScope?.mode === "MULTI_DIRECT") return lines;
+  const receipts = await signedReceiptBatchesIn(context, order);
+  const covered = new Map<string, CloseoutDocumentLine["documents"]>();
+  const unverified = new Set<string>();
+  const byReceipt = new Map(receipts.map(row => [row.movementId, row]));
+  for (const record of records) {
+    const original = await recordedDocumentIn(context, record);
+    if (!original) continue;
+    if (original.registration.originalFile) {
+      const documents = options.plans().documents;
+      try {
+        if (!documents) throw new MultimodalError("state_conflict", "缺少联运单证原件核验入口");
+        await documents.assertFileIn(context, original);
+      } catch (error) {
+        if (!(error instanceof MultimodalError) || !["state_conflict", "denied", "not_found"].includes(error.code)) throw error;
+        for (const key of original.receiptMovementIds) unverified.add(key);
+      }
+    }
+    for (const row of original.registration.receipts) {
+      const first = byReceipt.get(row.movementId);
+      if (!first || requestFingerprint(first) !== requestFingerprint(row)) settlementConflict("已登记单证的实收批次须重新核对");
+      const refs = covered.get(row.movementId) ?? [];
+      refs.push({ id: original.id, revision: original.revision, number: original.registration.number });
+      covered.set(row.movementId, refs);
+    }
+  }
+  for (const row of receipts) {
+    const documents = covered.get(row.movementId) ?? [];
+    const review = documents.length > 1 || unverified.has(row.movementId);
+    lines.push({ kind: "through", sourceId: row.movementId, lineId: row.lineId, label: `${row.title} · ${row.receiptReference}`,
+      expected: row.quantity, unit: row.unit, covered: !review && documents.length === 1 ? row.quantity : null,
+      state: review ? "review" : documents.length === 1 ? "covered" : "missing", documents });
+  }
+  return lines;
+}
+
+/** 分段按原运单行与单位分别核。航空分单只解释主单的分配，不能再累加到主单承运量。 */
+function carrierLines(enterpriseId: string, bills: Waybill[], originals: CarrierDocument[]) {
+  const types = { road: "road_original", rail: "rail_original", water: "water_original", air: "air_master" } as const;
+  const lines: CloseoutDocumentLine[] = [];
+  for (const bill of bills) {
+    if (!["departed", "arrived", "handover", "completed"].includes(bill.state)) continue;
+    const own = bill.operatorEnterpriseId === enterpriseId;
+    const applicable = own ? originals.filter(doc => doc.operatorEnterpriseId === enterpriseId && doc.mode === bill.mode && doc.documentType === types[bill.mode]) : [];
+    for (const item of bill.cargo) {
+      const matching = applicable.flatMap(doc => doc.allocations.filter(row => row.waybillId === bill.id)
+        .flatMap(row => row.cargo.filter(line => line.lineId === item.lineId && line.unit === item.unit)
+          .map(line => ({ doc, quantity: line.quantity }))));
+      const total = sumQuantity(matching, row => row.quantity), difference = compare(total, decimal(item.quantity));
+      lines.push({ kind: "carrier", sourceId: bill.id, lineId: item.lineId, label: `${bill.number} · ${item.title}`, expected: item.quantity,
+        unit: item.unit, covered: matching.length && compare(total, decimal("999999999999.999999")) <= 0 ? quantity(total) : null,
+        state: !own ? "operator" : !matching.length ? "missing" : difference < 0 ? "short" : difference > 0 ? "excess" : "covered",
+        documents: matching.map(({ doc }) => ({ id: doc.id, revision: doc.revision, number: doc.number })) });
+    }
+  }
+  return lines;
+}
 
 export async function transportDetailsIn<Native extends object>(context: CloseoutDetailsContext, order: Order, options: CloseoutDetailsOptions<Native>) {
   const { store } = context, exceptions = options.exceptions(), enterpriseId = order.enterpriseId;
@@ -57,12 +119,13 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
       delivered: value.delivered, returned: value.returned, lost: value.lost,
       remaining: quantity(add(add(decimal(value.unreceived), decimal(value.atNodes)), decimal(value.inCustody))) };
   });
-  const drafts = byId(TransportDocumentDraftSchema.array().parse(await store.transportPlans.records(order.id, "document")));
+  const drafts = byId(TransportDocumentSchema.array().parse(await store.transportPlans.records(order.id, "document")));
   const documents: CloseoutDetails["documents"] = [];
   for (const value of drafts) {
     belongs(value); await options.plans().assertReadIn(context, { kind: "document", value }, enterpriseId, "owner");
     exactVersion(value, await store.transportPlans.version("document", value.id, value.revision));
-    documents.push({ id: value.id, kind: "transport_document_draft", state: value.state, version: String(value.revision) });
+    documents.push({ id: value.id, state: value.state, version: String(value.revision), ...(value.state === "draft"
+      ? { kind: "transport_document_draft" } : { kind: "transport_document", number: value.registration.number }) });
   }
   const waybills = byId(WaybillSchema.array().parse(await store.waybills.waybills({ orderId: order.id })))
     .filter(value => value.operatorEnterpriseId === enterpriseId || value.state !== "draft");
@@ -99,9 +162,17 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
     belongs(value); await exceptions.assertReadIn(context, { kind: "incident", value }, enterpriseId);
     exactVersion(value, await store.exceptions.version("incident", value.id, value.revision));
   }
-  return { quantities, documents: documents.sort((a, b) => `${a.kind}:${a.id}` < `${b.kind}:${b.id}` ? -1 : 1),
+  const documentLines = carrierLines(enterpriseId, waybills, carriers);
+  const documentReasons: string[] = [];
+  try { documentLines.push(...await throughLinesIn(context, order, drafts, options)); }
+  catch (error) {
+    if (!(error instanceof MultimodalError) || error.code !== "state_conflict") throw error;
+    documentReasons.push("本合同首接批次或联运单证原签发版本待核，请从原运输工作台补正");
+  }
+  if (drafts.some(row => row.state === "pending_review" || row.state === "returned")) documentReasons.push("联运单证仍有待核或退补记录");
+  return { quantities, documentLines, documents: documents.sort((a, b) => `${a.kind}:${a.id}` < `${b.kind}:${b.id}` ? -1 : 1),
     exceptions: incidents.map(value => ({ id: value.id, state: value.state, summary: value.description.slice(0, 2000), financialImpact: null })),
     facts: { fulfillment, firstMovements: byId(firstMovements), drafts, waybills, carriers, deliveries, incidents },
-    reasons: ["单证明细保留原草稿、登记及签收状态，仅含本方获权记录，不证明全部必需单证齐备",
+    reasons: [...documentReasons,
       ...(cargo ? ["项目合同首接只计本合同原始收货；跨合同实收、交出及退回仍沿原货物账，不能把交接量算作首接或最终交付"] : [])] };
 }

@@ -60,6 +60,7 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     return { ...(correctionVersion ? { correctionVersion } : {}),
       ...(transportWaybills ? { transportWaybills } : {}),
       details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
+      ...("documentLines" in observed.transport ? { documentLines: observed.transport.documentLines } : {}),
       exceptions: observed.transport.exceptions, invoiceObligations: observed.invoices.invoiceObligations,
       ...(invoices.claimInvoices ? { claimInvoices: invoices.claimInvoices } : {}), attachments: [] }),
       reasons: [...observed.transport.reasons, ...invoices.reasons] };
@@ -86,9 +87,12 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
         const value = await joined.store.waybills.get("waybill", doc.id);
         if (!value || value.id !== doc.id || !belongs(value)) return deny();
         await options.waybills().assertReadIn(joined, id, { kind: "waybill", value });
-      } else if (doc.kind === "transport_document_draft") {
+      } else if (doc.kind === "transport_document_draft" || doc.kind === "transport_document") {
         const value = await joined.store.transportPlans.get("document", doc.id);
         if (!value || value.id !== doc.id || !belongs(value)) return deny();
+        const saved = await joined.store.transportPlans.version("document", doc.id, Number(doc.version));
+        if (!saved || !belongs(saved) || saved.id !== doc.id || String(saved.revision) !== doc.version || saved.state !== doc.state
+          || (saved.state === "draft" ? doc.kind !== "transport_document_draft" : doc.kind !== "transport_document" || doc.number !== saved.registration.number)) return deny();
         await options.plans().assertReadIn(joined, { kind: "document", value }, id, "owner");
       } else if (doc.kind === "delivery") {
         const value = await joined.store.exceptions.get("delivery", doc.id);

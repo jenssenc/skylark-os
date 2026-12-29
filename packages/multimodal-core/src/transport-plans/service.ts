@@ -4,6 +4,7 @@ import { PlanRecordSchema, PlansQuery, type PlanRecord, type PlanRecordKind } fr
 import { PlansWorkflow, planDenied } from "./context";
 import { PlansCargo } from "./cargo";
 import { PlansVersions } from "./plans";
+import { TransportDocuments } from "./documents";
 import { PlansCommissions } from "./commissions";
 import { supplierCommission } from "./projections";
 import { assertReverseCommissionCustodyIn } from "./reverse-commission-custody";
@@ -17,14 +18,16 @@ export class MultimodalTransportPlansService {
   readonly workflow: PlansWorkflow;
   readonly cargo: PlansCargo;
   readonly plans: PlansVersions;
+  readonly documents: TransportDocuments;
   readonly commissions: PlansCommissions;
   readonly projects: MultimodalProjectPlansService;
   readonly reversePlans: ReverseTransportPlans;
   readonly reverseExecution: ReverseCargoExecutionTransactions;
   constructor(execution: PlansExecution, dependencies: PlansDependencies, clock: () => Date = () => new Date()) {
     this.workflow = new PlansWorkflow(execution, dependencies, clock); this.cargo = new PlansCargo(this.workflow);
-    this.plans = new PlansVersions(this.workflow, this.cargo); this.commissions = new PlansCommissions(this.workflow);
     this.projects = new MultimodalProjectPlansService(this.workflow);
+    this.documents = new TransportDocuments(this.workflow, this.projects);
+    this.plans = new PlansVersions(this.workflow, this.cargo, this.documents); this.commissions = new PlansCommissions(this.workflow);
     this.reversePlans = new ReverseTransportPlans(this.workflow);
     this.reverseExecution = new ReverseCargoExecutionTransactions(this.reversePlans);
   }

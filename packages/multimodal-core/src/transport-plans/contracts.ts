@@ -1,6 +1,7 @@
 /** 计划、委托与货物位置的闭合合同；计划量不产生实收，草稿不预留，单证草稿不冒充签发。 */
 import { z } from "zod";
 import { PartyFields } from "../directory-contracts";
+import { AttachmentProof } from "../attachments/contracts";
 import { BillingCalculationLine, BillingCalculationSchema } from "../billing/contracts";
 import { CargoQuantityUnit, DemandAllocation } from "../orders/contracts";
 import { TransportEvidence, TransportMode, TransportQuantity, TransportReference, TransportRevision } from "../transport-resources/contracts";
@@ -149,8 +150,51 @@ export const TransportDocumentDraftSchema = z.object({ ...stamp, state: z.litera
   issuerLegalName: title, proposedNumber: z.string().trim().max(80), receivedCargo: z.array(CargoLine).max(100),
   receiptMovementIds: z.array(Id).max(10000), evidence: TransportEvidence, signatureConnection: z.literal("not_connected") }).strict();
 export type TransportDocumentDraft = z.infer<typeof TransportDocumentDraftSchema>;
+/** 外部签发据实登记。纸签和外部电子件均须保留原件定位、实际签发人与独立核验记录。 */
+const signedOriginal = {
+  purpose: z.enum(["initial", "supplement", "replacement"]), number: title, signedBy: title, issuedAt: At,
+  method: z.enum(["paper", "external_electronic"]), originalReference: title, evidence: TransportEvidence,
+  originalFile: AttachmentProof.optional()
+};
+const signedVersion = z.object({ id: Id, revision: TransportRevision }).strict();
+const issuedBatch = CargoLine.extend({ movementId: Id, batchId: Id, revision: TransportRevision,
+  title, receivedAt: At, receiptReference: title }).strict();
+const documentRoute = { projectId: Id.nullable(), orderRevision: TransportRevision, planVersion: TransportRevision,
+  origin: z.string().min(1).max(500), destination: z.string().min(1).max(500) };
+const signedCarriage = signedVersion.extend({ originals: z.array(signedVersion) }).strict();
+const documentRegistration = z.object({ ...signedOriginal, ...documentRoute, operationId: Id, submittedBy: PlatformId, submittedAt: At,
+  previousRevision: TransportRevision.nullable(), receipts: z.array(issuedBatch).min(1).max(10000),
+  carriage: z.array(signedCarriage), sourceVersion: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+const reviewedOriginal = z.object({ operationId: Id, reviewedBy: PlatformId, reviewedAt: At, evidence: TransportEvidence }).strict();
+export const TransportDocumentSchema = z.discriminatedUnion("state", [TransportDocumentDraftSchema,
+  TransportDocumentDraftSchema.extend({ state: z.literal("pending_review"), registration: documentRegistration }).strict(),
+  TransportDocumentDraftSchema.extend({ state: z.literal("recorded"), registration: documentRegistration, review: reviewedOriginal }).strict(),
+  TransportDocumentDraftSchema.extend({ state: z.literal("invalidated"), registration: documentRegistration, review: reviewedOriginal,
+    invalidation: z.object({ operationId: Id, originalRevision: TransportRevision, actor: PlatformId,
+      occurredAt: At, recordedAt: At, evidence: TransportEvidence }).strict() }).strict(),
+  TransportDocumentDraftSchema.extend({ state: z.literal("returned"), registration: documentRegistration, review: reviewedOriginal }).strict()
+]);
+export type TransportDocument = z.infer<typeof TransportDocumentSchema>;
+export const TransportDocumentCarriage = signedVersion.extend({ number: title, lines: z.array(Id).min(1),
+  originals: z.array(signedVersion.extend({ number: title, lines: z.array(Id).min(1), issuer: title, issuedAt: At }).strict()) }).strict();
+export type TransportDocumentCarriage = z.infer<typeof TransportDocumentCarriage>;
+export const TransportDocumentSource = z.object({ ...documentRoute, planId: Id, planRevision: TransportRevision, confirmedAt: At,
+  issuerLegalName: title, receipts: z.array(issuedBatch).max(10000), carriage: z.array(TransportDocumentCarriage),
+  sourceVersion: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+export type TransportDocumentSource = z.infer<typeof TransportDocumentSource>;
+export const TransportDocumentView = z.object({ tenantId: PlatformId, enterpriseId: Id, orderId: Id,
+  documents: z.array(TransportDocumentSchema), history: z.array(TransportDocumentSchema),
+  source: TransportDocumentSource.nullable(), reason: TransportEvidence.nullable() }).strict();
+export type TransportDocumentView = z.infer<typeof TransportDocumentView>;
+export const RegisterTransportDocument = z.object({ ...signedOriginal, operationId: Id, expectedRevision: TransportRevision,
+  sourceVersion: TransportDocumentSource.shape.sourceVersion, movementIds: z.array(Id).min(1).max(10000),
+  waybillIds: z.array(Id), originalIds: z.array(Id) }).strict();
+export const ReviewTransportDocument = z.object({ operationId: Id, expectedRevision: TransportRevision,
+  decision: z.enum(["accept", "return"]), evidence: TransportEvidence }).strict();
+export const InvalidateTransportDocument = z.object({ operationId: Id, expectedRevision: TransportRevision,
+  originalRevision: TransportRevision, occurredAt: At, evidence: TransportEvidence }).strict();
 export const SaveTransportDocumentDraft = z.object({ operationId: Id, id: Id.optional(), expectedRevision: expected, orderId: Id, planId: Id,
-  proposedNumber: z.string().trim().max(80), evidence: TransportEvidence }).strict();
+  proposedNumber: z.string().trim().max(80), evidence: TransportEvidence, expectedPlanRevision: TransportRevision.optional() }).strict();
 export const PlanRecordKind = z.enum(["plan", "reverse_plan", "batch", "position", "movement", "reservation", "hold", "commission", "document"]);
 export type PlanRecordKind = z.infer<typeof PlanRecordKind>;
 export const PlanRecordSchema = z.discriminatedUnion("kind", [
@@ -158,11 +202,11 @@ export const PlanRecordSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("reverse_plan"), value: ReverseTransportPlanSchema }).strict(),
   z.object({ kind: z.literal("position"), value: CargoPositionSchema }).strict(), z.object({ kind: z.literal("movement"), value: CargoMovementSchema }).strict(),
   z.object({ kind: z.literal("reservation"), value: CargoReservationSchema }).strict(), z.object({ kind: z.literal("hold"), value: CargoHoldSchema }).strict(),
-  z.object({ kind: z.literal("commission"), value: CommissionSchema }).strict(), z.object({ kind: z.literal("document"), value: TransportDocumentDraftSchema }).strict()
+  z.object({ kind: z.literal("commission"), value: CommissionSchema }).strict(), z.object({ kind: z.literal("document"), value: TransportDocumentSchema }).strict()
 ]);
 export type PlanRecord = z.infer<typeof PlanRecordSchema>;
 export interface PlanRecordMap { plan: TransportPlan; reverse_plan: ReverseTransportPlan; batch: CargoBatch; position: CargoPosition; movement: CargoMovement;
-  reservation: CargoReservation; hold: CargoHold; commission: Commission; document: TransportDocumentDraft }
+  reservation: CargoReservation; hold: CargoHold; commission: Commission; document: TransportDocument }
 export type PlanRecordOf<Kind extends PlanRecordKind> = PlanRecordMap[Kind];
 export const PlansQuery = z.object({ kind: PlanRecordKind, orderId: Id.optional(), state: z.string().regex(/^[a-z_]+$/).max(32).optional(),
   offset: z.number().int().min(0).max(1000000).default(0), limit: z.number().int().min(1).max(100).default(20) }).strict();
@@ -176,7 +220,8 @@ export const CargoLedger = z.object({ orderId: Id, orderRevision: TransportRevis
   positions: z.array(CargoPositionSchema), reservations: z.array(CargoReservationSchema), holds: z.array(CargoHoldSchema) }).strict();
 export const PlansReceiptSchema = z.object({ operationId: Id, tenantId: PlatformId, enterpriseId: Id, orderId: Id,
   action: z.enum(["save_plan", "confirm_plan", "save_reverse_plan", "confirm_reverse_plan", "receive_cargo", "restructure_cargo", "reserve_cargo", "release_reservation", "freeze_cargo", "release_hold",
-    "save_commission", "issue_commission", "respond_commission", "cancel_commission", "save_document"]),
+    "save_commission", "issue_commission", "respond_commission", "cancel_commission", "save_document",
+    "register_transport_document", "review_transport_document", "invalidate_transport_document"]),
   records: z.array(z.object({ kind: PlanRecordKind, id: Id, revision: TransportRevision, state: z.string().min(1).max(32) }).strict()).min(1).max(500) }).strict();
 export type PlansReceipt = z.infer<typeof PlansReceiptSchema>;
 export const PlansReceiptLookup = z.discriminatedUnion("status", [z.object({ status: z.literal("recorded"), receipt: PlansReceiptSchema }).strict(), z.object({ status: z.literal("unavailable") }).strict()]);

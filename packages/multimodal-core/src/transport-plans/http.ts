@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { CancelCommission, CargoLedger, ConfirmTransportPlan, EndCargoReservation, FreezeCargo, IssueCommission, PlanRecordKind, PlanRecordSchema, PlansPage,
   ObserveReverseTransportPlan, PlansQuery, PlansReceiptLookup, PlansReceiptSchema, ReceiveCargo, ReleaseCargoHold, ReserveCargo, RespondCommission, RestructureCargo,
-  ReversePlanPreparation, SaveCommission, SaveReverseTransportPlan, SaveTransportDocumentDraft, SaveTransportPlan } from "./contracts";
+  InvalidateTransportDocument, RegisterTransportDocument, ReviewTransportDocument, ReversePlanPreparation, SaveCommission, SaveReverseTransportPlan, SaveTransportDocumentDraft, SaveTransportPlan, TransportDocumentView } from "./contracts";
 import { SupplierCommission, SupplierCommissionPage } from "./projections";
 import type { MultimodalTransportPlansService } from "./service";
 
@@ -34,7 +34,15 @@ export const MULTIMODAL_PLANS_HTTP = {
   commissionsReceived: { ...read, path: "enterprises/:enterpriseId/received-commissions", params: enterprise, query: PlansQuery.extend({ kind: z.literal("commission") }), response: SupplierCommissionPage, summary: "查询本企业实际受托任务" },
   commissionsReceivedGet: { ...read, path: "enterprises/:enterpriseId/received-commissions/:id", params: owned, response: SupplierCommission, summary: "读取本企业双边委托必要字段" },
   commissionsRespond: { ...write, permission: "commissions:respond", path: "enterprises/:enterpriseId/received-commissions/:id/respond", params: owned, body: RespondCommission, summary: "受托企业接受、拒绝、建议变更或确认取消" },
-  plansDocument: { ...write, permission: "plans:manage", path: "enterprises/:enterpriseId/transport-document-drafts", params: enterprise, body: SaveTransportDocumentDraft, summary: "按原实收证据保存联运单证草稿" }
+  plansDocument: { ...write, permission: "plans:manage", path: "enterprises/:enterpriseId/transport-document-drafts", params: enterprise, body: SaveTransportDocumentDraft, summary: "按原实收证据保存联运单证草稿" },
+  plansDocumentView: { ...read, path: "enterprises/:enterpriseId/transport-orders/:id/through-documents", params: owned,
+    query: z.object({ documentId: z.string().uuid().optional() }).strict(), response: TransportDocumentView, summary: "核对本合同首接、原运单与签发历史" },
+  plansDocumentRegister: { ...write, permission: "plans:manage", path: "enterprises/:enterpriseId/transport-documents/:id/register", params: owned,
+    body: RegisterTransportDocument, summary: "登记联运单证原签发、后续补充或替换凭据" },
+  plansDocumentReview: { ...write, permission: "plans:confirm", path: "enterprises/:enterpriseId/transport-documents/:id/review", params: owned,
+    body: ReviewTransportDocument, summary: "复核本次单证登记或退回补正" },
+  plansDocumentInvalidate: { ...write, permission: "plans:confirm", path: "enterprises/:enterpriseId/transport-documents/:id/invalidate", params: owned,
+    body: InvalidateTransportDocument, summary: "按已核实的原签发版本登记失效凭据" }
 } as const;
 function paging(input: unknown) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
@@ -65,6 +73,22 @@ export function createTransportPlansHttpHandlers(service: MultimodalTransportPla
     commissionsReceived: (principal: CorePrincipal, params: unknown, query: unknown) => service.receivedCommissions(principal, enterprise.parse(params).enterpriseId, MULTIMODAL_PLANS_HTTP.commissionsReceived.query.parse(paging(query))),
     commissionsReceivedGet: (principal: CorePrincipal, params: unknown) => { const scope = owned.parse(params); return service.receivedCommission(principal, scope.enterpriseId, scope.id); },
     commissionsRespond: (principal: CorePrincipal, params: unknown, body: unknown) => { const scope = owned.parse(params); return service.commissions.respond(principal, scope.enterpriseId, scope.id, RespondCommission.parse(body)); },
-    plansDocument: (principal: CorePrincipal, params: unknown, body: unknown) => service.plans.document(principal, enterprise.parse(params).enterpriseId, SaveTransportDocumentDraft.parse(body))
+    plansDocument: (principal: CorePrincipal, params: unknown, body: unknown) => service.plans.document(principal, enterprise.parse(params).enterpriseId, SaveTransportDocumentDraft.parse(body)),
+    plansDocumentView: (principal: CorePrincipal, params: unknown, query: unknown) => {
+      const scope = owned.parse(params), selection = MULTIMODAL_PLANS_HTTP.plansDocumentView.query.parse(query ?? {});
+      return service.documents.read(principal, scope.enterpriseId, scope.id, selection.documentId);
+    },
+    plansDocumentRegister: (principal: CorePrincipal, params: unknown, body: unknown) => {
+      const scope = owned.parse(params);
+      return service.documents.register(principal, scope.enterpriseId, scope.id, body);
+    },
+    plansDocumentReview: (principal: CorePrincipal, params: unknown, body: unknown) => {
+      const scope = owned.parse(params);
+      return service.documents.review(principal, scope.enterpriseId, scope.id, body);
+    },
+    plansDocumentInvalidate: (principal: CorePrincipal, params: unknown, body: unknown) => {
+      const scope = owned.parse(params);
+      return service.documents.invalidate(principal, scope.enterpriseId, scope.id, body);
+    }
   };
 }

@@ -874,6 +874,18 @@ export class MultimodalController {
   plansDocument(params: unknown, body: unknown): ReturnType<ReturnType<typeof createTransportPlansHttpHandlers>["plansDocument"]>;
   @Post(HTTP.plansDocument.path) @HttpCode(200)
   plansDocument(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.plans.plansDocument(who, params, body)); }
+  plansDocumentView(params: unknown, query: unknown): ReturnType<ReturnType<typeof createTransportPlansHttpHandlers>["plansDocumentView"]>;
+  @Get(HTTP.plansDocumentView.path) @Header("Cache-Control", "no-store")
+  plansDocumentView(@Param() params: unknown, @Query() query: unknown) { return this.invoke(who => this.plans.plansDocumentView(who, params, query)); }
+  plansDocumentRegister(params: unknown, body: unknown): ReturnType<ReturnType<typeof createTransportPlansHttpHandlers>["plansDocumentRegister"]>;
+  @Post(HTTP.plansDocumentRegister.path) @HttpCode(200)
+  plansDocumentRegister(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.plans.plansDocumentRegister(who, params, body)); }
+  plansDocumentReview(params: unknown, body: unknown): ReturnType<ReturnType<typeof createTransportPlansHttpHandlers>["plansDocumentReview"]>;
+  @Post(HTTP.plansDocumentReview.path) @HttpCode(200)
+  plansDocumentReview(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.plans.plansDocumentReview(who, params, body)); }
+  plansDocumentInvalidate(params: unknown, body: unknown): ReturnType<ReturnType<typeof createTransportPlansHttpHandlers>["plansDocumentInvalidate"]>;
+  @Post(HTTP.plansDocumentInvalidate.path) @HttpCode(200)
+  plansDocumentInvalidate(@Param() params: unknown, @Body() body: unknown) { return this.invoke(who => this.plans.plansDocumentInvalidate(who, params, body)); }
   waybillsPage(params: unknown, query: Record<string, unknown>): ReturnType<ReturnType<typeof createWaybillsHttpHandlers>["waybillsPage"]>;
   @Get(HTTP.waybillsPage.path) @Header("Cache-Control", "no-store")
   waybillsPage(@Param() params: unknown, @Query() query: Record<string, unknown>) { return this.invoke(who => createWaybillsHttpHandlers(this.service.waybills).waybillsPage(who, params, query)); }
@@ -1674,6 +1686,27 @@ export class MultimodalController {
   attachmentInvoiceList(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
   @Post(HTTP.attachmentInvoiceList.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
   attachmentInvoiceList(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "attachmentInvoiceList", body)); }
+  transportDocumentFileList(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileList.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileList(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileList", body)); }
+  transportDocumentFileUpload(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileUpload.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileUpload(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileUpload", body)); }
+  transportDocumentFileObserve(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileObserve.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileObserve(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileObserve", body)); }
+  transportDocumentFileObserveKey(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileObserveKey.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileObserveKey(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileObserveKey", body)); }
+  transportDocumentFileComplete(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileComplete.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileComplete(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileComplete", body)); }
+  transportDocumentFileInspect(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileInspect.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileInspect(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileInspect", body)); }
+  transportDocumentFileDownload(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
+  @Post(HTTP.transportDocumentFileDownload.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
+  transportDocumentFileDownload(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "transportDocumentFileDownload", body)); }
   attachmentCloseoutList(body: unknown): ReturnType<typeof invokeAttachmentHttp>;
   @Post(HTTP.attachmentCloseoutList.path) @HttpCode(200) @Header("Cache-Control", "private, no-store")
   attachmentCloseoutList(@Body() body: unknown) { return this.invoke(who => invokeAttachmentHttp(this.service, who, "attachmentCloseoutList", body)); }
