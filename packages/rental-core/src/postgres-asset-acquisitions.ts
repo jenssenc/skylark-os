@@ -5,6 +5,7 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { assertConfirmedReceiptCostsRetained } from "./postgres-receipt-costs";
 import { assertPurchaseSourcesRetained } from "./postgres-purchase-return-source";
+import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
 import { ACQUISITION_COST_VIEW, acquisitionCostBasis } from "./acquisition-cost-basis";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -417,7 +418,9 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
         if (after.status !== "confirmed") throw new ConflictException("当前凭证不能撤销接收关联");
         const link = after.links.find(row => row.id === (parsed.data as VoidAcquisitionLink).linkId);
         if (!link || link.status !== "active") throw new ConflictException("接收关联已变化");
-        await this.source(tx, tenantId, scope.workspaceId, link.source.type, link.source.id, true);
+        // 单件实际交接已经消耗该接收份额。即使成本、采购退回尚待核，也不能撤销后再挂到另一行。
+        await this.verifyCostReceipt(tx, after, link, true);
+        if (link.source.assetId) await assertAssetsNotExited(tx, tenantId, scope.workspaceId, [link.source.assetId]);
         link.status = "voided"; link.voidedAt = now; link.voidedBy = scope.actor;
       }
     }

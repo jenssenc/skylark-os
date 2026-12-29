@@ -90,8 +90,9 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     }
     const zone = await this.timeZone(tx,tenantId,workspaceId,!!action);
     const scope: AccountingScope = { tenantId, workspaceId, actor, locations, own: dataScope === "own", target, zone };
-    const { events, facts } = await this.inputs(tx,scope,!!action);
-    const view = statement(scope, facts, events, month, new Date().toISOString(), access);
+    const observedAt = new Date().toISOString();
+    const { events, facts } = await this.inputs(tx,scope,!!action,observedAt);
+    const view = statement(scope, facts, events, month, observedAt, access);
     await current();
     return { scope, current, facts, events, view };
   }
@@ -102,9 +103,9 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     if (settings.length !== 1 || !zone || !isValidTimeZone(zone)) throw new ConflictException("经营核算需要明确有效的营业时区");
     return zone;
   }
-  private async inputs(tx: Tx, scope: AccountingScope, lock: boolean) {
+  private async inputs(tx: Tx, scope: AccountingScope, lock: boolean, observedAt: string) {
     const events = await history(tx,scope);
-    const facts = await accountingSources(tx,scope,this.dependencies,lock);
+    const facts = await accountingSources(tx,scope,this.dependencies,lock,observedAt);
     if (events.some(row => row.currency !== facts.currency || row.zone !== scope.zone))
       throw new ConflictException("原经营币种或时区已变化，须先核对既有期间");
     return { events, facts };
@@ -122,7 +123,7 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
       for (const target of targets) {
         const subject = { ...scope,target };
         // 同一对象只读取一次原交易，各月共享同一版来源。授权或原件不完整时不能继续拼总额。
-        const { events,facts } = await this.inputs(tx,subject,false);
+        const { events,facts } = await this.inputs(tx,subject,false,observedAt);
         for (const month of input.months) {
           const view = statement(subject,facts,events,month,observedAt,access);
           rows.push(reportRow(view,input.filter.basis));

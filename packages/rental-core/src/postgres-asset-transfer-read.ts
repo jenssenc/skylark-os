@@ -50,7 +50,7 @@ export function decodeAssetTransfer(row: AssetTransferRow): RentalAssetTransfer 
   return body;
 }
 export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
-  assetIds?: readonly string[], activeOnly = false): Promise<RentalAssetTransfer[]> {
+  assetIds?: readonly string[], activeOnly = false, evidenceSince?: Date): Promise<RentalAssetTransfer[]> {
   if (assetIds && !assetIds.length) return [];
   const rows = await client.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
@@ -61,7 +61,12 @@ export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction,
   if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || scope && !scope.has(row.assetId)))
     throw new ConflictException("调拨事实不属于本次范围");
   if (activeOnly && rows.some(row => !row.linked)) throw new ServiceUnavailableException("在途调拨缺少一致的发运依据");
-  return rows.map(decodeAssetTransfer);
+  const transfers = rows.map(decodeAssetTransfer);
+  // 退出及采购返还以原文时刻重建保管链。即使索引恰好对时，也须有对应的发运和签收事件。
+  if (evidenceSince && transfers.some((row, index) => !rows[index].linked
+    && (!row.endedAt || Date.parse(row.endedAt) >= evidenceSince.getTime())))
+    throw new ServiceUnavailableException("调拨发运或签收依据不完整，请核对原交接");
+  return transfers;
 }
 export function assetTransferPeriods(transfers: readonly RentalAssetTransfer[]) {
   return transfers.map(row => ({ assetId: row.assetId, startAt: row.dispatchedAt,

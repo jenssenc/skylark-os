@@ -1,6 +1,7 @@
 /** 期间预览、同版导出、经营办理与本人原收据。读权和每次办理权限由原业务事务分别核验。 */
 import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_ACTIONS, ASSET_PERIOD_METRICS, ASSET_PERIOD_WRITES,
-  type AssetPeriodView, type AssetPeriodAmounts, type AssetPeriodEntry } from "./asset-accounting-period";
+  type AssetDepreciation, type AssetPeriodView, type AssetPeriodAmounts, type AssetPeriodEntry, type AssetPeriodHandover } from "./asset-accounting-period";
+import { ASSET_EXIT_TYPES } from "./asset-exit";
 import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
 import { ASSET_REPORT_BASES, type AssetReport, type AssetReportRow } from "./asset-accounting-report";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
@@ -23,6 +24,11 @@ const reference = { kind: en("receipt","work_order"),id,revision,classification:
 const proof = { source: obj(reference),occurredAt: at,amount: positive,reference: str(200),evidence };
 const shared = { month,previewToken,operationId,confirmed: { type: "boolean",enum: [true] },reason: str(500) };
 const dep = { method: en("straight_line"),startDate: date,months,residual: money,impairment: money,evidence };
+const frozen = { ...dep,revision,basis: amount,before: amount,timeZone,recordedAt: at };
+const handover = obj({ exitId: uuid, revision, type: en(...ASSET_EXIT_TYPES), handedOverAt: at, recordedAt: at,
+  quantity: revision, remainingQuantity: version, bookValue: opt(amount), residual: opt(amount), saleAmount: opt(positive),
+  saleTaxBasis: opt(en("tax_included","tax_excluded","exempt")), saleDifference: opt(amount), netReceived: opt(amount),
+  outstanding: opt(amount) } satisfies Record<keyof AssetPeriodHandover,SchemaObject>);
 const policy = { closeEnabled: flag,allowPartial: flag };
 const entry = obj({ source: en("order","receipt","work_order","depreciation","disposal"),sourceId: id,key: str(2048),revision: str(128),
   metric: en(...ASSET_PERIOD_METRICS),amount,occurredAt: at,recordedAt: at,month,recordedMonth: month } satisfies Record<keyof AssetPeriodEntry,SchemaObject>);
@@ -53,9 +59,12 @@ export const ASSET_PERIOD_SCHEMAS: Record<string,SchemaObject> = {
       paid: opt(amount),outstanding: amount,taxBasis: en("tax_included","unspecified") })),
     payments: arr(objectOf({ ...proof,id: uuid,action: en("spend","refund","reverse"),originalId: opt(uuid),recordedAt: at,
       originLotId: uuid,originAmount: positive },[...Object.keys(proof),"id","action","originalId","recordedAt"],false)),
-    depreciation: opt(obj({ policies: arr(obj({ ...dep,revision,basis: amount,before: amount,timeZone,recordedAt: at })),
-      expense: amount,impairment: amount,accumulated: amount,bookValue: amount,schedule: arr(obj({ month,days: revision,calendarDays: revision,
-        expense: amount,impairment: amount,bookValue: amount,revision })) })),
+    handovers: arr(handover),
+    depreciation: opt(obj({ policies: arr(objectOf({ ...frozen,quantity: revision,sourceCapital: amount },Object.keys(frozen),false)),
+      expense: amount,impairment: amount,accumulated: amount,bookValue: amount,remainingQuantity: version,
+      remainingBookValue: amount,remainingResidual: amount,disposedBookValue: amount,
+      schedule: arr(obj({ month,days: version,calendarDays: revision,quantityDays: version,
+        expense: amount,impairment: amount,bookValue: amount,revision })) } satisfies Record<keyof AssetDepreciation,SchemaObject>)),
     payback: obj({ status: en("incomplete","not_applicable","uncovered","covered","uncovered_again"),firstCoveredAt: opt(date),
       investment: opt(amount),netReturned: opt(amount),remaining: opt(amount) }),closed: opt(snapshot),adjusted: opt(snapshot),current: snapshot,
     adjustments: arr(obj({ month,adjustmentMonth: month,revision,recordedAt: at,entries: arr(entry) })),recorded: arr(entry),pendingAdjustment: arr(entry)

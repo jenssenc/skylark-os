@@ -147,7 +147,8 @@ export function AssetOperatingProfilePanel(context: RentalCatalogPageContext & {
       </RecordDetailStack>}
     </Drawer>
     <Drawer open={Boolean(editor)} title={t("修订经营档案")} onClose={() => edit.dismiss(() => setEditor(undefined))}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite() || query.isFetching || !data || editor.timeZone !== data.timeZone} onSave={edit.submit} />}>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite() || query.isFetching || !data || editor.timeZone !== data.timeZone}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       <Form form={form} layout="vertical" {...edit.formProps} disabled={edit.busy || blocked || !canWrite() || query.isFetching || !data || editor?.timeZone !== data.timeZone}>
         <Form.Item name="source" label={t("资产来源")} rules={[{ required: true }]}><Select options={Object.entries(sources).map(([value, label]) => ({ value, label: t(label) }))} /></Form.Item>
         <Form.Item name="ownerKind" label={t("登记权属")} rules={[{ required: true }]}><Select options={Object.entries(owners).map(([value, label]) => ({ value, label: t(label) }))} /></Form.Item>

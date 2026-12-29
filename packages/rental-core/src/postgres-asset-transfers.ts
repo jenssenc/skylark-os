@@ -10,6 +10,7 @@ import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTrans
 import { ASSET_TRANSFER_READ_CODES, type DispatchRentalAssetTransferRequest, type RentalAssetTransfer,
   type RentalAssetTransferCommand, type RentalAssetTransferEvent } from "./asset-transfers";
 import { readAssetTransfers, decodeAssetTransfer, transferEvidence, type AssetTransferRow } from "./postgres-asset-transfer-read";
+import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
@@ -124,6 +125,7 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
     const current = await tx.rentalAsset.findFirst({ where: { id: asset.id, tenantId, workspaceId: scope.workspaceId } });
     if (!current || current.locationId !== input.fromLocationId || current.itemGroupId !== asset.itemGroupId || current.status !== "AVAILABLE"
       || asset.itemGroup.inventoryMode !== "SERIALIZED" || asset.itemGroup.status !== "enabled") throw new ConflictException("调出车辆的地点、状态或型号已变化");
+    await assertAssetsNotExited(tx, tenantId, scope.workspaceId, [asset.id]);
     const at = new Date().toISOString();
     if (input.plannedArrivalAt && (!/(Z|[+-]\d{2}:\d{2})$/u.test(input.plannedArrivalAt)
       || !Number.isFinite(Date.parse(input.plannedArrivalAt)) || Date.parse(input.plannedArrivalAt) <= Date.parse(at)))
@@ -168,6 +170,7 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
     const before = decodeAssetTransfer(rows[0]); this.command(input, before.revision);
     if (!isDeepStrictEqual(before, visible)) throw new ConflictException("原调拨已变化，请重新读取");
     if (before.status !== "in_transit") throw new ConflictException("调拨已结束，请读取原结果");
+    await assertAssetsNotExited(tx, tenantId, scope.workspaceId, [before.assetId]);
     const locationId = action === "receive" ? before.toLocationId : before.fromLocationId;
     // 实物到达不是新业务准入；停用地点仍可确认原目的地到达，不能据此授予新出租。
     const location = await tx.rentalFulfillmentLocation.findFirst({ where: { id: locationId, tenantId, workspaceId: scope.workspaceId }, select: { id: true } });

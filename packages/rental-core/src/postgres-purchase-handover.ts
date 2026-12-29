@@ -3,7 +3,7 @@ import { ConflictException, ForbiddenException, NotFoundException } from "@nestj
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetExitRepository } from "./postgres-asset-exit";
-import type { AssetExitRecord } from "./asset-exit";
+import type { AssetExitRecord, AssetExitTransfer } from "./asset-exit";
 import type { PurchaseHandover, PurchaseReturnClaim, PurchaseReturnCommand } from "./asset-purchase-returns";
 import type { PurchaseSource } from "./postgres-purchase-return-source";
 import { OperatingLotRootSchema } from "./operating-lots";
@@ -37,42 +37,44 @@ export async function checkCustody(tx: Tx, source: { claim: { recordedAt: string
   exit: AssetExitRecord, locations: readonly string[] | undefined) {
   const { tenantId, workspaceId, fields: { target } } = exit;
   const since = new Date(source.claim.recordedAt), until = new Date(exit.disposition!.handedOverAt);
-  const changes = await tx.$queryRaw<{ fromId: string; toId: string; valid: boolean }[]>(sql`
-    SELECT moves.* FROM (
-      SELECT t.body->>'fromLocationId' AS "fromId", t.body->>'toLocationId' AS "toId", t."endedAt" AS at,
-        (t.revision=2 AND t.body->>'id'=t.id AND t.body->>'assetId'=t."assetId" AND t.body->>'status'='received'
-          AND t.body->>'itemGroupId'=${source.line.itemGroupId} AND s.body->>'action'='dispatch' AND e.body->>'action'='receive'
-          AND s.body->>'transferId'=t.id AND e.body->>'transferId'=t.id AND s.body->>'id'=s.id AND e.body->>'id'=e.id
-          AND s.body#>>'{after,fromLocationId}'=t.body->>'fromLocationId' AND s.body#>>'{after,toLocationId}'=t.body->>'toLocationId'
-          AND s.body->'after'=e.body->'before' AND e.body->'after'=t.body AND e."createdAt"=t."endedAt"
-          AND s."createdAt"=t."dispatchedAt" AND t."endedAt">=t."dispatchedAt") AS valid
-      FROM rental_asset_transfers t LEFT JOIN rental_asset_transfer_events s ON s."transferId"=t.id AND s.revision=1
-        AND s."tenantId"=t."tenantId" AND s."workspaceId"=t."workspaceId"
-      LEFT JOIN rental_asset_transfer_events e ON e."transferId"=t.id AND e.revision=2
-        AND e."tenantId"=t."tenantId" AND e."workspaceId"=t."workspaceId"
-      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND t."assetId"=${target.id} AND t.status='received'
-      UNION ALL
-      SELECT r."locationId", d."locationId", d."receivedAt", d.quantity=1 AND d.status='restored' AND d."restoredQuantity"=1
+  const changes = await tx.$queryRaw<{ fromId: string; toId: string; at: Date; valid: boolean; transfer?: AssetExitTransfer }[]>(sql`
+      SELECT r."locationId" AS "fromId", d."locationId" AS "toId", d."receivedAt" AS at,
+        d.quantity=1 AND d.status='restored' AND d."restoredQuantity"=1
         AND d."restoredAt" BETWEEN d."receivedAt" AND ${postgresUtc(until)} AND d."itemGroupId"=${source.line.itemGroupId}
         AND a.quantity=1 AND a.status IN ('returned','released') AND r."releasedQuantity">=1
-        AND d."locationId"=COALESCE(o."returnLocationId",o."fulfillmentLocationId")
+        AND (a.metadata->>'reservationId' IS NULL OR a.metadata->>'reservationId'=r.id)
+        AND d."locationId"=COALESCE(o."returnLocationId",o."fulfillmentLocationId") AS valid
       FROM rental_stock_dispositions d JOIN rental_orders o ON o.id=d."orderId" AND o."tenantId"=d."tenantId" AND o."workspaceId"=d."workspaceId"
       JOIN rental_allocations a ON a."orderId"=o.id AND a."assetId"=d."assetId" AND a."itemGroupId"=d."itemGroupId"
       JOIN rental_reservations r ON r."tenantId"=d."tenantId" AND r."workspaceId"=d."workspaceId" AND r."orderId"=o.id
         AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=d."itemGroupId"
         AND d."dedupeKey"=(d."returnBatchKey" || ':' || r.id || ':' || a.id)
       WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."assetId"=${target.id}
-        AND d."locationId"<>r."locationId"
-    ) moves WHERE moves.at>=${postgresUtc(since)} AND moves.at<=${postgresUtc(until)} ORDER BY moves.at`);
+        AND d."locationId"<>r."locationId" AND d."receivedAt" BETWEEN ${postgresUtc(since)} AND ${postgresUtc(until)}`);
+  const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [target.id], false, since);
+  for (const transfer of transfers) {
+    const { id, revision, fromLocationId, toLocationId, dispatchedAt, endedAt, status } = transfer;
+    if (!endedAt || status === "in_transit") throw new ConflictException("退出单件仍有在途调拨，请核对原交接");
+    const at = new Date(endedAt);
+    if (at < since) continue;
+    changes.push({ fromId: fromLocationId, toId: toLocationId, at, valid: at <= until && transfer.itemGroupId === source.line.itemGroupId,
+      transfer: { id, revision, fromLocationId, toLocationId, dispatchedAt, endedAt, status } });
+  }
+  changes.sort((a, b) => a.at.getTime() - b.at.getTime());
   let location = source.line.locationId;
+  let last: Date | undefined;
   for (const change of changes) {
     if (locations && (!locations.includes(change.fromId) || !locations.includes(change.toId)))
       throw new ForbiddenException("原交接途经地点不在当前范围");
-    if (!change.valid || change.fromId !== location || !change.toId || change.toId === location)
+    if (!change.valid || change.fromId !== location || !change.toId || change.toId === location
+      || last && change.transfer && Date.parse(change.transfer.dispatchedAt) < last.getTime())
       throw new ConflictException("采购退回的跨店交接依据不连续");
-    location = change.toId;
+    // 返源只结束在途，不在目的店接收一次。
+    if (change.transfer?.status !== "returned") location = change.toId;
+    last = change.at;
   }
   if (target.locationId !== location) throw new ConflictException("采购原接收与实际退出地点之间缺少签收依据");
+  return changes.flatMap(change => change.transfer ? [change.transfer] : []);
 }
 
 /** 退出原事务已按当时容量重核预约。关联不再从今天的数量池虚扣一次，仍拦下原单件在用及缺少预占的实领。 */
@@ -119,7 +121,14 @@ export async function purchaseHandovers<T extends Tx>(tx: T, source: PurchaseSou
   if (remainingQuantity < 0) throw invalidReturn();
   const handovers: PurchaseReturnClaim["handovers"] = { revision: history.length, canLink, entries: [], options: [] };
   const rows = await candidates(tx, source);
-  const priorByExit = new Map(history.map(item => [JSON.stringify([item.input.exitId, item.input.rootId]), item]));
+  // 同次交接的同根份额可分次核对。每笔关联有自己的修订、原操作及可被退款引用的 id。
+  const priorByExit = new Map<string, typeof history>();
+  for (const item of history) {
+    const key = JSON.stringify([item.input.exitId, item.input.rootId]);
+    const prior = priorByExit.get(key);
+    if (prior) prior.push(item);
+    else priorByExit.set(key, [item]);
+  }
   const byPortion = new Map<string, number>();
   const byRoot = new Map<string, number>();
   // 退出单 ID 顺序与交接先后无关。先汇总同一后继批次的同根份额，避免遗漏排在候选之后的原件。
@@ -127,13 +136,15 @@ export async function purchaseHandovers<T extends Tx>(tx: T, source: PurchaseSou
     const prior = priorByExit.get(JSON.stringify([row.id, row.rootId]));
     const portion = JSON.stringify([row.targetId, row.rootId]);
     if (!prior) continue;
-    byPortion.set(portion, (byPortion.get(portion) ?? 0) + prior.input.quantity);
-    if (row.rootId) byRoot.set(row.rootId, (byRoot.get(row.rootId) ?? 0) + prior.input.quantity);
+    const assigned = prior.reduce((sum, item) => sum + item.input.quantity, 0);
+    byPortion.set(portion, (byPortion.get(portion) ?? 0) + assigned);
+    if (row.rootId) byRoot.set(row.rootId, (byRoot.get(row.rootId) ?? 0) + assigned);
   }
   const seen = new Map<string, Awaited<ReturnType<typeof exits.purchaseExit>>>();
   for (const row of rows) {
     const prior = priorByExit.get(JSON.stringify([row.id, row.rootId]));
-    if (!prior && (receiptOnly || command && writing !== row.id)) continue;
+    const candidate = !receiptOnly && (!command || writing === row.id);
+    if (!prior && !candidate) continue;
     const first = !seen.has(row.id);
     if (first) {
       try { seen.set(row.id, await exits.purchaseExit(tx, tenantId, row.id, writing === row.id, receiptOnly)); }
@@ -170,9 +181,10 @@ export async function purchaseHandovers<T extends Tx>(tx: T, source: PurchaseSou
       if (rootAvailable < 0 || Date.parse(acquired) > Date.parse(root.data.recordedAt)
         || Date.parse(root.data.recordedAt) > Date.parse(disposition.recordedAt)) throw invalidReturn();
     }
+    const unchanged = current.itemGroupId === line.itemGroupId && current.target.locationId === target.locationId
+      && current.target.revision === target.revision && current.unit === line.unit;
     if (writing === row.id && first) {
-      if (current.itemGroupId !== line.itemGroupId || current.target.locationId !== target.locationId
-        || current.target.revision !== target.revision || current.unit !== line.unit) throw new ConflictException("实物地点、单位或修订已变化");
+      if (!unchanged) throw new ConflictException("实物地点、单位或修订已变化");
       await checkFulfillment(tx, exit);
     }
     const fact: PurchaseHandover = { exitId: row.id, exitRevision: disposition.revision, approvalRevision: approval.revision,
@@ -180,12 +192,13 @@ export async function purchaseHandovers<T extends Tx>(tx: T, source: PurchaseSou
       physicalId: disposition.sourceId, handedOverAt: disposition.handedOverAt, disposedQuantity: disposition.quantity, type, recipient };
     const left = disposition.quantity - Number(row.taken);
     const assigned = byPortion.get(JSON.stringify([target.id, row.rootId])) ?? 0;
-    if (left < 0 || assigned > row.quantity) throw invalidReturn();
-    if (prior) {
-      if (prior.input.exitRevision !== fact.exitRevision || prior.entry.recordedAt < disposition.recordedAt) throw invalidReturn();
-      verifyReturnFact(prior, fact);
-      handovers.entries.push({ ...prior.entry, handover: fact, quantity: prior.input.quantity });
-    } else {
+    if (!Number.isSafeInteger(left) || left < 0 || left > disposition.quantity || assigned > row.quantity) throw invalidReturn();
+    for (const item of prior ?? []) {
+      if (item.input.exitRevision !== fact.exitRevision || item.entry.recordedAt < disposition.recordedAt) throw invalidReturn();
+      verifyReturnFact(item, fact);
+      handovers.entries.push({ ...item.entry, handover: fact, quantity: item.input.quantity });
+    }
+    if (candidate && unchanged) {
       const availableQuantity = Math.min(remainingQuantity, left, rootAvailable, row.quantity - assigned);
       if (availableQuantity > 0) handovers.options.push({ ...fact, availableQuantity });
     }

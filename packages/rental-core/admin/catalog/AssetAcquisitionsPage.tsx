@@ -269,7 +269,8 @@ function AcquisitionsBody(context: RentalCatalogPageContext & { acquisitionId: s
       </RecordDetailStack>}
     </Drawer>
     <Drawer open={Boolean(editor)} title={editor ? t(actionNames[editor.action]) : ""} onClose={() => edit.dismiss(() => setEditor(undefined))}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={blocked || !editor || !canWrite(editor.action) || !options || detail.isFetching || optionsQuery.isFetching} onSave={edit.submit} />}>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={blocked || !editor || !canWrite(editor.action) || !options || detail.isFetching || optionsQuery.isFetching}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       <Form form={form} layout="vertical" {...edit.formProps} disabled={edit.busy || blocked || !editor || !canWrite(editor.action) || !options || detail.isFetching || optionsQuery.isFetching}>
         {editor && ["save", "correct"].includes(editor.action) && options && <AcquisitionFields options={options} original={editor.original} evidence={!evidence.isError ? evidence.data : undefined} evidenceUnavailable={evidence.isFetching || evidence.isError} />}
         {editor?.action === "link" && <>

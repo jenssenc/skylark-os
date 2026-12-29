@@ -1,13 +1,16 @@
 /** 固定修订和原件的 PostgreSQL 存取。退出单是最新投影，实物、原收款和办理履历只追加。 */
-import { ConflictException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { getRequestDataScope, getRequestIdentity, getRequestLocationIds } from "@rental-os/platform-server/request-identity";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import { postgresUtc } from "./postgres-utc";
-import type { AssetExitCashEntry, AssetExitCommand, AssetExitEvent, AssetExitRecord } from "./asset-exit";
-import { exitPhysicalEvidence } from "./postgres-asset-exit-facts";
+import { AssetExitReadQuerySchema, type AssetExitCashEntry, type AssetExitCommand, type AssetExitEvent, type AssetExitRecord } from "./asset-exit";
+import { ASSET_PROFILE_READ_CODES } from "./asset-operating-profile";
+import { LOT_READ_CODES } from "./operating-lots";
+import { exitedQuantity, exitPhysicalEvidence } from "./postgres-asset-exit-facts";
 import { utilizationExitSource } from "./postgres-asset-utilization-exit";
-import { cashAction, ExitEventSchema, exitFundHistory, exitFunds, exitInvalid, exitNamespace, exitOperationKey,
+import { cashAction, exitAuthority, ExitEventSchema, exitFundHistory, exitFunds, exitInvalid, exitNamespace, exitOperationKey,
   exitOwnershipValid, ExitRecordSchema, nextExitStatus } from "./asset-exit-policy";
 import { requestFingerprint } from "./postgres-idempotency";
 
@@ -117,6 +120,62 @@ export async function exitHistory(tx: Tx, record: AssetExitRecord, projection?: 
   return (await exitHistories(tx, [record], projection))[0];
 }
 
+type ExitScope = { tenantId: string; workspaceId: string; actor: string; own: boolean; locations: readonly string[] | undefined };
+
+/** e 是退出单。清单在翻页前收窄，经营期间则要求该对象截至当时的全部交接均可读。 */
+export function exitVisibility({ actor, own, locations }: ExitScope, canReadAsset: boolean, canReadLot: boolean) {
+  const allowed = (column: ReturnType<typeof sql>) => locations === undefined ? sql`TRUE`
+    : locations.length ? sql`${column} IN (${join(locations)})` : sql`FALSE`;
+  return sql`(${allowed(sql`e."locationId"`)} AND (e."targetLocationId" IS NULL OR ${allowed(sql`e."targetLocationId"`)})
+    ${own ? sql`AND e."createdBy"=${actor}` : sql``}
+    AND ((${canReadAsset} AND e.kind='asset' AND EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=e."tenantId"
+      AND a."workspaceId"=e."workspaceId" AND a.id=e."targetId" AND ${allowed(sql`a."locationId"`)}
+      AND EXISTS (SELECT 1 FROM rental_asset_operating_profiles p WHERE p."tenantId"=a."tenantId"
+        AND p."workspaceId"=a."workspaceId" AND p."assetId"=a.id)
+      ${own ? sql`AND EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
+        AND w."assetId"=a.id AND (w."createdBy"=${actor} OR w."assigneeId"=${actor}))` : sql``}))
+      OR (${canReadLot} AND e.kind='lot' AND EXISTS (SELECT 1 FROM rental_operating_lots l WHERE l."tenantId"=e."tenantId"
+        AND l."workspaceId"=e."workspaceId" AND l.id=e."targetId" AND ${allowed(sql`l."locationId"`)}
+        ${own ? sql`AND l."createdBy"=${actor}` : sql``}))))`;
+}
+
+/** 经营期间在已核权益和原对象的同一事务内调用。按登记时点截取，按实际交接顺序交付。
+ * revision 固定为实物修订，record.revision 可随之后的收款变化。经营金额仍从逐笔 cash 读取。 */
+export async function readExitHandovers(tx: Tx, scope: ExitScope & { target: Pick<AssetExitRecord["fields"]["target"], "kind" | "id"> },
+  observedAt = new Date().toISOString()) {
+  const { tenantId, workspaceId, target: { kind, id } } = scope;
+  const identity = structuredClone(getRequestIdentity());
+  const access = exitAuthority(identity, tenantId, workspaceId);
+  const asset = access.has(ASSET_PROFILE_READ_CODES) && access.has(["rental-core:asset:view", "rental-core:asset:manage"]);
+  const lot = access.has(LOT_READ_CODES);
+  const denied = () => new ForbiddenException("当前身份缺少经营对象、交接地点或处置款权限");
+  if (!access.seeCash || !(kind === "asset" ? asset : lot) || access.actor !== scope.actor
+    || scope.own !== (getRequestDataScope() === "own") || !isDeepStrictEqual(scope.locations, getRequestLocationIds())) throw denied();
+  if (!AssetExitReadQuerySchema.shape.asOf.safeParse(observedAt).success || Date.parse(observedAt) > Date.now())
+    throw new BadRequestException("处置交接的截至时点无效");
+  const asOf = new Date(observedAt).toISOString();
+  const rows = await tx.$queryRaw<Array<ExitRow & { visible: boolean }>>(sql`
+    SELECT e.*, ${exitVisibility(scope, asset, lot)} AS visible FROM rental_asset_exits e
+    JOIN rental_asset_exit_dispositions d ON d."tenantId"=e."tenantId" AND d."workspaceId"=e."workspaceId" AND d."exitId"=e.id
+    WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e.kind=${kind} AND e."targetId"=${id}
+      AND d."recordedAt"<=${postgresUtc(new Date(asOf))}
+    ORDER BY d."recordedAt",e.body#>'{source,exitedQuantity}',e.id`);
+  if (rows.some(row => !row.visible)) throw denied();
+  const total = await exitedQuantity(tx, tenantId, workspaceId, kind, id, asOf);
+  const versions = await exitHistories(tx, rows.map(row => parseExitRow(row, tenantId, workspaceId)), { asOf, seeCash: true });
+  const handovers = versions.map(({ record, cashFacts, history }) => {
+    const { disposition, approval, source } = record;
+    if (!disposition || !approval || record.status !== "disposed" || source.target.kind !== kind || source.target.id !== id) throw exitInvalid();
+    return { ...disposition, exitId: record.id, originalQuantity: source.quantity, remainingQuantity: source.remainingQuantity - disposition.quantity,
+      operationId: history[disposition.revision - 1].operationId, approvalOperationId: history[approval.revision - 1].operationId,
+      approval, record: { ...record, disposition, approval }, cash: cashFacts };
+  });
+  const last = handovers.at(-1);
+  if ((last ? last.originalQuantity - last.remainingQuantity : 0) !== total) throw exitInvalid();
+  if (!isDeepStrictEqual(identity, getRequestIdentity())) throw denied();
+  return handovers;
+}
+
 /** 清单、详情和期间使用相同的实物及回款核验。按页加载原件，避免每张退出单单独往返数据库。 */
 export async function exitHistories(tx: Tx, records: AssetExitRecord[], projection?: Projection) {
   if (!records.length) return [];
@@ -206,7 +265,7 @@ function verifyIntent(record: AssetExitRecord, event: AssetExitEvent, row: Event
 
 function verifyHistory(record: AssetExitRecord, entries: EventRow[], cash: AssetExitCashEntry[]) {
   const { id, tenantId, workspaceId } = record;
-  const { balances, receipts } = exitFundHistory(record, cash);
+  const { balances, receipts, cashFacts } = exitFundHistory(record, cash);
   const history: AssetExitEvent[] = [];
   let cashIndex = 0;
   for (const [index, row] of entries.entries()) {
@@ -242,7 +301,7 @@ function verifyHistory(record: AssetExitRecord, entries: EventRow[], cash: Asset
     history.push(event);
   }
   if (cashIndex !== cash.length) throw exitInvalid();
-  return { history, receipts, balances };
+  return { history, receipts, balances, cashFacts };
 }
 
 export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetExitEvent, cash: AssetExitCashEntry | null, input: AssetExitCommand) {
@@ -278,7 +337,9 @@ export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetE
         ${postgresUtc(new Date(disposition.handedOverAt))}, ${postgresUtc(new Date(disposition.recordedAt))},
         ${disposition.recordedBy}, ${disposition.evidenceReference}) ON CONFLICT DO NOTHING`);
     if (added !== 1) throw new ConflictException("原实物或库存流水已完成交接，不能重复退出");
-    await verifyHandovers(tx, [record]);
+    // 在原事务内连同前次部分退出核量。原件或批次余量不符时，库存、状态历史和交接一起回滚。
+    const total = await exitedQuantity(tx, tenantId, workspaceId, target.kind, target.id);
+    if (total !== source.exitedQuantity + disposition.quantity) throw exitInvalid();
   }
   if (cash) {
     const added = await tx.$executeRaw(sql`INSERT INTO rental_asset_exit_cash

@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Button, DataTableStatus, DataTableText, Drawer, RecordDetailStack, Table } from "@rental-os/platform-admin/ui";
+import { Button, DataTableStatus, DataTableText, Drawer, RecordDetailStack, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import type { PurchaseReturnClaim } from "@rental-os/rental-core";
 import { RENTAL_CATALOG_PAGES } from "./pages";
 import type { RentalCatalogPageContext } from "./page-context";
@@ -25,6 +25,7 @@ function match(row: PurchaseReturnClaim, source: Origin) {
 export function PurchaseReturnLookup({ context, source }: { context: RentalCatalogPageContext; source: Origin }) {
   const { t } = useLocale(), host = useCorePageHost();
   const [open, setOpen] = useState(false);
+  const { compact, toggle } = useCompactList();
   const access = usePurchaseAccess(context);
   const physical = "exitId" in source;
   const canRead = () => access.read() && (physical || host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions));
@@ -43,6 +44,9 @@ export function PurchaseReturnLookup({ context, source }: { context: RentalCatal
   });
   if (!canRead()) return null;
   const rows = open && read.isSuccess && !read.isPlaceholderData && read.fetchStatus === "idle" ? read.data : undefined;
+  const references = (entries: ReadonlyArray<{ id: string }>) => entries.length
+    ? entries.map(entry => <div key={entry.id}>{entry.id}</div>)
+    : <DataTableStatus variant="soft" tone="neutral">{t("未关联")}</DataTableStatus>;
   const go = (claim: PurchaseReturnClaim) => {
     if (!canRead() || !rows?.some(row => row.claim === claim)) return;
     const target = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id, params: { acquisitionId: claim.acquisitionId } };
@@ -55,11 +59,16 @@ export function PurchaseReturnLookup({ context, source }: { context: RentalCatal
         {rows && <RecordDetailStack>
           <p>{t(physical ? "退出单" : "原退款凭证")} · {physical ? source.exitId : source.refundId}</p>
           {!rows.length ? <p>{t("暂未查到匹配的原接收份额")}</p> : <Table rowKey={row => row.claim.claimId} dataSource={rows}
-            scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+            scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} toolbarAction={toggle}
+            compactRow={compact ? ({ claim, entries }) => <RecordFacts items={[
+              { key: "source", label: t("原接收份额"), value: claim.supplierName + " · " + claim.claimId, wide: true },
+              { key: "quantity", label: t("关联数量"), value: claim.claimQuantity + " " + claim.unit },
+              { key: "entries", label: t("关联编号"), value: references(entries), wide: true },
+              { key: "action", label: t("操作"), value: <Button onClick={() => go(claim)}>{t("核对接收份额")}</Button>, wide: true }
+            ]} /> : undefined} columns={[
               { title: t("原接收份额"), render: (_, { claim }) => <DataTableText primary={claim.supplierName} secondary={claim.claimId} /> },
               { title: t("关联数量"), render: (_, { claim }) => claim.claimQuantity + " " + claim.unit },
-              { title: t("关联编号"), render: (_, { entries }) => entries.length ? entries.map(entry => <div key={entry.id}>{entry.id}</div>)
-                : <DataTableStatus variant="soft" tone="neutral">{t("未关联")}</DataTableStatus> },
+              { title: t("关联编号"), render: (_, { entries }) => references(entries) },
               { title: t("操作"), render: (_, { claim }) => <Button onClick={() => go(claim)}>{t("核对接收份额")}</Button> }
             ]} />}
         </RecordDetailStack>}

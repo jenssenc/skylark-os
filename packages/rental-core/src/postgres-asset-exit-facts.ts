@@ -20,40 +20,74 @@ export interface AssetExitSubject {
 
 /** 与经营在册时间共用审批、交接原件的行源（d、x）。余量和资金核对还须核实单件历史或原减量流水。 */
 export function exitPhysicalEvidence(kind: AssetExitKind) {
-  if (kind === "asset") return sql`EXISTS (
+  const identity = sql`x.body @> jsonb_build_object('id',d."exitId",'tenantId',d."tenantId",'workspaceId',d."workspaceId",
+    'status','disposed','fields',jsonb_build_object('type',x.type,'quantity',d.quantity,'targetLocationId',x."targetLocationId",
+      'target',jsonb_build_object('kind',x.kind,'id',x."targetId",'locationId',x."locationId")),
+    'source',jsonb_build_object('itemGroupId',x."itemGroupId",'target',x.body#>'{fields,target}'))`;
+  if (kind === "asset") return sql`(${identity} AND x.body->'source' @> '{"quantity":1,"exitedQuantity":0,"remainingQuantity":1}'::jsonb AND EXISTS (
     SELECT 1 FROM rental_asset_status_history h WHERE h."tenantId"=d."tenantId" AND h."workspaceId"=d."workspaceId"
       AND h.id=d."assetHistoryId" AND h."assetId"=d."assetId" AND h.source='disposition' AND h."sourceId"=d."exitId"
-      AND h.operator=d."recordedBy" AND h."fromStatus" IN ('available','disabled') AND h."toStatus"='disabled')`;
-  return sql`EXISTS (
-    SELECT 1 FROM rental_stock_ledger_entries l WHERE l."tenantId"=d."tenantId" AND l."workspaceId"=d."workspaceId"
+      AND h."assetNo"=x.body#>>'{source,label}' AND h.operator=d."recordedBy"
+      AND h."fromStatus" IN ('available','disabled') AND h."toStatus"='disabled'))`;
+  return sql`(${identity} AND EXISTS (
+    SELECT 1 FROM rental_stock_ledger_entries l JOIN rental_operating_lots b ON b."tenantId"=l."tenantId"
+      AND b."workspaceId"=l."workspaceId" AND b.id=l."batchNo" AND b."locationId"=l."locationId" AND b."itemGroupId"=l."itemGroupId"
+    WHERE l."tenantId"=d."tenantId" AND l."workspaceId"=d."workspaceId"
+      AND b."effectiveTo" IS NULL AND x.body->'source' @> jsonb_build_object('quantity',b.quantity,
+        'target',jsonb_build_object('revision',b.revision),'effectiveFrom',b.body->'effectiveFrom',
+        'unit',b.body->'unit','currency',b.body->'currency')
       AND l.id=d."stockLedgerEntryId" AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId" AND l."quantityDelta"=-d.quantity
       AND l."entryKind"='single' AND l.operator=d."recordedBy" AND l."idempotencyKey"=('asset-exit:' || d."exitId")
       AND l."onHandBefore"::bigint-l."onHandAfter"=d.quantity AND l."maintenanceDelta"=0
       AND l."maintenanceQuantity">=0 AND l."reservedQuantity">=0
       AND l."onHandAfter">=l."maintenanceQuantity"::bigint+l."reservedQuantity"
       AND l."locationId"=x."locationId" AND l."itemGroupId"=x."itemGroupId"
-      AND l."operationType"=CASE x.type WHEN 'scrap' THEN 'scrap' ELSE 'retire' END)`;
+      AND l."operationType"=CASE x.type WHEN 'scrap' THEN 'scrap' ELSE 'retire' END))`;
+}
+
+/** 单件清单和批次余量使用同一组交接。按登记时间截取当时已知的原件，按实物交接时间判定终止。
+ * 同毫秒的连续处置按冻结的前次退出量排序，不能用退出单 UUID 或后来收款的修订排序。 */
+export async function exitHandoverTotals(tx: Reader, tenantId: string, workspaceId: string, kind: AssetExitKind,
+  ids: readonly string[], asOf?: string) {
+  const totals = new Map<string, { quantity: number; lastHandoverAt: Date }>();
+  if (!ids.length) return totals;
+  const target = kind === "asset" ? sql`d."assetId"` : sql`d."lotId"`;
+  const selected = ids.length === 1 ? sql`=${ids[0]}` : sql`IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))`;
+  const cutoff = asOf && postgresUtc(new Date(asOf));
+  const rows = await tx.$queryRaw<Array<{ id: string; total: bigint; physical: bigint; verified: bigint; declared: bigint; lastAt: Date }>>(sql`
+    WITH recorded AS (
+      SELECT e."targetId" AS id, COUNT(*) AS declared FROM rental_asset_exits e
+      WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId} AND e.kind=${kind} AND e."targetId" ${selected} AND e.status='disposed'
+        ${cutoff ? sql`AND EXISTS (SELECT 1 FROM rental_asset_exit_events v WHERE v."tenantId"=e."tenantId"
+          AND v."workspaceId"=e."workspaceId" AND v."exitId"=e.id AND v.action='dispose' AND v."recordedAt"<=${cutoff})` : sql``}
+      GROUP BY e."targetId"
+    ), handovers AS (
+      SELECT ${target} AS id, d.quantity, d."handedOverAt", x.body->'source' AS source,
+        CASE WHEN jsonb_typeof(x.body#>'{source,quantity}')='number' THEN (x.body#>>'{source,quantity}')::numeric END AS capacity,
+        x.id IS NOT NULL AND ${exitPhysicalEvidence(kind)} AS valid,
+        SUM(d.quantity) OVER chain - d.quantity AS prior, LAG(d."recordedAt") OVER chain AS previous
+      ${utilizationExitSource}
+      WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND ${target} ${selected}
+        ${cutoff ? sql`AND d."recordedAt"<=${cutoff}` : sql``}
+      WINDOW chain AS (PARTITION BY ${target} ORDER BY d."recordedAt",x.body#>'{source,exitedQuantity}',d."exitId" ROWS UNBOUNDED PRECEDING)
+    ), checked AS (
+      SELECT id, SUM(quantity) AS total, COUNT(*) AS physical, MAX("handedOverAt") AS "lastAt",
+        COUNT(*) FILTER (WHERE valid AND prior+quantity<=capacity AND (previous IS NULL OR previous<="handedOverAt")
+          AND source @> jsonb_build_object('exitedQuantity',prior,'remainingQuantity',capacity-prior)) AS verified
+      FROM handovers GROUP BY id
+    ) SELECT id, total, physical, verified, declared, "lastAt" FROM checked FULL JOIN recorded USING (id)`);
+  for (const row of rows) {
+    const quantity = Number(row.total);
+    if (row.physical !== row.verified || row.physical !== row.declared || !Number.isSafeInteger(quantity)
+      || quantity < 1 || quantity > (kind === "asset" ? 1 : 10_000_000)) throw new ServiceUnavailableException("实际处置数量依据不完整");
+    totals.set(row.id, { quantity, lastHandoverAt: row.lastAt });
+  }
+  return totals;
 }
 
 export async function exitedQuantity(tx: Reader, tenantId: string, workspaceId: string, kind: AssetExitKind, id: string, asOf?: string) {
-  // 两侧各自计数。交接行缺失会把已退出数量误算为可用，反向失配又会多扣实物。
-  const cutoff = asOf && postgresUtc(new Date(asOf));
-  const rows = await tx.$queryRaw<Array<{ total: bigint; physical: bigint; verified: bigint; declared: bigint }>>(sql`
-    SELECT COALESCE(SUM(d.quantity),0) AS total, COUNT(*) AS physical,
-      COUNT(*) FILTER (WHERE x.id IS NOT NULL AND ${exitPhysicalEvidence(kind)}) AS verified,
-      (SELECT COUNT(*) FROM rental_asset_exits e WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId}
-        AND e.kind=${kind} AND e."targetId"=${id} AND e.status='disposed'
-        ${cutoff ? sql`AND EXISTS (SELECT 1 FROM rental_asset_exit_events v WHERE v."tenantId"=e."tenantId"
-          AND v."workspaceId"=e."workspaceId" AND v."exitId"=e.id AND v.action='dispose' AND v."recordedAt"<=${cutoff})` : sql``}) AS declared
-    ${utilizationExitSource}
-    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId}
-      ${cutoff ? sql`AND d."recordedAt"<=${cutoff}` : sql``}
-      AND ${kind === "asset" ? sql`d."assetId"=${id}` : sql`d."lotId"=${id}`}`);
-  const total = Number(rows[0]?.total);
-  if (rows.length !== 1 || rows[0].physical !== rows[0].verified || rows[0].physical !== rows[0].declared
-    || !Number.isSafeInteger(total) || total < 0 || total > (kind === "asset" ? 1 : 10_000_000))
-    throw new ServiceUnavailableException("实际处置数量依据不完整");
-  return total;
+  const totals = await exitHandoverTotals(tx, tenantId, workspaceId, kind, [id], asOf);
+  return totals.get(id)?.quantity ?? 0;
 }
 
 /** 在取得原资产锁后检查。完成的订单仍能按原单读取和结算，禁止新占用或改写实物。 */

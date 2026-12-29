@@ -5,7 +5,7 @@ import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CASH, ASSET_EXIT_COMMAND_SCHEMAS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_KINDS,
   ASSET_EXIT_READ_CODES, ASSET_EXIT_STATUSES, ASSET_EXIT_WRITE_CODES, AssetExitFieldsSchema,
-  type AssetExitAction, type AssetExitCashEntry, type AssetExitCommand, type AssetExitConflict, type AssetExitFunds, type AssetExitRecord,
+  type AssetExitAction, type AssetExitCashEntry, type AssetExitCashFact, type AssetExitCommand, type AssetExitConflict, type AssetExitFunds, type AssetExitRecord,
   type AssetExitSource, type AssetExitStatus } from "./asset-exit";
 import { ASSET_PROFILE_OPERATION_PATTERN, ASSET_PROFILE_OWNERS, ASSET_PROFILE_SOURCES, assetProfileId } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
@@ -113,15 +113,17 @@ export function exitFunds(sale: NonNullable<AssetExitRecord["fields"]["sale"]>, 
 export function exitFundHistory(record: AssetExitRecord, rows: AssetExitCashEntry[]) {
   const { disposition, fields: { sale } } = record;
   const balances = new Map<number, AssetExitFunds>();
-  const receipts = new Map<string, { at: number; remaining: number }>();
+  const receipts = new Map<string, { entry: AssetExitCashEntry; remaining: number }>();
+  const cashFacts: AssetExitCashFact[] = [];
   if (!sale || !disposition || record.status !== "disposed") {
     if (rows.length) throw new ConflictException("仅已完成交接的出售单可核验处置回款");
-    return { balances, receipts };
+    return { balances, receipts, cashFacts };
   }
   balances.set(disposition.revision, exitFunds(sale, 0, 0, 0));
   const totals = { receive: 0, reverse: 0, refund: 0 };
   const references = new Set<string>();
-  const reversals = new Set<string>();
+  const reversals = new Map<string, AssetExitCashEntry>();
+  const movements = new Map<number, number>();
   const ids = new Set<string>();
   for (const row of rows) {
     if (!cashEntry.safeParse(row).success || row.revision !== disposition.revision + balances.size || row.currency !== sale.currency
@@ -133,26 +135,37 @@ export function exitFundHistory(record: AssetExitRecord, rows: AssetExitCashEntr
     if (!Number.isFinite(at) || at < Date.parse(disposition.handedOverAt) || at > Date.parse(row.recordedAt))
       throw new ConflictException("处置回款须发生在实际交接之后且不晚于登记时刻");
     // 仅同一退出单中已核实且尚未被更正引用的撤回可重登。退款不释放更正引用。
-    if (row.correctsReversalId && (row.action !== "receive" || !reversals.delete(row.correctsReversalId)))
-      throw new ConflictException("更正须对应本单尚未重登的原撤回记录");
+    let basis: AssetExitCashEntry | undefined;
+    if (row.correctsReversalId) {
+      basis = reversals.get(row.correctsReversalId);
+      if (row.action !== "receive" || !basis) throw new ConflictException("更正须对应本单尚未重登的原撤回记录");
+      reversals.delete(row.correctsReversalId);
+    }
     if (row.action === "receive" && row.originalReceiptId === null) {
-      receipts.set(row.id, { at, remaining: row.amount });
+      receipts.set(row.id, { entry: row, remaining: row.amount });
     } else {
       const original = row.originalReceiptId && receipts.get(row.originalReceiptId);
-      if (!original || at < original.at || row.amount > original.remaining || !["reverse", "refund"].includes(row.action))
+      if (!original || at < Date.parse(original.entry.occurredAt) || row.amount > original.remaining || !["reverse", "refund"].includes(row.action))
         throw new ConflictException("撤回或退款须指向本次出售的已核原收款，且不可早于原款或超过未调整余额");
       original.remaining = sumMoney([original.remaining, -row.amount]);
-      if (row.action === "reverse") reversals.add(row.id);
+      basis = original.entry;
+      if (row.action === "reverse") reversals.set(row.id, basis);
     }
+    // 跨期更正不能在原月把误记与补录算两笔到账。真实退款只能从退款发生时释放额度。
+    const effectiveAt = row.action === "reverse" ? basis!.occurredAt : row.occurredAt;
+    const time = Date.parse(effectiveAt);
+    movements.set(time, sumMoney([movements.get(time) ?? 0, row.action === "receive" ? row.amount : -row.amount]));
+    cashFacts.push({ ...row, effectiveAt, basisReceipt: basis ? { id: basis.id, revision: basis.revision,
+      operationId: basis.operationId, occurredAt: basis.occurredAt } : null });
     totals[row.action] = sumMoney([totals[row.action], row.amount]);
     balances.set(row.revision, exitFunds(sale, totals.receive, totals.reverse, totals.refund));
   }
   let balance = 0;
-  for (const row of [...rows].sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt) || a.revision - b.revision)) {
-    balance = sumMoney([balance, row.action === "receive" ? row.amount : -row.amount]);
+  for (const [, change] of [...movements].sort(([a], [b]) => a - b)) {
+    balance = sumMoney([balance, change]);
     if (balance < 0 || balance > sale.amount) throw new ConflictException("回款发生时点的实收超出原处置应收范围");
   }
-  return { balances, receipts };
+  return { balances, receipts, cashFacts };
 }
 
 export function makeCashEntry(action: AssetExitCashEntry["action"], input: AssetExitCommand, record: AssetExitRecord): AssetExitCashEntry {

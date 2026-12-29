@@ -1,7 +1,7 @@
 /** 退出单沿当前主体、原资产/批次和两端地点授权。交接时在原库存事务重新核权、核冲突并落唯一实物凭证。 */
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
-import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -9,11 +9,13 @@ import { ASSET_EXIT_KINDS, AssetExitListQuerySchema, AssetExitReadQuerySchema, t
   type AssetExitFields, type AssetExitKind, type AssetExitList, type AssetExitReceipt, type AssetExitRecord, type AssetExitView } from "./asset-exit";
 import { cashAction, exitAuthority, exitFundHistory, exitInvalid, exitNamespace, exitOperationKey, makeCashEntry, nextExitStatus, parseExitCommand } from "./asset-exit-policy";
 import { ASSET_PROFILE_READ_CODES, assetProfileId } from "./asset-operating-profile";
+import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import type { RentalAssetAcquisitionRepository } from "./postgres-asset-acquisitions";
 import { exitClaimFilter, exitOrigins, exitPurchaseHandover, readExitClaim } from "./postgres-asset-exit-origins";
 import { purchaseReturnAuthority } from "./purchase-return-policy";
 import { postgresUtc } from "./postgres-utc";
+import { requestFingerprint } from "./postgres-idempotency";
 import { LOT_READ_CODES } from "./operating-lots";
 import { RentalInventoryMode } from "./contracts";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
@@ -23,7 +25,7 @@ import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission
 import type { InventoryLockTarget } from "./postgres-core-facts";
 import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { type ExitConflictReads, exitConflict, inspectExitConflicts } from "./postgres-asset-exit-conflicts";
-import { loadExit, parseExitRow, exitHistories, exitHistory, persistExit, type ExitRow } from "./postgres-asset-exit-storage";
+import { loadExit, parseExitRow, exitHistories, exitHistory, exitVisibility, persistExit, type ExitRow } from "./postgres-asset-exit-storage";
 
 interface ExitDependencies<Tx extends RentalCoreFactTransaction> extends ExitConflictReads<Tx> {
   acquisitions: RentalAssetAcquisitionRepository<Tx>;
@@ -68,13 +70,14 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
     await current();
     if (!receiptOnly) await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
     const canReadAsset = access.has(ASSET_PROFILE_READ_CODES) && access.has(["rental-core:asset:view", "rental-core:asset:manage"]);
+    const canReadTransfers = identity?.audience === "operator" && !identity.staffApi && access.has(ASSET_TRANSFER_READ_CODES);
     const lookup = async (claimId: string | undefined, observedAt: string) => {
       if (!claimId) return;
       const origin = await readExitClaim(tx, this.dependencies.acquisitions, tenantId, workspaceId, claimId, observedAt);
       if (!origin) throw new NotFoundException("该时点没有可见的原接收关联");
       return origin;
     };
-    return { ...access, tenantId, workspaceId, locations, dataScope, includes, current, visible, project, canReadAsset, lookup };
+    return { ...access, tenantId, workspaceId, locations, dataScope, includes, current, visible, project, canReadAsset, canReadTransfers, lookup };
   }
 
   /** 采购关联只核对原退出及交接，沿调用方事务与当前实物权限读取，禁止再次扣减。 */
@@ -108,15 +111,11 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
     const query = parsed.data;
     return this.store.$transaction(async tx => {
       const scope = await this.scope(tx, tenantId);
-      const { workspaceId, locations, actor, has, canReadAsset } = scope;
+      const { workspaceId, locations, has, canReadAsset } = scope;
       const time = observation(query.asOf);
       if (query.fundStatus && !scope.seeCash) throw new ForbiddenException("筛选处置回款需要财务读取权限");
       const origin = await scope.lookup(query.claimId, time.observedAt);
-      const own = scope.dataScope === "own";
-      const lots = has(LOT_READ_CODES);
-      // 翻页前收窄至原对象，尤其是调拨后资产的当前保管地点，不能用退出申请中的旧地点授权。
-      const allowed = (column: ReturnType<typeof sql>) => locations === undefined ? sql`TRUE`
-        : locations.length ? sql`${column} IN (${join(locations)})` : sql`FALSE`;
+      const visible = exitVisibility({ ...scope, own: scope.dataScope === "own" }, canReadAsset, has(LOT_READ_CODES));
       // 在时点修订上筛选，避免把今天的收齐或撤回状态用于历史分页。
       const rows = await tx.$queryRaw<Array<ExitRow & { version: number }>>(sql`
         SELECT e.*, snapshot.revision AS version
@@ -128,17 +127,7 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
           ORDER BY v.revision DESC LIMIT 1) snapshot ON TRUE
         WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${workspaceId}
         ${origin ? sql`AND ${exitClaimFilter(origin)}` : sql``}
-        AND ${allowed(sql`e."locationId"`)} AND (e."targetLocationId" IS NULL OR ${allowed(sql`e."targetLocationId"`)})
-        ${own ? sql`AND e."createdBy"=${actor}` : sql``}
-        AND ((${canReadAsset} AND e.kind='asset' AND EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=e."tenantId"
-          AND a."workspaceId"=e."workspaceId" AND a.id=e."targetId" AND ${allowed(sql`a."locationId"`)}
-          AND EXISTS (SELECT 1 FROM rental_asset_operating_profiles p WHERE p."tenantId"=a."tenantId"
-            AND p."workspaceId"=a."workspaceId" AND p."assetId"=a.id)
-          ${own ? sql`AND EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=a."tenantId" AND w."workspaceId"=a."workspaceId"
-            AND w."assetId"=a.id AND (w."createdBy"=${actor} OR w."assigneeId"=${actor}))` : sql``}))
-          OR (${lots} AND e.kind='lot' AND EXISTS (SELECT 1 FROM rental_operating_lots l WHERE l."tenantId"=e."tenantId"
-            AND l."workspaceId"=e."workspaceId" AND l.id=e."targetId" AND ${allowed(sql`l."locationId"`)}
-            ${own ? sql`AND l."createdBy"=${actor}` : sql``})))
+        AND ${visible}
         ${query.after ? sql`AND e.id>${query.after}` : sql``} ${query.kind ? sql`AND e.kind=${query.kind}` : sql``}
         ${query.targetId ? sql`AND e."targetId"=${query.targetId}` : sql``} ${query.type ? sql`AND e.type=${query.type}` : sql``}
         ${query.locationId ? sql`AND e."locationId"=${query.locationId}` : sql``}
@@ -180,12 +169,12 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
       scope.visible(latest.fields, latest.createdBy);
       const { target } = latest.fields;
       const subject = await this.dependencies.subject(tx, tenantId, target.kind, target.id, false);
-      const { record, history, cash, receipts, balances } = await exitHistory(tx, latest, { asOf: time.observedAt, seeCash: scope.seeCash });
+      const { record, history, cashFacts, receipts, balances } = await exitHistory(tx, latest, { asOf: time.observedAt, seeCash: scope.seeCash });
       const origin = await scope.lookup(parsed.data.claimId, time.observedAt);
       const canReadOrigins = scope.has(ACQUISITION_READ_CODES);
       if (canReadOrigins) purchaseReturnAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, scope.workspaceId);
       const origins = canReadOrigins ? await exitOrigins(tx, this.dependencies.acquisitions, record, subject,
-        time.observedAt, scope.locations, origin, { exits: this, historical: time.historical }) : null;
+        time.observedAt, scope.locations, origin, { exits: this, historical: time.historical, canReadTransfers: scope.canReadTransfers }) : null;
       const purchaseHandover = exitPurchaseHandover(record, origins, time.historical);
       const conflicts = time.historical || ["disposed", "cancelled", "rejected"].includes(record.status) ? []
         : await inspectExitConflicts(tx, this.dependencies, record, subject, scope, new Date().toISOString(), false);
@@ -203,10 +192,12 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
       const total = time.historical ? await exitedQuantity(tx, tenantId, scope.workspaceId, target.kind, target.id, time.observedAt)
         : subject.source.exitedQuantity;
       const ended = subject.restructuredAt && Date.parse(subject.restructuredAt) <= Date.parse(time.observedAt);
-      const remainingQuantity = ended ? 0 : record.source.quantity - total;
+      // 父批次拆并会移交剩余份额，不能把它算成实物退出，也不能继续用当初申请数量办理。
+      const remainingQuantity = time.historical ? (ended ? 0 : record.source.quantity - total) : subject.source.remainingQuantity;
       const remainingAfterHandover = record.disposition ? record.source.remainingQuantity - record.disposition.quantity : null;
-      if (remainingQuantity < 0 || remainingAfterHandover !== null && remainingQuantity > remainingAfterHandover) throw exitInvalid();
-      const payments = scope.seeCash && record.funds ? cash.map(row => ({ ...row, balanceAfter: balances.get(row.revision)!,
+      if (record.source.quantity !== subject.source.quantity || total < record.source.exitedQuantity || remainingQuantity < 0
+        || remainingAfterHandover !== null && remainingQuantity > remainingAfterHandover) throw exitInvalid();
+      const payments = scope.seeCash && record.funds ? cashFacts.map(row => ({ ...row, balanceAfter: balances.get(row.revision)!,
         ...(row.action === "receive" && { adjustableAmount: receipts.get(row.id)!.remaining }) })) : null;
       await scope.current();
       return { ...time, record: scope.project(record), origins, purchaseHandover,
@@ -240,13 +231,17 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
       } else {
         const { workspaceId, actor: actorId } = scope;
         const key = exitOperationKey(workspaceId, actorId, receipt.operationId);
-        const original = JSON.stringify({ tenantId, workspaceId, actorId, proposal, receipt });
-        const rows = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_order_idempotency_records
+        const original = { tenantId, workspaceId, actorId, proposal, receipt };
+        const rows = await tx.$queryRaw<Array<{ requestHash: string; fingerprint: string | null }>>(sql`
+          SELECT "requestHash", response->>'rejectionFingerprint' AS fingerprint FROM rental_order_idempotency_records
           WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND action=${exitNamespace} AND "idempotencyKey"=${key}
-            AND status='succeeded' AND "orderId" IS NULL AND response=CAST(${original} AS JSONB)
+            AND status='succeeded' AND "orderId" IS NULL AND (response-'rejectionFingerprint')=CAST(${JSON.stringify(original)} AS JSONB)
             AND NOT EXISTS (SELECT 1 FROM rental_asset_exit_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
               AND "recordedBy"=${actorId} AND "operationId"=${receipt.operationId})`);
-        if (rows.length !== 1) throw exitInvalid();
+        // 早期拒绝仅存本人原请求摘要和结果；新收据同时核实两者的绑定。
+        if (rows.length !== 1 || !/^[a-f0-9]{64}$/u.test(rows[0].requestHash)
+          || rows[0].fingerprint !== null && rows[0].fingerprint !== requestFingerprint({ ...original, requestHash: rows[0].requestHash }))
+          throw exitInvalid();
       }
       await scope.current();
       return true;
@@ -279,7 +274,7 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
     if (before && (action === "approve" || action === "reject") && before.createdBy === actor)
       throw new ForbiddenException("处置审批须由申请人以外的授权人员独立复核");
     if (!before && (subject.ended || !isDeepStrictEqual(subject.source.target, target)
-      || fields.quantity > subject.source.quantity - subject.source.exitedQuantity)) throw new ConflictException("原权属修订、地点或可退出数量已变化");
+      || fields.quantity > subject.source.remainingQuantity)) throw new ConflictException("原权属修订、地点或可退出数量已变化");
     if (!before || checking) await readRentalFulfillmentAdmission(tx, tenantId, workspaceId,
       locationsOf(fields).map(locationId => ({ locationId, capability: "storage" })));
     const previous = before ? await exitHistory(tx, before) : { cash: [] };

@@ -95,7 +95,10 @@ function ReturnDetails({ claim, timeZone, work }: { claim: PurchaseReturnClaim; 
     { key: "proof", label: t("核对依据"), value: row.evidenceReference }, { key: "reason", label: t("办理原因"), value: row.reason }
   ]} />;
   const action = (next: PurchaseEdit) => work.write(claim, next.action)
-    ? <Button disabled={work.blocked} onClick={() => { work.check(); setEdit(next); }}>{t(returnActions[next.action])}</Button>
+    ? <Button disabled={work.blocked} onClick={() => {
+      work.check();
+      if (live.current.claim === claim && !live.current.edit && work.write(claim, next.action)) setEdit(next);
+    }}>{t(returnActions[next.action])}</Button>
     : <DataTableStatus tone="neutral" variant="soft">{t("未关联")}</DataTableStatus>;
   const linked = <DataTableStatus tone="success" variant="soft">{t("已关联")}</DataTableStatus>;
   const physical: HandoverRow[] = [
@@ -117,13 +120,16 @@ function ReturnDetails({ claim, timeZone, work }: { claim: PurchaseReturnClaim; 
     ]} />
     <ListSection title={t("采购实物退回")}>
       <p>{t("按供应方和原交接凭据核对，每笔可关联数量以原接收和拆并份额为限。")}</p>
-      <Table<HandoverRow> rowKey={row => JSON.stringify([row.item.exitId, row.item.rootId])} dataSource={physical}
+      <Table<HandoverRow> rowKey={({ item, entry }) => entry?.id ?? JSON.stringify(["option", item.exitId, item.exitRevision, item.rootId])} dataSource={physical}
         scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
-          { title: t("退出单"), render: (_, { item }) => <DataTableText primary={link(assetExitLocation(item.exitId), item.exitId)} secondary={item.recipient} /> },
+          { title: t("退出单"), render: (_, { item, entry }) => <DataTableText primary={link(assetExitLocation(item.exitId), item.exitId,
+            { claimId: claim.claimId, ...(entry && { returnEntryId: entry.id }) })} secondary={item.recipient} /> },
           { title: t("经营对象"), render: (_, { item }) => <DataTableText primary={item.targetId} secondary={item.rootId ?? t("单件资产")} /> },
           { title: t("实际交接时间"), render: (_, { item }) => at(item.handedOverAt) },
-          { title: t("实际交接数量"), render: (_, { item }) => item.disposedQuantity },
+          { title: t("实际交接数量"), render: (_, { item }) => item.disposedQuantity + " " + claim.unit },
           { title: t("退回数量"), render: (_, row) => <DataTableText primary={row.quantity + " " + claim.unit} secondary={t(row.entry ? "已关联" : "本次最多可关联")} /> },
+          { title: t("关联编号"), render: (_, { entry }) => entry ? <DataTableText primary={entry.id}
+            secondary={t("关联修订") + " " + entry.revision + " · " + at(entry.recordedAt)} /> : "—" },
           { title: t("操作"), render: (_, row) => row.option ? action({ claim, action: "handover", item: row.option }) : linked }
         ]} expandable={{ expandedRowRender: ({ item, entry }) => <RecordDetailStack>
           <RecordFacts items={[
@@ -136,7 +142,7 @@ function ReturnDetails({ claim, timeZone, work }: { claim: PurchaseReturnClaim; 
     </ListSection>
     {refunds && <ListSection title={t("采购退款")}>
       <p>{t("已关联退款金额")} · <OrderMoney value={refunds.linkedAmount} currency={refunds.currency} /></p>
-      <Table<RefundRow> rowKey={row => row.item.refundId} dataSource={cash} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
+      <Table<RefundRow> rowKey={({ item, entry }) => entry?.id ?? "option:" + item.refundId} dataSource={cash} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }} columns={[
         { title: t("原付款"), render: (_, { item }) => <DataTableText primary={period(item, true)} secondary={item.originalId} /> },
         { title: t("原退款凭证"), render: (_, { item }) => <DataTableText primary={period(item, false)} secondary={item.refundId} /> },
         { title: t("退款发生时间"), render: (_, { item }) => at(item.occurredAt) },

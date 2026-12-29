@@ -42,7 +42,9 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
   const cost = "cost" in edit ? edit.cost : undefined;
   const corrections = "payment" in edit ? edit.corrections : [];
   const limit = "payment" in edit ? edit.available : cost?.outstanding;
-  const currentMonth = businessDateKey(view.observedAt, view.timeZone).slice(0, 7);
+  const observedDay = businessDateKey(view.observedAt, view.timeZone);
+  const currentMonth = observedDay.slice(0, 7);
+  const priorPolicy = action === "depreciation" ? view.depreciation?.policies.at(-1) : undefined;
   const clock = new Intl.DateTimeFormat(locale, { timeZone: view.timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (value: string) => clock.format(new Date(value));
   const ref = cost ?? payment?.source;
@@ -68,7 +70,8 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
     : action === "close" ? { acknowledgePartial: false } : action === "adjust" ? { adjustmentMonth: currentMonth }
     : action === "reverse" ? { amount: edit.available } : {};
   return <Drawer open title={t(periodActions[action])} onClose={dismiss} footer={
-    <SaveButton label={t(periodActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
+    <SaveButton label={t(periodActions[action])} form={saveForm} pending={editor.busy} disabled={disabled}
+      onSave={editor.submit} onActionError={editor.onActionError} />}>
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <RecordFacts items={[
       { key: "label", label: t("经营对象"), value: view.label + " · " + view.target.id },
@@ -146,11 +149,21 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
       </>}
       {action === "depreciation" && <>
         <p>{t("按直线法和实际日历计提，管理折旧单独列示。")}</p>
-        <Form.Item name="startDate" label={t("折旧起始日")} rules={required} getValueFromEvent={(_, text) => text}
-          getValueProps={value => ({ value: value ? dayjs(value) : null })}><DatePicker format="YYYY-MM-DD" /></Form.Item>
-        <Form.Item name="months" label={t("折旧月数")} rules={required}><InputNumber min={1} max={600} precision={0} /></Form.Item>
-        <Form.Item name="residual" label={t("预计残值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} /></Form.Item>
-        <Form.Item name="impairment" label={t("减值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} /></Form.Item>
+        <Alert type="info" title={t("残值与减值请填写折旧起始日仍在册份额的合计金额。")}
+          description={t("后续变更从新起始日承接在册净值。已交接份额按交接时的原政策核对。")}/>
+        {priorPolicy && <p>{t("前版折旧政策")} · {t("修订")} {priorPolicy.revision} · {priorPolicy.startDate} · {priorPolicy.timeZone}</p>}
+        <Form.Item name="startDate" label={t("折旧起始日")} rules={[...required, { validator: async (_, value?: string) => {
+          if (!value) return;
+          if (value.slice(0, 7) !== view.month || value > observedDay || view.activatedAt && value < businessDateKey(view.activatedAt, view.timeZone))
+            throw new Error(t("起始日须在所选经营月内，且介于启用日和本次核对日之间。"));
+          if (priorPolicy && (value <= priorPolicy.startDate || value < observedDay))
+            throw new Error(t("变更须晚于前版起始日，请按当前营业日核对。"));
+        } }]} getValueFromEvent={(_, text) => text} getValueProps={value => ({ value: value ? dayjs(value) : null })}>
+          <DatePicker format="YYYY-MM-DD" defaultPickerValue={dayjs(view.month + "-01")} />
+        </Form.Item>
+        <Form.Item name="months" label={t("折旧月数")} rules={required}><InputNumber min={1} max={600} precision={0} changeOnBlur={false} /></Form.Item>
+        <Form.Item name="residual" label={t("起点在册份额预计残值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} changeOnBlur={false} /></Form.Item>
+        <Form.Item name="impairment" label={t("起点在册份额减值") + " (" + view.currency + ")"} rules={required}><InputNumber min={0} precision={2} changeOnBlur={false} /></Form.Item>
       </>}
       {action !== "adjust" && action !== "close" && <Form.Item name="evidence" label={t("核对依据")} rules={[{ required: true, whitespace: true }]}>
         <Input.TextArea maxLength={1000} rows={2} />

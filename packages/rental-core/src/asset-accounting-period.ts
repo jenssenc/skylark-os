@@ -2,6 +2,7 @@
 import { z } from "zod";
 import { acquisitionMoney } from "./asset-acquisitions";
 import { assetProfileId } from "./asset-operating-profile";
+import type { AssetExitFields, AssetExitType } from "./asset-exit";
 import { rentOperationId } from "./order-rent-confirmation";
 
 export const ASSET_ACCOUNTING_VIEW = "rental-core:asset:profit:view";
@@ -46,10 +47,24 @@ export interface AssetPeriodCost extends AssetCostReference {
 export interface AssetDepreciationPolicy {
   revision: number; startDate: string; months: number; method: "straight_line"; basis: number; residual: number;
   impairment: number; before: number; recordedAt: string; evidence: string; timeZone: string;
+  /** 启用本版时计提的在册数量。旧版只允许在尚无退出时登记，沿用登记原量。 */
+  quantity?: number;
+  /** 整件或整批资本化原额，独立于本版扣除交接份额后的起始净值。 */
+  sourceCapital?: number;
 }
 export interface AssetDepreciation {
+  /** bookValue 保留原口径，含截至交接时冻结的净值。后续政策仅承接 remainingBookValue。 */
   policies: AssetDepreciationPolicy[]; expense: number; impairment: number; accumulated: number; bookValue: number;
-  schedule: { month: string; days: number; calendarDays: number; expense: number; impairment: number; bookValue: number; revision: number }[];
+  remainingQuantity: number; remainingBookValue: number; remainingResidual: number; disposedBookValue: number;
+  schedule: { month: string; days: number; calendarDays: number; quantityDays: number; expense: number; impairment: number;
+    bookValue: number; revision: number }[];
+}
+/** 截至所选期末或当前观察时刻的实物交接。售价与账面差额按原价列示，不调税、不计入租金和实收。 */
+export interface AssetPeriodHandover {
+  exitId: string; revision: number; type: AssetExitType; handedOverAt: string; recordedAt: string;
+  quantity: number; remainingQuantity: number; bookValue: number | null; residual: number | null;
+  saleAmount: number | null; saleTaxBasis: NonNullable<AssetExitFields["sale"]>["taxBasis"] | null;
+  saleDifference: number | null; netReceived: number | null; outstanding: number | null;
 }
 export const ASSET_PERIOD_METRICS = ["rent", "expense", "capital", "depreciation", "impairment", "received", "refunded", "voided",
   "expensePaid", "capitalPaid", "disposal"] as const;
@@ -81,7 +96,7 @@ export interface AssetPeriodView {
     occurredAt: string; recordedAt: string; amount: number; reference: string; evidence: string;
     /** 仅拆并承接时返回。amount 是当前批次的份额，原付款及其更正始终沿原事件编号读取。 */
     originLotId?: string; originAmount?: number }[];
-  depreciation: AssetDepreciation | null; payback: AssetPayback;
+  handovers: AssetPeriodHandover[]; depreciation: AssetDepreciation | null; payback: AssetPayback;
   /** 当月原版、已入调整、实时预览分别阅读。同一份额只选一个口径。 */
   closed: AssetPeriodSnapshot | null; adjusted: AssetPeriodSnapshot | null; current: AssetPeriodSnapshot;
   adjustments: { month: string; adjustmentMonth: string; revision: number; recordedAt: string; entries: AssetPeriodEntry[] }[];

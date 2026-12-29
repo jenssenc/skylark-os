@@ -147,7 +147,8 @@ export function ReceiptCostPanel({ context, target, onClose, assertRead, assertT
         </QueryState></>}
     </Drawer>
     <Drawer open={Boolean(editor)} title={editor && t(actions[editor.action])} onClose={() => edit.dismiss(() => setEditing(undefined))}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite(editor.action)} onSave={edit.submit} />}>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor || blocked || !canWrite(editor.action)}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       {editor && <Form form={form} {...edit.formProps} layout="vertical" preserve={false}>
         {(editor.action === "save" || editor.action === "correct") && <>
           <p>{t("实收份额金额")} · {money(editor.target.amount!, editor.target.currency)}</p>

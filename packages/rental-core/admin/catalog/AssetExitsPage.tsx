@@ -5,7 +5,8 @@ import { useQuery } from "@tanstack/react-query";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, App, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack, Select, Table } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, App, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, ListSection,
+  RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_STATUSES, ASSET_EXIT_TYPES, AssetExitListQuerySchema, type AssetExitAction,
   type AssetExitCommand, type AssetExitKind, type AssetExitListQuery, type AssetExitReceipt, type AssetExitRecord } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
@@ -40,6 +41,7 @@ export function AssetExitsPage(context: RentalCatalogPageContext) {
 function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext; exitId?: string; filters: AssetExitListQuery }) {
   const { t, locale } = useLocale(), host = useCorePageHost();
   const { message } = App.useApp();
+  const { compact, toggle } = useCompactList();
   const [params, setParams] = useSearchParams(), [targetId, setTargetId] = useState(filters.targetId ?? "");
   const [claimId, setClaimId] = useState(filters.claimId ?? "");
   const { api, scopeKey, actorId } = context;
@@ -127,6 +129,11 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
   const source = mayPropose && subject.isSuccess && !subject.isPlaceholderData && subject.fetchStatus === "idle" ? subject.data : undefined;
   const view = read.isSuccess && !read.isPlaceholderData && read.fetchStatus === "idle" ? read.data : undefined;
   const data = list.isSuccess && !list.isPlaceholderData && list.fetchStatus === "idle" ? list.data : undefined;
+  const place = (id?: string | null) => locations.find(item => item.value === id)?.label ?? id;
+  const destination = (row: AssetExitRecord) => place(row.fields.targetLocationId) ?? row.fields.recipient ?? "—";
+  const updatedAt = (row: AssetExitRecord) => new Intl.DateTimeFormat(locale, {
+    timeZone: data?.timeZone, dateStyle: "medium", timeStyle: "short"
+  }).format(new Date(row.updatedAt));
   const result = exitId ? view : data;
   const binding = businessDateBinding(result?.timeZone, filters.asOf);
   const checkEdit = (edit: ExitEdit) => allowed(edit) && (edit.action === "propose" ? source === edit.source : view === edit.view);
@@ -159,7 +166,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     if (exitId) await read.refetch({ throwOnError: true });
     else {
       await list.refetch({ throwOnError: true });
-      if (mayPropose) await subject.refetch();
+      if (mayPropose) await subject.refetch({ throwOnError: true });
     }
     original.check(); setDenied(false);
   };
@@ -267,11 +274,27 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
           {source && <ListSection title={t("当前经营档案")} extra={control({ action: "propose", source })}><ExitSource source={source} /></ListSection>}
         </QueryState>}
         <QueryState loading={list.isPending || list.isFetching} error={list.error} onRetry={refresh}>
-          <Table rowKey="id" dataSource={data?.rows} pagination={false} scroll={{ x: "max-content" }} onRefresh={refresh} columns={[
+          <Table<AssetExitRecord> rowKey="id" dataSource={data?.rows} pagination={false} scroll={{ x: "max-content" }} onRefresh={refresh} toolbarAction={toggle}
+            compactRow={compact ? row => <RecordFacts items={[
+              { key: "target", label: t("经营对象"), value: row.source.label + " · " + row.fields.target.id, wide: true },
+              { key: "type", label: t("退出方式"), value: t(exitTypes[row.fields.type]) },
+              { key: "status", label: t("状态"), value: <ExitStatus value={row.status} /> },
+              { key: "place", label: t("地点"), value: place(row.fields.target.locationId) },
+              { key: "destination", label: t("处置地点"), value: destination(row) },
+              { key: "requested", label: t("退出数量"), value: row.fields.quantity + " " + row.source.unit },
+              { key: "handed", label: t("实际交接数量"), value: row.disposition && row.disposition.quantity + " " + row.source.unit },
+              ...(canReadCash() && row.funds ? [
+                { key: "payment", label: t("收款状态"), value: t(funding[row.funds.status]), wide: true },
+                { key: "net", label: t("净回款"), value: <OrderMoney value={row.funds.netReceived} currency={row.funds.currency} /> },
+                { key: "outstanding", label: t("待收金额"), value: <OrderMoney value={row.funds.outstanding} currency={row.funds.currency} /> }
+              ] : []),
+              { key: "id", label: t("退出单号"), value: row.id, wide: true }, { key: "recorded", label: t("登记时间"), value: updatedAt(row) },
+              { key: "open", label: t("操作"), value: <Button onClick={() => navigate(row.id)}>{t("查看详情")}</Button> }
+            ]} /> : undefined} columns={[
             { title: t("经营对象"), render: (_, row) => <DataTableText primary={row.source.label} secondary={row.fields.target.id} /> },
             { title: t("退出方式"), render: (_, row) => t(exitTypes[row.fields.type]) }, { title: t("退出数量"), render: (_, row) => row.fields.quantity + " " + row.source.unit },
-            { title: t("地点"), render: (_, row) => locations.find(item => item.value === row.fields.target.locationId)?.label ?? row.fields.target.locationId },
-            { title: t("处置地点"), render: (_, row) => locations.find(item => item.value === row.fields.targetLocationId)?.label ?? row.fields.targetLocationId ?? row.fields.recipient ?? "—" },
+            { title: t("地点"), render: (_, row) => place(row.fields.target.locationId) },
+            { title: t("处置地点"), render: (_, row) => destination(row) },
             { title: t("实际交接数量"), render: (_, row) => row.disposition ? row.disposition.quantity + " " + row.source.unit : "—" },
             ...(canReadCash() ? [
               { title: t("收款状态"), render: (_: unknown, row: AssetExitRecord) => row.funds ? t(funding[row.funds.status]) : "—" },
@@ -279,7 +302,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
               { title: t("待收金额"), render: (_: unknown, row: AssetExitRecord) => row.funds ? <OrderMoney value={row.funds.outstanding} currency={row.funds.currency} /> : "—" }
             ] : []),
             { title: t("状态"), render: (_, row) => <ExitStatus value={row.status} /> }, { title: t("退出单号"), dataIndex: "id" },
-            { title: t("登记时间"), render: (_, row) => new Intl.DateTimeFormat(locale, { timeZone: data?.timeZone, dateStyle: "medium", timeStyle: "short" }).format(new Date(row.updatedAt)) },
+            { title: t("登记时间"), render: (_, row) => updatedAt(row) },
             { title: t("操作"), render: (_, row) => <Button onClick={() => navigate(row.id)}>{t("查看详情")}</Button> }
           ]} />
           <Button disabled={!filters.after} onClick={() => change({ after: undefined })}>{t("首页")}</Button>

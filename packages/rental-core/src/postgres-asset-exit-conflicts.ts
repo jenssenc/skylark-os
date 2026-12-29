@@ -4,12 +4,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { Prisma } from "@prisma/client";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { AssetExitConflict, AssetExitRecord } from "./asset-exit";
-import { ExitBlocked, exitOwnershipValid } from "./asset-exit-policy";
-import type { AssetExitSubject } from "./postgres-asset-exit-facts";
+import { ExitBlocked, exitInvalid, exitOwnershipValid } from "./asset-exit-policy";
+import { exitPhysicalEvidence, type AssetExitSubject } from "./postgres-asset-exit-facts";
+import { utilizationExitSource } from "./postgres-asset-utilization-exit";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { ActiveReservationRow } from "./postgres-core-facts";
 import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
-import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { COMPOSITION_READ_CODES, compositionMemberPeak } from "./fixed-compositions";
 import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
 import { reservedQuantityPeriods } from "./occupancy";
@@ -26,6 +26,7 @@ export interface ExitConflictReads<Tx extends RentalCoreFactTransaction> {
   compositionAccess(tx: Tx, tenantId: string, id: string): Promise<boolean>;
 }
 interface Access {
+  canReadTransfers: boolean;
   has(codes: readonly string[]): boolean;
   includes(locationId: string): boolean;
 }
@@ -44,6 +45,49 @@ export function exitConflict(conflicts: AssetExitConflict[], handover: boolean) 
   return new ExitBlocked(`${when}存在冲突（${reasons.join("、")}），请核对原业务和办理时点`, codes);
 }
 
+/** 补录时从锁内在手减隔离的余额逆推。另一批的交接可能早于补货而晚于补货登记，
+ * 须将原减量移到实际交接时刻。同一时刻的增减合计一次，原流水的预占限制仍单独核对。 */
+async function lotCapacityHistory(tx: RentalCoreFactTransaction, record: AssetExitRecord, since: Date, remaining: number) {
+  const { tenantId, workspaceId, fields: { quantity, target }, source: { itemGroupId } } = record;
+  const at = postgresUtc(since);
+  const movements = await tx.$queryRaw<Array<{ effective: Date; delta: bigint; verified: boolean; shortfall: boolean }>>(sql`
+    WITH posted AS (
+      SELECT id, "createdAt", "idempotencyKey" LIKE 'asset-exit:%' AS disposal,
+        "quantityDelta"::bigint-"maintenanceDelta" AS delta,
+        "onHandBefore"::bigint-"maintenanceQuantity"+"maintenanceDelta"-"reservedQuantity" AS before_free,
+        "onHandAfter"::bigint-"maintenanceQuantity"-"reservedQuantity" AS after_free
+      FROM rental_stock_ledger_entries
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "itemGroupId"=${itemGroupId}
+        AND "locationId"=${target.locationId} AND "createdAt">${at}
+    ), handed AS (
+      SELECT p.id, d."handedOverAt", x.id IS NOT NULL AND ${exitPhysicalEvidence("lot")} AS verified
+      ${utilizationExitSource} JOIN posted p ON p.id=d."stockLedgerEntryId"
+      WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId}
+    ), movements AS (
+      SELECT p.*, coalesce(h."handedOverAt",p."createdAt") AS effective,
+        CASE WHEN p.disposal THEN h.verified IS TRUE ELSE h.id IS NULL END AS verified
+      FROM posted p LEFT JOIN handed h ON h.id=p.id
+    ) SELECT effective, SUM(delta)::bigint AS delta, BOOL_AND(verified) AS verified,
+        BOOL_OR(before_free<${quantity} OR after_free<${quantity}) AS shortfall
+      FROM movements GROUP BY effective ORDER BY effective DESC`);
+  const reductions: ReturnType<typeof reservedQuantityPeriods> = [];
+  let lostCapacity = 0, shortfall = false;
+  for (const [index, row] of movements.entries()) {
+    if (!row.verified) throw exitInvalid();
+    if (row.shortfall) shortfall = true;
+    if (row.effective <= since) continue;
+    lostCapacity += Number(row.delta);
+    if (!Number.isSafeInteger(lostCapacity)) throw exitInvalid();
+    if (lostCapacity <= 0) continue;
+    if (lostCapacity > remaining) shortfall = true;
+    // 只把当时比现在少的容量叠加到同一时段的原预约。纯实物缺口单列，不能错指成预约。
+    const earlier = movements[index + 1]?.effective;
+    reductions.push({ startAt: earlier && earlier > since ? earlier.toISOString() : since.toISOString(),
+      endAt: row.effective.toISOString(), quantity: Math.min(remaining, lostCapacity) });
+  }
+  return { shortfall, reductions };
+}
+
 export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>(tx: Tx, reads: ExitConflictReads<Tx>,
   record: AssetExitRecord, subject: AssetExitSubject, access: Access, at: string, lockOrders: boolean): Promise<AssetExitConflict[]> {
   const { tenantId, workspaceId, fields, source } = record;
@@ -55,33 +99,41 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
   const add = (code: ConflictCode, resource: AssetExitConflict["resource"] = null, sourceId: string | null = null) => {
     result.set(`${code}:${sourceId ?? ""}`, { code, resource: sourceId ? resource : null, sourceId });
   };
-  if (current.target.revision !== target.revision || current.target.locationId !== locationId || current.itemGroupId !== itemGroupId
+  if (!isDeepStrictEqual(current.target, target) || current.itemGroupId !== itemGroupId
     || current.label !== source.label || current.unit !== source.unit || current.ownerKind !== source.ownerKind || current.ownerName !== source.ownerName
     || current.sourceReference !== source.sourceReference || !isDeepStrictEqual(current.acquisitionSources, source.acquisitionSources)
     || current.requiresOwnerAuthorization !== source.requiresOwnerAuthorization || current.quantity !== source.quantity
-    || current.exitedQuantity !== source.exitedQuantity
+    || current.exitedQuantity !== source.exitedQuantity || current.remainingQuantity !== source.remainingQuantity
     || current.currency !== source.currency || current.effectiveFrom !== source.effectiveFrom || Date.parse(current.effectiveFrom) > Date.parse(at))
     add("source_changed");
   if (subject.ended) add("exited");
-  if (quantity > current.quantity - current.exitedQuantity) add("quantity");
+  if (quantity > current.remainingQuantity) add("quantity");
   if (!subject.ownershipKnown || !exitOwnershipValid(current, fields)) add("ownership");
   if (record.approval && Date.now() >= Date.parse(record.approval.validUntil)) add("expired");
+  const since = new Date(at);
+  if (kind === "asset") {
+    // 审批后可能已签收到另一店并再次发运。即使地点变化，仍应给有权者提供在途原件入口。
+    const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [id], !lockOrders, since);
+    for (const transfer of transfers) {
+      if (transfer.endedAt && Date.parse(transfer.endedAt) <= since.getTime()) continue;
+      add("in_transit", "transfer", access.canReadTransfers
+        && access.includes(transfer.fromLocationId) && access.includes(transfer.toLocationId) ? transfer.id : null);
+    }
+  }
   if (current.target.locationId !== locationId || current.itemGroupId !== itemGroupId) return [...result.values()];
 
   const scope = { tenantId, workspaceId };
-  if (kind === "lot") {
-    // 批次冻结的是原接收单位。库存入口也支持耗材，不能让改过模式或单位的型号按原件数扣减。
-    const groups = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_item_groups
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${itemGroupId}
-        AND "inventoryMode"='quantity' AND unit=${source.unit} ${lockOrders ? sql`FOR UPDATE` : sql``}`);
-    if (groups.length !== 1) {
-      add("source_changed");
-      return [...result.values()];
-    }
+  // 型号的计量单位和库存模式也在交接事务锁定，尤其不能将后改为耗材的型号按原批次扣减。
+  const mode = kind === "lot" ? "quantity" : "serialized";
+  const groups = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_item_groups
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${itemGroupId}
+      AND "inventoryMode"::text=${mode} AND unit=${source.unit} ${lockOrders ? sql`FOR UPDATE` : sql``}`);
+  if (groups.length !== 1) {
+    add("source_changed");
+    return [...result.values()];
   }
   const resource = kind === "asset" ? { assetId: id } : { assetId: null, itemGroupId, locationId };
   // 补录以实际交接为起点。交接后才结束的养护、归还隔离、调拨等同样与终止事实重叠。
-  const since = new Date(at);
   const works = await tx.rentalWorkOrder.findMany({ where: { ...scope, ...resource, OR: [
     { status: { notIn: ["completed", "cancelled", "rejected"] } },
     { reviewedAt: { gt: since } }, { startedAt: { gt: since } }, { startedAt: { not: null }, updatedAt: { gt: since } }
@@ -106,7 +158,7 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
       AND "memberId"=${id} AND ("effectiveTo" IS NULL OR "effectiveTo">${postgresUtc(since)}) LIMIT 201`);
   const peak = compositionMemberPeak(members.map(row => ({ quantity: row.quantity, effectiveFrom: row.effectiveFrom.toISOString(),
     effectiveTo: row.effectiveTo?.toISOString() ?? null })), at);
-  if (members.length > 200 || peak > current.quantity - current.exitedQuantity - quantity) {
+  if (members.length > 200 || peak > current.remainingQuantity - quantity) {
     for (const compositionId of new Set(members.map(member => member.compositionId))) {
       let visible = false;
       if (access.has(COMPOSITION_READ_CODES)) {
@@ -128,8 +180,8 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     && row.locationId === locationId && row.quantity > 0 && Date.parse(row.endAt) > since.getTime()
     && !(kind === "asset" && row.source === "asset_control" && row.assetIds?.includes(id)));
   // 只返回与不足区间相交的预约。前后两笔共用同一份容量时，不应把另一笔也指作冲突。
-  const checkCapacity = (remaining: number) => {
-    const shortages = reservedQuantityPeriods(reservations, at, ASSET_CONTROL_UNRELEASED_END)
+  const checkCapacity = (remaining: number, reductions: ReturnType<typeof reservedQuantityPeriods> = []) => {
+    const shortages = reservedQuantityPeriods([...reservations, ...reductions], at, ASSET_CONTROL_UNRELEASED_END)
       .filter(period => period.quantity > remaining);
     if (!shortages.length) return;
     add("reservation");
@@ -148,12 +200,6 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     if (asset.status === "RESERVED") add("reservation");
     if (asset.status === "INSPECTION") add("handover");
     if (asset.status === "MAINTENANCE" && !works.length && !dispositions.length) add("work_order");
-    const transfers = await readAssetTransfers(tx, tenantId, workspaceId, [id], !lockOrders);
-    for (const transfer of transfers) {
-      if (transfer.endedAt && Date.parse(transfer.endedAt) <= since.getTime()) continue;
-      add("in_transit", "transfer", access.has(ASSET_TRANSFER_READ_CODES)
-        && access.includes(transfer.fromLocationId) && access.includes(transfer.toLocationId) ? transfer.id : null);
-    }
     const controls = await readAssetControls(tx, tenantId, workspaceId, [id], !lockOrders);
     for (const control of controls) {
       if (control.status === "cancelled" || control.endedAt && Date.parse(control.endedAt) <= since.getTime()) continue;
@@ -174,22 +220,15 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     for (const row of reservations) if (row.orderId && row.assetIds?.includes(id)) blockOrder(row.orderId, "reservation");
   } else {
     for (const pickup of await uncoveredLotPickups(tx, record)) blockOrder(pickup.orderId, "in_use");
-    // 库存池在交接后才补入或解除隔离的份额，不能抵消交接当时的缺口。
-    if (lockOrders) {
-      const shortfall = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_stock_ledger_entries
-        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "itemGroupId"=${itemGroupId}
-          AND "locationId"=${locationId} AND "createdAt">${postgresUtc(since)}
-          AND ("onHandBefore"-("maintenanceQuantity"-"maintenanceDelta")-"reservedQuantity"<${quantity}
-            OR "onHandAfter"-"maintenanceQuantity"-"reservedQuantity"<${quantity}) LIMIT 1`);
-      if (shortfall.length) add("quantity");
-    }
     const balance = await tx.rentalStockBalance.findFirst({ where: { ...scope, itemGroupId, locationId },
       select: { onHandQuantity: true, maintenanceQuantity: true, reservedQuantity: true } });
     if (!balance || quantity > balance.onHandQuantity - balance.maintenanceQuantity) add("quantity");
     else {
       const remaining = balance.onHandQuantity - quantity - balance.maintenanceQuantity;
+      const history = lockOrders ? await lotCapacityHistory(tx, record, since, remaining) : undefined;
+      if (history?.shortfall) add("quantity");
       if (remaining < balance.reservedQuantity) add("reservation");
-      checkCapacity(remaining);
+      checkCapacity(remaining, history?.reductions);
     }
   }
 

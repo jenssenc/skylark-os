@@ -14,12 +14,13 @@ import { usePurchaseReturnOperation } from "./PurchaseReturnOperation";
 
 interface Props {
   context: RentalCatalogPageContext;
+  compact: boolean;
   view: AssetExitView;
   at(instant: string): string;
   link(page: CorePageLocation, text: string, filter?: Record<string, string>): ReactNode;
 }
 
-export function AssetExitPurchase({ context, view, at, link }: Props) {
+export function AssetExitPurchase({ context, view, at, link, compact }: Props) {
   const { t } = useLocale();
   const cache = useQueryClient();
   const work = usePurchaseReturnOperation(context);
@@ -43,8 +44,12 @@ export function AssetExitPurchase({ context, view, at, link }: Props) {
   const units = (quantity: number) => quantity + " " + record.source.unit;
   const openClaim = link({ coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id,
     params: { acquisitionId: origin.acquisitionId } }, t("核对接收份额"), { returnClaimId: origin.claimId });
-  const exit = (id: string) => id === record.id ? id : link(assetExitLocation(id), id,
-    { claimId: origin.claimId, ...(historical && { asOf: view.observedAt }) }) ?? id;
+  const exit = (id: string) => {
+    if (id === record.id) return id;
+    const action = link(assetExitLocation(id), compact ? t("查看详情") : id,
+      { claimId: origin.claimId, ...(historical && { asOf: view.observedAt }) });
+    return compact ? <>{id} {action}</> : action ?? id;
+  };
   return <RecordDetailStack>
     {pendingHere && work.recovery}
     <ListSection title={t("采购实物退回")} extra={!historical && !work.busy && openClaim}>
@@ -74,7 +79,18 @@ export function AssetExitPurchase({ context, view, at, link }: Props) {
           {row.rootId ?? t("单件资产")} · {t("本次最多可关联")} {units(row.availableQuantity)}
         </div>)}
       </>}
-      {purchase.entries.length > 0 && <Table rowKey="id" dataSource={purchase.entries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+      {purchase.entries.length > 0 && <Table rowKey="id" dataSource={purchase.entries} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+        compactRow={compact ? row => <RecordFacts items={[
+          { key: "exit", label: t("退出单"), value: exit(row.exitId), wide: true },
+          { key: "revision", label: t("原交接修订"), value: row.exitRevision }, { key: "qty", label: t("退回数量"), value: units(row.quantity) },
+          { key: "recipient", label: t("接收方"), value: row.recipient },
+          { key: "place", label: t("地点"), value: row.targetLocationId ? row.locationId + " → " + row.targetLocationId : row.locationId },
+          { key: "target", label: t("经营对象"), value: row.targetId + " · " + (row.rootId ?? t("单件资产")), wide: true },
+          { key: "physical", label: t("交接原件"), value: row.physicalId + " · " + at(row.handedOverAt), wide: true },
+          { key: "entry", label: t("关联编号"), value: row.id + " · " + at(row.recordedAt), wide: true },
+          { key: "version", label: t("关联修订"), value: row.revision }, { key: "document", label: t("原凭证修订"), value: row.acquisitionRevision },
+          { key: "operation", label: t("原操作号"), value: row.operationId, wide: true }
+        ]} /> : undefined} columns={[
         { title: t("退出单"), render: (_, row) => <DataTableText primary={exit(row.exitId)} secondary={t("原交接修订") + " " + row.exitRevision} /> },
         { title: t("退回数量"), render: (_, row) => units(row.quantity) },
         { title: t("接收方"), render: (_, row) => <DataTableText primary={row.recipient}
@@ -85,12 +101,12 @@ export function AssetExitPurchase({ context, view, at, link }: Props) {
         { title: t("原凭证修订"), dataIndex: "acquisitionRevision" }, { title: t("原操作号"), dataIndex: "operationId" }
       ]} />}
     </ListSection>
-    {!work.busy && <ExitRefunds key={origin.claimId} context={context} view={view} at={at} link={link}
+    {!work.busy && <ExitRefunds key={origin.claimId} context={context} view={view} at={at} link={link} compact={compact}
       origin={origin} work={work} exit={exit} />}
   </RecordDetailStack>;
 }
 
-function ExitRefunds({ context, view, at, link, origin, work, exit }: Props & {
+function ExitRefunds({ context, view, at, link, origin, work, exit, compact }: Props & {
   origin: AssetExitOrigin; work: ReturnType<typeof usePurchaseReturnOperation>; exit(id: string): ReactNode;
 }) {
   const host = useCorePageHost(), { t } = useLocale();
@@ -114,15 +130,26 @@ function ExitRefunds({ context, view, at, link, origin, work, exit }: Props & {
   const rows = read.isSuccess && read.fetchStatus === "idle" && !read.isPlaceholderData ? read.data : undefined;
   const period = (item: PurchaseRefund, paid: boolean) => {
     const ref = paid ? item.originalReference : item.reference;
-    return link(assetPeriodLocation(item.kind, paid ? item.originalTargetId : item.targetId), ref, {
+    const action = link(assetPeriodLocation(item.kind, paid ? item.originalTargetId : item.targetId), compact ? t("经营核对") : ref, {
       month: businessDateKey(paid ? item.paidAt : item.occurredAt, view.timeZone).slice(0, 7),
       type: item.kind, tab: "payments", entry: paid ? item.originalId : item.refundId
-    }) ?? ref;
+    });
+    return compact ? <>{ref} {action}</> : action ?? ref;
   };
   return <ListSection title={t("采购退款")}>
     <QueryState loading={read.isFetching || read.isPending} error={read.error} onRetry={() => read.refetch({ throwOnError: true })}>
       {rows === null && <Alert type="info" title={t("原资金凭证待核对")} />}
-      {rows && <Table rowKey="id" dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+      {rows && <Table rowKey="id" dataSource={rows} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+        compactRow={compact ? row => <RecordFacts items={[
+          { key: "physical", label: t("对应实物退回"), wide: true, value: row.exitId ? <>{exit(row.exitId)}<div>{row.returnId}</div></>
+            : <DataTableStatus variant="soft" tone="neutral">{t("仅退款")}</DataTableStatus> },
+          { key: "amount", label: t("退款金额"), value: <OrderMoney value={row.refund.amount} currency={row.refund.currency} /> },
+          { key: "time", label: t("发生时间"), value: at(row.refund.occurredAt) },
+          { key: "receipt", label: t("原退款凭证"), value: period(row.refund, false), wide: true },
+          { key: "original", label: t("原付款"), value: <>{period(row.refund, true)}<div>{row.refund.originalTargetId}</div></>, wide: true },
+          { key: "id", label: t("关联编号"), value: row.id + " · " + at(row.recordedAt), wide: true },
+          { key: "operation", label: t("原操作号"), value: row.operationId, wide: true }
+        ]} /> : undefined} columns={[
         { title: t("对应实物退回"), render: (_, row) => row.exitId
           ? <DataTableText primary={exit(row.exitId)} secondary={row.returnId} />
           : <DataTableStatus variant="soft" tone="neutral">{t("仅退款")}</DataTableStatus> },

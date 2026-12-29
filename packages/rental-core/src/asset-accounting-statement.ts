@@ -1,10 +1,10 @@
 /** 从原来源与追加事件投影指定期间。原版和含调整版分别取快照，差额只在开放期登记。 */
 import { ConflictException, ForbiddenException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
-import { addAccountingMonths, assetPayback, managementDepreciation, periodInstant } from "./asset-depreciation";
+import { addAccountingMonths, assetPayback, managementDepreciation, openingCapital, periodInstant } from "./asset-depreciation";
 import { assetMonth, canSpendAt, costKey, paymentEntries, periodDifference, periodEntry, periodTotals, type Payment } from "./asset-accounting-ledger";
 import { type AssetDepreciationPolicy, type AssetPeriodAction, type AssetPeriodCommand, type AssetPeriodEntry,
-  type AssetPeriodSnapshot, type AssetPeriodView } from "./asset-accounting-period";
+  type AssetPeriodHandover, type AssetPeriodSnapshot, type AssetPeriodView } from "./asset-accounting-period";
 import type { accountingSources, AccountingScope } from "./postgres-asset-accounting-sources";
 import { requestFingerprint } from "./postgres-idempotency";
 import { businessDateKey, businessInstantAt, isCalendarDateKey } from "./business-day";
@@ -49,15 +49,18 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   const payments = facts.inheritedPayments.concat(events.flatMap(row => paymentOf(row) ?? []));
   const startAt = periodInstant(month, timeZone), endAt = periodInstant(addAccountingMonths(month, 1), timeZone);
   const asOf = new Date(Math.min(Date.parse(endAt)-1, Date.parse(observedAt))).toISOString();
-  const day = businessDateKey(asOf, timeZone), exit = exitedAt && businessDateKey(exitedAt, timeZone);
+  const day = businessDateKey(asOf, timeZone);
   const cutoff = Date.parse(asOf);
   const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, gaps, cutoff)];
   const policies = events.flatMap(row => row.policy ?? []);
-  const depreciation = access.depreciation && !gaps.has("partial_exit") ? managementDepreciation(policies, day, exit, month) : null;
-  if (access.depreciation && !depreciation) gaps.add("depreciation_missing");
+  const valuation = access.depreciation ? managementDepreciation(policies, day, month, facts) : null;
+  const depreciation = valuation?.depreciation ?? null;
+  if (access.depreciation && !depreciation)
+    gaps.add(policies.some(row => row.startDate <= day) ? "depreciation_handover_changed" : "depreciation_missing");
   if (depreciation) {
     const first = policies[0];
-    if (first.before !== capitalAt(facts, first.startDate, timeZone) || capitalAt(facts, day, timeZone) !== first.before)
+    const capital = first.sourceCapital ?? first.before;
+    if (capital !== capitalAt(facts, first.startDate, timeZone) || capitalAt(facts, day, timeZone) !== capital)
       gaps.add("depreciation_cost_changed");
     for (const slice of depreciation.schedule) {
       const policy = policies.find(item => item.revision === slice.revision)!;
@@ -71,6 +74,16 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
       }
     }
   }
+  const handovers: AssetPeriodHandover[] = facts.handovers.filter(row => Date.parse(row.handedOverAt) <= cutoff)
+    .map(({ exitId, revision, type, handedOverAt, recordedAt, quantity, remainingQuantity, sale, payments }) => {
+      const released = valuation?.releases.get(exitId);
+      const netReceived = sale ? sumMoney(payments.filter(row => Date.parse(row.occurredAt) <= cutoff).map(row => row.amount)) : null;
+      return { exitId, revision, type, handedOverAt, recordedAt, quantity, remainingQuantity,
+        bookValue: released?.bookValue ?? null, residual: released?.residual ?? null,
+        saleAmount: sale?.amount ?? null, saleTaxBasis: sale?.taxBasis ?? null,
+        saleDifference: sale && released && !gaps.has("depreciation_cost_changed") ? sumMoney([sale.amount, -released.bookValue]) : null,
+        netReceived, outstanding: sale && netReceived !== null ? sumMoney([sale.amount, -netReceived]) : null };
+    });
   const period = entries.filter(row => row.month === month);
   const current = { version: revision, observedAt, entries: period, amounts: periodTotals(period, !!depreciation), gaps: [...gaps].sort() };
   const history = events.filter(row => row.input.month === month);
@@ -84,9 +97,10 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   const policy = activePolicy(events, month);
   const actions = access.actions.filter(action => {
     if (gaps.has("lot_restructured") || gaps.has("lot_payment_unassigned") || gaps.has("lot_history_pending")) return false;
-    if (action === "depreciation") return facts.owner === "tenant" && !!activatedAt && !exitedAt && !gaps.has("partial_exit");
+    if (action === "depreciation") return facts.owner === "tenant" && !!activatedAt && !exitedAt
+      && !gaps.has("depreciation_handover_changed") && !gaps.has("depreciation_cost_changed");
     if (action === "close") return !closed && !!policy?.closeEnabled && endAt <= observedAt && (!gaps.size || policy.allowPartial);
-    if (action === "adjust") return !!closed && pendingAdjustment.length > 0;
+    if (action === "adjust") return !!closed && pendingAdjustment.length > 0 && !gaps.has("depreciation_handover_changed");
     return true;
   });
   // 原件已按当前权限复核。历史快照中的旧来源若已不可见，不得借原版绕回旧权限。
@@ -97,12 +111,13 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   }
   const cash = entries.filter(row => Date.parse(row.occurredAt) <= cutoff);
   const complete = costs.some(row => Date.parse(row.serviceFrom) <= cutoff)
-    && ![...gaps].some(gap => !["depreciation_missing","depreciation_cost_changed"].includes(gap));
+    && ![...gaps].some(gap => !gap.startsWith("depreciation_"));
   const payback = assetPayback(cash, complete, timeZone);
   const recorded = entries.filter(row => row.recordedMonth === month);
   const previewToken = requestFingerprint({ scope, month, currency, revision, policy, actions, day, access,
-    sources: facts.revisions, entries, gaps: current.gaps, payback, pendingAdjustment });
-  return { target, label, itemGroupId, locationId, unit, quantity, currency, month, timeZone, startAt, endAt, observedAt, activatedAt, exitedAt,
+    sources: facts.revisions, entries, gaps: current.gaps, payback, pendingAdjustment, handovers, depreciation });
+  return { target, label, itemGroupId, locationId, unit, quantity, currency, month, timeZone, startAt, endAt, observedAt, activatedAt,
+    exitedAt: exitedAt && Date.parse(exitedAt) <= cutoff ? exitedAt : null, handovers,
     previewToken, revision, allowedActions: actions, canExport: access.exportable, policy, costs, payments, depreciation, payback,
     closed, adjusted, current, adjustments, recorded, pendingAdjustment };
 }
@@ -124,19 +139,24 @@ export function recordPeriod(scope: AccountingScope, facts: Sources, events: Per
     }
     case "depreciation": {
       const { startDate, months, residual, impairment, evidence, method } = input;
-      const prior = view.depreciation?.policies.at(-1);
+      const policies = events.flatMap(event => event.policy ?? []);
+      const prior = policies.at(-1);
       if (!isCalendarDateKey(startDate) || !view.activatedAt || startDate < businessDateKey(view.activatedAt,zone) || startDate > today
         || startDate.slice(0,7) !== month || events.some(event => event.input.action === "close" && event.input.month >= month)
         || prior && (prior.startDate >= startDate || startDate < today) || [...facts.gaps].some(gap => /^(acquisition|work_cost|ownership)/.test(gap)))
         throw new ConflictException("折旧需要已核权属和成本，起点应在本月启用后，后续变更只可前向接续");
-      const beforeDay = new Date(Date.parse(startDate+"T00:00:00Z")-86400000).toISOString().slice(0,10);
-      const cost = capitalAt(facts, startDate, zone);
-      const before = prior ? managementDepreciation(view.depreciation!.policies,beforeDay,null,month)!.bookValue : cost;
+      const sourceCapital = capitalAt(facts, startDate, zone);
+      const quantity = facts.handovers.filter(row => row.date <= startDate).at(-1)?.remainingQuantity ?? facts.quantity;
+      const before = prior ? managementDepreciation(policies, startDate, month, facts, true)?.depreciation.remainingBookValue
+        : openingCapital(sourceCapital, facts.quantity, quantity);
+      if (!quantity || before === undefined) throw new ConflictException("交接数量或前版净值已变化，请核对实物和折旧原件");
       const basis = sumMoney([before,-impairment]);
       if (before <= 0 || basis < residual || prior && current.gaps.includes("depreciation_cost_changed"))
         throw new ConflictException("资本化成本、减值或残值不满足折旧条件，请核对原件");
-      row.policy = { revision: row.revision, method, startDate, months, before, basis, residual, impairment, evidence, timeZone: zone, recordedAt: observedAt };
-      managementDepreciation([...(view.depreciation?.policies ?? []),row.policy],today,null,month);
+      row.policy = { revision: row.revision, method, startDate, months, quantity, sourceCapital, before, basis, residual, impairment,
+        evidence, timeZone: zone, recordedAt: observedAt };
+      if (!managementDepreciation([...policies, row.policy], today, month, facts))
+        throw new ConflictException("政策与原交接份额不符，请重新核对");
       break;
     }
     case "close": {

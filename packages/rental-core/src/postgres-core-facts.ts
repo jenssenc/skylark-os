@@ -65,7 +65,7 @@ import { parseTimeReport, readAssetTimeReport } from "./postgres-asset-time-repo
 import { compositionUtilization } from "./postgres-asset-utilization-batch";
 import type { AssetUtilizationQuery, AssetUtilizationTarget, AssetUtilizationWindow } from "./asset-utilization";
 import type { CompositionMemberSource } from "./fixed-compositions";
-import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
+import { assertAssetsNotExited, exitHandoverTotals } from "./postgres-asset-exit-facts";
 import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
 import { RentalAssetExitRepository } from "./postgres-asset-exit";
 import { RentalPurchaseReturnRepository } from "./postgres-purchase-returns";
@@ -2286,30 +2286,31 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       include: { itemGroup: { select: { code: true, name: true } }, location: { select: { name: true } } },
       orderBy: { createdAt: "desc" }
     });
-    const transfers = await readAssetTransfers(client, tenantId, workspaceId, rows.map(row => row.id), true);
-    const exited = rows.length ? await client.$queryRaw<Array<{ assetId: string; handedOverAt: Date }>>(sql`
-      SELECT "assetId", "handedOverAt" FROM rental_asset_exit_dispositions WHERE "tenantId"=${tenantId}
-      AND "workspaceId"=${workspaceId} AND "assetId" IN (${join(rows.map(row => row.id))})`) : [];
-    const exits = new Map(exited.map(row => [row.assetId, { handedOverAt: iso(row.handedOverAt) }]));
-    return rows.map((row) => ({
-      ...(exits.has(row.id) ? { exit: exits.get(row.id) } : {}),
-      ...(() => { const transfer = transfers.find(value => value.assetId === row.id); return transfer ? {
-        transfer: { status: "in_transit" as const, dispatchedAt: transfer.dispatchedAt, plannedArrivalAt: transfer.plannedArrivalAt }
-      } : {}; })(),
-      id: row.id,
-      tenantId: row.tenantId,
-      itemGroupId: row.itemGroupId,
-      itemGroupCode: row.itemGroup.code,
-      itemGroupName: row.itemGroup.name,
-      assetNo: row.assetNo,
-      serialNo: row.serialNo ?? undefined,
-      locationId: row.locationId,
-      locationName: row.location.name,
-      status: lower<RentalAssetStatus>(row.status),
-      attributes: (row.attributes ?? {}) as Record<string, unknown>,
-      createdAt: iso(row.createdAt),
-      updatedAt: iso(row.updatedAt)
-    }));
+    const ids = rows.map(row => row.id);
+    const transfers = await readAssetTransfers(client, tenantId, workspaceId, ids, true);
+    const inTransit = new Map(transfers.map(row => [row.assetId, row]));
+    const exits = await exitHandoverTotals(client, tenantId, workspaceId, "asset", ids);
+    return rows.map((row): RentalAsset => {
+      const exit = exits.get(row.id), transfer = inTransit.get(row.id);
+      if (exit && (transfer || row.status !== "DISABLED")) throw new ConflictException("已交接资产与当前状态或在途调拨不符");
+      return {
+        ...(exit && { exit: { handedOverAt: iso(exit.lastHandoverAt) } }),
+        ...(transfer && { transfer: { status: "in_transit", dispatchedAt: transfer.dispatchedAt, plannedArrivalAt: transfer.plannedArrivalAt } }),
+        id: row.id,
+        tenantId: row.tenantId,
+        itemGroupId: row.itemGroupId,
+        itemGroupCode: row.itemGroup.code,
+        itemGroupName: row.itemGroup.name,
+        assetNo: row.assetNo,
+        serialNo: row.serialNo ?? undefined,
+        locationId: row.locationId,
+        locationName: row.location.name,
+        status: lower<RentalAssetStatus>(row.status),
+        attributes: (row.attributes ?? {}) as Record<string, unknown>,
+        createdAt: iso(row.createdAt),
+        updatedAt: iso(row.updatedAt)
+      };
+    });
   }
 
   async listAssetStatusHistory(tenantId: string, assetId: string, tx?: TTransaction): Promise<RentalAssetStatusHistory[]> {
@@ -3171,6 +3172,7 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
     if (new Date() < row.bufferUntil) throw new ConflictException("归还后周转缓冲尚未结束，暂不能恢复可租");
     const remaining = row.quantity - row.restoredQuantity;
     if (remaining <= 0) throw new ConflictException("该处置已经恢复，不能重复恢复");
+    if (row.assetId) await assertAssetsNotExited(client, tenantId, workspaceId, [row.assetId]);
     const activeWorkOrders = await client.$queryRaw<Array<{ id: string }>>(sql`
       SELECT id FROM rental_work_orders
       WHERE "tenantId" = ${tenantId} AND "workspaceId" = ${workspaceId}

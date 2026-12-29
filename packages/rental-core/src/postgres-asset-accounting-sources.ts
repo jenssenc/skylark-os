@@ -11,7 +11,8 @@ import type { AssetAccounting } from "./asset-accounting";
 import { costEntries, costKey, orderEntries, periodEntry, type Payment } from "./asset-accounting-ledger";
 import type { ConfirmedRentCash } from "./confirmed-rent-cash";
 import type { ReceiptCostFields, ReceiptCostRecord } from "./receipt-costs";
-import { exitHistory, parseExitRow, type ExitRow } from "./postgres-asset-exit-storage";
+import { readExitHandovers } from "./postgres-asset-exit-storage";
+import { businessDateKey } from "./business-day";
 import { sumMoney } from "./money";
 import { requestFingerprint } from "./postgres-idempotency";
 import { LOT_RENT_METHOD } from "./order-rent-confirmation";
@@ -30,8 +31,8 @@ const invalid = () => new ServiceUnavailableException("原成本、交接或资�
 const forbidden = () => new ForbiddenException("经营核算缺少原对象或地点访问权限");
 
 export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: AccountingScope,
-  deps: AccountingSources<Tx>, lock: boolean) {
-  const { tenantId, workspaceId, zone, target, locations, actor, own } = scope, { kind, id } = target;
+  deps: AccountingSources<Tx>, lock: boolean, observedAt: string) {
+  const { tenantId, workspaceId, zone, target, locations } = scope, { kind, id } = target;
   const gaps = new Set<string>(), entries: AssetPeriodEntry[] = [], revisions: string[] = [];
   const inheritedPayments: Payment[] = [];
   const costs = new Map<string, AssetPeriodCost>(), receipts = new Map<string, ReceiptCostRecord>();
@@ -134,23 +135,26 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
     revisions.push(requestFingerprint({ ...projection, observedAt: undefined }));
     entries.push(...orderEntries(projection, funds, single ? id : "lot:" + id, gaps));
   }
-  const exits = await tx.$queryRaw<ExitRow[]>(sql`SELECT * FROM rental_asset_exits WHERE "tenantId"=${tenantId}
-    AND "workspaceId"=${workspaceId} AND kind=${kind} AND "targetId"=${id} AND status='disposed' ORDER BY id`);
-  let disposed = 0;
-  for (const row of exits) {
-    if (own && row.createdBy !== actor || locations && (!locations.includes(row.locationId) || row.targetLocationId && !locations.includes(row.targetLocationId)))
-      throw forbidden();
-    const record = parseExitRow(row,tenantId,workspaceId), { cash } = await exitHistory(tx,record);
-    if (!record.disposition || record.source.currency !== currency) throw invalid();
-    revisions.push(requestFingerprint(record));
-    disposed += record.disposition.quantity;
-    if (!exitedAt || Date.parse(exitedAt) < Date.parse(record.disposition.handedOverAt)) exitedAt = record.disposition.handedOverAt;
-    for (const item of cash) entries.push(periodEntry(zone, "disposal", record.id, item.id, String(item.revision), "disposal",
-      item.action === "receive" ? item.amount : -item.amount, item.occurredAt, item.recordedAt));
-  }
-  if (disposed > quantity) throw invalid();
-  if (disposed > 0 && disposed < quantity) { gaps.add("partial_exit"); exitedAt = null; }
+  // 拆并结束的是父批区间。实际退出另核原库存流水、连续余量和两端地点，不能把最后一笔日期套给整批。
+  const restructuredAt = exitedAt;
+  const exits = await readExitHandovers(tx, scope, observedAt);
+  let remaining = quantity;
+  const handovers = exits.map(({ exitId, revision, originalQuantity, quantity: count, remainingQuantity, handedOverAt, recordedAt, record, cash }) => {
+    if (restructuredAt || originalQuantity !== quantity || count > remaining || remaining - count !== remainingQuantity
+      || record.source.currency !== currency || record.source.itemGroupId !== itemGroupId || record.source.unit !== unit
+      || activatedAt && Date.parse(handedOverAt) < Date.parse(activatedAt)) throw invalid();
+    remaining = remainingQuantity;
+    revisions.push(requestFingerprint({ record, cash }));
+    if (!remaining) exitedAt = handedOverAt;
+    // 撤回纠正原收款归属，实际退款留在退款日。原办理的登记时间仍独立展示，不能冲掉退款前的首次回本。
+    const payments = cash.map(item => periodEntry(zone, "disposal", exitId, item.id, String(item.revision), "disposal",
+      item.action === "receive" ? item.amount : -item.amount, item.effectiveAt, item.recordedAt));
+    entries.push(...payments);
+    return { exitId, revision, quantity: count, remainingQuantity, handedOverAt, recordedAt,
+      date: businessDateKey(handedOverAt, zone), type: record.fields.type, sale: record.fields.sale, payments };
+  });
+  if (lot && !restructuredAt && lot.remainingQuantity !== remaining) throw invalid();
   for (const row of costs.values()) entries.push(...costEntries(row, zone));
   return { currency, itemGroupId, locationId, label, owner, unit, quantity, activatedAt, exitedAt, entries, inheritedPayments,
-    gaps, revisions, costs: [...costs.values()] };
+    handovers, restructuredAt, gaps, revisions, costs: [...costs.values()] };
 }

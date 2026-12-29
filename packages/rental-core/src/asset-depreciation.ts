@@ -2,6 +2,7 @@
 import { ConflictException } from "@nestjs/common";
 import type { AssetDepreciation, AssetDepreciationPolicy, AssetPayback, AssetPeriodEntry } from "./asset-accounting-period";
 import { businessDateKey, businessInstantAt, isCalendarDateKey } from "./business-day";
+import { cumulativeCents } from "./acquisition-cost-basis";
 import { sumMoney } from "./money";
 
 export function addAccountingMonths(month: string, by: number) {
@@ -15,46 +16,114 @@ const nextDay = (day: string) => new Date(Date.parse(day + "T00:00:00Z") + 86_40
 const days = (from: string, to: string) => (Date.parse(to) - Date.parse(from)) / 86_400_000;
 const cents = (amount: number) => BigInt(Math.round(sumMoney([amount]) * 100));
 
-export function managementDepreciation(policies: AssetDepreciationPolicy[], asOfDate: string, exitDate: string | null,
-  selectedMonth: string): AssetDepreciation | null {
-  if (!policies.length) return null;
+type Handover = { exitId: string; date: string; quantity: number; remainingQuantity: number };
+interface DepreciationSource {
+  quantity: number; restructuredAt: string | null; handovers: readonly Handover[];
+}
+export function openingCapital(amount: number, original: number, remaining: number) {
+  const total = Number(cents(amount));
+  return (total - cumulativeCents(total, original - remaining, original)) / 100;
+}
+
+/** 每版政策只计提其起点在册份额。若交接补录改变了已确认的期初净值，保留原版，实时口径留待复核。
+ * opening 用于变更日开账，计入当日已经交接的数量，但不重复计提变更当天。 */
+export function managementDepreciation(policies: AssetDepreciationPolicy[], asOfDate: string, selectedMonth: string,
+  source: DepreciationSource, opening = false) {
+  const versions = policies.filter(row => row.startDate <= asOfDate);
+  if (!versions.length) return null;
   const schedule: AssetDepreciation["schedule"] = [];
-  let bookValue = policies[0].before;
-  for (const [index, policy] of policies.entries()) {
-    const { startDate, residual, impairment, before, basis, months, revision } = policy;
-    const successor = policies[index + 1];
+  const releases = new Map<string, { bookValue: number; residual: number }>();
+  const cuts = source.handovers.filter(row => row.date <= asOfDate);
+  const end = opening ? asOfDate : nextDay(asOfDate);
+  const stop = source.restructuredAt && businessDateKey(source.restructuredAt, versions[0].timeZone);
+  const through = stop && stop < end ? stop : end;
+  let active = source.quantity, cursor = 0, disposed = 0n, residual = 0n, remaining = 0n;
+  const first = versions[0], initial = first.quantity ?? source.quantity;
+  // 首次登记之前已交接的数量不套用后来的政策，也不按今天的政策补算当时的处置净值。
+  while (active > initial) {
+    const cut = cuts[cursor++];
+    if (!cut || cut.date > first.startDate) return null;
+    active = cut.remainingQuantity;
+  }
+  if (active !== initial || initial < 1 || openingCapital(first.sourceCapital ?? first.before, source.quantity, initial) !== first.before)
+    return null;
+  for (const [index, policy] of versions.entries()) {
+    const { startDate, impairment, before, basis, months, revision } = policy;
+    const successor = versions[index + 1];
+    const quantity = policy.quantity ?? source.quantity;
     if (!isCalendarDateKey(startDate) || policy.method !== "straight_line" || months < 1 || !Number.isInteger(months)
-      || residual < 0 || impairment < 0 || basis < residual || sumMoney([before, -impairment]) !== basis
-      || index > 0 && policies[index-1].startDate >= startDate || exitDate && startDate >= exitDate)
-      throw new ConflictException("折旧起点、净值、期限、残值或退出日期不相容，请重核政策");
-    if (startDate > asOfDate) break;
-    const until = [nextDay(asOfDate), ...(exitDate ? [exitDate] : []), ...(successor ? [successor.startDate] : [])].sort()[0];
-    const limit = cents(basis) - cents(residual), start = startDate.slice(0,7);
-    let remaining = limit;
-    bookValue = basis;
-    // 只有到达约定期限才消化尾差。提前退出、变更和观察日截断均保留尚未摊销的净值。
-    for (let i = 0; i <= months; ++i) {
-      const month = addAccountingMonths(start, i), first = month + "-01", next = addAccountingMonths(month, 1) + "-01";
-      const from = i ? first : startDate;
-      if (from >= until || (i > 0 && remaining === 0n)) break;
-      const calendarDays = days(first, next), finalDay = i === months
-        ? month + "-" + String(Math.min(calendarDays + 1, Number(startDate.slice(-2)))).padStart(2, "0") : next;
-      const stop = i === months && !isCalendarDateKey(finalDay) ? next : finalDay;
-      const to = until < stop ? until : stop;
+      || policy.residual < 0 || impairment < 0 || basis < policy.residual || sumMoney([before, -impairment]) !== basis
+      || index > 0 && versions[index - 1].startDate >= startDate)
+      throw new ConflictException("折旧起点、净值、期限或残值不相容，请重核政策");
+    if (quantity !== active || quantity < 1 || index > 0 && cents(before) !== residual + remaining
+      || cuts[cursor]?.date < startDate) return null;
+    const until = successor && successor.startDate < through ? successor.startDate : through;
+    const closingQuantity = successor ? successor.quantity ?? source.quantity : cuts.at(-1)?.remainingQuantity ?? source.quantity;
+    const floor = cents(policy.residual), limit = cents(basis) - floor, start = startDate.slice(0, 7);
+    remaining = limit;
+    residual = floor;
+    // 同一营业日连续交接按当日整份净值累计分摊再相减。残值与待摊余额分开，余分不会把在册净值降到残值以下。
+    const releaseDay = () => {
+      const date = cuts[cursor].date, openingCount = active, balance = remaining;
+      while (active > closingQuantity && cuts[cursor]?.date === date) {
+        const cut = cuts[cursor++];
+        const next = cut.remainingQuantity;
+        const left = balance - BigInt(cumulativeCents(Number(balance), openingCount - next, openingCount));
+        const retained = floor - BigInt(cumulativeCents(Number(floor), quantity - next, quantity));
+        const value = remaining - left + residual - retained;
+        releases.set(cut.exitId, { bookValue: Number(value) / 100, residual: Number(residual - retained) / 100 });
+        disposed += value;
+        active = next;
+        remaining = left;
+        residual = retained;
+      }
+    };
+    for (let i = 0; i <= months && active; ++i) {
+      const month = addAccountingMonths(start, i), firstDay = month + "-01", next = addAccountingMonths(month, 1) + "-01";
+      const from = i ? firstDay : startDate;
+      if (from >= until || i > 0 && remaining === 0n) break;
+      const calendarDays = days(firstDay, next);
+      const anniversary = month + startDate.slice(7);
+      const termEnd = i === months && isCalendarDateKey(anniversary) ? anniversary : next;
+      const to = until < termEnd ? until : termEnd;
       if (to <= from) break;
-      const elapsed = days(from, to), divisor = BigInt(months * calendarDays);
-      const naturalEnd = to === stop && (i === months || i === months - 1 && startDate.endsWith("-01"));
-      const regular = (limit * BigInt(elapsed) + divisor / 2n) / divisor;
-      const portion = naturalEnd || regular > remaining ? remaining : regular;
-      remaining -= portion;
-      bookValue = Number(remaining + cents(residual)) / 100;
-      schedule.push({ month, days: elapsed, calendarDays, expense: Number(portion) / 100,
-        impairment: i ? 0 : impairment, revision, bookValue });
+      const divisor = BigInt(months * calendarDays * quantity);
+      let at = from, quantityDays = 0, expense = 0n;
+      // 按本月累计数量日取整。中途交接先结到交接日前一天，后续只对仍在册的数量继续计提。
+      const accrue = (boundary: string) => {
+        quantityDays += days(at, boundary) * active;
+        const due = (limit * BigInt(quantityDays) + divisor / 2n) / divisor - expense;
+        const charge = due < remaining ? due : remaining;
+        remaining -= charge;
+        expense += charge;
+        at = boundary;
+      };
+      while (active > closingQuantity && cuts[cursor]?.date < to) {
+        accrue(cuts[cursor].date);
+        releaseDay();
+      }
+      if (active) accrue(to);
+      // 仅自然期满时结清尾分。退出、政策变更和查询截止不能提早摊完剩余净值。
+      if (to === termEnd && (i === months || i === months - 1 && startDate.endsWith("-01"))) {
+        expense += remaining;
+        remaining = 0n;
+      }
+      if (at > from || !i && impairment) schedule.push({ month, days: days(from, at), calendarDays, quantityDays,
+        expense: Number(expense) / 100, impairment: i ? 0 : impairment, revision, bookValue: Number(disposed + residual + remaining) / 100 });
     }
+    // 已摊至残值后仍可能交接。变更日已核实的交接归前一版，之后新登记的同日交接由后继版消费。
+    while (active > closingQuantity) {
+      if (!cuts[cursor] || cuts[cursor].date > (successor?.startDate ?? asOfDate)) return null;
+      releaseDay();
+    }
+    if (active !== closingQuantity) return null;
   }
   const selected = schedule.filter(row => row.month === selectedMonth);
-  return { policies, schedule, bookValue, accumulated: sumMoney(schedule.map(row => row.expense)),
+  const depreciation: AssetDepreciation = { policies: versions, schedule, bookValue: Number(disposed + residual + remaining) / 100,
+    remainingQuantity: active, remainingBookValue: Number(residual + remaining) / 100, remainingResidual: Number(residual) / 100,
+    disposedBookValue: Number(disposed) / 100, accumulated: sumMoney(schedule.map(row => row.expense)),
     expense: sumMoney(selected.map(row => row.expense)), impairment: sumMoney(selected.map(row => row.impairment)) };
+  return { depreciation, releases };
 }
 
 /** 将当时知道的投入与净回收分别累加。后来的冲销和追加投入不会清除首次覆盖日。 */

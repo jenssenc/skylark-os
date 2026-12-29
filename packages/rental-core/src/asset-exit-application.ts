@@ -8,10 +8,12 @@ import type { RentalHttpApplications } from "./http-applications";
 import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_KINDS, ASSET_EXIT_STATUSES, type AssetExitAction, type AssetExitReceipt } from "./asset-exit";
 import { exitAuthority, ExitBlocked, exitNamespace, exitOperationKey, parseExitCommand } from "./asset-exit-policy";
 import { ASSET_PROFILE_OPERATION_PATTERN, assetProfileId } from "./asset-operating-profile";
+import { requestFingerprint } from "./postgres-idempotency";
 
 const operation = z.string().regex(new RegExp(ASSET_PROFILE_OPERATION_PATTERN));
 const keyFields = { id: z.string().uuid(), action: z.enum(ASSET_EXIT_ACTIONS), operationId: operation };
 const originalSchema = z.object({ tenantId: assetProfileId, workspaceId: assetProfileId, actorId: assetProfileId,
+  rejectionFingerprint: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   proposal: z.object({ target: z.object({ kind: z.enum(ASSET_EXIT_KINDS), id: assetProfileId, locationId: assetProfileId,
     revision: z.number().int().positive() }).strict(), targetLocationId: assetProfileId.nullable() }).strict().nullable(),
   receipt: z.discriminatedUnion("status", [
@@ -62,8 +64,9 @@ export class RentalAssetExitApplication {
     const { key, workspaceId, current, replay } = this.context(tenantId, actorId, id, action, operationId);
     const proposal = "fields" in input ? { target: input.fields.target, targetLocationId: input.fields.targetLocationId } : null;
     const original = { tenantId, workspaceId, actorId, proposal };
+    const request = { tenantId, workspaceId, actorId, id, action, input };
     const result = await this.idempotent.execute<Original>({ tenantId, action: exitNamespace, key, fallbackKey: key, orderId: null,
-      request: { tenantId, workspaceId, actorId, id, action, input }, replay,
+      request, replay,
       run: async tx => {
         current();
         await tx.$executeRaw(sql`SAVEPOINT rental_exit_command`);
@@ -77,8 +80,11 @@ export class RentalAssetExitApplication {
           current();
           await tx.$executeRaw(sql`ROLLBACK TO SAVEPOINT rental_exit_command`);
           await tx.$executeRaw(sql`RELEASE SAVEPOINT rental_exit_command`);
-          return { ...original, receipt: { status: "rejected", id, action, operationId, expectedRevision, message: error.message,
-            ...(error instanceof ExitBlocked && { conflictCodes: error.conflictCodes }) } };
+          const receipt: AssetExitReceipt = { status: "rejected", id, action, operationId, expectedRevision, message: error.message,
+            ...(error instanceof ExitBlocked && { conflictCodes: error.conflictCodes }) };
+          // 拒绝没有实物或收款事件。将原请求和拒绝结果一同绑定，避免把敏感表单再存进收据。
+          const rejectionFingerprint = requestFingerprint({ ...original, receipt, requestHash: requestFingerprint(request) });
+          return { ...original, receipt, rejectionFingerprint };
         }
       } });
     current();

@@ -228,7 +228,8 @@ function LotsBody(context:RentalCatalogPageContext&{lotId:string;acquisitionId:s
         {prepared&&<>{prepared.map(value=><div key={value.record.id}>{facts(value.record)}</div>)}<Button disabled={blocked||preparing||detail.isFetching} onClick={openRestructure}>{t("填写子批次分配")}</Button></>}</ListSection>}</>}</QueryState>}
     </RecordDetailStack>
     <Drawer open={Boolean(editor)} onClose={()=>edit.dismiss(()=>setEditor(undefined))} title={t(editor?.action==="register"?"批次登记":"批次拆并")}
-      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor||blocked||!canWrite()||detail.isFetching||acquisition.isFetching} onSave={edit.submit}/> }>
+      footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor||blocked||!canWrite()||detail.isFetching||acquisition.isFetching}
+        onSave={edit.submit} onActionError={edit.onActionError} />}>
       <Form form={form} layout="vertical" {...edit.formProps} disabled={edit.busy||blocked||!canWrite()||detail.isFetching||acquisition.isFetching}>
         {editor?.action==="register"&&<><Form.Item name="acquisitionId" hidden><Input/></Form.Item><Form.Item name="acquisitionRevision" hidden><InputNumber/></Form.Item>
           <Form.Item name="claimId" label={t("原接收关联")} rules={[{required:true}]}><Select options={source?.record.links.filter(link=>link.status==="active"&&link.source.type==="stock_receive").map(link=>({value:link.id,label:`${link.source.label} · ${link.quantity} · ${link.id}`}))}/></Form.Item>

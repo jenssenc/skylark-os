@@ -106,7 +106,8 @@ function CompositionBody(context:RentalCatalogPageContext&{compositionId:string}
     </>}</QueryState>}
   </RecordDetailStack>
   <Drawer open={Boolean(editor)} onClose={()=>edit.dismiss(()=>{preparation.current++;setEditor(undefined);})} title={t(editor?.action==="register"?"登记固定组合":editor?.action==="revise"?"重组成员":"结束组合")}
-    footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor||!canWrite()||blocked||preparing||detail.isFetching||list.isFetching} onSave={edit.submit}/>}>
+    footer={<SaveButton label={t("确认提交")} form={boundForm} pending={edit.busy} disabled={!editor||!canWrite()||blocked||preparing||detail.isFetching||list.isFetching}
+      onSave={edit.submit} onActionError={edit.onActionError} />}>
     <Form form={form} layout="vertical" {...edit.formProps} onValuesChange={(changed,values)=>{edit.formProps.onValuesChange?.(changed,values);if("members" in changed){preparation.current++;setPrepared(undefined);}}} disabled={edit.busy||blocked||preparing||!canWrite()||detail.isFetching||list.isFetching}>
       {editor?.action!=="close"&&<><Form.Item name="label" label={t("组合名称")} rules={[{required:true,whitespace:true,max:200}]}><Input maxLength={200}/></Form.Item>
         <Form.List name="members">{(fields,{add,remove})=><>{fields.map(field=><ListSection key={field.key} title={`${t("组合成员")} ${field.name+1}`}>

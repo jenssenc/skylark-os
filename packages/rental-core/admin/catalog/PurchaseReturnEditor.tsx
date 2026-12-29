@@ -26,8 +26,12 @@ export function PurchaseReturnEditor({ edit, disabled, recovery, at, onClose, su
   const refund = action === "refund" ? item : undefined;
   const expectedRevision = action === "handover" ? claim.handovers.revision : claim.refunds?.revision;
   const related = refund ? claim.handovers.entries.filter(row => row.handover.kind === refund.kind && row.handover.targetId === refund.targetId) : [];
+  const selectedId = Form.useWatch("returnId", form);
+  const selected = related.find(row => row.id === selectedId);
+  const previous = handover ? claim.handovers.entries.filter(row => row.handover.exitId === handover.exitId
+    && row.handover.exitRevision === handover.exitRevision && row.handover.rootId === handover.rootId) : [];
   const identity = JSON.stringify([claim.claimId, claim.acquisitionRevision, action, expectedRevision,
-    handover?.exitId, handover?.rootId, handover?.exitRevision, refund?.refundId, refund?.refundRevision]);
+    handover?.exitId, handover?.rootId, handover?.exitRevision, handover?.physicalId, refund?.refundId, refund?.refundRevision]);
   const editor = useOrderEditor({ form, identity, disabled,
     onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
     async onSave(values) {
@@ -52,7 +56,7 @@ export function PurchaseReturnEditor({ edit, disabled, recovery, at, onClose, su
   const label = t(returnActions[action]);
   const required = [{ required: true, whitespace: true }];
   return <Drawer open title={label} onClose={dismiss} footer={
-    <SaveButton label={label} form={saveForm} disabled={disabled} pending={editor.busy} onSave={editor.submit} />}>
+    <SaveButton label={label} form={saveForm} disabled={disabled} pending={editor.busy} onSave={editor.submit} onActionError={editor.onActionError} />}>
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <RecordFacts items={[
       { key: "supplier", label: t("供应方"), value: claim.supplierName },
@@ -62,8 +66,11 @@ export function PurchaseReturnEditor({ edit, disabled, recovery, at, onClose, su
       { key: "revision", label: t("关联修订"), value: expectedRevision },
       ...(handover ? [
         { key: "exit", label: t("退出单"), value: handover.exitId },
+        { key: "exitRevision", label: t("原交接修订"), value: handover.exitRevision },
+        ...(handover.rootId ? [{ key: "root", label: t("根份额编号"), value: handover.rootId }] : []),
         { key: "handover", label: t("实际交接时间"), value: at(handover.handedOverAt) },
         { key: "physical", label: t("交接原件"), value: handover.physicalId },
+        { key: "disposed", label: t("实际交接数量"), value: handover.disposedQuantity + " " + claim.unit },
         { key: "left", label: t("本次最多可关联"), value: handover.availableQuantity + " " + claim.unit }
       ] : []),
       ...(refund ? [
@@ -73,6 +80,10 @@ export function PurchaseReturnEditor({ edit, disabled, recovery, at, onClose, su
         { key: "amount", label: t("退款金额"), value: <OrderMoney value={refund.amount} currency={refund.currency} /> }
       ] : [])
     ]} />
+    {previous.length > 0 && <>
+      <p>{t("同一交接与根份额已有以下退回记录，请仅填写本次追加数量。")}</p>
+      {previous.map(row => <p key={row.id}>{t("关联修订")} {row.revision} · {row.quantity} {claim.unit} · {at(row.recordedAt)} · {row.id}</p>)}
+    </>}
     <p>{t("仅追加原件之间的关联。库存与资金沿原业务记录核对。")}</p>
     {recovery}
     <Form form={form} layout="vertical" {...editor.formProps} disabled={disabled || editor.busy}
@@ -80,13 +91,21 @@ export function PurchaseReturnEditor({ edit, disabled, recovery, at, onClose, su
         editor.formProps.onValuesChange?.(changed, values);
         if (!("confirmed" in changed)) form.setFieldValue("confirmed", false);
       }}>
-      {handover && <Form.Item name="quantity" label={t("本次退回数量")} rules={[{ required: true, type: "integer", min: 1, max: handover.availableQuantity }]}>
-        <InputNumber min={1} max={handover.availableQuantity} precision={0} />
+      {handover && <Form.Item name="quantity" label={t("本次退回数量") + " · " + claim.unit} rules={[{ required: true, type: "integer", min: 1, max: handover.availableQuantity }]}>
+        <InputNumber min={1} max={handover.availableQuantity} precision={0} changeOnBlur={false} />
       </Form.Item>}
       {refund && <Form.Item name="returnId" label={t("对应实物退回")} rules={[{ required: true }]}>
-        <Select options={[{ value: "only", label: t("仅退款") }, ...related.map(row => ({ value: row.id,
-          label: [at(row.handover.handedOverAt), row.quantity + " " + claim.unit, row.handover.exitId, row.id].join(" · ") }))]} />
+        <Select showSearch={{ optionFilterProp: "label" }} options={[{ value: "only", label: t("仅退款") }, ...related.map(row => ({ value: row.id,
+          label: [t("关联修订") + " " + row.revision, row.quantity + " " + claim.unit, at(row.recordedAt), row.id, row.handover.exitId].join(" · ") }))]} />
       </Form.Item>}
+      {selected && <RecordFacts items={[
+        { key: "id", label: t("关联编号"), value: selected.id, wide: true },
+        { key: "exit", label: t("退出单"), value: selected.handover.exitId, wide: true },
+        ...(selected.handover.rootId ? [{ key: "root", label: t("根份额编号"), value: selected.handover.rootId, wide: true }] : []),
+        { key: "quantity", label: t("退回数量"), value: selected.quantity + " " + claim.unit },
+        { key: "time", label: t("实际交接时间"), value: at(selected.handover.handedOverAt) },
+        { key: "recorded", label: t("实际登记时间"), value: at(selected.recordedAt), wide: true }
+      ]} />}
       <Form.Item name="evidenceReference" label={t("核对依据")} rules={required}><Input.TextArea rows={2} maxLength={1000} /></Form.Item>
       <Form.Item name="reason" label={t("办理原因")} rules={required}><Input.TextArea rows={2} maxLength={500} /></Form.Item>
       <Form.Item name="confirmed" valuePropName="checked" rules={[{ validator: async (_, value) => {

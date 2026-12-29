@@ -138,7 +138,7 @@ export function exitPurchaseHandover(record: AssetExitRecord, origins: AssetExit
 
 export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, acquisitions: RentalAssetAcquisitionRepository<Tx>,
   record: AssetExitRecord, subject: AssetExitSubject, observedAt: string, locations: readonly string[] | undefined, required?: Claim,
-  detail?: { exits: RentalAssetExitRepository<Tx>; historical: boolean }) {
+  detail?: { exits: RentalAssetExitRepository<Tx>; historical: boolean; canReadTransfers: boolean }) {
   const { tenantId, workspaceId, fields: { target }, disposition } = record;
   const origins: AssetExitOrigin[] = [];
   const portions = subject.portions ?? [];
@@ -162,11 +162,14 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
       }
       const { claim, line, id, revision, basis, receivedQuantity } = origin;
       let quantity = 0;
+      let transfers: AssetExitOrigin["transfers"] = null;
       if (target.kind === "asset") {
         if (claim.source.assetId !== target.id || claim.source.id !== subject.registrationId || claim.quantity !== 1
           || origins.length) throw exitInvalid();
-        if (disposition && Date.parse(claim.recordedAt) <= Date.parse(disposition.handedOverAt))
-          await checkCustody(tx, origin, record, locations);
+        if (disposition && Date.parse(claim.recordedAt) <= Date.parse(disposition.handedOverAt)) {
+          const custody = await checkCustody(tx, origin, record, locations);
+          if (detail?.canReadTransfers) transfers = custody;
+        }
         quantity = 1;
       } else {
         for (const portion of portions.filter(part => part.source.claimId === claim.id)) {
@@ -197,6 +200,7 @@ export async function exitOrigins<Tx extends RentalCoreFactTransaction>(tx: Tx, 
         documentRevision: basis.revision, supplierName: basis.fields.supplierName, sourceReference: basis.fields.sourceReference,
         lineQuantity: line.quantity, receivedQuantity, claimQuantity: claim.quantity, unit: line.unit ?? null, purchase,
         receiptType: claim.source.type, receiptId: claim.source.id, locationId: line.locationId,
+        receiptRecordedAt: claim.source.recordedAt, receiptOperationId: claim.source.operationId, transfers,
         linkedAt: claim.recordedAt, quantityInTarget: quantity, disposedQuantity });
     } catch (error) {
       if (!required && (error instanceof ForbiddenException || error instanceof NotFoundException)) return null;

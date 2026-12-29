@@ -5,6 +5,7 @@
  */
 import { z } from "zod";
 import { acquisitionMoney, AcquisitionCommandSchema } from "./asset-acquisitions";
+import type { RentalAssetTransfer } from "./asset-transfers";
 import type { PurchaseHandover, PurchaseReturnEntry } from "./asset-purchase-returns";
 import { assetProfileId, ASSET_PROFILE_OWNERS, ASSET_PROFILE_SOURCES } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
@@ -83,7 +84,7 @@ export interface AssetExitSource {
   unit: string;
   quantity: number;
   exitedQuantity: number;
-  /** quantity 是登记原量。已退出和当前剩余量只来自实际交接原件。 */
+  /** quantity 为登记原量，exitedQuantity 只计已交接量。拆并后父批次的可办余量归零，份额转入子批次。 */
   remainingQuantity: number;
   requiresOwnerAuthorization: boolean;
   ownerKind: typeof ASSET_PROFILE_OWNERS[number];
@@ -118,6 +119,11 @@ export interface AssetExitCashEntry {
   recordedBy: string;
   revision: number;
   operationId: string;
+}
+/** 撤回纠正原到账，实际退款归退款发生时刻。更正重登沿撤回关联到原款，登记时间始终保留。 */
+export interface AssetExitCashFact extends AssetExitCashEntry {
+  effectiveAt: string;
+  basisReceipt: Pick<AssetExitCashEntry, "id" | "revision" | "operationId" | "occurredAt"> | null;
 }
 export interface AssetExitFunds {
   status: typeof ASSET_EXIT_FUND_STATUSES[number];
@@ -166,12 +172,19 @@ export interface AssetExitPurchaseShare {
   /** 只列本次交接的真实候选。各根共同占用同一交接余量，历史版本不提供办理额度。 */
   options: Array<{ rootId: string | null; availableQuantity: number }> | null;
 }
+export interface AssetExitTransfer extends Pick<RentalAssetTransfer, "id" | "revision" | "fromLocationId" | "toLocationId" | "dispatchedAt"> {
+  status: "received" | "returned"; endedAt: string;
+}
 export interface AssetExitOrigin {
   /** acquisitionRevision 为原接收关联修订，documentRevision 为查询时点的凭证修订。 */
   acquisitionId: string; acquisitionRevision: number; lineId: string; claimId: string;
   documentRevision: number; sourceReference: string; supplierName: string; unit: string | null;
   lineQuantity: number; receivedQuantity: number; claimQuantity: number;
   receiptType: "asset_onboarding" | "stock_receive"; receiptId: string; locationId: string; linkedAt: string;
+  /** 原登记或入库时刻独立于关联时刻。单件登记没有数量入库操作号。 */
+  receiptRecordedAt: string; receiptOperationId: string | null;
+  /** 仅提供原关联至实际交接间可核且获权的单件调拨。返源不在目的店增加接收量。 */
+  transfers: AssetExitTransfer[] | null;
   /** 目标所含原接收份额。多来源批次部分退出时，缺少确切份额不能推定从某行退出。 */
   quantityInTarget: number; disposedQuantity: number | null;
   purchase: AssetExitPurchaseShare | null;
@@ -195,7 +208,7 @@ export interface AssetExitView extends AssetExitObservation {
   conflicts: AssetExitConflict[];
   history: AssetExitEvent[];
   /** balanceAfter 为本笔登记后整单余额。adjustableAmount 为截至查询时点的原笔剩余。 */
-  cash: Array<AssetExitCashEntry & { balanceAfter: AssetExitFunds; adjustableAmount?: number }> | null;
+  cash: Array<AssetExitCashFact & { balanceAfter: AssetExitFunds; adjustableAmount?: number }> | null;
   timeZone: string;
 }
 export interface AssetExitList extends AssetExitObservation { rows: AssetExitRecord[]; after: string | null; nextAfter: string | null; timeZone: string }
