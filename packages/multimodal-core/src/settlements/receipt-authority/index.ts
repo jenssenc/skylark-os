@@ -5,7 +5,7 @@ import type { BusinessReference, Charge, MoneyMovement, SettlementResult, Statem
 import type { SettlementContext } from "../context";
 import type { SettlementBusinessRelation, SettlementSources } from "../ports";
 import type { PaymentAllocationPlan } from "../payment-orders/contracts";
-import { assertClaimChargeAuthority, assertClaimMovementAuthority } from "../claim-finance/authority";
+import { assertClaimChargeAuthority, assertClaimMovementAuthority, matchesClaimMovement } from "../claim-finance/authority";
 import { assertChargeDue } from "../charge-due";
 import { readSettlementScopeIn } from "../list-scope/service";
 
@@ -87,7 +87,7 @@ export async function assertSettlementReceiptAuthority(context: SettlementContex
       for (const allocation of result.values) {
         const originalCharge = await charge(allocation.chargeId), originalMovement = await movement(allocation.movementId);
         if (originalCharge.counterpartyId !== originalMovement.counterpartyId || originalCharge.direction !== (originalMovement.kind === "receipt" ? "receivable" : "payable")) deny();
-        if ((originalCharge.source.kind === "claim" || originalMovement.claim) && originalMovement.claim?.id !== originalCharge.claim?.claimId) deny();
+        if (!matchesClaimMovement(originalCharge, originalMovement)) deny();
         if (allocation.statementId) {
           const bill = scoped(await repository.statement(enterprise.id, allocation.statementId), allocation.statementId);
           if (bill.counterpartyId !== originalCharge.counterpartyId || bill.direction !== originalCharge.direction || bill.currency !== originalCharge.currency

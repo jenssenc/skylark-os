@@ -85,9 +85,9 @@ function SettlementsWorkspace({ direct, focus }: { direct?: string; focus?: "cha
   if (tab === "charges") actions.push({ ...additionalChargeListAction(enterpriseId), slot: "tools", disabled: query.isFetching });
   if (!query.error && query.data) for (const row of query.data.rows) {
     if (row.enterpriseId !== enterpriseId) continue;
-    const originals = tab === "charges" && "chargeName" in row && row.direction === "receivable"
+    const originals = tab === "charges" && "chargeName" in row && row.direction === "receivable" && row.source.kind !== "claim"
       ? [prepaidCarryoverListAction(row.enterpriseId, row.counterpartyId, row.business)]
-      : tab === "movements" && "actualPayer" in row && row.kind === "receipt" && row.business
+      : tab === "movements" && "actualPayer" in row && row.kind === "receipt" && !row.claim && row.business
         ? [prepaidSurplusAction(row.enterpriseId, row.counterpartyId, row.business, row.id), prepaidCarryoverListAction(row.enterpriseId, row.counterpartyId, row.business)] : [];
     actions.push(...originals.map(targetAction => ({ ...targetAction, id: `${targetAction.id}:${row.id}`,
       slot: `content:prepaid-${row.id}` as const, disabled: query.isFetching })));
@@ -121,7 +121,8 @@ function SettlementsWorkspace({ direct, focus }: { direct?: string; focus?: "cha
         </>}
       </>}
       columns={[{ title: "账务记录", key: "name", ...columnRole.primary(210), render: (_, row) => <DataTableText primary={"chargeName" in row ? `${row.chargeName}`
-        : "actualPayer" in row ? `${row.kind === "receipt" ? "收款凭证" : "付款凭证"}` : "reason" in row ? row.reason : "candidates" in row ? "原款项对账建议" : "direction" in row ? `${directionLabels[row.direction]}对账单` : "自营成本分摊历史"}
+        : "actualPayer" in row ? row.claim ? (row.kind === "receipt" ? "供应商追偿收款" : "客户赔付付款") : (row.kind === "receipt" ? "收款凭证" : "付款凭证")
+        : "reason" in row ? row.reason : "candidates" in row ? "原款项对账建议" : "direction" in row ? `${directionLabels[row.direction]}对账单` : "自营成本分摊历史"}
         secondary={"taxStatus" in row && row.replacesId ? <><ShortCode value={row.id} /> · 替代 <ShortCode value={row.replacesId} /></> : <ShortCode value={row.id} />} /> },
         ...(tab === "statements" ? [{ title: "销购双方", key: "parties", ...columnRole.text(184), render: (_: unknown, row: Row) => "paymentSummary" in row
           ? <DataTableText primary={`销方 ${row.seller.legalName}`} secondary={`购方 ${row.buyer.legalName}`} /> : null }] : []),
@@ -204,6 +205,7 @@ export function settlementPages(): CoreAdminContribution<ComponentType>["pages"]
     { id: "settlement-detail", path: "/enterprises/:enterpriseId/settlements/:kind/:recordId", title: "账务详情", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementDetailPage },
     { id: "settlement-form", path: "/enterprises/:enterpriseId/settlements/handle/:action/:recordId", title: "财务办理", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementFormPage },
     { id: "settlement-claim-receipt", path: "/enterprises/:enterpriseId/settlements/handle/:action/:recordId/claim/:claimChargeId", title: "理赔收付款", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementFormPage },
+    { id: "settlement-claim-movement", path: "/enterprises/:enterpriseId/settlements/claims/:claimChargeId/movements/:movementId", title: "理赔原凭证", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementDetailPage },
     { id: "settlement-suggested-allocation", path: "/enterprises/:enterpriseId/settlements/handle/:action/:recordId/suggestion/:reconciliationId", title: "按原建议核销", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementFormPage },
     { id: "settlement-approved-refund", path: "/enterprises/:enterpriseId/settlements/handle/:action/:recordId/payment/:movementId/approval/:refundApprovalId", title: "按原核准退款", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementFormPage },
     { id: "settlement-statement-movement", path: "/enterprises/:enterpriseId/settlements/handle/:action/:recordId/statement/:statementId", title: "账单收付款", parent: "settlements-enterprise", permissions: permit("settlements:read"), component: SettlementFormPage },

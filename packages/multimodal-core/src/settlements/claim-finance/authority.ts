@@ -9,6 +9,18 @@ import { requireBalancedAmounts, settlementConflict } from "../ledger";
 
 export const CLAIM_FEE_LINE = "claim";
 
+/** 费用与凭证须引用同一版确认债务。普通运费和理赔不能互相核销。 */
+export function matchesClaimMovement(charge: Charge, movement: MoneyMovement) {
+  if (charge.source.kind !== "claim") return !charge.claim && !movement.claim;
+  const basis = charge.claim;
+  return Boolean(basis && movement.claim && charge.source.id === basis.claimId && charge.source.lineId === CLAIM_FEE_LINE
+    && movement.claim.id === basis.claimId && movement.claim.revision === basis.claimRevision
+    && movement.tenantId === charge.tenantId && movement.enterpriseId === charge.enterpriseId
+    && movement.business?.kind === "transport" && movement.business.id === basis.orderId
+    && movement.counterpartyId === charge.counterpartyId && movement.currency === charge.currency
+    && movement.kind === (basis.settlementDirection === "payable" ? "payment" : "receipt"));
+}
+
 /** 已经核过企业、原理赔和账务读权。原票据明细还须票据读权，独立运营沿原企业范围只读。 */
 export function canReadClaimInvoiceReviews(access: SettlementAccess) {
   return access.operationsRead || access.invoicePermissions?.includes("invoices:read");

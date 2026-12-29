@@ -23,7 +23,7 @@ async function refundIntentIn<Native extends object>(context: PrepaidContext, jo
     if (refund.tenantId !== context.access.tenantId || refund.enterpriseId !== selection.enterpriseId) return prepaidDenied();
     const movement = await repository.movement(selection.enterpriseId, refund.movementId);
     if (!movement || movement.id !== refund.movementId || movement.tenantId !== refund.tenantId || movement.enterpriseId !== refund.enterpriseId
-      || movement.kind !== "receipt" || movement.counterpartyId !== selection.customerId) return prepaidDenied();
+      || movement.claim || movement.kind !== "receipt" || movement.counterpartyId !== selection.customerId) return prepaidDenied();
     let matches = samePrepaidBusiness(movement.business, selection.business) && moneyCents(refund.unallocatedAmount) > 0n;
     for (const line of refund.allocations) {
       const allocation = await repository.allocation(selection.enterpriseId, line.allocationId);
@@ -82,7 +82,7 @@ export async function assessPrepaidIn<Native extends object>(context: PrepaidCon
   await assertPrepaidActor(context, runner); await assertPrepaidBusiness(context, runner, selection.customerId, selection.business);
   const movement = await repository.movement(selection.enterpriseId, selection.movementId);
   if (!movement || movement.id !== selection.movementId || movement.tenantId !== context.access.tenantId || movement.enterpriseId !== selection.enterpriseId
-    || movement.kind !== "receipt" || movement.counterpartyId !== selection.customerId || !samePrepaidBusiness(movement.business, selection.business)) return prepaidDenied();
+    || movement.claim || movement.kind !== "receipt" || movement.counterpartyId !== selection.customerId || !samePrepaidBusiness(movement.business, selection.business)) return prepaidDenied();
   const rawBasis = await options.finalBasisIn(context, selection, joined), basis = rawBasis ? FinalPrepaidBasis.parse(rawBasis) : null;
   if (basis && (basis.tenantId !== context.access.tenantId || basis.enterpriseId !== selection.enterpriseId || basis.customerId !== selection.customerId
     || !samePrepaidBusiness(basis.business, selection.business))) return prepaidDenied();
@@ -96,9 +96,9 @@ export async function assessPrepaidIn<Native extends object>(context: PrepaidCon
   if (!basis.movementIds.includes(selection.movementId) || Date.parse(basis.finalizedAt!) > runner.clock().getTime())
     prepaidConflict("该原预付款不在已发生的最终结算范围内");
   const charges = ordered((await repository.businessCharges(selection.enterpriseId, selection.business))
-    .filter(value => value.direction === "receivable" && value.counterpartyId === selection.customerId).map(value => ChargeSchema.parse(value)));
+    .filter(value => value.source.kind !== "claim" && !value.claim && value.direction === "receivable" && value.counterpartyId === selection.customerId).map(value => ChargeSchema.parse(value)));
   const boundMovements = ordered((await repository.businessMovements(selection.enterpriseId, selection.business))
-    .filter(value => value.kind === "receipt" && value.counterpartyId === selection.customerId && samePrepaidBusiness(value.business, selection.business)));
+    .filter(value => !value.claim && value.kind === "receipt" && value.counterpartyId === selection.customerId && samePrepaidBusiness(value.business, selection.business)));
   if (!sameIds(charges.map(value => value.id), basis.chargeIds) || !sameIds(boundMovements.map(value => value.id), basis.movementIds))
     prepaidConflict("原最终义务范围与实际费用或合同预付款集合不一致");
   const reasons: string[] = [], financialFacts: unknown[] = [], times = [basis.finalizedAt!];
@@ -136,7 +136,7 @@ export async function assessPrepaidIn<Native extends object>(context: PrepaidCon
       const origin = await repository.movement(selection.enterpriseId, allocation.movementId);
       if (allocation.tenantId !== context.access.tenantId || allocation.enterpriseId !== selection.enterpriseId || allocation.chargeId !== charge.id
         || !origin || origin.tenantId !== context.access.tenantId || origin.enterpriseId !== selection.enterpriseId || origin.id !== allocation.movementId
-        || origin.kind !== "receipt" || origin.counterpartyId !== selection.customerId) return prepaidDenied();
+        || origin.claim || origin.kind !== "receipt" || origin.counterpartyId !== selection.customerId) return prepaidDenied();
       if (origin.business) await assertPrepaidBusiness(context, runner, selection.customerId, origin.business);
     }
     const gross = moneyCents(chargeAmounts(charge, adjustments).gross), allocated = netAllocated(allocations);

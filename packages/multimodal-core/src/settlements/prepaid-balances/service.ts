@@ -208,7 +208,7 @@ class PrepaidBalanceService<Native extends object> {
       await assertPrepaidBusiness(context, this.options.runner, previous.customerId, line.business, true);
       const charge = await repository.charge(context.enterprise.id, line.chargeId);
       if (!charge || charge.id !== line.chargeId || charge.tenantId !== context.access.tenantId || charge.enterpriseId !== context.enterprise.id
-        || charge.state !== "confirmed" || charge.direction !== "receivable" || charge.counterpartyId !== previous.customerId
+        || charge.claim || charge.source.kind === "claim" || charge.state !== "confirmed" || charge.direction !== "receivable" || charge.counterpartyId !== previous.customerId
         || charge.currency !== funds.movement.currency || !samePrepaidBusiness(charge.business, line.business)
         || charge.seller.enterpriseId !== context.enterprise.id || charge.buyer.directoryPartyId !== previous.customerId) return prepaidDenied();
       const adjustments = await repository.adjustments(context.enterprise.id, charge.id), current = await repository.allocations(context.enterprise.id, { chargeId: charge.id });
@@ -330,7 +330,8 @@ class PrepaidBalanceService<Native extends object> {
     for (const record of funds.records) for (const use of record.uses.filter(value => selectedIds.has(value.allocationId))) {
       const charge = await context.store.settlements.charge(context.enterprise.id, use.chargeId);
       if (!charge || charge.id !== use.chargeId || charge.tenantId !== context.access.tenantId || charge.enterpriseId !== context.enterprise.id
-        || charge.counterpartyId !== funds.movement.counterpartyId || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, business)) return prepaidDenied();
+        || charge.claim || charge.source.kind === "claim" || charge.counterpartyId !== funds.movement.counterpartyId
+        || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, business)) return prepaidDenied();
     }
     const selected = funds.allocations.filter(value => selectedIds.has(value.id) || value.originalId !== null && selectedIds.has(value.originalId));
     const relevantRefunds = funds.refunds.filter(refund => sourceBound ? moneyCents(refund.unallocatedAmount) > 0n

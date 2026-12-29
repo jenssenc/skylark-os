@@ -40,7 +40,7 @@ export async function prepaidFundsIn<Native extends object>(context: PrepaidCont
   excludingRefundId?: string) {
   const repository = context.store.settlements, movement = await repository.movement(context.enterprise.id, movementId);
   if (!movement || movement.id !== movementId || movement.tenantId !== context.access.tenantId || movement.enterpriseId !== context.enterprise.id
-    || movement.kind !== "receipt" || movement.currency !== "CNY") prepaidConflict("原预收款项不存在或越出当前企业");
+    || movement.claim || movement.kind !== "receipt" || movement.currency !== "CNY") prepaidConflict("原预收款项不存在或越出当前企业");
   const allocations = await repository.allocations(context.enterprise.id, { movementId }), refunds = await repository.movementRefunds(context.enterprise.id, movementId);
   const excluded = excludingRefundId ? refunds.find(value => value.id === excludingRefundId) : undefined;
   if (excludingRefundId && excluded && !["draft", "reserved", "unknown"].includes(excluded.state)) prepaidConflict("原退款终态不能从预收资金观察中排除");

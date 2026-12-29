@@ -13,7 +13,7 @@ import { BenefitPreviewSchema } from "../benefits/contracts";
 import { assertMeasuredBenefitAllocation } from "../benefits/measured-allocation";
 import { FinancialProjectSnapshot } from "./contracts";
 import { BusinessReference, ChargeAdjustmentCommand, ChargeAdjustmentSchema, ChargeDetailSchema, ChargeSchema, DecideCharge, FeeSourceReference, LegalPartySnapshot, PrepareCharge, RecognizeRevenue, RefreshCharge, ReverseRevenue,
-  ChargeDueSchema, RevenueRecognitionSchema, SetDeductibleTax, SettlementQuery, TradeLinkSchema, type Charge } from "./contracts";
+  ChargeDueSchema, RevenueRecognitionSchema, SetDeductibleTax, ChargeListQuery, TradeLinkSchema, type Charge } from "./contracts";
 import type { SettlementContext, SettlementContextRunner } from "./context";
 import { assertRevenueRegions, chargeAmounts, chargeBalance, isNoReceivableCharge, moneyCents, requireBalancedAmounts, requirePositiveAmount, revenueNet, reversalRegions, settlementConflict } from "./ledger";
 import type { SettlementAdjustmentFact, SettlementFeeFact } from "./ports";
@@ -22,7 +22,7 @@ import { assertChargeDetailRead } from "./read-authority";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
 import { readSettlementScopeIn } from "./list-scope/service";
 import { assertClaimChargeAuthority, assertClaimChargeIdentity, assertClaimInvoiceReviews, canReadClaimInvoiceReviews, claimParties,
-  readClaimInvoiceReview, withoutClaimInvoiceReviews } from "./claim-finance/authority";
+  matchesClaimMovement, readClaimInvoiceReview, withoutClaimInvoiceReviews } from "./claim-finance/authority";
 import { statementChargeCapacity } from "./statement-amounts";
 import { assertChargeQuantityChangeIn, assertLatestFixedTotalRetentionIn, readChargeQuantityChangesIn, validRetainedFixedTotals } from "./charge-quantity-changes";
 import { assertChargeDue, chargeDueInstant, createChargeCollectionReaderIn, readChargeDue } from "./charge-due";
@@ -43,8 +43,27 @@ export function tradeFingerprint(source: Pick<SettlementFeeFact, "tradeId" | "se
 export class SettlementChargeService {
   constructor(private readonly runner: SettlementContextRunner) {}
   page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
-    const query = SettlementQuery.parse(input); return this.runner.read(principal, enterpriseId, async context => {
-      const page = await context.store.settlements.charges(enterpriseId, query, await readSettlementScopeIn(context, this.runner.sources));
+    const { forMovementId, ...query } = ChargeListQuery.parse(input);
+    return this.runner.read(principal, enterpriseId, async context => {
+      const repository = context.store.settlements, scope = await readSettlementScopeIn(context, this.runner.sources);
+      const movement = forMovementId ? await repository.movement(enterpriseId, forMovementId) : undefined;
+      if (forMovementId) {
+        if (!movement || movement.id !== forMovementId || movement.enterpriseId !== enterpriseId || movement.tenantId !== context.access.tenantId
+          || movement.state === "rejected" || !movement.business && !scope.allowUnboundMoney)
+          throw new MultimodalError("not_found", "原收付款凭证不存在或不可核对");
+        await assertSettlementReceiptAuthority(context, this.runner.sources, { kind: "movement", value: movement, evidence: movement.voucherEvidence });
+      }
+      const page = await repository.charges(enterpriseId, query, scope, movement);
+      if (movement) {
+        for (const charge of page.rows) {
+          if (charge.tenantId !== context.access.tenantId || charge.enterpriseId !== enterpriseId || charge.state !== "confirmed"
+            || charge.counterpartyId !== movement.counterpartyId || charge.direction !== (movement.kind === "receipt" ? "receivable" : "payable")
+            || movement.business && (charge.business.kind !== movement.business.kind || charge.business.id !== movement.business.id)
+            || !matchesClaimMovement(charge, movement)) throw new MultimodalError("denied", "候选费用与原款项不符");
+          if (movement.claim) await assertClaimChargeAuthority(context, this.runner.sources, charge);
+        }
+        await context.access.revalidate?.();
+      }
       // 列表只按原业务范围分页。税务说明与核定人从复核过原理赔关系的详情读取。
       return { ...page, rows: page.rows.map(withoutClaimInvoiceReviews) };
     });
