@@ -35,9 +35,18 @@ export async function readCrmMatterMarketingPause(tx: CoreHostSqlTransaction, in
       AND ${customer ? sql`value->'mergedIntoId' IS NULL` : sql`state IN ('new','following') AND value->>'state'=state`}
     FOR UPDATE`);
   if (!parent) throw new CrmError("denied", "营销主关联不可用或负责人已变化");
-  const rows = await tx.$queryRaw<Array<{ pause: unknown }>>(sql`SELECT value->'marketingPause' AS pause FROM "crm_customer_matters"
+  const rows = await tx.$queryRaw<Array<{ pause: unknown; owner: string; matches: boolean }>>(sql`SELECT value->'marketingPause' AS pause,
+      "owner_id" AS owner, (value->>'id'=id AND value->>'ownerId'="owner_id" AND value->>'revision'=revision::text
+        AND value#>>'{scope,objectType}'=${objectType} AND value#>>'{scope,objectId}'=${objectId}) AS matches
+    FROM "crm_customer_matters"
     WHERE "tenant_id"=${tenantId} AND ${customer ? sql`"customer_id"` : sql`"lead_id"`}=${objectId}
       AND value->'marketingPause' IS NOT NULL`);
   // 关闭事项不会隐式放行。即使只剩另一条事项暂停，也不恢复该关系的营销。
-  return { paused: rows.some(row => !CrmMatterMarketingPauseSchema.parse(typeof row.pause === "string" ? JSON.parse(row.pause) : row.pause).released) };
+  for (const row of rows) {
+    const pause = CrmMatterMarketingPauseSchema.parse(typeof row.pause === "string" ? JSON.parse(row.pause) : row.pause);
+    if (!row.matches || (pause.released ? pause.released.at < pause.at : row.owner !== ownerId))
+      throw new CrmError("state_conflict", "营销暂停的原事项、归属或解除依据有待核对");
+    if (!pause.released) return { paused: true };
+  }
+  return { paused: false };
 }

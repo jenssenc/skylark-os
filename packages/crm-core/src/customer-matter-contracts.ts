@@ -66,6 +66,7 @@ export const CrmMatterQuerySchema = z.object({ state: z.enum(["open", "resolved"
   after: z.object({ nextAt: instant.nullable(), id }).strict().optional() }).strict();
 export type CrmMatterQuery = z.infer<typeof CrmMatterQuerySchema>;
 export const CrmMatterSummarySchema = z.object({ asOf: instant, openCount: z.number().int().nonnegative(),
+  marketingPauseCount: z.number().int().nonnegative().optional(),
   promiseCount: z.number().int().nonnegative(), overduePromises: z.number().int().nonnegative(),
   checksDue: z.number().int().nonnegative(), nextAt: instant.nullable(),
   nextPromise: z.object({ id, revision, ownerId: member, reply: note, dueAt: instant, timeZone: zone }).strict().optional() }).strict();

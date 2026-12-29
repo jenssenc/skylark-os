@@ -10,6 +10,7 @@ import { CRM_DATA_VERSION, CrmError, CrmIdSchema, CrmMemberIdSchema, CrmPipeline
   type CrmPipeline, type CrmPipelinePublication, type CrmSettings } from "./contracts";
 import type { CrmAccess, CrmExecution, CrmExecutionRequest, CrmRepository, CrmStoredReceipt } from "./ports";
 import { readCrmCurrentPhysicalData } from "./data-plan";
+import { outstandingMatter } from "./customer-matter-records";
 export { readCrmCurrentPhysicalData as readCrmPhysicalData, readCrmSettingsPhysicalData } from "./data-plan";
 export { readCrmMatterMarketingPause } from "./customer-matter-marketing";
 export { createPostgresCrmMatterExecution } from "./customer-matter-postgres";
@@ -245,7 +246,7 @@ export async function readCrmRemoval(reader: Pick<CrmSqlTransaction, "$queryRaw"
       (SELECT COUNT(*)::int FROM "crm_manual_activity_operations" ${where}) AS "manualActivityOperations",
       (SELECT COUNT(*)::int FROM "crm_customer_tasks" ${where}) AS "customerTasks",
       (SELECT COUNT(*)::int FROM "crm_customer_matters" ${where}) AS matters,
-      (SELECT COUNT(*)::int FROM "crm_customer_matters" ${where} ${tenant === undefined ? sql`WHERE` : sql`AND`} state='open') AS "openMatters",
+      (SELECT COUNT(*)::int FROM "crm_customer_matters" ${where} ${tenant === undefined ? sql`WHERE` : sql`AND`} ${outstandingMatter}) AS "openMatters",
       (SELECT COUNT(*)::int FROM "crm_customer_matter_versions" ${where}) AS "matterVersions",
       (SELECT COUNT(*)::int FROM "crm_customer_matter_operations" ${where}) AS "matterReceipts",
       (SELECT COUNT(*)::int FROM "crm_customer_task_versions" ${where}) AS "customerTaskVersions",
@@ -328,7 +329,7 @@ export async function readCrmRemoval(reader: Pick<CrmSqlTransaction, "$queryRaw"
       (SELECT COUNT(*)::int FROM "crm_outreach_runs" ${where} ${tenant === undefined ? sql`WHERE` : sql`AND`} state IN ('running','waiting_approval','paused','requires_review')) AS "unfinishedOutreachRuns",
       (SELECT COUNT(*)::int FROM "crm_outreach_runs" ${where} ${tenant === undefined ? sql`WHERE` : sql`AND`} state='requires_review') AS "unknownOutreachRuns"`);
   if (business.length !== 1) throw new Error("CRM业务依赖读取不完整");
-  if (business[0].openMatters > 0) blockers.push({ kind: "job", code: "crm_matter_open", message: "存在未结客户事项或对客承诺，须保留原责任和办理入口" });
+  if (business[0].openMatters > 0) blockers.push({ kind: "job", code: "crm_matter_open", message: "存在未结事项、对客承诺或待核的营销暂停，须保留原责任和办理入口" });
   if (Object.values(business[0]).some(count => count > 0))
     blockers.push({ kind: "history", code: "crm_business_retained", message: "存在客户、联系人关系或服务跟进的原数据，须保留受权读取实现" });
   if (business[0].unfinishedImports > 0) blockers.push({ kind: "job", code: "crm_import_unfinished", message: "存在未结束的原导入委托，须保留停止与原行恢复实现" });
