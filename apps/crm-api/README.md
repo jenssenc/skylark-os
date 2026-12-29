@@ -87,6 +87,8 @@ npm run prepare:multimodal -w @rental-os/crm-api -- '<固定底座发行JSON>' '
 
 两种含 CRM 和多式联运的组合都可向 CRM 提供[原合同读口](src/multimodal-customer-link.ts) `transportReads`。调用方在原短事务内以当前成员身份调用 `readOn(tx, principal, { customerId, expectedRevision, enterpriseId, partyId, orderId })`。服务核对 CRM 客户修订、唯一有效映射、已核经营企业、双方主体类型及[原合同履约摘要](../../packages/multimodal-core/src/customer-transport-summary.ts)。点查只覆盖指定合同，`mappingCoverage` 固定为 `partial`。后续消费前以 `revalidateOn(tx, principal, original)` 复核同一份观察，依据或权限变化须重新读取。缺少具备经营范围校验的 CRM 成员读口或多式联运参加者时不提供此能力，未配置相符的 `CRM_SINGLE_OPERATOR_BINDINGS` 时拒绝查询。此入口不登记新 HTTP、模型工具或办理动作。
 
+同版多式联运参加者还提供 `transportReads.listOn(tx, principal, { customerId, expectedRevision })`。客户页无需事先知道承运企业、货主和内部订单号。服务先读取当前可核的客户映射，再按原企业、货主和成交凭据返回最多十份运输合同。`coverage` 只描述本次关系范围内的合同。来源有歧义、权限不足、原版本或收据不齐、关系或合同超过窗口时，返回 `partial` 或拒绝读取，不提供被隐藏的定位和数量。没有可核来源的空列表也标 `partial`。选择后仍须在原事务中按当前成员重查列表、点查合同并复核。旧版缺 `listOn` 时不提供候选。
+
 ## 可选 Rental 服务协作
 
 [rental-collaboration.ts](src/rental-collaboration.ts)是普通协作入口，[共享宿主](src/rental-collaboration-host.ts)沿 Rental 唯一 Auth/Guard/Client 和绑定事务实例装配实际选择的 Core。当前支持 Rental＋CRM、Rental＋多式联运及三 Core 组合；默认单 CRM 不导入 Rental。CRM 与多式联运分别通过[CRM 选择器](src/crm-host-selection.ts)和[多式联运选择器](src/multimodal-host-selection.ts)加载，未选中时不读取其实现或登记其 HTTP。显式安装同源 `@rental-os/rental-api`、`@rental-os/rental-core` 后使用：

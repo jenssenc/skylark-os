@@ -75,6 +75,10 @@ export class PostgresOrdersRepository implements OrdersRepository {
     return { rows: rows.slice(0, 20).map(row => this.decode(row)), nextOffset: rows.length > 20 ? offset + 20 : null };
   }
   async page(query: OrderPageQuery, scope: OrdersReadScope) {
+    const customers = query.transportCustomerIds;
+    if (customers !== undefined && (scope.kind !== "enterprise" || scope.enterpriseId !== query.enterpriseId
+      || query.kind !== "order" || query.state !== "customer_confirmed" || !customers.length || customers.length > 10))
+      throw new MultimodalError("denied", "须按原企业和已核客户查询运输合同");
     const visibility = scope.kind === "customer" ? sql`c.requester_user_id=${scope.userId} AND c.kind<>'inquiry'
       AND (c.kind<>'quote' OR c.state IN ('approved','accepted','expired','superseded') AND jsonb_typeof((v.body #> '{value,releasedAt}'))='string')
       AND (c.enterprise_id IS NULL OR EXISTS (SELECT 1 FROM "multimodal_customer_members" member JOIN "multimodal_parties" party
@@ -85,8 +89,10 @@ export class PostgresOrdersRepository implements OrdersRepository {
         : sql`(c.enterprise_id=${scope.enterpriseId} OR c.kind IN ('demand','share') AND EXISTS (SELECT 1 FROM "multimodal_order_records" invitation
           WHERE invitation.tenant_id=c.tenant_id AND invitation.kind='inquiry' AND invitation.enterprise_id=${scope.enterpriseId}
             AND invitation.demand_id=CASE WHEN c.kind='demand' THEN c.id ELSE c.demand_id END AND (c.kind='demand' OR invitation.share_id=c.id)))`;
-    const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint }>>(sql`WITH visible AS (SELECT ${columns},c.updated_at AS "updatedAt"
-      FROM "multimodal_order_records" c JOIN "multimodal_order_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision
+    // 当前索引没有反向外键指向版本。合同候选保留缺版观察，服务订单与缺版行都不能占用可选窗口。
+    const transport = sql`body #>> '{value,kind}'='transport'`;
+    const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint; missing?: boolean }>>(sql`WITH visible AS (SELECT ${columns},c.updated_at AS "updatedAt"
+      FROM "multimodal_order_records" c ${customers ? sql`LEFT JOIN` : sql`JOIN`} "multimodal_order_versions" v ON v.tenant_id=c.tenant_id AND v.id=c.id AND v.revision=c.revision
       WHERE c.tenant_id=${this.tenantId} AND c.kind=${query.kind} AND ${visibility}
         ${query.recordId ? sql`AND c."id" = ${query.recordId}` : empty}
         ${query.from ? sql`AND c."updated_at" >= ${new Date(query.from)}` : empty}
@@ -95,16 +101,22 @@ export class PostgresOrdersRepository implements OrdersRepository {
         ${query.projectId ? sql`AND v."body" #>> '{value,projectScope,projectId}' = ${query.projectId}` : empty}
         ${query.mode ? sql`AND v."body" #>> '{value,projectScope,mode}' = ${query.mode}` : empty}
         ${query.customerId ? sql`AND c."customer_id" = ${query.customerId}` : empty}
+        ${customers ? sql`AND c.customer_id IN (${join([...customers])})` : empty}
         ${query.region ? sql`AND (v."body" #>> '{value,payload,origin,region}' = ${query.region}
           OR v."body" #>> '{value,payload,destination,region}' = ${query.region})` : empty}
         ${query.enterpriseId ? sql`AND c.enterprise_id=${query.enterpriseId}` : empty} ${query.demandId ? sql`AND c.demand_id=${query.demandId}` : empty}
         ${query.shareId ? sql`AND c.share_id=${query.shareId}` : empty} ${query.orderId ? sql`AND c.order_id=${query.orderId}` : empty}
         ${query.recurringTemplateId ? sql`AND c.template_id=${query.recurringTemplateId}` : empty}
         ${query.state ? sql`AND c.state=${query.state}` : empty})
-      SELECT page.*,totals.total FROM (SELECT COUNT(*)::int AS total FROM visible) totals LEFT JOIN
-        (SELECT * FROM visible ORDER BY "updatedAt" DESC NULLS LAST,id DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE ORDER BY page."updatedAt" DESC NULLS LAST,page.id DESC`);
+      SELECT page.*,totals.* FROM (SELECT ${customers ? sql`
+          COUNT(*) FILTER (WHERE ${transport})::int AS total,
+          COUNT(*) FILTER (WHERE (body #>> '{value,kind}' IN ('transport','service')) IS NOT TRUE)>0 AS missing`
+          : sql`COUNT(*)::int AS total`} FROM visible) totals LEFT JOIN
+        (SELECT * FROM visible ${customers ? sql`WHERE ${transport}` : empty} ORDER BY "updatedAt" DESC NULLS LAST,id DESC
+         LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE ORDER BY page."updatedAt" DESC NULLS LAST,page.id DESC`);
     if (!rows.length) throw new Error("订单分页缺少总数观察");
-    return { rows: rows.filter(row => row.id).map(row => this.decode(row)), total: Number(rows[0].total) };
+    return { rows: rows.filter(row => row.id).map(row => this.decode(row)), total: Number(rows[0].total),
+      ...(customers ? { transportVersionsComplete: rows[0].missing === false } : {}) };
   }
   private async related<Kind extends OrderRecordKind>(kind: Kind, filter: Sql): Promise<OrderRecordOf<Kind>[]> {
     const rows = await this.tx.$queryRaw<Indexed[]>(sql`SELECT ${columns} FROM "multimodal_order_records" c JOIN "multimodal_order_versions" v

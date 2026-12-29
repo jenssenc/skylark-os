@@ -1,10 +1,11 @@
 /** 企业客户目录的最小协作投影。只参加原事务的读取和关联复核，映射由公共服务保存。 */
 import { ForbiddenException } from "@nestjs/common";
-import { CollaborationReferenceSchema, type CollaborationObjectParticipant } from "@rental-os/core-contracts/collaboration";
+import type { CorePrincipal } from "@rental-os/core-contracts";
+import { CollaborationReferenceSchema, type CollaborationObjectObservation, type CollaborationObjectParticipant } from "@rental-os/core-contracts/collaboration";
 import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { Id, MULTIMODAL_CORE_ID, MULTIMODAL_CORE_VERSION, MultimodalError } from "./contracts";
 import type { MultimodalService } from "./service";
-import { customerTransportSummaryIn, transportSummaryFields } from "./customer-transport-summary";
+import { customerTransportListIn, customerTransportSummaryIn, transportSummaryFields } from "./customer-transport-summary";
 import { createPostgresMultimodalRepository, lockMultimodalTenant, type createPostgresMultimodalExecution } from "./postgres";
 
 export const MULTIMODAL_CUSTOMER_PROJECTION_V1 = Object.freeze({ coreId: MULTIMODAL_CORE_ID,
@@ -58,9 +59,39 @@ export function createMultimodalCustomerParticipants<Tx extends PlatformCoreTran
       throw error;
     }
   } });
-  // 只读合同参加者仅供当前成员点查，不能替代协作管理目录中的企业客户参加者。
-  return { customerObject: participant(), customerTransportForOrder(orderId: string) {
+  // 宿主先核当前经营范围、双方主体类型和唯一映射。这里仍独立复核客户、企业成员和原成交。
+  const listIn = async (tx: Tx, actor: CorePrincipal, sources: readonly CollaborationObjectObservation[]) => {
+    const principal = structuredClone(actor), selected = structuredClone(sources);
+    if (principal.audience !== "operator" || !selected.length || selected.length > 10) throw denied();
+    const parties = new Map<string, Set<string>>();
+    try {
+      const access = await authorize(tx, { principal, permission: "orders:read", purpose: "business", write: false, startsNewBusiness: false });
+      if (access.tenantId !== principal.tenantId || access.userId !== principal.subjectId) throw denied();
+      await lockMultimodalTenant(tx, access.tenantId, false);
+      const store = createPostgresMultimodalRepository(tx, access.tenantId, false);
+      for (const { reference, fields } of selected) {
+        if (!CollaborationReferenceSchema.safeParse(reference).success || reference.tenantId !== access.tenantId
+          || reference.coreId !== projection.coreId || reference.objectType !== projection.objectType
+          || reference.container?.type !== projection.containerType || !Id.safeParse(reference.container.id).success
+          || !Id.safeParse(reference.objectId).success) throw denied();
+        const enterpriseId = reference.container.id, ids = parties.get(enterpriseId) ?? new Set<string>();
+        const customer = await service.directory.collaborationCustomerIn(store, access, enterpriseId, reference.objectId, "read", false);
+        if (customer.revision !== reference.revision || customer.entityKind !== fields.entityKind || ids.has(reference.objectId)) throw denied();
+        ids.add(reference.objectId);
+        parties.set(enterpriseId, ids);
+      }
+      const result = await customerTransportListIn(service, { principal, access, store }, parties);
+      await access.revalidate();
+      return result;
+    } catch (error) {
+      if (error instanceof MultimodalError) throw denied();
+      throw error;
+    }
+  };
+  // 选择与点查共用固定包的同一个入口。旧宿主仍可只调用原点查方法。
+  const forOrder = (orderId: string) => {
     if (!Id.safeParse(orderId).success) throw denied();
     return { projection: { ...projection, fields: transportSummaryFields }, memberObject: participant(orderId) };
-  } };
+  };
+  return { customerObject: participant(), customerTransportForOrder: Object.assign(forOrder, { listIn }) };
 }

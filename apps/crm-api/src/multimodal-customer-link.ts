@@ -2,7 +2,8 @@
 import { ForbiddenException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
 import { isCoreVersionSupported, type CoreManifest } from "@rental-os/core-contracts";
-import { registerCoreCollaborations, type CollaborationDefinition, type CollaborationObjectParticipant } from "@rental-os/core-contracts/collaboration";
+import { registerCoreCollaborations, type CollaborationDefinition, type CollaborationObjectObservation,
+  type CollaborationObjectParticipant } from "@rental-os/core-contracts/collaboration";
 import { CoreAccessError } from "@rental-os/core-host";
 import type { PlatformCoreAccess, PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import type { PlatformPrincipal } from "@rental-os/platform-contracts";
@@ -12,11 +13,16 @@ import type { AutomationCoreParticipants, AutomationIdentityTransaction } from "
 import { CollaborationMemberReads, type CollaborationCoreParticipants, type CollaborationMemberProjection } from "@rental-os/platform-server/collaboration";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
 
-export type CustomerTransportForOrder<Tx> = (orderId: string) => {
-  memberObject: CollaborationObjectParticipant<Tx>; projection: CollaborationMemberProjection;
+type ContractWindow = {
+  coverage: "complete" | "partial";
+  rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string }[];
+};
+export type CustomerTransportForOrder<Tx> = {
+  (orderId: string): { memberObject: CollaborationObjectParticipant<Tx>; projection: CollaborationMemberProjection };
+  listIn?(tx: Tx, principal: PlatformPrincipal, sources: readonly CollaborationObjectObservation[]): Promise<ContractWindow>;
 };
 
-/** 只点查一份原合同。两端原成员读口独立核权，不借用映射管理员或自动化执行人的身份。 */
+/** 按原客户查找或点查运输合同。两端原成员读口独立核权，不借用映射管理员或自动化执行人的身份。 */
 export function createCrmTransportReads<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction>(input: {
   relations: CollaborationCoreParticipants<Tx>; principals: PlatformPrincipalAuthority<Tx>;
   access: PlatformCoreAccess<Tx>; audit: PlatformCoreBusinessAudit<Tx>; forOrder: CustomerTransportForOrder<Tx>;
@@ -34,6 +40,45 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
   // 旧 CRM 缺经营归属校验，不能仅凭来源编号或一条活动映射开放履约资料。
   if (!("requireMapping" in customer) || typeof customer.requireMapping !== "function") return undefined;
   const denied = () => new ForbiddenException("当前客户、企业关系或运输合同不可用，请重新核对");
+  // 早期协作运行时仅核双方对象。即使与新 CRM 混装，释放合同前也须由 CRM 本身复核经营企业和主体类型。
+  const requireMapping = customer.requireMapping.bind(customer);
+  const recheckRelation = async (tx: Tx, principal: PlatformPrincipal, source: CollaborationObjectObservation,
+    target: CollaborationObjectObservation) => {
+    await requireMapping(tx, { actor: { tenantId: principal.tenantId, userId: principal.subjectId, audience: principal.audience },
+      definition, purpose: "business", intent: "read", source, target });
+  };
+  const targetProjection = { ...crm.CRM_MEMBER_CUSTOMER_PROJECTION_V1, fields: ["kind"] };
+  const { listIn } = input.forOrder;
+  const listOn = listIn && (async (tx: Tx, actor: PlatformPrincipal, query: {
+    customerId: string; expectedRevision: number;
+  }): Promise<ContractWindow> => {
+    const principal = structuredClone(actor), { customerId, expectedRevision } = query;
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw denied();
+    const target = { tenantId: principal.tenantId, coreId: "crm", objectType: "customer", objectId: customerId,
+      revision: String(expectedRevision) };
+    const reads = new CollaborationMemberReads<Tx>(input.principals, { definition, targetProjection,
+      sourceProjection: { ...definition.source, fields: ["entityKind"] },
+      memberObjects: [customer, ...input.relations.objects.filter(object => object.coreId === definition.source.coreId
+        && object.objectType === definition.source.objectType && object.implementationVersion === definition.source.implementationVersion)] });
+    const observed = await reads.readTargetOn(tx, principal, target);
+    if (!isDeepStrictEqual(observed.target.reference, target)
+      || observed.sources.some(match => !isDeepStrictEqual(match.target, observed.target))) throw denied();
+    // 没有可核的来源不等于没有合同。映射缺权、歧义、超窗均不对外提供隐藏数量或游标。
+    if (!observed.sources.length) return { coverage: "partial", rows: [] };
+    const sources = observed.sources.map(match => match.source);
+    const page = await listIn(tx, principal, sources);
+    if (page.rows.length > 10 || new Set(page.rows.map(row => row.orderId)).size !== page.rows.length) throw denied();
+    const rows = page.rows.map(({ enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt }) => {
+      if (!sources.some(({ reference }) => reference.container?.id === enterpriseId && reference.objectId === partyId)
+        || !orderId || !Number.isSafeInteger(orderRevision) || orderRevision < 1 || !internalNumber || !Number.isFinite(Date.parse(acceptedAt)))
+        throw denied();
+      return { enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt };
+    });
+    // 释放候选前重读整组，连未返回合同的关系也要核对，防止改绑、撤权后沿用旧覆盖。
+    if (!isDeepStrictEqual(observed, await reads.readTargetOn(tx, principal, target))) throw denied();
+    for (const match of observed.sources) await recheckRelation(tx, principal, match.source, match.target);
+    return { coverage: observed.mappingCoverage === "complete" && page.coverage === "complete" ? "complete" : "partial", rows };
+  });
   const readOn = async (tx: Tx, actor: PlatformPrincipal, query: {
     customerId: string; expectedRevision: number; enterpriseId: string; partyId: string; orderId: string;
   }) => {
@@ -42,7 +87,7 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw denied();
     const transport = input.forOrder(orderId);
     const reads = new CollaborationMemberReads<Tx>(input.principals, { definition,
-      sourceProjection: transport.projection, targetProjection: { ...crm.CRM_MEMBER_CUSTOMER_PROJECTION_V1, fields: ["kind"] },
+      sourceProjection: transport.projection, targetProjection,
       memberObjects: [customer, transport.memberObject] });
     const observed = await reads.readTargetOn(tx, principal,
       { tenantId, coreId: "crm", objectType: "customer", objectId: customerId, revision: String(expectedRevision) },
@@ -55,10 +100,11 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
       || match.source.fields.orderId !== orderId) throw denied();
     // 关系修订、双方对象版本和可见履约记录都在原短事务内复核。点查永不声称覆盖客户全部业务。
     const current = await reads.revalidateOn(tx, principal, match);
+    await recheckRelation(tx, principal, current.source, current.target);
     const value = { ...current, mappingCoverage: observed.mappingCoverage };
     return { ...value, hash: requestFingerprint({ principal, value }) };
   };
-  return { readOn, async revalidateOn(tx: Tx, principal: PlatformPrincipal, original: Awaited<ReturnType<typeof readOn>>) {
+  return { ...(listOn ? { listOn } : {}), readOn, async revalidateOn(tx: Tx, principal: PlatformPrincipal, original: Awaited<ReturnType<typeof readOn>>) {
     const previous = structuredClone(original), { source, target } = previous, { orderId } = source.fields;
     if (!source.reference.container || typeof orderId !== "string") throw denied();
     const current = await readOn(tx, principal, { customerId: target.reference.objectId, expectedRevision: Number(target.reference.revision),

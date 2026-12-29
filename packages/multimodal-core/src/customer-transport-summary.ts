@@ -1,9 +1,10 @@
-/** 仅供成员核对一份已确认运输合同。原企业客户、订单和签收异常逐项核权，
+/** 供成员列出已成交运输合同并逐份核对。原企业客户、订单和签收异常逐项核权，
  * 不投影联系人、运价、签名、凭证或内部处置详情。单批签收不代表合同履约完毕。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "./contracts";
 import type { ExceptionsContext } from "./exceptions/ports";
 import type { Delivery, Incident } from "./exceptions/contracts";
+import type { OrderDocument } from "./orders/contracts";
 import type { MultimodalService } from "./service";
 
 export const transportSummaryFields = Object.freeze([
@@ -34,23 +35,64 @@ function confirmedSignature(delivery: Delivery) {
   return signature.signedAt;
 }
 
-export async function customerTransportSummaryIn(service: Pick<MultimodalService, "orders" | "exceptions">,
+type TransportService = Pick<MultimodalService, "orders" | "exceptions">;
+
+// 候选和点查共用原责任企业、项目范围以及受理与成交凭据。列表不读取异常或签收明细。
+async function confirmedOrderIn(service: TransportService, context: ExceptionsContext, row: OrderDocument,
+  enterpriseId: string, partyId: string) {
+  if (row.kind !== "order") throw denied();
+  const order = row.value;
+  if (order.tenantId !== context.access.tenantId || order.enterpriseId !== enterpriseId || order.customerId !== partyId
+    || order.kind !== "transport" || order.payload.kind !== "transport" || order.state !== "customer_confirmed") throw denied();
+  await service.orders.assertReadIn(context, row, "enterprise", enterpriseId);
+  await service.exceptions.workflow.owner(context, order, enterpriseId, "exceptions:read");
+  await service.exceptions.workflow.project(context, order);
+  const acceptance = await service.orders.acceptance.readIn(context, enterpriseId, order.id, { expectedOrderRevision: order.revision });
+  if (acceptance.status !== "recorded" || acceptance.stage !== "already_in_original_flow" || !acceptance.confirmed
+    || acceptance.enterpriseId !== enterpriseId || acceptance.orderId !== order.id || acceptance.orderRevision !== order.revision
+    || acceptance.confirmed.acceptedAt !== order.acceptedAt) throw denied();
+  return { order, acceptance, acceptedAt: acceptance.confirmed.acceptedAt };
+}
+
+export async function customerTransportListIn(service: TransportService, context: ExceptionsContext,
+  parties: ReadonlyMap<string, ReadonlySet<string>>) {
+  const { access, store } = context;
+  if (!parties.size || !access.orderPermissions.includes("orders:read") || !access.exceptionPermissions.includes("exceptions:read")) throw denied();
+  const rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string }[] = [];
+  let remaining = 10, complete = true;
+  for (const [enterpriseId, ids] of parties) {
+    if (!remaining) { complete = false; break; }
+    await service.orders.workflow.enterprise(context, enterpriseId, "orders:read");
+    const page = await store.orders.page({ kind: "order", state: "customer_confirmed", enterpriseId,
+      transportCustomerIds: [...ids], offset: 0, limit: remaining }, { kind: "enterprise", enterpriseId });
+    if (!Number.isSafeInteger(page.total) || page.total < 0 || page.rows.length !== Math.min(page.total, remaining)) throw denied();
+    // 仅原查询的同范围总数可证明本页覆盖。缺权、缺凭据或版本不符的原单不暴露定位，也不补猜数量。
+    if (page.transportVersionsComplete !== true || page.total > page.rows.length) complete = false;
+    remaining -= page.rows.length;
+    for (const row of page.rows) {
+      if (row.kind !== "order" || !ids.has(row.value.customerId)) throw denied();
+      try {
+        const { order, acceptedAt } = await confirmedOrderIn(service, context, row, enterpriseId, row.value.customerId);
+        rows.push({ enterpriseId, partyId: order.customerId, orderId: order.id, orderRevision: order.revision,
+          internalNumber: order.internalNumber, acceptedAt });
+      } catch (error) {
+        if (!(error instanceof MultimodalError)) throw error;
+        complete = false;
+      }
+    }
+  }
+  return { coverage: complete ? "complete" as const : "partial" as const, rows };
+}
+
+export async function customerTransportSummaryIn(service: TransportService,
   context: ExceptionsContext, enterpriseId: string, partyId: string, entityKind: string, orderId: string) {
   const { access, store } = context;
   if (!access.orderPermissions.includes("orders:read") || !access.exceptionPermissions.includes("exceptions:read")) throw denied();
   const page = await store.orders.page({ kind: "order", enterpriseId, customerId: partyId, recordId: orderId,
     state: "customer_confirmed", offset: 0, limit: 1 }, { kind: "enterprise", enterpriseId });
   const row = page.rows[0];
-  if (page.total !== 1 || page.rows.length !== 1 || row?.kind !== "order") throw denied();
-  const order = row.value;
-  if (order.id !== orderId || order.tenantId !== access.tenantId || order.enterpriseId !== enterpriseId || order.customerId !== partyId
-    || order.kind !== "transport" || order.payload.kind !== "transport" || order.state !== "customer_confirmed") throw denied();
-  await service.orders.assertReadIn(context, row, "enterprise", enterpriseId);
-  await service.exceptions.workflow.owner(context, order, enterpriseId, "exceptions:read");
-  await service.exceptions.workflow.project(context, order);
-  const acceptance = await service.orders.acceptance.readIn(context, enterpriseId, orderId, { expectedOrderRevision: order.revision });
-  if (acceptance.status !== "recorded" || acceptance.stage !== "already_in_original_flow" || !acceptance.confirmed
-    || acceptance.confirmed.acceptedAt !== order.acceptedAt) throw denied();
+  if (page.total !== 1 || page.rows.length !== 1 || row?.kind !== "order" || row.value.id !== orderId) throw denied();
+  const { order, acceptance, acceptedAt } = await confirmedOrderIn(service, context, row, enterpriseId, partyId);
 
   const incidents: Incident[] = [], deliveries: Delivery[] = [];
   let signedAt: string | null = null;
@@ -74,7 +116,7 @@ export async function customerTransportSummaryIn(service: Pick<MultimodalService
   const incidentCoverage = await read("incident"), deliveryCoverage = await read("delivery");
   const incident = incidents[0], delivery = deliveries[0];
   const version = ({ id, revision }: Incident | Delivery) => ({ id, revision });
-  return { entityKind, orderId, orderRevision: order.revision, orderUpdatedAt: order.updatedAt, acceptedAt: acceptance.confirmed.acceptedAt,
+  return { entityKind, orderId, orderRevision: order.revision, orderUpdatedAt: order.updatedAt, acceptedAt,
     incidentCoverage, openIncidents: incidentCoverage === "complete" ? incidents.filter(item => item.state === "open").length : null,
     incidentId: incident?.id ?? null, incidentRevision: incident?.revision ?? null, incidentState: incident?.state ?? null,
     incidentCategory: incident?.category ?? null, incidentOccurredAt: incident?.occurredAt ?? null,

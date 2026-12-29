@@ -24,14 +24,18 @@ export interface OrdersExecution {
 export interface OrdersContext { store: OrdersStore; access: OrdersAccess; principal: CorePrincipal }
 export type OrdersReadScope = { kind: "customer"; userId: string } | { kind: "enterprise"; enterpriseId: string } | { kind: "pool" };
 type CurrentRecords = { recordId?: string | null; from?: string; until?: string };
-export type OrderPageQuery = OrdersQuery & CurrentRecords & { search?: string; projectId?: string; customerId?: string; region?: string; mode?: TransportProject["mode"] };
+export type OrderPageQuery = OrdersQuery & CurrentRecords & { search?: string; projectId?: string; customerId?: string; region?: string; mode?: TransportProject["mode"];
+  /** 仅供原事务已核权的一家企业列出所选货主的已成交运输合同，不作为 HTTP 查询参数。 */
+  transportCustomerIds?: readonly string[] };
 export type ProjectPageQuery = ProjectDirectoryQuery & CurrentRecords & { state?: TransportProject["state"] };
 export interface StoredOrdersReceipt extends OrdersReceipt { actorId: string; fingerprint: string }
 export type OrdersOperation = { status: "absent" } | { status: "other" } | { status: "recorded"; receipt: StoredOrdersReceipt };
 export interface OrdersRepository {
   get<Kind extends OrderRecordKind>(kind: Kind, id: string): Promise<OrderRecordOf<Kind> | undefined>;
   version<Kind extends OrderRecordKind>(kind: Kind, id: string, revision: number): Promise<OrderRecordOf<Kind> | undefined>;
-  page(query: OrderPageQuery, scope: OrdersReadScope): Promise<{ rows: OrderDocument[]; total: number }>;
+  page(query: OrderPageQuery, scope: OrdersReadScope): Promise<{ rows: OrderDocument[]; total: number;
+    /** 仅运输候选查询提供，索引缺当前原版本时不能认定覆盖完整。 */
+    transportVersionsComplete?: boolean }>;
   save(document: OrderDocument, expectedRevision: number): Promise<void>;
   lockShare(id: string): Promise<void>;
   /** 仅查本页受邀份额的原事实，缺该能力的仓储不提供列表摘要。 */
