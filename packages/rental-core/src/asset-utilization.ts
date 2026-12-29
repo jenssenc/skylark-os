@@ -11,6 +11,23 @@ export const AssetUtilizationQuerySchema = z.discriminatedUnion("kind", [
 ]);
 export type AssetUtilizationQuery = z.infer<typeof AssetUtilizationQuerySchema>;
 export type AssetUtilizationView = AssetUtilization & { timeZone: string };
+/** 组合只按当版成员展开，禁止把组合和成员再次相加。部分批次没有逐件映射时不能按比例分配出租时间。 */
+export const CompositionUtilizationQuerySchema = z.object({ compositionId: z.string().uuid(), ...period }).strict();
+export type CompositionUtilizationQuery = z.infer<typeof CompositionUtilizationQuerySchema>;
+export interface CompositionUtilizationView {
+  compositionId: string;
+  headRevision: number;
+  window: AssetUtilizationWindow;
+  timeZone: string;
+  intervals: Array<AssetTimeRange & {
+    revision: number; label: string; recordedAt: string;
+    members: Array<{
+      kind: "asset" | "lot"; id: string; revision: number; label: string; quantity: number; unit: string;
+      result: AssetUtilization | null;
+      gap: "partial_quantity" | "source_changed" | null;
+    }>;
+  }>;
+}
 export type AssetUtilizationTarget =
   | { kind: "asset"; assetId: string; locationId?: string }
   | { kind: "stock"; itemGroupId: string; locationId: string }

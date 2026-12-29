@@ -79,12 +79,12 @@ export interface WaitlistIntent {
   source: "personal" | "delegated"; reserved: false;
   lastObservation?: Pick<WaitlistMatch, "observedAt" | "status" | "shortages" | "reasons">;
   orderId?: string; quoteId?: string; customerId?: string;
+  /** 已有可核实原单，关联仍待补齐。status/revision 只描述已落账的意向，不能重复下单。 */
+  associationPending?: true;
 }
 /** 原清单修订、通知履历和本人委托均按页读取，默认 20 条，上限 100 条。 */
 export interface WaitlistPaging { page?: number; pageSize?: number }
 export interface WaitlistDetail extends WaitlistIntent {
-  /** 已有可核实原单，关联仍待补齐。status/revision 只描述已落账的意向，不能重复下单。 */
-  associationPending?: true;
   /** 仅本修订的最新正式报价或已转订单的原价单。无读权或缺证时省略，未消费不表示可以重提订单。 */
   quoteStage?: "not_quoted" | "unconsumed" | "expired" | "consumed";
   quoteExpiresAt?: string;
@@ -109,7 +109,9 @@ export interface WaitlistReceipt {
   associationPending?: true;
   batchId?: string; opportunities?: number;
   /** 批次提交只确认逐项入队；查同一原号时按当前授权回读各原任务的运输事实。 */
-  notices?: Array<WaitlistOpportunity & { intentId: string }>;
+  notices?: Array<WaitlistOpportunity & { intentId: string;
+    /** 仅原后台确认人可见。供原通知管理的回执查询定位，不授重发权，不返回渠道凭据。 */
+    notificationLogId?: string; receiptQueryable?: boolean }>;
 }
 /** 仅本人交易已在原账封存的明确拒绝允许回到清单另行选择。未找到收据始终为 unknown。 */
 export interface WaitlistRejection {
@@ -118,6 +120,27 @@ export interface WaitlistRejection {
 }
 export type WaitlistOriginal = WaitlistReceipt | WaitlistRejection | { state: "unknown"; operationId: string; retryable: false };
 export interface WaitlistPeriod { from: string; before: string; asOf: string; locationId?: string; itemGroupId?: string }
+/** 登记期取意向首次登记或当次观察，截止按原成交和后续撤单各自的时间。每行只对应一份正式报价。 */
+export interface WaitlistConversionQuery extends WaitlistPaging {
+  period: WaitlistPeriod;
+  source?: "intent" | "instant";
+  intentId?: string;
+  stage?: "quoted" | "converted" | "cancelled";
+}
+export interface WaitlistConversion {
+  source: "intent" | "instant";
+  intentId?: string; revision?: number;
+  observedAt: string; kind: WaitlistCandidate["kind"];
+  quoteId: string; quotedAt: string; quoteExpiresAt: string;
+  stage: "quoted" | "converted" | "cancelled";
+  orderId?: string; convertedAt?: string;
+  cancelledAt?: string; cancellation?: "payment_timeout" | "cancelled" | "unknown";
+  /** 原订单在截止前已生效的部分取消，按序号列出；不把后续减少的件数算成新的成交。 */
+  reductions: Array<{ sequence: number; appliedAt: string; items: Array<{ lineId: string; quantity: number }> }>;
+}
+export interface WaitlistConversionPage {
+  period: WaitlistPeriod; page: number; pageSize: number; total: number; items: WaitlistConversion[];
+}
 /** 仅在候补、原订单和资产经营权限的交集内返回。金额按原单身份去重，缺件不承载整单金额。 */
 export interface WaitlistInsight {
   period: WaitlistPeriod;
@@ -140,7 +163,7 @@ export interface WaitlistStatistics {
   period: WaitlistPeriod; registered: number; converted: number; conversionRate: number | null;
   active: number; paused: number; cancelled: number; expired: number; cancelledOrders: number;
   opportunities: number; accepted: number; delivered: number; opened: number; quotes: number; orders: number;
-  instantSearches: number; instantQuotes: number; instantOrders: number;
+  instantSearches: number; instantQuotes: number; instantOrders: number; instantCancelledOrders: number;
   shortages: Array<{ itemGroupId: string; intents: number; missingQuantity: number | null }>;
 }
 export interface WaitlistBatch extends RentalWaitlistPolicy {

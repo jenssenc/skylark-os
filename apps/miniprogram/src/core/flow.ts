@@ -12,11 +12,13 @@ const flow = createRentalMiniProgramServiceFlow({
     const owner = currentSession(), principal = principalVersion(), cart = getCart();
     if (!owner || cartLocked()) throw new Error("请先核对本人和原租赁清单");
     const response = await switchServiceApi(code);
+    // 旧响应的 workspaces 只列可选服务，不能证明这次换发实际绑定了哪一个。
+    const binding = response.workspace ?? (await readBoundMembership())?.workspace;
     const next = currentSession();
     // 原流程在换发成功后才清空清单。若确认期间身份或清单有变化，不能清掉新清单。
     if (principalVersion() !== principal || next?.tenantCode !== owner.tenantCode || next.customer.customerId !== owner.customer.customerId
       || next.customer.customerType !== owner.customer.customerType || next.serviceCode !== code
-      || (response.workspace ? response.workspace.workspaceCode !== code : !response.workspaces.some(row => row.workspaceCode === code))
+      || binding?.workspaceCode !== code
       || cartLocked() || getCart() !== cart) throw new Error("本人、服务或清单已变化，请重新核对");
     return response;
   },
@@ -41,16 +43,32 @@ export async function resolveOrderService(code: string) {
   return services?.find(row => row.code === code);
 }
 
-export async function readPersonalServices() {
+async function readBoundMembership() {
   const owner = currentSession();
-  if (owner?.customer.customerType !== "personal") return;
+  if (!owner?.serviceCode) return;
   const principal = principalVersion(), version = contextVersion();
   const me = await membershipStatus();
   const latest = currentSession();
   if (principal !== principalVersion() || version !== contextVersion() || latest?.tenantCode !== owner.tenantCode
-    || latest.customer.customerId !== owner.customer.customerId || latest.customer.customerType !== "personal" || latest.serviceCode !== owner.serviceCode
-    || me.customerId !== owner.customer.customerId || me.customerType !== "personal" || me.accountStatus !== "active"
-    || me.workspace?.workspaceCode !== owner.serviceCode || !Array.isArray(me.workspaces)
+    || latest.customer.customerId !== owner.customer.customerId || latest.customer.customerType !== owner.customer.customerType
+    || latest.serviceCode !== owner.serviceCode || me.customerId !== owner.customer.customerId
+    || me.customerType !== owner.customer.customerType || me.accountStatus !== "active"
+    || me.workspace?.workspaceCode !== owner.serviceCode) return;
+  return me;
+}
+
+/** 旧登录缓存缺会话绑定时，先从本人资料核实，禁止拿当前选择或第一项当作绑定。 */
+export async function verifyOrderService(code: string) {
+  const session = currentSession();
+  if (!code || session?.serviceCode !== code) return false;
+  if (session.boundService) return session.boundService.code === code;
+  return (await readBoundMembership())?.workspace.workspaceCode === code;
+}
+
+export async function readPersonalServices() {
+  if (currentSession()?.customer.customerType !== "personal") return;
+  const me = await readBoundMembership();
+  if (!me || !Array.isArray(me.workspaces)
     || me.workspaces.some(row => !row?.workspaceCode || typeof row.workspaceName !== "string")) return;
   return me.workspaces.map(row => ({ code: row.workspaceCode, name: row.workspaceName || row.workspaceCode }));
 }

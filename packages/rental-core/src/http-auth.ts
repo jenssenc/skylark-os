@@ -938,6 +938,10 @@ function requiredPermissions(method: string, path: string) {
       : ["rental-core:maintenance:review", "rental-core:asset:manage"];
   }
   if (/^\/rental\/v1\/asset-acquisitions\/[^/]+\/cost-basis$/u.test(path)) return method === "GET" ? [ACQUISITION_COST_VIEW] : [UNMATCHED_ROUTE_PERMISSION];
+  if (path === "/rental/v1/asset-purchase-returns" || /^\/rental\/v1\/asset-purchase-returns\/[^/]+\/operations\/[^/]+$/u.test(path))
+    return method === "GET" ? [...ACQUISITION_READ_CODES] : [UNMATCHED_ROUTE_PERMISSION];
+  if (/^\/rental\/v1\/asset-purchase-returns\/[^/]+\/commands$/u.test(path))
+    return method === "POST" ? [ACQUISITION_READ_CODES[2], ASSET_PERIOD_WRITES.refund] : [UNMATCHED_ROUTE_PERMISSION];
   if (path === "/rental/v1/asset-acquisitions" || path === "/rental/v1/asset-acquisition-options"
     || /^\/rental\/v1\/asset-acquisitions\/[^/]+(?:\/operations\/[^/]+)?$/u.test(path))
     return method === "GET" ? [...ACQUISITION_READ_CODES] : [UNMATCHED_ROUTE_PERMISSION];

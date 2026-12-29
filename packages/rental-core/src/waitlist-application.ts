@@ -12,7 +12,7 @@ import { RENTAL_APPLICATION_JOB_DESCRIPTORS, type RentalApplicationWorkerAuthori
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { RENTAL_CORE_ID } from "./core-identity";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
-import { effectiveStatus, WaitStore, waitRow } from "./postgres-waitlist";
+import { effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./postgres-waitlist";
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
 import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
@@ -68,14 +68,11 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           body: string; variableSchema: Record<string,unknown> }>>(sql`
           SELECT p."intentId",p."customerId",p.revision,p."approvedBy",p.supply,p."expiresAt",o."observedAt",o.result,p."previewSource",t."providerTemplateCode",t.body,t."variableSchema",
             s.settings ? 'waitlist' AS present,s.settings->'waitlist' AS policy FROM rental_waitlist_opportunities p
-          JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
-            AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
-            AND o."observedAt">=p."observedAt" AND o."observedAt"<p."expiresAt" AND o."actorId"=p."approvedBy"
-            AND o.source='preview' AND o.result->>'status'='available'
+          JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
           JOIN rental_notification_templates t ON t."tenantId"=p."tenantId" AND t."workspaceId"=p."workspaceId"
           JOIN rental_tenant_business_settings s ON s."tenantId"=p."tenantId" AND s."workspaceId"=p."workspaceId"
           WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p.id=${id} AND p."logId"=${log.id}
-            AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
+            AND p."dispatchedAt" IS NULL AND p.reason IS NULL
             AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND t.id=${log.templateId} AND t.version=${log.templateVersion}
             AND t."eventCode"=${waitEvent} AND t.channel='sms' AND t.status='enabled' AND length(trim(t."providerTemplateCode"))>0
             AND jsonb_typeof(t."variableSchema")='object'
@@ -115,13 +112,13 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // available 标记连续供给轮次，不保证排队后仍可成交。本人或受托员工的较新观察
         // 若已受限、未查清或只剩另一方案，不能用旧短信提示原方案仍有货。
         if (row.observation?.status !== "available" || row.observation.observedAt < entry.result.observedAt) return "supply_changed";
-        if (row.observation.observedAt > entry.result.observedAt) {
-          const latest = await tx.$queryRaw<Array<{ result: WaitlistMatch }>>(sql`SELECT result FROM rental_waitlist_observations
-            WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${row.customerId}
-              AND "intentId"=${row.id} AND revision=${row.revision} AND "demandKey"=${row.demandKey}
-              AND "observedAt"=${postgresUtc(new Date(row.observation.observedAt))} LIMIT 2`);
-          if (latest.length !== 1 || previewSource(latest[0].result, template, policy) !== entry.previewSource) return "supply_changed";
-        }
+        // 已入队的旧记录可能同毫秒有多份结果，不能仅凭时间相同跳过来源复核。
+        const latest = await tx.$queryRaw<Array<{ result: WaitlistMatch }>>(sql`SELECT result FROM rental_waitlist_observations
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${row.customerId}
+            AND "intentId"=${row.id} AND revision=${row.revision} AND "demandKey"=${row.demandKey} AND "locationId"=${row.locationId}
+            AND "observedAt"=${postgresUtc(new Date(row.observation.observedAt))} LIMIT 2`);
+        if (latest.length !== 1 || latest[0].result.observedAt !== row.observation.observedAt
+          || previewSource(latest[0].result, template, policy) !== entry.previewSource) return "supply_changed";
         if (!contact.phone) return "contact_unavailable";
         const variables = log.variables, candidate = waitNoticeCandidate(entry.result);
         if (!candidate || candidate.observedAt !== entry.result.observedAt || !variables

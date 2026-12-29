@@ -8,7 +8,7 @@ type Reference = { operationId: string };
 type Receipt = { status: "unknown" } | { status: "committed" | "rejected"; operationId: string };
 
 export function useAssetOperation<R extends Reference, T extends Receipt>(context: RentalCatalogPageContext, options: {
-  name: "asset-period" | "asset-exit";
+  name: "asset-period" | "asset-exit" | "purchase-return";
   parse(value: unknown): R | null;
   original(ref: R): Promise<T>;
   matches(ref: R, receipt: Exclude<T, { status: "unknown" }>): boolean;

@@ -54,7 +54,7 @@ function isStaffAuthPath(path: string) {
 /** Closed allowlist: new operator routes are not automatically exposed through the staff facade. */
 function isStaffBusinessRouteAllowed(method: string, path: string) {
   const verb = method.toUpperCase();
-  if (path.startsWith("/rental/v1/waitlist/")) return !!waitlistPermission(verb, path);
+  if (path.startsWith("/rental/v1/waitlist/")) return !!waitlistPermission(verb, path, "staff");
   if (path.startsWith("/staff/v1/auth/")) return isStaffAuthPath(path);
   if (isHumanAutomationRoute(verb, path, 'staff')) return true;
   if (path === staffSceneCatalogPath) return verb === 'POST';
@@ -102,6 +102,8 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
   if (path.startsWith("/rental/v1/receipt-costs/") || path.startsWith("/rental/v1/work-order-costs/")) return false;
   if (/^\/rental\/v1\/operating-lots\/[^/]+\/acquisition-costs$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/assets\/[^/]+\/operating-profile\/acquisition-cost$/u.test(path)) return verb === "GET";
+  if (path === "/rental/v1/asset-purchase-returns") return verb === "GET";
+  if (path.startsWith("/rental/v1/asset-purchase-returns/")) return false;
   if (path === "/rental/v1/asset-acquisitions" || path === "/rental/v1/asset-acquisition-options"
     || /^\/rental\/v1\/asset-acquisitions\/[^/]+(?:\/operations\/[^/]+)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/asset-acquisitions\/[^/]+\/evidence(?:\/operations\/[^/]+|\/[^/]+\/download-url)?$/u.test(path)) return verb === "GET";
@@ -157,7 +159,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
 }
 
 function staffRoutePermissions(method: string, path: string, body?: unknown) {
-  const waitlist = waitlistPermission(method, path);
+  const waitlist = waitlistPermission(method, path, "staff");
   if (waitlist) return [waitlist];
   if (method.toUpperCase() === 'POST' && path === staffSceneCatalogPath) return ['rental-os:order:view'];
   if (path === staffUploadObservationPath) {

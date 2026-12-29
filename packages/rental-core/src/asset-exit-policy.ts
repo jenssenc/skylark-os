@@ -3,15 +3,26 @@ import { BadRequestException, ConflictException, ForbiddenException, ServiceUnav
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
-import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CASH, ASSET_EXIT_COMMAND_SCHEMAS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_KINDS,
+import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CASH, ASSET_EXIT_COMMAND_SCHEMAS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_KINDS,
   ASSET_EXIT_READ_CODES, ASSET_EXIT_STATUSES, ASSET_EXIT_WRITE_CODES, AssetExitFieldsSchema,
-  type AssetExitAction, type AssetExitCashEntry, type AssetExitCommand, type AssetExitFunds, type AssetExitRecord,
-  type AssetExitStatus } from "./asset-exit";
+  type AssetExitAction, type AssetExitCashEntry, type AssetExitCommand, type AssetExitConflict, type AssetExitFunds, type AssetExitRecord,
+  type AssetExitSource, type AssetExitStatus } from "./asset-exit";
 import { ASSET_PROFILE_OPERATION_PATTERN, ASSET_PROFILE_OWNERS, ASSET_PROFILE_SOURCES, assetProfileId } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
 import { isValidTimeZone } from "./business-day";
-import { sumMoney } from "./money";
+import { roundMoney, sumMoney } from "./money";
+import { requestFingerprint } from "./postgres-idempotency";
+
+export const exitNamespace = "asset_exit.command";
+export const exitOperationKey = (workspaceId: string, actorId: string, operationId: string) =>
+  requestFingerprint([workspaceId, actorId, operationId]);
+
+export class ExitBlocked extends ConflictException {
+  constructor(message: string, readonly conflictCodes: AssetExitConflict["code"][]) {
+    super(message);
+  }
+}
 
 export const exitInvalid = () => new ServiceUnavailableException("资产退出修订、实物或原款依据不完整，请核对原记录");
 export const cashAction = (action: AssetExitAction): action is AssetExitCashEntry["action"] =>
@@ -39,7 +50,7 @@ export function parseExitCommand<A extends AssetExitAction>(action: A, value: un
 const instant = z.string().datetime({ offset: true });
 const timeZone = z.string().min(1).max(100).refine(isValidTimeZone);
 const revision = z.number().int().positive().max(2_000_000_000);
-const amount = z.number().finite().nonnegative();
+const amount = z.number().finite().nonnegative().refine(value => roundMoney(value) === value && Number.isSafeInteger(Math.round(value * 100)));
 const currency = z.string().refine((value): value is RentalCurrency => RENTAL_CURRENCY_CODES.includes(value as RentalCurrency));
 const evidence = z.string().min(1).max(1000);
 const operation = z.string().regex(new RegExp(ASSET_PROFILE_OPERATION_PATTERN));
@@ -63,7 +74,7 @@ export const ExitRecordSchema = z.object({ id: z.string().uuid(), tenantId: asse
   approval: z.object({ revision, approvedAt: instant, approvedBy: assetProfileId, validUntil: instant, evidenceReference: evidence }).strict().nullable(),
   disposition: z.object({ revision, handedOverAt: instant, quantity, evidenceReference: evidence,
     sourceType: z.enum(["asset_history", "stock_ledger"]), sourceId: assetProfileId, recordedAt: instant, recordedBy: assetProfileId }).strict().nullable(),
-  funds: z.object({ status: z.enum(["unpaid", "partial", "paid"]), received: amount, reversed: amount, refunded: amount,
+  funds: z.object({ status: z.enum(ASSET_EXIT_FUND_STATUSES), received: amount, reversed: amount, refunded: amount,
     netReceived: amount, outstanding: amount, currency }).strict().nullable() }).strict();
 
 export function nextExitStatus(before: AssetExitStatus | undefined, action: AssetExitAction, blocked: boolean): AssetExitStatus {
@@ -80,7 +91,17 @@ export function nextExitStatus(before: AssetExitStatus | undefined, action: Asse
   throw new ConflictException("当前退出阶段无法办理该动作，请重读原退出单及审批修订");
 }
 
-function exitFunds(sale: NonNullable<AssetExitRecord["fields"]["sale"]>, received: number, reversed: number, refunded: number): AssetExitFunds {
+/** 交接前核当前依据，已批准的原件按当时的权属快照复核。 */
+export function exitOwnershipValid(source: Omit<AssetExitSource, "timeZone">, fields: AssetExitRecord["fields"]) {
+  if (source.ownerKind === "unknown" || source.acquisitionSources.includes("unknown") || !source.sourceReference
+    || (source.ownerKind === "external") !== !!source.ownerName || fields.sale && fields.sale.currency !== source.currency) return false;
+  if (fields.type === "return_to_owner") return source.ownerKind === "external" && fields.recipient === source.ownerName;
+  const requiresConsent = source.requiresOwnerAuthorization || source.ownerKind === "external"
+    || source.acquisitionSources.some(kind => kind === "leased" || kind === "entrusted");
+  return !requiresConsent || !!fields.ownerAuthorization;
+}
+
+export function exitFunds(sale: NonNullable<AssetExitRecord["fields"]["sale"]>, received: number, reversed: number, refunded: number): AssetExitFunds {
   const netReceived = sumMoney([received, -reversed, -refunded]);
   const outstanding = sumMoney([sale.amount, -netReceived]);
   if (netReceived < 0 || outstanding < 0) throw new ConflictException("处置实收净额须在零与原应收金额之间");
@@ -92,21 +113,28 @@ function exitFunds(sale: NonNullable<AssetExitRecord["fields"]["sale"]>, receive
 export function exitFundHistory(record: AssetExitRecord, rows: AssetExitCashEntry[]) {
   const { disposition, fields: { sale } } = record;
   const balances = new Map<number, AssetExitFunds>();
+  const receipts = new Map<string, { at: number; remaining: number }>();
   if (!sale || !disposition || record.status !== "disposed") {
     if (rows.length) throw new ConflictException("仅已完成交接的出售单可核验处置回款");
-    return balances;
+    return { balances, receipts };
   }
   balances.set(disposition.revision, exitFunds(sale, 0, 0, 0));
   const totals = { receive: 0, reverse: 0, refund: 0 };
-  const receipts = new Map<string, { at: number; remaining: number }>();
   const references = new Set<string>();
+  const reversals = new Set<string>();
+  const ids = new Set<string>();
   for (const row of rows) {
     if (!cashEntry.safeParse(row).success || row.revision !== disposition.revision + balances.size || row.currency !== sale.currency
-      || references.has(row.receiptReference)) throw new ConflictException("处置回款币种、金额或凭证与原款不符");
+      || ids.has(row.id) || row.receiptReference !== row.receiptReference.trim() || references.has(row.receiptReference))
+      throw new ConflictException("处置回款币种、金额或凭证与原款不符");
+    ids.add(row.id);
     references.add(row.receiptReference);
     const at = Date.parse(row.occurredAt);
     if (!Number.isFinite(at) || at < Date.parse(disposition.handedOverAt) || at > Date.parse(row.recordedAt))
       throw new ConflictException("处置回款须发生在实际交接之后且不晚于登记时刻");
+    // 仅同一退出单中已核实且尚未被更正引用的撤回可重登。退款不释放更正引用。
+    if (row.correctsReversalId && (row.action !== "receive" || !reversals.delete(row.correctsReversalId)))
+      throw new ConflictException("更正须对应本单尚未重登的原撤回记录");
     if (row.action === "receive" && row.originalReceiptId === null) {
       receipts.set(row.id, { at, remaining: row.amount });
     } else {
@@ -114,6 +142,7 @@ export function exitFundHistory(record: AssetExitRecord, rows: AssetExitCashEntr
       if (!original || at < original.at || row.amount > original.remaining || !["reverse", "refund"].includes(row.action))
         throw new ConflictException("撤回或退款须指向本次出售的已核原收款，且不可早于原款或超过未调整余额");
       original.remaining = sumMoney([original.remaining, -row.amount]);
+      if (row.action === "reverse") reversals.add(row.id);
     }
     totals[row.action] = sumMoney([totals[row.action], row.amount]);
     balances.set(row.revision, exitFunds(sale, totals.receive, totals.reverse, totals.refund));
@@ -123,12 +152,13 @@ export function exitFundHistory(record: AssetExitRecord, rows: AssetExitCashEntr
     balance = sumMoney([balance, row.action === "receive" ? row.amount : -row.amount]);
     if (balance < 0 || balance > sale.amount) throw new ConflictException("回款发生时点的实收超出原处置应收范围");
   }
-  return balances;
+  return { balances, receipts };
 }
 
 export function makeCashEntry(action: AssetExitCashEntry["action"], input: AssetExitCommand, record: AssetExitRecord): AssetExitCashEntry {
   const command = parseExitCommand(action, input);
   return { id: randomUUID(), action, verification: "manual_evidence", originalReceiptId: "originalReceiptId" in command ? command.originalReceiptId : null,
+    ...("correctsReversalId" in command && command.correctsReversalId && { correctsReversalId: command.correctsReversalId }),
     amount: command.amount, currency: command.currency, occurredAt: new Date(command.occurredAt).toISOString(),
     receiptReference: command.receiptReference, evidenceReference: command.evidenceReference, operationId: command.operationId,
     recordedBy: record.recordedBy, recordedAt: record.updatedAt, revision: record.revision };

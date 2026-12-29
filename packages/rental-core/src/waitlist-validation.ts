@@ -57,6 +57,8 @@ const delegated = { customerId: waitId, delegationId: waitId };
 const list = z.object({ status: z.enum(WAITLIST_STATUSES).optional(), locationId: waitId.optional(), itemGroupId: waitId.optional(),
   from: instant.optional(), before: instant.optional(), reason: z.enum(["available", "shortage", "unsupported", "restricted", "unavailable", "incomplete"]).optional(),
   page: z.number().int().min(1).max(100000).optional(), pageSize: z.number().int().min(1).max(100).optional() }).strict();
+const statistics = z.object({ from: instant, before: instant, asOf: instant, locationId: waitId.optional(), itemGroupId: waitId.optional() }).strict()
+  .refine(p => p.from < p.before && p.from <= p.asOf && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000 && Date.parse(p.asOf) <= Date.now());
 export const waitInputs = {
   paging: z.object({ page: z.string().regex(/^[1-9][0-9]{0,5}$/).transform(Number).pipe(z.number().max(100000)).optional(),
     pageSize: z.string().regex(/^[1-9][0-9]{0,2}$/).transform(Number).pipe(z.number().max(100)).optional() }).strict(),
@@ -69,8 +71,10 @@ export const waitInputs = {
   order: z.object({ operationId: operation, confirmed: z.literal(true), quoteId: waitId, quoteOperationId: operation }).strict(),
   list, staffList: list.extend({ customerId: waitId.optional() }),
   preview: z.object({ locationId: waitId }).strict(), notify: command.extend({ locationId: waitId, batchKey: z.string().regex(/^[a-f0-9]{64}$/) }),
-  statistics: z.object({ from: instant, before: instant, asOf: instant, locationId: waitId.optional(), itemGroupId: waitId.optional() }).strict()
-    .refine(p => p.from < p.before && p.from <= p.asOf && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000 && Date.parse(p.asOf) <= Date.now())
+  statistics,
+  conversions: z.object({ period: statistics, page: list.shape.page, pageSize: list.shape.pageSize,
+    source: z.enum(["instant", "intent"]).optional(), stage: z.enum(["quoted", "converted", "cancelled"]).optional(),
+    intentId: waitId.optional() }).strict().refine(q => !(q.intentId && q.source === "instant"))
 };
 export function parseWait<S extends z.ZodTypeAny>(schema: S, value: unknown): z.output<S> {
   const parsed = schema.safeParse(value);

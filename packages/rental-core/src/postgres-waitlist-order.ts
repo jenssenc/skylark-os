@@ -3,6 +3,7 @@ import { ConflictException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import { sumMoney } from "./money";
+import { assertQuoteReadAccess } from "./server-quote-access";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
 import type { WaitlistQuote, WaitlistReceipt } from "./waitlist";
@@ -41,6 +42,7 @@ function selectionSource(join: ReturnType<typeof sql>) {
       THEN v.result->'candidates' ELSE '[]'::jsonb END) AS choices(plan) WHERE choices.plan=s.candidate)
   ${join} rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
     AND q.request->>'customerId'=s."customerId" AND q.request->>'customerType'='personal'
+    AND q."sourceSnapshot"->>'version'='rental-quote-source-1'
     AND q."sourceSnapshot"->>'audience'='client' AND q."sourceSnapshot"->'actor'->>'kind'='customer'
     AND q."sourceSnapshot"->'actor'->>'id'=s."customerId" AND q."sourceSnapshot"->>'workspaceId'=s."workspaceId"
     AND q."sourceSnapshot"->>'tenantId'=s."tenantId"`;
@@ -65,19 +67,27 @@ export function originalQuote(proof: QuoteProof, scope: WaitScope, customerId: s
   return proof.originalOperationKey === quoteKey(scope, customerId, operationId) && proof.originalInputHash === hash(proof.request);
 }
 /** 在统计的同一快照内按已获权的报价号分批复核。请求只在服务端算摘要，不随整份统计清单常驻或返回。 */
-export async function verifyWaitTradeKeys(tx: WaitTx, scope: WaitScope, sources: readonly { quoteId: string; orderId: string | null }[]) {
+export async function verifyWaitTradeKeys(tx: WaitTx, scope: WaitScope, sources: readonly { quoteId: string; orderId: string | null }[],
+  projection: "counts" | "quotes") {
   for (let start = 0; start < sources.length; start += 256) {
     const batch = sources.slice(start, start + 256);
     const orders = new Map(batch.map(s => [s.quoteId, s.orderId]));
-    const rows = await tx.$queryRaw<Array<QuoteProof & { quoteId: string; customerId: string; quoteOperationId: string;
+    const rows = await tx.$queryRaw<Array<QuoteProof & Parameters<typeof assertQuoteReadAccess>[0] & {
+      quoteId: string; customerId: string; quoteOperationId: string;
       orderKey: string | null; orderOperationId: string | null }>>(sql`SELECT s."quoteId",s."customerId",s."quoteOperationId",
-      s."orderKey",s."orderOperationId",q.request,q."originalOperationKey",q."originalInputHash"
+      s."orderKey",s."orderOperationId",q.request,q."originalOperationKey",q."originalInputHash",q."tenantId"
+      ${projection === "quotes" ? sql`,q."sourceSnapshot",q."serviceSnapshots"` : sql``}
       FROM rental_waitlist_selections s JOIN rental_quotes q ON q.id=s."quoteId" AND q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId"
       WHERE s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
         AND s."quoteId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...orders.keys()])} AS JSONB)))`);
     if (rows.length !== batch.length || rows.some(row => !originalQuote(row, scope, row.customerId, row.quoteOperationId)
       || (orders.get(row.quoteId) !== null && (!row.orderOperationId || row.orderKey !== tradeKey(scope, row.customerId, row.orderOperationId)))))
       throw new ConflictException("候补原报价或原建单操作依据不一致，暂不能汇总");
+    // 能看到原清单不等于能看报价。服务落点也可能来自正式报价快照；详情总数和跨页筛选必须先核完整集合。
+    if (projection === "quotes") for (const row of rows) {
+      if (!row.sourceSnapshot || !Array.isArray(row.serviceSnapshots)) throw new ConflictException("候补原报价范围不完整，请核对原单");
+      assertQuoteReadAccess(row);
+    }
   }
 }
 /** 只比较同一修订（或同一次临时观察）的原样正式报价。回读时只核原比较号，不能改用后来的报价。 */
@@ -139,23 +149,35 @@ export const waitIntentConverted = sql`i."orderId"=s."orderId" AND i.status='con
     AND h.revision=s.revision+1 AND h.action='order' AND h."operationId"=s."orderOperationId" AND h."actorId"=s."customerId"
     AND h.source IN ('personal','system') AND h."delegationId" IS NULL
     AND h."occurredAt"=s."convertedAt" AND h.snapshot->>'status'='converted' AND h.snapshot->>'orderId'=s."orderId")`;
-/** 列表只投影本页已获原订单读权、已完整关联的订单。中断或歧义仍由详情核原键，不能猜测关联。 */
-export async function listedWaitOrders(tx: WaitTx, scope: WaitScope, visible: ReadonlySet<string>) {
-  const result = new Map<string, string>();
+/** 列表和详情同一口径。只查可见页，先取消费号核原订单读权，再核来源；不能用待补的意向字段猜测订单。 */
+export async function listedWaitOrders(tx: WaitTx, scope: WaitScope, intentIds: readonly string[],
+  authorized: (ids: string[]) => Promise<ReadonlySet<string>>) {
+  const result = new Map<string, { orderId: string; associationPending?: true }>();
+  if (!intentIds.length) return result;
+  const page = sql`SELECT jsonb_array_elements_text(CAST(${JSON.stringify(intentIds)} AS JSONB))`;
+  const bound = await tx.$queryRaw<{ id: string }[]>(sql`SELECT q."consumedOrderId" AS id FROM rental_waitlist_selections s
+    JOIN rental_quotes q ON q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId" AND q.id=s."quoteId"
+    WHERE s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId} AND s."intentId" IN (${page})
+      AND s."orderKey" IS NOT NULL AND q."consumedAt" IS NOT NULL AND q."consumedOrderId" IS NOT NULL`);
+  const visible = await authorized(bound.map(row => row.id));
   if (!visible.size) return result;
   const rows = await tx.$queryRaw<Array<QuoteProof & { intentId: string; customerId: string; orderId: string;
-    quoteOperationId: string; orderKey: string; orderOperationId: string }>>(sql`SELECT s."intentId",s."customerId",s."orderId",
+    linked: boolean; quoteOperationId: string; orderKey: string; orderOperationId: string }>>(sql`
+    SELECT s."intentId",s."customerId",o.id AS "orderId",s."orderId" IS NOT NULL AND (${waitIntentConverted}) AS linked,
     s."quoteOperationId",s."orderKey",s."orderOperationId",q.request,q."originalInputHash",q."originalOperationKey"
     ${waitOrderSource} ${waitIntentSource}
     WHERE s."tenantId"=${scope.tenantId} AND s."workspaceId"=${scope.workspaceId}
-      AND s."orderId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...visible])} AS JSONB)))
-      AND r."orderId"=s."orderId" AND s."orderOperationId" IS NOT NULL AND ${waitIntentConverted}
+      AND s."intentId" IN (${page}) AND o.id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify([...visible])} AS JSONB)))
+      AND r."orderId"=o.id AND s."orderOperationId" IS NOT NULL
+      AND ((i.status='active' AND i."orderId" IS NULL AND i.revision=s.revision)
+        OR (i.status='converted' AND i."orderId"=o.id AND i.revision=s.revision+1))
       AND NOT EXISTS (SELECT 1 FROM rental_waitlist_selections other WHERE other."tenantId"=s."tenantId"
         AND other."workspaceId"=s."workspaceId" AND other."intentId"=s."intentId" AND other."quoteId"<>s."quoteId"
         AND (other."orderKey" IS NOT NULL OR other."orderId" IS NOT NULL))`);
   for (const row of rows) {
     if (originalQuote(row, scope, row.customerId, row.quoteOperationId)
-      && row.orderKey === tradeKey(scope, row.customerId, row.orderOperationId)) result.set(row.intentId, row.orderId);
+      && row.orderKey === tradeKey(scope, row.customerId, row.orderOperationId))
+      result.set(row.intentId, { orderId: row.orderId, associationPending: row.linked ? undefined : true });
   }
   return result;
 }

@@ -3,15 +3,17 @@ import type { RentalCurrency, RentalFulfillmentMode } from "@rental-os/shared";
 import type { WaitlistDetail, WaitlistFields, WaitlistLine, WaitlistNoticeReason } from "@rental-os/rental-core/clients/staff";
 import { listItemGroups } from "../../api/context";
 import { getCustomer } from "../../api/customers";
+import { getOrder } from "../../api/orders";
 import { captureWaitlist, mayDelegate, mayReadCustomerWaitlist, takeWaitlistBooking, waitlist, type Operation } from "../../api/waitlist";
 import { loadContext } from "../../core/context";
+import { serverNow } from "../../core/clock";
 import { can, currentSession, sessionEvents } from "../../core/session";
 import { ApiError } from "../../core/http";
 import { newKey } from "../../core/keys";
 import { themeBehavior } from "../../core/theme-behavior";
-import { fulfillmentModeLabel } from "../../core/labels";
+import { allocationStatusLabel, fulfillmentModeLabel, orderStatusLabel } from "../../core/labels";
 import { formatBusinessDateTime, splitInstant, zonedToInstant, zoneSupported } from "../../core/time";
-import { buildUrl, confirmDialog, navigate, requireSignIn, ROUTES, toast } from "../../core/ui";
+import { back, buildUrl, confirmDialog, navigate, redirect, requireSignIn, ROUTES, toast } from "../../core/ui";
 
 type Pick = WechatMiniprogram.PickerChange;
 type Tap = WechatMiniprogram.TouchEvent;
@@ -46,21 +48,24 @@ const fresh = () => ({
   editing: false, place: "", placeName: "", mode: "", modeName: "", zone: "", clocks: [] as ReturnType<typeof clocks>,
   lines: [] as WaitlistLine[], descriptions: [] as string[], specs: [] as Specification[][], budget: "", currency: "",
   customerAddress: false, retained: "",
-  detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>, order: "", single: false, editable: false
+  detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>,
+  order: "", fulfillment: "", returnToOrder: false, single: false, editable: false
 });
 Page({
   behaviors: [themeBehavior], data: { ...fresh(), currencies },
   customerId: "", intent: "", booking: "", generation: 0, visible: false, unsubscribe: undefined as (() => void) | undefined,
+  sourceOrder: "", sourceWorkspace: "",
   owner: undefined as ReturnType<typeof captureWaitlist> | undefined,
   onLoad(query: Record<string, string>) {
     this.customerId = query.id;
     this.intent = query.intent ?? "";
+    this.sourceOrder = query.order ?? "";
+    this.sourceWorkspace = query.workspace ?? "";
     this.booking = query.booking ?? "";
     this.unsubscribe = sessionEvents.on(event => {
-      if (event.type === "refreshed" && this.owner?.current()
-        && (this.intent || (this.data.readOnly ? mayReadCustomerWaitlist() : mayDelegate()))) return;
+      if (event.type === "refreshed" && this.owner?.current()) return;
       this.generation++; this.owner = undefined;
-      this.setData({ ...fresh(), error: "身份或空间已变化，请重新选择客户" });
+      this.setData({ ...fresh(), error: "身份、空间或权限范围已变化，请重新核对客户" });
     });
   },
   onShow() { this.visible = true; if (requireSignIn(ROUTES.customers)) void this.load(); },
@@ -76,9 +81,11 @@ Page({
     this.setData({ ...fresh(), busy: true });
     try {
       this.owner = captureWaitlist();
+      if (this.sourceWorkspace && this.sourceWorkspace !== currentSession()?.currentWorkspaceId)
+        throw new Error("经营空间已变化，请在原空间重新进入候补");
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,190}$/.test(this.customerId)) throw new Error("请从客户资料重新进入");
       if (this.intent) {
-        if (!/^[a-zA-Z0-9_.:-]{1,191}$/.test(this.intent)) throw new Error("请从订单重新打开原候补");
+        if (!can("rental-os:order:view") || !/^[a-zA-Z0-9_.:-]{1,191}$/.test(this.intent)) throw new Error("请从订单重新打开原候补");
         this.setData({ readOnly: true });
         return await this.detail(this.intent);
       }
@@ -131,7 +138,7 @@ Page({
   async list(page: number) {
     const version = this.generation;
     if (!this.current(version) || !this.data.customer) return;
-    this.setData({ busy: true, error: "", match: "", detail: null, rows: [], editing: false, history: [], notices: [], order: "", summary: "", lines: [], descriptions: [] });
+    this.setData({ busy: true, error: "", match: "", detail: null, rows: [], editing: false, history: [], notices: [], order: "", fulfillment: "", summary: "", lines: [], descriptions: [] });
     try {
       const result = await waitlist.list({ page, pageSize: 50, customerId: this.customerId });
       if (!this.current(version)) return;
@@ -164,36 +171,87 @@ Page({
   async detail(id: string, page = 1) {
     const version = this.generation;
     if (!this.current(version)) return;
-    this.setData({ busy: true, error: "", match: "", detail: null, editing: false, order: "", summary: "", history: [], notices: [] });
+    this.setData({ busy: true, error: "", match: "", detail: null, editing: false, order: "", fulfillment: "", summary: "", history: [], notices: [] });
     try {
       const row = await waitlist.detail(id, { page, pageSize: 10 });
       if (!this.current(version)) return;
       if (row.customerId !== this.customerId || row.intentId !== id || row.page !== page || row.pageSize !== 10) throw new Error("请重新选择原客户");
+      if (this.sourceOrder && (!can("rental-os:order:view") || row.orderId !== this.sourceOrder))
+        throw new Error("原订单与候补的关联暂时无法核实，请返回原订单核对");
       const d = row.fields.demand;
       const at = (iso: string) => formatBusinessDateTime(iso, d.timeZone);
       const single = (!d.returnLocationId || d.returnLocationId === d.fulfillmentLocationId)
         && !d.alternativeLocations?.some(p => p.fulfillmentLocationId !== d.fulfillmentLocationId || p.returnLocationId && p.returnLocationId !== d.fulfillmentLocationId)
         && !d.services?.some(item => item.serviceLocationId && item.serviceLocationId !== d.fulfillmentLocationId);
       const order = can("rental-os:order:view") ? row.orderId ?? "" : "";
-      this.setData({ detail: row, single, order, editable: editable(row),
+      this.setData({ detail: row, single, order, returnToOrder: !!this.sourceOrder, editable: editable(row),
         summary: [statuses[row.status] + " · 修订 " + row.revision, this.location(d.fulfillmentLocationId) + " → " + this.location(d.returnLocationId ?? d.fulfillmentLocationId),
           order && row.associationPending && "订单已成立，候补关联待补齐，请核对原订单。",
-          fulfillmentModeLabel(d.fulfillmentMode), at(d.startAt) + " 至 " + at(d.endAt) + " · " + d.timeZone, "截止 " + at(row.expiresAt),
+          fulfillmentModeLabel(d.fulfillmentMode), "原候补租期 " + at(d.startAt) + " 至 " + at(d.endAt) + " · " + d.timeZone, "截止 " + at(row.expiresAt),
           ...d.lines.map(line => this.describe(line, d.lines)), d.budget && "预算 " + d.budget.amount + " " + d.budget.currency,
           "入队 " + at(row.queuedAt), row.fields.consent?.sms ? "本人已同意提醒" : "未开启提醒",
           (d.earliestStartAt || d.latestStartAt) && "弹性起租 " + at(d.earliestStartAt ?? d.startAt) + " 至 " + at(d.latestStartAt ?? d.startAt),
           ...this.services(d.services, d.timeZone),
           ...(d.alternativeLocations ?? []).map(option => "备选 " + fulfillmentModeLabel(option.fulfillmentMode) + " · " + this.location(option.fulfillmentLocationId) + " → " + this.location(option.returnLocationId ?? option.fulfillmentLocationId)),
           row.lastObservation && matches[row.lastObservation.status] + " · " + at(row.lastObservation.observedAt),
-          ...row.lastObservation?.reasons ?? [], ...row.lastObservation?.shortages.map(line => this.product(line.itemGroupId) + " · " + line.reason + " · 缺 " + (line.missingQuantity ?? "待核")) ?? []].filter(Boolean).join("\n"),
+          ...row.lastObservation?.reasons ?? [], ...row.lastObservation?.shortages.map(line => "原清单缺件 · " + this.product(line.itemGroupId) + " × " + (line.missingQuantity ?? "待核") + " · " + line.reason) ?? [],
+          row.status === "active" && editable(row) && "原候补仍在排队。机会过期或库存变化后，可重新核对整单。"].filter(Boolean).join("\n"),
         history: row.history.map(event => [event.revision, origins[event.source], actions[event.action] ?? event.action, at(event.occurredAt)].join(" · ")),
         notices: row.opportunities.map(notice => ({ id: notice.opportunityId, text: [stages[notice.status], "修订 " + notice.revision, at(notice.observedAt), "截止 " + at(notice.expiresAt),
+          Date.parse(notice.expiresAt) <= serverNow() && "该机会已过期",
           notice.reason && (noticeReasons[notice.reason] ?? "提醒原因待核实"), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
           notice.deliveredAt && "送达 " + at(notice.deliveredAt), notice.openedAt && "已打开 " + at(notice.openedAt)].filter(Boolean).join(" · ") })) });
+      if (order) void this.readFulfillment(row, order, version);
     } catch (error) { if (this.current(version)) this.fail(error); }
     finally { if (this.current(version)) this.setData({ busy: false }); }
   },
-  onOrder() { if (this.current(this.generation) && this.data.order && can("rental-os:order:view")) navigate(buildUrl(ROUTES.order, { id: this.data.order })); },
+  async readFulfillment(row: WaitlistDetail, id: string, version: number) {
+    const current = () => this.current(version) && can("rental-os:order:view") && this.data.order === id
+      && this.data.detail?.intentId === row.intentId && this.data.detail.revision === row.revision && this.data.detail.page === row.page;
+    if (!current()) return;
+    try {
+      const [order, source] = await Promise.all([getOrder(id), waitlist.orderSource(id)]);
+      if (!current()) return;
+      if (order.id !== id || order.tenantId !== currentSession()?.tenant.tenantId || order.customerType !== "personal"
+        || order.customerId !== row.customerId || (row.quoteId && row.quoteId !== order.quoteId) || source.orderId !== id
+        || source.source !== "intent" || source.intentId !== row.intentId || !plans[source.kind]
+        || source.revision !== (row.associationPending ? row.revision : row.revision - 1)) throw new Error();
+      const zone = row.fields.demand.timeZone;
+      const at = (iso?: string) => iso && Number.isFinite(Date.parse(iso)) ? formatBusinessDateTime(iso, zone) : "未提供";
+      const due = order.carrierRentalDueAt ?? order.effectiveEndAt ?? order.endAt;
+      // 拆批归还按原分配逐笔列出，缺少取还凭据的历史单不以预约时间代替。
+      const handovers = order.allocations.filter(item => ["picked_up", "returned", "consumed"].includes(item.status)).map(item => {
+        const line = order.lines.find(line => line.id === item.orderLineId);
+        const pickup = item.metadata?.pickupReceipt, returned = item.metadata?.returnReceipt;
+        if (item.orderId !== id || !line || pickup && pickup.orderLineId !== line.id || returned && returned.orderLineId !== line.id) throw new Error();
+        return [item.metadata?.itemGroupName || item.itemGroupId || line.itemGroupName, "× " + item.quantity, allocationStatusLabel(item.status),
+          "实际领取 " + at(pickup?.pickedUpAt), item.status === "returned" && "实际归还 " + at(returned?.returnedAt), returned?.batchId].filter(Boolean).join(" · ");
+      });
+      this.setData({ fulfillment: [order.orderNo + " · " + orderStatusLabel(order.status), plans[source.kind] + " · 修订 " + source.revision,
+        "订单清单 " + order.lines.map(line => line.itemGroupName + " × " + line.quantity + (line.cancelledQuantity ? "（已取消 " + line.cancelledQuantity + "）" : "")).join("、"),
+        "下单约定租期 " + at(order.startAt) + " 至 " + at(order.endAt) + " · " + zone,
+        order.fulfillmentLocationName + " → " + (order.returnLocationName ?? order.fulfillmentLocationName),
+        due !== order.endAt && "约定归还 " + at(due), ...handovers,
+        order.status === "cancelled" && [order.cancellationReason || "已撤单", at(order.cancelledAt), "原候补保留转单记录，重新找货需客户本人确认。"].join(" · ")
+      ].filter(Boolean).join("\n") });
+    } catch {
+      if (current()) this.setData({ fulfillment: "暂时无法核对成交与交接，请查看原订单。" });
+    }
+  },
+  onOrder() {
+    const workspace = currentSession()?.currentWorkspaceId, { detail, order } = this.data;
+    if (!this.current(this.generation) || !workspace || !order || detail?.orderId !== order
+      || detail.customerId !== this.customerId || !can("rental-os:order:view")) return;
+    const url = buildUrl(ROUTES.order, { id: order, waitlistCustomer: this.customerId, waitlistWorkspace: workspace });
+    if (this.sourceOrder === order && this.sourceWorkspace === workspace) {
+      const pages = getCurrentPages();
+      const previous = pages[pages.length - 2];
+      const options = (previous as { options?: Record<string, string> } | undefined)?.options;
+      if (previous?.route === ROUTES.order.slice(1) && options?.id === order) return back(url);
+      return redirect(url);
+    }
+    navigate(url);
+  },
   describe(line: WaitlistLine, lines: WaitlistLine[]) {
     return [this.product(line.itemGroupId) + " × " + line.quantity, line.parentLineId && "配套于 " + this.product(lines.find(p => p.lineId === line.parentLineId)?.itemGroupId),
       line.pricingGroupId && "租赁选项 " + line.pricingGroupId, line.usageQuantity && "使用量 " + line.usageQuantity, line.pricingUnit,

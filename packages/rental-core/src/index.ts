@@ -14,6 +14,7 @@ export * from "./fixed-compositions";
 export * from "./composition-accounting";
 export * from "./asset-receiving-sources";
 export * from "./asset-acquisitions";
+export * from "./asset-purchase-returns";
 export * from "./acquisition-cost-basis";
 export * from "./receipt-costs";
 export * from "./asset-accounting";

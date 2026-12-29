@@ -22,15 +22,23 @@ export function mayDelegate() {
   return mayReadCustomerWaitlist() && can("rental-core:waitlist:manage");
 }
 
+// 续期也可能收窄数据范围。页面和接待草稿要失效，原操作仍按原员工和空间取回。
+function pageScope() {
+  const user = currentSession()?.user;
+  return JSON.stringify([scope(), contextVersion(), user?.dataScope, user?.tenantDataScope,
+    mayReadCustomerWaitlist(), can("rental-core:waitlist:manage"), can("rental-core:catalog:view"),
+    can("rental-os:order:view"), can("rental-os:order:create")]);
+}
+
 // 接待页的姓名和一次性收件地址都不能证明会员身份。只暂存租赁条件，选定原客户后再取一次。
-let booking: { key: string; version: number; demand: WaitlistDemand } | undefined;
+let booking: { key: string; scope: string; demand: WaitlistDemand } | undefined;
 export function prepareWaitlistBooking(demand: WaitlistDemand) {
   if (!mayDelegate() || !can("rental-os:order:create")) throw new Error("请核对新建订单与候补代办权限");
-  booking = { key: newKey("booking"), version: contextVersion(), demand };
+  booking = { key: newKey("booking"), scope: pageScope(), demand };
   return booking.key;
 }
 export function currentWaitlistBooking(key: string) {
-  return booking?.key === key && booking.version === contextVersion() && mayDelegate() && can("rental-os:order:create");
+  return booking?.key === key && booking.scope === pageScope() && mayDelegate() && can("rental-os:order:create");
 }
 export function takeWaitlistBooking(key: string) {
   if (!currentWaitlistBooking(key)) return;
@@ -39,10 +47,10 @@ export function takeWaitlistBooking(key: string) {
   return demand;
 }
 export function captureWaitlist() {
-  const identity = scope(), version = contextVersion();
+  const identity = scope(), access = pageScope();
   if (!identity) throw new Error("请核对客户查看、候补与代办权限");
   const key = STORAGE_KEYS.waitlist + ":" + identity;
-  const current = () => identity === scope() && version === contextVersion();
+  const current = () => access === pageScope();
   const pending = () => {
     const saved = readRequiredStorage(key) as Pending | undefined;
     if (saved === undefined) return;

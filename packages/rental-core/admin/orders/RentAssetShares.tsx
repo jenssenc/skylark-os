@@ -18,6 +18,7 @@ export const pendingAttribution: Record<string, string> = {
   fulfillment_pending: "实际履约区间尚未结束",
   term_unverified: "原费用期间待核",
   allocation_unverified: "原分配、换货或交接记录待核",
+  no_chargeable_overlap: "实际取还与计租时段没有重叠，请核对取还记录和原计租时间",
   asset_scope_unavailable: "当前无法核齐参与资产的授权范围"
 };
 const returnLabels = { return_receipt: "归还实收", carrier_handoff: "承运交寄", return_disposition: "归还处置" };

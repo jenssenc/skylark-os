@@ -2,7 +2,7 @@
 import { ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
-import type { CompositionMemberSource } from "./fixed-compositions";
+import type { OperatingLot } from "./operating-lots";
 import type { UtilizationHistory } from "./asset-utilization-history";
 import type { UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { decodePossessionJson } from "./postgres-asset-possession";
@@ -10,20 +10,21 @@ import { confirmedRentSchema, LOT_RENT_METHOD, type LotRentPreview } from "./ord
 import { postgresUtc } from "./postgres-utc";
 
 type Slice = LotRentPreview["assets"][number]["slices"][number];
-type Portion = Pick<Slice, "quantity" | "pickupBatchId" | "returnId" | "returnKind"> & {
-  orderId: string; orderLineId: string; assigned: number; pickup: number; returned: number; recorded: number;
+export type LotPortion = Pick<Slice, "quantity" | "pickupBatchId" | "returnId" | "returnKind"> & {
+  orderId: string; orderLineId: string; assigned: number; lineQuantity: number; pickup: number; returned: number; recorded: number;
 };
 export interface LotPossessionMapping {
-  portions: ReadonlyMap<string, Portion>;
+  portions: ReadonlyMap<string, LotPortion>;
   from: number;
   until: number;
 }
 
 const limit = 10000;
 const overflow = () => new ServiceUnavailableException("经营批次的原交接超过读取上限，请缩小期间");
-type RentKey = { orderId: string; quoteLine: number };
-type FrozenRent = RentKey & { originalLineId: string | null; lineQuantity: number | null; body: unknown };
-export type LotSourceReader = (id: string) => Promise<CompositionMemberSource>;
+export type LotRead = { lot: OperatingLot; history: UtilizationHistory; until: number };
+type RentKey = { orderId: string; quoteLine: number; lotIds: string[] };
+type FrozenRent = Omit<RentKey, "lotIds"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown };
+export type LotSourceReader = (id: string) => Promise<OperatingLot>;
 
 // 一次真实归还可以按量归到多个批次。各份必须指向相同的交接，原分配数量只核对一次。
 function allocationTotals(shares: LotRentPreview["assets"]) {
@@ -46,8 +47,8 @@ function allocationTotals(shares: LotRentPreview["assets"]) {
 }
 
 // 一条归属涉及多个批次时，共同份额也要过原批次及本人范围。拆并后原修订仍可核对。
-async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number, lot: CompositionMemberSource,
-  sources: Map<string, CompositionMemberSource | null>, readLot: LotSourceReader) {
+async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number, lot: OperatingLot,
+  sources: Map<string, OperatingLot | null>, readLot: LotSourceReader) {
   for (const part of shares) {
     if (!sources.has(part.lotId)) {
       if (sources.size >= limit) throw overflow();
@@ -60,45 +61,53 @@ async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number
     }
     const source = sources.get(part.lotId);
     if (!source) return "scope_limited";
-    if (source.kind !== "lot" || source.id !== part.lotId || source.revision < part.lotRevision
+    // 查询窗可截短占有，实际份额却不能跨过原批次拆并时点。
+    const end = source.effectiveTo ? Date.parse(source.effectiveTo) : Infinity;
+    if (source.currency !== lot.currency || source.id !== part.lotId || source.revision < part.lotRevision
       || source.itemGroupId !== lot.itemGroupId || source.locationId !== lot.locationId || source.unit !== lot.unit
-      || recorded < Date.parse(source.sourceRecordedAt)
+      || recorded < Date.parse(source.recordedAt) || part.lotRevision === 2 && recorded < end
       || part.slices.some(slice => Date.parse(slice.pickedUpAt) < Date.parse(source.effectiveFrom)
-        || Date.parse(slice.returnedAt) > recorded)) return "source_conflict";
+        || Date.parse(slice.returnedAt) > Math.min(recorded, end))) return "source_conflict";
   }
 }
 
-/** 先按原租户、空间和批次找订单，再按当前订单及两端地点权限批读。返回值不带金额、办理人和凭证正文。 */
-export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot: CompositionMemberSource,
-  history: UtilizationHistory, until: number, readLot: LotSourceReader): Promise<LotPossessionMapping> {
+/** 同池同窗只查一次原确认行。一行可分给多个实际批次，订单权限和缺口按命中批次核对。 */
+export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readLot: LotSourceReader) {
   const { tenantId, workspaceId, locations } = scope;
-  const from = Date.parse(lot.effectiveFrom);
-  const portions = new Map<string, Portion>();
-  const mapping = { portions, from, until };
-  // 归属必须在实收后确认。窗前已确认的旧单、截至时点之后才登记的份额不参与本次权限缺口和读取上限。
-  // 非标准时点仍交原合同复核，避免异常原件既不计量也不留缺口。
-  const start = new Date(Math.max(from, history.start));
-  const matches = await tx.$queryRaw<RentKey[]>(sql`SELECT r."orderId",r."quoteLine" FROM rental_confirmed_rent r
-    JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
-    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND o."createdAt"<${postgresUtc(new Date(until))}
-      AND r.body->>'method'=${LOT_RENT_METHOD} AND r.body->'assets' @> jsonb_build_array(jsonb_build_object('lotId',${lot.id}::text))
+  const { lot: pool, history: window } = reads[0];
+  const targets = new Map(reads.map(read => [read.lot.id, { ...read, seen: new Set<string>(),
+    portions: new Map<string, LotPortion>(), from: Date.parse(read.lot.effectiveFrom) }]));
+  const start = new Date(window.start);
+  const matches = await tx.$queryRaw<RentKey[]>(sql`SELECT r."orderId",r."quoteLine",selected.ids AS "lotIds"
+    FROM rental_confirmed_rent r JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
+    CROSS JOIN LATERAL (SELECT array_agg(DISTINCT share->>'lotId') AS ids
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'assets')='array' THEN r.body->'assets' END) AS parts(share)
+      WHERE share->>'lotId' IN (${join([...targets.keys()])})) selected
+    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND o."createdAt"<${postgresUtc(new Date(window.end))}
+      AND r.body->>'method'=${LOT_RENT_METHOD} AND selected.ids IS NOT NULL
       AND CASE WHEN (r.body->>'recordedAt') ~ 'Z$' AND pg_input_is_valid(r.body->>'recordedAt','timestamp with time zone')
         THEN (r.body->>'recordedAt')::timestamptz > ${start}::timestamptz
-          AND (r.body->>'recordedAt')::timestamptz <= ${new Date(history.asOf)}::timestamptz
+          AND (r.body->>'recordedAt')::timestamptz <= ${new Date(window.asOf)}::timestamptz
         ELSE true END
     ORDER BY r."orderId",r."quoteLine" LIMIT ${limit + 1}`);
-  if (!matches.length) return mapping;
+  if (!matches.length) return targets;
   if (matches.length > limit) throw overflow();
   const orderIds = [...new Set(matches.map(row => row.orderId))];
   const orders = await tx.rentalOrder.findMany({ where: { tenantId, workspaceId, id: { in: orderIds },
     AND: [scope.orders] }, select: { id: true, quoteId: true, currency: true, fulfillmentLocationId: true, returnLocationId: true } });
   const visible = new Map(orders.filter(order => !locations || locations.includes(order.fulfillmentLocationId)
     && (!order.returnLocationId || locations.includes(order.returnLocationId))).map(order => [order.id, order]));
-  if (visible.size !== orderIds.length) history.gap("scope_limited", from, until);
-  const keys = matches.filter(row => visible.has(row.orderId));
-  const seen = new Set<string>();
-  // 仅在本次读取的事务内复用已核的批次。
-  const sources = new Map<string, CompositionMemberSource | null>([[lot.id, lot]]);
+  const restricted = new Set<string>();
+  const keys = matches.filter(row => {
+    if (visible.has(row.orderId)) return true;
+    for (const id of row.lotIds) restricted.add(id);
+    return false;
+  });
+  for (const id of restricted) {
+    const target = targets.get(id)!;
+    target.history.gap("scope_limited", target.from, target.until);
+  }
+  const sources = new Map<string, OperatingLot | null>(reads.map(({ lot }) => [lot.id, lot]));
   // 一笔原确认正文上限 256 KiB。报价行序号绑定原型号和件数，订单收费行再绑定原订单行。
   // 原价单或库存快照失配时保留归集正文，仅标记本次交接的窗口。
   const batchSize = 64;
@@ -112,7 +121,7 @@ export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot:
       FROM rental_confirmed_rent r JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId"
         AND o.id=r."orderId"
       LEFT JOIN rental_order_lines l ON l."orderId"=o.id AND l.id=r.body->>'orderLineId'
-        AND l."inventoryMode"='quantity' AND l."itemGroupId"=${lot.itemGroupId} AND l."cancelledQuantity"=0
+        AND l."inventoryMode"='quantity' AND l."itemGroupId"=${pool.itemGroupId} AND l."cancelledQuantity"=0
       LEFT JOIN rental_quotes q ON q.id=o."quoteId" AND q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
         AND q.request->'lines'->(r."quoteLine"-1) @> jsonb_build_object('itemGroupId',l."itemGroupId",'quantity',l.quantity)
         AND q."inventoryBasis"->>'version'='rental-quote-inventory-1'
@@ -122,49 +131,55 @@ export async function readLotMapping(tx: Tx, scope: UtilizationSourceScope, lot:
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
         AND (r."orderId",r."quoteLine") IN (${join(batch.map(row => sql`(${row.orderId},${row.quoteLine})`))})
       ORDER BY r."orderId",r."quoteLine"`);
-    if (records.length !== batch.length) history.gap("source_conflict", from, until, lot.id);
-    for (const row of records) {
-      const record = confirmedRentSchema.safeParse(decodePossessionJson(row.body)).data;
-      const order = visible.get(row.orderId);
-      if (!order || record?.method !== LOT_RENT_METHOD || record.orderId !== order.id || record.quoteLine !== row.quoteLine
-        || record.quoteId !== order.quoteId || record.currency !== order.currency) {
-        history.gap("source_conflict", from, until, lot.id);
+    const recordsByKey = new Map(records.map(row => [JSON.stringify([row.orderId, row.quoteLine]), row]));
+    for (const key of batch) {
+      const row = recordsByKey.get(JSON.stringify([key.orderId, key.quoteLine]));
+      const record = row && confirmedRentSchema.safeParse(decodePossessionJson(row.body)).data;
+      const order = visible.get(key.orderId);
+      if (!row || !order || record?.method !== LOT_RENT_METHOD || record.orderId !== order.id || record.quoteLine !== key.quoteLine
+        || record.quoteId !== order.quoteId || record.currency !== order.currency || record.currency !== pool.currency) {
+        for (const id of key.lotIds) {
+          const target = targets.get(id)!;
+          target.history.gap("source_conflict", target.from, target.until, id);
+        }
         continue;
       }
       const recorded = Date.parse(record.recordedAt);
-      if (recorded > history.asOf) continue;
-      const share = record.assets.find(item => item.lotId === lot.id);
-      if (!share) {
-        history.gap("source_conflict", from, until, lot.id);
-        continue;
-      }
-      if (!share.slices.some(slice => Date.parse(slice.pickedUpAt) < until && Date.parse(slice.returnedAt) > history.start)) continue;
-      const issue = await lotSourceIssue(record.assets, recorded, lot, sources, readLot);
+      if (recorded > window.asOf) continue;
+      const relevant = record.assets.filter(share => {
+        const target = targets.get(share.lotId);
+        return target && share.slices.some(slice => Date.parse(slice.pickedUpAt) < target.until && Date.parse(slice.returnedAt) > window.start);
+      });
+      if (!relevant.length) continue;
       const { totals, quantity } = allocationTotals(record.assets);
-      if (issue || record.orderLineId !== row.originalLineId || quantity !== row.lineQuantity) {
-        for (const slice of share.slices) history.gap(issue ?? "source_conflict",
-          Math.max(from, Date.parse(slice.pickedUpAt)), Math.min(until, Date.parse(slice.returnedAt)), lot.id);
-        continue;
-      }
-      for (const slice of share.slices) {
-        const { allocationId, quantity, pickupBatchId, returnKind, returnId } = slice;
-        const pickup = Date.parse(slice.pickedUpAt), returned = Date.parse(slice.returnedAt);
-        const total = totals.get(allocationId);
-        const duplicate = seen.has(allocationId);
-        seen.add(allocationId);
-        if (seen.size > limit) throw overflow();
-        if (duplicate || !total || total.conflict) {
-          const previous = portions.get(allocationId);
-          if (previous) history.gap("source_conflict", previous.pickup, Math.min(previous.returned, until), lot.id);
-          portions.delete(allocationId);
-          history.gap("source_conflict", Math.max(from, pickup), Math.min(returned, until), lot.id);
+      const issue = await lotSourceIssue(record.assets, recorded, pool, sources, readLot);
+      for (const share of relevant) {
+        const { lot, from, until, history, seen, portions } = targets.get(share.lotId)!;
+        if (issue || record.orderLineId !== row.originalLineId || quantity !== row.lineQuantity) {
+          for (const slice of share.slices) history.gap(issue ?? "source_conflict",
+            Math.max(from, Date.parse(slice.pickedUpAt)), Math.min(until, Date.parse(slice.returnedAt)), lot.id);
           continue;
         }
-        if (returned <= history.start || pickup >= until) continue;
-        portions.set(allocationId, { orderId: order.id, orderLineId: record.orderLineId, assigned: total.assigned,
-          quantity, pickupBatchId, returnKind, returnId, pickup, returned, recorded });
+        for (const slice of share.slices) {
+          const { allocationId, quantity, pickupBatchId, returnKind, returnId } = slice;
+          const pickup = Date.parse(slice.pickedUpAt), returned = Date.parse(slice.returnedAt);
+          const total = totals.get(allocationId);
+          const duplicate = seen.has(allocationId);
+          seen.add(allocationId);
+          if (seen.size > limit) throw overflow();
+          if (duplicate || !total || total.conflict) {
+            const previous = portions.get(allocationId);
+            if (previous) history.gap("source_conflict", previous.pickup, Math.min(previous.returned, until), lot.id);
+            portions.delete(allocationId);
+            history.gap("source_conflict", Math.max(from, pickup), Math.min(returned, until), lot.id);
+            continue;
+          }
+          if (returned <= history.start || pickup >= until) continue;
+          portions.set(allocationId, { orderId: order.id, orderLineId: record.orderLineId, assigned: total.assigned, lineQuantity: row.lineQuantity,
+            quantity, pickupBatchId, returnKind, returnId, pickup, returned, recorded });
+        }
       }
     }
   }
-  return mapping;
+  return targets;
 }

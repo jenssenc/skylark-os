@@ -1,12 +1,12 @@
 /** 数量库存只沿原地点流水积分。经营批次在册从原接收、拆并与交接取证，不能以同名批号分配订单。 */
 import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
-import type { CompositionMemberSource } from "./fixed-compositions";
 import type { RentalRuleConfig } from "./contracts";
 import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
-import { readUtilizationPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
-import { readLotMapping, type LotSourceReader } from "./postgres-asset-utilization-lot";
+import { readLotPossessions, readStockPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { readLotMappings, type LotRead, type LotSourceReader } from "./postgres-asset-utilization-lot";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
 import { cleaningNamespace } from "./work-order-cleaning";
@@ -20,21 +20,22 @@ function bounded<T>(rows: T[]) {
 
 /** 批次取全部实际交接。地点库存核期初和窗内的退出流水，并补查已交接但窗后才登记的减量。 */
 async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: UtilizationSourceScope,
-  pool: UtilizationPool, history: UtilizationHistory, target: { lotId: string } | { opening: number }) {
+  pool: UtilizationPool, history: UtilizationHistory, target: { ids: string[] } | { opening: number }) {
   const end = postgresUtc(new Date(history.end));
   const through = postgresUtc(new Date(history.asOf));
-  const selected = "lotId" in target ? sql`d."lotId"=${target.lotId} AND d."handedOverAt"<${end}`
+  const selected = "ids" in target ? sql`d."lotId" IN (${join(target.ids)}) AND d."handedOverAt"<${end}`
     : sql`l.id IS NOT NULL AND LEAST(d."handedOverAt",l."createdAt")<${end}
         AND GREATEST(d."handedOverAt",l."createdAt")>=${postgresUtc(new Date(target.opening))}`;
-  type Handover = UtilizationExitAccess & { id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
+  type Handover = UtilizationExitAccess & { lotId: string; id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
   const rows = bounded(await tx.$queryRaw<Handover[]>(sql`
-    SELECT d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
+    SELECT d."lotId",d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
       x."createdBy",x."locationId",x."targetLocationId",
       (x.id IS NOT NULL AND x."itemGroupId"=l."itemGroupId" AND x."locationId"=l."locationId"
         AND l."quantityDelta"=-d.quantity AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId"
         AND l."operationType"=CASE x.type WHEN 'scrap' THEN 'scrap' ELSE 'retire' END
         AND l."entryKind"='single' AND d."handedOverAt"<=d."recordedAt"
         AND l."idempotencyKey"=('asset-exit:' || d."exitId") AND l.operator=d."recordedBy" AND l."maintenanceDelta"=0
+        AND l."maintenanceQuantity">=0 AND l."reservedQuantity">=0
         AND l."onHandAfter">=l."maintenanceQuantity"::bigint+l."reservedQuantity"
         AND l."onHandBefore"::bigint-l."onHandAfter"=d.quantity AND l."createdAt"<=${through}) AS verified
     ${utilizationExitSource}
@@ -48,48 +49,50 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: Uti
   return rows;
 }
 
-export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope,
-  lot: CompositionMemberSource, history: UtilizationHistory, readRentLot?: LotSourceReader) {
-  const { tenantId, workspaceId } = scope;
-  // 拆并只能终止原批次。由登记原件和拆并前后像核实数量、起止，防止按当前投影倒推历史份额。
-  const [index] = await tx.$queryRaw<{ effectiveTo: Date | null }[]>(sql`
-    SELECT l."effectiveTo" FROM rental_operating_lots l
-    JOIN rental_operating_lot_events e ON e."tenantId"=l."tenantId" AND e."workspaceId"=l."workspaceId"
-      AND e."lotId"=l.id AND e.revision=l.revision AND e.body->'after'=l.body
-    JOIN rental_operating_lot_events original ON original."tenantId"=l."tenantId" AND original."workspaceId"=l."workspaceId"
-      AND original."lotId"=l.id AND original.revision=1
-    WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.id=${lot.id} AND l.revision=${lot.revision}
-      AND l."locationId"=${lot.locationId} AND l."itemGroupId"=${lot.itemGroupId} AND l.quantity=${lot.quantity}
-      AND original.body->'before'='null'::jsonb AND original.body->>'recordedAt'=l.body->>'recordedAt'
-      AND original.body->>'recordedBy'=l."createdBy" AND (l.revision=1 OR (e.body->>'action'='restructure'
-        AND e.body->'before'=original.body->'after' AND e.body->>'recordedAt'=l.body->>'effectiveTo'
-        AND (l.body - '{revision,childIds,effectiveTo,updatedAt}'::text[])=
-          ((original.body->'after') - '{revision,childIds,effectiveTo,updatedAt}'::text[])))`);
-  if (!index || Date.parse(lot.sourceRecordedAt) > history.asOf) throw new ConflictException("经营批次依据已变化");
-  const end = Math.min(history.end, index.effectiveTo?.getTime() ?? history.end);
-  const activated = Date.parse(lot.effectiveFrom);
-  if (activated >= end || end <= history.start) return;
-  const exits = await stockHandovers(tx, scope, lot, history, { lotId: lot.id });
-  let from = activated, quantity = lot.quantity, sourceId = lot.id;
-  for (const exit of exits) {
-    const at = exit.at.getTime();
-    if (!exit.verified || at < from || at >= end || exit.quantity <= 0 || exit.quantity > quantity) {
-      history.gap("ledger_conflict", from, end);
-      return;
+/** 同一期间、型号和地点共用退出、订单行和分配查询。退出用交接时点永久减量，不能按今日余额倒扣整个历史。 */
+export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readRentLot?: LotSourceReader) {
+  const { lot: pool, history: window } = reads[0];
+  const ids = reads.map(read => read.lot.id);
+  const exits = await stockHandovers(tx, scope, pool, window, { ids });
+  const byLot = new Map<string, typeof exits>();
+  for (const row of exits) {
+    const rows = byLot.get(row.lotId) ?? [];
+    rows.push(row);
+    byLot.set(row.lotId, rows);
+  }
+  // 退出单标为已处置但交接行丢失，同样不能把完整批次算作仍在册。仅返回本次有权核对的批次键。
+  const missing = await tx.$queryRaw<{ id: string }[]>(sql`SELECT DISTINCT x."targetId" AS id FROM rental_asset_exits x
+    WHERE x."tenantId"=${scope.tenantId} AND x."workspaceId"=${scope.workspaceId} AND x.kind='lot'
+      AND x.status='disposed' AND x."targetId" IN (${join(ids)})
+      AND NOT EXISTS (SELECT 1 FROM rental_asset_exit_dispositions d WHERE d."tenantId"=x."tenantId"
+        AND d."workspaceId"=x."workspaceId" AND d."lotId"=x."targetId" AND d."exitId"=x.id)`);
+  const unlinked = new Set(missing.map(row => row.id));
+  for (const { lot, history, until } of reads) {
+    const activated = Date.parse(lot.effectiveFrom);
+    let from = activated, quantity = lot.quantity, sourceId = lot.id;
+    if (unlinked.has(lot.id)) {
+      history.gap("ledger_conflict", activated, until, lot.id);
+      continue;
     }
-    history.add("registered", sourceId, lot.locationId, from, at, quantity);
-    quantity -= exit.quantity;
-    from = at;
-    sourceId = exit.id;
+    for (const exit of byLot.get(lot.id) ?? []) {
+      const at = exit.at.getTime();
+      if (!exit.verified || at < from || at >= until || exit.quantity <= 0 || exit.quantity > quantity) {
+        history.gap("ledger_conflict", from, until, lot.id);
+        quantity = 0;
+        break;
+      }
+      history.add("registered", sourceId, lot.locationId, from, at, quantity);
+      quantity -= exit.quantity;
+      from = at;
+      sourceId = exit.id;
+    }
+    history.add("registered", sourceId, lot.locationId, from, until, quantity);
+    if (!readRentLot) history.gap("scope_limited", activated, quantity ? until : from);
   }
-  history.add("registered", sourceId, lot.locationId, from, end, quantity);
-  if (!readRentLot) {
-    history.gap("scope_limited", activated, quantity ? end : from);
-    return;
+  if (readRentLot) {
+    const mappings = await readLotMappings(tx, scope, reads, readRentLot);
+    await readLotPossessions(tx, scope, pool, [...mappings.values()]);
   }
-  // 退出只改变在册数量。已确认的实际归还晚于整批退出时，仍保留原区间供积分器标注超量。
-  const mapping = await readLotMapping(tx, scope, lot, history, end, readRentLot);
-  if (mapping.portions.size) await readUtilizationPossession(tx, scope, { ...lot, mapping }, history, []);
 }
 
 /** 旧整批恢复按处置时点修正流水默认时间。清洁分次恢复的流水时间即本次交接时间，不能套用最后一次恢复时点。 */
@@ -251,24 +254,46 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       .includes(row.operationType)).map(row => row.id));
   for (const exit of exits) timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
   readStockTimeline(history, locationId, entries, balance, timings);
-  const { byReservation } = await readUtilizationPossession(tx, scope, pool, history, []);
+  const { byReservation } = await readStockPossession(tx, scope, pool, history);
   // 实际逾期可跨过整个查询窗。即使计划到期在窗前，也要核对未释放份额和窗内才释放的原领取凭据。
   const from = new Date(history.start);
-  const reservations = await tx.rentalReservation.findMany({ where: { ...where, createdAt: { lt: new Date(history.end) },
-    OR: [{ endAt: { gt: from } }, { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: from } }],
-    order: { tenantId, workspaceId, AND: [scope.orders] } }, select: {
+  const reservationWindow: Prisma.RentalReservationWhereInput = { ...where, createdAt: { lt: new Date(history.end) },
+    OR: [{ endAt: { gt: from } }, { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: from } }] };
+  const returnWindow = { ...where, assetId: null, receivedAt: { lt: new Date(history.end) }, bufferUntil: { gt: from } };
+  const visible = { tenantId, workspaceId, AND: [scope.orders] };
+  if (Object.keys(scope.orders).length) {
+    // 未分配的预占或异地归还可能没有本池的分配行。只核获权池是否有缺口，不返回受限订单或交接时间。
+    const hidden = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, NOT: scope.orders,
+      OR: [{ reservations: { some: reservationWindow } }, { stockDispositions: { some: returnWindow } }] },
+      select: { workspaceId: true } });
+    if (hidden) history.gap("scope_limited");
+  }
+  const reservations = bounded(await tx.rentalReservation.findMany({ where: { ...reservationWindow, order: visible }, select: {
     id: true, createdAt: true, startAt: true, endAt: true, expiresAt: true, quantity: true, releasedQuantity: true, status: true,
-    orderLine: { select: { cancelledQuantity: true, orderId: true } }, orderId: true,
-    order: { select: { cancelledAt: true, actualRentalStartAt: true, ruleSnapshot: true } } },
-    orderBy: { id: "asc" }, take: maxRows + 1 });
+    orderLine: { select: { cancelledQuantity: true, orderId: true } }, orderId: true },
+    orderBy: { id: "asc" }, take: maxRows + 1 }));
+  // 仅在原事务内补获权订单的交接与两项冻结缓冲，不为每个型号带回整份规则正文。
+  const ids = [...new Set(reservations.map(row => row.orderId))];
+  type Booking = { id: string; cancelledAt: Date | null; actualRentalStartAt: Date | null; rule: RentalRuleConfig };
+  const bookings = ids.length ? await tx.$queryRaw<Booking[]>(sql`
+    SELECT id,"cancelledAt","actualRentalStartAt",jsonb_build_object('fulfillment',jsonb_build_object(
+      'pickupBufferMinutes',"ruleSnapshot"#>'{fulfillment,pickupBufferMinutes}',
+      'returnBufferMinutes',"ruleSnapshot"#>'{fulfillment,returnBufferMinutes}')) AS rule
+    FROM rental_orders WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id IN (${join(ids)})`) : [];
+  const orders = new Map(bookings.map(row => [row.id, row]));
   // 换入预占从实物交接时创建。稳定订单行上的早期取消量已经从换入件数扣除，只追到原预占。
-  const cancellations = await stockCancellations(tx, scope, bounded(reservations)
+  const cancellations = await stockCancellations(tx, scope, reservations
     .filter(row => row.orderLine.cancelledQuantity > 0 && !byReservation.get(row.id)?.exchange).map(row => row.id));
   for (const row of reservations) {
     const pickup = byReservation.get(row.id), created = row.createdAt.getTime();
+    const order = orders.get(row.orderId);
+    if (!order) {
+      history.gap("reservation_missing", created, history.end, row.id);
+      continue;
+    }
     const start = pickup?.reservedStart ?? row.startAt.getTime();
     // 超时任务最终写入 CANCELLED。原软预占在 expiresAt 已失效，扫描延迟不能延长占用。
-    const end = Math.min(row.endAt.getTime(), row.order.cancelledAt?.getTime() ?? Infinity, row.expiresAt?.getTime() ?? Infinity);
+    const end = Math.min(row.endAt.getTime(), order.cancelledAt?.getTime() ?? Infinity, row.expiresAt?.getTime() ?? Infinity);
     const until = Math.min(end, pickup?.start ?? history.end, history.end);
     const change = cancellations.get(row.id), cancelled = change ? change.quantity : 0;
     if (row.orderLine.orderId !== row.orderId || row.quantity <= 0 || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity
@@ -279,11 +304,11 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       continue;
     }
     if (row.orderLine.cancelledQuantity && !pickup?.exchange && !change || (row.status === "EXPIRED" || row.status === "SOFT") && !row.expiresAt
-      || row.status === "CANCELLED" && !row.order.cancelledAt) {
+      || row.status === "CANCELLED" && !order.cancelledAt) {
       history.gap("reservation_missing", created, end, row.id);
       continue;
     }
-    const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig;
+    const { rule } = order;
     if (cancelled && change?.at) readReservationTimeline(history, change.id, locationId, cancelled, start, row.endAt.getTime(),
       created, Math.min(until, change.at.getTime()), rule);
     const kept = row.quantity - cancelled;
@@ -295,14 +320,13 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
       continue;
     }
     if ((row.status === "FULFILLED" || row.status === "RELEASED") && pickup?.quantity !== kept) {
-      history.gap("pickup_missing", row.order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
+      history.gap("pickup_missing", order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
       continue;
     }
     if (!pickup && row.releasedQuantity > cancelled) history.gap("reservation_missing", created, until, row.id);
     else readReservationTimeline(history, row.id, locationId, kept, start, row.endAt.getTime(), created, until, rule);
   }
-  const returns = await tx.rentalStockDisposition.findMany({ where: { ...where, assetId: null, receivedAt: { lt: new Date(history.end) },
-    bufferUntil: { gt: new Date(history.start) }, order: { tenantId, workspaceId, AND: [scope.orders] } },
+  const returns = await tx.rentalStockDisposition.findMany({ where: { ...returnWindow, order: visible },
     select: { id: true, receivedAt: true, bufferUntil: true, quantity: true }, orderBy: { id: "asc" }, take: maxRows + 1 });
   for (const row of bounded(returns)) history.add("buffer", row.id, locationId, row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
   return group.unit;

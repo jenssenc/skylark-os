@@ -1,5 +1,5 @@
 /** 正式候补 SDK。会话、工作区、未决操作保留由原宿主负责；写请求不在刷新后自动重投。 */
-import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
+import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistConversionPage, WaitlistConversionQuery, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
   WaitlistDetail, WaitlistListQuery, WaitlistMatch, WaitlistOrderInput, WaitlistOrderSource, WaitlistOriginal, WaitlistPage, WaitlistPeriod,
   WaitlistPaging, WaitlistQuoteInput, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery, WaitlistStatistics } from "../src/waitlist";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
@@ -41,9 +41,11 @@ export function createRentalWebsiteWaitlistClient(authedJson: <T>(path: string, 
   return personal((path, body, key) => authedJson("/waitlist" + path, { method: body ? "POST" : "GET",
     cache: "no-store", body: body && JSON.stringify(body), headers: key ? { "Idempotency-Key": key } : undefined }));
 }
-export function createRentalStaffWaitlistApi({ request }: RentalStaffClientPorts) {
-  const call: Transport = (path, data, idempotencyKey) => request("/rental/v1/waitlist" + path,
+function employeeTransport({ request }: RentalStaffClientPorts): Transport {
+  return (path, data, idempotencyKey) => request("/rental/v1/waitlist" + path,
     { method: data ? "POST" : "GET", data, idempotencyKey, replayAfterRefresh: false });
+}
+function employee(call: Transport) {
   return {
     ...common(call),
     list: (query: WaitlistStaffListQuery = {}) => call<WaitlistPage>("/list", query),
@@ -56,4 +58,12 @@ export function createRentalStaffWaitlistApi({ request }: RentalStaffClientPorts
     insight: (period: WaitlistPeriod) => call<import("../src/waitlist").WaitlistInsight>("/insight", period),
     statistics: (period: WaitlistPeriod) => call<WaitlistStatistics>("/statistics", period)
   };
+}
+// 员工小程序只提供 staff 白名单内的动作；后台订单页另有原报价及转单明细读口。
+export function createRentalStaffMiniProgramWaitlistApi(ports: RentalStaffClientPorts) {
+  return employee(employeeTransport(ports));
+}
+export function createRentalStaffWaitlistApi(ports: RentalStaffClientPorts) {
+  const call = employeeTransport(ports);
+  return { ...employee(call), conversions: (query: WaitlistConversionQuery) => call<WaitlistConversionPage>("/conversions", query) };
 }

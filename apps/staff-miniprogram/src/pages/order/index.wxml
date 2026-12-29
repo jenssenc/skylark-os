@@ -18,6 +18,7 @@
     <view class="section order-heading">
       <view class="row row--between"><view class="title">#{{orderNo}}</view><status-tag label="{{status}}" tone="{{tone}}" small="{{true}}"></status-tag></view>
       <view class="order-heading__meta">下单时间：{{createdAt}}<text class="link small" bindtap="onCopy">复制订单号</text></view>
+      <view wx:if="{{cancellation}}" class="small mt-8">{{cancellation}}</view>
       <view wx:if="{{sourceAvailable}}" class="mt-16">
         <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
         <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>

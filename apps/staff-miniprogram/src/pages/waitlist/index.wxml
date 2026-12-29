@@ -60,7 +60,11 @@
             <button class="btn" data-action="cancel" bindtap="onSave" disabled="{{busy || pending}}">取消候补</button>
           </view>
           <button wx:if="{{detail.associationPending && order}}" class="btn" data-page="{{detail.page}}" bindtap="onHistory" disabled="{{busy}}">刷新候补</button>
-          <button class="btn" wx:if="{{order && customer}}" bindtap="onOrder">查看原订单</button>
+        </view>
+        <view wx:if="{{order}}" class="card">
+          <view class="strong">成交与当前履约</view>
+          <text class="note" selectable="true">{{fulfillment || '正在核对原订单…'}}</text>
+          <button class="btn mt-16" bindtap="onOrder" disabled="{{busy}}">{{returnToOrder ? '返回原订单' : '查看原订单'}}</button>
         </view>
         <view class="card"><view class="strong">修订与通知履历</view>
           <view class="note" wx:for="{{history}}" wx:key="*this">{{item}}</view>

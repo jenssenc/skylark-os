@@ -9,7 +9,9 @@ import type {
   RentalStockLedgerEntry,
   SaveRentalAssetRequest,
 } from "../../src/contracts";
-import type { RentalStaffAssetsPorts } from "./ports";
+import type { AssetExitAction, AssetExitCommand, AssetExitKind, AssetExitList, AssetExitListQuery, AssetExitReadQuery,
+  AssetExitReceipt, AssetExitSource, AssetExitView } from "../../src/asset-exit";
+import type { RentalStaffAssetsPorts, RentalStaffRequestOptions } from "./ports";
 
 const ASSET_TTL_MS = 30_000;
 
@@ -76,5 +78,40 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
     return request<RentalStockLedgerEntry[]>("/rental/v1/stock-ledger", { query: { itemGroupId: filters.itemGroupId, locationId: filters.locationId, batchNo: filters.batchNo, limit: filters.limit } });
   }
 
-  return { listAssets, invalidateAssets, getAsset, assetStatusHistory, saveAsset, listStockBalances, listStockLedger };
+  const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
+  async function exitRequest<T>(path: string, options: RentalStaffRequestOptions = {}): Promise<T> {
+    const version = contextVersion();
+    const result = await request<T>(path, { ...options, scope: "workspace", replayAfterRefresh: false });
+    assertContext(version);
+    return result;
+  }
+  function verifyReceipt(receipt: AssetExitReceipt, id: string, action: AssetExitAction, operationId: string): AssetExitReceipt {
+    if (receipt?.status === "unknown") return receipt;
+    if (!receipt || receipt.id !== id || receipt.operationId !== operationId || receipt.action !== action
+      || (receipt.status !== "committed" && receipt.status !== "rejected")) throw staleContext();
+    if (action === "dispose" && receipt.status === "committed") invalidateAssets();
+    return receipt;
+  }
+  return {
+    listAssets, invalidateAssets, getAsset, assetStatusHistory, saveAsset, listStockBalances, listStockLedger,
+    assetExitSource: (kind: AssetExitKind, id: string) => exitRequest<AssetExitSource>(
+      "/rental/v1/asset-exit-sources/" + encodeURIComponent(kind) + "/" + encodeURIComponent(id)),
+    assetExits: (query: AssetExitListQuery = {}) => exitRequest<AssetExitList>("/rental/v1/asset-exits", { query }),
+    assetExit: (id: string, query: AssetExitReadQuery = {}) => exitRequest<AssetExitView>(exitPath(id), { query }),
+    async commandAssetExit<A extends AssetExitAction>(id: string, action: A, data: AssetExitCommand<A>) {
+      const { operationId, expectedRevision } = data;
+      // 断线时实际交接可能已经提交，旧资产缓存也不能继续参与选择。核对只读原键。
+      if (action === "dispose") invalidateAssets();
+      const result = await exitRequest<AssetExitReceipt>(exitPath(id) + "/commands/" + encodeURIComponent(action), {
+        method: "POST", idempotencyKey: operationId, data
+      });
+      if (result?.status === "committed" && result.revision !== expectedRevision + 1
+        || result?.status === "rejected" && result.expectedRevision !== expectedRevision) throw staleContext();
+      return verifyReceipt(result, id, action, operationId);
+    },
+    async assetExitReceipt(id: string, action: AssetExitAction, operationId: string) {
+      const result = await exitRequest<AssetExitReceipt>(exitPath(id) + "/operations/" + encodeURIComponent(operationId), { query: { action } });
+      return verifyReceipt(result, id, action, operationId);
+    }
+  };
 }

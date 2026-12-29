@@ -16,7 +16,7 @@ import { assertInspectionRequiredResults } from "./inspection-result-validation"
 import { optionalUsageReading, usageDelta } from "./usage-reading";
 import { hasWholeEarlyReturnReduction } from "./early-return";
 import { quoteRentalLineSource } from "./quote-line-source";
-import { inventoryBasisGroups, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
+import { inventoryBasisGroups, assertInventoryBasisContext, assertRentalInventoryBasis, readInventoryDependencies } from "./quote-inventory-basis";
 import { selectDamageWaiver } from "./damage-waiver";
 import { inspectionClosureError } from "./inspection-customer-response";
 import { readFrozenInspectionTemplates, snapshotInspectionTemplate } from "./inspection-template-snapshot";
@@ -31,7 +31,7 @@ import type { CreateRentalAssetControlRequest, EmergencyRentalAssetControlReques
 import type { RentalBusinessContext as BusinessContext } from "./configuration-basis";
 import { capabilityRequirementRoots, resolveCapabilityRequirements } from "./capability-conditions";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
-import type { WaitlistDeficit } from "./waitlist-matching";
+import { WAITLIST_SUPPLY_BATCH_SIZE, type WaitlistDeficit } from "./waitlist-matching";
 import type { WaitlistEquipmentReview } from "./waitlist-matching-compatibility";
 import { readRentalCategoryCode, rentalDefaultWorkspaceName } from "./category-identity";
 import { normalizeBusinessOptionsForCategory, normalizeBusinessSettingsForCategory } from "./business-settings";
@@ -147,7 +147,8 @@ import {
 import { getRequestWorkspaceId, getRequestIdentity, getRequestStaffLocationIds } from "@rental-os/platform-server/request-identity";
 import { parseRentalAssetScheduleQuery } from "./asset-schedule-query";
 import type { RentalAssetSchedule } from "./asset-schedule";
-import { AssetUtilizationQuerySchema, type AssetUtilizationView } from "./asset-utilization";
+import { AssetUtilizationQuerySchema, CompositionUtilizationQuerySchema, type AssetUtilizationQuery,
+  type AssetUtilizationView, type CompositionUtilizationView } from "./asset-utilization";
 import { claimCreatedRentalWorkspaceConfiguration } from "./postgres-workspace-scope";
 import { ACTIVE_ASSIGNMENTS, allocationComplete } from "./allocation-policy";
 import { RentalStateRepository } from "./postgres-state";
@@ -1950,19 +1951,47 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const parsed = AssetUtilizationQuerySchema.safeParse(value);
     if (!parsed.success) throw new BadRequestException("请选择单件、批次或地点数量库存，并指定经营期间");
     const { startAt, endAt, ...target } = parsed.data;
+    if (!this.factStore.assetUtilization) throw new ServiceUnavailableException("经营时间读取未装配");
+    return this.utilizationRead(tenantId, [parsed.data], tx, observedAt, (asOf, zone) =>
+      this.factStore.assetUtilization!(tenantId, target, { startAt, endAt, asOf }, zone, tx));
+  }
+
+  /** 经营台内部批读。所有期间共用原 RepeatableRead 事务、观察时点和营业时区，按输入顺序返回。 */
+  async assetUtilizationBatch(tenantId: string, values: readonly AssetUtilizationQuery[], tx?: TTransaction,
+    observedAt?: string): Promise<AssetUtilizationView[]> {
+    const parsed = AssetUtilizationQuerySchema.array().min(1).max(100).safeParse(values);
+    if (!parsed.success) throw new BadRequestException("请指定一至一百个经营对象及期间");
+    if (!this.factStore.assetUtilizationBatch) throw new ServiceUnavailableException("经营期间批读未装配");
+    return this.utilizationRead(tenantId, parsed.data, tx, observedAt, (asOf, zone) =>
+      this.factStore.assetUtilizationBatch!(tenantId, parsed.data, asOf, zone, tx));
+  }
+
+  async fixedCompositionUtilization(tenantId: string, value: unknown, tx?: TTransaction,
+    observedAt?: string): Promise<CompositionUtilizationView> {
+    const parsed = CompositionUtilizationQuerySchema.safeParse(value);
+    if (!parsed.success) throw new BadRequestException("请指定固定组合及经营期间");
+    const { compositionId, startAt, endAt } = parsed.data;
+    if (!this.factStore.fixedCompositionUtilization) throw new ServiceUnavailableException("组合经营时间读取未装配");
+    return this.utilizationRead(tenantId, [parsed.data], tx, observedAt, (asOf, zone) =>
+      this.factStore.fixedCompositionUtilization!(tenantId, compositionId, { startAt, endAt, asOf }, zone, tx));
+  }
+
+  private async utilizationRead<T>(tenantId: string, ranges: { startAt: string; endAt: string }[],
+    tx: TTransaction | undefined, observedAt: string | undefined,
+    read: (asOf: string, zone: (current: TTransaction) => Promise<string>) => Promise<T>) {
     const asOf = tx && observedAt ? observedAt : new Date().toISOString();
-    if (!(Date.parse(startAt) < Date.parse(endAt) && Date.parse(endAt) <= Date.parse(asOf) && Date.parse(asOf) <= Date.now()))
+    const at = Date.parse(asOf);
+    if (!(at <= Date.now()) || ranges.some(row => !(Date.parse(row.startAt) < Date.parse(row.endAt) && Date.parse(row.endAt) <= at)))
       throw new BadRequestException("经营期间须早于观察时点且起止有效");
     const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
-    if (!this.factStore.assetUtilization || !this.configStore.readReadinessConfiguration)
-      throw new ServiceUnavailableException("经营时间读取未装配");
-    const result = await this.factStore.assetUtilization(tenantId, target, { startAt, endAt, asOf }, async current => {
+    if (!this.configStore.readReadinessConfiguration) throw new ServiceUnavailableException("经营时间读取未装配");
+    const result = await read(asOf, async current => {
       const config = await this.configStore.readReadinessConfiguration!(tenantId, workspaceId, current);
       const zone = config.businessSettings?.calendar.timeZone;
       if (config.tenantId !== tenantId || config.workspaceId !== workspaceId || !zone || !isValidTimeZone(zone))
         throw new ConflictException("经营时间缺少当前营业时区");
       return zone;
-    }, tx);
+    });
     if (this.workspaceOf(tenantId) !== workspaceId || identity !== requestFingerprint(getRequestIdentity()))
       throw new ForbiddenException("经营时间读取期间身份或范围变化");
     return result;
@@ -2000,6 +2029,20 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!this.factStore.assetAcquisition) throw new ServiceUnavailableException("取得凭证事实未装配");
     return this.acquisitionRead(tenantId, () => this.factStore.assetAcquisition!(tenantId, id, allowMissing));
   }
+  private purchaseReturns(tenantId: string) {
+    this.workspaceOf(tenantId);
+    if (!this.factStore.purchaseReturnRepository) throw new ServiceUnavailableException("采购退回原件未装配");
+    return this.factStore.purchaseReturnRepository();
+  }
+  async assetPurchaseReturns(tenantId: string, query: unknown): Promise<import("./asset-purchase-returns").PurchaseReturnView> {
+    return (await this.acquisitionRead(tenantId, () => this.purchaseReturns(tenantId).read(tenantId, query)))!;
+  }
+  commandPurchaseReturn(tenantId: string, claimId: string, input: import("./asset-purchase-returns").PurchaseReturnCommand, tx: TTransaction) {
+    return this.purchaseReturns(tenantId).command(tx, tenantId, claimId, input);
+  }
+  verifyPurchaseReturnReceipt(tenantId: string, original: import("./purchase-return-policy").OriginalReturn) {
+    return this.purchaseReturns(tenantId).verifyReceipt(tenantId, original);
+  }
   private exitRepository(tenantId: string) {
     this.workspaceOf(tenantId);
     if (!this.factStore.assetExitRepository) throw new ServiceUnavailableException("资产退出事实未装配");
@@ -2011,8 +2054,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   async assetExits(tenantId: string, query: unknown) {
     return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).list(tenantId, query)))!;
   }
-  async assetExit(tenantId: string, id: string) {
-    return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).read(tenantId, id)))!;
+  async assetExit(tenantId: string, id: string, query: unknown = {}) {
+    return (await this.acquisitionRead(tenantId, () => this.exitRepository(tenantId).read(tenantId, id, query)))!;
   }
   verifyAssetExitReceipt(tenantId: string, receipt: Exclude<import("./asset-exit").AssetExitReceipt, { status: "unknown" }>,
     proposal: import("./postgres-asset-exit").ExitReference | null) {
@@ -2565,7 +2608,70 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
   /** 候补沿本次原试算的价格、套装及周转依据读整单。复核均在同一只读业务快照内，正式建单仍须锁后重算。 */
   async readWaitlistSupply(tenantId: string, quote: RentalQuoteSnapshotV1, verify: (tx: TTransaction) => Promise<void>,
     reviewEquipment?: WaitlistEquipmentReview) {
-    const workspaceId = this.workspaceOf(tenantId), actor = getRequestIdentity(), binding = requestFingerprint(actor);
+    const [result] = await this.readWaitlistSupplyBatch(tenantId, [{ quote, verify, reviewEquipment }]);
+    return result;
+  }
+
+  async readWaitlistSupplyBatch(tenantId: string, checks: readonly {
+    quote: RentalQuoteSnapshotV1; verify: (tx: TTransaction) => Promise<void>; reviewEquipment?: WaitlistEquipmentReview;
+  }[]) {
+    if (!checks.length || checks.length > WAITLIST_SUPPLY_BATCH_SIZE) throw new BadRequestException("候补供给批量范围无效");
+    const workspaceId = this.workspaceOf(tenantId), binding = requestFingerprint(getRequestIdentity());
+    const assertCurrent = () => {
+      if (binding !== requestFingerprint(getRequestIdentity()) || this.workspaceOf(tenantId) !== workspaceId)
+        throw new ForbiddenException("候补观察期间身份或范围变化");
+    };
+    const { factStore } = this;
+    if (!factStore.observeWaitlistSupply) throw new ServiceUnavailableException("候补观察未装配");
+    const { customerId, fulfillmentLocationId: locationId } = checks[0].quote.request;
+    const catalog = new Set<string>(), required = new Set<string>(), consumables = new Set<string>(), stockIds = new Set<string>();
+    const plans = checks.map(({ quote, verify, reviewEquipment }) => {
+      if (quote.request.customerId !== customerId || quote.request.fulfillmentLocationId !== locationId)
+        throw new ForbiddenException("候补观察不能跨客户或取货地点");
+      const plan = this.waitlistSupplyPlan(tenantId, workspaceId, quote, verify, reviewEquipment);
+      for (const group of plan.basis.groups) {
+        catalog.add(group.id);
+        if (!plan.required.has(group.id)) continue;
+        required.add(group.id);
+        if (group.inventoryMode === RentalInventoryMode.Quantity || group.inventoryMode === RentalInventoryMode.Consumable)
+          stockIds.add(group.id);
+        if (group.inventoryMode === RentalInventoryMode.Consumable) consumables.add(group.id);
+      }
+      return plan;
+    });
+    if (catalog.size > 100) throw new BadRequestException("候补批量涉及的型号过多");
+    const result = await factStore.observeWaitlistSupply(tenantId, workspaceId, async tx => {
+      if (!factStore.readAvailabilitySnapshot) throw new ServiceUnavailableException("候补库存读取未装配");
+      // 原准入按地点排序锁定并逐项核能力。不能把同店自取的结论用于配送，或跳过异店归还。
+      assertCurrent();
+      await this.fulfillmentAdmission(tenantId, plans.flatMap(plan => plan.requirements), tx);
+      for (const plan of plans) {
+        assertCurrent();
+        await plan.verifyQuote(tx);
+      }
+      // 一次核原目录（含可选替换件），逐份与冻结的完整组成比对。实际扣量只用每份的必选池。
+      const groups = await readInventoryDependencies(this.configStore, tenantId, workspaceId, [...catalog], tx, "quote", assertCurrent);
+      const verified = [];
+      for (const plan of plans) {
+        assertCurrent();
+        assertInventoryBasisContext(plan.basis, plan.lines, groups);
+        verified.push({ plan, services: await plan.verifyBooking(tx) });
+      }
+      assertCurrent();
+      const [first, ...additional] = plans.map(plan => plan.window);
+      const snapshot = await factStore.readAvailabilitySnapshot(tenantId, workspaceId, { locationId,
+        itemGroupIds: [...required] }, tx, { ...first, additional, consumableIds: [...consumables], stockIds: [...stockIds] });
+      const capacities = [snapshot.waitlistCapacity, ...snapshot.waitlistAlternatives ?? []];
+      if (capacities.length !== plans.length) throw new ServiceUnavailableException("候补方案与库存窗口数量不符");
+      return verified.map(({ plan, services }, index) => plan.evaluate(snapshot, capacities[index], services));
+    });
+    assertCurrent();
+    return result;
+  }
+
+  private waitlistSupplyPlan(tenantId: string, workspaceId: string, quote: RentalQuoteSnapshotV1,
+    verify: (tx: TTransaction) => Promise<void>, reviewEquipment?: WaitlistEquipmentReview) {
+    const actor = getRequestIdentity();
     const { request, membershipSnapshot, serviceSnapshots = [], sourceSnapshot } = quote;
     if (!actor?.userId || actor.tenantId !== tenantId || actor.workspaceId !== workspaceId || actor.isSaasAdmin
       || sourceSnapshot?.actor.id !== actor.userId || sourceSnapshot.workspaceId !== workspaceId || sourceSnapshot.audience !== actor.audience
@@ -2575,20 +2681,32 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     const selected = [request.fulfillmentLocationId, request.returnLocationId ?? request.fulfillmentLocationId,
       ...serviceSnapshots.map(service => service.serviceLocationId)];
     if (locations && selected.some(id => !locations.includes(id))) throw new ForbiddenException("候补履约地点不可访问");
-    const { memberships, serviceCapacities, factStore } = this;
-    if (!factStore.observeWaitlistSupply || !memberships || !quote.categoryVersionId || typeof verify !== "function")
+    const { memberships, serviceCapacities } = this;
+    if (!memberships || !quote.categoryVersionId || typeof verify !== "function")
       throw new ServiceUnavailableException("候补缺少原库存、报价或会员读取能力");
     const groups = inventoryBasisGroups(quote.inventoryBasis, tenantId, workspaceId, request.lines);
     const period = bufferedRentalPeriod(request.startAt, request.endAt, quote.ruleSnapshot);
     this.validatePeriod(request.startAt, request.endAt);
-    const result = await factStore.observeWaitlistSupply(tenantId, workspaceId, async tx => {
-      await this.fulfillmentAdmission(tenantId, [{ locationId: request.fulfillmentLocationId,
-        capability: ["delivery", "onsite_delivery"].includes(request.fulfillmentMode) ? "delivery" : "pickup",
-        partner: request.fulfillmentMode === "partner_pickup_return" }, { locationId: selected[1], capability: "return" }], tx);
+    const locationId = request.fulfillmentLocationId;
+    const required = new Set(request.lines.map(line => line.itemGroupId!));
+    for (const group of groups) {
+      if (!required.has(group.id)) continue;
+      for (const part of group.bundleComponents) if (!part.optional) required.add(part.itemGroupId);
+    }
+    const basis = { ...quote.inventoryBasis!, groups };
+    const timeZone = quote.pricingContext?.timeZone;
+    if (!timeZone || !isValidTimeZone(timeZone)) throw new ServiceUnavailableException("候补缺少原报价营业时区");
+    const window = { startAt: request.startAt, endAt: request.endAt, categoryCode: quote.categoryCode, timeZone, reviewEquipment,
+      fulfillmentLocationId: locationId, returnLocationId: request.returnLocationId, ruleSnapshot: quote.ruleSnapshot };
+    const requirements: RentalFulfillmentRequirement[] = [{ locationId, capability:
+      ["delivery", "onsite_delivery"].includes(request.fulfillmentMode) ? "delivery" : "pickup",
+      partner: request.fulfillmentMode === "partner_pickup_return" }, { locationId: selected[1], capability: "return" }];
+    const verifyQuote = async (tx: TTransaction) => {
       await verify(tx);
       await validateNewQuoteCapabilitySnapshot(tx, workspaceId, quote);
       await validateQuotedCapabilityRequirements(tx, workspaceId, quote);
-      await assertRentalInventoryBasis(this.configStore, tenantId, workspaceId, request.lines, quote.inventoryBasis, tx);
+    };
+    const verifyBooking = async (tx: TTransaction) => {
       const rule = quote.ruleSnapshot.qualification;
       const qualification = await memberships.assertBookingQualificationForAction(tenantId, workspaceId, membershipSnapshot,
         rule, "submit", { minimumValidityFromAt: request.startAt, validThroughAt: request.endAt }, tx);
@@ -2612,28 +2730,19 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         services = batches.length === 1 ? batches[0] : { ...batches[0], available: batches.every(row => row.available),
           fingerprint: requestFingerprint(batches.map(row => row.fingerprint)) };
       }
-      if (!factStore.readAvailabilitySnapshot) throw new ServiceUnavailableException("候补库存读取未装配");
-      const locationId = request.fulfillmentLocationId;
-      // 全部替代关系都已随报价复核。只有本次明确选用的型号和必需件参加库存占用。
-      const required = new Set(request.lines.map(line => line.itemGroupId!));
-      for (const group of groups) {
-        if (!required.has(group.id)) continue;
-        for (const part of group.bundleComponents) if (!part.optional) required.add(part.itemGroupId);
-      }
-      const timeZone = quote.pricingContext?.timeZone;
-      if (!timeZone || !isValidTimeZone(timeZone)) throw new ServiceUnavailableException("候补缺少原报价营业时区");
-      const snapshot = await factStore.readAvailabilitySnapshot(tenantId, workspaceId, { locationId,
-        itemGroupIds: [...required] }, tx, { startAt: request.startAt, endAt: request.endAt, categoryCode: quote.categoryCode, timeZone, reviewEquipment,
-        fulfillmentLocationId: locationId, returnLocationId: request.returnLocationId, ruleSnapshot: quote.ruleSnapshot });
-      if (!snapshot.waitlistCapacity) throw new ServiceUnavailableException("候补缺少连续配货依据");
+      return services;
+    };
+    const evaluate = (snapshot: RentalAvailabilitySnapshot, capacity: RentalAvailabilitySnapshot["waitlistCapacity"],
+      services: Awaited<ReturnType<typeof verifyBooking>>) => {
+      if (!capacity) throw new ServiceUnavailableException("候补缺少连续配货依据");
       const deficits: WaitlistDeficit[] = [];
       const demand = { ...period, locationId, lines: request.lines.map(line => ({ itemGroupId: line.itemGroupId!, quantity: line.quantity })) };
       // 未实收的份额仍占用本次查询窗，连已有缺件的清单也须给出实物缺口。仅在不足时核对预计归还的影响。
-      const pending = snapshot.reservations.some(row => row.awaitingReturn
+      const pending = snapshot.reservations.some(row => required.has(row.itemGroupId) && row.awaitingReturn
         && (row.startAt > period.startAt || row.endAt < period.endAt));
       const physical = pending ? { ...snapshot, reservations: snapshot.reservations.map(row =>
         row.awaitingReturn ? { ...row, ...period } : row) } : snapshot;
-      const { confirmed, planned, qualified, equipment } = snapshot.waitlistCapacity;
+      const { confirmed, planned, qualified, equipment } = capacity;
       const inventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, qualified);
       // 在库且连续可排，但仅因单件的保险或检验日期不足时，归为条件受限，不能虚报缺货规模。
       if (!inventory.available && deficits.some(({ itemGroupId }) =>
@@ -2646,10 +2755,8 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         (planned.get(itemGroupId) ?? 0) > (qualified.get(itemGroupId) ?? 0)))
         && this.computeAvailability({ itemGroups: groups }, snapshot, demand, undefined, planned).available;
       return { inventory, deficits, services, equipment, pendingReturn, documentRestricted: false };
-    });
-    if (binding !== requestFingerprint(getRequestIdentity()) || this.workspaceOf(tenantId) !== workspaceId)
-      throw new ForbiddenException("候补观察期间身份或范围变化");
-    return result;
+    };
+    return { required, window, basis, lines: request.lines, requirements, verifyQuote, verifyBooking, evaluate };
   }
 
   /** ORIGINAL owner-Native read, not inventory reservation or commit evidence.

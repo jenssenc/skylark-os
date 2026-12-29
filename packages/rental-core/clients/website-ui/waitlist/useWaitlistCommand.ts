@@ -22,7 +22,7 @@ function restore(key: string): { blocked: boolean; pending?: Pending } {
 }
 
 export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt: WaitlistReceipt) => void,
-  onDenied: () => void, onRejected: () => void) {
+  onDenied: (status: number) => void, onRejected: () => void) {
   const key = "rental:waitlist:personal:v1:" + owner.operationScope;
   const current = useRef(false), locked = useRef(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
@@ -98,7 +98,7 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
       });
     } catch (failure) {
       if (current.current && owner.current()) {
-        if (failure instanceof AuthError && [401, 403].includes(failure.status)) onDenied();
+        if (failure instanceof AuthError && [401, 403].includes(failure.status)) onDenied(failure.status);
         setError(failure instanceof AuthError ? failure.message : failed);
       }
     } finally {

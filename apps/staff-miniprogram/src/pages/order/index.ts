@@ -44,9 +44,10 @@ function fundingChannelLabel(provider: string): string {
 Page({
   behaviors: [themeBehavior],
   data: { aiEntryActionsAvailable: false, aiEntryActionsContext: "", canReadInspectionTasks: false, aiInspectionTaskChoosing: false, aiInspectionTaskVisible: false, aiInspectionTaskLoading: false, aiInspectionTaskMessage: "",
-    sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false,
+    sourceAvailable: false, sourceText: "", sourceIntent: "", sourceBusy: false, cancellation: "",
     aiNativeEntryVisible: false, aiNativeTasks: [], aiNativePreviewTask: null, aiNativeSteps: [], aiNativeFields: [], aiNativeProposal: null, aiNativeSources: [], aiNativeMemories: [], aiNativeInspection: [], aiNativeOrderProjection: null, view: loadingState() as ViewState, id: "", orderNo: "", status: "", tone: "neutral", createdAt: "", customer: "", phone: "", customerCompany: "", customerRegion: "", period: "", pickupLocation: "", returnLocation: "", mode: "", itemLabel: "物品", pickupLabel: "领取", returnLabel: "归还", identifierLabel: "编号", hasDeliveryAddress: false, deliveryLabel: "配送", deliveryRecipient: "", deliveryPhone: "", deliveryPhoneCallable: "", deliveryAddressText: "", lines: [] as Array<{ id: string; name: string; quantity: number; imagePath: string; resources: Array<{ id: string; assetNo: string; quantity: number; statusLabel: string }> }>, totalQuantity: 0, amount: "", deposit: "", rentalAmount: "", discountAmount: "", serviceAmount: "", hasDiscount: false, hasService: false, hasActions: false, canConfirm: false, canAllocate: false, canPickup: false, canReturn: false, canCancel: false, canForceReleaseLock: false, operationLockOwner: "", operationLockExpiresAt: "", internalNotes: [] as RentalOrderInternalNote[], canAddInternalNote: false, internalNoteDraft: "", internalNotesBusy: false, showOfflinePayments: false, canRegisterOffline: false, canConfirmOffline: false, rentalOutstanding: 0, depositOutstanding: 0, rentalBalanceLabel: "—", offlineRegistrations: [] as Array<StaffOfflinePaymentRegistration & { instrumentLabel: string; methodLabel: string; amountLabel: string }>, offlineInstrument: "rental" as "rental" | "deposit", offlineInstrumentOptions: ["租金 / 费用", "押金"], offlineMethodOptions: ["现金", "银行转账"], offlineMethodIndex: 0, offlineAmount: "", offlineReason: "现场线下收款", offlineEvidenceId: "", offlineEvidencePath: "", hasOfflineFunding: false, onlineCollections: [] as Array<{ id: string; methodLabel: string; directionLabel: string; amountLabel: string; refund: boolean }>, hasOnlineCollections: false, canExpirePending: false, canMarkOverdue: false, isPickupOverdue: false, noticeSent: false, noShowNoticeAtLabel: "", pickupOverdueAtLabel: "", canSendNoShowNotice: false, canConfirmNoShow: false, canResumePickup: false, canExtend: false, currentEndLabel: "", extendOpen: false, extendDate: "", extendTime: "", extendMinDate: "", extendZoneHint: "", extendBusy: false, extendPreviewReady: false, extendPreview: null as null | { newEndLabel: string; payableLabel: string; depositDeltaLabel: string; hasDepositDelta: boolean; preAuthDeltaLabel: string; hasPreAuthDelta: boolean; rentalLabel: string; serviceLabel: string; hasService: boolean; billableUnits: number; paymentRequired: boolean; monthly: boolean }, extensionReviews: [] as Array<{ id: string; sequence: number; newEndLabel: string; amountLabel: string }>, hasInspectionExceptions: false, reviewBusy: false, busy: false, error: "" },
   order: undefined as RentalOrder | undefined,
+  waitlistOrigin: undefined as { workspace: string; customer: string } | undefined,
   extensions: [] as RentalOrderExtension[],
   inspections: [] as RentalInspectionRecord[],
   timeZone: "Asia/Shanghai",
@@ -68,6 +69,9 @@ Page({
   onLoad(query: Record<string, string>) {
     this.inspectionPageShown = false;
     this.clearInspectionReadContext();
+    if (query.waitlistWorkspace || query.waitlistCustomer) {
+      this.waitlistOrigin = { workspace: query.waitlistWorkspace, customer: query.waitlistCustomer };
+    }
     this.setData({ id: query.id ?? "" });
     this.offSubscription = subscriptionEvents.on(() => {
       const allowed = this.order?.status === "renting" && !(this.order.allocations ?? []).some((row) => row.status === "returned") && staffActionAccess("order.extend").allowed;
@@ -113,12 +117,26 @@ Page({
       this.clearInspectionReadContext();
       this.setData({ view: blockedState("无订单查看权限", "请联系管理员授权") }); return;
     }
+    // 员工只能在原经营空间接续。链接只用于交叉核对，不代表当前员工有权查看原客户或订单。
+    const origin = this.waitlistOrigin;
+    if (origin && (!origin.customer || origin.workspace !== currentSession()?.currentWorkspaceId
+      || !can("rental-core:waitlist:view") || !can("rental-os:member:view"))) {
+      this.clearInspectionReadContext();
+      this.setData({ view: blockedState("候补所属空间或权限已变化", "请在原经营空间从客户候补重新进入。") });
+      return;
+    }
     if (!this.order) this.setData({ view: loadingState() });
     try {
       const canReadInternalNotes = can("rental-os:order:view");
       const [order, context, groups, internalNotes] = await Promise.all([getOrder(this.data.id), loadContext(), listItemGroups().catch(() => []), canReadInternalNotes ? listInternalOrderNotes(this.data.id).catch(() => []) : Promise.resolve([] as RentalOrderInternalNote[])]);
       if (!work.current()) return;
       if (order.id !== work.orderId || !can("rental-os:order:view")) throw Error("原订单或当前查看权限已变化");
+      if (origin && (order.customerType !== "personal" || order.customerId !== origin.customer
+        || origin.workspace !== currentSession()?.currentWorkspaceId || !can("rental-core:waitlist:view") || !can("rental-os:member:view"))) {
+        this.clearInspectionReadContext();
+        this.setData({ view: blockedState("无法核对原订单", "请从原客户的候补清单重新进入。") });
+        return;
+      }
       this.order = order;
       this.setData({ sourceAvailable: order.customerType === "personal" && !!order.customerId && can("rental-core:waitlist:view") && can("rental-os:member:view") });
       this.inspectionLoadedScope = work.scopeKey;
@@ -171,6 +189,7 @@ Page({
       const deliveryPhonePlain = delivery?.phone ?? "";
       this.setData({
         aiEntryActionsAvailable: true,
+        cancellation: order.status === "cancelled" ? [order.cancellationReason || "已取消", order.cancelledAt && formatBusinessDateTime(order.cancelledAt, timeZone)].filter(Boolean).join(" · ") : "",
         aiEntryActionsContext: JSON.stringify([work.scopeKey, order.id, order.updatedAt, this.inspectionPageEpoch]),
         view: readyState(), canReadInspectionTasks: true, orderNo: order.orderNo, status: orderStatusLabel(order.status), tone: orderStatusTone(order.status), createdAt: formatBusinessDateTime(order.createdAt, timeZone), customer: order.customerName, customerCompany: "", customerRegion: "",
         phone: maskPhone(order.contactPhone), period: formatBusinessRange(order.startAt, order.effectiveEndAt ?? order.endAt, timeZone),
@@ -297,8 +316,11 @@ Page({
     finally { if (current()) this.setData({ sourceBusy: false }); }
   },
   onOpenIntent() {
-    if (this.inspectionPageShown && this.inspectionLoadedScope === inspectionPageScopeKey() && this.order?.customerId && this.data.sourceIntent && this.data.sourceAvailable)
-      navigate(buildUrl(ROUTES.waitlist, { id: this.order.customerId, intent: this.data.sourceIntent }));
+    const workspace = currentSession()?.currentWorkspaceId;
+    if (!workspace || !this.inspectionPageShown || this.inspectionLoadedScope !== inspectionPageScopeKey() || this.data.view.status !== "ready"
+      || !this.data.sourceAvailable || !this.data.sourceIntent || this.order?.id !== this.data.id || !this.order.customerId
+      || !can("rental-core:waitlist:view") || !can("rental-os:member:view") || !can("rental-os:order:view")) return;
+    navigate(buildUrl(ROUTES.waitlist, { id: this.order.customerId, intent: this.data.sourceIntent, workspace, order: this.order.id }));
   },
   onCustomer() { if (this.order?.customerId) navigate(buildUrl(ROUTES.customer, { id: this.order.customerId })); },
   onPickup() { navigate(buildUrl(ROUTES.pickup, { id: this.data.id })); },

@@ -1741,6 +1741,7 @@ const ENGLISH = {
   "实际履约区间尚未结束": "The actual fulfillment period is still open",
   "原费用期间待核": "The original charge period needs verification",
   "原分配、换货或交接记录待核": "Original allocations, exchanges or handovers need verification",
+  "实际取还与计租时段没有重叠，请核对取还记录和原计租时间": "The actual rental and billing periods do not overlap. Check the handover records and the original billing period.",
   "当前无法核齐参与资产的授权范围": "Current access does not cover every participating asset",
   "逐件金额为原始净租金试算，确认归集后才计入资产经营金额。": "These amounts preview original net rent by asset. Confirmed allocations are recorded separately.",
   "计租内实际持有小时": "Actual possession hours within the charge period",

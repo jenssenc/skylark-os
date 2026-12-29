@@ -118,6 +118,8 @@ import type { ReceiptCostAction } from "./receipt-costs";
 import { RentalAssetAcquisitionApplication } from "./asset-acquisition-application";
 import { RentalOperatingLotApplication } from "./operating-lot-application";
 import { RentalAssetExitApplication } from "./asset-exit-application";
+import { RentalPurchaseReturnApplication } from "./purchase-return-application";
+import type { PurchaseReturnAction } from "./asset-purchase-returns";
 import { RentalAssetAccountingApplication } from "./asset-accounting-application";
 import type { AssetPeriodTarget, AssetPeriodAction } from "./asset-accounting-period";
 import type { AssetExitAction, AssetExitKind } from "./asset-exit";
@@ -768,13 +770,26 @@ export class RentalCoreController {
   assetExitSource(@Req() req: AuthenticatedRequest, @Param("kind") kind: AssetExitKind, @Param("id") id: string) {
     return this.service.assetExitSource(req.user.tenantId, kind, id);
   }
+  @Get("asset-purchase-returns")
+  assetPurchaseReturns(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetPurchaseReturns(req.user.tenantId, query);
+  }
+  @Post("asset-purchase-returns/:claimId/commands")
+  commandPurchaseReturn(@Req() req: AuthenticatedRequest, @Param("claimId") claimId: string, @Body() body: unknown) {
+    return new RentalPurchaseReturnApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, claimId, body);
+  }
+  @Get("asset-purchase-returns/:claimId/operations/:operationId")
+  purchaseReturnReceipt(@Req() req: AuthenticatedRequest, @Param("claimId") claimId: string,
+    @Param("operationId") operationId: string, @Query("action") action: PurchaseReturnAction) {
+    return new RentalPurchaseReturnApplication(this.service, this.idempotent).read(req.user.tenantId, req.user.id, claimId, action, operationId);
+  }
   @Get("asset-exits")
   assetExits(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
     return this.service.assetExits(req.user.tenantId, query);
   }
   @Get("asset-exits/:id")
-  assetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
-    return this.service.assetExit(req.user.tenantId, id);
+  assetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.assetExit(req.user.tenantId, id, query);
   }
   @Post("asset-exits/:id/commands/:action")
   commandAssetExit(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("action") action: AssetExitAction, @Body() body: unknown) {

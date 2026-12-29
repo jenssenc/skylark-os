@@ -52,6 +52,7 @@
         <view wx:if="{{sourceAvailable}}" class="mt-16">
           <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
           <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>
+          <view wx:if="{{sourceIntent && order.status === 'cancelled'}}" class="small mt-8">订单已取消，原候补保留转单记录。可回到原候补重新找货。</view>
           <button wx:if="{{sourceIntent}}" class="btn mt-8" bindtap="onOpenIntent">查看原候补</button>
         </view>
       </view>

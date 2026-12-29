@@ -184,7 +184,7 @@ export interface AssetStateEntry { id: string; createdAt: Date; fromStatus: stri
 export interface AssetOrderEvidence { reservationOrders: ReadonlySet<string>; pickupOrders: ReadonlySet<string> }
 
 /** 同一事务可能写入多条同毫秒事件。顺序只由前后状态推导，分叉或断链的这段时间留待核。 */
-function assetTransitions(rows: readonly AssetStateEntry[]) {
+function assetTransitions(rows: readonly AssetStateEntry[], startAt: number) {
   const transitions: Array<{ at: number; first?: AssetStateEntry; last?: AssetStateEntry }> = [];
   for (let i = 0; i < rows.length;) {
     const start = i, at = rows[i++].createdAt.getTime();
@@ -198,7 +198,13 @@ function assetTransitions(rows: readonly AssetStateEntry[]) {
       transitions.push({ at });
       continue;
     }
-    const first = next.get(transitions.at(-1)?.last?.toStatus ?? null);
+    let first = next.get(transitions.at(-1)?.last?.toStatus ?? null);
+    if (at < startAt && start > 0) {
+      // 期初前只保留最近的整批。它与首次登记之间可以有其他事件，须从批内唯一链头恢复。
+      const endings = new Set([...next.values()].map(row => row.toStatus));
+      const heads = [...next.values()].filter(row => row.fromStatus === null || !endings.has(row.fromStatus));
+      first = heads.length === 1 ? heads[0] : undefined;
+    }
     let last = first;
     while (last) {
       next.delete(last.fromStatus);
@@ -250,7 +256,7 @@ export function readAssetTimeline(history: UtilizationHistory, states: readonly 
   if (exitedAt !== null && exitedAt < activatedAt) history.gap("source_conflict", exitedAt, activatedAt);
   if (activatedAt >= until || until <= history.start) return;
   const start = Math.max(activatedAt, history.start);
-  const transitions = assetTransitions(states);
+  const transitions = assetTransitions(states, history.start);
   const first = transitions[0]?.first;
   if (states.filter(row => row.source === "onboarding").length > 1) history.gap("source_conflict", start, until);
   if (!first || first.source !== "onboarding" || first.fromStatus !== null) {

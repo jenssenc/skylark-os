@@ -1,5 +1,5 @@
 /** 资产退出与处置回款。申请使用新 UUID，后续按同一退出单及修订办理。
- * GET asset-exit-sources/:kind/:id、asset-exits、asset-exits/:id
+ * GET asset-exit-sources/:kind/:id、asset-exits、asset-exits/:id。清单与详情可按原接收关联及当时已登记的时点回查。
  * POST asset-exits/:id/commands/:action，GET asset-exits/:id/operations/:operationId?action=...
  * 原收据只证明该次办理结果。实物凭据来自资产历史或库存流水，资金单独按原款核验。
  */
@@ -11,6 +11,7 @@ import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
 export const ASSET_EXIT_TYPES = ["retire", "scrap", "sell", "return_to_owner"] as const;
 export const ASSET_EXIT_KINDS = ["asset", "lot"] as const;
 export const ASSET_EXIT_STATUSES = ["proposed", "blocked", "checked", "approved", "rejected", "cancelled", "disposed"] as const;
+export const ASSET_EXIT_FUND_STATUSES = ["unpaid", "partial", "paid"] as const;
 export const ASSET_EXIT_ACTIONS = ["propose", "check", "approve", "reject", "cancel", "dispose", "receive", "reverse", "refund"] as const;
 export const ASSET_EXIT_CONFLICTS = ["source_changed", "ownership", "expired", "quantity", "in_use", "reservation",
   "handover", "work_order", "control", "in_transit", "deposit", "composition", "disposition", "exited"] as const;
@@ -62,12 +63,15 @@ export const ASSET_EXIT_COMMAND_SCHEMAS = {
   check: command, cancel: command, reject: command,
   approve: evidence.extend({ validUntil: instant }),
   dispose: evidence.extend({ handedOverAt: instant, quantity, approvalRevision: revision }),
-  receive: cash, reverse: adjust, refund: adjust
+  // 更正沿撤回原件重新核验。原收款、撤回及重登均保留自己的发生时间、办理人及原操作号。
+  receive: cash.extend({ correctsReversalId: z.string().uuid().optional() }), reverse: adjust, refund: adjust
 } as const;
 export type AssetExitCommand<A extends AssetExitAction = AssetExitAction> = z.infer<typeof ASSET_EXIT_COMMAND_SCHEMAS[A]>;
-export const AssetExitListQuerySchema = z.object({ after: z.string().uuid().optional(), kind: z.enum(ASSET_EXIT_KINDS).optional(),
+export const AssetExitReadQuerySchema = z.object({ asOf: instant.optional(), claimId: z.string().uuid().optional() }).strict();
+export type AssetExitReadQuery = z.infer<typeof AssetExitReadQuerySchema>;
+export const AssetExitListQuerySchema = AssetExitReadQuerySchema.extend({ after: z.string().uuid().optional(), kind: z.enum(ASSET_EXIT_KINDS).optional(),
   targetId: assetProfileId.optional(), locationId: assetProfileId.optional(), status: z.enum(ASSET_EXIT_STATUSES).optional(),
-  type: z.enum(ASSET_EXIT_TYPES).optional() }).strict();
+  type: z.enum(ASSET_EXIT_TYPES).optional(), fundStatus: z.enum(ASSET_EXIT_FUND_STATUSES).optional() });
 export type AssetExitListQuery = z.infer<typeof AssetExitListQuerySchema>;
 
 export interface AssetExitSource {
@@ -101,6 +105,8 @@ export interface AssetExitCashEntry {
   verification: "manual_evidence";
   action: "receive" | "reverse" | "refund";
   originalReceiptId: string | null;
+  /** 仅更正重登时存在，指向同一单的撤回记录。 */
+  correctsReversalId?: string;
   amount: number;
   currency: RentalCurrency;
   receiptReference: string;
@@ -112,7 +118,7 @@ export interface AssetExitCashEntry {
   operationId: string;
 }
 export interface AssetExitFunds {
-  status: "unpaid" | "partial" | "paid";
+  status: typeof ASSET_EXIT_FUND_STATUSES[number];
   received: number;
   reversed: number;
   refunded: number;
@@ -144,14 +150,35 @@ export interface AssetExitEvent {
   action: AssetExitAction; operationId: string; revision: number; status: AssetExitStatus;
   timeZone: string; recordedAt: string; recordedBy: string; reason: string; conflicts: AssetExitConflict[];
 }
-export interface AssetExitView {
+export interface AssetExitOrigin {
+  acquisitionId: string; acquisitionRevision: number; lineId: string; claimId: string;
+  receiptType: "asset_onboarding" | "stock_receive"; receiptId: string; locationId: string; linkedAt: string;
+  /** 目标所含原接收份额。多来源批次部分退出时，缺少确切份额不能推定从某行退出。 */
+  quantityInTarget: number; disposedQuantity: number | null;
+}
+interface AssetExitObservation {
+  /** 指定 asOf 时，按登记时间包含该时点。所有动作仍须回到实时视图办理。 */
+  observedAt: string; historical: boolean;
+}
+export interface AssetExitView extends AssetExitObservation {
   record: AssetExitRecord;
+  /** 缺少取得凭证或任一关联对象的读取范围时不提供来源明细。 */
+  origins: AssetExitOrigin[] | null;
+  /** record.source 冻结申请当时的份额。交接登记后的余额与查询时的余额分别提供，后续部分退出不改原件。 */
+  quantities: {
+    remainingAfterHandover: number | null;
+    exitedQuantity: number;
+    remainingQuantity: number;
+  };
   conflicts: AssetExitConflict[];
   history: AssetExitEvent[];
-  cash: AssetExitCashEntry[] | null;
+  /** balanceAfter 为本笔登记后整单余额。adjustableAmount 为截至查询时点的原笔剩余。 */
+  cash: Array<AssetExitCashEntry & { balanceAfter: AssetExitFunds; adjustableAmount?: number }> | null;
   timeZone: string;
 }
-export interface AssetExitList { rows: AssetExitRecord[]; after: string | null; nextAfter: string | null; timeZone: string }
+export interface AssetExitList extends AssetExitObservation { rows: AssetExitRecord[]; after: string | null; nextAfter: string | null; timeZone: string }
 export type AssetExitReceipt = { status: "unknown" }
   | { status: "committed"; id: string; action: AssetExitAction; operationId: string; revision: number; exitStatus: AssetExitStatus }
-  | { status: "rejected"; id: string; action: AssetExitAction; operationId: string; expectedRevision: number; message: string };
+  | { status: "rejected"; id: string; action: AssetExitAction; operationId: string; expectedRevision: number; message: string;
+      /** 原时点冲突只留类别。导航对象由退出详情按当前权限重读。 */
+      conflictCodes?: AssetExitConflict["code"][] };

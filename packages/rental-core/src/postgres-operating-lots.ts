@@ -293,7 +293,9 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     const currency = RENTAL_CURRENCY_CODES.find(code => code === record.currency);
     if (count > record.quantity || !currency) throw invalid();
     await scope.current();
-    return { ended: record.effectiveTo !== null || count === record.quantity, ownershipKnown: record.owner.kind !== "unknown",
+    return { ended: record.effectiveTo !== null || count === record.quantity, restructuredAt: record.effectiveTo,
+      ownershipKnown: record.owner.kind !== "unknown",
+      portions: roots.map(root => ({ source: root.source, quantity: record.portions.find(part => part.rootId === root.id)!.quantity })),
       source: { target: { kind: "lot", id, revision: record.revision, locationId: record.locationId }, label: record.label,
         itemGroupId: record.itemGroupId, unit: record.unit, quantity: record.quantity, exitedQuantity: count,
         remainingQuantity: record.effectiveTo ? 0 : record.quantity - count, ownerKind: record.owner.kind, ownerName: record.owner.name,

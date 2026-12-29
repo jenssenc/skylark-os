@@ -1,4 +1,7 @@
 import { useOrderEditor } from "../orders/useOrderEditor";
+import { rentalOrderSessionIdentity, rentalRecordRead } from "../orders/page-context";
+import { CorporateCreditLedger } from "./CorporateCreditLedger";
+import { canReadCorporateLedger, canRecordCorporateCredit, validLedger } from "./corporate-settlement";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { rentalCorporateMemberLocation } from "./pages";
 import { CorePage, useCorePageHost } from "@rental-os/platform-admin/core";
@@ -87,19 +90,7 @@ const dateTimeBinding = {
 };
 
 function currentCreditScope(context: RentalMembershipOperationContext) {
-  const auth = context.getSession();
-  const { currentSessionEpoch } = context.runtime;
-  return JSON.stringify([
-    currentSessionEpoch(),
-    auth.sessionVerified,
-    auth.tenant?.tenantId,
-    auth.currentWorkspaceId,
-    auth.user?.id,
-    auth.user?.permissions,
-    auth.user?.dataScope,
-    auth.user?.locationScope,
-    auth.user?.tenantMembership,
-  ]);
+  return rentalOrderSessionIdentity(context.getSession(), context.runtime.currentSessionEpoch());
 }
 import { EnterprisePortalConfiguration } from "./EnterprisePortalConfiguration";
 import { EnterpriseApplications } from "./EnterpriseApplications";
@@ -140,16 +131,6 @@ const creditStatusLabel: Record<CustomerCorporateCredit["status"], string> = {
   active: "启用",
   suspended: "暂停",
   revoked: "已撤销",
-};
-const creditEntryLabel: Record<CustomerCorporateCreditLedgerEntry["entryType"], string> = {
-  reserve: "占用额度",
-  release: "释放额度",
-  settle: "转为应收",
-  payment: "企业回款",
-  payment_allocation: "回款核销",
-  payment_reversal: "回款冲销",
-  allocation_reversal: "核销冲销",
-  adjust: "账务调整",
 };
 
 export function CorporateMembershipPage() {
@@ -202,13 +183,9 @@ function CorporateMembershipWorkspace({ scope }: { scope: string }) {
     hasTenantMembershipPermission("rental-os:corporate:view") || canManage || canEmployeeManage;
   const canViewCredit = hasTenantMembershipPermission("rental-os:corporate:view") || canManage;
   const canGrant = hasTenantMembershipPermission("rental-os:member:plan:manage");
-  const canFinanceManage = useRentalMembershipSession((state) =>
-    state.hasPermission("rental-os:finance:manage"),
-  );
-  const canReversePayment = canManage && canFinanceManage;
-  useRentalMembershipSession((state) => state.user);
-  useRentalMembershipSession((state) => state.currentWorkspaceId);
-  useRentalMembershipSession((state) => state.sessionVerified);
+  const session = useRentalMembershipSession();
+  const canReadLedger = canReadCorporateLedger(session);
+  const canReversePayment = canRecordCorporateCredit(session);
   const creditScope = currentCreditScope(context);
   const [creditBaseline, setCreditBaseline] = useState<CorporateCreditDraftBaseline>();
   const [selectedTarget, setSelected] = useState<CorporateMembershipMember>();
@@ -322,19 +299,62 @@ function CorporateMembershipWorkspace({ scope }: { scope: string }) {
   // An absent configuration is valid; React Query rejects undefined query data.
   const creditConfig = useQuery({
     queryKey: ["customer-credit", selected?.customerId, creditScope],
-    queryFn: async () => (await customerApi.credit(selected!.customerId)) ?? null,
+    queryFn: async () => {
+      const config = await customerApi.credit(selected!.customerId);
+      if (config && (config.customerId !== selected?.customerId || config.tenantId !== session.tenant?.tenantId))
+        throw new Error(t("资料已变更，请刷新后重新选择"));
+      return config ?? null;
+    },
     enabled: canViewCredit && Boolean(selected) && panel === "credit",
   });
+  const ledgerScope = JSON.stringify([creditScope, selected?.customerId]);
+  const [deniedLedger, setDeniedLedger] = useState<string>();
+  const activeLedger = canReadLedger && panel === "credit" && !!selected && creditConfig.isSuccess && !!creditConfig.data;
+  const creditRead = {
+    ...rentalRecordRead,
+    enabled: activeLedger && deniedLedger !== ledgerScope,
+    meta: { liveRefresh: false },
+  };
+  const currentLedger = () => creditScope === currentCreditScope(context) && !!selected && creditOwner.current === selected.customerId
+    && canReadCorporateLedger(getSession());
   const creditAccount = useQuery({
+    ...creditRead,
     queryKey: ["customer-credit-account", selected?.customerId, creditScope],
-    queryFn: () => customerApi.creditAccount(selected!.customerId),
-    enabled: canViewCredit && Boolean(creditConfig.data) && panel === "credit",
+    queryFn: async ({ signal }) => {
+      const account = await customerApi.creditAccount(selected!.customerId, signal);
+      if (signal.aborted || !currentLedger() || account?.customerId !== selected?.customerId || account.tenantId !== session.tenant?.tenantId
+        || !account.currency || ![account.creditLimit, account.reservedAmount, account.receivableAmount, account.availableAmount].every(Number.isFinite))
+        throw new Error(t("原企业账务范围已变化"));
+      return account;
+    },
   });
   const creditLedger = useQuery({
+    ...creditRead,
     queryKey: ["customer-credit-ledger", selected?.customerId, creditScope],
-    queryFn: () => customerApi.creditLedger(selected!.customerId),
-    enabled: canViewCredit && Boolean(creditConfig.data) && panel === "credit",
+    queryFn: async ({ signal }) => {
+      const rows = await customerApi.creditLedger(selected!.customerId, signal);
+      if (signal.aborted || !currentLedger() || !validLedger(rows, session.tenant!.tenantId, selected!.customerId))
+        throw new Error(t("原企业账务范围已变化"));
+      return rows;
+    },
   });
+  const reloadAccount = async () => {
+    const result = await creditAccount.refetch({ throwOnError: true, cancelRefetch: true });
+    if (!currentLedger() || !result.isSuccess || result.fetchStatus !== "idle") throw new Error(t("原企业账务范围已变化"));
+    return result.data;
+  };
+  const reloadLedger = async () => {
+    const result = await creditLedger.refetch({ throwOnError: true, cancelRefetch: true });
+    if (!currentLedger() || !result.isSuccess || result.fetchStatus !== "idle") throw new Error(t("原企业账务范围已变化"));
+    return result.data;
+  };
+  const refreshCredit = async () => {
+    if (!currentLedger()) throw new Error(t("原企业账务范围已变化"));
+    await Promise.all([reloadAccount(), reloadLedger()]);
+    setDeniedLedger(undefined);
+  };
+  const ledgerReady = creditRead.enabled && creditAccount.isSuccess && creditLedger.isSuccess
+    && !creditAccount.isPlaceholderData && !creditLedger.isPlaceholderData;
   const invoiceProfiles = useQuery({
     queryKey: ["customer-invoice-profiles", selected?.customerId, scope],
     queryFn: () => customerApi.invoiceProfiles(selected!.customerId),
@@ -1599,18 +1619,17 @@ function CorporateMembershipWorkspace({ scope }: { scope: string }) {
         style={{ marginBottom: 16 }}
       />
       {!creditConfig.data && <p className="muted">{t("尚未配置授信与账期")}</p>}
-      {creditConfig.data && (
+      {creditConfig.data && !canReadLedger && <Alert type="warning" showIcon title={t("查看企业原账需要完整的经营空间财务权限")} />}
+      {activeLedger && deniedLedger === ledgerScope && <Alert type="warning" showIcon title={t("原企业账务范围已变化")}
+        action={<ActionButton label={t("重新读取原账")} onAction={refreshCredit} />} />}
+      {creditRead.enabled && (
         <QueryState
+          key={ledgerScope}
           loading={creditAccount.isLoading || creditLedger.isLoading}
           error={creditAccount.error ?? creditLedger.error}
-          onRetry={() =>
-            Promise.all([
-              creditAccount.refetch({ throwOnError: true }),
-              creditLedger.refetch({ throwOnError: true }),
-            ])
-          }
+          onRetry={refreshCredit}
         >
-          {creditAccount.data && (
+          {ledgerReady && selected && creditAccount.data && creditLedger.data && (
             <>
               <ListSection title={t("当前账务余额")}>
                 <Descriptions
@@ -1698,82 +1717,22 @@ function CorporateMembershipWorkspace({ scope }: { scope: string }) {
                   action={<ActionButton label={t("读取原冲销收据")} onAction={observeReversal} />}
                 />
               )}
-              <ListSection
-                title={t("授信账务流水")}
-                style={{ marginTop: "var(--rental-layout-section-gap)" }}
-              >
-                <Table<CustomerCorporateCreditLedgerEntry>
-                  rowKey="id"
-                  size="small"
-                  onRefresh={() => creditLedger.refetch()}
-                  loading={creditLedger.isLoading}
-                  refreshing={creditLedger.isFetching}
-                  dataSource={creditLedger.data ?? []}
-                  pagination={{ defaultPageSize: 20 }}
-                  scroll={{ x: 960 }}
-                  columns={[
-                    {
-                      title: t("发生时间"),
-                      dataIndex: "occurredAt",
-                      render: (value: string) => new Date(value).toLocaleString(locale),
-                    },
-                    {
-                      title: t("业务类型"),
-                      dataIndex: "entryType",
-                      render: (value: CustomerCorporateCreditLedgerEntry["entryType"]) =>
-                        t(creditEntryLabel[value]),
-                    },
-                    {
-                      title: t("发生金额"),
-                      render: (_: unknown, row: CustomerCorporateCreditLedgerEntry) =>
-                        formatRentalMoney(row.amount, row.currency),
-                    },
-                    {
-                      title: t("占用变化"),
-                      render: (_: unknown, row: CustomerCorporateCreditLedgerEntry) =>
-                        formatRentalMoney(row.reservedDelta, row.currency),
-                    },
-                    {
-                      title: t("应收变化"),
-                      render: (_: unknown, row: CustomerCorporateCreditLedgerEntry) =>
-                        formatRentalMoney(row.receivableDelta, row.currency),
-                    },
-                    {
-                      title: t("订单"),
-                      dataIndex: "orderId",
-                      render: (value?: string) => value || "—",
-                    },
-                    { title: t("原因"), dataIndex: "reason" },
-                    {
-                      title: t("操作人"),
-                      dataIndex: "operator",
-                      render: (value?: string) => value || "—",
-                    },
-                    {
-                      title: t("操作"),
-                      key: "actions",
-                      render: (_: unknown, row: CustomerCorporateCreditLedgerEntry) =>
-                        row.entryType === "payment" && (
-                          <Button
-                            type="link"
-                            disabled={
-                              !canReversePayment ||
-                              reversalBlocked ||
-                              Boolean(reversalReference) ||
-                              reversePayment.isPending
-                            }
-                            onClick={() => {
-                              setReversalTarget(row);
-                              reversalForm.resetFields();
-                            }}
-                          >
-                            {t("冲销回款")}
-                          </Button>
-                        ),
-                    },
-                  ]}
-                />
-              </ListSection>
+              <CorporateCreditLedger
+                key={ledgerScope}
+                company={selected.corporateName || selected.name}
+                account={creditAccount.data}
+                rows={creditLedger.data}
+                refreshing={creditAccount.isFetching || creditLedger.isFetching || reversePayment.isPending}
+                current={currentLedger}
+                reloadAccount={reloadAccount}
+                reloadLedger={reloadLedger}
+                deny={() => setDeniedLedger(ledgerScope)}
+                canReverse={canReversePayment && !reversalBlocked && !reversalReference && !reversePayment.isPending}
+                onReverse={row => {
+                  setReversalTarget(row);
+                  reversalForm.resetFields();
+                }}
+              />
             </>
           )}
         </QueryState>
@@ -2443,7 +2402,7 @@ function CorporateMembershipWorkspace({ scope }: { scope: string }) {
         presentation="dialog"
         title={t("冲销原企业回款")}
         size={520}
-        open={Boolean(reversalTarget)}
+        open={ledgerReady && reversalTarget?.customerId === selected?.customerId && Boolean(reversalTarget)}
         onClose={() => {
           if (!reversePayment.isPending) {
             setReversalTarget(undefined);

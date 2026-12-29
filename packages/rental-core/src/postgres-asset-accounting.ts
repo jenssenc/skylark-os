@@ -16,6 +16,7 @@ import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
 import { RENT_CASH_FINANCE_READ } from "./confirmed-rent-cash";
 import { ASSET_EXIT_READ_CODES, ASSET_EXIT_CASH } from "./asset-exit";
+import { assertAssetPaymentReferenceAvailable } from "./postgres-asset-exit-storage";
 import { ASSET_PROFILE_READ_CODES } from "./asset-operating-profile";
 import { LOT_READ_CODES } from "./operating-lots";
 import { isValidTimeZone } from "./business-day";
@@ -160,6 +161,8 @@ export class RentalAssetAccountingRepository<Tx extends RentalCoreFactTransactio
     const { scope, current, facts, events, view } = await this.preview(tx,tenantId,target,input.month,input.action);
     const { workspaceId, actor } = scope;
     const event = recordPeriod(scope,facts,events,view,input,randomUUID());
+    // 期间与处置分表记录。持有同一空间锁时核查两边，避免一张资金凭证行重复入账。
+    if ("reference" in input) await assertAssetPaymentReferenceAvailable(tx, tenantId, workspaceId, input.reference);
     const { id,revision,recordedAt } = event, { action,operationId,month } = input;
     const body = { event, fingerprint: requestFingerprint({ tenantId,workspaceId,target,event }) };
     const count = await tx.$executeRaw(sql`INSERT INTO rental_asset_accounting_events

@@ -4,7 +4,7 @@ import { InputNumber } from "antd";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Checkbox, DatePicker, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
-import { ASSET_EXIT_COMMAND_SCHEMAS, ASSET_EXIT_TYPES, type AssetExitAction, type AssetExitCashEntry, type AssetExitCommand,
+import { ASSET_EXIT_COMMAND_SCHEMAS, ASSET_EXIT_TYPES, type AssetExitAction, type AssetExitCommand,
   type AssetExitFields, type AssetExitSource, type AssetExitType, type AssetExitView } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { OrderMoney } from "../orders/OrderDetailSummary";
@@ -16,9 +16,25 @@ export const exitActions: Record<AssetExitAction, string> = {
   receive: "核验处置收款", refund: "核验原款退款", reverse: "撤回收款登记"
 };
 export const taxes = { tax_included: "含税", tax_excluded: "未税", exempt: "免税" };
+
+type CashRow = NonNullable<AssetExitView["cash"]>[number];
+
+/** 当前可调余额由原收款投影提供。旧响应缺少余额时仍可查原件。 */
+export function receiptLimit(view: AssetExitView, receipt: CashRow) {
+  const { funds } = view.record;
+  if (!funds || !view.cash?.includes(receipt) || receipt.action !== "receive" || receipt.currency !== funds.currency) return;
+  if (!("adjustableAmount" in receipt)) return;
+  const limit = receipt.adjustableAmount;
+  return typeof limit === "number" && Number.isFinite(limit) && limit >= 0 && limit <= receipt.amount ? limit : undefined;
+}
 export type ExitEdit = { action: "propose"; source: AssetExitSource } |
-  { action: "refund" | "reverse"; view: AssetExitView; original: AssetExitCashEntry } |
-  { action: Exclude<AssetExitAction, "propose" | "refund" | "reverse">; view: AssetExitView };
+  { action: "refund" | "reverse"; view: AssetExitView; original: CashRow } |
+  { action: "receive"; view: AssetExitView; reversal?: CashRow } |
+  { action: Exclude<AssetExitAction, "propose" | "receive" | "refund" | "reverse">; view: AssetExitView };
+
+export function exitEditLabel(edit: ExitEdit) {
+  return edit.action === "receive" && edit.reversal ? "更正收款登记" : exitActions[edit.action];
+}
 
 type Fields = {
   type?: AssetExitType; recipient?: string; targetLocationId?: string; quantity?: number; ownerAuthorization?: string;
@@ -41,6 +57,7 @@ function commandFor(edit: ExitEdit, values: Fields) {
     case "dispose": return { ...base, quantity, evidenceReference, handedOverAt: instant, approvalRevision: edit.view.record.approval?.revision };
     case "receive": case "refund": case "reverse":
       return { ...base, evidenceReference, currency: edit.view.record.funds?.currency, amount, receiptReference: reference, occurredAt: instant,
+        ...(edit.action === "receive" && edit.reversal && { correctsReversalId: edit.reversal.id }),
         ...("original" in edit && { originalReceiptId: edit.original.id }) };
     default: return base;
   }
@@ -59,9 +76,12 @@ export function AssetExitEditor({ edit, places, disabled, submit, onClose, recov
   const at = (value: string) => new Intl.DateTimeFormat(locale, { timeZone: zone, dateStyle: "medium", timeStyle: "medium" }).format(new Date(value));
   const cash = action === "receive" || action === "refund" || action === "reverse";
   const original = "original" in edit ? edit.original : undefined;
+  const reversal = edit.action === "receive" ? edit.reversal : undefined;
+  const previous = edit.action === "receive" && reversal ? edit.view.cash?.find(row => row.id === reversal.originalReceiptId) : undefined;
   const corrections = "original" in edit ? edit.view.cash?.filter(row => row.originalReceiptId === edit.original.id) : undefined;
+  const limit = "original" in edit ? receiptLimit(edit.view, edit.original) : record?.funds?.outstanding;
   const approval = record?.approval;
-  const editor = useOrderEditor({ form, identity: JSON.stringify([action, source.target, record?.id, record?.revision, original?.id]), disabled,
+  const editor = useOrderEditor({ form, identity: JSON.stringify([action, source.target, record?.id, record?.revision, original?.id, reversal?.id]), disabled,
     onError: error => message.error(error instanceof Error ? error.message : t("请核对办理内容")),
     onSave: async values => {
       const input = ASSET_EXIT_COMMAND_SCHEMAS[action].safeParse(commandFor(edit, values));
@@ -75,8 +95,8 @@ export function AssetExitEditor({ edit, places, disabled, submit, onClose, recov
   });
   const required = [{ required: true }], text = [{ required: true, whitespace: true }];
   const format = (value: number) => <OrderMoney value={value} currency={record?.funds?.currency ?? record?.fields.sale?.currency ?? source.currency ?? undefined} />;
-  return <Drawer open title={t(exitActions[action])} onClose={dismiss} footer={
-    <SaveButton label={t(exitActions[action])} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
+  return <Drawer open title={t(exitEditLabel(edit))} onClose={dismiss} footer={
+    <SaveButton label={t(exitEditLabel(edit))} form={saveForm} pending={editor.busy} disabled={disabled} onSave={editor.submit} />}>
     <UnsavedChangesGuard dirty={editor.dirty} busy={editor.busy} />
     <RecordFacts items={[
       { key: "label", label: t("经营对象"), value: source.label + " · " + source.target.id },
@@ -91,6 +111,11 @@ export function AssetExitEditor({ edit, places, disabled, submit, onClose, recov
       ...(record?.fields.sale ? [{ key: "price", label: t("出售总价"), value: <>{format(record.fields.sale.amount)} · {t(taxes[record.fields.sale.taxBasis])}</> }] : []),
       ...(approval ? [{ key: "valid", label: t("批准有效期"), value: at(approval.approvedAt) + " — " + at(approval.validUntil) }] : []),
       ...(original ? [{ key: "original", label: t("原收款"), value: <>{original.receiptReference} · {format(original.amount)} · {at(original.occurredAt)}</> }] : []),
+      ...(reversal && previous ? [
+        { key: "previous", label: t("原收款"), value: <>{previous.receiptReference} · {format(previous.amount)} · {at(previous.occurredAt)}</> },
+        { key: "reversal", label: t("撤回收款登记"), value: <>{reversal.receiptReference} · {format(reversal.amount)} · {at(reversal.occurredAt)}</> }
+      ] : []),
+      ...(original && limit !== undefined ? [{ key: "limit", label: t("本笔未调整余额"), value: format(limit) }] : []),
       ...(record?.funds ? [{ key: "outstanding", label: t("待收金额"), value: format(record.funds.outstanding) }] : [])
     ]} />
     {corrections?.map(entry => <p key={entry.id}>{t(exitActions[entry.action])} · {entry.receiptReference} · {format(entry.amount)} · {at(entry.occurredAt)}</p>)}
@@ -140,9 +165,16 @@ export function AssetExitEditor({ edit, places, disabled, submit, onClose, recov
         label={t(action === "approve" ? "批准有效至" : action === "dispose" ? "实际交接时间" : "发生时间") + " · " + zone} {...businessDateBinding(zone)}>
         <DatePicker showTime needConfirm format="YYYY-MM-DD HH:mm:ss" showNow={false} /></Form.Item>}
       {(type === "sell" || cash) && <>
-        <Form.Item name="amount" label={t(cash ? "金额" : "出售总价") + " · " + (record?.funds?.currency ?? source.currency)} rules={required}>
-          <InputNumber min={0.01} precision={2} max={original?.amount ?? record?.funds?.outstanding} /></Form.Item>
-        <Form.Item name="reference" label={t(cash ? "资金凭证编号" : "原应收凭据")} rules={text}><Input maxLength={200} /></Form.Item>
+        <Form.Item name="amount" label={t(cash ? "金额" : "出售总价") + " · " + (record?.funds?.currency ?? source.currency)}
+          rules={[...required, { validator: async (_, amount?: number) => {
+            if (cash && amount != null && (limit == null || amount > limit)) throw new Error(t("请核对原凭证余额和本次金额"));
+          } }]}>
+          <InputNumber min={0.01} precision={2} max={limit} /></Form.Item>
+        <Form.Item name="reference" label={t(cash ? "资金凭证编号" : "原应收凭据")} rules={[...text,
+          { validator: async (_, value?: string) => {
+            if (edit.action !== "propose" && edit.view.cash?.some(row => row.receiptReference === value?.trim()))
+              throw new Error(t("该资金凭证行已登记，请核对原支出或处置款"));
+          } }]}><Input maxLength={200} /></Form.Item>
       </>}
       {(action === "propose" || action === "approve" || action === "dispose" || cash) && <Form.Item name="evidenceReference" label={t("核对依据")} rules={text}>
         <Input.TextArea rows={2} maxLength={1000} /></Form.Item>}

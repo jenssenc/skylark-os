@@ -1,5 +1,6 @@
 /** 申请时点的权属、审批、处置和原款各有自己的凭据。敏感字段沿退出详情的当前投影。 */
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { corePageKey, resolveCorePageLocation, type CorePageLocation } from "@rental-os/core-contracts";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
@@ -10,17 +11,18 @@ import { businessDateKey } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { rentalOrderLocation } from "../orders/pages";
 import { rentalWorkOrderLocation } from "../work-orders/pages";
-import { assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
-import { exitActions, exitTypes, taxes, type ExitEdit } from "./AssetExitEditor";
+import { assetExitLocation, assetPeriodLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
+import { exitActions, exitTypes, receiptLimit, taxes, type ExitEdit } from "./AssetExitEditor";
 import type { RentalCatalogPageContext } from "./page-context";
+import { PurchaseReturnLookup } from "./PurchaseReturnLookup";
 
 export const exitStates = { proposed: "待核对", blocked: "存在冲突", checked: "已核对", approved: "已批准", rejected: "已驳回", cancelled: "已撤销", disposed: "已交接" };
-const reasons: Record<AssetExitConflict["code"], string> = {
+export const exitConflictLabels: Record<AssetExitConflict["code"], string> = {
   source_changed: "原始来源已变化", ownership: "权属或授权待核", expired: "批准已过期", quantity: "可用数量不足", in_use: "出租中",
   reservation: "存在预占", handover: "交接未完成", work_order: "养护工单", control: "人工管控", in_transit: "调拨在途",
   deposit: "押金待处理", composition: "固定组合", disposition: "归还处置", exited: "已退出"
 };
-const funding = { unpaid: "未收款", partial: "部分收款", paid: "已收齐" };
+export const funding = { unpaid: "未收款", partial: "部分收款", paid: "已收齐" };
 const sources = { purchased: "自购", entrusted: "托管", leased: "租入", other: "其他来源", unknown: "来源待核" };
 const owners = { tenant: "本租户", external: "外部所有权人", unknown: "权属待核" };
 
@@ -47,16 +49,41 @@ export function ExitSource({ source }: { source: AssetExitSource }) {
 export function AssetExitDetails({ context, view, check, control }: { context: RentalCatalogPageContext; view: AssetExitView;
   check(): void; control(edit: ExitEdit): React.ReactNode }) {
   const { t, locale } = useLocale(), host = useCorePageHost();
-  const { record, history, conflicts, cash, timeZone } = view;
+  const { record, history, conflicts, cash, timeZone, quantities, origins, historical } = view;
+  const [params, setParams] = useSearchParams();
+  const focus = params.get("cashEntry");
+  const selected = cash?.find(row => row.id === focus);
+  const focusPayment = (id?: string) => {
+    check();
+    const next = new URLSearchParams(params);
+    if (id) next.set("cashEntry", id);
+    else next.delete("cashEntry");
+    setParams(next, { replace: true });
+  };
+  const clear = () => focusPayment();
+  const byId = new Map(cash?.map(row => [row.id, row]));
+  const related = new Map<string, string[]>();
+  for (const item of cash ?? []) {
+    const parent = item.originalReceiptId ?? item.correctsReversalId;
+    if (!parent) continue;
+    const children = related.get(parent) ?? [];
+    children.push(item.id);
+    related.set(parent, children);
+  }
+  const paymentLink = (id: string) => {
+    const item = byId.get(id);
+    return item ? <div key={id}><Button type="link" onClick={() => focusPayment(id)}>{item.receiptReference}</Button></div> : t("待核实");
+  };
   const { source, fields, approval, disposition, funds } = record;
   const { target, sale } = fields;
   const formatter = new Intl.DateTimeFormat(locale, { timeZone, dateStyle: "medium", timeStyle: "medium" });
   const at = (iso: string) => formatter.format(new Date(iso));
-  const period = (iso: string, tab: "recorded" | "investment") => {
+  const period = (iso: string, tab: "recorded" | "investment", entry: string) => {
     const month = businessDateKey(iso, timeZone).slice(0, 7);
-    return link(assetPeriodLocation(target.kind, target.id), month, { month, type: target.kind, tab }) ?? month;
+    return link(assetPeriodLocation(target.kind, target.id), month, { month, type: target.kind, tab, fromExit: record.id, entry }) ?? month;
   };
   const money = (value: number) => <OrderMoney value={value} currency={funds?.currency} />;
+  const units = (value?: number | null) => value == null ? t("待核实") : value + " " + source.unit;
   const targetPage: CorePageLocation = target.kind === "asset" ? rentalAssetLocation(target.id)
     : { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.operatingLotDetail.id, params: { lotId: target.id } };
   function link(page: CorePageLocation, text: string, filter?: Record<string, string>) {
@@ -80,13 +107,18 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
     }
   }
   const issues = (rows: AssetExitConflict[]) => rows.map(row => <div key={[row.code, row.resource, row.sourceId].join(":")}>
-    {t(reasons[row.code])} {conflictLink(row) ?? row.sourceId}</div>);
+    {t(exitConflictLabels[row.code])} {conflictLink(row) ?? row.sourceId}</div>);
   return <RecordDetailStack>
     <ListSection title={t(exitTypes[fields.type])} extra={<ExitStatus value={record.status} />}>
       <RecordFacts items={[
         { key: "id", label: t("退出单号"), value: record.id }, { key: "rev", label: t("修订"), value: record.revision },
         { key: "creator", label: t("申请人"), value: record.createdBy }, { key: "at", label: t("申请时间"), value: at(record.createdAt) + " · " + timeZone },
         { key: "quantity", label: t("退出数量"), value: fields.quantity + " " + source.unit }, { key: "recipient", label: t("接收方"), value: fields.recipient ?? "—" },
+        ...(disposition ? [{ key: "after", label: t("本次交接后剩余"), value: units(quantities?.remainingAfterHandover) }] : []),
+        { key: "currentExited", label: t(historical ? "已退出数量" : "当前累计退出"), value: units(quantities?.exitedQuantity) },
+        { key: "currentRemaining", label: t(historical ? "剩余数量" : "当前剩余数量"), value: units(quantities?.remainingQuantity) },
+        { key: "observation", label: t("截至时点"), value: at(view.observedAt) + " · " + timeZone },
+        ...(funds ? [{ key: "state", label: t("收款状态"), value: t(funding[funds.status]) }] : []),
         { key: "location", label: t("处置地点"), value: fields.targetLocationId ?? "—" }, { key: "request", label: t("申请原因"), value: record.reason },
         { key: "proof", label: t("核对依据"), value: fields.evidenceReference }, { key: "owner", label: t("所有权人授权依据"), value: fields.ownerAuthorization ?? "—" },
         ...(sale ? [{ key: "price", label: t("出售总价"), value: <OrderMoney value={sale.amount} currency={sale.currency} /> },
@@ -102,6 +134,18 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
       })}
     </>}>
       <ExitSource source={source} />
+      {origins && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitions.permissions) && (origins.length ?
+        <Table rowKey="claimId" dataSource={origins} pagination={false} scroll={{ x: "max-content" }} columns={[
+          { title: t("取得凭证"), render: (_, row) => <DataTableText primary={link({ coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id,
+            params: { acquisitionId: row.acquisitionId } }, row.acquisitionId, { claimId: row.claimId }) ?? row.acquisitionId}
+            secondary={t("修订") + " " + row.acquisitionRevision + " · " + row.lineId} /> },
+          { title: t("原接收份额"), render: (_, row) => <DataTableText primary={row.claimId} secondary={row.receiptId} /> },
+          { title: t("地点"), dataIndex: "locationId" }, { title: t("关联数量"), render: (_, row) => units(row.quantityInTarget) },
+          { title: t("实际交接数量"), render: (_, row) => disposition ? units(row.disposedQuantity) : "—" },
+          { title: t("登记时间"), render: (_, row) => at(row.linkedAt) },
+          { title: t("操作"), render: (_, row) => link(assetExitLocation(), t("资产退出"), {
+            claimId: row.claimId, ...(historical && { asOf: view.observedAt }) }) }
+        ]} /> : <p>{t("暂未查到匹配的原接收份额")}</p>)}
     </ListSection>
     {approval && <ListSection title={t("审批与实物交接")} extra={control({ view, action: "dispose" })}>
       <RecordFacts items={[
@@ -114,7 +158,10 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
           { key: "source", label: t(disposition.sourceType === "asset_history" ? "资产历史" : "库存流水"), value: disposition.sourceId }] : [])
       ]} />
       {disposition && <PhysicalRecord context={context} view={view} />}
+      {!historical && disposition && source.acquisitionSources.includes("purchased") && (fields.type === "retire" || fields.type === "return_to_owner") &&
+        <PurchaseReturnLookup context={context} source={{ exitId: record.id }} />}
     </ListSection>}
+    {focus && !selected && <Alert type="warning" title={t("当前无法核对这笔处置款")} action={<Button onClick={clear}>{t("清除回款定位")}</Button>} />}
     {funds && cash && <ListSection title={t("处置回款")} extra={control({ view, action: "receive" })}>
       <RecordFacts items={[
         { key: "state", label: t("收款状态"), value: t(funding[funds.status]) }, { key: "currency", label: t("币种"), value: funds.currency },
@@ -122,26 +169,46 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
         { key: "refunded", label: t("已退款"), value: money(funds.refunded) }, { key: "net", label: t("净回款"), value: money(funds.netReceived) },
         { key: "remaining", label: t("待收金额"), value: money(funds.outstanding) }
       ]} />
-      <Table dataSource={cash} rowKey="id" pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
-        { title: t("动作"), render: (_, row) => t(exitActions[row.action]) },
+      {selected && <Alert type="info" title={t("已定位原处置款，收款汇总仍按整单显示")}
+        description={selected.receiptReference} action={<Button onClick={clear}>{t("清除回款定位")}</Button>} />}
+      <Table key={focus ?? "all"} dataSource={focus ? cash.filter(row => row === selected) : cash} rowKey="id" pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
+        { title: t("动作"), render: (_, row) => <DataTableText primary={t(row.correctsReversalId ? "更正收款登记" : exitActions[row.action])}
+          secondary={t("修订") + " " + row.revision} /> },
         { title: t("资金凭证编号"), render: (_, row) => <DataTableText primary={row.receiptReference} secondary={row.id} /> },
-        { title: t("原收款"), render: (_, row) => {
-          const source = cash.find(item => item.id === row.originalReceiptId && item.action === "receive");
-          return source ? <DataTableText primary={source.receiptReference} secondary={source.id} /> : row.originalReceiptId ?? "—";
+        { title: t("查看原件"), render: (_, row) => {
+          const parent = row.originalReceiptId ?? row.correctsReversalId;
+          return parent ? paymentLink(parent) : "—";
         } },
+        { title: t("调整履历"), render: (_, row) => related.get(row.id)?.map(paymentLink) ?? "—" },
         { title: t("金额"), render: (_, row) => <OrderMoney value={row.amount} currency={row.currency} /> },
-        { title: t("资金发生月"), render: (_, row) => <>{period(row.occurredAt, "investment")}<br />{at(row.occurredAt)}</> },
-        { title: t("登记月份"), render: (_, row) => <>{period(row.recordedAt, "recorded")}<br />{at(row.recordedAt)}</> },
+        { title: t("登记后净回款"), render: (_, row) => money(row.balanceAfter.netReceived) },
+        { title: t("登记后待收"), render: (_, row) => money(row.balanceAfter.outstanding) },
+        { title: t("本笔未调整余额"), render: (_, row) => {
+          if (row.action !== "receive") return "—";
+          const limit = receiptLimit(view, row);
+          return limit == null ? t("待核实") : <OrderMoney value={limit} currency={row.currency} />;
+        } },
+        { title: t("资金发生月"), render: (_, row) => <>{period(row.occurredAt, "investment", row.id)}<br />{at(row.occurredAt)}</> },
+        { title: t("登记月份"), render: (_, row) => <>{period(row.recordedAt, "recorded", row.id)}<br />{at(row.recordedAt)}</> },
         { title: t("原操作号"), dataIndex: "operationId" },
         { title: t("经办人"), dataIndex: "recordedBy" }, { title: t("核对依据"), dataIndex: "evidenceReference" },
-        { title: t("操作"), render: (_, row) => row.action === "receive" && <>{control({ view, action: "refund", original: row })}{control({ view, action: "reverse", original: row })}</> }
+        { title: t("操作"), hidden: historical, render: (_, row) => row.action === "reverse" ? control({ view, action: "receive", reversal: row })
+          : row.action === "receive" && <>{control({ view, action: "refund", original: row })}{control({ view, action: "reverse", original: row })}</> }
       ]} />
     </ListSection>}
     <ListSection title={t("办理履历")}><Table rowKey="revision" dataSource={history} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[
       { title: t("修订"), dataIndex: "revision" }, { title: t("动作"), render: (_, row) => t(exitActions[row.action]) },
       { title: t("状态"), render: (_, row) => <ExitStatus value={row.status} /> }, { title: t("经办人"), dataIndex: "recordedBy" },
       { title: t("登记时间"), render: (_, row) => at(row.recordedAt) }, { title: t("办理原因"), dataIndex: "reason" },
-      { title: t("原操作号"), dataIndex: "operationId" }, { title: t("冲突"), render: (_, row) => issues(row.conflicts) }
+      { title: t("原操作号"), dataIndex: "operationId" }, { title: t("冲突"), render: (_, row) => issues(row.conflicts) },
+      { title: t("操作"), render: (_, row) => <Button onClick={() => {
+        check();
+        const next = new URLSearchParams(params);
+        next.set("asOf", row.recordedAt);
+        next.delete("cashEntry");
+        next.delete("after");
+        setParams(next);
+      }}>{t("截至时点")}</Button> }
     ]} /></ListSection>
   </RecordDetailStack>;
 }

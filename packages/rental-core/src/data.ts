@@ -39,6 +39,11 @@ export const RENTAL_DATA_MIGRATIONS = [{
   file: "prisma/migrations/20261229050000_rental_operating_utc/migration.sql",
   name: "20261229050000_rental_operating_utc",
   sha256: "4fd21d5f15378c3f27c116e9e343ddebf26fbbd6dcf1f2acd9a411285d01ddd6"
+}, {
+  id: "rental.20261229060000-purchase-returns",
+  file: "prisma/migrations/20261229060000_rental_purchase_returns/migration.sql",
+  name: "20261229060000_rental_purchase_returns",
+  sha256: "4bf27e81b428ec4b4daf6613d78dcf8474930bdf1473cf45b5f91a970e30a9c7"
 }] as const;
 
 export interface RentalMigrationArtifact {

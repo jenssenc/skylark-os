@@ -3,9 +3,10 @@ import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admi
 import type { FileUploadSessionSummary, FileDownloadUrlSummary } from "@rental-os/platform-contracts/files";
 import type {
   AssetPeriodView, AssetPeriodTarget, AssetPeriodAction, AssetPeriodCommand, AssetPeriodReceipt,
+  PurchaseReturnQuery, PurchaseReturnView, PurchaseReturnCommand, PurchaseReturnAction, PurchaseReturnReceipt,
   AssetReport, AssetReportFilter, AssetReportQuery,
   AssetUtilizationQuery, AssetUtilizationView,
-  AssetExitKind, AssetExitSource, AssetExitList, AssetExitListQuery, AssetExitView, AssetExitAction, AssetExitCommand, AssetExitReceipt,
+  AssetExitKind, AssetExitSource, AssetExitList, AssetExitListQuery, AssetExitReadQuery, AssetExitView, AssetExitAction, AssetExitCommand, AssetExitReceipt,
   SerializedAcquisitionCost, OperatingLotCosts, ReceiptCostView, ReceiptCostCommand, ReceiptCostAction, ReceiptCostReceipt,
   AcquisitionCostBasis, AcquisitionList, AcquisitionView, AcquisitionOptions, AcquisitionAction, AcquisitionReceipt, AcquisitionCommand, SaveAcquisition, LinkAcquisition, VoidAcquisitionLink,
   RentalAssetOperatingProfileView, SaveRentalAssetOperatingProfile, RentalAssetOperatingProfileReceipt,
@@ -49,12 +50,19 @@ export function createRentalCatalogApi(
   const workOrders = createRentalWorkOrderApi(request);
   const periodPath = (target: AssetPeriodTarget) => "/rental/v1/asset-accounting/" + target.kind + "/" + encodeURIComponent(target.id);
   const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
+  const purchaseReturns = "/rental/v1/asset-purchase-returns";
   return {
+    purchaseReturns: (params: PurchaseReturnQuery, options?: ReadOptions) =>
+      request<PurchaseReturnView>(purchaseReturns, { params, ...options }),
+    purchaseReturnCommand: (claimId: string, data: PurchaseReturnCommand) =>
+      request<PurchaseReturnReceipt>(purchaseReturns + "/" + encodeURIComponent(claimId) + "/commands", { method: "post", data, retryAuthentication: false }),
+    purchaseReturnReceipt: (claimId: string, action: PurchaseReturnAction, operationId: string) =>
+      request<PurchaseReturnReceipt>(purchaseReturns + "/" + encodeURIComponent(claimId) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
     exitSource: (kind: AssetExitKind, id: string, options?: ReadOptions) =>
       request<AssetExitSource>("/rental/v1/asset-exit-sources/" + kind + "/" + encodeURIComponent(id), options),
     exits: (params: AssetExitListQuery, options?: ReadOptions) =>
       request<AssetExitList>("/rental/v1/asset-exits", { params, ...options }),
-    exit: (id: string, options?: ReadOptions) => request<AssetExitView>(exitPath(id), options),
+    exit: (id: string, options?: ReadOptions, params?: AssetExitReadQuery) => request<AssetExitView>(exitPath(id), { ...options, params }),
     exitCommand: (id: string, action: AssetExitAction, data: AssetExitCommand) =>
       request<AssetExitReceipt>(exitPath(id) + "/commands/" + action, { method: "post", data, retryAuthentication: false }),
     exitReceipt: (id: string, action: AssetExitAction, operationId: string) =>

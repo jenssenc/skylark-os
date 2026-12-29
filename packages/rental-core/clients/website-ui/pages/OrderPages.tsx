@@ -9,11 +9,13 @@ import {
 import { Calendar, Receipt, Store, Payment } from "../components/SiteIcon";
 import { MemberLayout } from "../components/MemberLayout";
 import { orderLoginPath, orderPath, PersonalWorkspace, usePersonalWorkspaceSwitch } from "../components/PersonalWorkspace";
+import { validId } from "../waitlist/entry";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
+import { orderStatusLabel } from "../i18n";
 import { useAuth } from "../AuthContext";
-import { captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
+import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "../data/authClient";
 import { siteRepository } from "../data/siteRepository";
 import { knownMoney } from "../data/money";
 import { Img } from "../components/Img";
@@ -32,28 +34,6 @@ const date = (value: unknown) => {
   return value.slice(0, 16).replace("T", " ") + zone;
 };
 
-const statusKeys = {
-  draft: "orderStatus_draft",
-  reserved: "orderStatus_reserved",
-  pickup_overdue: "orderStatus_pickup_overdue",
-  ready_for_pickup: "orderStatus_ready_for_pickup",
-  renting: "orderStatus_renting",
-  return_inspection: "orderStatus_return_inspection",
-  settling: "orderStatus_settling",
-  completed: "orderStatus_completed",
-  cancelled: "orderStatus_cancelled",
-  no_show: "orderStatus_no_show",
-} as const;
-
-function statusLabel(
-  status: string,
-  translate: ReturnType<typeof useSite>["t"],
-) {
-  return Object.hasOwn(statusKeys, status)
-    ? translate(statusKeys[status as keyof typeof statusKeys])
-    : status;
-}
-
 /** 本人订单来自原会话接口，本地演示记录按租户分隔。 */
 export function OrdersPage() {
   const { tenant, tenantCode, href, isRemote, localizeProduct, language, t } =
@@ -71,10 +51,13 @@ export function OrdersPage() {
   const [total, setTotal] = useState(0);
   const [search, setSearch] = useState("");
   const [opening, setOpening] = useState<string>();
+  const [renew, setRenew] = useState(false);
   // 等宿主完成会话桥接。相同会员退出再登录也要重新读取本人索引。
   const [ready, setReady] = useState(false);
   useEffect(() => { setReady(true); }, []);
-  const principal = ready && remote ? captureCustomerHostSession() : null;
+  const captured = ready && remote ? captureCustomerHostSession() : null;
+  const principal = captured && captured.tenantCode === tenantCode && captured.customerId === session?.customer.customerId
+    && captured.workspaceCode === currentWorkspace?.workspaceCode ? captured : null;
   const identity = principal?.identity;
   const [rowsOwner, setRowsOwner] = useState(identity);
   useEffect(() => {
@@ -87,14 +70,15 @@ export function OrdersPage() {
     setTotal(0);
     setError("");
     setRowsOwner(identity);
+    setRenew(false);
     if (!remote) {
       setLoading(false);
       return;
     }
     setLoading(true);
     if (!ready) return;
-    if (!principal?.current() || principal.tenantCode !== tenantCode || principal.customerId !== session?.customer.customerId
-      || principal.workspaceCode !== currentWorkspace?.workspaceCode) {
+    if (!principal?.current()) {
+      setRenew(true);
       setError(t("loadFailed"));
       setLoading(false);
       return;
@@ -107,8 +91,7 @@ export function OrdersPage() {
           !Array.isArray(response.items) || response.items.length > 20 ||
           response.page !== page || response.pageSize !== 20 || !Number.isSafeInteger(response.total) || response.total < response.items.length ||
           response.items.some(
-            (item: MyOrderIndex) => !item || typeof item.orderId !== "string" || !item.orderId || item.tenantCode !== tenantCode
-              || typeof item.workspaceCode !== "string" || !item.workspaceCode.trim(),
+            (item: MyOrderIndex) => !item || !validId(item.orderId) || item.tenantCode !== tenantCode || !validId(item.workspaceCode),
           )
         )
           throw new Error(t("loadFailed"));
@@ -116,8 +99,10 @@ export function OrdersPage() {
         setTotal(response.total);
       })
       .catch((e) => {
-        if (!cancelled && principal.current())
+        if (!cancelled && principal.current()) {
+          setRenew(e instanceof AuthError && e.status === 401);
           setError(e instanceof Error ? e.message : t("loadFailed"));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -140,7 +125,7 @@ export function OrdersPage() {
         amount: order.finalPayableAmount,
         currency: order.currency,
         status: order.status
-          ? statusLabel(order.status, t)
+          ? orderStatusLabel(order.status, t)
           : en
             ? "Status unavailable"
             : "状态待核对",
@@ -214,6 +199,8 @@ export function OrdersPage() {
           >
             {en ? "Reload orders" : "重新加载订单"}
           </button>
+          {renew && <Link className="button button-dark" to={href(orderLoginPath(undefined, undefined, true))}>
+            {en ? "Sign in again" : "重新登录"}</Link>}
         </PageState>
       ) : (
         <>
@@ -383,7 +370,7 @@ function OrderSource({ orderId, workspaceCode }: { orderId: string; workspaceCod
       const source = await waitlistApi.orderSource(orderId);
       if (version.current !== request || !owner.current()) return;
       if (source.orderId !== orderId || !Number.isFinite(Date.parse(source.observedAt)) ||
-        !(source.source === "instant" || source.source === "intent" && source.revision > 0 && /^[A-Za-z0-9_.:-]{1,191}$/.test(source.intentId)))
+        !(source.source === "instant" || source.source === "intent" && source.revision > 0 && validId(source.intentId)))
         throw new Error("Order source unavailable");
       setValue(source);
     } catch {
@@ -394,7 +381,8 @@ function OrderSource({ orderId, workspaceCode }: { orderId: string; workspaceCod
     <button type="button" className="button button-outline" disabled={busy} onClick={check}>{en ? "Check booking source" : "核对找货来源"}</button>
     {failed && <p role="status">{en ? "No source could be verified." : "暂未查到可核对的找货来源。"}</p>}
     {value && <p role="status">{value.source === "intent" ?
-      <Link to={href("/account?" + new URLSearchParams({ section: "waitlist", intentId: value.intentId, service: workspaceCode }))}>{en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
+      <Link to={href("/account?" + new URLSearchParams({ section: "waitlist", intentId: value.intentId, service: workspaceCode, fromOrder: orderId }))}>
+        {en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
       : (en ? "Instant search" : "当次找货")} · {en ? value.kind : ({ original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" })[value.kind]} · {date(value.observedAt)}</p>}
   </div>;
 }
@@ -443,6 +431,7 @@ function OrderDetail() {
   const [loading, setLoading] = useState(remote);
   const [error, setError] = useState("");
   const [methods, setMethods] = useState<string[]>([]);
+  const [renew, setRenew] = useState(false);
   const [payNote, setPayNote] = useState("");
   const [payError, setPayError] = useState(false);
   const [payUrl, setPayUrl] = useState("");
@@ -453,6 +442,7 @@ function OrderDetail() {
     let cancelled = false;
     setRecord(null);
     setMethods([]);
+    setRenew(false);
     setPayNote("");
     setPayUrl("");
     setPayError(false);
@@ -469,6 +459,7 @@ function OrderDetail() {
         && principal.workspaceCode === currentWorkspace?.workspaceCode && (!service || principal.workspaceCode === service)
       : !service);
     if (!current()) {
+      setRenew(true);
       setError(t("loadFailed"));
       setLoading(false);
       return;
@@ -495,8 +486,10 @@ function OrderDetail() {
         }
       })
       .catch((e) => {
-        if (!cancelled)
+        if (!cancelled && currentOwner.current === owner) {
+          setRenew(e instanceof AuthError && e.status === 401);
           setError(e instanceof Error ? e.message : t("loadFailed"));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -616,13 +609,16 @@ function OrderDetail() {
           >
             {en ? "Reload order" : "重新加载订单"}
           </button>
+          {renew && <Link className="button button-dark" to={href(orderLoginPath(orderId, service ?? currentWorkspace?.workspaceCode, true))}>
+            {en ? "Sign in again and return" : "重新登录并返回原单"}</Link>}
+          <Link className="button button-outline" to={href("/orders")}>{en ? "Back to my orders" : "返回我的订单"}</Link>
         </PageState>
       ) : remote ? (
         order && (
           <>
             <PageHeading
               title={title}
-              description={[currentWorkspace?.workspaceName, statusLabel(order.status, t)].filter(Boolean).join(" · ")}
+              description={[currentWorkspace?.workspaceName, orderStatusLabel(order.status, t)].filter(Boolean).join(" · ")}
             />
             {orderId && order.id === orderId && session?.customer.customerType === "personal" && currentWorkspace?.workspaceCode &&
               <OrderSource key={JSON.stringify([tenantCode, currentWorkspace.workspaceCode, session.customer.customerId, orderId, revision])}

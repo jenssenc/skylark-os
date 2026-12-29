@@ -103,6 +103,9 @@ export class RentalWaitlistController {
   @Post("insight") @HttpCode(200) insight(@Body() body: unknown) {
     return this.app.read.insight(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.statistics, body));
   }
+  @Post("conversions") @HttpCode(200) conversions(@Body() body: unknown) {
+    return this.app.read.conversions(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.conversions, body));
+  }
   @Post("statistics") @HttpCode(200) statistics(@Body() body: unknown) {
     return this.app.read.statistics(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.statistics, body));
   }

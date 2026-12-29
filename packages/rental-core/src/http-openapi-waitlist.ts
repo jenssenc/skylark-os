@@ -33,7 +33,8 @@ const observation = { observedAt: at, status, reasons: arrayOf(text),
   shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text }, ["lineId","itemGroupId","reason"])) };
 const intent = { intentId: id, revision: positive, status: state, fields, createdAt: at, updatedAt: at, queuedAt: at, expiresAt: at,
   source: values("personal","delegated"), reserved: { ...bool, enum: [false] } };
-const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation) };
+const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation),
+  associationPending: { ...bool, enum: [true], description: "已核到原订单，候补关联待补齐，原状态和修订尚不能用来重复下单。" } };
 const quote = obj({ quoteId: id, expiresAt: at, currency: values(...RENTAL_CURRENCY_CODES), payableAmount: number, depositAmount: number,
   receivableAmount: number, preAuthAmount: number, difference: number, comparedQuoteId: id }, ["quoteId","expiresAt","currency","payableAmount","depositAmount","receivableAmount","preAuthAmount"]);
 const notice = { opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: values(...WAITLIST_NOTICE_REASONS), acceptedAt: at, deliveredAt: at, openedAt: at,
@@ -43,13 +44,16 @@ const receipt = obj({ state: values("committed"), operationId: op, action: value
   intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count,
   expiresAt: at, reserved: intent.reserved,
   associationPending: { ...bool, enum: [true], description: "原订单已成功，候补关联待补齐。仅核原单，不可重新下单。" },
-  notices: arrayOf(obj({ ...notice, intentId: id }, [...noticeFields,"intentId"])) }, ["state","operationId","action"]);
+  notices: arrayOf(obj({ ...notice, intentId: id, notificationLogId: id,
+    receiptQueryable: { ...bool, description: "有原服务商回执依据，可沿原通知管理查询，不表示送达或允许重发。" } },
+    [...noticeFields,"intentId"])) }, ["state","operationId","action"]);
 const rejection = (action: "quote" | "order") => ({ state: values("rejected"), operationId: op, action: values(action),
   reason: values(action === "quote" ? "selection_changed" : "order_not_accepted"), retryable: { ...bool, enum: [false] } });
 const control = { ...target, action: values("pause","resume","cancel") };
 const nullable = (shape: SchemaObject) => ({ ...shape, nullable: true });
 const grouped = { source: values("instant","intent"), currency: values(...RENTAL_CURRENCY_CODES), taxRate: number, quoted: number, ordered: nullable(number) };
 const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at };
+const stage = values("quoted","converted","cancelled");
 export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistOrderSource: { oneOf: [obj({ ...origin, source: values("instant") }), obj({ ...origin, source: values("intent"), intentId: id, revision: positive })] },
   WaitlistSearch: search({}), WaitlistStaffSearch: search(employee), WaitlistRegister: command({ fields }), WaitlistStaffRegister: command({ fields,...employee }),
@@ -65,7 +69,6 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
     obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
   WaitlistPage: obj({ items: arrayOf(obj(summary,Object.keys(intent))), total: count, page: positive, pageSize: positive }),
   WaitlistDetail: obj({ ...summary, page: list.page, pageSize: list.pageSize, moreHistory: bool, moreOpportunities: bool,
-    associationPending: { ...bool, enum: [true], description: "已核到原订单，候补关联待补齐，原状态和修订尚不能用来重复下单。" },
     quoteStage: { ...values("not_quoted","unconsumed","expired","consumed"), description: "本修订的最新正式报价或成交原报价。未返回不表示未报价。" },
     quoteExpiresAt: at,
     history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system") })),
@@ -86,9 +89,15 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
       ["lineId","itemGroupId","reason","firstMissingAt","lastMissingAt","lastMissingQuantity","recoveredAt"])) })),
     trades: arrayOf(obj({ ...grouped, intentId: nullable(id), quoteId: id, kind: origin.kind, orderId: nullable(id), cancelled: bool,
       gaps: arrayOf(text), assets: arrayOf(obj({ assetId: id, month: text, rent: number })), attributedCash: nullable(number) })) }),
+  WaitlistConversionQuery: obj({ period, source: grouped.source, intentId: id, stage, page: list.page, pageSize: list.pageSize }, ["period"]),
+  WaitlistConversionPage: obj({ period, page: list.page, pageSize: list.pageSize, total: count, items: arrayOf(obj({
+    ...origin, source: grouped.source, intentId: id, revision: positive, quoteId: id, quotedAt: at, quoteExpiresAt: at, stage,
+    convertedAt: at, cancelledAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
+    reductions: arrayOf(obj({ sequence: positive, appliedAt: at, items: arrayOf(obj({ lineId: id, quantity: positive })) }))
+  }, ["source","kind","observedAt","quoteId","quotedAt","quoteExpiresAt","stage","reductions"])) }),
   WaitlistStatistics: obj({ period, registered: count, converted: count, conversionRate: { ...number, nullable: true }, active: count, paused: count, cancelled: count,
     expired: count, cancelledOrders: count, opportunities: count, accepted: count, delivered: count, opened: count, quotes: count, orders: count,
-    instantSearches: count, instantQuotes: count, instantOrders: count,
+    instantSearches: count, instantQuotes: count, instantOrders: count, instantCancelledOrders: count,
     shortages: arrayOf(obj({ itemGroupId: id, intents: count, missingQuantity: { ...count, nullable: true } })) })
 };
 
@@ -134,5 +143,6 @@ export const WAITLIST_OPERATIONS: ContractOperation[] = [
   route(false,"preview","Preview","按队列逐项核对当前供给与联系条件","Preview","Batch"),
   route(false,"notify","Notify","确认原预览批次并登记原通知任务，不表示送达","Notify"),
   route(false,"insight","Insight","核对同范围的缺件、原样恢复、报价、成交与已归属资产经营金额","Period","Insight"),
+  route(false,"conversions","Conversions","按登记期和截止时点核对原报价、成交、整单及部分取消（后台原报价与订单读权）","ConversionQuery","ConversionPage"),
   route(false,"statistics","Statistics","登记期及截至时点的需求、缺件与实际转单","Period","Statistics")
 ];

@@ -8,6 +8,7 @@ import { RENTAL_ACQUISITION_OPERATIONS } from "./http-openapi-asset-acquisitions
 import { WAITLIST_OPERATIONS } from "./http-openapi-waitlist";
 import { RENTAL_LOT_OPERATIONS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_OPERATIONS } from "./http-openapi-asset-exit";
+import { PURCHASE_RETURN_OPERATIONS } from "./http-openapi-purchase-returns";
 import { ASSET_PERIOD_OPERATIONS } from "./http-openapi-asset-accounting";
 import { ASSET_UTILIZATION_OPERATION } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_OPERATIONS } from "./http-openapi-receipt-costs";
@@ -1518,6 +1519,7 @@ export const RENTAL_HTTP_OPERATIONS: ContractOperation[] = [
   ...WAITLIST_OPERATIONS,
   ...RENTAL_LOT_OPERATIONS,
   ...RENTAL_EXIT_OPERATIONS,
+  ...PURCHASE_RETURN_OPERATIONS,
   ...ASSET_PERIOD_OPERATIONS,
   ASSET_UTILIZATION_OPERATION,
   ...RENTAL_RECEIPT_COST_OPERATIONS,

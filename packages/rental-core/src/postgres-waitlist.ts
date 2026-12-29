@@ -6,7 +6,7 @@ import { postgresUtc } from "./postgres-utc";
 import type { RentalIdempotentActionService } from "./postgres-idempotent-actions";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
-import { WAITLIST_MANAGE, WAITLIST_NOTIFY } from "./waitlist";
+import { WAITLIST_NOTIFY } from "./waitlist";
 import { waitKey, waitOrderProof, waitQuoteProof, waitTradeStarted } from "./postgres-waitlist-order";
 import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { readWaitPolicy } from "./waitlist-policy";
@@ -42,10 +42,19 @@ export const waitOrderBound = sql`EXISTS (SELECT 1 FROM rental_waitlist_selectio
 export const waitNoticeSource = sql`l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
   AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available'
   AND l.channel='sms' AND l."idempotencyKey"=l."eventCode"||':'||p.id`;
-export async function waitRow(tx: WaitTx, scope: WaitScope, id: string, write = false) {
+// 观察外键只保证同空间；预览必须来自本修订、本客户、同一供给的实际查货，入队后只认原确认人复查。
+export const waitNoticeObservation = sql`o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
+  AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
+  AND o."locationId"=p."locationId" AND o.source='preview' AND o.result->>'status'='available'
+  AND o."observedAt">=p."observedAt" AND o."observedAt"<p."expiresAt"
+  AND (p."logId" IS NULL OR (o."actorId"=p."approvedBy" AND p."approvedBy"=p."previewBy" AND p."batchId" IS NOT NULL))`;
+export async function waitRow(tx: WaitTx, scope: WaitScope | WaitActor, id: string, write = false, expectedCustomer?: string) {
+  // 个人读写一律在取锁前限定本人；代办请求的客户号只作额外收窄，不能替代委托和可见范围校验。
+  const customerId = "client" in scope && scope.client ? scope.actorId : expectedCustomer;
   const [row] = await tx.$queryRaw<(WaitRow & { orderBound: boolean })[]>(sql`SELECT i.*,${waitOrderBound} AS "orderBound"
     FROM rental_waitlist_intents i WHERE i."tenantId"=${scope.tenantId} AND i."workspaceId"=${scope.workspaceId}
-      AND i.id=${id} ${write ? sql`FOR UPDATE OF i` : sql``}`);
+      AND i.id=${id} ${customerId !== undefined ? sql`AND i."customerId"=${customerId}` : sql``}
+      ${write ? sql`FOR UPDATE OF i` : sql``}`);
   if (!row) throw new NotFoundException("候补不存在");
   return row;
 }
@@ -130,10 +139,9 @@ export class WaitStore {
       if (actor.client || !record.receipt.batchId || !record.receipt.opportunities) return undefined;
       waitActor(undefined, WAITLIST_NOTIFY);
     } else if (!actor.client) {
-      // 原号查询的入口只要求查看；回放受托办理还须有当前代办权、原客户和原委托。
+      // 仅下列受托动作可沿原委托回读。下方 delegate 在同一事务内复核岗位、客户和委托。
       if (!record.customerId || !record.delegationId || !record.receipt.intentId
         || !["register", "revise", "pause", "resume", "cancel"].includes(action)) return undefined;
-      waitActor(undefined, WAITLIST_MANAGE);
     } else if (record.customerId !== actor.actorId) return undefined;
     if (action === "delegate" || action === "revoke") {
       if (!record.receipt.delegationId || record.locations.length !== 1) return undefined;
@@ -148,6 +156,7 @@ export class WaitStore {
       if (!record.receipt.intentId || !record.opened?.opportunityId || !record.opened.logId) return undefined;
       const [opened] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT p.id FROM rental_waitlist_opportunities p
         JOIN rental_notification_logs l ON ${waitNoticeSource}
+        JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."customerId"=${actor.actorId}
           AND p."intentId"=${record.receipt.intentId} AND p.id=${record.opened.opportunityId} AND l.id=${record.opened.logId}
           AND p."dispatchedAt" IS NOT NULL AND p."openedAt" IS NOT NULL`);
@@ -193,7 +202,7 @@ export class WaitStore {
   /** 仅处理原交易返回的业务拒绝。先退出原事务，再取与提交相同的本人排他锁；同号成功优先，
    * 有部分交易依据时只待核。封存后，迟到参加者不能再用这个键提交。超时、撤权及底层故障不走此路径。 */
   async tradeRejected(actor: WaitActor, request: { action: "quote"; input: WaitlistQuoteInput } | { action: "order"; input: WaitlistOrderInput },
-    error: unknown): Promise<WaitlistReceipt> {
+    error: unknown, afterOrderRejected?: () => Promise<void>): Promise<WaitlistReceipt> {
     if (!actor.client || !(error instanceof ConflictException || error instanceof BadRequestException)) throw error;
     const { tenantId, workspaceId, actorId } = actor, { operationId } = request.input, key = waitKey(actor, operationId);
     const receipt = await this.access.run(actor, async tx => {
@@ -206,7 +215,11 @@ export class WaitStore {
             reason: request.action === "quote" ? "selection_changed" : "order_not_accepted" } }) }, tx);
       return result.receipt;
     });
-    if (receipt.state === "rejected") throw rejected(receipt);
+    if (receipt.state === "rejected") {
+      // 到这里原拒绝已独立提交。只有首次封存的原建单才可再查一次供给，不能在持锁事务中查货。
+      if (receipt.action === "order" && afterOrderRejected) await afterOrderRejected();
+      throw rejected(receipt);
+    }
     return receipt;
   }
   async change(actor: WaitActor, input: WaitlistRegister | WaitlistRevise | WaitlistControl, grant?: WaitlistDelegated) {
@@ -218,15 +231,14 @@ export class WaitStore {
     return this.access.run(actor, tx => this.command(tx, actor, operationId, { action, input }, async () => {
       // 员工不能凭请求中的客户号先锁他人主档。先核委托，取客户锁和意向锁后仍核当前范围及修订。
       if (!actor.client) {
-        const sourceRow = "intentId" in input ? await waitRow(tx, actor, input.intentId) : undefined;
-        if (sourceRow && sourceRow.customerId !== customerId) throw new NotFoundException("候补不存在");
+        const sourceRow = "intentId" in input ? await waitRow(tx, actor, input.intentId, false, customerId) : undefined;
         const terms = sourceRow?.fields ?? ("fields" in input ? input.fields : undefined);
         if (!terms) throw new NotFoundException("候补不存在");
         await this.access.delegate(tx, actor, customerId, waitLocations(terms.demand), grant);
       }
       // 空队列也有稳定互斥点；不同设备或不同员工同刻登记，按客户串行判断有效重复。
       await tx.$queryRaw(sql`SELECT id FROM customer_profiles WHERE "tenantId"=${tenantId} AND id=${customerId} FOR UPDATE`);
-      const prev = "intentId" in input ? await waitRow(tx, actor, input.intentId, true) : undefined;
+      const prev = "intentId" in input ? await waitRow(tx, actor, input.intentId, true, customerId) : undefined;
       if (prev && "intentId" in input) {
         if (prev.customerId !== customerId) throw new NotFoundException("候补不存在");
         await this.access.delegate(tx, actor, customerId, waitLocations(prev.fields.demand), grant);

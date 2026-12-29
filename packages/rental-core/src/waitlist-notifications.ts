@@ -9,7 +9,7 @@ import type { RentalNotificationTemplateV1, RentalWaitlistPolicy } from "./contr
 import { readWaitPolicy } from "./waitlist-policy";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { batchReceipt, waitFilter } from "./postgres-waitlist-read";
-import { effectiveStatus, requireActive, waitNoticeSource, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
+import { effectiveStatus, requireActive, waitNoticeObservation, waitNoticeSource, waitOrderBound, waitRow, type WaitRow, type WaitStore } from "./postgres-waitlist";
 import { assertPlaces, waitCustomer, waitCustomerSource, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { waitLocations } from "./waitlist-validation";
 import { recordObservation, matchInput, type WaitMatcher } from "./waitlist-trade";
@@ -62,6 +62,7 @@ interface Opportunity {
   id: string; intentId: string; revision: number; observedAt: Date; expiresAt: Date; logId: string | null;
   previewSource: string | null; previewSize: number; reason: string | null;
 }
+type Confirmation = { action: "notify"; input: WaitlistCommand & { locationId: string; batchKey: string } };
 function assertOperator(actor: WaitActor, locationId: string) {
   if (actor.client || actor.permission !== WAITLIST_NOTIFY) throw new ForbiddenException("缺少当前候补通知准入");
   assertPlaces(actor, [locationId]);
@@ -124,9 +125,17 @@ export class WaitNotifications {
       || !await this.sms.hasEnabledProvider(tenantId)) return;
     return { context, template };
   }
-  private async evaluate(actor: WaitActor, row: WaitRow, result: WaitlistMatch, policy: RentalWaitlistPolicy, template?: RentalNotificationTemplateV1) {
+  private async priorBatch(tx: WaitTx, actor: WaitActor, request: Confirmation) {
+    const receipt = await this.store.original(tx, actor, request.input.operationId, request);
+    if (receipt.state === "committed") return batchReceipt(this.store, tx, actor, receipt);
+  }
+  private async evaluate(actor: WaitActor, row: WaitRow, result: WaitlistMatch, policy: RentalWaitlistPolicy,
+    template?: RentalNotificationTemplateV1, confirming?: Confirmation) {
     const { tenantId, workspaceId, actorId } = actor;
     return this.store.access.run(actor, async tx => {
+      // 查货期间同号可能已经入队。后到的确认不能用另一份观察改写先到者的供给轮次。
+      const receipt = confirming && await this.priorBatch(tx, actor, confirming);
+      if (receipt) return { receipt };
       // 员工代改持客户锁再锁意向；预览和确认也沿同一顺序，不能持意向等客户。
       const contact = row.fields.consent?.sms && result.status === "available" ? await waitCustomer(tx, actor, row.customerId).catch(error => {
         if (error instanceof ForbiddenException) return undefined;
@@ -138,7 +147,7 @@ export class WaitNotifications {
       if (current.customerId !== row.customerId) throw changed();
       if (current.orderBound || current.revision !== row.revision || effectiveStatus(current) !== "active") return { reason: "intent_changed" };
       const observed = new Date(result.observedAt), choice = waitNoticeCandidate(result);
-      if (current.checkedAt && current.checkedAt > observed || current.observation && current.observation.observedAt > result.observedAt)
+      if (current.checkedAt && current.checkedAt >= observed || current.observation && current.observation.observedAt >= result.observedAt)
         return { reason: "unavailable" };
       const observation = await recordObservation(tx, matchInput(current), result, actorId, "preview");
       // 仅确认的整单缺货打断连续供给。超时、无权、未查全或刷新不能产生下一轮机会。
@@ -258,16 +267,14 @@ export class WaitNotifications {
         ? { ...entry, eligible: false, reason: "intent_changed" } : entry) };
     });
   }
-  async notify(actor: WaitActor, input: WaitlistCommand & { locationId: string; batchKey: string }) {
+  async notify(actor: WaitActor, input: Confirmation["input"]) {
     const { operationId, locationId, batchKey } = input, { tenantId, workspaceId, actorId } = actor;
     assertOperator(actor, locationId);
-    const request = { action: "notify", input };
-    const previous = await this.store.access.run(actor, async tx => {
-      const receipt = await this.store.original(tx, actor, operationId, request);
-      if (receipt.state === "committed") return batchReceipt(this.store, tx, actor, receipt);
-    });
-    if (previous) return previous;
-    const { rows, policy, priceSequence, carrier } = await this.store.access.run(actor, async tx => {
+    const request: Confirmation = { action: "notify", input };
+    const preparation = await this.store.access.run(actor, async tx => {
+      // 同一员工的写请求沿成员身份锁串行。原号和批次间隔须在同一锁期裁定。
+      const receipt = await this.priorBatch(tx, actor, request);
+      if (receipt) return { receipt };
       const policy = await checkInterval(tx, actor, locationId);
       const scope = await waitFilter(this.store, tx, actor);
       const preview = await tx.$queryRaw<Array<WaitRow & { opportunityId: string; previewSize: number; previewSource: string }>>(sql`
@@ -286,14 +293,21 @@ export class WaitNotifications {
       if (preview.some(row => !carrier.has(row.id))) throw changed();
       return { rows: preview, policy, priceSequence: version.sequence, carrier };
     });
+    if (preparation.receipt) return preparation.receipt;
+    const { rows, policy, priceSequence, carrier } = preparation;
     const channel = await this.channel(tenantId);
-    if (!channel) throw new ConflictException("候补短信渠道或有效模板未就绪");
+    if (!channel) {
+      const receipt = await this.store.access.run(actor, tx => this.priorBatch(tx, actor, request));
+      if (receipt) return receipt;
+      throw new ConflictException("候补短信渠道或有效模板未就绪");
+    }
     const { context, template } = channel;
     const verified: Array<{ row: typeof rows[number]; result: WaitlistMatch }> = [];
     for (const row of rows) {
       const result = await this.match(matchInput(row));
       if (previewSource(result, template, policy) !== row.previewSource) {
-        await this.evaluate(actor, row, result, policy, template);
+        const { receipt } = await this.evaluate(actor, row, result, policy, template, request);
+        if (receipt) return receipt;
         throw changed();
       }
       verified.push({ row, result });
@@ -357,6 +371,7 @@ export class WaitNotifications {
       if (receipt.state === "committed") return { receipt };
       const [op] = await tx.$queryRaw<{ intentId: string; logId: string }[]>(sql`SELECT p."intentId",p."logId" FROM rental_waitlist_opportunities p
         JOIN rental_notification_logs l ON ${waitNoticeSource}
+        JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
         WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
           AND p."dispatchedAt" IS NOT NULL`);
       if (!op) throw new NotFoundException("未找到本人提醒");
@@ -383,7 +398,7 @@ export class WaitNotifications {
       }
       // 旧消息仍可定位最新状态，但不能办理旧修订或恢复过期机会。只记本人实际打开，不推断送达。
       if (await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET "openedAt"=COALESCE(p."openedAt",(clock_timestamp() AT TIME ZONE 'UTC'))
-        FROM rental_notification_logs l WHERE ${waitNoticeSource}
+        FROM rental_notification_logs l,rental_waitlist_observations o WHERE ${waitNoticeSource} AND ${waitNoticeObservation}
           AND p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."customerId"=${actorId} AND p.id=${opportunityId}
           AND p."intentId"=${row.id} AND p."logId"=${op.logId} AND p."dispatchedAt" IS NOT NULL`) !== 1) throw new NotFoundException("提醒来源不可用");
       return { customerId: actorId, locations: waitLocations(row.fields.demand), opened: { opportunityId, logId: op.logId },

@@ -2,6 +2,7 @@
 import { ForbiddenException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
+import { businessDateKey, businessInstantAt, isValidTimeZone } from "./business-day";
 import { postgresUtc } from "./postgres-utc";
 import { rentalDueJobIntervalMs } from "./postgres-due-jobs";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
@@ -112,7 +113,10 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
   changed AS (SELECT DISTINCT d.id FROM due d JOIN related g ON d.id=g.id WHERE
     EXISTS (SELECT 1 FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
       AND r."itemGroupId"=g.item AND d.places ? r."locationId" ${window}
-      AND (r."updatedAt">d."checkedAt" OR (r.status='fulfilled' AND r."endAt">d."checkedAt"
+      AND (r."updatedAt">d."checkedAt"
+        OR (r.status='soft' AND r.quantity>r."releasedQuantity" AND r."expiresAt">=d."checkedAt"
+          AND r."expiresAt"<(statement_timestamp() AT TIME ZONE 'UTC'))
+        OR (r.status='fulfilled' AND r."endAt">d."checkedAt"
         AND r."endAt"<=(clock_timestamp() AT TIME ZONE 'UTC'))))
     OR EXISTS (SELECT 1 FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
       AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
@@ -194,16 +198,25 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         AND "workspaceId"=${workspaceId} AND status IN ('paused','active') AND "expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC')
         AND NOT ${waitOrderBound} ORDER BY "expiresAt",id LIMIT 50 FOR UPDATE OF i SKIP LOCKED`);
       for (const row of expired) await expireWait(tx, row);
+      // 营业日沿本空间的原日历。夜间没有任何写入也须唤醒上一营业日的观察，不能用服务器零点或固定 24 小时推算。
+      // 缺少有效日历仍执行定时补扫，不用默认时区裁定营业时间或改变已入队短信的期限。
+      const [calendar] = await tx.$queryRaw<{ zone: string | null; at: Date }[]>(sql`
+        SELECT settings #>> '{calendar,timeZone}' AS zone,(statement_timestamp() AT TIME ZONE 'UTC') AS at
+        FROM rental_tenant_business_settings WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}`);
+      const day = calendar?.zone && isValidTimeZone(calendar.zone)
+        ? new Date(businessInstantAt(businessDateKey(calendar.at.toISOString(), calendar.zone), 0, calendar.zone)) : undefined;
       // 分段轮转，有限窗口内按组件、地点和租期读取原变动，未观察到恢复仍按固定间隔复查。
       await tx.$executeRaw(sql`WITH RECURSIVE due AS MATERIALIZED (
-        SELECT id,items,places,fields,"startAt","endAt","checkedAt" FROM rental_waitlist_intents
-        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active'
+        SELECT id,items,places,fields,"startAt","endAt","checkedAt" FROM rental_waitlist_intents i
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active' AND NOT ${waitOrderBound}
           AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND "checkedAt" IS NOT NULL
-          AND ("sweptAt" IS NULL OR "sweptAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '1 minute')
+          AND ("sweptAt" IS NULL OR "sweptAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '1 minute'
+            ${day ? sql`OR "checkedAt"<${postgresUtc(day)}` : sql``})
         ORDER BY "sweptAt" NULLS FIRST,id LIMIT 50 FOR UPDATE SKIP LOCKED),
       ${supplyChanges({ tenantId, workspaceId })}
       UPDATE rental_waitlist_intents i SET "sweptAt"=(clock_timestamp() AT TIME ZONE 'UTC'),
         "checkedAt"=CASE WHEN d.id IN (SELECT id FROM changed) OR d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
+          ${day ? sql`OR d."checkedAt"<${postgresUtc(day)}` : sql``}
           THEN NULL ELSE i."checkedAt" END FROM due d WHERE i.id=d.id AND i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}`);
       await lockRentalBusinessTenant(tx, tenantId);
     }, { isolationLevel: "ReadCommitted", timeout: 15000 });

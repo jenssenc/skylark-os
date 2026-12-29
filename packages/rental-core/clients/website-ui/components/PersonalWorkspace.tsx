@@ -13,10 +13,18 @@ export function orderPath(id: string, workspaceCode?: string) {
   return workspaceCode ? path + "?" + new URLSearchParams({ service: workspaceCode }) : path;
 }
 
-export function orderLoginPath(id: string, service?: string, renew = false) {
-  const query = new URLSearchParams({ redirect: orderPath(id) });
+export function orderLoginPath(id?: string, service?: string, renew = false) {
+  const query = new URLSearchParams({ redirect: id ? orderPath(id) : "/orders" });
   if (validId(service)) query.set("service", service);
   if (renew) query.set("reauth", "1");
+  return "/login?" + query;
+}
+
+export function waitlistRenewPath(params: URLSearchParams, service?: string) {
+  const query = waitlistLoginParams(params, true);
+  query.set("redirect", "/account");
+  query.set("reauth", "1");
+  if (!params.has("service") && validId(service)) query.set("service", service);
   return "/login?" + query;
 }
 
@@ -115,17 +123,15 @@ export function PersonalWorkspace({ children, services }: { children: ReactNode;
   const code = values.length === 1 && validId(values[0]) && session?.customer.customerType === "personal" ? values[0] : undefined;
   if (code && code === currentWorkspace?.workspaceCode) return children;
   const target = code && serviceName(code);
-  const login = params.get("section") === "waitlist" && pathname === "/account" ? waitlistLoginParams(params, true) : new URLSearchParams();
-  login.set("redirect", pathname);
-  login.set("reauth", "1");
-  if (code) login.set("service", code);
+  const login = params.get("section") === "waitlist" && pathname === "/account" ? waitlistRenewPath(params)
+    : "/login?" + new URLSearchParams({ redirect: pathname, reauth: "1", service: code ?? "" });
   return <PageState title={target ? (en ? "Switch service to continue" : "切换服务后继续")
     : (en ? "Check your access to this service" : "核对所属服务")}
     error={!!error || !code} description={error || (!code ? (en ? "This service is unavailable." : "当前账号暂时无法进入该服务。")
       : !target ? (en ? "The service is missing from this session. Refresh your list or sign in again." : "当前登录的服务列表中找不到此服务。请刷新列表或重新登录。") : undefined)}>
     {code && <button type="button" className="button button-dark" disabled={switching}
       onClick={() => void enter(code)}>{target ? (en ? "Switch to " : "切换至") + target : (en ? "Refresh services" : "刷新服务列表")}</button>}
-    {code && !switching && (!target || error) && <Link className="button button-outline" to={href("/login?" + login)}>
+    {code && !switching && (!target || error) && <Link className="button button-outline" to={href(login)}>
       {en ? "Sign in again and return" : "重新登录并返回"}</Link>}
     {params.has("item") ? <Link className="button button-outline" to={href("/products")}>{en ? "Back to products" : "返回商品目录"}</Link>
       : params.get("section") === "waitlist" ? <Link className="button button-outline" to={href("/account?section=waitlist")}>{en ? "My waitlist" : "我的候补"}</Link>

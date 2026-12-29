@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Prisma } from "@prisma/client";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import type { AssetExitConflict, AssetExitRecord } from "./asset-exit";
+import { ExitBlocked, exitOwnershipValid } from "./asset-exit-policy";
 import type { AssetExitSubject } from "./postgres-asset-exit-facts";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { ActiveReservationRow } from "./postgres-core-facts";
@@ -11,10 +12,10 @@ import { ASSET_CONTROL_READ_CODES } from "./asset-controls";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
 import { COMPOSITION_READ_CODES, compositionMemberPeak } from "./fixed-compositions";
 import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
-import { peakReservedQuantity } from "./occupancy";
+import { reservedQuantityPeriods } from "./occupancy";
 import { readAssetTransfers } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
-import { linkedExitOrders } from "./postgres-asset-exit-orders";
+import { linkedExitOrders, uncoveredLotPickups } from "./postgres-asset-exit-orders";
 import { postgresUtc } from "./postgres-utc";
 
 export interface ExitConflictReads<Tx extends RentalCoreFactTransaction> {
@@ -36,10 +37,11 @@ const conflictLabels: Record<ConflictCode, string> = {
 };
 
 /** 补录冲突具备时点性。收据只保留原因，原业务引用须随当前详情重新授权。 */
-export function exitConflictMessage(conflicts: AssetExitConflict[], handover: boolean) {
-  const reasons = [...new Set(conflicts.map(row => conflictLabels[row.code]))];
+export function exitConflict(conflicts: AssetExitConflict[], handover: boolean) {
+  const codes = [...new Set(conflicts.map(row => row.code))].sort();
+  const reasons = codes.map(code => conflictLabels[code]);
   const when = handover ? "实际交接时点至今" : "审批复核时";
-  return `${when}存在冲突（${reasons.join("、")}），请核对原业务和办理时点`;
+  return new ExitBlocked(`${when}存在冲突（${reasons.join("、")}），请核对原业务和办理时点`, codes);
 }
 
 export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>(tx: Tx, reads: ExitConflictReads<Tx>,
@@ -62,14 +64,21 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     add("source_changed");
   if (subject.ended) add("exited");
   if (quantity > current.quantity - current.exitedQuantity) add("quantity");
-  if (!subject.ownershipKnown || (fields.type === "return_to_owner"
-    ? current.ownerKind !== "external" || current.ownerName !== fields.recipient
-    : current.requiresOwnerAuthorization && !fields.ownerAuthorization)
-    || (fields.sale && current.currency !== fields.sale.currency)) add("ownership");
+  if (!subject.ownershipKnown || !exitOwnershipValid(current, fields)) add("ownership");
   if (record.approval && Date.now() >= Date.parse(record.approval.validUntil)) add("expired");
   if (current.target.locationId !== locationId || current.itemGroupId !== itemGroupId) return [...result.values()];
 
   const scope = { tenantId, workspaceId };
+  if (kind === "lot") {
+    // 批次冻结的是原接收单位。库存入口也支持耗材，不能让改过模式或单位的型号按原件数扣减。
+    const groups = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM rental_item_groups
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${itemGroupId}
+        AND "inventoryMode"='quantity' AND unit=${source.unit} ${lockOrders ? sql`FOR UPDATE` : sql``}`);
+    if (groups.length !== 1) {
+      add("source_changed");
+      return [...result.values()];
+    }
+  }
   const resource = kind === "asset" ? { assetId: id } : { assetId: null, itemGroupId, locationId };
   // 补录以实际交接为起点。交接后才结束的养护、归还隔离、调拨等同样与终止事实重叠。
   const since = new Date(at);
@@ -116,8 +125,21 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
   };
   // 目标单件已从剩余容量扣除，其管控与在途直接查原件，其余单件的限制仍计入占用峰值。
   const reservations = (await reads.reservations(tenantId, tx)).filter(row => row.itemGroupId === itemGroupId
-    && row.locationId === locationId && row.quantity > 0 && (kind === "lot" || Date.parse(row.endAt) > since.getTime())
+    && row.locationId === locationId && row.quantity > 0 && Date.parse(row.endAt) > since.getTime()
     && !(kind === "asset" && row.source === "asset_control" && row.assetIds?.includes(id)));
+  // 只返回与不足区间相交的预约。前后两笔共用同一份容量时，不应把另一笔也指作冲突。
+  const checkCapacity = (remaining: number) => {
+    const shortages = reservedQuantityPeriods(reservations, at, ASSET_CONTROL_UNRELEASED_END)
+      .filter(period => period.quantity > remaining);
+    if (!shortages.length) return;
+    add("reservation");
+    let index = 0;
+    for (const row of reservations.sort((left, right) => Date.parse(left.startAt) - Date.parse(right.startAt))) {
+      while (index < shortages.length && Date.parse(shortages[index].endAt) <= Date.parse(row.startAt)) index++;
+      if (index === shortages.length) break;
+      if (row.orderId && Date.parse(row.endAt) > Date.parse(shortages[index].startAt)) blockOrder(row.orderId, "reservation");
+    }
+  };
   if (kind === "asset") {
     const assets = await tx.rentalAsset.findMany({ where: { ...scope, locationId, itemGroupId }, select: { id: true, status: true } });
     const asset = assets.find(row => row.id === id);
@@ -148,11 +170,10 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     const allocations = await tx.rentalAllocation.findMany({ where: { assetId: id, order: scope,
       status: { in: ["pre_assigned", "locked", "allocated", "picked_up"] } }, select: { orderId: true, status: true } });
     for (const allocation of allocations) blockOrder(allocation.orderId, allocation.status === "picked_up" ? "in_use" : "reservation");
-    const remaining = assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status)).length;
-    const exceeds = peakReservedQuantity(reservations, at, ASSET_CONTROL_UNRELEASED_END) > remaining;
-    if (exceeds) add("reservation");
-    for (const row of reservations) if (row.orderId && (exceeds || row.assetIds?.includes(id))) blockOrder(row.orderId, "reservation");
+    checkCapacity(assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status)).length);
+    for (const row of reservations) if (row.orderId && row.assetIds?.includes(id)) blockOrder(row.orderId, "reservation");
   } else {
+    for (const pickup of await uncoveredLotPickups(tx, record)) blockOrder(pickup.orderId, "in_use");
     // 库存池在交接后才补入或解除隔离的份额，不能抵消交接当时的缺口。
     if (lockOrders) {
       const shortfall = await tx.$queryRaw<{ id: string }[]>(sql`SELECT id FROM rental_stock_ledger_entries
@@ -165,20 +186,22 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     const balance = await tx.rentalStockBalance.findFirst({ where: { ...scope, itemGroupId, locationId },
       select: { onHandQuantity: true, maintenanceQuantity: true, reservedQuantity: true } });
     if (!balance || quantity > balance.onHandQuantity - balance.maintenanceQuantity) add("quantity");
-    else if (balance.onHandQuantity - quantity - balance.maintenanceQuantity < Math.max(balance.reservedQuantity,
-      reservations.reduce((sum, row) => sum + row.quantity, 0))) {
-      add("reservation");
-      for (const row of reservations) if (row.orderId) blockOrder(row.orderId, "reservation");
+    else {
+      const remaining = balance.onHandQuantity - quantity - balance.maintenanceQuantity;
+      if (remaining < balance.reservedQuantity) add("reservation");
+      checkCapacity(remaining);
     }
   }
 
-  for (const order of await linkedExitOrders(tx, record, lockOrders)) {
+  for (const order of await linkedExitOrders(tx, record, since, lockOrders)) {
     if (order.deposit) blockOrder(order.id, "deposit");
     if (order.handover) blockOrder(order.id, "handover");
   }
   const visibleOrders = orderConflicts.size && access.has(["rental-os:order:view"]) ? await tx.rentalOrder.findMany({
-    where: { ...scope, id: { in: [...orderConflicts.keys()] }, AND: [reads.orderWhere()] }, select: { id: true } }) : [];
-  const visible = new Set(visibleOrders.map(row => row.id));
+    where: { ...scope, id: { in: [...orderConflicts.keys()] }, AND: [reads.orderWhere()] },
+    select: { id: true, fulfillmentLocationId: true, returnLocationId: true } }) : [];
+  const visible = new Set(visibleOrders.filter(row => access.includes(row.fulfillmentLocationId)
+    && (!row.returnLocationId || access.includes(row.returnLocationId))).map(row => row.id));
   for (const [orderId, codes] of orderConflicts) for (const code of codes) add(code, "order", visible.has(orderId) ? orderId : null);
   const conflicts = [...result.values()];
   const linked = new Set(conflicts.filter(row => row.sourceId).map(row => row.code));

@@ -9,7 +9,7 @@ import { isDeliveryMode } from "../../core/cart";
 import { loadCatalog } from "../../core/catalogStore";
 import { clockCalibrated, serverNow } from "../../core/clock";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
 import { ApiError, isApiError } from "../../core/http";
 import { actionKey, pendingActionKey, releaseActionKey } from "../../core/keys";
 import { chargeLabel, extensionLabel, fulfillmentLabel } from "../../core/labels";
@@ -458,26 +458,40 @@ Page({
         return this.load();
       }
       const service = this.serviceCode || currentServiceCode();
+      const bound = await verifyOrderService(service);
+      if (token !== this.loadVersion || !this.aiOrderFactsActive || principalVersion() !== principal) return;
+      if (!bound) {
+        this.setData({ order: null, funding: null, fulfillment: null, serviceName: "", showCancel: false, showGuide: false, showFee: false,
+          view: blockedState("暂时无法核实订单所属服务", "请重新登录并从本人订单进入。", "回订单列表", "none") });
+        return;
+      }
       const [order, funding, fulfillment, extensions, fees, catalog] = await Promise.all([
         fetchOrder(this.orderId),
         fetchFunding(this.orderId).catch(() => undefined),
         fetchFulfillment(this.orderId).catch(() => undefined),
         listExtensions(this.orderId).catch(() => [] as RentalOrderExtension[]),
         // 费用确认/异议未开通时服务端返回 404/501/503 → 如实标记“未开通”；其他错误（网络等）只标记“暂时读不到”，不冒充未开通。
-        fetchFeeItems(this.orderId).then((r) => ({ available: true, items: r.items, pending: r.pendingCount, loadError: "" })).catch((error) => contractMissing(error) ? { available: false, loadError: "" } : { available: true, loadError: describeError(error).message }),
+        fetchFeeItems(this.orderId).then(r => {
+          if (r?.orderId !== this.orderId || !Array.isArray(r.items)) throw new ApiError("INVALID_RESPONSE", "费用明细与原订单不一致");
+          return { available: true, items: r.items, pending: r.pendingCount, loadError: "" };
+        }).catch(error => contractMissing(error) ? { available: false, loadError: "" } : { available: true, loadError: describeError(error).message }),
         service ? loadCatalog(service, false).catch(() => undefined) : Promise.resolve(undefined),
         ensureCurrentZone()
       ]);
-      if (token !== this.loadVersion || principalVersion() !== principal || currentServiceCode() !== service) return;
-      if (!this.aiOrderFactsActive || order.id !== this.orderId || funding && funding.orderId !== order.id
+      const latest = currentSession();
+      if (token !== this.loadVersion || principalVersion() !== principal || latest?.serviceCode !== service
+        || latest.tenantCode !== session.tenantCode || latest.customer.customerId !== session.customer.customerId
+        || latest.customer.customerType !== session.customer.customerType) return;
+      if (!this.aiOrderFactsActive || order?.id !== this.orderId || funding && funding.orderId !== order.id
         || fulfillment && fulfillment.orderId !== order.id || extensions.some(row => row.orderId !== order.id)) {
         this.setData({ order: null, funding: null, fulfillment: null, serviceName: "", showCancel: false, showGuide: false, showFee: false,
           view: blockedState("原订单资料不一致", "请从本人订单重新核对。", "回订单列表", "none") });
         return;
       }
       this.serviceCode = service;
-      this.render(order, funding, fulfillment, extensions, fees, catalog);
-      this.setData({ sourceAvailable: currentSession()?.customer.customerType === "personal", serviceName: currentService()?.name || service });
+      const serviceCatalog = catalog?.tenantCode === latest.tenantCode && catalog.workspace.workspaceCode === service ? catalog : undefined;
+      this.render(order, funding, fulfillment, extensions, fees, serviceCatalog);
+      this.setData({ sourceAvailable: latest.customer.customerType === "personal", serviceName: currentService()?.name || service });
       void this.loadExchangeProgress();
     } catch (error) {
       if (token !== this.loadVersion || isApiError(error, "STALE_CONTEXT")) return;
@@ -495,7 +509,7 @@ Page({
   /** This reader cannot clear unknown command references or grant new spending. */
   async onBookingSource() {
     const version = this.loadVersion, id = this.orderId;
-    if (!this.aiOrderFactsActive || !this.data.sourceAvailable || this.data.sourceBusy || this.data.order?.id !== id) return;
+    if (!this.currentOrder() || !this.data.sourceAvailable || this.data.sourceBusy) return;
     let session: ReturnType<typeof captureWaitlist>;
     try { session = captureWaitlist(); } catch { return toast("请以原账户重新进入订单"); }
     const current = () => session.current() && session.serviceCode === this.serviceCode && version === this.loadVersion
@@ -516,9 +530,8 @@ Page({
   },
 
   onOpenIntent() {
-    if (this.aiOrderFactsActive && this.data.sourceIntent && this.data.sourceAvailable && this.data.order?.id === this.orderId && this.data.view.status === "ready"
-      && currentSession()?.customer.customerType === "personal" && this.serviceCode === currentServiceCode())
-      navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: this.serviceCode }));
+    if (this.currentOrder() && this.data.sourceIntent && this.data.sourceAvailable && currentSession()?.customer.customerType === "personal")
+      navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: this.serviceCode, fromOrder: this.orderId }));
   },
 
   async loadExchangeProgress(): Promise<void> {

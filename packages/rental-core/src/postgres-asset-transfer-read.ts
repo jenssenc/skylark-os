@@ -27,7 +27,8 @@ export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction,
     ${assetIds ? sql`AND "assetId" IN (${join([...assetIds])})` : empty}
     ${activeOnly ? sql`AND status='in_transit'` : empty} ORDER BY id LIMIT 10001`);
   if (rows.length > 10000) throw new ServiceUnavailableException("调拨事实超过读取上限，请缩小资产范围");
-  if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || assetIds && !assetIds.includes(row.assetId)))
+  const scope = assetIds && new Set(assetIds);
+  if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || scope && !scope.has(row.assetId)))
     throw new ConflictException("调拨事实不属于本次范围");
   return rows.map(decodeAssetTransfer);
 }

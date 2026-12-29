@@ -10,6 +10,7 @@ import { RentAssetLink } from "./RentAssetShares";
 import { accountingGap } from "../catalog/asset-accounting-messages";
 import { RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
+import { WaitlistFulfillment } from "./WaitlistFulfillment";
 import { rentalOrderSessionIdentity, useRentalOrderContext } from "./page-context";
 import { RENTAL_ORDER_PAGES } from "./pages";
 import { OrderMoney } from "./OrderDetailSummary";
@@ -57,7 +58,8 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   const data = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   // 只收窄同一份受权快照的报价表。缺件池和期间小计不参与整单成交的关联或计数。
   const selected = tradeIntent === null ? undefined : data?.demands.find(row => row.intentId === tradeIntent);
-  const trades = tradeIntent === null ? data?.trades : data?.trades.filter(row => row.source === "intent" && row.intentId === selected?.intentId);
+  const trades = tradeIntent === null ? data?.trades : data?.trades.filter(row => selected && row.source === "intent" && row.intentId === selected.intentId);
+  const ordered = selected && trades?.find(row => row.orderId);
   const showTrades = (id?: string) => {
     if (!canRead()) return;
     setOpen(true, id);
@@ -128,7 +130,11 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
         </ListSection>
         <ListSection title={<span ref={tradeTitle} tabIndex={-1}>{t("原报价、订单与经营归属")}</span>}
           titlePlacement="above" extra={tradeIntent !== null && <Button onClick={() => showTrades()}>{t("显示全部报价")}</Button>}>
-          {selected && <div>{t("候补编号")} · {intent(selected.intentId)}</div>}
+          {selected && <div>{t("候补编号")} · {intent(selected.intentId)} · {t("历史缺件池数")} {selected.shortages.length}</div>}
+          {selected?.shortages.map(line => <div key={JSON.stringify([line.lineId, line.itemGroupId, line.reason])}>
+            {items.find(item => item.value === line.itemGroupId)?.label ?? line.itemGroupId} · {t("首次缺量")} {count(line.missingQuantity)}
+            {" · "}{t("最近缺量")} {count(line.lastMissingQuantity)} · {t("原清单恢复观察时间")} {at(line.recoveredAt)}
+          </div>)}
           <Table key={JSON.stringify([tradeIntent, period])} rowKey="quoteId" dataSource={trades} pagination={{ pageSize: 10 }}
             locale={{ emptyText: tradeIntent === null ? t("暂无数据") : t("当前核对范围内没有这条候补的报价记录。") }}
             scroll={{ x: "max-content" }} columns={[
@@ -144,6 +150,9 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
             { title: t("原单归属净现金"), render: (_, row) => amount(row.attributedCash, row.currency) },
             { title: t("待核缺口"), render: (_, row) => row.gaps.map(reason => t(accountingGap(reason))).join(" · ") || "—" }
           ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: assets }} />
+          {selected && ordered?.orderId && <WaitlistFulfillment client={client} intentId={selected.intentId} orderId={ordered.orderId}
+            scope={scope} quoteId={ordered.quoteId} allowed={canRead} product={id => items.find(item => item.value === id)?.label ?? id}
+            place={id => places.find(item => item.value === id)?.label ?? id} />}
         </ListSection>
       </RecordDetailStack>}
     </QueryState>

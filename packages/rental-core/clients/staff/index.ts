@@ -1,5 +1,5 @@
 /** 员工业务客户端入口。宿主端口与调用链见同目录 README.md。 */
-export { createRentalStaffWaitlistApi } from "../waitlist";
+export { createRentalStaffMiniProgramWaitlistApi as createRentalStaffWaitlistApi } from "../waitlist";
 export type * from "../../src/waitlist";
 export {
   createRentalStaffOrdersApi,
@@ -8,6 +8,7 @@ export {
   type CreateStaffOfflinePaymentInput,
 } from "./orders";
 export { createRentalStaffAssetsApi } from "./assets";
+export type * from "../../src/asset-exit";
 export { createRentalStaffWorkOrdersApi } from "./workOrders";
 export { createRentalStaffCustomersApi, matchCustomer } from "./customers";
 export { createRentalStaffWorkbenchApi } from "./workbench";

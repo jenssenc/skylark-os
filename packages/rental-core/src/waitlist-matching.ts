@@ -32,6 +32,9 @@ export interface WaitlistPlan {
 /** 每个库存池只报一次缺口，索引回指所有共用该池的实际报价行。 */
 export interface WaitlistDeficit { itemGroupId: string; missingQuantity: number; indexes: number[] }
 
+/** 同一位客户、同一取货店的相邻方案在同一次只读事务内核对，限制持锁及等待时间。 */
+export const WAITLIST_SUPPLY_BATCH_SIZE = 4;
+
 const iso = (time: number) => new Date(time).toISOString();
 const hour = 3_600_000;
 const maxPlans = 32;
@@ -210,10 +213,9 @@ export function waitlistPlans(demand: WaitlistDemand, observed: number, fits?: (
 
 /** 只用原库存返回的缺口安排试算顺序。套装按每套实际减少的必需件数向上取整，
  * 候选始终是客户允许的整套型号。每个方案仍走原报价、整单库存与实物适配。 */
-function prioritizeShortfall(plans: WaitlistPlan[], position: number, demand: WaitlistDemand, deficits: WaitlistDeficit[],
+function prioritizeShortfall(plans: WaitlistPlan[], current: WaitlistPlan, remainingFrom: number, demand: WaitlistDemand, deficits: WaitlistDeficit[],
   groups: ReadonlyMap<string, RentalItemGroup>, alternatives: ReadonlyMap<string, string[]>, guided: Set<WaitlistPlan>) {
-  const current = plans[position];
-  const next = plans.findIndex((plan, index) => index > position && plan.kind === "substitute" && !guided.has(plan));
+  const next = plans.findIndex((plan, index) => index >= remainingFrom && plan.kind === "substitute" && !guided.has(plan));
   const first = next < 0 ? plans.length : next;
   if (first >= maxPlans || !deficits.length || !alternatives.size) return;
   const missing = new Map(deficits.map(row => [row.itemGroupId, row.missingQuantity]));
@@ -300,7 +302,7 @@ function prioritizeShortfall(plans: WaitlistPlan[], position: number, demand: Wa
 }
 
 /** 原报价冻结套装的全部成员，含备选件。读口的上限按去重后的型号数计，超限时不能推断库存不足。 */
-function withinQuoteLimit(plan: WaitlistPlan, groups: ReadonlyMap<string, RentalItemGroup>) {
+function quoteGroupIds(plan: WaitlistPlan, groups: ReadonlyMap<string, RentalItemGroup>) {
   const ids = new Set<string>();
   for (const { itemGroupId } of plan.selections) {
     if (ids.has(itemGroupId)) continue;
@@ -308,9 +310,9 @@ function withinQuoteLimit(plan: WaitlistPlan, groups: ReadonlyMap<string, Rental
     const group = groups.get(itemGroupId);
     if (!group) throw new ServiceUnavailableException("候补方案缺少原目录型号");
     for (const part of group.bundleComponents) ids.add(part.itemGroupId);
-    if (ids.size > maxQuoteGroups) return false;
+    if (ids.size > maxQuoteGroups) return;
   }
-  return true;
+  return ids;
 }
 
 /** 原定价组可以补充默认计价单位与成员快照，不能改换候选已经点明的型号或履约条件。 */
@@ -325,8 +327,13 @@ function matchesPlan(request: RentalQuoteSnapshotV1["request"], plan: ClientCrea
     });
 }
 
-type MatchCore = Pick<RentalHttpApplications["core"], "readBusinessContext" | "resolvePricingGroupQuotePreview" | "readWaitlistSupply">;
+type MatchCore = Pick<RentalHttpApplications["core"], "readBusinessContext" | "resolvePricingGroupQuotePreview"
+  | "readWaitlistSupply" | "readWaitlistSupplyBatch">;
 type MatchBusiness = Pick<RentalHttpApplications["business"], "previewWaitlistQuote">;
+type PreparedPlan = Awaited<ReturnType<MatchBusiness["previewWaitlistQuote"]>> & {
+  plan: WaitlistPlan;
+  evidence: Exclude<ReturnType<typeof compatibleWaitlistPlan>, "incomplete" | null>;
+};
 
 /** 缺件必须指向实际不足的报价行或其必需件。每个池只准出现一次，避免重复计量或覆盖缺口。 */
 function shortageLines(plan: WaitlistPlan, deficits: WaitlistDeficit[], groups: ReadonlyMap<string, RentalItemGroup>): WaitlistShortage[] {
@@ -458,16 +465,22 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     if (!plans.length && incomplete) reasons.add("原报价无法合并部分计价行，尚未查全");
     let complete = !incomplete, failed = false, restricted = false, shortage = false;
     const limit = observed + 8000;
-    for (const [position, plan] of plans.entries()) {
+    function handleFailure(error: unknown) {
+      if (error instanceof BadRequestException || error instanceof NotFoundException) {
+        reasons.add("部分型号、地点、服务或租期不满足原报价条件");
+      } else if (error instanceof ConflictException) {
+        restricted = true;
+        reasons.add("资格、品类规则或原报价依据受限，请重新核对");
+      } else if (unavailable(error)) {
+        failed = true;
+        complete = false;
+        reasons.add("部分原库存、资格或报价资料暂不可核实");
+      } else throw error;
+    }
+    const prepare = async (plan: WaitlistPlan): Promise<PreparedPlan | undefined> => {
       assertCurrent();
-      if (Date.now() >= limit || candidates.length >= 8) { complete = false; break; }
       const { fulfillmentLocationId } = plan.request;
       try {
-        if (!withinQuoteLimit(plan, groups)) {
-          complete = false;
-          reasons.add("部分方案含套装成员的型号数超过原报价读取上限，请收窄清单");
-          continue;
-        }
         const request = await core.resolvePricingGroupQuotePreview(tenantId, { ...plan.request, customerType: "personal",
           customerId, bookingIdentity: { bookingIdentity: "personal" } }, context);
         if (request.customerId !== customerId || !matchesPlan(request, plan.request))
@@ -491,72 +504,116 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         if (evidence === "incomplete") {
           complete = false;
           reasons.add("器材组合超出本次核对范围，请收窄清单后再查");
-          continue;
+          return;
         }
         if (!evidence) {
           reasons.add("部分方案的规格、附件适配或品类能力依据不足");
+          return;
+        }
+        return { plan, quote, verify, evidence };
+      } catch (error) { handleFailure(error); }
+    };
+    function accept({ plan, evidence, quote }: PreparedPlan, supply: Awaited<ReturnType<MatchCore["readWaitlistSupply"]>>, remainingFrom: number) {
+      const { fulfillmentLocationId } = plan.request;
+      const { inventory, deficits, services, pendingReturn, documentRestricted, equipment } = supply;
+      const period = bufferedRentalPeriod(plan.request.startAt, plan.request.endAt, quote.ruleSnapshot);
+      if (inventory.locationId !== fulfillmentLocationId || inventory.startAt !== period.startAt || inventory.endAt !== period.endAt
+        || inventory.lines.length !== plan.request.lines.length
+        || inventory.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
+          || row.requestedQuantity !== plan.request.lines[index].quantity || typeof row.available !== "boolean"
+          || !Number.isSafeInteger(row.availableQuantity) || row.availableQuantity < 0
+          || row.available && row.availableQuantity < row.requestedQuantity)
+        || inventory.available !== inventory.lines.every(row => row.available) || inventory.available && deficits.length
+        || quote.serviceSnapshots.length && typeof services?.available !== "boolean"
+        || !(Date.parse(quote.expiresAt) > Date.now()) || Date.parse(plan.request.startAt) <= Date.now())
+        throw new ServiceUnavailableException("候补整单库存或服务观察已失效");
+      if (quote.serviceSnapshots.length && !services?.available) {
+        restricted = true;
+        reasons.add("所需服务或运力当前无法承接整单");
+      }
+      if (documentRestricted) {
+        restricted = true;
+        reasons.add("部分方案缺少证照有效期覆盖整段租期的可交付资产");
+        return;
+      }
+      if (!inventory.available) {
+        const missing = shortageLines(plan, deficits, groups);
+        if (pendingReturn) reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
+        if (!deficits.length) {
+          complete = false;
+          reasons.add("无法证明所选套装完整可用");
+          return;
+        }
+        if (!quote.serviceSnapshots.length || services?.available) shortage = true;
+        // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
+        if (plan.kind === "original") shortages.push(...missing);
+        if (incomplete && (!quote.serviceSnapshots.length || services?.available))
+          prioritizeShortfall(plans, plan, remainingFrom, demand, deficits, groups, alternatives, guided);
+        return;
+      }
+      if (evidence.review && equipment !== "verified") {
+        if (equipment === "incompatible") reasons.add("实际可排器材无法满足所选附件关系或整套兼容要求");
+        else { complete = false; reasons.add("实际器材组合尚未核完"); }
+        return;
+      }
+      if (!quote.serviceSnapshots.length || services?.available) {
+        if (equipment === "verified") evidence.basis.push("已核实整套器材存在连续可排且兼容的实物组合");
+        const candidate = candidateOf(input, plan, quote, observedAt, evidence.basis);
+        if (!candidates.some(row => row.candidateId === candidate.candidateId)) candidates.push(candidate);
+        if (demand.budget && demand.budget.currency === quote.currency && quote.payableAmount <= demand.budget.amount)
+          withinBudget.add(candidate.candidateId);
+      }
+    }
+    // 不在库存事务内试算报价。一次只预备相邻的同店方案，逐份保留报价和附件关系，缺口只调整未查询的队列。
+    let position = 0;
+    while (position < plans.length) {
+      assertCurrent();
+      if (Date.now() >= limit || candidates.length >= 8) { complete = false; break; }
+      const batch: PreparedPlan[] = [];
+      const first = plans[position];
+      const maxBatch = incomplete && first.kind === "original" && alternatives.size ? 1
+        : Math.min(WAITLIST_SUPPLY_BATCH_SIZE, 8 - candidates.length);
+      const pools = new Set<string>();
+      while (position < plans.length && batch.length < maxBatch && Date.now() < limit) {
+        const plan = plans[position];
+        if (plan.request.fulfillmentLocationId !== first.request.fulfillmentLocationId) break;
+        const ids = quoteGroupIds(plan, groups);
+        if (!ids) {
+          complete = false;
+          reasons.add("部分方案含套装成员的型号数超过原报价读取上限，请收窄清单");
+          position++;
           continue;
         }
-        const { inventory, deficits, services, pendingReturn, documentRestricted, equipment } =
-          await core.readWaitlistSupply(tenantId, quote, verify, evidence.review);
-        const period = bufferedRentalPeriod(plan.request.startAt, plan.request.endAt, quote.ruleSnapshot);
-        if (inventory.locationId !== fulfillmentLocationId || inventory.startAt !== period.startAt || inventory.endAt !== period.endAt
-          || inventory.lines.length !== plan.request.lines.length
-          || inventory.lines.some((row, index) => row.itemGroupId !== plan.request.lines[index].itemGroupId
-            || row.requestedQuantity !== plan.request.lines[index].quantity || typeof row.available !== "boolean"
-            || !Number.isSafeInteger(row.availableQuantity) || row.availableQuantity < 0
-            || row.available && row.availableQuantity < row.requestedQuantity)
-          || inventory.available !== inventory.lines.every(row => row.available) || inventory.available && deficits.length
-          || quote.serviceSnapshots.length && typeof services?.available !== "boolean"
-          || !(Date.parse(quote.expiresAt) > Date.now()) || Date.parse(plan.request.startAt) <= Date.now())
-          throw new ServiceUnavailableException("候补整单库存或服务观察已失效");
-        if (quote.serviceSnapshots.length && !services?.available) {
-          restricted = true;
-          reasons.add("所需服务或运力当前无法承接整单");
-        }
-        if (documentRestricted) {
-          restricted = true;
-          reasons.add("部分方案缺少证照有效期覆盖整段租期的可交付资产");
-          continue;
-        }
-        if (!inventory.available) {
-          const missing = shortageLines(plan, deficits, groups);
-          if (pendingReturn) reasons.add("部分方案仍需等待实物归还或承运验收，暂不能确认有货");
-          if (!deficits.length) {
-            complete = false;
-            reasons.add("无法证明所选套装完整可用");
+        for (const id of ids) pools.add(id);
+        if (pools.size > maxQuoteGroups) break;
+        position++;
+        const prepared = await prepare(plan);
+        if (prepared) batch.push(prepared);
+      }
+      if (!batch.length) continue;
+      if (Date.now() >= limit) { complete = false; break; }
+      assertCurrent();
+      let supplies: Awaited<ReturnType<MatchCore["readWaitlistSupplyBatch"]>> | undefined;
+      if (batch.length > 1) {
+        try {
+          supplies = await core.readWaitlistSupplyBatch(tenantId, batch.map(({ quote, verify, evidence }) =>
+            ({ quote, verify, reviewEquipment: evidence.review })));
+        } catch (error) {
+          // 组合查货是只读操作。单份不适用或合读超限时拆回原读口，失权和连接错误不能当作缺货。
+          if (!(error instanceof ConflictException || error instanceof BadRequestException
+            || error instanceof NotFoundException || error instanceof ServiceUnavailableException)) {
+            handleFailure(error);
             continue;
           }
-          if (!quote.serviceSnapshots.length || services?.available) shortage = true;
-          // 同一需求的其他日期、地点或替代方案不得扩大全部缺件数。
-          if (plan.kind === "original") shortages.push(...missing);
-          if (incomplete && (!quote.serviceSnapshots.length || services?.available))
-            prioritizeShortfall(plans, position, demand, deficits, groups, alternatives, guided);
-          continue;
         }
-        if (evidence.review && equipment !== "verified") {
-          if (equipment === "incompatible") reasons.add("实际可排器材无法满足所选附件关系或整套兼容要求");
-          else { complete = false; reasons.add("实际器材组合尚未核完"); }
-          continue;
-        }
-        if (!quote.serviceSnapshots.length || services?.available) {
-          if (equipment === "verified") evidence.basis.push("已核实整套器材存在连续可排且兼容的实物组合");
-          const candidate = candidateOf(input, plan, quote, observedAt, evidence.basis);
-          if (!candidates.some(row => row.candidateId === candidate.candidateId)) candidates.push(candidate);
-          if (demand.budget?.currency === quote.currency && quote.payableAmount <= demand.budget.amount)
-            withinBudget.add(candidate.candidateId);
-        }
-      } catch (error) {
-        if (error instanceof BadRequestException || error instanceof NotFoundException) {
-          reasons.add("部分型号、地点、服务或租期不满足原报价条件");
-        } else if (error instanceof ConflictException) {
-          restricted = true;
-          reasons.add("资格、品类规则或原报价依据受限，请重新核对");
-        } else if (unavailable(error)) {
-          failed = true;
-          complete = false;
-          reasons.add("部分原库存、资格或报价资料暂不可核实");
-        } else throw error;
+      }
+      for (const [index, item] of batch.entries()) {
+        assertCurrent();
+        if (!supplies && Date.now() >= limit) { complete = false; break; }
+        try {
+          const supply = supplies ? supplies[index] : await core.readWaitlistSupply(tenantId, item.quote, item.verify, item.evidence.review);
+          accept(item, supply, position);
+        } catch (error) { handleFailure(error); }
       }
     }
     assertCurrent();

@@ -9,7 +9,7 @@ import type { ClientAuthService } from "./postgres-client-auth";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
-import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistDelegated, type WaitlistDemand } from "./waitlist";
+import { WAITLIST_MANAGE, WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistDelegated, type WaitlistDemand } from "./waitlist";
 import { waitItems, waitLocations } from "./waitlist-validation";
 import { canManageWorkspaceWideNotifications } from "./workbench";
 
@@ -130,6 +130,9 @@ export class WaitAuthority {
     } else await this.customers.assertWaitlistCustomerAccess(tx, actor.tenantId, actor.workspaceId, customerId);
   }
   async delegate(tx: WaitTx, actor: WaitActor, customerId: string, ids: string[], grant?: WaitlistDelegated) {
+    // 受托查货、写入和按原号核对共用这道检查。查看权或客户委托本身都不能替代当前岗位代办权。
+    if (!actor.client) waitActor(undefined, WAITLIST_MANAGE);
+    else if (grant) throw new ForbiddenException("本人不能指定代办客户或委托");
     await this.visible(tx, actor, customerId, ids);
     if (actor.client) return;
     if (!grant || grant.customerId !== customerId || ids.length !== 1) throw new ForbiddenException("代办限本人委托的单个地点");

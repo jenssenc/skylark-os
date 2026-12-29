@@ -102,14 +102,21 @@ export class RentalReceiptCostRepository<Tx extends RentalCoreFactTransaction> {
     return { workspaceId, actor, record, document: source.record, claim: source.claim, current, assertRevisionVisible: source.assertRevisionVisible };
   }
 
-  async confirmedSource(tx: Tx, tenantId: string, claimId: string) {
-    const ctx = await this.context(tx, tenantId, claimId, false);
+  private async confirmedReceipt(tx: Tx, tenantId: string, claimId: string, original: boolean) {
+    const ctx = await this.context(tx, tenantId, claimId, original);
     if (!ctx.record || ctx.record.status !== "confirmed") return null;
     await this.acquisitions.verifyCostReceipt(tx, ctx.document, ctx.claim, false);
     const source = shareSource(ctx.document, claimId);
     if (!isDeepStrictEqual({ ...source, acquisitionRevision: ctx.record.source.acquisitionRevision }, ctx.record.source)) throw invalid();
     await ctx.current();
     return ctx.record;
+  }
+  confirmedSource(tx: Tx, tenantId: string, claimId: string) {
+    return this.confirmedReceipt(tx, tenantId, claimId, false);
+  }
+  /** 关闭行业权益后仅为本人原退款收据重验当前成本对象权限，不向调用方返回成本正文。 */
+  async assertRefundReceiptScope(tx: Tx, tenantId: string, claimId: string) {
+    if (!await this.confirmedReceipt(tx, tenantId, claimId, true)) throw invalid();
   }
   async read(tenantId: string, id: string): Promise<ReceiptCostView> {
     return this.store.$transaction(async tx => {

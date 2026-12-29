@@ -35,7 +35,8 @@ export async function readAssetControls(client: Pick<RentalCoreFactTransaction, 
       ${activeOnly ? sql`AND status = 'active'` : empty}
     ORDER BY id LIMIT 10001`);
   if (rows.length > 10000) throw new ServiceUnavailableException("人工管控事实超出读取上限，请缩小资产范围");
-  if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || assetIds && !assetIds.includes(row.assetId)))
+  const scope = assetIds && new Set(assetIds);
+  if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || scope && !scope.has(row.assetId)))
     throw new ConflictException("人工管控不属于本次库存范围");
   return rows.map(decodeAssetControl);
 }
@@ -48,9 +49,10 @@ export async function readAssetControlReservations(client: Pick<RentalCoreFactTr
   const assets = await client.rentalAsset.findMany({ where: { tenantId, workspaceId,
     id: { in: [...new Set([...controls, ...transfers].map(row => row.assetId))] }, status: { notIn: ["MAINTENANCE", "DISABLED"] } },
     select: { id: true, itemGroupId: true, locationId: true } });
+  const byId = new Map(assets.map(row => [row.id, row]));
   // 保留原占用来源分类供旧准入排除后重算完整限制；调拨详情由独立原事实读口解释。
   return assetControlOccupancies(controls, assetTransferPeriods(transfers)).flatMap(period => {
-    const asset = assets.find(row => row.id === period.assetId);
+    const asset = byId.get(period.assetId);
     return asset ? [{ assetIds: [asset.id], itemGroupId: asset.itemGroupId, locationId: asset.locationId,
       quantity: 1, startAt: period.startAt, endAt: period.endAt, source: "asset_control" as const }] : [];
   });

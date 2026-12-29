@@ -9,7 +9,10 @@ import type {
   CustomerCorporateCredit,
   CustomerCorporateCreditAccountSummary,
   CustomerCorporateCreditLedgerEntry,
+  CustomerCorporateCreditMaturityReceipt,
   CustomerCorporateCreditPaymentReversalReceipt,
+  RecordCustomerCorporateCreditMaturityRequest,
+  RecordCustomerCorporateCreditPaymentRequest,
   ReverseCustomerCorporateCreditPaymentRequest,
   CustomerCorporateInvoiceProfile,
   CustomerDuplicateCandidate,
@@ -130,13 +133,31 @@ export function createRentalCustomerApi(request: AdminRuntime["request"]) {
       }),
     credit: (customerId: string) =>
       request<CustomerCorporateCredit | undefined>(`/platform/customers/${customerId}/credit`),
-    creditAccount: (customerId: string) =>
+    creditAccount: (customerId: string, signal?: AbortSignal) =>
       request<CustomerCorporateCreditAccountSummary>(
-        `/platform/customers/${customerId}/credit/account`,
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/account`,
+        { signal },
       ),
-    creditLedger: (customerId: string) =>
+    creditLedger: (customerId: string, signal?: AbortSignal) =>
       request<CustomerCorporateCreditLedgerEntry[]>(
-        `/platform/customers/${customerId}/credit/ledger`,
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/ledger`,
+        { signal },
+      ),
+    /** 返回当前账户摘要，登记结果须按原操作号从企业账读取。 */
+    recordCreditPayment: (customerId: string, data: RecordCustomerCorporateCreditPaymentRequest) =>
+      request<CustomerCorporateCreditAccountSummary>(
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/payments`,
+        { method: "post", data, retryAuthentication: false },
+      ),
+    creditMaturity: (customerId: string, ledgerId: string, signal?: AbortSignal) =>
+      request<CustomerCorporateCreditMaturityReceipt | null>(
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/maturities/${encodeURIComponent(ledgerId)}`,
+        { signal },
+      ),
+    recordCreditMaturity: (customerId: string, data: RecordCustomerCorporateCreditMaturityRequest) =>
+      request<CustomerCorporateCreditMaturityReceipt>(
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/maturities`,
+        { method: "post", data, retryAuthentication: false },
       ),
     reverseCreditPayment: (
       customerId: string,

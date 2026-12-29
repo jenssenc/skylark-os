@@ -4,14 +4,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { UnsavedChangesGuard } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, Checkbox, Drawer, Form, Input, RecordFacts, SaveButton, Select } from "@rental-os/platform-admin/ui";
-import { RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentLocation, type WaitlistDemand, type WaitlistDetail,
+import { RENTAL_PRICING_UNIT_LABELS, type RentalFulfillmentLocation, type WaitlistDemand,
   type WaitlistMatch, type WaitlistReceipt } from "@rental-os/rental-core";
 import { DEFAULT_BUSINESS_TIME_ZONE, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { createRentalMembershipApi } from "../membership/client";
 import { rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { useOrderEditor } from "./useOrderEditor";
 import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type DelegatedAction } from "./useWaitlistOperation";
-import { planLabels, type WaitlistClient } from "./WaitlistOrderSource";
+import { planLabels, type WaitlistClient, type WaitlistDetail } from "./WaitlistOrderSource";
 import { waitlistMatchLabels, waitlistReason } from "./waitlist-messages";
 import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { delegatedDemand, inputLine, newLine, WaitlistDemandFields, type DelegatedFields, type PickOption } from "./WaitlistDemandFields";

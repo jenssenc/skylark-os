@@ -4,6 +4,7 @@ import type { Prisma } from "@prisma/client";
 import type { RequestIdentity } from "@rental-os/platform-server/request-identity";
 import { sqltag as sql, join } from "@prisma/client/runtime/library";
 import { assertConfirmedReceiptCostsRetained } from "./postgres-receipt-costs";
+import { assertPurchaseSourcesRetained } from "./postgres-purchase-return-source";
 import { ACQUISITION_COST_VIEW, acquisitionCostBasis } from "./acquisition-cost-basis";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -91,9 +92,10 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
       WHERE "tenantId"=${record.tenantId} AND "workspaceId"=${record.workspaceId} AND "acquisitionId"=${record.id} AND revision=${revision}`);
     const event = rows.length === 1 ? decode(rows[0].body) as AcquisitionEvent : undefined;
     const parsed = AssetAcquisitionSchema.safeParse(event?.after);
-    if (!parsed.success || parsed.data.id !== record.id || parsed.data.tenantId !== record.tenantId || parsed.data.workspaceId !== record.workspaceId
+    if (!event || !parsed.success || parsed.data.id !== record.id || parsed.data.tenantId !== record.tenantId || parsed.data.workspaceId !== record.workspaceId
       || parsed.data.revision !== revision) throw new ServiceUnavailableException("缺少原凭证修订");
     await this.visible(tx, scope, parsed.data);
+    return event;
   }
   /** 只供文件参加者复用调用方事务；original_result仅放行原操作观察/冻结归档，不能返回凭证正文。 */
   async fileReference(tenantId: string, id: string, tx: Tx, purpose: "ordinary" | "original_result", revision?: number) {
@@ -151,7 +153,8 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
         checked.add(revision);
       }
     };
-    return { record, claim, assertCurrent: scope.current, assertRevisionVisible };
+    const revisionEvent = (revision: number) => this.visibleDocumentRevision(tx, scope, record, revision);
+    return { record, claim, assertCurrent: scope.current, assertRevisionVisible, revisionEvent };
   }
   async verifyCostReceipt(tx: Tx, record: AssetAcquisition, claim: AssetAcquisition["links"][number], lock: boolean) {
     const original = await this.source(tx, record.tenantId, record.workspaceId, claim.source.type, claim.source.id, lock);
@@ -429,6 +432,7 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     if (before && (action === "correct" || action === "void_link")) {
       await this.assertLotSourcesRetained(tx, before, after);
       await assertConfirmedReceiptCostsRetained(tx, before, after);
+      await assertPurchaseSourcesRetained(tx, before, after);
     }
     await this.visible(tx, scope, after); await scope.current();
     if (before) {

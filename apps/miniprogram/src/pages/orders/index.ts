@@ -5,7 +5,7 @@ import { CartLocked, addLine, cartLocked, clearCart, getCart } from "../../core/
 import { cachedCatalog, loadCatalog, pricingOptionsFor } from "../../core/catalogStore";
 import { serverNow } from "../../core/clock";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { resolveImage } from "../../core/images";
 import { categoryIcon } from "../../core/labels";
@@ -188,13 +188,17 @@ Page({
     const generation = this.loadVersion, context = contextVersion();
     const catalog = cachedCatalog(serviceCode);
     const resolveFromCatalog = (catalogToUse: NonNullable<typeof catalog>) => {
+      // 异步取目录期间可能已换服务。旧目录里的图片不能交给新会话下载。
+      if (!this.shown || this.loadVersion !== generation || context !== contextVersion() || currentServiceCode() !== serviceCode
+        || catalogToUse.tenantCode !== currentSession()?.tenantCode || catalogToUse.workspace.workspaceCode !== serviceCode) return;
       for (const row of rows) {
         if (row.serviceCode !== serviceCode || row.imagePath || !row.firstItemGroupId) continue;
         const image = catalogToUse.items.find((item) => item.id === row.firstItemGroupId)?.images?.[0]?.url;
         if (!image) continue;
         resolveImage(image).then((path) => {
           if (this.loadVersion !== generation || context !== contextVersion() || currentServiceCode() !== serviceCode) return;
-          const index = this.data.rows.findIndex((current) => current.orderId === row.orderId);
+          const index = this.data.rows.findIndex((current) => current.orderId === row.orderId && current.serviceCode === serviceCode
+            && current.firstItemGroupId === row.firstItemGroupId);
           if (!path || index < 0) return;
           this.setData({ [`rows[${index}].imagePath`]: path });
           this.applyFilter();
@@ -244,6 +248,9 @@ Page({
         return;
       }
       if (!await ensureServiceForOrder(target.code, target.name)) return;
+    } else if (!await verifyOrderService(row.serviceCode)) {
+      toast("暂时无法核实订单所属服务，请重新登录");
+      return;
     }
     const context = contextVersion();
     const current = () => {

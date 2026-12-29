@@ -144,6 +144,11 @@ const dictionary = {
 
 export type TranslationKey = keyof typeof dictionary.zh;
 
+export function orderStatusLabel(status: string, translate: ReturnType<typeof createTranslator>) {
+  const key = 'orderStatus_' + status;
+  return Object.hasOwn(dictionary.zh, key) ? translate(key as TranslationKey) : status;
+}
+
 export function createTranslator(language: Language) {
   return (key: TranslationKey, values?: Record<string, string | number>) => {
     let result: string = dictionary[language][key] || dictionary.zh[key];

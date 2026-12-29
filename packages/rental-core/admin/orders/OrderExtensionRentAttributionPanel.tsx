@@ -12,6 +12,7 @@ import { OrderMoney } from "./OrderDetailSummary";
 
 type Reference = { orderId: string; extensionId: string; operationId: string; previewToken: string };
 const pendingLabels = {
+  no_chargeable_overlap: "实际取还与计租时段没有重叠，请核对取还记录和原计租时间",
   original_basis_unverified: "原续租计价依据尚未核实", applied_charge_unverified: "原续租入账依据尚未核实",
   fee_period_unverified: "原续租计租期间尚未核实", line_unlinked: "原报价行尚未关联", net_unresolved: "原租金净额尚未核实",
   resource_unmapped: "当前缺少逐件资源依据", fulfillment_pending: "实际交接尚未完成", term_unverified: "原计租期间尚未核实",
