@@ -41,7 +41,7 @@ function promised(input: Extract<ChangeCrmMatter, { action: "promise" }>["commit
 }
 function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: string): CrmMatter {
   requireRevision(current.revision, change.expectedRevision);
-  if (current.revision >= Number.MAX_SAFE_INTEGER || (current.state === "resolved") !== (change.action === "reopen"))
+  if (current.revision >= Number.MAX_SAFE_INTEGER || change.action !== "release_marketing" && (current.state === "resolved") !== (change.action === "reopen"))
     throw new CrmError("state_conflict", "当前事项不接受这项更改");
   const next: CrmMatter = { ...current, revision: current.revision + 1, updatedAt: now };
   const active = !current.commitment?.settlement ? current.commitment : undefined;
@@ -67,6 +67,15 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
     case "correct":
       next.request = change.request;
       next.expected = change.expected;
+      break;
+    case "pause_marketing":
+      if (current.marketingPause && !current.marketingPause.released) throw new CrmError("state_conflict", "本事项已暂停营销，请核对原依据");
+      next.marketingPause = { ...change.marketingPause, by, at: now };
+      break;
+    case "release_marketing":
+      // 结案不等于获准营销，人工核定只解除本事项的限制。其他事项及联系点仍独立生效。
+      if (!current.marketingPause || current.marketingPause.released) throw new CrmError("state_conflict", "本事项没有待解除的营销暂停");
+      next.marketingPause = { ...current.marketingPause, released: { at: now, by, evidence: change.evidence } };
       break;
     case "resolve":
       if (active) throw new CrmError("state_conflict", "对客承诺尚未处置，不能结案");
@@ -146,8 +155,9 @@ export class CrmCustomerMatterService {
     return this.commit(principal, scope, command, undefined, at => {
       recorded(command.source.occurredAt, at);
       const source = { ...command.source, id: this.id(), recordedBy: principal.subjectId };
-      return command.items.map(({ commitment, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
+      return command.items.map(({ commitment, marketingPause, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
         id: this.id(), ownerId: principal.subjectId, revision: 1, createdAt: at, updatedAt: at, state: "open",
+        marketingPause: marketingPause && { ...marketingPause, by: principal.subjectId, at },
         commitment: commitment && promised(commitment, principal.subjectId, at) }));
     });
   }

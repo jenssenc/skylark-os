@@ -12,6 +12,8 @@ const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.st
 const source = z.object({ channel: z.enum(["call", "meeting", "message"]), occurredAt: instant, words: text(1000) }).strict();
 const promise = z.object({ reply: note, evidence: note, dueAt: instant, timeZone: zone }).strict();
 const observation = z.object({ at: instant, evidence: note }).strict();
+const pause = z.object({ basis: z.enum(["dispute", "uncertain"]), reason: note }).strict();
+export const CrmMatterMarketingPauseSchema = pause.extend({ at: instant, by: member, released: observation.extend({ by: member }).optional() });
 const settlement = observation.extend({ outcome: z.enum(["fulfilled", "withdrawn", "unfulfilled"]), by: member });
 const commitment = promise.extend({ madeBy: member, originalDueAt: instant, originalTimeZone: zone, recordedAt: instant,
   settlement: settlement.optional() });
@@ -20,10 +22,11 @@ const request = z.object({ request: text(240), expected: note, requestedBy: inst
 export const CrmMatterSchema = request.extend({ id, scope: CrmMatterScopeSchema, ownerId: member, revision,
   source: source.extend({ id, recordedBy: member }), createdAt: instant, updatedAt: instant,
   state: z.enum(["open", "resolved"]), blocker: note.optional(), commitment: commitment.optional(),
+  marketingPause: CrmMatterMarketingPauseSchema.optional(),
   resolution: observation.extend({ by: member }).optional() });
 export type CrmMatter = z.infer<typeof CrmMatterSchema>;
 export const CreateCrmMattersSchema = z.object({ operationId: id, expectedParentRevision: revision, source,
-  items: z.array(request.extend({ commitment: promise.optional() })).min(1).max(10) }).strict();
+  items: z.array(request.extend({ commitment: promise.optional(), marketingPause: pause.optional() })).min(1).max(10) }).strict();
 const change = z.object({ operationId: id, expectedRevision: revision, expectedParentRevision: revision }).strict();
 export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
   change.extend({ action: z.literal("promise"), commitment: promise }),
@@ -31,11 +34,13 @@ export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
   change.extend({ action: z.literal("settle"), outcome: settlement.shape.outcome, at: instant, evidence: note }),
   change.extend({ action: z.literal("progress"), reason: note, checkAt: instant, blocker: note.optional(), reference: reference.optional() }),
   change.extend({ action: z.literal("correct"), request: request.shape.request, expected: note, reason: note }),
+  change.extend({ action: z.literal("pause_marketing"), marketingPause: pause }),
+  change.extend({ action: z.literal("release_marketing"), evidence: note }),
   change.extend({ action: z.literal("resolve"), at: instant, evidence: note }),
   change.extend({ action: z.literal("reopen"), checkAt: instant, reason: note })
 ]);
 export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
-const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen"]);
+const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing"]);
 export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
   action: z.union([action, z.enum(["transferred", "converted", "merged"])]), reason: note.optional(), agreement: note.optional() }).strict();
 export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;

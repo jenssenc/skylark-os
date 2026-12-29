@@ -37,6 +37,7 @@ export async function commitCrmOutreachSchedule<Tx extends CoreHostSqlTransactio
   if (!Number.isFinite(at.getTime()) || Date.parse(command.firstAt) < at.getTime()
     || Date.parse(command.firstAt) + (command.occurrences - 1) * command.intervalHours * 3600000 >= Date.parse(authorization.definition.expiresAt))
     throw new CrmError("state_conflict", "有限排期须在当前时刻及原授权期限内，不能补发积压");
+  await store.assertMarketingAllowed(principal.subjectId, { objectType: "customer", objectId: scope.customerId }, authorization.definition.purpose);
   const key = input.productionAvailable ? crmOutreachProductionKey(principal.tenantId, scope, authorization.definition.purpose,
     input.source?.scheduledFor ?? command.firstAt) : undefined;
   if (key) {

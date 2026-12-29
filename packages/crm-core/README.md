@@ -10,6 +10,10 @@
 
 ## 客户事项与答复承诺
 
+营销排期在新建、明确恢复以及准备下一步前检查事项限制。已批准的单次邮件和排期派发都在[原派发事务](src/outreach-dispatch-postgres.ts)内重查。只要原客户（含其联系人）或原线索仍有一条未解除限制，就不能新增营销派发。执行中命中时标记为 `matter_paused`，解除后须重新确认排期。暂停不追溯撤销已提交的派发，原收据、未知结果核对及有独立联系依据的服务用途保持原路径。旧数据绑定无法证明营销限制时禁止新营销。
+
+**发送前核对营销暂停。** 登记时可选择服务争议或影响范围待核，后续通过原事项 `pause_marketing`、`release_marketing` 按版本保存依据。解除仅作用于当前事项，结案、实际答复与解除相互独立。发送方从 `@rental-os/crm-core/postgres` 调用 [readCrmMatterMarketingPause](src/customer-matter-marketing.ts)，传入原 ReadCommitted 事务和 `{ tenantId, ownerId, scope: { objectType, objectId }, dataVersion }`，字段来自已核权的发送意图、当前关系与绑定。先锁原客户或线索，再核对同一关系下的所有暂停。营销写入派发记录前必须拦下 `paused: true` 和查询失败，影响范围待核交人工。未暂停仍须逐次核对用途、联系许可、退订和频控。此读口不处理发送、不恢复旧委托或重发，客户主动咨询与必要服务通知沿原合法用途核定。
+
 在 CRM 已授权页面中嵌入 [CrmPromiseInbox](admin/promise-inbox.tsx)，可从 `@rental-os/crm-core/admin` 具名导入，无需传身份或客户列表。服务端 `customerMatters.promises(principal, query)` 对应 `POST /api/cores/crm/customer-promises/query`。传 `filter`（`pending` 含超期，`overdue` 只看超期）、`limit`（1 至 50），翻页把 `next` 原样作为 `after`。每页一次关联查询，同时限定当前企业、本人的有效客户及本人的未结承诺，按约定时间与事项号顺序返回。点开 `customer-matter` 后用客户号、事项号重新核对原记录，入口修订过期时须先核对当前版本。
 
 本人客户和线索详情共用[事项面板](admin/customer-matters.tsx)和[分项登记表单](admin/customer-matter-editor.tsx)。逐项核对原沟通、期限、时区和处置依据。改约保留最初期限与双方约定，收据可打开原修订历史。写入前按企业、本人和主关联保留操作号，结果未明时只核原收据，切换身份后重新授权。
