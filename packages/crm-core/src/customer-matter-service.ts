@@ -1,0 +1,162 @@
+/** 只登记已发生的客户沟通和本人答复责任。到期、转交或待办完成都不能替代实际答复与客户问题的解决。 */
+import { randomUUID } from "node:crypto";
+import type { CorePrincipal } from "@rental-os/core-contracts";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import { CrmError, CrmIdSchema } from "./contracts";
+import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
+  CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
+  type CrmMatter, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary,
+  type CrmMatterVersion } from "./customer-matter-contracts";
+
+export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
+export interface CrmMatterUnit {
+  parentRevision: number; archived: boolean;
+  read(id: string): Promise<CrmMatter | undefined>;
+  list(query: CrmMatterQuery): Promise<CrmMatter[]>;
+  summary(asOf: string): Promise<CrmMatterSummary>;
+  history(id: string, before: number | undefined, limit: number): Promise<CrmMatterVersion[]>;
+  write(version: CrmMatterVersion): Promise<void>;
+  original(operationId: string): Promise<{ receipt: CrmMatterReceipt; fingerprint: string } | undefined>;
+  save(receipt: CrmMatterReceipt, fingerprint: string): Promise<void>;
+}
+export interface CrmMatterExecution {
+  run<T>(request: CrmMatterRequest, work: (unit: CrmMatterUnit) => Promise<T>): Promise<T>;
+}
+
+export function crmMatterDeadlines(value: CrmMatter) {
+  const promiseAt = value.commitment && !value.commitment.settlement ? value.commitment.dueAt : null;
+  if (value.state === "resolved") return { nextAt: null, promiseAt };
+  return { nextAt: promiseAt && promiseAt < value.checkAt ? promiseAt : value.checkAt, promiseAt };
+}
+function requireRevision(current: number, expected: number) {
+  if (current !== expected) throw new CrmError("revision_conflict", "事项或主关联已变化，请重新读取后核对");
+}
+function recorded(at: string, now: string, earliest?: string) {
+  if (at > now || earliest && at < earliest) throw new CrmError("state_conflict", "实际发生时间不能晚于现在或早于原沟通");
+}
+function promised(input: Extract<ChangeCrmMatter, { action: "promise" }>["commitment"], userId: string, at: string) {
+  return { ...input, originalDueAt: input.dueAt, originalTimeZone: input.timeZone, madeBy: userId, recordedAt: at };
+}
+function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: string): CrmMatter {
+  requireRevision(current.revision, change.expectedRevision);
+  if (current.revision >= Number.MAX_SAFE_INTEGER || (current.state === "resolved") !== (change.action === "reopen"))
+    throw new CrmError("state_conflict", "当前事项不接受这项更改");
+  const next: CrmMatter = { ...current, revision: current.revision + 1, updatedAt: now };
+  const active = !current.commitment?.settlement ? current.commitment : undefined;
+  switch (change.action) {
+    case "promise":
+      if (active) throw new CrmError("state_conflict", "尚有未处置的答复承诺，请先履行或核对改约依据");
+      next.commitment = promised(change.commitment, by, now);
+      break;
+    case "reschedule":
+      if (!active || change.dueAt === active.dueAt) throw new CrmError("state_conflict", "请核对原承诺与双方约定的新期限");
+      next.commitment = { ...active, dueAt: change.dueAt, timeZone: change.timeZone };
+      break;
+    case "settle":
+      if (!active) throw new CrmError("state_conflict", "当前没有待处置的承诺");
+      recorded(change.at, now, current.source.occurredAt);
+      next.commitment = { ...active, settlement: { by, at: change.at, outcome: change.outcome, evidence: change.evidence } };
+      break;
+    case "progress":
+      next.checkAt = change.checkAt;
+      next.blocker = change.blocker;
+      if (change.reference) next.reference = change.reference;
+      break;
+    case "correct":
+      next.request = change.request;
+      next.expected = change.expected;
+      break;
+    case "resolve":
+      if (active) throw new CrmError("state_conflict", "对客承诺尚未处置，不能结案");
+      recorded(change.at, now, current.commitment?.settlement?.at ?? current.source.occurredAt);
+      next.state = "resolved";
+      next.resolution = { by, at: change.at, evidence: change.evidence };
+      delete next.blocker;
+      break;
+    case "reopen":
+      next.state = "open";
+      delete next.resolution;
+      next.checkAt = change.checkAt;
+  }
+  return CrmMatterSchema.parse(next);
+}
+
+export class CrmCustomerMatterService {
+  constructor(private readonly execution: CrmMatterExecution, private readonly now: () => Date = () => new Date(),
+    private readonly id: () => string = randomUUID) {}
+
+  private run<T>(principal: CorePrincipal, scope: CrmMatterScope, action: CrmMatterRequest["action"],
+    work: (unit: CrmMatterUnit) => Promise<T>, purpose: CrmMatterRequest["purpose"] = "business") {
+    if (principal.audience !== "operator") throw new CrmError("denied", "事项须由当前后台成员办理");
+    return this.execution.run({ principal, scope: CrmMatterScopeSchema.parse(scope), action, purpose }, work);
+  }
+  summary(principal: CorePrincipal, scope: CrmMatterScope) {
+    return this.run(principal, scope, "read", unit => unit.summary(this.now().toISOString()));
+  }
+  list(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {
+    const query = CrmMatterQuerySchema.parse(input);
+    if (query.after && (query.state === "open") !== (query.after.nextAt !== null)) throw new CrmError("state_conflict", "翻页条件已失效");
+    return this.run(principal, scope, "read", async unit => {
+      const summary = await unit.summary(this.now().toISOString());
+      const found = await unit.list(query), rows = found.slice(0, query.limit), last = rows.at(-1);
+      return CrmMatterPageSchema.parse({ rows, summary, parentRevision: unit.parentRevision, archived: unit.archived,
+        next: found.length > rows.length && last ? { id: last.id, nextAt: crmMatterDeadlines(last).nextAt } : undefined });
+    });
+  }
+  history(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
+    const { before, limit } = CrmMatterHistoryQuerySchema.parse(input);
+    return this.run(principal, scope, "read", async unit => {
+      await this.current(unit, id);
+      const found = await unit.history(id, before, limit + 1), entries = found.slice(0, limit);
+      return { entries, next: found.length > limit ? entries.at(-1)?.matter.revision : undefined };
+    });
+  }
+  private async current(unit: CrmMatterUnit, id: string) {
+    const value = await unit.read(CrmIdSchema.parse(id));
+    if (!value) throw new CrmError("not_found", "事项不在当前范围");
+    return value;
+  }
+  receipt(principal: CorePrincipal, scope: CrmMatterScope, operationId: string) {
+    return this.run(principal, scope, "read", async unit => {
+      const original = await unit.original(CrmIdSchema.parse(operationId));
+      if (!original) return { status: "unavailable" as const };
+      for (const result of original.receipt.results) if (!await unit.read(result.id)) return { status: "unavailable" as const };
+      return { status: "recorded" as const, receipt: original.receipt };
+    }, "original_receipt");
+  }
+  create(principal: CorePrincipal, scope: CrmMatterScope, input: unknown) {
+    const command = CreateCrmMattersSchema.parse(input);
+    return this.commit(principal, scope, command, undefined, at => {
+      recorded(command.source.occurredAt, at);
+      const source = { ...command.source, id: this.id(), recordedBy: principal.subjectId };
+      return command.items.map(({ commitment, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
+        id: this.id(), ownerId: principal.subjectId, revision: 1, createdAt: at, updatedAt: at, state: "open",
+        commitment: commitment && promised(commitment, principal.subjectId, at) }));
+    });
+  }
+  change(principal: CorePrincipal, scope: CrmMatterScope, id: string, input: unknown) {
+    const command = ChangeCrmMatterSchema.parse(input);
+    return this.commit(principal, scope, command, CrmIdSchema.parse(id), async (at, unit) =>
+      [advance(await this.current(unit, id), command, principal.subjectId, at)]);
+  }
+  private commit(principal: CorePrincipal, scope: CrmMatterScope, command: ChangeCrmMatter | ReturnType<typeof CreateCrmMattersSchema.parse>,
+    target: string | undefined, prepare: (at: string, unit: CrmMatterUnit) => CrmMatter[] | Promise<CrmMatter[]>) {
+    const { operationId } = command, actorId = principal.subjectId, action = "action" in command ? command.action : "created";
+    const fingerprint = requestFingerprint(["crm.matter", principal.tenantId, actorId, scope, target ?? null, command]);
+    return this.run(principal, scope, "update", async unit => {
+      const original = await unit.original(operationId);
+      if (original) {
+        if (original.fingerprint !== fingerprint) throw new CrmError("operation_conflict", "原操作号已用于其他事项内容");
+        for (const result of original.receipt.results) await this.current(unit, result.id);
+        return original.receipt;
+      }
+      requireRevision(unit.parentRevision, command.expectedParentRevision);
+      const at = this.now().toISOString(), matters = await prepare(at, unit);
+      const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, results: matters.map(({ id, revision }) => ({ id, revision })) });
+      for (const matter of matters) await unit.write({ matter, action, actorId, at,
+        reason: "reason" in command ? command.reason : undefined, agreement: "agreement" in command ? command.agreement : undefined });
+      await unit.save(receipt, fingerprint);
+      return receipt;
+    });
+  }
+}

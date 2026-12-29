@@ -1,12 +1,22 @@
 # 销售 CRM Core
 
-### 今日经营
+## 今日经营
 
 [工作页](admin/briefing.tsx)按当前权限分别读取本人[待办](src/task-reminder-http.ts)、[近期开放商机](src/opportunity-service.ts)和可选的[租赁应还](src/renewal-reads.ts)。打开页面无需配置模型，不创建新任务或外发。只展示当前短时核实的记录，离线、切换身份或隐藏页面时撤下。各区可独立重新读取，办理回到原业务页。
 
 - `POST opportunity-board/due` 沿看板原授权，按 CRM 时区取今天及随后六个日历日、以及更早的预计成交日。按日期和商机 ID 翻页，旧流程沿原版本显示阶段。未设日期的商机仍在看板，过期不代表失单。
 - `POST customers/return-window` 由[组合宿主](../../apps/crm-api/src/crm-collaboration-core.ts)注入原成员读取和 Rental 的应还判断。每批最多五个本人有效客户，可按名称缩小范围。各客户最多核对十条显式订单关联，含已经过期及未来 168 小时内的应还时间。覆盖不足或日期未知会提示复核，页面不据此推断客户全部订单、续租意愿或营销许可。
 - 缺少组合读口时保留独立 CRM 工作。原始应还判断不需要 AI 权限，交办给助手或创建跟进仍须进入原流程重新核对版本、资格和审批。
+
+## 客户事项与答复承诺
+
+[平台工厂](src/platform-host.ts)提供 `customerMatters`。[HTTP 合同](src/customer-matter-http.ts)同时供 [Nest](src/nest.ts) 与 [OpenAPI](src/openapi.ts) 消费。在 `customers/:objectId/matters` 或 `leads/:objectId/matters` 下，用 `GET summary` 取承诺摘要，`POST query` 分页，根路径 POST 登记，`POST records/:matterId/change` 按版本办理，`POST records/:matterId/history` 查原依据，`GET operations/:operationId` 核本人收据。读写分别复用原客户或线索的读取和修改权限，基础资料共享不会扩大事项权限。
+
+[事项合同](src/customer-matter-contracts.ts)与[领域服务](src/customer-matter-service.ts)区分客户原话、期望期限、我方明确答应的回复、实际答复及问题解决。一次沟通可选多项，按同一来源号分开追踪，每项同时保留一项有效答复承诺。进度答复后仍需单独核实解决依据。原任务或单据编号只用于人工核对，不能据此读取其他岗位资料、派单或确认行业履约。
+
+[002 追加迁移](migrations/002-customer-matters.sql)将数据版本升至 `0.16.0`，保留 001 和设置三表的原观察口径。新包可读数据范围为 `[0.1.0,0.17.0)`，旧绑定不启用事项。升级前须核对宿主锁、固定迁移与[物理观察](src/data-plan.ts)。升级后旧包不接受新数据版本，回退须使用兼容的已验证包或恢复升级前备份，不能删表或重写原迁移。
+
+[PG 执行](src/customer-matter-postgres.ts)只在本人客户或线索的原授权事务中办理。当前记录、每次修订、本人原操作收据与审计一起提交。结果未知只按原编号读取，原收据不代表当前进度。首屏通过 `CrmCustomerMatterService.summary(principal, scope)` 读取当前未结数、到检查时间的项数、超期承诺数和最近一项答复承诺。超期按读取时间计算，不会自动对外发送。
 
 当前 PG17 候选以固定收口 ef1ca69935c900fb6fda6a5ebfb4231b47623a5e（Core/API `0.16.0`、数据 `0.15.0`）为业务来源，并三方保留底座 `f44b26d6754d1096882dde7209b57cf302bfe49d` 的多 Core 选择器、协作宿主和续租读口。研究目标沿用原 Run 准备入口。销售助手续租跟进在[选装组合宿主](../crm-ai-adapters/README.md)中接入模型分析、原审批和本人待办。
 

@@ -1,0 +1,58 @@
+/** 客户原话、员工明确作出的答复承诺、实际答复与解决依据分开记录。引用不授予原任务或单据权限。 */
+import { z } from "zod";
+import { CrmIdSchema as id, CrmMemberIdSchema as member, CrmRevisionSchema as revision,
+  CrmTaskReminderTimeSchema as instant, CrmTimeZoneSchema as zone } from "./contract-values";
+
+const text = (limit: number) => z.string().trim().min(1).max(limit).regex(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/);
+const note = text(500);
+export const CrmMatterScopeSchema = z.object({ objectType: z.enum(["customer", "lead"]), objectId: id }).strict();
+export type CrmMatterScope = z.infer<typeof CrmMatterScopeSchema>;
+const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.string().max(128).regex(/^[a-zA-Z0-9_.-]+$/), revision }).strict();
+const source = z.object({ channel: z.enum(["call", "meeting", "message"]), occurredAt: instant, words: text(1000) }).strict();
+const promise = z.object({ reply: note, evidence: note, dueAt: instant, timeZone: zone }).strict();
+const observation = z.object({ at: instant, evidence: note }).strict();
+const settlement = observation.extend({ outcome: z.enum(["fulfilled", "withdrawn", "unfulfilled"]), by: member });
+const commitment = promise.extend({ madeBy: member, originalDueAt: instant, originalTimeZone: zone, recordedAt: instant,
+  settlement: settlement.optional() });
+const request = z.object({ request: text(240), expected: note, requestedBy: instant.optional(), timeZone: zone,
+  checkAt: instant, reference: reference.optional() }).strict();
+export const CrmMatterSchema = request.extend({ id, scope: CrmMatterScopeSchema, ownerId: member, revision,
+  source: source.extend({ id, recordedBy: member }), createdAt: instant, updatedAt: instant,
+  state: z.enum(["open", "resolved"]), blocker: note.optional(), commitment: commitment.optional(),
+  resolution: observation.extend({ by: member }).optional() });
+export type CrmMatter = z.infer<typeof CrmMatterSchema>;
+export const CreateCrmMattersSchema = z.object({ operationId: id, expectedParentRevision: revision, source,
+  items: z.array(request.extend({ commitment: promise.optional() })).min(1).max(10) }).strict();
+const change = z.object({ operationId: id, expectedRevision: revision, expectedParentRevision: revision }).strict();
+export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
+  change.extend({ action: z.literal("promise"), commitment: promise }),
+  change.extend({ action: z.literal("reschedule"), dueAt: instant, timeZone: zone, reason: note, agreement: note }),
+  change.extend({ action: z.literal("settle"), outcome: settlement.shape.outcome, at: instant, evidence: note }),
+  change.extend({ action: z.literal("progress"), reason: note, checkAt: instant, blocker: note.optional(), reference: reference.optional() }),
+  change.extend({ action: z.literal("correct"), request: request.shape.request, expected: note, reason: note }),
+  change.extend({ action: z.literal("resolve"), at: instant, evidence: note }),
+  change.extend({ action: z.literal("reopen"), checkAt: instant, reason: note })
+]);
+export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
+const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen"]);
+export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
+  action: z.union([action, z.enum(["transferred", "converted", "merged"])]), reason: note.optional(), agreement: note.optional() }).strict();
+export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
+export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
+  results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict();
+export type CrmMatterReceipt = z.infer<typeof CrmMatterReceiptSchema>;
+export const CrmMatterLookupSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("recorded"), receipt: CrmMatterReceiptSchema }).strict(), z.object({ status: z.literal("unavailable") }).strict()
+]);
+export const CrmMatterQuerySchema = z.object({ state: z.enum(["open", "resolved"]), limit: z.number().int().min(1).max(50),
+  after: z.object({ nextAt: instant.nullable(), id }).strict().optional() }).strict();
+export type CrmMatterQuery = z.infer<typeof CrmMatterQuerySchema>;
+export const CrmMatterSummarySchema = z.object({ asOf: instant, openCount: z.number().int().nonnegative(),
+  promiseCount: z.number().int().nonnegative(), overduePromises: z.number().int().nonnegative(),
+  checksDue: z.number().int().nonnegative(), nextAt: instant.nullable(),
+  nextPromise: z.object({ id, revision, ownerId: member, reply: note, dueAt: instant, timeZone: zone }).strict().optional() }).strict();
+export type CrmMatterSummary = z.infer<typeof CrmMatterSummarySchema>;
+export const CrmMatterPageSchema = z.object({ rows: z.array(CrmMatterSchema).max(50), summary: CrmMatterSummarySchema,
+  next: CrmMatterQuerySchema.shape.after, parentRevision: revision, archived: z.boolean() }).strict();
+export const CrmMatterHistoryQuerySchema = z.object({ before: revision.optional(), limit: z.number().int().min(1).max(50) }).strict();
+export const CrmMatterHistorySchema = z.object({ entries: z.array(CrmMatterVersionSchema).max(50), next: revision.optional() }).strict();

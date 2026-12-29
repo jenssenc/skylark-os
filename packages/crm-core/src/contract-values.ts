@@ -5,6 +5,9 @@ export const CrmIdSchema = z.string().min(1).max(36).regex(/^[a-zA-Z0-9_-]+$(?![
 /** 公共成员不是CRM自有UUID；原平台建号可含user_前缀，沿正式成员合同读取。 */
 export const CrmMemberIdSchema = MemberCoreAssignmentSchema.shape.userId;
 export const CrmRevisionSchema = z.number().int().safe().positive();
+export const CrmTimeZoneSchema = z.string().min(1).max(80).refine(value => {
+  try { new Intl.DateTimeFormat("en", { timeZone: value }); return true; } catch { return false; }
+}, "须使用有效的 IANA 时区");
 /** 当前引用迁移事实；历史版本和原收据仍保留当时主关联。 */
 export const CrmCustomerMergeOriginSchema = z.object({ mergeId: CrmIdSchema, customerId: CrmIdSchema,
   at: z.string().datetime({ precision: 3 }) }).strict();

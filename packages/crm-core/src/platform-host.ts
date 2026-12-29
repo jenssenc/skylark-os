@@ -77,6 +77,8 @@ import { createCrmOutreachAutomation } from "./outreach-automation";
 export { createCrmAutomation } from "./automation";
 import { CrmManualActivityService } from "./manual-activity-service";
 import { createPostgresCrmManualActivityExecution, lockCrmManualActivityAttachment } from "./manual-activity-postgres";
+import { CrmCustomerMatterService } from "./customer-matter-service";
+import { createPostgresCrmMatterExecution } from "./customer-matter-postgres";
 import { CrmCustomerTaskService } from "./customer-task-service";
 import { CrmCustomerHistoryService } from "./customer-history-service";
 import { createPostgresCrmCustomerHistory } from "./customer-history-postgres";
@@ -149,6 +151,7 @@ export interface CrmPlatformHost<Tx extends PlatformCoreTransaction> {
   customerArchives: CrmCustomerArchiveService;
   opportunities: CrmOpportunityService;
   manualActivities: CrmManualActivityService;
+  customerMatters: CrmCustomerMatterService;
   customerTasks: CrmCustomerTaskService;
   customerHistory: CrmCustomerHistoryService;
   customerHandoff: CrmCustomerHandoffService;
@@ -374,6 +377,11 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
       action: request.action === "history" ? "read" : "update", mutation: request.action !== "history", purpose: request.purpose, customerArchive: request.action }),
     audit: customerAuthority.audit
   }));
+  const customerMatters = new CrmCustomerMatterService(createPostgresCrmMatterExecution({ database: input.database, audit: input.audit,
+    authorize: (tx, { principal, action, purpose, scope }) => scope.objectType === "lead"
+      ? leadAuthority.authorize(tx, { principal, action, purpose })
+      : customerAuthority.authorize(tx, { principal, action, purpose, mutation: action === "update", customerMatter: true })
+  }));
   const customerTasks = new CrmCustomerTaskService(createPostgresCrmCustomerTaskExecution({ database: input.database, audit: input.audit,
     verifyRenewalOn: input.verifyRenewalOn,
     authorize: (tx, request) => customerAuthority.authorize(tx, {
@@ -503,7 +511,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     manifest: input.automationManifest, workerState: input.automationWorkerState }) : undefined;
   acquisitionDiscovery = new CrmAcquisitionDiscoveryService({ database: input.database, authorization: acquisitionAuthority, acquisition,
     audit: input.audit, sources: input.acquisitionDiscoverySources, workerState: input.acquisitionDiscoveryWorkerState });
-  return { aiResearch, agentGoals, automation, outreachAutomation, segmentAutomation, segments: segmentAutomation?.service, maintenance: automation?.maintenance, outreachRules: outreachAutomation?.rules, automationRules: automation?.rules, automationExecutions: automation?.executions, outreach, leadOutreach, leadOutreachDelivery, leadOutreachTemplates, outreachDelivery, outreachTemplates, outreachRuns, leadOutreachRuns, outreachFeedback, acquisition, acquisitionDiscovery, service: new CrmSettingsService(execution), customers, leads, leadContactPoints, leadConversion, leadTasks, leadRecordHistory, duplicates, importBatches, importExecution, exportJobs, customerMerges, customerArchives, opportunities, manualActivities, customerTasks, customerHistory,
+  return { aiResearch, agentGoals, automation, outreachAutomation, segmentAutomation, segments: segmentAutomation?.service, maintenance: automation?.maintenance, outreachRules: outreachAutomation?.rules, automationRules: automation?.rules, automationExecutions: automation?.executions, outreach, leadOutreach, leadOutreachDelivery, leadOutreachTemplates, outreachDelivery, outreachTemplates, outreachRuns, leadOutreachRuns, outreachFeedback, acquisition, acquisitionDiscovery, service: new CrmSettingsService(execution), customers, leads, leadContactPoints, leadConversion, leadTasks, leadRecordHistory, duplicates, importBatches, importExecution, exportJobs, customerMerges, customerArchives, opportunities, manualActivities, customerMatters, customerTasks, customerHistory,
     reminderGeneration, reminderInbox, customerAccess, customerHandoff, contacts, contactPoints, timeline, collaborationObjects: timelineAuthority.objects,
     async authorizeAttachment(tx, principal, scope, action) {
       if (scope.objectType === "activity") {

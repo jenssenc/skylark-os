@@ -10,6 +10,7 @@ import { CRM_CONTACT_HTTP } from "./contact-http";
 import { CRM_CONTACT_POINT_HTTP } from "./contact-point-http";
 import { CRM_ATTACHMENT_HTTP } from "./attachment-http";
 import { CRM_MANUAL_ACTIVITY_HTTP } from "./manual-activity-http";
+import { CRM_MATTER_HTTP } from "./customer-matter-http";
 import { CRM_CUSTOMER_TASK_HTTP } from "./customer-task-http";
 import { CRM_CUSTOMER_HISTORY_HTTP } from "./customer-history-http";
 import { CRM_TASK_REMINDER_HTTP } from "./task-reminder-http";
@@ -56,7 +57,7 @@ pipelineHistory: { method: "POST", path: "settings/pipeline/history", resource: 
 receipt: { method: "GET", path: "operations/:operationId", resource: "settings", permission: "manage", purpose: "original_receipt", startsNewBusiness: false,
     summary: "核对本人原配置操作", params: z.object({ operationId: CrmIdSchema }).strict(), response: CrmReceiptLookupSchema }
 } as const;
-export const CRM_HTTP: typeof CRM_SETTINGS_HTTP & typeof CRM_SEGMENT_HTTP & typeof CRM_AGENT_GOAL_HTTP & typeof CRM_MAINTENANCE_HTTP & typeof CRM_LEAD_OUTREACH_RUN_HTTP & typeof CRM_LEAD_OUTREACH_TEMPLATE_HTTP & typeof CRM_LEAD_OUTREACH_FEEDBACK_HTTP & typeof CRM_ACQUISITION_HTTP & typeof CRM_ACQUISITION_DISCOVERY_HTTP & typeof CRM_CUSTOMER_HTTP & typeof CRM_CUSTOMER_ACCESS_HTTP & typeof CRM_CONTACT_HTTP & typeof CRM_CONTACT_POINT_HTTP & typeof CRM_ATTACHMENT_HTTP & typeof CRM_TIMELINE_HTTP & typeof CRM_OPPORTUNITY_HTTP & typeof CRM_MANUAL_ACTIVITY_HTTP & typeof CRM_CUSTOMER_TASK_HTTP & typeof CRM_CUSTOMER_HISTORY_HTTP & typeof CRM_TASK_REMINDER_HTTP & typeof CRM_CUSTOMER_HANDOFF_HTTP & typeof CRM_LEAD_HTTP & typeof CRM_LEAD_CONTACT_POINT_HTTP & typeof CRM_LEAD_CONVERSION_HTTP & typeof CRM_LEAD_TASK_HTTP & typeof CRM_LEAD_RECORD_HTTP & typeof CRM_DUPLICATE_HTTP & typeof CRM_IMPORT_HTTP & typeof CRM_EXPORT_HTTP & typeof CRM_CUSTOMER_MERGE_HTTP & typeof CRM_CUSTOMER_ARCHIVE_HTTP & typeof CRM_AUTOMATION_HTTP & typeof CRM_OUTREACH_HTTP & typeof CRM_LEAD_OUTREACH_HTTP & typeof CRM_LEAD_OUTREACH_DELIVERY_HTTP & typeof CRM_OUTREACH_DELIVERY_HTTP & typeof CRM_OUTREACH_TEMPLATE_HTTP & typeof CRM_OUTREACH_RUN_HTTP & typeof CRM_OUTREACH_AUTOMATION_HTTP & typeof CRM_OUTREACH_FEEDBACK_HTTP = {
+export const CRM_HTTP: typeof CRM_SETTINGS_HTTP & typeof CRM_SEGMENT_HTTP & typeof CRM_AGENT_GOAL_HTTP & typeof CRM_MAINTENANCE_HTTP & typeof CRM_LEAD_OUTREACH_RUN_HTTP & typeof CRM_LEAD_OUTREACH_TEMPLATE_HTTP & typeof CRM_LEAD_OUTREACH_FEEDBACK_HTTP & typeof CRM_ACQUISITION_HTTP & typeof CRM_ACQUISITION_DISCOVERY_HTTP & typeof CRM_CUSTOMER_HTTP & typeof CRM_CUSTOMER_ACCESS_HTTP & typeof CRM_CONTACT_HTTP & typeof CRM_CONTACT_POINT_HTTP & typeof CRM_ATTACHMENT_HTTP & typeof CRM_TIMELINE_HTTP & typeof CRM_OPPORTUNITY_HTTP & typeof CRM_MANUAL_ACTIVITY_HTTP & typeof CRM_MATTER_HTTP & typeof CRM_CUSTOMER_TASK_HTTP & typeof CRM_CUSTOMER_HISTORY_HTTP & typeof CRM_TASK_REMINDER_HTTP & typeof CRM_CUSTOMER_HANDOFF_HTTP & typeof CRM_LEAD_HTTP & typeof CRM_LEAD_CONTACT_POINT_HTTP & typeof CRM_LEAD_CONVERSION_HTTP & typeof CRM_LEAD_TASK_HTTP & typeof CRM_LEAD_RECORD_HTTP & typeof CRM_DUPLICATE_HTTP & typeof CRM_IMPORT_HTTP & typeof CRM_EXPORT_HTTP & typeof CRM_CUSTOMER_MERGE_HTTP & typeof CRM_CUSTOMER_ARCHIVE_HTTP & typeof CRM_AUTOMATION_HTTP & typeof CRM_OUTREACH_HTTP & typeof CRM_LEAD_OUTREACH_HTTP & typeof CRM_LEAD_OUTREACH_DELIVERY_HTTP & typeof CRM_OUTREACH_DELIVERY_HTTP & typeof CRM_OUTREACH_TEMPLATE_HTTP & typeof CRM_OUTREACH_RUN_HTTP & typeof CRM_OUTREACH_AUTOMATION_HTTP & typeof CRM_OUTREACH_FEEDBACK_HTTP = {
   ...CRM_SEGMENT_HTTP,
   ...CRM_AGENT_GOAL_HTTP,
   ...CRM_MAINTENANCE_HTTP,
@@ -75,6 +76,7 @@ export const CRM_HTTP: typeof CRM_SETTINGS_HTTP & typeof CRM_SEGMENT_HTTP & type
     summary: "读取当前和历史销售流程版本", body: CrmPipelineHistoryQuerySchema, response: CrmPipelineHistorySchema },
   receipt: { method: "GET", path: "operations/:operationId", resource: "settings", permission: "manage", purpose: "original_receipt", startsNewBusiness: false,
     summary: "核对本人原配置操作", params: z.object({ operationId: CrmIdSchema }).strict(), response: CrmReceiptLookupSchema },
+  ...CRM_MATTER_HTTP,
   ...CRM_CUSTOMER_HTTP, ...CRM_CUSTOMER_ACCESS_HTTP, ...CRM_CONTACT_HTTP, ...CRM_CONTACT_POINT_HTTP, ...CRM_ATTACHMENT_HTTP, ...CRM_TIMELINE_HTTP,
   ...CRM_OPPORTUNITY_HTTP, ...CRM_MANUAL_ACTIVITY_HTTP, ...CRM_CUSTOMER_TASK_HTTP, ...CRM_CUSTOMER_HISTORY_HTTP, ...CRM_TASK_REMINDER_HTTP,
   ...CRM_CUSTOMER_HANDOFF_HTTP, ...CRM_LEAD_HTTP, ...CRM_LEAD_CONTACT_POINT_HTTP, ...CRM_LEAD_CONVERSION_HTTP, ...CRM_LEAD_TASK_HTTP, ...CRM_LEAD_RECORD_HTTP, ...CRM_DUPLICATE_HTTP, ...CRM_IMPORT_HTTP, ...CRM_EXPORT_HTTP, ...CRM_CUSTOMER_MERGE_HTTP, ...CRM_CUSTOMER_ARCHIVE_HTTP, ...CRM_AUTOMATION_HTTP, ...CRM_OUTREACH_HTTP, ...CRM_LEAD_OUTREACH_HTTP, ...CRM_LEAD_OUTREACH_DELIVERY_HTTP, ...CRM_OUTREACH_DELIVERY_HTTP, ...CRM_OUTREACH_TEMPLATE_HTTP, ...CRM_OUTREACH_RUN_HTTP, ...CRM_OUTREACH_AUTOMATION_HTTP, ...CRM_OUTREACH_FEEDBACK_HTTP
