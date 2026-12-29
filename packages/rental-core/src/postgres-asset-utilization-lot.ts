@@ -1,5 +1,5 @@
 /** 只取已确认的原批次份额。冻结计租切片用来定位分配，出租时间仍要与实际交接逐份相符。 */
-import { ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { ForbiddenException, NotFoundException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { OperatingLot } from "./operating-lots";
@@ -8,6 +8,8 @@ import type { UtilizationSourceScope } from "./postgres-asset-utilization-posses
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { confirmedRentSchema, LOT_RENT_METHOD, type LotRentPreview } from "./order-rent-confirmation";
 import { postgresUtc } from "./postgres-utc";
+import { UtilizationReadLimit } from "./postgres-asset-utilization-batch";
+import { originalAssetTime } from "./postgres-asset-control-time";
 
 type Slice = LotRentPreview["assets"][number]["slices"][number];
 export type LotPortion = Pick<Slice, "quantity" | "pickupBatchId" | "returnId" | "returnKind"> & {
@@ -20,7 +22,7 @@ export interface LotPossessionMapping {
 }
 
 const limit = 10000;
-const overflow = () => new ServiceUnavailableException("经营批次的原交接超过读取上限，请缩小期间");
+const overflow = () => new UtilizationReadLimit("经营批次的原交接");
 export type LotRead = { lot: OperatingLot; history: UtilizationHistory; until: number };
 type RentKey = { orderId: string; quoteLine: number; lotIds: string[] };
 type FrozenRent = Omit<RentKey, "lotIds"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown };
@@ -71,24 +73,27 @@ async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number
   }
 }
 
-/** 同池同窗只查一次原确认行。一行可分给多个实际批次，订单权限和缺口按命中批次核对。 */
+/** 同池跨期只查一次原确认行。先按各批实际领取和交还筛选，缺证或非标准时点留给原合同核对。 */
 export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readLot: LotSourceReader) {
   const { tenantId, workspaceId, locations } = scope;
   const { lot: pool, history: window } = reads[0];
   const targets = new Map(reads.map(read => [read.lot.id, { ...read, seen: new Set<string>(),
     portions: new Map<string, LotPortion>(), from: Date.parse(read.lot.effectiveFrom) }]));
-  const start = new Date(window.start);
-  const matches = await tx.$queryRaw<RentKey[]>(sql`SELECT r."orderId",r."quoteLine",selected.ids AS "lotIds"
+  const windows = reads.map(({ lot, history, until }) => sql`(${lot.id}::text,
+    ${postgresUtc(new Date(history.start))},${postgresUtc(new Date(until))})`);
+  const matches = await tx.$queryRaw<RentKey[]>(sql`WITH requested(id,lo,hi) AS (VALUES ${join(windows)})
+    SELECT r."orderId",r."quoteLine",array_agg(DISTINCT w.id) AS "lotIds"
     FROM rental_confirmed_rent r JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
-    CROSS JOIN LATERAL (SELECT array_agg(DISTINCT share->>'lotId') AS ids
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'assets')='array' THEN r.body->'assets' END) AS parts(share)
-      WHERE share->>'lotId' IN (${join([...targets.keys()])})) selected
-    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND o."createdAt"<${postgresUtc(new Date(window.end))}
-      AND r.body->>'method'=${LOT_RENT_METHOD} AND selected.ids IS NOT NULL
-      AND CASE WHEN (r.body->>'recordedAt') ~ 'Z$' AND pg_input_is_valid(r.body->>'recordedAt','timestamp with time zone')
-        THEN (r.body->>'recordedAt')::timestamptz > ${start}::timestamptz
-          AND (r.body->>'recordedAt')::timestamptz <= ${new Date(window.asOf)}::timestamptz
-        ELSE true END
+    CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'assets')='array' THEN r.body->'assets' END) AS parts(share)
+    JOIN requested w ON w.id=share->>'lotId' AND o."createdAt"<w.hi
+    WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r.body->>'method'=${LOT_RENT_METHOD}
+      AND (${originalAssetTime(sql`r.body->>'recordedAt'`)}>${postgresUtc(new Date(window.asOf))}) IS NOT TRUE
+      AND CASE WHEN jsonb_typeof(share->'slices')='array' AND share->'slices'<>'[]'::jsonb THEN EXISTS (
+        SELECT 1 FROM jsonb_array_elements(share->'slices') AS parts(slice)
+        WHERE (${originalAssetTime(sql`slice->>'pickedUpAt'`)}>=w.hi
+          OR ${originalAssetTime(sql`slice->>'returnedAt'`)}<=w.lo) IS NOT TRUE
+      ) ELSE true END
+    GROUP BY r."orderId",r."quoteLine"
     ORDER BY r."orderId",r."quoteLine" LIMIT ${limit + 1}`);
   if (!matches.length) return targets;
   if (matches.length > limit) throw overflow();
@@ -148,7 +153,8 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
       if (recorded > window.asOf) continue;
       const relevant = record.assets.filter(share => {
         const target = targets.get(share.lotId);
-        return target && share.slices.some(slice => Date.parse(slice.pickedUpAt) < target.until && Date.parse(slice.returnedAt) > window.start);
+        return target && share.slices.some(slice => Date.parse(slice.pickedUpAt) < target.until
+          && Date.parse(slice.returnedAt) > target.history.start);
       });
       if (!relevant.length) continue;
       const { totals, quantity } = allocationTotals(record.assets);
@@ -163,6 +169,7 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
         for (const slice of share.slices) {
           const { allocationId, quantity, pickupBatchId, returnKind, returnId } = slice;
           const pickup = Date.parse(slice.pickedUpAt), returned = Date.parse(slice.returnedAt);
+          if (returned <= history.start || pickup >= until) continue;
           const total = totals.get(allocationId);
           const duplicate = seen.has(allocationId);
           seen.add(allocationId);
@@ -174,7 +181,6 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
             history.gap("source_conflict", Math.max(from, pickup), Math.min(returned, until), lot.id);
             continue;
           }
-          if (returned <= history.start || pickup >= until) continue;
           portions.set(allocationId, { orderId: order.id, orderLineId: record.orderLineId, assigned: total.assigned, lineQuantity: row.lineQuantity,
             quantity, pickupBatchId, returnKind, returnId, pickup, returned, recorded });
         }

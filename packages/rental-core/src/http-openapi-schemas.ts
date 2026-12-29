@@ -22,7 +22,7 @@ import { RENTAL_LOT_SCHEMAS } from "./http-openapi-operating-lots";
 import { RENTAL_EXIT_SCHEMAS } from "./http-openapi-asset-exit";
 import { PURCHASE_RETURN_SCHEMAS } from "./http-openapi-purchase-returns";
 import { ASSET_PERIOD_SCHEMAS } from "./http-openapi-asset-accounting";
-import { ASSET_UTILIZATION_SCHEMA } from "./http-openapi-asset-utilization";
+import { ASSET_TIME_REPORT_SCHEMA, ASSET_UTILIZATION_SCHEMA } from "./http-openapi-asset-utilization";
 import { RENTAL_RECEIPT_COST_SCHEMAS } from "./http-openapi-receipt-costs";
 import { ORDER_RENT_BASIS_SCHEMA, ORDER_RENT_CONFIRMATION_SCHEMAS } from "./http-openapi-order-rent-basis";
 import { RENTAL_WORK_ORDER_COST_SCHEMAS } from "./http-openapi-work-order-costs";
@@ -53,6 +53,7 @@ export const RENTAL_HTTP_COMPONENT_SCHEMAS: Record<string, SchemaObject> = {
   ...PURCHASE_RETURN_SCHEMAS,
   ...ASSET_PERIOD_SCHEMAS,
   AssetUtilizationView: ASSET_UTILIZATION_SCHEMA,
+  AssetTimeReport: ASSET_TIME_REPORT_SCHEMA,
   ...RENTAL_RECEIPT_COST_SCHEMAS,
   ...RENTAL_WORK_ORDER_COST_SCHEMAS,
   ...CLEANING_SCHEMAS,

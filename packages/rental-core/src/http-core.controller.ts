@@ -726,6 +726,12 @@ export class RentalCoreController {
   @Get("asset-utilization") assetUtilization(@Req() req: AuthenticatedRequest, @Query() query: import("./asset-utilization").AssetUtilizationQuery) {
     return this.service.assetUtilization(req.user.tenantId, query);
   }
+  @Get("asset-time-report") assetTimeReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetTimeReport(req.user.tenantId, query, false);
+  }
+  @Get("asset-time-report/export") exportAssetTimeReport(@Req() req: AuthenticatedRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assetTimeReport(req.user.tenantId, query, true);
+  }
   @Get("assets/:id/status-history") assetStatusHistory(@Req() req: AuthenticatedRequest, @Param("id") id: string) { return this.service.listAssetStatusHistory(req.user.tenantId, id); }
   @Post("assets") saveAsset(@Req() req: AuthenticatedRequest, @Body() body: SaveRentalAssetDto) { return this.committed(req.user.tenantId, this.service.saveAsset(req.user.tenantId, body)); }
   @Put("assets/:id") updateAsset(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Body() body: SaveRentalAssetDto) { return this.committed(req.user.tenantId, this.service.saveAsset(req.user.tenantId, { ...body, id })); }
@@ -1512,8 +1518,9 @@ export class RentalCoreController {
     return this.service.confirmedOriginalRent(req.user.tenantId, id);
   }
   @Get("orders/:id/original-rent-attribution/accounting")
-  orderAssetAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
-    return this.service.orderAssetAccounting(req.user.tenantId, id);
+  orderAssetAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query("includeCash") includeCash?: string) {
+    if (includeCash !== undefined && includeCash !== "true" && includeCash !== "false") throw new BadRequestException("资金明细参数无效");
+    return this.service.orderAssetAccounting(req.user.tenantId, id, undefined, includeCash === "true");
   }
   @Get("orders/:id/original-rent-attribution/cash")
   confirmedOriginalRentCash(@Req() req: AuthenticatedRequest, @Param("id") id: string) {

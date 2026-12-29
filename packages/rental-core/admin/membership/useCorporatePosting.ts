@@ -47,7 +47,7 @@ export function useCorporatePosting(kind: "payment" | "maturity", customerId: st
     const row = value as Reference | null;
     if (!row || Object.keys(row).length !== 6 || row.tenantId !== tenantId || row.customerId !== customerId
       || typeof row.actorId !== "string" || !row.actorId || typeof row.workspaceId !== "string" || !row.workspaceId
-      || typeof row.key !== "string" || !/^[0-9a-f-]{36}$/iu.test(row.key)) return null;
+      || typeof row.key !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(row.key)) return null;
     if (kind === "maturity") {
       if (row.workspaceId !== workspaceId || typeof row.ledgerId !== "string" || !ledgerIdentifier.test(row.ledgerId)) return null;
     } else if (row.ledgerId !== null) return null;
@@ -67,7 +67,7 @@ export function useCorporatePosting(kind: "payment" | "maturity", customerId: st
       return await locks.request(storageKey, { ifAvailable: true }, async lock => {
         check(!!submission);
         const latest = read();
-        if (!lock || latest.blocked || (submission ? latest.pending : !pending || pending.key !== latest.pending?.key))
+        if (!lock || latest.blocked || (submission ? latest.pending : !pending || JSON.stringify(pending) !== JSON.stringify(latest.pending)))
           throw new Error(t("请先核对原企业账务操作"));
         let reference = pending;
         if (submission) {
@@ -80,7 +80,10 @@ export function useCorporatePosting(kind: "payment" | "maturity", customerId: st
             await submission.post(reference.key);
           } catch (failure) {
             check(true);
-            if (rejected(failure)) clearSettingsReference(storage, storageKey, reference);
+            if (rejected(failure)) {
+              clearSettingsReference(storage, storageKey, reference);
+              throw new Error(t("本次登记已被拒绝，请重新核对原账和依据。"));
+            }
             throw failure;
           }
         }

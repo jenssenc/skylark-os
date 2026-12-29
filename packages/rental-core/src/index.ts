@@ -9,6 +9,7 @@ export * from "./asset-exit";
 export * from "./asset-operating-profile";
 export * from "./asset-rental-lineage";
 export * from "./asset-utilization";
+export * from "./asset-time-report";
 export * from "./operating-lots";
 export * from "./fixed-compositions";
 export * from "./composition-accounting";

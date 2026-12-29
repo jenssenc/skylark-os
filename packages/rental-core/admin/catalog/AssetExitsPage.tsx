@@ -7,7 +7,7 @@ import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, ListSection, RecordDetailStack, Select, Table } from "@rental-os/platform-admin/ui";
 import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_STATUSES, ASSET_EXIT_TYPES, AssetExitListQuerySchema, type AssetExitAction,
-  type AssetExitCommand, type AssetExitListQuery, type AssetExitReceipt } from "@rental-os/rental-core";
+  type AssetExitCommand, type AssetExitKind, type AssetExitListQuery, type AssetExitReceipt, type AssetExitRecord } from "@rental-os/rental-core";
 import { businessDateBinding, businessInstantValid } from "../business-date";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { AssetExitDetails, ExitSource, ExitStatus, exitConflictLabels, exitStates, funding } from "./AssetExitDetails";
@@ -41,6 +41,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
   const { t, locale } = useLocale(), host = useCorePageHost();
   const { message } = App.useApp();
   const [params, setParams] = useSearchParams(), [targetId, setTargetId] = useState(filters.targetId ?? "");
+  const [claimId, setClaimId] = useState(filters.claimId ?? "");
   const { api, scopeKey, actorId } = context;
   const [editing, setEditing] = useState<ExitEdit>(), [receipt, setReceipt] = useState<Exclude<AssetExitReceipt, { status: "unknown" }>>();
   const submitted = useRef<string | undefined>(undefined);
@@ -48,6 +49,12 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
   const mayRead = () => !!scopeKey && scopeKey === context.currentScopeKey() && host.canAccess("rental", RENTAL_CATALOG_PAGES.exits.permissions);
   const has = (resource: string, action: string) => host.canAccess("rental", [{ resource, action }]);
   const canReadCash = () => (has("asset.exit", "view") || has("asset.exit", "cash")) && (has("finance", "view") || has("finance", "reconcile"));
+  const canReadOrigin = host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitions.permissions);
+  const canReadTarget = (kind: AssetExitKind) => kind === "asset"
+    ? (has("asset", "view") || has("asset", "manage")) && (has("asset.profile", "view") || has("asset.profile", "manage"))
+    : has("asset.batch", "view") || has("asset.batch", "manage");
+  const visible = (row: AssetExitRecord) => canReadTarget(row.fields.target.kind) && (!row.funds || canReadCash())
+    && (!row.fields.sale || canReadCash() || has("asset.exit", "manage") || has("asset.exit", "approve"));
   const matchesTime = (value: { historical: boolean; observedAt: string }) => value.historical === !!filters.asOf
     && Number.isFinite(Date.parse(value.observedAt)) && (!filters.asOf || Date.parse(value.observedAt) === Date.parse(filters.asOf));
   const allowed = (edit: ExitEdit) => {
@@ -106,7 +113,8 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
         || value.cash?.some(row => Date.parse(row.recordedAt) > Date.parse(value.observedAt))) throw new Error(t("经营范围已变化"));
       return value;
     } });
-  const mayPropose = !exitId && !filters.asOf && !filters.claimId && !!filters.kind && !!filters.targetId && mayRead() && has("asset.exit", "manage");
+  const mayPropose = !exitId && !filters.asOf && !filters.claimId && !claimId.trim() && !!filters.kind && canReadTarget(filters.kind)
+    && !!filters.targetId && filters.targetId === targetId.trim() && mayRead() && has("asset.exit", "manage");
   const subject = useQuery({ ...base, queryKey: ["rental-core", "exit-source", scopeKey, filters.kind, filters.targetId], enabled: mayPropose,
     queryFn: async ({ signal }) => {
       const value = await api.exitSource(filters.kind!, filters.targetId!, { signal });
@@ -137,6 +145,14 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     next.delete("after");
     for (const [key, value] of Object.entries(patch)) value ? next.set(key, value) : next.delete(key);
     setParams(next, { replace: true });
+  };
+  const search = () => {
+    const claim = canReadOrigin ? claimId.trim() : "";
+    if (claim && !uuid.test(claim)) {
+      message.warning(t("请核对原接收份额编号"));
+      return;
+    }
+    change({ targetId: targetId.trim(), claimId: claim });
   };
   const refresh = async () => {
     original.check();
@@ -181,9 +197,12 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
     original.check();
     if (live.current.checkEdit(edit)) { submitted.current = undefined; setEditing(edit); }
   }}>{t(exitEditLabel(edit))}</Button>;
-  if (!mayRead() || denied || !canReadCash() && (view?.cash || data?.rows.some(row => row.funds)))
+  // 同一账号仍可打开退出页时，原资产、定价和资金权限也可能刚被收回。
+  if (!mayRead() || denied || view && !visible(view.record) || data?.rows.some(row => !visible(row))
+    || !canReadOrigin && filters.claimId || !canReadCash() && filters.fundStatus)
     return <CorePage title={t("资产退出")}><Alert type="warning" title={t("经营读取受限")}
-    action={mayRead() && <ActionButton label={t("刷新")} onAction={refresh} />} /></CorePage>;
+    action={mayRead() && <><ActionButton label={t("刷新")} onAction={refresh} />
+      {!!params.size && <Button onClick={() => setParams({})}>{t("清空筛选")}</Button>}</>} /></CorePage>;
   return <CorePage title={t(exitId ? "退出单详情" : "资产退出")} actions={[
     ...(exitId ? [{ id: "list", kind: "open" as const, label: { default: t("返回退出清单") }, slot: "navigation" as const, open: () => navigate() }] : []),
     { id: "refresh", kind: "command", slot: "tools", label: { default: t("刷新") }, execute: refresh, pending: read.isFetching || list.isFetching, disabled: !!editing }
@@ -228,8 +247,12 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
           <ListFilterItem><Select allowClear aria-label={t("经营对象")} placeholder={t("经营对象")} value={filters.kind}
             options={[{ value: "asset", label: t("单件资产") }, { value: "lot", label: t("经营批次") }]} onChange={kind => change({ kind })} /></ListFilterItem>
           <ListFilterItem width="search"><Input allowClear aria-label={t("对象编号")} placeholder={t("对象编号")} value={targetId} maxLength={191}
-            onChange={event => setTargetId(event.target.value)} onPressEnter={() => change({ targetId: targetId.trim() })} /></ListFilterItem>
-          <ListFilterItem kind="action"><Button onClick={() => change({ targetId: targetId.trim() })}>{t("查询")}</Button></ListFilterItem>
+            onChange={event => setTargetId(event.target.value)} onPressEnter={search} /></ListFilterItem>
+          {canReadOrigin && <ListFilterItem width="search" active={!!filters.claimId}>
+            <Input allowClear aria-label={t("原接收份额编号")} placeholder={t("原接收份额编号")} value={claimId} maxLength={36}
+              onChange={event => setClaimId(event.target.value)} onPressEnter={search} />
+          </ListFilterItem>}
+          <ListFilterItem kind="action"><Button onClick={search}>{t("查询")}</Button></ListFilterItem>
           <ListFilterItem><Select allowClear aria-label={t("退出方式")} placeholder={t("退出方式")} value={filters.type}
             options={ASSET_EXIT_TYPES.map(value => ({ value, label: t(exitTypes[value]) }))} onChange={type => change({ type })} /></ListFilterItem>
           <ListFilterItem><Select allowClear aria-label={t("状态")} placeholder={t("全部状态")} value={filters.status}
@@ -238,7 +261,7 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
             options={ASSET_EXIT_FUND_STATUSES.map(value => ({ value, label: t(funding[value]) }))} onChange={fundStatus => change({ fundStatus })} /></ListFilterItem>}
           {locations.length > 0 && <ListFilterItem><Select allowClear aria-label={t("地点")} placeholder={t("全部地点")} value={filters.locationId}
             options={locations} onChange={locationId => change({ locationId })} /></ListFilterItem>}
-          <ListFilterItem kind="action"><Button onClick={() => setParams({})}>{t("清空筛选")}</Button></ListFilterItem>
+          <ListFilterItem kind="action"><Button onClick={() => { setClaimId(""); setTargetId(""); setParams({}); }}>{t("清空筛选")}</Button></ListFilterItem>
         </ListFilterBar>
         {mayPropose && <QueryState loading={subject.isPending || subject.isFetching} error={subject.error} onRetry={() => subject.refetch({ throwOnError: true })}>
           {source && <ListSection title={t("当前经营档案")} extra={control({ action: "propose", source })}><ExitSource source={source} /></ListSection>}
@@ -250,9 +273,11 @@ function Exits({ context, exitId, filters }: { context: RentalCatalogPageContext
             { title: t("地点"), render: (_, row) => locations.find(item => item.value === row.fields.target.locationId)?.label ?? row.fields.target.locationId },
             { title: t("处置地点"), render: (_, row) => locations.find(item => item.value === row.fields.targetLocationId)?.label ?? row.fields.targetLocationId ?? row.fields.recipient ?? "—" },
             { title: t("实际交接数量"), render: (_, row) => row.disposition ? row.disposition.quantity + " " + row.source.unit : "—" },
-            { title: t("收款状态"), hidden: !canReadCash(), render: (_, row) => row.funds ? t(funding[row.funds.status]) : "—" },
-            { title: t("净回款"), hidden: !canReadCash(), render: (_, row) => row.funds ? <OrderMoney value={row.funds.netReceived} currency={row.funds.currency} /> : "—" },
-            { title: t("待收金额"), hidden: !canReadCash(), render: (_, row) => row.funds ? <OrderMoney value={row.funds.outstanding} currency={row.funds.currency} /> : "—" },
+            ...(canReadCash() ? [
+              { title: t("收款状态"), render: (_: unknown, row: AssetExitRecord) => row.funds ? t(funding[row.funds.status]) : "—" },
+              { title: t("净回款"), render: (_: unknown, row: AssetExitRecord) => row.funds ? <OrderMoney value={row.funds.netReceived} currency={row.funds.currency} /> : "—" },
+              { title: t("待收金额"), render: (_: unknown, row: AssetExitRecord) => row.funds ? <OrderMoney value={row.funds.outstanding} currency={row.funds.currency} /> : "—" }
+            ] : []),
             { title: t("状态"), render: (_, row) => <ExitStatus value={row.status} /> }, { title: t("退出单号"), dataIndex: "id" },
             { title: t("登记时间"), render: (_, row) => new Intl.DateTimeFormat(locale, { timeZone: data?.timeZone, dateStyle: "medium", timeStyle: "short" }).format(new Date(row.updatedAt)) },
             { title: t("操作"), render: (_, row) => <Button onClick={() => navigate(row.id)}>{t("查看详情")}</Button> }

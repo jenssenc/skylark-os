@@ -6,17 +6,46 @@ import type { RentalAssetControl } from "./asset-controls";
 import type { RentalWorkOrder } from "./contracts";
 import { readAssetTransfers, assetTransferPeriods } from "./postgres-asset-transfer-read";
 import { assertAssetControlType, assetControlOccupancies } from "./asset-control-policy";
+import { matchesAssetTime } from "./postgres-asset-control-time";
 
 export interface AssetControlRow {
   id: string; tenantId: string; workspaceId: string; assetId: string; status: string;
   startAt: Date; endedAt: Date | null; blocksRental: boolean | number; workOrderId: string | null;
-  revision: number; body: unknown; conflicts: unknown;
+  revision: number; body: unknown; conflicts: unknown; createdAt: Date; updatedAt: Date; linked: boolean | null;
 }
+
+/** c 是原管控行。开始、阻租策略与关联工单在创建时冻结，延期只能改变计划，结束须有本次解除或取消原件。 */
+export const controlEvidence = sql`(
+  SELECT CASE WHEN latest.id IS NULL OR c.revision>1 AND prior.id IS NULL THEN NULL ELSE coalesce(
+    opened."createdAt"=c."createdAt" AND latest."createdAt"=c."updatedAt"
+    AND opened.body @> jsonb_build_object('id',opened.id,'controlId',c.id,'revision',1,'createdAt',c.body->'createdAt',
+      'actorUserId',c.body->'createdBy','action',CASE WHEN c.body->'emergency'='true'::jsonb THEN 'emergency' ELSE 'create' END)
+    AND opened.body->'after' @> jsonb_build_object('revision',1,'status','active','updatedAt',c.body->'createdAt')
+    AND NOT (opened.body->'after' ? 'endedAt')
+    AND ((opened.body->'after') - '{status,revision,plannedEndAt,updatedAt}'::text[])=
+      (c.body - '{status,revision,plannedEndAt,endedAt,updatedAt}'::text[])
+    AND latest.body->'after'=c.body AND latest.body @> jsonb_build_object('id',latest.id,'controlId',c.id,
+      'revision',c.revision,'createdAt',c.body->'updatedAt')
+    AND (c.revision=1 OR latest.body->'before'=prior.body->'after' AND latest.body#>>'{before,status}'='active'
+      AND latest.body#>>'{before,id}'=c.id AND latest.body#>'{before,revision}'=to_jsonb(c.revision-1)
+      AND latest.body->>'action'=CASE c.status WHEN 'cancelled' THEN 'cancel' WHEN 'released' THEN 'release' ELSE 'extend' END)
+    AND (c.status='active' OR c."endedAt"=latest."createdAt"), false) END
+  FROM rental_asset_control_events opened
+  LEFT JOIN rental_asset_control_events latest ON latest."tenantId"=opened."tenantId" AND latest."workspaceId"=opened."workspaceId"
+    AND latest."objectId"=opened."objectId" AND latest.revision=c.revision
+  LEFT JOIN rental_asset_control_events prior ON prior."tenantId"=opened."tenantId" AND prior."workspaceId"=opened."workspaceId"
+    AND prior."objectId"=opened."objectId" AND prior.revision=c.revision-1
+  WHERE opened."tenantId"=c."tenantId" AND opened."workspaceId"=c."workspaceId" AND opened."objectId"=c.id AND opened.revision=1
+)`;
+
 export function decodeAssetControl(row: AssetControlRow): RentalAssetControl {
   const body = (typeof row.body === "string" ? JSON.parse(row.body) : structuredClone(row.body)) as RentalAssetControl;
   if (!body || body.id !== row.id || body.tenantId !== row.tenantId || body.workspaceId !== row.workspaceId
     || body.assetId !== row.assetId || body.status !== row.status || body.revision !== row.revision
-    || body.startAt !== row.startAt.toISOString() || (body.endedAt ?? null) !== (row.endedAt?.toISOString() ?? null)
+    || !matchesAssetTime(row.startAt, body.startAt, row.linked) || !matchesAssetTime(row.endedAt, body.endedAt, row.linked)
+    || !matchesAssetTime(row.createdAt, body.createdAt, row.linked) || !matchesAssetTime(row.updatedAt, body.updatedAt, row.linked)
+    || body.createdAt > body.startAt || body.createdAt > body.updatedAt || body.endedAt && body.endedAt !== body.updatedAt
+    || body.status === "cancelled" && body.endedAt! >= body.startAt
     || body.policy?.blocksRental !== Boolean(row.blocksRental) || (body.workOrderId ?? null) !== row.workOrderId
     || !["active", "cancelled", "released"].includes(body.status) || body.policy.requiresWorkOrder && !body.workOrderId
     || !Number.isSafeInteger(body.revision) || body.revision < 1 || typeof body.emergency !== "boolean" || typeof body.conflictsPending !== "boolean"
@@ -29,7 +58,7 @@ export function decodeAssetControl(row: AssetControlRow): RentalAssetControl {
 export async function readAssetControls(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
   assetIds?: readonly string[], activeOnly = false): Promise<RentalAssetControl[]> {
   if (assetIds && !assetIds.length) return [];
-  const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT * FROM rental_asset_controls
+  const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
     WHERE "tenantId" = ${tenantId} AND "workspaceId" = ${workspaceId}
       ${assetIds ? sql`AND "assetId" IN (${join([...assetIds])})` : empty}
       ${activeOnly ? sql`AND status = 'active'` : empty}
@@ -64,11 +93,12 @@ export async function readWorkOrderControlSources(client: Pick<RentalCoreFactTra
   const result = new Map<string, NonNullable<RentalWorkOrder["assetControl"]>>();
   for (let offset = 0; offset < workOrders.length; offset += 200) {
     const batch = workOrders.slice(offset, offset + 200);
-    const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT * FROM rental_asset_controls
+    const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
       WHERE "tenantId" = ${tenantId} AND "workspaceId" = ${workspaceId} AND "workOrderId" IN (${join(batch.map(row => row.id))}) LIMIT 201`);
     if (rows.length > batch.length) throw new ConflictException("养护工单的管控来源不唯一");
+    const byId = new Map(batch.map(work => [work.id, work]));
     for (const row of rows) {
-      const work = batch.find(work => work.id === row.workOrderId);
+      const work = row.workOrderId && byId.get(row.workOrderId);
       if (!work || work.assetId !== row.assetId || row.tenantId !== tenantId || row.workspaceId !== workspaceId || result.has(work.id))
         throw new ConflictException("养护工单的管控来源不一致");
       const control = decodeAssetControl(row);

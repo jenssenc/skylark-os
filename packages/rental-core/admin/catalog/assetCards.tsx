@@ -204,6 +204,7 @@ export function assetCards({
 
 export function stockCards({
   t,
+  actions,
   groups,
   groupsUnavailableText,
   locationsUnavailableText,
@@ -216,6 +217,7 @@ export function stockCards({
   groupsUnavailableText?: string;
   locationsUnavailableText?: string;
   dispositions: RentalStockDisposition[];
+  actions?: ListCard<RentalStockBalance>["actions"];
   locale?: string;
   locationLabel?: string;
 }): ListCard<RentalStockBalance> {
@@ -228,6 +230,7 @@ export function stockCards({
     );
   return {
     kind: "stock",
+    actions,
     title: (row) => row.itemGroupName || groupsUnavailableText || t("未获取型号资料"),
     subtitle: (row) => `${row.itemGroupCode} · ${row.locationName || locationsUnavailableText || t("未获取地点资料")}`,
     media: (row) => photo(

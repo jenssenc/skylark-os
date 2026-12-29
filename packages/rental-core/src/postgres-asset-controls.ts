@@ -11,6 +11,7 @@ import type { RentalWorkOrder } from "./contracts";
 import { RentalInventoryMode } from "./contracts";
 import type { ActiveReservationRow, InventoryLockTarget } from "./postgres-core-facts";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { postgresUtc } from "./postgres-utc";
 import { assertAssetsNotExited } from "./postgres-asset-exit-facts";
 import { peakReservedQuantity } from "./occupancy";
 import { ASSET_CONTROL_READ_CODES, RENTAL_ASSET_CONTROL_DEFAULT_TYPES, type RentalAssetControl, type RentalAssetControlEvent, type RentalAssetControlType,
@@ -19,7 +20,7 @@ import { ASSET_CONTROL_READ_CODES, RENTAL_ASSET_CONTROL_DEFAULT_TYPES, type Rent
 import { assertAssetControlCommand, assertAssetControlType, prepareAssetControl, changeAssetControl,
   assetControlOccupancies, ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
 import { readAssetTransfers, assetTransferPeriods } from "./postgres-asset-transfer-read";
-import { decodeAssetControl, readAssetControls, type AssetControlRow } from "./postgres-asset-control-read";
+import { controlEvidence, decodeAssetControl, readAssetControls, type AssetControlRow } from "./postgres-asset-control-read";
 
 export type AssetControlAuthority = "read" | "manage" | "configure" | "emergency";
 export function assertAssetControlAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
@@ -88,12 +89,12 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     assertAssetControlType(after);
     await scope.current(); const at = new Date();
     await tx.$executeRaw(sql`INSERT INTO rental_asset_control_types ("tenantId","workspaceId",code,revision,body,"updatedAt")
-      VALUES (${tenantId},${scope.workspaceId},${after.code},${after.revision},CAST(${JSON.stringify(after)} AS JSONB),${at})
+      VALUES (${tenantId},${scope.workspaceId},${after.code},${after.revision},CAST(${JSON.stringify(after)} AS JSONB),${postgresUtc(at)})
       ON CONFLICT ("workspaceId", code) DO UPDATE SET revision=EXCLUDED.revision,body=EXCLUDED.body,"updatedAt"=EXCLUDED."updatedAt"`);
     await tx.$executeRaw(sql`INSERT INTO rental_asset_control_events (id,"tenantId","workspaceId","objectId",revision,body,"createdAt")
       VALUES (${randomUUID()},${tenantId},${scope.workspaceId},${`type:${after.code}`},${after.revision},
         CAST(${JSON.stringify({ before, after, action: "save_type", operationId: input.operationId, actorUserId: scope.actor,
-          reason: input.reason.trim(), createdAt: at.toISOString() })} AS JSONB),${at})`);
+          reason: input.reason.trim(), createdAt: at.toISOString() })} AS JSONB),${postgresUtc(at)})`);
     await scope.current(); return after;
   }
   async list(tenantId: string, assetId?: string, tx: Tx = this.store) {
@@ -106,11 +107,27 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     const result = await readAssetControls(tx, tenantId, scope.workspaceId, assets.map(asset => asset.id));
     await scope.current(); return result;
   }
+  private async visible(tx: Tx, tenantId: string, controlId: string, lock = false) {
+    const scope = await this.scope(tenantId, "read", tx);
+    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} ${lock ? sql`FOR UPDATE OF c` : sql``}`);
+    if (rows.length !== 1) throw new NotFoundException("管控不存在或不在当前范围");
+    const control = decodeAssetControl(rows[0]);
+    const asset = await tx.rentalAsset.findFirst({ where: { id: control.assetId, tenantId, workspaceId: scope.workspaceId,
+      AND: [await this.dependencies.assetWhere(tx, tenantId, scope.workspaceId, control.assetId)] },
+      select: { id: true, locationId: true, itemGroupId: true } });
+    if (!asset) throw new NotFoundException("管控关联资产不在当前读取范围");
+    await scope.current();
+    if (!rows[0].linked) throw new ConflictException("管控创建或变更原件不完整，请核对原操作");
+    return { control, asset };
+  }
   async history(tenantId: string, controlId: string) {
     const scope = await this.scope(tenantId, "read");
-    if (!(await this.list(tenantId)).some(row => row.id === controlId)) throw new NotFoundException("人工管控不可读取");
+    const { control } = await this.visible(this.store, tenantId, controlId);
     const rows = await this.store.$queryRaw<Array<{ body: unknown }>>(sql`SELECT body FROM rental_asset_control_events
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND "objectId"=${controlId} ORDER BY revision DESC LIMIT 200`);
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND "objectId"=${controlId}
+        AND revision BETWEEN 1 AND ${control.revision} ORDER BY revision DESC LIMIT 200`);
+    if (rows.length !== Math.min(200, control.revision)) throw new ConflictException("人工管控履历缺少原修订");
     await scope.current();
     return rows.map(row => (typeof row.body === "string" ? JSON.parse(row.body) : row.body) as RentalAssetControlEvent);
   }
@@ -120,18 +137,12 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     const workspaces = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT id FROM business_workspaces
       WHERE "tenantId"=${tenantId} AND id=${scope.workspaceId} FOR UPDATE`);
     if (workspaces.length !== 1) throw new NotFoundException("管控经营空间不存在");
-    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT * FROM rental_asset_controls
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} FOR UPDATE`);
-    if (rows.length !== 1) throw new NotFoundException("管控不存在或不在当前范围");
-    const control = decodeAssetControl(rows[0]);
-    const asset = await tx.rentalAsset.findFirst({ where: { id: control.assetId, tenantId, workspaceId: scope.workspaceId,
-      AND: [await this.dependencies.assetWhere(tx, tenantId, scope.workspaceId, control.assetId)] }, select: { id: true } });
-    if (!asset) throw new NotFoundException("管控关联资产不在当前读取范围");
+    const { control } = await this.visible(tx, tenantId, controlId, true);
     await scope.current(); return control;
   }
   async conflicts(tenantId: string, controlId: string) {
     const scope = await this.scope(tenantId, "read");
-    if (!(await this.list(tenantId)).some(row => row.id === controlId)) throw new NotFoundException("人工管控不可读取");
+    await this.visible(this.store, tenantId, controlId);
     const permissions = this.identity()?.permissions ?? [];
     if (!permissions.includes("rental-os:order:view") && !permissions.includes("*")) {
       await scope.current(); return { available: false as const, orders: [] };
@@ -217,18 +228,17 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     value: RentalAssetControlCommand | ExtendRentalAssetControlRequest, tx: Tx) {
     const input = structuredClone(value), scope = await this.scope(tenantId, "manage", tx);
     await this.lockWorkspace(tx, tenantId, scope.workspaceId);
-    const visible = (await this.list(tenantId, undefined, tx)).find(row => row.id === controlId);
-    if (!visible) throw new NotFoundException("管控不存在或不在当前范围");
-    const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId: scope.workspaceId, id: visible.assetId } });
-    if (!asset) throw new ConflictException("管控原资产缺失");
+    const { asset, control } = await this.visible(tx, tenantId, controlId);
     await this.dependencies.lockInventory(tenantId, asset.locationId, [{ itemGroupId: asset.itemGroupId, inventoryMode: RentalInventoryMode.Serialized }], tx);
-    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT * FROM rental_asset_controls
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} FOR UPDATE`);
-    if (rows.length !== 1) throw new ConflictException("原管控已变化");
+    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} FOR UPDATE OF c`);
+    if (rows.length !== 1 || !rows[0].linked) throw new ConflictException("管控原始依据缺失");
     const before = decodeAssetControl(rows[0]);
+    if (!isDeepStrictEqual(before, control)) throw new ConflictException("原管控已变化，请重新读取");
     const work = before.workOrderId ? await tx.rentalWorkOrder.findFirst({ where: { id: before.workOrderId, tenantId,
       workspaceId: scope.workspaceId, assetId: before.assetId } }) : undefined;
     const after = changeAssetControl(before, action, input, new Date().toISOString(), work ? { ...work, assetId: work.assetId ?? undefined } : undefined);
+    if (after.updatedAt < before.updatedAt) throw new ConflictException("管控变更早于原修订，请核对时间");
     if (action === "extend") await this.admission(tx, { ...after, itemGroupId: asset.itemGroupId, locationId: asset.locationId }, false, scope.current);
     // 待生效取消可取消尚未开始的原工单；处理已开始时须先沿原工单结束，防止隐藏工作。
     if (action === "cancel" && work && !["pending", "cancelled", "completed"].includes(work.status)) throw new ConflictException("关联工单已开始，请先沿原工单流程处理");
@@ -240,21 +250,25 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
         detail: { workOrderId: work.id, operator: scope.actor, reason: input.reason.trim(), controlId } } });
     }
     await scope.current();
-    const changed = await tx.$executeRaw(sql`UPDATE rental_asset_controls SET status=${after.status}, "endedAt"=${after.endedAt ? new Date(after.endedAt) : null},
-      revision=${after.revision},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${new Date(after.updatedAt)}
+    const changed = await tx.$executeRaw(sql`UPDATE rental_asset_controls SET status=${after.status},
+      "endedAt"=${postgresUtc(after.endedAt ? new Date(after.endedAt) : null)},
+      revision=${after.revision},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${postgresUtc(new Date(after.updatedAt))}
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} AND revision=${before.revision}`);
     if (changed !== 1) throw new ConflictException("管控修订已被其他操作推进");
     await this.event(tx, after, before, action, input, scope.actor); await scope.current(); return after;
   }
   private async insert(tx: Tx, row: RentalAssetControl, conflicts: string[]) {
     await tx.$executeRaw(sql`INSERT INTO rental_asset_controls (id,"tenantId","workspaceId","assetId",status,"startAt","endedAt","blocksRental",
-      "workOrderId",revision,body,conflicts,"createdAt","updatedAt") VALUES (${row.id}, ${row.tenantId}, ${row.workspaceId}, ${row.assetId}, ${row.status}, ${new Date(row.startAt)}, NULL, ${row.policy.blocksRental}, ${row.workOrderId ?? null}, ${row.revision}, CAST(${JSON.stringify(row)} AS JSONB), CAST(${JSON.stringify(conflicts)} AS JSONB), ${new Date(row.createdAt)}, ${new Date(row.updatedAt)})`);
+      "workOrderId",revision,body,conflicts,"createdAt","updatedAt") VALUES (${row.id}, ${row.tenantId}, ${row.workspaceId},
+        ${row.assetId}, ${row.status}, ${postgresUtc(new Date(row.startAt))}, NULL, ${row.policy.blocksRental},
+        ${row.workOrderId ?? null}, ${row.revision}, CAST(${JSON.stringify(row)} AS JSONB), CAST(${JSON.stringify(conflicts)} AS JSONB),
+        ${postgresUtc(new Date(row.createdAt))}, ${postgresUtc(new Date(row.updatedAt))})`);
   }
   private async event(tx: Tx, after: RentalAssetControl, before: RentalAssetControl | undefined,
     action: RentalAssetControlEvent["action"], input: RentalAssetControlCommand, actorUserId: string) {
     const event: RentalAssetControlEvent = { id: randomUUID(), controlId: after.id, operationId: input.operationId, action,
       revision: after.revision, reason: input.reason.trim(), actorUserId, createdAt: after.updatedAt, before, after };
     await tx.$executeRaw(sql`INSERT INTO rental_asset_control_events (id,"tenantId","workspaceId","objectId",revision,body,"createdAt")
-      VALUES (${event.id}, ${after.tenantId}, ${after.workspaceId}, ${after.id}, ${after.revision}, CAST(${JSON.stringify(event)} AS JSONB), ${new Date(event.createdAt)})`);
+      VALUES (${event.id}, ${after.tenantId}, ${after.workspaceId}, ${after.id}, ${after.revision}, CAST(${JSON.stringify(event)} AS JSONB), ${postgresUtc(new Date(event.createdAt))})`);
   }
 }

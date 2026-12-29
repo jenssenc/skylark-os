@@ -35,26 +35,29 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
     return result;
   };
   const queryKey = ["rental-core", "order", order.id, "funding", "confirmed-rent-cash", scopeKey, order.updatedAt];
-  const query = useQuery({
-    ...rentalRecordRead, queryKey, enabled: allowed,
-    queryFn: async ({ signal }) => check(await api.confirmedOriginalRentCash(order.id, { signal }), signal)
-  });
   const accounting = useQuery({
     ...rentalRecordRead, queryKey: [...queryKey, "accounting"], enabled: allowed,
     queryFn: async ({ signal }) => {
       const value = check(await api.orderAssetAccounting(order.id, { signal }), signal);
       if (!isValidTimeZone(value.timeZone) || !Number.isFinite(Date.parse(value.observedAt))) throw new Error(t("经营范围已变化"));
+      if (value.cashDetail !== undefined) check(value.cashDetail, signal);
       return value;
     }
   });
-  if (!allowed) return null;
-  const cash = query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined;
   const snapshot = accounting.isSuccess && accounting.fetchStatus === "idle" && !accounting.isPlaceholderData ? accounting.data : undefined;
+  // 旧宿主或经营核对缺少依据时，原现金读口仍可单独核权。只使用本次读取后的结果。
+  const separate = allowed && accounting.fetchStatus === "idle" && (accounting.isError || !!snapshot && snapshot.cashDetail === undefined);
+  const query = useQuery({
+    ...rentalRecordRead, queryKey: [...queryKey, "cash-only", accounting.dataUpdatedAt, accounting.errorUpdatedAt], enabled: separate,
+    queryFn: async ({ signal }) => check(await api.confirmedOriginalRentCash(order.id, { signal }), signal)
+  });
+  if (!allowed) return null;
+  const cash = snapshot?.cashDetail ?? (separate && query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData ? query.data : undefined);
   const money = (value: number) => <OrderMoney value={value} currency={cash?.currency} />;
   const refresh = async () => {
     const fresh = await refreshOrder();
     if (fresh?.id === order.id && fresh.updatedAt === order.updatedAt) {
-      await Promise.all([query.refetch({ throwOnError: true }), accounting.refetch({ throwOnError: true })]);
+      await accounting.refetch({ throwOnError: true });
     }
   };
   return <>
@@ -65,7 +68,8 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
       </QueryState>
     </ListSection>
     <ListSection title={t("原租金实收与实退归属")}>
-    <QueryState loading={query.isLoading || query.isFetching} error={query.error} onRetry={refresh}>
+    <QueryState loading={accounting.isPending || accounting.isFetching || (separate && (query.isPending || query.isFetching))}
+      error={separate ? query.error : null} onRetry={refresh}>
       {cash && <>
         {cash.status === "pending" && <p role="status">{t(pending[cash.reason])}</p>}
         {cash.totals?.voided !== undefined && <p>{t("企业回款只计本单原核销；核销冲销单列，不作为客户退款。")}</p>}

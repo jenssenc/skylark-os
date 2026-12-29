@@ -1,4 +1,4 @@
-import { objectOf, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
+import { objectOf, queryParam, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
 import { ASSET_ACCOUNTING_ISSUES } from "./asset-accounting";
 import { ASSET_RENT_METHOD, ASSET_RENT_PENDING } from "./order-asset-rent";
@@ -140,7 +140,7 @@ const monthKey: SchemaObject = { type: "string", pattern: "^[0-9]{4}-(0[1-9]|1[0
 const nullableSigned = { ...signedAmount, nullable: true };
 const monthlyAmounts: SchemaObject = { type: "array", items: object({ month: monthKey, amount: signedAmount }) };
 const accountingCash = object({ collected: amount, refunded: amount, voided: amount, net: signedAmount });
-ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = object({
+const accountingFields: Record<string, SchemaObject> = {
   orderId: id, orderUpdatedAt: instant, observedAt: instant, currency: id, timeZone: id,
   originalNet: nullableAmount, confirmedOriginal: nullableAmount, pendingOriginal: nullableAmount,
   confirmedAdjustments: nullableSigned, confirmedRent: nullableSigned,
@@ -161,7 +161,9 @@ ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = object({
       kind: { type: "string", enum: ["receipt", "refund", "allocation", "reversal"] } }) }
   }), nullable: true },
   issues: { type: "array", items: { type: "string", enum: [...ASSET_ACCOUNTING_ISSUES] } }
-});
+};
+ORDER_RENT_CONFIRMATION_SCHEMAS.AssetAccounting = objectOf({ ...accountingFields,
+  cashDetail: ref("ConfirmedRentCash") }, Object.keys(accountingFields), false);
 ORDER_RENT_CONFIRMATION_SCHEMAS.OrderExchangeRentAdjustments = object({
   orderId: id, currency: id, orderUpdatedAt: instant,
   adjustments: { type: "array", maxItems: 100, items: { oneOf: [
@@ -266,6 +268,7 @@ export const ORDER_RENT_CONFIRMATION_OPERATIONS: ContractOperation[] = [
     summary: "沿已确认原租金行核对原换货已生效费用、已入账核减及待核依据",
     permissions: [RENTAL_REVENUE_VIEW], responseSchema: "OrderExchangeRentAdjustments" },
   { method: "get", path: confirmation + "/accounting", tag: "RentalCore", operationId: "orderAssetAccounting",
+    parameters: [{ in: "path", name: "id", schema: id, required: true }, queryParam("includeCash", { type: "boolean" })],
     summary: "按原报价、确认归属与本单收退款核对服务月、登记月和未归属差额", permissions: [...RENT_CASH_FINANCE_READ], responseSchema: "AssetAccounting" },
   { method: "get", path: confirmation + "/cash", tag: "RentalCore", operationId: "confirmedOriginalRentCash",
     summary: "沿原实收、实退与已确认权重核对租金现金归属", permissions: [...RENT_CASH_FINANCE_READ], responseSchema: "ConfirmedRentCash" },

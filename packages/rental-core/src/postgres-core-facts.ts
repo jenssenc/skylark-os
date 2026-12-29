@@ -61,6 +61,7 @@ import type { RentCashCommand, RentCashReceipt } from "./rent-cash-reconciliatio
 import { readAllocationPickupInput } from "./postgres-order-allocation-pickup";
 import { RentalOperatingLotRepository } from "./postgres-operating-lots";
 import { readAssetUtilizationBatch } from "./postgres-asset-utilization";
+import { parseTimeReport, readAssetTimeReport } from "./postgres-asset-time-report";
 import { compositionUtilization } from "./postgres-asset-utilization-batch";
 import type { AssetUtilizationQuery, AssetUtilizationTarget, AssetUtilizationWindow } from "./asset-utilization";
 import type { CompositionMemberSource } from "./fixed-compositions";
@@ -357,6 +358,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   readAssetSchedule?: RentalCoreFactRepository<TTransaction>["readAssetSchedule"];
   assetUtilization?: RentalCoreFactRepository<TTransaction>["assetUtilization"];
   assetUtilizationBatch?: RentalCoreFactRepository<TTransaction>["assetUtilizationBatch"];
+  assetTimeReport?: RentalCoreFactRepository<TTransaction>["assetTimeReport"];
   fixedCompositionUtilization?: RentalCoreFactRepository<TTransaction>["fixedCompositionUtilization"];
   assetOperatingProfile?: RentalCoreFactRepository<TTransaction>["assetOperatingProfile"];
   operatingLot?: RentalCoreFactRepository<TTransaction>["operatingLot"];
@@ -813,8 +815,10 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   assetAccountingRepository(funding: ReadOrderFunding<TTransaction>) {
     return new RentalAssetAccountingRepository(this.store, this.contacts, this.assetAccountingSources(funding));
   }
-  orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>, existingTx?: TTransaction) {
-    return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding, (tenant, order, tx) => this.findOrder(tenant, order, tx), existingTx);
+  orderAssetAccounting(tenantId: string, id: string, timeZone: string, funding: ReadOrderFunding<TTransaction>, existingTx?: TTransaction,
+    consume?: (cash: import("./confirmed-rent-cash").ConfirmedRentCash) => void) {
+    return this.rentConfirmation(tenantId).accounting(tenantId, id, timeZone, funding,
+      (tenant, order, tx) => this.findOrder(tenant, order, tx), existingTx, consume);
   }
   confirmedOriginalRentCash(tenantId: string, id: string,
     funding: ReadOrderFunding<TTransaction>) {
@@ -887,6 +891,13 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts), workWhere: () => this.workOrderVisibilityWhere(), lot
     });
     return { member, periods };
+  }
+
+  assetTimeReport(tenantId: string, value: unknown, exporting: boolean, zone: (tx: TTransaction) => Promise<string>) {
+    const input = parseTimeReport(value, exporting);
+    return this.store.$transaction(tx => readAssetTimeReport(tx, this.contacts, tenantId, input, zone,
+      () => requestRentalOrderVisibilityWhere(this.contacts), this.utilizationSources(tx, tenantId, input.observedAt).periods),
+    { isolationLevel: "RepeatableRead" });
   }
 
   assetUtilizationBatch(tenantId: string, queries: readonly AssetUtilizationQuery[], asOf: string,

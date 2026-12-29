@@ -165,12 +165,12 @@ export function createRentalCustomerApi(request: AdminRuntime["request"]) {
       data: ReverseCustomerCorporateCreditPaymentRequest,
     ) =>
       request<CustomerCorporateCreditPaymentReversalReceipt>(
-        `/platform/customers/${customerId}/credit/payments/${paymentId}/reverse`,
-        { method: "post", data },
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/payments/${encodeURIComponent(paymentId)}/reverse`,
+        { method: "post", data, retryAuthentication: false },
       ),
     creditPaymentReversal: (customerId: string, paymentId: string) =>
       request<CustomerCorporateCreditPaymentReversalReceipt | null>(
-        `/platform/customers/${customerId}/credit/payments/${paymentId}/reverse`,
+        `/platform/customers/${encodeURIComponent(customerId)}/credit/payments/${encodeURIComponent(paymentId)}/reverse`,
       ),
     /** 维护授信额度与账期配置；订单占用、应收及回款事实由服务端账务流水维护。 */
     saveCredit: (customerId: string, data: SaveCustomerCreditRequest) =>

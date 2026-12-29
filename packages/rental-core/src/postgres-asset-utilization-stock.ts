@@ -1,35 +1,40 @@
 /** 数量库存只沿原地点流水积分。经营批次在册从原接收、拆并与交接取证，不能以同名批号分配订单。 */
-import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
+import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { RentalRuleConfig } from "./contracts";
 import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
-import { readLotPossessions, readStockPossession, type UtilizationPool, type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { poolKey, readLotPossessions, readStockPossessions, stockWindows, type StockRead, type UtilizationPool,
+  type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { readLotMappings, type LotRead, type LotSourceReader } from "./postgres-asset-utilization-lot";
 import { utilizationExitSource, type UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import { listCleaningProgress } from "./postgres-work-order-cleaning";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { postgresUtc } from "./postgres-utc";
+import { UtilizationReadLimit } from "./postgres-asset-utilization-batch";
 
 const maxRows = 10000;
 function bounded<T>(rows: T[]) {
-  if (rows.length > maxRows) throw new ServiceUnavailableException("数量库存的原始来源超过读取上限");
+  if (rows.length > maxRows) throw new UtilizationReadLimit("数量库存的原始来源");
   return rows;
 }
 
 /** 批次取全部实际交接。地点库存核期初和窗内的退出流水，并补查已交接但窗后才登记的减量。 */
 async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: UtilizationSourceScope,
-  pool: UtilizationPool, history: UtilizationHistory, target: { ids: string[] } | { opening: number }) {
-  const end = postgresUtc(new Date(history.end));
-  const through = postgresUtc(new Date(history.asOf));
-  const selected = "ids" in target ? sql`d."lotId" IN (${join(target.ids)}) AND d."handedOverAt"<${end}`
-    : sql`l.id IS NOT NULL AND LEAST(d."handedOverAt",l."createdAt")<${end}
-        AND GREATEST(d."handedOverAt",l."createdAt")>=${postgresUtc(new Date(target.opening))}`;
-  type Handover = UtilizationExitAccess & { lotId: string; id: string; at: Date; postedAt: Date | null; quantity: number; verified: boolean };
+  target: { lots: LotRead[] } | { stocks: StockRead[]; openings: Map<string, number> }) {
+  const lots = "lots" in target;
+  const through = postgresUtc(new Date((lots ? target.lots : target.stocks)[0].history.asOf));
+  const selected = lots ? sql`AND l."itemGroupId"=${target.lots[0].lot.itemGroupId} AND l."locationId"=${target.lots[0].lot.locationId}
+    JOIN (VALUES ${join(target.lots.map(({ lot, history }) => sql`(${lot.id}::text,${postgresUtc(new Date(history.end))})`))}
+    ) AS requested(id,hi) ON requested.id=d."lotId" AND d."handedOverAt"<requested.hi`
+    : sql`JOIN ${stockWindows(target.stocks, target.openings)} ON requested."itemGroupId"=l."itemGroupId" AND requested."locationId"=l."locationId"
+        AND LEAST(d."handedOverAt",l."createdAt")<requested.hi AND GREATEST(d."handedOverAt",l."createdAt")>=requested.lo`;
+  type Handover = UtilizationExitAccess & { lotId: string; id: string; at: Date; postedAt: Date | null; quantity: number;
+    itemGroupId: string; stockLocationId: string; verified: boolean };
   const rows = bounded(await tx.$queryRaw<Handover[]>(sql`
     SELECT d."lotId",d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,l."createdAt" AS "postedAt",d.quantity,
-      x."createdBy",x."locationId",x."targetLocationId",
+      x."createdBy",x."locationId",x."targetLocationId",l."itemGroupId",l."locationId" AS "stockLocationId",
       (x.id IS NOT NULL AND x."itemGroupId"=l."itemGroupId" AND x."locationId"=l."locationId"
         AND l."quantityDelta"=-d.quantity AND l."batchNo"=d."lotId" AND l."sourceDocumentNo"=d."exitId"
         AND l."operationType"=CASE x.type WHEN 'scrap' THEN 'scrap' ELSE 'retire' END
@@ -40,20 +45,19 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: Uti
         AND l."onHandBefore"::bigint-l."onHandAfter"=d.quantity AND l."createdAt"<=${through}) AS verified
     ${utilizationExitSource}
     LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId"
-      AND l."workspaceId"=d."workspaceId" AND l.id=d."stockLedgerEntryId" AND l."itemGroupId"=${pool.itemGroupId}
-      AND l."locationId"=${pool.locationId}
+      AND l."workspaceId"=d."workspaceId" AND l.id=d."stockLedgerEntryId"
+      ${selected}
     WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."recordedAt"<=${through}
-      AND ${selected}
     ORDER BY d."handedOverAt",d."exitId" LIMIT ${maxRows + 1}`));
   for (const row of rows) if (row.verified) assertExit(row);
   return rows;
 }
 
-/** 同一期间、型号和地点共用退出、订单行和分配查询。退出用交接时点永久减量，不能按今日余额倒扣整个历史。 */
+/** 同型号和地点共用退出、订单行和分配查询。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
 export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readRentLot?: LotSourceReader) {
-  const { lot: pool, history: window } = reads[0];
+  const { lot: pool } = reads[0];
   const ids = reads.map(read => read.lot.id);
-  const exits = await stockHandovers(tx, scope, pool, window, { ids });
+  const exits = await stockHandovers(tx, scope, { lots: reads });
   const byLot = new Map<string, typeof exits>();
   for (const row of exits) {
     const rows = byLot.get(row.lotId) ?? [];
@@ -97,7 +101,7 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
 
 /** 旧整批恢复按处置时点修正流水默认时间。清洁分次恢复的流水时间即本次交接时间，不能套用最后一次恢复时点。 */
 async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }: UtilizationSourceScope,
-  { itemGroupId, locationId }: UtilizationPool, ids: string[]): Promise<StockTimeAdjustment[]> {
+  pools: UtilizationPool[], ids: string[]): Promise<StockTimeAdjustment[]> {
   if (!ids.length) return [];
   type Adjustment = StockTimeAdjustment & { cleaningId: string | null; peerLocation: string | null };
   const rows = await tx.$queryRaw<Adjustment[]>(sql`
@@ -112,7 +116,8 @@ async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }
       LEFT JOIN rental_inspection_records i ON i.id=l."sourceInspectionId" AND i."orderId"=o.id AND i.stage='return'
         AND i."tenantId"=o."tenantId" AND i."workspaceId"=o."workspaceId"
       WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
-        AND l."itemGroupId"=${itemGroupId} AND l."locationId"=${locationId} AND l.id IN (${join(ids)})
+        AND (l."itemGroupId",l."locationId") IN (${join(pools.map(pool => sql`(${pool.itemGroupId},${pool.locationId})`))})
+        AND l.id IN (${join(ids)})
     )
     SELECT l.id,l."createdAt" AS "postedAt",l."quantityDelta",l."maintenanceDelta",
       CASE WHEN l."operationType"='maintenance_release' AND c.id IS NULL THEN d."restoredAt" ELSE l."createdAt" END AS at,
@@ -183,7 +188,7 @@ async function stockTimings(tx: Tx, { tenantId, workspaceId, orders, locations }
   const cleaningIds = [...new Set(rows.flatMap(row => row.cleaningId === null ? [] : [row.cleaningId]))];
   if (cleaningIds.length) {
     const scope = { tenantId, workspaceId };
-    const where = { itemGroupId, locationId, assetId: null, order: { is: { ...scope, AND: [orders] } } };
+    const where = { OR: pools, assetId: null, order: { is: { ...scope, AND: [orders] } } };
     const works = await tx.rentalWorkOrder.findMany({ where: { ...scope, ...where, type: "cleaning", id: { in: cleaningIds } } });
     const progress = await listCleaningProgress(tx, scope, works, where);
     for (const row of rows) {
@@ -218,57 +223,91 @@ async function stockCancellations(tx: Tx, { tenantId, workspaceId }: Utilization
   return result;
 }
 
-export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope, pool: UtilizationPool, history: UtilizationHistory) {
-  const { tenantId, workspaceId } = scope, { itemGroupId, locationId } = pool;
-  const where = { tenantId, workspaceId, itemGroupId, locationId };
-  const group = await tx.rentalItemGroup.findFirst({ where: { id: itemGroupId, tenantId, workspaceId, inventoryMode: "QUANTITY" },
-    select: { unit: true } });
-  if (!group || !await tx.rentalFulfillmentLocation.findFirst({ where: { id: locationId, tenantId, workspaceId }, select: { id: true } }))
-    throw new NotFoundException("当前范围内没有此数量库存型号或地点");
-  // 同一条查询按地点流水索引取期初、窗内和期末后首批。保留边界毫秒的所有行，以便核对连续的前后像。
-  const start = postgresUtc(new Date(history.start)), end = postgresUtc(new Date(history.end)), asOf = postgresUtc(new Date(history.asOf));
-  const entries = bounded(await tx.$queryRaw<Array<StockTimeEntry & { operationType: string; assetExit: boolean }>>(sql`
-    WITH ledger AS NOT MATERIALIZED (
-      SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
-        starts_with("idempotencyKey",'asset-exit:') AS "assetExit"
-      FROM rental_stock_ledger_entries
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "itemGroupId"=${itemGroupId}
-        AND "locationId"=${locationId} AND "createdAt"<=${asOf}
-    )
-    SELECT * FROM ledger
-    WHERE "createdAt">=coalesce((SELECT max("createdAt") FROM ledger WHERE "createdAt"<${start}),${start})
-      AND "createdAt"<=coalesce((SELECT min("createdAt") FROM ledger WHERE "createdAt">=${end}),${asOf})
-    ORDER BY "createdAt",id LIMIT ${maxRows + 1}`));
-  const last = entries.at(-1);
-  const balance = last && last.createdAt.getTime() < history.end ? await tx.rentalStockBalance.findFirst({ where,
-    select: { onHandQuantity: true, maintenanceQuantity: true, updatedAt: true } }) : null;
-  const opening = Math.min(history.start, entries[0]?.createdAt.getTime() ?? history.start);
-  const exits = await stockHandovers(tx, scope, pool, history, { opening });
-  const linked = new Set(exits.map(row => row.id));
-  for (const row of entries) {
-    if (row.assetExit && row.createdAt.getTime() < history.end && !linked.has(row.id))
-      history.gap("ledger_conflict", history.start, history.end, row.id);
+type LedgerEntry = StockTimeEntry & UtilizationPool & { operationType: string; assetExit: boolean };
+
+/** 一批池共享查询，各池通过范围索引取期初、窗内和期末后首批。同毫秒的前后像须保留整组。 */
+async function readLedgers(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[]) {
+  const { tenantId, workspaceId } = scope;
+  const asOf = postgresUtc(new Date(stocks[0].history.asOf));
+  const entries = bounded(await tx.$queryRaw<LedgerEntry[]>(sql`
+    SELECT requested."itemGroupId",requested."locationId",entries.* FROM ${stockWindows(stocks)}
+    CROSS JOIN LATERAL (
+      WITH ledger AS NOT MATERIALIZED (
+        SELECT id,"operationType","createdAt","onHandBefore","onHandAfter","quantityDelta","maintenanceQuantity","maintenanceDelta",
+          starts_with("idempotencyKey",'asset-exit:') AS "assetExit"
+        FROM rental_stock_ledger_entries l WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+          AND l."itemGroupId"=requested."itemGroupId" AND l."locationId"=requested."locationId" AND l."createdAt"<=${asOf}
+      )
+      SELECT * FROM ledger
+      WHERE "createdAt">=coalesce((SELECT max("createdAt") FROM ledger WHERE "createdAt"<requested.lo),requested.lo)
+        AND "createdAt"<=coalesce((SELECT min("createdAt") FROM ledger WHERE "createdAt">=requested.hi),${asOf})
+      ORDER BY "createdAt",id LIMIT ${maxRows + 1}
+    ) entries LIMIT ${maxRows + 1}`));
+  const batches = new Map(stocks.map(({ pool, history }) => [poolKey(pool), { pool, history,
+    entries: [] as LedgerEntry[], timings: [] as StockTimeAdjustment[] }]));
+  const timingPools = new Map<string, StockTimeAdjustment[]>();
+  const adjusted = new Set(["transfer", "return_transfer", "maintenance_quarantine", "maintenance_release", "maintenance_write_off"]);
+  for (const entry of entries) {
+    const batch = batches.get(poolKey(entry))!;
+    batch.entries.push(entry);
+    if (adjusted.has(entry.operationType)) timingPools.set(entry.id, batch.timings);
   }
-  const timings = await stockTimings(tx, scope, pool, entries.filter(row =>
-    ["transfer", "return_transfer", "maintenance_quarantine", "maintenance_release", "maintenance_write_off"]
-      .includes(row.operationType)).map(row => row.id));
-  for (const exit of exits) timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
-  readStockTimeline(history, locationId, entries, balance, timings);
-  const { byReservation } = await readStockPossession(tx, scope, pool, history);
+  const openings = new Map<string, number>(), current: UtilizationPool[] = [];
+  for (const [key, { history, pool, entries }] of batches) {
+    entries.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    openings.set(key, Math.min(history.start, entries[0]?.createdAt.getTime() ?? history.start));
+    if (entries.length && entries.at(-1)!.createdAt.getTime() < history.end) current.push(pool);
+  }
+  const balances = current.length ? await tx.rentalStockBalance.findMany({ where: { tenantId, workspaceId, OR: current },
+    select: { itemGroupId: true, locationId: true, onHandQuantity: true, maintenanceQuantity: true, updatedAt: true } }) : [];
+  const balance = new Map(balances.map(row => [poolKey(row), row]));
+  const exits = await stockHandovers(tx, scope, { stocks, openings });
+  const linked = new Set(exits.map(row => row.id));
+  for (const exit of exits) {
+    const batch = batches.get(poolKey({ itemGroupId: exit.itemGroupId, locationId: exit.stockLocationId }))!;
+    batch.timings.push({ ...exit, quantityDelta: -exit.quantity, maintenanceDelta: 0 });
+  }
+  const timings = await stockTimings(tx, scope, stocks.map(row => row.pool), [...timingPools.keys()]);
+  for (const timing of timings) timingPools.get(timing.id)!.push(timing);
+  for (const [key, { history, pool, entries, timings }] of batches) {
+    for (const row of entries) {
+      if (row.assetExit && row.createdAt.getTime() < history.end && !linked.has(row.id))
+        history.gap("ledger_conflict", history.start, history.end, row.id);
+    }
+    readStockTimeline(history, pool.locationId, entries, balance.get(key) ?? null, timings);
+  }
+}
+
+export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope, stocks: StockRead[]) {
+  const { tenantId, workspaceId } = scope;
+  const groups = [...new Set(stocks.map(({ pool }) => pool.itemGroupId))];
+  const units = await tx.rentalItemGroup.findMany({ where: { id: { in: groups }, tenantId, workspaceId, inventoryMode: "QUANTITY" },
+    select: { id: true, unit: true } });
+  if (units.length !== groups.length) throw new NotFoundException("当前范围内没有此数量库存型号");
+  await readLedgers(tx, scope, stocks);
+  const pickups = await readStockPossessions(tx, scope, stocks);
+  const histories = new Map(stocks.map(({ pool, history }) => [poolKey(pool), history]));
   // 实际逾期可跨过整个查询窗。即使计划到期在窗前，也要核对未释放份额和窗内才释放的原领取凭据。
-  const from = new Date(history.start);
-  const reservationWindow: Prisma.RentalReservationWhereInput = { ...where, createdAt: { lt: new Date(history.end) },
-    OR: [{ endAt: { gt: from } }, { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: from } }] };
-  const returnWindow = { ...where, assetId: null, receivedAt: { lt: new Date(history.end) }, bufferUntil: { gt: from } };
+  const reservationWindow: Prisma.RentalReservationWhereInput = { tenantId, workspaceId, OR: stocks.map(({ pool, history }) => ({
+    ...pool, createdAt: { lt: new Date(history.end) }, OR: [{ endAt: { gt: new Date(history.start) } },
+      { status: "FULFILLED" }, { status: "RELEASED", updatedAt: { gte: new Date(history.start) } }]
+  })) };
+  const returnWindow = { tenantId, workspaceId, assetId: null, OR: stocks.map(({ pool, history }) => ({
+    ...pool, receivedAt: { lt: new Date(history.end) }, bufferUntil: { gt: new Date(history.start) }
+  })) };
   const visible = { tenantId, workspaceId, AND: [scope.orders] };
   if (Object.keys(scope.orders).length) {
     // 未分配的预占或异地归还可能没有本池的分配行。只核获权池是否有缺口，不返回受限订单或交接时间。
-    const hidden = await tx.rentalOrder.findFirst({ where: { tenantId, workspaceId, NOT: scope.orders,
-      OR: [{ reservations: { some: reservationWindow } }, { stockDispositions: { some: returnWindow } }] },
-      select: { workspaceId: true } });
-    if (hidden) history.gap("scope_limited");
+    const order = { tenantId, workspaceId, NOT: scope.orders };
+    const select = { itemGroupId: true, locationId: true } as const;
+    const hidden = await tx.rentalReservation.findMany({ where: { ...reservationWindow, order },
+      distinct: ["itemGroupId", "locationId"], select, take: stocks.length });
+    const blocked = await tx.rentalStockDisposition.findMany({ where: { ...returnWindow, order },
+      distinct: ["itemGroupId", "locationId"], select, take: stocks.length });
+    for (const key of new Set([...hidden, ...blocked].map(poolKey))) histories.get(key)!.gap("scope_limited");
   }
   const reservations = bounded(await tx.rentalReservation.findMany({ where: { ...reservationWindow, order: visible }, select: {
+    itemGroupId: true, locationId: true,
     id: true, createdAt: true, startAt: true, endAt: true, expiresAt: true, quantity: true, releasedQuantity: true, status: true,
     orderLine: { select: { cancelledQuantity: true, orderId: true } }, orderId: true },
     orderBy: { id: "asc" }, take: maxRows + 1 }));
@@ -283,9 +322,10 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
   const orders = new Map(bookings.map(row => [row.id, row]));
   // 换入预占从实物交接时创建。稳定订单行上的早期取消量已经从换入件数扣除，只追到原预占。
   const cancellations = await stockCancellations(tx, scope, reservations
-    .filter(row => row.orderLine.cancelledQuantity > 0 && !byReservation.get(row.id)?.exchange).map(row => row.id));
+    .filter(row => row.orderLine.cancelledQuantity > 0 && !pickups.get(poolKey(row))!.get(row.id)?.exchange).map(row => row.id));
   for (const row of reservations) {
-    const pickup = byReservation.get(row.id), created = row.createdAt.getTime();
+    const key = poolKey(row), history = histories.get(key)!, locationId = row.locationId;
+    const pickup = pickups.get(key)!.get(row.id), created = row.createdAt.getTime();
     const order = orders.get(row.orderId);
     if (!order) {
       history.gap("reservation_missing", created, history.end, row.id);
@@ -327,7 +367,9 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     else readReservationTimeline(history, row.id, locationId, kept, start, row.endAt.getTime(), created, until, rule);
   }
   const returns = await tx.rentalStockDisposition.findMany({ where: { ...returnWindow, order: visible },
-    select: { id: true, receivedAt: true, bufferUntil: true, quantity: true }, orderBy: { id: "asc" }, take: maxRows + 1 });
-  for (const row of bounded(returns)) history.add("buffer", row.id, locationId, row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
-  return group.unit;
+    select: { id: true, itemGroupId: true, locationId: true, receivedAt: true, bufferUntil: true, quantity: true },
+    orderBy: { id: "asc" }, take: maxRows + 1 });
+  for (const row of bounded(returns)) histories.get(poolKey(row))!.add("buffer", row.id, row.locationId,
+    row.receivedAt.getTime(), row.bufferUntil.getTime(), row.quantity);
+  return new Map(units.map(row => [row.id, row.unit]));
 }

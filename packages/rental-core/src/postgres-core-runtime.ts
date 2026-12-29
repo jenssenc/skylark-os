@@ -1947,6 +1947,12 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (requestFingerprint(getRequestIdentity()) !== identity) throw new ForbiddenException("调拨选项读取期间身份变化");
     return { ...options, timeZone };
   }
+  async assetTimeReport(tenantId: string, value: unknown, exporting: boolean) {
+    if (!this.factStore.assetTimeReport) throw new ServiceUnavailableException("经营时间汇总未装配");
+    return this.utilizationRead(tenantId, [], undefined, undefined, (_asOf, zone) =>
+      this.factStore.assetTimeReport!(tenantId, value, exporting, zone));
+  }
+
   async assetUtilization(tenantId: string, value: unknown, tx?: TTransaction, observedAt?: string): Promise<AssetUtilizationView> {
     const parsed = AssetUtilizationQuerySchema.safeParse(value);
     if (!parsed.success) throw new BadRequestException("请选择单件、批次或地点数量库存，并指定经营期间");
@@ -2200,7 +2206,7 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
     if (!tx) throw new ServiceUnavailableException("经营期间缺少原业务事务");
     return this.assetAccounting(tenantId).command(tx, tenantId, target, input);
   }
-  async orderAssetAccounting(tenantId: string, id: string, existingTx?: TTransaction) {
+  async orderAssetAccounting(tenantId: string, id: string, existingTx?: TTransaction, includeCash = false) {
     const workspaceId = this.workspaceOf(tenantId), identity = requestFingerprint(getRequestIdentity());
     const funding = this.funding;
     if (!this.factStore.orderAssetAccounting || !this.configStore.readReadinessConfiguration || !funding)
@@ -2215,11 +2221,14 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       return timeZone;
     };
     const zone = await readZone();
+    // 原经营核对已在锁内复核本单的每笔收付。只给显式请求的订单明细，不传给联合统计。
+    let cashDetail: import("./confirmed-rent-cash").ConfirmedRentCash | undefined;
     const snapshot = await this.factStore.orderAssetAccounting(tenantId, id, zone,
       async (tenant, workspace, order, tx, record) => ({ ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
-        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }), existingTx);
+        corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record) }), existingTx,
+      includeCash && !existingTx ? cash => { cashDetail = cash; } : undefined);
     if (zone !== await readZone()) throw new ConflictException("经营时区已变化，请重新核对");
-    return snapshot;
+    return cashDetail ? { ...snapshot, cashDetail } : snapshot;
   }
 
   confirmedOriginalRentCash(tenantId: string, id: string) {

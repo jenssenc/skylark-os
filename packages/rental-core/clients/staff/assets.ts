@@ -79,11 +79,17 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
   }
 
   const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
-  async function exitRequest<T>(path: string, options: RentalStaffRequestOptions = {}): Promise<T> {
+  async function exitRequest<T>(path: string, options: RentalStaffRequestOptions, matches?: (result: T) => boolean): Promise<T> {
     const version = contextVersion();
     const result = await request<T>(path, { ...options, scope: "workspace", replayAfterRefresh: false });
     assertContext(version);
+    if (!result || matches && !matches(result)) throw staleContext();
     return result;
+  }
+  // 同一会话也可能在实时与历史之间切换。缺少截至时点的响应不能冒充当前可办理版本。
+  function observedAt(result: AssetExitList | AssetExitView, asOf?: string) {
+    const time = Date.parse(result.observedAt);
+    return Number.isFinite(time) && result.historical === !!asOf && (!asOf || time === Date.parse(asOf));
   }
   function verifyReceipt(receipt: AssetExitReceipt, id: string, action: AssetExitAction, operationId: string): AssetExitReceipt {
     if (receipt?.status === "unknown") return receipt;
@@ -95,9 +101,26 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
   return {
     listAssets, invalidateAssets, getAsset, assetStatusHistory, saveAsset, listStockBalances, listStockLedger,
     assetExitSource: (kind: AssetExitKind, id: string) => exitRequest<AssetExitSource>(
-      "/rental/v1/asset-exit-sources/" + encodeURIComponent(kind) + "/" + encodeURIComponent(id)),
-    assetExits: (query: AssetExitListQuery = {}) => exitRequest<AssetExitList>("/rental/v1/asset-exits", { query }),
-    assetExit: (id: string, query: AssetExitReadQuery = {}) => exitRequest<AssetExitView>(exitPath(id), { query }),
+      "/rental/v1/asset-exit-sources/" + encodeURIComponent(kind) + "/" + encodeURIComponent(id), {},
+      source => source.target?.kind === kind && source.target.id === id),
+    assetExits(filters: AssetExitListQuery = {}) {
+      const query = { ...filters };
+      return exitRequest<AssetExitList>("/rental/v1/asset-exits", { query }, page => observedAt(page, query.asOf)
+        && page.after === (query.after ?? null) && Array.isArray(page.rows) && page.rows.every(row => {
+          const { target } = row.fields;
+          return Date.parse(row.updatedAt) <= Date.parse(page.observedAt) && (!query.kind || target.kind === query.kind)
+            && (!query.targetId || target.id === query.targetId) && (!query.locationId || target.locationId === query.locationId)
+            && (!query.type || row.fields.type === query.type) && (!query.status || row.status === query.status)
+            && (!query.fundStatus || row.funds?.status === query.fundStatus);
+        }));
+    },
+    assetExit(id: string, filters: AssetExitReadQuery = {}) {
+      const query = { ...filters };
+      return exitRequest<AssetExitView>(exitPath(id), { query }, view => observedAt(view, query.asOf) && view.record?.id === id
+        && Date.parse(view.record.updatedAt) <= Date.parse(view.observedAt)
+        && (!query.claimId || !!view.origins?.some(row => row.claimId === query.claimId))
+        && !view.cash?.some(row => Date.parse(row.recordedAt) > Date.parse(view.observedAt)));
+    },
     async commandAssetExit<A extends AssetExitAction>(id: string, action: A, data: AssetExitCommand<A>) {
       const { operationId, expectedRevision } = data;
       // 断线时实际交接可能已经提交，旧资产缓存也不能继续参与选择。核对只读原键。

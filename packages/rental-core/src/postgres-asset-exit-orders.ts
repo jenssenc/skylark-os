@@ -24,7 +24,7 @@ function securitySelection(tenantId: string, workspaceId: string) {
   return {
     id: true, status: true, currency: true, legacyDepositUnverified: true, legacyDepositUnverifiedAmount: true, depositAmount: true, preAuthAmount: true,
     fulfillmentMode: true, actualRentalStartAt: true,
-    carrierShipmentEvents: { where: scope, take: 5, select: { type: true, occurredAt: true } },
+    carrierShipmentEvents: { where: scope, take: 5, select: { type: true, occurredAt: true, evidenceFileAssetIds: true } },
     fundingEvents: { where: security, take: 201, select: { ...reference, action: true, provider: true, idempotencyKey: true, at: true } },
     offlinePaymentRegistrations: { where: security, take: 201, select: { ...reference, status: true, fundingEventId: true,
       confirmedAt: true, confirmedBy: true, evidenceFileAssetId: true } },
@@ -42,6 +42,8 @@ function unresolvedHandover(order: OrderSecurity, at: Date) {
   const events = order.carrierShipmentEvents;
   if (!events.length) return order.fulfillmentMode === "carrier_shipping" && !!order.actualRentalStartAt;
   if (order.fulfillmentMode !== "carrier_shipping" || carrierShipmentInventoryMutationBlocked(events) || events.length !== 4) return true;
+  if (events.some(({ evidenceFileAssetIds }) => !Array.isArray(evidenceFileAssetIds)
+    || !evidenceFileAssetIds.some(id => typeof id === "string" && id.trim()))) return true;
   const times = new Map(events.map(row => [row.type, row.occurredAt]));
   const sent = times.get("outbound_dispatched"), signed = times.get("customer_signed");
   const handoff = times.get("customer_handoff"), received = times.get("warehouse_received");
@@ -178,7 +180,9 @@ export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: As
     select: securitySelection(tenantId, workspaceId), orderBy: { id: "asc" } });
   if (orders.length !== refs.length) throw new ConflictException("原交接或保证金关系已变化");
   const audits = new Map<string, DepositAudit[]>();
-  const deposits = orders.filter(order => order.fundingEvents.some(row => row.provider === "offline" && row.instrument === "deposit"));
+  // 旧员工登记可能沿原确认凭证从 mock 还原为线下实收，核对时也要读其退款与抵扣审计。
+  const deposits = orders.filter(order => order.offlinePaymentRegistrations.length
+    || order.fundingEvents.some(row => row.provider === "offline" && row.instrument === "deposit"));
   if (deposits.length) {
     const limit = deposits.reduce((n, order) => n + order.fundingEvents.length, 0);
     const rows = await tx.operationLog.findMany({ where: { tenantId, workspaceId, rentalOrderId: { in: deposits.map(order => order.id) },

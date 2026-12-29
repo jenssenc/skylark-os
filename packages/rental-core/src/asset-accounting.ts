@@ -53,6 +53,8 @@ export type AssetAccountingIssue = typeof ASSET_ACCOUNTING_ISSUES[number];
 
 /** GET /api/rental/v1/orders/{id}/original-rent-attribution/accounting */
 export interface AssetAccounting {
+  /** 仅订单页显式请求。与经营金额取自同一原订单、同一资金快照。 */
+  cashDetail?: import("./confirmed-rent-cash").ConfirmedRentCash;
   orderId: string;
   orderUpdatedAt: string;
   observedAt: string;

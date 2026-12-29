@@ -107,7 +107,7 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
     }
   }
   const issues = (rows: AssetExitConflict[]) => rows.map(row => <div key={[row.code, row.resource, row.sourceId].join(":")}>
-    {t(exitConflictLabels[row.code])} {conflictLink(row) ?? row.sourceId}</div>);
+    {t(exitConflictLabels[row.code])} {conflictLink(row)}</div>);
   return <RecordDetailStack>
     <ListSection title={t(exitTypes[fields.type])} extra={<ExitStatus value={record.status} />}>
       <RecordFacts items={[
@@ -192,8 +192,9 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
         { title: t("登记月份"), render: (_, row) => <>{period(row.recordedAt, "recorded", row.id)}<br />{at(row.recordedAt)}</> },
         { title: t("原操作号"), dataIndex: "operationId" },
         { title: t("经办人"), dataIndex: "recordedBy" }, { title: t("核对依据"), dataIndex: "evidenceReference" },
-        { title: t("操作"), hidden: historical, render: (_, row) => row.action === "reverse" ? control({ view, action: "receive", reversal: row })
-          : row.action === "receive" && <>{control({ view, action: "refund", original: row })}{control({ view, action: "reverse", original: row })}</> }
+        ...(historical ? [] : [{ title: t("操作"), render: (_: unknown, row: NonNullable<AssetExitView["cash"]>[number]) =>
+          row.action === "reverse" ? control({ view, action: "receive", reversal: row })
+            : row.action === "receive" && <>{control({ view, action: "refund", original: row })}{control({ view, action: "reverse", original: row })}</> }])
       ]} />
     </ListSection>}
     <ListSection title={t("办理履历")}><Table rowKey="revision" dataSource={history} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} columns={[

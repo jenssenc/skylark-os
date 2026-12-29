@@ -9,9 +9,10 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { ASSET_TRANSFER_READ_CODES, type DispatchRentalAssetTransferRequest, type RentalAssetTransfer,
   type RentalAssetTransferCommand, type RentalAssetTransferEvent } from "./asset-transfers";
-import { readAssetTransfers, decodeAssetTransfer, type AssetTransferRow } from "./postgres-asset-transfer-read";
+import { readAssetTransfers, decodeAssetTransfer, transferEvidence, type AssetTransferRow } from "./postgres-asset-transfer-read";
 import { readAssetControls } from "./postgres-asset-control-read";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
+import { postgresUtc } from "./postgres-utc";
 import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission";
 import { ASSET_CONTROL_UNRELEASED_END, assertAssetControlCommand } from "./asset-control-policy";
 import { peakReservedQuantity } from "./occupancy";
@@ -72,11 +73,29 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
       .filter(row => scope.includes(row.fromLocationId) && scope.includes(row.toLocationId));
     await scope.current(); return result;
   }
+  /** 按单号查两端与原资产，不让无关的历史调拨耗尽列表上限，阻断在途车辆签收。 */
+  private async visible(tx: Tx, tenantId: string, id: string) {
+    const scope = await this.scope(tenantId, "read", tx);
+    const rows = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id}`);
+    const missing = () => new NotFoundException("调拨不在当前资产与两端地点范围");
+    if (rows.length !== 1) throw missing();
+    const transfer = decodeAssetTransfer(rows[0]);
+    if (!scope.includes(transfer.fromLocationId) || !scope.includes(transfer.toLocationId)) throw missing();
+    const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId: scope.workspaceId, id: transfer.assetId,
+      AND: [await this.dependencies.assetWhere(tx, tenantId, scope.workspaceId, transfer.assetId)] }, select: { id: true } });
+    if (!asset) throw missing();
+    await scope.current();
+    if (!rows[0].linked) throw new ConflictException("调拨发运或交接原件不完整，请核对原操作");
+    return transfer;
+  }
   async history(tenantId: string, id: string) {
     const scope = await this.scope(tenantId, "read", this.store);
-    if (!(await this.list(tenantId)).some(row => row.id === id)) throw new NotFoundException("调拨不在当前读取范围");
+    const transfer = await this.visible(this.store, tenantId, id);
     const rows = await this.store.$queryRaw<Array<{ body: unknown }>>(sql`SELECT body FROM rental_asset_transfer_events
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND "transferId"=${id} ORDER BY revision DESC LIMIT 200`);
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND "transferId"=${id}
+        AND revision BETWEEN 1 AND ${transfer.revision} ORDER BY revision DESC`);
+    if (rows.length !== transfer.revision) throw new ConflictException("调拨履历缺少原修订");
     await scope.current(); return rows.map(row => (typeof row.body === "string" ? JSON.parse(row.body) : row.body) as RentalAssetTransferEvent);
   }
   private async lock(tx: Tx, tenantId: string, workspaceId: string) {
@@ -133,19 +152,21 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
       reason: input.reason.trim(), createdBy: scope.actor, revision: 1, updatedAt: at };
     await scope.current();
     await tx.$executeRaw(sql`INSERT INTO rental_asset_transfers (id,"tenantId","workspaceId","assetId","activeAssetId",status,revision,"dispatchedAt","endedAt",body,"updatedAt")
-      VALUES (${after.id}, ${tenantId}, ${scope.workspaceId}, ${asset.id}, ${asset.id}, 'in_transit', 1, ${new Date(at)}, NULL, CAST(${JSON.stringify(after)} AS JSONB), ${new Date(at)})`);
+      VALUES (${after.id}, ${tenantId}, ${scope.workspaceId}, ${asset.id}, ${asset.id}, 'in_transit', 1,
+        ${postgresUtc(new Date(at))}, NULL, CAST(${JSON.stringify(after)} AS JSONB), ${postgresUtc(new Date(at))})`);
     await this.event(tx, after, undefined, "dispatch", input, scope.actor); await scope.current(); return after;
   }
   async finish(tenantId: string, id: string, action: "receive" | "return_to_source", value: RentalAssetTransferCommand, tx: Tx) {
     const input = structuredClone(value), scope = await this.scope(tenantId, "receive", tx);
     await this.lock(tx, tenantId, scope.workspaceId);
-    const visible = (await this.list(tenantId, undefined, tx)).find(row => row.id === id);
-    if (!visible) throw new NotFoundException("调拨不在当前资产与两端地点范围");
+    const visible = await this.visible(tx, tenantId, id);
     for (const locationId of [visible.fromLocationId, visible.toLocationId].sort())
       await this.dependencies.lockInventory(tenantId, locationId, [{ itemGroupId: visible.itemGroupId, inventoryMode: RentalInventoryMode.Serialized }], tx);
-    const rows = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT * FROM rental_asset_transfers WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id} FOR UPDATE`);
-    if (rows.length !== 1) throw new ConflictException("原调拨不存在");
+    const rows = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id} FOR UPDATE OF t`);
+    if (rows.length !== 1 || !rows[0].linked) throw new ConflictException("原调拨发运依据缺失");
     const before = decodeAssetTransfer(rows[0]); this.command(input, before.revision);
+    if (!isDeepStrictEqual(before, visible)) throw new ConflictException("原调拨已变化，请重新读取");
     if (before.status !== "in_transit") throw new ConflictException("调拨已结束，请读取原结果");
     const locationId = action === "receive" ? before.toLocationId : before.fromLocationId;
     // 实物到达不是新业务准入；停用地点仍可确认原目的地到达，不能据此授予新出租。
@@ -153,12 +174,13 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
     if (!location) throw new ConflictException("原实收地点已缺失");
     const at = new Date().toISOString(), after: RentalAssetTransfer = { ...before, status: action === "receive" ? "received" : "returned",
       endedAt: at, updatedAt: at, revision: before.revision + 1 };
+    if (at < before.dispatchedAt) throw new ConflictException("调拨实际到达早于原发运，请核对时间");
     await scope.current();
     const moved = await tx.rentalAsset.updateMany({ where: { id: before.assetId, tenantId, workspaceId: scope.workspaceId,
       itemGroupId: before.itemGroupId, locationId: before.fromLocationId }, data: { locationId } });
     if (moved.count !== 1) throw new ConflictException("原调拨车辆的型号或来源地点已变化");
     const changed = await tx.$executeRaw(sql`UPDATE rental_asset_transfers SET "activeAssetId"=NULL,status=${after.status},revision=${after.revision},
-      "endedAt"=${new Date(at)},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${new Date(at)}
+      "endedAt"=${postgresUtc(new Date(at))},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${postgresUtc(new Date(at))}
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id} AND revision=${before.revision} AND status='in_transit'`);
     if (changed !== 1) throw new ConflictException("调拨已被其他操作推进");
     await this.event(tx, after, before, action, input, scope.actor); await scope.current(); return after;
@@ -168,6 +190,6 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
     const event: RentalAssetTransferEvent = { id: randomUUID(), transferId: after.id, operationId: input.operationId,
       action, revision: after.revision, reason: input.reason.trim(), actorUserId, createdAt: after.updatedAt, before, after };
     await tx.$executeRaw(sql`INSERT INTO rental_asset_transfer_events (id,"tenantId","workspaceId","transferId",revision,body,"createdAt")
-      VALUES (${event.id}, ${after.tenantId}, ${after.workspaceId}, ${after.id}, ${after.revision}, CAST(${JSON.stringify(event)} AS JSONB), ${new Date(event.createdAt)})`);
+      VALUES (${event.id}, ${after.tenantId}, ${after.workspaceId}, ${after.id}, ${after.revision}, CAST(${JSON.stringify(event)} AS JSONB), ${postgresUtc(new Date(event.createdAt))})`);
   }
 }

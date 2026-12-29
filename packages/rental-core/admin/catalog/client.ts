@@ -5,6 +5,7 @@ import type {
   AssetPeriodView, AssetPeriodTarget, AssetPeriodAction, AssetPeriodCommand, AssetPeriodReceipt,
   PurchaseReturnQuery, PurchaseReturnView, PurchaseReturnCommand, PurchaseReturnAction, PurchaseReturnReceipt,
   AssetReport, AssetReportFilter, AssetReportQuery,
+  AssetTimeFilter, AssetTimeQuery, AssetTimeReport, AssetTimeVersion,
   AssetUtilizationQuery, AssetUtilizationView,
   AssetExitKind, AssetExitSource, AssetExitList, AssetExitListQuery, AssetExitReadQuery, AssetExitView, AssetExitAction, AssetExitCommand, AssetExitReceipt,
   SerializedAcquisitionCost, OperatingLotCosts, ReceiptCostView, ReceiptCostCommand, ReceiptCostAction, ReceiptCostReceipt,
@@ -69,6 +70,11 @@ export function createRentalCatalogApi(
       request<AssetExitReceipt>(exitPath(id) + "/operations/" + encodeURIComponent(operationId), { params: { action } }),
     assetReport: (params: AssetReportQuery, options?: ReadOptions) =>
       request<AssetReport>("/rental/v1/asset-accounting-report", { ...options, params }),
+    assetTimeReport: (params: AssetTimeQuery, options?: ReadOptions) =>
+      request<AssetTimeReport>("/rental/v1/asset-time-report", { ...options, params }),
+    exportAssetTimeReport: (filter: AssetTimeFilter, version: AssetTimeVersion) =>
+      request<AssetTimeReport>("/rental/v1/asset-time-report/export", { params: { ...filter, observedAt: version.observedAt,
+        previewToken: version.previewToken }, retryAuthentication: false }),
     exportAssetReport: (filter: AssetReportFilter, previewToken: string) =>
       request<AssetReport>("/rental/v1/asset-accounting-report/export", { params: { ...filter, previewToken }, retryAuthentication: false }),
     assetPeriod: (target: AssetPeriodTarget, month: string, options?: ReadOptions) =>

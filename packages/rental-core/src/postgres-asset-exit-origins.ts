@@ -3,6 +3,7 @@ import { ForbiddenException, NotFoundException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { AssetExitOrigin, AssetExitRecord } from "./asset-exit";
+import { AssetAcquisitionSchema } from "./asset-acquisitions";
 import { exitInvalid } from "./asset-exit-policy";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetAcquisitionRepository } from "./postgres-asset-acquisitions";
@@ -23,11 +24,16 @@ export async function readExitClaim<Tx extends RentalCoreFactTransaction>(tx: Tx
       AND body->>'action'='link' AND body#>>'{after,links,-1,id}'=${claimId} LIMIT 2`);
   if (revisions.length !== 1) throw exitInvalid();
   const { revision } = revisions[0];
-  const { action, after, operationId, reason } = await document.revisionEvent(revision);
+  const { action, before, after, operationId, reason } = await document.revisionEvent(revision);
   const line = after.fields.lines.find(item => item.id === claim.lineId);
   const actorId = claim.recordedBy, id = record.id;
-  if (!line || action !== "link" || after.status !== "confirmed" || after.updatedBy !== actorId || after.updatedAt !== claim.recordedAt
-    || !isDeepStrictEqual(after.links.at(-1), { ...claim, status: "active", voidedAt: null, voidedBy: null })) throw exitInvalid();
+  const original = { ...claim, status: "active", voidedAt: null, voidedBy: null };
+  if (!line || action !== "link" || !before || !AssetAcquisitionSchema.safeParse(before).success
+    || before.tenantId !== tenantId || before.workspaceId !== workspaceId || before.id !== id || before.revision !== revision - 1
+    || before.status !== "confirmed" || after.status !== "confirmed" || after.updatedBy !== actorId || after.updatedAt !== claim.recordedAt
+    || before.confirmedAt !== record.confirmedAt || after.confirmedAt !== record.confirmedAt
+    || before.confirmedBy !== record.confirmedBy || after.confirmedBy !== record.confirmedBy
+    || !isDeepStrictEqual(before.fields, after.fields) || !isDeepStrictEqual(after.links, [...before.links, original])) throw exitInvalid();
   const input = { operationId, expectedRevision: revision - 1, confirmed: true, reason, lineId: line.id,
     sourceType: claim.source.type, sourceId: claim.source.id, quantity: claim.quantity };
   const result = { tenantId, workspaceId, actorId, id, receipt: { status: "committed", operationId, action, id, revision } };

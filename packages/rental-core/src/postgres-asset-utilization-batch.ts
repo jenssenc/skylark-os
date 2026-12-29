@@ -1,6 +1,7 @@
-/** 同一获权快照内按对象合并相邻期间，再按请求原顺序裁剪。跨对象、地点或间断区间不沿用期初。 */
+/** 同一获权快照内按实物或库存池合并相邻期间，再按请求地点和原顺序裁剪。间断区间各取期初。 */
 import { BadRequestException, ServiceUnavailableException } from "@nestjs/common";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
+import { postgresUtc } from "./postgres-utc";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { assetUtilizationBounds, calculateAssetUtilization, type AssetTimeRange, type AssetTimeFact, type AssetTimeGap,
   type AssetUtilization, type AssetUtilizationQuery, type AssetUtilizationTarget, type AssetUtilizationWindow,
@@ -8,7 +9,7 @@ import { assetUtilizationBounds, calculateAssetUtilization, type AssetTimeRange,
 import { UtilizationHistory } from "./asset-utilization-history";
 import type { CompositionMemberSource, FixedCompositionEvent } from "./fixed-compositions";
 
-type Period = { index: number; window: AssetUtilizationWindow; start: number; end: number };
+type Period = { index: number; window: AssetUtilizationWindow; target: AssetUtilizationTarget; start: number; end: number };
 export interface UtilizationRead {
   target: AssetUtilizationTarget;
   history: UtilizationHistory;
@@ -18,12 +19,12 @@ export interface UtilizationRead {
 export function utilizationReads(queries: readonly AssetUtilizationQuery[], asOf: string) {
   const objects = new Map<string, { target: AssetUtilizationTarget; periods: Period[] }>();
   for (const [index, { startAt, endAt, ...target }] of queries.entries()) {
-    const key = JSON.stringify(target.kind === "lot" ? [target.kind, target.lotId]
-      : [target.kind, target.kind === "stock" ? target.itemGroupId : target.assetId, target.locationId]);
+    const key = JSON.stringify(target.kind === "stock" ? [target.kind, target.itemGroupId, target.locationId]
+      : [target.kind, target.kind === "lot" ? target.lotId : target.assetId]);
     const window = { startAt, endAt, asOf };
     const { start, end } = assetUtilizationBounds(window);
     const item = objects.get(key) ?? { target, periods: [] as Period[] };
-    item.periods.push({ index, window, start, end });
+    item.periods.push({ index, window, target, start, end });
     objects.set(key, item);
   }
   const reads: UtilizationRead[] = [];
@@ -41,6 +42,54 @@ export function utilizationReads(queries: readonly AssetUtilizationQuery[], asOf
     }
   }
   return reads;
+}
+
+/** 只有合读触及来源上限才拆批；每一子批仍在同一事务，单一期间越界向调用方明确报错。 */
+export class UtilizationReadLimit extends ServiceUnavailableException {
+  constructor(source: string) { super(`${source}超过读取上限，请缩小经营期间或对象范围`); }
+}
+
+export async function readBounded<T extends UtilizationRead>(batch: T[], run: (items: T[]) => Promise<void>): Promise<void> {
+  try {
+    await run(batch);
+  } catch (error) {
+    if (!(error instanceof UtilizationReadLimit)) throw error;
+    // 丢弃失败合读期间已追加的事实，同一原件不能在重读时再积分一次。
+    if (batch.length > 1) {
+      const middle = Math.floor(batch.length / 2);
+      for (const part of [batch.slice(0, middle), batch.slice(middle)]) {
+        await readBounded(part.map(item => ({ ...item, history: new UtilizationHistory(item.history.window) })), run);
+      }
+      return;
+    }
+    const item = batch[0], { periods, history } = item;
+    if (periods.some(part => part.start === history.start && part.end === history.end)) throw error;
+    const middle = Math.floor(periods.length / 2);
+    for (const part of [periods.slice(0, middle), periods.slice(middle)]) {
+      const last = part.reduce((a, b) => a.end > b.end ? a : b);
+      const narrower = new UtilizationHistory({ ...part[0].window, endAt: last.window.endAt });
+      await readBounded([{ ...item, history: narrower, periods: part }], run);
+    }
+  }
+}
+
+/** 同一物件可能因改组而间隔多期出现，每轮最多带一个连续区间，便于按原键分发。 */
+export function distinctBatches<T>(reads: T[], key: (read: T) => string, size = 100) {
+  const rounds: T[][] = [], counts = new Map<string, number>();
+  for (const read of reads) {
+    const id = key(read), index = counts.get(id) ?? 0;
+    (rounds[index] ??= []).push(read);
+    counts.set(id, index + 1);
+  }
+  const batches: T[][] = [];
+  for (const round of rounds) for (let i = 0; i < round.length; i += size) batches.push(round.slice(i, i + size));
+  return batches;
+}
+
+/** 单次查询中每件实物都有独立的上下界，改组前后的资产无需共用最宽窗口。 */
+export function assetWindows(items: { assetId: string; history: UtilizationHistory }[]) {
+  const rows = items.map(({ assetId, history }) => sql`(${assetId}::text,${postgresUtc(new Date(history.start))},${postgresUtc(new Date(history.end))})`);
+  return sql`(VALUES ${join(rows)}) AS requested("assetId",lo,hi)`;
 }
 
 // 多月连续时每条原件只分派给实际相交的月份。重叠窗口也各自得到完整原件，异常和百分比按本窗重新核算。
@@ -64,12 +113,17 @@ function partition<T extends AssetTimeRange>(sources: readonly T[], periods: Per
 }
 
 export function collectUtilization(read: UtilizationRead, unit: string, results: AssetUtilization[]) {
-  const { target, history, periods } = read;
+  const { history, periods } = read;
   if (!unit) throw new ServiceUnavailableException("经营对象缺少计量单位");
   const facts = periods.length === 1 ? [history.facts] : partition<AssetTimeFact>(history.facts, periods);
   const gaps = periods.length === 1 ? [history.gaps] : partition<AssetTimeGap>(history.gaps, periods);
-  for (const [i, { index, window }] of periods.entries())
-    results[index] = calculateAssetUtilization(target, unit, window, facts[i], gaps[i]);
+  for (const [i, { index, window, target }] of periods.entries()) {
+    // 全空间可证在册但无地点的时间，只在按店投影时标为缺口，不把本店未知解释成零在册。
+    const missing = target.kind === "asset" && target.locationId ? facts[i].flatMap(fact =>
+      fact.kind === "registered" && fact.locationId === null ? [{ reason: "location_missing" as const,
+        startAt: fact.startAt, endAt: fact.endAt }] : []) : [];
+    results[index] = calculateAssetUtilization(target, unit, window, facts[i], missing.length ? gaps[i].concat(missing) : gaps[i]);
+  }
 }
 
 type Member = CompositionUtilizationView["intervals"][number]["members"][number];

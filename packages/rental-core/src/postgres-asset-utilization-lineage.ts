@@ -63,11 +63,15 @@ function validTransition(node: Node, nodes: Map<string, Node>) {
 
 export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: UtilizationSourceScope,
   lots: OperatingLot[]) {
+  const ids = [...new Set(lots.flatMap(lot => [lot.id, ...lot.childIds]))];
+  const limit = 10000;
+  if (!ids.length) return new Set<string>();
+  if (ids.length > limit) throw new ServiceUnavailableException("经营批次谱系超过核对上限");
   // UNION 按稳定编号去重。两支拆开后再合并，原接收及每次交接只读一份。成环的链无法自证。
   const rows = await tx.$queryRaw<Evidence[]>(sql`
     WITH RECURSIVE ancestors(id) AS (
       SELECT id::text FROM rental_operating_lots WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
-        AND id IN (${join([...new Set(lots.flatMap(lot => [lot.id, ...lot.childIds]))])})
+        AND id IN (${join(ids)})
       UNION
       SELECT parent.id FROM ancestors a JOIN rental_operating_lots l ON l.id=a.id
         AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
@@ -79,6 +83,19 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
         AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
       CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(l.body->'childIds')='array'
         THEN l.body->'childIds' END) AS child(id)
+    ), roots AS (
+      SELECT r.* FROM related t JOIN rental_operating_lot_roots r ON r.id=t.id
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+    ), registered AS (
+      -- 只看被选中的根会漏掉同一关联下的其他登记。每份关联、每次实收各自汇总一次。
+      SELECT "claimId",sum(quantity) AS quantity FROM rental_operating_lot_roots
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "claimId" IN (SELECT "claimId" FROM roots)
+      GROUP BY "claimId"
+    ), claimed AS (
+      SELECT "sourceId",sum(quantity) AS quantity FROM rental_asset_acquisition_claims
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "sourceType"='stock_receive' AND status='active'
+        AND "sourceId" IN (SELECT body#>>'{source,receiptId}' FROM roots)
+      GROUP BY "sourceId"
     )
     SELECT l.id,e.body AS original,c.body AS closure,r.body AS root,
       (l.body=(coalesce(c.body,e.body)->'after') AND l.revision=coalesce(c.revision,e.revision)
@@ -94,31 +111,41 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
           FROM rental_operating_lot_portions p WHERE p."tenantId"=l."tenantId" AND p."workspaceId"=l."workspaceId" AND p."lotId"=l.id)
         AND (l.body->'parentIds'<>'[]'::jsonb OR receipt.id IS NOT NULL)) AS linked
     FROM related t JOIN rental_operating_lots l ON l.id=t.id AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
-    LEFT JOIN rental_operating_lot_roots r ON r."tenantId"=l."tenantId" AND r."workspaceId"=l."workspaceId"
-      AND r.id=l.id AND r.quantity=l.quantity AND r.body#>>'{source,acquisitionId}'=r."acquisitionId"
+    LEFT JOIN roots r ON r.id=l.id AND r.quantity=l.quantity AND r.body#>>'{source,acquisitionId}'=r."acquisitionId"
       AND r.body#>>'{source,claimId}'=r."claimId"
+    LEFT JOIN registered ON registered."claimId"=r."claimId"
     -- 原接收可以分给不同取得行。核当时登记的关联和整次实收数量，不以批号或今日余额代替。
     LEFT JOIN rental_asset_acquisition_claims claim ON claim."tenantId"=r."tenantId" AND claim."workspaceId"=r."workspaceId"
       AND claim.id=r."claimId" AND claim."acquisitionId"=r."acquisitionId" AND claim."sourceType"='stock_receive' AND claim.status='active'
       AND claim."lineId"=r.body#>>'{source,lineId}' AND claim."sourceId"=r.body#>>'{source,receiptId}'
-      AND to_jsonb(claim.quantity)=r.body#>'{source,claimQuantity}'
+      AND to_jsonb(claim.quantity)=r.body#>'{source,claimQuantity}' AND registered.quantity<=claim.quantity
+    LEFT JOIN claimed ON claimed."sourceId"=claim."sourceId"
     LEFT JOIN rental_asset_acquisition_events doc ON doc."tenantId"=claim."tenantId" AND doc."workspaceId"=claim."workspaceId"
       AND doc."acquisitionId"=claim."acquisitionId" AND to_jsonb(doc.revision)=r.body#>'{source,acquisitionRevision}'
-      AND doc.body#>>'{after,status}'='confirmed' AND doc.body#>'{after,links}' @> jsonb_build_array(jsonb_build_object(
+      AND doc.body->'after' @> jsonb_build_object('id',claim."acquisitionId",'tenantId',claim."tenantId",
+        'workspaceId',claim."workspaceId",'revision',doc.revision,'status','confirmed')
+      AND doc.body#>'{after,fields,lines}' @> jsonb_build_array(jsonb_build_object('id',claim."lineId",
+        'itemGroupId',l."itemGroupId",'locationId',l."locationId",'unit',l.body->'unit'))
+      AND doc.body#>'{after,links}' @> jsonb_build_array(jsonb_build_object(
         'id',claim.id,'lineId',claim."lineId",'quantity',claim.quantity,'status','active',
-        'source',jsonb_build_object('id',claim."sourceId",'type','stock_receive','scopeBasis','original_receipt')))
+        'source',jsonb_build_object('id',claim."sourceId",'type','stock_receive','scopeBasis','original_receipt',
+          'itemGroupId',l."itemGroupId",'locationId',l."locationId",'quantity',r.body#>'{source,receivedQuantity}',
+          'operationId',r.body#>'{source,receiptOperationId}','recordedAt',r.body#>'{source,receiptRecordedAt}')))
     LEFT JOIN rental_stock_ledger_entries receipt ON receipt."tenantId"=doc."tenantId" AND receipt."workspaceId"=doc."workspaceId"
       AND receipt.id=claim."sourceId" AND receipt."operationId"=r.body#>>'{source,receiptOperationId}'
       AND receipt."itemGroupId"=l."itemGroupId" AND receipt."locationId"=l."locationId"
       AND receipt."operationType"='receive' AND receipt."entryKind"='single' AND receipt."maintenanceDelta"=0
-      AND to_jsonb(receipt."quantityDelta")=r.body#>'{source,receivedQuantity}'
+      AND claimed.quantity<=receipt."quantityDelta" AND to_jsonb(receipt."quantityDelta")=r.body#>'{source,receivedQuantity}'
+      AND receipt."maintenanceQuantity">=0 AND receipt."reservedQuantity">=0
+      AND receipt."onHandAfter">=receipt."maintenanceQuantity"::bigint+receipt."reservedQuantity"
+      AND receipt."sourceOrderId" IS NULL AND receipt."sourceInspectionId" IS NULL AND receipt."sourceDispositionId" IS NULL
       AND receipt."onHandBefore">=0 AND receipt."onHandBefore"::bigint+receipt."quantityDelta"=receipt."onHandAfter"
       AND to_char(receipt."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')=r.body#>>'{source,receiptRecordedAt}'
     LEFT JOIN rental_operating_lot_events e ON e."tenantId"=l."tenantId" AND e."workspaceId"=l."workspaceId"
       AND e."lotId"=l.id AND e.revision=1
     LEFT JOIN rental_operating_lot_events c ON c."tenantId"=l."tenantId" AND c."workspaceId"=l."workspaceId"
-      AND c."lotId"=l.id AND c.revision=2 LIMIT 10001`);
-  if (rows.length > 10000) throw new ServiceUnavailableException("经营批次谱系超过核对上限");
+      AND c."lotId"=l.id AND c.revision=2 LIMIT ${limit + 1}`);
+  if (rows.length > limit) throw new ServiceUnavailableException("经营批次谱系超过核对上限");
   const nodes = new Map<string, Node>();
   for (const row of rows) {
     const node = decode(row);

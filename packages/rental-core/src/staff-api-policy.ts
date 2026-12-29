@@ -94,7 +94,7 @@ function isStaffBusinessRouteAllowed(method: string, path: string) {
   }
   if (path === "/rental/v1/stock-operations") return verb === "POST";
   if (path === "/rental/v1/asset-utilization") return verb === "GET";
-  if (path === "/rental/v1/asset-accounting-report" || path === "/rental/v1/asset-accounting-report/export") return verb === "GET";
+  if (/^\/rental\/v1\/asset-(?:accounting|time)-report(?:\/export)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/asset-accounting\/(?:asset|lot)\/[^/]+(?:\/export)?$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/asset-acquisitions\/[^/]+\/cost-basis$/u.test(path)) return verb === "GET";
   if (/^\/rental\/v1\/(?:receipt-costs|work-order-costs)\/[^/]+(?:\/confirmed-at|\/operations\/[^/]+)?$/u.test(path)) return verb === "GET";
@@ -189,7 +189,7 @@ function staffRoutePermissions(method: string, path: string, body?: unknown) {
   if (method.toUpperCase() === "POST" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/cash\/commands$/u.test(path)) return [RENT_CASH_RECONCILE];
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/orders\/[^/]+\/original-rent-attribution\/(?:accounting|cash(?:\/operations\/[^/]+)?)$/u.test(path)) return [...RENT_CASH_FINANCE_READ];
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/fixed-compositions\/[^/]+\/accounting$/u.test(path)) return [ASSET_ACCOUNTING_VIEW];
-  if (method.toUpperCase() === "GET" && (path === "/rental/v1/asset-accounting-report" || path === "/rental/v1/asset-accounting-report/export"))
+  if (method.toUpperCase() === "GET" && /^\/rental\/v1\/asset-(?:accounting|time)-report(?:\/export)?$/u.test(path))
     return [path.endsWith("/export") ? ASSET_ACCOUNTING_EXPORT : ASSET_ACCOUNTING_VIEW];
   if (method.toUpperCase() === "GET" && /^\/rental\/v1\/asset-accounting\/(?:asset|lot)\/[^/]+(?:\/export)?$/u.test(path))
     return [path.endsWith("/export") ? ASSET_ACCOUNTING_EXPORT : ASSET_ACCOUNTING_VIEW];

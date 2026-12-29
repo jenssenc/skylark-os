@@ -3,15 +3,16 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, Button, DataTableText, ListSection, RecordFacts, Segmented, Table } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, Button, DataTableText, Drawer, ListSection, RecordFacts, Segmented, Table } from "@rental-os/platform-admin/ui";
 import { formatRentalMoney, type CustomerCorporateCreditAccountSummary as Account,
   type CustomerCorporateCreditLedgerEntry as Entry, type CustomerCorporateCreditMaturityReceipt as Maturity,
+  type CustomerCorporateCreditPaymentReversalReceipt as Reversal,
   type RecordCustomerCorporateCreditPaymentRequest, type RecordCustomerCorporateCreditMaturityRequest } from "@rental-os/rental-core";
 import { businessInstantValid } from "../business-date";
 import { RENTAL_ORDER_PAGES, rentalOrderLocation } from "../orders/pages";
 import { useRentalMembershipContext } from "./page-context";
 import { CorporateCreditEditor, type CreditInput } from "./CorporateCreditEditor";
-import { canRecordCorporateCredit, isDebt, ledgerIdentifier, matchesMaturity, originalPayment, validPaymentAmount } from "./corporate-settlement";
+import { canRecordCorporateCredit, isDebt, ledgerDenied, ledgerIdentifier, matchesMaturity, matchesReversalLedger, originalPayment, validPaymentAmount } from "./corporate-settlement";
 import { useCorporatePosting } from "./useCorporatePosting";
 
 const creditEntryLabel: Record<Entry["entryType"], string> = {
@@ -23,10 +24,13 @@ type Editor = { kind: "payment"; ledger: Entry[]; account: Account } | { kind: "
 
 type LedgerProps = {
   company: string;
-  account: Account;
+  customerId: string;
+  account?: Account;
   rows: Entry[];
   refreshing: boolean;
   canReverse: boolean;
+  reversal?: Reversal;
+  showReversal(receipt?: Reversal): void;
   onReverse(row: Entry): void;
   current(): boolean;
   deny(): void;
@@ -35,9 +39,8 @@ type LedgerProps = {
 };
 
 export function CorporateCreditLedger(props: LedgerProps) {
-  const { account, company, rows, refreshing, reloadLedger, reloadAccount } = props;
+  const { customerId, account, company, rows, refreshing, reloadLedger, reloadAccount } = props;
   const { customerApi, session, getSession } = useRentalMembershipContext();
-  const { customerId } = account;
   const { locale, t } = useLocale();
   const host = useCorePageHost();
   const live = useRef(false), working = useRef(false);
@@ -59,8 +62,13 @@ export function CorporateCreditLedger(props: LedgerProps) {
   };
   const payment = useCorporatePosting("payment", customerId, check);
   const maturity = useCorporatePosting("maturity", customerId, check);
-  const writable = canRecordCorporateCredit(session);
+  const writable = !!account && canRecordCorporateCredit(session);
   const locked = refreshing || busy;
+  const blocked = editor?.kind === "maturity" ? maturity.blocked : payment.blocked;
+  // 已发出的草稿只能回读。另一标签确认并清除引用后，不重新打开旧表单。
+  useLayoutEffect(() => {
+    if (!busy && (blocked || !writable)) setEditor(undefined);
+  }, [busy, blocked, writable]);
   const perform = async (action: () => Promise<void>) => {
     check();
     if (working.current || refreshing) throw new Error(t("正在保存，请等待操作完成。"));
@@ -71,9 +79,13 @@ export function CorporateCreditLedger(props: LedgerProps) {
       await action();
     } catch (error) {
       check();
-      const response = (error as { response?: { status?: number } })?.response;
-      if (response?.status === 401 || response?.status === 403) props.deny();
-      else setNotice(t("企业账务结果待核，请重新读取原账或原收据。"));
+      if (ledgerDenied(error)) props.deny();
+      else {
+        const known = [t("原账已变化，请核对最新流水再登记"), t("原债权到期日已核定"), t("本次登记已被拒绝，请重新核对原账和依据。")];
+        const reason = error instanceof Error && known.includes(error.message) ? error.message : undefined;
+        if (reason) setEditor(undefined);
+        setNotice(reason ?? t("企业账务结果待核，请重新读取原账或原收据。"));
+      }
       throw error;
     } finally {
       working.current = false;
@@ -86,14 +98,16 @@ export function CorporateCreditLedger(props: LedgerProps) {
     if (!ownDebt(debt) || debt.customerId !== customerId || !rows.includes(debt)) throw new Error(t("原债权流水待核对"));
     const receipt = await customerApi.creditMaturity(customerId, debt.id);
     check();
-    if (receipt !== null && !matchesMaturity(receipt, debt)) throw new Error(t("原债权流水待核对"));
+    const previous = maturities.get(debt.id);
+    if (receipt !== null && !matchesMaturity(receipt, debt) || previous && receipt?.idempotencyKey !== previous.idempotencyKey)
+      throw new Error(t("原债权流水待核对"));
     setMaturities(current => new Map(current).set(debt.id, receipt));
     setSelectedDebt(debt.id);
     return receipt;
   };
   const inspectDebt = (debt: Entry) => perform(async () => {
     const receipt = await readMaturity(debt);
-    if (receipt === null && !maturity.blocked && canRecordCorporateCredit(getSession())) setEditor({ kind: "maturity", debt });
+    if (receipt === null && !maturity.blocked && writable && canRecordCorporateCredit(getSession())) setEditor({ kind: "maturity", debt });
   });
   const confirmMaturity = async (debt: Entry, key: string, input?: CreditInput) => {
     const receipt = await readMaturity(debt);
@@ -113,7 +127,7 @@ export function CorporateCreditLedger(props: LedgerProps) {
   };
   const recordPayment = async (opened: Extract<Editor, { kind: "payment" }>, values: CreditInput) => {
     const amount = values.amount;
-    if (amount === undefined || !validPaymentAmount(amount, opened.account.receivableAmount) || account.currency !== "CNY")
+    if (amount === undefined || !validPaymentAmount(amount, opened.account.receivableAmount) || account?.currency !== "CNY")
       throw new Error(t("请输入不超过当前应收的正数，最多两位小数"));
     const input = { amount, reason: values.reason.trim(), currency: account.currency };
     await payment.run(key => confirmPayment(key, { ...input, idempotencyKey: key }), {
@@ -151,6 +165,14 @@ export function CorporateCreditLedger(props: LedgerProps) {
       },
     });
   };
+  const refreshAfterPayment = async () => {
+    try { await reloadAccount(); }
+    catch (error) {
+      check();
+      if (ledgerDenied(error)) throw error;
+      setNotice(t("回款原流水已核对，余额刷新失败。"));
+    }
+  };
   const save = (input: CreditInput) => perform(async () => {
     check(true);
     if (!editor || !input.confirmed || !input.reason?.trim()) throw new Error(t("请先核对原始凭证"));
@@ -158,18 +180,29 @@ export function CorporateCreditLedger(props: LedgerProps) {
     else await recordMaturity(editor.debt, input);
     check();
     setEditor(undefined);
-    if (editor.kind === "payment") await reloadAccount();
+    if (editor.kind === "payment") await refreshAfterPayment();
   });
   const recoverPayment = () => perform(async () => {
     await payment.run(confirmPayment);
-    await reloadAccount();
+    await refreshAfterPayment();
   });
   const recoverMaturity = () => perform(async () => {
     const debt = rows.find(row => row.id === maturity.pending?.ledgerId);
     if (!debt) throw new Error(t("原债权流水待核对"));
     await maturity.run(key => confirmMaturity(debt, key));
   });
-  const showOrder = (row: Entry) => {
+  const inspectReversal = (row: Entry) => perform(async () => {
+    if (row.entryType !== "payment" || row.customerId !== customerId || !rows.includes(row)) throw new Error(t("原企业账务范围已变化"));
+    const original = await customerApi.creditPaymentReversal(customerId, row.id);
+    check();
+    if (original === null) {
+      setNotice(t("暂未查到这笔回款的冲销收据。如有待核操作，请继续按原操作号查询。"));
+      return;
+    }
+    if (!matchesReversalLedger(original, row.id, rows)) throw new Error(t("原操作结果尚待核对"));
+    props.showReversal(original);
+  });
+  const showOrder = (row: Pick<Entry, "workspaceId" | "orderId">) => {
     const id = row.orderId;
     if (!id) return "—";
     const allowed = () => row.workspaceId === session.currentWorkspaceId && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
@@ -180,9 +213,9 @@ export function CorporateCreditLedger(props: LedgerProps) {
   };
   const posted = paymentKey && rows.find(row => row.entryType === "payment" && row.idempotencyKey === paymentKey);
   const receipt = selectedDebt ? maturities.get(selectedDebt) : undefined;
+  const reversal = props.reversal?.customerId === customerId ? props.reversal : undefined;
   const shown = rows.filter(row => section === "all" || (section === "debts" ? isDebt(row)
     : ["payment", "payment_allocation", "payment_reversal", "allocation_reversal"].includes(row.entryType)));
-  const blocked = editor?.kind === "maturity" ? maturity.blocked : payment.blocked;
   return <ListSection title={t("授信账务流水")} style={{ marginTop: "var(--rental-layout-section-gap)" }}
     extra={writable && <Button type="primary" disabled={locked || payment.blocked || account.currency !== "CNY" || !(account.receivableAmount > 0)}
       onClick={() => { check(true); setEditor({ kind: "payment", ledger: rows, account }); }}>{t("登记企业回款")}</Button>}>
@@ -192,9 +225,9 @@ export function CorporateCreditLedger(props: LedgerProps) {
     {notice && <Alert type="warning" title={notice} />}
     {writable && (payment.unavailable || maturity.unavailable) && <Alert type="warning" title={t("无法可靠保存原操作")} />}
     {(payment.otherOwner || maturity.otherOwner) && <Alert type="warning" title={t("本企业有待核操作，请由原经办人在原空间核对。")}/>}
-    {payment.pending && <Alert type="warning" title={t("原回款登记待核，勿重复登记")} description={payment.pending.key}
+    {payment.pending && !busy && <Alert type="warning" title={t("原回款登记待核，勿重复登记")} description={payment.pending.key}
       action={<ActionButton label={t("核对原回款")} disabled={locked || payment.unavailable} onAction={recoverPayment} />} />}
-    {maturity.pending && <Alert type="warning" title={t("原债权到期核定待核")} description={[maturity.pending.ledgerId, maturity.pending.key].join(" · ")}
+    {maturity.pending && !busy && <Alert type="warning" title={t("原债权到期核定待核")} description={[maturity.pending.ledgerId, maturity.pending.key].join(" · ")}
       action={<ActionButton label={t("读取原核定收据")} disabled={locked || maturity.unavailable} onAction={recoverMaturity} />} />}
     {section === "payments" && <Alert type="info" title={t("企业总回款只登记一次。应收变化按各原订单核销及冲销流水核对。")}/>}
     {section === "payments" && posted && <RecordFacts items={[
@@ -203,6 +236,8 @@ export function CorporateCreditLedger(props: LedgerProps) {
       { key: "amount", label: t("企业回款"), value: formatRentalMoney(posted.amount, posted.currency) },
       { key: "at", label: t("发生时间"), value: at(posted.occurredAt) },
       { key: "reason", label: t("到账凭证与登记原因"), value: posted.reason },
+      { key: "reversal", label: t("回款冲销"), value: <ActionButton variant="secondary" label={t("读取原冲销收据")}
+        disabled={locked} onAction={() => inspectReversal(posted)} /> },
     ]} />}
     {section !== "payments" && receipt && <RecordFacts items={[
       { key: "id", label: t("原债权流水号"), value: receipt.ledgerId }, { key: "order", label: t("原订单"), value: receipt.orderId },
@@ -232,6 +267,28 @@ export function CorporateCreditLedger(props: LedgerProps) {
             label={recorded ? at(recorded.dueAt) : t(recorded === null ? "尚未核定到期日" : "核对到期日")} />;
         } },
       ]} />
+    {reversal && <Drawer open destroyOnHidden title={t("企业回款冲销收据")} size={800} onClose={() => props.showReversal()}>
+      <RecordFacts items={[
+        { key: "company", label: t("企业会员"), value: company },
+        { key: "payment", label: t("原企业回款号"), value: reversal.paymentId },
+        { key: "id", label: t("回款冲销流水号"), value: reversal.reversalId },
+        { key: "amount", label: t("回款冲销"), value: formatRentalMoney(reversal.amount, reversal.currency) },
+        { key: "basis", label: t("冲销依据引用"), value: reversal.basisRef },
+        { key: "reason", label: t("冲销原因"), value: reversal.reason },
+        { key: "actor", label: t("操作人"), value: reversal.recordedBy },
+        { key: "time", label: t("登记时间"), value: at(reversal.recordedAt) },
+        { key: "operation", label: t("原操作号"), value: reversal.idempotencyKey },
+      ]} />
+      <ListSection title={t("逐单核销冲销")}>
+        <Table<Reversal["allocations"][number]> size="small" rowKey="allocationId" dataSource={reversal.allocations}
+          pagination={{ defaultPageSize: 10 }} scroll={{ x: 760 }} columns={[
+            { title: t("原订单"), render: (_, row) => <DataTableText primary={showOrder(row)} secondary={row.workspaceId} /> },
+            { title: t("原核销流水号"), dataIndex: "allocationId" },
+            { title: t("核销冲销流水号"), dataIndex: "reversalId" },
+            { title: t("应收恢复金额"), render: (_, row) => formatRentalMoney(row.amount, reversal.currency) },
+          ]} />
+      </ListSection>
+    </Drawer>}
     {editor && writable && (!blocked || busy) && <CorporateCreditEditor company={company}
       account={editor.kind === "payment" ? editor.account : account} debt={editor.kind === "maturity" ? editor.debt : undefined}
       disabled={locked || blocked} onSave={save} close={() => setEditor(undefined)} />}

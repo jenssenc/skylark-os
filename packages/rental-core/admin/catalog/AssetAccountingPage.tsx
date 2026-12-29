@@ -6,7 +6,7 @@ import dayjs from "dayjs";
 import { resolveCorePageLocation } from "@rental-os/core-contracts";
 import { CorePage, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Alert, Button, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
+import { ActionButton, Alert, Button, ContentTransition, DataTableText, DatePicker, Input, ListFilterBar, ListFilterItem, RecordDetailStack,
   RecordFacts, Segmented, Select, Table, Tabs } from "@rental-os/platform-admin/ui";
 import { ASSET_PERIOD_ACTIONS, assetPeriodTarget, periodMonth, type AssetPeriodAction, type AssetPeriodCommand,
   type AssetPeriodReceipt, type AssetPeriodTarget, type AssetPeriodView } from "@rental-os/rental-core";
@@ -17,6 +17,8 @@ import type { RentalCatalogPageContext } from "./page-context";
 import { AssetPeriodEditor, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
 import { AssetPeriodLedger } from "./AssetPeriodLedger";
 import { AssetAccountingReport } from "./AssetAccountingReport";
+import { AssetTimeReportPanel } from "./AssetTimeReport";
+import { canReadUtilization } from "./UtilizationPanel";
 import { lotHandoverGaps } from "./asset-accounting-messages";
 import { downloadAccounting } from "./accounting-export";
 
@@ -37,19 +39,21 @@ export function AssetAccountingPage(context: RentalCatalogPageContext) {
   const selected = requested.length === 1 ? periodMonth.safeParse(requested[0]).data : undefined;
   // 直接进经营台时按当前空间的营业日历选月，浏览器可能处于另一个月份。
   // 仅有批次核算权时允许显式选月，不要求用户额外取得营业设置权限。
-  const canReadCalendar = !requested.length && !!context.scopeKey && context.currentScopeKey() === context.scopeKey
+  const needsCalendar = !requested.length || (!target && params.get("view") === "utilization" && canReadUtilization(host));
+  const canReadCalendar = needsCalendar && !!context.scopeKey && context.currentScopeKey() === context.scopeKey
     && host.canAccess("rental", RENTAL_CATALOG_PAGES.accounting.permissions)
     && host.canAccess("rental", [{ resource: "order", action: "view" }]);
-  const defaultMonth = useQuery({
-    queryKey: ["rental-core", "accounting-month", context.scopeKey], enabled: canReadCalendar,
+  const calendarZone = useQuery({
+    queryKey: ["rental-core", "accounting-zone", context.scopeKey], enabled: canReadCalendar,
     gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       const { calendar } = await context.api.businessSettings({ signal });
       if (signal.aborted || !calendar.timeZone || !isValidTimeZone(calendar.timeZone)) return null;
-      return businessDateKey(new Date().toISOString(), calendar.timeZone).slice(0, 7);
+      return calendar.timeZone;
     }
   });
-  const month = selected ?? (canReadCalendar && defaultMonth.isSuccess && !defaultMonth.isPlaceholderData ? defaultMonth.data : undefined);
+  const timeZone = canReadCalendar && calendarZone.isSuccess && !calendarZone.isPlaceholderData ? calendarZone.data : undefined;
+  const month = selected ?? (!requested.length && timeZone ? businessDateKey(new Date().toISOString(), timeZone).slice(0, 7) : undefined);
   if ((kind || targetId) && !target) return <CorePage title={t("资产经营")}><Alert type="warning" title={t("经营对象无效")} /></CorePage>;
   const change = (patch: Record<string, string | undefined>) => {
     const next = new URLSearchParams(params);
@@ -62,19 +66,20 @@ export function AssetAccountingPage(context: RentalCatalogPageContext) {
     setParams(next, { replace: true });
   };
   if (!month) return <CorePage title={t("资产经营")}>
-    <QueryState loading={canReadCalendar && defaultMonth.isFetching}>
+    <QueryState loading={canReadCalendar && calendarZone.isFetching}>
       <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
         <DatePicker picker="month" placeholder={t("请选择经营月份")} allowClear={false}
           onChange={date => { if (date) change({ month: date.format("YYYY-MM") }); }} />
       </ListFilterItem></ListFilterBar>
     </QueryState>
   </CorePage>;
-  return <Accounting key={JSON.stringify([context.scopeKey, target, month])} context={context} month={month} target={target} params={params} change={change} />;
+  return <Accounting key={JSON.stringify([context.scopeKey, target, month])} context={context} month={month} timeZone={timeZone ?? undefined}
+    target={target} params={params} change={change} />;
 }
 
-type Props = { context: RentalCatalogPageContext; month: string; target?: AssetPeriodTarget; params: URLSearchParams;
+type Props = { context: RentalCatalogPageContext; month: string; timeZone?: string; target?: AssetPeriodTarget; params: URLSearchParams;
   change(patch: Record<string, string | undefined>): void };
-function Accounting({ context, target, month, params, change }: Props) {
+function Accounting({ context, target, month, timeZone, params, change }: Props) {
   const host = useCorePageHost(), { t, locale } = useLocale();
   const { api, scopeKey } = context;
   const [editing, setEditing] = useState<PeriodEdit>();
@@ -113,6 +118,9 @@ function Accounting({ context, target, month, params, change }: Props) {
   const can = (action: AssetPeriodAction) => !!view && !tracingLot && view.allowedActions.includes(action);
   const editorOpen = editing && view && editing.view.previewToken === view.previewToken && can(editing.action);
   const report = params.get("view") === "report";
+  const utilization = params.get("view") === "utilization";
+  const tab = utilization ? "utilization" : report ? "report" : "directory";
+  const canReadTime = canReadUtilization(host);
   const navigate = (subject?: AssetPeriodTarget, selectedMonth = month, tab?: string, metric?: string) => {
     original.check();
     const next = new URLSearchParams(params);
@@ -192,14 +200,23 @@ function Accounting({ context, target, month, params, change }: Props) {
       {receipt && <Alert type={receipt.status === "committed" ? "success" : "error"}
         title={receipt.status === "committed" ? t("已核实原操作") : t(receipt.message)}
         description={[receipt.target.id, t(periodActions[receipt.action]), receipt.operationId, ...(receipt.status === "committed" ? [receipt.eventId] : [])].join(" · ")} />}
-      {!target && <Tabs activeKey={report ? "report" : "directory"} onChange={view => change({ view })}
-        items={[{ key: "directory", label: t("经营对象目录") }, { key: "report", label: t("期间汇总") }]} />}
-      {(target || !report) && <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
-        <DatePicker picker="month" disabled={!!editing || original.busy} value={dayjs(month)} allowClear={false} onChange={date => { if (date) change({ month: date.format("YYYY-MM") }); }} />
-      </ListFilterItem></ListFilterBar>}
-      {!target && !report && <Directory context={context} params={params} change={change} navigate={navigate} />}
-      {!target && report && <AssetAccountingReport context={context} month={month} params={params} change={change}
-        navigate={navigate} check={original.check} protect={original.protect} />}
+      {!target && <Tabs activeKey={tab} onChange={view => change({ view })}
+        items={[{ key: "directory", label: t("经营对象目录") }, { key: "report", label: t("期间汇总") },
+          ...(canReadTime ? [{ key: "utilization", label: t("历史利用率") }] : [])]} />}
+      <ContentTransition value={target ? "period" : tab}>
+        <RecordDetailStack>
+          {(target || tab === "directory") && <ListFilterBar><ListFilterItem label={t("经营月份")} width="date">
+            <DatePicker picker="month" disabled={!!editing || original.busy} value={dayjs(month)} allowClear={false}
+              onChange={date => { if (date) change({ month: date.format("YYYY-MM") }); }} />
+          </ListFilterItem></ListFilterBar>}
+          {!target && tab === "directory" && <Directory context={context} params={params} change={change} navigate={navigate} />}
+          {!target && report && <AssetAccountingReport context={context} month={month} params={params} change={change}
+            navigate={navigate} check={original.check} protect={original.protect} />}
+          {!target && utilization && (canReadTime
+            ? <AssetTimeReportPanel context={context} month={month} timeZone={timeZone} check={original.check} protect={original.protect} />
+            : <Alert type="warning" title={t("经营读取受限")} />)}
+        </RecordDetailStack>
+      </ContentTransition>
       {target &&
         <QueryState loading={query.isFetching || query.isPending} error={query.error} onRetry={refresh}>
           {view && <RecordDetailStack>

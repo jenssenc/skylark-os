@@ -136,7 +136,7 @@ orderPage: (params: RentalOrderListQuery = {}, options?: ReadOptions) => request
     confirmedOriginalRentCash: (id: string, options?: ReadOptions) => request<ConfirmedRentCash>(
       `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/cash`, readOptions(options)),
     orderAssetAccounting: (id: string, options?: ReadOptions) => request<AssetAccounting>(
-      `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/accounting`, readOptions(options)),
+      `/rental/v1/orders/${encodeURIComponent(id)}/original-rent-attribution/accounting?includeCash=true`, readOptions(options)),
     carrierShipmentEvents: (id: string, options?: ReadOptions) => request<RentalCarrierShipmentEvent[]>(`/rental/v1/orders/${id}/carrier-shipment/events`, readOptions(options)),
     createCarrierShipmentEvent: (id: string, data: CreateRentalCarrierShipmentEventRequest, idempotencyKey: string) => request<RentalCarrierShipmentEvent>(
     `/rental/v1/orders/${id}/carrier-shipment/events`, { method: "post", data, headers: { "Idempotency-Key": idempotencyKey } }

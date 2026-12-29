@@ -1,6 +1,6 @@
 /** 固定修订和原件的 PostgreSQL 存取。退出单是最新投影，实物、原收款和办理履历只追加。 */
 import { ConflictException, NotFoundException } from "@nestjs/common";
-import { sqltag as sql } from "@prisma/client/runtime/library";
+import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import { postgresUtc } from "./postgres-utc";
@@ -56,27 +56,25 @@ export async function loadExit(tx: Tx, tenantId: string, workspaceId: string, id
   return parseExitRow(rows[0], tenantId, workspaceId);
 }
 
-async function verifyHandover(tx: Tx, record: AssetExitRecord) {
-  const { disposition, fields, source, tenantId, workspaceId, id } = record;
-  if (!disposition) return;
-  const { target } = fields;
-  const matches = await tx.$queryRaw<Array<{ exitId: string }>>(sql`SELECT d."exitId" ${utilizationExitSource}
-    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."exitId"=${id} AND d.revision=${disposition.revision}
-      AND x.kind=${target.kind} AND x."targetId"=${target.id} AND x.type=${fields.type}
-      AND x."itemGroupId"=${source.itemGroupId} AND x."locationId"=${target.locationId}
-      AND COALESCE(d."assetHistoryId",d."stockLedgerEntryId")=${disposition.sourceId}
-      AND d."approvalRevision"=${record.approval!.revision} AND d.quantity=${disposition.quantity}
-      AND d."handedOverAt"=${postgresUtc(new Date(disposition.handedOverAt))}
-      AND d."recordedAt"=${postgresUtc(new Date(disposition.recordedAt))}
-      AND d."recordedBy"=${disposition.recordedBy} AND d."evidenceReference"=${disposition.evidenceReference}
-      AND ${exitPhysicalEvidence(target.kind)}`);
-  if (matches.length !== 1 || matches[0].exitId !== id || (target.kind === "asset") !== (disposition.sourceType === "asset_history")) throw exitInvalid();
+async function verifyHandovers(tx: Tx, records: AssetExitRecord[]) {
+  const { tenantId, workspaceId } = records[0];
+  const expected = new Set(records.filter(record => record.disposition).map(record => record.id));
+  // 从交接行反查整页，保留左联失配和仍在申请阶段却已有实物变更的异常。
+  const matches = await tx.$queryRaw<Array<{ exitId: string; valid: boolean }>>(sql`SELECT d."exitId",
+      CASE x.kind WHEN 'asset' THEN ${exitPhysicalEvidence("asset")} WHEN 'lot' THEN ${exitPhysicalEvidence("lot")} ELSE FALSE END AS valid
+    ${utilizationExitSource}
+    WHERE d."tenantId"=${tenantId} AND d."workspaceId"=${workspaceId} AND d."exitId" IN (${join(records.map(record => record.id))})`);
+  for (const row of matches) if (!row.valid || !expected.delete(row.exitId)) throw exitInvalid();
+  if (expected.size) throw exitInvalid();
 }
 
 type CashRow = Omit<AssetExitCashEntry, "recordedAt" | "occurredAt" | "amount" | "verification" | "correctsReversalId"> & {
-  recordedAt: Date; occurredAt: Date; amount: unknown; alsoExpense: boolean;
+  exitId: string; recordedAt: Date; occurredAt: Date; amount: unknown; alsoExpense: boolean;
 };
-type EventRow = Pick<AssetExitEvent, "revision" | "action" | "operationId" | "recordedBy"> & { recordedAt: Date; body: unknown };
+type StoredEvent = Pick<AssetExitEvent, "revision" | "action" | "operationId" | "recordedBy"> & { exitId: string; recordedAt: Date; body: unknown };
+type EventBody = { event?: AssetExitEvent; after?: AssetExitRecord; cash?: AssetExitCashEntry | null; requestHash?: string;
+  originalOccurredAt?: string; originalValidUntil?: string; originalHandedOverAt?: string };
+type EventRow = StoredEvent & { body: EventBody; requestHash: string };
 
 /** 两条写入口均沿 Tenant → workspace 原锁序调用。成本付款、退回和处置款不能用同一资金凭证行抵两次。 */
 export async function assertAssetPaymentReferenceAvailable(tx: Tx, tenantId: string, workspaceId: string, reference: string) {
@@ -89,8 +87,9 @@ export async function assertAssetPaymentReferenceAvailable(tx: Tx, tenantId: str
 
 /** 每个已提交修订都必须有同一事务写入的本人原收据。原始时区偏移在入账时转成 UTC，
  * 不能拿转换后的时刻反推请求指纹。存量事件沿原号、动作、目标、办理人和修订核对。 */
-async function verifyExitReceipts(tx: Tx, record: AssetExitRecord, entries: EventRow[]) {
-  const { tenantId, workspaceId, id, fields } = record;
+async function verifyExitReceipts(tx: Tx, records: AssetExitRecord[], entries: StoredEvent[]): Promise<EventRow[]> {
+  const { tenantId, workspaceId } = records[0];
+  const byId = new Map(records.map(record => [record.id, record]));
   const keys = entries.map(row => exitOperationKey(workspaceId, row.recordedBy, row.operationId));
   const rows = await tx.$queryRaw<Array<{ idempotencyKey: string; requestHash: string; response: unknown }>>(sql`
     SELECT "idempotencyKey", "requestHash", response FROM rental_order_idempotency_records
@@ -99,46 +98,71 @@ async function verifyExitReceipts(tx: Tx, record: AssetExitRecord, entries: Even
       AND "idempotencyKey" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(keys)} AS JSONB)))`);
   if (rows.length !== entries.length) throw exitInvalid();
   const receipts = new Map(rows.map(row => [row.idempotencyKey, row]));
-  for (const [index, entry] of entries.entries()) {
-    const { recordedBy: actorId, revision, operationId, action } = entry;
+  return entries.map((entry, index) => {
+    const { exitId: id, recordedBy: actorId, revision, operationId, action } = entry;
+    const fields = byId.get(id)?.fields;
+    if (!fields) throw exitInvalid();
     const row = receipts.get(keys[index]);
-    const body = decode(entry.body) as { event?: AssetExitEvent; requestHash?: string } | null;
+    const body = decode(entry.body) as EventBody | null;
     const proposal = action === "propose" ? { target: fields.target, targetLocationId: fields.targetLocationId } : null;
     const receipt = { status: "committed", id, action, operationId, revision, exitStatus: body?.event?.status };
-    if (!row || !/^[a-f0-9]{64}$/u.test(row.requestHash) || body?.requestHash !== undefined && body.requestHash !== row.requestHash
+    if (!body || !row || !/^[a-f0-9]{64}$/u.test(row.requestHash) || body.requestHash !== undefined && body.requestHash !== row.requestHash
       || !isDeepStrictEqual(decode(row.response), { tenantId, workspaceId, actorId, proposal, receipt })) throw exitInvalid();
-  }
+    return { ...entry, body, requestHash: row.requestHash };
+  });
 }
 
-export async function exitHistory(tx: Tx, record: AssetExitRecord, projection?: { asOf?: string; seeCash: boolean }) {
-  const { id, tenantId, workspaceId } = record;
-  const entries = await tx.$queryRaw<EventRow[]>(sql`SELECT revision, action, "operationId", "recordedBy", "recordedAt", body
-    FROM rental_asset_exit_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "exitId"=${id} ORDER BY revision`);
-  if (entries.length !== record.revision) throw exitInvalid();
-  await verifyExitReceipts(tx, record, entries);
-  const rows = await tx.$queryRaw<CashRow[]>(sql`SELECT id, action, "originalReceiptId", amount, currency, "receiptReference",
+type Projection = { asOf: string; seeCash: boolean };
+export async function exitHistory(tx: Tx, record: AssetExitRecord, projection?: Projection) {
+  return (await exitHistories(tx, [record], projection))[0];
+}
+
+/** 清单、详情和期间使用相同的实物及回款核验。按页加载原件，避免每张退出单单独往返数据库。 */
+export async function exitHistories(tx: Tx, records: AssetExitRecord[], projection?: Projection) {
+  if (!records.length) return [];
+  const { tenantId, workspaceId } = records[0];
+  const groups = new Map<string, { events: EventRow[]; payments: CashRow[] }>();
+  for (const record of records) {
+    if (tenantId !== record.tenantId || workspaceId !== record.workspaceId || groups.has(record.id)) throw exitInvalid();
+    groups.set(record.id, { events: [], payments: [] });
+  }
+  const ids = join([...groups.keys()]);
+  const stored = await tx.$queryRaw<StoredEvent[]>(sql`SELECT "exitId", revision, action, "operationId", "recordedBy", "recordedAt", body
+    FROM rental_asset_exit_events WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "exitId" IN (${ids})
+    ORDER BY "exitId",revision`);
+  const entries = await verifyExitReceipts(tx, records, stored);
+  const rows = await tx.$queryRaw<CashRow[]>(sql`SELECT "exitId", id, action, "originalReceiptId", amount, currency, "receiptReference",
     "evidenceReference", "occurredAt", "recordedAt", "recordedBy", revision, "operationId",
     EXISTS (SELECT 1 FROM rental_asset_accounting_events p WHERE p."tenantId"=c."tenantId" AND p."workspaceId"=c."workspaceId"
       AND p."paymentLine"=c."receiptReference") AS "alsoExpense" FROM rental_asset_exit_cash c
-    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "exitId"=${id} ORDER BY revision`);
-  const cash: AssetExitCashEntry[] = rows.map(({ alsoExpense, ...row }) => {
-    if (alsoExpense) throw exitInvalid();
+    WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "exitId" IN (${ids}) ORDER BY "exitId",revision`);
+  await verifyHandovers(tx, records);
+  for (const event of entries) groups.get(event.exitId)!.events.push(event);
+  for (const payment of rows) groups.get(payment.exitId)!.payments.push(payment);
+  return records.map(record => {
+    const { events, payments } = groups.get(record.id)!;
+    return projectHistory(record, events, payments, projection);
+  });
+}
+
+function projectHistory(record: AssetExitRecord, entries: EventRow[], rows: CashRow[], projection?: Projection) {
+  if (entries.length !== record.revision) throw exitInvalid();
+  const cash: AssetExitCashEntry[] = rows.map(({ alsoExpense, exitId, ...row }) => {
+    if (alsoExpense || exitId !== record.id) throw exitInvalid();
     // 撤回与重登的关联只在原办理事件中追加。凭证行金额和发生时间仍以原款表为准。
-    const body = decode(entries[row.revision - 1]?.body) as { cash?: AssetExitCashEntry } | null;
-    const correctsReversalId = body?.cash?.correctsReversalId;
+    const correctsReversalId = entries[row.revision - 1]?.body.cash?.correctsReversalId;
     return { ...row, ...(correctsReversalId && { correctsReversalId }), verification: "manual_evidence", amount: Number(row.amount),
       recordedAt: row.recordedAt.toISOString(), occurredAt: row.occurredAt.toISOString() };
   });
-  await verifyHandover(tx, record);
   try {
     const checked = verifyHistory(record, entries, cash);
     if (!projection) return { record, cash, ...checked };
     // 当时已知口径只取登记时已经存在的连续修订。无资金权限时连末笔收款人的身份和修订一并收起。
-    const through = projection.asOf ? Date.parse(projection.asOf) : Infinity;
+    const through = Date.parse(projection.asOf);
     const history = checked.history.filter(event => Date.parse(event.recordedAt) <= through && (projection.seeCash || !cashAction(event.action)));
     if (!history.length) throw new NotFoundException("该时点没有可见的退出记录");
     if (history.length === record.revision) return { record, cash, ...checked };
-    const snapshot = (decode(entries[history.length - 1].body) as { after: AssetExitRecord }).after;
+    const snapshot = entries[history.length - 1].body.after!;
     const payments = cash.filter(item => item.revision <= snapshot.revision);
     return { record: snapshot, history, cash: payments, ...exitFundHistory(snapshot, payments) };
   } catch (error) {
@@ -148,15 +172,47 @@ export async function exitHistory(tx: Tx, record: AssetExitRecord, projection?: 
   }
 }
 
+/** 仅以原填写的时间字符串核指纹，含时区偏移。旧审批、交接没有保存该字符串时沿用行源与原收据核验。 */
+function verifyIntent(record: AssetExitRecord, event: AssetExitEvent, row: EventRow, payment?: AssetExitCashEntry) {
+  const { body, requestHash } = row;
+  const { tenantId, workspaceId, id, fields, approval, disposition } = record;
+  const { action, recordedBy: actorId, operationId, reason, revision } = event;
+  const input = { operationId, reason, expectedRevision: revision - 1, confirmed: true };
+  if (action === "propose") Object.assign(input, { fields });
+  if (action === "approve") {
+    const validUntil = body.originalValidUntil;
+    if (validUntil === undefined) return;
+    if (!approval || typeof validUntil !== "string" || Date.parse(validUntil) !== Date.parse(approval.validUntil)) throw exitInvalid();
+    Object.assign(input, { validUntil, evidenceReference: approval.evidenceReference });
+  }
+  if (action === "dispose") {
+    const handedOverAt = body.originalHandedOverAt;
+    if (handedOverAt === undefined) return;
+    if (!approval || !disposition || typeof handedOverAt !== "string" || Date.parse(handedOverAt) !== Date.parse(disposition.handedOverAt))
+      throw exitInvalid();
+    Object.assign(input, { handedOverAt, quantity: disposition.quantity, approvalRevision: approval.revision,
+      evidenceReference: disposition.evidenceReference });
+  }
+  if (payment) {
+    const { amount, currency, receiptReference, evidenceReference, originalReceiptId, correctsReversalId } = payment;
+    const occurredAt = body.originalOccurredAt;
+    if (occurredAt === undefined && body.requestHash === undefined && !correctsReversalId) return;
+    if (typeof occurredAt !== "string" || Date.parse(occurredAt) !== Date.parse(payment.occurredAt)) throw exitInvalid();
+    Object.assign(input, { amount, currency, receiptReference, evidenceReference, occurredAt,
+      ...(originalReceiptId && { originalReceiptId }), ...(correctsReversalId && { correctsReversalId }) });
+  }
+  if (requestHash !== requestFingerprint({ tenantId, workspaceId, actorId, id, action, input })) throw exitInvalid();
+}
+
 function verifyHistory(record: AssetExitRecord, entries: EventRow[], cash: AssetExitCashEntry[]) {
   const { id, tenantId, workspaceId } = record;
   const { balances, receipts } = exitFundHistory(record, cash);
   const history: AssetExitEvent[] = [];
   let cashIndex = 0;
   for (const [index, row] of entries.entries()) {
-    const body = decode(row.body) as { event?: unknown; after?: unknown; cash?: unknown; requestHash?: string; originalOccurredAt?: string } | null;
-    const parsed = ExitEventSchema.safeParse(body?.event);
-    const snapshot = ExitRecordSchema.safeParse(body?.after);
+    const { body } = row;
+    const parsed = ExitEventSchema.safeParse(body.event);
+    const snapshot = ExitRecordSchema.safeParse(body.after);
     if (!parsed.success || !snapshot.success) throw exitInvalid();
     const event = parsed.data, after = snapshot.data;
     if (event.revision !== index + 1 || row.revision !== event.revision || row.action !== event.action || row.operationId !== event.operationId
@@ -176,21 +232,12 @@ function verifyHistory(record: AssetExitRecord, entries: EventRow[], cash: Asset
       || (event.action === "approve") !== (event.revision === record.approval?.revision)
       || (event.action === "dispose") !== (event.revision === record.disposition?.revision)) throw exitInvalid();
     if (nextExitStatus(history.at(-1)?.status, event.action, event.conflicts.length > 0) !== event.status) throw exitInvalid();
-    if (cashAction(event.action)) {
-      const payment = cash[cashIndex++];
-      if (!payment || !isDeepStrictEqual(body?.cash, payment) || payment.revision !== event.revision || payment.action !== event.action
+    const payment = cashAction(event.action) ? cash[cashIndex++] : undefined;
+    if (payment) {
+      if (!isDeepStrictEqual(body.cash, payment) || payment.revision !== event.revision || payment.action !== event.action
         || payment.operationId !== event.operationId || payment.recordedBy !== event.recordedBy || payment.recordedAt !== event.recordedAt) throw exitInvalid();
-      if (body?.originalOccurredAt !== undefined || payment.correctsReversalId) {
-        const { amount, currency, receiptReference, evidenceReference, originalReceiptId, correctsReversalId, operationId } = payment;
-        const occurredAt = body?.originalOccurredAt;
-        if (typeof occurredAt !== "string" || Date.parse(occurredAt) !== Date.parse(payment.occurredAt)) throw exitInvalid();
-        const input = { operationId, expectedRevision: payment.revision - 1, confirmed: true, reason: event.reason,
-          amount, currency, occurredAt, receiptReference, evidenceReference, ...(originalReceiptId && { originalReceiptId }),
-          ...(correctsReversalId && { correctsReversalId }) };
-        if (body?.requestHash !== requestFingerprint({ tenantId, workspaceId, actorId: event.recordedBy, id, action: event.action, input }))
-          throw exitInvalid();
-      }
-    } else if (body?.cash !== null) throw exitInvalid();
+    } else if (body.cash !== null || cashAction(event.action)) throw exitInvalid();
+    verifyIntent(after, event, row, payment);
     if (index === entries.length - 1 && !isDeepStrictEqual(after, record)) throw exitInvalid();
     history.push(event);
   }
@@ -212,7 +259,10 @@ export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetE
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id} AND revision=${revision - 1}`);
   if (changed !== 1) throw new ConflictException("退出单标识或修订已变化，请按原操作核对");
   const requestHash = requestFingerprint({ tenantId, workspaceId, actorId: event.recordedBy, id, action: event.action, input });
-  const eventBody = { event, after: record, cash, requestHash, ...("occurredAt" in input && { originalOccurredAt: input.occurredAt }) };
+  const eventBody = { event, after: record, cash, requestHash,
+    ...("occurredAt" in input && { originalOccurredAt: input.occurredAt }),
+    ...("validUntil" in input && { originalValidUntil: input.validUntil }),
+    ...("handedOverAt" in input && { originalHandedOverAt: input.handedOverAt }) };
   const appended = await tx.$executeRaw(sql`INSERT INTO rental_asset_exit_events
     ("tenantId", "workspaceId", "exitId", revision, action, "operationId", "recordedBy", "recordedAt", body)
     VALUES (${tenantId}, ${workspaceId}, ${id}, ${revision}, ${event.action}, ${event.operationId}, ${event.recordedBy},
@@ -228,7 +278,7 @@ export async function persistExit(tx: Tx, record: AssetExitRecord, event: AssetE
         ${postgresUtc(new Date(disposition.handedOverAt))}, ${postgresUtc(new Date(disposition.recordedAt))},
         ${disposition.recordedBy}, ${disposition.evidenceReference}) ON CONFLICT DO NOTHING`);
     if (added !== 1) throw new ConflictException("原实物或库存流水已完成交接，不能重复退出");
-    await verifyHandover(tx, record);
+    await verifyHandovers(tx, [record]);
   }
   if (cash) {
     const added = await tx.$executeRaw(sql`INSERT INTO rental_asset_exit_cash

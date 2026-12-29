@@ -22,7 +22,7 @@ import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission
 import type { InventoryLockTarget } from "./postgres-core-facts";
 import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { type ExitConflictReads, exitConflict, inspectExitConflicts } from "./postgres-asset-exit-conflicts";
-import { loadExit, parseExitRow, exitHistory, persistExit, type ExitRow } from "./postgres-asset-exit-storage";
+import { loadExit, parseExitRow, exitHistories, exitHistory, persistExit, type ExitRow } from "./postgres-asset-exit-storage";
 
 interface ExitDependencies<Tx extends RentalCoreFactTransaction> extends ExitConflictReads<Tx> {
   acquisitions: RentalAssetAcquisitionRepository<Tx>;
@@ -117,10 +117,8 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
       const allowed = (column: ReturnType<typeof sql>) => locations === undefined ? sql`TRUE`
         : locations.length ? sql`${column} IN (${join(locations)})` : sql`FALSE`;
       // 在时点修订上筛选，避免把今天的收齐或撤回状态用于历史分页。
-      const rows = await tx.$queryRaw<Array<ExitRow & { verified: boolean; selected: AssetExitRecord; version: number }>>(sql`
-        SELECT e.*, snapshot.body->'after' AS selected, snapshot.revision AS version,
-        EXISTS (SELECT 1 FROM rental_asset_exit_events v WHERE v."tenantId"=e."tenantId" AND v."workspaceId"=e."workspaceId"
-          AND v."exitId"=e.id AND v.revision=e.revision AND v.body->'after'=e.body) AS verified
+      const rows = await tx.$queryRaw<Array<ExitRow & { version: number }>>(sql`
+        SELECT e.*, snapshot.revision AS version
         FROM rental_asset_exits e
         JOIN LATERAL (SELECT v.revision,v.body FROM rental_asset_exit_events v
           WHERE v."tenantId"=e."tenantId" AND v."workspaceId"=e."workspaceId" AND v."exitId"=e.id
@@ -146,15 +144,21 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
         ${query.status ? sql`AND snapshot.body#>>'{after,status}'=${query.status}` : sql``}
         ${query.fundStatus ? sql`AND snapshot.body#>>'{after,funds,status}'=${query.fundStatus}` : sql``}
         ORDER BY e.id LIMIT 51`);
-      const records: AssetExitRecord[] = [];
-      for (const row of rows.slice(0, 50)) {
-        if (!row.verified || !row.selected || row.version > row.revision) throw exitInvalid();
-        const record = parseExitRow({ ...row, revision: row.version, status: row.selected.status, body: row.selected }, tenantId, workspaceId);
-        if (record.updatedAt > time.observedAt || !isDeepStrictEqual(record.fields, row.body && (row.body as AssetExitRecord).fields)) throw exitInvalid();
+      const latest = rows.slice(0, 50).map(row => {
+        const record = parseExitRow(row, tenantId, workspaceId);
         scope.visible(record.fields, record.createdBy);
+        return record;
+      });
+      const versions = await exitHistories(tx, latest, { asOf: time.observedAt, seeCash: scope.seeCash });
+      const records: AssetExitRecord[] = [];
+      const subjects = new Map<string, AssetExitSubject>();
+      for (const [index, { record }] of versions.entries()) {
+        if (record.revision !== rows[index].version || query.fundStatus && record.funds?.status !== query.fundStatus
+          || query.status && record.status !== query.status) throw exitInvalid();
         if (origin) {
           const { kind, id } = record.fields.target;
-          const subject = await this.dependencies.subject(tx, tenantId, kind, id, false);
+          const subject = subjects.get(id) ?? await this.dependencies.subject(tx, tenantId, kind, id, false);
+          subjects.set(id, subject);
           await exitOrigins(tx, this.dependencies.acquisitions, record, subject, time.observedAt, locations, origin);
         }
         records.push(scope.project(record));
