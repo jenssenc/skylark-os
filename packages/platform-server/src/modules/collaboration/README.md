@@ -1,5 +1,7 @@
 # 可选跨 Core 协作
 
+只需保存账户或主体关系时，在新定义中显式声明 `mode: "mapping_only"` 与 `steps: []`。一个完整来源（含容器）在同租户、定义和版本内只能有一个有效目标。复用原候选、修订、停用、历史及双端读取，确认后不会创建运行或授予新动作。账户关系不能代替单据用途的明确核实。未声明此模式的自动化仍需登记至少一个有效步骤。
+
 此模块登记明确的对象关联，并投影同一个 `events/automation` 运行器的原步骤。零 Core 使用空目录；公共模块不加载 Rental、CRM，不根据姓名、电话或邮箱创建关联或业务主档。
 
 正式合同位于 `@rental-os/core-contracts/collaboration`，HTTP 与 OpenAPI 位于同包 `/collaboration/http`；服务从 `@rental-os/platform-server/collaboration` 消费。后台以 `@rental-os/platform-admin/collaboration` 的 `CollaborationPage` 显式装配到 `createPlatformAdminApplication({ collaborationPage })`。所有 HTTP 操作沿原 operator 会话与 `system:integration:manage`，页面隐藏不替代服务端双边权限。

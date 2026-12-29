@@ -19,6 +19,7 @@ export class CollaborationRuns<Tx extends AutomationTransaction> {
   private definition(id: string, version: number) {
     const value = this.registry.resolve(id, version);
     if (!value) throw new NotFoundException("协作定义版本未装配");
+    if (value.mode === "mapping_only" || !value.steps.length) throw new ForbiddenException("仅关联定义不能办理自动化步骤");
     return value;
   }
   async read(transaction: Tx, tenantId: string, id: string): Promise<CollaborationRun | null> {

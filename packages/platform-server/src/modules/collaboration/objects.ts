@@ -44,6 +44,8 @@ export class CollaborationObjects<Tx> {
     purpose: AutomationObservationPurpose, intent: CollaborationObjectRequest["intent"],
     work: (observations: { source: CollaborationObjectObservation; target: CollaborationObjectObservation }) => Promise<T>,
     fields: boolean = false): Promise<T> {
+    if (definition.mode === "mapping_only" && intent === "execute")
+      throw new ForbiddenException("仅关联定义不能授予业务执行权");
     const observe = (side: "source" | "target", next: (value: CollaborationObjectObservation) => Promise<T>) =>
       this.withObject(transaction, definition[side], { actor, reference: references[side], purpose, intent,
         fields: fields ? definition[side].fields : [] }, next);

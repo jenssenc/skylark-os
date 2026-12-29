@@ -37,7 +37,8 @@ export function createPlatformCollaboration<Tx extends AutomationIdentityTransac
   const visible = async <T>(transaction: Tx, user: SystemUserRow, value: CollaborationRun, dispatched: boolean,
     work: (definition: CollaborationDefinition) => Promise<T>) => {
     const definition = registry.resolve(value.definitionId, value.definitionVersion);
-    if (!definition || !options.cores || value.tenantId !== user.tenantId) throw new ForbiddenException("协作版本或租户范围不可用");
+    if (!definition || definition.mode === "mapping_only" || !definition.steps.length || !options.cores || value.tenantId !== user.tenantId)
+      throw new ForbiddenException("可执行协作版本或租户范围不可用");
     const purpose = dispatched ? "original_receipt" : "business";
     await options.cores.assertDefinition(transaction, user, definition, purpose);
     const observe = () => work(definition);

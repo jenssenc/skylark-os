@@ -17,10 +17,17 @@ const trigger = z.object({ coreId: CoreIdSchema, type: CoreEventNameSchema, vers
 export const CollaborationDefinitionSchema = z.object({
   id: CoreEventNameSchema, version: CollaborationRevisionSchema, title: z.string().min(1).max(100),
   source: object, target: object,
+  /** 仅建立双方的显式关系。省略时仍为原自动化定义，不能用空步骤绕过登记。 */
+  mode: z.literal("mapping_only").optional(),
   steps: z.array(z.object({ id: CoreEventNameSchema, title: z.string().min(1).max(100), trigger,
     action: z.object({ coreId: CoreIdSchema, id: CoreEventNameSchema, version: CollaborationRevisionSchema }).strict()
-  }).strict()).min(1).max(8)
-}).strict();
+  }).strict()).max(8)
+}).strict().superRefine((definition, context) => {
+  if ((definition.mode === "mapping_only") !== (definition.steps.length === 0)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["steps"], message:
+      definition.mode === "mapping_only" ? "仅关联定义不能包含自动化步骤" : "自动化协作至少需要一个步骤" });
+  }
+});
 export type CollaborationDefinition = z.infer<typeof CollaborationDefinitionSchema>;
 export interface CollaborationRegistry {
   readonly entries: readonly CollaborationDefinition[];

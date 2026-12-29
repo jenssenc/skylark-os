@@ -811,6 +811,8 @@ node packages/core-contracts/dist/check.js <已解包Core目录> --host <同版�
 
 跨 Core 显式关系从 `/collaboration` 登记版本化对象、字段投影及步骤，HTTP 从 `/collaboration/http` 消费；运行与恢复沿原 events/automation，见[协作模块](../platform-server/src/modules/collaboration/README.md)。声明不会授予双方业务权限，行业参加者留各自独立 Core。
 
+仅做账户或主体关联时为新定义指定 `mode: "mapping_only"` 和 `steps: []`。两端仍须提供当前对象、字段和容器权限。该关系不能启动运行或代替单据关联。旧定义省略模式，仍登记 1 至 8 个步骤。与旧宿主组合时先升级合同和服务，再选装新定义，不能把既有自动化的原版本改成仅关联。
+
 Agent 任务导航从 `/ai` 复用 `CoreAiTaskWorkspaceReferenceSchema` 与 `CoreAiTaskWorkspaceReference`（[唯一 schema](src/ai.ts)）。宿主按原任务权限返回准确会话、admission 和不可变模板定位；该引用没有正文、任意路径或执行票据。当前模板不匹配、会话已删或原任务没有会话时，前端只能定位已登记且获权的原任务页，不据此新建轮次。原 Runtime 的兼容出口只再导出同一合同。
 
 通用业务字段从 `/business-components` 消费同源校验。`validateBusinessValues` 的 `current` 选项仅供服务端传入同一事务中当前可读的对象事实，用于 `when` 条件；本次输入仍逐字段检查写权，只有获写权的输入覆盖条件依据。校验不修改输入、不把只读事实返回为写入值，新建没有既有对象事实，命令可保留 `partial` 语义。正式动作、导入及批量均经[构件服务](../platform-server/src/modules/business-components/README.md)复核，不能把浏览器草稿当作当前授权事实。

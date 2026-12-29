@@ -43,6 +43,7 @@ export function createPlatformCollaborationFact<Tx extends PlatformCoreTransacti
       const mapping = await new PostgresCollaborationStore(transaction, request.tenantId).mapping(mappingId);
       if (!mapping) return { mapping: null, definition: null, subjectId: user.id, sourceSha256: null };
       const definition = input.definitions.resolve(mapping.definitionId, mapping.definitionVersion);
+      if (definition?.mode === 'mapping_only') throw new PlatformBridgeError('denied', '仅关联定义不支持自动派发');
       const step = definition?.steps.find(value => value.id === stepId);
       if (!definition || !step || step.action.coreId !== request.coreId || definition.target.coreId !== request.coreId
         || definition.target.implementationVersion !== request.targetVersion || mapping.target.coreId !== request.coreId)
@@ -105,6 +106,7 @@ export function createPlatformCollaborationOutboxBridge(input: {
     const observation = assertPlatformFactObservation(request, await bridge.read(request));
     const current = contextSchema.parse(observation.value), { mapping, definition } = current;
     if (!mapping || !definition) return { state: 'unknown', code: 'current_mapping_not_observed' };
+    if (definition.mode === 'mapping_only') return { state: 'rejected', code: 'mapping_has_no_actions' };
     if (!mapping.active) return { state: 'rejected', code: 'current_mapping_disabled' };
     const step = definition.steps.find(value => value.id === locator.stepId);
     if (mapping.id !== locator.mappingId || current.subjectId !== locator.subjectId || mapping.tenantId !== event.tenantId

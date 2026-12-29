@@ -67,9 +67,12 @@ export class CollaborationMappings<Tx extends AutomationTransaction> {
           throw new ConflictException("来源、协作版本或原修订变化，不能覆盖已有关系");
         const save = () => this.objects.withPair(transaction, definition, actor, command, "business", "link", async pair => {
           // 先查原收据，再在同一租户和对象锁下比对成员看到的依据。并行窗口不得建立第二条有效关系。
-          if (command.candidateId) {
-            if (command.candidateId !== candidateId(actor, definition, pair)
-              || (await store.bySource({ ...command, activeOnly: true })).length) throw new ConflictException("候选依据或来源关系已变化");
+          if (command.candidateId && command.candidateId !== candidateId(actor, definition, pair))
+            throw new ConflictException("候选依据或来源关系已变化");
+          // 账户关联只能有一个有效目标。手工录入、重新启用和改指也必须在原锁内核对。
+          if (command.candidateId || definition.mode === "mapping_only" && command.active) {
+            const active = await store.bySource({ ...command, activeOnly: true });
+            if (active.some(mapping => mapping.id !== current?.id)) throw new ConflictException("候选依据或来源关系已变化");
           }
           const now = this.clock().toISOString();
           const mapping = CollaborationMappingSchema.parse({ id: current?.id ?? `link_${randomUUID()}`, tenantId: actor.tenantId,
