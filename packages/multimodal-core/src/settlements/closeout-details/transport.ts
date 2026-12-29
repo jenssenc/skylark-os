@@ -65,13 +65,16 @@ async function throughLinesIn<Native extends object>(context: CloseoutDetailsCon
 }
 
 /** 分段按原运单行与单位分别核。航空分单只解释主单的分配，不能再累加到主单承运量。 */
-function carrierLines(enterpriseId: string, bills: Waybill[], originals: CarrierDocument[]) {
+function carrierLines(enterpriseId: string, bills: Waybill[], originals: CarrierDocument[],
+  delegated: Map<string, NonNullable<CloseoutDocumentLine["delegated"]>>) {
   const types = { road: "road_original", rail: "rail_original", water: "water_original", air: "air_master" } as const;
   const lines: CloseoutDocumentLine[] = [];
   for (const bill of bills) {
     if (!["departed", "arrived", "handover", "completed"].includes(bill.state)) continue;
     const own = bill.operatorEnterpriseId === enterpriseId;
-    const applicable = own ? originals.filter(doc => doc.operatorEnterpriseId === enterpriseId && doc.mode === bill.mode && doc.documentType === types[bill.mode]) : [];
+    const proof = delegated.get(bill.id);
+    const applicable = own || proof ? originals.filter(doc => doc.operatorEnterpriseId === bill.operatorEnterpriseId
+      && doc.mode === bill.mode && doc.documentType === types[bill.mode]) : [];
     for (const item of bill.cargo) {
       const matching = applicable.flatMap(doc => doc.allocations.filter(row => row.waybillId === bill.id)
         .flatMap(row => row.cargo.filter(line => line.lineId === item.lineId && line.unit === item.unit)
@@ -79,8 +82,9 @@ function carrierLines(enterpriseId: string, bills: Waybill[], originals: Carrier
       const total = sumQuantity(matching, row => row.quantity), difference = compare(total, decimal(item.quantity));
       lines.push({ kind: "carrier", sourceId: bill.id, lineId: item.lineId, label: `${bill.number} · ${item.title}`, expected: item.quantity,
         unit: item.unit, covered: matching.length && compare(total, decimal("999999999999.999999")) <= 0 ? quantity(total) : null,
-        state: !own ? "operator" : !matching.length ? "missing" : difference < 0 ? "short" : difference > 0 ? "excess" : "covered",
-        documents: matching.map(({ doc }) => ({ id: doc.id, revision: doc.revision, number: doc.number })) });
+        state: !own && !proof ? "operator" : !matching.length ? "missing" : difference < 0 ? "short" : difference > 0 ? "excess" : "covered",
+        ...(proof ? { delegated: proof } : {}),
+        documents: own ? matching.map(({ doc }) => ({ id: doc.id, revision: doc.revision, number: doc.number })) : [] });
     }
   }
   return lines;
@@ -134,18 +138,50 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
   const waybills = byId(WaybillSchema.array().parse(await store.waybills.waybills({ orderId: order.id })))
     .filter(value => value.operatorEnterpriseId === enterpriseId || value.state !== "draft");
   const carrierDocuments = new Map<string, ReturnType<typeof CarrierDocumentSchema.parse>>();
+  const delegated = new Map<string, NonNullable<CloseoutDocumentLine["delegated"]>>();
+  const supplierDocs = new Map<string, CarrierDocument>();
   for (const value of waybills) {
     belongs(value); await options.waybills().assertReadIn(context, enterpriseId, { kind: "waybill", value });
     exactVersion(value, await store.waybills.version("waybill", value.id, value.revision));
     documents.push({ id: value.id, kind: "waybill", number: value.number, state: value.state, version: String(value.revision) });
+    // 整单企业只取得本委托下分配到本运单的数量。无有效双边委托时不读受托方凭据。
+    const supplier = value.operatorEnterpriseId !== enterpriseId;
+    const commission = supplier && value.commissionId && ["departed", "arrived", "handover", "completed"].includes(value.state)
+      ? await store.transportPlans.get("commission", value.commissionId) : undefined;
+    if (supplier) {
+      if (!commission || commission.id !== value.commissionId || commission.version !== value.commissionVersion
+        || commission.arrangement !== "delegated" || commission.state !== "accepted" || !commission.issuedAt || !commission.respondedAt
+        || commission.responseMethod !== "platform" || commission.supplierEnterpriseId !== value.operatorEnterpriseId
+        || commission.planId !== value.planId || commission.segmentId !== value.segmentId) continue;
+      belongs(commission);
+      await options.plans().assertReadIn(context, { kind: "commission", value: commission }, enterpriseId, "owner");
+      exactVersion(commission, await store.transportPlans.version("commission", commission.id, commission.revision));
+    }
+    const revisions: Array<[string, number]> = [];
     for (const document of byId(CarrierDocumentSchema.array().parse(await store.waybills.documents({ waybillId: value.id })))) {
       if (!document.allocations.some(line => line.waybillId === value.id)) settlementConflict("原承运单证未关联本次运单");
-      // 原整单方读权不含受托方内部单证；这里只收本企业原单证，其他仍沿原受托端办理。
-      if (document.operatorEnterpriseId !== enterpriseId) continue;
+      if (document.tenantId !== order.tenantId || document.enterpriseId !== value.operatorEnterpriseId
+        || document.operatorEnterpriseId !== value.operatorEnterpriseId || document.mode !== value.mode)
+        settlementConflict("原单与当前运单的承运企业或运输方式不符");
+      if (supplier) {
+        if (document.documentType === "related" || document.documentType === "air_house") continue;
+        const assigned = document.allocations.filter(row => row.waybillId === value.id);
+        if (assigned.length !== 1 || new Set(assigned[0].cargo.map(row => row.lineId)).size !== assigned[0].cargo.length
+          || assigned[0].cargo.some(row => !value.cargo.some(item => item.lineId === row.lineId && item.unit === row.unit)
+            || compare(decimal(row.quantity), decimal("0")) <= 0)) settlementConflict("受托原单分配与本运单货物行不一致");
+        exactVersion(document, await store.waybills.version("document", document.id, document.revision));
+        const previous = supplierDocs.get(document.id);
+        if (previous && requestFingerprint(previous) !== requestFingerprint(document)) settlementConflict("受托原单版本发生变化");
+        supplierDocs.set(document.id, document);
+        revisions.push([document.id, document.revision]);
+        continue;
+      }
       const previous = carrierDocuments.get(document.id);
       if (previous && requestFingerprint(previous) !== requestFingerprint(document)) settlementConflict("同一原承运单证出现不同版本");
       carrierDocuments.set(document.id, document);
     }
+    if (commission) delegated.set(value.id, { commissionId: commission.id, version: commission.version, revision: commission.revision,
+      sourceVersion: requestFingerprint({ bill: value.id, revision: value.revision, revisions }) });
   }
   const carriers = byId([...carrierDocuments.values()]);
   for (const value of carriers) {
@@ -174,7 +210,7 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
     belongs(value); await exceptions.assertReadIn(context, { kind: "incident", value }, enterpriseId);
     exactVersion(value, await store.exceptions.version("incident", value.id, value.revision));
   }
-  const documentLines = carrierLines(enterpriseId, waybills, carriers);
+  const documentLines = carrierLines(enterpriseId, waybills, [...carriers, ...supplierDocs.values()], delegated);
   const documentReasons: string[] = [];
   try { documentLines.push(...await throughLinesIn(context, order, drafts, options)); }
   catch (error) {

@@ -543,7 +543,8 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
         { title: "单证数量", key: "covered", render: (_, row) => row.covered === null ? "待核" : `${row.covered} ${transportUnit(row.unit)}` },
         { title: "核对状态", key: "result", ...columnRole.status(135), render: (_, row) => coverageStates[row.state],
           filters: Object.entries(coverageStates).map(([value, text]) => ({ value, text })), onFilter: (key, row) => row.state === key },
-        { title: "依据与修订", key: "sources", ...columnRole.text(192), render: (_, row) => row.documents.map(doc =>
+        { title: "依据与修订", key: "sources", ...columnRole.text(192), render: (_, row) => row.delegated
+          ? `受托原单分配 · 委托第 ${row.delegated.version} 版` : row.documents.map(doc =>
           `${doc.number} · v${doc.revision}${doc.validUntil ? ` · 有效至 ${at(doc.validUntil)}` : ""}`).join("、") || "—" },
         { title: "操作", key: "open", render: (_, row) => row.kind === "carrier" ? open("waybill", row.sourceId)
           : can("plans:read") && <RowAction disabled={disabled} onClick={() => navigate("transport-plans-documents", {
@@ -615,7 +616,8 @@ function reportEntries(report: Closeout) {
     if (doc.receipt) put("回单依据", doc.id, doc.number ?? "签收批次", `${receiptStates[doc.receipt.status]}，${receiptBasis(doc)}`);
   }
   for (const row of report.details?.documentLines ?? []) {
-    const refs = row.documents.map(doc => `${doc.number} v${doc.revision}${doc.validUntil ? ` 有效至 ${at(doc.validUntil)}` : ""}`).join("、");
+    const refs = row.delegated ? `受托分配 · 委托第 ${row.delegated.version} 版 · ${row.delegated.sourceVersion.slice(0, 12)}`
+      : row.documents.map(doc => `${doc.number} v${doc.revision}${doc.validUntil ? ` 有效至 ${at(doc.validUntil)}` : ""}`).join("、");
     put("单证数量", row.sourceId, row.label, `${coverageStates[row.state]}，应核 ${row.expected}，单证 ${row.covered ?? "待核"} ${transportUnit(row.unit)} ${refs}`,
       JSON.stringify([row.kind, row.sourceId, row.lineId]));
   }

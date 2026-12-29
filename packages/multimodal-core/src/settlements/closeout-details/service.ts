@@ -94,6 +94,16 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
         const value = await joined.store.waybills.get("waybill", doc.id);
         if (!value || value.id !== doc.id || !belongs(value)) return deny();
         await options.waybills().assertReadIn(joined, id, { kind: "waybill", value });
+        const linked = details.documentLines?.filter(row => row.sourceId === doc.id && row.delegated) ?? [];
+        if (linked.length) {
+          const commission = value.commissionId ? await joined.store.transportPlans.get("commission", value.commissionId) : undefined;
+          if (!commission || !belongs(commission) || commission.id !== value.commissionId || commission.arrangement !== "delegated"
+            || commission.supplierEnterpriseId !== value.operatorEnterpriseId
+            || commission.planId !== value.planId || commission.segmentId !== value.segmentId
+            || linked.some(row => row.kind !== "carrier" || row.documents.length || row.delegated!.commissionId !== commission.id
+              || row.delegated!.version !== value.commissionVersion || row.delegated!.version !== commission.version)) return deny();
+          await options.plans().assertReadIn(joined, { kind: "commission", value: commission }, id, "owner");
+        }
       } else if (doc.kind === "transport_document_draft" || doc.kind === "transport_document") {
         const value = await joined.store.transportPlans.get("document", doc.id);
         if (!value || value.id !== doc.id || !belongs(value)) return deny();
