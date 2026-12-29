@@ -5,6 +5,7 @@ import type { AutomationCoreParticipants, AutomationEventHandoff, AutomationEven
   AutomationOutboundHandoff } from "@rental-os/platform-server/automation";
 import type { RentalHostCoreContext, RentalHostCoreSetup } from "@rental-os/rental-api/additional-cores";
 import type { createRentalHostOpenApi } from "@rental-os/rental-api/openapi";
+import type { CustomerTransportForOrder } from "./multimodal-customer-link";
 
 type Tx = Parameters<NonNullable<RentalHostCoreContext["deploymentForTransaction"]>>[0];
 type Handoff = () => Pick<AutomationEventHandoff<Tx>, "append">;
@@ -14,6 +15,7 @@ export interface MultimodalBinding {
   connectFreight?(cipher: Pick<import("@rental-os/platform-server").SecretBox, "encrypt" | "decrypt">,
     subscriptions: Pick<import("@rental-os/platform-server").SubscriptionService, "lockCategoryCommercialContextInPostgresTransaction">): void;
   readonly host: { readonly customerObject?: import("@rental-os/core-contracts/collaboration").CollaborationObjectParticipant<Tx>;
+    readonly customerTransportForOrder?: CustomerTransportForOrder<Tx>;
     readonly communications?: { cores: AutomationCoreParticipants<Tx>;
     outbound: AutomationOutboundHandoff<Tx>; retention: AutomationEventRetention<Tx> } };
 }

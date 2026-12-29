@@ -31,7 +31,7 @@ import { selectCrmDeployment } from "./configuration";
 import { composePlatformClientCoreHttpAccess } from "@rental-os/platform-core-host/client-access";
 import { createPlatformCollaboration, createCollaborationRetention } from "@rental-os/platform-server/collaboration";
 import type { CrmCompanion } from "./companion";
-import { withMultimodalCustomerLink } from "./multimodal-customer-link";
+import { createCrmTransportReads, withMultimodalCustomerLink } from "./multimodal-customer-link";
 import { composeSelectedAutomationParticipants } from "./automation-participants";
 
 export type CrmCorePackageOptions = Pick<
@@ -133,11 +133,14 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
     executionRetention: [crm.automation.executionRetention, crm.outreachAutomation.executionRetention, crm.segmentAutomation.executionRetention,
       ...companion ? [retention.execution, companion.carrierResultRetention.execution] : []],
     worker: { enabled: automationWorkerConfigured, intervalMs: 5000, onError: code => automationLog.warn(code) } });
-  const collaboration = selectedCompanion && companion ? createPlatformCollaboration<PublicDatabaseTransaction>({
-    database, principals: crm.principals, automation,
-    cores: withMultimodalCustomerLink<PublicDatabaseTransaction>({ manifests, automation: cores,
-      access: new PlatformCoreAccess(dependencies.term, catalogue.availability, deploymentForTransaction),
-      crm: crm.collaborationObjects, customer: companion.customerObject, projection: selectedCompanion.projection })
+  const access = new PlatformCoreAccess(dependencies.term, catalogue.availability, deploymentForTransaction);
+  const relations = selectedCompanion && companion ? withMultimodalCustomerLink<PublicDatabaseTransaction>({
+    manifests, automation: cores, access, crm: crm.collaborationObjects, customer: companion.customerObject,
+    projection: selectedCompanion.projection }) : undefined;
+  const collaboration = relations ? createPlatformCollaboration<PublicDatabaseTransaction>({
+    database, principals: crm.principals, automation, cores: relations }) : undefined;
+  const transportReads = relations && companion?.customerTransportForOrder ? createCrmTransportReads<PublicDatabaseTransaction>({
+    relations, access, principals: crm.principals, audit: dependencies.audit, forOrder: companion.customerTransportForOrder
   }) : undefined;
   const clientHttp = companion ? composePlatformClientCoreHttpAccess<PublicDatabaseTransaction>(selected) : undefined;
   outreachWorker = new CrmOutreachWorker(crm.outreachRuns, outreachWorkerConfigured);
@@ -171,7 +174,7 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   const imports = createCrmImportRuntime<PublicDatabaseTransaction>({ batches: crm.importBatches, files, ...(fileAssets ? { fileAssets } : {}),
     execution: crm.importExecution, workerConfigured: importWorkerConfigured });
   const exports = createCrmExportRuntime<PublicDatabaseTransaction>({ jobs: crm.exportJobs, files, ...(fileAssets ? { fileAssets } : {}) });
-  return { crm: { ...crm, attachments, imports, exports }, companion, clientHttp, collaboration,
+  return { crm: { ...crm, attachments, imports, exports }, companion, clientHttp, collaboration, transportReads,
     automation, outreachWorker, acquisitionDiscoveryWorker, application, packages: composePlatformCorePackageAssembly<PublicDatabaseTransaction>({
     ...packageOptions, database: dependencies.database, users: dependencies.users, catalogue,
     audit: createPlatformCorePackageAudit<PublicDatabaseTransaction>()

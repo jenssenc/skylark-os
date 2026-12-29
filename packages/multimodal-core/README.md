@@ -6,6 +6,8 @@
 
 组合宿主通过 [platform-host](src/platform-host.ts) 的 `MULTIMODAL_CUSTOMER_PROJECTION_V1` 与同一实例的 `customerObject` 核对[本企业客户](src/customer-collaboration.ts)。引用以 `enterprise` 和企业 ID 限定容器，`party` 和原客户档案 ID 定位对象，版本取档案修订。普通读取仅投影所选的主体名称和个人或单位类型。关联还须本企业客户资料管理权限、相应岗位和原修订。宿主须注入 `requireOriginalCustomerMember`，才能在原事务内核对原收据的成员分配，核对时不返回客户资料。映射由公共协作维护，不能据此取得联系人、订单、跨企业资料或发起业务操作。
 
+获权成员可通过同一实例的 `customerTransportForOrder(orderId)` 读取[单份运输合同摘要](src/customer-transport-summary.ts)。该入口按合同责任企业和客户档案核对原订单、[受理与成交收据](src/orders/acceptance.ts)及项目范围，另核订单和签收异常读权。异常、签收各读取最近修订的五条，返回最近一条的定位、修订和状态。超出窗口时对应覆盖为 `partial`，未决数量留空。只有已确认且签署依据相符的批次才提供签收时间。单批确认不能代表整单完成。联系人、签名、原件和内部处置内容不进入摘要。
+
 后台页面在 [管理端登记](admin/index.tsx)，通过 [列表与布局适配](admin/list-ui.tsx) 复用 `@rental-os/platform-admin/ui` 的 `PageStack`；旧宿主使用同一出口的 `RecordDetailStack`。工作区边距、表单、详情栅格和明暗主题由宿主负责。业务表格的标题、筛选、操作和卡片沿用同一 `ListSection` 和 `Table`，业务域只决定授权字段、状态、去向与查询条件。
 
 [本人积分流水和建议奖励](src/benefits/customer-rewards/README.md)通过原子域模块登记两条客户 GET，复用原权益流水、客服工单及当前客户关系。官网“我的优惠与积分”可查看本人流水，发生额、历史批次余量和当前余额分别展示；建议审核与实发结果分开，缺原奖励资产保持待核。读取不发放或重新计算权益，来源缺失不显示为零。

@@ -9,11 +9,13 @@ import type { createPublicCoreDependencies } from "@rental-os/platform-api/core-
 import type { AutomationEventHandoff, AutomationCoreParticipants, AutomationEventRetention,
   AutomationExecutionRetention, AutomationOutboundHandoff } from "@rental-os/platform-server/automation";
 import type { CollaborationMemberProjection } from "@rental-os/platform-server/collaboration";
+import type { CustomerTransportForOrder } from "./multimodal-customer-link";
 import { selectCrmDeployment, type CrmDeploymentMode } from "./configuration";
 
 export interface CrmCompanionBinding {
   server: CoreServerContribution;
   customerObject: CollaborationObjectParticipant<Tx>;
+  customerTransportForOrder?: CustomerTransportForOrder<Tx>;
   communications: { cores: AutomationCoreParticipants<Tx>; outbound: AutomationOutboundHandoff<Tx>; retention: AutomationEventRetention<Tx> };
   carrierResultRetention: { event: AutomationEventRetention<Tx>; execution: AutomationExecutionRetention<Tx> };
 }

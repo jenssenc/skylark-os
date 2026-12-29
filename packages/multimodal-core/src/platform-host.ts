@@ -1,5 +1,5 @@
 export { bindMultimodalPlatformFacts, type MultimodalPlatformFact, type MultimodalPlatformFacts } from "./platform-facts";
-import { createMultimodalCustomerObject } from "./customer-collaboration";
+import { createMultimodalCustomerParticipants } from "./customer-collaboration";
 export { MULTIMODAL_CUSTOMER_PROJECTION_V1 } from "./customer-collaboration";
 import { readMultimodalPlatformFact } from "./platform-facts";
 import { planEtaAuditProjection } from "./optimization/eta-ports";
@@ -924,7 +924,7 @@ export function composeMultimodalPlatformHost<Tx extends PlatformCoreTransaction
     });
   };
   return { websiteChannel, websiteContent, websiteTracking, websiteMedia, service, principals, clientPrincipals, httpPrincipals, customerTransportIn, authorizeCustomerTransportIn,
-    customerObject: createMultimodalCustomerObject<Tx>(service.directory, executionAuthority.authorize, input.requireOriginalCustomerMember),
+    ...createMultimodalCustomerParticipants<Tx>(service, executionAuthority.authorize, input.requireOriginalCustomerMember),
     operatorTransportDraftReceipts, operatorTransportNative, readFreightBasisIn, freightWatchIn,
     customerProjectExplanationIn, authorizeCustomerProjectExplanationIn,
     customerProjectTransportIn, authorizeCustomerProjectTransportIn,
