@@ -58,12 +58,13 @@ export async function assertPrepaidRecord(context: PrepaidContext, runner: Settl
   await assertPrepaidBusiness(context, runner, record.customerId, record.plan.business);
   const movement = await context.store.settlements.movement(record.enterpriseId, record.plan.movementId);
   if (!movement || movement.id !== record.plan.movementId || movement.tenantId !== record.tenantId || movement.enterpriseId !== record.enterpriseId
-    || movement.kind !== "receipt" || movement.counterpartyId !== record.customerId || !samePrepaidBusiness(movement.business, record.plan.business)) return prepaidDenied();
+    || movement.claim || movement.kind !== "receipt" || movement.counterpartyId !== record.customerId || !samePrepaidBusiness(movement.business, record.plan.business)) return prepaidDenied();
   for (const use of record.uses) {
     await assertPrepaidBusiness(context, runner, record.customerId, use.business);
     const charge = await context.store.settlements.charge(record.enterpriseId, use.chargeId);
     if (!charge || charge.id !== use.chargeId || charge.tenantId !== record.tenantId || charge.enterpriseId !== record.enterpriseId
-      || charge.counterpartyId !== record.customerId || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, use.business)) return prepaidDenied();
+      || charge.claim || charge.source.kind === "claim" || charge.counterpartyId !== record.customerId
+      || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, use.business)) return prepaidDenied();
   }
   for (const correction of record.plan.corrections) {
     const original = await context.store.settlements.allocation(record.enterpriseId, correction.allocationId);
@@ -71,6 +72,6 @@ export async function assertPrepaidRecord(context: PrepaidContext, runner: Settl
     if (!original || original.id !== correction.allocationId || original.tenantId !== record.tenantId || original.enterpriseId !== record.enterpriseId
       || original.kind !== "allocate" || original.movementId !== movement.id || original.chargeId !== correction.chargeId
       || !charge || charge.tenantId !== record.tenantId || charge.enterpriseId !== record.enterpriseId || charge.counterpartyId !== record.customerId
-      || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, record.plan.business)) return prepaidDenied();
+      || charge.claim || charge.source.kind === "claim" || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, record.plan.business)) return prepaidDenied();
   }
 }

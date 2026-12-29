@@ -9,6 +9,12 @@ export interface ClaimMovementSource {
     business: NonNullable<MoneyMovement["business"]>; claim: NonNullable<MoneyMovement["claim"]>
   };
 }
+export function isClaimMovement(source: ClaimMovementSource, movement: MoneyMovement) {
+  const { claim, business, kind, counterpartyId } = source.fields;
+  return movement.claim?.id === claim.id && movement.claim.revision === claim.revision
+    && movement.business?.kind === business.kind && movement.business.id === business.id
+    && movement.kind === kind && movement.counterpartyId === counterpartyId;
+}
 export function claimMovementSource(input: unknown, scope: { tenantId: string; enterpriseId: string; chargeId: string }): ClaimMovementSource {
   SettlementId.parse(scope.enterpriseId); SettlementId.parse(scope.chargeId);
   const { charge } = ChargeDetailSchema.parse(input), basis = charge.claim;

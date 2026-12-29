@@ -3,35 +3,63 @@ import { createHash } from "node:crypto";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../../contracts";
 import { BillingCalculatedLine, BillingEvidence, BillingTotals } from "../../billing/contracts";
-import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, type ClaimFeeBasis } from "../../exceptions/claim-contracts";
+import { ClaimFeeBasisSchema, ClaimFinanceStatusSchema, type ClaimFeeBasis, type ClaimFinanceStatus } from "../../exceptions/claim-contracts";
 import type { ExceptionsContext, ExceptionsDependencies, ExceptionsStore } from "../../exceptions/ports";
 import type { MultimodalExceptionsService } from "../../exceptions/service";
 import type { EnterpriseAccess, EnterpriseRepository } from "../../service";
 import { FinancialProjectSnapshot, type Charge } from "../contracts";
 import type { SettlementFeeFact, SettlementSources, SettlementStore } from "../ports";
-import { chargeAmounts, moneyCents, netAllocated, positiveMoney, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "../ledger";
+import { chargeAmounts, moneyCents, movementBalance, netAllocated, positiveMoney, requireBalancedAmounts, requirePositiveAmount, settlementConflict } from "../ledger";
 import { assertClaimChargeIdentity, claimParties, CLAIM_FEE_LINE } from "./authority";
 
-/** 仅投影本笔已核实款项的净核销，不向索赔人返回企业账户、流水号或同合同其他理赔。 */
-async function claimProgress(store: SettlementStore, basis: ClaimFeeBasis, charge: Charge, gross: string) {
-  if (charge.state === "draft") return "本笔费用尚在草稿阶段，金额取自双方确认的理赔依据，待财务确认入账。";
-  if (charge.state === "void") return "本笔费用已作废，所列为原草稿金额。请核对原理赔的后续处理。";
-  const ledger = store.settlements, rows = await ledger.allocations(basis.enterpriseId, { chargeId: charge.id });
-  if (rows.some(row => row.chargeId !== charge.id || row.enterpriseId !== basis.enterpriseId || row.tenantId !== basis.tenantId))
-    throw new MultimodalError("denied", "理赔核销越出本笔费用范围");
-  const payment = basis.settlementDirection === "payable";
-  for (const id of new Set(rows.map(row => row.movementId))) {
-    const movement = await ledger.movement(basis.enterpriseId, id);
-    if (!movement || movement.id !== id || movement.tenantId !== basis.tenantId || movement.enterpriseId !== basis.enterpriseId
-      || movement.state !== "confirmed" || !movement.bankReference || movement.currency !== basis.currency
-      || movement.claim?.id !== basis.claimId || movement.claim.revision !== basis.claimRevision
-      || movement.business?.kind !== "transport" || movement.business.id !== basis.orderId
-      || movement.counterpartyId !== charge.counterpartyId || movement.kind !== (payment ? "payment" : "receipt"))
-      return settlementConflict("理赔核销缺少同一原债务的已核实收付依据");
+/** 凭证可能早于核销。只返回同版债务的汇总，账户、流水和原件留在财务入口。 */
+async function claimProgress(store: SettlementStore, basis: ClaimFeeBasis, charge?: Charge, gross?: string) {
+  const ledger = store.settlements, { enterpriseId, tenantId, orderId } = basis;
+  const claim = { id: basis.claimId, revision: basis.claimRevision };
+  const movements = (await ledger.businessMovements(enterpriseId, { kind: "transport", id: orderId }, claim))
+    .filter(row => row.claim?.id === claim.id && row.claim.revision === claim.revision);
+  const rows = charge ? await ledger.allocations(enterpriseId, { chargeId: charge.id }) : [];
+  const payment = basis.settlementDirection === "payable", other = payment ? basis.creditor : basis.debtor;
+  const verified = new Set<string>();
+  let confirmed = 0n, refunded = 0n, held = 0n, pending = 0, unknown = 0, rejected = 0;
+  for (const movement of movements) {
+    if (movement.tenantId !== tenantId || movement.enterpriseId !== enterpriseId || movement.currency !== basis.currency
+      || movement.business?.kind !== "transport" || movement.business.id !== orderId
+      || movement.counterpartyId !== other.directoryPartyId || movement.kind !== (payment ? "payment" : "receipt"))
+      throw new MultimodalError("denied", "收付款与原理赔主体或合同不符");
+    if (movement.state === "pending") { pending++; continue; }
+    if (movement.state === "unknown") { unknown++; continue; }
+    if (movement.state === "rejected") { rejected++; continue; }
+    if (verified.has(movement.id) || !movement.bankReference || !movement.verifiedAt || !movement.verifiedBy || !movement.verificationEvidence)
+      return settlementConflict("理赔收付款重复或缺少原核实依据");
+    verified.add(movement.id);
+    const allocations = await ledger.allocations(enterpriseId, { movementId: movement.id });
+    if (allocations.some(row => row.chargeId !== charge?.id)) return settlementConflict("理赔款项关联了其他费用");
+    const balance = movementBalance(movement, allocations, await ledger.movementRefunds(enterpriseId, movement.id));
+    confirmed += moneyCents(balance.confirmedAmount);
+    refunded += moneyCents(balance.refundedAmount);
+    held += moneyCents(balance.reservedRefundAmount);
   }
-  const settled = netAllocated(rows), left = moneyCents(gross) - settled;
-  const remaining = left < 0n ? "超额待复核 " + positiveMoney(-left) : "尚待核销 " + positiveMoney(left);
-  return (payment ? "赔付款" : "追偿款") + "已净核销 " + positiveMoney(settled) + " 元，" + remaining + " 元。实际到账以收款方回单为准。";
+  if (rows.some(row => row.chargeId !== charge?.id || row.enterpriseId !== enterpriseId || row.tenantId !== tenantId || !verified.has(row.movementId)))
+    return settlementConflict("理赔核销缺少同一原债务的已核实收付依据");
+  const parts: string[] = [];
+  if (!charge) parts.push("原账尚无本理赔费用，待财务核定科目和价税");
+  else if (charge.state === "draft") parts.push("本笔费用为草稿，待财务确认入账");
+  else if (charge.state === "void") parts.push("本笔费用已作废，所列为原草稿金额");
+  if (!movements.length) parts.push(payment ? "尚无赔付凭证" : "尚无追偿收款凭证");
+  if (pending) parts.push(`${pending} 笔凭证待核实`);
+  if (unknown) parts.push(`${unknown} 笔结果未明，请核对原凭证`);
+  if (rejected) parts.push(`${rejected} 笔凭证未通过核实`);
+  if (verified.size) {
+    parts.push(`企业已核实${payment ? "赔付付款" : "追偿收款"} ${positiveMoney(confirmed)} 元`);
+    if (refunded) parts.push(`已退 ${positiveMoney(refunded)} 元，净额 ${positiveMoney(confirmed - refunded)} 元`);
+    if (held) parts.push(`退款在途 ${positiveMoney(held)} 元`);
+  }
+  if (charge?.state === "confirmed" && gross !== undefined) {
+    const settled = netAllocated(rows), left = moneyCents(gross) - settled;
+    parts.push(`已净核销 ${positiveMoney(settled)} 元`, left < 0n ? `超额待复核 ${positiveMoney(-left)} 元` : `尚待核销 ${positiveMoney(left)} 元`);
+  }
+  return parts.join("，") + "。实际到账以收款方回单为准。";
 }
 
 export interface ClaimFinanceInput { store: EnterpriseRepository; access: EnterpriseAccess; principal?: CorePrincipal }
@@ -117,7 +145,7 @@ export function createSettlementClaimParticipants<Native extends object>(options
       const current = await read(input, expected.enterpriseId, expected.claimId), { basis, context } = current;
       if (JSON.stringify(ClaimFeeBasisSchema.parse(expected)) !== JSON.stringify(basis)) settlementConflict("费用状态查询与原理赔确认版本不一致");
       const value = await context.store.settlements.chargeBySource(basis.enterpriseId, { kind: "claim", id: basis.claimId, lineId: CLAIM_FEE_LINE });
-      const charges = [];
+      const charges: ClaimFinanceStatus["charges"] = [];
       let evidence = "原账尚无本理赔费用；须由财务核定赔付科目及具体价税依据后沿原费用入口办理。";
       if (value) {
         assertClaimChargeIdentity(value);
@@ -129,9 +157,9 @@ export function createSettlementClaimParticipants<Native extends object>(options
         // 结单按原入账口径形成历史指纹。详情另列未入账原金额和正反流水抵销后的进度。
         const amount = view === "progress" && value.state !== "confirmed" ? value.amounts.gross : amounts.gross;
         charges.push({ id: value.id, revision: value.revision, state: value.state, amount, currency: value.currency });
-        evidence = view === "progress" ? await claimProgress(context.store, basis, value, amount)
-          : "已读取原理赔费用状态；费用确认不表示赔付款已付出或追偿款已到账。";
+        evidence = "已读取原理赔费用状态；费用确认不表示赔付款已付出或追偿款已到账。";
       }
+      if (view === "progress") evidence = await claimProgress(context.store, basis, value, charges[0]?.amount);
       await current.finish();
       return ClaimFinanceStatusSchema.parse({ claimId: basis.claimId, claimRevision: basis.claimRevision, status: "available", charges, evidence });
     }

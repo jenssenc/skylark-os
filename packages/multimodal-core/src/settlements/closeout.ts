@@ -10,7 +10,7 @@ import type { SettlementContext, SettlementContextRunner } from "./context";
 import { activeRefund, chargeBalance, isNoReceivableCharge, moneyCents, movementBalance, settlementConflict, splitDirectCost } from "./ledger";
 import { paymentCloseoutFacts } from "./payment-orders/closeout";
 import { readCloseoutCostsIn } from "./closeout-costs";
-import { assertClaimChargeIdentity, assertClaimMovementAuthority } from "./claim-finance/authority";
+import { assertClaimChargeIdentity, assertClaimMovementAuthority, matchesClaimMovement } from "./claim-finance/authority";
 import { assertCostReadIn, readCostHistoryIn } from "./cost-reversals/history";
 import { netAllocated, signedMoney } from "./ledger";
 import type { Charge, CloseoutLineSummary } from "./contracts";
@@ -299,10 +299,8 @@ export class SettlementCloseoutService {
         await assertClaimMovementAuthority(context, this.runner.sources, movement);
         if (!sourceBound) settlementConflict("原理赔款项不得跨合同核销");
       }
-      if (relevantAllocations.some(value => {
-        const source = chargesById.get(value.chargeId)!.source;
-        return source.kind === "claim" ? source.id !== movement.claim?.id : !!movement.claim;
-      })) settlementConflict("理赔款项与原债务费用不一致");
+      if (relevantAllocations.some(value => !matchesClaimMovement(chargesById.get(value.chargeId)!, movement)))
+        settlementConflict("理赔款项与原债务费用或确认版本不一致");
       const purpose = movement.business && !movement.claim ? await this.runner.sources.prepaid?.closeoutMovement(context, movement.id, business) : null;
       if (purpose && (purpose.movementId !== movement.id || purpose.business.kind !== business.kind || purpose.business.id !== business.id
         || purpose.bankAvailableAmount !== balance.availableAmount)) settlementConflict("结单资金用途与原银行余额或本合同不符");

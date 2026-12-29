@@ -1,7 +1,7 @@
 /** 人工核实收付及退款结果；仅保存真实银行依据和原核销正反流水，不调用支付、不把凭证当到账。 */
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { Id, MultimodalError } from "../contracts";
-import { AllocateMoney, CancelRefundDraft, MoneyMovementSchema, MovementDetailSchema, RecordRefundResult, RefundSchema, ReverseAllocation,
+import { AllocateMoney, CancelRefundDraft, MoneyMovementSchema, MovementDetailSchema, MovementListQuery, RecordRefundResult, RefundSchema, ReverseAllocation,
   SaveMoneyMovement, SaveRefund, SettlementAllocationSchema, SettlementQuery, SubmitRefund, VerifyMoneyMovement,
   type MoneyMovement, type Refund, type SettlementAllocation, type SettlementResult } from "./contracts";
 import type { SettlementContext, SettlementContextRunner } from "./context";
@@ -12,7 +12,7 @@ import type { PaymentItem } from "./payment-orders/contracts";
 import { assertMovementDetailRead } from "./read-authority";
 import { readSettlementScopeIn } from "./list-scope/service";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
-import { assertClaimChargeAuthority, assertClaimMovementAuthority } from "./claim-finance/authority";
+import { assertClaimChargeAuthority, assertClaimMovementAuthority, matchesClaimMovement } from "./claim-finance/authority";
 import { matchChangeRefundSelection, readChangeRefundBasesIn } from "./refund-applications/change-basis";
 import { readSupplierRefundBasesIn } from "./refund-change-approvals/supplier-basis";
 import type { SettlementReconciliationService } from "./reconciliation";
@@ -23,8 +23,25 @@ export class SettlementMoneyService {
   constructor(private readonly runner: SettlementContextRunner,
     private readonly assertReconciliationAllocation?: SettlementReconciliationService["assertAllocationIn"]) {}
   page(principal: CorePrincipal, enterpriseId: string, input: unknown) {
-    const query = SettlementQuery.parse(input); return this.runner.read(principal, enterpriseId, async context =>
-      context.store.settlements.movements(enterpriseId, query, await readSettlementScopeIn(context, this.runner.sources)));
+    const { claimChargeId, ...query } = MovementListQuery.parse(input);
+    return this.runner.read(principal, enterpriseId, async context => {
+      const repository = context.store.settlements, scope = await readSettlementScopeIn(context, this.runner.sources);
+      if (!claimChargeId) return repository.movements(enterpriseId, query, scope);
+      const charge = await repository.charge(enterpriseId, claimChargeId);
+      if (!charge || charge.id !== claimChargeId || charge.tenantId !== context.access.tenantId || charge.enterpriseId !== enterpriseId
+        || charge.source.kind !== "claim" || !charge.claim || charge.state !== "confirmed")
+        throw new MultimodalError("not_found", "原已确认理赔费用不存在或不可见");
+      await assertClaimChargeAuthority(context, this.runner.sources, charge);
+      if (query.businessId && query.businessId !== charge.business.id || query.counterpartyId && query.counterpartyId !== charge.counterpartyId
+        || query.direction && query.direction !== charge.direction) return settlementConflict("筛选条件与原理赔费用不符");
+      const page = await repository.movements(enterpriseId, { ...query, businessId: charge.business.id,
+        counterpartyId: charge.counterpartyId, direction: charge.direction }, scope,
+        { id: charge.claim.claimId, revision: charge.claim.claimRevision });
+      if (page.rows.some(row => !matchesClaimMovement(charge, row)))
+        throw new MultimodalError("denied", "收付款凭证越出原理赔债务范围");
+      await context.access.revalidate?.();
+      return page;
+    });
   }
   async find(context: SettlementContext, id: string) {
     Id.parse(id); const value = await context.store.settlements.movement(context.enterprise.id, id);
@@ -124,8 +141,7 @@ export class SettlementMoneyService {
       || charge.direction !== (movement.kind === "receipt" ? "receivable" : "payable")) settlementConflict("核销须属于同企业、客户、币种与收付方向");
     if (movement.business && (charge!.business.kind !== movement.business.kind || charge!.business.id !== movement.business.id)) settlementConflict("已指定订单的款项不能核销其他订单费用");
     if (charge!.source.kind === "claim" || movement.claim) {
-      if (!movement.claim || charge!.source.kind !== "claim" || charge!.source.id !== movement.claim.id)
-        settlementConflict("理赔款项只能核销同一原赔付或追偿费用，不能冲抵运输价款");
+      if (!matchesClaimMovement(charge!, movement)) settlementConflict("理赔款项只能核销同一确认版本的赔付或追偿费用");
       await assertClaimChargeAuthority(context, this.runner.sources, charge!);
       await assertClaimMovementAuthority(context, this.runner.sources, movement);
     }

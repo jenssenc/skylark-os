@@ -498,6 +498,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
       ? <Form.Item name={[item.name, field]} label="原已确认费用" rules={[{ required: true }]}><ConfirmedChargeSelect enterpriseId={enterpriseId} disabled={locked}
         counterpartyId={kind === "save-statement" ? counterpartyId : query.data?.chargeScope?.counterpartyId}
         business={kind === "allocate-money" ? query.data?.chargeScope?.business ?? undefined : undefined}
+        forMovementId={kind === "allocate-money" ? query.data?.movementFunding?.movementId : undefined}
         direction={kind === "save-statement" ? direction === "receivable" || direction === "payable" ? direction : undefined : query.data?.chargeScope?.direction}
         statementAmount={kind === "save-statement" ? { canUseAvailable: recordId === "new" && !fromStatement && !statementReplacesId, onSelect: value => {
           if (locked) throw new Error("当前账单暂不可编辑");
@@ -829,6 +830,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
             options={(selectedReconciliationStatement?.lines ?? []).map(line => ({ value: line.chargeId,
               label: `${selectedReconciliationStatement?.chargeSnapshots.find(row => row.chargeId === line.chargeId)?.name ?? line.chargeId} · 原归集 CNY ${line.amount}` }))} />
             : selectedReconciliationMovement ? <ConfirmedChargeSelect enterpriseId={enterpriseId} disabled={locked}
+            forMovementId={selectedReconciliationMovement.id}
             counterpartyId={selectedReconciliationMovement.counterpartyId} business={selectedReconciliationMovement.business ?? undefined}
             direction={selectedReconciliationMovement.kind === "receipt" ? "receivable" : "payable"} /> : <Input disabled aria-label="先读取原收付款凭证" />}
         </Form.Item>

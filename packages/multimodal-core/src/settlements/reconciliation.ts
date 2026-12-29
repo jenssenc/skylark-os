@@ -11,6 +11,7 @@ import { allocationDebtHeld, paymentDebtHeld } from "./payment-orders/rules";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
 import { assertChargeDetailRead, assertMovementDetailRead } from "./read-authority";
 import { readSettlementScopeIn } from "./list-scope/service";
+import { matchesClaimMovement } from "./claim-finance/authority";
 import { readStatementDisputeCoverageIn } from "./statement-disputes/exposure";
 import type { StatementDisputeRepository } from "./statement-disputes/ports";
 import { activeStatement, readStatementPaymentBasisIn } from "./statement-amounts";
@@ -119,8 +120,7 @@ export class SettlementReconciliationService {
           settlementConflict("候选须为同主体同币种同方向的已确认实际费用");
         if (movement.business && (charge.business.kind !== movement.business.kind || charge.business.id !== movement.business.id))
           settlementConflict("绑定原合同的款项不能为另一合同费用准备核销建议");
-        if ((charge.source.kind === "claim" || movement.claim) && (!movement.claim || charge.source.kind !== "claim" || charge.source.id !== movement.claim.id))
-          settlementConflict("理赔核对候选只能属于同一赔付或追偿，不能冲抵运输价款");
+        if (!matchesClaimMovement(charge, movement)) settlementConflict("理赔核对候选只能属于同一确认版本的赔付或追偿");
         if (statement && !statementLine) settlementConflict("所选候选不属于原引用账单");
         const unheld = (detail.balance.outstandingGross.startsWith("-") ? 0n : moneyCents(detail.balance.outstandingGross)) - moneyCents(detail.debtHeld);
         const outstanding = unheld > 0n ? unheld : 0n;

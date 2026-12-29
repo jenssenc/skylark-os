@@ -13,7 +13,7 @@ import type { BusinessReference, Charge, ChargeAdjustment, Closeout, CloseoutDet
 export interface SettlementRepository {
   paymentOrders: PaymentOrderRepository;
   /** 无scope仅供已独立核完整企业读权的内部投影；营运列表必须传同事务readScope。 */
-  charges(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope): Promise<{ rows: Charge[]; total: number }>;
+  charges(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope, forMovement?: Pick<MoneyMovement, "business" | "claim" | "kind" | "counterpartyId">): Promise<{ rows: Charge[]; total: number }>;
   charge(enterpriseId: string, id: string): Promise<Charge | undefined>;
   receivableRevision?(enterpriseId: string, id: string, revision: number): Promise<Charge | undefined>;
   chargeBySource(enterpriseId: string, source: FeeSourceReference): Promise<Charge | undefined>;
@@ -29,7 +29,7 @@ export interface SettlementRepository {
   revenues(enterpriseId: string, chargeId: string): Promise<RevenueRecognition[]>;
   revenue(enterpriseId: string, id: string): Promise<RevenueRecognition | undefined>;
   appendRevenue(value: RevenueRecognition): Promise<void>;
-  movements(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope): Promise<{ rows: MoneyMovement[]; total: number }>;
+  movements(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope, claim?: MoneyMovement["claim"]): Promise<{ rows: MoneyMovement[]; total: number }>;
   movement(enterpriseId: string, id: string): Promise<MoneyMovement | undefined>;
   movementByBankReference(enterpriseId: string, accountId: string, kind: MoneyMovement["kind"], bankReference: string): Promise<MoneyMovement | undefined>;
   saveMovement(value: MoneyMovement, expectedRevision: number): Promise<void>;
@@ -59,7 +59,7 @@ export interface SettlementRepository {
   businessCharges(enterpriseId: string, business: BusinessReference): Promise<Charge[]>;
   /** 内部候选定位，不是客户可读范围；调用方须逐原业务复权后才能投影。 */
   scanCustomerReceivableIds(enterpriseId: string, customerId: string, after: string | undefined, limit: number): Promise<string[]>;
-  businessMovements(enterpriseId: string, business: BusinessReference): Promise<MoneyMovement[]>;
+  businessMovements(enterpriseId: string, business: BusinessReference, claim?: MoneyMovement["claim"]): Promise<MoneyMovement[]>;
   businessCosts(enterpriseId: string, business: BusinessReference): Promise<CostAllocation[]>;
   closeouts(enterpriseId: string, business: BusinessReference): Promise<Closeout[]>;
   appendCloseout(value: Closeout): Promise<void>;

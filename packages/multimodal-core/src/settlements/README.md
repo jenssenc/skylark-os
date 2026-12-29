@@ -242,6 +242,8 @@ operator定义在 [PAYMENT_ORDER_HTTP](payment-orders/http.ts)，client定义在
 对账单提供客户／供应商两种显式目录选择，沿既有`PartyQuery.kind`和同范围分页，不按应收／应付排除真实理赔主体，也不把页面类型写入账单。原费用行、对方、方向和历史主体仍由[账单服务](statements.ts)复核。[目录控件](../../admin/settlements/shared.tsx)按当前会话、企业和类型隔离检索，核返回范围，刷新期间保留原关联值但不提供缓存选项。两份新增后台助手须随原表单纳入中心包资产；没有新增HTTP、权限、资金账或迁移，真实HTTP／页面／银行核实仍待固定宿主验收。
 
 
+在[理赔费用详情](../../admin/settlements/detail.tsx)可核对[同笔赔付或追偿的原始凭证](../../admin/settlements/claim-movement.tsx)，含未核销、待核和结果未明的款项。[收付款查询](money.ts)按 `claimChargeId` 复权原债务，[费用查询](charges.ts)按 `forMovementId` 读取可供核对的已确认费用。两者在[原仓储](postgres.ts)内按范围筛选后分页。对账建议、核销、原收据和结单共用[同版债务核对](claim-finance/authority.ts)，追偿款不进入通用预收。
+
 ## 独立服务分次验收与收入依据
 
 [createServiceDeliveryPerformanceSource](service-performance.ts)提供原`SettlementSources.performance`读取参加者。原费用的成交服务范围可以由多张客户已验收回执累计完成；10个单位分6／4验收时，第二张回执可给出该原费用的完整履约依据。读取一次完整原回执集合并核不可变版本、当前合同／客户／原计费行和逐对象读权；拒绝重复、跨主体、单位不符、超履行和无客户确认的记录。较早节点不借后来验收提前形成整行收入依据。

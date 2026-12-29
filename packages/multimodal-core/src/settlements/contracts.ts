@@ -297,6 +297,8 @@ export const SettlementQuery = z.object({ offset: z.number().int().min(0).max(10
   counterpartyId: SettlementId.optional(), direction: SettlementDirection.optional(), businessId: SettlementId.optional(), search: z.string().trim().max(160).optional(),
   from: z.string().datetime().optional(), until: z.string().datetime().optional() }).strict();
 export type SettlementQuery = z.infer<typeof SettlementQuery>;
+export const ChargeListQuery = SettlementQuery.extend({ forMovementId: SettlementId.optional() }).strict();
+export const MovementListQuery = SettlementQuery.extend({ claimChargeId: SettlementId.optional() }).strict();
 export const StatementListQuery = SettlementQuery.extend({ statementState: StatementSchema.shape.state.optional(),
   counterpartySearch: z.string().trim().max(160).optional(), payment: z.literal("current").optional(), paymentStatus: StatementPaymentStatus.optional() }).strict();
 export type StatementRepositoryQuery = Omit<z.infer<typeof StatementListQuery>, "payment" | "paymentStatus">;

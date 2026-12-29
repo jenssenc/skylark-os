@@ -23,6 +23,8 @@ import { statementReplacementAction } from "./statement-replacement";
 import { statementPaymentAction } from "./statement-payment";
 import { paymentStatementAction } from "./payment-statement";
 import { SettlementMovementFundingPanel } from "./movement-funding";
+import { ClaimMovements } from "./claim-movement";
+import { claimMovementSource, isClaimMovement, type ClaimMovementSource } from "./claim-movement-source";
 import { claimInvoiceLabel, SettlementChargeBasis } from "./charge-basis";
 import { latestChargePriceReview } from "./charge-source";
 import { CloseoutAdditionalFeeReview, CloseoutChecklist, CloseoutContractFeeReview, CloseoutLines, CloseoutSettlementReview } from "./closeout-review";
@@ -37,7 +39,7 @@ import { PayableInvoiceTrace } from "../invoices/payable-trace";
 import { additionalChargeFromChargeAction } from "./additional-charge-bases";
 import { revenueStageApprovalAction } from "./revenue-stage-approvals";
 import { at, destination, directionLabels, options, permit, settlementPath, SettlementStatus, useSettlementNavigation } from "./shared";
-type Detail = { kind: "charges"; data: z.infer<typeof ChargeDetailSchema> } | { kind: "movements"; data: z.infer<typeof MovementDetailSchema> }
+type Detail = { kind: "charges"; data: z.infer<typeof ChargeDetailSchema>; claimSource?: ClaimMovementSource } | { kind: "movements"; data: z.infer<typeof MovementDetailSchema> }
   | { kind: "refunds"; data: z.infer<typeof RefundSchema> } | { kind: "statements"; data: z.infer<typeof StatementSchema> }
   | { kind: "reconciliations"; data: z.infer<typeof ReconciliationDraftView> };
 const money = (value: string) => <DataTableMoney formatted={`CNY ${value}`} />;
@@ -48,14 +50,14 @@ export function SettlementDetailPage() {
   return <SettlementDetail key={JSON.stringify([queryKey, params])} />;
 }
 function SettlementDetail() {
-  const { params, navigate, can } = useSettlementNavigation(), { enterpriseId, sourceStatementId, sourcePaymentItemId } = params, { request, queryKey } = useCoreRequest();
+  const { params, navigate, can } = useSettlementNavigation(), { enterpriseId, sourceStatementId, sourcePaymentItemId, claimChargeId } = params, { request, queryKey } = useCoreRequest();
   const recordId = params.movementId ?? params.recordId;
   const kind = params.movementId ? "movements" : sourceStatementId || params.businessId ? "charges" : params.kind;
   const session = useCoreSession(), tenantId = session.data?.tenantId;
   const mayRead = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read");
   const readable = mayRead();
   const invoiceReadable = can("invoices:read");
-  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId, sourcePaymentItemId, invoiceReadable],
+  const query = useQuery<Detail>({ queryKey: [...queryKey, "settlement-detail", enterpriseId, kind, recordId, params.businessKind, params.businessId, sourceStatementId, sourcePaymentItemId, claimChargeId, invoiceReadable],
     enabled: readable, gcTime: 0, refetchOnMount: "always", retry: false, queryFn: async ({ signal }) => {
     if (!tenantId || !mayRead()) throw new Error("请先取得当前原账的读取权限");
     if (!["charges", "movements", "refunds", "statements", "reconciliations"].includes(kind)) throw new Error("账务详情类型无效");
@@ -66,6 +68,14 @@ function SettlementDetail() {
     const original = detail.kind === "charges" ? detail.data.charge : detail.kind === "movements" ? detail.data.movement
       : detail.kind === "reconciliations" ? detail.data.draft : detail.data;
     if (original.tenantId !== tenantId || original.enterpriseId !== enterpriseId || original.id !== recordId) throw new Error("账务详情与原企业或记录不一致");
+    if (detail.kind === "charges" && detail.data.charge.source.kind === "claim" && detail.data.charge.state === "confirmed")
+      detail.claimSource = claimMovementSource(detail.data, { tenantId, enterpriseId, chargeId: recordId });
+    if (claimChargeId) {
+      const source = claimMovementSource(await request(settlementPath(enterpriseId, `charges/${encodeURIComponent(claimChargeId)}`), { signal }),
+        { tenantId, enterpriseId, chargeId: claimChargeId });
+      if (detail.kind !== "movements" || !isClaimMovement(source, detail.data.movement))
+        throw new Error("本笔凭证与原理赔费用不符，请返回原费用重新选择");
+    }
     if (sourcePaymentItemId) {
       // 总单拥有方可能是另一企业。按本方子单重读冻结映射，不借总单扩大其他卖方的读权。
       const originalItem = SellerPaymentItemSchema.parse(await request(settlementPath(enterpriseId, `payment-items/${encodeURIComponent(sourcePaymentItemId)}`), { signal }));
@@ -124,11 +134,12 @@ function SettlementDetail() {
     navigate("settlement-detail", { enterpriseId, kind: target, recordId: id });
   };
   const back = sourcePaymentItemId ? destination("settlement-payment-detail", { enterpriseId, kind: "payment-items", recordId: sourcePaymentItemId })
+    : claimChargeId ? destination("settlement-detail", { enterpriseId, kind: "charges", recordId: claimChargeId })
     : params.businessId ? destination("settlement-closeout-business", { enterpriseId, businessKind: params.businessKind, businessId: params.businessId })
     : sourceStatementId ? destination("settlement-detail", { enterpriseId, kind: "statements", recordId: sourceStatementId })
     : destination("settlements-enterprise", { enterpriseId });
   const observer = useFinanceObserver();
-  const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: sourcePaymentItemId ? "返回原付款子单" : params.businessId ? "返回原结单" : sourceStatementId ? "返回原账单" : "返回财务", slot: "navigation", to: back },
+  const actions: CoreAdminPageAction<unknown>[] = [{ id: "back", kind: "navigate", label: sourcePaymentItemId ? "返回原付款子单" : claimChargeId ? "返回原理赔费用" : params.businessId ? "返回原结单" : sourceStatementId ? "返回原账单" : "返回财务", slot: "navigation", to: back },
     { id: "refresh", kind: "command", label: "刷新原账", slot: "tools", intent: "refresh", disabled: !readable || query.isFetching, execute: () => query.refetch({ throwOnError: true }) }];
   const action = (id: SettlementFormKind, target = recordId) => actions.push({ id, kind: "navigate", label: settlementForms[id].title, permissions: permit(settlementForms[id].permission), disabled: blocked, to: actionDestination(enterpriseId, id, target) });
   const go = (id: SettlementFormKind, target: string) => navigate("settlement-form", { enterpriseId, action: id, recordId: target });
@@ -195,7 +206,7 @@ function SettlementDetail() {
       to: settlementSourceDestination(enterpriseId, "reconciliation-from-movement", original.id) });
     const refundApproval = refundChangeApprovalAction(enterpriseId, original);
     if (refundApproval) actions.push({ ...refundApproval, disabled: blocked, slot: "tools" });
-    if (original.enterpriseId === enterpriseId && original.id === recordId && original.kind === "receipt" && original.business) actions.push(
+    if (original.enterpriseId === enterpriseId && original.id === recordId && original.kind === "receipt" && !original.claim && original.business) actions.push(
       { ...prepaidSurplusAction(original.enterpriseId, original.counterpartyId, original.business, original.id), disabled: blocked, slot: "tools" },
       { ...prepaidCarryoverListAction(original.enterpriseId, original.counterpartyId, original.business), disabled: blocked, slot: "tools" });
     if (value.data.movement.state === "pending") action("save-movement");
@@ -278,6 +289,7 @@ function SettlementDetail() {
           { key: "amount-source", label: "金额依据", value: value.data.charge.amountEvidence, wide: true }
         ]} /></ListSection>
         <ListSection title="原计费与核准依据"><SettlementChargeBasis charge={value.data.charge} invoiceReadable={invoiceReadable} /></ListSection>
+        {value.claimSource && <ClaimMovements enterpriseId={enterpriseId} source={value.claimSource} />}
         {value.data.charge.direction === "payable" && value.data.charge.state === "confirmed" && value.data.charge.enterpriseId === enterpriseId
           && value.data.charge.id === recordId && query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle"
           && <PayableInvoiceTrace charge={value.data.charge} />}
@@ -313,7 +325,10 @@ function SettlementDetail() {
       </RecordDetailStack>}
       {value?.kind === "movements" && <RecordDetailStack>
         <ListSection title="款项与真实资金状态"><RecordFacts items={[
-          { key: "kind", label: "款项方向", value: value.data.movement.kind === "receipt" ? "收款／预收" : "付款／预付" },
+          { key: "kind", label: "款项方向", value: value.data.movement.claim
+            ? (value.data.movement.kind === "receipt" ? "供应商追偿收款" : "客户赔付付款")
+            : (value.data.movement.kind === "receipt" ? "收款／预收" : "付款／预付") },
+          ...(value.data.movement.claim ? [{ key: "claim", label: "原理赔", value: `${value.data.movement.claim.id} · 修订 ${value.data.movement.claim.revision}` }] : []),
           { key: "recorded", label: "录入款项金额", value: money(value.data.movement.amount) },
           { key: "parties", label: "实际收付人", value: `${value.data.movement.actualPayer} → ${value.data.movement.actualPayee}` },
           { key: "account", label: "原企业账户", value: `${value.data.movement.accountSnapshot.accountName} · 尾号${value.data.movement.accountSnapshot.accountNumber.slice(-4)}` },

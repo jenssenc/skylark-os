@@ -1,11 +1,46 @@
-/** 原收付款表单的理赔来源选择；只读已有费用，选入原引用，保存仍交原财务服务核权。 */
+/** 理赔费用与原凭证双向查阅。选入原引用后，保存仍交原财务服务核权。 */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Button, Form, Input, QueryState, useCoreRequest, useCoreSession } from "@rental-os/platform-admin/core";
-import { RecordFacts } from "@rental-os/platform-admin/ui";
-import { SettlementId } from "../../src/settlements/contracts";
-import { claimMovementSource, type ClaimMovementSource } from "./claim-movement-source";
-import { settlementPath, useSettlementNavigation } from "./shared";
+import { DataTableMoney, RecordFacts } from "@rental-os/platform-admin/ui";
+import { MovementPage, SettlementId, type MoneyMovement } from "../../src/settlements/contracts";
+import { columnRole, MultimodalList, RowAction, RowActions, shortAt, ShortCode } from "../list-ui";
+import { claimMovementSource, isClaimMovement, type ClaimMovementSource } from "./claim-movement-source";
+import { settlementPath, SettlementStatus, useSettlementNavigation } from "./shared";
+
+/** 已登记而尚未核销的款项也须可查，不能靠核销行反推凭证集合。 */
+export function ClaimMovements({ enterpriseId, source }: { enterpriseId: string; source: ClaimMovementSource }) {
+  const { request, queryKey } = useCoreRequest(), session = useCoreSession(), { can, navigate } = useSettlementNavigation();
+  const [{ offset, limit }, setPage] = useState({ offset: 0, limit: 20 });
+  const tenantId = session.data?.tenantId, claimChargeId = source.chargeId;
+  const readable = () => Boolean(tenantId) && session.isCurrent("multimodal") && can("settlements:read");
+  const key = [...queryKey, "claim-movements", enterpriseId, claimChargeId, source.fields, offset, limit];
+  const query = useQuery({ queryKey: key, enabled: readable(), gcTime: 0, refetchOnMount: "always", retry: false,
+    queryFn: async ({ signal }) => {
+      const page = MovementPage.parse(await request(settlementPath(enterpriseId, "movements"), {
+        params: { claimChargeId, offset, limit }, signal, retryAuthentication: false
+      }));
+      signal.throwIfAborted();
+      if (!readable() || page.rows.some(row => row.tenantId !== tenantId || row.enterpriseId !== enterpriseId || !isClaimMovement(source, row)))
+        throw new Error("凭证与当前企业或理赔确认版本不符，请刷新原费用");
+      return page;
+    } });
+  if (!readable()) return null;
+  if (query.fetchStatus === "paused") return <Alert type="warning" title="理赔凭证读取已暂停，请恢复连接后刷新" />;
+  const page = query.isSuccess && query.isFetchedAfterMount && !query.isPlaceholderData && !query.isFetching ? query.data : undefined;
+  return <MultimodalList<MoneyMovement> title={source.directionLabel + "凭证"} rowKey="id" queryKey={key}
+    query={{ ...query, data: page }} emptyText="本笔理赔尚无收付款凭证"
+    pagination={{ offset, limit, onChange: (offset, limit) => setPage({ offset, limit }) }} columns={[
+      { title: "凭证号", key: "id", ...columnRole.primary(158), render: (_, row) => <ShortCode value={row.id} /> },
+      { title: "发生时间", key: "occurred", ...columnRole.dateTime(), render: (_, row) => shortAt(row.occurredAt) },
+      { title: "登记金额", key: "amount", ...columnRole.money(), render: (_, row) => <DataTableMoney formatted={"CNY " + row.amount} /> },
+      { title: "核实状态", key: "state", ...columnRole.status(), render: (_, row) => <SettlementStatus state={row.state} /> },
+      { title: "操作", ...columnRole.actions(114), render: (_, row) => <RowActions><RowAction disabled={!page} onClick={() => {
+        if (!readable() || !page?.rows.includes(row)) throw new Error("请重新读取本笔理赔凭证");
+        navigate("settlement-claim-movement", { enterpriseId, claimChargeId, movementId: row.id });
+      }}>{row.state === "unknown" ? "核对原结果" : "查看原凭证"}</RowAction></RowActions> }
+    ]} />;
+}
 
 interface Props { enterpriseId: string; disabled: boolean; initialChargeId?: string; onSelect(source: ClaimMovementSource): void }
 export function ClaimMovementSelector(props: Props) {

@@ -15,14 +15,14 @@ async function assertRefundAuthority<Native extends object>(context: PrepaidCont
   await assertPrepaidBusiness(context, options.runner, selection.customerId, selection.business);
   const repository = context.store.settlements, movement = await repository.movement(selection.enterpriseId, selection.movementId);
   if (!movement || movement.id !== refund.movementId || movement.id !== selection.movementId || movement.enterpriseId !== context.enterprise.id
-    || movement.tenantId !== context.access.tenantId || movement.kind !== "receipt" || movement.counterpartyId !== selection.customerId
+    || movement.tenantId !== context.access.tenantId || movement.claim || movement.kind !== "receipt" || movement.counterpartyId !== selection.customerId
     || !samePrepaidBusiness(movement.business, selection.business) || refund.tenantId !== movement.tenantId || refund.enterpriseId !== movement.enterpriseId) return prepaidDenied();
   for (const line of refund.allocations) {
     const allocation = await repository.allocation(context.enterprise.id, line.allocationId), charge = allocation ? await repository.charge(context.enterprise.id, allocation.chargeId) : undefined;
     if (!allocation || allocation.kind !== "allocate" || allocation.id !== line.allocationId || allocation.movementId !== movement.id
       || allocation.tenantId !== movement.tenantId || allocation.enterpriseId !== movement.enterpriseId || !charge
       || charge.tenantId !== movement.tenantId || charge.enterpriseId !== movement.enterpriseId || charge.counterpartyId !== selection.customerId
-      || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, selection.business)) return prepaidDenied();
+      || charge.claim || charge.source.kind === "claim" || charge.direction !== "receivable" || !samePrepaidBusiness(charge.business, selection.business)) return prepaidDenied();
   }
 }
 export async function preparePrepaidRefundIn<Native extends object>(context: PrepaidContext, joined: PrepaidRepositories<Native>, options: PrepaidOptions<Native>, input: unknown) {
@@ -70,7 +70,7 @@ export async function prepaidRefundSourceIn<Native extends object>(context: Prep
   await assertPrepaidActor(context, options.runner);
   const movement = await context.store.settlements.movement(context.enterprise.id, movementId);
   if (!movement || movement.id !== movementId || movement.tenantId !== context.access.tenantId || movement.enterpriseId !== context.enterprise.id
-    || movement.kind !== "receipt" || !movement.business) return;
+    || movement.claim || movement.kind !== "receipt" || !movement.business) return;
   const selection = { enterpriseId: context.enterprise.id, customerId: movement.counterpartyId, business: movement.business, movementId };
   const raw = await options.finalBasisIn(context, selection, joined), basis = raw ? FinalPrepaidBasis.parse(raw) : null;
   if (!basis || basis.refundSourceId !== sourceId) return;

@@ -24,6 +24,9 @@ type Kind = keyof typeof tables;
 type Value = Charge | ChargeAdjustment | RevenueRecognition | MoneyMovement | SettlementAllocation | Refund | Statement | CostAllocation | Closeout | ReconciliationDraft;
 type Row = { id: string; revision: bigint | number; body: unknown };
 type Column = [Sql, string | number | Date | null | Sql];
+function claimPredicate(claim: MoneyMovement["claim"]) {
+  return claim ? sql`AND "business_kind"='transport' AND "body"->'claim'=CAST(${JSON.stringify(claim)} AS JSONB)` : empty;
+}
 export class PostgresSettlementRepository implements SettlementRepository {
   readonly paymentOrders: PostgresPaymentOrderRepository;
   constructor(private readonly tx: MultimodalSqlTransaction, private readonly tenantId: string, private readonly writable: boolean) {
@@ -91,9 +94,18 @@ export class PostgresSettlementRepository implements SettlementRepository {
     const prior = await this.find(kind, schema, value.enterpriseId, sql`id=${value.id}`);
     if (!prior || prior.revision !== expectedRevision) throw new MultimodalError("revision_conflict", "原账修订已变化"); return prior;
   }
-  charges(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope) {
+  charges(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope, forMovement?: Pick<MoneyMovement, "business" | "claim" | "kind" | "counterpartyId">) {
+    let candidate = empty;
+    if (forMovement) {
+      const { business, claim, kind, counterpartyId } = forMovement;
+      const debt = claim ? sql`"source_kind"='claim' AND "source_id"=${claim.id} AND "source_line"='claim'
+        AND "body" #>> '{claim,claimRevision}'=${String(claim.revision)}` : sql`"source_kind"<>'claim'`;
+      candidate = sql`AND "state"='confirmed' AND "counterparty_id"=${counterpartyId}
+        AND "direction"=${kind === "receipt" ? "receivable" : "payable"} AND (${debt})
+        ${business ? sql`AND "business_kind"=${business.kind} AND "business_id"=${business.id}` : empty}`;
+    }
     return this.page("charge", ChargeSchema, enterpriseId, query, sql`${query.counterpartyId ? sql`AND counterparty_id=${query.counterpartyId}` : empty}
-      ${query.direction ? sql`AND direction=${query.direction}` : empty} ${query.businessId ? sql`AND business_id=${query.businessId}` : empty}`, scope);
+      ${query.direction ? sql`AND direction=${query.direction}` : empty} ${query.businessId ? sql`AND business_id=${query.businessId}` : empty} ${candidate}`, scope);
   }
   charge(enterpriseId: string, id: string) { return this.find("charge", ChargeSchema, enterpriseId, sql`id=${id}`); }
   async receivableRevision(enterpriseId: string, id: string, revision: number) {
@@ -209,9 +221,10 @@ export class PostgresSettlementRepository implements SettlementRepository {
     assertRevenueRegions(value);
     return this.save("revenue", value, 0, [[sql`charge_id`, value.chargeId], [sql`performance_id`, value.performanceId], [sql`original_id`, value.originalId], [sql`kind`, value.kind], [sql`recognized_at`, new Date(value.recognizedAt)]]);
   }
-  movements(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope) {
+  movements(enterpriseId: string, query: SettlementQuery, scope?: SettlementReadScope, claim?: MoneyMovement["claim"]) {
     return this.page("movement", MoneyMovementSchema, enterpriseId, query, sql`${query.counterpartyId ? sql`AND counterparty_id=${query.counterpartyId}` : empty}
-      ${query.direction ? sql`AND kind=${query.direction === "receivable" ? "receipt" : "payment"}` : empty} ${query.businessId ? sql`AND business_id=${query.businessId}` : empty}`, scope);
+      ${query.direction ? sql`AND kind=${query.direction === "receivable" ? "receipt" : "payment"}` : empty} ${query.businessId ? sql`AND business_id=${query.businessId}` : empty}
+      ${claimPredicate(claim)}`, scope);
   }
   movement(enterpriseId: string, id: string) { return this.find("movement", MoneyMovementSchema, enterpriseId, sql`id=${id}`); }
   movementByBankReference(enterpriseId: string, accountId: string, kind: MoneyMovement["kind"], bankReference: string) {
@@ -347,7 +360,10 @@ export class PostgresSettlementRepository implements SettlementRepository {
       ${after ? sql`AND id>${after}` : empty} ORDER BY id LIMIT ${limit}`);
     return rows.map(row => row.id);
   }
-  businessMovements(enterpriseId: string, business: BusinessReference) {
+  businessMovements(enterpriseId: string, business: BusinessReference, claim?: MoneyMovement["claim"]) {
+    // 理赔款必须直接绑定原合同，包括尚未核销的凭证。普通合付款仍按原分配关系查找。
+    if (claim) return this.list("movement", MoneyMovementSchema, enterpriseId,
+      sql`"business_kind"=${business.kind} AND "business_id"=${business.id} ${claimPredicate(claim)}`);
     return this.list("movement", MoneyMovementSchema, enterpriseId, sql`(business_kind=${business.kind} AND business_id=${business.id}) OR id IN
       (SELECT a.movement_id FROM "multimodal_settlement_allocations" a INNER JOIN "multimodal_charges" c ON c.tenant_id=a.tenant_id AND c.enterprise_id=a.enterprise_id AND c.id=a.charge_id
       WHERE a.tenant_id=${this.tenantId} AND a.enterprise_id=${enterpriseId} AND c.business_kind=${business.kind} AND c.business_id=${business.id})`);
