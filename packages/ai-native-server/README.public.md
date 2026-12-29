@@ -45,6 +45,7 @@
 - `task-transitions` 的 `taskTransitionProjection` 只依据宿主读取的事实计算修订、租约条件、原计量查询和事件字段。它不持有数据库连接，也不授予执行权。宿主须在原事务内加锁，重新核对当前权限，检查实际更新行数并写入原事件。
 - `task-measured-effects` 在实际调用前保存原开始标记，测量原注册工具的活动时间与正文 UTF-8 字节，并与同一 Runner 资源账结清。恢复只读原 Artifact。模型步骤须接原 Gateway 调用准备与同一账本的 `readDispatch`，该模块不会选供应商或派发模型。
 - `runtime/budget/public-budget-ledger` 的 `OperatorTenantInvocationStore` 复用原调用登记、租约和预算绑定。该适配入口仅接受运营人员的租户身份。工作空间、平台仍按各自的当前主体核定。宿主须提供原 Task 事务、冻结输入和工具校验。`readGatewayConfigurationProfile` 只供服务端核对当前配置，不授予发送权限。
+- `OperatorTenantCallPricing` 和 `OperatorTenantRecordedPricing` 沿同一预算出口复核当前身份、原调用、价格版本与有效期。租户入口限运营人员，工作空间保留原受众。`GatewayPricingHistory` 只返回原价和输入上界凭据，读取凭据不授予新预占或派发权。
 - `gateway-admission` 提供租户级原调用的 `admission` 和 `dispatch` 参加者。使用同一严格 Task 事务边界和当次 `identities`，新建与领取须先绑定原 Invocation、当前主体、配置及期限；只有原令牌可以记录其终态。实际发送仍需原 Gateway 的路由、单账和末次授权。
 - `public-tenant-gateway` 将已发布文本步骤的原输入、当前路由及预算接入 C03 和原单账。向 `createPublicTenantTaskGateway` 提供同一次已绑定的 `public-tenant-task-authority`、同一个 Task 边界、进程共享容量门、当前预算动作／权益判断、正式连接和注册协议适配器。将 `invocations`、`tools` 和 `dispatchEvidence` 交给原 Runner 测量。`recovery` 只按原调用读账，或按原已证明的未发／用量办理释放与结清。
 - `model-configuration` 的 `createPublicTenantInvocationConfiguration` 读取原租户模式和加密 BYOK 连接，平台托管连接沿 `PrismaPlatformModelConnection`。两者均需当次执行权。管理设置、正常请求路由、场景输入发布、有效能力证明及正式费率／输入上限由现有授权入口提供。

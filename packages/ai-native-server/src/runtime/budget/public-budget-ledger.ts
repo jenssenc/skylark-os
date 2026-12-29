@@ -35,6 +35,15 @@ export { gatewayBudgetPrincipal, gatewayOperatorTenantBudgetPrincipal, gatewayPl
   type GatewayPlatformBudgetPrincipal } from './gateway-budget-principal';
 export { OperatorTenantInvocationStore, readGatewayConfigurationProfile, type GatewayInvocationReader,
   type OperatorTenantInvocationChecks, type RegisterGatewayInvocation } from './prisma-gateway-invocation.store';
+export { gatewayPricingSelectionSchema, gatewayPriceBillingSchema, gatewayPriceEvidenceSchema,
+  gatewayInputBoundEvidenceSchema, priceGatewayTokens, priceGatewayTokenBound,
+  type GatewayPricingSelection, type GatewayPriceEvidence, type GatewayInputBoundEvidence } from './gateway-pricing-evidence';
+export { GatewayInputBoundNotFoundError, gatewayPricingInvocationSelect,
+  platformReviewedPricePayloadSchema, platformReviewedPriceReference,
+  type GatewayPricingRecordDb, type GatewayPricingEvidenceSource } from './prisma-gateway-price-store';
+export { GatewayPricingHistory } from './prisma-gateway-price-store';
+export { OperatorTenantCallPricing } from './gateway-call-pricing';
+export { OperatorTenantRecordedPricing } from './gateway-recorded-pricing';
 export { PersistentGatewayBudget } from './persistent-gateway-budget';
 export { PrismaGatewayAccountingFacts, checkedAccountingCall, type GatewayActualUsagePricing,
   type GatewayAccountingFacts } from './prisma-gateway-accounting-facts';

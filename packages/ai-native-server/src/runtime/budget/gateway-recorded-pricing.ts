@@ -9,8 +9,8 @@ import type { GatewayActualUsagePricing } from './prisma-gateway-accounting-fact
 import type { BudgetGatewayBindingSource } from './budget-gateway-adapter';
 import type { GatewayInvocationStore } from './prisma-gateway-invocation.store';
 import { PrismaGatewayPricingRecords, gatewayPricingInvocationSelect, type GatewayPricingRecordDb } from './prisma-gateway-price-store';
-import { priceGatewayTokens, priceGatewayTokenBound } from './gateway-pricing-evidence';
-import { gatewayBudgetPrincipal, gatewayTenantBudgetPrincipal } from './gateway-budget-principal';
+import { priceGatewayTokens, priceGatewayTokenBound, type GatewayInputBoundEvidence } from './gateway-pricing-evidence';
+import { gatewayBudgetPrincipal, gatewayOperatorTenantBudgetPrincipal, gatewayTenantBudgetPrincipal } from './gateway-budget-principal';
 import { quantityAtoms, sameUnit } from './budget-quantity';
 import { ensurePlatformCreditPolicy, platformCreditScene } from './platform-credit-policy';
 
@@ -27,9 +27,15 @@ export class GatewayRecordedPricing implements BudgetQuotePort, GatewayActualUsa
     private readonly bindings: BudgetGatewayBindingSource, private readonly consumer: 'tenant' | 'workspace' = 'workspace') {
     this.records = new PrismaGatewayPricingRecords(db);
   }
+  protected tenantSubject(context: AiExecutionContext) { return gatewayTenantBudgetPrincipal(context); }
+  // A new public money quote must cover the serialized input of this call.
+  // Historical usage and receipt reads do not go through quote admission.
+  protected assertMoneyMaterial(bound: GatewayInputBoundEvidence, command: Readonly<BudgetReserveCommand>) {
+    if (!bound.countRequestHash || !command.countRequestHash || bound.maxInputTokens < 1) throw new BudgetError('UNAVAILABLE');
+  }
   private async current() {
     const current = structuredClone(await this.scopes.resolveCurrent());
-    const principal = this.consumer === 'tenant' ? gatewayTenantBudgetPrincipal(current.context) : gatewayBudgetPrincipal(current.context);
+    const principal = this.consumer === 'tenant' ? this.tenantSubject(current.context) : gatewayBudgetPrincipal(current.context);
     const columns = aiPersistenceScopeColumns(current.context.scope);
     if (current.scope.kind !== columns.kind || current.scope.tenantId !== columns.tenantId
       || (current.scope.workspaceId ?? null) !== columns.workspaceId) throw new BudgetError('FORBIDDEN');
@@ -62,9 +68,10 @@ export class GatewayRecordedPricing implements BudgetQuotePort, GatewayActualUsa
       throw new BudgetError('FORBIDDEN');
     // An estimate cannot cap spend. Apply this only on new admission, never
     // to recovery, actual usage or settlement of earlier reservations.
-    if (quantity.unit === 'money' && (proof.evidence.method !== 'certified_tokenizer_bound'
-      || !proof.evidence.countRequestHash || !command.countRequestHash || proof.evidence.maxInputTokens < 1))
-      throw new BudgetError('UNAVAILABLE');
+    if (quantity.unit === 'money') {
+      if (proof.evidence.method !== 'certified_tokenizer_bound') throw new BudgetError('UNAVAILABLE');
+      this.assertMoneyMaterial(proof.evidence, command);
+    }
     // The intent describes the task, not the adapter's final input. A price
     // may only cover the material for which the bound was actually issued.
     if ((proof.evidence.method === 'provider_count_tokens_receipt' || proof.evidence.countRequestHash !== undefined)
@@ -160,4 +167,9 @@ export class GatewayRecordedPricing implements BudgetQuotePort, GatewayActualUsa
     await this.recheck(current);
     return actual;
   }
+}
+
+/** The operator adapter retains the workspace principal for workspace calls. */
+export class OperatorTenantRecordedPricing extends GatewayRecordedPricing {
+  protected override tenantSubject(context: AiExecutionContext) { return gatewayOperatorTenantBudgetPrincipal(context); }
 }

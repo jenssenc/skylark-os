@@ -158,6 +158,8 @@ TaskCenter的`verification`通过[交付条件读者](src/runtime/task-center-go
 
 [调用登记与预算绑定](src/runtime/budget/prisma-gateway-invocation.store.ts)复用同版公共服务的 `OperatorTenantInvocationStore`。租户入口限运营人员，工作空间客户仍用原客户身份。冻结输入、模型策略、图像和语音检查及探测命令仍由[原宿主](src/runtime/budget/prisma-gateway-invocation-bindings.ts)核定。
 
+[按次计量](src/runtime/budget/gateway-call-pricing.ts)和[原价计量](src/runtime/budget/gateway-recorded-pricing.ts)复用公共账本的计价、收据与实际用量结算。Rental 独立认证的输入上界可绑定冻结意图。计数请求或证据含输入摘要时，金额报价要求双方摘要一致且输入上界为正。公共服务的新金额报价始终要求实际输入摘要。旧账恢复沿原记录核定，不能据此重发。
+
 [公共租户 Gateway](src/public-tenant-gateway.ts) 将已发布文本步骤接到原 C03、路由、容量、准入和财务账。宿主用同一严格 Task 边界、请求权威及当前预算动作策略组装，把 `invocations`、`tools`、`dispatchEvidence` 交给原 Runner 测量。`model-configuration` 提供原配置和加密连接的执行读取。平台计费依赖同一原 Invocation 的有效费率与输入上限，BYOK 只记录原调用和实际用量。`recovery` 按原调用或预留定位，不重发；原未发和原用量各有独立证据与权限。HTTP、场景发布、能力证明生产和价格上限发布由正式宿主接入。
 
 [公共协议注册](src/model-adapters.ts) 与 Rental 共用 [Chat Completions](src/runtime/chat-completions.protocol.ts)、[Responses／Messages](src/runtime/native-messages.protocol.ts) 和[受控 HTTPS](src/runtime/model-egress.transport.ts)。供应商端点和凭据来自原 Vault，协议编码、流解析、取消、错误、原用量及输入摘要保持在适配层。Rental 的[订单解释工具合同](src/runtime/rental-model-protocol-policy.ts)作为服务器贡献接入同一协议，保留原工具名、版本、参数规则及 Native 结果绑定。

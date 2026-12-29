@@ -102,3 +102,22 @@ export class PrismaGatewayPricingRecords {
     return { id, hash: row.payloadHash, evidence, price };
   }
 }
+
+/** Compatibility readers expose only the original projection. Review details
+ * and adoption checks belong to the current platform/tenant rate service. */
+export class GatewayPricingHistory {
+  private readonly records;
+  constructor(db: GatewayPricingRecordDb) { this.records = new PrismaGatewayPricingRecords(db); }
+  priceId(scopeId: string, configurationHash: string, priceVersion: string) {
+    return this.records.priceId(scopeId, configurationHash, priceVersion);
+  }
+  boundId(scopeId: string, invocationId: string) { return this.records.boundId(scopeId, invocationId); }
+  async price(scopeId: string, configurationHash: string, priceVersion: string) {
+    const { reviewedScene: _, ...price } = await this.records.price(scopeId, configurationHash, priceVersion);
+    return price;
+  }
+  async bound(scopeId: string, invocationId: string) {
+    const { price: { reviewedScene: _, ...price }, ...bound } = await this.records.bound(scopeId, invocationId);
+    return { ...bound, price };
+  }
+}
