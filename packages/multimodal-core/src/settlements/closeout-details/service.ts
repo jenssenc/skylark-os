@@ -98,6 +98,14 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
         const value = await joined.store.exceptions.get("delivery", doc.id);
         if (!value || value.id !== doc.id || !belongs(value)) return deny();
         await options.exceptions().assertReadIn(joined, { kind: "delivery", value }, id);
+        if (doc.receipt) {
+          const saved = await joined.store.exceptions.version("delivery", doc.id, Number(doc.version));
+          if (!saved || saved.id !== doc.id || !belongs(saved) || String(saved.revision) !== doc.version || saved.state !== "confirmed"
+            || saved.state !== doc.state || doc.receipt.signedAt !== (saved.signature?.signedAt ?? null)
+            || doc.receipt.method !== (saved.signature?.method ?? null) || doc.receipt.authorityRevision !== (saved.signature?.authorityRevision ?? null)
+            || doc.receipt.releaseRevision !== (saved.release?.deliveryRevision ?? null) || doc.receipt.pickupRevision !== (saved.pickupCheck?.deliveryRevision ?? null)
+            || doc.receipt.fileVersion !== (saved.proxy?.verification?.document?.version ?? null)) return deny();
+        }
       } else {
         const value = await joined.store.waybills.get("document", doc.id);
         if (!value || value.id !== doc.id || value.tenantId !== access.tenantId || value.operatorEnterpriseId !== id

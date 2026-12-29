@@ -438,10 +438,28 @@ const obligationStatus = new Map([
 const reportDocumentNames = new Map<string, string>(Object.entries({ ...documentTypes, waybill: "运单", delivery: "签收回单",
   transport_document_draft: "运输单证草稿", transport_document: "联运单证", service_delivery: "服务回执" }));
 const signedStates = new Map([["pending_review", "签发待核验"], ["recorded", "已核实签发"], ["returned", "已退回补正"], ["invalidated", "已失效"]]);
-const coverageStates = { covered: "数量相符", missing: "缺单证", short: "分配不足", excess: "超额分配", review: "须核实", operator: "受托方核对" };
+const coverageStates = { covered: "数量相符", missing: "缺单证", short: "分配不足", excess: "超额分配", review: "须核实",
+  expired: "原件到期", file_pending: "原件版本待核", operator: "受托方核对" };
+type ReportDocument = NonNullable<Closeout["details"]>["documents"][number];
+const receiptStates = {
+  matched: "原签收依据相符", original_pending: "核对签收收据与原运单", authority_pending: "核对签署时的授权与货物范围",
+  release_pending: "核对本批放货指令", pickup_pending: "核对自提人车凭据", file_pending: "核对纸签原件与独立复核"
+};
+
+function receiptBasis(doc: ReportDocument) {
+  const proof = doc.receipt;
+  if (!proof) return doc.kind === "delivery" && doc.state === "confirmed" ? "原报告未列回单依据" : "";
+  const parts = [proof.method === "customer_platform" ? "本人签收" : proof.method === "external_receipt" ? "纸签代录" : "签收方式待核"];
+  if (proof.signedAt) parts.push(at(proof.signedAt));
+  if (proof.authorityRevision) parts.push(`授权 v${proof.authorityRevision}`);
+  if (proof.releaseRevision) parts.push(`放货 v${proof.releaseRevision}`);
+  if (proof.pickupRevision) parts.push(`自提核验 v${proof.pickupRevision}`);
+  if (proof.fileVersion) parts.push(`纸签原件 ${at(proof.fileVersion)}`);
+  return parts.join(" · ");
+}
 const serviceEvidenceStates = new Map([["submitted", "待验收"], ["accepted", "已验收"], ["disputed", "验收有异议"]]);
 
-function reportDocumentState(doc: NonNullable<Closeout["details"]>["documents"][number]) {
+function reportDocumentState(doc: ReportDocument) {
   return (doc.kind === "delivery" ? exceptionStates[doc.state] : doc.kind === "service_delivery" ? serviceEvidenceStates.get(doc.state)
     : doc.kind === "transport_document_draft" ? "草稿" : doc.kind === "transport_document" ? signedStates.get(doc.state) : waybillStates[doc.state]) ?? "待核";
 }
@@ -480,8 +498,10 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
         { title: "单证类别", key: "type", render: (_, row) => row.kind === "through" ? "全程单证" : "分段原单" },
         { title: "应核数量", key: "expected", render: (_, row) => `${row.expected} ${transportUnit(row.unit)}` },
         { title: "单证数量", key: "covered", render: (_, row) => row.covered === null ? "待核" : `${row.covered} ${transportUnit(row.unit)}` },
-        { title: "核对状态", key: "result", ...columnRole.status(120), render: (_, row) => coverageStates[row.state] },
-        { title: "依据与修订", key: "sources", ...columnRole.text(174), render: (_, row) => row.documents.map(doc => `${doc.number} · v${doc.revision}`).join("、") || "—" },
+        { title: "核对状态", key: "result", ...columnRole.status(135), render: (_, row) => coverageStates[row.state],
+          filters: Object.entries(coverageStates).map(([value, text]) => ({ value, text })), onFilter: (key, row) => row.state === key },
+        { title: "依据与修订", key: "sources", ...columnRole.text(192), render: (_, row) => row.documents.map(doc =>
+          `${doc.number} · v${doc.revision}${doc.validUntil ? ` · 有效至 ${at(doc.validUntil)}` : ""}`).join("、") || "—" },
         { title: "操作", key: "open", render: (_, row) => row.kind === "carrier" ? open("waybill", row.sourceId)
           : can("plans:read") && <RowAction disabled={disabled} onClick={() => navigate("transport-plans-documents", {
             enterpriseId, orderId: report.business.id, recordId: row.documents.length === 1 ? row.documents[0].id : "new"
@@ -491,6 +511,11 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
       { title: "单号 / 关联运单", key: "number", ...columnRole.primary(190), render: (_, doc) => doc.number ?? <ShortCode value={doc.id} /> },
       { title: "类型", key: "kind", render: (_, doc) => reportDocumentNames.get(doc.kind) ?? "其他单证" },
       { title: "状态", key: "state", ...columnRole.status(142), render: (_, doc) => reportDocumentState(doc) },
+      ...(details.documents.some(row => row.receipt) ? [
+        { title: "回单依据", key: "receipt", ...columnRole.text(232), render: (_: unknown, doc: ReportDocument) => receiptBasis(doc) || "—" },
+        { title: "回单核对", key: "result", ...columnRole.text(188), render: (_: unknown, doc: ReportDocument) =>
+          doc.receipt ? receiptStates[doc.receipt.status] : "—" }
+      ] : []),
       { title: "版本", dataIndex: "version", ...columnRole.compact(70) },
       { title: "操作", key: "open", render: (_, doc) => open(doc.kind, doc.id) }
     ]} /></ListSection>
@@ -526,10 +551,13 @@ function reportEntries(report: Closeout) {
     if (row.received !== undefined || row.handedOver !== undefined) put("交接", row.cargoId, "本段交接", `实收 ${qty(row.received)}，已交下段 ${qty(row.handedOver)}`);
     if (row.terminatedDelivery !== undefined || row.requiredDelivery !== undefined) put("终止", row.cargoId, "交付义务", `终止 ${qty(row.terminatedDelivery)}，仍应交 ${qty(row.requiredDelivery)}`);
   }
-  for (const doc of report.details?.documents ?? []) put("单证", doc.id, reportDocumentNames.get(doc.kind) ?? "其他单证",
-    `版本 ${doc.version}，${reportDocumentState(doc)}`, JSON.stringify([doc.kind, doc.id]));
+  for (const doc of report.details?.documents ?? []) {
+    put("单证", doc.id, reportDocumentNames.get(doc.kind) ?? "其他单证",
+      `版本 ${doc.version}，${reportDocumentState(doc)}`, JSON.stringify([doc.kind, doc.id]));
+    if (doc.receipt) put("回单依据", doc.id, doc.number ?? "签收批次", `${receiptStates[doc.receipt.status]}，${receiptBasis(doc)}`);
+  }
   for (const row of report.details?.documentLines ?? []) {
-    const refs = row.documents.map(doc => `${doc.number} v${doc.revision}`).join("、");
+    const refs = row.documents.map(doc => `${doc.number} v${doc.revision}${doc.validUntil ? ` 有效至 ${at(doc.validUntil)}` : ""}`).join("、");
     put("单证数量", row.sourceId, row.label, `${coverageStates[row.state]}，应核 ${row.expected}，单证 ${row.covered ?? "待核"} ${transportUnit(row.unit)} ${refs}`,
       JSON.stringify([row.kind, row.sourceId, row.lineId]));
   }

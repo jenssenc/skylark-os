@@ -30,6 +30,7 @@ function IssuedOriginal({ row, source }: { row: Exclude<TransportDocument, { sta
       { key: "previous", label: "依据修订", value: signed.previousRevision ?? "首次签发" },
       { key: "signed", label: "实际签发人", value: signed.signedBy },
       { key: "time", label: "签发时间", value: at(signed.issuedAt) },
+      { key: "expiry", label: "原件有效期截止", value: signed.validUntil ? at(signed.validUntil) : "未注明" },
       { key: "original", label: signed.method === "paper" ? "纸质原件档案号" : "外部电子原件号", value: signed.originalReference },
       { key: "proof", label: "签署凭证", value: signed.evidence, wide: true },
       { key: "file", label: "本版原件", value: signed.originalFile ? `${signed.originalFile.fileName} · ${at(signed.originalFile.version)}` : "按原件档案号核对" },
@@ -89,6 +90,7 @@ function SignatureFields({ source, issued, disabled }: { source: TransportDocume
     {textField(["number"], "实际签发单证号", 160, disabled)}
     {textField(["signedBy"], "实际签发人", 160, disabled)}
     {dateField(["issuedAt"], "签发时间", disabled)}
+    {dateField(["validUntil"], "原件有效期截止（有载明时填写）", disabled, false)}
     <Form.Item name="method" label="签章来源" rules={[{ required: true }]}>
       <Select disabled={disabled} options={[{ value: "paper", label: "纸质签署" }, { value: "external_electronic", label: "外部电子签署" }]} />
     </Form.Item>
@@ -174,6 +176,7 @@ function Documents() {
     if (file && !originalFile) throw new Error("单证修订已变化，请重新选择本版原件");
     const command = RegisterTransportDocument.parse({ operationId, expectedRevision: current.revision, sourceVersion: source.sourceVersion,
       ...(originalFile ? { originalFile } : {}),
+      ...(values.validUntil ? { validUntil: values.validUntil } : {}),
       purpose: issued ? values.purpose : "initial", signedBy: values.signedBy, number: values.number, method: values.method,
       originalReference: values.originalReference, issuedAt: values.issuedAt, evidence: values.evidence, movementIds: values.movementIds,
       waybillIds: values.waybillIds ?? [], originalIds: values.originalIds ?? [] });

@@ -1,6 +1,7 @@
 /** 待签冻结、纸签代录与已核签收分开；企业不能经外部原件入口自审交付，本人签署沿原收货授权。 */
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { z } from "zod";
+import { MultimodalError } from "../contracts";
 import { compare, decimal } from "../billing/decimal";
 import type { Order } from "../orders/contracts";
 import { expectPlanRevision } from "../transport-plans/context";
@@ -9,14 +10,63 @@ import { ConfirmDelivery, DeliveryConfirmationPreview, DeliverySchema, Exception
   VerifyDeliveryPickup, type Delivery, type ReceiptAuthority } from "./contracts";
 import { exceptionDenied, type ExceptionsWorkflow } from "./context";
 import type { ExceptionCargoTransactions } from "./ledger";
-import type { ExceptionsContext } from "./ports";
-import { DeliveryProxyTransactions } from "./delivery-proxies";
+import type { ExceptionsContext, StoredExceptionsReceipt } from "./ports";
+import { authorityAtSignature, DeliveryProxyTransactions } from "./delivery-proxies";
 import { commitDeliveryConfirmationIn } from "./delivery-confirmation";
 import { deliveryBoxScopeIn, prepareSealedDeliveryIn, receiveSealedDeliveryIn } from "./sealed-delivery";
 
 export class DeliveryTransactions {
   readonly proxies: DeliveryProxyTransactions;
   constructor(readonly workflow: ExceptionsWorkflow, readonly cargo: ExceptionCargoTransactions) { this.proxies = new DeliveryProxyTransactions(workflow, cargo); }
+
+  /** 结单只按原签收时点核授权。后续撤权、退货或分拆不覆盖历史签收，也不重算实物。 */
+  async reviewConfirmationIn(context: ExceptionsContext, order: Order, delivery: Delivery, receipts: StoredExceptionsReceipt[]) {
+    const { signature } = delivery;
+    if (delivery.state !== "confirmed" || !signature || !delivery.resultWaybillRevision) return "original_pending" as const;
+    const paper = signature.method === "external_receipt";
+    const matches = receipts.filter(row => row.records.some(ref => ref.kind === "delivery" && ref.id === delivery.id
+      && ref.revision === delivery.revision && ref.state === "confirmed"));
+    const [receipt] = matches;
+    if (matches.length !== 1 || receipt.actorId !== delivery.updatedBy || receipt.enterpriseId !== order.enterpriseId
+      || receipt.tenantId !== order.tenantId || receipt.orderId !== order.id || receipt.requesterUserId !== order.customerUserId
+      || receipt.action !== (paper ? "verify_delivery_proxy" : "confirm_delivery")
+      || (paper ? receipt.actorEnterpriseId !== delivery.proxy?.verification?.enterpriseId
+        : !!delivery.proxy || receipt.actorEnterpriseId !== null || receipt.actorId !== signature.signerUserId || receipt.actorId !== order.customerUserId))
+      return "original_pending" as const;
+    let pending: "original_pending" | "release_pending" | "pickup_pending" | "file_pending" = "original_pending";
+    try {
+      await this.workflow.assertReceiptFactsIn(context, receipt);
+      const authority = await context.store.exceptions.version("authority", signature.authorityId, signature.authorityRevision);
+      if (!authority || authority.tenantId !== order.tenantId || authority.orderId !== order.id || authority.enterpriseId !== order.enterpriseId
+        || authority.customerUserId !== order.customerUserId || authority.signerName !== signature.signerName
+        || !paper && authority.signerUserId !== signature.signerUserId || !authorityAtSignature(authority, signature.signedAt)
+        || Date.parse(signature.signedAt) < Date.parse(delivery.occurredAt) || Date.parse(signature.signedAt) > Date.parse(delivery.updatedAt))
+        return "authority_pending" as const;
+      const plans = context.store.transportPlans;
+      for (const line of delivery.lines) {
+        const position = order.projectScope ? await plans.projects.version("position", line.positionId, line.expectedRevision)
+          : await plans.version("position", line.positionId, line.expectedRevision);
+        if (!position || !this.cargo.belongs(order, position) || !authority.lineIds.includes(position.lineId)
+          || position.location.kind !== "waybill" || position.location.waybillId !== delivery.waybillId || position.location.phase !== "arrived")
+          return "authority_pending" as const;
+      }
+      pending = "release_pending";
+      if (!delivery.release) return pending;
+      await this.workflow.requireDeliveryReleaseIn(context, order, delivery, signature);
+      pending = "pickup_pending";
+      await this.workflow.requireDeliveryPickupIn(context, order, delivery, signature.signedAt);
+      if (paper) {
+        pending = "file_pending";
+        await this.proxies.assertVerifiedOriginalIn(context, delivery);
+      }
+      return "matched" as const;
+    } catch (error) {
+      // 只返回缺口类别。批次读取权限由结单逐件核实，文件失权不返回原件或下载信息。
+      if (!(error instanceof MultimodalError) || !["state_conflict", "denied", "not_found"].includes(error.code)) throw error;
+      return pending;
+    }
+  }
+
   private async assertHeldForAuthorityIn(context: ExceptionsContext, order: Order, delivery: Delivery, authority: ReceiptAuthority) {
     const facts = await this.cargo.facts(context, order), holds = new Set(delivery.holdIds);
     if (holds.size !== delivery.lines.length || new Set(delivery.lines.map(line => line.positionId)).size !== delivery.lines.length)

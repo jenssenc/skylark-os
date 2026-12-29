@@ -154,7 +154,7 @@ export type TransportDocumentDraft = z.infer<typeof TransportDocumentDraftSchema
 const signedOriginal = {
   purpose: z.enum(["initial", "supplement", "replacement"]), number: title, signedBy: title, issuedAt: At,
   method: z.enum(["paper", "external_electronic"]), originalReference: title, evidence: TransportEvidence,
-  originalFile: AttachmentProof.optional()
+  originalFile: AttachmentProof.optional(), validUntil: At.optional()
 };
 const signedVersion = z.object({ id: Id, revision: TransportRevision }).strict();
 const issuedBatch = CargoLine.extend({ movementId: Id, batchId: Id, revision: TransportRevision,

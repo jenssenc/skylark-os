@@ -202,10 +202,12 @@ export class SettlementCloseoutService {
     const pendingDocuments = details?.documents.filter(row => row.kind === "delivery"
       ? ["offered", "proxy_pending_verify", "proxy_disputed"].includes(row.state)
       : row.kind === "service_delivery" && ["submitted", "disputed"].includes(row.state)) ?? [];
-    const documentGaps = details?.documentLines?.filter(row => ["missing", "short", "excess", "review"].includes(row.state)) ?? [];
+    const documentGaps = details?.documentLines?.filter(row => row.state !== "covered" && row.state !== "operator") ?? [];
     const pendingSignatures = details?.documents.some(row => row.kind === "transport_document" && row.state !== "recorded");
-    const documentsComplete = pendingDocuments.length || documentGaps.length || pendingSignatures ? false : source!.documentsComplete;
-    if (documentGaps.length) reasons.push(`有 ${documentGaps.length} 项单证缺件或货量不符，请逐行核实签发和原单分配`);
+    const receiptGaps = details?.documents.filter(row => row.kind === "delivery" && row.state === "confirmed" && row.receipt?.status !== "matched") ?? [];
+    const documentsComplete = pendingDocuments.length || documentGaps.length || pendingSignatures || receiptGaps.length ? false : source!.documentsComplete;
+    if (receiptGaps.length) reasons.push(`有 ${receiptGaps.length} 份已签回单仍须核对原签收收据、授权、放货或纸签材料`);
+    if (documentGaps.length) reasons.push(`有 ${documentGaps.length} 项单证需核对原件、有效期或分配量`);
     if (transport && (!details?.quantities.length || details.quantities.some(line => line.remaining === null || /[1-9]/.test(line.remaining))
       || details.exceptions.some(row => row.state === "open") || pendingDocuments.length))
       block("请核清实物余量、签收回执和未决异常对本合同的财务影响");

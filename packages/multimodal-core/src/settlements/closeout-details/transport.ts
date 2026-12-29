@@ -27,35 +27,38 @@ async function throughLinesIn<Native extends object>(context: CloseoutDetailsCon
   if (order.projectScope?.mode === "MULTI_DIRECT") return lines;
   const receipts = await signedReceiptBatchesIn(context, order);
   const covered = new Map<string, CloseoutDocumentLine["documents"]>();
-  const unverified = new Set<string>();
+  const unverified = new Map<string, "file_pending" | "expired" | "review">();
+  const documents = options.plans().documents;
   const byReceipt = new Map(receipts.map(row => [row.movementId, row]));
   for (const record of records) {
     const original = await recordedDocumentIn(context, record);
     if (!original) continue;
-    if (original.registration.originalFile) {
-      const documents = options.plans().documents;
+    if (original.registration.validUntil && (!documents || documents.isExpired(original))) {
+      for (const key of original.receiptMovementIds) unverified.set(key, documents ? "expired" : "review");
+    } else if (original.registration.originalFile) {
       try {
         if (!documents) throw new MultimodalError("state_conflict", "缺少联运单证原件核验入口");
         await documents.assertFileIn(context, original);
       } catch (error) {
         if (!(error instanceof MultimodalError) || !["state_conflict", "denied", "not_found"].includes(error.code)) throw error;
-        for (const key of original.receiptMovementIds) unverified.add(key);
+        for (const key of original.receiptMovementIds) unverified.set(key, "file_pending");
       }
     }
     for (const row of original.registration.receipts) {
       const first = byReceipt.get(row.movementId);
       if (!first || requestFingerprint(first) !== requestFingerprint(row)) settlementConflict("已登记单证的实收批次须重新核对");
       const refs = covered.get(row.movementId) ?? [];
-      refs.push({ id: original.id, revision: original.revision, number: original.registration.number });
+      refs.push({ id: original.id, revision: original.revision, number: original.registration.number,
+        ...(original.registration.validUntil ? { validUntil: original.registration.validUntil } : {}) });
       covered.set(row.movementId, refs);
     }
   }
   for (const row of receipts) {
     const documents = covered.get(row.movementId) ?? [];
-    const review = documents.length > 1 || unverified.has(row.movementId);
+    const problem = documents.length > 1 ? "review" : unverified.get(row.movementId);
     lines.push({ kind: "through", sourceId: row.movementId, lineId: row.lineId, label: `${row.title} · ${row.receiptReference}`,
-      expected: row.quantity, unit: row.unit, covered: !review && documents.length === 1 ? row.quantity : null,
-      state: review ? "review" : documents.length === 1 ? "covered" : "missing", documents });
+      expected: row.quantity, unit: row.unit, covered: !problem && documents.length === 1 ? row.quantity : null,
+      state: problem ?? (documents.length === 1 ? "covered" : "missing"), documents });
   }
   return lines;
 }
@@ -150,12 +153,20 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
     documents.push({ id: value.id, kind: value.documentType, number: value.number, state: value.state, version: String(value.revision) });
   }
   const deliveries = byId(DeliverySchema.array().parse(await store.exceptions.records(order.id, "delivery")));
+  const confirmations = deliveries.some(item => item.state === "confirmed")
+    ? await store.exceptions.deliveryReceipts?.(enterpriseId, order.id) ?? [] : [];
   for (const value of deliveries) {
     belongs(value); await exceptions.assertReadIn(context, { kind: "delivery", value }, enterpriseId);
     exactVersion(value, await store.exceptions.version("delivery", value.id, value.revision));
     const waybill = waybills.find(bill => bill.id === value.waybillId);
+    const receipt = value.state === "confirmed" ? {
+      status: await exceptions.deliveries?.reviewConfirmationIn(context, order, value, confirmations) ?? "original_pending" as const,
+      method: value.signature?.method ?? null, signedAt: value.signature?.signedAt ?? null,
+      releaseRevision: value.release?.deliveryRevision ?? null, pickupRevision: value.pickupCheck?.deliveryRevision ?? null,
+      authorityRevision: value.signature?.authorityRevision ?? null, fileVersion: value.proxy?.verification?.document?.version ?? null
+    } : undefined;
     documents.push({ id: value.id, kind: "delivery", state: value.state, version: String(value.revision),
-      ...(waybill ? { number: waybill.number } : {}) });
+      ...(waybill ? { number: waybill.number } : {}), ...(receipt ? { receipt } : {}) });
   }
   const incidents = byId(IncidentSchema.array().parse(await store.exceptions.records(order.id, "incident")));
   for (const value of incidents) {

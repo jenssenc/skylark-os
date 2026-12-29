@@ -1,5 +1,6 @@
 /** 纸签代录只保存待核事实；货主或真实上游异体核验后才进入原签收提交点，同企业/同录入人不能自审。 */
 import { createHash } from "node:crypto";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import type { z } from "zod";
 import { expectPlanRevision } from "../transport-plans/context";
@@ -15,7 +16,7 @@ import type { ExceptionsContext } from "./ports";
 const LegacyDeliveryProxy = RecordDeliveryProxy.omit({ receiptFileId: true });
 type PendingProxyCommand = z.infer<typeof RecordDeliveryProxy> | z.infer<typeof LegacyDeliveryProxy>;
 const awaitingVerification = (delivery: Delivery) => ["proxy_pending_verify", "proxy_disputed"].includes(delivery.state) && Boolean(delivery.proxy);
-function authorityAtSignature(authority: ReceiptAuthority, signedAt: string) {
+export function authorityAtSignature(authority: ReceiptAuthority, signedAt: string) {
   const at = Date.parse(signedAt);
   // 核验的是既成纸签；签署后的过期/撤权不抹掉当时有效的授权，也不允许撤权后的新签署。
   return Date.parse(authority.validFrom) <= at && at <= Date.parse(authority.validUntil)
@@ -24,6 +25,23 @@ function authorityAtSignature(authority: ReceiptAuthority, signedAt: string) {
 
 export class DeliveryProxyTransactions {
   constructor(readonly workflow: ExceptionsWorkflow, readonly cargo: ExceptionCargoTransactions) {}
+
+  /** 放货锁定授权修订。只核纸签发生时的资格，签署后撤销的授权不能用于新的线上签收。 */
+  private async releasedAuthorityIn(context: ExceptionsContext, delivery: Delivery, signedAt: string) {
+    const release = delivery.release;
+    if (!release || Date.parse(signedAt) < Date.parse(release.issuedAt)) return;
+    const repo = context.store.exceptions;
+    const current = await repo.get("authority", release.authorityId);
+    if (!current || current.orderId !== delivery.orderId || current.tenantId !== delivery.tenantId
+      || current.enterpriseId !== delivery.enterpriseId || current.customerUserId !== delivery.customerUserId
+      || !authorityAtSignature(current, signedAt)) return;
+    const original = await repo.version("authority", release.authorityId, release.authorityRevision);
+    if (!original || original.state !== "active" || original.id !== current.id || original.revision !== release.authorityRevision
+      || original.tenantId !== current.tenantId || original.orderId !== current.orderId || original.enterpriseId !== current.enterpriseId
+      || original.customerUserId !== current.customerUserId || !authorityAtSignature(original, signedAt)) return;
+    if (current.revision !== original.revision && (current.state !== "revoked" || current.revision !== original.revision + 1)) return;
+    return original;
+  }
   record(principal: CorePrincipal, enterpriseId: string, id: string, input: unknown) {
     const command = RecordDeliveryProxy.parse(input);
     return this.workflow.execution.run({ principal, permission: "exceptions:manage", purpose: "business", write: true, startsNewBusiness: false }, (store, access) =>
@@ -41,6 +59,7 @@ export class DeliveryProxyTransactions {
       const previous = await this.workflow.get(work, "delivery", id), order = await this.workflow.order(work, previous.orderId);
       await this.workflow.owner(work, order, enterpriseId, "exceptions:confirm", true);
       const authority = await this.workflow.get(work, "authority", command.authorityId); expectPlanRevision(authority, command.expectedAuthorityRevision);
+      if (previous.release && previous.release.authorityId !== authority.id) planConflict("本次代录的授权与原放货指定人不符");
       if (authority.orderId !== order.id || authority.enterpriseId !== order.enterpriseId || !authorityAtSignature(authority, command.signedAt))
         planConflict("原纸签收货授权不覆盖本次实际签署时间");
       const facts = await this.cargo.facts(work, order);
@@ -66,7 +85,14 @@ export class DeliveryProxyTransactions {
       planConflict("该批已有最终签收或数量结果，不能改为代录待核");
     const signedAt = Date.parse(command.signedAt);
     if (signedAt < Date.parse(previous.occurredAt) || signedAt > this.workflow.clock().getTime()) planConflict("纸签实际时间不能早于本批交付或在未来");
-    // 自提必须先有现场核验，否则代录会把尚未核验的批次移出待办理状态。
+    // 新批次放货和自提均须在代录前完成。旧数据缺字段时仍沿原历史核验入口。
+    if (previous.release !== undefined) {
+      const authority = await this.releasedAuthorityIn(context, previous, command.signedAt);
+      if (!authority || authority.signerName !== command.signedBy) return planConflict("请核对本批原放货指令、指定收货人和实际纸签时间");
+      await this.workflow.requireDeliveryReleaseIn(context, order, previous, {
+        authorityId: authority.id, authorityRevision: authority.revision, signedAt: command.signedAt
+      });
+    }
     await this.workflow.requireDeliveryPickupIn(context, order, previous, command.signedAt);
     await this.cargo.confirmationLinesIn(context, order, previous, command.lines, command.signedAt);
     const proxy = DeliveryProxySchema.parse({ recordedOperationId: command.operationId, recordedBy: context.access.userId, recordedEnterpriseId: enterpriseId,
@@ -98,6 +124,34 @@ export class DeliveryProxyTransactions {
       planConflict("原纸签文件依据缺失、范围不符或尚未形成真实内容版本");
     return document;
   }
+  /** 核对已签原件。核验时冻结的文件与当前本批文件须一致，不能重新套用待核页面权限。 */
+  async assertVerifiedOriginalIn(context: ExceptionsContext, delivery: Delivery) {
+    const { signature, proxy } = delivery, verification = proxy?.verification;
+    if (!proxy || !signature || signature.method !== "external_receipt" || signature.signerUserId !== null
+      || proxy.signedBy !== signature.signerName || proxy.signedAt !== signature.signedAt
+      || ![delivery.enterpriseId, delivery.operatorEnterpriseId].includes(proxy.recordedEnterpriseId)
+      || !verification?.document || verification.decision !== "verify"
+      || verification.by !== delivery.updatedBy || verification.by === proxy.recordedBy || verification.enterpriseId === proxy.recordedEnterpriseId
+      || verification.sourceRevision + 1 !== delivery.revision || verification.authorityId !== signature.authorityId
+      || verification.authorityRevision !== signature.authorityRevision || requestFingerprint(proxy.lines) !== requestFingerprint(delivery.actual)
+      || (verification.method === "customer_platform" ? verification.enterpriseId !== null || verification.by !== delivery.customerUserId
+        : verification.enterpriseId !== delivery.enterpriseId)) return planConflict("纸签代录、签署人与核验结果不一致");
+    const original = await context.store.exceptions.operation(proxy.recordedOperationId);
+    if (original.status !== "recorded" || original.receipt.action !== "record_delivery_proxy" || original.receipt.actorId !== proxy.recordedBy
+      || original.receipt.actorEnterpriseId !== proxy.recordedEnterpriseId || original.receipt.orderId !== delivery.orderId
+      || original.receipt.enterpriseId !== delivery.enterpriseId || original.receipt.requesterUserId !== delivery.customerUserId)
+      return planConflict("本次纸签缺少原代录收据");
+    const ref = original.receipt.records[0];
+    if (ref.kind !== "delivery" || ref.id !== delivery.id || ref.state !== "proxy_pending_verify" || ref.revision > verification.sourceRevision)
+      return planConflict("纸签代录批次或修订不一致");
+    const recorded = await context.store.exceptions.version("delivery", delivery.id, ref.revision);
+    if (!recorded?.proxy || recorded.orderId !== delivery.orderId || recorded.waybillId !== delivery.waybillId
+      || requestFingerprint(recorded.proxy) !== requestFingerprint({ ...proxy, verification: null })) return planConflict("原纸签代录内容待核");
+    const document = await this.documentIn(context, delivery, proxy);
+    if (!document.proof || requestFingerprint(document.proof) !== requestFingerprint(verification.document))
+      return planConflict("本批原纸签文件版本或内容已变化");
+  }
+
   private async verificationBasisIn(context: ExceptionsContext, enterpriseId: string | null, id: string, write = false) {
     const delivery = await this.workflow.get(context, "delivery", id);
     await this.workflow.assertReadIn(context, { kind: "delivery", value: delivery }, enterpriseId ?? undefined);
@@ -118,7 +172,9 @@ export class DeliveryProxyTransactions {
       if (!position || !this.cargo.belongs(order, position) || !actual || !cargo || cargo.unit !== position.unit) planConflict("原代录货物行或合同口径不完整");
       return { positionId: position!.id, lineId: position!.lineId, title: cargo!.title, unit: position!.unit, quantity: line.quantity, actual: actual! };
     });
-    const authorities = (await context.store.exceptions.records(order.id, "authority")).filter(authority => authority.tenantId === context.access.tenantId
+    const designated = await this.releasedAuthorityIn(context, delivery, proxy.signedAt);
+    const candidates = delivery.release === undefined ? await context.store.exceptions.records(order.id, "authority") : designated ? [designated] : [];
+    const authorities = candidates.filter(authority => authority.tenantId === context.access.tenantId
       && authority.enterpriseId === order.enterpriseId && authority.customerUserId === order.customerUserId && authority.signerName === proxy.signedBy
       && authorityAtSignature(authority, proxy.signedAt) && lines.every(line => authority.lineIds.includes(line.lineId))).sort((a, b) => a.id.localeCompare(b.id));
     const source = { orderId: order.id, orderRevision: order.revision, projectId: order.projectScope?.projectId ?? null, waybillId: waybill.id,
