@@ -51,6 +51,8 @@ import { CrmSegmentService } from "./segment-service";
 import { CrmMaintenanceService } from "./maintenance-service";
 export interface CrmPrincipalAccessor { current(): CorePrincipal }
 export interface CrmHttpApplication { service: CrmSettingsService; customers: CrmCustomerService; contacts?: CrmContactService;
+  researchTasks?(request: IncomingMessage, principal: CorePrincipal, action: "start" | "receipt",
+    input: z.infer<typeof CRM_HTTP.agentResearchStart.body>): Promise<z.infer<typeof CRM_HTTP.agentResearchStart.response>>;
   renewalTasks?: {
     shareCandidates(request: IncomingMessage, principal: CorePrincipal, taskId: string, query: z.infer<typeof CRM_HTTP.renewalShareCandidates.body>):
       Promise<z.infer<typeof CRM_HTTP.renewalShareCandidates.response>>;
@@ -166,6 +168,7 @@ const customerAccessToken = Symbol("crm.customerAccess");
 const renewalReviewToken = Symbol("crm.renewalReview");
 const returnWindowToken = Symbol("crm.returnWindow");
 const renewalTasksToken = Symbol("crm.renewalTasks");
+const researchTasksToken = Symbol("crm.researchTasks");
 const reminderInboxToken = Symbol("crm.reminderInbox");
 const importToken = Symbol("crm.imports");
 const exportToken = Symbol("crm.exports");
@@ -224,7 +227,8 @@ export class CrmController {
     @Inject(renewalReviewToken) private readonly renewalReview: CrmHttpApplication["renewalReview"] | null = null,
     @Inject(renewalTasksToken) private readonly renewalTasks: CrmHttpApplication["renewalTasks"] | null = null,
     @Inject(returnWindowToken) private readonly readReturns: CrmHttpApplication["returnWindow"] | null = null,
-    @Inject(CrmCustomerMatterService) private readonly customerMatters: CrmCustomerMatterService | null = null) {}
+    @Inject(CrmCustomerMatterService) private readonly customerMatters: CrmCustomerMatterService | null = null,
+    @Inject(researchTasksToken) private readonly researchTasks: CrmHttpApplication["researchTasks"] | null = null) {}
   private renewalRuntime() {
     if (!this.renewalTasks) throw new ServiceUnavailableException("当前宿主未装配续租任务");
     return this.renewalTasks;
@@ -634,6 +638,22 @@ export class CrmController {
   private agentGoalRuntime() {
     if (!this.agentGoals) throw new ServiceUnavailableException("当前宿主尚未接入CRM Agent目标草稿"); return this.agentGoals;
   }
+  private research(request: IncomingMessage, body: unknown, action: "start" | "receipt") {
+    return this.invoke(async who => {
+      const route = action === "start" ? CRM_HTTP.agentResearchStart : CRM_HTTP.agentResearchReceipt;
+      const key = route.body.parse(body);
+      if (!this.researchTasks) return { state: "unavailable" as const };
+      const result = route.response.safeParse(await this.researchTasks(request, who, action, key));
+      if (!result.success || result.data.state === "observed" && (result.data.original.goalId !== key.goalId
+        || result.data.original.expectedRevision !== key.expectedRevision || result.data.original.expectedPlanVersion !== key.expectedPlanVersion))
+        throw new ServiceUnavailableException("研究结果须按原计划核对");
+      return result.data;
+    });
+  }
+  @Post(CRM_HTTP.agentResearchStart.path) @HttpCode(200)
+  agentResearchStart(@Req() request: IncomingMessage, @Body() body: unknown) { return this.research(request, body, "start"); }
+  @Post(CRM_HTTP.agentResearchReceipt.path) @HttpCode(200)
+  agentResearchReceipt(@Req() request: IncomingMessage, @Body() body: unknown) { return this.research(request, body, "receipt"); }
   @Get(CRM_HTTP.agentGoalOptions.path)
   agentGoalOptions() { return this.invoke(who => this.agentGoalRuntime().options(who)); }
   @Post(CRM_HTTP.agentGoalLocators.path) @HttpCode(200)
@@ -2231,6 +2251,7 @@ export class CrmHttpModule {
       { provide: CrmAgentGoalService, useValue: agentGoals ?? null },
       { provide: renewalReviewToken, useValue: null },
       { provide: returnWindowToken, useValue: null },
+      { provide: researchTasksToken, useValue: null },
       { provide: renewalTasksToken, useValue: null }
     ] };
   }
@@ -2278,6 +2299,7 @@ export class CrmHttpModule {
       { provide: CrmAgentGoalService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.agentGoals ?? null },
       { provide: renewalReviewToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.renewalReview ?? null },
       { provide: returnWindowToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.returnWindow ?? null },
+      { provide: researchTasksToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.researchTasks ?? null },
       { provide: renewalTasksToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.renewalTasks ?? null },
       { provide: reminderInboxToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.reminderInbox ?? null },
       { provide: CrmTimelineService, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.timeline },

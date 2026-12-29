@@ -43,6 +43,16 @@ export const CrmAgentResearchTaskLinkSchema = z.object({ goalId: CrmIdSchema, go
   taskId: z.string().uuid(), runId: z.string().uuid() }).strict();
 export type CrmAgentResearchTaskLink = z.infer<typeof CrmAgentResearchTaskLinkSchema>;
 
+/** 原研究只按本人、目标修订和计划版本定位。HTTP 不接收租约、工具参数或调用方提供的任务号。 */
+export const CrmResearchReceiptSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unavailable") }).strict(),
+  z.object({ state: z.literal("unknown") }).strict(),
+  z.object({ state: z.literal("not_observed") }).strict(),
+  z.object({ state: z.literal("observed"), original: CrmAgentResearchTaskRequestSchema,
+    taskId: z.string().uuid(), runId: z.string().uuid(), revision: CrmRevisionSchema, status: z.enum(AI_TASK_STATUSES_DRAFT) }).strict()
+]);
+export type CrmResearchReceipt = z.infer<typeof CrmResearchReceiptSchema>;
+
 /** 原工作台只返回本人任务、计划角色和已核对的最小收据。正文需单独核对全部来源。 */
 export const CRM_RENEWAL_SCENE = Object.freeze({ code: "crm-customer-renewal", version: "1" });
 /** 负责人运行与成果定位共用原登记。专业岗位只执行第一步。 */

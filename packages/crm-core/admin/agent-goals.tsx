@@ -1,19 +1,22 @@
 /** 目标与研究计划只贡献业务正文；表单、列表、记录布局与真实动作复用底座正式适配。 */
-import { useState, type ComponentType } from "react";
+import { useRef, useState, type ComponentType } from "react";
+import { clearSettingsReference, readSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
 import { useQuery } from "@tanstack/react-query";
-import type { CoreAdminContribution } from "@rental-os/core-contracts";
-import { CorePage, UnsavedChangesGuard, useCoreForm, useCorePageHost } from "@rental-os/platform-admin/core";
+import { corePageKey, type CoreAdminContribution } from "@rental-os/core-contracts";
+import { CorePage, UnsavedChangesGuard, useCoreForm, useCorePageHost, ORIGINAL_TASK_DETAIL_READ_WINDOW_MS,
+  useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, ConfirmAction, DataTableText, Form, FormSection, Input, ListFilterBar, ListFilterItem,
   ListSection, QueryState, RecordDetailLayout, RecordDetailStack, RecordFacts, SaveButton, Select, Table } from "@rental-os/platform-admin/ui";
-import { CrmAgentGoalReadSchema, CrmAgentGoalPageSchema, CrmAgentGoalHistorySchema, CrmCustomerPageSchema, CrmLeadPageSchema,
+import { CrmAgentResearchTaskRequestSchema, CrmResearchReceiptSchema, type CrmAgentResearchTaskRequest,
+  CrmAgentGoalReadSchema, CrmAgentGoalPageSchema, CrmAgentGoalHistorySchema, CrmCustomerPageSchema, CrmLeadPageSchema,
   CrmAgentGoalDefinitionSchema, CreateCrmAgentGoalSchema, SaveCrmAgentGoalSchema, SaveCrmAgentPlanSchema, ArchiveCrmAgentGoalSchema,
   AnswerCrmAgentGoalSchema, CrmAgentGoalOptionsSchema, CrmAgentGoalLocatorSchema, CrmAgentGoalLocatorPageSchema, CrmSegmentPageSchema, CrmSegmentReadSchema,
-  type CrmAgentGoal, type CrmAgentGoalDefinition, type CrmAgentSubject } from "@rental-os/crm-core/contracts";
+  type CrmAgentGoal, type CrmAgentGoalDefinition, type CrmAgentSubject, type CrmResearchSubjectView } from "@rental-os/crm-core/contracts";
 import { AgentGoalFeedback, useAgentGoalOperation, type AgentGoalOperation } from "./agent-goal-operation";
 import { AgentGoalBoundaryFields, goalBoundaryValues, goalBoundaryFromValues, type AgentGoalBoundaryValues } from "./agent-goal-boundary";
 const permissions = [{ resource: "agent", action: "read" }];
-const sourceKey = (value: CrmAgentSubject) => value.objectType + ":" + value.id;
+const sourceKey = (value: CrmAgentSubject) => JSON.stringify([value.objectType, value.id, value.expectedRevision]);
 const tools = { "crm.customer.context.read": ["客户资料研究", "Customer research"], "crm.lead.context.read": ["线索资料研究", "Lead research"] } as const;
 const missingLabels = { subjects: ["研究对象", "Research subjects"], deadline: ["有效截止时间", "Future deadline"], success: ["成功口径", "Success measure"],
   limits: ["完整限额", "Resource limits"], allowed_tools: ["允许工具", "Allowed tools"], stop_conditions: ["停止条件", "Stop conditions"], plan_steps: ["计划步骤", "Plan steps"],
@@ -54,11 +57,12 @@ function Editor({ operation: o, goal, target = goal, inputRequest, close }: { op
         for (const row of page.rows) if (!row.archived && row.ownerId === o.session.user?.id) rows.push({ subject: { objectType: "lead", id: row.id, expectedRevision: row.revision }, label: o.text("线索：", "Lead: ") + row.name }); }
       return rows;
     } });
-  const available = new Map((candidates.error ? [] : candidates.data ?? []).map(item => [sourceKey(item.subject), item]));
+  const [chosen, setChosen] = useState<Array<{ subject: CrmAgentSubject; label: string }>>([]);
+  const available = new Map([...chosen, ...(!candidates.error ? candidates.data ?? [] : [])].map(item => [sourceKey(item.subject), item]));
   for (const subject of goal?.definition.subjects ?? []) {
     const found = available.get(sourceKey(subject));
     if (!found || found.subject.expectedRevision === subject.expectedRevision) available.set(sourceKey(subject), { subject,
-      label: found?.label ?? o.text("原选定", "Selected ") + (subject.objectType === "customer" ? o.text("客户", "customer") : o.text("线索", "lead")) });
+      label: found?.label ?? o.text("原选定", "Selected ") + (subject.objectType === "customer" ? o.text("客户", "customer") : o.text("线索", "lead")) + " · " + subject.id });
   }
   const definition = (values: Values) => CrmAgentGoalDefinitionSchema.parse({ name: values.name, mode: values.mode, objective: values.objective,
     subjects: (values.subjects ?? []).map(key => { const item = available.get(key); if (!item) throw Error(o.text("研究对象已变化，请重新选择", "Reselect the current research subjects")); return item.subject; }),
@@ -96,7 +100,9 @@ function Editor({ operation: o, goal, target = goal, inputRequest, close }: { op
         <ActionButton label={o.text("查找", "Search")} disabled={o.busy} onAction={async () => { setAppliedSearch(search.trim()); }} /></ListFilterBar>
       <QueryState loading={candidates.isFetching} error={candidates.error} onRetry={() => candidates.refetch()}>{null}</QueryState>
       <Form.Item name="subjects" label={o.text("选定对象", "Selected subjects")} rules={[{ type: "array", max: 20 }]} help={o.text("每类显示最多30个当前获权候选，可搜索。最多选择20个对象。", "Search current authorized candidates; up to 30 per type and 20 selections.")}>
-        <Select mode="multiple" disabled={disabled || candidates.isFetching} options={[...available].map(([value, item]) => ({ value, label: item.label }))} />
+        <Select mode="multiple" disabled={disabled || candidates.isFetching} onChange={(keys: string[]) =>
+          setChosen(keys.flatMap(key => available.has(key) ? [available.get(key)!] : []))}
+          options={[...available].map(([value, item]) => ({ value, label: item.label + " · " + item.subject.expectedRevision }))} />
       </Form.Item><Form.Item name="allowedTools" label={o.text("允许的研究工具", "Allowed research tools")}><Select mode="multiple" disabled={disabled} options={Object.entries(tools).map(([value, label]) => ({ value, label: o.text(label[0], label[1]) }))} /></Form.Item>
       <Form.Item name="exclusions" label={o.text("排除条件（每行一条）", "Exclusions, one per line")}><Input.TextArea rows={2} disabled={disabled} maxLength={1700} /></Form.Item>
     </FormSection><FormSection title={o.text("成功口径与停止边界", "Success and stop conditions")}>
@@ -128,20 +134,113 @@ function Goals() {
       <ActionButton label={o.text("重新读取", "Reload")} onAction={async () => { const result = await query.refetch(); if (result.error) throw result.error; }} /></ListFilterBar>
       <QueryState loading={query.isFetching} error={query.error} onRetry={() => query.refetch()}>
         <Table rowKey={row => row.goal.id} pagination={false} dataSource={rows} columns={[{ title: o.text("目标", "Goal"), render: (_value, row) => <DataTableText primary={row.goal.definition.name} secondary={row.goal.definition.mode === "acquisition" ? o.text("获客", "Acquisition") : o.text("维护", "Maintenance")} /> },
-          { title: o.text("状态", "State"), render: (_value, row) => row.goal.state === "archived" ? o.text("已归档", "Archived") : row.missing.length ? o.text("待补充", "Needs details") : o.text("草稿，执行未接通", "Draft; execution unavailable") },
+          { title: o.text("状态", "State"), render: (_value, row) => row.goal.state === "archived" ? o.text("已归档", "Archived") : row.missing.length ? o.text("待补充", "Needs details") : o.text("查看研究计划", "Review research plan") },
           { title: o.text("修订", "Revision"), render: (_value, row) => row.goal.revision }, { title: o.text("操作", "Actions"), render: (_value, row) => <Button onClick={() => o.open("agent-goal-detail", { goalId: row.goal.id })}>{o.text("查看", "View")}</Button> }]} />
       </QueryState><RecordDetailStack><Button disabled={!before} onClick={() => setBefore(undefined)}>{o.text("回到首批", "First page")}</Button>
         <Button disabled={Boolean(query.error) || !query.data?.next} onClick={() => setBefore(query.data!.next!)}>{o.text("下一批", "Next page")}</Button></RecordDetailStack>
     </ListSection></CorePage>;
 }
+function SubjectReview({ operation: o, rows }: { operation: AgentGoalOperation; rows: CrmResearchSubjectView[] }) {
+  const { text } = o, time = (value: string) => new Date(value).toLocaleString(o.locale);
+  const due = (row: CrmResearchSubjectView) => [row.nextContactAt, row.firstSelectedDue].flatMap(value => value ? [value] : []).sort()[0];
+  return <ListSection title={text("当前选定资料", "Current selected records")}>
+    <p className="crm-uxd-note">{text("仅核对选中的客户、线索及附带记录。未选择的待办和活动不参与排序。",
+      "Only selected records are included. Unselected tasks and activities do not affect this order.")}</p>
+    {[...rows].sort((a, b) => {
+      const first = due(a), second = due(b);
+      return first && second ? first.localeCompare(second) : Number(!!second) - Number(!!first);
+    }).map(row => {
+      const customer = row.objectType === "customer", pageId = customer ? "customer-detail" : "lead-detail";
+      const target = o.host.pages.get(corePageKey("crm", pageId)), first = due(row);
+      const action = first && (first === row.firstSelectedDue ? text("所选待办到期", "Selected task due") : text("计划联系", "Contact planned"));
+      return <article key={sourceKey(row)} className="crm-followup-item"><div className="crm-followup-head">
+        <strong>{row.name}</strong>
+        {target && o.host.canAccess("crm", target.definition.permissions) && <Button type="link" onClick={() =>
+          o.open(pageId, customer ? { customerId: row.id } : { leadId: row.id })}>
+          {customer ? text("查看客户", "View customer") : text("查看线索", "View lead")}</Button>}</div>
+        {first && <p>{first < row.observedAt && text("已过期 · ", "Past due · ")}{action} · {time(first)}</p>}
+        {row.pendingSelected > 0 && <p>{text("所选记录中未完成的待办 ", "Selected open tasks ")}{row.pendingSelected}</p>}
+        {row.lastSelectedActivity && <p>{text("所选活动中最近一次", "Latest selected activity")} · {time(row.lastSelectedActivity)}</p>}
+        <p className="crm-uxd-note">{text("修订 ", "Revision ")}{row.expectedRevision} · {text("核对时间 ", "Checked ")}{time(row.observedAt)}</p>
+      </article>;
+    })}
+  </ListSection>;
+}
+function Research({ operation: o, original, ready, steps }: { operation: AgentGoalOperation; original: CrmAgentResearchTaskRequest;
+  ready?: boolean; steps?: number }) {
+  const { text } = o, [running, setRunning] = useState(false), held = useRef(false);
+  const journalKey = JSON.stringify(["core-operation", o.session.tenant?.tenantId, o.session.user?.id, "crm", "research", original.goalId]);
+  const storage = () => { try { return window.localStorage; } catch { return undefined; } };
+  const journal = () => readSettingsReference(storage(), journalKey, value => CrmAgentResearchTaskRequestSchema.safeParse(value).data ?? null);
+  const matches = (key: CrmAgentResearchTaskRequest) => key.goalId === original.goalId && key.expectedRevision === original.expectedRevision
+    && key.expectedPlanVersion === original.expectedPlanVersion;
+  const lookup = async (action: "start" | "receipt", signal?: AbortSignal) => {
+    const result = CrmResearchReceiptSchema.parse(await o.request("/agent/research/" + action,
+      { method: "post", data: original, retryAuthentication: false, signal }));
+    if (result.state === "observed") {
+      if (!matches(result.original)) throw Error("CRM research revision mismatch");
+      const pending = journal().pending;
+      if (pending && matches(pending)) clearSettingsReference(storage(), journalKey, original);
+    }
+    return result;
+  };
+  const query = useQuery({ queryKey: [...o.queryKey, "research-receipt", o.host.lifetimeKey, original], enabled: o.can("read"),
+    retry: false, gcTime: 0, refetchOnMount: "always", refetchOnWindowFocus: "always", meta: { liveRefresh: false },
+    queryFn: ({ signal }) => lookup("receipt", signal) });
+  const refresh = async () => { await query.refetch(); };
+  const data = query.isFetching || running || !o.can("read") || query.error ? undefined : query.data;
+  const start = async () => {
+    const saved = journal();
+    if (!ready || held.current || o.locked || !o.can("run") || data?.state !== "not_observed" || saved.pending || saved.blocked) return;
+    held.current = true; setRunning(true);
+    try {
+      retainSettingsReference(storage(), journalKey, original);
+      await lookup("start");
+    } finally {
+      try { await refresh(); } finally { held.current = false; setRunning(false); }
+    }
+  };
+  const saved = journal();
+  return <RecordDetailStack>
+    <QueryState loading={running || query.isFetching} error={query.error} onRetry={refresh}>
+      {data?.state === "observed" && <RecordFacts items={[
+        { key: "state", label: text("原任务状态", "Task status"), value: ({ queued: text("已登记，等待运行", "Queued"), running: text("正在核对", "Running"),
+          waiting_input: text("待补充", "Waiting for input"), waiting_confirmation: text("待确认", "Waiting for confirmation"),
+          waiting_external: text("等外部结果", "Waiting for an external result"), cancel_requested: text("已申请停止", "Stop requested"),
+          succeeded: text("已完成资料核对", "Records checked"), partially_succeeded: text("部分完成", "Partly completed"),
+          failed: text("核对失败", "Check failed"), cancelled: text("已停止", "Stopped") })[data.status] },
+        { key: "task", label: text("研究任务", "Research task"), value: data.taskId },
+        { key: "run", label: text("原运行", "Original run"), value: data.runId }]} />}
+      {data?.state === "unavailable" && <Alert type="info" title={text("当前宿主未启用只读研究，可手工核对资料", "Read-only research is unavailable. Review records manually.")} />}
+      {(data?.state === "unknown" || data?.state === "not_observed" && saved.pending) && <Alert type="warning"
+        title={text("原研究结果待核对，请保留原计划", "Reconcile the original research before starting another plan")}
+        description={saved.pending && text("请在版本历史核对修订 " + saved.pending.expectedRevision, "Check revision " + saved.pending.expectedRevision + " in version history")} />}
+      {data?.state === "not_observed" && !saved.pending && <>
+        {saved.blocked && <Alert type="warning" title={text("无法保留原任务编号，已暂停提交", "Unable to retain the original task reference")} />}
+        {ready && o.can("run") ? <ConfirmAction label={text("按此计划核对资料", "Check these records")} disabled={o.locked || saved.blocked}
+          prompt={text("确认按第 " + original.expectedPlanVersion + " 版计划执行 " + steps + " 步只读核对？不调用模型、联系客户或修改业务。",
+            "Run " + steps + " read-only checks from plan " + original.expectedPlanVersion + "? No model calls, outreach or business changes.")}
+          onConfirm={start} /> : <span>{text("尚未查到这版计划的研究任务", "No task observed for this plan version")}</span>}
+      </>}
+    </QueryState>
+    <ActionButton label={text("核对原任务", "Check original task")} disabled={running || query.isFetching} onAction={refresh} />
+  </RecordDetailStack>;
+}
 function GoalHistory({ operation: o, id, revision }: { operation: AgentGoalOperation; id: string; revision: number }) {
+  const [selected, setSelected] = useState<CrmAgentResearchTaskRequest>();
   const [before, setBefore] = useState<number>();
   const history = useQuery({ queryKey: [...o.queryKey, "agent-goal-history", id, revision, before], enabled: o.can("read"), retry: false, gcTime: 0,
     refetchOnWindowFocus: false, meta: { liveRefresh: false }, queryFn: async () => CrmAgentGoalHistorySchema.parse(await o.request(`/agent/goals/${encodeURIComponent(id)}/history`, { method: "post", data: { before } })) });
   return <ListSection title={o.text("版本历史", "Version history")}><QueryState loading={history.isFetching} error={history.error} onRetry={() => history.refetch()}>
     <Table rowKey="revision" pagination={false} dataSource={history.error || !o.can("read") ? [] : history.data?.rows ?? []} columns={[{ title: o.text("修订", "Revision"), dataIndex: "revision" },
       { title: o.text("动作", "Action"), render: (_value, row) => ({ created: o.text("新建目标", "Created"), updated: o.text("修改或补充目标", "Updated or clarified"), plan_saved: o.text("保存计划草稿", "Plan draft saved"), archived: o.text("归档草稿", "Archived") })[row.action] },
-      { title: o.text("计划版本", "Plan version"), dataIndex: "planVersion" }, { title: o.text("记录时间", "Recorded at"), render: (_value, row) => new Date(row.at).toLocaleString(o.locale) }]} />
+      { title: o.text("计划版本", "Plan version"), render: (_, row) => row.planVersion && row.action === "plan_saved"
+        ? <Button onClick={() => setSelected({ goalId: id, expectedRevision: row.revision, expectedPlanVersion: row.planVersion! })}>
+          {o.text("核对计划 ", "Check plan ")}{row.planVersion}</Button> : row.planVersion },
+      { title: o.text("记录时间", "Recorded at"), render: (_value, row) => new Date(row.at).toLocaleString(o.locale) }]} />
+    {selected && !history.error && history.data?.rows.some(row => row.revision === selected.expectedRevision) && <>
+      <strong>{o.text("目标修订 ", "Goal revision ")}{selected.expectedRevision} · {o.text("计划 ", "Plan ")}{selected.expectedPlanVersion}</strong>
+      <Research key={selected.expectedRevision} operation={o} original={selected} /></>}
   </QueryState><RecordDetailStack><Button disabled={!before || history.isFetching} onClick={() => setBefore(undefined)}>{o.text("最新版本", "Latest versions")}</Button>
     <Button disabled={Boolean(history.error) || history.isFetching || !history.data?.next} onClick={() => setBefore(history.data!.next!)}>{o.text("更早版本", "Earlier versions")}</Button></RecordDetailStack></ListSection>;
 }
@@ -183,9 +282,17 @@ function Repair({ id }: { id: string }) {
 }
 function Detail({ id }: { id: string }) {
   const o = useAgentGoalOperation(id), [editing, setEditing] = useState(false), [answering, setAnswering] = useState(false);
-  const query = useQuery({ queryKey: [...o.queryKey, "agent-goal", id], enabled: o.can("read"), retry: false, gcTime: 0, refetchOnWindowFocus: false,
-    meta: { liveRefresh: false }, queryFn: async () => CrmAgentGoalReadSchema.parse(await o.request(`/agent/goals/${encodeURIComponent(id)}`)) });
+  const query = useQuery({ queryKey: [...o.queryKey, "agent-goal", o.host.lifetimeKey, id], enabled: o.can("read"), retry: false, gcTime: 0,
+    refetchOnWindowFocus: !editing, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+      const deadline = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
+      const detail = CrmAgentGoalReadSchema.parse(await o.request(`/agent/goals/${encodeURIComponent(id)}`, { signal, retryAuthentication: false }));
+      if (performance.now() >= deadline || signal.aborted) throw Error("CRM goal observation expired");
+      return { ...detail, deadline };
+    } });
   const current = query.error || !o.can("read") || o.confirmed ? undefined : query.data;
+  const deadline = current?.deadline ?? Infinity;
+  useOriginalTaskReadExpiry(deadline, () => { if (!editing && !document.hidden && !query.isFetching && navigator.onLine) void query.refetch(); });
+  const fresh = !query.isFetching && navigator.onLine && performance.now() < deadline;
   const reload = async () => { const result = await query.refetch(); if (result.error) throw result.error; o.reset(); setEditing(false); setAnswering(false); };
   return <CorePage actions={[{ id: "repair-goal-scope", label: o.text("定位与修复范围", "Locate and repair scope"), kind: "navigate", to: { coreId: "crm", pageId: "agent-goal-repair", params: { goalId: id } } }]}>
     <AgentGoalFeedback operation={o} />{o.confirmed && <ActionButton label={o.text("读取最新目标", "Read current goal")} disabled={o.busy} onAction={reload} />}
@@ -193,7 +300,9 @@ function Detail({ id }: { id: string }) {
       <RecordFacts items={[{ key: "name", label: o.text("名称", "Name"), value: current.goal.definition.name }, { key: "mode", label: o.text("模式", "Mode"), value: current.goal.definition.mode === "acquisition" ? o.text("获客", "Acquisition") : o.text("维护", "Maintenance") },
         { key: "state", label: o.text("状态", "State"), value: current.goal.state === "archived" ? o.text("已归档", "Archived") : o.text("草稿", "Draft") }, { key: "revision", label: o.text("修订", "Revision"), value: current.goal.revision },
         { key: "objective", label: o.text("目标", "Objective"), value: current.goal.definition.objective }, { key: "deadline", label: o.text("截止时间", "Deadline"), value: current.goal.definition.deadline ? new Date(current.goal.definition.deadline).toLocaleString(o.locale) : o.text("待补充", "Missing") }]} />
-      <Alert type="info" title={o.text("模型规划与执行尚未接通", "Model planning and execution are unavailable")} description={current.missing.length ? o.text("仍需补充：", "Missing: ") + current.missing.map(key => o.text(missingLabels[key][0], missingLabels[key][1])).join("、") : o.text("目标边界已填写，仍须后续接通模型、批准及真实执行。", "Goal details are filled; model, approval and execution still need integration.")} />
+      <Alert type="info" title={o.text("资料核对范围", "Record review scope")} description={current.missing.length ? o.text("仍需补充 ", "Missing ") + current.missing.map(key => o.text(missingLabels[key][0], missingLabels[key][1])).join("、") : o.text("只读研究限明确选定的对象。来源查询和外发上限都需为零。模型规划与外发另行办理。", "Select records explicitly and set discovery and outbound limits to zero. Model planning and outreach are separate.")} />
+      {!editing && fresh && !!current.subjects?.length && <SubjectReview rows={current.subjects} operation={o} />}
+      {!editing && !fresh && <Button disabled={query.isFetching} onClick={reload}>{o.text("重新核对选定资料", "Recheck selected records")}</Button>}
       {current.goal.definition.boundary && <RecordFacts items={[{ key: "scope", label: o.text("范围类型", "Scope type"), value: ({ selected: o.text("明确选定对象", "Selected records"), discovery: o.text("受控发现画像", "Discovery profile"), segment: o.text("本人维护分群", "My maintenance segment") })[current.goal.definition.boundary.scope.kind] },
         { key: "review", label: o.text("下次复核", "Next review"), value: current.goal.definition.boundary.review ? new Date(current.goal.definition.boundary.review.nextAt).toLocaleString(o.locale) : o.text("待补充", "Missing") },
         { key: "outreach", label: o.text("联系边界", "Contact boundary"), value: current.goal.definition.boundary.outreach ? o.text("已填写，仍须原批准和执行资格", "Specified; original approval and execution authority still required") : o.text("暂不开放外发", "No outbound channel") },
@@ -212,7 +321,17 @@ function Detail({ id }: { id: string }) {
           onConfirm={() => o.dispatch(`/agent/goals/${encodeURIComponent(id)}/archive`, () => ArchiveCrmAgentGoalSchema.parse({ operationId: crypto.randomUUID(), expectedRevision: current.goal.revision, reason: "本人明确归档未执行目标" }), "archived")} />
       </RecordDetailStack>}
       {current.goal.plan && <ListSection title={o.text("候选研究计划", "Draft research plan")}><Table rowKey="id" pagination={false} dataSource={current.goal.plan.steps} columns={[{ title: o.text("步骤", "Step"), dataIndex: "id" },
-        { title: o.text("工具", "Tool"), render: (_value, row) => o.text(tools[row.toolCode][0], tools[row.toolCode][1]) }, { title: o.text("依据", "Reason"), dataIndex: "reason" }]} /></ListSection>}
+        { title: o.text("工具", "Tool"), render: (_value, row) => o.text(tools[row.toolCode][0], tools[row.toolCode][1]) },
+        { title: o.text("对象与修订", "Record and revision"), render: (_, row) => {
+          const match = fresh && current.subjects?.find(item => sourceKey(item) === sourceKey(row.subject));
+          return (match ? match.name : row.subject.id) + " · " + row.subject.expectedRevision;
+        } },
+        { title: o.text("依据", "Reason"), dataIndex: "reason" }]} />
+        {!editing && <Research key={current.goal.revision} operation={o} original={{ goalId: id, expectedRevision: current.goal.revision,
+          expectedPlanVersion: current.goal.plan.version }} steps={current.goal.plan.steps.length}
+          ready={fresh && current.goal.state === "draft" && !current.missing.length && current.goal.definition.boundary?.scope.kind === "selected"
+            && current.goal.definition.limits.outboundMessages === 0 && current.goal.definition.limits.sourceQueries === 0} />}
+      </ListSection>}
       <GoalHistory key={current.goal.revision} operation={o} id={id} revision={current.goal.revision} />
     </RecordDetailStack></RecordDetailLayout>}</QueryState></CorePage>;
 }

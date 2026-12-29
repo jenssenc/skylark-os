@@ -9,6 +9,12 @@ import type { z } from "zod";
 const json = (value: unknown) => typeof value === "string" ? JSON.parse(value) : value;
 export class PostgresCrmAgentGoals {
   constructor(readonly tx: CoreHostSqlTransaction, readonly tenantId: string, readonly ownerId: string) {}
+  /** 已在同一事务锁定目标。研究创建也持有该锁，避免新任务被当作未执行草稿归档。 */
+  async hasResearch(id: string) {
+    const rows = await this.tx.$queryRaw<Array<{ id: string }>>`SELECT "goal_id" AS id FROM "crm_agent_research_tasks"
+      WHERE "tenant_id"=${this.tenantId} AND "owner_id"=${this.ownerId} AND "goal_id"=${id} LIMIT 1`;
+    return rows.length > 0;
+  }
   private checked(raw: unknown) {
     const value = CrmAgentGoalSchema.parse(json(raw));
     if (value.ownerId !== this.ownerId || value.definitionHash !== requestFingerprint(value.definition)

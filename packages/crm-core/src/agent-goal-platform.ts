@@ -14,7 +14,7 @@ export function createCrmAgentGoalAuthority<Tx extends PlatformCoreTransaction>(
     minimumDataVersion = "0.12.0") {
     if (principal.audience !== "operator") throw new CrmError("denied", "CRM目标仅接受当前运营会话");
     const signed = await input.principals.lock(tx, principal, principal.tenantId);
-    let boundaryAvailable = false;
+    let boundaryAvailable = false, researchLinks = false;
     const observe = async () => {
       const user = await signed.revalidate();
       if (user.isSaasAdmin || !["own", "all"].includes(user.dataScope) || !hasEffectivePermission(user.permissions, "crm:agent:read")
@@ -25,9 +25,10 @@ export function createCrmAgentGoalAuthority<Tx extends PlatformCoreTransaction>(
       if (!binding || binding.container || !isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: minimumDataVersion }))
         throw new CrmError("denied", "当前CRM绑定尚未提供Agent目标数据");
       boundaryAvailable = isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.13.0" });
+      researchLinks = isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.14.0" });
       return requestFingerprint([user.id, user.tenantId, user.dataScope, [...user.permissions].sort(), binding]);
     };
     const proof = await observe();
-    return { boundaryAvailable, revalidate: async () => { if (await observe() !== proof) throw new CrmError("denied", "目标释放或提交前的原资格已变化"); } };
+    return { boundaryAvailable, researchLinks, revalidate: async () => { if (await observe() !== proof) throw new CrmError("denied", "目标释放或提交前的原资格已变化"); } };
   } };
 }

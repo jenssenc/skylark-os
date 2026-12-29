@@ -24,11 +24,13 @@ class BoundCrmHost implements CrmBinding {
   renewalReview?: CrmHttpApplication["renewalReview"];
   returnWindow?: CrmHttpApplication["returnWindow"];
   renewalTasks?: RenewalTasks;
+  researchTasks?: CrmHttpApplication["researchTasks"];
   constructor(readonly host: CrmPlatformHost<Tx>) {}
 }
 
 type AgentBinding = {
   contribution: CoreAiContribution;
+  researchTasks?(cipher: NonNullable<Parameters<CrmHostSelection["connect"]>[2]>): NonNullable<CrmHttpApplication["researchTasks"]>;
   authorize(tx: Tx, principal: CorePrincipal): Promise<{ revalidate(): Promise<void> }>;
   tasks?(mapping: NonNullable<CrmHostConnection["renewalReads"]>,
     cipher: NonNullable<Parameters<CrmHostSelection["connect"]>[2]>,
@@ -93,6 +95,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
       connection = collaboration.createCrmServiceCollaboration<Tx>({ ...input, manifest: fixed.manifest, handoff,
         object: bound.host.collaborationObjects, timeline: bound.host.timeline, serviceReads: bound.host.serviceReads });
       if (!connection.services) throw new Error("固定CRM组合缺少显式服务事实读口");
+      if (aiCipher && agent?.researchTasks) bound.researchTasks = agent.researchTasks(aiCipher);
       // Old ordinary packages still use service-completion rules. Only paired
       // member readers from the same binding may supply a renewal observation.
       const mapping = memberContext && "memberObject" in input.source && "RENTAL_MEMBER_ORDER_PROJECTION_V1" in rentalCollaboration
@@ -164,7 +167,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
         const binding = options.useFactory(host);
         if (!(binding instanceof BoundCrmHost)) throw new Error("CRM HTTP缺少由同一适配器创建的原绑定");
         return { ...binding.host, renewalReview: binding.renewalReview, renewalTasks: binding.renewalTasks,
-          returnWindow: binding.returnWindow };
+          returnWindow: binding.returnWindow, researchTasks: binding.researchTasks };
       } });
     }
   };
