@@ -191,6 +191,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
   const closeoutReady = kind !== "create-closeout" || Boolean(closeoutValue && reviewedCloseout?.scope === currentAttachmentScope && !closeoutChanged);
   const closeoutCanConfirm = closeoutReady && Boolean(closeoutFinancialReview && closeoutFinancialReview.state !== "settled" && !closeoutFinancialReview.blockers.length);
   const reportAction = Form.useWatch("confirmFinancialSettlement", form);
+  const selectedFiles = CloseoutDetails.shape.attachments.safeParse(Form.useWatch("attachments", form));
   const confirmingPrepaid = reportAction === "prepaid";
   const canFinalizePrepaid = scopedCloseout && closeoutReady && Boolean(prepaidReview?.scope && prepaidReview.confirmedVersion === null);
   const blockedCloseout = kind === "create-closeout" && (reportAction === true && !closeoutCanConfirm || confirmingPrepaid && !canFinalizePrepaid);
@@ -406,6 +407,16 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
         delete fields.additionalEvidence;
         delete fields.costEvidence;
         fields.sourceFingerprint = reviewedCloseout!.fingerprint;
+        const basis = closeoutValue.materials;
+        const links = fields.materialLinks as Record<string, Record<string, string>> | undefined;
+        if (basis) {
+          const files = basis.directory.originals.flatMap((_, position) => {
+            const attachmentId = links?.[basis.key]?.[position];
+            return attachmentId ? [{ position, attachmentId }] : [];
+          });
+          if (files.length) fields.materialSelection = { key: basis.key, expectedVersion: reviewedCloseout!.version, files };
+        }
+        delete fields.materialLinks;
       }
       if (kind === "save-movement" && movementPurpose === "claim" && !MoneyMovementFields.shape.claim.unwrap().safeParse(fields.claim).success)
         throw new Error("请先读取并选入本企业的原理赔费用引用");
@@ -866,6 +877,17 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
             life.assertCurrent(); form.setFieldValue("attachments", next); setAttachmentScope(currentAttachmentScope);
             editor.formProps.onValuesChange?.({ attachments: next }, form.getFieldsValue(true));
           }} /> : <Alert type="info" title="填写原业务后可补充结单附件" description="人工附件随本次报告保存，原数量、单证与资金结论仍由原业务账决定。" />}
+        {closeoutValue?.materials && <FormSection title={`成交材料 · ${closeoutValue.materials.directory.reference}`}>
+          <Alert type="info" title={closeoutValue.materials.directory.evidence} description="先选入原文件，再按目录关联。留空保留原记录，补件不代替单证核验。" />
+          {closeoutValue.materials.directory.originals.map((item, index) => {
+            const basis = closeoutValue.materials!, saved = basis.files.find(file => file.position === index);
+            return <Form.Item key={`${basis.key}-${index}`} name={["materialLinks", basis.key, String(index)]} preserve={false}
+              label={`${index + 1}. ${item.name} · ${item.issuer} · ${item.scope}`}>
+              <Select allowClear disabled={locked} placeholder={saved ? `已关联：${saved.fileName}` : "待补原件"}
+                options={selectedFiles.success ? selectedFiles.data.map(file => ({ value: file.attachmentId, label: file.fileName })) : []} />
+            </Form.Item>;
+          })}
+        </FormSection>}
         <Form.List name="attachments">{(fields, { remove }) => <FormSection title="本次补充的原文件">
           {fields.map(field => <FormSection key={field.key} title={String(form.getFieldValue(["attachments", field.name, "fileName"]))}>
             {["attachmentId", "fileName"].map(name => <Form.Item key={name} name={[field.name, name]} hidden><Input /></Form.Item>)}

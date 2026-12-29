@@ -3,6 +3,7 @@ import { columnRole, RowAction, RowActions, ShortCode } from "../list-ui";
 import { ContractFulfillmentItems, exceptionStates } from "../exceptions/shared";
 import { documentTypes, transportUnit, waybillStates } from "../waybills/shared";
 import type { Closeout } from "../../src/settlements/contracts";
+import { useAdminAttachmentBrowser, useOriginalAttachmentConnection } from "../attachments";
 import { workDesks, workTopics, workResults } from "./shared";
 import { ProjectPlansOverview } from "../../src/transport-plans/project-contracts";
 import { FulfillmentStatusSchema } from "../../src/exceptions/contracts";
@@ -465,6 +466,25 @@ function reportDocumentState(doc: ReportDocument) {
     : doc.kind === "transport_document_draft" ? "草稿" : doc.kind === "transport_document" ? signedStates.get(doc.state) : waybillStates[doc.state]) ?? "待核";
 }
 
+function MaterialFiles({ report, disabled }: { report: Closeout; disabled: boolean }) {
+  const target = { scene: "closeout_business" as const, enterpriseId: report.enterpriseId, id: report.business.id };
+  const connection = useOriginalAttachmentConnection(target);
+  const browser = useAdminAttachmentBrowser({ target }, connection);
+  const [failed, setFailed] = useState(false);
+  const { directory, files, quoteVersion } = report.materials!;
+  const rows = directory.originals.map((item, position) => ({ ...item, position, file: files.find(row => row.position === position) }));
+  return <ListSection title={`报告第 ${report.version} 版 · 报价第 ${quoteVersion} 版 · ${directory.reference}`}>
+    <Alert type="info" title={directory.evidence} description={rows.length ? "文件按原报告版本读取，关联后仍须核验效力。" : "未约定另附原件，仍须核对履约单证。"} />
+    {failed && <Alert type="warning" title="无法打开原件，请核对文件版本、下载权限及文件服务。" />}
+    {!!rows.length && <Table rowKey="position" dataSource={rows} pagination={{ pageSize: 10 }} columns={[
+      { title: "应备原件", dataIndex: "name" }, { title: "签发方", dataIndex: "issuer" }, { title: "适用范围", dataIndex: "scope" },
+      { title: "原文件", key: "file", render: (_, row) => row.file ? <RowAction disabled={disabled} onClick={async () => {
+        setFailed(false);
+        try { await browser.download(row.file!.attachmentId, row.file); } catch { setFailed(true); }
+      }}>{row.file.fileName}</RowAction> : "待补原件" }
+    ]} />}
+  </ListSection>;
+}
 function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: boolean }) {
   const { navigate, can } = useSettlementNavigation(), { enterpriseId, details } = report;
   if (!details) return null;
@@ -482,6 +502,7 @@ function CloseoutEvidence({ report, disabled }: { report: Closeout; disabled: bo
   const amount = (value?: string | null) => value ?? "待核";
   const transfers = rows.some(row => row.handedOver !== undefined), terms = rows.some(row => row.terminatedDelivery !== undefined);
   return <>
+    {report.materials && <MaterialFiles report={report} disabled={disabled} />}
     <ListSection title={service ? "服务验收" : "合同货量"}><Table rowKey="cargoId" dataSource={rows} pagination={{ pageSize: 10 }} columns={[
       { title: service ? "服务项" : "货物", key: "cargo", ...columnRole.primary(163), render: (_, row) => row.title ?? <ShortCode value={row.cargoId} /> },
       { title: "单位", key: "unit", ...columnRole.compact(64), render: (_, row) => service ? row.unit : transportUnit(row.unit) },
@@ -549,6 +570,15 @@ function reportEntries(report: Closeout) {
     entries.set(JSON.stringify([group, key]), { group, id, name, value });
   const status = (value: boolean | null) => value === null ? "待核" : value ? "完成" : "未完成";
   put("业务", report.business.id, "履约、单证、票据", [report.fulfillmentComplete, report.documentsComplete, report.invoicesComplete].map(status).join(" / "));
+  if (report.materials) {
+    const { directory, files, quoteVersion, quoteId } = report.materials;
+    put("成交目录", quoteId, directory.reference, `报价第 ${quoteVersion} 版 · ${directory.evidence}`);
+    directory.originals.forEach((item, position) => {
+      const file = files.find(row => row.position === position);
+      put("应备原件", file?.attachmentId ?? quoteId, item.name,
+        [item.issuer, item.scope, file ? `${file.fileName} · ${file.version} · ${file.attachmentId}` : "待补原件"].join(" / "), `${quoteId}-${position}`);
+    });
+  }
   const service = report.business.kind === "service";
   if (report.transportScope) {
     const scope = report.transportScope;
@@ -810,6 +840,7 @@ function SettlementCloseout() {
         </RowActions> }
       ]} /></ListSection>
       {compared && compared.id !== reopenedId && <ReportChanges key={compared.id} saved={compared} current={value.current} />}
+      {compared?.materials && <MaterialFiles key={compared.id} report={compared} disabled={selectionChanged || query.isFetching || downloading} />}
     </RecordDetailStack>}</QueryState>}
   </CorePage></Form>;
 }

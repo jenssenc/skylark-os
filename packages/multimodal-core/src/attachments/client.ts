@@ -247,10 +247,11 @@ export function createAttachmentBrowser(options: AttachmentBrowserOptions) {
       return boundary.run("recover", async life => { if (!originals) return unavailable("原上传定位存储");
         life.assertCurrent(); await originals.remove(observation.reference); life.assertCurrent(); });
     },
-    download(fileId: string) {
+    download(fileId: string, expected?: Pick<AttachmentProof, "version" | "sha256">) {
       return exclusive(() => boundary.run("download", async life => {
         if (!capabilities.download) return unavailable(target.scene === "portal_content" ? "门户当前受众文件传输" : "公共文件下载运输");
         const proof = await inspect(fileId, life);
+        if (expected && (proof.version !== expected.version || proof.sha256 !== expected.sha256)) return invalid("文件与原报告留存版本不一致");
         if (target.scene === "portal_content") await transfer!.openPortal!({ ...locator, proof }, life);
         else {
           const value = await api.download!({ ...locator, fileId }, life); life.assertCurrent();

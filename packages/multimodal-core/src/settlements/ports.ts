@@ -139,6 +139,7 @@ export interface SettlementCloseoutFact {
   invoiceReview?: Array<{ chargeId: string; direction: Charge["direction"]; reasons: string[]; requiresRedCorrection: boolean }>;
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
   documentsComplete: boolean | null; invoicesComplete: boolean | null; financialSourceComplete: boolean;
+  materials?: Omit<NonNullable<Closeout["materials"]>, "files">;
   reasons: string[]; sourceVersion: string;
   /** 按原财务来源逐层并入核准、对账和红冲依据。 */
   financialSourceVersion?: string;
@@ -189,7 +190,7 @@ export interface SettlementSources {
     financialBlockers: readonly import("./contracts").CloseoutFinancialBlocker[];
   }, history: readonly Closeout[]): Promise<import("./contracts").CloseoutPrepaidReview | undefined>;
   attachment(store: SettlementStore, access: SettlementAccess, enterpriseId: string, attachmentId: string, use?: { business: BusinessReference; write: boolean }): Promise<{
-    tenantId: string; enterpriseId: string; attachmentId: string; fileName: string } | undefined>;
+    tenantId: string; enterpriseId: string; attachmentId: string; fileName: string; version?: string; sha256?: string } | undefined>;
   customerBusiness(store: SettlementStore, access: SettlementAccess, enterpriseId: string, customerId: string, business: BusinessReference): Promise<{
     tenantId: string; enterpriseId: string; customerId: string; userId: string; business: BusinessReference } | undefined>;
   /** 缺省沿原销售读取；有原费用或款项时传其已保存关系，采购由原委托权威核定。 */

@@ -143,7 +143,7 @@ export class SettlementCloseoutService {
       return { kind: "cost", value };
     });
   }
-  private async current(context: SettlementContext, business: BusinessReference) {
+  private async current(context: SettlementContext, business: BusinessReference, latest?: Closeout, input?: ReturnType<typeof CreateCloseout.parse>) {
     const repository = context.store.settlements, enterpriseId = context.enterprise.id, reasons: string[] = [];
     const financialBlockers = new Map<string, CloseoutFinancialBlocker>();
     const block = (reason: string, source: CloseoutFinancialBlocker["source"] = null,
@@ -214,7 +214,29 @@ export class SettlementCloseoutService {
     const pendingSignatures = details?.documents.some(row => row.kind === "transport_document" && row.state !== "recorded");
     const receiptGaps = details?.documents.filter(row => row.kind === "delivery" && row.state === "confirmed" && row.receipt?.status !== "matched") ?? [];
     const workPending = details?.operations?.items.some(row => row.status === "pending" || row.status === "review");
-    const documentsComplete = pendingDocuments.length || documentGaps.length || pendingSignatures || receiptGaps.length || workPending
+    // 只沿同一成交目录继承。补件与原报告一并保存，不能从文件名猜测用途。
+    const basis = original!.materials, selection = input?.materialSelection;
+    const files = new Map((latest?.materials && latest.materials.key === basis?.key ? latest.materials.files : []).map(file => [file.position, file]));
+    if (selection) {
+      if (!details || !basis || selection.key !== basis.key || selection.expectedVersion !== (latest?.version ?? 0) || !input?.sourceFingerprint)
+        throw new MultimodalError("revision_conflict", "成交目录或原报告已变化，请重新核对材料");
+      const positions = new Set<number>();
+      for (const { position, attachmentId } of selection.files) {
+        const selected = input.attachments?.find(row => row.attachmentId === attachmentId);
+        if (!basis.directory.originals[position] || positions.has(position) || !selected)
+          throw new MultimodalError("state_conflict", "请逐项关联本次选入的原文件，每项只选一份");
+        positions.add(position);
+        const proof = await this.runner.sources.attachment?.(context.store, context.access, enterpriseId, attachmentId, { business, write: false });
+        if (!proof?.version || !proof.sha256 || proof.tenantId !== context.access.tenantId || proof.enterpriseId !== enterpriseId
+          || proof.attachmentId !== attachmentId || proof.fileName !== selected.fileName)
+          throw new MultimodalError("denied", "请重新选取当前合同有权读取的原版文件");
+        files.set(position, { position, attachmentId, fileName: proof.fileName, version: proof.version, sha256: proof.sha256 });
+      }
+    }
+    const materials = basis && { ...basis, files: [...files.values()].sort((a, b) => a.position - b.position) };
+    const missing = materials?.directory.originals.filter((_, index) => !files.has(index)) ?? [];
+    if (missing.length) reasons.push(`成交目录缺 ${missing.length} 项原件，请按签发方和适用范围补齐`);
+    const documentsComplete = missing.length || pendingDocuments.length || documentGaps.length || pendingSignatures || receiptGaps.length || workPending
       ? false : source!.documentsComplete;
     if (workPending) reasons.push("请沿合同作业材料逐项核清交接、场站及检验依据");
     if (receiptGaps.length) reasons.push(`有 ${receiptGaps.length} 份已签回单仍须核对原签收收据、授权、放货或纸签材料`);
@@ -223,7 +245,7 @@ export class SettlementCloseoutService {
       || details.exceptions.some(row => row.state === "open") || pendingDocuments.length))
       block("请核清实物余量、签收回执和未决异常对本合同的财务影响");
     if (documentsComplete !== true) reasons.push(pendingDocuments.length ? `有 ${pendingDocuments.length} 份回单待签收、验收或补证`
-      : documentsComplete === null ? "必需单证范围待核" : "履约单证待齐");
+      : documentsComplete === null ? materials ? "请核对原件效力及履约单证" : "必需单证范围待核" : "履约单证待齐");
     // 明确未完成的票据不能被外层的汇总覆盖；票额依据不全时也不能由空余额反推完成。
     const charges = await repository.businessCharges(enterpriseId, business);
     const obligations = details?.invoiceObligations ?? [];
@@ -387,7 +409,7 @@ export class SettlementCloseoutService {
     return { business, fulfillmentComplete: source!.fulfillmentComplete, documentsComplete, invoicesComplete,
       lineSummary: lineSummary(charges, balances, details), movementUses,
       ...(transportScope ? { transportScope } : {}),
-      details, ...(contractFees ? { contractFees } : {}), ...(additionalFees ? { additionalFees } : {}),
+      details, ...(materials ? { materials } : {}), ...(contractFees ? { contractFees } : {}), ...(additionalFees ? { additionalFees } : {}),
       ...(financialFingerprint ? { financialFingerprint } : {}),
       reasons: [...new Set([...reasons, ...blockers.map(item => item.reason)])], balances, movements: movementBalances, sourceFingerprint: fingerprint, financialBlockers: blockers };
   }
@@ -417,8 +439,11 @@ export class SettlementCloseoutService {
         if (contractFees && contractFees.orderRevision !== item.orderRevision)
           throw new MultimodalError("revision_conflict", "项目合同修订已变化，请重新核对");
         const work = view.current.details?.operations?.items;
+        const materials = view.current.materials;
         const pending = work?.filter(row => row.status === "pending" || row.status === "review").map(({ role, topic, next }) => ({ role, topic, next }));
         contracts.push(ProjectCloseoutRow.parse({ ...item, report: { fulfillmentComplete, documentsComplete, invoicesComplete, financialState },
+          ...(materials ? { materialReview: { total: materials.directory.originals.length,
+            missing: materials.directory.originals.length - materials.files.length } } : {}),
           ...(work?.length ? { operationalReview: { total: work.length, pending } } : {}),
           latest: latest ? { id: latest.id, version: latest.version } : null, originalReportChanged: view.originalReportChanged,
           financialReview: view.financialReview, lineSummary: view.lineSummary }));
@@ -430,7 +455,7 @@ export class SettlementCloseoutService {
     }, "closeout");
   }
   private async viewIn(context: SettlementContext, business: BusinessReference, summaryOnly = false) {
-      const current = await this.current(context, business), history = await this.runner.closeoutHistory(context, business), latest = history[0];
+      const history = await this.runner.closeoutHistory(context, business), latest = history[0], current = await this.current(context, business, latest);
       const originalReportChanged = Boolean(latest && latest.sourceFingerprint !== current.sourceFingerprint);
       // 保存阶段报告不能撤销正式结清，也不能替代发生变化后的重新确认。
       const confirmed = history.find(value => value.financialState === "settled");
@@ -455,8 +480,9 @@ export class SettlementCloseoutService {
   create(principal: CorePrincipal, enterpriseId: string, input: unknown) {
     const parsed = CreateCloseout.parse(input);
     return this.runner.change(principal, enterpriseId, "settlements:close", "closeout-create", parsed, async context => {
-      const current = await this.current(context, parsed.business), history = await this.runner.closeoutHistory(context, parsed.business);
+      const history = await this.runner.closeoutHistory(context, parsed.business);
       const latest = history[0];
+      const current = await this.current(context, parsed.business, latest, parsed);
       if (parsed.confirmFinancialSettlement && !parsed.sourceFingerprint)
         throw new MultimodalError("revision_conflict", "确认财务结清须先读取并核对当前报告依据");
       if (parsed.sourceFingerprint !== undefined && parsed.sourceFingerprint !== current.sourceFingerprint)
