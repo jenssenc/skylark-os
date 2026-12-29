@@ -281,9 +281,17 @@ export const TransportSettlementScope = z.object({
 }).strict();
 export type TransportSettlementScope = z.infer<typeof TransportSettlementScope>;
 const MaterialLink = z.object({ position: ExpectedRevision.max(99), attachmentId: PlatformId }).strict();
+const ArchiveRecord = z.object({ number: z.string().trim().min(1).max(160), issuedAt: z.string().datetime(),
+  validUntil: z.string().datetime().nullable() }).strict();
+const ArchiveProof = z.object({ basis: z.string().regex(/^[a-f0-9]{64}$/), originals: z.array(ArchiveRecord).max(100),
+  serviceFiles: z.array(PlatformId).max(100) }).strict();
 const MaterialBasis = z.object({ quoteId: SettlementId, quoteVersion: Revision, directory: ContractMaterialDirectory,
   key: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const CloseoutSchema = z.object({ ...stamp, business: BusinessReference, version: Revision, financialState: z.enum(["open", "settled"]),
+  archive: ArchiveProof.extend({ reportVersion: Revision, confirmedAt: z.string().datetime(), confirmedBy: PlatformId,
+    evidence: BillingEvidence }).optional(),
+  archiveReview: z.object({ basis: ArchiveProof.shape.basis.optional(), blockers: z.array(z.string()),
+    serviceDocuments: z.array(BillingEvidence).max(100) }).strict().optional(),
   materials: MaterialBasis.extend({ files: z.array(MaterialLink.extend({ fileName: z.string().min(1).max(255),
     version: z.string().datetime(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })).max(100) }).optional(),
   fulfillmentComplete: z.boolean().nullable(), documentsComplete: z.boolean().nullable(), invoicesComplete: z.boolean().nullable(),
@@ -322,7 +330,7 @@ export const ProjectCloseoutScope = z.object({ tenantId: PlatformId, enterpriseI
   projectRevision: Revision, mode: z.enum(["SINGLE_LEAD", "MULTI_DIRECT"]),
   contracts: z.array(z.object({ orderId: SettlementId, orderRevision: Revision }).strict()).nonempty() }).strict();
 export const ProjectCloseoutRow = ProjectCloseoutScope.shape.contracts.element.extend({
-  materialReview: z.object({ total: ExpectedRevision.max(100), missing: ExpectedRevision.max(100) }).strict().optional(),
+  materialReview: z.object({ total: ExpectedRevision.max(100), missing: ExpectedRevision.max(100), archivedVersion: Revision.optional() }).strict().optional(),
   operationalReview: z.object({ total: z.number().int().positive(),
     pending: z.array(CloseoutWorkItem.pick({ role: true, topic: true, next: true })) }).strict().optional(),
   report: CloseoutSchema.pick({ fulfillmentComplete: true, documentsComplete: true, invoicesComplete: true, financialState: true }),
@@ -340,6 +348,7 @@ export const CloseoutViewSchema = z.object({ current: CloseoutSchema, history: z
   lineSummary: z.array(CloseoutLineSummary).max(4).optional(),
   financialReview: CloseoutFinancialReview.optional() }).strict();
 export const CreateCloseout = z.object({ operationId: SettlementId, business: BusinessReference, confirmFinancialSettlement: z.boolean(), evidence: BillingEvidence,
+  confirmArchive: ArchiveProof.extend({ expectedVersion: ExpectedRevision }).optional(),
   materialSelection: z.object({ key: MaterialBasis.shape.key, expectedVersion: ExpectedRevision,
     files: z.array(MaterialLink).min(1).max(100) }).strict().optional(),
   confirmPrepaid: PrepaidConclusion.extend({ expectedVersion: ExpectedRevision, sourceVersion: MeasuredPrepaidScope.shape.sourceVersion }).strict().optional(),

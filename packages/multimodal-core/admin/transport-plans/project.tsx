@@ -161,7 +161,7 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
         <DataTableText primary={review.state === "reopened" ? "重新待办" : report.financialState === "settled" ? "已结清" : "待结清"}
           secondary={latest ? `报告 V${latest.version}${changed ? " · 依据已变" : ""}${review.lastConfirmed ? ` · 结清 V${review.lastConfirmed.version}` : ""}` : "尚未保存"} /> },
       { title: "成交原件", key: "materials", ...columnRole.text(145), render: (_, { materials }) => !materials ? "目录待核"
-        : !materials.total ? "无另附原件" : materials.missing ? `共 ${materials.total} 项，缺 ${materials.missing} 项` : "已关联，效力待核" },
+        : materials.archivedVersion ? `第 ${materials.archivedVersion} 版已归档` : !materials.total ? "无另附原件" : materials.missing ? `共 ${materials.total} 项，缺 ${materials.missing} 项` : "已关联，效力待核" },
       { title: "结清待办", key: "blockers", ...columnRole.text(205), render: (_, { review, report }) => {
         if (!report || !review) return "待核";
         const items = review.blockers.filter(item => workDesk || desk === "all" || (item.area ?? "scope") === desk);

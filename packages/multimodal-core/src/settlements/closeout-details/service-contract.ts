@@ -38,5 +38,6 @@ export async function serviceDetailsIn<Native extends object>(context: CloseoutD
   return { quantities, documents: deliveries.map(value => ({ id: value.id, kind: "service_delivery", state: value.state, version: String(value.revision) })),
     exceptions: deliveries.filter(value => value.state === "disputed").map(value => ({ id: value.id, state: value.state,
       summary: value.customerEvidence ?? "客户对原服务回执存在异议", financialImpact: null })),
+    archiveSourceReady: fulfillment.fulfillmentComplete === true && deliveries.some(row => row.state === "accepted"),
     facts: { fulfillment, deliveries }, reasons: fulfillment.reasons };
 }

@@ -129,6 +129,10 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
       ...(business.kind === "service" ? { serviceScopeReasons: [...reasons] } : { transportScopeReasons }),
       fulfillmentComplete: service?.fulfillmentComplete ?? facts.fulfillment?.fulfillmentComplete ?? null,
       ...(basis ? { materials: { ...basis, key: requestFingerprint({ tenantId: access.tenantId, enterpriseId, business, ...basis }) } } : {}),
+      ...(basis && !facts.returnPending ? { archiveOrder: {
+        version: requestFingerprint({ id: order.id, revision: order.revision, returnVersion: facts.returnVersion ?? null }),
+        serviceDocuments: order.payload.kind === "service" ? order.payload.documents : []
+      } } : {}),
       // 合同目录限定补件范围。文件关联本身不能证明单证有效。
       documentsComplete: null, invoicesComplete: null,
       financialSourceComplete: business.kind === "service" ? directService && accepted : transportScopeReasons.length === 0,

@@ -474,10 +474,18 @@ function MaterialFiles({ report, disabled }: { report: Closeout; disabled: boole
   const { directory, files, quoteVersion } = report.materials!;
   const rows = directory.originals.map((item, position) => ({ ...item, position, file: files.find(row => row.position === position) }));
   return <ListSection title={`报告第 ${report.version} 版 · 报价第 ${quoteVersion} 版 · ${directory.reference}`}>
-    <Alert type="info" title={directory.evidence} description={rows.length ? "文件按原报告版本读取，关联后仍须核验效力。" : "未约定另附原件，仍须核对履约单证。"} />
+    <Alert type="info" title={directory.evidence} description={report.archive ? "已按本版原件及履约资料确认。" : rows.length ? "文件按原报告版本读取，关联后仍须核验效力。" : "未约定另附原件，仍须核对履约单证。"} />
+    {report.archiveReview?.serviceDocuments.map((item, index) => <Alert type="info" key={index} title={item}
+      description={files.find(file => file.attachmentId === report.archive?.serviceFiles[index])?.fileName ?? "待核对约定原件"} />)}
+    {report.archive && <Alert type="success" title={`第 ${report.archive.reportVersion} 版确认归档 · ${report.archive.confirmedAt}`} description={report.archive.evidence} />}
+    {!!report.archiveReview?.blockers.length && <Alert type="warning" title="归档前待办" description={report.archiveReview.blockers.join("；")} />}
     {failed && <Alert type="warning" title="无法打开原件，请核对文件版本、下载权限及文件服务。" />}
     {!!rows.length && <Table rowKey="position" dataSource={rows} pagination={{ pageSize: 10 }} columns={[
       { title: "应备原件", dataIndex: "name" }, { title: "签发方", dataIndex: "issuer" }, { title: "适用范围", dataIndex: "scope" },
+      { title: "归档核验", key: "verification", render: (_, row) => {
+        const record = report.archive?.originals[row.position];
+        return record ? `${record.number} · ${record.issuedAt} 签发 · ${record.validUntil ? "有效至 " + record.validUntil : "无期限"}` : "待核";
+      } },
       { title: "原文件", key: "file", render: (_, row) => row.file ? <RowAction disabled={disabled} onClick={async () => {
         setFailed(false);
         try { await browser.download(row.file!.attachmentId, row.file); } catch { setFailed(true); }
@@ -571,6 +579,7 @@ function reportEntries(report: Closeout) {
   const status = (value: boolean | null) => value === null ? "待核" : value ? "完成" : "未完成";
   put("业务", report.business.id, "履约、单证、票据", [report.fulfillmentComplete, report.documentsComplete, report.invoicesComplete].map(status).join(" / "));
   if (report.materials) {
+    put("归档", report.business.id, "履约材料", report.archive ? `第 ${report.archive.reportVersion} 版 · ${report.archive.confirmedAt} · ${report.archive.evidence}` : "待核");
     const { directory, files, quoteVersion, quoteId } = report.materials;
     put("成交目录", quoteId, directory.reference, `报价第 ${quoteVersion} 版 · ${directory.evidence}`);
     directory.originals.forEach((item, position) => {
@@ -774,6 +783,8 @@ function SettlementCloseout() {
     {readable && scope && !conflict && <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>{value && <RecordDetailStack>
       <ListSection title="当前业务与财务状态"><RecordFacts items={[
         { key: "financial", label: "财务", value: <SettlementStatus state={value.current.financialState} /> },
+        { key: "archive", label: "履约材料归档", value: value.current.archive ? `第 ${value.current.archive.reportVersion} 版已归档`
+          : value.history.some(row => row.archive) ? "原归档待重核" : value.current.archiveReview?.basis ? "待确认" : "待核" },
         { key: "fulfillment", label: "履约", value: value.current.fulfillmentComplete === null ? "待核" : value.current.fulfillmentComplete ? "已完成" : "尚未完成" },
         { key: "documents", label: "单证", value: value.current.documentsComplete === null ? "待核" : value.current.documentsComplete ? "已齐备" : "尚待齐备" },
         { key: "invoice", label: "发票", value: value.current.invoicesComplete === null ? "待核" : value.current.invoicesComplete ? "已齐备" : "尚有后续义务" }
@@ -828,7 +839,7 @@ function SettlementCloseout() {
         <ListSection title="关联附件目录"><Table rowKey="attachmentId" dataSource={value.current.details.attachments} pagination={{ pageSize: 10 }} columns={[{ title: "文件", dataIndex: "fileName" }, { title: "原受控引用", dataIndex: "attachmentId" }]} /></ListSection>
       </>}
       <ListSection title="保留的结单版本"><Table rowKey="id" pagination={{ pageSize: 10 }} dataSource={value.history} columns={[
-        { title: "版本", dataIndex: "version" }, { title: "保存用途", key: "purpose", render: (_, row) => row.prepaidFinalization ? "实测费用核定" : row.financialState === "settled" ? "正式结清确认" : "阶段报告" },
+        { title: "版本", dataIndex: "version" }, { title: "保存用途", key: "purpose", render: (_, row) => row.archive?.reportVersion === row.version ? "履约材料归档" : row.prepaidFinalization ? "实测费用核定" : row.financialState === "settled" ? "正式结清确认" : "阶段报告" },
         ...(value.history.some(row => row.prepaidFinalization) ? [{ title: "原实测结算", key: "prepaid", render: (_: unknown, row: Closeout) => row.prepaidFinalization
           ? <>{money(row.prepaidFinalization.scope.finalGross)} · {row.prepaidFinalization.reference} · {row.prepaidFinalization.cutoffEvidence}</> : "—" }] : []),
         { title: "保存时间", dataIndex: "createdAt", render: at }, { title: "原依据", key: "evidence", render: (_, row) => row.transportProof
