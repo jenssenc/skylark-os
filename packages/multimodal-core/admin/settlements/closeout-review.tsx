@@ -6,7 +6,26 @@ import { DataTableMoney, FormSection, RecordFacts } from "@rental-os/platform-ad
 import { columnRole, ShortCode } from "../list-ui";
 import { closeoutDesks, SettlementStatus, useSettlementNavigation } from "./shared";
 import { useFinanceObserver } from "../directory-shared";
-import type { CloseoutLineSummary } from "../../src/settlements/contracts";
+import type { CloseoutLineSummary, CloseoutPrepaidReview } from "../../src/settlements/contracts";
+
+export function MeasuredPrepaidReview({ review, history }: { review?: CloseoutPrepaidReview; history: Closeout[] }) {
+  if (!review) return null;
+  const { scope, confirmedVersion } = review;
+  const previous = history.find(row => row.prepaidFinalization);
+  if (!scope) return <Alert type="warning" title="实测结算待核" description={review.reason} />;
+  const status = confirmedVersion !== null ? `第 ${confirmedVersion} 版已核定`
+    : previous ? `原第 ${previous.version} 版依据已变化，须重新核定` : "待财务核定";
+  return <FormSection title="实测结算与客户预收">
+    <RecordFacts items={[
+      { key: "customer", label: "客户档案", value: <ShortCode value={scope.customerId} /> },
+      { key: "version", label: "运输合同", value: `第 ${scope.orderRevision} 版` },
+      { key: "gross", label: "调整后对客含税额", value: <DataTableMoney formatted={`CNY ${scope.finalGross}`} /> },
+      { key: "charges", label: "原收费记录", value: `${scope.chargeIds.length} 项` },
+      { key: "receipts", label: "合同收款记录", value: `${scope.movementIds.length} 笔` },
+      { key: "status", label: "费用核定", value: status }
+    ]} />
+  </FormSection>;
+}
 
 const sideNames = { sales: "销售应收", procurement: "采购应付", compensation: "赔付", recovery: "追偿" };
 export function CloseoutLines({ rows }: { rows?: CloseoutLineSummary[] }) {

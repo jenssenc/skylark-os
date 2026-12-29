@@ -35,7 +35,7 @@ const currentCharge = (charge: Charge | undefined) => charge ? { id: charge.id, 
 const stateOf = (charge: Charge | undefined) => charge?.state ?? "not_posted";
 const same = (left: unknown, right: unknown) => requestFingerprint(left ?? null) === requestFingerprint(right ?? null);
 
-function matchesFee(charge: Charge, fee: Omit<SettlementFeeFact, "contractEffective">) {
+export function matchesFee(charge: Charge, fee: Omit<SettlementFeeFact, "contractEffective">) {
   return fee.tenantId === charge.tenantId && fee.enterpriseId === charge.enterpriseId && fee.tradeId === charge.tradeId
     && fee.direction === charge.direction && fee.counterpartyId === charge.counterpartyId && same(fee.source, charge.source)
     && same(fee.business, charge.business) && same(fee.project, charge.project) && fee.segmentId === charge.segmentId
@@ -45,7 +45,7 @@ function matchesFee(charge: Charge, fee: Omit<SettlementFeeFact, "contractEffect
     && fee.amountAuthority === charge.amountAuthority && fee.amountEvidence === charge.amountEvidence && !charge.claim;
 }
 
-async function postedTradeIn(store: SettlementStore, charge: Charge) {
+export async function postedTradeIn(store: SettlementStore, charge: Charge) {
   const raw = await store.settlements.trade(charge.tradeId);
   if (!raw || !charge.confirmedAt || !charge.confirmedBy) return false;
   const trade = TradeLinkSchema.parse(raw);

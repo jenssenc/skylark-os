@@ -400,7 +400,9 @@ export class SettlementCloseoutService {
           : "按当前原业务账读取，保存报告须另行确认" });
       const visible = summaryOnly ? history.filter(value => value === latest || value === confirmed) : history;
       for (const value of [report, ...visible]) await this.runner.assertCloseout(context, value);
-      return CloseoutViewSchema.parse({ current: report, history: visible, originalReportChanged, lineSummary: summary, movementUses, financialReview: {
+      const prepaidReview = summaryOnly ? undefined : await this.runner.sources.prepaidReviewIn?.(context, current, history);
+      return CloseoutViewSchema.parse({ current: report, history: visible, originalReportChanged, lineSummary: summary, movementUses,
+        ...(prepaidReview ? { prepaidReview } : {}), financialReview: {
         state: reopened ? "reopened" : confirmed ? "settled" : "unconfirmed",
         lastConfirmed: confirmed ? { reportId: confirmed.id, version: confirmed.version } : null, blockers: current.financialBlockers
       } });
@@ -414,6 +416,18 @@ export class SettlementCloseoutService {
         throw new MultimodalError("revision_conflict", "确认财务结清须先读取并核对当前报告依据");
       if (parsed.sourceFingerprint !== undefined && parsed.sourceFingerprint !== current.sourceFingerprint)
         throw new MultimodalError("revision_conflict", "结单原账或履约票据依据已变化，请保留输入并重新核对当前报告");
+      let prepaidFinalization: Closeout["prepaidFinalization"];
+      if (parsed.confirmPrepaid) {
+        const { reference, cutoffEvidence, expectedVersion, sourceVersion } = parsed.confirmPrepaid;
+        if (parsed.confirmFinancialSettlement) return settlementConflict("请分别办理实测费用核定与整单财务结清");
+        if (!parsed.sourceFingerprint || expectedVersion !== (latest?.version ?? 0))
+          throw new MultimodalError("revision_conflict", "原结单版本已变化，请重新核对后再核定对客费用");
+        const review = await this.runner.sources.prepaidReviewIn?.(context, current, history);
+        if (!review?.scope) return settlementConflict(review?.reason ?? "尚未取得本合同最终实测结算依据");
+        if (review.confirmedVersion !== null || review.scope.sourceVersion !== sourceVersion)
+          throw new MultimodalError("revision_conflict", "本合同对客费用已核定或来源已换版，请查看原报告");
+        prepaidFinalization = { operationId: parsed.operationId, scope: review.scope, reference, cutoffEvidence };
+      }
       if (parsed.confirmFinancialSettlement && current.financialBlockers.length) settlementConflict([...new Set(current.financialBlockers.map(item => item.reason))].join("；"));
       if (parsed.confirmFinancialSettlement && sameFinancialBasis(history.find(row => row.financialState === "settled"), current))
         throw new MultimodalError("revision_conflict", "本合同当前依据已经正式结清，请读取原确认版本");
@@ -431,6 +445,7 @@ export class SettlementCloseoutService {
         facts.details = CloseoutDetails.parse({ ...facts.details, attachments: [...attachments.values()] });
       }
       const value = CloseoutSchema.parse({ ...this.runner.stamp(context), ...facts, version: (latest?.version ?? 0) + 1,
+        ...(prepaidFinalization ? { prepaidFinalization } : {}),
         financialState: parsed.confirmFinancialSettlement ? "settled" : "open", evidence: parsed.evidence });
       await this.runner.assertCloseout(context, value, true);
       await this.finish(context, true);

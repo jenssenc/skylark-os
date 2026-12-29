@@ -36,7 +36,7 @@ export function ClaimMovements({ enterpriseId, source }: { enterpriseId: string;
       { title: "登记金额", key: "amount", ...columnRole.money(), render: (_, row) => <DataTableMoney formatted={"CNY " + row.amount} /> },
       { title: "核实状态", key: "state", ...columnRole.status(), render: (_, row) => <SettlementStatus state={row.state} /> },
       { title: "操作", ...columnRole.actions(114), render: (_, row) => <RowActions><RowAction disabled={!page} onClick={() => {
-        if (!readable() || !page?.rows.includes(row)) throw new Error("请重新读取本笔理赔凭证");
+        if (!readable() || !page?.rows.some(item => item.id === row.id && item.revision === row.revision)) throw new Error("请重新读取本笔理赔凭证");
         navigate("settlement-claim-movement", { enterpriseId, claimChargeId, movementId: row.id });
       }}>{row.state === "unknown" ? "核对原结果" : "查看原凭证"}</RowAction></RowActions> }
     ]} />;

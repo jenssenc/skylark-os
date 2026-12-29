@@ -33,7 +33,7 @@ function originalDecimal(value: Exact) {
   return text;
 }
 
-async function readFirstReceiptsIn(context: OriginalContext, order: Order, cargoIds: ReadonlySet<string>) {
+export async function readFirstReceiptsIn(context: OriginalContext, order: Order, cargoIds: ReadonlySet<string>) {
   const repository = context.store.transportPlans, projectId = order.projectScope?.projectId ?? null;
   const project = projectId ? repository.projects : null;
   if (projectId && !project) return settlementConflict("未取得原项目唯一首接来源");

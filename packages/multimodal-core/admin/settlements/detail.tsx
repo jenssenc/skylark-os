@@ -27,7 +27,7 @@ import { ClaimMovements } from "./claim-movement";
 import { claimMovementSource, isClaimMovement, type ClaimMovementSource } from "./claim-movement-source";
 import { claimInvoiceLabel, SettlementChargeBasis } from "./charge-basis";
 import { latestChargePriceReview } from "./charge-source";
-import { CloseoutAdditionalFeeReview, CloseoutChecklist, CloseoutContractFeeReview, CloseoutLines, CloseoutSettlementReview } from "./closeout-review";
+import { CloseoutAdditionalFeeReview, CloseoutChecklist, CloseoutContractFeeReview, CloseoutLines, CloseoutSettlementReview, MeasuredPrepaidReview } from "./closeout-review";
 import { feeCreditRefundDestination, refundChangeApprovalAction } from "./refund-change-approvals";
 import { refundFollowupAction } from "./refund-followups";
 import { invoiceBasisAction } from "../invoices/charge-flow";
@@ -602,6 +602,7 @@ function SettlementCloseout() {
   const compared = value?.history.find(saved => saved.id === (comparedId === undefined ? reopenedId : comparedId));
   const uses = new Map(value?.movementUses?.map(row => [row.movementId, row] as const));
   const payments = value?.current.movements.map(row => ({ ...row, use: uses.get(row.movementId) })) ?? [];
+  const prepaidScope = value?.prepaidReview?.confirmedVersion ? value.prepaidReview.scope : null;
   const conflict = (query.error as { response?: { status?: number } } | null)?.response?.status === 409;
   const feeLink = (recordId: string) => <RowAction disabled={selectionChanged || !value || query.isFetching || downloading || !can("settlements:read")}
     onClick={() => value && navigate("settlement-closeout-charge", { enterpriseId, businessKind: value.current.business.kind,
@@ -647,7 +648,7 @@ function SettlementCloseout() {
       disabled: downloading || query.isFetching, permissions: permit("orders:read"),
       to: destination("orders-detail", { enterpriseId, kind: "order", recordId: value.current.business.id }) }] : []),
     { id: "query", kind: "save", presentation: { control: "button" }, pending: editor.busy, label: "读取当前结单", form, onSave: editor.submit, disabled: !readable || downloading || query.isFetching, emphasis: "primary", permissions: permit("settlements:read") },
-    ...(!observer && value ? [{ id: "save", kind: "navigate" as const, label: "保存报告或确认结清", permissions: permit("settlements:close"), disabled: selectionChanged || query.fetchStatus !== "idle" || downloading,
+    ...(!observer && value ? [{ id: "save", kind: "navigate" as const, label: value.prepaidReview?.scope && !prepaidScope ? "核定实测费用或保存报告" : "保存报告或确认结清", permissions: permit("settlements:close"), disabled: selectionChanged || query.fetchStatus !== "idle" || downloading,
       to: destination("settlement-closeout-save", { enterpriseId, businessKind: value.current.business.kind, businessId: value.current.business.id }) }] : []),
     { id: "export", kind: "command", label: "导出当前报告", intent: "review", disabled: !value || selectionChanged || query.fetchStatus !== "idle" || downloading, execute: () => download(null) }
   ]}>
@@ -674,6 +675,7 @@ function SettlementCloseout() {
       ]} />{value.originalReportChanged && value.financialReview?.state !== "reopened" && <Alert type="info" title="原报告之后出现账务或依据变化" />}
       </ListSection>
       <CloseoutChecklist report={value.current} review={value.financialReview} />
+      <MeasuredPrepaidReview review={value.prepaidReview} history={value.history} />
       <CloseoutLines rows={value.lineSummary} />
       <CloseoutSettlementReview review={value.financialReview} enterpriseId={enterpriseId} business={value.current.business} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />
       {compared && compared.id === reopenedId && <ReportChanges key={compared.id} saved={compared} current={value.current} />}
@@ -694,8 +696,14 @@ function SettlementCloseout() {
         { title: "本合同待处置", key: "remaining", ...columnRole.money(145), render: (_, row) => row.use?.sourceBound === false ? "非本合同专款" : row.use?.undisposed == null ? "待核" : money(row.use.undisposed) },
         { title: "整笔已退", key: "refunded", ...columnRole.money(), render: (_, row) => money(row.refundedAmount) },
         { title: "整笔退款占用", key: "reserved", ...columnRole.money(135), render: (_, row) => money(row.reservedRefundAmount) },
-        { title: "操作", ...columnRole.actions(), render: (_, row) => <RowAction disabled={query.fetchStatus !== "idle" || downloading}
-          onClick={() => navigate("settlement-closeout-movement", { enterpriseId, businessKind: value.current.business.kind, businessId: value.current.business.id, movementId: row.movementId })}>查看原款项</RowAction> }
+        { title: "操作", ...columnRole.actions(186), render: (_, row) => <RowActions>
+          <RowAction disabled={query.fetchStatus !== "idle" || downloading}
+            onClick={() => navigate("settlement-closeout-movement", { enterpriseId, businessKind: value.current.business.kind, businessId: value.current.business.id, movementId: row.movementId })}>查看原款项</RowAction>
+          {prepaidScope?.movementIds.includes(row.movementId) && row.use?.kind === "receipt" && row.use.sourceBound && row.use.state === "confirmed" &&
+            <RowAction disabled={query.fetchStatus !== "idle" || downloading} onClick={() => navigate("settlement-prepaid-surplus", {
+              enterpriseId, kind: value.current.business.kind, businessId: value.current.business.id, customerId: prepaidScope.customerId, movementId: row.movementId
+            })}>核对余款</RowAction>}
+        </RowActions> }
       ]} /></ListSection>}
       {value.current.details && <>
         <CloseoutEvidence report={value.current} disabled={selectionChanged || query.isFetching || downloading} />
@@ -714,7 +722,9 @@ function SettlementCloseout() {
         <ListSection title="关联附件目录"><Table rowKey="attachmentId" dataSource={value.current.details.attachments} pagination={{ pageSize: 10 }} columns={[{ title: "文件", dataIndex: "fileName" }, { title: "原受控引用", dataIndex: "attachmentId" }]} /></ListSection>
       </>}
       <ListSection title="保留的结单版本"><Table rowKey="id" pagination={{ pageSize: 10 }} dataSource={value.history} columns={[
-        { title: "版本", dataIndex: "version" }, { title: "保存用途", dataIndex: "financialState", render: state => state === "settled" ? "正式结清确认" : "阶段报告" },
+        { title: "版本", dataIndex: "version" }, { title: "保存用途", key: "purpose", render: (_, row) => row.prepaidFinalization ? "实测费用核定" : row.financialState === "settled" ? "正式结清确认" : "阶段报告" },
+        ...(value.history.some(row => row.prepaidFinalization) ? [{ title: "原实测结算", key: "prepaid", render: (_: unknown, row: Closeout) => row.prepaidFinalization
+          ? <>{money(row.prepaidFinalization.scope.finalGross)} · {row.prepaidFinalization.reference} · {row.prepaidFinalization.cutoffEvidence}</> : "—" }] : []),
         { title: "保存时间", dataIndex: "createdAt", render: at }, { title: "原依据", dataIndex: "evidence" },
         { title: "操作", ...columnRole.actions(176), render: (_, row) => <RowActions>
           <RowAction disabled={downloading || selectionChanged || query.fetchStatus !== "idle"} onClick={() => setComparedId(compared?.id === row.id ? null : row.id)}>{compared?.id === row.id ? "收起差异" : "对比当前"}</RowAction>

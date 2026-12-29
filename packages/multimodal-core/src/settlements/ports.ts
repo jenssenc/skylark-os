@@ -179,6 +179,9 @@ export interface SettlementSources {
   paymentOrders?: Partial<PaymentOrderSources>;
   /** 原核销、退款、分配、支付与结单共用；不能在基础paymentFunding内回调造成递归。 */
   prepaid?: SettlementPrepaidSources;
+  prepaidReviewIn?(context: SettlementContext, report: Pick<Closeout, "business" | "fulfillmentComplete" | "contractFees" | "additionalFees" | "balances" | "movements"> & {
+    financialBlockers: readonly import("./contracts").CloseoutFinancialBlocker[];
+  }, history: readonly Closeout[]): Promise<import("./contracts").CloseoutPrepaidReview | undefined>;
   attachment(store: SettlementStore, access: SettlementAccess, enterpriseId: string, attachmentId: string, use?: { business: BusinessReference; write: boolean }): Promise<{
     tenantId: string; enterpriseId: string; attachmentId: string; fileName: string } | undefined>;
   customerBusiness(store: SettlementStore, access: SettlementAccess, enterpriseId: string, customerId: string, business: BusinessReference): Promise<{

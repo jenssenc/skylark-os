@@ -240,10 +240,21 @@ export const CloseoutAdditionalFee = z.object({ basisId: SettlementId, approvalI
   direction: SettlementDirection, name: z.string().min(1).max(300), amounts: BillingTotals, approvedAt: z.string().datetime(),
   charge: CloseoutContractFee.shape.charge }).strict();
 export type CloseoutAdditionalFee = z.infer<typeof CloseoutAdditionalFee>;
+/** 只核本合同的最终对客费用。原预付款及核销、退还、结转的可用金额仍逐笔读原资金账。 */
+export const MeasuredPrepaidScope = z.object({
+  customerId: SettlementId, orderRevision: Revision, sourceVersion: z.string().regex(/^[0-9a-f]{64}$/),
+  finalGross: BillingMoney, chargeIds: z.array(SettlementId).min(1).max(500), movementIds: z.array(SettlementId).min(1).max(500)
+}).strict();
+export type MeasuredPrepaidScope = z.infer<typeof MeasuredPrepaidScope>;
+const PrepaidConclusion = z.object({ reference: z.string().trim().min(1).max(160), cutoffEvidence: BillingEvidence }).strict();
+export const CloseoutPrepaidReview = z.object({ scope: MeasuredPrepaidScope.nullable(), reason: z.string().nullable(),
+  confirmedVersion: Revision.nullable() }).strict();
+export type CloseoutPrepaidReview = z.infer<typeof CloseoutPrepaidReview>;
 export const CloseoutSchema = z.object({ ...stamp, business: BusinessReference, version: Revision, financialState: z.enum(["open", "settled"]),
   fulfillmentComplete: z.boolean().nullable(), documentsComplete: z.boolean().nullable(), invoicesComplete: z.boolean().nullable(),
   reasons: z.array(z.string()).max(500), balances: z.array(ChargeBalanceSchema), movements: z.array(MovementBalanceSchema),
   details: CloseoutDetails.nullable(), contractFees: CloseoutContractFees.optional(), additionalFees: z.array(CloseoutAdditionalFee).nonempty().optional(),
+  prepaidFinalization: PrepaidConclusion.extend({ operationId: SettlementId, scope: MeasuredPrepaidScope }).strict().optional(),
   /** 已核清的独立服务另存财务依据。旧版仍按整份报告核对，不从今天的账补算。 */
   financialFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   sourceFingerprint: z.string().regex(/^[0-9a-f]{64}$/), evidence: BillingEvidence }).strict();
@@ -285,10 +296,12 @@ export const CloseoutMovementUse = z.object({ movementId: SettlementId, state: M
   kind: z.enum(["receipt", "payment", "recovery", "compensation"]),
   allocated: BillingMoney.nullable(), undisposed: BillingMoney.nullable(), sourceBound: z.boolean() }).strict();
 export const CloseoutViewSchema = z.object({ current: CloseoutSchema, history: z.array(CloseoutSchema), originalReportChanged: z.boolean(),
+  prepaidReview: CloseoutPrepaidReview.optional(),
   movementUses: z.array(CloseoutMovementUse).optional(),
   lineSummary: z.array(CloseoutLineSummary).max(4).optional(),
   financialReview: CloseoutFinancialReview.optional() }).strict();
 export const CreateCloseout = z.object({ operationId: SettlementId, business: BusinessReference, confirmFinancialSettlement: z.boolean(), evidence: BillingEvidence,
+  confirmPrepaid: PrepaidConclusion.extend({ expectedVersion: ExpectedRevision, sourceVersion: MeasuredPrepaidScope.shape.sourceVersion }).strict().optional(),
   sourceFingerprint: CloseoutSchema.shape.sourceFingerprint.optional(),
   attachments: CloseoutDetails.shape.attachments.optional() }).strict();
 export const ExportCloseout = BusinessReference.extend({ reportId: SettlementId.nullable() }).strict();
