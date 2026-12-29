@@ -50,11 +50,14 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
     return rows.map(row => this.decode(row).value as ExceptionRecordOf<K>);
   }
   async page(query: OperatorExceptionsQuery, operatorEnterpriseId?: string, drafts?: { userId: string; enterpriseId: string | null }) {
+    // 履约摘要须看见已登记但缺当前版本的记录，否则可能把未核实异常或签收显示为零。
+    const requireCurrentVersion = query.kind === "incident" || query.kind === "delivery";
     // 货主的申请主体是显式 JSON null。保留 JSONB 比较，缺字段的历史记录不能匹配本人草稿。
     const ownDraft = drafts ? sql`(v."body" #>> '{value,createdBy}') = ${drafts.userId}
       AND (v."body" #> '{value,requesterEnterpriseId}') = CAST(${JSON.stringify(drafts.enterpriseId)} AS JSONB)` : sql`FALSE`;
     const rows = await this.tx.$queryRaw<Array<Indexed & { total: number | bigint }>>(sql`WITH visible AS (SELECT ${columns},e.updated_at AS "updatedAt"
-      FROM "multimodal_exception_records" e JOIN "multimodal_exception_versions" v ON v.tenant_id=e.tenant_id AND v.id=e.id AND v.revision=e.revision
+      FROM "multimodal_exception_records" e ${requireCurrentVersion ? sql`LEFT JOIN` : sql`JOIN`} "multimodal_exception_versions" v
+        ON v.tenant_id=e.tenant_id AND v.id=e.id AND v.revision=e.revision
       WHERE e.tenant_id=${this.tenantId} AND e.order_id=${query.orderId}
       ${query.kind ? sql`AND e.kind=${query.kind}` : empty} ${query.state ? sql`AND e.state=${query.state}` : empty}
       ${query.waybillId ? sql`AND e.waybill_id=${query.waybillId}` : empty}
@@ -66,7 +69,9 @@ export class PostgresExceptionsRepository implements ExceptionsRepository {
       ${operatorEnterpriseId ? sql`AND e.operator_enterprise_id=${operatorEnterpriseId} AND e.kind IN ('delivery','incident','incident_draft','emergency','emergency_plan','change_request') AND e.waybill_id IS NOT NULL` : empty})
       SELECT page.*,totals.total FROM (SELECT COUNT(*)::int AS total FROM visible) totals LEFT JOIN
       (SELECT * FROM visible ORDER BY "updatedAt" DESC NULLS LAST,id DESC LIMIT ${query.limit} OFFSET ${query.offset}) page ON TRUE ORDER BY page."updatedAt" DESC NULLS LAST,page.id DESC`);
-    if (!rows.length) throw new Error("原异常分页缺少总数观察"); return { rows: rows.filter(row => row.id).map(row => this.decode(row)), total: Number(rows[0].total) };
+    if (!rows.length) throw new Error("原异常分页缺少总数观察");
+    if (rows.some(row => row.id && row.body == null)) throw new MultimodalError("state_conflict", "原异常或签收当前版本缺失，请核对原记录");
+    return { rows: rows.filter(row => row.id).map(row => this.decode(row)), total: Number(rows[0].total) };
   }
   /** 运营仅查已登记的原异常。本人草稿、应急预案、理赔凭证沿各自的业务权限读取。 */
   async operationsIncidents(enterpriseId: string, query: IncidentPageQuery) {

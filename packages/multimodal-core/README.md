@@ -6,7 +6,7 @@
 
 组合宿主通过 [platform-host](src/platform-host.ts) 的 `MULTIMODAL_CUSTOMER_PROJECTION_V1` 与同一实例的 `customerObject` 核对[本企业客户](src/customer-collaboration.ts)。引用以 `enterprise` 和企业 ID 限定容器，`party` 和原客户档案 ID 定位对象，版本取档案修订。普通读取仅投影所选的主体名称和个人或单位类型。关联还须本企业客户资料管理权限、相应岗位和原修订。宿主须注入 `requireOriginalCustomerMember`，才能在原事务内核对原收据的成员分配，核对时不返回客户资料。映射由公共协作维护，不能据此取得联系人、订单、跨企业资料或发起业务操作。
 
-获权成员可通过同一实例的 `customerTransportForOrder(orderId)` 读取[单份运输合同摘要](src/customer-transport-summary.ts)。该入口按合同责任企业和客户档案核对原订单、[受理与成交收据](src/orders/acceptance.ts)及项目范围，另核订单和签收异常读权。异常、签收各读取最近修订的五条，返回最近一条的定位、修订和状态。超出窗口时对应覆盖为 `partial`，未决数量留空。只有已确认且签署依据相符的批次才提供签收时间。单批确认不能代表整单完成。联系人、签名、原件和内部处置内容不进入摘要。
+获权成员可通过同一实例的 `customerTransportForOrder(orderId)` 读取[单份运输合同摘要](src/customer-transport-summary.ts)。该入口按合同责任企业和客户档案核对原订单、[受理与成交收据](src/orders/acceptance.ts)及项目范围，另核订单和签收异常读权。异常、签收各读取最近修订的五条，返回最近一条的定位、修订和状态。超出窗口时对应覆盖为 `partial`，未决数量留空。已登记但缺当前原版本的记录仍计入同范围总数，出现在读取窗口内时拒绝交付，不能显示为零项。只有已确认且签署依据相符的批次才提供签收时间。单批确认不能代表整单完成。联系人、签名、原件和内部处置内容不进入摘要。
 
 组合宿主可先把已核映射的企业客户观察交给 `customerTransportForOrder.listIn`。该入口在原事务中核对企业、在职成员、货主修订和主体类型，按企业读取最近修订的已成交运输合同，合计最多十份。[订单分页](src/orders/postgres.ts)同时核同范围总数和当前原版本是否齐备。缺失的原版本、未核实的收据或超窗合同均不能按完整覆盖处理。候选只供选择，不能替代合同点查或签收结论。
 
