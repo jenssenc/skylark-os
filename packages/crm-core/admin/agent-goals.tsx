@@ -1,5 +1,6 @@
 /** 目标与研究计划只贡献业务正文；表单、列表、记录布局与真实动作复用底座正式适配。 */
-import { useRef, useState, type ComponentType } from "react";
+import { useRef, useState, useSyncExternalStore, type ComponentType } from "react";
+import { subscribe, visible } from "./record-reading";
 import { clearSettingsReference, readSettingsReference, retainSettingsReference } from "@rental-os/platform-admin/forms";
 import { useQuery } from "@tanstack/react-query";
 import { corePageKey, type CoreAdminContribution } from "@rental-os/core-contracts";
@@ -8,7 +9,8 @@ import { CorePage, UnsavedChangesGuard, useCoreForm, useCorePageHost, ORIGINAL_T
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, ConfirmAction, DataTableText, Form, FormSection, Input, ListFilterBar, ListFilterItem,
   ListSection, QueryState, RecordDetailLayout, RecordDetailStack, RecordFacts, SaveButton, Select, Table } from "@rental-os/platform-admin/ui";
-import { CrmAgentResearchTaskRequestSchema, CrmResearchReceiptSchema, type CrmAgentResearchTaskRequest,
+import { CrmAgentResearchTaskRequestSchema, CrmResearchReceiptSchema, CrmResearchFindingsSchema,
+  type CrmResearchFindings, type CrmResearchReceipt, type CrmAgentResearchTaskRequest,
   CrmAgentGoalReadSchema, CrmAgentGoalPageSchema, CrmAgentGoalHistorySchema, CrmCustomerPageSchema, CrmLeadPageSchema,
   CrmAgentGoalDefinitionSchema, CreateCrmAgentGoalSchema, SaveCrmAgentGoalSchema, SaveCrmAgentPlanSchema, ArchiveCrmAgentGoalSchema,
   AnswerCrmAgentGoalSchema, CrmAgentGoalOptionsSchema, CrmAgentGoalLocatorSchema, CrmAgentGoalLocatorPageSchema, CrmSegmentPageSchema, CrmSegmentReadSchema,
@@ -34,7 +36,8 @@ const local = (value: string | null) => { if (!value) return ""; const date = ne
 function Editor({ operation: o, goal, target = goal, inputRequest, close }: { operation: AgentGoalOperation; goal?: CrmAgentGoal;
   target?: { id: string; revision: number }; inputRequest?: { key: string; question: string }; close: () => void }) {
   const [form] = Form.useForm<Values>(), [search, setSearch] = useState(""), [appliedSearch, setAppliedSearch] = useState("");
-  const customersAllowed = o.host.canAccess("crm", [{ resource: "customer", action: "read" }]), leadsAllowed = o.host.canAccess("crm", [{ resource: "lead", action: "read" }]);
+  const customersAllowed = o.host.canAccess("crm", [{ resource: "customer", action: "read" }, { resource: "customer-field-name", action: "read" }]);
+  const leadsAllowed = o.host.canAccess("crm", [{ resource: "lead", action: "read" }]);
   const options = useQuery({ queryKey: [...o.queryKey, "agent-goal-options"], enabled: o.can("manage"), retry: false, gcTime: 0,
     refetchOnWindowFocus: false, meta: { liveRefresh: false }, queryFn: async () => CrmAgentGoalOptionsSchema.parse(await o.request("/agent/goal-options")) });
   const segmentsAllowed = o.host.canAccess("crm", [{ resource: "segment", action: "read" }]) && o.session.user?.permissions?.includes("crm:segment:read") === true;
@@ -140,10 +143,19 @@ function Goals() {
         <Button disabled={Boolean(query.error) || !query.data?.next} onClick={() => setBefore(query.data!.next!)}>{o.text("下一批", "Next page")}</Button></RecordDetailStack>
     </ListSection></CorePage>;
 }
-function SubjectReview({ operation: o, rows }: { operation: AgentGoalOperation; rows: CrmResearchSubjectView[] }) {
+type Findings = Extract<CrmResearchFindings, { state: "verified" }>;
+function SubjectReview({ operation: o, rows, report }: { operation: AgentGoalOperation;
+  rows: Array<CrmResearchSubjectView | Findings["rows"][number]>; report?: Findings }) {
   const { text } = o, time = (value: string) => new Date(value).toLocaleString(o.locale);
   const due = (row: CrmResearchSubjectView) => [row.nextContactAt, row.firstSelectedDue].flatMap(value => value ? [value] : []).sort()[0];
-  return <ListSection title={text("当前选定资料", "Current selected records")}>
+  return <ListSection title={report ? text("原研究结果", "Original findings") : text("当前选定资料", "Current selected records")}>
+    {report && <>
+      <p>{text("原计划 " + report.planned + " 步，已核实 " + rows.length + " 步，失败 " + report.failed + " 步。",
+        rows.length + " verified and " + report.failed + " failed out of " + report.planned + " planned steps.")}</p>
+      {report.registered < report.planned && <p>{text("尚未登记的步骤 ", "Unregistered steps ")}{report.planned - report.registered}</p>}
+      {report.registered > rows.length + report.failed && <p>{text("已登记，结果待核 ", "Registered with unverified results ")}{report.registered - rows.length - report.failed}</p>}
+      <p className="crm-uxd-note">{text("复核于 ", "Revalidated ")}{time(report.checkedAt)} · {text("仅核过资料，尚未联系客户或完成业务。", "Records only. No outreach or business action was taken.")}</p>
+    </>}
     <p className="crm-uxd-note">{text("仅核对选中的客户、线索及附带记录。未选择的待办和活动不参与排序。",
       "Only selected records are included. Unselected tasks and activities do not affect this order.")}</p>
     {[...rows].sort((a, b) => {
@@ -153,18 +165,48 @@ function SubjectReview({ operation: o, rows }: { operation: AgentGoalOperation; 
       const customer = row.objectType === "customer", pageId = customer ? "customer-detail" : "lead-detail";
       const target = o.host.pages.get(corePageKey("crm", pageId)), first = due(row);
       const action = first && (first === row.firstSelectedDue ? text("所选待办到期", "Selected task due") : text("计划联系", "Contact planned"));
-      return <article key={sourceKey(row)} className="crm-followup-item"><div className="crm-followup-head">
+      return <article key={"sequence" in row ? row.sequence : sourceKey(row)} className="crm-followup-item"><div className="crm-followup-head">
         <strong>{row.name}</strong>
         {target && o.host.canAccess("crm", target.definition.permissions) && <Button type="link" onClick={() =>
           o.open(pageId, customer ? { customerId: row.id } : { leadId: row.id })}>
           {customer ? text("查看客户", "View customer") : text("查看线索", "View lead")}</Button>}</div>
-        {first && <p>{first < row.observedAt && text("已过期 · ", "Past due · ")}{action} · {time(first)}</p>}
+        {"sequence" in row && <span>{text("步骤 ", "Step ")}{row.sequence} · {text("待办 ", "Tasks ")}{row.taskCount}
+          {" · "}{text("活动 ", "Activities ")}{row.activityCount}{customer && " · " + text("联系人 ", "Contacts ") + row.contactCount}</span>}
+        {first && <p>{Date.parse(first) < Date.parse(report?.checkedAt ?? row.observedAt) && text("已过期 · ", "Past due · ")}{action} · {time(first)}</p>}
         {row.pendingSelected > 0 && <p>{text("所选记录中未完成的待办 ", "Selected open tasks ")}{row.pendingSelected}</p>}
         {row.lastSelectedActivity && <p>{text("所选活动中最近一次", "Latest selected activity")} · {time(row.lastSelectedActivity)}</p>}
         <p className="crm-uxd-note">{text("修订 ", "Revision ")}{row.expectedRevision} · {text("核对时间 ", "Checked ")}{time(row.observedAt)}</p>
       </article>;
     })}
   </ListSection>;
+}
+function ResearchFindings({ operation: o, receipt }: { operation: AgentGoalOperation; receipt: Extract<CrmResearchReceipt, { state: "observed" }> }) {
+  const { text } = o, { taskId, runId, revision, original } = receipt;
+  const [shown, setShown] = useState(false);
+  const online = useSyncExternalStore(subscribe, visible, () => false), ready = shown && online && o.can("read");
+  const query = useQuery({ queryKey: [...o.queryKey, "research-findings", o.host.lifetimeKey, taskId, runId, revision, original],
+    enabled: ready, retry: false, gcTime: 0, refetchOnWindowFocus: "always", meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      const deadline = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
+      const value = CrmResearchFindingsSchema.parse(await o.request("/agent/research/findings", {
+        method: "post", data: original, signal, retryAuthentication: false }));
+      if (signal.aborted || !visible() || !o.can("read") || performance.now() >= deadline || value.state !== "verified"
+        || value.taskId !== taskId || value.runId !== runId || value.revision !== revision || value.original.goalId !== original.goalId
+        || value.original.expectedRevision !== original.expectedRevision || value.original.expectedPlanVersion !== original.expectedPlanVersion)
+        throw Error("CRM research findings unavailable");
+      return { value, deadline };
+    } });
+  const deadline = query.data?.deadline ?? Infinity;
+  useOriginalTaskReadExpiry(deadline, () => { if (ready && query.isSuccess && !query.isFetching) void query.refetch(); });
+  const report = ready && query.isSuccess && !query.isFetching && performance.now() < deadline ? query.data.value : undefined;
+  return <>
+    <Button aria-expanded={shown} onClick={() => setShown(value => !value)} disabled={!online}>
+      {shown ? text("收起研究结果", "Hide findings") : text("查看研究结果", "View findings")}</Button>
+    {ready && query.isFetching && <p role="status">{text("正在复核原步骤及当前资料权限…", "Checking original steps and current access…")}</p>}
+    {ready && query.isError && <Alert type="warning" title={text("暂时无法核实原资料，请先刷新原任务并检查资料版本与读权。",
+      "Refresh the task and check source revisions and access before viewing findings.")} />}
+    {report && <SubjectReview operation={o} rows={report.rows} report={report} />}
+  </>;
 }
 function Research({ operation: o, original, ready, steps }: { operation: AgentGoalOperation; original: CrmAgentResearchTaskRequest;
   ready?: boolean; steps?: number }) {
@@ -211,6 +253,7 @@ function Research({ operation: o, original, ready, steps }: { operation: AgentGo
           failed: text("核对失败", "Check failed"), cancelled: text("已停止", "Stopped") })[data.status] },
         { key: "task", label: text("研究任务", "Research task"), value: data.taskId },
         { key: "run", label: text("原运行", "Original run"), value: data.runId }]} />}
+      {data?.state === "observed" && data.status !== "queued" && <ResearchFindings key={data.taskId + data.revision} operation={o} receipt={data} />}
       {data?.state === "unavailable" && <Alert type="info" title={text("当前宿主未启用只读研究，可手工核对资料", "Read-only research is unavailable. Review records manually.")} />}
       {(data?.state === "unknown" || data?.state === "not_observed" && saved.pending) && <Alert type="warning"
         title={text("原研究结果待核对，请保留原计划", "Reconcile the original research before starting another plan")}

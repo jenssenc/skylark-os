@@ -13,7 +13,7 @@ import type { CrmAiResearchReader } from "./ai-research-postgres";
 import type { createCrmAgentGoalBoundary } from "./agent-goal-boundary";
 import { CrmAgentResearchTaskRequestSchema } from "./agent-task-contracts";
 import type { CrmResearchSubjectView } from "./agent-goal-contracts";
-import { CRM_AI_RESEARCH_TOOL_VERSION } from "./ai-research-contracts";
+import { CRM_AI_RESEARCH_TOOL_VERSION, type CrmAiResearchContext } from "./ai-research-contracts";
 import { CrmAgentGoalDefinitionSchema, CrmAgentGoalSchema, CrmAgentGoalReadSchema, CrmAgentGoalReceiptSchema, CrmAgentGoalReceiptLookupSchema,
   CrmAgentGoalPageSchema, CrmAgentGoalQuerySchema, CrmAgentGoalHistoryQuerySchema, CrmAgentGoalHistorySchema, CreateCrmAgentGoalSchema,
   SaveCrmAgentGoalSchema, SaveCrmAgentPlanSchema, ArchiveCrmAgentGoalSchema, CrmAgentPlanDraftSchema, type CrmAgentGoal, type CrmAgentGoalDefinition,
@@ -44,7 +44,8 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
       }
     }, { isolationLevel: "ReadCommitted", timeout: 5000 });
   }
-  private async sources(tx: Tx, who: CorePrincipal, definition: CrmAgentGoalDefinition, views?: CrmResearchSubjectView[]) {
+  private async sources(tx: Tx, who: CorePrincipal, definition: CrmAgentGoalDefinition, views?: CrmResearchSubjectView[],
+    evidence?: CrmAiResearchContext[]) {
     if (definition.boundary || definition.subjects.some(subject => subject.contacts || subject.activities || subject.tasks)) {
       const lease = await this.input.authority.human(tx, who, "read", "business", "0.13.0");
       if (definition.boundary) {
@@ -57,6 +58,7 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
       const observed = await this.input.research.readOn(tx, who, subject.objectType === "customer" ? "crm.customer.context.read" : "crm.lead.context.read",
         { [subject.objectType === "customer" ? "customerId" : "leadId"]: subject.id, expectedRevision: subject.expectedRevision,
           ...(subject.objectType === "customer" ? { contacts: subject.contacts } : {}), activities: subject.activities, tasks: subject.tasks });
+      evidence?.push(observed);
       if (!views) continue;
       const { profile } = observed;
       const pending = [...observed.tasks, ...observed.leadTasks].filter(row => row.fields.state === "pending");
@@ -306,5 +308,19 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
     const source = await this.researchSourceOn(tx, who, raw, purpose, "0.15.0");
     return { ...source.request, inputHash: source.inputHash, expiresAt: source.original.definition.deadline!,
       steps: source.original.plan!.steps, limits: source.original.definition.limits };
+  }
+  /** 只为已存在的本人运行重读原版本的完整依赖。原计划到期不授权重做，也不妨碍获权人核对结果。 */
+  async researchEvidenceOn(tx: Tx, who: CorePrincipal, raw: unknown) {
+    const lease = await this.input.authority.human(tx, who, "read", "business", "0.15.0");
+    const source = await this.researchSourceOn(tx, who, raw, "original_receipt", "0.15.0");
+    const { definition, plan } = source.original;
+    if (definition.boundary?.scope.kind !== "selected" || definition.limits.outboundMessages !== 0
+      || definition.limits.sourceQueries !== 0 || !plan?.steps.length || !definition.deadline)
+      throw new CrmError("denied", "只读结果须对应原选定计划");
+    const views: CrmResearchSubjectView[] = [], evidence: CrmAiResearchContext[] = [];
+    await this.sources(tx, who, definition, views, evidence);
+    await lease.revalidate();
+    return { ...source.request, inputHash: source.inputHash, expiresAt: definition.deadline,
+      steps: plan.steps, limits: definition.limits, views, evidence };
   }
 }

@@ -35,7 +35,7 @@ export const CRM_MIGRATIONS = [
   { id: "crm.customer-matters", file: "migrations/002-customer-matters.sql", sha256: "f0daf1aa46da7e6e106419bff8301b2abacab15432e8e51172b799bb6b1d7477" }
 ];
 const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native", "agent-task-contracts", "agent-task-native", "agent-goal-boundary", "agent-goal-contracts", "agent-goal-platform", "agent-goal-postgres", "agent-goal-service", "agent-goal-http", "contracts", "contract-values", "ports", "service", "server", "manifest", "http", "nest", "openapi", "postgres", "platform-host", "package", "metadata",
-  "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform",
+  "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform", "agent-findings-native",
   "maintenance-contracts", "maintenance-platform", "maintenance-evaluation", "maintenance-postgres", "maintenance-service", "maintenance-http", "maintenance-automation", "maintenance-definition",
   "maintenance-actions", "maintenance-effect-postgres", "maintenance-action-observation",
   "maintenance-date-merge", "maintenance-merge-origin",

@@ -29,6 +29,35 @@ type Link = { request: CrmAgentResearchTaskRequest; scopeId: string; inputHash: 
 const denied = () => new AiTaskExecutionBudgetError("AI_ACCESS_DENIED");
 const transactionOptions = { isolationLevel: "ReadCommitted", maxWait: 2500, timeout: 5000 } as const;
 
+/** 运行及原结果读取共用同一绑定和输入校验。读取端不补计划或重新登记步骤。 */
+export async function verifyCrmResearchPlan(tx: Tx, scopeId: string, original: Parameters<typeof prepareCrmAgentResearchRun>[0],
+  task: Parameters<typeof prepareCrmAgentResearchRun>[1], limits?: CrmAgentResearchRunLimits) {
+  const { taskId, runId } = task;
+  const saved = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: { scopeId, taskId, runId } } });
+  if (!limits) {
+    // 仅回查原结果时使用冻结限额。运行或租约核验仍须由宿主显式提供当前限额。
+    if (!saved) throw denied();
+    const { maxTotalMs, maxStepMs, maxOutputBytes } = aiTaskRunPlanSchema.parse(saved.payload).limits;
+    limits = { maxTotalMs, maxStepMs, maxOutputBytes };
+  }
+  const prepared = prepareCrmAgentResearchRun(original, task, limits);
+  if (saved) {
+    const parsed = aiTaskRunPlanSchema.safeParse(saved.payload), { bindingHash, ...expected } = prepared.definition;
+    if (!parsed.success || saved.planHash !== requestFingerprint(parsed.data) || saved.authorityHash !== bindingHash
+      || saved.policyVersion !== CRM_AGENT_RESEARCH_RUN_POLICY
+      || requestFingerprint({ taskId: parsed.data.taskId, runId: parsed.data.runId, steps: parsed.data.steps, limits: parsed.data.limits })
+        !== requestFingerprint(expected)) throw denied();
+    const rows = await tx.aiTaskActionInput.findMany({ where: { scopeId, taskId, runId }, take: 33 });
+    if (rows.length !== prepared.inputs.length || prepared.inputs.some(value => {
+      const row = rows.find(row => row.registrationRef === value.registrationRef);
+      return !row || row.id !== value.id || row.toolCode !== value.toolCode || row.toolVersion !== value.toolVersion
+        || row.fingerprint !== value.fingerprint || row.policyRevision !== 1 || row.expiresAt.toISOString() !== prepared.expiresAt
+        || requestFingerprint(row.payload) !== requestFingerprint(value.payload);
+    })) throw denied();
+  }
+  return { prepared, saved };
+}
+
 /** 由原Task来源选装；readTaskOn只提供同一事务已核原引用，不替代原目标和主体复权。 */
 export function createCrmAgentResearchRunPreparation(input: {
   db: PrismaClient; authority: Authority; transactions: AiTaskTransactionBoundary<Tx>;
@@ -69,22 +98,8 @@ export function createCrmAgentResearchRunPreparation(input: {
       if (!task || !run || lease && (lease.taskId !== taskId || lease.runId !== runId || lease.revision !== run.revision
         || lease.fencingToken !== run.fencingToken.toFixed(0) || lease.holderId !== run.leaseOwnerId || !run.leaseExpiresAt
         || run.leaseExpiresAt <= clock() || lease.expiresAt && Date.parse(lease.expiresAt) !== run.leaseExpiresAt.getTime())) throw denied();
-      const prepared = prepareCrmAgentResearchRun(original, { taskId, runId, tenantId: who.tenantId, ownerId: who.subjectId }, input.limits);
-      const saved = await tx.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: { scopeId: link.scopeId, taskId, runId } } });
-      if (saved) {
-        const parsed = aiTaskRunPlanSchema.safeParse(saved.payload), { bindingHash, ...expected } = prepared.definition;
-        if (!parsed.success || saved.planHash !== requestFingerprint(parsed.data) || saved.authorityHash !== bindingHash
-          || saved.policyVersion !== CRM_AGENT_RESEARCH_RUN_POLICY
-          || requestFingerprint({ taskId: parsed.data.taskId, runId: parsed.data.runId, steps: parsed.data.steps, limits: parsed.data.limits })
-            !== requestFingerprint(expected)) throw denied();
-        const rows = await tx.aiTaskActionInput.findMany({ where: { scopeId: link.scopeId, taskId, runId }, take: 33 });
-        if (rows.length !== prepared.inputs.length || prepared.inputs.some(value => {
-          const row = rows.find(row => row.registrationRef === value.registrationRef);
-          return !row || row.id !== value.id || row.toolCode !== value.toolCode || row.toolVersion !== value.toolVersion
-            || row.fingerprint !== value.fingerprint || row.policyRevision !== 1 || row.expiresAt.toISOString() !== prepared.expiresAt
-            || requestFingerprint(row.payload) !== requestFingerprint(value.payload);
-        })) throw denied();
-      }
+      const { prepared, saved } = await verifyCrmResearchPlan(tx, link.scopeId, original,
+        { taskId, runId, tenantId: who.tenantId, ownerId: who.subjectId }, input.limits);
       await authority.actionOn(tx, taskId, purpose === "business" ? "transition_task" : "read_step_terminal"); active();
       return { ...prepared, context: tenantContext, saved: Boolean(saved), scopeId: link.scopeId,
         taskRevision: task.revision, who, inputHash: link.inputHash, request: link.request };

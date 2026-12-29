@@ -51,8 +51,9 @@ import { CrmSegmentService } from "./segment-service";
 import { CrmMaintenanceService } from "./maintenance-service";
 export interface CrmPrincipalAccessor { current(): CorePrincipal }
 export interface CrmHttpApplication { service: CrmSettingsService; customers: CrmCustomerService; contacts?: CrmContactService;
-  researchTasks?(request: IncomingMessage, principal: CorePrincipal, action: "start" | "receipt",
-    input: z.infer<typeof CRM_HTTP.agentResearchStart.body>): Promise<z.infer<typeof CRM_HTTP.agentResearchStart.response>>;
+  researchTasks?(request: IncomingMessage, principal: CorePrincipal, action: "start" | "receipt" | "findings",
+    input: z.infer<typeof CRM_HTTP.agentResearchStart.body>): Promise<z.infer<typeof CRM_HTTP.agentResearchStart.response>
+      | z.infer<typeof CRM_HTTP.agentResearchFindings.response>>;
   renewalTasks?: {
     shareCandidates(request: IncomingMessage, principal: CorePrincipal, taskId: string, query: z.infer<typeof CRM_HTTP.renewalShareCandidates.body>):
       Promise<z.infer<typeof CRM_HTTP.renewalShareCandidates.response>>;
@@ -642,13 +643,13 @@ export class CrmController {
   private agentGoalRuntime() {
     if (!this.agentGoals) throw new ServiceUnavailableException("当前宿主尚未接入CRM Agent目标草稿"); return this.agentGoals;
   }
-  private research(request: IncomingMessage, body: unknown, action: "start" | "receipt") {
+  private research(request: IncomingMessage, body: unknown, action: "start" | "receipt" | "findings") {
     return this.invoke(async who => {
-      const route = action === "start" ? CRM_HTTP.agentResearchStart : CRM_HTTP.agentResearchReceipt;
+      const route = action === "start" ? CRM_HTTP.agentResearchStart : action === "receipt" ? CRM_HTTP.agentResearchReceipt : CRM_HTTP.agentResearchFindings;
       const key = route.body.parse(body);
       if (!this.researchTasks) return { state: "unavailable" as const };
       const result = route.response.safeParse(await this.researchTasks(request, who, action, key));
-      if (!result.success || result.data.state === "observed" && (result.data.original.goalId !== key.goalId
+      if (!result.success || "original" in result.data && (result.data.original.goalId !== key.goalId
         || result.data.original.expectedRevision !== key.expectedRevision || result.data.original.expectedPlanVersion !== key.expectedPlanVersion))
         throw new ServiceUnavailableException("研究结果须按原计划核对");
       return result.data;
@@ -658,6 +659,8 @@ export class CrmController {
   agentResearchStart(@Req() request: IncomingMessage, @Body() body: unknown) { return this.research(request, body, "start"); }
   @Post(CRM_HTTP.agentResearchReceipt.path) @HttpCode(200)
   agentResearchReceipt(@Req() request: IncomingMessage, @Body() body: unknown) { return this.research(request, body, "receipt"); }
+  @Post(CRM_HTTP.agentResearchFindings.path) @HttpCode(200)
+  agentResearchFindings(@Req() request: IncomingMessage, @Body() body: unknown) { return this.research(request, body, "findings"); }
   @Get(CRM_HTTP.agentGoalOptions.path)
   agentGoalOptions() { return this.invoke(who => this.agentGoalRuntime().options(who)); }
   @Post(CRM_HTTP.agentGoalLocators.path) @HttpCode(200)

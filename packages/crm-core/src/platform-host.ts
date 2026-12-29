@@ -344,7 +344,8 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   const agentGoalAuthority = createCrmAgentGoalAuthority({ principals, access });
   // 目标的普通范围读取只需Agent读权；实际工具执行仍由aiResearch另核显式run，不相互借权。
   const goalResearch = createPostgresCrmAiResearch({ authorizeAgent: (tx, principal) => agentGoalAuthority.human(tx, principal, "read"),
-    authorizeCustomer: (tx, request, resource) => customerAuthority.authorize(tx, request, resource), authorizeLead: leadAuthority.authorize });
+    authorizeCustomer: (tx, request, resource) => customerAuthority.authorize(tx, request, resource,
+      resource === "customer" ? ["crm:customer-field-name:read"] : []), authorizeLead: leadAuthority.authorize });
   const agentGoals = new CrmAgentGoalService({ database: input.database, authority: agentGoalAuthority, research: goalResearch, audit: input.audit,
     boundary: createCrmAgentGoalBoundary({ principals, users: input.users, access, sources: input.acquisitionDiscoverySources }) });
   const leadOutreachDelivery = new CrmLeadOutreachDeliveryService(createPostgresCrmLeadOutreachDelivery({ database: input.database, audit: input.audit,

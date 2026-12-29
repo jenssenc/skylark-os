@@ -49,6 +49,10 @@ export function createCrmReadOnlyResearch(options: Options): Research {
       };
       await current();
       const original = source.bind(bound);
+      if (action === 'findings') {
+        const findings = await original.findings(key);
+        await current(); return findings;
+      }
       if (action === 'start') {
         const runner = original.runPreparation?.execution;
         if (!runner) return { state: 'unavailable' };
