@@ -242,38 +242,44 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
   const currentRevision = page.data?.rows[0]?.revision;
   const changed = focus && currentRevision && currentRevision !== reviewed;
   const canEdit = writable && ready && !page.data?.archived && !stale && !changed;
-  const save = (command: MatterCommand) => lock(async () => {
-    const saved = reload();
-    if (!edit || !canEdit || saved.blocked || saved.pending || !live.current) return;
-    const target = edit.action === "create" ? undefined : edit.row;
-    if (edit.parent !== page.data?.parentRevision || target && !page.data.rows.some(row => row.id === target.id && row.revision === target.revision)) {
-      setStale(true); setIssue(t("原资料已变化，请返回核对最新版本。", "Review the latest revision before continuing.")); return;
-    }
-    const { operationId } = command;
-    retain({ operationId });
-    const check = reload();
-    if (check.blocked || check.pending?.operationId !== operationId) throw Error("No durable reference");
-    setReceived(undefined);
-    try {
-      const path = target ? `${base}/records/${encodeURIComponent(target.id)}/change` : base;
-      const receipt = CrmMatterReceiptSchema.parse(await request(path, { method: "post", data: command, retryAuthentication: false }));
-      if (receipt.action !== ("action" in command ? command.action : "created") || (target ? receipt.results.length !== 1 || receipt.results[0].id !== target.id
-        || receipt.results[0].revision !== target.revision + 1 : !("items" in command) || command.items.length !== receipt.results.length)) throw Error("Result mismatch");
-      confirm(receipt, operationId, true);
-    } catch (error) {
-      if (!live.current) return;
-      const reason = refusal(error);
-      if (!reason) {
-        if (accessLost(error)) { forget(); return; }
-        throw error;
+  const save = async (command: MatterCommand) => {
+    let confirmed = false;
+    await lock(async () => {
+      const saved = reload();
+      if (!edit || !canEdit || saved.blocked || saved.pending || !live.current) return;
+      const target = edit.action === "create" ? undefined : edit.row;
+      if (edit.parent !== page.data?.parentRevision || target && !page.data.rows.some(row => row.id === target.id && row.revision === target.revision)) {
+        setStale(true); setIssue(t("原资料已变化，请返回核对最新版本。", "Review the latest revision before continuing.")); return;
       }
-      clear({ operationId });
-      if (reason === "access") { forget(); return; }
-      if (reason === "stale") {
-        setStale(true); setIssue(t("原版本已变化，请关闭后重新读取并核对。", "Version changed. Close and reload to review."));
-      } else setIssue(t("未保存，请核对实际发生时间、承诺状态和各项依据。", "Not saved. Check event times, commitment status and evidence."));
-    }
-  });
+      const { operationId } = command;
+      retain({ operationId });
+      const check = reload();
+      if (check.blocked || check.pending?.operationId !== operationId) throw Error("No durable reference");
+      setReceived(undefined);
+      try {
+        const path = target ? `${base}/records/${encodeURIComponent(target.id)}/change` : base;
+        const receipt = CrmMatterReceiptSchema.parse(await request(path, { method: "post", data: command, retryAuthentication: false }));
+        if (receipt.action !== ("action" in command ? command.action : "created") || (target ? receipt.results.length !== 1 || receipt.results[0].id !== target.id
+          || receipt.results[0].revision !== target.revision + 1 : !("items" in command) || command.items.length !== receipt.results.length)) throw Error("Result mismatch");
+        confirm(receipt, operationId, true);
+        confirmed = live.current && !revoked.current;
+      } catch (error) {
+        if (!live.current) return;
+        const reason = refusal(error);
+        if (!reason) {
+          if (accessLost(error)) { forget(); return; }
+          throw error;
+        }
+        clear({ operationId });
+        if (reason === "access") { forget(); return; }
+        if (reason === "stale") {
+          setStale(true); setIssue(t("原版本已变化，请关闭后重新读取并核对。", "Version changed. Close and reload to review."));
+        } else setIssue(t("未保存，请核对实际发生时间、承诺状态和各项依据。", "Not saved. Check event times, commitment status and evidence."));
+      }
+    });
+    // 公共动作按钮只在核到原收据后完成。锁失败、确定拒绝及结果待核都保留各自的页面提示。
+    if (!confirmed) throw Error("Matter receipt not confirmed");
+  };
   const data = page.isSuccess && !denied ? page.data : undefined;
   const refresh = async () => {
     revoked.current = false;

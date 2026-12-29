@@ -1,6 +1,6 @@
 /** 仅登记发生过的事实。草稿只在本次页面保留，原话复用一次，分项选择是否有明确承诺。 */
 import { useState } from "react";
-import { Alert, Button, Checkbox, Input, Modal, Select } from "@rental-os/platform-admin/ui";
+import { ActionButton, Alert, Button, Checkbox, Input, Modal, Select } from "@rental-os/platform-admin/ui";
 import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
   crmMatterReferences, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
@@ -76,12 +76,12 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       : { reason, checkAt: time(item.checkAt, row?.checkAt) };
     return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
   }
-  function submit() {
-    if (locked) return;
+  async function submit() {
+    if (locked || awaitingResult) throw Error("Matter action unavailable");
     let input: MatterCommand;
-    try { input = command(); } catch { setInvalid(true); return; }
+    try { input = command(); } catch { setInvalid(true); throw Error("Matter input invalid"); }
     setInvalid(false);
-    void onSubmit(input);
+    await onSubmit(input);
   }
   const field = (label: string, value: string, set: (v: string) => void, type: "time" | "note" | "text" = "note", max = 500) =>
     <label className="crm-uxd-field"><span>{label}</span>{type === "note" ? <Input.TextArea rows={2} maxLength={max} disabled={locked} value={value}
@@ -181,7 +181,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
       {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
-        : <div className="crm-uxd-row-actions"><Button type="primary" loading={busy} disabled={locked || awaitingResult} onClick={submit}>{title}</Button>
+        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult} onAction={submit} />
           <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
     </div>
   </Modal>;
