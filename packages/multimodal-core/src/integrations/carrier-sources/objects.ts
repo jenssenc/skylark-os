@@ -1,21 +1,27 @@
 /** 只从原订单/项目版本建立读取范围，复用原项目份额校验；不计算合同门槛、货量或财务。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { Id } from "../../enterprise-contracts";
-import { OrderSchema, DemandShareSchema } from "../../orders/contracts";
-import { TransportProjectSchema } from "../../orders/project-contracts";
+import { OrderSchema, DemandShareSchema, type Order } from "../../orders/contracts";
+import { TransportProjectSchema, type TransportProject } from "../../orders/project-contracts";
 import { legacyProject, projectSnapshot, validateProjectShareTree } from "../../orders/project-rules";
 import { CarrierDomainScope, type CarrierConnection } from "../carriers/contracts";
 import type { CarrierContext } from "../carriers/ports";
 import { fail, unavailable } from "../carriers/rules";
-import { carrierRepositoriesIn, type CarrierSourceNative, type CarrierSourceOptions } from "./ports";
+import { carrierRepositoriesIn, type CarrierSourceNative, type CarrierSourceOptions, type CarrierSourceRepositories } from "./ports";
 
 export function assertConnectionScope(connection: CarrierConnection, scope: CarrierDomainScope) {
   if (connection.tenantId !== scope.tenantId || connection.enterpriseId !== scope.enterpriseId || connection.scope.mode === "selected"
     && !(scope.customerId && connection.scope.customers.includes(scope.customerId) || scope.projectId && connection.scope.projects.includes(scope.projectId)
       || scope.contractId && connection.scope.contracts.includes(scope.contractId))) fail("denied", "原对象不在此连接的企业、客户、项目或合同范围");
 }
+// 合同和运输读取共用原订单与项目类型，保留各自事务仓储的准确范围。
+export type CarrierOrderFacts<Source> = {
+  source: Source; order: Order; project: TransportProject | null; scope: CarrierDomainScope;
+};
+
 export function createCarrierObjectSource<Native extends CarrierSourceNative>(options: CarrierSourceOptions<Native>) {
-  const orderIn = async (context: CarrierContext<Native>, enterpriseId: string, id: string, revision?: number) => {
+  type OrderFacts = CarrierOrderFacts<CarrierSourceRepositories<Native>>;
+  const orderIn = async (context: CarrierContext<Native>, enterpriseId: string, id: string, revision?: number): Promise<OrderFacts> => {
     const source = await carrierRepositoriesIn(options, context), raw = await source.orders.get("order", Id.parse(id));
     if (!raw) return fail("not_found", "本企业原合同不存在或不可见");
     const order = OrderSchema.parse(raw);
@@ -26,7 +32,7 @@ export function createCarrierObjectSource<Native extends CarrierSourceNative>(op
     const customer = await source.directory.party(enterpriseId, order.customerId);
     if (!customer || customer.tenantId !== context.tenantId || customer.enterpriseId !== enterpriseId || customer.id !== order.customerId
       || customer.kind !== "customer" || customer.state === "deleted") return fail("denied", "原合同客户关系已不可见");
-    let project: ReturnType<typeof TransportProjectSchema.parse> | null = null;
+    let project: TransportProject | null = null;
     if (order.projectScope) {
       const snapshot = order.projectScope, rawProject = await source.orders.project(snapshot.projectId);
       if (!rawProject) return fail("state_conflict", "原合同项目缺失");
@@ -51,7 +57,8 @@ export function createCarrierObjectSource<Native extends CarrierSourceNative>(op
     return { source, order, project, scope };
   };
   return { orderIn,
-    async projectIn(context: CarrierContext<Native>, enterpriseId: string, id: string, revision?: number) {
+    async projectIn(context: CarrierContext<Native>, enterpriseId: string, id: string, revision?: number):
+      Promise<{ project: TransportProject; contracts: OrderFacts[] }> {
       const source = await carrierRepositoriesIn(options, context), raw = await source.orders.project(Id.parse(id));
       if (!raw || raw.tenantId !== context.tenantId) return fail("not_found", "原项目不存在或不可见");
       if (revision !== undefined && raw.revision !== revision) return fail("revision_conflict", "原项目版本已变化");
