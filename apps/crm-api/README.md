@@ -66,6 +66,23 @@ API通过[所选参加者装配](src/automation-participants.ts)登记同一锁�
 
 [触达意图与逐次审核](../../packages/crm-core/README.md#触达意图与逐次审核)由同一Core实例提供本人关系内的固定邮件内容、审核及原收据接口。意图至少需要数据 `0.1.37`，[派发与频控](../../packages/crm-core/README.md#触达派发与频控)至少需要 `0.1.38`。单CRM以 `CRM_OUTREACH_SMTP_ENABLED=true` 显式选装底座SMTP运输适配，缺省关闭，触达控制另默认总停发；配置需当前默认邮箱已通过原真实连接测试及当前显式权限。派发只在原短事务提交后进行，围栏/unknown不换键、账户或通道重发，SMTP受理不表示送达。[有界模板授权](../../packages/crm-core/README.md#触达模板与有界授权)由同一Core实例装配，需要数据 `0.1.39`。固定授权可准备逐次审核或自动批准的原意图，派发前重核原授权及当前使用/批准/发送资格；没有新发送账。[有限持续触达](../../packages/crm-core/README.md#有限持续触达)由同一实例的原委托、意图及派发围栏持续消费，需要数据 `0.1.40`；当前人类明确建立的排期由下述Worker选装。[公共触达规则](../../packages/crm-core/README.md#公共触达规则)沿同一个公共Automation实例和同一CRM参加者建立原有限委托，至少需要数据0.1.41。单/双Core都登记真实动作及其原执行保留观察，缺实际通道不能发布。单CRM须选装同一个公共规则Worker和有限触达Worker；可选双Core尚未装配SMTP及有限触达Worker。[受信反馈](../../packages/crm-core/README.md#受信邮件反馈)消费公共服务身份与同一CRM实例，原邮件关联、退订及停止同事务；Agent可信生产入口、真实邮箱连接器及通道联验仍缺。
 
+## CRM 与多式联运
+
+仅安装 CRM 和多式联运时，使用两份完整固定包、同一公共 Client 和一份部署锁。两包均须声明租户范围。组合入口沿 [CRM 宿主](src/assembly.ts) 和 [受控选择器](src/companion.ts) 装配 [多式联运](src/multimodal-package.ts)，不加载 Rental、旧 AI 入口或租赁数据库 Client。启动和权限登记会核对包摘要、完整清单、服务入口和运行版本。选中但缺包、锁与实际安装不符或缺少必要参加者时拒绝启动。
+
+在依赖已准备的宿主中先构建并制备材料。
+
+```powershell
+npm run build:multimodal -w @rental-os/crm-api
+npm run prepare:multimodal -w @rental-os/crm-api -- '<固定底座发行JSON>' '<完整CRM包目录>' '<完整多式联运包目录>' '<新部署目录>'
+```
+
+准备命令只生成材料。部署方按原流程核定公共和两个 Core 的迁移账及物理结构后，按下方启动配置指定新目录里的 `core.deployment.lock.json`。登记权限目录用 `npm run register:multimodal -w @rental-os/crm-api`，启动用 `npm run start:multimodal -w @rental-os/crm-api`。[管理端](../crm-admin/README.md)选用同一锁。各 Core 仍分别核定租户、成员、绑定、岗位和业务对象。客户认证只进入已登记的客户操作。
+
+两 Core 及含 Rental 的三 Core 组合复用[物流企业客户关联](src/multimodal-customer-link.ts)。`multimodal.customer-link` v1 按 `enterprise` 容器和 `party` 档案定位物流企业的客户，向 CRM `customer` 关联。候选只读物流主体名称、类型和 CRM 客户名称、类型、生命周期。仅关联定义没有执行步骤。关联、修正和停用须有原协作管理权、双方对象办理权及当前版本。提交结果不明时只核原操作号。停止新增后，原收据仍按当前分配和两端对象权限核对。
+
+该组合共用原 Guard、请求上下文、数据库事务和事件交接。它未提供租赁续租、运输 AI、官网匿名渠道、外部连接或独立物流宿主专用的平台事实适配。依赖这些能力的操作保持不可用，不能依据清单或已有映射推定业务已经完成。
+
 ## 可选 Rental 服务协作
 
 [rental-collaboration.ts](src/rental-collaboration.ts)是普通协作入口，[共享宿主](src/rental-collaboration-host.ts)沿 Rental 唯一 Auth/Guard/Client 和绑定事务实例装配实际选择的 Core。当前支持 Rental＋CRM、Rental＋多式联运及三 Core 组合；默认单 CRM 不导入 Rental。CRM 与多式联运分别通过[CRM 选择器](src/crm-host-selection.ts)和[多式联运选择器](src/multimodal-host-selection.ts)加载，未选中时不读取其实现或登记其 HTTP。显式安装同源 `@rental-os/rental-api`、`@rental-os/rental-core` 后使用：
@@ -139,7 +156,7 @@ npm run start:collaboration -w @rental-os/crm-api
 
 ## 固定材料与准备
 
-宿主只接受一个租户范围的 `crm` Core，不接受额外 Core 或未装配的数据能力。部署须使用同一组固定材料：公共底座发行 JSON、完整 CRM 标准包、由二者生成的 `core.deployment.lock.json`。实际 npm 解析的 CRM 包须含清单声明的编译入口、后台源码、API 资料和原始迁移，并通过 `requireCorePackagePin` 完整摘要核验；仅有源码、版本号或单独的 `dist` 不足以启动。
+默认入口只接受一个租户范围的 `crm` Core。选装多式联运时使用上方的组合命令和对应部署锁。两种入口均拒绝其他 Core 和未装配的数据能力。单装材料包括公共底座发行 JSON、完整 CRM 标准包及由二者生成的 `core.deployment.lock.json`。实际 npm 解析的包须含清单声明的编译入口、后台源码、API 资料和原始迁移，并通过 `requireCorePackagePin` 完整摘要核验。
 
 先按[公开接入手册](https://github.com/JinPen-G/Zelo/blob/bfaa1bfe752ec2e0f10ad4a0086251dae751d524/packages/core-contracts/README.md)和[平台 API](https://github.com/JinPen-G/Zelo/blob/bfaa1bfe752ec2e0f10ad4a0086251dae751d524/apps/platform-api/README.md)准备固定公共包、公共数据库 Client 与依赖，再构建本宿主。`build` 仅编译本应用，不重建已核定的 CRM 包。标准 CRM 包的生成入口见其 README；应在独立准备目录安装和核验，不能覆盖正在使用的包字节来临时补齐材料。
 

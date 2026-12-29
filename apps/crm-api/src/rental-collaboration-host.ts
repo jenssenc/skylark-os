@@ -1,4 +1,5 @@
 import { composeSelectedAutomationParticipants } from "./automation-participants";
+import { withMultimodalCustomerLink } from "./multimodal-customer-link";
 import { createCrmPlatformData } from "./crm-platform-data";
 /** 多Core协作的共享静态装配；行业包只在宿主相遇，公共底座不导入行业包。
  * 沿Rental唯一Auth/Guard/Client与绑定实例；构造只核固定包，不连接、迁移或自动发布规则。 */
@@ -161,12 +162,13 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
     }, driver.prepareCrm ? host.rental.secrets : undefined) : undefined;
     const rentalAutomation = connection?.cores ?? createRentalAutomationParticipants(source);
     const retention = createCollaborationRetention<Tx>();
+    const manifests = lock.cores.map(pin => pin.manifest);
+    const original = multimodal?.communications && multimodalSetup
+      ? multimodalSetup.combineAutomation(rentalAutomation, multimodal.communications.cores) : rentalAutomation;
+    const cores = connection?.automation ? composeSelectedAutomationParticipants<Tx>(manifests,
+      [original, ...connection.automation.participants]) : original;
     automation = createPlatformAutomation<Tx>({ database: input.database, identities: host.rental.authSource,
-      principals: source.principals, cores: connection?.automation ? composeSelectedAutomationParticipants(
-        lock.cores.map(pin => pin.manifest), [multimodal?.communications && multimodalSetup
-          ? multimodalSetup.combineAutomation(rentalAutomation, multimodal.communications.cores) : rentalAutomation,
-          ...connection.automation.participants])
-        : multimodal?.communications && multimodalSetup ? multimodalSetup.combineAutomation(rentalAutomation, multimodal.communications.cores) : rentalAutomation,
+      principals: source.principals, cores,
       suggestions: connection?.ruleDefinitions({ title: "服务完成后回访", delayDays: 3,
         limits: { maxAttempts: 1, backoffSeconds: 30, maxBackoffSeconds: 3600, concurrency: 1, backlog: 100, maxDepth: 4, perMinute: 10 }
       }).map((definition, index) => ({ id: index === 0 ? "rental-crm.service-record" : "rental-crm.follow-up", version: 1, definition,
@@ -175,8 +177,17 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
           : "第2步：服务记录完成后为原委托人创建跟进任务。先配置第1步，可修改回访标题和间隔天数。" })),
       diagnostics: input.diagnostics, outbound: [...input.outbound ?? [], ...multimodal?.communications ? [multimodal.communications.outbound] : []],
       executionRetention: [retention.execution, ...connection?.automation?.executions ?? []], eventRetention: [retention.event, ...connection?.automation?.events ?? [], ...input.eventRetention ?? [], ...multimodal?.communications ? [multimodal.communications.retention] : []] });
-    collaboration = createPlatformCollaboration<Tx>({ database: input.database, principals: source.principals,
-      automation, cores: connection?.collaboration });
+    let relations = connection?.collaboration;
+    // 旧固定包未提供企业客户参加者时保留原租赁关系，不从自动化对象推测物流读权。
+    if (relations && multimodal?.customerObject && multimodalSetup?.customerProjection) {
+      const crmCustomer = relations.objects.find(item => item.coreId === "crm" && item.objectType === "customer");
+      if (!crmCustomer) throw new Error("协作缺少同一 CRM 客户参加者");
+      relations = withMultimodalCustomerLink<Tx>({ manifests, automation: cores, original: relations,
+        projection: multimodalSetup.customerProjection, customer: multimodal.customerObject, crm: crmCustomer,
+        access: new PlatformCoreAccess(host.coreReadSources.term, host.catalogue.availability,
+          tx => host.coreReadSources.catalogueForTransaction(tx).availability) });
+    }
+    collaboration = createPlatformCollaboration<Tx>({ database: input.database, principals: source.principals, automation, cores: relations });
     // 默认worker关闭，用户沿原受权advance推进；不建立第二计时器或后台管理员。
     const federation = input.federation ? createPlatformFederation({ database: input.database, authentication: host.rental.authSource,
       auth: host.rental.auth, secrets: host.rental.secrets, ...input.federation }) : undefined;

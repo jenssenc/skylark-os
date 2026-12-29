@@ -1,12 +1,13 @@
-/** 按同一部署锁装配单 CRM 或 Rental 组合后台；只加载实际选中的正式 Core 出口。 */
+/** 按同一部署锁装配单 CRM、CRM＋多式联运或 Rental 组合后台。未选中的包不进入浏览器入口或预构建。 */
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createRequire } from "node:module";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { CoreDeploymentLockSchema } from "@rental-os/core-contracts";
+import { CORE_CONTRACT_VERSION, CoreDeploymentLockSchema } from "@rental-os/core-contracts";
 import { requireCorePackagePin } from "@rental-os/core-contracts/install";
 import { platformAdminVite } from "@rental-os/platform-admin/vite";
 // runner加载公共TS构建出口；原CJS环境入口仍交Node读取，避免被当作ESM执行。
@@ -17,8 +18,9 @@ export default defineConfig(({ mode, command }) => {
   const workspaceRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
   const source = workspaceSource(workspaceRoot, { command, mode, environment: process.env });
   const collaboration = mode === "rental-collaboration" || Boolean(source);
+  const crmMultimodal = mode === "crm-multimodal";
   // 组合模式不读取环境文件，但必须使用显式进程目标；不能因offline空配置回落到另一台本地宿主。
-  const processEnvironment = collaboration || process.env.CRM_PROCESS_ENV === "1";
+  const processEnvironment = collaboration || crmMultimodal || process.env.CRM_PROCESS_ENV === "1";
   const env = processEnvironment ? process.env : loadViteEnvironment(mode, fileURLToPath(new URL(".", import.meta.url)), loadEnv,
     { offline: mode === "ai-offline" });
   if (processEnvironment && !env.API_PROXY_TARGET?.trim()) throw new Error("进程配置模式须显式提供 API_PROXY_TARGET，禁止回落到默认API端口");
@@ -35,11 +37,15 @@ export default defineConfig(({ mode, command }) => {
   if (source && (source.receipt.cores.length !== lock.cores.length || source.receipt.cores.some((core: { id: string; version: string }) =>
     lock.cores.find(pin => pin.manifest.id === core.id)?.manifest.version !== core.version)))
     throw new Error("源码版本和开发部署锁不一致，请重新 dev:prepare");
+  if (!collaboration && (lock.platform.versions.node !== process.versions.node || lock.platform.versions.contract !== CORE_CONTRACT_VERSION))
+    throw new Error("CRM 后台须与 API 使用同版 Node 和 Core 合同");
   if (lock.dataCapabilities?.length || crm && crm.manifest.scope.kind !== "tenant"
+    || multimodalPin && multimodalPin.manifest.scope.kind !== "tenant"
     || collaboration && (!rentalPin || lock.cores.length < 2
       || lock.cores.some(pin => !["rental", "crm", "multimodal"].includes(pin.manifest.id)))
-    || !collaboration && (!crm || lock.cores.length !== 1))
-    throw new Error("后台须选择单 CRM，或显式选择 Rental 与 CRM／多式联运的固定组合");
+    || crmMultimodal && (!crm || !multimodalPin || lock.cores.length !== 2)
+    || !collaboration && !crmMultimodal && (!crm || lock.cores.length !== 1))
+    throw new Error("后台须明确选择单 CRM、CRM＋多式联运或 Rental 与 CRM／多式联运的固定组合");
   const require = createRequire(import.meta.url);
   const packages = { rental: "@rental-os/rental-core", crm: "@rental-os/crm-core", multimodal: "@rental-os/multimodal-core" };
   for (const pin of lock.cores) {
@@ -48,13 +54,17 @@ export default defineConfig(({ mode, command }) => {
     const name = packages[pin.manifest.id as keyof typeof packages];
     const root = resolve(dirname(require.resolve(name)), "..");
     const manifest = source ? pin.manifest : requireCorePackagePin(root, pin, lock.platform.versions).manifest;
-    if (!manifest.entries.admin || resolve(require.resolve(`${name}/admin`)) !== resolve(root, manifest.entries.admin))
+    if (!isDeepStrictEqual(manifest, pin.manifest) || !manifest.entries.admin
+      || resolve(require.resolve(`${name}/admin`)) !== resolve(root, manifest.entries.admin))
       throw new Error(`${pin.manifest.id} 后台正式出口与已核定清单入口不一致`);
   }
-  const compiledBrowserImports: string[] = source?.compiled ?? (command === "serve" && collaboration
-    ? fixedWorkspaceBrowserImports(workspaceRoot, ["apps/crm-admin/src", "packages/platform-admin/src",
-      ...(crm ? ["packages/crm-core/admin"] : []), "packages/rental-core/admin", "packages/rental-legacy-ai-admin/src", "packages/ai-native-admin/src",
-      ...(multimodalPin ? ["packages/multimodal-core/admin"] : [])]) : []);
+  const compiledBrowserImports: string[] = source?.compiled ?? (command === "serve" && (collaboration || crmMultimodal)
+    ? fixedWorkspaceBrowserImports(workspaceRoot, ["packages/platform-admin/src",
+      ...(crm ? ["packages/crm-core/admin"] : []),
+      ...(collaboration ? ["apps/crm-admin/src", "packages/rental-core/admin", "packages/rental-legacy-ai-admin/src", "packages/ai-native-admin/src"] : []),
+      ...(multimodalPin ? ["packages/multimodal-core/admin"] : [])]).filter((name: string) =>
+        (multimodalPin || !name.startsWith("@rental-os/multimodal-core")) && (crm || !name.startsWith("@rental-os/crm-core"))
+        && (!crmMultimodal || !name.startsWith("@rental-os/rental-") && !name.startsWith("@rental-os/ai-native-"))) : []);
   const port = Number(process.env.PORT ?? 5180);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("PORT 须为有效的后台开发端口");
   const platform = platformAdminVite(), virtual = "\0crm-core-manifest";
@@ -63,7 +73,7 @@ export default defineConfig(({ mode, command }) => {
     ? `import { createCrmAdmin, createCrmWorkSources } from "@rental-os/crm-core/admin"; export const crm = { manifest: ${JSON.stringify(crm.manifest)}, contribution: createCrmAdmin({ renewalPolicy: ${aiRuntime} }), workSources: createCrmWorkSources() };`
     : "export const crm = null;";
   const multimodalModule = multimodalPin
-    ? `import { createMultimodalAdmin } from "@rental-os/multimodal-core/admin"; export const multimodal = { manifest: ${JSON.stringify(multimodalPin.manifest)}, contribution: createMultimodalAdmin({ freight: ${aiRuntime && Boolean(multimodalPin.manifest.entries.ai)} }) };`
+    ? `import { multimodalPages } from "/src/multimodal.ts"; export const multimodal = multimodalPages(${JSON.stringify(multimodalPin.manifest)}, ${aiRuntime && Boolean(multimodalPin.manifest.entries.ai)});`
     : "export const multimodal = null;";
   return {
     envDir: false,
@@ -74,7 +84,8 @@ export default defineConfig(({ mode, command }) => {
       resolveId: (source: string) => source === "virtual:crm-core-manifest" ? virtual : undefined,
       load: (id: string) => id === virtual ? `${crmModule} ${multimodalModule} export default ${JSON.stringify(crm?.manifest ?? null)}; export const collaboration = ${collaboration}; export const aiRuntime = ${aiRuntime}; export const rental = ${JSON.stringify(rentalPin?.manifest ?? null)}; export const coreOrder = ${JSON.stringify(lock.cores.map(pin => pin.manifest.id))};` : undefined,
       transformIndexHtml: { order: "pre", handler: (html: string) => collaboration
-        ? html.replace('src="/src/main.tsx"', 'src="/src/rental-collaboration-main.tsx"').replace("云雀SaaS · CRM", "云雀SaaS · 业务管理") : html }
+        ? html.replace('src="/src/main.tsx"', 'src="/src/rental-collaboration-main.tsx"').replace("云雀SaaS · CRM", "云雀SaaS · 业务管理")
+        : crmMultimodal ? html.replace("云雀SaaS · CRM", "云雀SaaS · CRM 与多式联运") : html }
     }, tailwindcss(), react()],
     css: { postcss: { plugins: platform.postcss } },
     resolve: { alias: [...source?.aliases ?? [], ...Object.entries(platform.alias).map(([find, replacement]) => ({ find, replacement }))],

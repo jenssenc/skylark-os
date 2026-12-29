@@ -1,7 +1,6 @@
-import { createCrmPlatformData } from "./crm-platform-data";
-import { bindCrmPlatformDataClient } from "@rental-os/crm-core/platform-host";
-/** 只在组合层选择 CRM；公共平台保持零行业依赖。
+/** 只在组合层选择 CRM 和选装的企业客户来源；公共平台保持零行业依赖。
  * 绑定 HTTP 与初始化解析器使用同一运行时，构造完成前不处理请求或查询数据库。 */
+import { createCrmPlatformData } from "./crm-platform-data";
 import { CoreDeploymentLockSchema, type CoreDeploymentLock } from "@rental-os/core-contracts";
 import { corePrismaMigrationName } from "@rental-os/core-contracts/deployment";
 import { createCoreDeployedCatalogueFactory, createCoreTransactionCatalogues, type CoreDeploymentAvailability } from "@rental-os/core-host";
@@ -11,13 +10,13 @@ import {
   composePlatformCoreAdmission, composePlatformCoreBindings, composePlatformCoreManagement,
   composePlatformCoreManagementReads, createPlatformCoreCatalogueReader, composePlatformCoreSessionReader,
   composePlatformCoreScopeReader, composePlatformCoreHttpAccess, composePlatformCorePackageAssembly, composePlatformCoreAiConfiguration,
-  createPlatformCorePackageAudit, type CoreHostHttpApplication
+  createPlatformCorePackageAudit, PlatformCoreAccess, type CoreHostHttpApplication
 } from "@rental-os/platform-core-host";
 import type { PlatformDatabaseClient, PublicDatabaseTransaction } from "@rental-os/platform-api/database";
 import { createPublicCoreDependencies } from "@rental-os/platform-api/core-dependencies";
 import { createPublicPlatformDataPlan } from "@rental-os/platform-api/data-plan";
 import { createCrmHttpContribution } from "@rental-os/crm-core";
-import { composeCrmPlatformHost, createCrmAttachmentRuntime, createCrmImportRuntime, createCrmExportRuntime, createCrmSmtpOutreachChannel, type CrmFileAssetVerificationPort, type CrmImportFiles } from "@rental-os/crm-core/platform-host";
+import { bindCrmPlatformDataClient, composeCrmPlatformHost, createCrmAttachmentRuntime, createCrmImportRuntime, createCrmExportRuntime, createCrmSmtpOutreachChannel, type CrmFileAssetVerificationPort, type CrmImportFiles } from "@rental-os/crm-core/platform-host";
 import { hasPendingFileUploads, listPendingFileUploadTargets, readStoredFileAsset, type PendingFileUploadReadPort } from "@rental-os/platform-server/files";
 import type { TenantIntegrationService } from "@rental-os/platform-server/tenant-integration";
 import { createPlatformAutomation } from "@rental-os/platform-server/automation";
@@ -29,6 +28,10 @@ import { CrmAcquisitionDiscoveryWorker } from "./acquisition-discovery-worker";
 import type { CrmAcquisitionDiscoverySource } from "@rental-os/crm-core/platform-host";
 import { requireCrmDeploymentPackage } from "./deployment-package";
 import { selectCrmDeployment } from "./configuration";
+import { composePlatformClientCoreHttpAccess } from "@rental-os/platform-core-host/client-access";
+import { createPlatformCollaboration, createCollaborationRetention } from "@rental-os/platform-server/collaboration";
+import type { CrmCompanion } from "./companion";
+import { withMultimodalCustomerLink } from "./multimodal-customer-link";
 import { composeSelectedAutomationParticipants } from "./automation-participants";
 
 export type CrmCorePackageOptions = Pick<
@@ -42,10 +45,12 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   packageOptions: CrmCorePackageOptions = {}, integrations?: () => TenantIntegrationService, reminderWorkerConfigured = false,
   importWorkerConfigured = false, automationWorkerConfigured = false, outreachSmtpConfigured = false, outreachWorkerConfigured = false, outreachFeedbackConfigured = false, acquisitionIngressConfigured = false,
   discovery: { sources?: readonly CrmAcquisitionDiscoverySource<PublicDatabaseTransaction>[]; workerEnabled?: boolean } = {},
-  fileAssets?: CrmHostFileAssetPort) {
+  fileAssets?: CrmHostFileAssetPort, selectedCompanion?: CrmCompanion) {
   const platformData = createCrmPlatformData<PublicDatabaseTransaction>();
   database = bindCrmPlatformDataClient(database, platformData);
-  const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock);
+  const lock = CoreDeploymentLockSchema.parse(input), pin = selectCrmDeployment(lock, selectedCompanion ? "crm-multimodal" : "crm");
+  if (selectedCompanion && !isDeepStrictEqual(selectedCompanion.manifest, lock.cores.find(item => item.manifest.id === "multimodal")?.manifest))
+    throw new Error("多式联运装配与当前部署锁不一致");
   const dependencies = createPublicCoreDependencies<PublicDatabaseTransaction>(database);
   const platformPlan = createPublicPlatformDataPlan();
   if (!isDeepStrictEqual(lock.platform.data, platformPlan.data))
@@ -59,21 +64,30 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   const corePlan = { coreId: manifest.id, data: manifest.data,
     migrationNames: manifest.data.migrations.map(migration => corePrismaMigrationName(manifest.id, migration.id)),
     readPhysical: readCrmPhysicalData };
+  const plans = [corePlan, ...selectedCompanion ? [{ coreId: selectedCompanion.manifest.id, ...selectedCompanion.dataPlan }] : []];
   const observation = (source: Pick<CoreHostSqlTransaction, "$queryRaw">) =>
-    createPostgresCoreDeploymentObservation({ database: source, platform: platformPlan, cores: [corePlan] });
+    createPostgresCoreDeploymentObservation({ database: source, platform: platformPlan, cores: plans });
   const transactionCatalogues = createCoreTransactionCatalogues((transaction: PublicDatabaseTransaction) =>
     bindCatalogue({ observations: observation(transaction) }));
   const deploymentForTransaction = (transaction: PublicDatabaseTransaction): CoreDeploymentAvailability =>
     transactionCatalogues(transaction).availability;
+  const deployment: CoreDeploymentAvailability = {
+    requireRegistered: coreId => catalogue.availability.requireRegistered(coreId),
+    requireAvailable: (coreId, tenantId) => catalogue.availability.requireAvailable(coreId, tenantId)
+  };
+  const handoff = () => {
+    if (!automation) throw new Error("CRM公共自动化装配尚未完成");
+    return automation.handoff;
+  };
+  const companion = selectedCompanion?.bind({ ...dependencies, deploymentForTransaction, deployment, handoff });
   const crm = composeCrmPlatformHost<PublicDatabaseTransaction>({ ...dependencies, platformData, deploymentForTransaction,
+    singleOperatorBindings: process.env.CRM_SINGLE_OPERATOR_BINDINGS,
     outreachChannel: integrations && outreachSmtpConfigured ? createCrmSmtpOutreachChannel<PublicDatabaseTransaction>({ integrations }) : undefined,
     outreachFeedbackConfigured, acquisitionIngressConfigured,
     acquisitionDiscoverySources: discovery.sources,
     acquisitionDiscoveryWorkerState: () => acquisitionDiscoveryWorker?.state ?? "disabled",
     automationManifest: manifest,
-    automationHandoff: () => {
-      if (!automation) throw new Error("CRM公共自动化装配尚未完成"); return automation.handoff;
-    },
+    automationHandoff: handoff,
     automationWorkerState: () => automation?.worker.state ?? "disabled",
     outreachWorkerState: () => outreachWorker?.state ?? "disabled",
     reminderWorkerConfigured,
@@ -90,16 +104,16 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
     pendingRecordUploads: (tx, tenantId) => fileAssets
       ? fileAssets.listPendingUploadTargets(tx, { tenantId, businessModule: "crm", take: 501 })
       : listPendingFileUploadTargets(tx, { tenantId, businessModule: "crm", take: 501 }),
-    deployment: {
-      requireRegistered: coreId => catalogue.availability.requireRegistered(coreId),
-      requireAvailable: (coreId, tenantId) => catalogue.availability.requireAvailable(coreId, tenantId)
-    },
+    deployment,
     resolveTransaction: (handle, scope) => {
       if (!bindings) throw new Error("CRM 绑定运行时尚未完成装配");
       return bindings.resolveTransaction(handle, scope);
     }
   });
-  const bindCatalogue = createCoreDeployedCatalogueFactory({ lock, registrations: [{ manifest, server: crm.server }], http: [http] });
+  const bindCatalogue = createCoreDeployedCatalogueFactory({ lock,
+    registrations: [{ manifest, server: crm.server }, ...selectedCompanion && companion
+      ? [{ manifest: selectedCompanion.manifest, server: companion.server }] : []],
+    http: [http, ...selectedCompanion ? [selectedCompanion.http] : []] });
   const catalogue = bindCatalogue({ observations: observation(database) });
   const shared = { ...dependencies, deployment: catalogue.availability, deploymentForTransaction };
   const selected = { ...dependencies, catalogue, deploymentForTransaction };
@@ -107,10 +121,25 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   if (!crm.automation || !crm.outreachAutomation || !crm.segmentAutomation) throw new Error("CRM自动化参加者尚未完成装配");
   // 同一部署锁的全部参加者只登记一次；Worker由宿主生命周期显式选装，不提供全租户HTTP推进入口。
   const automationLog = new Logger("CrmAutomationWorker");
+  const manifests = lock.cores.map(pin => pin.manifest);
+  const cores = composeSelectedAutomationParticipants<PublicDatabaseTransaction>(manifests, [
+    crm.automation.cores, crm.outreachAutomation.cores, crm.segmentAutomation.cores,
+    ...companion ? [companion.communications.cores] : []]);
+  const retention = createCollaborationRetention<PublicDatabaseTransaction>();
   automation = createPlatformAutomation({ database, identities: dependencies.users, principals: crm.principals,
-    cores: composeSelectedAutomationParticipants([manifest], [crm.automation.cores, crm.outreachAutomation.cores, crm.segmentAutomation.cores]),
-    eventRetention: [crm.automation.eventRetention], executionRetention: [crm.automation.executionRetention, crm.outreachAutomation.executionRetention, crm.segmentAutomation.executionRetention],
+    cores, outbound: companion ? [companion.communications.outbound] : [],
+    eventRetention: [crm.automation.eventRetention, ...companion
+      ? [retention.event, companion.communications.retention, companion.carrierResultRetention.event] : []],
+    executionRetention: [crm.automation.executionRetention, crm.outreachAutomation.executionRetention, crm.segmentAutomation.executionRetention,
+      ...companion ? [retention.execution, companion.carrierResultRetention.execution] : []],
     worker: { enabled: automationWorkerConfigured, intervalMs: 5000, onError: code => automationLog.warn(code) } });
+  const collaboration = selectedCompanion && companion ? createPlatformCollaboration<PublicDatabaseTransaction>({
+    database, principals: crm.principals, automation,
+    cores: withMultimodalCustomerLink<PublicDatabaseTransaction>({ manifests, automation: cores,
+      access: new PlatformCoreAccess(dependencies.term, catalogue.availability, deploymentForTransaction),
+      crm: crm.collaborationObjects, customer: companion.customerObject, projection: selectedCompanion.projection })
+  }) : undefined;
+  const clientHttp = companion ? composePlatformClientCoreHttpAccess<PublicDatabaseTransaction>(selected) : undefined;
   outreachWorker = new CrmOutreachWorker(crm.outreachRuns, outreachWorkerConfigured);
   acquisitionDiscoveryWorker = new CrmAcquisitionDiscoveryWorker(crm.acquisitionDiscovery, discovery.workerEnabled === true);
 
@@ -142,7 +171,8 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   const imports = createCrmImportRuntime<PublicDatabaseTransaction>({ batches: crm.importBatches, files, ...(fileAssets ? { fileAssets } : {}),
     execution: crm.importExecution, workerConfigured: importWorkerConfigured });
   const exports = createCrmExportRuntime<PublicDatabaseTransaction>({ jobs: crm.exportJobs, files, ...(fileAssets ? { fileAssets } : {}) });
-  return { crm: { ...crm, attachments, imports, exports }, automation, outreachWorker, acquisitionDiscoveryWorker, application, packages: composePlatformCorePackageAssembly<PublicDatabaseTransaction>({
+  return { crm: { ...crm, attachments, imports, exports }, companion, clientHttp, collaboration,
+    automation, outreachWorker, acquisitionDiscoveryWorker, application, packages: composePlatformCorePackageAssembly<PublicDatabaseTransaction>({
     ...packageOptions, database: dependencies.database, users: dependencies.users, catalogue,
     audit: createPlatformCorePackageAudit<PublicDatabaseTransaction>()
   }) };

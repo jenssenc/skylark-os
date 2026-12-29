@@ -295,7 +295,6 @@ function EnterpriseWaybills({ direct }: { direct?: string } = {}) {
       initiallyHidden={view === "waybill" ? ["trip", "content", "milestones"] : undefined}
       controls={<>{view !== "capacity" && <><ListFilterItem kind="search" active={Boolean(search)}><AppliedListSearch key={view} label={waybillKinds[view] + "编号查询"} value={search}
         placeholder={({ waybill: "运单、合同或原单号", trip: "趟次号", document: "承运原单号", booking: "班次编号或联系人" })[view]}
-        compactPlaceholder={({ waybill: "运单/合同/原单号", trip: "搜索趟次号", document: "搜索承运原单号", booking: "班次或联系人" })[view]}
         onApply={search => setFilters({ ...filters, search, offset: 0 })} /></ListFilterItem>
         <ListFilterItem label="运输方式" width="field" active={Boolean(mode)} priority>
           <Segmented block aria-label="运输方式" value={mode ?? "all"} options={options({ all: "全部", ...modeLabels })}

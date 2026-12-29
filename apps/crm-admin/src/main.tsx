@@ -10,13 +10,18 @@ import { createBrowserAdminSession } from "@rental-os/platform-admin/runtime";
 import { ADMIN_BRAND_NAME, AdminBrandMark } from "@rental-os/platform-admin/shell";
 import { applyMotionPreference, isMotionReduced } from "@rental-os/platform-admin/motion";
 import { CollaborationPage } from "@rental-os/platform-admin/collaboration";
-import { AutomationPage } from "@rental-os/platform-admin/automation";
-import manifest, { collaboration } from "virtual:crm-core-manifest";
+import manifest, { collaboration, coreOrder, multimodal, rental } from "virtual:crm-core-manifest";
 
-if (!manifest || manifest.id !== "crm" || collaboration) throw new Error("单 CRM 后台缺少已核定的独立 CRM 清单");
-const registered = registerCoreAdminPages([{ manifest, contribution: createCrmAdmin() }]);
+if (!manifest || manifest.id !== "crm" || collaboration || rental) throw new Error("公共 CRM 后台缺少与当前入口一致的固定清单");
+const contributions = [{ manifest, contribution: createCrmAdmin() }, ...multimodal ? [multimodal] : []];
+const registered = registerCoreAdminPages(coreOrder.map(id => {
+  const selected = contributions.find(entry => entry.manifest.id === id);
+  if (!selected) throw new Error("当前后台缺少已核定的 Core 页面");
+  return selected;
+}));
 if (!registered.ok) throw new Error(registered.issues.map(issue => `${issue.field} ${issue.message}`).join("\n"));
-const sessionOptions = { baseURL: import.meta.env.VITE_API_BASE_URL ?? "/api", storageKey: "zelo:crm-admin" };
+const sessionOptions = { baseURL: import.meta.env.VITE_API_BASE_URL ?? "/api",
+  storageKey: multimodal ? "zelo:crm-multimodal-admin" : "zelo:crm-admin" };
 type HotRuntime = { factory: typeof createBrowserAdminSession; options: string;
   session: ReturnType<typeof createBrowserAdminSession>; root?: ReturnType<typeof createRoot>;
   app: ReturnType<typeof createPlatformAdminApplication> };
@@ -28,7 +33,7 @@ const session = reuseSession ? previous.session : createBrowserAdminSession(sess
 previous?.app?.dispose();
 const App = createPlatformAdminApplication({ brandName: ADMIN_BRAND_NAME, brand: <AdminBrandMark />, session, pages: registered.pages,
   workSources: createCrmWorkSources(),
-  ...(collaboration ? { collaborationPage: CollaborationPage, automationPage: AutomationPage } : {}) });
+  ...(multimodal ? { collaborationPage: CollaborationPage } : {}) });
 applyMotionPreference();
 MotionGlobalConfig.skipAnimations = isMotionReduced();
 const root = document.getElementById("root");
