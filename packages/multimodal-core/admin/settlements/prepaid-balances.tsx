@@ -51,6 +51,12 @@ function SurplusForm({ current }: { current: z.infer<typeof PrepaidSurplusRoute>
   } });
   const pageActions: CoreAdminPageAction<SurplusValues>[] = [{ id: "back", kind: "navigate", label: "核对原款项", slot: "navigation", to: destination("settlement-detail", { enterpriseId: current.enterpriseId, kind: "movements", recordId: current.movementId }) },
     prepaidCarryoverListAction(current.enterpriseId, current.customerId, { kind: current.kind, id: current.businessId })];
+  if (current.kind === "transport" && can("settlements:read")) {
+    const needsConclusion = visible?.status === "incomplete" && !visible.finalBasis?.complete && can("settlements:close");
+    pageActions.push({ id: "closeout", kind: "navigate", label: needsConclusion ? "核定实测结算" : "核对合同结单",
+      disabled: operation.unknown || operation.busy || editor.busy, to: destination(needsConclusion ? "settlement-closeout-save" : "settlement-closeout-business",
+        { enterpriseId: current.enterpriseId, businessKind: current.kind, businessId: current.businessId }) });
+  }
   if (operation.unknown) pageActions.push({ id: "recover", kind: "command", label: "核对原提交", execute: async () => { const value = await operation.reconcile(); editor.markClean(); return value; } });
   else if (!operation.receipt) pageActions.push({ id: "save", kind: "save", label: disposition === "refund" ? "保存原退款草稿" : "保存双签结转方案", form, onSave: editor.submit, disabled: locked, permissions: permit("settlements:prepare"), emphasis: "primary" });
   if (operation.receipt) {

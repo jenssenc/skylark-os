@@ -8,6 +8,8 @@
 
 [本人用箱读取](customer.ts)只读取原运输报价已接受的还箱责任或费用约定，按本单原装箱时刻匹配对应周期，再核原提用、呈交及实收收据。原合同货物交付与用箱状态分开显示；未约定或无相符原记录时明确缺项，不从箱号定位当前周期或轨迹。官网使用[只读页面贡献](customer-client.ts)及 `customerContainerUsageOrderItem`，只为有原约定的订单增加入口。根另外装配[本人读取子域](customer-module.ts)与同一事务的原履约服务。
 
+[实测结算](../../settlements/prepaid-balances/final-basis.ts)在合同复权后调用同一装箱、约定和收据核对逻辑。财务只取本合同已约定周期的归还版本。缺对应周期、尚未接收或箱况待核时，预收余款保持待核。实际费用仍按原收费及核准依据办理。
+
 原[货主项目总览](../../orders/customer-transport/project-progress.ts)在第五个构造参数接 `createCustomerProjectUsageSource(customerContainerUsage)`，沿普通项目事务逐已获权合同调用。每合同分别展示核实的交付、归还及费用约定；只预览本合同少量用箱记录，不把同一物理箱在不同合同中重复相加。尚未接来源时保留原普通项目运踪；缺本合同原凭据时显示待核。T05 的 `readIn` 与原任务数据合同不消费归还和费用资料。
 
 中心沿[子域模块](module.ts)登记服务、HTTP、后台页及资产，复用同 Native 的原箱、场站、企业和审计。沿[业务前进迁移](../../../migrations/002-postgres-business.sql)安装版本表与独立收据；将 `container_usage` 纳入全域操作号合同，并以原 `findMultimodalOperationIndex/saveMultimodalOperationIndex` 提供仓储索引源。保留原 `018` 和旧宽收据表。[纯声明](http.ts)可供静态路由聚合，处理入口由原 Guard／ALS 调用。未具备正式接点时不挂载办理路由。

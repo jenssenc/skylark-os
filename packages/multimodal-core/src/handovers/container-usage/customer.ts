@@ -1,4 +1,4 @@
-/** 只有本人已接受的用箱条款及本单原装箱共同成立时才查用箱周期；从不按箱号查当前占用。 */
+/** 沿本合同已接受的用箱条款和实际装箱核对原周期，货主读取本人明细，财务只核归还版本。 */
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { compare, decimal, exact } from "../../billing/decimal";
@@ -44,6 +44,94 @@ export function createCustomerProjectUsageSource(service: Pick<CustomerContainer
   } };
 }
 
+async function termsIn(context: Context, order: Order) {
+  const quote = order.acceptedQuote, terms = quote?.terms.containerReturnTerms;
+  if (!quote || !terms?.length) return [];
+  const original = await context.store.orders.version("quote", quote.id, quote.revision);
+  if (!original || original.id !== quote.id || original.revision !== quote.revision || original.tenantId !== order.tenantId || original.enterpriseId !== order.enterpriseId
+    || original.customerId !== order.customerId || original.customerUserId !== order.customerUserId || original.state !== "accepted"
+    || !original.acceptedAt || original.acceptedAt !== order.acceptedAt || original.acceptedAt !== quote.acceptedAt
+    || !original.acceptedBy || original.acceptedBy !== order.acceptedBy || original.acceptedBy !== quote.acceptedBy
+    || original.id !== order.quoteId || original.version !== order.quoteVersion || original.version !== quote.version
+    || !["customer_confirmed", "cancelled"].includes(order.state) || !consistent(original.terms.containerReturnTerms ?? null, terms)
+    || new Set(terms.map(term => JSON.stringify([term.reference,term.version]))).size !== terms.length)
+    return bad("原合同已接受的用箱约定无法核对");
+  return terms;
+}
+
+async function verifiedCycleIn(context: Context, usage: ContainerUsage) {
+  const repository = context.store.containerUsage, issue = await repository.version(usage.id, 1), latest = await repository.version(usage.id, usage.revision);
+  if (!issue || issue.state !== "in_use" || issue.revision !== 1 || issue.presentation !== null || issue.decision !== null
+    || !latest || !consistent(latest, usage) || !consistent(cycleAnchor(issue), cycleAnchor(usage)))
+    return bad("用箱提用版本与本周期不一致");
+  const issueReceipt = await repository.operation(issue.issue.operationId);
+  if (issueReceipt.status !== "recorded" || issueReceipt.receipt.action !== "issue" || !matchesContainerUsageReceipt(issue, issueReceipt.receipt, issueReceipt.receipt.actorId))
+    return bad("原提用缺少相符的操作收据");
+  if (usage.state === "in_use") {
+    if (usage.revision !== 1) return bad("原用箱提用状态不一致");
+    return;
+  }
+  const presentation = usage.presentation, decision = usage.decision;
+  if (!presentation || time(presentation.occurredAt) < time(usage.issue.occurredAt)
+    || (usage.state === "awaiting_receipt" ? decision !== null : !decision || time(decision.occurredAt) < time(presentation.occurredAt)))
+    return bad("原呈交或场站接收事实不完整");
+  if (decision) {
+    const prior = await repository.version(usage.id, usage.revision - 1), presented = await repository.operation(presentation.operationId);
+    if (!prior || !consistent(cycleAnchor(prior), cycleAnchor(usage)) || !consistent(prior.presentation, presentation) || presented.status !== "recorded"
+      || presented.receipt.action !== "present_return" || !matchesContainerUsageReceipt(prior, presented.receipt, presented.receipt.actorId))
+      return bad("实收或拒收缺少原同次呈交凭据");
+  }
+  const last = await repository.operation(decision?.operationId ?? presentation.operationId), action = usage.state === "returned" ? "receive_return"
+    : usage.state === "return_rejected" ? "reject_return" : "present_return";
+  if (last.status !== "recorded" || last.receipt.action !== action || !matchesContainerUsageReceipt(usage, last.receipt, last.receipt.actorId))
+    return bad("原用箱状态缺少相符的收据");
+}
+
+async function agreedCyclesIn(context: Context, order: Order, terms: Awaited<ReturnType<typeof termsIn>>) {
+  const orderId = order.id;
+  const rows = new Map<string, CustomerContainerUsageRow>();
+  if (terms.length) for (const binding of await context.store.containers.bindings({ orderId })) {
+    if (binding.orderId !== order.id || binding.tenantId !== order.tenantId || binding.enterpriseId !== order.enterpriseId)
+      return bad("装箱对象不属于本合同");
+    const packed = await context.store.containers.version("binding", binding.id, 1);
+    if (!packed || packed.state !== "packed" || packed.revision !== 1 || packed.id !== binding.id || packed.containerId !== binding.containerId
+      || packed.containerRevision !== binding.containerRevision || packed.orderId !== order.id || packed.tenantId !== order.tenantId
+      || packed.enterpriseId !== order.enterpriseId || packed.packedAt !== binding.packedAt) return bad("缺少本单准确原装箱版本");
+    const match = await context.store.containerUsage.covering(packed.containerId, packed.packedAt);
+    if (!match) continue;
+    const usage = ContainerUsageSchema.parse(match);
+    if (usage.tenantId !== order.tenantId || usage.container.id !== packed.containerId || time(usage.issue.occurredAt) > time(packed.packedAt)
+      || usage.state === "returned" && (!usage.decision || time(usage.decision.occurredAt) <= time(packed.packedAt))) return bad("用箱周期与本单装箱时间不符");
+    const term = terms.find(row => row.reference === usage.agreement.reference && row.version === usage.agreement.version);
+    if (!term) continue;
+    if (usage.container.version !== packed.containerRevision || usage.container.registry !== packed.registry || usage.container.identifier !== packed.identifier
+      || usage.container.containerType !== packed.containerType || usage.state === "returned" && (binding.state !== "unpacked" || !binding.unpackedAt
+        || time(binding.unpackedAt) > time(usage.decision!.occurredAt))) return bad("原箱或装拆区间与本次用箱约定不相符");
+    if (rows.has(usage.id)) continue;
+    await verifiedCycleIn(context, usage);
+    const { registry, identifier, containerType } = usage.container, note = (value: { occurredAt: string; condition: string }) => ({ occurredAt: value.occurredAt, condition: value.condition });
+    rows.set(usage.id, CustomerContainerUsageRow.parse({ id: usage.id, revision: usage.revision, state: usage.state,
+      box: { registry, identifier, containerType }, term, returnStation: usage.destination.title, dueAt: usage.dueAt, freeUntil: usage.agreement.freeUntil,
+      issued: note(usage.issue), presentation: usage.presentation ? note(usage.presentation) : null,
+      decision: usage.decision ? { ...note(usage.decision), result: usage.decision.decision } : null }));
+  }
+  return rows;
+}
+
+/** 财务已沿原合同复权。仅返回已约定周期的完整归还版本，不向账务接口暴露箱号、其他货物或经办信息。 */
+export async function contractReturnVersionIn(context: Context, order: Order): Promise<string | null> {
+  if (context.principal.tenantId !== order.tenantId || context.access.tenantId !== order.tenantId
+    || context.principal.subjectId !== context.access.userId || context.principal.audience === "client" && order.customerUserId !== context.access.userId)
+    throw new MultimodalError("denied", "无法核对本合同用箱依据");
+  const terms = await termsIn(context, order);
+  if (!terms.length) return null;
+  const rows = [...(await agreedCyclesIn(context, order, terms)).values()].sort((a, b) => a.id.localeCompare(b.id));
+  if (terms.some(term => !rows.some(row => consistent(row.term, term)))
+    || rows.some(row => row.state !== "returned" || row.decision?.result !== "receive" || row.decision.condition === "needs_review"))
+    return bad("约定用箱尚缺相符的原装箱、还箱实收或箱况核实凭据");
+  return requestFingerprint(rows);
+}
+
 export class CustomerContainerUsageService {
   constructor(private readonly execution: CustomerContainerUsageExecution, private readonly orders: Pick<MultimodalOrdersService,"assertReadIn">,
     private readonly fulfillment: Pick<MultimodalExceptionsService,"fulfillmentIn">) {}
@@ -58,86 +146,20 @@ export class CustomerContainerUsageService {
     await this.orders.assertReadIn(context, { kind: "order", value: order }, "customer");
     return order;
   }
-  private async termsIn(context: Context, order: Order) {
-    const quote = order.acceptedQuote, terms = quote?.terms.containerReturnTerms;
-    if (!quote || !terms?.length) return [];
-    const original = await context.store.orders.version("quote", quote.id, quote.revision);
-    if (!original || original.id !== quote.id || original.revision !== quote.revision || original.tenantId !== order.tenantId || original.enterpriseId !== order.enterpriseId
-      || original.customerId !== order.customerId || original.customerUserId !== order.customerUserId || original.state !== "accepted"
-      || !original.acceptedAt || original.acceptedAt !== order.acceptedAt || original.acceptedAt !== quote.acceptedAt
-      || !original.acceptedBy || original.acceptedBy !== order.acceptedBy || original.acceptedBy !== quote.acceptedBy
-      || original.id !== order.quoteId || original.version !== order.quoteVersion || original.version !== quote.version
-      || !["customer_confirmed", "cancelled"].includes(order.state) || !consistent(original.terms.containerReturnTerms ?? null, terms)
-      || new Set(terms.map(term => JSON.stringify([term.reference,term.version]))).size !== terms.length)
-      return bad("原合同已接受的用箱约定无法核对");
-    return terms;
-  }
-  private async verifiedCycleIn(context: Context, usage: ContainerUsage) {
-    const repository = context.store.containerUsage, issue = await repository.version(usage.id, 1), latest = await repository.version(usage.id, usage.revision);
-    if (!issue || issue.state !== "in_use" || issue.revision !== 1 || issue.presentation !== null || issue.decision !== null
-      || !latest || !consistent(latest, usage) || !consistent(cycleAnchor(issue), cycleAnchor(usage)))
-      return bad("用箱提用版本与本周期不一致");
-    const issueReceipt = await repository.operation(issue.issue.operationId);
-    if (issueReceipt.status !== "recorded" || issueReceipt.receipt.action !== "issue" || !matchesContainerUsageReceipt(issue, issueReceipt.receipt, issueReceipt.receipt.actorId))
-      return bad("原提用缺少相符的操作收据");
-    if (usage.state === "in_use") {
-      if (usage.revision !== 1) return bad("原用箱提用状态不一致");
-      return;
-    }
-    const presentation = usage.presentation, decision = usage.decision;
-    if (!presentation || time(presentation.occurredAt) < time(usage.issue.occurredAt)
-      || (usage.state === "awaiting_receipt" ? decision !== null : !decision || time(decision.occurredAt) < time(presentation.occurredAt)))
-      return bad("原呈交或场站接收事实不完整");
-    if (decision) {
-      const prior = await repository.version(usage.id, usage.revision - 1), presented = await repository.operation(presentation.operationId);
-      if (!prior || !consistent(cycleAnchor(prior), cycleAnchor(usage)) || !consistent(prior.presentation, presentation) || presented.status !== "recorded"
-        || presented.receipt.action !== "present_return" || !matchesContainerUsageReceipt(prior, presented.receipt, presented.receipt.actorId))
-        return bad("实收或拒收缺少原同次呈交凭据");
-    }
-    const last = await repository.operation(decision?.operationId ?? presentation.operationId), action = usage.state === "returned" ? "receive_return"
-      : usage.state === "return_rejected" ? "reject_return" : "present_return";
-    if (last.status !== "recorded" || last.receipt.action !== action || !matchesContainerUsageReceipt(usage, last.receipt, last.receipt.actorId))
-      return bad("原用箱状态缺少相符的收据");
-  }
   read(principal: CorePrincipal, orderId: string): Promise<CustomerContainerUsage> {
     return this.execution.run({ principal, permission: "orders:self", purpose: "business", write: false },
       (store, access) => this.readIn({ principal, store, access }, orderId));
   }
   /** 供原合同或逐合同项目总览同事务调用；不授予设备轨迹或费用读取权。 */
   async readIn(context: Context, orderId: string): Promise<CustomerContainerUsage> {
-    const order = await this.orderIn(context, orderId), terms = await this.termsIn(context, order);
+    const order = await this.orderIn(context, orderId), terms = await termsIn(context, order);
     const facts = await this.fulfillment.fulfillmentIn(context, orderId);
     if (facts.orderId !== order.id) return bad("原合同交付事实无法核对");
     const positiveLines = facts.balances.filter(balance => compare(decimal(balance.contracted), exact(0n)) > 0);
     const delivered = order.state === "customer_confirmed" && positiveLines.length > 0
       && positiveLines.every(balance => compare(decimal(balance.delivered), decimal(balance.contracted)) === 0) ? "delivered"
       : facts.balances.some(balance => compare(decimal(balance.delivered), exact(0n)) > 0) ? "partially_delivered" : "not_confirmed";
-    const rows = new Map<string, CustomerContainerUsageRow>();
-    if (terms.length) for (const binding of await context.store.containers.bindings({ orderId })) {
-      if (binding.orderId !== order.id || binding.tenantId !== order.tenantId || binding.enterpriseId !== order.enterpriseId)
-        return bad("装箱对象不属于本合同");
-      const packed = await context.store.containers.version("binding", binding.id, 1);
-      if (!packed || packed.state !== "packed" || packed.revision !== 1 || packed.id !== binding.id || packed.containerId !== binding.containerId
-        || packed.containerRevision !== binding.containerRevision || packed.orderId !== order.id || packed.tenantId !== order.tenantId
-        || packed.enterpriseId !== order.enterpriseId || packed.packedAt !== binding.packedAt) return bad("缺少本单准确原装箱版本");
-      const match = await context.store.containerUsage.covering(packed.containerId, packed.packedAt);
-      if (!match) continue;
-      const usage = ContainerUsageSchema.parse(match);
-      if (usage.tenantId !== order.tenantId || usage.container.id !== packed.containerId || time(usage.issue.occurredAt) > time(packed.packedAt)
-        || usage.state === "returned" && (!usage.decision || time(usage.decision.occurredAt) <= time(packed.packedAt))) return bad("用箱周期与本单装箱时间不符");
-      const term = terms.find(row => row.reference === usage.agreement.reference && row.version === usage.agreement.version);
-      if (!term) continue;
-      if (usage.container.version !== packed.containerRevision || usage.container.registry !== packed.registry || usage.container.identifier !== packed.identifier
-        || usage.container.containerType !== packed.containerType || usage.state === "returned" && (binding.state !== "unpacked" || !binding.unpackedAt
-          || time(binding.unpackedAt) > time(usage.decision!.occurredAt))) return bad("原箱或装拆区间与本次用箱约定不相符");
-      if (rows.has(usage.id)) continue;
-      await this.verifiedCycleIn(context, usage);
-      const { registry, identifier, containerType } = usage.container, note = (value: { occurredAt: string; condition: string }) => ({ occurredAt: value.occurredAt, condition: value.condition });
-      rows.set(usage.id, CustomerContainerUsageRow.parse({ id: usage.id, revision: usage.revision, state: usage.state,
-        box: { registry, identifier, containerType }, term, returnStation: usage.destination.title, dueAt: usage.dueAt, freeUntil: usage.agreement.freeUntil,
-        issued: note(usage.issue), presentation: usage.presentation ? note(usage.presentation) : null,
-        decision: usage.decision ? { ...note(usage.decision), result: usage.decision.decision } : null }));
-    }
+    const rows = await agreedCyclesIn(context, order, terms);
     const current = await this.orderIn(context, orderId);
     if (current.revision !== order.revision || current.quoteId !== order.quoteId || current.quoteVersion !== order.quoteVersion
       || current.enterpriseId !== order.enterpriseId || current.customerId !== order.customerId)

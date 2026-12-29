@@ -34,6 +34,7 @@ function ChargePicker({ enterpriseId, value, onChange, disabled, counterpartyId,
   const choices = (ready ? query.data?.rows ?? [] : []).map(row => ({ value: row.id,
     label: `${row.chargeName} · ${directionLabels[row.direction]} · ${row.direction === "receivable" ? row.buyer.legalName : row.seller.legalName} · CNY ${row.amounts.gross} · ${row.id}` }));
   if (value && !choices.some(row => row.value === value)) choices.push({ value, label: current ? current.charge.chargeName : `原关联 · ${value}` });
+  if (!tenantId || !session.isCurrent("multimodal")) return <Alert type="warning" title="请先恢复当前账务会话" />;
   // 原开票岗位可能没有财务目录读权；保留原编号输入，写入仍由原服务逐费用复权。
   if (!allowed) return <Input aria-label="原已确认费用编号" value={value} disabled={disabled} onChange={event => onChange?.(event.target.value)} />;
   return <>

@@ -149,6 +149,7 @@ import type { RefundApplicationRepository, StoredRefundApplicationReceipt } from
 import { isRefundApplicationOperationReceipt } from "./settlements/refund-applications/operations";
 import type { PrepaidRepository, StoredPrepaidReceipt } from "./settlements/prepaid-balances/ports";
 import type { PrepaidFinalBasisHost } from "./settlements/prepaid-balances/services";
+import { createMeasuredPrepaidSource } from "./settlements/prepaid-balances/final-basis";
 import { MultimodalInvoiceService } from "./invoices/service";
 import type { InvoicePermission } from "./invoices/contracts";
 import type { InvoiceRepository } from "./invoices/ports";
@@ -627,7 +628,12 @@ export class MultimodalService {
       orders: () => this.orders, exceptions: () => this.exceptions, transactions: () => this.benefits.transactions
     });
     const benefitSources = createMultimodalBenefitSources(() => this.orders, reductionBenefits.cancellation);
-    const subdomains: MultimodalSubdomainServices = createMultimodalSubdomainServices({ execution, carrierHost, prepaidHost, clock, visible, sources: benefitSources, orders: () => this.orders,
+    // 显式装配的最终义务来源独占核定权，缺失结果不能改用另一来源放行。
+    const measuredPrepaid = prepaidHost ? undefined : createMeasuredPrepaidSource({
+      runner: settlementAuthority, readOrder: financeSources.readOrder, exceptions: () => this.exceptions
+    });
+    if (measuredPrepaid) financeSources.settlements.prepaidReviewIn = measuredPrepaid.reviewIn;
+    const subdomains: MultimodalSubdomainServices = createMultimodalSubdomainServices({ execution, carrierHost, prepaidHost: prepaidHost ?? measuredPrepaid?.host, clock, visible, sources: benefitSources, orders: () => this.orders,
       settlementRunner: settlementAuthority, settlementSources: financeSources.settlements, settlementMoney: () => this.settlements.money,
       invoiceRunner: invoiceAuthority, invoiceSources: financeSources.invoices, billing: this.billing,
       procurementAcceptanceIn, plans: () => this.transportPlans,

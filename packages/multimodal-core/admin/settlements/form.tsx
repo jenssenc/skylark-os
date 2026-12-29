@@ -18,7 +18,7 @@ import { revenueReversalSource, RevenueReversalReview } from "./revenue-reversal
 import { closeoutEvidenceSelection, type AttachmentActivity } from "../attachments";
 import { CloseoutFormAttachments } from "./attachments";
 import { ClaimMovementSelector } from "./claim-movement";
-import { closeoutFeeLocator, closeoutFeeSelection, CloseoutReview, CloseoutSettlementReview, sameCloseoutFeeSource } from "./closeout-review";
+import { closeoutFeeLocator, closeoutFeeSelection, CloseoutReview, CloseoutSettlementReview, MeasuredPrepaidReview, sameCloseoutFeeSource } from "./closeout-review";
 import { latestChargePriceReview, OrderFeeSourceFields, RefreshOrderFeeReview, RetainChargeTotalFields } from "./charge-source";
 import { CommissionFeeSourceFields } from "./commission-source";
 import { ConfirmedChargeSelect } from "./charge-select";
@@ -171,7 +171,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
     && feeSource?.id === selectedFeeSource.id && feeSource?.lineId === selectedFeeSource.lineId);
   const businessValue = Form.useWatch("business", form), attachmentBusiness = BusinessReference.safeParse(businessValue);
   const currentAttachmentScope = JSON.stringify(businessValue), changedAttachmentScope = Boolean(attachmentScope && attachmentScope !== currentAttachmentScope);
-  const [reviewedCloseout, setReviewedCloseout] = useState<{ scope: string; fingerprint: string }>();
+  const [reviewedCloseout, setReviewedCloseout] = useState<{ scope: string; fingerprint: string; version: number; prepaidVersion?: string }>();
   const closeoutQuery = useQuery({ queryKey: [...queryKey, "settlement-closeout-review", enterpriseId, businessValue],
     enabled: kind === "create-closeout" && attachmentBusiness.success && sourceReadable, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
@@ -184,14 +184,20 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
     && !closeoutQuery.isFetching && closeoutQuery.fetchStatus === "idle" && closeoutQuery.data.current.tenantId === tenantId && closeoutQuery.data.current.enterpriseId === enterpriseId
     && closeoutQuery.data.current.business.kind === attachmentBusiness.data.kind && closeoutQuery.data.current.business.id === attachmentBusiness.data.id ? closeoutQuery.data : undefined;
   const closeoutValue = closeoutView?.current, closeoutFinancialReview = closeoutView?.financialReview;
-  const closeoutChanged = Boolean(closeoutValue && reviewedCloseout?.scope === currentAttachmentScope && reviewedCloseout.fingerprint !== closeoutValue.sourceFingerprint);
-  const closeoutReady = kind !== "create-closeout" || Boolean(closeoutValue && reviewedCloseout?.scope === currentAttachmentScope && reviewedCloseout.fingerprint === closeoutValue.sourceFingerprint);
+  const prepaidReview = closeoutView?.prepaidReview, prepaidVersion = prepaidReview?.scope?.sourceVersion;
+  const reportVersion = closeoutView?.history[0]?.version ?? 0;
+  const closeoutChanged = Boolean(closeoutValue && reviewedCloseout?.scope === currentAttachmentScope
+    && (reviewedCloseout.fingerprint !== closeoutValue.sourceFingerprint || reviewedCloseout.version !== reportVersion || reviewedCloseout.prepaidVersion !== prepaidVersion));
+  const closeoutReady = kind !== "create-closeout" || Boolean(closeoutValue && reviewedCloseout?.scope === currentAttachmentScope && !closeoutChanged);
   const closeoutCanConfirm = closeoutReady && Boolean(closeoutFinancialReview && closeoutFinancialReview.state !== "settled" && !closeoutFinancialReview.blockers.length);
-  const confirmingCloseout = Form.useWatch("confirmFinancialSettlement", form) === true;
+  const reportAction = Form.useWatch("confirmFinancialSettlement", form);
+  const confirmingPrepaid = reportAction === "prepaid";
+  const canFinalizePrepaid = scopedCloseout && closeoutReady && Boolean(prepaidReview?.scope && prepaidReview.confirmedVersion === null);
+  const blockedCloseout = kind === "create-closeout" && (reportAction === true && !closeoutCanConfirm || confirmingPrepaid && !canFinalizePrepaid);
   useEffect(() => {
     if (kind === "create-closeout" && closeoutValue && reviewedCloseout?.scope !== currentAttachmentScope)
-      setReviewedCloseout({ scope: currentAttachmentScope, fingerprint: closeoutValue.sourceFingerprint });
-  }, [kind, closeoutValue, currentAttachmentScope, reviewedCloseout]);
+      setReviewedCloseout({ scope: currentAttachmentScope, fingerprint: closeoutValue.sourceFingerprint, version: reportVersion, prepaidVersion });
+  }, [kind, closeoutValue, currentAttachmentScope, reviewedCloseout, reportVersion, prepaidVersion]);
   const loadsRecord = fromStatement || fromRefundApproval || fromAllocation || fromRevenue || Boolean(reconciliationId) || recordId !== "new" && Boolean(definition) && !["recognize-revenue", "reverse-revenue", "reverse-allocation", "allocate-cost", "create-closeout"].includes(kind);
   const readSuggestion = async (movement: MoneyMovement, signal?: AbortSignal) => {
     if (!tenantId || !session.isCurrent("multimodal") || !can("settlements:read")) throw new Error("请先取得当前原对账建议的读取权限");
@@ -384,6 +390,14 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
         if (!can("settlements:read") || !can("settlements:close") || !closeoutValue || business.kind !== closeoutValue.business.kind || business.id !== closeoutValue.business.id)
           throw new Error("请先读取并核对当前原业务的结单依据");
         if (fields.confirmFinancialSettlement === true && !closeoutCanConfirm) throw new Error("当前仍有结清待办或缺少核对结果，可先保存阶段报告");
+        if (fields.confirmFinancialSettlement === "prepaid") {
+          if (!canFinalizePrepaid || !reviewedCloseout?.prepaidVersion) throw new Error("请核实当前合同的实测收费与迟来费用范围");
+          fields.confirmFinancialSettlement = false;
+          fields.confirmPrepaid = { sourceVersion: reviewedCloseout.prepaidVersion, expectedVersion: reviewedCloseout.version,
+            reference: fields.prepaidReference, cutoffEvidence: fields.prepaidCutoffEvidence };
+        }
+        delete fields.prepaidReference;
+        delete fields.prepaidCutoffEvidence;
         fields.sourceFingerprint = reviewedCloseout!.fingerprint;
       }
       if (kind === "save-movement" && movementPurpose === "claim" && !MoneyMovementFields.shape.claim.unwrap().safeParse(fields.claim).success)
@@ -539,7 +553,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
   if (fromAllocation && !operation.unknown && !receipt) actions.push({ id: "refresh-allocation", kind: "command", label: "刷新原核销及占额", slot: "tools", intent: "refresh",
     disabled: !sourceReadable || query.isFetching || editor.busy || operation.busy, execute: () => query.refetch({ throwOnError: true }) });
   if (operation.unknown) actions.push({ id: "reconcile", kind: "command", label: "核对原提交", intent: "review", execute: async () => { const value = await operation.reconcile(); editor.markClean(); return value; } });
-  else if (!receipt) actions.push({ id: "submit", kind: "save", label: definition?.title ?? "办理", form, onSave: editor.submit, emphasis: "primary", disabled: locked || !closeoutReady || kind === "create-closeout" && confirmingCloseout && !closeoutCanConfirm || !feeSourceReady || !refreshScopeReady || !paymentMovementReady || !originReady || kind === "save-reconciliation" && (!selectedReconciliationMovement || Boolean(reconciliationStatementId && !selectedReconciliationStatement)), permissions: permit(definition?.permission ?? "settlements:read") });
+  else if (!receipt) actions.push({ id: "submit", kind: "save", label: confirmingPrepaid ? "核定最终对客费用" : definition?.title ?? "办理", form, onSave: editor.submit, emphasis: "primary", disabled: locked || !closeoutReady || blockedCloseout || !feeSourceReady || !refreshScopeReady || !paymentMovementReady || !originReady || kind === "save-reconciliation" && (!selectedReconciliationMovement || Boolean(reconciliationStatementId && !selectedReconciliationStatement)), permissions: permit(definition?.permission ?? "settlements:read") });
   if (kind === "allocate-money" && recordId !== "new" && !operation.unknown && !receipt) actions.push({ id: "refresh-funding", kind: "command", label: "刷新原款项及占额", slot: "tools", intent: "refresh",
     disabled: query.isFetching || editor.busy || operation.busy, execute: async () => {
       const current = await query.refetch({ throwOnError: true });
@@ -559,6 +573,8 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
       : result.kind === "statement" ? { kind: "statements", recordId: result.value.id }
       : result.kind === "reconciliation" ? { kind: "reconciliations", recordId: result.value.id } : undefined;
     if (target) actions.push({ id: "saved", kind: "navigate", label: "查看原结果并继续办理", to: destination("settlement-detail", { enterpriseId, ...target }) });
+    if (result.kind === "closeout") actions.push({ id: "saved-closeout", kind: "navigate", label: result.value.prepaidFinalization ? "查看合同并处置余款" : "查看已保存报告",
+      to: destination("settlement-closeout-business", { enterpriseId, businessKind: result.value.business.kind, businessId: result.value.business.id }) });
     if (fromAllocation && result.kind === "allocation" && receipt.enterprise.id === enterpriseId && result.values.length === 1
       && result.values[0].kind === "correction" && result.values[0].originalId === recordId && result.values[0].movementId === params.movementId)
       actions.push({ id: "allocate-again", kind: "navigate", label: "按原款项重新核销", permissions: permit("settlements:allocate"),
@@ -774,7 +790,11 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
         {kind === "create-closeout" && <>{scopedCloseout ? <>
           {select(["business", "kind"], "业务类型", { transport: "运输合同", service: "独立服务委托" }, true, true)}
           <Form.Item name={["business", "id"]} label="原业务编号" rules={[{ required: true }]}><Input readOnly /></Form.Item>
-        </> : business()}<Form.Item name="confirmFinancialSettlement" label="报告处理" rules={[{ required: true }]}><Select disabled={locked} options={[{ value: false, label: "保存阶段报告" }, { value: true, label: "确认财务结清，未完开票义务保留", disabled: !closeoutCanConfirm }]} /></Form.Item></>}
+        </> : business()}<Form.Item name="confirmFinancialSettlement" label="报告处理" rules={[{ required: true }]}><Select disabled={locked} options={[
+          { value: false, label: "保存阶段报告" },
+          ...(scopedCloseout && (prepaidReview || confirmingPrepaid) ? [{ value: "prepaid", label: "核定本合同最终对客费用，用于预收余款处置", disabled: !canFinalizePrepaid }] : []),
+          { value: true, label: "确认财务结清，未完开票义务保留", disabled: !closeoutCanConfirm }
+        ]} /></Form.Item></>}
         {evidence}
       </FormSection>
       {(kind === "recognize-revenue" || kind === "reverse-revenue" && (!fromRevenue || query.data?.revenueReversal?.original.regions)) &&
@@ -798,14 +818,25 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
         {!can("settlements:read") ? <Alert type="warning" title="当前没有读取结单依据的权限" description="已填写资料仍保留；恢复当前读取权限后重新核对报告。" />
           : attachmentBusiness.success ? <QueryState loading={closeoutQuery.isPending || closeoutQuery.isFetching} error={closeoutQuery.error}
           onRetry={() => closeoutQuery.refetch({ throwOnError: true })}>
+          {closeoutView && <MeasuredPrepaidReview review={prepaidReview} history={closeoutView.history} />}
           {closeoutValue && <><CloseoutSettlementReview review={closeoutFinancialReview} enterpriseId={enterpriseId} business={closeoutValue.business} disabled={editor.busy || operation.busy || operation.unknown} />
             <CloseoutReview value={closeoutValue} disabled={editor.busy || operation.busy || operation.unknown} /></>}
         </QueryState> : <Alert type="info" title="填写原业务后读取当前结单依据" />}
+        {confirmingPrepaid && <FormSection title="核定实测结算依据">
+          <Alert type="info" title="请逐行核对实测、变更、附加费和迟来费用" description="保存后可按原收款办理余款退还或双方确认结转。整单结清、付款和开票另行办理。" />
+          <Form.Item name="prepaidReference" label="最终结算凭据编号" preserve={false} rules={[{ required: true, whitespace: true }]}>
+            <Input maxLength={160} disabled={locked} />
+          </Form.Item>
+          <Form.Item name="prepaidCutoffEvidence" label="变更、还箱及迟来费用已核齐的截止依据" preserve={false} rules={[{ required: true, whitespace: true }]}>
+            <Input.TextArea maxLength={2000} disabled={locked} />
+          </Form.Item>
+        </FormSection>}
         {closeoutChanged && <Alert type="warning" title="结单依据已有变化" description="本页说明与附件仍保留，请核对当前报告后再确认保存。" />}
         {closeoutValue && <Button disabled={locked} onClick={async () => {
           const current = await closeoutQuery.refetch({ throwOnError: true });
-          if (current.data?.current.sourceFingerprint === closeoutValue.sourceFingerprint)
-            setReviewedCloseout({ scope: currentAttachmentScope, fingerprint: closeoutValue.sourceFingerprint });
+          if (current.data?.current.sourceFingerprint === closeoutValue.sourceFingerprint && (current.data.history[0]?.version ?? 0) === reportVersion
+            && current.data.prepaidReview?.scope?.sourceVersion === prepaidVersion)
+            setReviewedCloseout({ scope: currentAttachmentScope, fingerprint: closeoutValue.sourceFingerprint, version: reportVersion, prepaidVersion });
         }}>{closeoutChanged ? "核对并采用当前报告依据" : "重新核对报告依据"}</Button>}
         {changedAttachmentScope && <Alert type="warning" title="结单附件仍关联原业务" description="请移除旧选择，再按当前业务核对选入；已上传文件仍保留在原对象。" />}
         {attachmentBusiness.success ? <CloseoutFormAttachments key={currentAttachmentScope} enterpriseId={enterpriseId} businessId={attachmentBusiness.data.id} disabled={baseLocked}
