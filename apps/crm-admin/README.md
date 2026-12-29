@@ -68,7 +68,9 @@ npm run dev -w @rental-os/crm-admin
 node scripts/check-selected-prisma-types.cjs --deps '<已有 node_modules 绝对路径>' --mode platform --config apps/crm-admin/tsconfig.json
 ```
 
+上面的源码快捷检查用于单 CRM。组合后台沿所选包各自的原配置构建依赖声明，再核对 `tsconfig.multimodal.json` 或 `tsconfig.rental-collaboration.json`。直接将跨包导入全部映射为源码，会使浏览器检查进入服务端的数据模型和装饰器上下文，相关诊断须回到原包构建复核。
+
 类型检查不能代替固定标准包字节检查、实际 Web 构建、浏览器登录、首次绑定和保存验收。实际宿主还需覆盖缺包/错锁拒绝、无成员分配、无设置权限、切换身份、停止 CRM 新业务、原操作收据恢复，以及与公共后台共存的路径。
 
 
-双Core前端沿 rental-collaboration-main.tsx 复用底座唯一壳、会话和各自空间；源码与公共token规则见底座接入手册。
+CRM＋多式联运沿 [main.tsx](src/main.tsx) 装配，含 Rental 的组合沿 [rental-collaboration-main.tsx](src/rental-collaboration-main.tsx) 装配。两者复用公共后台的唯一外壳和会话，各业务范围由原 Core 核定。源码与公共 token 规则见底座接入手册。
