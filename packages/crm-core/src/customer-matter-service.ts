@@ -6,7 +6,7 @@ import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
   CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
-  type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary,
+  type CrmMatter, type CrmMatterDestination, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary, type CrmMatterTask,
   type CrmMatterVersion } from "./customer-matter-contracts";
 
 export type CrmMatterRequest = { principal: CorePrincipal; scope: CrmMatterScope; action: "read" | "update"; purpose: "original_receipt" | "business" };
@@ -16,6 +16,7 @@ export interface CrmMatterUnit {
   list(query: CrmMatterQuery): Promise<CrmMatter[]>;
   summary(asOf: string): Promise<CrmMatterSummary>;
   history(id: string, before: number | undefined, limit: number): Promise<CrmMatterVersion[]>;
+  checkTasks(references: readonly CrmMatterTask[]): Promise<void>;
   write(version: CrmMatterVersion): Promise<void>;
   locate(receipt: CrmMatterReceipt): Promise<{ destination?: CrmMatterDestination } | undefined>;
   original(operationId: string): Promise<{ receipt: CrmMatterReceipt; fingerprint: string } | undefined>;
@@ -64,6 +65,11 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       next.checkAt = change.checkAt;
       next.blocker = change.blocker;
       if (change.reference) next.reference = change.reference;
+      if (change.crmTask) {
+        const task = change.crmTask;
+        // 客户合并沿用待办号。重新选择同一待办只更新引用版本，其他待办与旧版证据仍保留。
+        next.crmTasks = [...(current.crmTasks ?? []).filter(ref => ref.scope.objectType !== task.scope.objectType || ref.id !== task.id), task];
+      }
       break;
     case "correct":
       next.request = change.request;
@@ -157,7 +163,8 @@ export class CrmCustomerMatterService {
     return this.commit(principal, scope, command, undefined, at => {
       recorded(command.source.occurredAt, at);
       const source = { ...command.source, id: this.id(), recordedBy: principal.subjectId };
-      return command.items.map(({ commitment, marketingPause, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
+      return command.items.map(({ commitment, marketingPause, crmTask, ...fields }) => CrmMatterSchema.parse({ ...fields, source, scope,
+        crmTasks: crmTask && [crmTask],
         id: this.id(), ownerId: principal.subjectId, revision: 1, createdAt: at, updatedAt: at, state: "open",
         marketingPause: marketingPause && { ...marketingPause, by: principal.subjectId, at },
         commitment: commitment && promised(commitment, principal.subjectId, at) }));
@@ -180,6 +187,9 @@ export class CrmCustomerMatterService {
         return original.receipt;
       }
       requireRevision(unit.parentRevision, command.expectedParentRevision);
+      const references = "items" in command ? command.items.flatMap(item => item.crmTask ? [item.crmTask] : [])
+        : command.action === "progress" && command.crmTask ? [command.crmTask] : [];
+      if (references.length) await unit.checkTasks(references);
       const at = this.now().toISOString(), matters = await prepare(at, unit);
       const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, results: matters.map(({ id, revision }) => ({ id, revision })) });
       for (const matter of matters) await unit.write({ matter, action, actorId, at,

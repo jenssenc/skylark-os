@@ -2,7 +2,9 @@
 import { useState } from "react";
 import { Alert, Button, Input, Modal, Select } from "@rental-os/platform-admin/ui";
 import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
-import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter } from "@rental-os/crm-core/contracts";
+import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
+  type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
+import { MatterTaskChoice } from "./customer-matter-tasks";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
 
 export type MatterEdit = { parent: number } & ({ action: "create" } | { action: ChangeCrmMatter["action"]; row: CrmMatter });
@@ -17,9 +19,9 @@ export const outcomeNames = { fulfilled: ["已实际答复", "Replied"], withdra
 export function matterTime(at: string, zone: string) { return taskWallTime(at, zone).replace("T", " ").replace(/:00[.]000$/, "").replace(/[.]000$/, "") + " · " + zone; }
 const blank = () => ({ request: "", expected: "", requestedBy: "", checkAt: "", promised: false, reply: "", evidence: "", dueAt: "",
   kind: "", reference: "", revision: "", pause: "", pauseReason: "" });
-type Item = ReturnType<typeof blank>;
-export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }: {
-  edit: MatterEdit; busy: boolean; issue?: string; disabled: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
+type Item = ReturnType<typeof blank> & { crmTask?: CrmMatterTask };
+export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSubmit }: {
+  edit: MatterEdit; scope: CrmMatterScope; busy: boolean; issue?: string; disabled: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
 }) {
   const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const row = edit.action === "create" ? undefined : edit.row, action = edit.action;
@@ -39,7 +41,7 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
     const original = { operationId: crypto.randomUUID(), expectedParentRevision: edit.parent, expectedRevision: row?.revision };
     if (action === "create") return CreateCrmMattersSchema.parse({ operationId: original.operationId, expectedParentRevision: edit.parent,
       source: { channel, occurredAt: time(at), words }, items: items.map(item => ({ request: item.request, expected: item.expected,
-        requestedBy: item.requestedBy ? time(item.requestedBy) : undefined, timeZone, checkAt: time(item.checkAt), reference: reference(item),
+        requestedBy: item.requestedBy ? time(item.requestedBy) : undefined, timeZone, checkAt: time(item.checkAt), reference: reference(item), crmTask: item.crmTask,
         marketingPause: item.pause ? { basis: item.pause, reason: item.pauseReason } : undefined,
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
@@ -50,7 +52,7 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
       : action === "release_marketing" ? { evidence: basis }
       : action === "resolve" ? { evidence: basis, at: time(at) }
       : action === "correct" ? { request: item.request, expected: item.expected, reason }
-      : action === "progress" ? { reason, checkAt: time(item.checkAt), blocker: blocker.trim() || undefined, reference: reference(item) }
+      : action === "progress" ? { reason, checkAt: time(item.checkAt), blocker: blocker.trim() || undefined, reference: reference(item), crmTask: item.crmTask }
       : { reason, checkAt: time(item.checkAt) };
     return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
   }
@@ -90,7 +92,8 @@ export function MatterEditor({ edit, busy, issue, disabled, onClose, onSubmit }:
         {action === "create" && field(t("客户期望期限（可选）", "Requested by (optional)"), item.requestedBy, requestedBy => update(index, { requestedBy }), "time")}
         {["create", "progress", "reopen"].includes(action) && field(t("下次检查", "Next check"), item.checkAt, checkAt => update(index, { checkAt }), "time")}
         {(action === "create" || action === "progress") && <>
-          {choose(t("补充原引用（可选）", "Add reference (optional)"), item.kind || "none", kind => update(index, { kind: kind === "none" ? "" : kind }),
+          <MatterTaskChoice scope={scope} value={item.crmTask} disabled={locked} onChange={crmTask => update(index, { crmTask })} />
+          {choose(t("另记原任务或单据编号（待核实）", "Record an unverified reference"), item.kind || "none", kind => update(index, { kind: kind === "none" ? "" : kind }),
             [["none", t("不添加", "None")], ["task", t("原任务", "Task")], ["document", t("原单据", "Document")]])}
           {item.kind && <>{field(t("原编号", "Original ID"), item.reference, reference => update(index, { reference }), "text", 128)}
             {field(t("原修订", "Original revision"), item.revision, revision => update(index, { revision }), "text", 16)}</>}

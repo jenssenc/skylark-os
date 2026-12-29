@@ -35,6 +35,7 @@ class PostgresCrmCustomerTasks implements CrmCustomerTaskUnit {
     const cursor = query.after;
     const rows = await this.tx.$queryRaw<TaskRow[]>(sql`SELECT id,"assignee_id" AS "assigneeId",state,revision,"due_at" AS "dueAt",value
       FROM "crm_customer_tasks" WHERE "tenant_id"=${this.tenantId} AND "customer_id"=${this.customerId} AND (state<>'pending' OR "assignee_id"=${this.userId})
+      ${query.taskId ? sql`AND id=${query.taskId}` : empty}
       ${query.state === "all" ? empty : sql`AND state=${query.state}`}
       ${query.dueBefore ? sql`AND "due_at"<(CAST(${new Date(query.dueBefore)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')` : empty}
       ${cursor ? sql`AND ("due_at">(CAST(${new Date(cursor.dueAt)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') OR ("due_at"=(CAST(${new Date(cursor.dueAt)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') AND id>${cursor.id}))` : empty}
@@ -104,9 +105,9 @@ class PostgresCrmCustomerTasks implements CrmCustomerTaskUnit {
     await this.audit(value);
   }
 }
-/** 只供已持有原客户权威的研究参加者读取；沿原处理人谓词及解码，不另开事务。 */
+/** 供已核客户和待办读权的参加者在原事务内读取，沿原处理人谓词及解码。 */
 export function readCrmCustomerTaskContext(tx: CoreHostSqlTransaction, tenantId: string, customerId: string, userId: string, id: string) {
-  return new PostgresCrmCustomerTasks(tx, tenantId, customerId, userId, async () => { throw new CrmError("denied", "研究不能写入待办"); }).read(id);
+  return new PostgresCrmCustomerTasks(tx, tenantId, customerId, userId, async () => { throw new CrmError("denied", "读取上下文不能写入待办"); }).read(id);
 }
 
 export interface CrmCustomerTaskPostgresAuthority<Tx extends PlatformCoreTransaction> {

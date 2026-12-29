@@ -51,6 +51,7 @@ export const CrmCustomerTaskReceiptLookupSchema = z.discriminatedUnion("status",
   z.object({ status: z.literal("unavailable") }).strict()
 ]);
 export const CrmCustomerTaskQuerySchema = z.object({
+  taskId: CrmIdSchema.optional(),
   after: z.object({ dueAt: instant, id: CrmIdSchema }).strict().optional(),
   state: z.enum(["all", "pending", "completed", "cancelled"]).default("all"),
   dueBefore: instant.optional(), includeArchived: z.boolean().default(false),

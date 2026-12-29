@@ -42,19 +42,27 @@ function rejected(error: unknown) {
     || response?.status === 404 && response.data?.code === "not_found"
     || response?.status === 409 && ["revision_conflict", "state_conflict"].includes(response.data?.code ?? "");
 }
+// 提醒和事项只传待办号，重用原列表权限并由服务端在分页前定位。旧链接不能退回一页无关待办。
+function useRequestedTask() {
+  const host = useCorePageHost();
+  if (!["customer-task-record", "lead-task-record"].includes(host.page.definition.id)) return undefined;
+  return CrmIdSchema.safeParse(host.params?.taskId).data ?? null;
+}
 export function CrmCustomerTasksPage() {
   const host = useCorePageHost(), session = useAdminSession(), customer = CrmIdSchema.safeParse(host.params?.customerId);
-  if (!customer.success || !session.user?.id || !session.tenant?.tenantId) return <CorePage><p>客户待办入口不可用。</p></CorePage>;
-  return <DirectTasks key={JSON.stringify([host.lifetimeKey, session.tenant.tenantId, session.user.id, customer.data])}
+  const taskId = useRequestedTask();
+  if (taskId === null || !customer.success || !session.user?.id || !session.tenant?.tenantId) return <CorePage><p>客户待办入口不可用。</p></CorePage>;
+  return <DirectTasks key={JSON.stringify([host.lifetimeKey, session.tenant.tenantId, session.user.id, customer.data, taskId])} taskId={taskId}
     objectType="customer" parentId={customer.data} tenantId={session.tenant.tenantId} userId={session.user.id} />;
 }
 export function CrmLeadTasksPage() {
   const host = useCorePageHost(), session = useAdminSession(), lead = CrmIdSchema.safeParse(host.params?.leadId);
-  if (!lead.success || !session.user?.id || !session.tenant?.tenantId) return <CorePage><p>线索待办入口不可用。</p></CorePage>;
-  return <DirectTasks key={JSON.stringify([host.lifetimeKey, session.tenant.tenantId, session.user.id, "lead", lead.data])}
+  const taskId = useRequestedTask();
+  if (taskId === null || !lead.success || !session.user?.id || !session.tenant?.tenantId) return <CorePage><p>线索待办入口不可用。</p></CorePage>;
+  return <DirectTasks key={JSON.stringify([host.lifetimeKey, session.tenant.tenantId, session.user.id, "lead", lead.data, taskId])} taskId={taskId}
     objectType="lead" parentId={lead.data} tenantId={session.tenant.tenantId} userId={session.user.id} />;
 }
-function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "customer" | "lead"; parentId: string; tenantId: string; userId: string }) {
+function DirectTasks({ objectType, parentId, tenantId, userId, taskId }: { taskId?: string; objectType: "customer" | "lead"; parentId: string; tenantId: string; userId: string }) {
   const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), client = useQueryClient(), { locale } = useLocale();
   const schedule = useCrmTaskSchedule(), [draftZone, setDraftZone] = useState<string>();
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
@@ -64,8 +72,8 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
   const origin = useAgentPreparationReturn();
   const taskRoute = useOriginalTaskRoute("renewals");
   const lifetime = useOriginalTaskReadLifetime(useAdminRuntime());
-  const takeoverTaskId = !isLead ? CrmIdSchema.safeParse(taskRoute.takeoverTaskId).data : undefined;
-  const handoff = !isLead && origin?.presetId === CRM_RENEWAL_PRESET.presetId ? origin : undefined;
+  const takeoverTaskId = !taskId && !isLead ? CrmIdSchema.safeParse(taskRoute.takeoverTaskId).data : undefined;
+  const handoff = !taskId && !isLead && origin?.presetId === CRM_RENEWAL_PRESET.presetId ? origin : undefined;
   const original = CrmRenewalReferenceSchema.safeParse(handoff?.reference).data;
   const renewalOperation = useRef<{ operationId: string; check: CrmRenewalCheck } | undefined>(undefined);
   const actionName = (action: Version["action"]) => action === "created" ? text("建立", "Created")
@@ -129,11 +137,12 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
         active: !parent.archived && (!isLead || "state" in parent && ["new", "following"].includes(parent.state)),
         converted: "state" in parent && parent.state === "converted", conversionId: "conversionId" in parent ? parent.conversionId : null };
     } });
-  const query = useQuery({ queryKey: [...pageKey, "list", state, after, includeArchived], enabled: parent.isSuccess,
+  const query = useQuery({ queryKey: [...pageKey, "list", state, after, includeArchived, taskId], enabled: parent.isSuccess, gcTime: 0,
     retry: false, refetchOnWindowFocus: false, meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
-      const value = await request(`${base}/query`, { method: "post", data: { state, after, includeArchived }, signal });
+      const value = await request(`${base}/query`, { method: "post", data: { state, after, includeArchived, taskId }, signal, retryAuthentication: false });
       const result = isLead ? CrmLeadTaskPageSchema.parse(value) : CrmCustomerTaskPageSchema.parse(value);
-      if (result.rows.some(row => !inScope(row) || row.state === "pending" && row.assigneeId !== userId)) throw Error("CRM task scope mismatch");
+      if (taskId && (result.next || result.rows.length > 1 || result.rows.some(row => row.id !== taskId))
+        || result.rows.some(row => !inScope(row) || row.state === "pending" && row.assigneeId !== userId)) throw Error("CRM task scope mismatch");
       return result;
     } });
   const history = useQuery({ queryKey: [...pageKey, "history", selected, historyBefore], enabled: Boolean(selected) && parent.isSuccess,
@@ -270,7 +279,7 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
     return confirm(await readReceipt(reference), reference);
   });
   // 从助手回看已确认的办理，只定位原历史，不清除本页可能另有的待核操作。
-  const originalOperation = original?.operationId ?? (!isLead ? CrmIdSchema.safeParse(taskRoute.operationId).data : undefined);
+  const originalOperation = original?.operationId ?? (!taskId && !isLead ? CrmIdSchema.safeParse(taskRoute.operationId).data : undefined);
   const originalReceipt = useQuery({ queryKey: [...pageKey, "renewal-receipt", originalOperation, original?.customerId],
     enabled: !!originalOperation && parent.isSuccess, retry: false, gcTime: 0, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
@@ -291,6 +300,8 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
       to: { coreId: CRM_CORE_ID, pageId: isLead ? "lead-task-reminders" : "task-reminders" } },
     { id: "reload", kind: "command", intent: "review", label: text("重新读取", "Reload"), disabled: busy || editor.busy || Boolean(draft), execute: reload }
   ];
+  if (taskId) actions.push({ id: "all-tasks", kind: "navigate", label: text("全部待办", "All tasks"),
+    to: { coreId: CRM_CORE_ID, pageId: isLead ? "lead-tasks" : "customer-tasks", params: isLead ? { leadId: parentId } : { customerId: parentId } } });
   if (journal.pending) actions.push({ id: "reconcile", kind: "command", intent: "review", emphasis: "primary", label: text("核对原操作", "Read original operation"), disabled: busy, execute: reconcile });
   else if (draft) {
     actions.push({ id: "save", kind: "save", emphasis: "primary", label: draft.action === "create" ? text("保存待办", "Save task")
@@ -303,7 +314,7 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
     if (!confirmed && can("create") && can("process")) actions.push({ id: "takeover", kind: "command", intent: "review", emphasis: "primary",
       label: text("填写接管待办", "Prepare follow-up"), disabled: disabled || !schedule.isSuccess || !parent.data?.active,
       execute: startTakeover });
-  } else if (can("create") && can("process")) actions.push({ id: "create", kind: "command", intent: "review", emphasis: "primary", label: text("新建待办", "New task"),
+  } else if (!taskId && can("create") && can("process")) actions.push({ id: "create", kind: "command", intent: "review", emphasis: "primary", label: text("新建待办", "New task"),
     disabled: disabled || !schedule.isSuccess || !parent.data?.active,
     execute: async () => begin({ action: "create" }) });
   return <Form form={form} layout="vertical" {...editor.formProps}>
@@ -352,7 +363,7 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
         {parent.data?.archived && <Button disabled={busy || Boolean(draft) || includeArchived} onClick={() => { setIncludeArchived(true); setAfter(undefined); }}>
           {text("读取归档待办", "Read archived tasks")}</Button>}
         <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch()}>
-          {!isLead && !takeoverTaskId && !draft && !disabled && parent.data?.active && schedule.isSuccess && !schedule.isFetching
+          {!taskId && !isLead && !takeoverTaskId && !draft && !disabled && parent.data?.active && schedule.isSuccess && !schedule.isFetching
             && cores.canAccess("rental", []) && host.canAccess(CRM_CORE_ID, [{ resource: "customer-field-name", action: "read" }]) &&
             <RenewalReview key={JSON.stringify([parent.data.revision, schedule.data.timeZone, cores.data?.cores.find(item => item.core.id === "rental")])}
               customerId={parentId} revision={parent.data.revision} timeZone={schedule.data.timeZone}
@@ -363,15 +374,17 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
                 expectedRevision: parent.data.revision, selection, configuration: handoff?.configuration,
               } }, text("续租回访", "Renewal follow-up")) : undefined} />}
           <ListSection title={isLead ? text("线索待办", "Lead tasks") : text("客户待办", "Customer tasks")}>
-            <ListFilterBar><Select<State> aria-label={text("待办状态", "Task status")} value={state} disabled={busy || Boolean(draft)}
+            {taskId ? <p role="status">{query.data?.rows.length ? text("当前待办", "Current task") + " · " + taskId + " · v" + query.data.rows[0].revision
+              : text("未找到当前可见的原待办，请核对归属或权限。", "This task is unavailable. Check ownership and access.")}</p> : <ListFilterBar><Select<State> aria-label={text("待办状态", "Task status")} value={state} disabled={busy || Boolean(draft)}
               options={[{ value: "all", label: text("全部待办", "All tasks") }, { value: "pending", label: text("待处理", "Pending") },
                 { value: "completed", label: text("已完成", "Completed") }, { value: "cancelled", label: text("已取消", "Cancelled") },
                 ...(isLead ? [{ value: "transferred" as const, label: text("已转交目标", "Transferred to target") }] : [])]}
-              onChange={value => { setState(value); setAfter(undefined); }} /></ListFilterBar>
+              onChange={value => { setState(value); setAfter(undefined); }} /></ListFilterBar>}
             <Table<Task> rowKey="id" size="small" scroll={{ x: "max-content" }} dataSource={query.data?.rows ?? []} pagination={false}
             columns={[
               { title: text("下一步行动", "Next action"), render: (_, row) => <DataTableText primary={row.title} secondary={row.resolution?.note} /> },
-              { title: text("截止时间", "Due"), render: (_, row) => at(row.dueAt) },
+              { title: text("截止时间", "Due"), render: (_, row) => <DataTableText primary={at(row.dueAt)}
+                secondary={row.state === "pending" ? text("提醒时间", "Reminder") + " · " + at(row.remindAt ?? row.dueAt) : undefined} /> },
               { title: text("状态", "Status"), render: (_, row) => {
                 const overdue = row.state === "pending" && Boolean(query.data?.asOf && row.dueAt < query.data.asOf);
                 return <DataTableStatus variant="soft" tone={row.state === "completed" ? "success" : overdue ? "warning" : row.state === "pending" ? "info" : "neutral"}>
@@ -444,9 +457,14 @@ function DirectTasks({ objectType, parentId, tenantId, userId }: { objectType: "
 }
 export function crmCustomerTaskPages(): CoreAdminContribution<ComponentType>["pages"] {
   return [{ id: "customer-tasks", path: "/customers/:customerId/tasks", title: { default: "客户待办", translations: { "en-US": "Customer tasks" } },
-    permissions, component: CrmCustomerTasksPage }];
+    permissions, component: CrmCustomerTasksPage },
+    { id: "customer-task-record", path: "/customers/:customerId/tasks/records/:taskId", title: { default: "原客户待办", translations: { "en-US": "Customer task" } },
+      permissions, component: CrmCustomerTasksPage }];
 }
 export function crmLeadTaskPages(): CoreAdminContribution<ComponentType>["pages"] {
+  const permissions = [{ resource: "lead", action: "read" }, { resource: "task", action: "read" }];
   return [{ id: "lead-tasks", path: "/leads/:leadId/tasks", title: { default: "线索待办", translations: { "en-US": "Lead tasks" } },
-    permissions: [{ resource: "lead", action: "read" }, { resource: "task", action: "read" }], component: CrmLeadTasksPage }];
+    permissions, component: CrmLeadTasksPage },
+    { id: "lead-task-record", path: "/leads/:leadId/tasks/records/:taskId", title: { default: "原线索待办", translations: { "en-US": "Lead task" } },
+      permissions, component: CrmLeadTasksPage }];
 }
