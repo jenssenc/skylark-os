@@ -187,7 +187,12 @@ export class SettlementCustomerService {
         .map(value => CustomerBankAccountSchema.strip().parse({ ...value, sourceUpdatedAt: value.updatedAt }));
       const paymentItems = (await repository.paymentOrders.customerItems(enterpriseId, customerId, business))
         .map(({ order, itemId }) => this.paymentItem(context, order, itemId));
-      return CustomerBusinessFinanceSchema.parse({ enterpriseId, customerId, business, charges, accounts, movements, refunds, statements: [...statements.values()], paymentItems });
+      // 只投影本人合同最后一次保存时的进度。原报告含采购、内部结算与证据，不能直接交给客户。
+      const [saved] = await this.runner.closeoutHistory(context, business);
+      const lastReport = saved ? { version: saved.version, savedAt: saved.createdAt,
+        fulfillmentComplete: saved.fulfillmentComplete, archivedVersion: saved.archive?.reportVersion ?? null } : null;
+      return CustomerBusinessFinanceSchema.parse({ enterpriseId, customerId, business, charges, accounts, movements, refunds,
+        statements: [...statements.values()], paymentItems, lastReport, enterpriseName: context.enterprise.legalName });
     });
   }
   getStatement(principal: CorePrincipal, enterpriseId: string, customerId: string, id: string) {

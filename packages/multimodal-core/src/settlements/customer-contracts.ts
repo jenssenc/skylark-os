@@ -49,6 +49,9 @@ export const PrepareCustomerPayment = PreparePaymentOrder;
 export const ConfirmCustomerPayment = z.object({ operationId: SettlementId, expectedRevision: Revision,
   confirmationFingerprint: z.string().regex(/^[0-9a-f]{64}$/), evidence: BillingEvidence }).strict();
 export const CustomerBusinessFinanceSchema = CustomerFinanceTarget.extend({ business: BusinessReference, charges: z.array(CustomerChargeSchema),
+  enterpriseName: z.string().min(2).max(160).optional(),
+  lastReport: z.object({ version: Revision, savedAt: z.string().datetime(), fulfillmentComplete: z.boolean().nullable(),
+    archivedVersion: Revision.nullable() }).strict().nullable().optional(),
   accounts: z.array(CustomerBankAccountSchema), movements: z.array(CustomerMovementSchema), refunds: z.array(CustomerRefundSchema), statements: z.array(CustomerStatementSchema),
   paymentItems: z.array(CustomerPaymentItemSchema) }).strict();
 export const SubmitCustomerTransfer = z.object({ operationId: SettlementId, business: BusinessReference, accountId: SettlementId, amount: BillingMoney,
