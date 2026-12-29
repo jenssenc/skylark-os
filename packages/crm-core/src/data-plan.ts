@@ -16,7 +16,11 @@ function crmStructure() {
       throw new Error("CRM 迁移与固定清单不一致");
     return bytes.toString("utf8");
   });
-  return postgresStructureFromMigrations(migrations);
+  const tables = postgresStructureFromMigrations(migrations);
+  // 设置三表只证明设置可用，不能据此授予事项写入或推断旧库已经升级。
+  for (const name of ["crm_customer_matters", "crm_customer_matter_versions", "crm_customer_matter_operations"])
+    if (!tables.some(table => table.name === name)) throw new Error("CRM 固定迁移缺少事项、修订或原操作表");
+  return tables;
 }
 
 export function readCrmCurrentPhysicalData(reader: Pick<CoreHostSqlTransaction, "$queryRaw">) {

@@ -8,6 +8,7 @@ import type { CrmCustomer, CrmCustomerPage, CrmCustomerQuery, CrmCustomerReceipt
 export type CrmCustomerProfileRead = "shared" | "tenant";
 export interface CrmCustomerAccess extends CrmAccess {
   readonly scope: "own";
+  readonly mattersAvailable?: boolean;
   readonly profileRead?: CrmCustomerProfileRead;
   readonly opportunityFields?: CrmOpportunityFieldAccess;
   readonly historyCategories?: CrmHistoryCategory[];
@@ -51,6 +52,7 @@ export interface CrmCustomerExecutionRequest {
   taskReminderInbox?: boolean;
   activityAttachment?: boolean;
   customerHandoff?: boolean;
+  customerMatter?: true;
   customerArchive?: "archive" | "unarchive" | "history";
   leadRecordHistory?: boolean;
 }

@@ -31,7 +31,8 @@ import { CRM_AI_RESEARCH_PERMISSIONS } from "./ai-research-contracts";
 import { CRM_AGENT_GOAL_PERMISSIONS } from "./agent-goal-contracts";
 // PG17 从核定完整结构开始一条新链；原 56 份迁移保留在固定来源提交。
 export const CRM_MIGRATIONS = [
-  { id: "crm.pg17-initial", file: "migrations/001-crm-pg17.sql", sha256: "e603698efb9cd71bf6da0d1f4ca822acee8233827049a67f329eacdb712b42a0" }
+  { id: "crm.pg17-initial", file: "migrations/001-crm-pg17.sql", sha256: "e603698efb9cd71bf6da0d1f4ca822acee8233827049a67f329eacdb712b42a0" },
+  { id: "crm.customer-matters", file: "migrations/002-customer-matters.sql", sha256: "f0daf1aa46da7e6e106419bff8301b2abacab15432e8e51172b799bb6b1d7477" }
 ];
 const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native", "agent-task-contracts", "agent-task-native", "agent-goal-boundary", "agent-goal-contracts", "agent-goal-platform", "agent-goal-postgres", "agent-goal-service", "agent-goal-http", "contracts", "contract-values", "ports", "service", "server", "manifest", "http", "nest", "openapi", "postgres", "platform-host", "package", "metadata",
   "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform",
@@ -76,6 +77,7 @@ const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native",
   "attachment-contracts", "attachment-http", "attachment-runtime",
   "timeline-contracts", "timeline-service", "timeline-postgres", "timeline-platform", "timeline-http", "manual-activity-contracts", "manual-activity-service", "manual-activity-postgres", "manual-activity-http",
   "customer-task-contracts", "customer-task-service", "customer-task-postgres", "customer-task-http",
+  "customer-matter-contracts", "customer-matter-service", "customer-matter-postgres",
   "task-reminder-schedule", "task-reminder-postgres", "task-reminder-contracts", "task-reminder-http",
   "customer-history-contracts", "customer-history-service", "customer-history-postgres", "customer-history-http",
   "lead-conversion-contracts", "lead-conversion-service", "lead-conversion-postgres", "lead-conversion-http", "data-plan", "platform-data-port", "collaboration", "collaboration-services",
