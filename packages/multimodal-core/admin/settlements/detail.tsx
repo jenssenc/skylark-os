@@ -737,6 +737,8 @@ function SettlementCloseout() {
         || report.enterpriseId !== enterpriseId || report.tenantId !== tenantId || report.business.kind !== expected.business.kind
         || report.business.id !== expected.business.id || report.id !== expected.id || report.version !== expected.version
         || report.sourceFingerprint !== expected.sourceFingerprint || report.financialState !== expected.financialState
+        || report.documentsComplete !== expected.documentsComplete || JSON.stringify(report.archive) !== JSON.stringify(expected.archive)
+        || JSON.stringify(report.archiveReview) !== JSON.stringify(expected.archiveReview)
         || reportId !== null && JSON.stringify(report) !== JSON.stringify(expected))
         throw new Error("导出报告与已查看的原合同或版本不一致，请重新核对");
       const url = URL.createObjectURL(new Blob([output.content], { type: output.mediaType }));
