@@ -4,7 +4,7 @@ import { sqltag as sql, join, empty } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { RentalAssetTransfer } from "./asset-transfers";
 import { ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
-import { matchesAssetTime } from "./postgres-asset-control-time";
+import { matchesAssetTime, originalAssetTime } from "./postgres-asset-control-time";
 export interface AssetTransferRow {
   id: string; tenantId: string; workspaceId: string; assetId: string; activeAssetId: string | null;
   status: string; revision: number; dispatchedAt: Date; endedAt: Date | null; updatedAt: Date; body: unknown;
@@ -14,7 +14,13 @@ export interface AssetTransferRow {
 /** t 是原调拨行。两次操作可来自不同时区的连接，各自只核本次写入的列与事件。 */
 export const transferEvidence = sql`(
   SELECT CASE WHEN t.revision=2 AND arrival.id IS NULL THEN NULL ELSE coalesce(
-    sent."createdAt"=t."dispatchedAt" AND sent.body @> jsonb_build_object('id',sent.id,'action','dispatch',
+    (sent."createdAt"=t."dispatchedAt" OR (
+      -- 旧发运事件原样保留。签收时仅在旧列晚于实际到达、两次原文都能印证 UTC 时才可能修正发运列。
+      t.revision=2 AND sent."createdAt">t."endedAt" AND sent."createdAt"<t."dispatchedAt"+interval '16 hours'
+      AND extract(milliseconds FROM sent."createdAt")::int % 1000=extract(milliseconds FROM t."dispatchedAt")::int % 1000
+      AND t."dispatchedAt"=${originalAssetTime(sql`sent.body->>'createdAt'`)}
+      AND t."endedAt"=${originalAssetTime(sql`arrival.body->>'createdAt'`)}))
+    AND sent.body @> jsonb_build_object('id',sent.id,'action','dispatch',
       'transferId',t.id,'revision',1,'createdAt',t.body->'dispatchedAt','actorUserId',t.body->'createdBy')
     AND sent.body->'after' @> jsonb_build_object('revision',1,'status','in_transit','updatedAt',t.body->'dispatchedAt')
     AND NOT (sent.body->'after' ? 'endedAt')
@@ -54,6 +60,7 @@ export async function readAssetTransfers(client: Pick<RentalCoreFactTransaction,
   const scope = assetIds && new Set(assetIds);
   if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || scope && !scope.has(row.assetId)))
     throw new ConflictException("调拨事实不属于本次范围");
+  if (activeOnly && rows.some(row => !row.linked)) throw new ServiceUnavailableException("在途调拨缺少一致的发运依据");
   return rows.map(decodeAssetTransfer);
 }
 export function assetTransferPeriods(transfers: readonly RentalAssetTransfer[]) {

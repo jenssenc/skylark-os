@@ -11,11 +11,11 @@ import { matchesAssetTime } from "./postgres-asset-control-time";
 export interface AssetControlRow {
   id: string; tenantId: string; workspaceId: string; assetId: string; status: string;
   startAt: Date; endedAt: Date | null; blocksRental: boolean | number; workOrderId: string | null;
-  revision: number; body: unknown; conflicts: unknown; createdAt: Date; updatedAt: Date; linked: boolean | null;
+  revision: number; body: unknown; createdAt: Date; updatedAt: Date; linked: boolean | null;
 }
 
 /** c 是原管控行。开始、阻租策略与关联工单在创建时冻结，延期只能改变计划，结束须有本次解除或取消原件。 */
-export const controlEvidence = sql`(
+const controlEvidence = sql`(
   SELECT CASE WHEN latest.id IS NULL OR c.revision>1 AND prior.id IS NULL THEN NULL ELSE coalesce(
     opened."createdAt"=c."createdAt" AND latest."createdAt"=c."updatedAt"
     AND opened.body @> jsonb_build_object('id',opened.id,'controlId',c.id,'revision',1,'createdAt',c.body->'createdAt',
@@ -38,6 +38,10 @@ export const controlEvidence = sql`(
   WHERE opened."tenantId"=c."tenantId" AND opened."workspaceId"=c."workspaceId" AND opened."objectId"=c.id AND opened.revision=1
 )`;
 
+// 冲突订单只从具备订单权限的原冲突读口取，库存、经营时间和工单来源都不需要整份列表。
+export const controlFields = sql`c.id,c."tenantId",c."workspaceId",c."assetId",c.status,c."startAt",c."endedAt",
+  c."blocksRental",c."workOrderId",c.revision,c.body,c."createdAt",c."updatedAt",${controlEvidence} AS linked`;
+
 export function decodeAssetControl(row: AssetControlRow): RentalAssetControl {
   const body = (typeof row.body === "string" ? JSON.parse(row.body) : structuredClone(row.body)) as RentalAssetControl;
   if (!body || body.id !== row.id || body.tenantId !== row.tenantId || body.workspaceId !== row.workspaceId
@@ -58,7 +62,7 @@ export function decodeAssetControl(row: AssetControlRow): RentalAssetControl {
 export async function readAssetControls(client: Pick<RentalCoreFactTransaction, "$queryRaw">, tenantId: string, workspaceId: string,
   assetIds?: readonly string[], activeOnly = false): Promise<RentalAssetControl[]> {
   if (assetIds && !assetIds.length) return [];
-  const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
+  const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT ${controlFields} FROM rental_asset_controls c
     WHERE "tenantId" = ${tenantId} AND "workspaceId" = ${workspaceId}
       ${assetIds ? sql`AND "assetId" IN (${join([...assetIds])})` : empty}
       ${activeOnly ? sql`AND status = 'active'` : empty}
@@ -67,6 +71,7 @@ export async function readAssetControls(client: Pick<RentalCoreFactTransaction, 
   const scope = assetIds && new Set(assetIds);
   if (rows.some(row => row.tenantId !== tenantId || row.workspaceId !== workspaceId || scope && !scope.has(row.assetId)))
     throw new ConflictException("人工管控不属于本次库存范围");
+  if (activeOnly && rows.some(row => !row.linked)) throw new ServiceUnavailableException("生效管控缺少一致的创建或变更依据");
   return rows.map(decodeAssetControl);
 }
 export async function readAssetControlReservations(client: Pick<RentalCoreFactTransaction, "$queryRaw" | "rentalAsset">,
@@ -93,7 +98,7 @@ export async function readWorkOrderControlSources(client: Pick<RentalCoreFactTra
   const result = new Map<string, NonNullable<RentalWorkOrder["assetControl"]>>();
   for (let offset = 0; offset < workOrders.length; offset += 200) {
     const batch = workOrders.slice(offset, offset + 200);
-    const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
+    const rows = await client.$queryRaw<AssetControlRow[]>(sql`SELECT ${controlFields} FROM rental_asset_controls c
       WHERE "tenantId" = ${tenantId} AND "workspaceId" = ${workspaceId} AND "workOrderId" IN (${join(batch.map(row => row.id))}) LIMIT 201`);
     if (rows.length > batch.length) throw new ConflictException("养护工单的管控来源不唯一");
     const byId = new Map(batch.map(work => [work.id, work]));

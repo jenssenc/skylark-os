@@ -11,6 +11,8 @@ import type {
 } from "../../src/contracts";
 import type { AssetExitAction, AssetExitCommand, AssetExitKind, AssetExitList, AssetExitListQuery, AssetExitReadQuery,
   AssetExitReceipt, AssetExitSource, AssetExitView } from "../../src/asset-exit";
+import { exitPurchaseRefunds } from "../../src/asset-exit-purchase";
+import type { PurchaseReturnView } from "../../src/asset-purchase-returns";
 import type { RentalStaffAssetsPorts, RentalStaffRequestOptions } from "./ports";
 
 const ASSET_TTL_MS = 30_000;
@@ -98,6 +100,16 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
     if (action === "dispose" && receipt.status === "committed") invalidateAssets();
     return receipt;
   }
+  function assetExit(id: string, filters: AssetExitReadQuery = {}) {
+    const query = { ...filters };
+    return exitRequest<AssetExitView>(exitPath(id), { query }, view => observedAt(view, query.asOf) && view.record?.id === id
+      && Date.parse(view.record.updatedAt) <= Date.parse(view.observedAt)
+      && (!query.claimId || view.origins?.length === 1 && view.origins[0].claimId === query.claimId)
+      && !view.origins?.some(row => Date.parse(row.linkedAt) > Date.parse(view.observedAt)
+        || row.purchase && (view.historical !== (row.purchase.options === null)
+          || row.purchase.entries.some(entry => Date.parse(entry.recordedAt) > Date.parse(view.observedAt))))
+      && !view.cash?.some(row => Date.parse(row.recordedAt) > Date.parse(view.observedAt)));
+  }
   return {
     listAssets, invalidateAssets, getAsset, assetStatusHistory, saveAsset, listStockBalances, listStockLedger,
     assetExitSource: (kind: AssetExitKind, id: string) => exitRequest<AssetExitSource>(
@@ -114,12 +126,18 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
             && (!query.fundStatus || row.funds?.status === query.fundStatus);
         }));
     },
-    assetExit(id: string, filters: AssetExitReadQuery = {}) {
-      const query = { ...filters };
-      return exitRequest<AssetExitView>(exitPath(id), { query }, view => observedAt(view, query.asOf) && view.record?.id === id
-        && Date.parse(view.record.updatedAt) <= Date.parse(view.observedAt)
-        && (!query.claimId || !!view.origins?.some(row => row.claimId === query.claimId))
-        && !view.cash?.some(row => Date.parse(row.recordedAt) > Date.parse(view.observedAt)));
+    assetExit,
+    // 员工门面只开放采购读口。沿同一会话重新核对两端原件，不能用旧退出详情拼入新退款。
+    async assetExitPurchaseRefunds(id: string, claimId: string, asOf?: string) {
+      const version = contextVersion();
+      const view = await assetExit(id, { claimId, ...(asOf !== undefined && { asOf }) });
+      assertContext(version);
+      if (!view.origins?.[0]?.purchase) return null;
+      const result = await exitRequest<PurchaseReturnView>("/rental/v1/asset-purchase-returns", { query: { claimId } });
+      assertContext(version);
+      const rows = exitPurchaseRefunds(view, claimId, result);
+      if (rows === undefined) throw staleContext();
+      return rows;
     },
     async commandAssetExit<A extends AssetExitAction>(id: string, action: A, data: AssetExitCommand<A>) {
       const { operationId, expectedRevision } = data;

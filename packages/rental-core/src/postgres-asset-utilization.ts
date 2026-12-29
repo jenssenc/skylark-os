@@ -15,7 +15,7 @@ import { RENTAL_REVENUE_VIEW } from "./order-rent-basis";
 import { AssetOperatingProfileEventSchema } from "./asset-operating-profile";
 import { assertLotAuthority } from "./postgres-operating-lots";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
-import { controlEvidence, decodeAssetControl, type AssetControlRow } from "./postgres-asset-control-read";
+import { controlFields, decodeAssetControl, type AssetControlRow } from "./postgres-asset-control-read";
 import { transferEvidence, decodeAssetTransfer, type AssetTransferRow } from "./postgres-asset-transfer-read";
 import { originalAssetTime } from "./postgres-asset-control-time";
 import { assetControlPeriod } from "./asset-control-policy";
@@ -209,7 +209,7 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       AND NOT EXISTS (SELECT 1 FROM rental_asset_exit_dispositions d WHERE d."tenantId"=x."tenantId"
         AND d."workspaceId"=x."workspaceId" AND d."assetId"=x."targetId" AND d."exitId"=x.id)
     LIMIT 10001`);
-  if (exitRows.length > 10000) throw new ServiceUnavailableException("单件退出历史超过读取上限");
+  if (exitRows.length > 10000) throw new UtilizationReadLimit("单件退出历史");
   const handovers = byAsset(exitRows);
   const transfers = await readTransfers(tx, scope, windows);
   const controls = await tx.$queryRaw<AssetControlRow[]>(sql`
@@ -220,8 +220,7 @@ async function serialized(tx: RentalCoreFactTransaction, scope: UtilizationSourc
       WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId}
     ), opening AS (
       SELECT "assetId",max(created) AS at FROM times WHERE created<lo GROUP BY "assetId"
-    ) SELECT c.id,c."tenantId",c."workspaceId",c."assetId",c.status,c."startAt",c."endedAt",c."blocksRental",c."workOrderId",
-        c.revision,c.body,c."createdAt",c."updatedAt",NULL::jsonb AS conflicts,${controlEvidence} AS linked
+    ) SELECT ${controlFields}
     FROM times r LEFT JOIN opening USING ("assetId") JOIN rental_asset_controls c ON c.id=r.id
     WHERE r.created IS NULL OR r.created<r.hi AND (r.ended IS NULL OR r.ended>r.lo OR r.created>=coalesce(opening.at,r.lo))
     ORDER BY r.created,c.id LIMIT 10001`);

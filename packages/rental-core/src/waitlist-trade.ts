@@ -23,7 +23,8 @@ export async function recordObservation(tx: WaitTx, input: WaitlistMatchInput, r
     (id,"tenantId","workspaceId","customerId","intentId",revision,"locationId","observedAt","actorId",source,"demandKey",items,places,result)
     VALUES (${id},${tenantId},${workspaceId},${customerId},${intentId ?? null},${revision ?? null},${demand.fulfillmentLocationId},
       ${postgresUtc(new Date(result.observedAt))},${actorId},${source},${waitDemandKey(demand)},CAST(${JSON.stringify(waitItems(demand))} AS JSONB),
-      CAST(${JSON.stringify(waitLocations(demand))} AS JSONB),CAST(${JSON.stringify(evidence)} AS JSONB))`);
+      CAST(${JSON.stringify(waitLocations(demand))} AS JSONB),CAST(${JSON.stringify(evidence)} AS JSONB)
+        ${source === "preview" ? sql`|| jsonb_build_object('supplyRecordedAt',clock_timestamp() AT TIME ZONE 'UTC')` : sql``})`);
   if (intentId) {
     const { observedAt, status, shortages, reasons } = result;
     // 本人主动查货只记原观察；明确整单缺货使旧提醒失效，独立出现的再次有货仍须先预览。

@@ -62,14 +62,23 @@ export class RentalIntegrationBusinessParticipant implements TenantIntegrationBu
           },
           select: { id: true }
         }),
-        // 新通知在真正选择服务商前会短暂使用 sms_pending。停用任一短信平台
-        // 时必须保护这类队列，避免它在停用检查后才读到旧的默认平台配置。
+        // 候补在运输前先提交 uncertain，此时可能尚未回写实际渠道；仍须保护原出口。
+        // 仅候补的已拦截 (0/0) 或明确耗尽 (1/1) 且无租约、重试和回执的失败已终结。
         tx.rentalNotificationLog.findFirst({
           where: {
             tenantId,
             channel: "sms",
             provider: "sms_pending",
-            status: { in: ["queued", "failed"] }
+            OR: [
+              { status: "queued" },
+              { status: "delivery_uncertain", businessObjectType: "waitlist" },
+              { status: "failed", OR: [
+                { businessObjectType: null }, { businessObjectType: { not: "waitlist" } }, { eventCode: { not: "waitlist.available" } },
+                { businessObjectId: null }, { idempotencyKey: null }, { providerMessageId: { not: null } }, { sentAt: { not: null } },
+                { leaseUntil: { not: null } }, { nextAttemptAt: { not: null } },
+                { NOT: { OR: [{ attempts: 0, maxAttempts: 0 }, { attempts: 1, maxAttempts: 1 }] } }
+              ] }
+            ]
           },
           select: { id: true }
         })

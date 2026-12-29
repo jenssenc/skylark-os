@@ -7,7 +7,7 @@ import { enterpriseExtensionOperation } from "../../core/enterprise-extension-op
 import { contextVersion, currentSession, sessionEvents } from "../../core/session";
 import { activatePaidExtension, applyExtension, fetchFunding, fetchOrder, listExtensions, previewExtension } from "../../api/orders";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { actionKey, releaseActionKey } from "../../core/keys";
 import { describeDelta } from "../../core/money";
@@ -167,10 +167,18 @@ Page({
         }
       }
       epoch = ++this.viewEpoch; identity = this.sessionIdentity(); this.viewIdentity = identity;
+      const bound = await verifyOrderService(this.serviceCode || currentServiceCode());
+      if (!this.viewCurrent(epoch, identity)) return;
+      if (!bound) {
+        this.invalidateView();
+        this.setData({ view: blockedState("暂时无法核实续租所属服务", "请从原订单重新核对本人和服务。", "返回订单", "none") });
+        return;
+      }
       const [order, extensions, eligibility] = await Promise.all([fetchOrder(this.orderId), listExtensions(this.orderId),
         fetchEnterpriseExtensionEligibility(this.orderId).catch(error => { if (this.viewCurrent(epoch, identity)) this.setData({ enterpriseError: describeError(error).message }); return undefined; }), ensureCurrentZone()]);
       if (!this.viewCurrent(epoch, identity)) return;
       if (order.id !== this.orderId || extensions.some(row => row.orderId !== this.orderId)) {
+        this.invalidateView();
         this.setData({ view: blockedState("续租记录与原订单不一致", "请重新核对原订单。", "返回订单", "none") });
         return;
       }
@@ -223,6 +231,11 @@ Page({
       });
     } catch (error) {
       if (!this.viewCurrent(epoch, identity) || isApiError(error, "STALE_CONTEXT")) return;
+      if (isApiError(error) && [401, 403, 404].includes(error.status)) {
+        this.invalidateView();
+        this.setData({ view: blockedState("续租记录暂不可访问", "请重新核对原订单和当前服务。", "返回订单", "none") });
+        return;
+      }
       // 二次加载失败保留当前续租信息，只在首屏无数据时整屏报错。
       if (this.data.order) toast("刷新失败，已保留当前续租信息");
       else this.setData({ view: errorState(error) });

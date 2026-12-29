@@ -5037,14 +5037,21 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (existingNotification) {
       // 幂等不再发送，但须回放最新投递事实；否则失败后重试成功的通知无法
       // 补齐订单的通知时间。缓存可能仍为 failed，优先读取持久化结果。
-      return (await this.factStore.findNotificationDelivery(tenantId, existingNotification.id))?.log ?? existingNotification;
+      const persisted = await this.factStore.findNotificationDelivery(tenantId, existingNotification.id, waitlist ? tx : undefined);
+      if (waitlist && !persisted) throw new ConflictException("候补原通知依据不完整，请核对原批次");
+      return persisted?.log ?? existingNotification;
     }
 
     if (template.channel === "sms" && !isSmsRecipient(input.recipient)) {
       throw new BadRequestException("短信通知必须使用有效的手机号，不能把客户编号当作收件人");
     }
     const smsRuntime = template.channel === "sms" && this.notificationRuntime ? this.notificationRuntime : undefined;
-    const smsProviderConfigured = smsRuntime ? await smsRuntime.hasEnabledProvider(tenantId) : false;
+    const reader = waitlist && tx?.tenantIntegrationConfig ? { tenantIntegrationConfig: tx.tenantIntegrationConfig } : undefined;
+    if (waitlist && (!reader || typeof smsRuntime?.sendNotificationSmsAtRevision !== "function"))
+      throw new ServiceUnavailableException("候补提醒需要支持原配置复核的短信出口");
+    // 候补已在确认事务锁住原配置；逐项入队不另占池连接，也不从事务外读取另一版配置。
+    const smsProviderConfigured = smsRuntime ? await smsRuntime.hasEnabledProvider(tenantId, reader) : false;
+    if (waitlist && !smsProviderConfigured) throw new ServiceUnavailableException("当前未配置候补短信出口");
     if (template.channel === "sms" && !smsProviderConfigured && process.env.NODE_ENV === "production") {
       throw new ServiceUnavailableException("生产环境尚未配置默认短信平台，不能把通知当作成功发送");
     }
@@ -5159,6 +5166,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     const template = waitlist ? undefined : this.state(tenantId, context).notificationTemplates.find((item) => item.id === current.log.templateId);
     if (!waitlist && (!template || template.channel !== "sms")) return current.log;
     if (waitlist && (force || recipient !== undefined)) throw new ForbiddenException("候补提醒不可指定收件人或强制派发");
+    const sendAtRevision = waitlist && this.notificationRuntime?.sendNotificationSmsAtRevision?.bind(this.notificationRuntime);
+    if (waitlist && !sendAtRevision) throw new ServiceUnavailableException("候补短信原出口复核未就绪");
     // 候补由 begin 核原密文、本人和限频指纹。不能在认领之前因一笔坏记录阻断整批，
     // 也不能用认领前读取的收件人发送后来版本的任务。
     let phone = recipient ?? "";
@@ -5239,14 +5248,12 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     let providerAccepted = false;
     let acceptedAt: string | undefined;
     try {
-      sent = await this.notificationRuntime.sendNotificationSms(
-        tenantId,
-        phone,
-        code,
-        current.log.variables,
-        variableKeys,
-        `notification:${id}`
-      );
+      const args: Parameters<RentalBusinessNotifications["sendNotificationSms"]> =
+        [tenantId, phone, code, current.log.variables, variableKeys, `notification:${id}`];
+      if (waitlist) {
+        if (!sendAtRevision || !current.waitlistTemplate?.channel) throw new ServiceUnavailableException("候补短信缺少原出口依据");
+        sent = await sendAtRevision(current.waitlistTemplate.channel, ...args);
+      } else sent = await this.notificationRuntime.sendNotificationSms(...args);
       if (!sent.configured || !sent.provider) throw new ServiceUnavailableException("短信平台尚未配置或未启用");
       providerAccepted = true;
       // 只在明确受理后记时。若首次落库失应答，原版本的备用写回沿用同一时间和回执号。
@@ -5458,10 +5465,14 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
 
   async retryDueNotifications(tenantId: string, context: BusinessContext, limit = 20, dispatchSignal?: AbortSignal) {
     dispatchSignal?.throwIfAborted();
-    const due = await this.factStore.listDueNotificationDeliveries(tenantId, new Date().toISOString(), limit);
+    const excludeWaitlist = !this.secretBox || typeof this.notificationRuntime?.sendNotificationSmsAtRevision !== "function"
+      || typeof this.factStore.claimNotificationDeliveryForDispatch !== "function" || typeof this.factStore.beginNotificationDispatch !== "function";
+    const due = await this.factStore.listDueNotificationDeliveries(tenantId, new Date().toISOString(), limit, excludeWaitlist);
     const results: RentalNotificationSendLogV1[] = [];
     for (const row of due) {
       dispatchSignal?.throwIfAborted();
+      // 旧适配器可能只接收前三个参数。不能降级为普通短信，也不能将跳过计作投递。
+      if (excludeWaitlist && (row.log.businessObjectType === "waitlist" || row.log.eventCode === "waitlist.available")) continue;
       results.push(await this.deliverNotification(tenantId, context, row.log.id, undefined, false, false, undefined, dispatchSignal));
     }
     return {

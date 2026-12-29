@@ -47,7 +47,7 @@ const fresh = () => ({
   places: [] as Array<{ id: string; name: string; zone: string }>, modes: [] as Array<{ id: RentalFulfillmentMode; name: string }>,
   editing: false, place: "", placeName: "", mode: "", modeName: "", zone: "", clocks: [] as ReturnType<typeof clocks>,
   lines: [] as WaitlistLine[], descriptions: [] as string[], specs: [] as Specification[][], budget: "", currency: "",
-  customerAddress: false, retained: "",
+  customerAddress: false, retained: "", directoryIssue: "", canEditDemand: false, bookingPending: false,
   detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>,
   order: "", fulfillment: "", returnToOrder: false, single: false, editable: false
 });
@@ -73,7 +73,10 @@ Page({
   onUnload() { this.visible = false; this.unsubscribe?.(); this.generation++; this.owner = undefined; },
   current(version: number) { return this.visible && version === this.generation && !!this.owner?.current(); },
   fail(error: unknown) {
-    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) this.setData(fresh());
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+      const pending = error.status !== 401 && this.owner?.current() ? this.data.pending : "";
+      this.setData({ ...fresh(), pending });
+    }
     this.setData({ error: error instanceof Error ? error.message : "读取失败，请重新核对" });
   },
   async load() {
@@ -98,21 +101,33 @@ Page({
         this.setData({ customer: customer.name });
         return await this.list(1);
       }
-      const context = await loadContext();
+      // 目录只用于选择和核对新条件。旧意向、委托控制和原操作各自向正式入口核权。
+      const [settings, catalog] = await Promise.allSettled([
+        loadContext(),
+        can("rental-core:catalog:view", "rental-core:catalog:manage", "rental-os:order:view", "rental-os:order:create")
+          ? listItemGroups(true) : Promise.resolve([])
+      ]);
       if (!this.current(version)) return;
-      const products = can("rental-core:catalog:view") ? await listItemGroups(true) : [];
-      if (!this.current(version)) return;
+      for (const result of [settings, catalog]) {
+        if (result.status === "rejected" && result.reason instanceof ApiError && result.reason.status === 401) throw result.reason;
+      }
+      const context = settings.status === "fulfilled" ? settings.value : undefined;
+      const products = catalog.status === "fulfilled" ? catalog.value.filter(row => row.status === "enabled") : [];
+      const places = context?.locations.map(item => ({ id: item.id, name: item.name, zone: item.timezone ?? "" })) ?? [];
+      const modes = context?.fulfillmentModes.map(id => ({ id, name: fulfillmentModeLabel(id) })) ?? [];
+      const canEditDemand = !!products.length && !!modes.length && places.some(p => p.zone && zoneSupported(p.zone));
       this.setData({ customer: customer.name, employee: currentSession()!.user.id,
-        places: context.locations.map(item => ({ id: item.id, name: item.name, zone: item.timezone ?? "" })),
-        modes: context.fulfillmentModes.map(id => ({ id, name: fulfillmentModeLabel(id) })),
-        customerAddress: context.deliveryDestination === "customer_address",
-        materials: products.filter(row => row.status === "enabled").map(({ id, name, attributes }) => ({ id, name,
+        places, modes, canEditDemand, bookingPending: !!this.booking,
+        directoryIssue: canEditDemand ? "" : "暂时无法核对可办的型号、地点或履约方式。可查看原候补，登记或修改条件前请重新读取。",
+        customerAddress: context?.deliveryDestination === "customer_address",
+        materials: products.map(({ id, name, attributes }) => ({ id, name,
           specs: Object.entries(attributes ?? {}).filter(([key, value]) => ["string", "boolean", "number"].includes(typeof value)
             && !!key.trim() && key.length <= 64 && !!String(value).trim() && String(value).length <= 128
             && !["__proto__", "prototype", "constructor"].includes(key)).map(([key, value]) => ({ key, value: String(value) })) })) });
-      if (this.booking && !this.data.pending) {
+      if (this.booking && !this.data.pending && canEditDemand) {
         const demand = takeWaitlistBooking(this.booking);
         this.booking = "";
+        this.setData({ bookingPending: false });
         const place = this.data.places.find(p => p.id === demand?.fulfillmentLocationId);
         const mode = this.data.modes.find(m => m.id === demand?.fulfillmentMode);
         if (!demand || !place || !mode || place.zone !== demand.timeZone || !zoneSupported(place.zone)
@@ -258,7 +273,7 @@ Page({
       ...Object.entries(line.requirements ?? {}).map(([key, value]) => key + " " + value), ...(line.alternativeItemGroupIds ?? []).map(id => "可替代 " + this.product(id))].filter(Boolean).join(" · ");
   },
   onEdit() {
-    if (this.data.busy || this.data.readOnly || !mayDelegate()) return;
+    if (this.data.busy || this.data.pending || this.data.readOnly || !this.data.canEditDemand || !this.current(this.generation) || !mayDelegate()) return;
     const row = this.data.detail, d = row?.fields.demand;
     if (row && (!this.data.single || !editable(row))) return;
     const place = this.data.places.find(p => p.id === d?.fulfillmentLocationId);
@@ -429,6 +444,6 @@ Page({
         if (this.current(version) && this.data.detail === row && this.data.delegation.trim() === grant.delegationId) await this.operate({ action, send: operationId => waitlist.control({
           ...grant, action, intentId: row.intentId, expectedRevision: row.revision, confirmed: true, operationId }) });
       }
-    } catch (error) { this.fail(error); }
+    } catch (error) { if (this.current(version)) this.fail(error); }
   }
 });

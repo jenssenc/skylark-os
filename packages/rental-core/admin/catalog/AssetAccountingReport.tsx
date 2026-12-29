@@ -55,7 +55,8 @@ function readScope(params: URLSearchParams, month: string) {
 }
 
 export function AssetAccountingReport({ context, month, params, change, navigate, check, protect }: ReportProps) {
-  const { t, locale } = useLocale(), host = useCorePageHost(), compact = useCompactList();
+  const { t, locale } = useLocale(), host = useCorePageHost();
+  const { compact, toggle } = useCompactList();
   const { api, scopeKey } = context;
   const scope = readScope(params, month);
   const { filter, page, pageSize, kind, basis, locationId, itemGroupId, targetId, gap, fromMonth, throughMonth } = scope;
@@ -188,13 +189,13 @@ export function AssetAccountingReport({ context, month, params, change, navigate
           {t(accountingGap(item.code))} · {item.count}</Button>)}
       </ListSection>}
     </>}
-    {applied && <CoreList<AssetReportRow> queryKey={key} query={{ ...query, data }} rowKey={row => row.target.id + "/" + row.month}
+    {applied && <CoreList<AssetReportRow> queryKey={key} query={{ ...query, data }} rowKey={row => row.target.id + "/" + row.month} toolbarAction={toggle}
       pagination={{ offset: (page - 1) * pageSize, limit: pageSize, onChange: (offset, limit) => {
         const size = Math.min(limit, 100);
         change({ page: String(size === pageSize ? Math.floor(offset / size) + 1 : 1), pageSize: String(size) });
       } }}
       compactRow={compact ? row => <RecordFacts items={[
-        { key: "subject", label: t("经营对象"), value: row.label + " · " + row.target.id },
+        { key: "subject", label: t("经营对象"), value: row.label + " · " + row.target.id, wide: true },
         { key: "period", label: t("经营月份"), value: row.month + " · " + (row.version == null ? t("未关期") : t("版本") + " " + row.version) },
         { key: "place", label: t("当前地点"), value: place(row.locationId) + " · " + product(row.itemGroupId) },
         { key: "tax", label: t("税口径"), value: row.currency + " · " + t(taxes[row.taxBasis]) },

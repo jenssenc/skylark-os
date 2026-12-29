@@ -4,7 +4,7 @@ import type { Prisma } from "@prisma/client";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import type { RentalCoreFactTransaction as Tx } from "./core-fact-storage";
 import type { RentalRuleConfig } from "./contracts";
-import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry, type UtilizationHistory } from "./asset-utilization-history";
+import { readReservationTimeline, readStockTimeline, type StockTimeAdjustment, type StockTimeEntry } from "./asset-utilization-history";
 import { poolKey, readLotPossessions, readStockPossessions, stockWindows, type StockRead, type UtilizationPool,
   type UtilizationSourceScope } from "./postgres-asset-utilization-possession";
 import { readLotMappings, type LotRead, type LotSourceReader } from "./postgres-asset-utilization-lot";

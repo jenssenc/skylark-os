@@ -86,10 +86,17 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
     ), roots AS (
       SELECT r.* FROM related t JOIN rental_operating_lot_roots r ON r.id=t.id
       WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
-    ), registered AS (
-      -- 只看被选中的根会漏掉同一关联下的其他登记。每份关联、每次实收各自汇总一次。
-      SELECT "claimId",sum(quantity) AS quantity FROM rental_operating_lot_roots
+    ), portions AS (
+      -- 旧登记没有起始份额，按原规则占用余量。显式份额即便总量未超，也不能重叠。
+      SELECT id,"claimId",quantity,CASE WHEN body->'claimOffset' IS NULL THEN NULL
+        WHEN jsonb_typeof(body->'claimOffset')='number' AND body->>'claimOffset' ~ '^[0-9]{1,7}$'
+          THEN (body->>'claimOffset')::bigint ELSE -1 END AS lo
+      FROM rental_operating_lot_roots
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "claimId" IN (SELECT "claimId" FROM roots)
+    ), registered AS (
+      SELECT "claimId",sum(quantity) AS quantity,max(lo+quantity) AS upper_bound,
+        bool_and(lo IS NULL OR lo>=coalesce(previous_end,0)) AS disjoint
+      FROM (SELECT *,lag(lo+quantity) OVER (PARTITION BY "claimId" ORDER BY lo,id) AS previous_end FROM portions) p
       GROUP BY "claimId"
     ), claimed AS (
       SELECT "sourceId",sum(quantity) AS quantity FROM rental_asset_acquisition_claims
@@ -119,11 +126,13 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
       AND claim.id=r."claimId" AND claim."acquisitionId"=r."acquisitionId" AND claim."sourceType"='stock_receive' AND claim.status='active'
       AND claim."lineId"=r.body#>>'{source,lineId}' AND claim."sourceId"=r.body#>>'{source,receiptId}'
       AND to_jsonb(claim.quantity)=r.body#>'{source,claimQuantity}' AND registered.quantity<=claim.quantity
+      AND registered.disjoint AND coalesce(registered.upper_bound,0)<=claim.quantity
     LEFT JOIN claimed ON claimed."sourceId"=claim."sourceId"
     LEFT JOIN rental_asset_acquisition_events doc ON doc."tenantId"=claim."tenantId" AND doc."workspaceId"=claim."workspaceId"
       AND doc."acquisitionId"=claim."acquisitionId" AND to_jsonb(doc.revision)=r.body#>'{source,acquisitionRevision}'
       AND doc.body->'after' @> jsonb_build_object('id',claim."acquisitionId",'tenantId',claim."tenantId",
-        'workspaceId',claim."workspaceId",'revision',doc.revision,'status','confirmed')
+        'workspaceId',claim."workspaceId",'revision',doc.revision,'status','confirmed',
+        'fields',jsonb_build_object('currency',l.body->'currency','source',r.body#>'{source,source}'))
       AND doc.body#>'{after,fields,lines}' @> jsonb_build_array(jsonb_build_object('id',claim."lineId",
         'itemGroupId',l."itemGroupId",'locationId',l."locationId",'unit',l.body->'unit'))
       AND doc.body#>'{after,links}' @> jsonb_build_array(jsonb_build_object(
@@ -135,6 +144,7 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
       AND receipt.id=claim."sourceId" AND receipt."operationId"=r.body#>>'{source,receiptOperationId}'
       AND receipt."itemGroupId"=l."itemGroupId" AND receipt."locationId"=l."locationId"
       AND receipt."operationType"='receive' AND receipt."entryKind"='single' AND receipt."maintenanceDelta"=0
+      AND receipt."idempotencyKey"<>'' AND receipt."requestFingerprint" ~ '^[a-f0-9]{64}$'
       AND claimed.quantity<=receipt."quantityDelta" AND to_jsonb(receipt."quantityDelta")=r.body#>'{source,receivedQuantity}'
       AND receipt."maintenanceQuantity">=0 AND receipt."reservedQuantity">=0
       AND receipt."onHandAfter">=receipt."maintenanceQuantity"::bigint+receipt."reservedQuantity"

@@ -28,7 +28,7 @@ import { lockRentalBusinessTenant } from './postgres-business-fence';
 import { assertRentalInventoryBasis } from './quote-inventory-basis';
 import { assertQuoteConfigurationBasis, type RentalQuoteConfigurationBasis } from './quote-configuration';
 export { createRentalQuoteConfigurationReader } from './quote-configuration';
-import type { RentalBusinessFactTransaction, RentalBusinessFactStorage, RentalBusinessFactContacts } from "./business-fact-storage";
+import type { RentalBusinessFactTransaction, RentalBusinessFactStorage, RentalBusinessFactContacts, WaitlistDispatchTemplate } from "./business-fact-storage";
 export type { RentalBusinessFactTransaction, RentalBusinessFactStorage, RentalBusinessFactContacts } from "./business-fact-storage";
 
 // 所选客户端将同一runtime单例导出为带私有类型标记的DbNull；这里仅对齐该标记，不加载生成Client。
@@ -62,7 +62,7 @@ export interface RentalNotificationDeliveryRecord {
   /** 仅服务端重试使用的收件人密文，不进入 RentalNotificationSendLogV1。 */
   recipientEncrypted?: string;
   /** 仅限本次 begin 复核通过的原模板；不进日志、缓存或接口。 */
-  waitlistTemplate?: { providerTemplateCode: string; variableKeys: string[] };
+  waitlistTemplate?: WaitlistDispatchTemplate;
   maxAttempts: number;
   observation: RentalNotificationDeliveryObservation;
 }
@@ -181,9 +181,9 @@ export interface RentalBusinessFactStore<TTransaction extends RentalBusinessFact
     at: string,
     tx?: TTransaction
   ): Promise<void>;
-  findNotificationDelivery(tenantId: string, id: string): Promise<RentalNotificationDeliveryRecord | undefined>;
+  findNotificationDelivery(tenantId: string, id: string, tx?: TTransaction): Promise<RentalNotificationDeliveryRecord | undefined>;
   /** 到期待投递：queued/failed、nextAttemptAt 已到且租约不存在或已过期。 */
-  listDueNotificationDeliveries(tenantId: string, at: string, limit: number): Promise<RentalNotificationDeliveryRecord[]>;
+  listDueNotificationDeliveries(tenantId: string, at: string, limit: number, excludeWaitlist?: boolean): Promise<RentalNotificationDeliveryRecord[]>;
   /** 认领只写租约，不消耗 attempts；attempts 由 updateNotificationDelivery({ countAttempt: true }) 递增。 */
   claimNotificationDelivery(tenantId: string, id: string, at: string, leaseUntil: string, force: boolean): Promise<boolean>;
   /** 同原认领算法返回提交后的原版本，供发送结果 CAS；旧 boolean 接口仍保留。 */
@@ -1254,13 +1254,14 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     };
   }
 
-  async findNotificationDelivery(tenantId: string, id: string): Promise<RentalNotificationDeliveryRecord | undefined> {
-    const workspaceId = await this.contacts.resolveWorkspaceId(this.store, tenantId);
-    const row = await this.store.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
+  async findNotificationDelivery(tenantId: string, id: string, tx?: TTransaction): Promise<RentalNotificationDeliveryRecord | undefined> {
+    const reader = tx ?? this.store;
+    const workspaceId = await this.contacts.resolveWorkspaceId(reader, tenantId);
+    const row = await reader.rentalNotificationLog.findFirst({ where: { id, tenantId, workspaceId } });
     return row ? this.notificationDelivery(row) : undefined;
   }
 
-  async listDueNotificationDeliveries(tenantId: string, at: string, limit: number): Promise<RentalNotificationDeliveryRecord[]> {
+  async listDueNotificationDeliveries(tenantId: string, at: string, limit: number, excludeWaitlist = false): Promise<RentalNotificationDeliveryRecord[]> {
     const workspaceId = await this.contacts.resolveWorkspaceId(this.store, tenantId);
     const now = date(at);
     const rows = await this.store.rentalNotificationLog.findMany({
@@ -1270,6 +1271,11 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
         channel: "sms",
         status: { in: ["queued", "failed"] },
         nextAttemptAt: { lte: now },
+        // 在分页前排除当前宿主无法核定的候补。旧任务留在原队列，不能占满普通交易短信的批次。
+        ...(excludeWaitlist || !this.contacts.waitlistDispatch ? {
+          eventCode: { not: "waitlist.available" },
+          AND: [{ OR: [{ businessObjectType: null }, { businessObjectType: { not: "waitlist" } }] }]
+        } : {}),
         // 仅筛选到期调度候选；租约过期不证明上次未发送，是否可重试仍由原服务/收据裁定。
         OR: [{ leaseUntil: null }, { leaseUntil: { lte: now } }]
       },

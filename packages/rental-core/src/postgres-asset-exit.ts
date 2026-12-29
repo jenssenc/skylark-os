@@ -11,7 +11,8 @@ import { cashAction, exitAuthority, exitFundHistory, exitInvalid, exitNamespace,
 import { ASSET_PROFILE_READ_CODES, assetProfileId } from "./asset-operating-profile";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import type { RentalAssetAcquisitionRepository } from "./postgres-asset-acquisitions";
-import { exitClaimFilter, exitOrigins, readExitClaim } from "./postgres-asset-exit-origins";
+import { exitClaimFilter, exitOrigins, exitPurchaseHandover, readExitClaim } from "./postgres-asset-exit-origins";
+import { purchaseReturnAuthority } from "./purchase-return-policy";
 import { postgresUtc } from "./postgres-utc";
 import { LOT_READ_CODES } from "./operating-lots";
 import { RentalInventoryMode } from "./contracts";
@@ -181,8 +182,11 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
       const subject = await this.dependencies.subject(tx, tenantId, target.kind, target.id, false);
       const { record, history, cash, receipts, balances } = await exitHistory(tx, latest, { asOf: time.observedAt, seeCash: scope.seeCash });
       const origin = await scope.lookup(parsed.data.claimId, time.observedAt);
-      const origins = scope.has(ACQUISITION_READ_CODES) ? await exitOrigins(tx, this.dependencies.acquisitions, record, subject,
-        time.observedAt, scope.locations, origin) : null;
+      const canReadOrigins = scope.has(ACQUISITION_READ_CODES);
+      if (canReadOrigins) purchaseReturnAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, scope.workspaceId);
+      const origins = canReadOrigins ? await exitOrigins(tx, this.dependencies.acquisitions, record, subject,
+        time.observedAt, scope.locations, origin, { exits: this, historical: time.historical }) : null;
+      const purchaseHandover = exitPurchaseHandover(record, origins, time.historical);
       const conflicts = time.historical || ["disposed", "cancelled", "rejected"].includes(record.status) ? []
         : await inspectExitConflicts(tx, this.dependencies, record, subject, scope, new Date().toISOString(), false);
       // 历史冲突引用只在原对象此刻仍可导航时回显，办理时的读权不能延续给下一位查看者。
@@ -205,7 +209,8 @@ export class RentalAssetExitRepository<Tx extends RentalCoreFactTransaction> {
       const payments = scope.seeCash && record.funds ? cash.map(row => ({ ...row, balanceAfter: balances.get(row.revision)!,
         ...(row.action === "receive" && { adjustableAmount: receipts.get(row.id)!.remaining }) })) : null;
       await scope.current();
-      return { ...time, record: scope.project(record), origins, quantities: { remainingAfterHandover, exitedQuantity: total, remainingQuantity },
+      return { ...time, record: scope.project(record), origins, purchaseHandover,
+        quantities: { remainingAfterHandover, exitedQuantity: total, remainingQuantity },
         history: events, conflicts: time.historical && record.status === "blocked" ? events.at(-1)!.conflicts : conflicts, cash: payments };
     }, { isolationLevel: "RepeatableRead" });
   }

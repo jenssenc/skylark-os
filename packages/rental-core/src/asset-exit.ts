@@ -7,6 +7,7 @@ import { z } from "zod";
 import { acquisitionMoney, AcquisitionCommandSchema } from "./asset-acquisitions";
 import { assetProfileId, ASSET_PROFILE_OWNERS, ASSET_PROFILE_SOURCES } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
+export { exitPurchaseRefunds, type AssetExitPurchaseRefund } from "./asset-exit-purchase";
 
 export const ASSET_EXIT_TYPES = ["retire", "scrap", "sell", "return_to_owner"] as const;
 export const ASSET_EXIT_KINDS = ["asset", "lot"] as const;
@@ -150,11 +151,28 @@ export interface AssetExitEvent {
   action: AssetExitAction; operationId: string; revision: number; status: AssetExitStatus;
   timeZone: string; recordedAt: string; recordedBy: string; reason: string; conflicts: AssetExitConflict[];
 }
+/** 原采购退回关联。数量均来自已交接的实物，退款凭证沿采购读口单独核权。 */
+export interface AssetExitReturnLink {
+  id: string; revision: number; acquisitionRevision: number; operationId: string; recordedAt: string;
+  exitId: string; exitRevision: number; targetId: string; rootId: string | null; physicalId: string;
+  handedOverAt: string; quantity: number;
+}
+export interface AssetExitPurchaseShare {
+  /** 全份额的累计退回、剩余量，以及其中使用本次交接的数量。 */
+  returnedQuantity: number; remainingQuantity: number; linkedQuantity: number;
+  entries: AssetExitReturnLink[];
+  /** 只列本次交接的真实候选。各根共同占用同一交接余量，历史版本不提供办理额度。 */
+  options: Array<{ rootId: string | null; availableQuantity: number }> | null;
+}
 export interface AssetExitOrigin {
+  /** acquisitionRevision 为原接收关联修订，documentRevision 为查询时点的凭证修订。 */
   acquisitionId: string; acquisitionRevision: number; lineId: string; claimId: string;
+  documentRevision: number; sourceReference: string; supplierName: string; unit: string | null;
+  lineQuantity: number; receivedQuantity: number; claimQuantity: number;
   receiptType: "asset_onboarding" | "stock_receive"; receiptId: string; locationId: string; linkedAt: string;
   /** 目标所含原接收份额。多来源批次部分退出时，缺少确切份额不能推定从某行退出。 */
   quantityInTarget: number; disposedQuantity: number | null;
+  purchase: AssetExitPurchaseShare | null;
 }
 interface AssetExitObservation {
   /** 指定 asOf 时，按登记时间包含该时点。所有动作仍须回到实时视图办理。 */
@@ -164,6 +182,8 @@ export interface AssetExitView extends AssetExitObservation {
   record: AssetExitRecord;
   /** 缺少取得凭证或任一关联对象的读取范围时不提供来源明细。 */
   origins: AssetExitOrigin[] | null;
+  /** 全部来源可核时才给整次交接汇总。已关联和可再关联均不超过这张交接原件的实际数量。 */
+  purchaseHandover: { linkedQuantity: number; availableQuantity: number | null } | null;
   /** record.source 冻结申请当时的份额。交接登记后的余额与查询时的余额分别提供，后续部分退出不改原件。 */
   quantities: {
     remainingAfterHandover: number | null;

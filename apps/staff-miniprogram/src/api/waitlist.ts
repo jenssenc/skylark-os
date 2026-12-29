@@ -27,7 +27,7 @@ function pageScope() {
   const user = currentSession()?.user;
   return JSON.stringify([scope(), contextVersion(), user?.dataScope, user?.tenantDataScope,
     mayReadCustomerWaitlist(), can("rental-core:waitlist:manage"), can("rental-core:catalog:view"),
-    can("rental-os:order:view"), can("rental-os:order:create")]);
+    can("rental-core:catalog:manage"), can("rental-os:station:view"), can("rental-os:order:view"), can("rental-os:order:create")]);
 }
 
 // 接待页的姓名和一次性收件地址都不能证明会员身份。只暂存租赁条件，选定原客户后再取一次。

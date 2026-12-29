@@ -54,13 +54,24 @@ export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "
             SELECT coalesce(sum(-l."maintenanceDelta"::bigint),0) FROM rental_stock_ledger_entries l
             JOIN rental_order_idempotency_records c ON c."tenantId"=l."tenantId" AND c."workspaceId"=l."workspaceId"
               AND c."orderId"=d."orderId" AND c.action=${cleaningNamespace} AND c.status='succeeded'
-              AND c."idempotencyKey"=l."operationId" AND c.response#>>'{request,action}'='restore'
+              AND c."idempotencyKey"=l."operationId"
               AND c.response#>>'{request,source,workOrderId}'=c.response#>>'{receipt,workOrderId}'
-              AND c.response#>>'{request,source,dispositionId}'=d.id
+              AND c.response->'request' @> jsonb_build_object('action','restore',
+                'input',jsonb_build_object('operationId',l."operationId",'quantity',-l."maintenanceDelta"::bigint),
+                'source',jsonb_build_object('tenantId',d."tenantId",'workspaceId',d."workspaceId",'orderId',d."orderId",
+                  'dispositionId',d.id,'locationId',d."locationId",'itemGroupId',d."itemGroupId",'quantity',d.quantity,
+                  'returnBatchKey',d."returnBatchKey",'inspectionId',d."inspectionId",
+                  'receivedAt',to_char(d."receivedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                  'bufferUntil',to_char(d."bufferUntil",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
               AND c.response->'receipt' @> jsonb_build_object(
                 'status','committed','action','restore','dispositionId',d.id,'stockLedgerEntryId',l.id,
                 'operationId',l."operationId",'quantity',-l."maintenanceDelta"::bigint,
+                'bufferUntil',to_char(d."bufferUntil",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
                 'recordedAt',to_char(l."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+              AND jsonb_typeof(c.response#>'{receipt,acceptedQuantity}')='number'
+              AND jsonb_typeof(c.response#>'{receipt,restoredQuantity}')='number'
+              AND c.response#>'{receipt,acceptedQuantity}' BETWEEN c.response#>'{receipt,restoredQuantity}' AND to_jsonb(d.quantity)
+              AND c.response#>'{receipt,restoredQuantity}' BETWEEN to_jsonb(-l."maintenanceDelta"::bigint) AND to_jsonb(d."restoredQuantity")
             JOIN rental_work_orders w ON w.id=c.response#>>'{receipt,workOrderId}' AND w.type='cleaning'
               AND w."tenantId"=d."tenantId" AND w."workspaceId"=d."workspaceId" AND w."dispositionId"=d.id
               AND w."orderId"=d."orderId" AND w."inspectionId" IS NOT DISTINCT FROM d."inspectionId"
@@ -77,7 +88,8 @@ export async function readWaitlistBalances(tx: Pick<RentalCoreFactTransaction, "
       FROM rental_stock_dispositions d WHERE ${scope} AND "assetId" IS NULL AND status IN ('blocked','buffered')
       GROUP BY "itemGroupId"
     )
-    SELECT b.*, (b."itemGroupId" IS NOT NULL AND (h."itemGroupId" IS NULL
+    SELECT b.*, (b."itemGroupId" IS NOT NULL AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
+      AND (h."itemGroupId" IS NULL
       OR h.valid AND h.remaining<=b."maintenanceQuantity")) AS verified
     FROM balances b FULL JOIN held h ON b."itemGroupId"=h."itemGroupId"`);
   if (rows.some(row => !row.verified)) throw new ServiceUnavailableException("隔离库存与未恢复的归还处置不一致");
@@ -120,7 +132,12 @@ export async function readWaitlistReservations(tx: Pick<RentalCoreFactTransactio
     ORDER BY r.id LIMIT ${limit + 1}`);
   for (const row of rows) {
     // 只有原软预占有期限。残留的旧截止不能释放已确认或已交接的实物。
-    if (!row.validExpiry || !row.order.id) throw new ServiceUnavailableException("候补预占与原订单或期限不一致");
+    if (!row.validExpiry || !row.order.id || !(row.startAt < row.endAt))
+      throw new ServiceUnavailableException("候补预占与原订单或期限不一致");
+    // 快照随后会取未释放数量。坏账不能经零下限变成新的可租容量。
+    if (!Number.isSafeInteger(row.quantity) || row.quantity <= 0 || !Number.isSafeInteger(row.releasedQuantity)
+      || row.releasedQuantity < 0 || row.releasedQuantity > row.quantity)
+      throw new ServiceUnavailableException("候补预占的原数量与释放数量不一致");
     checkBuffers(row.order.ruleSnapshot);
   }
   return rows;
@@ -190,7 +207,8 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     LEFT JOIN rental_reservations r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
       AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
       AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
-      AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity" AND a.quantity=1
+      AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity" AND r."releasedQuantity">=0 AND a.quantity=1
+      AND (r.status='soft')=(r."expiresAt" IS NOT NULL)
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       AND a."assetId" IN (${join(assets.map(asset => asset.id))}) AND a.status IN (${join(ACTIVE_ASSIGNMENTS)})
     ORDER BY a.id LIMIT ${limit + 1}`) : [];
@@ -205,7 +223,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     else occupancy.set(row.assetId, [row]);
   }
   for (const [index, row] of assignments.entries()) {
-    if (!row.locationId || !row.returnLocationId || !row.startAt || !row.endAt || row.startAt >= row.endAt
+    if (!row.locationId || !row.returnLocationId || !row.startAt || !row.endAt || !(row.startAt < row.endAt)
       || row.status === "picked_up" && !row.fulfilled || assignments[index - 1]?.id === row.id)
       throw new ServiceUnavailableException("候补单件分配缺少唯一有效的原预占");
     // 存量换入件仍可能留作 locked。原预占已履约时，同样须等待实物归还。

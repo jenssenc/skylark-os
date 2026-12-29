@@ -18,7 +18,8 @@ export function WaitlistConversions({ client, scope, period, openIntent, product
   client: WaitlistClient; scope: string; period: Filter["period"]; openIntent(id: string): void;
   product(id: string): string; place(id: string): string;
 }) {
-  const { t, locale } = useLocale(), host = useCorePageHost(), compact = useCompactList();
+  const { t, locale } = useLocale(), host = useCorePageHost();
+  const { compact, toggle } = useCompactList();
   const { getSession, runtime, navigation } = useRentalOrderContext();
   const [params, setParams] = useSearchParams();
   const [quote, setQuote] = useState<Conversion>();
@@ -92,7 +93,7 @@ export function WaitlistConversions({ client, scope, period, openIntent, product
     <Button aria-expanded={expanded} onClick={() => change({ conversions: expanded ? undefined : "1" })}>
       {t(expanded ? "收起转单明细" : "查看转单明细")}
     </Button>
-    {expanded && <CoreList<Conversion> rowKey="quoteId" queryKey={key} query={{ ...query, data }}
+    {expanded && <CoreList<Conversion> rowKey="quoteId" queryKey={key} query={{ ...query, data }} toolbarAction={toggle}
       pagination={{ offset: (page - 1) * pageSize, limit: pageSize, onChange: (offset, size) => change({
         conversionPage: String(Math.floor(offset / size) + 1), conversionSize: String(Math.min(100, size))
       }) }} controls={<>
@@ -104,13 +105,15 @@ export function WaitlistConversions({ client, scope, period, openIntent, product
         <ListFilterItem><Select allowClear aria-label={t("截至时点状态")} placeholder={t("截至时点状态")} value={stage}
           options={Object.entries(stages).map(([value, label]) => ({ value, label: t(label) }))} onChange={value => change({ conversionStage: value })} /></ListFilterItem>
       </>} compactRow={compact ? row => <RecordFacts items={[
-        { key: "quote", label: t("报价单"), value: quoteLink(row) }, { key: "stage", label: t("截至时点状态"), value: state(row) },
-        { key: "source", label: t("来源"), value: origin(row) }, { key: "kind", label: t("采用方案"), value: t(planLabels[row.kind]) },
+        { key: "quote", label: t("报价单"), value: quoteLink(row), wide: true },
+        { key: "source", label: t("来源"), value: origin(row), wide: true },
+        { key: "stage", label: t("截至时点状态"), value: state(row) }, { key: "kind", label: t("采用方案"), value: t(planLabels[row.kind]) },
+        ...(row.revision ? [{ key: "revision", label: t("修订"), value: row.revision }] : []),
         { key: "observation", label: t("观察时间"), value: at(row.observedAt) }, { key: "quoted", label: t("报价时间"), value: at(row.quotedAt) },
         { key: "expiry", label: t("报价有效至"), value: at(row.quoteExpiresAt) },
-        ...(row.orderId ? [{ key: "order", label: t("原订单"), value: order(row) }, { key: "booked", label: t("转单时间"), value: at(row.convertedAt) }] : []),
+        ...(row.orderId ? [{ key: "order", label: t("原订单"), value: order(row), wide: true }, { key: "booked", label: t("转单时间"), value: at(row.convertedAt) }] : []),
         ...(row.cancelledAt ? [{ key: "cancel", label: t("撤单时间"), value: at(row.cancelledAt) }] : []),
-        ...(row.reductions.length ? [{ key: "changes", label: t("订单变更"), value: changes(row) }] : [])
+        ...(row.reductions.length ? [{ key: "changes", label: t("订单变更"), value: changes(row), wide: true }] : [])
       ]} /> : undefined} columns={[
         { title: t("来源"), render: (_, row) => <DataTableText primary={origin(row)} secondary={row.revision ? t("修订") + " " + row.revision : undefined} /> },
         { title: t("采用方案"), render: (_, row) => <DataTableText primary={t(planLabels[row.kind])} secondary={at(row.observedAt)} /> },

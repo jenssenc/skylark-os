@@ -19,8 +19,7 @@ import { ASSET_CONTROL_READ_CODES, RENTAL_ASSET_CONTROL_DEFAULT_TYPES, type Rent
   type ExtendRentalAssetControlRequest, type SaveRentalAssetControlTypeRequest } from "./asset-controls";
 import { assertAssetControlCommand, assertAssetControlType, prepareAssetControl, changeAssetControl,
   assetControlOccupancies, ASSET_CONTROL_UNRELEASED_END } from "./asset-control-policy";
-import { readAssetTransfers, assetTransferPeriods } from "./postgres-asset-transfer-read";
-import { controlEvidence, decodeAssetControl, readAssetControls, type AssetControlRow } from "./postgres-asset-control-read";
+import { controlFields, decodeAssetControl, readAssetControls, type AssetControlRow } from "./postgres-asset-control-read";
 
 export type AssetControlAuthority = "read" | "manage" | "configure" | "emergency";
 export function assertAssetControlAuthority(identity: Partial<RequestIdentity> | undefined, tenantId: string, workspaceId: string,
@@ -109,7 +108,7 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
   }
   private async visible(tx: Tx, tenantId: string, controlId: string, lock = false) {
     const scope = await this.scope(tenantId, "read", tx);
-    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
+    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT ${controlFields} FROM rental_asset_controls c
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} ${lock ? sql`FOR UPDATE OF c` : sql``}`);
     if (rows.length !== 1) throw new NotFoundException("管控不存在或不在当前范围");
     const control = decodeAssetControl(rows[0]);
@@ -178,43 +177,46 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     // 两类管控都沿原受权成员/地点候选，在同一提交事务复核。独立负责人不改变原资产或工单读权。
     const assignee = input.assigneeId ? (await this.dependencies.assignees(tenantId, asset.locationId, tx)).find(row => row.id === input.assigneeId) : undefined;
     if (input.assigneeId && !assignee) throw new ConflictException(policy.requiresWorkOrder ? "工单处理人已不在当前受权范围" : "管控负责人已不在当前受权范围");
-    if (policy.requiresWorkOrder) {
-      control.workOrderId = `work_${randomUUID()}`;
-      // 先在同事务登记关联，原工单仓储才可验证本条受控来源；失败一并回滚。
-      await this.insert(tx, control, conflicts);
+    if (policy.requiresWorkOrder) control.workOrderId = `work_${randomUUID()}`;
+    else if (assignee) control.assigneeName = assignee.displayName;
+    // 原工单办理会在同一事务回读库存，先登记完整管控及创建原件。工单失败时一并回滚。
+    await this.insert(tx, control, conflicts);
+    await this.event(tx, control, undefined, emergency ? "emergency" : "create", input, scope.actor);
+    if (control.workOrderId) {
       await this.dependencies.createWork({ id: control.workOrderId, tenantId, workspaceId: scope.workspaceId,
         workNo: `WO${at.replace(/\D/g, "").slice(0, 14)}${randomUUID().slice(0, 4).toUpperCase()}`,
         type: policy.workOrderType!, status: "pending", assetId: asset.id, itemGroupId: asset.itemGroupId,
         locationId: asset.locationId, quantity: 1, assigneeId: assignee?.id, assigneeName: assignee?.displayName,
         reason: control.reason, attachments: [], createdBy: scope.actor, createdAt: at, updatedAt: at }, tx, control.id);
-    } else {
-      if (assignee) control.assigneeName = assignee.displayName;
-      await this.insert(tx, control, conflicts);
     }
-    await this.event(tx, control, undefined, emergency ? "emergency" : "create", input, scope.actor);
     await scope.current(); return control;
   }
   private async admission(tx: Tx, control: RentalAssetControl, emergency: boolean, current?: () => Promise<void>) {
     if (!control.policy.blocksRental) return [];
-    const [assets, reservations, existing, allocations] = await Promise.all([
+    const [assets, reservations, allocations] = await Promise.all([
       tx.rentalAsset.findMany({ where: { tenantId: control.tenantId, workspaceId: control.workspaceId,
         itemGroupId: control.itemGroupId, locationId: control.locationId, status: { notIn: ["MAINTENANCE", "DISABLED"] } }, select: { id: true } }),
       this.dependencies.reservations(control.tenantId, tx),
-      readAssetControls(tx, control.tenantId, control.workspaceId, undefined, true),
       tx.rentalAllocation.findMany({ where: { assetId: control.assetId, status: { in: ["pre_assigned", "locked", "allocated", "picked_up"] },
         order: { tenantId: control.tenantId, workspaceId: control.workspaceId } }, select: { orderId: true } })
     ]);
-    const original = reservations.filter(row => row.source !== "asset_control" && row.itemGroupId === control.itemGroupId && row.locationId === control.locationId);
-    const overlap = original.filter(row => Date.parse(row.endAt) > Date.parse(control.startAt));
-    // 分配缺少完整预占不能当成无冲突，保留原订单待处理；有原预占时沿其历史缓冲时段。
-    const assigned = allocations.filter(row => !original.some(reservation => reservation.orderId === row.orderId)
-      || overlap.some(reservation => reservation.orderId === row.orderId)).map(row => row.orderId);
-    const eligible = new Set(assets.map(row => row.id));
-    const transfers = await readAssetTransfers(tx, control.tenantId, control.workspaceId, undefined, true);
-    const holds = assetControlOccupancies([...existing.filter(row => row.id !== control.id), control], assetTransferPeriods(transfers))
-      .filter(row => eligible.has(row.assetId));
-    const shortage = peakReservedQuantity([...original, ...holds], control.startAt, ASSET_CONTROL_UNRELEASED_END) > assets.length;
-    const conflicts = [...new Set([...assigned, ...(shortage ? overlap.flatMap(row => row.orderId ? [row.orderId] : []) : [])])];
+    const reserved = new Set<string>(), overlap = new Set<string>();
+    const start = Date.parse(control.startAt);
+    // 原库存已按实物合并管控与在途。本次新建或延期会覆盖从开始到解除的整个核对窗，同件只占一份。
+    const others = reservations.filter(row => {
+      if (row.itemGroupId !== control.itemGroupId || row.locationId !== control.locationId) return false;
+      if (row.source === "asset_control") return row.assetIds?.[0] !== control.assetId;
+      if (row.orderId) {
+        reserved.add(row.orderId);
+        if (Date.parse(row.endAt) > start) overlap.add(row.orderId);
+      }
+      return true;
+    });
+    // 缺原预占的分配仍须核对，不能仅因找不到租期而视为无冲突。
+    const assigned = allocations.filter(row => !reserved.has(row.orderId) || overlap.has(row.orderId)).map(row => row.orderId);
+    const holds = assets.some(row => row.id === control.assetId) ? assetControlOccupancies([control]) : [];
+    const shortage = peakReservedQuantity([...others, ...holds], control.startAt, ASSET_CONTROL_UNRELEASED_END) > assets.length;
+    const conflicts = [...new Set([...assigned, ...(shortage ? overlap : [])])];
     if (!emergency && (assigned.length || shortage)) {
       const permissions = this.identity()?.permissions ?? [], available = permissions.includes("rental-os:order:view") || permissions.includes("*");
       const orders = available && conflicts.length ? await tx.rentalOrder.findMany({ where: { AND: [{ tenantId: control.tenantId,
@@ -230,7 +232,7 @@ export class RentalAssetControlRepository<Tx extends RentalCoreFactTransaction> 
     await this.lockWorkspace(tx, tenantId, scope.workspaceId);
     const { asset, control } = await this.visible(tx, tenantId, controlId);
     await this.dependencies.lockInventory(tenantId, asset.locationId, [{ itemGroupId: asset.itemGroupId, inventoryMode: RentalInventoryMode.Serialized }], tx);
-    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT c.*, ${controlEvidence} AS linked FROM rental_asset_controls c
+    const rows = await tx.$queryRaw<AssetControlRow[]>(sql`SELECT ${controlFields} FROM rental_asset_controls c
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${controlId} FOR UPDATE OF c`);
     if (rows.length !== 1 || !rows[0].linked) throw new ConflictException("管控原始依据缺失");
     const before = decodeAssetControl(rows[0]);

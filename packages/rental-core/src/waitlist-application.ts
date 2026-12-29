@@ -20,7 +20,7 @@ import { WaitTrade } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
 import { WaitNotifications, waitEvent, waitFrequency, waitNoticeCandidate, waitNoticeEntry, waitPriceCurrent, waitSmsKeys,
-  waitSmsVariables, previewSource } from "./waitlist-notifications";
+  waitSmsVariables, previewSource, smsRevision } from "./waitlist-notifications";
 import { storedWaitPolicy } from "./waitlist-policy";
 import { WAITLIST_NOTIFY, WAITLIST_VIEW, type WaitlistOriginal, type WaitlistMatch } from "./waitlist";
 import { canManageWorkspaceWideNotifications } from "./workbench";
@@ -41,7 +41,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
   const access = new WaitAuthority(input.database, client.auth, customers.customerOperations, entitlement, input.secrets);
   const store = new WaitStore(access, foundation.idempotent);
   const match = createWaitlistMatcher(primary.core, primary.business);
-  const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.notifications);
+  const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.integrations);
   const scan = RENTAL_APPLICATION_JOB_DESCRIPTORS.find(job => job.id === "scan_waitlist");
   return {
     store, read: new WaitRead(store, primary.core, foundation.businessFacts), trade: new WaitTrade(store, client.api, match), notifications,
@@ -82,7 +82,14 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const variableKeys = waitSmsKeys(entry.body, entry.variableSchema);
         if (!variableKeys) return "notice_unavailable";
         const policy = storedWaitPolicy(entry.present ? entry.policy : undefined);
-        const template = { id: log.templateId, version: log.templateVersion, providerTemplateCode: entry.providerTemplateCode };
+        // 运输前只认仍通过原连通检查的同一默认出口，不取密钥，也不在事务内探测渠道。
+        const defaults = await tx.tenantIntegrationConfig.findMany({ where: { tenantId, capability: "sms", enabled: true, isDefault: true },
+          select: { id: true, provider: true, updatedAt: true, lastTestStatus: true, lastTestMode: true }, take: 2 });
+        const sms = defaults[0];
+        if (defaults.length !== 1 || !sms || sms.lastTestStatus !== "passed" || sms.lastTestMode !== "live"
+          || (sms.provider !== "aliyun_sms" && sms.provider !== "tencent_sms")) return "channel_unavailable";
+        const template = { id: log.templateId, version: log.templateVersion, providerTemplateCode: entry.providerTemplateCode,
+          channelRevision: smsRevision(sms.id, sms.provider, sms.updatedAt) };
         if (!entry.previewSource || entry.result.observedAt !== entry.observedAt.toISOString()
           || entry.previewSource !== previewSource(entry.result, template, policy)) return "notice_unavailable";
         const userId = entry.approvedBy;
@@ -138,7 +145,12 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         // 作业无权冒充客户试算；若队列等待期间依据已变化，必须回到真实受权预览。
         if (!await waitPriceCurrent(tx, scope, entry.result)
           || !await waitSupplyUnchanged(tx, row, candidate, entry.result.carrierDigest)) return "supply_changed";
-        return { providerTemplateCode: entry.providerTemplateCode, variableKeys };
+        await integrations.integrations.assertEnabledInTransaction(tx, tenantId, "sms", sms.provider, { requireDefault: true });
+        const selected = await tx.tenantIntegrationConfig.findFirst({ where: { id: sms.id, tenantId, updatedAt: sms.updatedAt,
+          capability: "sms", provider: sms.provider, enabled: true, isDefault: true }, select: { id: true } });
+        if (!selected) return "channel_unavailable";
+        return { providerTemplateCode: entry.providerTemplateCode, variableKeys,
+          channel: { id: sms.id, provider: sms.provider, updatedAt: sms.updatedAt, expiresAt: entry.expiresAt } };
       } catch (error) {
         if (error instanceof ForbiddenException || error instanceof NotFoundException
           || error instanceof CoreAccessError && error.code === "denied") return "permission_unavailable";

@@ -7,6 +7,10 @@
     <view wx:if="{{pending}}" class="card">结果待核 · {{pending}}
       <button class="btn mt-16" bindtap="onRecover" disabled="{{busy}}">核对原操作</button></view>
     <view wx:if="{{note}}" class="note">{{note}}</view>
+    <view wx:if="{{directoryIssue && !editing}}" class="notice">{{directoryIssue}}
+      <button class="btn mt-16" bindtap="load" disabled="{{busy}}">重新读取</button></view>
+    <view wx:elif="{{bookingPending && !editing}}" class="card">{{pending ? '请先核对原操作，再继续接待。' : '原接待清单待核对。'}}
+      <button class="btn mt-16" bindtap="load" disabled="{{busy || pending}}">继续接待</button></view>
     <block wx:if="{{customer || readOnly && detail}}">
       <view wx:if="{{readOnly && customer}}" class="card"><view class="strong">{{customer}} · 候补清单</view>
         <button wx:if="{{detail}}" class="btn" bindtap="onPage" data-page="{{page}}" disabled="{{busy}}">返回候补清单</button>
@@ -16,7 +20,7 @@
         <view class="note">限客户本人授权的单一地点。由客户本人同意短信、选择方案、报价和下单。</view>
         <label class="field"><input value="{{delegation}}" placeholder="客户本人签发的委托编号" maxlength="191" data-field="delegation" bindinput="onInput" disabled="{{busy}}"/></label>
         <button wx:if="{{detail || editing}}" class="btn" bindtap="onPage" data-page="{{page}}" disabled="{{busy}}">返回候补清单</button>
-        <button wx:elif="{{materials.length}}" class="btn btn--primary" bindtap="onEdit" disabled="{{busy || pending}}">为该客户登记候补</button>
+        <button wx:elif="{{canEditDemand && !bookingPending}}" class="btn btn--primary" bindtap="onEdit" disabled="{{busy || pending}}">为该客户登记候补</button>
       </view>
       <block wx:if="{{editing}}">
         <view class="card"><view class="strong">履约与租期</view>
@@ -55,7 +59,7 @@
           <view wx:elif="{{editable && !single}}" class="note">原清单跨地点，请由客户本人办理。</view>
           <view class="actions" wx:elif="{{editable}}">
             <button class="btn" wx:if="{{detail.status === 'active'}}" bindtap="search" disabled="{{busy}}">整单查货</button>
-            <button class="btn" bindtap="onEdit" disabled="{{busy || pending}}">修订</button>
+            <button wx:if="{{canEditDemand}}" class="btn" bindtap="onEdit" disabled="{{busy || pending}}">修订</button>
             <button class="btn" data-action="{{detail.status === 'paused' ? 'resume' : 'pause'}}" bindtap="onSave" disabled="{{busy || pending}}">{{detail.status === 'paused' ? '恢复' : '暂停'}}</button>
             <button class="btn" data-action="cancel" bindtap="onSave" disabled="{{busy || pending}}">取消候补</button>
           </view>

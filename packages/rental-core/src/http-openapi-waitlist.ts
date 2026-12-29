@@ -88,7 +88,9 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
         firstMissingAt: at, lastMissingAt: at, lastMissingQuantity: nullable(positive), recoveredAt: nullable(at) },
       ["lineId","itemGroupId","reason","firstMissingAt","lastMissingAt","lastMissingQuantity","recoveredAt"])) })),
     trades: arrayOf(obj({ ...grouped, intentId: nullable(id), quoteId: id, kind: origin.kind, orderId: nullable(id), cancelled: bool,
-      gaps: arrayOf(text), assets: arrayOf(obj({ assetId: id, month: text, rent: number })), attributedCash: nullable(number) })) }),
+      gaps: arrayOf(text), assets: arrayOf(obj({ assetId: id, month: text, rent: number })),
+      assetCash: nullable(arrayOf(obj({ assetId: id, collected: number, refunded: number, voided: number, net: number }))),
+      attributedCash: nullable(number) })) }),
   WaitlistConversionQuery: obj({ period, source: grouped.source, intentId: id, stage, page: list.page, pageSize: list.pageSize }, ["period"]),
   WaitlistConversionPage: obj({ period, page: list.page, pageSize: list.pageSize, total: count, items: arrayOf(obj({
     ...origin, source: grouped.source, intentId: id, revision: positive, quoteId: id, quotedAt: at, quoteExpiresAt: at, stage,

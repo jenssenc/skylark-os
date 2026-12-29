@@ -7,7 +7,7 @@ import { postgresUtc } from "./postgres-utc";
 import { rentalDueJobIntervalMs } from "./postgres-due-jobs";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
-import { expireWait, saveRevision, waitOrderBound, waitRevisionSnapshot, waitRow, type WaitRow } from "./postgres-waitlist";
+import { expireWait, saveRevision, waitNoticeObservation, waitOrderBound, waitRevisionSnapshot, waitRow, type WaitRow } from "./postgres-waitlist";
 import { requestFingerprint } from "./postgres-idempotency";
 import { waitIntentSource, waitOrderProof } from "./postgres-waitlist-order";
 import type { WaitAuthority, WaitScope, WaitTx } from "./waitlist-authority";
@@ -108,7 +108,10 @@ export async function waitCarrierBasis(tx: WaitTx, scope: WaitScope, rows: reado
 /** 仅用变动使旧观察失效，不用变动推断恢复。递归 UNION 消除同池和循环，地点/组件始终在原空间。 */
 function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false) {
   // 补扫按意向租期定位；发送前不能把两笔订单之间的准备/周转空档当作安全间隔。
-  const window = beforeSend ? sql`` : sql`AND r."startAt"<d."endAt" AND (r."endAt">d."startAt" OR r.status='fulfilled')`;
+  // 分批归还可能只增加已释放数量，也可能把占用改成 released。此时不能再用当前状态或
+  // 计划归还时刻排除刚刚解除的逾期占用；是否可租仍由原库存口径（含周转和隔离）判定。
+  const window = beforeSend ? sql`` : sql`AND (r."releasedQuantity">0 OR r.status IN ('fulfilled','released','cancelled','expired')
+    OR r."startAt"<d."endAt" AND r."endAt">d."startAt")`;
   return sql`${relatedSupply({ tenantId, workspaceId })},
   changed AS (SELECT DISTINCT d.id FROM due d JOIN related g ON d.id=g.id WHERE
     EXISTS (SELECT 1 FROM rental_reservations r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
@@ -121,6 +124,11 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
     OR EXISTS (SELECT 1 FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
       AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       WHERE a."itemGroupId"=g.item AND (d.places ? o."fulfillmentLocationId" OR d.places ? o."returnLocationId") AND a."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_order_lines r JOIN rental_orders o ON o.id=r."orderId"
+      AND o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
+      JOIN rental_allocations a ON a."orderId"=o.id AND a."orderLineId"=r.id
+      WHERE r."itemGroupId"=g.item AND a."itemGroupId" IS NULL AND a."updatedAt">d."checkedAt"
+        AND (d.places ? o."fulfillmentLocationId" OR d.places ? o."returnLocationId"))
     OR EXISTS (SELECT 1 FROM crossings c WHERE c.id=d.id AND c."occurredAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_item_groups m WHERE m."tenantId"=${tenantId} AND m."workspaceId"=${workspaceId}
       AND m.id=g.item AND m."updatedAt">d."checkedAt")
@@ -128,10 +136,18 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
       WHERE m."itemGroupId"=g.item AND p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."updatedAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_stock_balances s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
       AND s."itemGroupId"=g.item AND d.places ? s."locationId" AND s."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(d.places) site(id) JOIN rental_stock_ledger_entries l
+      ON l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l."itemGroupId"=g.item AND l."locationId"=site.id
+      WHERE l."createdAt">d."checkedAt" AND (l."quantityDelta"<>0 OR l."maintenanceDelta"<>0))
     OR EXISTS (SELECT 1 FROM rental_stock_dispositions s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
       AND s."itemGroupId"=g.item AND d.places ? s."locationId" AND s."updatedAt">d."checkedAt")
     OR EXISTS (SELECT 1 FROM rental_work_orders w WHERE w."tenantId"=${tenantId} AND w."workspaceId"=${workspaceId}
       AND w."itemGroupId"=g.item AND d.places ? w."locationId" AND w."updatedAt">d."checkedAt")
+    OR EXISTS (SELECT 1 FROM rental_asset_transfers t JOIN rental_asset_transfer_events e
+      ON e."tenantId"=t."tenantId" AND e."workspaceId"=t."workspaceId" AND e."transferId"=t.id
+      WHERE t."tenantId"=${tenantId} AND t."workspaceId"=${workspaceId} AND e."createdAt">d."checkedAt"
+        AND e.body#>>'{after,itemGroupId}'=g.item
+        AND (d.places ? (e.body#>>'{after,fromLocationId}') OR d.places ? (e.body#>>'{after,toLocationId}')))
     OR EXISTS (SELECT 1 FROM rental_assets a WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${workspaceId}
       AND a."itemGroupId"=g.item AND d.places ? a."locationId" AND (a."updatedAt">d."checkedAt"
         OR EXISTS (SELECT 1 FROM rental_asset_controls c WHERE c."tenantId"=a."tenantId" AND c."workspaceId"=a."workspaceId"
@@ -147,6 +163,15 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
         AND (k."updatedAt">d."checkedAt" OR EXISTS (SELECT 1 FROM rental_service_reservations z
           WHERE z."capacityId"=k.id AND z."tenantId"=k."tenantId" AND z."workspaceId"=k."workspaceId" AND z."serviceId"=k."serviceId"
             AND GREATEST(z."reservedAt",z."confirmedAt",z."usedAt",z."releasedAt")>d."checkedAt")))))`;
+}
+/** 人工预览不等下一次 tick。只复查当前受权地点内近期已经查过的有限队列；
+ * 事件只唤醒原整单匹配，不能由归还、清洁验收、调拨发出或签收自行签发提醒。 */
+export function waitPreviewChanges(scope: WaitScope, cutoff: ReturnType<typeof sql>) {
+  return sql`due AS MATERIALIZED (
+    SELECT i.id,i.items,i.places,i.fields,i."startAt",i."endAt",i."checkedAt" FROM waiting w
+    JOIN rental_waitlist_intents i ON i.id=w.id AND i."tenantId"=${scope.tenantId} AND i."workspaceId"=${scope.workspaceId}
+    WHERE NOT w.pending AND w."checkedAt">=${cutoff}
+    ORDER BY w."checkedAt",w."queuedAt",w.id LIMIT 50), ${supplyChanges(scope)}`;
 }
 export async function waitSupplyUnchanged(tx: WaitTx, row: WaitRow, candidate: WaitlistCandidate, carrierDigest?: string | null) {
   // 原查货已按整个租期核资格。排队期间证件复审、适用范围或报价规则换版时，
@@ -187,6 +212,66 @@ export async function waitSupplyUnchanged(tx: WaitTx, row: WaitRow, candidate: W
   return result?.safe === true;
 }
 
+/** 巡检没有人类报价权。只作单向否定：原地点不可替代的必需行，连实物上限也不够时，
+ * 中断旧轮次。忽略可选行、其他占用及缓冲只会高估上限；缺记录、预计归还、一次价格
+ * 变化或普通流水本身均不能证明中断。下一轮仍须受权人重新核整单，作业不生成候选。 */
+function requiredPools() {
+  return sql`required AS (
+    SELECT d.id,d."locationId",d.supply,
+      line->>'itemGroupId' AS item,sum((line->>'quantity')::bigint) AS quantity
+    FROM due d CROSS JOIN LATERAL jsonb_array_elements(d.fields#>'{demand,lines}') line
+    WHERE d.available AND d.fields#>>'{demand,fulfillmentLocationId}'=d."locationId"
+      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(d.fields#>'{demand,alternativeLocations}') other
+        WHERE other->>'fulfillmentLocationId' IS DISTINCT FROM d."locationId")
+      AND NOT (line ? 'pricingGroupId') AND COALESCE(jsonb_array_length(line->'alternativeItemGroupIds'),0)=0
+    GROUP BY d.id,d."locationId",d.supply,line->>'itemGroupId'
+  )`;
+}
+
+// 两次观察间真实跌破需求再恢复：只认当前机会落账后的原减量或隔离流水，不能用
+// 账面累计预占跨租期相加。旧记录没有落账时钟时只依赖实际观察，不从时间戳猜测。
+export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
+  const [loss] = await tx.$queryRaw<{ id: string }[]>(sql`WITH due AS (
+    SELECT id,"locationId",fields,available,supply FROM rental_waitlist_intents WHERE "tenantId"=${row.tenantId}
+      AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision} AND supply=${row.supply}
+  ), ${requiredPools()}
+    SELECT l.id FROM required q JOIN rental_waitlist_opportunities p ON p."tenantId"=${row.tenantId}
+      AND p."workspaceId"=${row.workspaceId} AND p."intentId"=q.id AND p.supply=q.supply AND p."demandKey"=${row.demandKey}
+    JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+    JOIN rental_item_groups m ON m."tenantId"=p."tenantId" AND m."workspaceId"=p."workspaceId" AND m.id=q.item
+      AND m."inventoryMode" IN ('quantity','consumable') AND m.status='enabled'
+    JOIN rental_stock_ledger_entries l ON l."tenantId"=m."tenantId" AND l."workspaceId"=m."workspaceId"
+      AND l."locationId"=q."locationId" AND l."itemGroupId"=q.item
+    WHERE l."createdAt">(o.result->>'supplyRecordedAt')::timestamp AND l."createdAt"<${postgresUtc(before)}
+      AND l."onHandAfter"::bigint-l."onHandBefore"=l."quantityDelta"
+      AND l."maintenanceQuantity" BETWEEN 0 AND l."onHandAfter"
+      AND l."maintenanceQuantity"::bigint-l."maintenanceDelta" BETWEEN 0 AND l."onHandBefore"
+      AND l."onHandBefore"::bigint-l."maintenanceQuantity"+l."maintenanceDelta">=q.quantity
+      AND l."onHandAfter"-l."maintenanceQuantity"<q.quantity
+    ORDER BY l."createdAt" DESC,l.id LIMIT 1`);
+  return loss?.id;
+}
+
+function interruptedSupply({ tenantId, workspaceId }: WaitScope) {
+  return sql`${requiredPools()}, interrupted AS (
+    SELECT DISTINCT q.id FROM required q JOIN rental_item_groups m
+      ON m."tenantId"=${tenantId} AND m."workspaceId"=${workspaceId} AND m.id=q.item AND m.status='enabled'
+    LEFT JOIN rental_stock_balances b ON b."tenantId"=m."tenantId" AND b."workspaceId"=m."workspaceId"
+      AND b."locationId"=q."locationId" AND b."itemGroupId"=q.item
+    WHERE CASE
+      WHEN m."inventoryMode" IN ('quantity','consumable') AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
+        THEN b."onHandQuantity"-b."maintenanceQuantity"
+      WHEN m."inventoryMode"='serialized' AND EXISTS (SELECT 1 FROM rental_asset_transfers t
+        WHERE t."tenantId"=m."tenantId" AND t."workspaceId"=m."workspaceId" AND t.body->>'itemGroupId'=q.item
+          AND t.body->>'fromLocationId'=q."locationId" AND t.status IN ('in_transit','received'))
+        THEN (SELECT count(*) FROM rental_assets a WHERE a."tenantId"=m."tenantId" AND a."workspaceId"=m."workspaceId"
+          AND a."locationId"=q."locationId" AND a."itemGroupId"=q.item
+          AND NOT EXISTS (SELECT 1 FROM rental_asset_transfers t WHERE t."tenantId"=a."tenantId" AND t."workspaceId"=a."workspaceId"
+            AND t."activeAssetId"=a.id AND t."assetId"=a.id AND t.status='in_transit' AND t.body->>'fromLocationId'=a."locationId"))
+      END < q.quantity
+  )`;
+}
+
 export async function scanWaitlist(access: WaitAuthority, tenantId: string, workspaceId: string) {
   if (!hasRentalBusinessTenantFence()) throw new ForbiddenException("缺少当前作业准入");
   try {
@@ -207,17 +292,23 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         ? new Date(businessInstantAt(businessDateKey(calendar.at.toISOString(), calendar.zone), 0, calendar.zone)) : undefined;
       // 分段轮转，有限窗口内按组件、地点和租期读取原变动，未观察到恢复仍按固定间隔复查。
       await tx.$executeRaw(sql`WITH RECURSIVE due AS MATERIALIZED (
-        SELECT id,items,places,fields,"startAt","endAt","checkedAt" FROM rental_waitlist_intents i
+        SELECT id,items,places,fields,"startAt","endAt","checkedAt",available,supply,"locationId" FROM rental_waitlist_intents i
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active' AND NOT ${waitOrderBound}
-          AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND "checkedAt" IS NOT NULL
+          AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND ("checkedAt" IS NOT NULL OR available)
           AND ("sweptAt" IS NULL OR "sweptAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '1 minute'
             ${day ? sql`OR "checkedAt"<${postgresUtc(day)}` : sql``})
         ORDER BY "sweptAt" NULLS FIRST,id LIMIT 50 FOR UPDATE SKIP LOCKED),
-      ${supplyChanges({ tenantId, workspaceId })}
+      ${supplyChanges({ tenantId, workspaceId })}, ${interruptedSupply({ tenantId, workspaceId })}, swept AS (
       UPDATE rental_waitlist_intents i SET "sweptAt"=(clock_timestamp() AT TIME ZONE 'UTC'),
-        "checkedAt"=CASE WHEN d.id IN (SELECT id FROM changed) OR d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
+        available=i.available AND loss.id IS NULL,
+        "checkedAt"=CASE WHEN loss.id IS NOT NULL OR d.id IN (SELECT id FROM changed) OR d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
           ${day ? sql`OR d."checkedAt"<${postgresUtc(day)}` : sql``}
-          THEN NULL ELSE i."checkedAt" END FROM due d WHERE i.id=d.id AND i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}`);
+          THEN NULL ELSE i."checkedAt" END FROM due d LEFT JOIN interrupted loss ON loss.id=d.id
+        WHERE i.id=d.id AND i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId}
+        RETURNING loss.id AS interrupted,i.supply)
+      UPDATE rental_waitlist_opportunities p SET reason='supply_lost',"previewKey"=NULL FROM swept
+        WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."intentId"=swept.interrupted
+          AND p.supply=swept.supply AND p."dispatchedAt" IS NULL AND p.reason IS NULL`);
       await lockRentalBusinessTenant(tx, tenantId);
     }, { isolationLevel: "ReadCommitted", timeout: 15000 });
   } catch (error) {

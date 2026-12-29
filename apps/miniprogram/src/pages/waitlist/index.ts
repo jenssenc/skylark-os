@@ -131,7 +131,9 @@ Page({
         const item = this.query.item;
         const productLink = item && idOK(item) && !intent && !opportunity && !view && (!this.query.option || idOK(this.query.option));
         const originalLink = !item && (intent || idOK(opportunity ?? ""));
-        if (!idOK(this.query.service) || this.query.cart || !(productLink || originalLink))
+        // 登录可能选回默认服务。仅恢复当前页的公开定位，目标服务的清单和委托换发后重新读取。
+        const sectionLink = !item && !this.query.option && !intent && !opportunity && (!view || ["list", "new", "grants"].includes(view));
+        if (!idOK(this.query.service) || this.query.cart || !(productLink || originalLink || sectionLink))
           throw new Error("当前服务已变化，请从本人清单重新进入");
         const service = await resolveOrderService(this.query.service);
         if (!this.current(generation)) return;
@@ -329,7 +331,7 @@ Page({
     const fromOrder = intent && intent === this.query.intent ? this.query.fromOrder : "";
     this.query = { view: String(view ?? ""), intent: String(intent ?? ""), page: String(page ?? "1"),
       service: currentSession()?.serviceCode ?? "", fromOrder: fromOrder ?? "" };
-    void this.load();
+    this.onRetryRead();
   },
   async edit(draft: Draft) {
     const generation = this.generation;

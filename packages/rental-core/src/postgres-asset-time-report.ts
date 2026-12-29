@@ -15,17 +15,18 @@ import { postgresUtc } from "./postgres-utc";
 const version = { observedAt: z.string().datetime({ precision: 3 }), previewToken: z.string().regex(/^[0-9a-f]{64}$/u) };
 const pageNumber = z.coerce.number().int().positive();
 const list = assetTimeFilter.extend({ page: pageNumber.max(100000).optional(), pageSize: pageNumber.max(100).optional(),
-  observedAt: version.observedAt.optional(), previewToken: version.previewToken.optional() });
+  detailRow: pageNumber.max(100).optional(), observedAt: version.observedAt.optional(), previewToken: version.previewToken.optional() });
 const download = assetTimeFilter.extend(version);
 const badQuery = () => new BadRequestException("请核对历史利用率的型号、地点、月份和原查询版本");
 export function parseTimeReport(value: unknown, exporting: boolean) {
   const input = (exporting ? download : list).safeParse(value);
   if (!input.success) throw badQuery();
-  const { page = 1, pageSize = 20, observedAt, previewToken, ...filter } = input.data as z.infer<typeof list>;
+  const { page = 1, pageSize = 20, detailRow, observedAt, previewToken, ...filter } = input.data as z.infer<typeof list>;
   const now = new Date().toISOString();
   if (!!observedAt !== !!previewToken || (observedAt && observedAt > now) || filter.kind === "stock" && !filter.locationId
+    || page > 1 && !previewToken || detailRow && (!previewToken || detailRow > pageSize || !("page" in input.data && "pageSize" in input.data))
     || filter.fromMonth > filter.throughMonth) throw badQuery();
-  return { page, pageSize, observedAt: observedAt ?? now, previewToken, filter, exporting };
+  return { page, pageSize, detailRow, observedAt: observedAt ?? now, previewToken, filter, exporting };
 }
 
 type Input = ReturnType<typeof parseTimeReport>;
@@ -130,6 +131,10 @@ export async function readAssetTimeReport<Tx extends RentalCoreFactTransaction>(
     dataScope, locations, filter, observedAt, timeZone, rows, sources, groups });
   await context.current();
   if (input.previewToken && previewToken !== input.previewToken) throw new ConflictException("历史利用率的范围或来源已变化，请重新查询");
+  // 先完整核对原版，再从同一批已核的原件取明细，禁止另一次查单件时换成今天的观察时点。
+  const offset = (page - 1) * pageSize;
+  const original = input.detailRow ? results[offset + input.detailRow - 1] : undefined;
+  if (input.detailRow && !original) throw badQuery();
   return { filter, observedAt, timeZone, startAt, endAt, previewToken, canExport, page, pageSize: exporting ? rows.length : pageSize,
-    total: rows.length, groups, rows: exporting ? rows : rows.slice((page - 1) * pageSize, page * pageSize) };
+    total: rows.length, groups, rows: exporting ? rows : rows.slice(offset, offset + pageSize), detail: original ? { ...original, timeZone } : null };
 }

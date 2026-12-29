@@ -47,6 +47,7 @@ const summary = { ...period, unit: { type: "string" }, status, quantityMillis, u
   overlap: { type: "boolean" }, issues: arrayOf(issue) } satisfies Record<keyof AssetTimeSummary, SchemaObject>;
 const page = { ...integer, minimum: 1, maximum: 100000 };
 export const ASSET_TIME_REPORT_SCHEMA = complete({
+  detail: { ...ASSET_UTILIZATION_SCHEMA, nullable: true },
   filter: objectOf(filter, required, false), ...period, ...version, timeZone: { type: "string" }, canExport: { type: "boolean" },
   page, pageSize: integer, total: integer, rows: arrayOf(complete({ ...summary, month, target, label: { type: "string" },
     rawPercent: percent, coveredMillis: integer } satisfies Record<keyof AssetTimeReportRow, SchemaObject>)),
@@ -60,7 +61,8 @@ const original = Object.entries(version).map(([name, schema]) => queryParam(name
 export const ASSET_TIME_REPORT_OPERATIONS: ContractOperation[] = [
   { method: "get", path: "/api/rental/v1/asset-time-report", tag: "RentalCore", operationId: "assetTimeReport",
     summary: "按型号和营业月核对历史利用率，翻页带回观察时间和原版本", permissions: [ASSET_ACCOUNTING_VIEW],
-    responseSchema: "AssetTimeReport", parameters: [...filters, ...original, queryParam("page", page), queryParam("pageSize", { ...page, maximum: 100 })] },
+    responseSchema: "AssetTimeReport", parameters: [...filters, ...original, queryParam("page", page), queryParam("pageSize", { ...page, maximum: 100 }),
+      { ...queryParam("detailRow", { ...page, maximum: 100 }), description: "当前页从 1 起的明细行号，须带回原时点、版本、页码和每页条数" }] },
   { method: "get", path: "/api/rental/v1/asset-time-report/export", tag: "RentalCore", operationId: "exportAssetTimeReport",
     summary: "复核原观察范围、全部历史来源和导出权后返回所有对象月", permissions: [ASSET_ACCOUNTING_EXPORT],
     responseSchema: "AssetTimeReport", parameters: [...filters, ...original.map(field => ({ ...field, required: true }))] }

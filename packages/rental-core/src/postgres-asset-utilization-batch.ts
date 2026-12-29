@@ -202,6 +202,13 @@ export async function compositionUtilization(tx: RentalCoreFactTransaction, hist
   if (results.length !== consumers.length) throw new ServiceUnavailableException("组合成员期间不完整");
   for (const [i, member] of consumers.entries()) {
     const result = results[i];
+    // 一个成员跨修订可出现多次，单核条数无法识别同物错期、错店或计量单位变化。
+    if (!result || result.unit !== member.unit || result.window.startAt !== queries[i].startAt
+      || result.window.endAt !== queries[i].endAt || result.window.asOf !== window.asOf
+      || result.target.kind !== member.kind
+      || result.target.kind === "asset" && (result.target.assetId !== member.id || result.target.locationId !== undefined)
+      || result.target.kind === "lot" && result.target.lotId !== member.id)
+      throw new ServiceUnavailableException("组合成员与原经营对象或期间不一致");
     // 退出一块后，余下一块可成为整份成员。逐段核在册数，不能用初始数量否定退出后的全量登记，
     // 也不能把改组前的部分成员分摊成整个批次的出租量。
     if (member.kind === "lot" && result.slices.some(slice => slice.quantities.registered > member.quantity))

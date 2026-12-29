@@ -89,9 +89,10 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
     WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r.body->>'method'=${LOT_RENT_METHOD}
       AND (${originalAssetTime(sql`r.body->>'recordedAt'`)}>${postgresUtc(new Date(window.asOf))}) IS NOT TRUE
       AND CASE WHEN jsonb_typeof(share->'slices')='array' AND share->'slices'<>'[]'::jsonb THEN EXISTS (
-        SELECT 1 FROM jsonb_array_elements(share->'slices') AS parts(slice)
-        WHERE (${originalAssetTime(sql`slice->>'pickedUpAt'`)}>=w.hi
-          OR ${originalAssetTime(sql`slice->>'returnedAt'`)}<=w.lo) IS NOT TRUE
+        SELECT 1 FROM jsonb_array_elements(share->'slices') AS slices(slice)
+        CROSS JOIN LATERAL (SELECT ${originalAssetTime(sql`slice->>'pickedUpAt'`)} AS pickup,
+          ${originalAssetTime(sql`slice->>'returnedAt'`)} AS returned) times
+        WHERE (pickup<returned) IS NOT TRUE OR pickup<w.hi AND returned>w.lo
       ) ELSE true END
     GROUP BY r."orderId",r."quoteLine"
     ORDER BY r."orderId",r."quoteLine" LIMIT ${limit + 1}`);

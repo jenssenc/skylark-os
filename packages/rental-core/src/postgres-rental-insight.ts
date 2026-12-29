@@ -12,6 +12,7 @@ import { waitOrderProof } from "./postgres-waitlist-order";
 import { WAITLIST_ANALYZE, WAITLIST_VIEW, type WaitlistInsight, type WaitlistPeriod } from "./waitlist";
 import { waitActor, type WaitActor, type WaitTx } from "./waitlist-authority";
 import type { RentalHttpApplications } from "./http-applications";
+import type { AssetAccounting } from "./asset-accounting";
 
 export type InsightCore = Pick<RentalHttpApplications["core"], "orderAssetAccounting">;
 type Range = { at: Date; base: ReturnType<typeof sql>; instant: ReturnType<typeof sql>; locations?: string };
@@ -100,6 +101,36 @@ async function selections(tx: WaitTx, actor: WaitActor, { base, at, instant, loc
     ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1001`);
 }
 
+// 服务月、交接次数和缺件数都不能放大现金。逐件份额由原订单核定，此处只核截至时点及守恒。
+function verifiedCash(facts: AssetAccounting, cutoff: number, gaps: Set<string>): Trade["assetCash"] {
+  const { cash } = facts;
+  if (!cash?.movements.length || ["later_attribution", "cash_unassigned", "cash_conflict", "cash_unverified", "cash_timing_unknown"]
+    .some(reason => gaps.has(reason))) return null;
+  const available = (value: string) => Date.parse(value) <= cutoff;
+  if (!cash.movements.every(row => available(row.at))) return null;
+  type Share = NonNullable<Trade["assetCash"]>[number];
+  const byAsset = new Map<string, Share>();
+  const metrics = ["collected", "refunded", "voided", "net"] as const;
+  for (const line of facts.lines) for (const { assetId, cash: amount, cashEntries } of line.assets) {
+    if (!amount) continue;
+    if (!cashEntries) { gaps.add("cash_timing_unknown"); return null; }
+    // 客户的收款发生在前，随后人工归属。原收款时间不能证明当时已分到这件资产。
+    if (!cashEntries.every(row => available(row.occurredAt) && available(row.recordedAt))) {
+      gaps.add("later_attribution");
+      return null;
+    }
+    const total = byAsset.get(assetId) ?? { assetId, collected: 0, refunded: 0, voided: 0, net: 0 };
+    for (const key of metrics) total[key] = sumMoney([total[key], amount[key]]);
+    byAsset.set(assetId, total);
+  }
+  const rows = [...byAsset.values()];
+  if (!rows.length || metrics.some(key => sumMoney(rows.map(row => row[key])) !== cash.attributed[key])) {
+    gaps.add("cash_conflict");
+    return null;
+  }
+  return rows;
+}
+
 function groupTrades(rows: Trade[]) {
   const groups = new Map<string, WaitlistInsight["groups"][number]>();
   for (const { source, currency, taxRate, quoted, ordered, cancelled, attributedCash } of rows) {
@@ -158,7 +189,7 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     if (!RENTAL_CURRENCY_CODES.includes(currency) || !Number.isFinite(taxRate)
       || !["original","substitute","location","reschedule"].includes(kind)) throw cannotVerify();
     const trade: Trade = { source: intentId ? "intent" : "instant", intentId, kind, quoteId, currency, taxRate, orderId,
-      quoted: sumMoney([Number(item.quoted)]), ordered: null, cancelled: false, gaps: [], assets: [], attributedCash: null };
+      quoted: sumMoney([Number(item.quoted)]), ordered: null, cancelled: false, gaps: [], assets: [], assetCash: null, attributedCash: null };
     trades.push(trade);
     if (!orderId) continue;
     const order = orders.get(orderId);
@@ -175,16 +206,15 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     const gaps = new Set<string>(facts.issues);
     const assets = new Map<string,Trade["assets"][number]>();
     for (const line of facts.lines) {
-      if (Date.parse(line.recordedAt) > range.at.getTime()) { gaps.add("later_attribution"); continue; }
+      if (!(Date.parse(line.recordedAt) <= range.at.getTime())) { gaps.add("later_attribution"); continue; }
       for (const { assetId, months } of line.assets) for (const { month, amount } of months) {
         const key = JSON.stringify([assetId,month]);
         assets.set(key, { assetId, month, rent: sumMoney([assets.get(key)?.rent ?? 0,amount]) });
       }
     }
     trade.assets = [...assets.values()];
-    if (facts.cash && !gaps.has("later_attribution") && !gaps.has("cash_unassigned") && !gaps.has("cash_conflict")
-      && !gaps.has("cash_unverified") && facts.cash.movements.length
-      && facts.cash.movements.every(row => Date.parse(row.at) <= range.at.getTime())) trade.attributedCash = facts.cash.attributed.net;
+    trade.assetCash = verifiedCash(facts, range.at.getTime(), gaps);
+    if (trade.assetCash && facts.cash) trade.attributedCash = facts.cash.attributed.net;
     if (trade.attributedCash === null) gaps.add("cash_unverified");
     trade.gaps = [...gaps].sort();
   }

@@ -6,7 +6,7 @@ import { fetchOrder } from "../../api/orders";
 import { enterpriseExchangeRequest } from "../../core/enterprise-exchange-request";
 import { themeBehavior } from "../../core/theme-behavior";
 import { describeError } from "../../core/errors";
-import { ensureServiceForOrder, resolveOrderService } from "../../core/flow";
+import { ensureServiceForOrder, resolveOrderService, verifyOrderService } from "../../core/flow";
 import { contextVersion, currentServiceCode, currentSession, isSignedIn, principalVersion, sessionEvents } from "../../core/session";
 import { ROUTES, buildUrl, requireSignIn } from "../../core/ui";
 
@@ -91,6 +91,11 @@ Page({
         if (!ok || currentServiceCode() !== this.serviceCode) { this.setData({ loading: false, error: "原订单所属服务尚未切换，不能申请" }); return; }
         return this.load();
       }
+      const service = this.serviceCode || currentServiceCode();
+      const bound = await verifyOrderService(service);
+      if (!this.current(epoch, identity)) return;
+      if (!bound) throw new Error("暂时无法核实换货所属服务，请从原订单重新进入");
+      this.serviceCode = service;
       const operation = enterpriseExchangeRequest(this.orderId, () => { if (!this.current(epoch, identity)) throw new Error("原订单页面已变化"); });
       this.operation = operation; this.finish(operation, epoch, identity);
       const order = await fetchOrder(this.orderId); operation.current();

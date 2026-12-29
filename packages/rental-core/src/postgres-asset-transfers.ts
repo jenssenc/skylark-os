@@ -179,8 +179,11 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
     const moved = await tx.rentalAsset.updateMany({ where: { id: before.assetId, tenantId, workspaceId: scope.workspaceId,
       itemGroupId: before.itemGroupId, locationId: before.fromLocationId }, data: { locationId } });
     if (moved.count !== 1) throw new ConflictException("原调拨车辆的型号或来源地点已变化");
+    // 旧连接的本地发运列可能晚于本次 UTC 签收，违反表的先后约束。仅在冲突时用已锁定、核过发运事件的原时点修正投影。
+    const ended = new Date(at);
+    const sent = rows[0].dispatchedAt > ended ? new Date(before.dispatchedAt) : rows[0].dispatchedAt;
     const changed = await tx.$executeRaw(sql`UPDATE rental_asset_transfers SET "activeAssetId"=NULL,status=${after.status},revision=${after.revision},
-      "endedAt"=${postgresUtc(new Date(at))},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${postgresUtc(new Date(at))}
+      "dispatchedAt"=${postgresUtc(sent)},"endedAt"=${postgresUtc(ended)},body=CAST(${JSON.stringify(after)} AS JSONB),"updatedAt"=${postgresUtc(ended)}
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id} AND revision=${before.revision} AND status='in_transit'`);
     if (changed !== 1) throw new ConflictException("调拨已被其他操作推进");
     await this.event(tx, after, before, action, input, scope.actor); await scope.current(); return after;

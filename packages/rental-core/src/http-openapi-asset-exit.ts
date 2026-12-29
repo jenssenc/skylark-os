@@ -1,7 +1,7 @@
 /** 退出使用现有库存及本人原操作。写权限按动作逐个裁定，资产、两端地点和资金另受原对象授权。 */
 import { ASSET_EXIT_ACTIONS, ASSET_EXIT_CONFLICTS, ASSET_EXIT_FUND_STATUSES, ASSET_EXIT_KINDS, ASSET_EXIT_READ_CODES, ASSET_EXIT_STATUSES,
   ASSET_EXIT_TYPES, ASSET_EXIT_WRITE_CODES, type AssetExitCashEntry, type AssetExitFields, type AssetExitRecord,
-  type AssetExitOrigin, type AssetExitSource } from "./asset-exit";
+  type AssetExitOrigin, type AssetExitPurchaseShare, type AssetExitReturnLink, type AssetExitSource } from "./asset-exit";
 import { ASSET_PROFILE_ID_PATTERN, ASSET_PROFILE_OPERATION_PATTERN, ASSET_PROFILE_OWNERS, ASSET_PROFILE_SOURCES } from "./asset-operating-profile";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { objectOf, queryParam, ref, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
@@ -44,8 +44,16 @@ const cashFields = { ...payment, ...audit, id: uuid, action: enumeration(["recei
   verification: enumeration(["manual_evidence"]), operationId } satisfies Record<keyof Omit<AssetExitCashEntry, "correctsReversalId">, SchemaObject>;
 const cash = objectOf({ ...cashFields, adjustableAmount: money, correctsReversalId: uuid, balanceAfter: funds },
   [...Object.keys(cashFields), "balanceAfter"], false);
+const returnLink = obj({ id: uuid, revision, acquisitionRevision: revision, operationId, recordedAt: at,
+  exitId: uuid, exitRevision: revision, targetId: id, rootId: nullable(uuid), physicalId: id, handedOverAt: at, quantity: qty
+} satisfies Record<keyof AssetExitReturnLink, SchemaObject>);
+const share = obj({ returnedQuantity: balance, remainingQuantity: balance, linkedQuantity: balance, entries: arr(returnLink),
+  options: nullable(arr(obj({ rootId: nullable(uuid), availableQuantity: qty })))
+} satisfies Record<keyof AssetExitPurchaseShare, SchemaObject>);
 const origin = obj({ acquisitionId: uuid, acquisitionRevision: revision, lineId: uuid, claimId: uuid, receiptId: id, locationId: id,
-  receiptType: enumeration(["asset_onboarding", "stock_receive"]), linkedAt: at, quantityInTarget: qty, disposedQuantity: nullable(qty)
+  documentRevision: revision, sourceReference: text(200), supplierName: text(200), unit: nullable(text(191)),
+  lineQuantity: qty, receivedQuantity: qty, claimQuantity: qty, purchase: nullable(share),
+  receiptType: enumeration(["asset_onboarding", "stock_receive"]), linkedAt: at, quantityInTarget: qty, disposedQuantity: nullable(balance)
 } satisfies Record<keyof AssetExitOrigin, SchemaObject>);
 const observation = { observedAt: at, historical: { type: "boolean" } };
 const lookup = [queryParam("asOf", at), queryParam("claimId", uuid)];
@@ -55,6 +63,7 @@ export const RENTAL_EXIT_SCHEMAS: Record<string, SchemaObject> = {
   AssetExitSource: source, AssetExitRecord: record,
   AssetExitList: obj({ ...observation, rows: { ...arr(ref("AssetExitRecord")), maxItems: 50 }, after: nullable(uuid), nextAfter: nullable(uuid), timeZone: text(100) }),
   AssetExitView: obj({ ...observation, origins: nullable(arr(origin)), record: ref("AssetExitRecord"), conflicts, timeZone: text(100), cash: nullable(arr(cash)),
+    purchaseHandover: nullable(obj({ linkedQuantity: balance, availableQuantity: nullable(balance) })),
     quantities: obj({ remainingAfterHandover: nullable(balance), exitedQuantity: balance, remainingQuantity: balance }),
     history: arr(obj({ ...audit, timeZone: text(100), operationId, action, status, reason: text(500), conflicts })) }),
   AssetExitCommand: { description: "propose 使用新 UUID 和修订 0。check、cancel、reject 仅填通用字段。approve 指定审批时限，dispose 引用审批修订，receive 核原收款或沿 correctsReversalId 更正重登，reverse/refund 指向已核原笔。",

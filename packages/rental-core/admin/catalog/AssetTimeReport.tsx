@@ -1,8 +1,8 @@
-/** 历史利用率按服务端快照翻页和导出。列表只展示原单位的数量时间，经营成绩、覆盖与缺口均来自服务端。 */
+/** 历史利用率按服务端同一快照翻页、钻取和导出。数量时长保留原单位，经营成绩、覆盖与缺口均来自服务端。 */
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
-import { CoreList, useCorePageHost } from "@rental-os/platform-admin/core";
+import { CoreList, QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableStatus, DataTableText, DatePicker, Drawer, Input, ListFilterBar, ListFilterItem,
   ListSection, RecordDetailStack, RecordFacts, Segmented, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
@@ -10,7 +10,8 @@ import { ASSET_TIME_KINDS, RentalInventoryMode, assetTimeFilter, type AssetTimeF
   type AssetTimeReportRow, type AssetTimeSummary, type AssetTimeVersion } from "@rental-os/rental-core";
 import { businessDateKey, isValidTimeZone } from "@rental-os/rental-core/business-day";
 import type { RentalCatalogPageContext } from "./page-context";
-import { canReadUtilization, UtilizationInterval, utilizationIssues, utilizationLabels, utilizationRate, utilizationStates } from "./UtilizationPanel";
+import { canReadUtilization, sameUtilizationTarget, useUtilizationDuration, UtilizationDetails, utilizationIssues,
+  utilizationRate, utilizationStates, UtilizationTimes } from "./UtilizationPanel";
 import { downloadAccounting } from "./accounting-export";
 
 type Props = {
@@ -21,7 +22,6 @@ type Props = {
 };
 type Group = AssetTimeReport["groups"][number];
 const kinds = { asset: "单件资产", lot: "经营批次", stock: "数量池" };
-const timeMeasures = [...ASSET_TIME_KINDS, "idle"] as const;
 const timeHints = {
   asset: "按交接记录核对当时所在地点。",
   lot: "包含期间内曾生效的原批次和拆并后的批次。",
@@ -130,13 +130,35 @@ function matchesReport(data: AssetTimeReport, filter: AssetTimeFilter, version?:
     });
 }
 
+/** 页内序号按服务端原顺序定位。明细、回读行与用户点选的行须指向同一对象、期间和度量。 */
+function verifiedDetail(snapshot: AssetTimeReport, result: AssetTimeReport, detailRow: number) {
+  const expected = snapshot.rows[detailRow - 1], row = result.rows[detailRow - 1], detail = result.detail;
+  if (!expected || !row || !detail || !matchesReport(result, snapshot.filter, snapshot)
+    || result.page !== snapshot.page || result.pageSize !== snapshot.pageSize || result.total !== snapshot.total
+    || result.rows.length !== snapshot.rows.length || result.timeZone !== snapshot.timeZone
+    || result.startAt !== snapshot.startAt || result.endAt !== snapshot.endAt
+    || row.month !== expected.month || row.label !== expected.label || detail.timeZone !== snapshot.timeZone
+    || detail.window.asOf !== snapshot.observedAt || !Array.isArray(detail.slices) || !Array.isArray(detail.sources) || !Array.isArray(detail.gaps))
+    throw new Error(changedReport);
+  for (const value of [row, detail]) {
+    const range = "window" in value ? value.window : value;
+    if (!sameUtilizationTarget(value.target, expected.target) || range.startAt !== expected.startAt || range.endAt !== expected.endAt
+      || value.unit !== expected.unit || value.status !== expected.status || value.coveredMillis !== expected.coveredMillis
+      || value.rawPercent !== expected.rawPercent || value.utilizationPercent !== expected.utilizationPercent
+      || value.quantityMillis.idle !== expected.quantityMillis.idle
+      || ASSET_TIME_KINDS.some(key => value.quantityMillis[key] !== expected.quantityMillis[key])) throw new Error(changedReport);
+  }
+  return detail;
+}
+
 function TimeResults({ context, filter, itemName, placeName, timeZone, check, protect }: Props & {
   filter: AssetTimeFilter; itemName: string; placeName: string;
 }) {
-  const { t, locale } = useLocale(), host = useCorePageHost(), compact = useCompactList();
+  const { t, locale } = useLocale(), host = useCorePageHost();
+  const { compact, toggle } = useCompactList(), duration = useUtilizationDuration();
   const { api, scopeKey } = context;
   const [page, setPage] = useState<{ number: number; size: number; version?: AssetTimeVersion }>({ number: 1, size: 20 });
-  const [detail, setDetail] = useState<AssetTimeReportRow>();
+  const [selection, setSelection] = useState<{ snapshot: AssetTimeReport; detailRow: number }>();
   const [expired, setExpired] = useState(false);
   // 只在当前页签的内存中保留版本。新查询、新身份和切换筛选都不能接续先前的翻页或导出。
   const key = ["rental-core", "time-report", scopeKey, useId(), filter, page.number, page.size, page.version?.observedAt];
@@ -156,6 +178,19 @@ function TimeResults({ context, filter, itemName, placeName, timeZone, check, pr
     active.current = data;
     return () => { active.current = undefined; };
   }, [data]);
+  const selected = selection && selection.snapshot === data ? data.rows[selection.detailRow - 1] : undefined;
+  const detailQuery = useQuery({ queryKey: [...key, "detail", selection?.snapshot.observedAt, selection?.detailRow],
+    enabled: !!selected && canRead(), retry: false, gcTime: 0, refetchOnMount: "always", refetchOnWindowFocus: false,
+    refetchOnReconnect: false, refetchInterval: false, meta: { liveRefresh: false },
+    queryFn: async ({ signal }) => {
+      if (!selection || !canRead() || active.current !== selection.snapshot) throw new Error(changedReport);
+      const { snapshot, detailRow } = selection;
+      const { page, pageSize, observedAt, previewToken } = snapshot;
+      const result = await protect(() => api.assetTimeReport({ ...snapshot.filter, observedAt, previewToken, page, pageSize, detailRow }, { signal }));
+      if (signal.aborted || !canRead() || active.current !== snapshot) throw new Error(changedReport);
+      return verifiedDetail(snapshot, result, detailRow);
+    } });
+  const detail = selected && detailQuery.isSuccess && !detailQuery.isPlaceholderData && detailQuery.fetchStatus === "idle" ? detailQuery.data : undefined;
   const canExport = () => data?.canExport && canRead() && host.canAccess("rental", [{ resource: "asset.profit", action: "export" }]);
   const download = async () => {
     check();
@@ -177,33 +212,43 @@ function TimeResults({ context, filter, itemName, placeName, timeZone, check, pr
   };
   const refusal = reportFailure(query.error);
   if (expired || refusal) return <Alert type="warning" title={t(refusal ?? changedReport)} />;
+  if (selection && (!selected || detailQuery.isError)) return <Alert type="warning"
+    title={t(!selected || reportFailure(detailQuery.error) ? changedReport : "原区间明细暂时无法核对，请重新查询。")} />;
   const at = (instant: string) => new Date(instant).toLocaleString(locale, { timeZone: data?.timeZone });
   const interval = (row: Pick<AssetTimeSummary, "startAt" | "endAt">) => at(row.startAt) + " — " + at(row.endAt);
   const label = (row: AssetTimeReportRow) => row.target.kind === "stock" ? itemName : row.label;
   const identity = ({ target }: AssetTimeReportRow) => target.kind === "asset" ? target.assetId : target.kind === "lot" ? target.lotId : placeName;
   const detailButton = (row: AssetTimeReportRow) => <Button onClick={() => {
     check();
-    if (data && active.current === data && data.rows.includes(row) && canRead()) setDetail(row);
+    if (!data || active.current !== data || !canRead()) return;
+    const detailRow = data.rows.indexOf(row) + 1;
+    if (detailRow === 0) return setExpired(true);
+    setSelection({ snapshot: data, detailRow });
   }}>{t("核对区间")}</Button>;
   const issues = (row: AssetTimeSummary) => row.issues.map(code => t(utilizationIssues[code])).join(locale === "en-US" ? ", " : "、") || "—";
   const rate = (row: AssetTimeSummary) => utilizationRate(row) ?? t(row.status === "not_applicable" ? "不适用" : "无法计算");
   const status = (row: AssetTimeSummary) => <DataTableStatus variant="soft" tone={statusTones[row.status]}>{t(utilizationStates[row.status])}</DataTableStatus>;
-  const time = (value: string | null) => value != null && /^\d+$/.test(value) ? BigInt(value).toLocaleString(locale) : t("待核实");
-  const summary = (row: AssetTimeSummary) => <RecordFacts items={[
-    { key: "period", label: t("含起不含止"), value: interval(row), wide: true },
-    { key: "overlap", label: t("区间重叠"), value: t(row.overlap ? "是" : "否") },
-    { key: "gaps", label: t("待核原因"), value: issues(row) },
-    ...timeMeasures.map(key => ({ key, label: t(utilizationLabels[key]) + " · " + row.unit + " × ms", value: time(row.quantityMillis[key]) })),
-  ]} />;
-  const groupRow = (group: Group) => <RecordFacts items={[
-    { key: "period", label: t("经营月份"), value: group.month ?? t("整段汇总") },
-    { key: "unit", label: t("单位"), value: group.unit }, { key: "rate", label: t("在册利用率"), value: rate(group) },
-    { key: "status", label: t("历史覆盖"), value: status(group) }, { key: "targets", label: t("经营对象数"), value: group.targets },
-    { key: "incomplete", label: t("待核对象月数"), value: group.incomplete }, { key: "facts", label: t("数量时间"), value: summary(group), wide: true }
-  ]} />;
+  const unit = (row: AssetTimeSummary) => t("按{unit}累计", { unit: row.unit });
+  const summary = (row: Group) => <RecordDetailStack>
+    <RecordFacts items={[
+      { key: "period", label: t("含起不含止"), value: interval(row), wide: true },
+      { key: "overlap", label: t("区间重叠"), value: t(row.overlap ? "是" : "否") },
+      { key: "gaps", label: t("待核原因"), value: issues(row) }
+    ]} />
+    <UtilizationTimes data={row} />
+  </RecordDetailStack>;
+  const groupRow = (group: Group) => <RecordDetailStack>
+    <RecordFacts items={[
+      { key: "period", label: t("经营月份"), value: group.month ?? t("整段汇总") },
+      { key: "unit", label: t("单位"), value: unit(group) }, { key: "rate", label: t("在册利用率"), value: rate(group) },
+      { key: "status", label: t("历史覆盖"), value: status(group) }, { key: "targets", label: t("经营对象数"), value: group.targets },
+      { key: "incomplete", label: t("待核对象月数"), value: group.incomplete }
+    ]} />
+    {summary(group)}
+  </RecordDetailStack>;
   return <RecordDetailStack>
     {query.isError && page.version && <Alert type="warning" title={t("无法继续读取原查询版本，请重试或重新查询。")} />}
-    {data && <ListSection title={t("按单位汇总")} extra={canExport() && <ActionButton variant="secondary" label={t("导出全部明细")} onAction={download} />}>
+    {data && <ListSection title={t("按单位汇总")} extra={<>{toggle}{canExport() && <ActionButton variant="secondary" label={t("导出全部明细")} onAction={download} />}</>}>
       <RecordFacts items={[
         { key: "kind", label: t("经营对象"), value: t(kinds[filter.kind]) }, { key: "item", label: t("型号"), value: itemName },
         { key: "location", label: t(filter.kind === "asset" ? "历史地点" : "地点"), value: placeName },
@@ -213,14 +258,16 @@ function TimeResults({ context, filter, itemName, placeName, timeZone, check, pr
         { key: "total", label: t("对象月数"), value: data.total },
       ]} />
       {timeZone && timeZone !== data.timeZone && <Alert type="warning" title={t("营业时区已变化，请按汇总所示时区核对。")} />}
+      <p className="muted">{t("在册、实际出租和可证闲置按数量累计。历史覆盖时长只计有据的时段。")}</p>
       {!!data.groups.length && <Table<Group> dataSource={data.groups} rowKey={group => JSON.stringify([group.unit, group.month])}
         pagination={{ pageSize: 12 }} scroll={{ x: "max-content" }} compactRow={compact ? groupRow : undefined}
         expandable={compact ? undefined : { expandedRowRender: summary }} columns={[
-          { title: t("经营月份"), render: (_, group) => group.month ?? t("整段汇总") }, { title: t("单位"), dataIndex: "unit" },
+          { title: t("经营月份"), render: (_, group) => group.month ?? t("整段汇总") }, { title: t("单位"), render: (_, group) => unit(group) },
           { title: t("在册利用率"), render: (_, group) => rate(group) }, { title: t("历史覆盖"), render: (_, group) => status(group) },
           { title: t("经营对象数"), dataIndex: "targets" }, { title: t("待核对象月数"), dataIndex: "incomplete" },
-          { title: t("在册") + " × ms", render: (_, group) => time(group.quantityMillis.registered) },
-          { title: t("实际出租") + " × ms", render: (_, group) => time(group.quantityMillis.rented) },
+          { title: t("实际出租"), render: (_, group) => duration(group.quantityMillis.rented) },
+          { title: t("在册"), render: (_, group) => duration(group.quantityMillis.registered) },
+          { title: t("可证闲置"), render: (_, group) => duration(group.quantityMillis.idle) },
           { title: t("区间重叠"), render: (_, group) => t(group.overlap ? "是" : "否") },
           { title: t("待核原因"), render: (_, group) => issues(group) },
         ]} />}
@@ -228,47 +275,47 @@ function TimeResults({ context, filter, itemName, placeName, timeZone, check, pr
     <CoreList<AssetTimeReportRow> queryKey={key} query={{ ...query, data }} rowKey={rowKey}
       pagination={{ offset: (page.number - 1) * page.size, limit: page.size, onChange: (offset, limit) => {
         if (!data || active.current !== data || !canRead()) return;
-        setDetail(undefined);
+        setSelection(undefined);
         const size = Math.min(100, limit);
         setPage({ number: page.size === size ? Math.floor(offset / size) + 1 : 1, size,
           version: { observedAt: data.observedAt, previewToken: data.previewToken } });
       } }}
       compactRow={compact ? row => <RecordFacts items={[
-        { key: "target", label: t("经营对象"), value: label(row) + " · " + identity(row) }, { key: "month", label: t("经营月份"), value: row.month },
+        { key: "target", label: t("经营对象"), value: label(row) + " · " + identity(row), wide: true },
+        { key: "month", label: t("经营月份"), value: row.month }, { key: "unit", label: t("单位"), value: unit(row) },
         { key: "status", label: t("历史覆盖"), value: status(row) }, { key: "rate", label: t("在册利用率"), value: rate(row) },
-        { key: "raw", label: t("原始比值"), value: rawRate(row) }, { key: "covered", label: t("覆盖时长（毫秒）"), value: row.coveredMillis.toLocaleString(locale) },
+        { key: "rented", label: t("实际出租"), value: duration(row.quantityMillis.rented) },
+        { key: "registered", label: t("在册"), value: duration(row.quantityMillis.registered) },
+        { key: "idle", label: t("可证闲置"), value: duration(row.quantityMillis.idle) },
+        { key: "covered", label: t("历史覆盖时长"), value: duration(row.coveredMillis) },
+        { key: "raw", label: t("原始比值"), value: rawRate(row) }, { key: "overlap", label: t("区间重叠"), value: t(row.overlap ? "是" : "否") },
         { key: "issues", label: t("待核原因"), value: issues(row) }, { key: "action", label: t("操作"), value: detailButton(row) }
       ]} /> : undefined}
       columns={[
         { title: t("经营对象"), render: (_, row) => <DataTableText primary={label(row)} secondary={identity(row)} /> },
-        { title: t("经营月份"), dataIndex: "month" }, { title: t("单位"), dataIndex: "unit" },
+        { title: t("经营月份"), dataIndex: "month" }, { title: t("单位"), render: (_, row) => unit(row) },
         { title: t("在册利用率"), render: (_, row) => rate(row) }, { title: t("历史覆盖"), render: (_, row) => status(row) },
-        { title: t("实际出租") + " × ms", render: (_, row) => time(row.quantityMillis.rented) },
-        { title: t("在册") + " × ms", render: (_, row) => time(row.quantityMillis.registered) },
-        { title: t("覆盖时长（毫秒）"), render: (_, row) => row.coveredMillis.toLocaleString(locale) },
+        { title: t("实际出租"), render: (_, row) => duration(row.quantityMillis.rented) },
+        { title: t("在册"), render: (_, row) => duration(row.quantityMillis.registered) },
+        { title: t("可证闲置"), render: (_, row) => duration(row.quantityMillis.idle) },
+        { title: t("历史覆盖时长"), render: (_, row) => duration(row.coveredMillis) },
         { title: t("区间重叠"), render: (_, row) => t(row.overlap ? "是" : "否") },
         { title: t("原始比值"), render: (_, row) => rawRate(row) }, { title: t("待核原因"), render: (_, row) => issues(row) },
         { title: t("操作"), render: (_, row) => detailButton(row) },
       ]} />
-    {detail && data?.rows.includes(detail) && <Drawer open destroyOnHidden size={880} title={t("核对区间")}
-      headerDescription={[label(detail), identity(detail), detail.month].join(" · ")} onClose={() => setDetail(undefined)}>
-      <RecordDetailStack>
-        <ListSection title={t("原汇总") + " · " + at(data.observedAt) + " · " + data.timeZone}>
+    {selected && data && <Drawer open destroyOnHidden size={880} title={t("核对区间")}
+      headerDescription={[label(selected), identity(selected), selected.month].join(" · ")} onClose={() => setSelection(undefined)}>
+      <QueryState loading={!detail}>
+        {detail && <RecordDetailStack>
           <RecordFacts items={[
             { key: "place", label: t(filter.kind === "asset" ? "历史地点" : "地点"), value: placeName },
             { key: "model", label: t("型号"), value: itemName },
-            { key: "rate", label: t("在册利用率"), value: rate(detail) },
-            { key: "status", label: t("历史覆盖"), value: status(detail) },
-            { key: "raw", label: t("原始比值"), value: rawRate(detail) },
-            { key: "covered", label: t("覆盖时长（毫秒）"), value: detail.coveredMillis.toLocaleString(locale) },
+            { key: "overlap", label: t("区间重叠"), value: t(selected.overlap ? "是" : "否") },
+            { key: "gaps", label: t("待核原因"), value: issues(selected) }
           ]} />
-          {summary(detail)}
-        </ListSection>
-        <ListSection title={t("原区间明细")}>
-          <UtilizationInterval context={context} report={{ unit: detail.unit, observedAt: data.observedAt, protect }} timeZone={data.timeZone}
-            params={{ ...detail.target, startAt: detail.startAt, endAt: detail.endAt }} />
-        </ListSection>
-      </RecordDetailStack>
+          <UtilizationDetails data={detail} report canRead={() => canRead() && active.current === data} />
+        </RecordDetailStack>}
+      </QueryState>
     </Drawer>}
   </RecordDetailStack>;
 }

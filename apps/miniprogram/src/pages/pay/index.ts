@@ -3,6 +3,7 @@ import { fetchFunding, fetchOrder } from "../../api/orders";
 import { closePaymentIntent, fetchPaymentCapabilities } from "../../api/payments";
 import { formatRemaining, remainingMs } from "../../core/clock";
 import { describeError } from "../../core/errors";
+import { verifyOrderService } from "../../core/flow";
 import { isApiError } from "../../core/http";
 import { paymentMethodLabel } from "../../core/labels";
 import { cachedMerchant } from "../../core/merchant";
@@ -153,6 +154,8 @@ Page({
     }
     if (!this.current()) return this.withdraw();
     try {
+      const bound = await verifyOrderService(this.serviceCode);
+      if (!this.current() || !bound) return this.withdraw();
       const [order, funding, capabilities] = await Promise.all([
         fetchOrder(this.orderId),
         fetchFunding(this.orderId),

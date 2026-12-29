@@ -40,7 +40,7 @@
       </view>
     </view>
     <view wx:elif="{{mode === 'switch'}}" class="card">
-      <view class="note">{{switchingProduct ? '找货前请切换至商品所属服务，切换后将重新核对商品和租赁选项。' : '查看原候补需要切换服务，切换后将重新核对本人权限。'}}</view>
+      <view class="note">{{switchingProduct ? '找货前请切换至商品所属服务，切换后将重新核对商品和租赁选项。' : '切换服务后，将重新核对本人权限并读取对应的候补或委托。'}}</view>
       <button class="btn btn--primary mt-16" disabled="{{busy}}" bindtap="onSwitchService">切换至{{switchTo}}</button>
     </view>
     <block wx:elif="{{mode === 'list'}}">

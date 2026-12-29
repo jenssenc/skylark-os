@@ -15,6 +15,7 @@ import { assetExitLocation, assetPeriodLocation, rentalAssetLocation, RENTAL_CAT
 import { exitActions, exitTypes, receiptLimit, taxes, type ExitEdit } from "./AssetExitEditor";
 import type { RentalCatalogPageContext } from "./page-context";
 import { PurchaseReturnLookup } from "./PurchaseReturnLookup";
+import { AssetExitPurchase } from "./AssetExitPurchase";
 
 export const exitStates = { proposed: "待核对", blocked: "存在冲突", checked: "已核对", approved: "已批准", rejected: "已驳回", cancelled: "已撤销", disposed: "已交接" };
 export const exitConflictLabels: Record<AssetExitConflict["code"], string> = {
@@ -134,12 +135,16 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
       })}
     </>}>
       <ExitSource source={source} />
-      {origins && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitions.permissions) && (origins.length ?
+      {origins && host.canAccess("rental", RENTAL_CATALOG_PAGES.acquisitionDetail.permissions) && (origins.length ?
         <Table rowKey="claimId" dataSource={origins} pagination={false} scroll={{ x: "max-content" }} columns={[
           { title: t("取得凭证"), render: (_, row) => <DataTableText primary={link({ coreId: "rental", pageId: RENTAL_CATALOG_PAGES.acquisitionDetail.id,
-            params: { acquisitionId: row.acquisitionId } }, row.acquisitionId, { claimId: row.claimId }) ?? row.acquisitionId}
-            secondary={t("修订") + " " + row.acquisitionRevision + " · " + row.lineId} /> },
+            params: { acquisitionId: row.acquisitionId } }, row.sourceReference, { claimId: row.claimId }) ?? row.sourceReference}
+            secondary={row.supplierName + " · " + t("修订") + " " + row.documentRevision} /> },
+          { title: t("凭证行"), render: (_, row) => <DataTableText primary={row.lineId} secondary={row.acquisitionId} /> },
+          { title: t("凭证数量"), render: (_, row) => row.lineQuantity + " " + (row.unit ?? t("待核实")) },
+          { title: t("本行已关联接收"), render: (_, row) => row.receivedQuantity + " " + (row.unit ?? t("待核实")) },
           { title: t("原接收份额"), render: (_, row) => <DataTableText primary={row.claimId} secondary={row.receiptId} /> },
+          { title: t("原凭证修订"), dataIndex: "acquisitionRevision" },
           { title: t("地点"), dataIndex: "locationId" }, { title: t("关联数量"), render: (_, row) => units(row.quantityInTarget) },
           { title: t("实际交接数量"), render: (_, row) => disposition ? units(row.disposedQuantity) : "—" },
           { title: t("登记时间"), render: (_, row) => at(row.linkedAt) },
@@ -161,6 +166,8 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
       {!historical && disposition && source.acquisitionSources.includes("purchased") && (fields.type === "retire" || fields.type === "return_to_owner") &&
         <PurchaseReturnLookup context={context} source={{ exitId: record.id }} />}
     </ListSection>}
+    {disposition && source.acquisitionSources.includes("purchased") && (fields.type === "retire" || fields.type === "return_to_owner") &&
+      <AssetExitPurchase context={context} view={view} at={at} link={link} />}
     {focus && !selected && <Alert type="warning" title={t("当前无法核对这笔处置款")} action={<Button onClick={clear}>{t("清除回款定位")}</Button>} />}
     {funds && cash && <ListSection title={t("处置回款")} extra={control({ view, action: "receive" })}>
       <RecordFacts items={[
@@ -217,19 +224,27 @@ export function AssetExitDetails({ context, view, check, control }: { context: R
 function PhysicalRecord({ view, context }: { view: AssetExitView; context: RentalCatalogPageContext }) {
   const host = useCorePageHost(), { t, locale } = useLocale();
   const [open, setOpen] = useState(false);
-  const { id, disposition, source } = view.record, { target } = source;
-  const allowed = host.canAccess("rental", RENTAL_CATALOG_PAGES.assets.permissions);
+  const { id, disposition, source, tenantId, workspaceId, fields } = view.record, { target } = source;
+  const allowed = () => context.currentScopeKey() === context.scopeKey && host.canAccess("rental", RENTAL_CATALOG_PAGES.assets.permissions)
+    && host.canAccess("rental", RENTAL_CATALOG_PAGES.exitDetail.permissions);
   const query = useQuery({ queryKey: ["rental-core", "exit-physical", context.scopeKey, id, disposition?.sourceId],
-    enabled: open && allowed, gcTime: 0, retry: false, queryFn: async ({ signal }) => {
-      if (!disposition) throw new Error(t("原始记录待核"));
+    enabled: open && allowed(), gcTime: 0, retry: false, queryFn: async ({ signal }) => {
+      if (!disposition || !allowed()) throw new Error(t("原始记录待核"));
       if (disposition.sourceType === "asset_history") {
         const records = await context.api.assetStatusHistory(target.id, { signal });
-        return records.find(row => row.id === disposition.sourceId && row.assetId === target.id && row.source === "disposition" && row.sourceId === id) ?? null;
+        if (signal.aborted || !allowed()) throw new Error(t("经营读取受限"));
+        return records.find(row => row.tenantId === tenantId && row.workspaceId === workspaceId && row.id === disposition.sourceId
+          && row.assetId === target.id && row.source === "disposition" && row.sourceId === id && row.operator === disposition.recordedBy
+          && row.toStatus === "disabled") ?? null;
       }
       const rows = await context.api.stockLedger({ itemGroupId: source.itemGroupId, locationId: target.locationId, batchNo: target.id, sourceDocumentNo: id }, { signal });
-      return rows.find(row => row.id === disposition.sourceId && row.batchNo === target.id && row.sourceDocumentNo === id) ?? null;
+      if (signal.aborted || !allowed()) throw new Error(t("经营读取受限"));
+      return rows.find(row => row.tenantId === tenantId && row.workspaceId === workspaceId && row.id === disposition.sourceId
+        && row.batchNo === target.id && row.sourceDocumentNo === id && row.locationId === target.locationId && row.itemGroupId === source.itemGroupId
+        && row.operator === disposition.recordedBy && row.entryKind === "single" && row.quantityDelta === -disposition.quantity
+        && row.onHandBefore - row.onHandAfter === disposition.quantity && row.operationType === (fields.type === "scrap" ? "scrap" : "retire")) ?? null;
     } });
-  if (!allowed) return null;
+  if (!allowed()) return null;
   const row = query.isSuccess && query.fetchStatus === "idle" && !query.isPlaceholderData && query.data;
   return <>
     <Button onClick={() => setOpen(!open)}>{t(open ? "收起原件" : "查看原件")}</Button>
