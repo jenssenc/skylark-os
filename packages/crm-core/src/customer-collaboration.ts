@@ -5,15 +5,23 @@ import type { PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CRM_CORE_ID, CRM_CORE_VERSION, CrmError, CrmIdSchema } from "./contracts";
 import { createCrmCustomerAuthority } from "./customer-platform";
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
+import { createCrmOperatingScope } from "./customer-operating-scope";
 
 export const CRM_MEMBER_CUSTOMER_PROJECTION_V1 = Object.freeze({ coreId: CRM_CORE_ID,
   implementationVersion: CRM_CORE_VERSION, objectType: "customer", fields: Object.freeze(["name", "kind", "lifecycle"]) });
 
 export function createCrmMemberCustomerReader<Tx extends PlatformCoreTransaction>(
-  input: Parameters<typeof createCrmCustomerAuthority<Tx>>[0], ownOnly = false
+  input: Parameters<typeof createCrmCustomerAuthority<Tx>>[0] & { singleOperatorBindings?: unknown }, ownOnly = false
 ): CollaborationObjectParticipant<Tx> {
   const authority = createCrmCustomerAuthority(input);
-  return { ...CRM_MEMBER_CUSTOMER_PROJECTION_V1, async withObject(tx, request, work) {
+  const scope = createCrmOperatingScope(input.singleOperatorBindings);
+  return { ...CRM_MEMBER_CUSTOMER_PROJECTION_V1,
+    async requireMapping(tx, request) {
+      const binding = await input.access.binding(tx, { tenantId: request.actor.tenantId, coreId: CRM_CORE_ID });
+      if (!binding || request.intent !== "read" || request.purpose !== "business") throw new ForbiddenException("当前关系不可读");
+      scope.requireCustomerRelation(binding, request);
+    },
+    async withObject(tx, request, work) {
     request = structuredClone(request);
     try {
       const reference = CollaborationReferenceSchema.parse(request.reference);
@@ -29,7 +37,7 @@ export function createCrmMemberCustomerReader<Tx extends PlatformCoreTransaction
       const store = new PostgresCrmCustomerRepository(tx, access.tenantId, async () => { throw new Error("collaboration_customer_read_only"); });
       const customer = access.profileRead ? await store.visibleCustomer(reference.objectId, access.userId, access.profileRead)
         : await store.customer(reference.objectId, access.userId);
-      if (!customer || customer.id !== reference.objectId || customer.tenantId !== access.tenantId || customer.archived
+      if (!customer || customer.id !== reference.objectId || customer.tenantId !== access.tenantId || customer.archived || customer.mergedIntoId
         || ownOnly && customer.ownerId !== access.userId)
         throw new CrmError("not_found", "客户当前不可用于协作");
       const fields = Object.fromEntries(request.fields.map(field => [field, customer[field as "name" | "kind" | "lifecycle"]]));

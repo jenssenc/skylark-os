@@ -46,12 +46,22 @@ export class CollaborationObjects<Tx> {
     fields: boolean = false): Promise<T> {
     if (definition.mode === "mapping_only" && intent === "execute")
       throw new ForbiddenException("仅关联定义不能授予业务执行权");
+    const relation = definition.mode === "mapping_only";
     const observe = (side: "source" | "target", next: (value: CollaborationObjectObservation) => Promise<T>) =>
       this.withObject(transaction, definition[side], { actor, reference: references[side], purpose, intent,
-        fields: fields ? definition[side].fields : [] }, next);
+        fields: fields || relation && intent === "link" ? definition[side].fields : [] }, next);
+    const accept = async (source: CollaborationObjectObservation, target: CollaborationObjectObservation) => {
+      if (relation) {
+        const side = definition.target;
+        const owner = this.participants.get(JSON.stringify([side.coreId, side.implementationVersion, side.objectType]));
+        if (!owner?.requireMapping || intent === "execute") throw new ForbiddenException("当前目标没有可用的关系核验入口");
+        await owner.requireMapping(transaction, structuredClone({ actor, definition, purpose, intent, source, target }));
+      }
+      return work({ source, target });
+    };
     // 两个Core的锁顺序固定；外层同一主体/租户锁沿原管理或自动化委托取得。
     return definition.source.coreId < definition.target.coreId
-      ? observe("source", source => observe("target", target => work({ source, target })))
-      : observe("target", target => observe("source", source => work({ source, target })));
+      ? observe("source", source => observe("target", target => accept(source, target)))
+      : observe("target", target => observe("source", source => accept(source, target)));
   }
 }

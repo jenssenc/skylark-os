@@ -1,5 +1,9 @@
 # CRM API 宿主
 
+### 已核明的单企业主档关联
+
+服务端可通过 `CRM_SINGLE_OPERATOR_BINDINGS` 传入 JSON 数组。每个租户唯一一项，包含 `tenantId`、CRM 原 `bindingId` 和正整数 `revision`、固定 `scope` 值 `single_operator`，可列 `rentalWorkspaceIds` 和一个 `multimodalEnterpriseId`。只允许登记已核明全部 CRM 存量客户归属、所有列入范围均代表同一经营企业的绑定。不得按用户、同名或首个空间推断。绑定修订变化须先复核，缺失、重复或非法配置关闭相应主档关联，其他入口不依赖此项。配置只限制来源，双方当前角色与对象授权仍须有效。未支持同租户多家经营企业共用绑定。
+
 当前 PG17 宿主保留固定 `f44b26d6754d1096882dde7209b57cf302bfe49d` 多 Core 装配，并纳入 CRM 收口 `ef1ca69935c900fb6fda6a5ebfb4231b47623a5e` 的 `0.16.0` 业务。迁移沿 [CRM PG17 基线](../../packages/crm-core/README.md)，不采用后续未收口检查点。
 
 [公共事实适配](src/crm-platform-data.ts)供给 Core [事务窄端口](../../packages/crm-core/src/platform-data-port.ts)。默认 L1 来源复用原 Native、Auth 数据、成员分配和自动化/协作账；`createCrmPlatformData(factory)` 可由宿主注入固定版本的 `PlatformFactBridge`，独立平台池或远程来源登记 `createCrmPlatformFactHandlers` 的固定处理器。桥接只传 fact 与普通 JSON 参数，原执行游标和 ID 片段先在宿主解码，不远传 SQL 或函数。

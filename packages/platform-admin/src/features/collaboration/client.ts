@@ -20,7 +20,7 @@ export function createCollaborationApi(request: AdminRuntime["request"]) {
   const write = <T>(path: string, data: unknown) => request<T>(COLLABORATION_HTTP_PATH + path, { method: "post", data, retryAuthentication: false });
   return {
     catalog: (signal?: AbortSignal) => read<{ definitions: CollaborationDefinition[] }>("/catalog", undefined, signal),
-    async candidate(input: { definitionId: string; definitionVersion: number; source: CoreObjectReference;
+    async candidate(input: { definitionId: string; definitionVersion: number; existing?: { id: string; revision: number }; source: CoreObjectReference;
       target: CoreObjectReference }, signal: AbortSignal) {
       return CollaborationCandidateSchema.parse(await request(COLLABORATION_HTTP_PATH + "/mappings/candidate",
         { method: "post", data: input, signal, retryAuthentication: false }));

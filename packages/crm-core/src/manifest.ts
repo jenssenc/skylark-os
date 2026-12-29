@@ -81,7 +81,7 @@ const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native",
   "task-reminder-schedule", "task-reminder-postgres", "task-reminder-contracts", "task-reminder-http",
   "customer-history-contracts", "customer-history-service", "customer-history-postgres", "customer-history-http",
   "lead-conversion-contracts", "lead-conversion-service", "lead-conversion-postgres", "lead-conversion-http", "data-plan", "platform-data-port", "collaboration", "collaboration-services",
-  "customer-collaboration", "renewal-reads", "renewal-task", "renewal-artifacts"];
+  "customer-collaboration", "customer-operating-scope", "renewal-reads", "renewal-task", "renewal-artifacts"];
 export function createCrmManifest(source: CoreManifest["source"]): CoreManifest {
   return CoreManifestSchema.parse({
     manifestVersion: 1, id: CRM_CORE_ID, name: "销售 CRM", description: "独立销售 CRM Core：客户、企业联系人与原服务跟进",

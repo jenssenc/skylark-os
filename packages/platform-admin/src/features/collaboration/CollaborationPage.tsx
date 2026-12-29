@@ -3,7 +3,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { AlertTriangle, ArrowLeft, Blocks, Building2, Link2, Link2Off, ListChecks, Network, RefreshCw, SlidersHorizontal } from "lucide-react";
-import { CollaborationIdSchema, SaveCollaborationMappingSchema, type CollaborationMapping, type CollaborationReference, type CollaborationRun, type SaveCollaborationMapping } from "@rental-os/core-contracts/collaboration";
+import { coreObjectKey } from "@rental-os/core-contracts";
+import { CollaborationIdSchema, SaveCollaborationMappingSchema, type CollaborationCandidate, type CollaborationMapping, type CollaborationReference, type CollaborationRun, type SaveCollaborationMapping } from "@rental-os/core-contracts/collaboration";
+import { LinkedRecordLookup } from "../workbench/WorkSource";
+import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useAgentTaskReadExpiry } from "../workbench/useAgentTaskReadExpiry";
 import { useLocale } from "../../app/locale";
 import { formSnapshotFingerprint } from "../../app/serverFormSnapshot";
 import { usePlatformApplication } from "../../application-context";
@@ -135,12 +138,21 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
   const saveBlocked = pendingOperation !== null || Boolean(submission);
   const lockSource = Boolean(editing || submission?.snapshot) || command.busy;
   const [review, setReview] = useState<SaveCollaborationMapping>();
+  const [preview, setPreview] = useState<{ pair: CollaborationCandidate; until: number }>();
   const decision = useRef<((confirmed: boolean) => void) | null>(null);
   const finishReview = (confirmed: boolean) => {
-    decision.current?.(confirmed);
+    decision.current?.(confirmed && (!preview || !document.hidden && performance.now() < preview.until));
     decision.current = null;
+    setPreview(undefined);
     setReview(undefined);
   };
+  useAgentTaskReadExpiry(preview?.until ?? Infinity, () => finishReview(false));
+  useEffect(() => {
+    if (!preview) return;
+    const close = () => { if (document.hidden) finishReview(false); };
+    document.addEventListener("visibilitychange", close);
+    return () => document.removeEventListener("visibilitychange", close);
+  }, [preview]);
   useEffect(() => () => decision.current?.(false), []);
   useEffect(() => {
     const refresh = () => { if (command.isCurrent()) setPendingOperation(readMappingOperation(operationKey)); };
@@ -160,14 +172,25 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
     return navigator.locks.request(operationKey, { mode: "exclusive" }, () => { assertCurrent(); return action(); });
   };
   const choices = catalog.data?.definitions ?? [], required = [{ required: true }];
+  const selected = choices.find(item => item.id + "@" + item.version === fields?.definition);
+  const relation = selected?.mode === "mapping_only";
+  const typedReference = (side: "source" | "target") => {
+    if (!preview) return undefined;
+    const { fields } = preview.pair[side];
+    return Object.entries(fields).map(([key, value]) => {
+      if ((key === "kind" || key === "entityKind") && value === "organization") return text("企业", "Organization");
+      if ((key === "kind" || key === "entityKind") && (value === "person" || value === "individual")) return text("个人", "Individual");
+      return typeof value === "string" || typeof value === "number" ? String(value) : undefined;
+    }).filter(Boolean).join(" · ");
+  };
   const references = (values: MappingFields) => {
     const definition = choices.find(value => `${value.id}@${value.version}` === values.definition), tenantId = scope.user?.tenantId;
     if (!definition || !tenantId) throw new Error("definition_unavailable");
     const source: CollaborationReference = { tenantId, coreId: definition.source.coreId, objectType: definition.source.objectType,
-      objectId: values.sourceId, revision: values.sourceRevision, ...(definition.source.containerType && values.sourceContainer
+      objectId: values.sourceId, revision: definition.mode === "mapping_only" ? "current" : values.sourceRevision, ...(definition.source.containerType && values.sourceContainer
         ? { container: { type: definition.source.containerType, id: values.sourceContainer } } : {}) };
     return { definition, source, target: { tenantId, coreId: definition.target.coreId, objectType: definition.target.objectType,
-      objectId: values.targetId, revision: values.targetRevision, ...(definition.target.containerType && values.targetContainer
+      objectId: values.targetId, revision: definition.mode === "mapping_only" ? "current" : values.targetRevision, ...(definition.target.containerType && values.targetContainer
         ? { container: { type: definition.target.containerType, id: values.targetContainer } } : {}) } satisfies CollaborationReference };
   };
   const verifyEditor = async (assertCurrent: () => void) => {
@@ -268,8 +291,23 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
     if (submission || readPending() !== null) return "original_operation_pending" as const;
     const snapshot = formSnapshotFingerprint(values);
     const { source, target, definition } = references(values), operationId = crypto.randomUUID();
+    // 主档修订只能从两端原读口取得。待人工确认期间不保留事务或跨标签锁。
+    let observation: typeof preview;
+    if (definition.mode === "mapping_only") {
+      const until = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
+      const pair = await api.candidate({ definitionId: definition.id, definitionVersion: definition.version,
+        existing: editing && { id: editing.id, revision: editing.revision },
+        source: { ...source, revision: undefined }, target: { ...target, revision: undefined } }, runtime.currentSessionSignal());
+      assertCurrent();
+      if (document.hidden || performance.now() >= until || pair.definitionId !== definition.id || pair.definitionVersion !== definition.version
+        || coreObjectKey(pair.source.reference) !== coreObjectKey(source) || coreObjectKey(pair.target.reference) !== coreObjectKey(target))
+        throw new Error("mapping_revision_unavailable");
+      observation = { pair, until };
+    }
     const parsed = SaveCollaborationMappingSchema.safeParse({ operationId, id: editing?.id, expectedRevision: editing?.revision ?? 0,
-      definitionId: definition.id, definitionVersion: definition.version, source, target, active: values.active, reason: values.reason });
+      definitionId: definition.id, definitionVersion: definition.version, active: values.active, reason: values.reason,
+      source: observation?.pair.source.reference ?? source, target: observation?.pair.target.reference ?? target,
+      ...(observation ? { [editing ? "correctionId" : "candidateId"]: observation.pair.candidateId } : {}) });
     if (!parsed.success) {
       const fields: Record<string, keyof MappingFields> = { "source.objectId": "sourceId", "source.revision": "sourceRevision",
         "source.container.id": "sourceContainer", "target.objectId": "targetId", "target.revision": "targetRevision",
@@ -279,15 +317,17 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
       throw new Error("mapping_input_invalid");
     }
     // 核对的是校验后的原请求，等待用户期间不占用跨标签页的操作锁。
-    if (editing?.active && !parsed.data.active) {
+    if (observation || editing?.active && !parsed.data.active) {
       const confirmed = await new Promise<boolean>(resolve => {
         decision.current = resolve;
+        setPreview(observation);
         setReview(parsed.data);
       });
       if (!confirmed) return "cancelled" as const;
     }
     return withOperationLock(assertCurrent, async () => {
       if (readPending() !== null) return "original_operation_pending" as const;
+      if (observation && (document.hidden || performance.now() >= observation.until)) throw new Error("mapping_revision_unavailable");
       if (formSnapshotFingerprint(form.getFieldsValue(true)) !== snapshot) throw new Error("mapping_input_changed");
       localStorage.setItem(operationKey, operationId); setPendingOperation(operationId);
       setSubmission({ operationId, snapshot });
@@ -346,11 +386,19 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
           { key: "target", label: text("目标", "Target"), value: replacement.target.objectId }
         ]} />}
     </Modal>
-    <Modal open={Boolean(review)} destroyOnHidden title={text("停用这条关联？", "Disable this mapping?")}
-      onCancel={() => finishReview(false)} onOk={() => finishReview(true)} okButtonProps={{ danger: true, disabled: saveBlocked }}
-      okText={text("确认停用", "Disable mapping")} cancelText={text("取消", "Cancel")}>
+    <Modal open={Boolean(review)} destroyOnHidden title={review?.active ? text("核对双方主档", "Review both records") : text("停用这条关联？", "Disable this mapping?")}
+      onCancel={() => finishReview(false)} onOk={() => finishReview(true)} okButtonProps={{ danger: !review?.active, disabled: saveBlocked }}
+      okText={review?.active ? text("确认关联", "Confirm link") : text("确认停用", "Disable mapping")} cancelText={text("取消", "Cancel")}>
       {review && <div className={styles.stack}>
-        <strong className={styles.reference}>{review.id} · v{review.expectedRevision}</strong>
+        {review.id && <strong className={styles.reference}>{review.id} · v{review.expectedRevision}</strong>}
+        {preview && <>
+          <RecordFacts layout="rows" items={[
+            { key: "origin", label: text("来源档案", "Source record"), value: typedReference("source") },
+            { key: "container", label: text("来源范围", "Source scope"), value: review.source.container?.id ?? review.source.coreId },
+            { key: "destination", label: text("目标档案", "Target record"), value: typedReference("target") }
+          ]} />
+          <span>{text("请核实代表企业和客户身份。此次只改关联，不合并档案、不触发任务或联系客户。", "Verify the operator and customer. Only the link changes. No merge, tasks or messages.")}</span>
+        </>}
         <RecordFacts layout="rows" items={[
           { key: "source", label: text("来源", "Source"), value: review.source.objectId + " · v" + review.source.revision },
           { key: "target", label: text("目标", "Target"), value: review.target.objectId + " · v" + review.target.revision },
@@ -370,8 +418,14 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
     {choices.length === 0 ? <Alert type="info" title={text("尚无同时可用的协作Core", "No authorized Core pair is available")}
       description={text("安装双方Core并完成成员授权后，这里显示正式协作。", "Install both Cores and grant membership to see their registered collaborations.")} /> : <div className={styles.stack}>
       <Alert type="info" title={text("明确选择双方对象", "Choose both objects explicitly")}
-        description={text("姓名、电话或邮箱不会自动建立客户或关系。填写原对象编号和当前版本。", "Names, phone numbers and email addresses never create customers or mappings automatically. Use original IDs and current revisions.")} />
+        description={relation ? text("选择原档案和客户，系统读取双方当前版本供核对。姓名相同不会自动关联。", "Select both records to compare their current versions. Names alone never link records.")
+          : text("姓名、电话或邮箱不会自动建立客户或关系。填写原对象编号和当前版本。", "Names, phone numbers and email addresses never create customers or mappings automatically. Use original IDs and current revisions.")} />
       <div className={styles.formCard} ref={editorPanel}>
+      {relation && !command.busy && !saveBlocked && selected?.target.lookup && <LinkedRecordLookup key={selected.id} coreId={selected.target.coreId}
+        workSourceId={selected.target.lookup} onSelect={(id, container, current, signal) => {
+          if (signal.aborted || !current() || !command.isCurrent() || container?.type !== selected.target.containerType) return;
+          form.setFieldsValue({ targetId: id, targetContainer: container?.id });
+        }} />}
       {editing && <strong className={styles.reference}>{text("正在修正", "Editing")} {editing.id} · v{editing.revision}</strong>}
       <Form form={form} layout="vertical" initialValues={{ active: true, ...(sourceRun ? {
         definition: `${sourceRun.definitionId}@${sourceRun.definitionVersion}`, sourceId: sourceRun.source.objectId,
@@ -379,16 +433,18 @@ function MappingPanel({ sourceRun, recheckSource }: { sourceRun?: CollaborationR
       } : {}) }} disabled={command.busy} scrollToFirstError={{ focus: true }}
         onFinish={values => { if (!saveBlocked && !command.busy) void save(values).catch(() => undefined); }}>
         <div className={styles.fields}><Form.Item name="definition" label={text("协作", "Collaboration")} rules={required}><Select disabled={lockSource}
+          onChange={() => { clearResults(); form.setFieldsValue({ active: true, sourceId: "", sourceRevision: "", sourceContainer: "",
+            targetId: "", targetRevision: "", targetContainer: "", reason: "" }); }}
           options={choices.map(value => ({ label: `${value.title} · v${value.version}`, value: `${value.id}@${value.version}` }))} /></Form.Item>
           <Form.Item name="sourceId" label={text("来源对象编号", "Source object ID")} rules={required}><Input disabled={lockSource} /></Form.Item>
-          <Form.Item name="sourceRevision" label={text("来源当前版本", "Current source revision")} rules={required}><Input /></Form.Item>
-          <Form.Item name="sourceContainer" label={text("来源经营空间（适用时）", "Source workspace (when applicable)")}><Input disabled={lockSource} /></Form.Item>
+          <Form.Item name="sourceRevision" hidden={relation} label={text("来源当前版本", "Current source revision")} rules={relation ? [] : required}><Input /></Form.Item>
+          <Form.Item name="sourceContainer" rules={selected?.source.containerType ? required : []} label={relation ? text("来源范围编号", "Source scope ID") : text("来源经营空间（适用时）", "Source workspace (when applicable)")}><Input disabled={lockSource} /></Form.Item>
           <Form.Item name="targetId" label={text("目标客户编号", "Target customer ID")} rules={required}><Input /></Form.Item>
-          <Form.Item name="targetRevision" label={text("目标当前版本", "Current target revision")} rules={required}><Input /></Form.Item>
-          <Form.Item name="targetContainer" label={text("目标范围（适用时）", "Target scope (when applicable)")}><Input /></Form.Item></div>
+          <Form.Item name="targetRevision" hidden={relation} label={text("目标当前版本", "Current target revision")} rules={relation ? [] : required}><Input /></Form.Item>
+          <Form.Item name="targetContainer" hidden={relation && !selected?.target.containerType} label={text("目标范围（适用时）", "Target scope (when applicable)")}><Input /></Form.Item></div>
         <Form.Item name="reason" label={text("建立或修正原因", "Reason for this mapping change")} rules={required}><Input maxLength={300} /></Form.Item>
-        <Form.Item name="active" label={text("允许后续协作采用", "Allow future collaborations")} valuePropName="checked"><Switch /></Form.Item>
-        <div className={styles.actions}><SaveButton form={form} focusFirstError disabled={saveBlocked || command.busy} onSave={save} label={text("保存显式关联", "Save mapping")} />
+        <Form.Item name="active" label={text("允许后续协作采用", "Allow future collaborations")} valuePropName="checked"><Switch disabled={command.busy || relation && !editing} /></Form.Item>
+        <div className={styles.actions}><SaveButton form={form} focusFirstError disabled={saveBlocked || command.busy} onSave={save} label={relation ? text("核对双方资料", "Review both records") : text("保存显式关联", "Save mapping")} />
           <ActionButton variant="secondary" disabled={command.busy} label={text("读取此来源关联", "Read source mappings")} onAction={() => command.run(query, value => {
             acceptPage(value.applied, [], value.result); })} />
           <Button disabled={saveBlocked || command.busy} onClick={() => changeEditor("new")}>{text("建立另一条关联", "New mapping")}</Button></div>

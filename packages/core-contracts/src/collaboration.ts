@@ -12,6 +12,7 @@ export const CollaborationRevisionSchema = z.number().int().min(1).max(2_000_000
 export const CollaborationReferenceSchema = CoreObjectReferenceSchema.extend({ revision: z.string().min(1).max(128) }).strict();
 export type CollaborationReference = z.infer<typeof CollaborationReferenceSchema>;
 const object = z.object({ coreId: CoreIdSchema, implementationVersion: CoreReleaseVersionSchema,
+  lookup: CoreEventNameSchema.optional(),
   objectType: CoreEventNameSchema, containerType: z.string().min(1).max(80).optional(), fields: z.array(CoreEventFieldNameSchema).max(32) }).strict();
 const trigger = z.object({ coreId: CoreIdSchema, type: CoreEventNameSchema, version: CollaborationRevisionSchema }).strict();
 export const CollaborationDefinitionSchema = z.object({
@@ -84,6 +85,8 @@ export type CollaborationMapping = z.infer<typeof CollaborationMappingSchema>;
 /** 交办前由人指定两端定位。只返回双方原投影，候选本身不能作为正式关联。 */
 export const CollaborationCandidateQuerySchema = z.object({
   definitionId: CoreEventNameSchema, definitionVersion: CollaborationRevisionSchema,
+  /** 修正仅关联关系也须先核原关系的当前双端权限与修订。 */
+  existing: z.object({ id: CollaborationIdSchema, revision: CollaborationRevisionSchema }).strict().optional(),
   source: CoreObjectReferenceSchema, target: CoreObjectReferenceSchema
 }).strict();
 const candidateSide = z.object({ reference: CollaborationReferenceSchema,
@@ -97,6 +100,7 @@ export type CollaborationCandidate = z.infer<typeof CollaborationCandidateSchema
 export const SaveCollaborationMappingSchema = z.object({
   operationId: CollaborationIdSchema, id: CollaborationIdSchema.optional(),
   candidateId: CollaborationIdSchema.optional(),
+  correctionId: CollaborationIdSchema.optional(),
   expectedRevision: z.number().int().min(0).max(1_999_999_999), definitionId: CoreEventNameSchema,
   definitionVersion: CollaborationRevisionSchema, source: CollaborationReferenceSchema,
   target: CollaborationReferenceSchema, active: z.boolean(), reason: z.string().trim().min(1).max(300)
@@ -105,6 +109,8 @@ export const SaveCollaborationMappingSchema = z.object({
     context.addIssue({ code: z.ZodIssueCode.custom, message: "新关系从修订0开始，修正须指定原关系与版本" });
   if (value.candidateId && (value.id || !value.active || value.expectedRevision !== 0))
     context.addIssue({ code: z.ZodIssueCode.custom, message: "候选仅用于从修订0确认新关联" });
+  if (value.correctionId && (!value.id || value.candidateId))
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "修正依据须指定已有关系" });
 });
 export type SaveCollaborationMapping = z.infer<typeof SaveCollaborationMappingSchema>;
 
@@ -130,6 +136,11 @@ export interface CollaborationObjectRequest {
 }
 export interface CollaborationObjectParticipant<Tx> {
   readonly coreId: string; readonly implementationVersion: string; readonly objectType: string;
+  /** 仅关联时由目标 Core 在双方对象仍持锁时核实经营归属与主体相容性。未装配则不能使用仅关联定义。 */
+  requireMapping?(transaction: Tx, input: {
+    actor: AutomationActor; definition: CollaborationDefinition; purpose: AutomationObservationPurpose; intent: "read" | "link";
+    source: CollaborationObjectObservation; target: CollaborationObjectObservation;
+  }): Promise<void>;
   /** 同一原事务锁定当前成员/Core/对象/字段范围，回调返回前复验；只停Core可保留原收据读权。
    * link要求本域明确关联权与当前引用版本；read_original_result不能变成新写入许可。
    * fields必须逐项获权，缺项拒绝；不返回额外字段、URL或隐式候选资料。 */

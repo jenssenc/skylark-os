@@ -17,6 +17,7 @@ import { lockCrmServiceMember } from "./collaboration-services";
 export function createCrmTimelineAuthority<Tx extends PlatformCoreTransaction>(input: {
   principals: PlatformPrincipalAuthority<Tx>; users: PlatformCoreUsers<Tx> & AutomationIdentityReader<Tx>; access: PlatformCoreAccess<Tx>;
   audit: PlatformCoreBusinessAudit<Tx>;
+  operatingScope?: import("./customer-operating-scope").CrmOperatingScope;
   participants?: {
     confirmSource(transaction: Tx, request: CrmTimelineRequest, command: Parameters<CrmTimelineContext["confirmSource"]>[0]): ReturnType<CrmTimelineContext["confirmSource"]>;
     confirmFollowUp(transaction: Tx, request: CrmTimelineRequest, command: Parameters<CrmTimelineContext["confirmFollowUp"]>[0]): Promise<void>;
@@ -94,6 +95,12 @@ export function createCrmTimelineAuthority<Tx extends PlatformCoreTransaction>(i
     })
   };
   const objects: CollaborationObjectParticipant<Tx> = { coreId: CRM_CORE_ID, implementationVersion: CRM_CORE_VERSION, objectType: "customer",
+    async requireMapping(tx, request) {
+      const binding = await input.access.binding(tx, { tenantId: request.actor.tenantId, coreId: CRM_CORE_ID });
+      if (!binding || !input.operatingScope) throw new ForbiddenException("未核定当前经营企业，不能关联客户");
+      if (request.intent === "link") await input.access.requireNewBusiness(tx, request.actor.tenantId);
+      input.operatingScope.requireCustomerRelation(binding, request);
+    },
     withObject: (tx, request, work) => {
       const principal = { tenantId: request.actor.tenantId, subjectId: request.actor.userId, audience: "operator" as const };
       const command: CrmTimelineRequest = { principal, action: "read", purpose: request.purpose, authentication: "automation" };
@@ -108,8 +115,8 @@ export function createCrmTimelineAuthority<Tx extends PlatformCoreTransaction>(i
           async () => { throw new Error("collaboration_no_customer_write"); }).customer(request.reference.objectId, user.id);
         if (!customer || request.reference.coreId !== CRM_CORE_ID || request.reference.objectType !== "customer"
           || request.reference.container || customer.tenantId !== request.reference.tenantId
-          || request.purpose === "business" && request.intent !== "read"
-            && (customer.archived || String(customer.revision) !== request.reference.revision))
+          || request.purpose === "business" && (customer.mergedIntoId || customer.archived && (request.fields.length || request.intent !== "read")
+            || request.intent !== "read" && String(customer.revision) !== request.reference.revision))
           throw new CrmError("denied", "客户引用已变化或不在当前主关联范围");
         const fields = Object.fromEntries(request.fields.map(field => [field, customer[field as "name" | "kind" | "lifecycle"]]));
         const result = await work({ reference: { ...request.reference, revision: String(customer.revision) }, fields });

@@ -27,6 +27,7 @@ import type { RentalCustomerGovernanceStorage, RentalCustomerGovernanceCustomers
 import type { CustomerTx } from "./postgres-customer-operations";
 import { getRequestDataScope, getRequestIdentity, getRequestLocationIds, getRequestUserId, getRequestWorkspaceId } from "@rental-os/platform-server/request-identity";
 import { readCustomerInsights } from "./postgres-customer-insights";
+import { assertRentalCustomerVisible } from "./customer-visibility";
 import { assertRentalBusinessTenantAccessAfterLock, lockRentalBusinessTenant } from "./postgres-business-fence";
 
 /** 敏感字段的解密查看权限。与「查看客户」分开授权（需求 4.8.5）。 */
@@ -188,58 +189,7 @@ export class CustomerOperationsService {
     userId?: string,
     tx?: Pick<Prisma.TransactionClient, "customerProfile" | "rentalOrder">
   ) {
-    const client = tx ?? this.prisma;
-    const currentWorkspaceId = workspaceId;
-    if (!currentWorkspaceId || (scope === "own" && !userId)) {
-      throw new ForbiddenException("客户数据范围缺少已验证的账号或经营空间");
-    }
-    const locationIds = getRequestLocationIds();
-    if (scope === "organization" && locationIds === undefined) {
-      throw new ForbiddenException("组织客户范围未解析为授权履约地点，已拒绝访问");
-    }
-    const profileVisible = locationIds === undefined && (scope === "own" || scope === "store")
-      ? await client.customerProfile.findFirst({
-          where: {
-            id: customerId,
-            tenantId,
-            createdInWorkspaceId: currentWorkspaceId,
-            ...(scope === "own" ? { createdByUserId: userId! } : {})
-          },
-          select: { id: true }
-        })
-      : null;
-    const orderScope: Prisma.RentalOrderWhereInput[] = [];
-    if (locationIds !== undefined) {
-      const safeIds = locationIds.length ? locationIds : ["__no_authorized_location__"];
-      orderScope.push({ OR: [
-        { fulfillmentLocationId: { in: safeIds } },
-        { returnLocationId: { in: safeIds } }
-      ] });
-    }
-    if (scope === "own") {
-      const currentUserId = userId;
-      orderScope.push(currentUserId ? { OR: [
-        { createdBy: currentUserId },
-        { workOrders: { some: { OR: [{ createdBy: currentUserId }, { assigneeId: currentUserId }] } } }
-      ] } : { id: "__no_current_user__" });
-    }
-    const orderVisible = profileVisible ? true : await client.rentalOrder.findFirst({
-      where: {
-        tenantId,
-        workspaceId: currentWorkspaceId,
-        AND: [
-          ...orderScope,
-          { OR: [
-          { customerId },
-          { contractSubjectCustomerId: customerId },
-          { payerSubjectCustomerId: customerId },
-          { userSubjectCustomerId: customerId }
-          ] }
-        ]
-      },
-      select: { id: true }
-    });
-    if (!profileVisible && !orderVisible) throw new NotFoundException("客户不存在或不在当前账号的数据范围内");
+    await assertRentalCustomerVisible(tx ?? this.prisma, tenantId, workspaceId, customerId, scope, userId, getRequestLocationIds());
   }
 
   /** 附件不做脱敏投影，因此必须同时具备原资料查看和敏感资料权限。 */

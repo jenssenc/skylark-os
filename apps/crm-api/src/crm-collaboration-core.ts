@@ -63,6 +63,7 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
     bind(context) {
       if (bound || !handoff) throw new Error("CRM业务绑定须使用唯一协作实例和原事件交接");
       const host = adapter.composeCrmPlatformHost<Tx>({ ...context, platformData: createCrmPlatformData<Tx>(), automationManifest: fixed.manifest,
+        singleOperatorBindings: process.env.CRM_SINGLE_OPERATOR_BINDINGS,
         async verifyRenewalOn(tx, principal, customerId, check) {
           if (!reviewOn) throw new core.CrmError("denied", "当前宿主未装配续租依据核对");
           try { await reviewOn(tx, principal, customerId, check); }
