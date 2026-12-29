@@ -172,7 +172,7 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
   const businessValue = Form.useWatch("business", form), attachmentBusiness = BusinessReference.safeParse(businessValue);
   const currentAttachmentScope = JSON.stringify(businessValue), changedAttachmentScope = Boolean(attachmentScope && attachmentScope !== currentAttachmentScope);
   const [reviewedCloseout, setReviewedCloseout] = useState<{ scope: string; fingerprint: string; version: number; prepaidVersion?: string }>();
-  const closeoutQuery = useQuery({ queryKey: [...queryKey, "settlement-closeout-review", enterpriseId, businessValue],
+  const closeoutQuery = useQuery({ queryKey: [...queryKey, "settlement-closeout-review", enterpriseId, businessValue, can("handovers:read")],
     enabled: kind === "create-closeout" && attachmentBusiness.success && sourceReadable, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       const business = BusinessReference.parse(businessValue), value = CloseoutViewSchema.parse(await request(settlementPath(enterpriseId, "closeout"), { params: business, signal }));

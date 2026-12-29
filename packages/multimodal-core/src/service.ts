@@ -704,6 +704,7 @@ export class MultimodalService {
       runner: settlementAuthority, invoiceRunner: invoiceAuthority,
       invoiceQuotaSources: { disputeExposureIn: subdomains.statementDisputeParticipants.invoiceExposureIn },
       contextIn: financeContext, nativeIn: context => multimodalNative(financeContext(context.store, context.access).store),
+      handovers: () => this.handovers,
       orders: () => this.orders, plans: () => this.transportPlans, waybills: () => this.waybills, exceptions: () => this.exceptions,
     });
     financeSources.settlements.closeoutDetailsRead = closeoutDetails.assertReadIn;

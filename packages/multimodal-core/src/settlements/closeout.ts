@@ -15,6 +15,14 @@ import { assertCostReadIn, readCostHistoryIn } from "./cost-reversals/history";
 import { netAllocated, signedMoney } from "./ledger";
 import type { Charge, CloseoutLineSummary } from "./contracts";
 import { readSettlementScopeIn } from "./list-scope/service";
+
+// 仅将获权作业明细交给报告和导出入口。原保存记录及办理收据始终按原版保留。
+function visibleReport(context: SettlementContext, report: Closeout): Closeout {
+  if (!report.details?.operations || !context.access.operationsRead && context.access.handoverPermissions?.includes("handovers:read")) return report;
+  const { operations: _operations, ...details } = report.details;
+  return { ...report, details };
+}
+
 // 一行超收/超付不能抵销另一行欠款。只从当前获权凭据提取票据状态。
 function lineSummary(charges: readonly Charge[], balances: Closeout["balances"], details: CloseoutDetails | null) {
   const amounts = new Map(balances.map(row => [row.chargeId, row]));
@@ -205,7 +213,10 @@ export class SettlementCloseoutService {
     const documentGaps = details?.documentLines?.filter(row => row.state !== "covered" && row.state !== "operator") ?? [];
     const pendingSignatures = details?.documents.some(row => row.kind === "transport_document" && row.state !== "recorded");
     const receiptGaps = details?.documents.filter(row => row.kind === "delivery" && row.state === "confirmed" && row.receipt?.status !== "matched") ?? [];
-    const documentsComplete = pendingDocuments.length || documentGaps.length || pendingSignatures || receiptGaps.length ? false : source!.documentsComplete;
+    const workPending = details?.operations?.items.some(row => row.status === "pending" || row.status === "review");
+    const documentsComplete = pendingDocuments.length || documentGaps.length || pendingSignatures || receiptGaps.length || workPending
+      ? false : source!.documentsComplete;
+    if (workPending) reasons.push("请沿合同作业材料逐项核清交接、场站及检验依据");
     if (receiptGaps.length) reasons.push(`有 ${receiptGaps.length} 份已签回单仍须核对原签收收据、授权、放货或纸签材料`);
     if (documentGaps.length) reasons.push(`有 ${documentGaps.length} 项单证需核对原件、有效期或分配量`);
     if (transport && (!details?.quantities.length || details.quantities.some(line => line.remaining === null || /[1-9]/.test(line.remaining))
@@ -405,7 +416,10 @@ export class SettlementCloseoutService {
         const latest = view.history[0];
         if (contractFees && contractFees.orderRevision !== item.orderRevision)
           throw new MultimodalError("revision_conflict", "项目合同修订已变化，请重新核对");
+        const work = view.current.details?.operations?.items;
+        const pending = work?.filter(row => row.status === "pending" || row.status === "review").map(({ role, topic, next }) => ({ role, topic, next }));
         contracts.push(ProjectCloseoutRow.parse({ ...item, report: { fulfillmentComplete, documentsComplete, invoicesComplete, financialState },
+          ...(work?.length ? { operationalReview: { total: work.length, pending } } : {}),
           latest: latest ? { id: latest.id, version: latest.version } : null, originalReportChanged: view.originalReportChanged,
           financialReview: view.financialReview, lineSummary: view.lineSummary }));
       }
@@ -428,7 +442,8 @@ export class SettlementCloseoutService {
         ...(financialState === "settled" && confirmed?.transportProof ? { transportProof: confirmed.transportProof } : {}),
         evidence: reopened ? "原财务结清依据已变化，须重新核对；原报告仍保留" : originalReportChanged ? "原报告依据已变化，须核对当前业务账"
           : "按当前原业务账读取，保存报告须另行确认" });
-      const visible = summaryOnly ? history.filter(value => value === latest || value === confirmed) : history;
+      const visible = (summaryOnly ? history.filter(value => value === latest || value === confirmed) : history)
+        .map(saved => visibleReport(context, saved));
       for (const value of [report, ...visible]) await this.runner.assertCloseout(context, value);
       const prepaidReview = summaryOnly ? undefined : await this.runner.sources.prepaidReviewIn?.(context, current, history);
       return CloseoutViewSchema.parse({ current: report, history: visible, originalReportChanged, lineSummary: summary, movementUses,
@@ -496,8 +511,9 @@ export class SettlementCloseoutService {
     const view = parsed.reportId ? undefined : await this.get(principal, enterpriseId, business);
     const value = parsed.reportId ? await this.runner.read(principal, enterpriseId, async context => {
       const original = (await this.runner.closeoutHistory(context, business)).find(item => item.id === parsed.reportId);
-      if (original) await this.runner.assertCloseout(context, original);
-      await this.finish(context); return original;
+      const visible = original && visibleReport(context, original);
+      if (visible) await this.runner.assertCloseout(context, visible);
+      await this.finish(context); return visible;
     }, "closeout") : view!.current;
     if (!value) settlementConflict("原保存结单版本不存在或不可见");
     return SettlementExportSchema.parse({ fileName: `multimodal-closeout-${value!.id}.json`, mediaType: "application/json",

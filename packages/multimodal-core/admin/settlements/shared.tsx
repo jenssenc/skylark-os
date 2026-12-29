@@ -12,6 +12,9 @@ export const settlementPath = (enterpriseId: string, suffix: string) => `/enterp
 export const settlementTabs = { charges: "实际费用", movements: "收付与核销", refunds: "退款", statements: "双方对账", costs: "自营成本", reconciliations: "对账建议草稿" };
 export type SettlementTab = keyof typeof settlementTabs;
 export const directionLabels = { receivable: "应收", payable: "应付" };
+export const workDesks = { sender: "交出方", receiver: "接收方", station: "场站作业", inspection: "质检岗" };
+export const workTopics = { transfer: "批次交接", weighing: "原发和复磅", box: "整箱验封", storage: "库位释放", work: "作业进度", inspection: "检验与隔离" };
+export const workResults = { matched: "凭据相符", review: "待复核", pending: "待办理", superseded: "保留历史" };
 export const closeoutDesks = { scope: "合同财务", sales: "销售应收", procurement: "采购应付", additional: "附加费用", cost: "成本核算",
   claim: "理赔经办", statement: "账单核对", payment: "收付核销", refund: "退款核对", invoice: "票据核验" };
 export const stateLabels: Record<string, string> = { draft: "草稿", confirmed: "已确认", void: "已作废", no_receivable: "已核定无应收", pending: "待核实／待确认", unknown: "结果待核",

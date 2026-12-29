@@ -68,6 +68,7 @@ export interface SettlementRepository {
   appendReconciliationDraft(value: ReconciliationDraft): Promise<void>;
 }
 export type SettlementAccess = EnterpriseAccess & import("../reporting/operations/access").PlatformOperationsReadAccess
+  & Partial<Pick<import("../handovers/ports").HandoversAccess, "handoverPermissions">>
   & Pick<import("../invoices/ports").InvoiceAccess, "invoicePermissions"> & { settlementPermissions?: readonly SettlementPermission[]; revalidate?(): Promise<void> };
 export type SettlementStoredReceipt = StoredReceipt & { settlement?: SettlementResult };
 export interface SettlementStore extends EnterpriseRepository {

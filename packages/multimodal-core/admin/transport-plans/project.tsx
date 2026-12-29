@@ -2,7 +2,7 @@
 import { ShortCode, columnRole, RowAction, RowActions, shortAt } from "../list-ui";
 import { DirectContractTaskSchema, WaybillsPage, type Waybill } from "../../src/waybills/contracts";
 import { ProjectCloseoutView } from "../../src/settlements/contracts";
-import { closeoutDesks, settlementPath } from "../settlements/shared";
+import { closeoutDesks, settlementPath, workDesks, workTopics } from "../settlements/shared";
 import { executionStatus } from "../waybills/shared";
 import { AppliedListSearch, modeLabels, useMultimodalListState } from "../transport-resources/shared";
 import { TransportAgentReference, useEnterpriseWorkAccess } from "../directory-shared";
@@ -74,7 +74,7 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
   const readable = !!tenantId && session.isCurrent("multimodal") && can("settlements:read");
   const unique = new Set(own.map(item => item.orderId)).size === own.length;
   const query = useQuery({
-    queryKey: [...queryKey, "project-closeout", enterpriseId, overview.projectId, overview.projectRevision, own.map(item => [item.orderId, item.orderRevision])],
+    queryKey: [...queryKey, "project-closeout", enterpriseId, overview.projectId, overview.projectRevision, can("handovers:read"), own.map(item => [item.orderId, item.orderRevision])],
     enabled: opened && readable && unique && own.length > 0 && !locked,
     meta: { liveRefresh: false }, gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
     queryFn: async ({ signal }) => {
@@ -87,7 +87,7 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
       return own.map(contract => {
         const row = byOrder.get(contract.orderId)!;
         return { contract, report: row.report, changed: row.originalReportChanged, latest: row.latest,
-          review: row.financialReview, lines: row.lineSummary };
+          review: row.financialReview, lines: row.lineSummary, work: row.operationalReview };
       });
     },
   });
@@ -95,15 +95,18 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
   const busy = locked || query.isFetching;
   const rows = opened && query.isSuccess && !query.isPlaceholderData && !query.error ? query.data : undefined;
   const filters = [["all", "本方全部"], ["unconfirmed", "待结清"], ["reopened", "重新待办"], ["settled", "已结清"]] as const;
-  const issues = { all: "全部事项", fulfillment: "履约未齐", documents: "单证未齐", invoices: "票据未齐", changed: "依据已变", missing: "未保存报告", red: "需红冲", balance: "有收付差额" };
+  const issues = { all: "全部事项", fulfillment: "履约未齐", documents: "单证未齐", work: "作业材料待办", invoices: "票据未齐", changed: "依据已变", missing: "未保存报告", red: "需红冲", balance: "有收付差额" };
+  const workDesk = Object.prototype.hasOwnProperty.call(workDesks, desk);
   const needle = search.toLowerCase();
   // 同一次读取已核完整本方合同集合，筛选后再分页；不以本方清单代替项目全体。
-  const matches = (rows ?? []).filter(({ contract, review, report, changed, latest, lines }) => {
+  const matches = (rows ?? []).filter(({ contract, review, report, changed, latest, lines, work }) => {
     if (needle && ![contract.number, contract.orderId, contract.scopeTitle].some(text => text.toLowerCase().includes(needle))) return false;
-    if (desk !== "all" && !review.blockers.some(item => (item.area ?? "scope") === desk)) return false;
+    if (workDesk && !work?.pending.some(item => item.role === desk)) return false;
+    if (!workDesk && desk !== "all" && !review.blockers.some(item => (item.area ?? "scope") === desk)) return false;
     switch (issue) {
       case "fulfillment": return report.fulfillmentComplete !== true;
       case "documents": return report.documentsComplete !== true;
+      case "work": return Boolean(work?.pending.length);
       case "invoices": return report.invoicesComplete !== true;
       case "changed": return changed;
       case "missing": return !latest;
@@ -127,6 +130,7 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
     <RecordFacts items={[
       { key: "all", label: "本方合同", value: rows.length },
       { key: "done", label: "履约完成", value: rows.filter(row => row.report.fulfillmentComplete === true).length },
+      { key: "work", label: "作业待办合同", value: rows.some(row => row.work) ? rows.filter(row => row.work?.pending.length).length : "待核" },
       { key: "settled", label: "财务已结", value: rows.filter(row => row.review.state === "settled").length },
       { key: "reopen", label: "重新待办", value: rows.filter(row => row.review.state === "reopened").length }
     ]} />
@@ -137,7 +141,7 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
       <ListFilterItem label="未齐类别" active={issue !== "all"}><Select aria-label="未齐类别" value={issue}
         options={Object.entries(issues).map(([value, label]) => ({ value, label }))} onChange={value => apply({ issue: String(value) })} /></ListFilterItem>
       <ListFilterItem label="责任岗" active={desk !== "all"}><Select aria-label="责任岗" value={desk}
-        options={Object.entries({ all: "全部岗位", ...closeoutDesks }).map(([value, label]) => ({ value, label }))} onChange={value => apply({ desk: String(value) })} /></ListFilterItem>
+        options={Object.entries({ all: "全部岗位", ...closeoutDesks, ...workDesks }).map(([value, label]) => ({ value, label }))} onChange={value => apply({ desk: String(value) })} /></ListFilterItem>
       <RowAction onClick={() => select({ ...initial, opened: true })}>清除筛选</RowAction>
     </ListFilterBar>
     <Table rowKey={row => row.contract.orderId} pagination={{ pageSize: 8, showSizeChanger: false, current: Math.min(selection.page, Math.ceil(visible.length / 8) || 1),
@@ -146,12 +150,19 @@ function ProjectCloseout({ enterpriseId, overview, locked }: {
         <DataTableText primary={row.contract.number} secondary={row.contract.scopeTitle} /> },
       { title: "履约 / 单证", key: "performance", ...columnRole.text(143), render: (_, { report }) =>
         <DataTableText primary={fact(report.fulfillmentComplete, "履约完成", "履约未完")} secondary={"单证" + fact(report.documentsComplete, "齐备", "未齐")} /> },
+      { title: "交接与作业", key: "operations", ...columnRole.text(202), render: (_, { work }) => {
+        if (!work) return "未列获权材料";
+        const pending = work.pending.filter(item => !workDesk || item.role === desk);
+        const first = pending[0];
+        return first ? <DataTableText primary={`${workDesks[first.role]} · ${pending.length} 项待办`} secondary={first.next ?? workTopics[first.topic]} />
+          : `已列 ${work.total} 项，无待办`;
+      } },
       { title: "财务 / 原报告", key: "finance", ...columnRole.text(178), render: (_, { report, latest, changed, review }) =>
         <DataTableText primary={review.state === "reopened" ? "重新待办" : report.financialState === "settled" ? "已结清" : "待结清"}
           secondary={latest ? `报告 V${latest.version}${changed ? " · 依据已变" : ""}${review.lastConfirmed ? ` · 结清 V${review.lastConfirmed.version}` : ""}` : "尚未保存"} /> },
       { title: "结清待办", key: "blockers", ...columnRole.text(205), render: (_, { review, report }) => {
         if (!report || !review) return "待核";
-        const items = review.blockers.filter(item => desk === "all" || (item.area ?? "scope") === desk);
+        const items = review.blockers.filter(item => workDesk || desk === "all" || (item.area ?? "scope") === desk);
         const first = items.find(item => item.source) ?? items[0];
         return first ? <DataTableText primary={`${closeoutDesks[first.area ?? "scope"]} · ${items.length} 项待处理`} secondary={first.reason} />
           : review.state === "settled" ? "已核清" : "待财务确认";

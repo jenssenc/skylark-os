@@ -11,6 +11,7 @@ import { quantity, sumQuantity } from "../../transport-plans/rules";
 import { CarrierDocumentSchema, WaybillSchema, type CarrierDocument, type Waybill } from "../../waybills/contracts";
 import type { CloseoutDetails, CloseoutDocumentLine } from "../contracts";
 import { settlementConflict } from "../ledger";
+import { workMaterialsIn } from "./operations";
 import type { CloseoutDetailsContext, CloseoutDetailsOptions } from "./ports";
 
 export const byId = <T extends { id: string }>(values: T[]): T[] => {
@@ -181,7 +182,9 @@ export async function transportDetailsIn<Native extends object>(context: Closeou
     documentReasons.push("本合同首接批次或联运单证原签发版本待核，请从原运输工作台补正");
   }
   if (drafts.some(row => row.state === "pending_review" || row.state === "returned")) documentReasons.push("联运单证仍有待核或退补记录");
-  return { quantities, documentLines, documents: documents.sort((a, b) => `${a.kind}:${a.id}` < `${b.kind}:${b.id}` ? -1 : 1),
+  const operations = await workMaterialsIn(context, order, options.handovers?.());
+  return { quantities, documentLines, ...(operations?.items.length ? { operations } : {}),
+    documents: documents.sort((a, b) => `${a.kind}:${a.id}` < `${b.kind}:${b.id}` ? -1 : 1),
     exceptions: incidents.map(value => ({ id: value.id, state: value.state, summary: value.description.slice(0, 2000), financialImpact: null })),
     facts: { fulfillment, firstMovements: byId(firstMovements), drafts, waybills, carriers, deliveries, incidents },
     reasons: [...documentReasons,
