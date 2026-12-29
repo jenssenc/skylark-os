@@ -14,6 +14,12 @@ const at = (value: string) => Date.parse(value);
 const sourceLines = (payload: DemandPayload) => payload.kind === "transport" ? payload.cargo : payload.services;
 const sameEndpoint = (left: TransportReference, right: TransportReference) => left.id === right.id && left.version === right.version;
 
+export function validateMaterialDirectory(terms: Quote["terms"]) {
+  const rows = terms.materialDirectory?.originals;
+  if (rows && new Set(rows.map(row => JSON.stringify([row.name, row.issuer, row.scope]))).size !== rows.length)
+    conflict("同一材料、签发方和适用范围不能重复，请区分原件所属批次或业务行");
+}
+
 /** 门点来自已接受合同和原公共节点历史；有项目时，本合同终点与全项目终点分别核对。 */
 export function doorDeliveryEndpointIssue(order: Order, endpoint: TransportReference, version: TransportRecord | undefined, projectEnd?: TransportReference) {
   const quote = order.acceptedQuote;
@@ -117,6 +123,7 @@ export function validateQuoteForReview(input: unknown, demand: Demand, share: De
     || quote.collectionAccount.state !== "verified" || quote.collectionAccount.accountName !== quote.seller.legalName || quote.collectionAccount.currency !== "CNY") conflict("报价须引用已核实的签约企业收款账户，代理收款需另有正式安排");
   validateShareAllocations(demand.payload, share.allocations);
   validateContractMeasurementTolerances(quote.terms, payloadForShare(demand.payload, share.allocations));
+  validateMaterialDirectory(quote.terms);
   if (new Set(quote.lines.map(line => line.lineId)).size !== quote.lines.length || quote.lines.some(line => line.billingInput.lineId !== line.lineId)) conflict("报价费用行编号必须唯一并与原计费输入一致");
   for (const line of quote.lines) {
     if (new Set(line.demandLineIds).size !== line.demandLineIds.length || line.demandLineIds.some(id => !share.allocations.some(value => value.lineId === id))) conflict("费用必须关联本需求份额的真实货物或服务行");

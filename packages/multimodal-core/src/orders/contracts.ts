@@ -91,12 +91,17 @@ export const CONTRACT_DELIVERY_LABELS = { station_delivery: "站点交付", cust
 export const ContractContainerReturnTerm = z.object({ reference: title, version: title,
   responsibility: z.enum(["return", "expense", "return_and_expense"]), evidence: TransportEvidence }).strict();
 export type ContractContainerReturnTerm = z.infer<typeof ContractContainerReturnTerm>;
+/** 目录随正式报价由客户接受。补充原件按约定逐项核对，不能用空目录替代适用的原业务凭据。 */
+export const ContractMaterialDirectory = z.object({ reference: title, evidence: TransportEvidence,
+  originals: z.array(z.object({ name: title, issuer: title, scope: title }).strict()).max(100) }).strict();
+export type ContractMaterialDirectory = z.infer<typeof ContractMaterialDirectory>;
 export const ContractTerms = z.object({ paymentMode: z.enum(["prepaid", "deposit_balance", "monthly"]), paymentMilestones: z.array(PaymentMilestone).min(1).max(20),
   deliveryMethod: ContractDeliveryMethod.optional(),
   invoiceAgreement: TransportEvidence, lossAndCompensation: TransportEvidence, insuranceArrangement: TransportEvidence,
   customerSignatureRequired: z.boolean(), enterpriseSignatureRequired: z.boolean(), completionCondition: TransportEvidence,
   trunkFormation: TrunkFormationCondition.optional(), measurementTolerances: z.array(ContractMeasurementTolerance).max(100).optional(),
-  containerReturnTerms: z.array(ContractContainerReturnTerm).min(1).max(20).optional() }).strict();
+  containerReturnTerms: z.array(ContractContainerReturnTerm).min(1).max(20).optional(),
+  materialDirectory: ContractMaterialDirectory.optional() }).strict();
 export type ContractTerms = z.infer<typeof ContractTerms>;
 export const QuotedLine = z.object({ lineId: z.string().trim().min(1).max(80), title,
   demandLineIds: z.array(Id).min(1).max(100), routeReferences: z.array(TransportReference).max(30), billingInput: BillingCalculationLine,

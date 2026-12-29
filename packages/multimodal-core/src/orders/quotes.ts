@@ -5,7 +5,7 @@ import { MultimodalError } from "../contracts";
 import { AcceptQuote, DemandSchema, DemandShareSchema, InquiryTargetSchema, OrderSchema, QuoteSchema, ReceiveInquiry, ReviewQuote, SaveQuote, SubmitQuote, type Order, type Quote, type DemandShare, type OrdersReceipt } from "./contracts";
 import type { OrdersContext } from "./ports";
 import { expectedOrderRevision, orderConflict, orderDenied, ordersOperationFingerprint, OrdersWorkflow } from "./context";
-import { assertQuoteAcceptable, assertQuotePricingForReview, payloadForShare, validateQuoteForReview } from "./rules";
+import { assertQuoteAcceptable, assertQuotePricingForReview, payloadForShare, validateMaterialDirectory, validateQuoteForReview } from "./rules";
 import { OrdersProjects } from "./projects";
 import { customerQuote } from "./projections";
 import { retireQuoteIn, retireShareQuotesIn } from "./quote-retirement";
@@ -54,6 +54,7 @@ export class OrdersQuotes {
       const seller = await workflow.enterprise(context, enterpriseId, "orders:manage", true, true);
       const { inquiry, demand, share, projectScope } = await this.source(context, parsed.inquiryId, enterpriseId);
       validateContractMeasurementTolerances(parsed.terms, payloadForShare(demand.payload, share.allocations));
+      validateMaterialDirectory(parsed.terms);
       const useTerms = parsed.terms.containerReturnTerms;
       if (useTerms && (demand.payload.kind !== "transport" || new Set(useTerms.map(term => JSON.stringify([term.reference, term.version]))).size !== useTerms.length))
         orderConflict("原用箱条款只能用于运输报价，约定编号和版本不能重复");
