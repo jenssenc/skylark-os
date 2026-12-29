@@ -125,6 +125,11 @@ export interface SettlementSupplierRefundBasis extends SettlementRefundFact {
   feeCreditAvailableAmount?: string;
 }
 export interface SettlementCloseoutFact {
+  /** 运输合同及履约来源的核对结果。后续付款、费用、变更、成本和票据仍须逐层复核。 */
+  transportScopeReasons?: string[];
+  /** 只在原结单事务内用于逐单匹配委托，不把受托方的运输明细投影到对客账。 */
+  transportWaybills?: Array<Pick<import("../waybills/contracts").Waybill, "id" | "revision" | "state" | "planId" | "segmentId" | "operatorEnterpriseId" | "commissionId" | "commissionVersion">>;
+  transportExecution?: Pick<import("./contracts").TransportSettlementScope, "selfWaybills" | "commissionedWaybills">;
   /** 仅原独立服务合同的计费范围和验收。退款、成本等参加者仍可独立阻断结清。 */
   serviceScopeReasons?: string[];
   /** 实际来源返回的待办；从原账重新形成，不作为历史报告的第二套结论。 */
@@ -134,7 +139,7 @@ export interface SettlementCloseoutFact {
   tenantId: string; enterpriseId: string; business: BusinessReference; fulfillmentComplete: boolean | null;
   documentsComplete: boolean | null; invoicesComplete: boolean | null; financialSourceComplete: boolean;
   reasons: string[]; sourceVersion: string;
-  /** 独立服务在票据明细装配前固定原财务来源，后续逐层并入核准、对账和红冲依据。 */
+  /** 按原财务来源逐层并入核准、对账和红冲依据。 */
   financialSourceVersion?: string;
   details?: CloseoutDetails;
   contractFees?: import("./contracts").CloseoutContractFees;

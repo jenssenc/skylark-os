@@ -27,7 +27,7 @@ import { ClaimMovements } from "./claim-movement";
 import { claimMovementSource, isClaimMovement, type ClaimMovementSource } from "./claim-movement-source";
 import { claimInvoiceLabel, SettlementChargeBasis } from "./charge-basis";
 import { latestChargePriceReview } from "./charge-source";
-import { CloseoutAdditionalFeeReview, CloseoutChecklist, CloseoutContractFeeReview, CloseoutLines, CloseoutSettlementReview, MeasuredPrepaidReview } from "./closeout-review";
+import { CloseoutAdditionalFeeReview, CloseoutChecklist, CloseoutContractFeeReview, CloseoutLines, CloseoutSettlementReview, MeasuredPrepaidReview, TransportCostReview } from "./closeout-review";
 import { feeCreditRefundDestination, refundChangeApprovalAction } from "./refund-change-approvals";
 import { refundFollowupAction } from "./refund-followups";
 import { invoiceBasisAction } from "../invoices/charge-flow";
@@ -495,6 +495,12 @@ function reportEntries(report: Closeout) {
   const status = (value: boolean | null) => value === null ? "待核" : value ? "完成" : "未完成";
   put("业务", report.business.id, "履约、单证、票据", [report.fulfillmentComplete, report.documentsComplete, report.invoicesComplete].map(status).join(" / "));
   const service = report.business.kind === "service";
+  if (report.transportScope) {
+    const scope = report.transportScope;
+    put("运输执行", report.business.id, "已完成运单", `自营 ${scope.selfWaybills} 张，委托 ${scope.commissionedWaybills} 张`);
+    for (const cost of scope.costs) put("自营成本", cost.id, "本合同分摊",
+      `${cost.amount} 元，${cost.taxStatus === "estimated" ? "税务暂估" : "税务已核实"}${cost.replacesId ? "，更正前 " + cost.replacesId : ""}`);
+  }
   for (const row of report.details?.quantities ?? []) {
     const unit = service ? row.unit : transportUnit(row.unit);
     const qty = (n: string | null | undefined) => n == null ? "待核" : `${n} ${unit}`;
@@ -676,6 +682,7 @@ function SettlementCloseout() {
       </ListSection>
       <CloseoutChecklist report={value.current} review={value.financialReview} />
       <MeasuredPrepaidReview review={value.prepaidReview} history={value.history} />
+      <TransportCostReview report={value.current} />
       <CloseoutLines rows={value.lineSummary} />
       <CloseoutSettlementReview review={value.financialReview} enterpriseId={enterpriseId} business={value.current.business} disabled={selectionChanged || query.fetchStatus !== "idle" || downloading} />
       {compared && compared.id === reopenedId && <ReportChanges key={compared.id} saved={compared} current={value.current} />}
@@ -725,7 +732,9 @@ function SettlementCloseout() {
         { title: "版本", dataIndex: "version" }, { title: "保存用途", key: "purpose", render: (_, row) => row.prepaidFinalization ? "实测费用核定" : row.financialState === "settled" ? "正式结清确认" : "阶段报告" },
         ...(value.history.some(row => row.prepaidFinalization) ? [{ title: "原实测结算", key: "prepaid", render: (_: unknown, row: Closeout) => row.prepaidFinalization
           ? <>{money(row.prepaidFinalization.scope.finalGross)} · {row.prepaidFinalization.reference} · {row.prepaidFinalization.cutoffEvidence}</> : "—" }] : []),
-        { title: "保存时间", dataIndex: "createdAt", render: at }, { title: "原依据", dataIndex: "evidence" },
+        { title: "保存时间", dataIndex: "createdAt", render: at }, { title: "原依据", key: "evidence", render: (_, row) => row.transportProof
+          ? <>{row.evidence}<div>截止凭据 {row.transportProof.cutoffReference}</div><div>交易和迟来费用 {row.transportProof.additionalEvidence}</div><div>成本 {row.transportProof.costEvidence}</div></>
+          : row.evidence },
         { title: "操作", ...columnRole.actions(176), render: (_, row) => <RowActions>
           <RowAction disabled={downloading || selectionChanged || query.fetchStatus !== "idle"} onClick={() => setComparedId(compared?.id === row.id ? null : row.id)}>{compared?.id === row.id ? "收起差异" : "对比当前"}</RowAction>
           <ActionButton label="导出此版本" intent="review" variant="secondary" disabled={downloading || selectionChanged || query.fetchStatus !== "idle"} onAction={() => download(row.id)} />

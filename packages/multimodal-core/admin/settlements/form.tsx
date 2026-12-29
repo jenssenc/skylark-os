@@ -18,7 +18,7 @@ import { revenueReversalSource, RevenueReversalReview } from "./revenue-reversal
 import { closeoutEvidenceSelection, type AttachmentActivity } from "../attachments";
 import { CloseoutFormAttachments } from "./attachments";
 import { ClaimMovementSelector } from "./claim-movement";
-import { closeoutFeeLocator, closeoutFeeSelection, CloseoutReview, CloseoutSettlementReview, MeasuredPrepaidReview, sameCloseoutFeeSource } from "./closeout-review";
+import { closeoutFeeLocator, closeoutFeeSelection, CloseoutReview, CloseoutSettlementReview, MeasuredPrepaidReview, sameCloseoutFeeSource, TransportCostReview } from "./closeout-review";
 import { latestChargePriceReview, OrderFeeSourceFields, RefreshOrderFeeReview, RetainChargeTotalFields } from "./charge-source";
 import { CommissionFeeSourceFields } from "./commission-source";
 import { ConfirmedChargeSelect } from "./charge-select";
@@ -398,6 +398,13 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
         }
         delete fields.prepaidReference;
         delete fields.prepaidCutoffEvidence;
+        if (fields.confirmFinancialSettlement === true && closeoutValue.transportScope) {
+          fields.transportProof = { expectedVersion: reviewedCloseout!.version, cutoffReference: fields.cutoffReference,
+            additionalEvidence: fields.additionalEvidence, costEvidence: fields.costEvidence };
+        }
+        delete fields.cutoffReference;
+        delete fields.additionalEvidence;
+        delete fields.costEvidence;
         fields.sourceFingerprint = reviewedCloseout!.fingerprint;
       }
       if (kind === "save-movement" && movementPurpose === "claim" && !MoneyMovementFields.shape.claim.unwrap().safeParse(fields.claim).success)
@@ -819,9 +826,21 @@ function SettlementForm({ scopedCloseout = false, fromCloseoutFee = false }: { s
           : attachmentBusiness.success ? <QueryState loading={closeoutQuery.isPending || closeoutQuery.isFetching} error={closeoutQuery.error}
           onRetry={() => closeoutQuery.refetch({ throwOnError: true })}>
           {closeoutView && <MeasuredPrepaidReview review={prepaidReview} history={closeoutView.history} />}
+          {closeoutValue && <TransportCostReview report={closeoutValue} />}
           {closeoutValue && <><CloseoutSettlementReview review={closeoutFinancialReview} enterpriseId={enterpriseId} business={closeoutValue.business} disabled={editor.busy || operation.busy || operation.unknown} />
             <CloseoutReview value={closeoutValue} disabled={editor.busy || operation.busy || operation.unknown} /></>}
         </QueryState> : <Alert type="info" title="填写原业务后读取当前结单依据" />}
+        {reportAction === true && attachmentBusiness.success && attachmentBusiness.data.kind === "transport" && <FormSection key={currentAttachmentScope} title="运输财务结清依据">
+          <Form.Item name="cutoffReference" label="本合同结算截止凭据编号" preserve={false} rules={[{ required: true, whitespace: true }]}>
+            <Input maxLength={160} disabled={locked} />
+          </Form.Item>
+          <Form.Item name="additionalEvidence" label="销售、采购变更及附加和迟来费用的核清依据" preserve={false} rules={[{ required: true, whitespace: true }]}>
+            <Input.TextArea maxLength={2000} disabled={locked} />
+          </Form.Item>
+          <Form.Item name="costEvidence" label="自营成本、共用成本分摊或不适用的原始依据" preserve={false} rules={[{ required: true, whitespace: true }]}>
+            <Input.TextArea maxLength={2000} disabled={locked} />
+          </Form.Item>
+        </FormSection>}
         {confirmingPrepaid && <FormSection title="核定实测结算依据">
           <Alert type="info" title="请逐行核对实测、变更、附加费和迟来费用" description="保存后可按原收款办理余款退还或双方确认结转。整单结清、付款和开票另行办理。" />
           <Form.Item name="prepaidReference" label="最终结算凭据编号" preserve={false} rules={[{ required: true, whitespace: true }]}>
