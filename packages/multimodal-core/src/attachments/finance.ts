@@ -207,7 +207,7 @@ export function createFinanceAttachmentSources<Native>(files: AttachmentFiles<Na
   };
   const settlementAttachment: SettlementSources["attachment"] = async (store, access, enterpriseId, id, use) => {
     const { proof } = await inspect(inContext(store, access, use?.write === true), enterpriseId, id, "closeout", use ? [{ scene: "closeout_business", enterpriseId, id: use.business.id }] : undefined);
-    return { tenantId: access.tenantId, enterpriseId, attachmentId: proof.fileId, fileName: proof.fileName };
+    return { tenantId: access.tenantId, enterpriseId, attachmentId: proof.fileId, fileName: proof.fileName, version: proof.version, sha256: proof.sha256 };
   };
   return { authorizeTargetIn, assertAssetIn, invoiceAttachment, settlementAttachment };
 }

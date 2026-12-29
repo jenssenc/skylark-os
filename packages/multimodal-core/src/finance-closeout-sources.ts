@@ -119,14 +119,17 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
         transportScopeReasons.push("请核清本合同交接、签收、变更、实物去向及未决责任");
       if (facts.returnPending) transportScopeReasons.push("请核清合同约定的用箱周期、原场站实收和箱况");
     }
-    const reasons = business.kind === "transport" ? [...transportScopeReasons, "履约必需单证范围待核"]
+    const basis = facts.contract === "effective" && quote?.terms.materialDirectory && quote.enterpriseId === enterpriseId
+      && quote.tenantId === access.tenantId ? { quoteId: quote.id, quoteVersion: quote.version, directory: quote.terms.materialDirectory } : undefined;
+    const reasons = business.kind === "transport" ? [...transportScopeReasons, ...(!basis ? ["履约必需单证范围待核"] : [])]
       : [...service?.reasons ?? ["独立服务逐项验收完成依据待核"],
         ...(!directService ? ["须核实独立服务合同生效、固定收费范围及其变更"] : []),
         ...(!accepted ? ["独立服务须逐行取得客户验收回执后核清费用范围"] : [])];
     return { tenantId: access.tenantId, enterpriseId, business,
       ...(business.kind === "service" ? { serviceScopeReasons: [...reasons] } : { transportScopeReasons }),
       fulfillmentComplete: service?.fulfillmentComplete ?? facts.fulfillment?.fulfillmentComplete ?? null,
-      // 验收回执只证明服务交付。合同应备单证没有完整目录，逐份列出且保留待核。
+      ...(basis ? { materials: { ...basis, key: requestFingerprint({ tenantId: access.tenantId, enterpriseId, business, ...basis }) } } : {}),
+      // 合同目录限定补件范围。文件关联本身不能证明单证有效。
       documentsComplete: null, invoicesComplete: null,
       financialSourceComplete: business.kind === "service" ? directService && accepted : transportScopeReasons.length === 0,
       sourceVersion: requestFingerprint({ kind: "original-order-closeout-v1", ...facts }), reasons };

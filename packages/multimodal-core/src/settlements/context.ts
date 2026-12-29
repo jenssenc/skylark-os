@@ -129,7 +129,15 @@ export class SettlementContextRunner {
       await this.sources.closeoutDetailsRead(context, value.business, value.details);
     }
     await assertSettlementReceiptAuthority(context, this.sources, { kind: "closeout", value });
+    for (const file of value.materials?.files ?? []) {
+      const current = await this.sources.attachment?.(store, access, enterprise.id, file.attachmentId, { business: value.business, write });
+      if (!value.materials?.directory.originals[file.position] || !current || current.tenantId !== access.tenantId
+        || current.enterpriseId !== enterprise.id || current.attachmentId !== file.attachmentId || current.fileName !== file.fileName
+        || current.version !== file.version || current.sha256 !== file.sha256)
+        throw new MultimodalError("denied", "无法核对成交目录所关联的原版文件");
+    }
     for (const attachment of value.details?.attachments ?? []) {
+      if (value.materials?.files.some(file => file.attachmentId === attachment.attachmentId && file.fileName === attachment.fileName)) continue;
       const current = await this.sources.attachment?.(store, access, enterprise.id, attachment.attachmentId, { business: value.business, write });
       if (!current || current.tenantId !== access.tenantId || current.enterpriseId !== enterprise.id || current.attachmentId !== attachment.attachmentId || current.fileName !== attachment.fileName)
         throw new MultimodalError("denied", "当前身份不可读取原结单文件");
