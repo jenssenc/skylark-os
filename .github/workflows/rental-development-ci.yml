@@ -281,6 +281,7 @@ jobs:
             tests/ai-native-confirmation-checkpoint.test.cjs \
             tests/ai-native-gateway-budget-composition.test.cjs \
             tests/ai-native-gateway-accounting-facts.test.cjs \
+            tests/ai-native-gateway-invocation-binding.test.cjs \
             tests/ai-native-profile-storage-integration.test.cjs \
             tests/ai-native-provider-profile.test.cjs \
             tests/ai-native-scope-resolution.test.cjs \

@@ -31,6 +31,10 @@ export { BudgetGatewayAdapter, isPlatformGatewayContext, type GatewayBudgetReser
   type BudgetGatewayInvocationBinding, type PlatformGatewayContext, type BudgetGatewayContext,
   type BudgetGatewayBindingSource, type BudgetGatewayLifecycle, type BudgetGatewayUsageBoundary }
   from './budget-gateway-adapter';
+export { gatewayBudgetPrincipal, gatewayOperatorTenantBudgetPrincipal, gatewayPlatformBudgetPrincipal,
+  type GatewayPlatformBudgetPrincipal } from './gateway-budget-principal';
+export { OperatorTenantInvocationStore, readGatewayConfigurationProfile, type GatewayInvocationReader,
+  type OperatorTenantInvocationChecks, type RegisterGatewayInvocation } from './prisma-gateway-invocation.store';
 export { PersistentGatewayBudget } from './persistent-gateway-budget';
 export { PrismaGatewayAccountingFacts, checkedAccountingCall, type GatewayActualUsagePricing,
   type GatewayAccountingFacts } from './prisma-gateway-accounting-facts';
