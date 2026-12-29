@@ -264,6 +264,21 @@ export function createPostgresCrmOpportunityExecution<Tx extends PlatformCoreTra
       AND COALESCE((o.value #>> '{status}'),'open')='open'`;
     const result = await work({
       fields, pipeline: version => store.pipeline(version),
+      timeZone: async () => {
+        const settings = await store.settings();
+        if (!settings) throw new CrmError("not_initialized", "CRM 尚未完成首次设置");
+        return settings.timeZone;
+      },
+      dueRows: async (through, after, limit) => {
+        const date = sql`(o.value #>> '{expectedCloseDate}')`;
+        const rows = await tx.$queryRaw<Array<ValueRow & { customerId: string; customerName: string }>>(sql`
+          SELECT o.id,o.revision,o."pipeline_version" AS "pipelineVersion",o.value,o."customer_id" AS "customerId",c.name AS "customerName"
+          ${ownOpen} AND ${date} <= ${through}
+          ${after ? sql`AND (${date},o.id) > (${after.expectedCloseDate},${after.opportunityId})` : empty}
+          ORDER BY ${date},o.id LIMIT ${limit} FOR SHARE`);
+        return rows.map(row => ({ customerName: CrmCustomerNameSchema.parse(row.customerName),
+          opportunity: decodeOpportunity(row, lease.userId, row.customerId) }));
+      },
       currentVersion: async () => {
         const settings = await store.settings();
         if (!settings) throw new CrmError("not_initialized", "CRM 尚未完成首次设置");

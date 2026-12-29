@@ -15,6 +15,7 @@ import { CRM_CORE_ID, CRM_CORE_VERSION, CrmConfigurationSchema, CrmCurrencySchem
   CrmReceiptLookupSchema, CrmSettingsInputSchema, CrmSettingsReceiptSchema, CrmTimeZoneSchema,
   UpdateCrmSettingsSchema, initialCrmPipeline, type CrmSettingsInput } from "@rental-os/crm-core/contracts";
 import { crmCustomerPages } from "./customers";
+import { CrmBriefingPage } from "./briefing";
 import { crmCustomerArchivePages } from "./customer-archive";
 import { crmContactPage } from "./contacts";
 import { crmContactPointPages } from "./contact-points";
@@ -283,6 +284,8 @@ function CrmSettingsPage({ tenantId, userId, openPolicy }: { tenantId: string; u
 export function createCrmAdmin({ renewalPolicy = false }: { renewalPolicy?: boolean } = {}): PlatformCoreAdminContribution<ComponentType> {
   return { coreId: CRM_CORE_ID, implementationVersion: CRM_CORE_VERSION,
     agentPreview: createCrmAgentPreview, agentPreparation: createCrmAgentPreparation, agentTaskSources: createCrmAgentTaskSources, pages: [
+    { id: "briefing", path: "/briefing", title: { default: "今日经营", translations: { "en-US": "My day" } },
+      menu: { order: 5 }, permissions: [{ resource: "customer", action: "read" }], component: CrmBriefingPage },
     { id: "settings", path: "/settings", title: { default: "CRM 设置", translations: { "en-US": "CRM settings" } },
       purpose: "configuration", menu: { order: 10 }, permissions: [], component: renewalPolicy ? () => <CrmSetupPage renewalPolicy /> : CrmSetupPage },
     { id: "pipeline-settings", path: "/settings/pipeline", title: { default: "销售流程", translations: { "en-US": "Sales pipeline" } },

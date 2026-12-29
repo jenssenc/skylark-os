@@ -56,6 +56,17 @@ export const CrmRenewalReviewSchema = z.object({
   }).strict()).max(10),
 }).strict();
 export type CrmRenewalReview = z.infer<typeof CrmRenewalReviewSchema>;
+
+/** 一次只看本人当前一小批客户。订单期限由原 Core 判断，不向首页复制单据或客户正文。 */
+export const CrmReturnWindowQuerySchema = z.object({
+  after: CrmIdSchema.optional(), search: z.string().trim().min(1).max(160).optional()
+}).strict();
+export const CrmReturnWindowSchema = z.object({
+  observedAt: renewalTime, through: renewalTime, examined: z.number().int().min(0).max(5), next: CrmIdSchema.optional(),
+  rows: z.array(z.object({ customerId: CrmIdSchema, name: CrmCustomerNameSchema, revision: CrmRevisionSchema,
+    firstDue: renewalTime.nullable(), due: z.number().int().min(0).max(10),
+    coverage: z.enum(["linked", "unverified"]) }).strict()).max(5)
+}).strict();
 export const CrmPartySchema = z.object({ tenantId: CrmIdSchema, id: CrmIdSchema,
   kind: CrmPartyKindSchema, name: CrmCustomerNameSchema, revision: CrmRevisionSchema,
   mergedIntoId: CrmIdSchema.optional(), mergedAt: z.string().datetime({ precision: 3 }).optional(),

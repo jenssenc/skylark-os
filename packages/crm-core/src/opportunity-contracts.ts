@@ -151,6 +151,16 @@ export const CrmOpportunityBoardQuerySchema = z.object({
   pipelineVersion: CrmRevisionSchema.optional(), after: CrmIdSchema.optional(), versionsBefore: CrmRevisionSchema.optional(),
   limit: z.number().int().min(1).max(50).default(30)
 }).strict();
+// 经营首页按租户日历跨流程版本读，不带出金额、概率、客户联系资料或可执行指令。
+const closePosition = z.object({ expectedCloseDate: CrmOpportunityDateSchema, opportunityId: CrmIdSchema }).strict();
+export const CrmOpportunityDueQuerySchema = z.object({ after: closePosition.optional(),
+  limit: z.number().int().min(1).max(30).default(10) }).strict();
+export const CrmOpportunityDuePageSchema = z.object({
+  asOf: z.string().datetime(), today: CrmOpportunityDateSchema, through: CrmOpportunityDateSchema,
+  timeZone: z.string().min(1).max(80), next: closePosition.optional(),
+  rows: z.array(closePosition.extend({ revision: CrmRevisionSchema, title, customerName: CrmCustomerNameSchema,
+    customerId: CrmIdSchema, stageName: z.string().min(1).max(80), pipelineVersion: CrmRevisionSchema })).max(30)
+}).strict();
 export const CrmOpportunityBoardSchema = z.object({
   pipeline: pipelineView, currentVersion: CrmRevisionSchema, versions: z.array(CrmRevisionSchema).max(30),
   nextVersionPage: CrmRevisionSchema.optional(), next: CrmIdSchema.optional(), canRedirect: z.boolean(),

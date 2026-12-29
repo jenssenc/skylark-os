@@ -6,7 +6,8 @@ import {
   CrmOpportunityReceiptSchema, CrmOpportunityTimelineQuerySchema, CrmOpportunityTimelineSchema,
   CloseCrmOpportunitySchema, ReopenCrmOpportunitySchema, CrmOpportunityCloseHistorySchema,
   CrmOpportunityMigrationPreviewSchema, PreviewCrmOpportunityMigrationSchema, MigrateCrmOpportunitySchema,
-  CrmOpportunityStakeholdersSchema, ChangeCrmOpportunityStakeholderSchema, CrmOpportunityBoardQuerySchema, CrmOpportunityBoardSchema
+  CrmOpportunityStakeholdersSchema, ChangeCrmOpportunityStakeholderSchema, CrmOpportunityBoardQuerySchema, CrmOpportunityBoardSchema,
+  CrmOpportunityDueQuerySchema, CrmOpportunityDuePageSchema
 } from "./opportunity-contracts";
 
 import { ChangeCrmOpportunityTaskSchema, CreateCrmOpportunityTaskSchema, CrmOpportunityPendingTasksSchema,
@@ -19,6 +20,8 @@ const route = { resource: "opportunity", purpose: "business", startsNewBusiness:
 const read = { ...route, permission: "read" } as const;
 const write = { ...route, permission: "update", method: "POST" } as const;
 export const CRM_OPPORTUNITY_HTTP = {
+  opportunityDue: { ...read, method: "POST", path: "opportunity-board/due",
+    body: CrmOpportunityDueQuerySchema, response: CrmOpportunityDuePageSchema, summary: "按企业日历读取本人已过预计成交日及七日内到期的开放商机" },
   opportunityBoard: { ...read, method: "POST", path: "opportunity-board/query",
     body: CrmOpportunityBoardQuerySchema, response: CrmOpportunityBoardSchema, summary: "按流程版本读取本人开放商机看板" },
   opportunityOptions: { ...read, method: "GET", path: `${base}/options`, params: customer,

@@ -22,6 +22,7 @@ type RenewalTasks = NonNullable<CrmHttpApplication["renewalTasks"]> & {
 class BoundCrmHost implements CrmBinding {
   readonly coreId = "crm";
   renewalReview?: CrmHttpApplication["renewalReview"];
+  returnWindow?: CrmHttpApplication["returnWindow"];
   renewalTasks?: RenewalTasks;
   constructor(readonly host: CrmPlatformHost<Tx>) {}
 }
@@ -113,6 +114,17 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
         revalidateOn: mapping.revalidateOn
       };
       if (renewalReads && typeof collaboration.projectCrmRenewalReview === "function") {
+        if (mapping && memberContext && typeof collaboration.createCrmReturnWindow === "function"
+          && typeof rentalCollaboration.rentalMemberOrderReturn === "function") {
+          const readReturns = collaboration.createCrmReturnWindow<Tx>({ mapping, orderReturn: rentalCollaboration.rentalMemberOrderReturn,
+            customer: { principals: bound.host.principals, audit: memberContext.audit,
+              access: new PlatformCoreAccess<Tx>(memberContext.term, memberContext.deployment, memberContext.deploymentForTransaction) } });
+          bound.returnWindow = (principal, query) => {
+            if (principal.audience !== "operator") throw new ForbiddenException("当前主体无法读取归还时间");
+            const member = { ...principal, audience: principal.audience };
+            return input.database.$transaction(tx => readReturns(tx, member, query), { isolationLevel: "ReadCommitted" });
+          };
+        }
         const requireRead = memberContext?.requireAgentRead, selectedAgent = agent;
         if (aiCipher && selectedAgent?.tasks) bound.renewalTasks = selectedAgent.tasks(renewalReads, aiCipher, input.source, connection.definition);
         const review: NonNullable<typeof reviewOn> = async (tx, principal, customerId, query) => {
@@ -150,7 +162,8 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
       return CrmHttpModule.registerFactory({ ...options, useFactory: (host: Host) => {
         const binding = options.useFactory(host);
         if (!(binding instanceof BoundCrmHost)) throw new Error("CRM HTTP缺少由同一适配器创建的原绑定");
-        return { ...binding.host, renewalReview: binding.renewalReview, renewalTasks: binding.renewalTasks };
+        return { ...binding.host, renewalReview: binding.renewalReview, renewalTasks: binding.renewalTasks,
+          returnWindow: binding.returnWindow };
       } });
     }
   };
