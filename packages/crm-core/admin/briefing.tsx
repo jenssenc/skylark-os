@@ -9,6 +9,7 @@ import { Button, Input, QueryState } from "@rental-os/platform-admin/ui";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { CRM_CORE_ID, CrmPendingTaskPageSchema, CrmReturnWindowSchema } from "@rental-os/crm-core/contracts";
 import { CrmOpportunityDuePageSchema } from "@rental-os/crm-core/opportunity-contracts";
+import { CrmPromiseInbox } from "./promise-inbox";
 import "./crm-admin.css";
 
 const visible = () => !document.hidden && navigator.onLine;
@@ -130,14 +131,16 @@ function Briefing() {
   const { text } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
   const canRead = (resource: string) => host.canAccess(CRM_CORE_ID, [{ resource, action: "read" }]);
   const tasks = canRead("task"), deals = canRead("opportunity");
-  const returns = !cores.error && cores.canAccess("rental", []) && canRead("customer-field-name");
+  const names = canRead("customer-field-name");
+  const returns = !cores.error && cores.canAccess("rental", []) && names;
   return <CorePage summary={text("按当前权限核对本人的客户工作。打开页面不会联系客户。", "Review my records. Opening this page never contacts a customer.")}
     actions={[{ id: "customers", kind: "navigate", label: text("客户", "Customers"), to: { coreId: CRM_CORE_ID, pageId: "customers" } },
       { id: "goals", kind: "navigate", label: text("经营目标", "Goals"), permissions: [{ resource: "agent", action: "read" }],
         to: { coreId: CRM_CORE_ID, pageId: "agent-goals" } }]}>
-    {!tasks && !deals && !returns && <p className="crm-uxd-note">{text("可先从客户资料查看获权的跟进记录。", "Start with your available customer records.")}</p>}
-    <div className={tasks && (returns || deals) ? "crm-uxd-detail-grid" : "crm-uxd-stack"}>
-      {(returns || deals) && <div className="crm-uxd-main-col">{returns && <Returns />}{deals && <DueOpportunities />}</div>}
+    {!names && !tasks && !deals && <p className="crm-uxd-note">{text("可先从客户资料查看获权的跟进记录。", "Start with your available customer records.")}</p>}
+    <div className={tasks && (names || deals) ? "crm-uxd-detail-grid" : "crm-uxd-stack"}>
+      {(names || deals) && <div className="crm-uxd-main-col">{names && <CrmPromiseInbox />}
+        {returns && <Returns />}{deals && <DueOpportunities />}</div>}
       {tasks && <div className="crm-uxd-side-col"><MyTasks /></div>}
     </div>
   </CorePage>;

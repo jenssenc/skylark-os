@@ -1,7 +1,7 @@
 /** 事项和原收据复用主关联的客户或线索权限，不开放共享资料或商机旁路。 */
 import { z } from "zod";
 import { CrmIdSchema } from "./contract-values";
-import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmMatterQuerySchema, CrmMatterPageSchema, CrmMatterSummarySchema,
+import { CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmMatterQuerySchema, CrmMatterPageSchema, CrmMatterSummarySchema,
   CrmMatterHistoryQuerySchema, CrmMatterHistorySchema, CrmMatterReceiptSchema, CrmMatterLookupSchema } from "./customer-matter-contracts";
 
 function routes(resource: "customer" | "lead") {
@@ -10,6 +10,7 @@ function routes(resource: "customer" | "lead") {
   const read = { method: "POST", purpose: "business", resource, permission: "read", startsNewBusiness: false, params } as const;
   return {
     summary: { ...read, method: "GET", path: `${root}/summary`, summary: "查看本人当前待答复承诺和超期概况", response: CrmMatterSummarySchema },
+    record: { ...read, method: "GET", params: record, path: `${root}/records/:matterId`, summary: "核对原事项当前修订", response: CrmMatterPageSchema },
     list: { ...read, path: `${root}/query`, summary: "按主关联查询事项与期限", body: CrmMatterQuerySchema, response: CrmMatterPageSchema },
     create: { ...read, permission: "update", path: root, summary: "按原沟通登记所选事项与明确的答复承诺", body: CreateCrmMattersSchema, response: CrmMatterReceiptSchema },
     change: { ...read, permission: "update", params: record, path: `${root}/records/:matterId/change`, summary: "按原修订登记改约、答复或问题处理进度", body: ChangeCrmMatterSchema, response: CrmMatterReceiptSchema },
@@ -19,6 +20,9 @@ function routes(resource: "customer" | "lead") {
 }
 const customer = routes("customer"), lead = routes("lead");
 export const CRM_MATTER_HTTP = {
+  customerPromiseInbox: { method: "POST", purpose: "business", resource: "customer", permission: "read", startsNewBusiness: false,
+    path: "customer-promises/query", summary: "按答复期限查询本人客户的待答复或超期承诺", body: CrmPromiseInboxQuerySchema, response: CrmPromiseInboxPageSchema },
+  customerMatterRecord: customer.record, leadMatterRecord: lead.record,
   customerMatterSummary: customer.summary, customerMatterList: customer.list, customerMatterCreate: customer.create, customerMatterChange: customer.change,
   customerMatterHistory: customer.history, customerMatterReceipt: customer.receipt,
   leadMatterSummary: lead.summary, leadMatterList: lead.list, leadMatterCreate: lead.create, leadMatterChange: lead.change,

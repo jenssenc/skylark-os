@@ -51,7 +51,7 @@ export async function writeCrmMatterVersion(tx: CoreHostSqlTransaction, tenantId
 
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
-  authorize(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+  authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business"; scope?: never }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -133,5 +133,33 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     const result = await work(unit);
     await lease.revalidate();
     return result;
-  }, { isolationLevel: "ReadCommitted" }) };
+  }, { isolationLevel: "ReadCommitted" }),
+    // 清单只查本人负责的当前客户。与事项在同一语句内核对归属，过滤先于游标和条数限制。
+    promises: (principal, { filter, after, limit }, asOf) => input.database.$transaction(async tx => {
+      const lease = await input.authorize(tx, { principal, action: "read", purpose: "business" });
+      const { tenantId, userId } = lease;
+      if (!lease.mattersAvailable || tenantId !== principal.tenantId || userId !== principal.subjectId)
+        throw new CrmError("denied", "当前成员或数据版本不能查询本人承诺");
+      const found = await tx.$queryRaw<Array<Row & { customerId: string; customerName: string }>>(sql`
+        SELECT m.id, m."customer_id" AS "customerId", m."lead_id" AS "leadId", m."owner_id" AS "ownerId", m.state,
+          m.revision, m."next_at" AS "nextAt", m."promise_at" AS "promiseAt", m.value, c.name AS "customerName"
+        FROM "crm_customer_matters" m INNER JOIN "crm_customers" c ON c."tenant_id"=m."tenant_id" AND c.id=m."customer_id"
+        WHERE m."tenant_id"=${tenantId} AND m."owner_id"=${userId} AND m.state='open' AND m."promise_at" IS NOT NULL
+          AND c."owner_id"=${userId} AND c.archived=FALSE AND c.value->'mergedIntoId' IS NULL
+          AND c.value->>'tenantId'=c."tenant_id" AND c.value->>'id'=c.id AND c.value->>'ownerId'=c."owner_id"
+          AND c.value->>'archived'='false' AND c.value->>'name'=c.name
+          ${filter === "overdue" ? sql`AND m."promise_at"<${utc(asOf)}` : empty}
+          ${after ? sql`AND (m."promise_at",m.id)>(${utc(after.dueAt)},${after.id})` : empty}
+        ORDER BY m."promise_at",m.id LIMIT ${limit + 1}`);
+      const result = found.map(row => {
+        const matter = decode(row, { objectType: "customer", objectId: row.customerId }), promise = matter.commitment;
+        if (!promise || promise.settlement || matter.state !== "open" || matter.ownerId !== userId)
+          throw new CrmError("state_conflict", "承诺状态和事项不一致，请核对原记录");
+        return { id: matter.id, revision: matter.revision, customerId: row.customerId, customerName: row.customerName,
+          reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
+      });
+      await lease.revalidate();
+      return result;
+    }, { isolationLevel: "ReadCommitted" })
+  };
 }

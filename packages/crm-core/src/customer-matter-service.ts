@@ -4,6 +4,7 @@ import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
+  CrmPromiseInboxQuerySchema, CrmPromiseInboxPageSchema, type CrmPromiseInboxQuery, type CrmPromiseInboxRow,
   CrmMatterQuerySchema, CrmMatterReceiptSchema, CrmMatterSchema, CrmMatterScopeSchema, type ChangeCrmMatter,
   type CrmMatter, type CrmMatterQuery, type CrmMatterReceipt, type CrmMatterScope, type CrmMatterSummary,
   type CrmMatterVersion } from "./customer-matter-contracts";
@@ -20,6 +21,7 @@ export interface CrmMatterUnit {
   save(receipt: CrmMatterReceipt, fingerprint: string): Promise<void>;
 }
 export interface CrmMatterExecution {
+  promises(principal: CorePrincipal, query: CrmPromiseInboxQuery, asOf: string): Promise<CrmPromiseInboxRow[]>;
   run<T>(request: CrmMatterRequest, work: (unit: CrmMatterUnit) => Promise<T>): Promise<T>;
 }
 
@@ -89,6 +91,21 @@ export class CrmCustomerMatterService {
     work: (unit: CrmMatterUnit) => Promise<T>, purpose: CrmMatterRequest["purpose"] = "business") {
     if (principal.audience !== "operator") throw new CrmError("denied", "事项须由当前后台成员办理");
     return this.execution.run({ principal, scope: CrmMatterScopeSchema.parse(scope), action, purpose }, work);
+  }
+  async promises(principal: CorePrincipal, input: unknown) {
+    if (principal.audience !== "operator") throw new CrmError("denied", "仅后台本人可查待答复承诺");
+    const query = CrmPromiseInboxQuerySchema.parse(input), asOf = this.now().toISOString();
+    const found = await this.execution.promises(principal, query, asOf);
+    const rows = found.slice(0, query.limit), last = rows.at(-1);
+    return CrmPromiseInboxPageSchema.parse({ asOf, rows,
+      next: found.length > rows.length && last ? { dueAt: last.dueAt, id: last.id } : undefined });
+  }
+  record(principal: CorePrincipal, scope: CrmMatterScope, id: string) {
+    return this.run(principal, scope, "read", async unit => {
+      const row = await this.current(unit, id);
+      return CrmMatterPageSchema.parse({ rows: [row], summary: await unit.summary(this.now().toISOString()),
+        parentRevision: unit.parentRevision, archived: unit.archived });
+    });
   }
   summary(principal: CorePrincipal, scope: CrmMatterScope) {
     return this.run(principal, scope, "read", unit => unit.summary(this.now().toISOString()));
