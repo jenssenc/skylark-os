@@ -51,14 +51,18 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     if (!observed) return undefined;
     // 更正摘要来自已列原票事实，不重复计入原报告指纹，避免相同原件的旧版因新增摘要被误判变化。
     const { correctionVersion, ...invoices } = observed.invoices;
+    const transportWaybills = "waybills" in observed.transport.facts ? observed.transport.facts.waybills.map(row => ({
+      id: row.id, revision: row.revision, state: row.state, planId: row.planId, segmentId: row.segmentId,
+      operatorEnterpriseId: row.operatorEnterpriseId, commissionId: row.commissionId, commissionVersion: row.commissionVersion
+    })) : undefined;
     const sourceVersion = requestFingerprint({ kind: "original-closeout-details-v1", ...observed, invoices,
       transport: { ...observed.transport, ...closeoutReferenceRows(observed.transport) } });
     return { ...(correctionVersion ? { correctionVersion } : {}),
+      ...(transportWaybills ? { transportWaybills } : {}),
       details: CloseoutDetails.parse({ sourceVersion, quantities: observed.transport.quantities, documents: observed.transport.documents,
       exceptions: observed.transport.exceptions, invoiceObligations: observed.invoices.invoiceObligations,
       ...(invoices.claimInvoices ? { claimInvoices: invoices.claimInvoices } : {}), attachments: [] }),
-      reasons: [...observed.transport.reasons, ...invoices.reasons, ...(business.kind === "transport"
-        ? ["票据明细仅覆盖本合同已入账费用及原核准开票依据，全部应收应付和迟来费用仍须原完整来源确认"] : [])] };
+      reasons: [...observed.transport.reasons, ...invoices.reasons] };
   };
   // 仅核当前原对象关系和岗位。旧报告不要求当前数量、票额或版本与保存时相同。
   const assertReadIn: CloseoutDetailsParticipant["assertReadIn"] = async (context, business, details) => {
@@ -140,9 +144,11 @@ export function createCloseoutDetailsParticipant<Native extends object>(options:
     const current = await original?.(store, access, enterpriseId, business);
     if (requestFingerprint(current ?? null) !== requestFingerprint(source)) settlementConflict("结单原完整性来源在读取明细时变化");
     const sourceVersion = requestFingerprint({ original: source.sourceVersion, details: result.details.sourceVersion });
-    // 整份报告仍绑定每次开票与交付。独立服务的原合同、履约、理赔、退款和成本在本层之前已核定。
-    return { ...source, sourceVersion, ...(business.kind === "service" && result.correctionVersion
-        ? { financialSourceVersion: requestFingerprint([source.sourceVersion, result.correctionVersion]) } : {}),
+    // 运输财务只跟踪本合同执行及票据更正，后补蓝票、下载或补传无关单证只换报告版本。
+    const financeScope = business.kind === "service" ? [source.sourceVersion, result.correctionVersion]
+      : [source.sourceVersion, result.transportWaybills?.filter(row => row.state !== "draft" && row.state !== "deleted"), result.correctionVersion];
+    return { ...source, sourceVersion, ...(result.transportWaybills ? { transportWaybills: result.transportWaybills } : {}),
+      ...(result.correctionVersion ? { financialSourceVersion: requestFingerprint(financeScope) } : {}),
       details: { ...result.details, sourceVersion }, reasons: [...new Set([...source.reasons, ...result.reasons])] };
   } };
 }

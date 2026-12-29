@@ -27,6 +27,28 @@ export function MeasuredPrepaidReview({ review, history }: { review?: CloseoutPr
   </FormSection>;
 }
 
+export function TransportCostReview({ report }: { report: Closeout }) {
+  const scope = report.transportScope;
+  if (!scope) return null;
+  return <FormSection title="本合同实际执行与成本范围">
+    <RecordFacts items={[
+      { key: "revision", label: "合同版本", value: `第 ${scope.orderRevision} 版` },
+      { key: "own", label: "自营完成运单", value: `${scope.selfWaybills} 张` },
+      { key: "commission", label: "委托完成运单", value: `${scope.commissionedWaybills} 张` },
+      { key: "additional", label: "附加及迟来费用", value: `已核准 ${scope.additionalCount} 行` },
+      { key: "costs", label: "有效成本分摊", value: `已列 ${scope.costs.length} 笔` },
+      { key: "amount", label: "本合同已列直接成本", value: scope.directCost === null ? "未列分摊" : <DataTableMoney formatted={`CNY ${scope.directCost}`} /> }
+    ]} />
+    {!!scope.costs.length && <Table rowKey="id" dataSource={scope.costs} pagination={{ pageSize: 10 }} columns={[
+      { title: "原成本", key: "id", ...columnRole.primary(150), render: (_, row) => <ShortCode value={row.id} /> },
+      { title: "类别", key: "category", render: (_, row) => ({ labour: "人工", fuel: "燃油", toll: "通行费", handling: "装卸", other: "其他" })[row.category] },
+      { title: "本合同分摊金额", key: "amount", ...columnRole.money(145), render: (_, row) => <DataTableMoney formatted={`CNY ${row.amount}`} /> },
+      { title: "税务口径", key: "tax", render: (_, row) => row.taxStatus === "estimated" ? "暂估" : "已核实" },
+      { title: "更正前成本", key: "original", render: (_, row) => row.replacesId ? <ShortCode value={row.replacesId} /> : "—" }
+    ]} />}
+  </FormSection>;
+}
+
 const sideNames = { sales: "销售应收", procurement: "采购应付", compensation: "赔付", recovery: "追偿" };
 export function CloseoutLines({ rows }: { rows?: CloseoutLineSummary[] }) {
   if (!rows?.length) return null;
@@ -73,14 +95,15 @@ function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
   }
   const additional = report.additionalFees, open = additional?.filter(fee => fee.charge?.state !== "confirmed").length;
   const verifiedService = service && fees?.procurementRead === "not_applicable" && !!review && !!report.financialFingerprint && !count("scope");
+  const verifiedTransport = !!report.transportScope && review?.state === "settled" && !count("scope");
   rows.push({ name: "附加与迟来费用", desk: closeoutDesks.additional, expected: "本方核准版本与实际入账",
-    actual: additional ? `核准 ${additional.length} 行，${open} 行未确认` : verifiedService ? "已核对，本合同当前无核准行" : "未列核准行",
-    state: open || count("additional") ? "待处理" : verifiedService || additional ? "已核" : "待核",
+    actual: additional ? `核准 ${additional.length} 行，${open} 行未确认` : verifiedService || verifiedTransport ? "已核对，本合同当前无核准行" : "未列核准行",
+    state: open || count("additional") ? "待处理" : verifiedService || verifiedTransport ? "已核" : "待核",
     next: "核对发生期间、承担方与核准记录" });
   const obligations = details?.invoiceObligations ?? [];
   for (const direction of ["outgoing", "incoming"] as const) {
     const outgoing = direction === "outgoing", lines = obligations.filter(row => row.direction === direction);
-    const noSupplier = !outgoing && !lines.length && verifiedService && !count("invoice")
+    const noSupplier = !outgoing && !lines.length && (verifiedService || verifiedTransport && report.transportScope?.commissionedWaybills === 0) && !count("invoice")
       && !additional?.some(row => row.direction === "payable");
     const pending = lines.filter(row => row.state !== "balanced"), red = pending.filter(row => row.state === "red_required").length;
     const knownGap = pending.some(row => ["red_required", "outstanding", "request_pending", "delivery_pending", "dispute_pending", "difference_pending"].includes(row.state));
@@ -97,7 +120,7 @@ function reportChecks(report: Closeout, review?: FinancialReview): CheckRow[] {
     const pending = count(area);
     rows.push({ name, desk: closeoutDesks[area], expected, next,
       actual: !review ? "未取得核对结果" : pending ? `${pending} 项待处理` : "当前已查范围未见阻断",
-      state: pending ? "待处理" : review && !count("scope") ? "已核" : "待核" });
+      state: pending ? "待处理" : review && !count("scope") && (area !== "cost" || service || verifiedTransport) ? "已核" : "待核" });
   }
   rows.push({ name: "财务结清", desk: closeoutDesks.scope, expected: "本方债权债务、差异及余款处置",
     state: !review ? "待核" : review.state === "settled" ? "已核" : "待处理",

@@ -10,7 +10,7 @@ import type { MultimodalTransportPlansService } from "../../transport-plans/serv
 import type { MultimodalWaybillsService } from "../../waybills/service";
 import type { BusinessReference, CloseoutDetails } from "../contracts";
 import type { SettlementContext, SettlementContextRunner } from "../context";
-import type { SettlementAccess, SettlementSources, SettlementStore } from "../ports";
+import type { SettlementAccess, SettlementCloseoutFact, SettlementSources, SettlementStore } from "../ports";
 
 export type CloseoutDetailsContext = ExceptionsContext & {
   store: ExceptionsContext["store"] & SettlementStore & InvoiceStore;
@@ -30,7 +30,7 @@ export interface CloseoutDetailsOptions<Native extends object> {
 export interface CloseoutDetailsParticipant {
   assertReadIn: NonNullable<SettlementSources["closeoutDetailsRead"]>;
   readIn(context: SettlementContext, business: BusinessReference): Promise<{
-    details: CloseoutDetails; reasons: string[]; correctionVersion?: string;
+    details: CloseoutDetails; reasons: string[]; correctionVersion?: string; transportWaybills?: SettlementCloseoutFact["transportWaybills"];
   } | undefined>;
   wrapCloseoutSource(original: SettlementSources["closeout"]): SettlementSources["closeout"];
 }

@@ -17,10 +17,46 @@ import { assertAppliedChargeQuantityChangeIn } from "./charge-quantity-changes";
 import { tradeFingerprint } from "./charges";
 import { chargeAmounts, moneyCents, settlementConflict } from "./ledger";
 import { confirmedCancellationIn } from "./additional-charge-bases/original";
-import type { SettlementAccess, SettlementFeeFact, SettlementSources, SettlementStore } from "./ports";
+import type { SettlementAccess, SettlementCloseoutFact, SettlementFeeFact, SettlementSources, SettlementStore } from "./ports";
 
 type ContractFee = CloseoutContractFees["rows"][number];
 type Scope = { store: SettlementStore; access: SettlementAccess; enterpriseId: string; business: BusinessReference };
+
+/** 逐运单核本方自营、项目直签或原委托。已接受但没有实际执行的委托仍须确认责任或办理取消。 */
+function transportExecutionIn(enterpriseId: string, waybills: NonNullable<SettlementCloseoutFact["transportWaybills"]>,
+  commissions: ReadonlyMap<string, Commission>, issues: Set<string>) {
+  const executed = new Set<string>();
+  let selfWaybills = 0, commissionedWaybills = 0;
+  for (const bill of waybills) {
+    if (["deleted", "cancelled", "draft"].includes(bill.state)) continue;
+    if (bill.state !== "completed") {
+      issues.add("本合同有运单尚未完成，须核交接、签收与实际执行责任");
+      continue;
+    }
+    if (!bill.commissionId) {
+      if (bill.operatorEnterpriseId !== enterpriseId || bill.commissionVersion !== null)
+        return settlementConflict("直接执行运单与原销售企业或委托范围不符");
+      selfWaybills++;
+      continue;
+    }
+    const commission = commissions.get(bill.commissionId);
+    if (!commission || commission.state !== "accepted" || commission.version !== bill.commissionVersion
+      || commission.planId !== bill.planId || commission.segmentId !== bill.segmentId
+      || (commission.supplierEnterpriseId ?? enterpriseId) !== bill.operatorEnterpriseId) {
+      issues.add("已完成运单缺少相符的原委托接受版本或实际承运主体");
+      continue;
+    }
+    executed.add(commission.id);
+    if (commission.arrangement === "self") selfWaybills++;
+    else commissionedWaybills++;
+  }
+  for (const commission of commissions.values()) {
+    if (commission.state === "accepted" && !executed.has(commission.id))
+      issues.add(`已接受委托 ${commission.id} 尚无相符的完成运单，请核执行或取消责任`);
+  }
+  if (!selfWaybills && !commissionedWaybills) issues.add("本合同尚无可核实的实际完成运单");
+  return { selfWaybills, commissionedWaybills };
+}
 interface Options {
   runner: SettlementContextRunner;
   contextIn(store: SettlementStore, access: SettlementAccess): ReturnType<typeof financeContext>;
@@ -157,6 +193,7 @@ export function createCloseoutContractFeesSource(options: Options) {
     if (value.tenantId !== access.tenantId || value.enterpriseId !== enterprise.id || value.business.kind !== "transport"
       || !bound.access.operationsRead && !bound.access.planPermissions?.includes("plans:read")) return reject();
     const plans = options.plans(), repository = bound.store.transportPlans;
+    if (!bound.access.operationsRead) await plans.workflow.enterprise(bound, enterprise.id, "plans:read");
     const versions = new Map<string, ReturnType<typeof CommissionSchema.parse>>();
     for (const row of value.rows) {
       if (row.contract.kind !== "commission" && row.source.kind !== "commission" && row.direction !== "payable") continue;
@@ -178,7 +215,8 @@ export function createCloseoutContractFeesSource(options: Options) {
     }
     await finish(store, access, enterprise.id, original);
   };
-  const readIn = async ({ store, access, enterpriseId, business }: Scope, additional: readonly CloseoutAdditionalFee[]) => {
+  const readIn = async ({ store, access, enterpriseId, business }: Scope, additional: readonly CloseoutAdditionalFee[],
+    waybills?: SettlementCloseoutFact["transportWaybills"]) => {
     const original = binding(store, access), { bound } = original;
     await options.runner.authorize(await options.runner.context(store, access, enterpriseId), "settlements:read");
     const raw = await options.readOrder(store, access, enterpriseId, business);
@@ -261,10 +299,17 @@ export function createCloseoutContractFeesSource(options: Options) {
             && calculated.length === 1 && calculated[0].status === "ready" && calculated[0].ruleId === line.billingInput.ruleId;
           // 旧成交只认已保存且与原计算一致的账行，不补写历史价格性质。
           const legacyCharge = !pricing && established && charge?.state === "confirmed" && requestFingerprint(calculated[0]) === requestFingerprint(charge.billing);
-          // 独立服务没有运输委托。确认入账的固定收费仍须逐行对应原成交、折后价税及实际交易。
-          if (business.kind === "service" && pricing?.kind === "fixed_total" && charge?.state === "confirmed" && !missingTrades.has(charge.id)) {
+          const related = contractFeeReductions(changes, line.demandLineIds);
+          const expectedReview = business.kind === "transport" && pricing?.kind === "fixed_total" && pricing.quantityReduction === "review_price";
+          // 入账后才生效的减量按原调差或维持总价收据核实。不得拿最新总价反过来改算旧收费行。
+          const changedAfterPosting = expectedReview && related.length > 0 && basis?.kind === "fixed_total"
+            && basis.revisedTotal?.quantityChange.adjustmentId !== related.at(-1)?.id;
+          const verifyFee = business.kind === "service" ? pricing?.kind === "fixed_total"
+            : !!waybills && !!pricing && pricing.kind !== "reference_estimate" && !changedAfterPosting;
+          if (verifyFee && charge?.state === "confirmed" && !missingTrades.has(charge.id)) {
             try {
-              const fee = await options.runner.sources.fee?.(store, access, enterpriseId, source);
+              const revisedTotal = basis?.kind === "fixed_total" ? basis.revisedTotal : undefined;
+              const fee = await options.runner.sources.fee?.(store, access, enterpriseId, source, revisedTotal);
               if (!fee?.contractEffective || !matchesFee(charge, fee)) missingTrades.add(charge.id);
             } catch (error) {
               if (!(error instanceof MultimodalError) || !["state_conflict", "not_found"].includes(error.code)) throw error;
@@ -275,12 +320,10 @@ export function createCloseoutContractFeesSource(options: Options) {
             || charge && (!basis || basis.quoteId !== contract.id || basis.quoteVersion !== contract.version || basis.quoteRevision !== contract.revision
               || basis.lineId !== source.lineId || basis.kind !== pricing.kind));
           // 减量只影响关联货物。待准备的运输费用仍沿原计费服务核实首接量或双方新总价。
-          const related = contractFeeReductions(changes, line.demandLineIds);
           const changesPending = related.some(change => unverifiedChanges.has(change.id)) || !charge &&
             (business.kind !== "transport" && changes.length > 0 || changes.some(change => change.kind === "cancel"));
           const cancelled = order.state === "cancelled";
           const zeroDecision = charge && "noReceivable" in charge && !!charge.noReceivable;
-          const expectedReview = business.kind === "transport" && pricing?.kind === "fixed_total" && pricing.quantityReduction === "review_price";
           const reduction = charge && (zeroDecision || expectedReview && related.length)
             ? await options.reviewReductionIn?.(bound,order,line.demandLineIds,charge,expectedReview) ?? "review" : "unchanged";
           const noReceivable = !missingBasis && !changesPending && order.state === "customer_confirmed" && zeroDecision && reduction === "no_receivable";
@@ -304,6 +347,7 @@ export function createCloseoutContractFeesSource(options: Options) {
     if (!salesRead) reasons.push("原销售接受报价或不可变版本待核，未推定应收齐备");
 
     const procurementIssues = new Set<string>();
+    let transportExecution: SettlementCloseoutFact["transportExecution"];
     let procurementRead: CloseoutContractFees["procurementRead"] = business.kind === "service" ? "not_applicable" : "unavailable";
     if (business.kind === "transport" && (bound.access.operationsRead || bound.access.planPermissions?.includes("plans:read"))) {
       const plans = options.plans();
@@ -335,12 +379,16 @@ export function createCloseoutContractFeesSource(options: Options) {
           const persisted = await bound.store.transportPlans.version("commission", current.id, current.revision);
           if (!persisted || !same(persisted, current)) { missingHistory = true; continue; }
           if (current.arrangement === "self") {
+            if (waybills) facts.push(["self", current.id, current.revision, requestFingerprint(current)]);
             if (current.state === "cancelled") continue;
             if (!bound.access.operationsRead) await plans.assertReadIn(bound, { kind: "commission", value: current }, enterpriseId, "owner");
             const execution = await plans.workflow.dependencies.executionFacts?.commissionIn(bound, current);
             if (current.state !== "accepted" || !current.issuedAt || current.responseMethod !== "self_arrangement"
               || !execution || execution.status !== "known" || execution.tenantId !== order.tenantId || execution.commissionId !== current.id) selfUnknown = true;
-            else selfExecuted ||= execution.hasExecution;
+            else {
+              selfExecuted ||= execution.hasExecution;
+              if (waybills && execution.hasReservations) procurementIssues.add(`自营委托 ${current.id} 尚有保管或预留责任，须先核实原执行`);
+            }
             continue;
           }
           if (current.issuedAt) await assertProcurementCommissionIn(bound, plans, enterpriseId, current, "owner");
@@ -416,7 +464,11 @@ export function createCloseoutContractFeesSource(options: Options) {
               state !== "confirmed" && state !== "commission_cancelled");
           }
         }
-        // 自营不生成采购票。可确认的只有已执行而原账无成本这一缺口，已有分摊也不能证明所有成本齐备。
+        if (waybills && !missingHistory) {
+          transportExecution = transportExecutionIn(enterpriseId, waybills, byId, procurementIssues);
+          selfExecuted ||= transportExecution.selfWaybills > 0;
+        }
+        // 自营不生成采购票。已执行仍需核对实际成本版本，财务在结清时另行留存全部成本的截止依据。
         if (selfUnknown) review("cost", "本合同自营段执行依据未齐，须先核实际作业与成本范围");
         if (selfExecuted && !(await store.settlements.businessCosts(enterpriseId, business)).some(cost =>
           cost.allocations.some(item => same(item.business, business) && moneyCents(item.amount) > 0n)))
@@ -430,6 +482,7 @@ export function createCloseoutContractFeesSource(options: Options) {
         pendingReview.length = salesReviews;
         reasons.length = salesReasons;
         procurementIssues.clear();
+        transportExecution = undefined;
         procurementRead = "unavailable";
       }
     }
@@ -450,7 +503,7 @@ export function createCloseoutContractFeesSource(options: Options) {
     }
     for (const [key, charge] of ownCharges) {
       if (charge.state === "void" || seen.has(key)) continue;
-      if (business.kind === "service" || ["order", "service"].includes(charge.source.kind)
+      if (business.kind === "service" || ["order", "service", "job"].includes(charge.source.kind)
         || charge.source.kind === "commission" && procurementRead === "read")
         review(charge.direction === "payable" ? "procurement" : "sales", `费用 ${charge.id} 无法对应原成交或采购约定，须核实原收费依据`, charge);
     }
@@ -462,16 +515,18 @@ export function createCloseoutContractFeesSource(options: Options) {
     await finish(store, access, enterpriseId, original);
     rows.sort((a, b) => sourceKey(a.source).localeCompare(sourceKey(b.source)));
     const contractFees = CloseoutContractFees.parse({ tenantId: access.tenantId, enterpriseId, business, orderRevision: order.revision, salesRead, procurementRead, rows });
-    return { contractFees, reasons, procurementIssues, pendingReview, covered: salesRead && procurementRead !== "unavailable" && !pending,
+    return { contractFees, reasons, procurementIssues, pendingReview, transportExecution,
+      covered: salesRead && procurementRead !== "unavailable" && !pending && !procurementIssues.size,
       sourceVersion: requestFingerprint([contractFees, facts.map(fact => requestFingerprint(fact)).sort()]) };
   };
   const wrapCloseoutSource = (original: NonNullable<SettlementSources["closeout"]>): NonNullable<SettlementSources["closeout"]> => async (store, access, enterpriseId, business) => {
     const base = await original(store, access, enterpriseId, business);
     if (!base) return;
-    const value = await readIn({ store, access, enterpriseId, business }, base.additionalFees ?? []);
+    const value = await readIn({ store, access, enterpriseId, business }, base.additionalFees ?? [], base.transportWaybills);
     if (!value) return { ...base, financialSourceComplete: false, reasons: [...base.reasons, "未取得当前原合同费用核对"] };
     const sourceVersion = requestFingerprint([base.sourceVersion, value.sourceVersion]);
     return { ...base, sourceVersion, contractFees: value.contractFees, financialSourceComplete: base.financialSourceComplete && value.covered,
+      ...(value.transportExecution ? { transportExecution: value.transportExecution } : {}),
       ...(base.financialSourceVersion && base.additionalFeeVersion ? { financialSourceVersion:
         requestFingerprint([base.financialSourceVersion, base.additionalFeeVersion, value.sourceVersion]) } : {}),
       pendingReview: [...base.pendingReview ?? [], ...value.pendingReview, ...[...value.procurementIssues].map(reason => ({ area: "procurement" as const, reason, source: null }))],

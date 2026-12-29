@@ -3,6 +3,7 @@ import { requestFingerprint } from "@rental-os/platform-contracts/request-finger
 import { MultimodalError } from "./contracts";
 import { financeContext, type createMultimodalFinanceSources } from "./finance-sources";
 import { multimodalNative } from "./postgres";
+import { contractReturnVersionIn } from "./handovers/container-usage/customer";
 import type { MultimodalRepository } from "./service";
 import { OrderSchema } from "./orders/contracts";
 import type { MultimodalOrdersService } from "./orders/service";
@@ -78,8 +79,15 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
         || serviceFulfillment.business.kind !== business.kind || serviceFulfillment.business.id !== order.id))
         throw new MultimodalError("state_conflict", "独立服务验收与原合同范围不一致");
       // 只保留原合同的实际生效结论，不把读取时间写入报告指纹。
-      const gate = business.kind === "service" ? await options.orders().fulfillment.gatesIn(context, order) : undefined;
-      return { order, fulfillment, ...(gate ? { serviceFulfillment: serviceFulfillment ?? null, contract: gate.contract } : {}) };
+      const gate = await options.orders().fulfillment.gatesIn(context, order);
+      if (business.kind === "service") return { order, fulfillment, serviceFulfillment: serviceFulfillment ?? null, contract: gate.contract };
+      let returnVersion: string | null = null, returnPending = false;
+      try { returnVersion = await contractReturnVersionIn(context, order); }
+      catch (error) {
+        if (!(error instanceof MultimodalError) || error.code !== "state_conflict") throw error;
+        returnPending = true;
+      }
+      return { order, fulfillment, contract: gate.contract, returnVersion, returnPending };
     };
     const facts = await read(); if (!facts) return undefined;
     await context.access.revalidate?.();
@@ -100,15 +108,27 @@ export function createMultimodalCloseoutSource(options: CloseoutSourceOptions): 
       && quote.lines.length === quote.calculation.lines.length && quote.lines.every(line => !line.routeReferences.length && line.contractPricing?.kind === "fixed_total")
       && obligations.size === order.allocations.length && order.allocations.every(line => obligations.has(line.lineId));
     const accepted = service?.fulfillmentComplete === true && Boolean(service.completedAt);
-    const reasons = business.kind === "transport" ? ["采购义务、合同变更及迟来费用的完整来源待核", "履约必需单证及全部票据义务的完整来源待核"]
+    const transportScopeReasons: string[] = [];
+    if (business.kind === "transport") {
+      if (facts.contract !== "effective" || order.payload.kind !== "transport" || !quote || quote.calculation?.status !== "ready"
+        || quote.calculation.direction !== "sales" || quote.lines.length !== quote.calculation.lines.length
+        || quote.lines.some(line => !line.contractPricing || line.contractPricing.kind === "reference_estimate")
+        || obligations.size !== order.allocations.length || order.allocations.some(line => !obligations.has(line.lineId)))
+        transportScopeReasons.push("请核对生效合同、逐行正式成交价和本份额全部货物的计费范围");
+      if (!facts.fulfillment?.fulfillmentComplete || !facts.fulfillment.quantitySettled)
+        transportScopeReasons.push("请核清本合同交接、签收、变更、实物去向及未决责任");
+      if (facts.returnPending) transportScopeReasons.push("请核清合同约定的用箱周期、原场站实收和箱况");
+    }
+    const reasons = business.kind === "transport" ? [...transportScopeReasons, "履约必需单证范围待核"]
       : [...service?.reasons ?? ["独立服务逐项验收完成依据待核"],
         ...(!directService ? ["须核实独立服务合同生效、固定收费范围及其变更"] : []),
         ...(!accepted ? ["独立服务须逐行取得客户验收回执后核清费用范围"] : [])];
     return { tenantId: access.tenantId, enterpriseId, business,
-      ...(business.kind === "service" ? { serviceScopeReasons: [...reasons] } : {}),
+      ...(business.kind === "service" ? { serviceScopeReasons: [...reasons] } : { transportScopeReasons }),
       fulfillmentComplete: service?.fulfillmentComplete ?? facts.fulfillment?.fulfillmentComplete ?? null,
       // 验收回执只证明服务交付。合同应备单证没有完整目录，逐份列出且保留待核。
-      documentsComplete: null, invoicesComplete: null, financialSourceComplete: directService && accepted,
+      documentsComplete: null, invoicesComplete: null,
+      financialSourceComplete: business.kind === "service" ? directService && accepted : transportScopeReasons.length === 0,
       sourceVersion: requestFingerprint({ kind: "original-order-closeout-v1", ...facts }), reasons };
   };
   return claims.wrapCloseoutSource(costs.wrapCloseoutSource(refunds.wrapCloseoutSource(original)));

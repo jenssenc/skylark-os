@@ -64,12 +64,10 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
       { affectedChargeIds: value.lines.map(line => line.chargeId), direction: "outgoing", counterpartyId: value.counterpartyId });
     for (const value of books) await readInvoiceChargesIn(current, runner.sources, value);
     for (const value of observations) await readInvoiceChargesIn(current, runner.sources, value.registration);
-    if (business.kind === "service") {
-      // 正常开蓝票、交付、下载只改变报告。红票、作废和原票更正须保留到财务复核，即使金额已经恢复。
-      const corrected = books.filter(row => row.state === "voided" || row.state === "corrected" || row.activeTranscriptionId)
-        .map(row => [row.id, row.documentId, row.state, row.activeMatchId, row.activeTranscriptionId]);
-      corrections.push({ chargeId: charge.id, corrected, red: allocations.filter(row => row.colour === "red"), observations });
-    }
+    // 正常开蓝票、交付、下载只改变报告。红票、作废和原票更正须保留到财务复核，即使金额已经恢复。
+    const corrected = books.filter(row => row.state === "voided" || row.state === "corrected" || row.activeTranscriptionId)
+      .map(row => [row.id, row.documentId, row.state, row.activeMatchId, row.activeTranscriptionId]);
+    corrections.push({ chargeId: charge.id, corrected, red: allocations.filter(row => row.colour === "red"), observations });
     // 匹配只证明账簿归属。销项票交付须另查原票事件，下载和申请均不能替代。
     const delivery = [], allocatedBooks = new Set(allocations.map(item => item.bookId));
     for (const item of allocations) {
@@ -123,5 +121,5 @@ export async function invoiceDetailsIn<Native extends object>(context: CloseoutD
   }
   await runner.authorize(await runner.context(context.store, context.access, enterpriseId), "invoices:read");
   return { invoiceObligations, facts, reasons: [...reasons], ...(claimInvoices.length ? { claimInvoices } : {}),
-    correctionVersion: business.kind === "service" ? requestFingerprint(corrections) : undefined };
+    correctionVersion: requestFingerprint(corrections) };
 }

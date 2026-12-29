@@ -9,6 +9,7 @@ import { decodeSettlementResult, SettlementReceiptSchema, type SettlementReceipt
 import { settlementConflict } from "./ledger";
 import { assertOperationsEnterprises } from "../reporting/operations/access";
 import { assertSettlementReceiptAuthority } from "./receipt-authority";
+import { assertTransportCostsIn } from "./closeout-costs";
 import { canReadClaimInvoiceReviews } from "./claim-finance/authority";
 
 // 原收据保留完整费用快照和当次依据。含税务说明时，首次返回和按原键重读使用同一门槛。
@@ -104,10 +105,18 @@ export class SettlementContextRunner {
     if (value.tenantId !== access.tenantId || value.enterpriseId !== enterprise.id || !source || source.tenantId !== access.tenantId || source.enterpriseId !== enterprise.id
       || source.business.kind !== value.business.kind || source.business.id !== value.business.id) throw new MultimodalError("denied", "当前身份不可读取原结单业务");
     const fees = value.contractFees;
+    if (value.transportScope) {
+      if (value.business.kind !== "transport" || fees?.procurementRead !== "read" || value.transportScope.orderRevision !== fees.orderRevision
+        || value.transportScope.additionalCount !== (value.additionalFees?.length ?? 0))
+        settlementConflict("运输结单范围与原合同、采购及附加费用版本不一致");
+      await assertTransportCostsIn(context, this, value.business, value.transportScope);
+    }
+    if (value.transportProof && (!value.transportScope || value.financialState !== "settled" || !value.financialFingerprint))
+      settlementConflict("运输财务结清凭据缺少原范围或确认结果");
     if (fees && (fees.tenantId !== value.tenantId || fees.enterpriseId !== value.enterpriseId
       || fees.business.kind !== value.business.kind || fees.business.id !== value.business.id))
       throw new MultimodalError("denied", "原结单收费行越出当前业务范围");
-    if (fees?.rows.some(row => row.contract.kind === "commission" || row.source.kind === "commission" || row.direction === "payable")) {
+    if (fees && (value.transportScope || fees.rows.some(row => row.contract.kind === "commission" || row.source.kind === "commission" || row.direction === "payable"))) {
       if (!this.sources.closeoutContractFeesRead) throw new MultimodalError("denied", "缺少原结单采购收费行的当前读权来源");
       await this.sources.closeoutContractFeesRead(context, fees);
     }

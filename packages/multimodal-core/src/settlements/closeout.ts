@@ -3,13 +3,13 @@ import { createHash } from "node:crypto";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../contracts";
-import { ProjectCloseoutScope, ProjectCloseoutRow, ProjectCloseoutView, SettlementId } from "./contracts";
+import { ProjectCloseoutScope, ProjectCloseoutRow, ProjectCloseoutView, SettlementId, TransportSettlementProof, TransportSettlementScope } from "./contracts";
 import { AllocateDirectCost, BusinessReference, CloseoutAdditionalFee, CloseoutContractFees, CloseoutDetails, closeoutReferenceRows, CloseoutSchema, CloseoutViewSchema, CostAllocationSchema, CreateCloseout, ExportCloseout, SettlementExportSchema, SettlementQuery,
   type Closeout, type CloseoutFinancialBlocker, type CostAllocation } from "./contracts";
 import type { SettlementContext, SettlementContextRunner } from "./context";
 import { activeRefund, chargeBalance, isNoReceivableCharge, moneyCents, movementBalance, settlementConflict, splitDirectCost } from "./ledger";
 import { paymentCloseoutFacts } from "./payment-orders/closeout";
-import { readCloseoutCostsIn } from "./closeout-costs";
+import { readCloseoutCostsIn, transportCostLines } from "./closeout-costs";
 import { assertClaimChargeIdentity, assertClaimMovementAuthority, matchesClaimMovement } from "./claim-finance/authority";
 import { assertCostReadIn, readCostHistoryIn } from "./cost-reversals/history";
 import { netAllocated, signedMoney } from "./ledger";
@@ -148,6 +148,9 @@ export class SettlementCloseoutService {
       || !original!.financialSourceComplete && source.financialSourceComplete || source.fulfillmentComplete !== original!.fulfillmentComplete
       || source.documentsComplete !== original!.documentsComplete || source.invoicesComplete !== original!.invoicesComplete
       || JSON.stringify(source.contractFees) !== JSON.stringify(original!.contractFees)
+      || JSON.stringify(source.transportScopeReasons) !== JSON.stringify(original!.transportScopeReasons)
+      || JSON.stringify(source.transportExecution) !== JSON.stringify(original!.transportExecution)
+      || JSON.stringify(source.transportWaybills) !== JSON.stringify(original!.transportWaybills)
       || source.financialSourceVersion !== original!.financialSourceVersion || source.additionalFeeVersion !== original!.additionalFeeVersion
       || JSON.stringify(source.additionalFees) !== JSON.stringify(original!.additionalFees))
       settlementConflict("票据结单参加者不能改写原业务范围或补造完整性");
@@ -159,10 +162,11 @@ export class SettlementCloseoutService {
       || contractFees.business.kind !== business.kind || contractFees.business.id !== business.id)) settlementConflict("合同收费行与原结单业务不一致");
     if (!details) reasons.push("原数量、单证、异常、票据义务及附件明细尚未接入，结单资料不完整");
     if (details && details.sourceVersion !== source!.sourceVersion) settlementConflict("结单明细与原来源版本不一致");
-    const serviceScope = original!.serviceScopeReasons;
-    if (business.kind === "service" && serviceScope) {
+    const transport = business.kind === "transport" && original!.transportScopeReasons !== undefined;
+    const scopeReasons = business.kind === "service" ? original!.serviceScopeReasons : original!.transportScopeReasons;
+    if (scopeReasons) {
       // 原合同范围与各参加者的缺口分开显示。退款待核不表示已验收的合同重新缺少验收或计费范围。
-      for (const reason of serviceScope) block(reason);
+      for (const reason of scopeReasons) block(reason);
     } else if (!original!.financialSourceComplete && !original!.pendingReview?.some(item => item.area === "scope")) {
       // 项目汇总只取得阻断项。按合同分开提示各岗核实范围，不能从已入账行推定全部义务齐备。
       if (business.kind === "transport") {
@@ -171,9 +175,12 @@ export class SettlementCloseoutService {
         block("请核实已核准附加费之外的迟来费用及截止依据", null, "additional");
       } else block("原合同全部费用、变更及迟来费用的适用范围尚待核实");
     }
-    if (business.kind === "service") {
-      if (!contractFees || contractFees.procurementRead !== "not_applicable" || !contractFees.rows.some(row => row.direction === "receivable" && row.state === "confirmed"))
-        block("独立服务须按原合同核实收费行与委托范围", null, "sales");
+    if (business.kind === "service" || transport) {
+      if (!contractFees || !contractFees.rows.some(row => row.direction === "receivable" && row.state === "confirmed")
+        || business.kind === "service" && contractFees.procurementRead !== "not_applicable")
+        block(transport ? "须按原运输合同核实有效销售收费行" : "独立服务须按原合同核实收费行与委托范围", null, "sales");
+      if (transport && (!source.transportExecution || contractFees?.procurementRead !== "read"))
+        block("须逐运单核清本企业实际执行、委托接受及采购变更", null, "procurement");
       if (!source.additionalFeeVersion) block("本合同附加及迟来费用的核准范围待核", null, "additional");
       if (!this.runner.sources.invoiceCloseout || !source.financialSourceVersion) block("原票据及红冲核对来源待核", null, "invoice");
     }
@@ -196,6 +203,9 @@ export class SettlementCloseoutService {
       ? ["offered", "proxy_pending_verify", "proxy_disputed"].includes(row.state)
       : row.kind === "service_delivery" && ["submitted", "disputed"].includes(row.state)) ?? [];
     const documentsComplete = pendingDocuments.length ? false : source!.documentsComplete;
+    if (transport && (!details?.quantities.length || details.quantities.some(line => line.remaining === null || /[1-9]/.test(line.remaining))
+      || details.exceptions.some(row => row.state === "open") || pendingDocuments.length))
+      block("请核清实物余量、签收回执和未决异常对本合同的财务影响");
     if (documentsComplete !== true) reasons.push(pendingDocuments.length ? `有 ${pendingDocuments.length} 份回单待签收、验收或补证`
       : documentsComplete === null ? "必需单证范围待核" : "履约单证待齐");
     // 明确未完成的票据不能被外层的汇总覆盖；票额依据不全时也不能由空余额反推完成。
@@ -231,11 +241,16 @@ export class SettlementCloseoutService {
     const covered = active.length > 0 && active.length === obligations.length + claimInvoices.size && active.every(charge => charge.state === "confirmed"
       && (charge.source.kind === "claim" ? !!claimInvoices.get(charge.id)?.review
         : obligations.some(row => row.chargeId === charge.id && row.direction === (charge.direction === "receivable" ? "outgoing" : "incoming"))));
-    if (business.kind === "service" && !covered) block("独立服务的实际费用与票据义务未逐行核齐", null, "invoice");
+    if ((business.kind === "service" || transport) && !covered)
+      block(transport ? "运输合同的实际费用与票据义务未逐行核齐" : "独立服务的实际费用与票据义务未逐行核齐", null, "invoice");
+    if (transport) for (const row of obligations) {
+      if (["basis_pending", "basis_partial", "dispute_pending", "difference_pending"].includes(row.state))
+        block("原费用的开票依据、对账争议或实际票面差异待核", { kind: "charges", id: row.chargeId }, "invoice");
+    }
     const unpaidInvoice = obligations.some(row => ["outstanding", "red_required", "request_pending", "delivery_pending", "dispute_pending", "difference_pending"].includes(row.state));
     const claimInvoicePending = details?.claimInvoices?.some(row => row.review?.applicability === "required");
     const invoicesComplete = unpaidInvoice || claimInvoicePending ? false : !covered || obligations.some(row => row.state !== "balanced" || row.remainingGross !== "0.00") ? null
-      : business.kind === "service" && source.financialSourceComplete ? true : source.invoicesComplete;
+      : (business.kind === "service" || transport) && source.financialSourceComplete ? true : source.invoicesComplete;
     if (invoicesComplete === null) reasons.push("全部票据义务范围待核");
     if (invoicesComplete === false) {
       if (obligations.some(row => row.state === "delivery_pending")) reasons.push("销项票已匹配，尚须核对原票交付结果");
@@ -251,6 +266,13 @@ export class SettlementCloseoutService {
         : { kind: "additional", id: fee.basisId, approvalId: fee.approvalId, version: fee.version }, "additional");
     }
     const movements = await repository.businessMovements(enterpriseId, business), costs = await readCloseoutCostsIn(context, this.runner, business);
+    let transportScope: TransportSettlementScope | undefined;
+    if (transport && source.transportExecution && contractFees?.procurementRead === "read") {
+      transportScope = TransportSettlementScope.parse({ ...source.transportExecution, orderRevision: contractFees.orderRevision,
+        ...transportCostLines(business, costs.values), additionalCount: additionalFees?.length ?? 0 });
+      if (source.transportExecution.selfWaybills && (!transportScope.directCost || transportScope.directCost === "0.00"))
+        block("本合同自营段已有执行，未见有效直接成本分摊，须核漏记成本或无成本依据", null, "cost");
+    }
     if (new Set(charges.map(charge => charge.id)).size !== charges.length || new Set(movements.map(movement => movement.id)).size !== movements.length)
       settlementConflict("结单的原费用或收付款记录存在重复");
     const balances = [], movementBalances = [], movementUses = [], financialFacts: unknown[] = [costs.values];
@@ -338,15 +360,17 @@ export class SettlementCloseoutService {
     if (!source.financialSourceComplete && !financialBlockers.size) block("本合同财务义务的完整依据尚待核实");
     // 同一附加费核准和入账版本已进入原 sourceVersion；增加可读明细不应重新打开未变化的旧报告。
     const { additionalFees: _additionalFees, additionalFeeVersion: _checkedAdditional, financialSourceVersion,
+      transportScopeReasons: _transportReasons, transportWaybills: _waybills, transportExecution: _execution,
       pendingReview: _pendingReview, invoiceReview: _invoiceReview, serviceScopeReasons: _serviceScope, ...fingerprintSource } = source;
     if (fingerprintSource.details) fingerprintSource.details = { ...fingerprintSource.details, ...closeoutReferenceRows(fingerprintSource.details) };
     const fingerprint = createHash("sha256").update(JSON.stringify({ source: fingerprintSource, financialFacts })).digest("hex");
     // 保存时仍核对整份报告。比较已确认版本时，普通蓝票进度不撤销财务确认，当前超开和差异仍逐项拦截。
-    const financialFingerprint = business.kind === "service" && financialSourceVersion && source.additionalFeeVersion && contractFees && covered
+    const financialFingerprint = (business.kind === "service" || transportScope) && financialSourceVersion && source.additionalFeeVersion && contractFees && covered
       ? requestFingerprint({ enterpriseId, business, financialSourceVersion, financialFacts }) : undefined;
     const blockers = [...financialBlockers.values()];
     return { business, fulfillmentComplete: source!.fulfillmentComplete, documentsComplete, invoicesComplete,
       lineSummary: lineSummary(charges, balances, details), movementUses,
+      ...(transportScope ? { transportScope } : {}),
       details, ...(contractFees ? { contractFees } : {}), ...(additionalFees ? { additionalFees } : {}),
       ...(financialFingerprint ? { financialFingerprint } : {}),
       reasons: [...new Set([...reasons, ...blockers.map(item => item.reason)])], balances, movements: movementBalances, sourceFingerprint: fingerprint, financialBlockers: blockers };
@@ -396,6 +420,7 @@ export class SettlementCloseoutService {
       const { financialBlockers: _blockers, lineSummary: summary, movementUses, ...facts } = current;
       const report = CloseoutSchema.parse({ ...this.runner.stamp(context), ...facts, id: latest?.id ?? business.id, revision: latest?.revision ?? 1,
         version: latest?.version ?? 1, financialState,
+        ...(financialState === "settled" && confirmed?.transportProof ? { transportProof: confirmed.transportProof } : {}),
         evidence: reopened ? "原财务结清依据已变化，须重新核对；原报告仍保留" : originalReportChanged ? "原报告依据已变化，须核对当前业务账"
           : "按当前原业务账读取，保存报告须另行确认" });
       const visible = summaryOnly ? history.filter(value => value === latest || value === confirmed) : history;
@@ -429,6 +454,13 @@ export class SettlementCloseoutService {
         prepaidFinalization = { operationId: parsed.operationId, scope: review.scope, reference, cutoffEvidence };
       }
       if (parsed.confirmFinancialSettlement && current.financialBlockers.length) settlementConflict([...new Set(current.financialBlockers.map(item => item.reason))].join("；"));
+      let transportProof: Closeout["transportProof"];
+      if (parsed.confirmFinancialSettlement && current.transportScope) {
+        if (!parsed.transportProof || !current.financialFingerprint) return settlementConflict("运输结清须核实本合同截至本次的全部附加、迟来费用及成本依据");
+        const { expectedVersion, ...proof } = parsed.transportProof;
+        if (expectedVersion !== (latest?.version ?? 0)) throw new MultimodalError("revision_conflict", "报告已有新版本，请重新核对原结算范围");
+        transportProof = TransportSettlementProof.parse(proof);
+      } else if (parsed.transportProof) return settlementConflict("运输结清依据只用于本合同正式财务结清");
       if (parsed.confirmFinancialSettlement && sameFinancialBasis(history.find(row => row.financialState === "settled"), current))
         throw new MultimodalError("revision_conflict", "本合同当前依据已经正式结清，请读取原确认版本");
       if ((latest?.version ?? 0) >= Number.MAX_SAFE_INTEGER) settlementConflict("结单版本序号已达上限");
@@ -446,6 +478,7 @@ export class SettlementCloseoutService {
       }
       const value = CloseoutSchema.parse({ ...this.runner.stamp(context), ...facts, version: (latest?.version ?? 0) + 1,
         ...(prepaidFinalization ? { prepaidFinalization } : {}),
+        ...(transportProof ? { transportProof } : {}),
         financialState: parsed.confirmFinancialSettlement ? "settled" : "open", evidence: parsed.evidence });
       await this.runner.assertCloseout(context, value, true);
       await this.finish(context, true);

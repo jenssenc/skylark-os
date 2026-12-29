@@ -250,12 +250,23 @@ const PrepaidConclusion = z.object({ reference: z.string().trim().min(1).max(160
 export const CloseoutPrepaidReview = z.object({ scope: MeasuredPrepaidScope.nullable(), reason: z.string().nullable(),
   confirmedVersion: Revision.nullable() }).strict();
 export type CloseoutPrepaidReview = z.infer<typeof CloseoutPrepaidReview>;
+/** 运输结清按本合同的实际执行、核准费用与成本留据。费用截止和成本范围由本企业财务逐项核实。 */
+export const TransportSettlementProof = z.object({
+  cutoffReference: z.string().trim().min(1).max(160), additionalEvidence: BillingEvidence, costEvidence: BillingEvidence
+}).strict();
+export const TransportSettlementScope = z.object({
+  orderRevision: Revision, selfWaybills: z.number().int().nonnegative(), commissionedWaybills: z.number().int().nonnegative(),
+  costs: z.array(CostAllocationSchema.pick({ id: true, category: true, taxStatus: true, occurredAt: true, replacesId: true })
+    .extend({ amount: BillingMoney }).strict()), directCost: BillingMoney.nullable(), additionalCount: z.number().int().nonnegative()
+}).strict();
+export type TransportSettlementScope = z.infer<typeof TransportSettlementScope>;
 export const CloseoutSchema = z.object({ ...stamp, business: BusinessReference, version: Revision, financialState: z.enum(["open", "settled"]),
   fulfillmentComplete: z.boolean().nullable(), documentsComplete: z.boolean().nullable(), invoicesComplete: z.boolean().nullable(),
   reasons: z.array(z.string()).max(500), balances: z.array(ChargeBalanceSchema), movements: z.array(MovementBalanceSchema),
   details: CloseoutDetails.nullable(), contractFees: CloseoutContractFees.optional(), additionalFees: z.array(CloseoutAdditionalFee).nonempty().optional(),
   prepaidFinalization: PrepaidConclusion.extend({ operationId: SettlementId, scope: MeasuredPrepaidScope }).strict().optional(),
-  /** 已核清的独立服务另存财务依据。旧版仍按整份报告核对，不从今天的账补算。 */
+  transportScope: TransportSettlementScope.optional(), transportProof: TransportSettlementProof.optional(),
+  /** 区分影响财务结论的更正与普通开票进度。旧版仍按整份报告核对。 */
   financialFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   sourceFingerprint: z.string().regex(/^[0-9a-f]{64}$/), evidence: BillingEvidence }).strict();
 export type Closeout = z.infer<typeof CloseoutSchema>;
@@ -302,6 +313,7 @@ export const CloseoutViewSchema = z.object({ current: CloseoutSchema, history: z
   financialReview: CloseoutFinancialReview.optional() }).strict();
 export const CreateCloseout = z.object({ operationId: SettlementId, business: BusinessReference, confirmFinancialSettlement: z.boolean(), evidence: BillingEvidence,
   confirmPrepaid: PrepaidConclusion.extend({ expectedVersion: ExpectedRevision, sourceVersion: MeasuredPrepaidScope.shape.sourceVersion }).strict().optional(),
+  transportProof: TransportSettlementProof.extend({ expectedVersion: ExpectedRevision }).strict().optional(),
   sourceFingerprint: CloseoutSchema.shape.sourceFingerprint.optional(),
   attachments: CloseoutDetails.shape.attachments.optional() }).strict();
 export const ExportCloseout = BusinessReference.extend({ reportId: SettlementId.nullable() }).strict();

@@ -1,12 +1,35 @@
 /** 结单沿原成本历史及归零收据复权；不补造完整成本来源，不重算历史分摊或改写旧报告。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "../contracts";
-import { CostAllocationSchema, type BusinessReference, type CostAllocation } from "./contracts";
+import { CostAllocationSchema, type BusinessReference, type CostAllocation, type TransportSettlementScope } from "./contracts";
 import type { SettlementContext, SettlementContextRunner } from "./context";
 import { assertCostReadIn, readCostHistoryIn } from "./cost-reversals/history";
-import { moneyCents, settlementConflict } from "./ledger";
+import { moneyCents, positiveMoney, settlementConflict } from "./ledger";
 
 const version = (values: readonly CostAllocation[]) => requestFingerprint([...values].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+/** 只保留本合同所分金额。共用成本的其他合同仍须同时复权，不随本报告展示。 */
+export function transportCostLines(business: BusinessReference, values: readonly CostAllocation[]) {
+  const costs = values.map(cost => {
+    const entries = cost.allocations.filter(row => row.business.kind === business.kind && row.business.id === business.id);
+    if (entries.length !== 1) return settlementConflict("成本分摊与本合同缺少唯一对应行");
+    return { id: cost.id, category: cost.category, taxStatus: cost.taxStatus, occurredAt: cost.occurredAt,
+      replacesId: cost.replacesId, amount: entries[0].amount };
+  }).sort((a, b) => a.id.localeCompare(b.id));
+  return { costs, directCost: costs.length ? positiveMoney(costs.reduce((total, row) => total + moneyCents(row.amount), 0n)) : null };
+}
+
+export async function assertTransportCostsIn(context: SettlementContext, runner: SettlementContextRunner, business: BusinessReference,
+  scope: TransportSettlementScope) {
+  const originals: CostAllocation[] = [];
+  for (const row of scope.costs) {
+    const history = await readCostHistoryIn(context, runner, row.id);
+    originals.push(history[history.length - 1]);
+  }
+  const snapshot = transportCostLines(business, originals);
+  if (new Set(scope.costs.map(row => row.id)).size !== scope.costs.length || snapshot.directCost !== scope.directCost
+    || requestFingerprint(snapshot.costs) !== requestFingerprint(scope.costs)) settlementConflict("结单成本快照与原分摊版本不符");
+}
 
 export async function readCloseoutCostsIn(context: SettlementContext, runner: SettlementContextRunner, business: BusinessReference) {
   const repository = context.store.settlements, enterpriseId = context.enterprise.id;
