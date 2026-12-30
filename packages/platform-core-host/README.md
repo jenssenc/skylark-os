@@ -42,6 +42,10 @@
 
 正式行业接入仍须由原持有方交付三件事：原 Task／会话内已持久绑定的准确模板和业务范围；准确登记的原步骤及冻结输入；沿原 Native 核对象／字段写权、业务键与基版 CAS 的保存和只读收据。将它们装配到同一个 Runner 的 `capabilities.drafts` 和原 `commitWithResult` 工具，不能把人工回答补成步骤或同时保留两条执行链。接入时沿同一原操作核连续预览零业务写入、一次保存和重复保存只有一份修订、旧页无覆盖、失应答只核原收据，并分别核撤权、接管和 AI 关闭后的人工路径。类型与离线观察不能代替这份实办证据。
 
+采用[原交办扩展](../platform-contracts/src/ai-goal-plan.ts)时，[任务创建与创建收据](../ai-native-server/src/task-persistence.ts)的 `creation.resolve` 和 `creationReceipt.resolve` 必须从原持久来源返回同一个 `assignment`，核定原主体、提供方、目标、原交办键和代表范围摘要。创建命令仍沿 `assignment.originalKey`，同一交办的改稿在原 Task 内提交业务修订与执行计划修订。成员目录、当前页面或本包的模板绑定均不能补出这些业务事实；旧任务未使用该扩展时保留原键和原收据，不补绑或另建根任务。
+
+发布执行计划后继还须由原业务提供方实现 [`TaskRunPlanAuthority.authorizeReplan(previous, proposed, lease, tx)`](../ai-native-server/src/runtime/runner/task-run-plan.repository.ts)。该来源使用传入的同一 Native，复核当前对象／字段权限、事实、准确贡献、刚性检查点及批准范围，只交付当前目录、原检查点、仍有效批准门和已核原收据。原仓储自行核旧版步骤状态、原资源用量、租约和唯一后继；新工作缺配置、缺事实或修订已过期时停新。不能把静态计划校验、旧批准、模型文本或连通性检查当作 `authorizeReplan`，也不能另建执行器绕过缺配。原结果读取继续按当前原读权办理。
+
 本人目录通过 `POST /api/platform/core-host/ai-capabilities/read` 接入原operator Guard，与五个管理员接口分开。只接收Core标识，当前租户／成员来自原会话；SaaS不可读，普通员工不要求企业配置管理权。一个Core最多64个版本模板，当前配置用一次有界SQL读取，角色与Core准入不逐模板重复检查。未装AI贡献的获权Core返回空目录；配置损坏或准入失效明确失败，不构造可用结果。
 
 目录和`readMemberRestrictions`共用原身份锁、启用角色、成员分配、业务权限、准确模板摘要、订阅与部署准入，过滤写工具时同时保留其可读恢复工具。公共应用的可选`permissionProjection`与本人Core会话共用；选中Core必须采用原精确投影，不能用管理身份的宽权限替代空间业务权限。返回前复核同一身份和权限，目录只投影本人模板／修订／必要工具摘要及有效强制审批，不泄露分配名单，也不发执行票据。
