@@ -14,7 +14,7 @@ import { AiTaskExecutionBudgetError, type AiTaskExecutionChargeEvidence, type Ai
 import type { AiTaskExecutionScopeSource } from './task-execution-budget.repository';
 import type { AiTaskRunnerLease, AiTaskRunnerEffectResult, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerObservedResult } from './task-observed-result';
-import type { DraftStepBinding, RuntimeCapabilityRef } from '../capability-execution-channel';
+import type { CommitStepBinding, DraftStepBinding, RuntimeCapabilityRef } from '../capability-execution-channel';
 import type { GatewayDispatchEvidenceSource } from '../budget/gateway-dispatch-evidence.ports';
 import { readModelNonDispatchEvidence } from '../model-input/prisma-model-nondispatch.evidence';
 import { isTaskModelCountCharge, taskStepChargesValid } from './task-model-count-charge';
@@ -37,6 +37,8 @@ const boundedOriginalEvidence = Object.freeze({});
 export type CurrentTaskFirstEffectReference = Readonly<{
   taskId: string; runId: string; stepId: string; stepRevision: number; actionId: string;
 }>;
+/** Only the original locked plan can supply this formal-commit binding. */
+export type TaskCommitStepBinding = Omit<DraftStepBinding, 'userId'> & Pick<CommitStepBinding, 'lease' | 'planVersion'>;
 type FirstEffect = {
   reference: CurrentTaskFirstEffectReference; lease: AiTaskRunnerLease; scopeId: string;
   transactions: AiTaskTransactionBoundary<Tx>; assertCurrent(): Promise<void>;
@@ -142,8 +144,9 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
    * local write can share the final transaction with its measured receipt.
    */
   async capture(lease: AiTaskRunnerLease, stepId: string, signal: AbortSignal,
-    execute: (transaction?: Tx, draft?: Omit<DraftStepBinding, 'userId'>) => Promise<AiTaskRunnerObservedResult>, phase?: 'confirmation' | AiTaskRunnerConfirmationContinuation,
-    prepare?: () => Promise<void>, localRegistration?: string, draftCapability?: RuntimeCapabilityRef): Promise<AiTaskRunnerEffectResult> {
+    execute: (transaction?: Tx, draft?: Omit<DraftStepBinding, 'userId'>, commit?: TaskCommitStepBinding) => Promise<AiTaskRunnerObservedResult>, phase?: 'confirmation' | AiTaskRunnerConfirmationContinuation,
+    prepare?: () => Promise<void>, localRegistration?: string, draftCapability?: RuntimeCapabilityRef,
+    commitCapability?: RuntimeCapabilityRef): Promise<AiTaskRunnerEffectResult> {
     const commitWithResult = localRegistration !== undefined;
     if (phase !== undefined || commitWithResult && (prepare || !originalEvidenceReaders.has(this))) throw unavailable();
     // Current authorization, charge reads and the original marker COMMIT are
@@ -194,6 +197,8 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
       const node = goalPlan?.graph.nodes.find(item => item.id === goalPlan.graph.executionNodeIds[current.sequence - 1]);
       if (goalPlan && !node) throw denied();
       let draft: Omit<DraftStepBinding, 'userId'> | undefined;
+      let commit: TaskCommitStepBinding | undefined;
+      if (draftCapability && commitCapability) throw denied();
       if (draftCapability || node?.effectLevel === 'draft') {
         if (!commitWithResult || !draftCapability || !goalPlan || !node || node.kind !== 'draft_prepare'
           || node.operation !== 'idempotent' || node.effectLevel !== 'draft' || node.disposition !== 'planned'
@@ -204,6 +209,26 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
           planRevision: goalPlan.graph.planRevision, actionId: current.actionId, inputRef: current.inputRef,
           fingerprint: current.requestFingerprint, capability: draftCapability,
           approvalRequired: node.approval === 'original_proposal_required', checkpoints: node.checkpoints };
+      }
+      // Formal commit nodes cannot fall through to an ordinary registered tool.
+      // Resolve the published version on this same Native; a host input cannot
+      // replace it with a rebased Task revision or another saved plan.
+      if (commitCapability || node?.effectLevel === 'commit') {
+        if (!commitWithResult || !commitCapability || !goalPlan || !node || node.kind !== 'core_commit'
+          || node.operation !== 'idempotent' || node.effectLevel !== 'commit' || node.disposition !== 'planned'
+          || node.approval !== 'original_proposal_required' || !current.inputRef
+          || node.capability.id !== commitCapability.id || node.capability.version !== commitCapability.version
+          || !commitCapability.id.startsWith(node.capability.coreId + '.')) throw denied();
+        const task = await tx.aiTask.findFirst({ where: { ...access.taskWhere, scopeId: access.scopeId },
+          select: { id: true, revision: true, status: true, cancelRequestedAt: true } });
+        if (!task || task.id !== lease.taskId || task.status !== 'RUNNING' || task.cancelRequestedAt) throw denied();
+        const { version } = await this.resolveVersion({ taskId: task.id, revision: task.revision,
+          status: 'running', cancelRequestedAt: null }, lease, undefined, tx);
+        commit = { tenantId: goalPlan.goal.frozenScope.tenantId, workspaceId: goalPlan.goal.frozenScope.workspaceId,
+          taskId: lease.taskId, runId: lease.runId, stepId, stepRevision: current.revision,
+          planRevision: goalPlan.graph.planRevision, planVersion: version, lease: structuredClone(lease),
+          actionId: current.actionId, inputRef: current.inputRef, fingerprint: current.requestFingerprint,
+          capability: commitCapability, approvalRequired: true, checkpoints: node.checkpoints };
       }
       if (commitWithResult) {
         const registered = plan.steps[current.sequence - 1];
@@ -219,7 +244,7 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
         || c.leaseOwnerId !== lease.holderId || c.fencingToken.toFixed(0) !== lease.fencingToken
         || !charges.some(before => before.chargeId === c.chargeId && before.resource === c.resource
           && before.amount === c.amount && before.requestFingerprint === c.requestFingerprint))) throw denied();
-      return draft;
+      return { draft, commit };
     };
     await this.locked(lease, async (tx, currentAccess) => {
       await checkStart(tx, currentAccess);
@@ -247,9 +272,9 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
       });
       if (signal.aborted) throw unavailable();
     }
-    const measure = async (tx?: Tx, draft?: Omit<DraftStepBinding, 'userId'>) => {
+    const measure = async (tx?: Tx, draft?: Omit<DraftStepBinding, 'userId'>, commit?: TaskCommitStepBinding) => {
       if (signal.aborted) throw unavailable();
-      const result = structuredClone(await execute(tx, draft)), ended = this.monotonic(), elapsed = ended - started;
+      const result = structuredClone(await execute(tx, draft, commit)), ended = this.monotonic(), elapsed = ended - started;
       if (signal.aborted || !Number.isFinite(elapsed) || elapsed < 0 || elapsed > 86400000
         || !['succeeded', 'failed', 'unknown'].includes(result.kind)
         || result.kind === 'failed' && !/^[A-Z][A-Z0-9_]{0,127}$/u.test(result.errorCode ?? '')
@@ -283,7 +308,7 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
     // A lost COMMIT reply must leave both the Core receipt and the measured
     // result, or neither. Recovery never invokes this callback a second time.
     const captureLocal = () => this.locked(lease, async (tx, currentAccess) => {
-      const draft = await checkStart(tx, currentAccess);
+      const { draft, commit } = await checkStart(tx, currentAccess);
       if (currentFirstEffects.has(tx) || !step.inputRef || !this.firstEffectTransactions) throw denied();
       const first: FirstEffect = { reference: { taskId: lease.taskId, runId: lease.runId, stepId,
         stepRevision: step.revision, actionId: step.actionId }, lease: structuredClone(lease), scopeId: access.scopeId,
@@ -293,7 +318,7 @@ export class TaskRunEvidenceRepository<Database extends TaskRunEvidenceDatabase 
           toolCode: step.toolCode, toolVersion: step.toolVersion, registrationRef: localRegistration! }) };
       currentFirstEffects.set(tx, first);
       let measured: Awaited<ReturnType<typeof measure>>;
-      try { measured = await measure(tx, draft); }
+      try { measured = await measure(tx, draft, commit); }
       finally { if (currentFirstEffects.get(tx) === first) currentFirstEffects.delete(tx); }
       await save(tx, currentAccess, measured);
       if (signal.aborted) throw unavailable();

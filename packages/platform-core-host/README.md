@@ -40,6 +40,10 @@
 
 原计量器还经 [`task-measured-effects`](../ai-native-server/src/task-measured-effects.ts) 提供 `readCurrentAiTaskFirstEffectIn(tx, reference, lease)`，只供原提交权威在当前 `commitWithResult` 的首次回调中核对。这里的 `reference` 精确包含 `taskId / runId / stepId / stepRevision / actionId`，`lease` 为本次 Runner 原租约。读口在同一 Native 复核原主体、租约、步骤与未完成开始标记，返回原标记、输入、指纹和工具登记引用；无当前回调时返回 `null`，定位失配则拒绝。返回对象只是本次观察，不可缓存为下一次执行凭据；原批准、业务键、计划和 Core 原收据仍由各原权威检查。首次标记提交失应答、回调抛错或完成后，重启、换事务和重放均不能从持久未完成标记重获此依据。后续只能核原结果。
 
+正式提交另由同一工厂的 `commits` 显式选装，不把普通工具统一改成提交。`commits.ports` 逐项绑定已登记的准确 commit 能力版本；每项提供 `readInputIn(native, step)` 及所属 Core 的 `coreReceipts`。输入读口从原冻结输入核当前对象／字段权限、原业务键、字符串目标版本、检查点和原 C05 批准定位；Core 收据参加者须具备 `readOriginalReceiptIn` 和原同事务未提交／批准消费核验。配置还须提供区分新办与原结果读权的 `resolveExecutionContext`、原 GUI 围栏 `fence` 和 `fenceInTransaction`；缺配拒绝新提交。
+
+实际调用沿[原效果适配器](../ai-native-server/src/runtime/runner/task-measured-effects.ts) → [原计量回调](../ai-native-server/src/runtime/runner/task-run-evidence.repository.ts) → [工厂内的 `dispatchSteps`](../ai-native-server/src/task-measured-effects.ts)。计量器在原 Task／Run 临界区核正式提交节点，并经原计划仓储的 `resolveVersion` 取得 `planVersion`；工厂把本次 Native、准确 lease、计划版本、原 Step 修订与 GUI 代次原样交给原派发器。原登记工具仍是唯一写入者，须声明 `commitWithResult: true`，在同一 Native 使用收到的 `invocation.commit` 业务输入、幂等键与目标版本办理，并返回与原 Core 收据一致的载荷，不能再套一次派发器。只有唯一已核提交结果才能完成计量；拒绝或 unknown 抛出并保留原开始标记，后续只核原键，不能改记成功或重做。缺少 `commits` 的正式提交节点不会回落到普通工具；既有草稿和普通只读工具仍走原分支。
+
 正式行业接入仍须由原持有方交付三件事：原 Task／会话内已持久绑定的准确模板和业务范围；准确登记的原步骤及冻结输入；沿原 Native 核对象／字段写权、业务键与基版 CAS 的保存和只读收据。将它们装配到同一个 Runner 的 `capabilities.drafts` 和原 `commitWithResult` 工具，不能把人工回答补成步骤或同时保留两条执行链。接入时沿同一原操作核连续预览零业务写入、一次保存和重复保存只有一份修订、旧页无覆盖、失应答只核原收据，并分别核撤权、接管和 AI 关闭后的人工路径。类型与离线观察不能代替这份实办证据。
 
 采用[原交办扩展](../platform-contracts/src/ai-goal-plan.ts)时，[任务创建与创建收据](../ai-native-server/src/task-persistence.ts)的 `creation.resolve` 和 `creationReceipt.resolve` 必须从原持久来源返回同一个 `assignment`，核定原主体、提供方、目标、原交办键和代表范围摘要。创建命令仍沿 `assignment.originalKey`，同一交办的改稿在原 Task 内提交业务修订与执行计划修订。成员目录、当前页面或本包的模板绑定均不能补出这些业务事实；旧任务未使用该扩展时保留原键和原收据，不补绑或另建根任务。

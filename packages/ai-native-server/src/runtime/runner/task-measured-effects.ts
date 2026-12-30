@@ -1,5 +1,8 @@
+/** Execute exact registered effects under the original meter. Explicit draft
+ * and approved-commit bindings share its Native; ordinary tools keep their
+ * existing route. Recovery never calls a writer or supplies a fresh lease. */
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { createCapabilityExecutionCoordinator, DraftSaveBasis } from '../capability-execution-channel';
+import type { createCapabilityExecutionCoordinator, DraftSaveBasis, RuntimeCapabilityRef } from '../capability-execution-channel';
 import { performance } from 'node:perf_hooks';
 import { isStrictAiTaskTransactionBoundary, type AiTaskTransactionBoundary } from '../../task-transactions';
 import { consumePublicTenantEffectAuthority } from '../../public-tenant-task-authority';
@@ -9,7 +12,7 @@ import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gatewa
 import { AiTaskExecutionBudgetError } from '../task-execution-budget.ports';
 import type { AiTaskRunnerEffectPort, AiTaskRunnerStepPlan, AiTaskRunnerLease, AiTaskRunnerConfirmationContinuation } from '@rental-os/platform-server/ai-runtime';
 import type { AiTaskRunnerObservedResult } from './ai-task-runner.ports';
-import type { TaskRunEvidenceRepository } from './task-run-evidence.repository';
+import type { TaskCommitStepBinding, TaskRunEvidenceRepository } from './task-run-evidence.repository';
 import type { TaskInputContext, TaskInputReader } from '../task-input/task-input-context.ports';
 export interface AiTaskExecutionAuthorization {
   authorize(taskId: string, transaction?: Prisma.TransactionClient): Promise<AiExecutionContext>;
@@ -40,6 +43,15 @@ export function originalTaskMeasuredEffectObservation(input: NativeEffectBinding
 }
 
 export type TaskInputAnswer = { fieldId: string; value: string | number };
+export type TaskCommitBasis = Readonly<{ input: unknown; idempotencyKey: string; expectedRevision: string; projectionPolicy: string }>;
+
+/** Internal factory composition. Only explicitly selected commit capabilities
+ * enter the original dispatcher; the existing registered tool stays the writer. */
+export interface TaskCommitExecution {
+  forTool(code: string, version: string): RuntimeCapabilityRef | undefined;
+  executeIn(transaction: Prisma.TransactionClient, step: TaskCommitStepBinding, guiFence: number, signal: AbortSignal,
+    execute: (basis: TaskCommitBasis) => Promise<AiTaskRunnerObservedResult>): Promise<AiTaskRunnerObservedResult>;
+}
 
 export interface TaskRegisteredExecutor<Answer = TaskInputAnswer> {
   resolve(toolCode: string, toolVersion: string): Promise<{
@@ -50,7 +62,7 @@ export interface TaskRegisteredExecutor<Answer = TaskInputAnswer> {
     commitWithResult?: true;
     /** Must call the current-authorized business application/Gateway, never a
      * provider SDK or caller-selected HTTP/SQL/terminal. No default executor. */
-    execute(input: { taskId: string; runId: string; stepId: string; actionId: string; inputRef: string; fingerprint: string; lease: AiTaskRunnerLease; draft?: DraftSaveBasis; clarifications?: readonly TaskInputContext<Answer>[] },
+    execute(input: { taskId: string; runId: string; stepId: string; actionId: string; inputRef: string; fingerprint: string; lease: AiTaskRunnerLease; draft?: DraftSaveBasis; commit?: TaskCommitBasis; clarifications?: readonly TaskInputContext<Answer>[] },
       signal: AbortSignal, transaction?: Prisma.TransactionClient): Promise<AiTaskRunnerObservedResult>;
   } | null>;
 }
@@ -71,7 +83,8 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     private readonly originalRecovery = false, nativeObservation?: object,
     private readonly diagnostic?: (event: EffectReadDiagnostic) => void,
     private readonly channel?: ReturnType<typeof createCapabilityExecutionCoordinator<Prisma.TransactionClient>>,
-    private readonly localDispatchFence?: LocalDispatchFence) {
+    private readonly localDispatchFence?: LocalDispatchFence,
+    private readonly commits?: TaskCommitExecution) {
     if (typeof tasks?.resolveAccess !== 'function' || typeof evidence?.capture !== 'function'
       || typeof evidence?.recoverResult !== 'function' || typeof evidence?.assertExecutable !== 'function' || typeof tools?.resolve !== 'function'
       || typeof executionAuthorization?.authorize !== 'function') throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -141,7 +154,9 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     // A shared registry object's later mutation must not swap the executable.
     const execute = tool.execute.bind(tool), phase = tool.phase, commitWithResult = tool.commitWithResult;
     const draftCapability = this.channel?.draftForTool(binding.plan.toolCode, binding.plan.toolVersion);
-    if (draftCapability && !commitWithResult) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    const commitCapability = this.commits?.forTool(binding.plan.toolCode, binding.plan.toolVersion);
+    if ((draftCapability || commitCapability) && !commitWithResult || draftCapability && commitCapability)
+      throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     if (commitWithResult !== undefined && (commitWithResult !== true || binding.plan.operation !== 'idempotent'
       || useNative || this.inputs || phase !== undefined || continuation || prepare)) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     if (useNative && phase !== undefined) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -160,7 +175,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     // no-submission witness; a missing or later uncertain phase stays unknown.
     if (continuation?.decision === 'rejected') return this.evidence.recoverResult(binding.lease, binding.step.id);
     try { this.diagnostic?.({ phase: 'capture_enter', elapsedMs: 0, state: 'returned', native: useNative }); } catch {}
-    return this.evidence.capture(binding.lease, binding.step.id, signal, async (transaction, draft) => {
+    return this.evidence.capture(binding.lease, binding.step.id, signal, async (transaction, draft, commit) => {
       if (!!transaction !== !!commitWithResult) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const clarifications = this.inputs ? structuredClone(await this.inputs.readForStep(binding.lease, binding.plan.registrationRef)) : undefined;
       if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
@@ -181,6 +196,16 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
       const invocation = { taskId: binding.lease.taskId, runId: binding.lease.runId, stepId: binding.step.id,
         actionId: binding.step.actionId, inputRef, fingerprint: binding.step.requestFingerprint,
         lease: structuredClone(binding.lease), ...(clarifications ? { clarifications } : {}) };
+      if (commit || commitCapability) {
+        const { access } = binding;
+        if (!commit || !commitCapability || !this.commits || !transaction || guiFence === undefined
+          || access.actorKind !== 'USER' || commit.tenantId !== access.scope.tenantId
+          || commit.workspaceId !== access.scope.workspaceId || commit.inputRef !== inputRef
+          || commit.actionId !== invocation.actionId || commit.fingerprint !== invocation.fingerprint)
+          throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+        return this.commits.executeIn(transaction, commit, guiFence, signal,
+          basis => execute({ ...invocation, commit: basis }, signal, transaction));
+      }
       if (!draft && !draftCapability) return execute(invocation, signal, transaction);
       const { access } = binding;
       if (!draft || !draftCapability || !this.channel || !transaction || access.actorKind !== 'USER'
@@ -193,7 +218,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
         return result.payload;
       });
       return { kind: 'succeeded', payload: { ...receipt } };
-    }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined, draftCapability);
+    }, continuation ?? phase, prepare, commitWithResult ? binding.plan.registrationRef : undefined, draftCapability, commitCapability);
   }
   async reconcile(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease) {
     if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
