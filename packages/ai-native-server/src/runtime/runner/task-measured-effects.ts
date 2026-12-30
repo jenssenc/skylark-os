@@ -250,9 +250,12 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
       if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       if (!observed) { business = { state: 'unavailable' }; return; }
       if (observed.state === 'committed') {
-        business = { state: 'committed', output: structuredClone(observed.output), matchesMeasurement:
-          original.measurement.kind === 'succeeded' && original.measuredPayload !== undefined
-          && requestFingerprint(original.measuredPayload) === requestFingerprint(observed.output) };
+        const matchesMeasurement = original.measurement.kind === 'succeeded' && original.measuredPayload !== undefined
+          && requestFingerprint(original.measuredPayload) === requestFingerprint(observed.output);
+        // Public drafts have an exact receipt contract. A mismatch is not a
+        // releasable draft body; Core commit projections keep their own policy.
+        business = originalStep.effectLevel === 'draft' && !matchesMeasurement ? { state: 'unknown' }
+          : { state: 'committed', output: structuredClone(observed.output), matchesMeasurement };
       } else if (observed.state === 'not_found' || observed.state === 'ambiguous') business = { state: 'unknown' };
       else throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     });

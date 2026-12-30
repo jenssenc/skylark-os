@@ -2,8 +2,9 @@
  * executors own real tool calls; models use the same Gateway and its original
  * dispatch records. Nothing here registers HTTP or starts a provider. */
 import type { Prisma } from '@prisma/client';
+import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
-import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftReceipt, type RuntimeCapabilityRef } from './runtime/capability-execution-channel';
+import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftReceipt, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './runtime/capability-execution-channel';
 import { createApprovedCommitDispatcher, type ApprovedCommitStep, type OriginalCommitOperationReference } from './runtime/goal-delivery-coordinator';
 import { createPrismaOriginalCommitOperationSource, type CoreOriginalCommitReceiptPort,
   type PrismaOriginalCommitOperationPorts } from './runtime/prisma-commit-operation-authority';
@@ -186,11 +187,23 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
       if (principal.tenantId !== binding.tenantId || principal.userId !== userId
         || (principal.workspaceId ?? null) !== binding.workspaceId || signal.aborted)
         throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      const draftReadAuthority = (value: RuntimePrincipalSnapshot) => requestFingerprint({
+        tenantId: value.tenantId, userId: value.userId, workspaceId: value.workspaceId ?? null,
+        businessScope: value.businessScope ?? null, roleIds: [...new Set(value.roleIds)].sort(),
+        effectivePermissions: [...new Set(value.effectivePermissions)].sort() });
+      const draftPrincipalKey = binding.effectLevel === 'draft' ? draftReadAuthority(principal) : undefined;
       // Bind the existing read coordinator to this observation's Native.
       // It checks only current reconcileRead permission, never tenant enable,
       // readiness, GUI dispatch state or a write-purpose Task participant.
       const reader = createCapabilityExecutionCoordinator({ registeredCapabilities, preset,
-        readCurrentPrincipal: () => readPrincipal(native), readCurrentTenantConfig: readTenant, readHostReadiness: readHost });
+        async readCurrentPrincipal() {
+          const current = structuredClone(await readPrincipal(native));
+          // Bind both channel observations to the earlier authority actually
+          // used by the Core's draft projection, including its business scope.
+          if (draftPrincipalKey !== undefined && draftReadAuthority(current) !== draftPrincipalKey)
+            throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+          return current;
+        }, readCurrentTenantConfig: readTenant, readHostReadiness: readHost });
       if (binding.effectLevel === 'draft') {
         const readReceipt = drafts.get(key);
         // A complete public draft receipt retains its original Core key/base.
@@ -201,12 +214,24 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
         const saved = measuredPayload as Partial<DraftReceipt>;
         if (typeof saved.idempotencyKey !== 'string' || !saved.idempotencyKey.trim() || saved.idempotencyKey.length > 191
           || typeof saved.payloadHash !== 'string' || !/^[a-f0-9]{64}$/u.test(saved.payloadHash)
-          || !Number.isSafeInteger(saved.expectedRevision) || saved.expectedRevision! < 0)
+          || !Number.isSafeInteger(saved.expectedRevision) || saved.expectedRevision! < 0
+          || typeof saved.draftId !== 'string' || !saved.draftId.trim() || saved.draftId.length > 191
+          || !Number.isSafeInteger(saved.revision) || saved.revision! <= saved.expectedRevision!)
           throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
         const basis = { idempotencyKey: saved.idempotencyKey, expectedRevision: saved.expectedRevision!, payloadHash: saved.payloadHash };
         const result = await reader.executeReconcileRead({ commitCapability: binding.capability, idempotencyKey: basis.idempotencyKey, signal },
-          () => readReceipt(native, { ...binding, userId }, basis, principal));
-        return result.output.state === 'committed' ? { state: 'committed', output: { ...result.output.output } } : result.output;
+          () => readReceipt(native, { ...binding, userId }, basis, structuredClone(principal)));
+        if (result.output.state !== 'committed') return result.output;
+        const receipt = structuredClone(result.output.output);
+        if (!receipt || receipt.draftId !== saved.draftId || receipt.revision !== saved.revision
+          || receipt.idempotencyKey !== basis.idempotencyKey || receipt.expectedRevision !== basis.expectedRevision
+          || receipt.payloadHash !== basis.payloadHash)
+          return { state: 'ambiguous', reason: 'original_draft_receipt_mismatch' };
+        // DraftReceipt declares only these five fields. Never release an
+        // adapter's additional body merely because its original key matches.
+        return { state: 'committed', output: { idempotencyKey: receipt.idempotencyKey,
+          expectedRevision: receipt.expectedRevision, payloadHash: receipt.payloadHash,
+          draftId: receipt.draftId, revision: receipt.revision } };
       }
       const source = originalCommitReads.get(key);
       if (!source) return null;
