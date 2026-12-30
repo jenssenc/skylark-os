@@ -280,12 +280,16 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     text(tenantId, 191); if (integer(limit, 50) < 1) return fail();
     return this.database.$transaction(async tx => {
       const sql = statements(tx, this.table);
+      // Queue by eligibility, not age: even a slow polling cycle must pass
+      // over earlier items that were just deferred. PG GREATEST ignores NULL.
       const rows = unresolved ? await sql.query<PostgresCoreOutboxKey[]>`SELECT "eventId","tenantId","coreId","operationId","kind","itemKey" FROM __CORE_OUTBOX__
-        WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND (("state"='unknown' AND ("leaseUntil" IS NULL OR "leaseUntil"<=clock_timestamp()))
-        OR ("state"='dispatching' AND "leaseUntil"<=clock_timestamp())) ORDER BY "createdAt","eventId" LIMIT ${limit}`
+        WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND "state" IN ('unknown','dispatching')
+        AND "nextAttemptAt"<=statement_timestamp() AND ("leaseUntil"<=statement_timestamp() OR ("state"='unknown' AND "leaseUntil" IS NULL))
+        ORDER BY GREATEST("nextAttemptAt","leaseUntil"),"createdAt","eventId" LIMIT ${limit}`
         : await sql.query<PostgresCoreOutboxKey[]>`SELECT "eventId","tenantId","coreId","operationId","kind","itemKey" FROM __CORE_OUTBOX__
-        WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND (("state"='pending' AND "nextAttemptAt"<=clock_timestamp())
-        OR ("state"='leased' AND "leaseUntil"<=clock_timestamp())) ORDER BY "createdAt","eventId" LIMIT ${limit}`;
+        WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND (("state"='pending' AND "nextAttemptAt"<=statement_timestamp())
+        OR ("state"='leased' AND "leaseUntil"<=statement_timestamp()))
+        ORDER BY GREATEST("nextAttemptAt","leaseUntil"),"createdAt","eventId" LIMIT ${limit}`;
       return rows.map(row => this.key(row));
     }, OPTIONS);
   }
@@ -298,7 +302,8 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
       const count = observation ? await sql.execute`UPDATE __CORE_OUTBOX__ SET "state"='unknown',"fencingToken"="fencingToken"+1,"leaseOwner"=${owner},
         "leaseUntil"=clock_timestamp()+${this.leaseMs}*INTERVAL '1 millisecond' WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
         AND "eventId"=${key.eventId} AND "operationId"=${key.operationId} AND "kind"=${key.kind} AND "itemKey"=${key.itemKey}
-        AND (("state"='unknown' AND ("leaseUntil" IS NULL OR "leaseUntil"<=clock_timestamp())) OR ("state"='dispatching' AND "leaseUntil"<=clock_timestamp()))`
+        AND "state" IN ('unknown','dispatching') AND "nextAttemptAt"<=statement_timestamp()
+        AND ("leaseUntil"<=statement_timestamp() OR ("state"='unknown' AND "leaseUntil" IS NULL))`
         : await sql.execute`UPDATE __CORE_OUTBOX__ SET "state"='leased',"attempt"="attempt"+1,"fencingToken"="fencingToken"+1,"leaseOwner"=${owner},
         "leaseUntil"=clock_timestamp()+${this.leaseMs}*INTERVAL '1 millisecond',"lastErrorCode"=NULL WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
         AND "eventId"=${key.eventId} AND "operationId"=${key.operationId} AND "kind"=${key.kind} AND "itemKey"=${key.itemKey}
@@ -346,7 +351,11 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     if (!(event.state === "leased" && ["pending","dispatching","unknown","rejected"].includes(state)
       || event.state === "dispatching" && ["pending","unknown","rejected"].includes(state)
       || event.state === "unknown" && state === "unknown")) return fail();
-    const backoff = Math.min(60000, this.backoffMs * 2 ** Math.min(event.attempt, 16));
+    // Delivery advances both counters; only a receipt lookup advances the
+    // fence alone. A long preflight outage must not delay the first lookup.
+    const attempts = integer(event.attempt, 2147483647);
+    const retries = state === "unknown" ? integer(event.fencingToken - attempts) : attempts;
+    const backoff = Math.min(60000, this.backoffMs * 2 ** Math.min(retries, 16));
     return this.database.$transaction(async tx => {
       const sql = statements(tx, this.table), count = state === "dispatching"
         ? await sql.execute`UPDATE __CORE_OUTBOX__ SET "state"='dispatching' WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
@@ -357,6 +366,7 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
           "nextAttemptAt"=clock_timestamp()+${backoff}*INTERVAL '1 millisecond',"deliveredAt"=NULL,"deliveryReceipt"=NULL
           WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
           AND "eventId"=${key.eventId} AND "operationId"=${key.operationId} AND "kind"=${key.kind} AND "itemKey"=${key.itemKey} AND "state"=${event.state}
+          AND "attempt"=${attempts}
           AND "payloadHash"=${original.payloadHash} AND "causalityChain"=CAST(${JSON.stringify(original.causalityChain)} AS JSONB)
           AND "fencingToken"=${event.fencingToken} AND "leaseOwner"=${event.leaseOwner} AND "leaseUntil">clock_timestamp()`;
       if (count !== 1) return fail("fenced"); const current = await this.find(tx, key); if (!current) return fail("unavailable"); return current;
