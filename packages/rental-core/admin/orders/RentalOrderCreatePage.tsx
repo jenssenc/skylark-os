@@ -618,8 +618,9 @@ function RentalOrderCreateContent() {
                 </>}
                 <CorePageActions slot="content:quote" />
                 {registered && canDelegate && <Button type="link" onClick={() => {
-                  if (quoteEditor.isCurrent() && host.canAccess("rental", waitPage.permissions))
-                    host.navigate(resolveCorePageLocation(host.pages, { coreId: "rental", pageId: waitPage.id, params: { intentId: registered } }));
+                  if (!customerId || form.getFieldValue("customerId") !== customerId || !quoteEditor.isCurrent() || !host.canAccess("rental", waitPage.permissions)) return;
+                  const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: waitPage.id, params: { intentId: registered } });
+                  host.navigate(path + "?" + new URLSearchParams({ customerId }));
                 }}>{t("查看原候补")} · {registered}</Button>}
               </Card>
             </Space>
@@ -662,10 +663,10 @@ function RentalOrderCreateContent() {
         children: <EnterpriseMerchantOrderDelegationPanel active={submissionMode === "delegated"} />,
         disabled: createQuote.isPending || createOrder.isPending },
     ]} />
-    {waiting && canDelegate && waiting.customerId === customerId && <WaitlistDelegation scope={queryScope} client={waitlist} canManage detail={false}
+    {waiting && canDelegate && waiting.customerId === customerId && <WaitlistDelegation key={waiting.customerId} scope={queryScope} client={waitlist} canManage detail={false}
       customerFilter={waiting.customerId} booking={{ demand: waiting.demand, dismiss: () => setWaiting(undefined) }} go={setRegistered}
       places={(locations.data ?? []).filter(place => place.id === waiting.demand.fulfillmentLocationId)}
       items={[...new Map((pricingGroups.data ?? []).filter(group => group.status === "enabled").flatMap(group => group.members)
-        .filter(member => member.status === "enabled").map(member => [member.id, { label: member.name, value: member.id }])).values()]} />}
+        .filter(member => member.status === "enabled").map(member => [member.id, { label: member.name + " · " + member.id, value: member.id }])).values()]} />}
   </CorePage>;
 }

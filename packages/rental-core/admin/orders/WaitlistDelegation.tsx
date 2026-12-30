@@ -23,8 +23,10 @@ type Props = {
   booking?: { demand: WaitlistDemand; dismiss(): void };
 };
 type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register"> | "search"; original: WaitlistDetail };
+class OtherWaitlistCustomer extends Error {}
 // 订单可能先于候补转单修订落账，旧的等待状态不能继续用于代办。
-const active = (row: WaitlistDetail) => !row.orderId && !row.associationPending && row.orderState !== "unknown" && row.orderState !== "observed"
+const active = (row: WaitlistDetail) => !row.orderId && !row.associationPending && row.quoteStage !== "consumed"
+  && row.orderState !== "unknown" && row.orderState !== "observed" && Date.parse(row.expiresAt) > Date.now()
   && (row.status === "active" || row.status === "paused");
 function singleLocation(row: WaitlistDetail) {
   const demand = row.fields.demand, id = demand.fulfillmentLocationId;
@@ -63,27 +65,43 @@ export function WaitlistDelegation(props: Props) {
       throw new Error(t("候补范围已变化"));
   };
   const complete = (receipt: WaitlistReceipt) => {
-    operation.check(false);
+    operation.check();
     close();
-    message.success(t(receipt.duplicate ? "已有相同候补，保留原排队时间" : "已登记本次办理"));
+    message.success([t(receipt.duplicate ? "已有相同候补，保留原排队时间" : "已登记本次办理"), receipt.intentId,
+      t("修订") + " " + receipt.revision, receipt.expiresAt && t("原收据候补截止") + " " + receipt.expiresAt,
+      receipt.reserved === false && t("候补不锁库存")].filter(Boolean).join(" · "));
     void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "list"] });
     void cache.invalidateQueries({ queryKey: ["rental-core", "waitlist", scope, "detail", receipt.intentId] });
     if (receipt.intentId && row?.intentId !== receipt.intentId) go(receipt.intentId);
   };
+  // 经办人跨客户共用一个待核引用。只有原意向确认归属后，才可回填当前客户的新单或候补详情。
+  const verifyCustomer = async (receipt: WaitlistReceipt) => {
+    const customerId = props.customerFilter ?? row?.customerId;
+    if (!customerId && !detail) return;
+    if (!customerId || !receipt.intentId) throw new OtherWaitlistCustomer();
+    const original = await client.detail(receipt.intentId, { page: 1, pageSize: 1 });
+    operation.check();
+    if (!current.current.canManage || original.intentId !== receipt.intentId || original.customerId !== customerId
+      || detail && current.current.row?.customerId !== customerId) throw new OtherWaitlistCustomer();
+  };
   const recover = pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")} description={pending.operationId}
-    action={<ActionButton label={t("核对原操作")} disabled={blocked} pending={busy} onAction={async () => complete(await operation.run())}
+    action={<ActionButton label={t("核对原操作")} disabled={blocked || detail && !row} pending={busy} onAction={async () => complete(await operation.run(undefined, verifyCustomer))}
       onActionError={error => {
         if (error instanceof DOMException && error.name === "AbortError") return;
+        if (error instanceof OtherWaitlistCustomer) {
+          message.warning(t("原操作与当前客户未能对应，请从缺货候补总清单核对原操作。"));
+          return;
+        }
         const status = waitlistResponseStatus(error);
         message.error(t(status === 401 || status === 403 ? "请重新核对客户、委托与当前权限" : "办理结果待核，请查询原操作"));
       }} />} />;
   const unchanged = edit && sameTarget(edit, row);
   const mutable = row && active(row) && row.customerId;
   const disabled = busy || blocked || !!pending;
-  if (!canManage) return recover || null;
+  if (!canManage) return null;
   return <>
     {blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
-    {!edit && recover}
+    {(!edit || !unchanged) && recover}
     {!detail && !props.booking && <div><Button disabled={disabled} onClick={() => setEdit({ action: "register" })}>{t("受托登记")}</Button></div>}
     {row && mutable && (singleLocation(row) ? <div>
       {row.status === "active" && <Button disabled={disabled} onClick={() => setEdit({ action: "search", original: row })}>{t("按原清单查货")}</Button>}
@@ -258,6 +276,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       ] : [])
     ]} />
     {error && <Alert type="error" title={error} />}
+    {action === "resume" && <Alert type="info" title={t("恢复后将按本次恢复时间重新排队。")}/>}
     {booking && <Alert type="info" title={t("已带入本单租期、地点和清单。请核对准确型号，优惠及金额以客户本人新报价为准。")}/>}
     <Form layout="vertical" form={form} {...editor.formProps} initialValues={initial} disabled={disabled || editor.busy}
       onValuesChange={(changed, values) => {

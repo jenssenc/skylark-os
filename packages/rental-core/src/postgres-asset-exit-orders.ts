@@ -7,7 +7,7 @@ import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { AssetExitRecord } from "./asset-exit";
 import type { ActiveReservationRow } from "./postgres-core-facts";
 import { RENTAL_OFFLINE_PAYMENT_METHOD_CODES, type RentalRuleConfig } from "./contracts";
-import { bufferedRentalPeriod } from "./occupancy";
+import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
 import { carrierBillableWindow, carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
 import { pendingExtensionCountsAsDue } from "./extension-lifecycle";
 import { assertActionApplies, deriveFundingLedgers, isRealFundingEvent, resolveOfflineFundingEvents } from "./funding-events";
@@ -194,7 +194,7 @@ export async function endedExitReservations(tx: RentalCoreFactTransaction, recor
         allocations: { where: { assetId: { in: target.kind === "asset" ? [target.id] : [] } }, select: { orderLineId: true } } } } },
     orderBy: { id: "asc" }, take: 10001 });
   if (rows.length > 10000) throw new ServiceUnavailableException("原释放预约超过一次可核范围，未确认退出");
-  const reservations: ActiveReservationRow[] = [], unverified = new Set<string>();
+  const reservations: ActiveReservationRow[] = [], atHandover: ActiveReservationRow[] = [], unverified = new Set<string>();
   for (const row of rows) {
     const terminal = ["CANCELLED", "SOFT", "EXPIRED"].includes(row.status);
     const releasedAt = terminal ? row.order.cancelledAt ?? row.expiresAt : null;
@@ -224,20 +224,48 @@ export async function endedExitReservations(tx: RentalCoreFactTransaction, recor
     }
     const from = Math.max(since.getTime(), row.createdAt.getTime(), Date.parse(period.startAt));
     const until = Math.min(released, Date.parse(period.endAt));
-    if (from >= until) continue;
+    // 预约在交接日仍然有效，即使在起租前才取消，也不能把取消结果倒填到原交接日。
+    // 整单取消保留当时的未释放量；只部分取消时，在原有效行之外仅加回当时尚未取消的份额。
+    const held = row.createdAt <= since && released > since.getTime() && Date.parse(period.endAt) > since.getTime();
+    if (!held && from >= until) continue;
     // 到期恰跨当前预占的读取边界时，原读口未提供逐行键，须保留待核以守住去重。
     if (row.releasedQuantity !== cancelled || terminal && row.order.actualRentalStartAt
       || terminal && row.status !== "CANCELLED" && row.expiresAt && row.expiresAt >= observedAt) {
       unverified.add(row.orderId);
       continue;
     }
+    if (held) {
+      const quantity = terminal ? row.quantity - (part && part.at <= since ? cancelled : 0) : cancelled;
+      if (quantity > 0) atHandover.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId, quantity, ...period });
+    }
+    if (from >= until) continue;
     if (terminal && row.quantity > cancelled) reservations.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId,
       quantity: row.quantity - cancelled, startAt: new Date(from).toISOString(), endAt: new Date(until).toISOString() });
     const partialEnd = Math.min(until, part?.at.getTime() ?? until);
     if (cancelled > 0 && from < partialEnd) reservations.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId,
       quantity: cancelled, startAt: new Date(from).toISOString(), endAt: new Date(partialEnd).toISOString() });
   }
-  return { reservations, unverified };
+  if (atHandover.length) {
+    // 只在补录跨过释放时读同池当时已成立且仍保留的预约。后来的替补订单只参与当前峰值。
+    const retained = await tx.rentalReservation.findMany({ where: { tenantId, workspaceId, itemGroupId, locationId: target.locationId,
+      order: { tenantId, workspaceId }, createdAt: { lte: since }, status: { in: ["SOFT", "CONFIRMED", "FULFILLED"] },
+      OR: [{ expiresAt: null }, { expiresAt: { gte: checkedAt } }] },
+      select: { orderId: true, startAt: true, endAt: true, status: true, quantity: true, releasedQuantity: true,
+        order: { select: { ruleSnapshot: true } } }, take: 10001 });
+    if (retained.length > 10000) throw new ServiceUnavailableException("交接时预约超过一次可核范围，未确认退出");
+    for (const row of retained) {
+      const quantity = row.quantity - row.releasedQuantity;
+      if (quantity === 0) continue;
+      if (quantity < 0 || row.startAt >= row.endAt || !reservationBuffers.safeParse(row.order.ruleSnapshot).success) {
+        unverified.add(row.orderId);
+        continue;
+      }
+      const rule = row.order.ruleSnapshot as unknown as RentalRuleConfig;
+      atHandover.push({ orderId: row.orderId, itemGroupId, locationId: target.locationId, quantity,
+        ...reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(), row.status, rule, since) });
+    }
+  }
+  return { reservations, atHandover, unverified };
 }
 
 export async function linkedExitOrders(tx: RentalCoreFactTransaction, record: AssetExitRecord, at: Date, lock: boolean) {

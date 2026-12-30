@@ -38,9 +38,12 @@ function selectionDeadline(quoteExpiresAt?: string, selectionExpiresAt?: string)
 function hasOrderResult(source: WaitlistQuoteSelection) {
   return source.stage === "consumed" || source.stage === "unknown" || !!source.orderId || !!source.associationPending;
 }
+function changeTarget(detail: WaitlistDetail) {
+  return { kind: "intent" as const, id: detail.intentId, revision: detail.revision };
+}
 function editable(detail: WaitlistDetail) {
   return !detail.orderId && !detail.associationPending && detail.quoteStage !== "consumed" && detail.orderState !== "unknown" && detail.orderState !== "observed"
-    && (detail.status === "active" || detail.status === "paused");
+    && (detail.status === "active" || detail.status === "paused") && Date.parse(detail.expiresAt) > serverNow();
 }
 function ownsQuote(quote: RentalQuoteSnapshotV1, id: string, expiresAt: string, orderId?: string) {
   const customer = currentSession()?.customer;
@@ -76,7 +79,7 @@ const initial = () => ({
   loading: true, busy: false, error: "", pending: "", mode: "list", zone: "", page: 1, more: false, switchTo: "",
   serviceName: "", serviceIndex: 0, switchingProduct: false, catalogMissing: false, workspaces: [] as Array<{ code: string; name: string }>,
   rows: [] as Array<{ id: string; title: string; status: string; summary: string }>,
-  detail: null as WaitlistDetail | null, summary: "", linkedOrder: "", repeatOrder: "", returnToOrder: false, editable: false, repeatable: false, quoteStatus: "", pastQuote: "",
+  detail: null as WaitlistDetail | null, summary: "", linkedOrder: "", repeatOrder: "", returnToOrder: false, editable: false, deadlineReached: false, repeatable: false, quoteStatus: "", pastQuote: "",
   history: [] as string[], opportunities: [] as Array<{ id: string; text: string; open: boolean }>,
   grants: [] as Array<{ id: string; text: string; active: boolean }>, staff: "", grantPlace: "", grantPlaceIndex: 0, grantTime: { date: "", time: "", original: "" },
   draft: null as Draft | null, products: [] as Array<{ id: string; name: string }>, locations: [] as Array<{ id: string; name: string }>,
@@ -457,7 +460,14 @@ Page({
     const deadline = selectionDeadline(detail.quoteExpiresAt, detail.selectionExpiresAt);
     const check = () => {
       if (!this.current(generation) || this.data.detail !== detail || this.selection) return;
-      const remaining = Date.parse(deadline ?? "") - serverNow();
+      const now = serverNow();
+      const remaining = Date.parse(deadline ?? "") - now;
+      const intentRemaining = Date.parse(detail.expiresAt) - now;
+      const open = detail.status === "active" || detail.status === "paused";
+      if (open && !(intentRemaining > 0)) {
+        this.observation = undefined;
+        this.setData({ editable: false, deadlineReached: true, match: "", candidates: [] });
+      }
       let stage = detail.quoteStage ? quoteStages[detail.quoteStage] : "报价阶段待核实";
       if (detail.orderState === "unknown") stage = "报价阶段待核实";
       else if (detail.quoteStage === "unconsumed") stage = !deadline || !editable(detail) ? "报价阶段待核实" : remaining <= 0 ? quoteStages.expired : quoteStages.unconsumed;
@@ -467,8 +477,9 @@ Page({
           detail.quoteExpiresAt && "报价有效至 " + this.at(detail.quoteExpiresAt),
           detail.selectionExpiresAt ? "方案办理截止 " + this.at(detail.selectionExpiresAt)
             : detail.quoteStage && detail.quoteStage !== "not_quoted" && "方案办理截止待核实"])].filter(Boolean).join(" · ") });
-      this.quoteTimer = deadline && remaining > 0 && detail.quoteStage === "unconsumed"
-        ? setTimeout(check, Math.min(remaining, 2147483647)) : undefined;
+      const next = Math.min(open && intentRemaining > 0 ? intentRemaining : Infinity,
+        detail.quoteStage === "unconsumed" && remaining > 0 ? remaining : Infinity);
+      this.quoteTimer = Number.isFinite(next) ? setTimeout(check, Math.min(next, 2147483647)) : undefined;
     };
     check();
   },
@@ -738,7 +749,7 @@ Page({
       if (duplicateServiceIds(demand.services).length) throw new Error("同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。");
       const lines = demand.lines;
       const result = await waitlist.search(source);
-      if (!this.current(generation)) return;
+      if (!this.current(generation) || detail && !editable(detail)) return;
       const inventory = lines.map((line, index) => {
         const matches = result.originalInventory?.filter(row => row.lineId === line.lineId) ?? [];
         const observed = matches.length === 1 && matches[0].itemGroupId === line.itemGroupId && matches[0].quantity === line.quantity
@@ -806,8 +817,10 @@ Page({
           this.setData({ outcome: [actions[result.action] ?? (result.action === "delegate" ? "员工委托" : "撤销委托"), "原操作已核实",
             result.intentId && "候补编号 " + result.intentId, result.revision && "修订 " + result.revision,
             result.status && "收据状态 " + labels[result.status], result.delegationId && "委托编号 " + result.delegationId,
-            result.operationId].filter(Boolean).join(" · "), outcomeIntent: result.intentId ?? "", outcomeGrant: !!result.delegationId,
-            ...(result.duplicate && this.data.detail?.intentId === result.intentId ? { note: "已找到相同有效候补，保留原排队时间" } : {}) });
+            result.expiresAt && "原收据候补截止 " + (this.data.zone ? this.at(result.expiresAt) + " · " + this.data.zone : result.expiresAt),
+            result.reserved === false && "候补不锁库存",
+            result.duplicate && "已有相同有效候补，保留原排队时间",
+            result.operationId].filter(Boolean).join(" · "), outcomeIntent: result.intentId ?? "", outcomeGrant: !!result.delegationId });
         }
       }
     } catch (error) { if (this.current(generation)) this.fail(error); }
@@ -1026,8 +1039,8 @@ Page({
     const { detail, pending, busy } = this.data, version = this.generation;
     if (busy || pending || !detail?.fields.consent?.sms || !editable(detail)) return;
     if (!await confirmDialog({ title: "停止到货短信？", content: "保留原候补条件和排队时间。", confirmText: "停止短信" })) return;
-    if (!this.current(version) || this.data.detail?.revision !== detail.revision) return;
-    void this.operate({ action: "revise", send: operationId => waitlist.revise({ operationId, confirmed: true,
+    if (!this.current(version) || this.data.detail !== detail || !editable(detail)) return;
+    void this.operate({ action: "revise", target: changeTarget(detail), send: operationId => waitlist.revise({ operationId, confirmed: true,
       fields: { ...detail.fields, consent: { sms: false } }, intentId: detail.intentId, expectedRevision: detail.revision }) });
   },
   currentFields() {
@@ -1042,16 +1055,18 @@ Page({
     if (!draft || !this.catalog || this.data.busy || this.data.pending || detail && !editable(detail)) return;
     try {
       const fields = this.currentFields();
-      if (detail) void this.operate({ action: "revise", send: operationId => waitlist.revise({ operationId, confirmed: true, fields, intentId: detail.intentId, expectedRevision: detail.revision }) });
+      if (detail) void this.operate({ action: "revise", target: changeTarget(detail), send: operationId => waitlist.revise({ operationId, confirmed: true, fields, intentId: detail.intentId, expectedRevision: detail.revision }) });
       else void this.operate({ action: "register", send: operationId => waitlist.register({ operationId, confirmed: true, fields }) });
     } catch (error) { this.fail(error); }
   },
   async onControl(event: Tap) {
     const { action } = event.currentTarget.dataset, detail = this.data.detail, generation = this.generation;
     if (!detail || this.data.busy || this.data.pending || !editable(detail) || !["pause", "resume", "cancel"].includes(action)) return;
-    if (action === "resume" && !this.catalog) return;
+    if (action === "pause" && detail.status !== "active") return;
+    if (action === "resume" && (!this.catalog || detail.status !== "paused" || !await confirmDialog({ title: "恢复候补？", content: "恢复后将按本次恢复时间重新排队。" }))) return;
     if (action === "cancel" && !await confirmDialog({ title: "取消这条候补？", content: "后续提醒将停止。", danger: true })) return;
-    if (this.current(generation)) void this.operate({ action, send: operationId => waitlist.control({ operationId, action, intentId: detail.intentId, expectedRevision: detail.revision, confirmed: true }) });
+    if (!this.current(generation) || this.data.detail !== detail || !editable(detail)) return;
+    void this.operate({ action, target: changeTarget(detail), send: operationId => waitlist.control({ operationId, action, intentId: detail.intentId, expectedRevision: detail.revision, confirmed: true }) });
   },
   onOpen(event: Tap) {
     const opportunityId = String(event.currentTarget.dataset.id);

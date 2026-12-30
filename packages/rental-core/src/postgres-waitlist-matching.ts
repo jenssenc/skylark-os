@@ -357,8 +357,11 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
       r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,o."fulfillmentMode"='carrier_shipping' AS carrier,
       ${occupancyRule} AS rule
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
+    -- 旧单件分配可缺型号。沿原归还口径用该实物核对同单同行的唯一预占，套装父行不能代替实际组件。
+    LEFT JOIN rental_assets unit ON unit.id=a."assetId" AND unit."tenantId"=o."tenantId" AND unit."workspaceId"=o."workspaceId"
     LEFT JOIN rental_reservations r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-      AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=a."itemGroupId"
+      AND r."orderId"=o.id AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=unit."itemGroupId"
+      AND (a."itemGroupId" IS NULL OR r."itemGroupId"=a."itemGroupId")
       AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
       AND r.status IN ('soft','confirmed','fulfilled') AND r.quantity>r."releasedQuantity" AND r."releasedQuantity">=0 AND a.quantity=1
       AND (r.status='soft')=(r."expiresAt" IS NOT NULL)

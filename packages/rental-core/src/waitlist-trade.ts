@@ -369,13 +369,18 @@ export class WaitTrade {
             || proof.revision !== selection.revision || selection.orderRequest?.fingerprint !== binding.requestFingerprint) throw conflict();
           const { orderId } = proof;
           await this.store.command(tx, actor, operationId, request, async () => {
-            const now = new Date();
-            // 原订单准备时刻早于库存锁等待。重查不延长原报价；转化时已过任一截止就由原事务整体回滚。
-            if (await tx.$executeRaw(sql`UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=${postgresUtc(now)},"convertedIntent"="intentId",
+            // 原订单准备时刻早于库存锁等待。以原事务中的同一库时记录选择、意向及其转单修订；
+            // 若时间早于原单或已过任一截止，整笔回滚，不让成功订单留下不可核对的时间线。
+            const [linked] = await tx.$queryRaw<{ convertedAt: Date }[]>(sql`WITH conversion AS MATERIALIZED (
+                SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS moment
+              ) UPDATE rental_waitlist_selections SET "orderId"=${orderId},"convertedAt"=conversion.moment,"convertedIntent"="intentId",
                 "orderRequest"="orderRequest"||jsonb_build_object('poolLimits',${lockedPoolLimits(actor, orderId)})
+              FROM conversion
               WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "quoteId"=${quoteId} AND "orderKey"=${key} AND "orderId" IS NULL
-                AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(deadline)}`) !== 1) throw conflict();
+                AND conversion.moment>=${postgresUtc(proof.createdAt)} AND conversion.moment<${postgresUtc(deadline)} RETURNING "convertedAt"`);
+            if (!linked) throw conflict();
             if (row) {
+              const now = linked.convertedAt;
               const [after] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status='converted',"activeKey"=NULL,
                 "updatedAt"=${postgresUtc(now)},"orderId"=${orderId},revision=revision+1 WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
                 AND id=${row.id} AND revision=${row.revision} AND status='active' AND "expiresAt">${postgresUtc(now)} RETURNING *`);

@@ -7,14 +7,16 @@ import { validId } from "./entry";
 
 export type Owner = NonNullable<ReturnType<typeof captureCustomerHostSession>>;
 type PersonalAction = Exclude<WaitlistAction, "notify">;
-type ReturnTarget = { kind: "intent" | "quote"; id: string };
+type ReturnTarget = { kind: "intent" | "quote"; id: string; revision?: number };
 type Pending = { action: PersonalAction; operationId: string; target?: ReturnTarget };
 const actions: PersonalAction[] = ["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "open", "quote", "order"];
 
-function validTarget(value: unknown): value is ReturnTarget {
+function validTarget(action: PersonalAction, value: unknown): value is ReturnTarget {
   const target = value as ReturnTarget | undefined;
-  return !!target && typeof target === "object" && Object.keys(target).length === 2
-    && (target.kind === "intent" || target.kind === "quote") && validId(target.id);
+  if (!target || !validId(target.id)) return false;
+  if (action === "quote" || action === "order") return Object.keys(target).length === 2 && (target.kind === "intent" || target.kind === "quote");
+  return ["revise", "pause", "resume", "cancel"].includes(action) && target.kind === "intent" && Object.keys(target).length === 3
+    && Number.isSafeInteger(target.revision) && target.revision! > 0;
 }
 
 function restore(key: string): { blocked: boolean; pending?: Pending } {
@@ -23,7 +25,7 @@ function restore(key: string): { blocked: boolean; pending?: Pending } {
     if (raw === null) return { blocked: !websiteBrowser.locks };
     const ref: Pending = JSON.parse(raw);
     const targetValid = ref.target === undefined ? Object.keys(ref).length === 2
-      : Object.keys(ref).length === 3 && validTarget(ref.target) && (ref.action === "quote" || ref.action === "order");
+      : Object.keys(ref).length === 3 && validTarget(ref.action, ref.target);
     if (targetValid && typeof ref.operationId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(ref.operationId)
       && actions.includes(ref.action)) return { blocked: !websiteBrowser.locks, pending: ref };
   } catch { /* 损坏的原引用必须保留。 */ }
@@ -67,7 +69,7 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
           const prepared = restore(key);
           if (prepared.blocked || prepared.pending) throw new Error(failed);
         }
-        if (target && (!validTarget(target) || action !== "quote" && action !== "order")) throw new Error(failed);
+        if (target && (!action || !validTarget(action, target))) throw new Error(failed);
         const ref: Pending | undefined = action ? { operationId: crypto.randomUUID(), action, ...(target && { target }) } : saved.pending;
         if (!ref) throw new Error(failed);
         const storage = websiteStorage(), encoded = JSON.stringify(ref);
@@ -108,6 +110,14 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
         const valid = receipt.action === "quote" ? receipt.quote?.quoteId : receipt.action === "order" ? receipt.orderId
           : receipt.action === "delegate" || receipt.action === "revoke" ? receipt.delegationId : receipt.intentId;
         if (!validId(valid)) throw new Error(failed);
+        // 核对本次提交的修订，不用随后可能已变更的详情代替原回执。旧存档只有动作和原号。
+        if (["register", "revise", "pause", "resume", "cancel"].includes(ref.action)) {
+          const target = ref.target;
+          if (!Number.isSafeInteger(receipt.revision) || !(receipt.revision! > 0) || !receipt.status
+            || target?.revision && (receipt.intentId !== target.id || receipt.revision !== target.revision + 1)
+            || receipt.action === "pause" && receipt.status !== "paused" || receipt.action === "resume" && receipt.status !== "active"
+            || receipt.action === "cancel" && receipt.status !== "cancelled") throw new Error(failed);
+        }
         // 原单已成立时仍可能待补关联。保留同一原键，只能继续读取原收据。
         if (receipt.associationPending) {
           if (receipt.action !== "order" || receipt.status || receipt.revision != null) throw new Error(failed);

@@ -7,14 +7,15 @@ import { STORAGE_KEYS, readRequiredStorage, removeStorage, writeRequiredStorage 
 
 export const waitlist = createRentalMiniProgramWaitlistApi({ request });
 const actions: WaitlistAction[] = ["register", "revise", "pause", "resume", "cancel", "delegate", "revoke", "open", "quote", "order"];
-type ReturnTarget = { kind: "intent" | "quote"; id: string };
+type ReturnTarget = { kind: "intent" | "quote"; id: string; revision?: number };
 export type Operation = { action: WaitlistAction; send(key: string): Promise<WaitlistReceipt>; target?: ReturnTarget };
 type Pending = { action: WaitlistAction; operationId: string; target?: ReturnTarget };
-function validTarget(value: unknown): value is ReturnTarget {
+function validTarget(action: WaitlistAction, value: unknown): value is ReturnTarget {
   const target = value as ReturnTarget | undefined;
-  return !!target && typeof target === "object" && Object.keys(target).length === 2
-    && (target.kind === "intent" || target.kind === "quote") && typeof target.id === "string"
-    && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(target.id);
+  if (!target || typeof target.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(target.id)) return false;
+  if (action === "quote" || action === "order") return Object.keys(target).length === 2 && (target.kind === "intent" || target.kind === "quote");
+  return ["revise", "pause", "resume", "cancel"].includes(action) && target.kind === "intent" && Object.keys(target).length === 3
+    && Number.isSafeInteger(target.revision) && target.revision! > 0;
 }
 function scope() {
   const session = currentSession();
@@ -31,7 +32,7 @@ export function captureWaitlist() {
     if (saved === undefined) return;
     if (!saved || typeof saved !== "object") throw new Error("候补原操作引用暂时无法读取");
     const targetValid = saved.target === undefined ? Object.keys(saved).length === 2
-      : Object.keys(saved).length === 3 && validTarget(saved.target) && (saved.action === "quote" || saved.action === "order");
+      : Object.keys(saved).length === 3 && validTarget(saved.action, saved.target);
     if (!targetValid || !actions.includes(saved.action) || typeof saved.operationId !== "string"
       || !/^[a-zA-Z0-9_-]{1,128}$/.test(saved.operationId)) throw new Error("候补原操作引用暂时无法读取");
     return saved;
@@ -41,7 +42,7 @@ export function captureWaitlist() {
     check();
     const saved = pending();
     if (operation && saved || !operation && (!saved || saved.operationId !== expected)) throw new Error("请先核对原候补操作");
-    if (operation?.target && (!validTarget(operation.target) || operation.action !== "quote" && operation.action !== "order"))
+    if (operation?.target && !validTarget(operation.action, operation.target))
       throw new Error("原件定位已变化，请重新进入候补");
     const ref: Pending | undefined = operation
       ? { operationId: newKey("wait"), action: operation.action, ...(operation.target && { target: operation.target }) } : saved;
@@ -75,6 +76,13 @@ export function captureWaitlist() {
     const valid = value.action === "order" ? value.orderId : value.action === "quote" ? value.quote?.quoteId
       : value.action === "delegate" || value.action === "revoke" ? value.delegationId : value.intentId;
     if (!valid || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,190}$/.test(valid)) throw new Error("原收据缺少业务编号");
+    if (["register", "revise", "pause", "resume", "cancel"].includes(value.action)) {
+      const target = ref.target;
+      if (!Number.isSafeInteger(value.revision) || !(value.revision! > 0) || !value.status
+        || target?.revision && (target.id !== value.intentId || value.revision !== target.revision + 1)
+        || value.action === "pause" && value.status !== "paused" || value.action === "resume" && value.status !== "active"
+        || value.action === "cancel" && value.status !== "cancelled") throw new Error("原收据与候补修订不符，请继续查询原操作");
+    }
     if (value.associationPending) {
       if (value.action !== "order" || value.status || value.revision != null) throw new Error("请继续核对原操作");
       // 原订单已成立，待补齐关联时仍沿同一原键回读。

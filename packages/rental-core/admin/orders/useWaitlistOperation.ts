@@ -57,14 +57,16 @@ export function useWaitlistOperation(scope: string, client: WaitlistClient, kind
       throw new DOMException(t("候补读取受限"), "AbortError");
   };
   const blocked = state.blocked || !key || !storage || !locks;
-  const run = async (submission?: Submission) => {
-    check(!!submission);
+  const run = async (submission?: Submission, verifyOriginal?: (receipt: WaitlistReceipt) => Promise<void>) => {
+    // 原委托回读也要保有当前代办权。权限恢复后仍查同一个操作号。
+    const requireAction = !notify || !!submission;
+    check(requireAction);
     if (blocked || !locks || inFlight.current) throw new Error(t("无法可靠保存原操作"));
     inFlight.current = true;
     setBusy(true);
     try {
       return await locks.request(key, { ifAvailable: true }, async lock => {
-        check(!!submission);
+        check(requireAction);
         const now = read();
         const ref = submission?.reference ?? now.pending;
         if (!lock || now.blocked || !ref || !parse(ref, notify) || (submission ? now.pending : JSON.stringify(ref) !== JSON.stringify(state.pending)))
@@ -75,17 +77,23 @@ export function useWaitlistOperation(scope: string, client: WaitlistClient, kind
           redraw(n => n + 1);
         }
         const result = await (submission ? submission.send() : client.original(ref.operationId)).catch(error => {
-          check(!!submission);
+          check(requireAction);
           // 仅首次单事务代办或批次的明确业务拒绝解除占用。回读失败、断线及服务故障仍用原键。
           if (submission && [400, 403, 404, 409, 422].includes(waitlistResponseStatus(error) ?? 0)) references.clear(storage, key, ref);
           throw error;
         });
-        check(!!submission);
+        check(requireAction);
         if (result.state !== "committed" || result.operationId !== ref.operationId || ("locationId" in ref
           ? result.action !== "notify" || !id(result.batchId)
-          : result.action !== ref.action || !id(result.intentId) || !Number.isSafeInteger(result.revision) || !result.revision ||
+          : result.action !== ref.action || !id(result.intentId) || !Number.isSafeInteger(result.revision) || !result.revision || !result.status ||
+            ref.action === "pause" && result.status !== "paused" || ref.action === "resume" && result.status !== "active" ||
+            ref.action === "cancel" && result.status !== "cancelled" ||
             (ref.action !== "register" && (ref.intentId !== result.intentId || result.revision !== ref.revision + 1))))
           throw new Error(t("办理结果待核，请查询原操作"));
+        if (!submission && verifyOriginal) {
+          await verifyOriginal(result);
+          check(requireAction);
+        }
         references.clear(storage, key, ref);
         return result;
       });

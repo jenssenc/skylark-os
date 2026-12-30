@@ -164,9 +164,10 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
       clearTimeout(timer);
       const now = Date.now();
       setQuoteNow(now);
-      const remaining = Date.parse(row?.selectionExpiresAt ?? row?.quoteExpiresAt ?? "") - now;
-      if (row?.quoteStage === "unconsumed" && remaining > 0)
-        timer = setTimeout(check, Math.min(remaining, 2147483647));
+      const quote = row?.quoteStage === "unconsumed" ? Date.parse(row.selectionExpiresAt ?? row.quoteExpiresAt ?? "") : NaN;
+      const intent = row && (row.status === "active" || row.status === "paused") ? Date.parse(row.expiresAt) : NaN;
+      const next = Math.min(...[quote, intent].filter(at => at > now));
+      if (Number.isFinite(next)) timer = setTimeout(check, Math.min(next - now, 2147483647));
     };
     check();
     window.addEventListener("focus", check);
@@ -207,6 +208,8 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
     {delegated}
     <QueryState loading={read.isPending || read.isFetching} error={read.error} onRetry={() => read.refetch({ throwOnError: true })}>
       {row && demand && <RecordDetailStack>
+        {(row.status === "active" || row.status === "paused") && Date.parse(row.expiresAt) <= quoteNow &&
+          <Alert type="warning" title={t("候补已到截止时间，请刷新原候补。")} />}
         {orderId && row.associationPending && <Alert type="warning" title={t("订单已成立，候补关联待补齐")}
           description={t("请核对原订单和原操作，刷新后查看关联进度。")} />}
         <ListSection title={t("候补条件")} extra={<>{toggle}<Badge value={row.status} /></>}>

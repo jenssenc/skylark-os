@@ -1272,6 +1272,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
       if (!selectedQuoteMatches) return;
       if (evidence.review && equipment !== "verified") {
         if (equipment === "incompatible") reportCompatibility("incompatible", "实际可排器材无法满足所选附件关系或整套兼容要求");
+        else if (equipment === "unverified") reportCompatibility("unverified", "实际可排器材缺少明确的配对目标或适配依据，尚不能确认兼容");
         else { complete = false; reasons.add("实际器材组合尚未核完"); }
         return;
       }

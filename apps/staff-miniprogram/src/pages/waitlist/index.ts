@@ -20,7 +20,8 @@ type Pick = WechatMiniprogram.PickerChange;
 type Tap = WechatMiniprogram.TouchEvent;
 const statuses = { active: "等待中", paused: "已暂停", converted: "已转单", expired: "已到期", cancelled: "已取消" };
 function editable(row: WaitlistDetail) {
-  return !row.associationPending && !row.orderId && row.orderState !== "unknown" && row.orderState !== "observed"
+  return !row.associationPending && !row.orderId && row.quoteStage !== "consumed" && row.orderState !== "unknown" && row.orderState !== "observed"
+    && Date.parse(row.expiresAt) > serverNow()
     && (row.status === "active" || row.status === "paused");
 }
 const orderStates = { observed: "原单已核实", not_observed: "本次未观察到可核原单", unknown: "原单状态待核" };
@@ -67,7 +68,7 @@ const fresh = () => ({
   lines: [] as WaitlistLine[], descriptions: [] as string[], specs: [] as Specification[][], budget: "", currency: "",
   customerAddress: false, retained: "", serviceIssue: "", directoryIssue: "", canEditDemand: false, bookingPending: false,
   detail: null as WaitlistDetail | null, summary: "", history: [] as string[], notices: [] as Array<{ id: string; text: string }>,
-  order: "", fulfillment: "", returnToOrder: false, single: false, editable: false,
+  order: "", fulfillment: "", returnToOrder: false, single: false, editable: false, deadlineReached: false,
   candidates: [] as Array<{ id: string; label: string; plan: string; comparison: ReturnType<typeof compareCandidate> }>,
   receipt: null as { intentId: string; operationId: string; text: string } | null, receiptCustomer: "", receiptNote: ""
 });
@@ -77,6 +78,21 @@ Page({
   unsubscribeLocation: undefined as (() => void) | undefined, locationScope: undefined as string | undefined,
   sourceOrder: "", sourceWorkspace: "",
   owner: undefined as ReturnType<typeof captureWaitlist> | undefined,
+  intentTimer: undefined as ReturnType<typeof setTimeout> | undefined,
+  clearDeadline() {
+    if (this.intentTimer !== undefined) clearTimeout(this.intentTimer);
+    this.intentTimer = undefined;
+  },
+  watchDeadline(version: number, row: WaitlistDetail) {
+    if (row.status !== "active" && row.status !== "paused") return;
+    const check = () => {
+      if (!this.current(version) || this.data.detail !== row) return;
+      const remaining = Date.parse(row.expiresAt) - serverNow();
+      if (remaining > 0) this.intentTimer = setTimeout(check, Math.min(remaining, 2147483647));
+      else this.setData({ deadlineReached: true, editable: false, candidates: [], match: "" });
+    };
+    check();
+  },
   onLoad(query: Record<string, string>) {
     this.customerId = query.id;
     this.intent = query.intent ?? "";
@@ -86,6 +102,7 @@ Page({
     this.booking = query.booking ?? "";
     this.unsubscribe = sessionEvents.on(event => {
       if (event.type === "refreshed" && this.owner?.current()) return;
+      this.clearDeadline();
       this.generation++; this.owner = undefined;
       this.setData({ ...fresh(), error: "身份、空间或权限范围已变化，请重新核对客户" });
     });
@@ -95,6 +112,7 @@ Page({
       // 首次加载地点目录只补齐本次读取的范围，已有范围改变则丢弃旧清单和表单。
       if (this.locationScope === undefined) { this.locationScope = scope; return; }
       if (scope === this.locationScope) return;
+      this.clearDeadline();
       this.generation++; this.owner = undefined;
       this.setData({ ...fresh(), error: "地点范围已变化，请重新核对客户和原候补" });
     });
@@ -106,19 +124,21 @@ Page({
       order: this.sourceOrder, workspace: this.sourceWorkspace, booking: this.booking });
     if (requireSignIn(destination)) void this.load();
   },
-  onHide() { this.visible = false; this.generation++; this.owner = undefined; this.setData(fresh()); },
-  onUnload() { this.visible = false; this.unsubscribe?.(); this.unsubscribeLocation?.(); this.generation++; this.owner = undefined; },
+  onHide() { this.visible = false; this.clearDeadline(); this.generation++; this.owner = undefined; this.setData(fresh()); },
+  onUnload() { this.visible = false; this.clearDeadline(); this.unsubscribe?.(); this.unsubscribeLocation?.(); this.generation++; this.owner = undefined; },
   current(version: number) {
     return this.visible && version === this.generation && !!this.owner?.current() && this.locationScope === locationScope();
   },
   fail(error: unknown) {
     if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+      this.clearDeadline();
       const pending = error.status !== 401 && this.owner?.current() ? this.data.pending : "";
       this.setData({ ...fresh(), pending });
     }
     this.setData({ error: error instanceof Error ? error.message : "读取失败，请重新核对" });
   },
   async load() {
+    this.clearDeadline();
     const version = ++this.generation;
     this.locationScope = locationScope();
     this.setData({ ...fresh(), busy: true });
@@ -137,7 +157,7 @@ Page({
         this.setData({ readOnly: true });
       } else {
         if (!mayReadCustomerWaitlist()) throw new Error("请核对客户和候补查看权限");
-        this.setData({ readOnly: !mayDelegate(), pending: this.owner.pending()?.operationId ?? "" });
+        this.setData({ readOnly: !mayDelegate(), pending: mayDelegate() ? this.owner.pending()?.operationId ?? "" : "" });
         const customer = await getCustomer(this.customerId);
         if (!this.current(version)) return;
         if (customer.id !== this.customerId || customer.customerType !== "personal" || customer.status !== "active") throw new Error("请选择当前可办理的普通个人客户");
@@ -214,7 +234,8 @@ Page({
   async list(page: number) {
     const version = this.generation;
     if (!this.current(version) || !this.data.customer) return;
-    this.setData({ busy: true, error: "", match: "", candidates: [], detail: null, rows: [], editing: false, history: [], notices: [], order: "", fulfillment: "", summary: "", lines: [], descriptions: [], serviceIssue: "" });
+    this.clearDeadline();
+    this.setData({ busy: true, error: "", match: "", candidates: [], detail: null, rows: [], editing: false, history: [], notices: [], order: "", fulfillment: "", summary: "", lines: [], descriptions: [], serviceIssue: "", deadlineReached: false });
     try {
       const result = await waitlist.list({ page, pageSize: 50, customerId: this.customerId });
       if (!this.current(version)) return;
@@ -248,7 +269,8 @@ Page({
   async detail(id: string, page = 1) {
     const version = this.generation;
     if (!this.current(version)) return;
-    this.setData({ busy: true, error: "", match: "", candidates: [], detail: null, editing: false, order: "", fulfillment: "", summary: "", history: [], notices: [], receiptCustomer: "", receiptNote: "" });
+    this.clearDeadline();
+    this.setData({ busy: true, error: "", match: "", candidates: [], detail: null, editing: false, order: "", fulfillment: "", summary: "", history: [], notices: [], receiptCustomer: "", receiptNote: "", deadlineReached: false });
     try {
       const row = await waitlist.detail(id, { page, pageSize: 10 });
       if (!this.current(version)) return;
@@ -288,7 +310,7 @@ Page({
           row.lastObservation ? "最近原样库存观察 · " + at(row.lastObservation.observedAt) : "尚无原样库存观察",
           ...(row.lastObservation ? this.stockNotes(row.lastObservation, d.lines) : []),
           row.lastObservation && !row.lastObservation.shortages.length && "本次原样观察未列缺件，当前整单可租性和资格仍须重新核对。",
-          row.status === "active" && editable(row) && "原候补仍在排队。机会过期或库存变化后，可重新核对整单。"].filter(Boolean).join("\n"),
+          "候补不锁库存，成交前由客户本人重新核对。"].filter(Boolean).join("\n"),
         history: row.history.map(event => ["修订 " + event.revision, origins[event.source], actions[event.action] ?? event.action,
           "办理时间 " + at(event.occurredAt),
           "原入队时间 " + (event.queuedAt && Number.isFinite(Date.parse(event.queuedAt)) ? at(event.queuedAt) : "待核实")].join(" · ")),
@@ -298,6 +320,7 @@ Page({
           Date.parse(notice.expiresAt) <= serverNow() && "该机会已过期",
           notice.reason && "该次提醒原因 · " + (noticeReasons[notice.reason] ?? "提醒原因待核实"), notice.acceptedAt && "受理 " + at(notice.acceptedAt),
           notice.deliveredAt && "送达 " + at(notice.deliveredAt), notice.openedAt && "已打开 " + at(notice.openedAt)].filter(Boolean).join(" · ") })) });
+      this.watchDeadline(version, this.data.detail!);
       if (order) void this.readFulfillment(row, order, version);
     } catch (error) { if (this.current(version)) this.fail(error); }
     finally { if (this.current(version)) this.setData({ busy: false }); }
@@ -486,7 +509,7 @@ Page({
       if (duplicateServiceIds(demand.services).length) throw new Error("同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。请由客户本人在原清单修正服务。");
       const source = this.data.editing ? { demand } : { intentId: row!.intentId, expectedRevision: row!.revision };
       const result = await waitlist.search({ ...this.grant(), ...source });
-      if (!this.current(version)) return;
+      if (!this.current(version) || row && !editable(row)) return;
       const zone = this.data.editing ? this.data.zone : row!.fields.demand.timeZone;
       const at = (value: string) => formatBusinessDateTime(value, zone);
       const inventory = demand.lines.map((line, index) => {
@@ -521,7 +544,8 @@ Page({
       if (!id) throw new Error("原收据缺少候补编号，请核对原操作");
       this.setData({ receipt: { intentId: id, operationId: receipt.operationId,
         text: [actions[receipt.action] ?? receipt.action, "原操作已核实", "候补编号 " + id, "修订 " + receipt.revision,
-          receipt.status && "收据状态 " + statuses[receipt.status], receipt.operationId].filter(Boolean).join(" · ") },
+          receipt.status && "收据状态 " + statuses[receipt.status], receipt.expiresAt && "原收据候补截止 " + receipt.expiresAt,
+          receipt.reserved === false && "候补不锁库存", receipt.operationId].filter(Boolean).join(" · ") },
         receiptCustomer: "", receiptNote: "", note: receipt.duplicate ? "已有相同有效需求，保留原排队时间" : "" });
       await this.detail(id);
     } catch (error) { if (this.current(version)) this.fail(error); }
@@ -532,7 +556,7 @@ Page({
       }
     }
   },
-  onRecover() { void this.operate(); },
+  onRecover() { if (this.data.pending && mayDelegate()) void this.operate(); },
   onReceipt() {
     const receipt = this.data.receipt, customerId = this.data.receiptCustomer;
     if (!receipt || !this.current(this.generation) || this.data.busy || this.data.pending || !mayReadCustomerWaitlist()) return;
@@ -550,11 +574,16 @@ Page({
         const fields = this.fields();
         if (!await confirmDialog({ title: "确认受托办理？", content: "本次为 " + this.data.customer + " 办理候补。修改需求可能重新排队，提醒须客户本人另行确认。" })) return;
         if (!this.current(version) || this.data.delegation.trim() !== grant.delegationId || row !== this.data.detail || !this.data.editing) return;
-        if (row) await this.operate({ action: "revise", send: operationId => waitlist.revise({ ...grant, fields, intentId: row.intentId, expectedRevision: row.revision, confirmed: true, operationId }) });
+        if (row && !editable(row)) return;
+        if (row) await this.operate({ action: "revise", target: { intentId: row.intentId, revision: row.revision },
+          send: operationId => waitlist.revise({ ...grant, fields, intentId: row.intentId, expectedRevision: row.revision, confirmed: true, operationId }) });
         else await this.operate({ action: "register", send: operationId => waitlist.register({ ...grant, fields, confirmed: true, operationId }) });
       } else if (row && (action === "cancel" || action === "pause" || action === "resume")) {
-        if (!await confirmDialog({ title: "确认受托变更？", content: this.data.customer + " · " + row.intentId + " · " + ({ pause: "暂停", resume: "恢复", cancel: "取消" })[action] })) return;
-        if (this.current(version) && this.data.detail === row && this.data.delegation.trim() === grant.delegationId) await this.operate({ action, send: operationId => waitlist.control({
+        if (action === "pause" && row.status !== "active" || action === "resume" && row.status !== "paused") return;
+        const label = { pause: "暂停", resume: "恢复后按本次恢复时间重新排队", cancel: "取消候补并停止后续提醒" }[action];
+        if (!await confirmDialog({ title: "确认受托变更？", content: this.data.customer + " · " + row.intentId + " · " + label })) return;
+        if (!this.current(version) || this.data.detail !== row || !editable(row) || this.data.delegation.trim() !== grant.delegationId) return;
+        await this.operate({ action, target: { intentId: row.intentId, revision: row.revision }, send: operationId => waitlist.control({
           ...grant, action, intentId: row.intentId, expectedRevision: row.revision, confirmed: true, operationId }) });
       }
     } catch (error) { if (this.current(version)) this.fail(error); }

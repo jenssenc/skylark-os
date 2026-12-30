@@ -194,7 +194,7 @@ export function fitsWaitlistLine(context: RentalBusinessContext, groups: Map<str
 }
 
 interface Unit { id: string; itemGroupId: string; attributes: Record<string, unknown> }
-type EquipmentResult = "verified" | "incompatible" | "incomplete";
+type EquipmentResult = "verified" | "incompatible" | "unverified" | "incomplete";
 export interface WaitlistEquipmentReview {
   required: ReadonlyMap<string, number>;
   assetFields: readonly string[];
@@ -303,7 +303,7 @@ function verifiedPairs(parts: Part[], config: RentalCapabilityConfig, progress?:
 }
 
 /** 只在本次已核实的连续可用实物中找一组见证。不同需求行可以互换同型号单件，同一行内只枚举组合。 */
-function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: number,
+function cameraReview(parts: Part[], quantityLines: RentalCapabilityEquipmentLine[], config: RentalCapabilityConfig, deadline: number,
   fields: RentalBusinessContext["category"]["businessModel"]["assetFields"]): WaitlistEquipmentReview {
   const explicit = new Set<string>();
   const attributes = new Set(["assetMountOverride", "assetPowerDrawW"]);
@@ -337,6 +337,7 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
     }
     const choices: Array<{ part: Part; spare: number; pool: Unit[][] }> = [];
     const selected = parts.filter(part => part.inventoryMode !== RentalInventoryMode.Serialized);
+    const firstUnit = selected.length;
     const outstanding = new Map<string, number>();
     for (const part of parts) {
       if (part.inventoryMode !== RentalInventoryMode.Serialized) continue;
@@ -355,15 +356,18 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
     const slots = choices.flatMap(({ part, pool }) => Array.from({ length: part.quantity }, (_, index) =>
       ({ part, pool, last: index === part.quantity - 1 })));
     // 多行争用同一批实物可能始终凑不齐一整套。部分组合也计入枚举预算。
-    let attempts = 0, probes = 0;
+    let attempts = 0, probes = 0, unverified = false;
     function search(position: number, first: number): EquipmentResult {
       if (attempts >= maxCombinations || Date.now() >= deadline) return "incomplete";
       if (position === slots.length) {
         attempts++;
-        const valid = verifiedPairs(selected, config)
-          && !evaluateCameraCompatibility(cameraEquipmentForReview(selected, config), config).length;
+        if (!verifiedPairs(selected, config)) return "incompatible";
+        // 等价实物可以少枚举，配货规则仍逐件检查。合并同型号机身会跳过多机身目标核验。
+        const findings = evaluateCameraCompatibility([...selected.slice(firstUnit), ...quantityLines], config);
         if (Date.now() >= deadline) return "incomplete";
-        return valid ? "verified" : "incompatible";
+        if (!findings.length) return "verified";
+        if (findings.every(row => unverifiedCameraCodes.has(row.code))) unverified = true;
+        return "incompatible";
       }
       const { part, last, pool } = slots[position];
       for (let index = first; index < pool.length; index++) {
@@ -391,7 +395,8 @@ function cameraReview(parts: Part[], config: RentalCapabilityConfig, deadline: n
       }
       return "incompatible";
     }
-    return search(0, 0);
+    const result = search(0, 0);
+    return result === "incompatible" && unverified ? "unverified" : result;
   }
   return { assetFields, required, verify };
 }
@@ -417,10 +422,11 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   const specifications = new Set<string>();
   // 报价看到套装父行，指定附件须沿本次实际必需件配对。目录排查与实物复核复用同一份展开。
   const expanded: Part[][] = [];
+  const quantityLines = new Map<string, RentalCapabilityEquipmentLine>();
   let slots = 0;
   if (camera) for (const [index, row] of equipment.entries()) {
     if (Date.now() >= deadline) return "incomplete";
-    const { lineId, parentLineId, requirements } = plan.selections[index].original;
+    const { lineId, parentLineId, requirements, pricingGroupId } = plan.selections[index].original;
     const bundle = row.inventoryMode === RentalInventoryMode.Bundle;
     const items = !bundle ? [row] : buildCapabilityEquipment(groups,
       groups.get(row.itemGroupId)!.bundleComponents.filter(part => !part.optional)
@@ -433,6 +439,13 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
     for (const item of items) {
       slots += item.inventoryMode === RentalInventoryMode.Serialized ? item.quantity : 1;
       if (slots > maxEquipmentSlots || !Number.isSafeInteger(item.quantity) || item.quantity < 1) return "incomplete";
+      if (item.inventoryMode !== RentalInventoryMode.Serialized) {
+        // 原订单按报价行及实际组件建预占。合报的原需求行可以合量，套内和散租的同池组件仍是两条分配。
+        const key = JSON.stringify([pricingGroupId, row.itemGroupId, item.itemGroupId]);
+        const prior = quantityLines.get(key);
+        if (prior) prior.quantity += item.quantity;
+        else quantityLines.set(key, { ...item });
+      }
       parts.push({ ...item, lineId, parentLineId, needsCompanion: false,
         ...(bundle ? { bundleId: row.itemGroupId } : { requirements }) });
     }
@@ -534,10 +547,10 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   if (!camera) return { basis: [...evidence], specifications: [...specifications] };
   const parts = expanded.flat();
   const review = parts.some(row => row.inventoryMode === RentalInventoryMode.Serialized)
-    ? cameraReview(parts, camera.config, deadline, fields) : undefined;
+    ? cameraReview(parts, [...quantityLines.values()], camera.config, deadline, fields) : undefined;
   // 档案级未命中单件关系不能截断实物核验。纯数量清单也须复核拆配后的实际总量。
   if (!review) {
-    const findings = evaluateCameraCompatibility(cameraEquipmentForReview(parts, camera.config), camera.config);
+    const findings = evaluateCameraCompatibility([...quantityLines.values()], camera.config);
     if (!verifiedPairs(parts, camera.config) || findings.length)
       return rejectCameraCompatibility(findings.map(row => row.code), report);
   }

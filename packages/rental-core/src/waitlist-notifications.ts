@@ -309,7 +309,7 @@ export class WaitNotifications {
           VALUES (${randomUUID()},${tenantId},${workspaceId},${row.id},${row.revision},${supply},${observation},${row.demandKey},
             ${row.customerId},${row.locationId},${postgresUtc(observed)},${postgresUtc(expires)})`);
       } else if (current.fields.consent?.sms) {
-        // 本人补充同意时只可复用同一排队期、从未入队且仍有效的机会。逐份核原修订，
+        // 补充同意或收紧截止后，必须重新查货，只复用同一排队期、从未入队且仍有效的机会。逐份核原修订，
         // 不能用同一毫秒的 queuedAt 跨过暂停恢复或改动后又改回的需求。原机会起点/截止不延长。
         await tx.$executeRaw(sql`UPDATE rental_waitlist_opportunities p SET revision=${current.revision},
           "observationId"=${observation},"previewKey"=NULL,"previewBy"=NULL,"previewSize"=NULL,"previewSource"=NULL,
@@ -324,7 +324,7 @@ export class WaitNotifications {
                 AND v."intentId"=o."intentId" AND v.revision=o.revision
               WHERE ${waitNoticeObservation} AND ${waitObservationRevision({ id: sql`${current.id}`,
                 customerId: sql`${current.customerId}`, revision: sql`${current.revision}`,
-                snapshot: sql`CAST(${JSON.stringify(waitRevisionSnapshot(current))} AS JSONB)` })})`);
+                snapshot: sql`CAST(${JSON.stringify(waitRevisionSnapshot(current))} AS JSONB)` }, "pending_notice")})`);
       }
       // 同一修订的候选也可能缩短办理期。封定新预览前只收紧未入队机会，
       // 否则预览展示的期限会晚于候选，确认时必被 waitSmsVariables 拒绝；已入队原件保持不变。

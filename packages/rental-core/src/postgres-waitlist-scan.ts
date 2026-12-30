@@ -67,6 +67,10 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
       AND "intentId"=s."intentId" AND revision>s.revision ORDER BY revision DESC LIMIT 1 FOR SHARE) h
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."quoteId" IN (${join(proofs.map(row => row.quoteId))})`);
   const byQuote = new Map(revisions.map(row => [row.quoteId, row]));
+  // 扫描发生在原交易之后。原单成立时刻不能代替候补关联完成时刻，否则恢复后会把历史待核区间抹掉。
+  // 已有选择、转单修订或已转意向记载了原关联时间的，只补缺失一侧，绝不重写原时间。
+  const [{ repairedAt }] = await tx.$queryRaw<{ repairedAt: Date }[]>(sql`SELECT
+    date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS "repairedAt"`);
   const selections = [], intents = [], missing = [];
   for (const proof of proofs) {
     const { customerId, orderOperationId: operationId } = proof;
@@ -74,9 +78,9 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
     const row = intentId ? byIntent.get(intentId) : undefined;
     if (intentId && !row) continue;
     const history = byQuote.get(quoteId);
-    const at = proof.convertedAt ?? history?.occurredAt ?? (row?.orderId ? row.updatedAt : createdAt);
+    const at = proof.convertedAt ?? history?.occurredAt ?? (row?.orderId ? row.updatedAt : repairedAt);
     // 到期只约束原订单成立时点；已有合法原单的关联和历史可在到期后补齐。
-    if (at < createdAt || row && (row.customerId !== customerId || !revision || row.expiresAt <= createdAt || (row.orderId
+    if (at < createdAt || at > repairedAt || row && (row.customerId !== customerId || !revision || row.expiresAt <= createdAt || (row.orderId
       ? row.orderId !== orderId || row.status !== "converted" || row.revision !== revision+1 || row.updatedAt.getTime() !== at.getTime()
       : row.revision !== revision || row.status !== "active" || row.updatedAt > createdAt))) continue;
     if (history && (!row || !revision || !history.original || history.revision !== revision + 1 || history.occurredAt.getTime() !== at.getTime()

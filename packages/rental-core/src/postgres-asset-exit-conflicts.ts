@@ -86,7 +86,7 @@ async function lotCapacityHistory(tx: RentalCoreFactTransaction, record: AssetEx
     reductions.push({ startAt: earlier && earlier > since ? earlier.toISOString() : since.toISOString(),
       endAt: row.effective.toISOString(), quantity: Math.min(remaining, lostCapacity) });
   }
-  return { shortfall, reductions };
+  return { shortfall, reductions, remainingAtHandover: remaining - lostCapacity };
 }
 
 export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>(tx: Tx, reads: ExitConflictReads<Tx>,
@@ -188,19 +188,19 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
   const reservations = (await reads.reservations(tenantId, tx)).filter(row => row.itemGroupId === itemGroupId
     && row.locationId === locationId && row.quantity > 0 && Date.parse(row.endAt) > since.getTime()
     && !(kind === "asset" && row.source === "asset_control" && row.assetIds?.includes(id)));
-  if (lockOrders) {
-    const ended = await endedExitReservations(tx, record, since, observedAt);
+  const ended = lockOrders ? await endedExitReservations(tx, record, since, observedAt) : null;
+  if (ended) {
     reservations.push(...ended.reservations);
     for (const orderId of ended.unverified) blockOrder(orderId, "source_changed");
   }
   // 只返回与不足区间相交的预约。前后两笔共用同一份容量时，不应把另一笔也指作冲突。
-  const checkCapacity = (remaining: number, reductions: ReturnType<typeof reservedQuantityPeriods> = []) => {
-    const shortages = reservedQuantityPeriods([...reservations, ...reductions], at, ASSET_CONTROL_UNRELEASED_END)
+  const checkCapacity = (rows: ActiveReservationRow[], remaining: number, reductions: ReturnType<typeof reservedQuantityPeriods> = []) => {
+    const shortages = reservedQuantityPeriods([...rows, ...reductions], at, ASSET_CONTROL_UNRELEASED_END)
       .filter(period => period.quantity > remaining);
     if (!shortages.length) return;
     add("reservation");
     let index = 0;
-    for (const row of reservations.sort((left, right) => Date.parse(left.startAt) - Date.parse(right.startAt))) {
+    for (const row of rows.sort((left, right) => Date.parse(left.startAt) - Date.parse(right.startAt))) {
       while (index < shortages.length && Date.parse(shortages[index].endAt) <= Date.parse(row.startAt)) index++;
       if (index === shortages.length) break;
       if (row.orderId && Date.parse(row.endAt) > Date.parse(shortages[index].startAt)) blockOrder(row.orderId, "reservation");
@@ -230,7 +230,9 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
     const allocations = await tx.rentalAllocation.findMany({ where: { assetId: id, order: scope,
       status: { in: ["pre_assigned", "locked", "allocated", "picked_up"] } }, select: { orderId: true, status: true } });
     for (const allocation of allocations) blockOrder(allocation.orderId, allocation.status === "picked_up" ? "in_use" : "reservation");
-    checkCapacity(assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status)).length);
+    const remaining = assets.filter(row => row.id !== id && !["MAINTENANCE", "DISABLED"].includes(row.status)).length;
+    checkCapacity(reservations, remaining);
+    if (ended?.atHandover.length) checkCapacity(ended.atHandover, remaining);
     for (const row of reservations) if (row.orderId && row.assetIds?.includes(id)) blockOrder(row.orderId, "reservation");
   } else {
     for (const allocation of await uncoveredLotPickups(tx, record, true))
@@ -243,7 +245,8 @@ export async function inspectExitConflicts<Tx extends RentalCoreFactTransaction>
       const history = lockOrders ? await lotCapacityHistory(tx, record, since, remaining) : undefined;
       if (history?.shortfall) add("quantity");
       if (remaining < balance.reservedQuantity) add("reservation");
-      checkCapacity(remaining, history?.reductions);
+      checkCapacity(reservations, remaining, history?.reductions);
+      if (ended?.atHandover.length && history) checkCapacity(ended.atHandover, history.remainingAtHandover);
     }
   }
 

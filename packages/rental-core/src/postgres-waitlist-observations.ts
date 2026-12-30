@@ -46,15 +46,20 @@ function waitObservationIdentity(scope: WaitScope, target: Target, at: Sql) {
   return sql`o."tenantId"=${scope.tenantId} AND o."workspaceId"=${scope.workspaceId} AND o."intentId"=${target.id}
     AND o."customerId"=${target.customerId} AND o.revision<=${target.revision} AND o."observedAt"<=${at}`;
 }
-/** 相同清单、截止和排队时点才可跨联系偏好修订沿用。时间始终取原观察，不取通知确认或当前时间。 */
-export function waitObservationRevision(target: Target) {
+/** 沿用旧观察必须同清单、同截止、同排队期。重新查货后只核未入队机会身份时，
+ * 允许本人收紧截止；原观察仍只属于旧修订，不能用于证明新清单可售。 */
+export function waitObservationRevision(target: Target, purpose: "observation" | "pending_notice" = "observation") {
+  const deadline = (snapshot: Sql) => purpose === "pending_notice"
+    ? sql`(${snapshot}->>'expiresAt'>=${target.snapshot}->>'expiresAt') IS TRUE`
+    : sql`${snapshot}->>'expiresAt'=${target.snapshot}->>'expiresAt'`;
   return sql`o.source IN ('personal','delegated','preview') AND v."occurredAt"<=o."observedAt" AND v.snapshot->>'status'='active'
-      AND v.snapshot->>'queuedAt'=${target.snapshot}->>'queuedAt' AND v.snapshot->>'expiresAt'=${target.snapshot}->>'expiresAt'
+      AND v.snapshot->>'queuedAt'=${target.snapshot}->>'queuedAt' AND ${deadline(sql`v.snapshot`)}
       AND v.snapshot#>'{fields,demand}'=${target.snapshot}#>'{fields,demand}'
       AND v.snapshot->>'expiresAt'>to_char(o."observedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
       AND (SELECT count(*)=${target.revision}-o.revision AND COALESCE(bool_and(boundary.action<>'resume'
           AND boundary.snapshot->>'queuedAt' IS NOT DISTINCT FROM ${target.snapshot}->>'queuedAt'
-          AND boundary.snapshot->>'expiresAt' IS NOT DISTINCT FROM ${target.snapshot}->>'expiresAt'
+          AND (${deadline(sql`boundary.snapshot`)}) IS TRUE
+          ${purpose === "pending_notice" ? sql`AND boundary.action='revise' AND (boundary.snapshot->>'status'='active') IS TRUE` : sql``}
           AND boundary.snapshot#>'{fields,demand}' IS NOT DISTINCT FROM ${target.snapshot}#>'{fields,demand}'),TRUE)
         FROM rental_waitlist_revisions boundary WHERE boundary."tenantId"=o."tenantId"
         AND boundary."workspaceId"=o."workspaceId" AND boundary."intentId"=o."intentId"

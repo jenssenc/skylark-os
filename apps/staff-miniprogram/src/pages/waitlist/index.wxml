@@ -12,6 +12,9 @@
       <button class="btn mt-16" bindtap="onReceipt" disabled="{{busy || pending}}">查看原候补</button>
     </view>
     <view wx:if="{{note}}" class="note">{{note}}</view>
+    <view wx:if="{{deadlineReached}}" class="notice">候补已到截止时间，请重新读取原候补。
+      <button class="btn mt-8" bindtap="onRetryRead" disabled="{{busy}}">重新读取</button>
+    </view>
     <view wx:if="{{directoryIssue && !editing}}" class="notice">{{directoryIssue}}
       <button class="btn mt-16" bindtap="onRetryRead" disabled="{{busy}}">重新读取</button></view>
     <view wx:elif="{{bookingPending && !editing}}" class="card">{{pending ? '请先核对原操作，再继续接待。' : '原接待清单待核对。'}}
@@ -55,8 +58,8 @@
           <picker class="field" range="{{materialChoices}}" value="{{0}}" data-field="product" bindchange="onPick" disabled="{{busy}}">添加商品</picker>
           <view class="pair"><label class="field"><input placeholder="偏好预算" type="digit" value="{{budget}}" data-field="budget" bindinput="onInput"/></label>
             <picker class="field" range="{{currencies}}" value="{{currencyIndex}}" data-field="currency" bindchange="onPick" disabled="{{busy}}">{{currency || '币种'}}</picker></view>
-          <view class="actions"><button class="btn" bindtap="search" disabled="{{busy || pending}}">{{detail ? '按草稿查货' : '整单查货'}}</button>
-            <button class="btn btn--primary" data-action="save" bindtap="onSave" disabled="{{busy || pending}}">{{detail ? '确认修订' : '确认登记'}}</button></view>
+          <view class="actions"><button class="btn" bindtap="search" disabled="{{busy || pending || deadlineReached}}">{{detail ? '按草稿查货' : '整单查货'}}</button>
+            <button class="btn btn--primary" data-action="save" bindtap="onSave" disabled="{{busy || pending || deadlineReached}}">{{detail ? '确认修订' : '确认登记'}}</button></view>
         </view>
       </block>
       <block wx:elif="{{detail}}">
