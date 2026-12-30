@@ -9,6 +9,7 @@ import { ActionButton, Alert, App, Button, DataTableText, Input, ListFilterBar, 
   RecordDetailStack, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { assetProfileId, type PreventiveList, type PreventiveView } from "@rental-os/rental-core";
 import { rentalRecordRead } from "../orders/page-context";
+import { rentalAssetLocation, RENTAL_CATALOG_PAGES } from "../catalog/pages";
 import { PREVENTIVE_PAGES, rentalWorkOrderLocation } from "./pages";
 import { pmActions } from "./preventive-messages";
 import { PreventiveDraft } from "./PreventiveDraft";
@@ -17,7 +18,7 @@ import { canArrange, PreventiveArrange, PreventivePublish } from "./PreventiveDe
 import { PreventiveReview } from "./PreventiveReview";
 import { planIdValid, usePreventiveOperation, type PreventiveContext, type PreventiveOperation, type PreventiveResultRecord } from "./usePreventiveOperation";
 
-type Destination = { planId?: string; workId?: string; revision?: number; action?: string; cycle?: string };
+type Destination = { planId?: string; workId?: string; assetId?: string; revision?: number; action?: string; cycle?: string };
 const queryDefaults = { ...rentalRecordRead, meta: { liveRefresh: false }, refetchOnWindowFocus: false, refetchOnReconnect: false };
 
 function Directory({ operation, locationId, after, change, open }: {
@@ -76,6 +77,7 @@ function Plan({ view, operation, open, reload, historical }: { view: PreventiveV
   open(target: Destination): void; reload(): Promise<unknown>; historical: boolean;
 }) {
   const { t } = useLocale();
+  const host = useCorePageHost();
   const { latest, active, preview } = view;
   const { planId, revision } = latest;
   return <RecordDetailStack>
@@ -100,6 +102,8 @@ function Plan({ view, operation, open, reload, historical }: { view: PreventiveV
         </ListFilterBar>
       </ListSection>
       <PreventiveObservations preview={preview} title={t("到期与原工单")} projects={active.plan.projects} actions={row => <>
+        {row.target.kind === "asset" && host.canAccess("rental", RENTAL_CATALOG_PAGES.assetDetail.permissions) &&
+          <Button type="link" onClick={() => open({ assetId: row.target.id })}>{t("查看养护档案")}</Button>}
         {row.workOrderId && <Button type="link" onClick={() => open({ workId: row.workOrderId! })}>{t("养护项目与验收")}</Button>}
         {operation.allowed("arrange") && canArrange(row) && <Button disabled={operation.disabled}
           onClick={() => open({ planId, action: "arrange", cycle: row.cycleId })}>{t(pmActions.arrange)}</Button>}
@@ -141,8 +145,15 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
     operation.check();
     setParams({ ...(location && { locationId: location }), ...(cursor && { after: cursor }) }, { replace: true });
   };
-  const open = ({ planId: plan, workId: order, revision, action, cycle }: Destination, recovery = false) => {
+  const open = ({ planId: plan, workId: order, assetId, revision, action, cycle }: Destination, recovery = false) => {
     operation.check();
+    if (assetId) {
+      const target = rentalAssetLocation(assetId);
+      const assetPage = host.pages.get(corePageKey(target.coreId, target.pageId));
+      if (assetPage && host.canAccess(target.coreId, assetPage.definition.permissions))
+        host.navigate(resolveCorePageLocation(host.pages, target) + "?tab=preventive");
+      return;
+    }
     const page = plan ? PREVENTIVE_PAGES.detail : order ? PREVENTIVE_PAGES.work : PREVENTIVE_PAGES.plans;
     if (!host.canAccess("rental", page.permissions)) return;
     const location = locationId || view?.latest.plan.locationId;
@@ -202,6 +213,7 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
       {operation.pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")} description={[t(pmActions[operation.pending.action]), operation.pending.operationId].join(" · ")}
         action={<ActionButton label={t("核对原操作")} variant="secondary" pending={operation.busy} onAction={async () => { await complete(await operation.run(), true); }} />} />}
       {workId ? assetProfileId.safeParse(workId).success ? <PreventiveReview operation={operation} workOrderId={workId} onComplete={complete} openWork={openWork}
+        openAsset={host.canAccess("rental", RENTAL_CATALOG_PAGES.assetDetail.permissions) ? assetId => open({ assetId }) : undefined}
         openPlan={(planId, revision) => open({ planId, revision })} /> : unavailable
         : planId ? !validId ? unavailable : view ? planPanel(view) : <Alert type={detail.isError ? "error" : "info"}
           title={t(detail.isError ? "养护原件读取失败" : "正在读取原件")} action={detail.isError ? <ActionButton variant="secondary" label={t("重新读取")}

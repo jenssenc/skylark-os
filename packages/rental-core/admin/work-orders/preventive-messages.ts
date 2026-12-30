@@ -14,6 +14,19 @@ export const pmConditions = { days: "天", months: "月", rentals: "完成出租
 export const pmTargets = { asset: "单件资产", lot: "经营批次", model: "型号", category: "品类" };
 export const pmDecisions = { passed: "合格", failed: "不合格", not_performed: "未执行" };
 export const rentalPreventiveMessages: AdminMessages = {
+  "养护档案": "Maintenance record",
+  "适用的养护项目": "Applicable maintenance projects",
+  "当前范围内没有适用的生效养护项目": "No active maintenance projects apply within your access scope",
+  "养护项目与当前资产不一致，请重新读取": "The projects do not match this asset. Reload to check again.",
+  "上次验收工单": "Last accepted work order",
+  "本期工单": "Current work order",
+  "本期管控": "Current restriction",
+  "本期依据": "Cycle details",
+  "查看养护档案": "View maintenance record",
+  "养护到期不代表停租，实际限制请查看管控和工单。": "Maintenance reminders do not determine availability. Check restrictions and work orders.",
+  "打开原计划": "Open original plan",
+  "计划与项目": "Plan and project",
+  "本期执行": "Current task",
   "预防性养护": "Preventive maintenance",
   "新建养护计划": "New maintenance plan",
   "修订养护计划": "Revise maintenance plan",

@@ -112,6 +112,14 @@ export interface PreventiveView {
 }
 export const preventiveList = z.object({ locationId: id, after: z.string().uuid().optional() }).strict();
 export type PreventiveListInput = z.infer<typeof preventiveList>;
+/** 单件档案只投影当前地点的生效周期，不返回整份计划、其他实物或可用于发布的预览凭据。 */
+export const preventiveAssetQuery = preventiveList.extend({ assetId: id });
+export type PreventiveAssetQuery = z.infer<typeof preventiveAssetQuery>;
+export interface PreventiveAssetSchedule {
+  assetId: string; locationId: string; observedAt: string; nextAfter: string | null;
+  rows: { planId: string; revision: number; planName: string; projectName: string; mandatory: boolean;
+    timeZone: string; baselineWorkOrderId: string | null; due: PreventiveDue }[];
+}
 export interface PreventiveList {
   rows: { planId: string; revision: number; action: PreventiveVersion["action"]; name: string;
     activeRevision: number | null; recordedAt: string; locationId: string }[];

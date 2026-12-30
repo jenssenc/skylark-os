@@ -5,12 +5,14 @@ import { rentalHttpIdempotencyKey } from "./http-context";
 import { preventiveCommand, type PreventiveCommand, type PreventiveListInput, type PreventivePreviewInput } from "./preventive-maintenance";
 import { readPreventive } from "./preventive-maintenance-application";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
+import type { PreventiveAssetQuery } from "./preventive-maintenance";
 
 type Request = { headers?: Record<string, unknown> };
 @Controller("rental/v1/preventive")
 export class RentalPreventiveController {
   constructor(@Inject(RENTAL_HTTP_PREVENTIVE) private readonly app: RentalHttpApplications["preventive"]) {}
   @Get("options/:locationId") options(@Param("locationId") id: string) { return this.app.options(id); }
+  @Post("asset-schedule") @HttpCode(200) assetSchedule(@Body() query: PreventiveAssetQuery) { return this.app.assetSchedule(query); }
   @Get("plans/:planId") detail(@Param("planId") id: string) { return this.app.detail(id); }
   @Get("plans/:planId/versions/:revision") version(@Param("planId") id: string, @Param("revision") revision: string) {
     if (!/^[1-9]\d{0,9}$/u.test(revision)) throw new BadRequestException("养护修订无效");

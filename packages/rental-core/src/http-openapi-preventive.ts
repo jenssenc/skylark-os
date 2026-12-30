@@ -66,6 +66,10 @@ const defaults = obj({ version: positive, fleet: obj({ maintenance: obj({ thresh
 export const PREVENTIVE_SCHEMAS: Record<string, SchemaObject> = {
   PreventiveOptions: obj({ ...context, templates: arrayOf(template), vehicleDefaults: nullable(defaults) }),
   PreventivePlan: plan, PreventiveListInput: obj({ locationId: id, after: uuid }, ["locationId"]),
+  PreventiveAssetQuery: obj({ assetId: id, locationId: id, after: uuid }, ["assetId", "locationId"]),
+  PreventiveAssetSchedule: obj({ assetId: id, locationId: id, observedAt: time, nextAfter: nullable(uuid),
+    rows: arrayOf(obj({ planId: uuid, revision: positive, planName: text, projectName: text, mandatory: bool,
+      timeZone: text, baselineWorkOrderId: nullable(id), due })) }),
   PreventiveList: obj({ rows: arrayOf(obj({ ...heading, name: text, activeRevision: nullable(positive), locationId: id })), nextAfter: nullable(uuid) }),
   PreventiveView: obj({ latest: version, active: nullable(version), preview: nullable(preview) }),
   PreventivePreviewInput: obj({ planId: uuid, expectedRevision: count, plan: ref("PreventivePlan") }),
@@ -104,6 +108,7 @@ export const PREVENTIVE_OPERATIONS: ContractOperation[] = [
   endpoint("plans/{planId}/versions/{revision}", "Version", "按原修订读取养护版本", "View"),
   endpoint("operations/{operationId}", "Original", "按本人原操作号核对养护结果", "Receipt"),
   endpoint("list", "List", "按地点查询养护计划", "List", "ListInput"),
+  endpoint("asset-schedule", "AssetSchedule", "按单件原资产查询适用的生效养护项目和到期依据", "AssetSchedule", "AssetQuery"),
   endpoint("preview", "Preview", "核对适用对象、基线和触发条件", "Preview", "PreviewInput"),
   endpoint("draft", "Draft", "保存养护计划草稿", "Receipt", "Draft"),
   endpoint("activate", "Activate", "按试算依据启用养护计划", "Receipt", "Activate"),

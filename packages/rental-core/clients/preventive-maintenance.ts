@@ -1,5 +1,5 @@
 /** 员工和后台均由宿主提供当前授权，请求失去结果时只能核对原操作号。 */
-import type { PreventiveCommand, PreventiveList, PreventiveListInput, PreventiveOptions, PreventivePreview,
+import type { PreventiveAssetQuery, PreventiveAssetSchedule, PreventiveCommand, PreventiveList, PreventiveListInput, PreventiveOptions, PreventivePreview,
   PreventivePreviewInput, PreventiveReceipt, PreventiveView } from "../src/preventive-maintenance";
 import type { RentalStaffClientPorts } from "./staff/ports";
 import type { PreventiveExecution, PreventiveExecutionReceipt, PreventiveWorkView } from "../src/preventive-execution";
@@ -9,6 +9,7 @@ export function createRentalStaffPreventiveApi({ request }: RentalStaffClientPor
   return {
     options: (locationId: string) => request<PreventiveOptions>(base + "/options/" + encodeURIComponent(locationId)),
     list: (data: PreventiveListInput) => request<PreventiveList>(base + "/list", { method: "POST", data }),
+    assetSchedule: (data: PreventiveAssetQuery) => request<PreventiveAssetSchedule>(base + "/asset-schedule", { method: "POST", data }),
     detail: (id: string, revision?: number) => request<PreventiveView>(base + "/plans/" + encodeURIComponent(id)
       + (revision === undefined ? "" : "/versions/" + revision)),
     preview: (data: PreventivePreviewInput) => request<PreventivePreview>(base + "/preview", { method: "POST", data }),

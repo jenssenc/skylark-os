@@ -5,10 +5,12 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { assetProfileId } from "./asset-operating-profile";
+import { matchesRentalCategoryCode } from "./category-identity";
+import { exitHandoverTotals } from "./postgres-asset-exit-facts";
 import { isValidTimeZone } from "./business-day";
 import { requestFingerprint } from "./postgres-idempotency";
 import { preventiveCondition, preventiveOperation, preventivePlan, type PreventiveBaseline, type PreventiveDue, type PreventiveList,
-  type PreventiveListInput, type PreventiveSource, type PreventiveVersion } from "./preventive-maintenance";
+  type PreventiveAssetQuery, type PreventiveListInput, type PreventiveSource, type PreventiveVersion } from "./preventive-maintenance";
 import { assertPreventiveInspectionAccess, preventiveAccess, type PreventiveActor, type PreventiveServices } from "./preventive-maintenance-access";
 
 type Tx = Prisma.TransactionClient;
@@ -59,13 +61,47 @@ export async function planVersions(tx: Tx, actor: PreventiveActor, planId: strin
   return { latest, active: effective.action === "activate" ? effective : null, creator: row.createdBy };
 }
 
+/** 先确定计划的最后一次启停，再筛选单件、型号和品类。草稿不遮蔽已生效版，停用不能回退旧版。 */
+export async function assetPlans(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
+  { assetId, locationId, after }: PreventiveAssetQuery) {
+  const { tenantId, workspaceId } = actor;
+  const sources = await preventiveAccess(services, tx, actor, { locationId, target: { kind: "asset", assetId } });
+  const asset = await tx.rentalAsset.findFirst({ where: { tenantId, workspaceId, id: assetId, locationId,
+    AND: [await sources.assetWhere(assetId)] }, select: { itemGroupId: true, itemGroup: { select: {
+      tenantId: true, workspaceId: true, inventoryMode: true, categoryCode: true } } } });
+  if (!asset || asset.itemGroup.tenantId !== tenantId || asset.itemGroup.workspaceId !== workspaceId
+    || asset.itemGroup.inventoryMode !== "SERIALIZED") throw new NotFoundException("养护资产不在当前地点或授权范围");
+  if ((await exitHandoverTotals(tx, tenantId, workspaceId, "asset", [assetId])).has(assetId))
+    return { versions: [], nextAfter: null };
+  const records = await tx.$queryRaw<Stored[]>(sql`WITH effective AS (
+      SELECT DISTINCT ON ("planId") * FROM rental_preventive_versions
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "locationId"=${locationId} AND action<>'draft'
+        ${after ? sql`AND "planId">${after}` : sql``}
+      ORDER BY "planId",revision DESC
+    ) SELECT * FROM effective WHERE action='activate'
+      ${actor.own ? sql`AND "createdBy"=${actor.actorId}` : sql``}
+      AND (body#>>'{plan,target,kind}'='asset' AND body#>>'{plan,target,assetId}'=${assetId}
+        ${actor.own ? sql`` : sql`OR body#>>'{plan,target,kind}'='model' AND body#>>'{plan,target,itemGroupId}'=${asset.itemGroupId}
+          OR body#>>'{plan,target,kind}'='category'`})
+    ORDER BY "planId" LIMIT 11`);
+  const versions = records.slice(0, 10).map(row => {
+    const version = decode(row, actor), { target } = version.plan;
+    if (!matchesRentalCategoryCode(asset.itemGroup.categoryCode, version.basis.categoryCode)
+      || target.kind === "category" && !matchesRentalCategoryCode(target.categoryCode, version.basis.categoryCode)) throw broken();
+    return version;
+  });
+  return { versions, nextAfter: records.length > 10 ? records[9].planId : null };
+}
+
 type PriorCycle = {
+  version: PreventiveVersion;
   cycleId: string; timeZone: string; source?: PreventiveSource;
   project: PreventiveVersion["basis"]["projects"][number];
 };
 
 /** 只读仍在办理的旧周期。一个版本即使覆盖千件也只取一次正文，当前实物和检查另按本次范围核对。 */
-export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<PreventiveVersion, "planId" | "revision" | "plan">) {
+export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<PreventiveVersion, "planId" | "revision" | "plan">,
+  assetId?: string) {
   const targets = new Map<string, Map<string, PriorCycle>>();
   const projects = new Set<PriorCycle["project"]>();
   const inspections = new Set<string>();
@@ -77,6 +113,7 @@ export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<
         ORDER BY c."targetId",c."projectId") AS pending
       FROM rental_preventive_cycles c
       WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."planId"=${active.planId}
+        ${assetId ? sql`AND c.kind='asset' AND c."targetId"=${assetId}` : sql``}
         AND c."planRevision"<${active.revision} AND NOT EXISTS (
           SELECT 1 FROM rental_preventive_actions a WHERE a."tenantId"=c."tenantId" AND a."workspaceId"=c."workspaceId"
             AND a."completedCycleId"=c."cycleId")
@@ -94,7 +131,7 @@ export async function priorPending(tx: Tx, actor: PreventiveActor, active: Pick<
       const project = rules.get(projectId);
       if (!project || byProject.has(projectId)) throw broken();
       const source = sources.get(JSON.stringify([targetId, projectId]));
-      byProject.set(projectId, { cycleId, source, project, timeZone: version.basis.timeZone });
+      byProject.set(projectId, { cycleId, source, project, timeZone: version.basis.timeZone, version });
       targets.set(targetId, byProject);
       projects.add(project);
       if (source?.type === "inspection") inspections.add(source.id);
@@ -151,7 +188,7 @@ type Completion = { generation: number; targetId: string; projectId: string; wor
 /** 同次观察只读每件每个项目最后一次通过。原工单后续返工其他项目，不能把已通过项再推进。 */
 export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: string, targetIds: string[], projectIds: string[],
   workWhere: Prisma.RentalWorkOrderWhereInput) {
-  const result = new Map<string, { generation: number; baseline: PreventiveBaseline | null }>();
+  const result = new Map<string, { generation: number; baseline: PreventiveBaseline | null; workOrderId: string | null }>();
   if (!targetIds.length) return result;
   const rows = await tx.$queryRaw<Completion[]>(sql`
     SELECT DISTINCT ON (c."targetId",c."projectId") c."targetId",c."projectId",c.generation,c."cycleId",
@@ -171,7 +208,8 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
       || baseline.source.revision !== row.revision || baseline.at !== row.recordedAt.toISOString() || !Array.isArray(baseline.readings)) throw broken();
     const work = visible.get(row.workOrderId);
     result.set(JSON.stringify([row.targetId, row.projectId]), { generation: row.generation,
-      baseline: work?.assetId === row.targetId ? baseline : null });
+      baseline: work?.assetId === row.targetId ? baseline : null,
+      workOrderId: work?.assetId === row.targetId ? row.workOrderId : null });
   }
   return result;
 }

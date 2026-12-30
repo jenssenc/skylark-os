@@ -8,11 +8,12 @@ import { CorePage, QueryState, useCorePageHost, type CoreAdminPageAction } from 
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, ArrowLeftOutlined, Button, DataTableStatus, DataTableText, ListSection, RecordDetailLayout,
   RecordDetailStack, Table, Tabs } from "@rental-os/platform-admin/ui";
-import { periodMonth, type RentalAssetControl, type RentalAssetStatusHistory, type RentalWorkOrder, type RentalWorkOrderType } from "@rental-os/rental-core";
+import { periodMonth, type PreventiveAssetSchedule, type RentalAssetControl, type RentalAssetStatusHistory, type RentalWorkOrder, type RentalWorkOrderType } from "@rental-os/rental-core";
 import type { RentalCatalogPageContext } from "./page-context";
 import { assetExitLocation, assetPeriodLocation, assetPeriodTab, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { AssetOperatingProfilePanel } from "./AssetOperatingProfilePanel";
-import { rentalWorkOrderLocation } from "../work-orders/pages";
+import { PREVENTIVE_PAGES, rentalWorkOrderLocation } from "../work-orders/pages";
+import { AssetPreventivePanel } from "./AssetPreventivePanel";
 
 const statusLabels: Record<string, string> = { available: "可用", reserved: "已预占", rented: "租赁中",
   inspection: "检查中", maintenance: "维护中", disabled: "停用" };
@@ -34,7 +35,8 @@ export function AssetDetailPage(context: RentalCatalogPageContext) {
 function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, assetId }: RentalCatalogPageContext & { assetId: string }) {
   const host = useCorePageHost(), { t } = useLocale();
   const [search] = useSearchParams();
-  const [tab, setTab] = useState(search.get("tab") === "operating" ? "operating" : "history");
+  const [tab, setTab] = useState(() => ["operating", "preventive"].includes(search.get("tab") ?? "") ? search.get("tab")! : "history");
+  const [cursor, setCursor] = useState<{ locationId: string; after: string }>();
   const active = useRef(false), live = useRef({ host, scopeKey, assetId });
   live.current = { host, scopeKey, assetId };
   useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
@@ -44,6 +46,7 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
     live.current.host.canAccess("rental", [{ resource: "asset", action: "view" }])
     || live.current.host.canAccess("rental", [{ resource: "asset", action: "manage" }]));
   const canReadWork = () => canRead() && live.current.host.canAccess("rental", [{ resource: "maintenance", action: "view" }]);
+  const canReadSchedule = () => canReadWork() && live.current.host.canAccess("rental", [{ resource: "preventive", action: "view" }]);
   const assertRead = (work = false) => {
     if (!active.current || !(work ? canReadWork() : canRead())) throw new DOMException(t("当前资产页面已失效"), "AbortError");
   };
@@ -51,6 +54,28 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
     queryFn: async ({ signal }) => { assertRead(); const rows = await api.assets({ signal }); assertRead(); return rows.find(row => row.id === assetId) ?? null; } });
   const current = canRead() && !asset.isError && asset.data?.id === assetId ? asset.data : undefined;
   const visibleAsset = useRef(current); visibleAsset.current = current;
+  const locationId = current?.locationId;
+  const after = cursor && cursor.locationId === locationId ? cursor.after : undefined;
+  const assertSchedule = () => {
+    assertRead(true);
+    if (!locationId || visibleAsset.current?.locationId !== locationId || !canReadSchedule())
+      throw new DOMException(t("当前资产页面已失效"), "AbortError");
+  };
+  const preventive = useQuery({ queryKey: ["rental-core", "asset-detail", scopeKey, assetId, "preventive", locationId, after],
+    enabled: !!locationId && tab === "preventive" && canReadSchedule(), retry: false, gcTime: 0,
+    queryFn: async ({ signal }) => {
+      assertSchedule();
+      const page = await api.preventiveSchedule({ assetId, locationId: locationId!, after }, { signal });
+      assertSchedule();
+      if (signal.aborted || page.assetId !== assetId || page.locationId !== locationId || page.nextAfter === after
+        || new Set(page.rows.map(row => row.due.cycleId)).size !== page.rows.length
+        || page.rows.some(({ due }) => due.target.kind !== "asset" || due.target.id !== assetId
+          || due.target.locationId !== locationId || due.target.itemGroupId !== visibleAsset.current?.itemGroupId))
+        throw new Error(t("养护项目与当前资产不一致，请重新读取"));
+      return page;
+    } });
+  const page = canReadSchedule() && preventive.isSuccess && !preventive.isPlaceholderData && !preventive.isFetching ? preventive.data : undefined;
+  const visibleSchedule = useRef(page); visibleSchedule.current = page;
   // 管控不改写原资产状态，必须单独读取；沿 asset-detail 前缀参与原管控提交后的缓存失效。
   const controlQuery = useQuery({ queryKey: ["rental-core", "asset-detail", scopeKey, assetId, "controls"],
     enabled: Boolean(current), retry: false,
@@ -82,11 +107,12 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
   const actions: CoreAdminPageAction<unknown>[] = [{ id: "back-assets", kind: "open", slot: "navigation", label: { default: t("返回列表") },
     permissions: RENTAL_CATALOG_PAGES.assets.permissions, icon: <ArrowLeftOutlined />, open: () => navigate(rentalAssetLocation()) }];
   if (canRead()) actions.push({ id: "refresh-asset", kind: "command", slot: "tools", label: { default: t("刷新") }, intent: "refresh",
-    permissions: RENTAL_CATALOG_PAGES.assetDetail.permissions, pending: asset.isFetching || controlQuery.isFetching || history.isFetching || workOrders.isFetching,
+    permissions: RENTAL_CATALOG_PAGES.assetDetail.permissions, pending: asset.isFetching || controlQuery.isFetching || history.isFetching || workOrders.isFetching || preventive.isFetching,
     execute: async () => {
       assertRead(); const result = await asset.refetch({ throwOnError: true }); assertRead();
       if (!result.data) return;
       const results = await Promise.allSettled([refreshControls(),
+        ...(tab === "preventive" && canReadSchedule() && result.data.locationId === locationId ? [preventive.refetch({ throwOnError: true })] : []),
         ...(tab === "history" ? [history.refetch({ throwOnError: true })] : []),
         ...(tab === "work" && canReadWork() ? [workOrders.refetch({ throwOnError: true })] : [])]);
       assertRead();
@@ -120,6 +146,23 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
     if (!visibleControls.current?.includes(row)) return;
     navigate(controls, true, row.id);
   };
+  const openSchedule = (row: PreventiveAssetSchedule["rows"][number], action: "plan" | "work" | "baseline" | "control") => {
+    assertSchedule();
+    if (!visibleSchedule.current?.rows.includes(row)) return;
+    if (action === "control") {
+      const original = visibleControls.current?.find(item => item.id === row.due.controlId);
+      if (original) openControl(original);
+      return;
+    }
+    if (action === "plan") {
+      const target = { coreId: "rental", pageId: PREVENTIVE_PAGES.detail.id, params: { planId: row.planId } };
+      if (canOpen(target)) host.navigate(resolveCorePageLocation(host.pages, target) + "?" + new URLSearchParams({
+        locationId: row.due.target.locationId, revision: String(row.revision) }));
+      return;
+    }
+    const workId = action === "baseline" ? row.baselineWorkOrderId : row.due.workOrderId;
+    if (workId) navigate({ coreId: "rental", pageId: PREVENTIVE_PAGES.work.id, params: { workId } });
+  };
   if (current && canOpen(controls)) actions.push({ id: "asset-controls", kind: "open", label: { default: t("人工管控中心") },
     permissions: RENTAL_CATALOG_PAGES.controls.permissions, open: () => navigate(controls, true) });
   const transfers = { coreId: "rental", pageId: RENTAL_CATALOG_PAGES.transfers.id };
@@ -148,6 +191,13 @@ function AssetDetailBody({ api, scopeKey, currentScopeKey, operationScopeKey, as
             description={t("未来管控从开始时点影响库存；计划结束不自动释放，请查看各条管控的出租限制。")}
             action={<Button onClick={() => { assertRead(); setTab("controls"); }}>{t("查看管控记录")}</Button>} />}
         <Tabs className="uxd-section-tabs" aria-label={t("资产详情")} activeKey={tab} onChange={setTab} items={[
+          ...(canReadSchedule() || tab === "preventive" ? [{ key: "preventive", label: t("养护档案"), children: tab === "preventive" && (
+            !canReadSchedule() ? <Alert type="info" title={t("养护记录读取受限")} /> :
+            <QueryState loading={preventive.isFetching} error={preventive.error} onRetry={() => { assertSchedule(); return preventive.refetch({ throwOnError: true }); }}>
+              {page && <AssetPreventivePanel page={page} after={after} open={openSchedule}
+                canOpenControl={id => canOpen(controls) && !controlQuery.isFetching && !!controlRows?.some(row => row.id === id)}
+                change={next => { assertSchedule(); if (visibleSchedule.current === page) setCursor(next ? { locationId: page.locationId, after: next } : undefined); }} />}
+            </QueryState>) }] : []),
           { key: "operating", label: t("经营档案"), children: tab === "operating" && <AssetOperatingProfilePanel key={`${scopeKey}:${assetId}`} api={api} scopeKey={scopeKey}
             currentScopeKey={currentScopeKey} operationScopeKey={operationScopeKey} assetId={assetId} /> },
           { key: "controls", label: t("人工管控"), children: <ListSection>

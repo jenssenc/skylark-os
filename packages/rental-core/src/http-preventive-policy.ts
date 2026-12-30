@@ -8,6 +8,7 @@ export function preventivePermission(method: string, path: string) {
   if (verb !== "POST") return;
   switch (path) {
     case "/rental/v1/preventive/list":
+    case "/rental/v1/preventive/asset-schedule":
     case "/rental/v1/preventive/preview": return PREVENTIVE_VIEW;
     case "/rental/v1/preventive/draft": return PREVENTIVE_EDIT;
     case "/rental/v1/preventive/activate":

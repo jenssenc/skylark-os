@@ -37,8 +37,8 @@ function ResultFields({ index, item, zone, needMeter, attachments, mayReadInspec
   </FormSection>;
 }
 
-export function PreventiveReview({ operation, workOrderId, openWork, openPlan, onComplete }: DecisionProps & {
-  workOrderId: string; openWork(): void; openPlan(id: string, revision: number): void;
+export function PreventiveReview({ operation, workOrderId, openWork, openPlan, openAsset, onComplete }: DecisionProps & {
+  workOrderId: string; openWork(): void; openPlan(id: string, revision: number): void; openAsset?(id: string): void;
 }) {
   const { t } = useLocale(), { work, catalog, orders } = operation.context;
   const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false }, refetchOnWindowFocus: false, refetchOnReconnect: false,
@@ -78,7 +78,9 @@ export function PreventiveReview({ operation, workOrderId, openWork, openPlan, o
     <RecordFacts items={[
       { key: "number", label: "工单编号", value: <Button type="link" onClick={openWork}>{original.workNo}</Button> },
       { key: "status", label: "工单进度", value: t(WORK_ORDER_STATUS_LABELS[original.status].label) },
-      { key: "asset", label: "资产编号", value: original.assetId }, { key: "place", label: "地点编号", value: original.locationId },
+      { key: "asset", label: "资产编号", value: original.assetId && openAsset
+        ? <Button type="link" onClick={() => openAsset(original.assetId!)}>{original.assetId}</Button> : original.assetId },
+      { key: "place", label: "地点编号", value: original.locationId },
       { key: "operator", label: "负责人", value: original.assigneeName ?? original.assigneeId ?? t("未指派") },
       { key: "zone", label: "营业时区", value: projects[0].zone },
       ...(original.startedAt ? [{ key: "start", label: "开始时间", value: at(original.startedAt) }] : []),

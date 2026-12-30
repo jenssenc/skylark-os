@@ -83,7 +83,7 @@ function Reading({ row, at }: { row: PreventiveReading; at: (value: string) => s
     secondary={[row.source.id, t("修订") + " " + row.source.revision, t("采集时间") + " " + at(row.collectedAt), t("接收时间") + " " + at(row.receivedAt)].join(" · ")} />;
 }
 
-function DueFacts({ row, at }: { row: PreventiveDue; at: (value: string) => string }) {
+export function DueFacts({ row, at }: { row: PreventiveDue; at: (value: string) => string }) {
   const { t } = useLocale();
   const { baseline } = row;
   return <RecordDetailStack>

@@ -2,6 +2,7 @@
 import type { AdminRequestOptions, AdminRuntime } from "@rental-os/platform-admin/runtime";
 import type { FileUploadSessionSummary, FileDownloadUrlSummary } from "@rental-os/platform-contracts/files";
 import type {
+  PreventiveAssetQuery, PreventiveAssetSchedule,
   AssetPeriodView, AssetPeriodTarget, AssetPeriodAction, AssetPeriodCommand, AssetPeriodReceipt,
   PurchaseReturnQuery, PurchaseReturnView, PurchaseReturnCommand, PurchaseReturnAction, PurchaseReturnReceipt,
   AssetReport, AssetReportFilter, AssetReportQuery,
@@ -56,6 +57,8 @@ export function createRentalCatalogApi(
   const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
   const purchaseReturns = "/rental/v1/asset-purchase-returns";
   return {
+    preventiveSchedule: (data: PreventiveAssetQuery, options?: ReadOptions) =>
+      request<PreventiveAssetSchedule>("/rental/v1/preventive/asset-schedule", { ...options, method: "post", data, retryAuthentication: false }),
     purchaseReturns: (params: PurchaseReturnQuery, options?: ReadOptions) =>
       request<PurchaseReturnView>(purchaseReturns, { params, ...options }),
     purchaseReturnCommand: (claimId: string, data: PurchaseReturnCommand) =>

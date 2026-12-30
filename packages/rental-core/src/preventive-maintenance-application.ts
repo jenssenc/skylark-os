@@ -9,7 +9,8 @@ import { assetProfileId } from "./asset-operating-profile";
 import { lockActiveCategoryBinding } from "./postgres-category-write";
 import { requestFingerprint } from "./postgres-idempotency";
 import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW, preventiveCommand, preventiveList,
-  preventiveOperation, preventivePreviewInput, preventiveTarget, type PreventiveBasis, type PreventiveCommand,
+  preventiveOperation, preventivePreviewInput, preventiveTarget, preventiveAssetQuery, type PreventiveAssetQuery,
+  type PreventiveAssetSchedule, type PreventiveBasis, type PreventiveCommand,
   type PreventiveDue, type PreventiveListInput, type PreventivePlan, type PreventivePreview, type PreventivePreviewInput,
   type PreventiveReceipt, type PreventiveVersion, type PreventiveView } from "./preventive-maintenance";
 import { assertPreventiveInspectionAccess, enterPreventive, preventiveAccess, preventiveActor,
@@ -20,7 +21,7 @@ import { preventiveHistory } from "./postgres-preventive-history";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
 import { executePreventive, originalExecution } from "./preventive-execution-application";
 import { readPreventiveWork, taskPlan } from "./postgres-preventive-work";
-import { acceptedBaselines, appendPlan, authorizedPlan, listPlans, lostPlan, markPending, openDue, planVersions, priorPending } from "./postgres-preventive-plans";
+import { acceptedBaselines, appendPlan, assetPlans, authorizedPlan, listPlans, lostPlan, markPending, openDue, planVersions, priorPending } from "./postgres-preventive-plans";
 
 type Tx = Prisma.TransactionClient;
 const action = "rental.preventive.plan";
@@ -70,9 +71,16 @@ function preservesMandatory(active: PreventiveVersion, plan: PreventivePlan, pre
 export async function observePreventive(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
   planId: string, revision: number, plan: PreventivePlan, basis: PreventiveBasis, observedAt: string,
   mode: "preview" | "confirm" | "current"): Promise<PreventivePreview> {
+  return (await observeCycles(tx, services, actor, planId, revision, plan, basis, observedAt, mode)).preview;
+}
+
+// 资产页按本件投影基线和原工单。查旧周期时仍用完整计划的适用对象核对原修订。
+async function observeCycles(tx: Tx, services: PreventiveServices, actor: PreventiveActor,
+  planId: string, revision: number, plan: PreventivePlan, basis: PreventiveBasis, observedAt: string,
+  mode: "preview" | "confirm" | "current", single?: { active: PreventiveVersion; assetId: string }) {
   const sources = await authorizedPlan(tx, services, actor, plan);
   // 编辑时试算拟议条件；生效版仍按每件未结周期的原修订判断。多版共用本次获权的原履约读取。
-  const prior = mode === "current" ? await priorPending(tx, actor, { planId, revision, plan }) : undefined;
+  const prior = mode === "current" ? await priorPending(tx, actor, single?.active ?? { planId, revision, plan }, single?.assetId) : undefined;
   if (prior?.inspections.size) await assertPreventiveInspectionAccess(tx, actor, [...prior.inspections], sources);
   const projects = prior?.projects.size ? [...basis.projects, ...prior.projects] : basis.projects;
   const targets = await preventiveHistory(tx, actor, sources, plan, { ...basis, projects }, observedAt,
@@ -128,7 +136,8 @@ export async function observePreventive(tx: Tx, services: PreventiveServices, ac
   await markPending(tx, actor, planId, rows, sources.workWhere());
   // 只略过随时钟自然移动的观察时刻。跨营业日发生阶段变化时仍须重新确认。
   const previewHash = requestFingerprint([actor.tenantId, actor.workspaceId, planId, revision, plan, basis, rows, refs]);
-  return { planId, revision, observedAt, previewHash, basis, targetCount: targets.length, missingBaselineCount, rows, sources: refs };
+  const preview = { planId, revision, observedAt, previewHash, basis, targetCount: targets.length, missingBaselineCount, rows, sources: refs };
+  return { preview, accepted, prior };
 }
 
 export class PreventiveMaintenanceApplication {
@@ -163,6 +172,30 @@ export class PreventiveMaintenanceApplication {
   list(input: PreventiveListInput) {
     const query = readPreventive(preventiveList, input);
     return this.run(PREVENTIVE_VIEW, (tx, actor) => listPlans(tx, this.services, actor, query));
+  }
+  assetSchedule(input: PreventiveAssetQuery): Promise<PreventiveAssetSchedule> {
+    const query = readPreventive(preventiveAssetQuery, input);
+    const { assetId, locationId } = query;
+    return this.run(PREVENTIVE_VIEW, async (tx, actor) => {
+      const observedAt = await preventiveClock(tx);
+      const { versions, nextAfter } = await assetPlans(tx, this.services, actor, query);
+      const rows: PreventiveAssetSchedule["rows"] = [];
+      for (const active of versions) {
+        const { planId, revision, basis } = active;
+        const { preview, accepted, prior } = await observeCycles(tx, this.services, actor, planId, revision,
+          taskPlan(active, assetId), basis, observedAt, "current", { active, assetId });
+        for (const due of preview.rows) {
+          const original = prior?.targets.get(assetId)?.get(due.projectId)?.version ?? active;
+          const project = original.plan.projects.find(row => row.id === due.projectId);
+          if (!project || due.target.id !== assetId || due.target.locationId !== locationId
+            || due.pendingRevision !== null && due.pendingRevision !== original.revision) throw lostPlan();
+          const baselineWorkOrderId = accepted.get(JSON.stringify([assetId, due.projectId]))?.workOrderId ?? null;
+          rows.push({ planId, revision: original.revision, planName: original.plan.name, projectName: project.name,
+            mandatory: project.mandatory, timeZone: original.basis.timeZone, baselineWorkOrderId, due });
+        }
+      }
+      return { assetId, locationId, observedAt, nextAfter, rows };
+    });
   }
   detail(id: string, revision?: number): Promise<PreventiveView> {
     const planId = readPreventive(planIdSchema, id);
