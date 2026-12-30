@@ -201,11 +201,14 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
   const serialized = "assets" in subject;
   const stocks = "stocks" in subject;
   const until = serialized ? sql`opening.hi` : sql`requested.hi`;
+  // 旧单件分配可以缺型号。只沿分配明确指向的同单同行预占取回，不能借套装父行或今天的资产型号。
+  const group = serialized ? sql`coalesce(a."itemGroupId",r."itemGroupId")` : sql`a."itemGroupId"`;
   const links = sql`LEFT JOIN rental_reservations r ON r."orderId"=o.id AND r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-      AND r."orderLineId"=a."orderLineId" AND (r."itemGroupId"=a."itemGroupId" OR a.status='released' AND r.id=a.metadata->>'reservationId')
+      AND r."orderLineId"=a."orderLineId" AND (r."itemGroupId"=a."itemGroupId" OR r.id=a.metadata->>'reservationId'
+        AND (a.status='released' OR a."assetId" IS NOT NULL AND a."itemGroupId" IS NULL AND jsonb_typeof(a.metadata->'reservationId')='string'))
       AND (a.metadata->>'reservationId' IS NULL OR r.id=a.metadata->>'reservationId')
     LEFT JOIN rental_stock_dispositions d ON d."orderId"=o.id AND d."tenantId"=o."tenantId" AND d."workspaceId"=o."workspaceId"
-      AND d."itemGroupId"=a."itemGroupId" AND d."assetId" IS NOT DISTINCT FROM a."assetId" AND d.quantity=a.quantity
+      AND d."itemGroupId"=${group} AND d."assetId" IS NOT DISTINCT FROM a."assetId" AND d.quantity=a.quantity
       AND d."dedupeKey"=concat(d."returnBatchKey",':',r.id,':',a.id)`;
   const poolJoin = stocks ? sql`JOIN ${stockWindows(subject.stocks)} ON requested."itemGroupId"=a."itemGroupId"
     AND requested."locationId"=coalesce(r."locationId",o."fulfillmentLocationId")`
@@ -230,7 +233,7 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
   // 签收会把预占平移到实际租期，换出也可能将预占起点改成创建时间。首次交接前仍按原约定起点还原准备期。
   // 换出前像只冻结一条 allocation，后像包含整行 allocations。换入后分批归还仍沿原领取键和原件数核对。
   const all = await tx.$queryRaw<AllocationRow[]>(sql`
-    SELECT a.id,a."orderId",a."orderLineId",a."assetId",a.quantity,a.status,a."itemGroupId",l.id IS NOT NULL AS "linkedLine",
+    SELECT a.id,a."orderId",a."orderLineId",a."assetId",a.quantity,a.status,${group} AS "itemGroupId",l.id IS NOT NULL AS "linkedLine",
       CASE WHEN octet_length(a.metadata::text)<=16384 THEN a.metadata END AS metadata,
       o."fulfillmentMode",o."actualRentalStartAt",o."createdAt" AS "orderedAt",
       CASE WHEN incoming.id IS NULL AND (outgoing.id IS NOT NULL OR o."fulfillmentMode"='carrier_shipping') THEN o."startAt"
@@ -273,13 +276,13 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
       AND incoming."orderId"=o.id AND incoming."tenantId"=o."tenantId" AND incoming."workspaceId"=o."workspaceId"
       AND incoming.type='post_pickup_exchange' AND incoming.status='applied' AND incoming.request->>'orderLineId'=a."orderLineId"
       AND incoming."afterSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object(
-        'id',a.metadata #>> '{pickupReceipt,sourceAllocationId}','orderLineId',a."orderLineId",'itemGroupId',a."itemGroupId",
+        'id',a.metadata #>> '{pickupReceipt,sourceAllocationId}','orderLineId',a."orderLineId",'itemGroupId',${group},
         'status','picked_up','metadata',jsonb_build_object('reservationId',r.id,'pickupReceipt',a.metadata->'pickupReceipt')))
     LEFT JOIN rental_order_changes outgoing ON outgoing.id=a.metadata->>'exchangeId'
       AND outgoing."orderId"=o.id AND outgoing."tenantId"=o."tenantId" AND outgoing."workspaceId"=o."workspaceId"
       AND outgoing.type='post_pickup_exchange' AND outgoing.status='applied' AND outgoing.request->>'orderLineId'=a."orderLineId"
       AND outgoing.request->>'allocationId'=a.id AND outgoing."beforeSnapshot"->'allocation' @> jsonb_build_object(
-        'id',a.id,'orderLineId',a."orderLineId",'itemGroupId',a."itemGroupId",'quantity',a.quantity,'status','picked_up')
+        'id',a.id,'orderLineId',a."orderLineId",'itemGroupId',${group},'quantity',a.quantity,'status','picked_up')
       AND outgoing."afterSnapshot"->'allocations' @> jsonb_build_array(jsonb_build_object('id',a.id,'status','returned',
         'metadata',jsonb_build_object('returnReceipt',a.metadata->'returnReceipt')))
     WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
@@ -454,12 +457,12 @@ export async function readAssetPossessions(tx: RentalCoreFactTransaction, scope:
 function indexAllocations(authorized: AllocationRow[]) {
   // 一条分配关联多个处置或预占时不能任选其一。其余原领取链仍可各自核对。
   const byId = new Map<string, AllocationRow>();
-  const ambiguous = new Set<string>();
+  const ambiguous = new Map<string, number>();
   for (const row of authorized) {
-    if (byId.has(row.id)) ambiguous.add(row.id);
+    if (byId.has(row.id)) ambiguous.set(row.id, row.orderedAt.getTime());
     else byId.set(row.id, row);
   }
-  for (const id of ambiguous) byId.delete(id);
+  for (const id of ambiguous.keys()) byId.delete(id);
   const totals = new Map<string, number>();
   const parsed = new Map<string, z.infer<typeof proof> | undefined>();
   let quantity = 0;
@@ -489,7 +492,7 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       else rows.push(row);
     }
   } else {
-    for (const id of ambiguous) history.gap("source_conflict", history.start, history.end, id);
+    for (const [id, orderedAt] of ambiguous) history.gap("source_conflict", orderedAt, history.end, id);
     for (const row of byId.values()) rows.push(row);
   }
   const byReservation = new Map<string, { quantity: number; returned: number; start: number; reservedStart: number; exchange: boolean }>();
@@ -515,10 +518,12 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       }
     }
     const earliest = row.startAt.getTime();
+    // 缺预占时，原单创建只能界定最早可能受影响的区间，不能用来补出领取或绑定时刻。
+    const uncertainFrom = row.reservedAt?.getTime() ?? row.orderedAt.getTime();
     const orderHold = reservedAt?.get(row.orderId);
     const cutoff = serialized ? reservationCutoff(row.reservationState, row.reservedAt, row.expiresAt, row.cancelledAt, history.end) : undefined;
     if (!row.linkedLine || row.quantity <= 0 || serialized && row.quantity !== 1 || !row.returnInspected) {
-      history.gap("source_conflict", portion?.pickup ?? row.reservedAt?.getTime(), through, row.id);
+      history.gap("source_conflict", portion?.pickup ?? uncertainFrom, through, row.id);
       continue;
     }
     if (row.status === "released") {
@@ -527,10 +532,10 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       const release = releases.get(row.id) ?? row.cancelledAt?.getTime();
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
       if (!serialized || pickup || row.dispositionId || assigned?.locationId && assigned.locationId !== row.locationId) {
-        history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
+        history.gap("source_conflict", uncertainFrom, history.end, row.id);
       } else if (cutoff === undefined || typeof from !== "number" || !row.reservationId || !row.reservedAt || release === undefined
         || !Number.isFinite(release) || release < from || release > history.asOf || row.cancelledAt && release > row.cancelledAt.getTime()) {
-        missingReservation(history, row.id, earliest, row.endAt.getTime(), row.reservedAt?.getTime(), cutoff ?? history.end, row.rule);
+        missingReservation(history, row.id, earliest, row.endAt.getTime(), uncertainFrom, cutoff ?? history.end, row.rule);
       } else {
         reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.id, row.locationId, row.quantity, earliest, row.endAt.getTime(),
@@ -542,14 +547,14 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     const awaitingPickup = ["pre_assigned", "locked", "allocated"].includes(row.status);
     if (shipment?.conflict || shipment?.received !== undefined && !shipment.events.some(event => event.type === "customer_handoff")
       || shipment?.dispatched && shipment.dispatched.at > (row.actualRentalStartAt?.getTime() ?? history.asOf)) {
-      history.gap("source_conflict", portion?.pickup ?? row.reservedAt?.getTime(), through, row.id);
+      history.gap("source_conflict", portion?.pickup ?? uncertainFrom, through, row.id);
       continue;
     }
     if (awaitingPickup) {
       const assigned = assignment.safeParse(decodePossessionJson(row.metadata)).data;
       if (pickup || row.dispositionId || shipment?.events.length || !row.reservationId || !row.reservedAt
         || assigned?.locationId && assigned.locationId !== row.locationId) {
-        history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
+        history.gap("source_conflict", uncertainFrom, history.end, row.id);
         continue;
       }
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
@@ -575,7 +580,7 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     }
     if (!pickup || !meta) {
       const until = row.receivedAt?.getTime() ?? history.end;
-      history.gap("pickup_missing", row.reservedAt?.getTime() ?? history.start, until, row.id);
+      history.gap("pickup_missing", uncertainFrom, until, row.id);
       continue;
     }
     const start = Date.parse(pickup.pickedUpAt), source = byId.get(pickup.sourceAllocationId);
@@ -617,7 +622,7 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
       start, reservedStart: earliest, exchange: pickup.basis === "exchange" });
     pickupOrders.add(row.orderId);
     if (!mapping && pickup.basis === "carrier_signature") {
-      if (!shipment?.dispatched) history.gap("history_missing", row.reservedAt?.getTime(), start, row.id);
+      if (!shipment?.dispatched) history.gap("history_missing", uncertainFrom, start, row.id);
       else outbound(history, row, shipment, sites);
     }
     if (serialized && row.reservedAt) {

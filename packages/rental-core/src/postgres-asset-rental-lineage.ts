@@ -151,6 +151,19 @@ export async function readAssetRentalLineage(tx: RentalCoreFactTransaction, tena
       FROM rental_inspection_records WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "orderId"=${parent.id}
         AND stage IN ('pickup','return') ORDER BY "createdAt",id LIMIT 201`);
     if (records.length > 200) throw invalid();
+    // 常规整单检查不写分项清单。领取从原分配收据反查，归还从该件的处置反查，不能拿可自填的归还批号匹配检查。
+    const receiptLinks = new Map<string, OriginalAllocation[]>();
+    const link = (inspectionId: string, row: OriginalAllocation) => {
+      const linked = receiptLinks.get(inspectionId) ?? [];
+      linked.push(row);
+      receiptLinks.set(inspectionId, linked);
+    };
+    for (const row of byId.values()) {
+      const pickup = row.pickupReceipt;
+      if (pickup?.basis === "inspection" || pickup?.basis === "carrier_signature") link(pickup.batchId, row);
+      const original = row.current && row.status === "returned" ? dispositions.get(row.id) : undefined;
+      if (original?.inspectionId && !conflictingReturn(original, row.returnReceipt)) link(original.inspectionId, row);
+    }
     const inspections: RentalAssetRentalLineageOrder["inspections"] = []; let unboundInspectionCount = 0;
     for (const record of records) {
       // PostgreSQL raw BIGINT/INT is bigint; expose a checked JSON-safe revision.
@@ -159,7 +172,8 @@ export async function readAssetRentalLineage(tx: RentalCoreFactTransaction, tena
         || !Number.isSafeInteger(revision) || revision < 1 || revision > 4294967295 || !["pickup", "return"].includes(record.stage)) throw invalid();
       const parsed = inspectionMeta.safeParse(decode(record.meta) ?? {}); if (!parsed.success) throw invalid();
       const meta = parsed.data, bound: Array<{ allocationId: string; quantity: 1 }> = [];
-      for (const item of record.stage === "pickup" ? meta.pickupItems ?? [] : meta.returnedItems ?? []) {
+      const items = record.stage === "pickup" ? meta.pickupItems ?? [] : meta.returnedItems ?? [];
+      for (const item of items) {
         const row = byId.get(item.allocationId); if (!row) continue;
         const pickupExchangeId = row.pickupReceipt ? row.pickupReceipt.basis === "exchange" ? row.pickupReceipt.batchId : null : row.exchangeId;
         if (item.quantity !== 1 || (record.stage === "pickup" || meta.exchangeId !== undefined)
@@ -168,6 +182,20 @@ export async function readAssetRentalLineage(tx: RentalCoreFactTransaction, tena
             || !("itemGroupId" in item) || item.itemGroupId !== row.itemGroupId)
           || bound.some(previous => previous.allocationId === item.allocationId)) throw invalid();
         bound.push({ allocationId: item.allocationId, quantity: 1 });
+      }
+      for (const row of receiptLinks.get(record.id) ?? []) {
+        if (record.stage === "pickup") {
+          const pickup = row.pickupReceipt;
+          if (!pickup || pickup.batchId !== record.id || meta.exchangeId !== undefined
+            || Date.parse(pickup.recordedAt) !== record.createdAt.getTime()) throw invalid();
+        } else {
+          const original = dispositions.get(row.id);
+          if (!original || original.inspectionId !== record.id || record.createdAt > original.receivedAt
+            || meta.exchangeId !== undefined && meta.exchangeId !== row.exchangeId) throw invalid();
+        }
+        if (items.length) {
+          if (!bound.some(item => item.allocationId === row.id)) throw invalid();
+        } else bound.push({ allocationId: row.id, quantity: 1 });
       }
       if (!bound.length) { unboundInspectionCount++; continue; }
       inspections.push({ id: record.id, revision, stage: record.stage as "pickup" | "return",

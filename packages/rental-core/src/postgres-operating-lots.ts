@@ -586,16 +586,26 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     await scope.current();
     return result;
   }
-  /** 不另开事务；固定组合须同时拥有批次读取权及该批次地点/本人范围。 */
-  async compositionSource(tx:Tx,tenantId:string,id:string,active:boolean,lock=false):Promise<import("./fixed-compositions").CompositionMemberSource>{
-    const scope=this.scope(tx,tenantId);await scope.current();const record=await this.load(tx,scope,id,lock);
-    if(!record)throw new NotFoundException("组合批次成员不在当前范围");
-    if(active&&record.effectiveTo!==null)throw new ConflictException("组合不能采用已结束的批次");
-    await this.roots(tx,scope,record);await this.lineage(tx,scope,record);await scope.current();
+  /** 新入组须能沿历次拆并核到原接收。历史成员只复核当前可见范围，数量仍沿组合当时冻结的原件。 */
+  async compositionSource(tx: Tx, tenantId: string, id: string, active: boolean, lock = false): Promise<import("./fixed-compositions").CompositionMemberSource> {
+    const scope = this.scope(tx, tenantId);
+    let record: OperatingLot;
+    if (active) {
+      record = (await this.verifiedTargets(tx, scope, [id], lock)).get(id)!;
+      if (record.effectiveTo !== null) throw new ConflictException("组合不能采用已结束的批次");
+    } else {
+      await scope.current();
+      const original = await this.load(tx, scope, id, lock);
+      if (!original) throw new NotFoundException("组合批次成员不在当前范围");
+      await this.roots(tx, scope, original);
+      await this.lineage(tx, scope, original);
+      record = original;
+    }
     const quantity = active ? record.quantity - await exitedQuantity(tx, tenantId, scope.workspaceId, "lot", id) : record.quantity;
+    await scope.current();
     if (quantity <= 0) throw new ConflictException("组合不能采用已全部处置的批次");
-    return {kind:"lot",id,revision:record.revision,label:record.label,itemGroupId:record.itemGroupId,locationId:record.locationId,
-      unit:record.unit,quantity,effectiveFrom:record.effectiveFrom,sourceRecordedAt:record.recordedAt};
+    return { kind: "lot", id, revision: record.revision, label: record.label, itemGroupId: record.itemGroupId, locationId: record.locationId,
+      unit: record.unit, quantity, effectiveFrom: record.effectiveFrom, sourceRecordedAt: record.recordedAt };
   }
   private async persist(tx:Tx, before:OperatingLot|null, after:OperatingLot, event:Omit<OperatingLotEvent,"before"|"after">) {
     if(!OperatingLotSchema.safeParse(after).success)throw invalid();

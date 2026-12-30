@@ -10,7 +10,7 @@ const carrierProof = z.array(assetProfileId).min(1).max(50);
 // 归还批号允许业务原文，实物身份由原预占、分配与处置键共同核对。
 export const returnBatchKey = z.string().min(1).max(191);
 const stockReturn = z.object({ id: assetProfileId, allocationId: assetProfileId, receivedAt: z.date(), recordedAt: z.date(),
-  returnBatchKey, locationId: assetProfileId });
+  returnBatchKey, locationId: assetProfileId, inspectionId: assetProfileId.nullable() });
 
 /** 分次归还原收据可以早于入库处置。旧数据只有一侧依据时仍保留这一侧。 */
 export function conflictingReturn(original: z.infer<typeof stockReturn> | null | undefined,
@@ -26,7 +26,7 @@ export async function readAssetReturnDispositions(tx: RentalCoreFactTransaction,
   const byAllocation = new Map<string, z.infer<typeof stockReturn> | null>();
   if (!orderIds.length || !allocationIds.length) return byAllocation;
   const rows = await tx.$queryRaw<unknown[]>(sql`
-    SELECT d.id,a.id AS "allocationId",d."receivedAt",d."createdAt" AS "recordedAt",d."returnBatchKey",d."locationId"
+    SELECT d.id,a.id AS "allocationId",d."receivedAt",d."createdAt" AS "recordedAt",d."returnBatchKey",d."locationId",d."inspectionId"
     FROM rental_stock_dispositions d JOIN rental_allocations a ON a."orderId"=d."orderId" AND a."assetId"=d."assetId"
     JOIN rental_reservations r ON r."orderId"=a."orderId" AND r."orderLineId"=a."orderLineId" AND r."itemGroupId"=d."itemGroupId"
       AND r."tenantId"=d."tenantId" AND r."workspaceId"=d."workspaceId"

@@ -153,21 +153,26 @@ type UnitEvidence = { since: string; invalid: Map<string, "source_conflict" | "h
 /** 仅当型号在原交接后修订，才按本批已核权的分配取原计量单位。换入件不能借原型号的报价。 */
 export async function collectMeasuredBatch(tx: RentalCoreFactTransaction, tenantId: string, workspaceId: string,
   batch: MeasuredRead[], results: AssetUtilization[]) {
-  const ids = new Set<string>();
-  for (const { read: { history }, measure } of batch) {
+  // 沿同一快照已核实的分配和原预占型号查报价。单件旧分配本身可能没有型号。
+  const groups = new Map<string, string>();
+  for (const { read: { history }, measure, itemGroupId } of batch) {
     const since = measure.updatedAt.getTime();
-    for (const [id, basis] of history.rentalBasis) if (basis.at < since) ids.add(id);
+    for (const [id, basis] of history.rentalBasis) {
+      if (basis.at < since && basis.itemGroupId === itemGroupId) groups.set(id, basis.itemGroupId);
+    }
   }
-  const rows = ids.size ? await tx.$queryRaw<{ id: string; unit: string }[]>(sql`
+  const rows = groups.size ? await tx.$queryRaw<{ id: string; unit: string }[]>(sql`
     SELECT a.id,min(g->>'unit') AS unit
-    FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
+    FROM jsonb_each_text(${JSON.stringify(Object.fromEntries(groups))}::jsonb) AS basis(id,"itemGroupId")
+    JOIN rental_allocations a ON a.id=basis.id
+    JOIN rental_orders o ON o.id=a."orderId"
     JOIN rental_quotes q ON q.id=o."quoteId" AND q."tenantId"=o."tenantId" AND q."workspaceId"=o."workspaceId"
     CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(q."inventoryBasis"->'groups')='array'
       THEN q."inventoryBasis"->'groups' END) g
-    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND a.id IN (${join([...ids])})
+    WHERE o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId}
       AND a.metadata#>>'{pickupReceipt,basis}'<>'exchange' AND q."inventoryBasis"->>'version'='rental-quote-inventory-1'
       AND q."inventoryBasis"->>'tenantId'=o."tenantId" AND q."inventoryBasis"->>'workspaceId'=o."workspaceId"
-      AND g->>'id'=a."itemGroupId"
+      AND g->>'id'=basis."itemGroupId"
     GROUP BY a.id HAVING count(*)=1 AND bool_and(g->>'tenantId'=o."tenantId"
       AND g->>'inventoryMode'=CASE WHEN a."assetId" IS NULL THEN 'quantity' ELSE 'serialized' END
       AND jsonb_typeof(g->'unit')='string' AND length(g->>'unit') BETWEEN 1 AND 191)`) : [];

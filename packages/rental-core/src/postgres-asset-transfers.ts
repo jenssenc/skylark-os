@@ -40,11 +40,14 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
   private async scope(tenantId: string, action: "read" | "dispatch" | "receive", tx: Tx) {
     const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
     const workspaceId = this.contacts.getRequestWorkspaceId() ?? "", locations = structuredClone(this.contacts.getRequestLocationIds());
+    const dataScope = this.contacts.getRequestDataScope();
     const actor = assertAssetTransferAuthority(identity, tenantId, workspaceId, action);
     const current = async () => {
+      const resolved = await this.contacts.resolveWorkspaceId(tx, tenantId);
       assertAssetTransferAuthority(this.contacts.getRequestIdentity() as Partial<RequestIdentity>, tenantId, workspaceId, action);
       if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
-        || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw new ForbiddenException("调拨身份或经营范围已变化");
+        || actor !== this.contacts.getRequestUserId() || dataScope !== this.contacts.getRequestDataScope()
+        || resolved !== workspaceId || workspaceId !== this.contacts.getRequestWorkspaceId()) throw new ForbiddenException("调拨身份或经营范围已变化");
     };
     await current(); return { tenantId, workspaceId, actor, current, includes: (id: string) => locations === undefined || locations.includes(id) };
   }
@@ -88,16 +91,19 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
     if (!asset) throw missing();
     await scope.current();
     if (!rows[0].linked) throw new ConflictException("调拨发运或交接原件不完整，请核对原操作");
-    return transfer;
+    return { transfer, current: scope.current };
   }
   async history(tenantId: string, id: string) {
-    const scope = await this.scope(tenantId, "read", this.store);
-    const transfer = await this.visible(this.store, tenantId, id);
-    const rows = await this.store.$queryRaw<Array<{ body: unknown }>>(sql`SELECT body FROM rental_asset_transfer_events
-      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId} AND "transferId"=${id}
-        AND revision BETWEEN 1 AND ${transfer.revision} ORDER BY revision DESC`);
-    if (rows.length !== transfer.revision) throw new ConflictException("调拨履历缺少原修订");
-    await scope.current(); return rows.map(row => (typeof row.body === "string" ? JSON.parse(row.body) : row.body) as RentalAssetTransferEvent);
+    // 签收迁移实物地点与追加修订同时提交，按同一快照核对原资产范围及该单两端授权。
+    return this.store.$transaction(async tx => {
+      const { transfer, current } = await this.visible(tx, tenantId, id);
+      const rows = await tx.$queryRaw<Array<{ body: unknown }>>(sql`SELECT body FROM rental_asset_transfer_events
+        WHERE "tenantId"=${tenantId} AND "workspaceId"=${transfer.workspaceId} AND "transferId"=${id}
+          AND revision BETWEEN 1 AND ${transfer.revision} ORDER BY revision DESC`);
+      if (rows.length !== transfer.revision) throw new ConflictException("调拨履历缺少原修订");
+      await current();
+      return rows.map(row => (typeof row.body === "string" ? JSON.parse(row.body) : row.body) as RentalAssetTransferEvent);
+    }, { isolationLevel: "RepeatableRead" });
   }
   private async lock(tx: Tx, tenantId: string, workspaceId: string) {
     await lockRentalBusinessTenant(tx, tenantId);
@@ -161,7 +167,7 @@ export class RentalAssetTransferRepository<Tx extends RentalCoreFactTransaction>
   async finish(tenantId: string, id: string, action: "receive" | "return_to_source", value: RentalAssetTransferCommand, tx: Tx) {
     const input = structuredClone(value), scope = await this.scope(tenantId, "receive", tx);
     await this.lock(tx, tenantId, scope.workspaceId);
-    const visible = await this.visible(tx, tenantId, id);
+    const { transfer: visible } = await this.visible(tx, tenantId, id);
     for (const locationId of [visible.fromLocationId, visible.toLocationId].sort())
       await this.dependencies.lockInventory(tenantId, locationId, [{ itemGroupId: visible.itemGroupId, inventoryMode: RentalInventoryMode.Serialized }], tx);
     const rows = await tx.$queryRaw<AssetTransferRow[]>(sql`SELECT t.*, ${transferEvidence} AS linked FROM rental_asset_transfers t
