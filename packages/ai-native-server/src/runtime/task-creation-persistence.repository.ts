@@ -82,7 +82,8 @@ export function aiTaskOriginalCreationFingerprint(task: CreationEvidence, assign
 /** Must authorize the real principal, scene and immutable input reference. No allow-all implementation is supplied. */
 export interface AiTaskCreationAuthority {
   /** Original request hosts may fence creation under the same row lock as
-   * explicit unstarted closure. This is not a caller-supplied authorization. */
+   * explicit unstarted closure. This is not a caller-supplied authorization.
+   * Command and context are detached snapshots, never mutable creation state. */
   assertCreationOpen?(tx: Prisma.TransactionClient, command: { creationKey: string; sceneCode: string; inputRef: string },
     grant: { context: AiExecutionContext; scopeId: string; sceneVersion: string; inputRevision: number; inputHash: string }): Promise<void>;
   /** Persist the server-owned action policy with the first Task/Run. This
@@ -247,7 +248,7 @@ export class TaskCreationPersistenceRepository {
         // Enforce exact case-sensitive scope key equality before granting authority.
         const exact = initial.access.scope;
         if (scope.kind !== exact.kind || scope.scopeKey !== exact.scopeKey || scope.tenantId !== exact.tenantId || scope.workspaceId !== exact.workspaceId) throw new AiTaskRepositoryError("AI_ACCESS_DENIED");
-        await this.authority!.assertCreationOpen?.(tx, input, { context: initial.grant.context as AiExecutionContext,
+        await this.authority!.assertCreationOpen?.(tx, structuredClone(input), { context: structuredClone(initial.grant.context) as AiExecutionContext,
           scopeId: scope.id, sceneVersion: initial.grant.sceneVersion, inputRevision: initial.grant.inputRevision, inputHash: initial.grant.inputHash });
         const existing = await tx.aiTask.findFirst({ where: { ...where, scopeId: scope.id }, select: selectedTask });
         if (existing) {
