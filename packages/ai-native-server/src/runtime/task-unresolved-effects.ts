@@ -19,6 +19,13 @@ export async function aiTaskHasUnsettledExecution(tx: Prisma.TransactionClient, 
   return hasUnresolvedEffects(tx, scopeId, taskId, owner, 'continuation');
 }
 
+/** 已核原批准且步骤未启动时，旧请求可能已把等待点推进到 RUNNING。
+ * 仍按同一份原账拒绝未决调用、占用和未释放租约；调用方另核原步骤、计划及任务修订。 */
+export async function hasUnsettledApprovedDispatchOn(tx: Prisma.TransactionClient, scopeId: string, taskId: string,
+  tenantId: string) {
+  return hasUnresolvedEffects(tx, scopeId, taskId, { kind: 'TENANT', tenantId, workspaceId: null }, 'idle');
+}
+
 /** Recheck under the original lock before settling. A stop can race the gap between resuming
  * an approved proposal and admitting its Step. PENDING alone proves nothing.
  * Require an untouched registration and a released Run with all prior effects settled. */
@@ -32,16 +39,16 @@ export async function canSettlePendingCancellation(tx: Prisma.TransactionClient,
       scope: { tenantId, kind: 'TENANT', workspaceId: null } },
     run: { status: 'RUNNING', endedAt: null, leaseOwnerId: null, leaseExpiresAt: null } }, select: { id: true } });
   if (pending?.id !== stepId || await tx.aiApprovalConsumption.findFirst({ where: { scopeId, taskId }, select: { actionId: true } })) return false;
-  return !await hasUnresolvedEffects(tx, scopeId, taskId, { kind: 'TENANT', tenantId, workspaceId: null }, 'stopping');
+  return !await hasUnresolvedEffects(tx, scopeId, taskId, { kind: 'TENANT', tenantId, workspaceId: null }, 'idle');
 }
 
 async function hasUnresolvedEffects(tx: Prisma.TransactionClient, scopeId: string, taskId: string,
-  owner: { tenantId: string | null; workspaceId: string | null; kind?: 'TENANT' }, mode: 'terminal' | 'continuation' | 'stopping'): Promise<boolean> {
+  owner: { tenantId: string | null; workspaceId: string | null; kind?: 'TENANT' }, mode: 'terminal' | 'continuation' | 'idle'): Promise<boolean> {
   const requireTerminal = mode === 'terminal';
   const platform = owner.tenantId === null && owner.workspaceId === null;
   const tenant = owner.kind === 'TENANT' && owner.tenantId !== null && owner.workspaceId === null;
   if (owner.kind === 'TENANT' && !tenant || !tenant && !platform && (owner.tenantId === null || owner.workspaceId === null)) return true;
-  if (mode !== 'stopping' && await tx.aiTask.findFirst({ where: { id: taskId, scopeId,
+  if (mode !== 'idle' && await tx.aiTask.findFirst({ where: { id: taskId, scopeId,
     status: requireTerminal ? { notIn: [...terminal] } : { in: ['RUNNING', 'CANCEL_REQUESTED'] } }, select: { id: true } })) return true;
   if (await tx.aiStep.findFirst({ where: { taskId, scopeId, status: { in: ['RUNNING', 'UNKNOWN'] } }, select: { id: true } })
     || await tx.aiTaskExecutionCharge.findFirst({ where: { taskId, scopeId, status: { in: ['RESERVED', 'UNKNOWN'] } }, select: { chargeId: true } })

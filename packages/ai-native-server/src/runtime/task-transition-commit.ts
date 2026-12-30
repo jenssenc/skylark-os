@@ -49,17 +49,23 @@ export async function retireExpiredLease(tx: Prisma.TransactionClient, run: Pick
   if (retired.count !== 1) throw conflict();
 }
 
-/** Only for an owner-controlled transition under the Task lock. Acquire and release
- * the sole idle Run inside this transaction, never hand its lease to an executor. */
+/** 只用于原任务事务内的成员控制，不能把租约交给执行者。默认只认唯一首轮；
+ * 获批续接显式指定已核过计划的 Run，须为最后一轮，其余运行都已结束且无租约。 */
 export async function holdIdleTaskRun(tx: Prisma.TransactionClient, scopeId: string, taskId: string, ownerId: string,
-  status: 'QUEUED' | 'RUNNING', until: Date): Promise<AiTaskRunnerLease> {
-  const [run, extra] = await tx.aiRun.findMany({ where: { scopeId, taskId }, take: 2 });
-  if (!run || extra || run.sequence !== 1 || run.actorKind !== 'USER' || run.actorId !== ownerId
+  status: 'QUEUED' | 'RUNNING', until: Date, approvedRunId?: string): Promise<AiTaskRunnerLease> {
+  const [run, extra] = await tx.aiRun.findMany({ where: { scopeId, taskId,
+    ...(approvedRunId !== undefined && { id: approvedRunId }) }, take: 2 });
+  if (!run || extra || (approvedRunId === undefined ? run.sequence !== 1 : run.id !== approvedRunId || status !== 'RUNNING')
+    || run.actorKind !== 'USER' || run.actorId !== ownerId
     || run.status !== status || run.leaseOwnerId || run.leaseExpiresAt || run.endedAt
     || (run.status === 'RUNNING') !== !!run.startedAt) throw conflict();
   const holderId = randomUUID();
   const acquired = await tx.aiRun.updateMany({ where: { scopeId, taskId, id: run.id, status: run.status,
-    revision: run.revision, fencingToken: run.fencingToken, leaseOwnerId: null, leaseExpiresAt: null },
+    revision: run.revision, fencingToken: run.fencingToken, leaseOwnerId: null, leaseExpiresAt: null,
+    ...(approvedRunId !== undefined && { task: { status: 'WAITING_CONFIRMATION', cancelRequestedAt: null,
+      runs: { none: { id: { not: run.id }, OR: [{ sequence: { gte: run.sequence } }, { endedAt: null },
+        { status: { notIn: ['SUCCEEDED', 'PARTIALLY_SUCCEEDED', 'FAILED', 'CANCELLED'] } },
+        { leaseOwnerId: { not: null } }, { leaseExpiresAt: { not: null } }] } } } }) },
     data: { leaseOwnerId: holderId, leaseExpiresAt: until, revision: { increment: 1 }, fencingToken: { increment: 1 } } });
   if (acquired.count !== 1) throw conflict();
   return { taskId, runId: run.id, holderId, revision: run.revision + 1, expiresAt: until.toISOString(),
