@@ -15,7 +15,7 @@ import { ACQUISITION_EVIDENCE_BINDING } from "./acquisition-evidence";
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
-import { readAssetRegistrationSource } from "./postgres-asset-receiving-sources";
+import { readAssetRegistrationSource, readAssetRegistrationSources } from "./postgres-asset-receiving-sources";
 import { OperatingLotRootSchema, type OperatingLotSource } from "./operating-lots";
 import { ACQUISITION_ACTIONS, ACQUISITION_LIMITS, ACQUISITION_READ_CODES, AssetAcquisitionSchema, AcquisitionSourceSchema,
   acquisitionActionSchema, acquisitionWritePermission, type AcquisitionAction, type AcquisitionCommand, type AcquisitionEvent,
@@ -32,6 +32,8 @@ export function assertAcquisitionAuthority(identity: Partial<RequestIdentity> | 
 }
 type Row = { id: string; tenantId: string; workspaceId: string; revision: number; status: string; body: unknown };
 type Claim = { id: string; acquisitionId: string; lineId: string; sourceType: string; sourceId: string; quantity: number; status: string };
+type StockReceipt = Prisma.RentalStockLedgerEntryGetPayload<{ include: { itemGroup: { select: { tenantId: true; workspaceId: true; name: true } };
+  location: { select: { tenantId: true; workspaceId: true } } } }>;
 const decode = (body: unknown) => { try { return typeof body === "string" ? JSON.parse(body) as unknown : body; }
   catch { throw new ServiceUnavailableException("取得凭证原文不可读取"); } };
 const idSchema = z.string().uuid();
@@ -71,13 +73,19 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     return rows[0] ? this.parse(rows[0], tenantId, workspaceId) : null;
   }
   private async visible(tx: Tx, scope: ReturnType<RentalAssetAcquisitionRepository<Tx>["scope"]>, record: AssetAcquisition) {
-    if (scope.dataScope === "own" && record.createdBy !== scope.actor) throw new ForbiddenException("取得凭证不在本人范围");
-    record.fields.lines.forEach(line => scope.location(line.locationId));
-    for (const assetId of [...new Set(record.links.map(link => link.source.assetId).filter((id): id is string => id !== null))]) {
-      const row = await tx.rentalAsset.findFirst({ where: { id: assetId, tenantId: record.tenantId, workspaceId: scope.workspaceId,
-        AND: [await this.assetWhere(tx, record.tenantId, scope.workspaceId, assetId)] }, select: { id: true } });
-      if (!row || row.id !== assetId) throw new ForbiddenException("取得凭证关联资产不在当前范围");
+    await this.visibleRecords(tx, scope, [record]);
+  }
+  private async visibleRecords(tx: Tx, scope: ReturnType<RentalAssetAcquisitionRepository<Tx>["scope"]>, records: AssetAcquisition[]) {
+    for (const record of records) {
+      if (scope.dataScope === "own" && record.createdBy !== scope.actor) throw new ForbiddenException("取得凭证不在本人范围");
+      record.fields.lines.forEach(line => scope.location(line.locationId));
     }
+    const ids = [...new Set(records.flatMap(record => record.links.flatMap(link => link.source.assetId ?? [])))];
+    if (!ids.length) return;
+    const tenantId = records[0].tenantId, workspaceId = scope.workspaceId;
+    const visible = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId, id: { in: ids },
+      AND: [await this.assetWhere(tx, tenantId, workspaceId)] }, select: { id: true } });
+    if (visible.length !== ids.length) throw new ForbiddenException("取得凭证关联资产不在当前范围");
   }
   private async claims(tx: Tx, record: AssetAcquisition) {
     const claims = await tx.$queryRaw<Claim[]>(sql`SELECT id,"acquisitionId","lineId","sourceType","sourceId",quantity,status FROM rental_asset_acquisition_claims
@@ -157,13 +165,109 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     const revisionEvent = (revision: number) => this.visibleDocumentRevision(tx, scope, record, revision);
     return { record, claim, assertCurrent: scope.current, assertRevisionVisible, revisionEvent };
   }
+  /** 当前凭证、全部关联账及成本引用的旧修订一起核权。批读不以当前正文覆盖旧地点或旧关联资产。 */
+  async receiptCostDocuments(tx: Tx, tenantId: string, refs: readonly { claimId: string; revision?: number }[]) {
+    const scope = this.scope(tx, tenantId), ids = [...new Set(refs.map(ref => ref.claimId))];
+    if (ids.some(id => !idSchema.safeParse(id).success)) throw new BadRequestException("接收关联标识无效");
+    const result = new Map<string, { record: AssetAcquisition; claim: AssetAcquisition["links"][number] }>();
+    await scope.current();
+    if (!ids.length) return result;
+    const selection = sql`SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB))`;
+    const rows = await tx.$queryRaw<Row[]>(sql`SELECT a.id,a."tenantId",a."workspaceId",a.revision,a.status,a.body
+      FROM rental_asset_acquisitions a WHERE a."tenantId"=${tenantId} AND a."workspaceId"=${scope.workspaceId}
+        AND EXISTS (SELECT 1 FROM rental_asset_acquisition_claims c WHERE c."tenantId"=a."tenantId"
+          AND c."workspaceId"=a."workspaceId" AND c."acquisitionId"=a.id AND c.id IN (${selection}))`);
+    const records = rows.map(row => this.parse(row, tenantId, scope.workspaceId));
+    const acquisitions = records.map(record => record.id);
+    const claims = acquisitions.length ? await tx.$queryRaw<Claim[]>(sql`
+      SELECT id,"acquisitionId","lineId","sourceType","sourceId",quantity,status FROM rental_asset_acquisition_claims
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId}
+        AND "acquisitionId" IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(acquisitions)} AS JSONB))) ORDER BY id`) : [];
+    for (const record of records) {
+      const expected = record.links.map(link => ({ id: link.id, acquisitionId: record.id, lineId: link.lineId, sourceType: link.source.type,
+        sourceId: link.source.id, quantity: link.quantity, status: link.status })).sort((a, b) => a.id.localeCompare(b.id));
+      if (!isDeepStrictEqual(claims.filter(claim => claim.acquisitionId === record.id), expected))
+        throw new ServiceUnavailableException("取得凭证与原来源关联账不一致");
+      for (const claim of record.links) if (ids.includes(claim.id)) result.set(claim.id, { record, claim });
+    }
+    if (result.size !== ids.length) throw new NotFoundException("原实收关联不在当前范围");
+    const versions = refs.flatMap(ref => {
+      const { record } = result.get(ref.claimId)!;
+      if (ref.revision === undefined || ref.revision === record.revision) return [];
+      if (!Number.isSafeInteger(ref.revision) || ref.revision < 1 || ref.revision > record.revision) throw new ConflictException("原凭证修订无效");
+      return [{ id: record.id, revision: ref.revision }];
+    });
+    const events = versions.length ? await tx.$queryRaw<Array<{ acquisitionId: string; revision: number; body: unknown }>>(sql`
+      SELECT e."acquisitionId",e.revision,e.body FROM rental_asset_acquisition_events e
+      WHERE e."tenantId"=${tenantId} AND e."workspaceId"=${scope.workspaceId} AND EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(CAST(${JSON.stringify(versions)} AS JSONB)) AS r(id text,revision int)
+          WHERE r.id=e."acquisitionId" AND r.revision=e.revision)`): [];
+    const historical = new Map<string, AssetAcquisition>();
+    for (const row of events) {
+      const event = decode(row.body) as AcquisitionEvent;
+      const parsed = AssetAcquisitionSchema.safeParse(event?.after);
+      if (!parsed.success || parsed.data.id !== row.acquisitionId || parsed.data.tenantId !== tenantId
+        || parsed.data.workspaceId !== scope.workspaceId || parsed.data.revision !== row.revision) throw new ServiceUnavailableException("缺少原凭证修订");
+      historical.set(JSON.stringify([row.acquisitionId, row.revision]), parsed.data);
+    }
+    if (versions.some(ref => !historical.has(JSON.stringify([ref.id, ref.revision])))) throw new ServiceUnavailableException("缺少原凭证修订");
+    await this.visibleRecords(tx, scope, records.concat([...historical.values()]));
+    await scope.current();
+    return result;
+  }
   async verifyCostReceipt(tx: Tx, record: AssetAcquisition, claim: AssetAcquisition["links"][number], lock: boolean) {
     const original = await this.source(tx, record.tenantId, record.workspaceId, claim.source.type, claim.source.id, lock);
+    this.verifyReceiptSource(original, claim);
+  }
+  private verifyReceiptSource(original: AcquisitionSource, claim: AssetAcquisition["links"][number]) {
     if (original.id !== claim.source.id || original.assetId !== claim.source.assetId
       || original.operationId !== claim.source.operationId || original.recordedAt !== claim.source.recordedAt
       || original.quantity !== claim.source.quantity || (original.type === "stock_receive" &&
         (original.itemGroupId !== claim.source.itemGroupId || original.locationId !== claim.source.locationId)))
       throw new ConflictException("原接收依据已变化");
+  }
+  /** 批量核原登记和原 receive 流水，当前资产 ACL、原地点及首次登记唯一性沿单笔办理。 */
+  async verifyCostReceipts(tx: Tx, tenantId: string, claims: readonly AssetAcquisition["links"][number][]) {
+    const scope = this.scope(tx, tenantId);
+    await scope.current();
+    const sources = new Map<string, AcquisitionSource>();
+    const ids = (type: AcquisitionSource["type"]) => [...new Set(claims.filter(claim => claim.source.type === type).map(claim => claim.source.id))];
+    const assetReceipts = ids("asset_onboarding");
+    if (assetReceipts.length) {
+      const events = await tx.rentalAssetStatusHistory.findMany({ where: { tenantId, workspaceId: scope.workspaceId,
+        source: "onboarding", id: { in: assetReceipts } } });
+      if (events.length !== assetReceipts.length) throw new ConflictException("原单件登记来源不存在或不唯一");
+      const assetIds = [...new Set(events.map(event => event.assetId))];
+      const assets = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId: scope.workspaceId, id: { in: assetIds },
+        AND: [await this.assetWhere(tx, tenantId, scope.workspaceId)] }, include: { itemGroup: { select: { inventoryMode: true } } } });
+      const byId = new Map(assets.map(asset => [asset.id, asset]));
+      const registrations = new Map<string, Awaited<ReturnType<typeof readAssetRegistrationSource>>>();
+      for (let offset = 0; offset < assetIds.length; offset += 1000) {
+        for (const [id, original] of await readAssetRegistrationSources(tx, tenantId, scope.workspaceId, assetIds.slice(offset, offset + 1000)))
+          registrations.set(id, original);
+      }
+      for (const event of events) {
+        const asset = byId.get(event.assetId), original = registrations.get(event.assetId);
+        if (!asset || asset.itemGroup.inventoryMode !== "SERIALIZED") throw new ForbiddenException("原单件接收资产不在当前范围");
+        if (original?.status !== "recorded" || original.eventId !== event.id) throw new ConflictException("原单件登记来源不完整");
+        sources.set(JSON.stringify(["asset_onboarding", event.id]), { type: "asset_onboarding", id: event.id, scopeBasis: "current_asset", assetId: asset.id,
+          assetNo: original.assetNoAtRegistration, itemGroupId: asset.itemGroupId, locationId: asset.locationId, recordedAt: original.recordedAt,
+          quantity: 1, operationId: null, label: original.assetNoAtRegistration });
+      }
+    }
+    const stockIds = ids("stock_receive");
+    if (stockIds.length) {
+      const rows = await tx.rentalStockLedgerEntry.findMany({ where: { tenantId, workspaceId: scope.workspaceId, id: { in: stockIds }, operationType: "receive" },
+        include: { itemGroup: { select: { tenantId: true, workspaceId: true, name: true } }, location: { select: { tenantId: true, workspaceId: true } } } });
+      if (rows.length !== stockIds.length) throw new ConflictException("原数量接收流水不完整");
+      for (const row of rows) sources.set(JSON.stringify(["stock_receive", row.id]), this.stockReceipt(row, tenantId, scope.workspaceId));
+    }
+    for (const claim of claims) {
+      const original = sources.get(JSON.stringify([claim.source.type, claim.source.id]));
+      if (!original || original.type !== claim.source.type) throw new ConflictException("原接收依据已变化");
+      this.verifyReceiptSource(original, claim);
+    }
+    await scope.current();
   }
   async costBasis(tenantId: string, id: string, revision: number) {
     if (!Number.isSafeInteger(revision) || revision < 1) throw new BadRequestException("取得凭证修订无效");
@@ -295,7 +399,10 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     if (locked) await tx.$queryRaw(sql`SELECT id FROM rental_stock_ledger_entries WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id=${id} FOR UPDATE`);
     const row = await tx.rentalStockLedgerEntry.findFirst({ where: { id, tenantId, workspaceId, operationType: "receive" },
       include: { itemGroup: { select: { tenantId: true, workspaceId: true, name: true } }, location: { select: { tenantId: true, workspaceId: true } } } });
-    if (!row || row.id !== id || row.tenantId !== tenantId || row.workspaceId !== workspaceId || row.entryKind !== "single"
+    return this.stockReceipt(row, tenantId, workspaceId);
+  }
+  private stockReceipt(row: StockReceipt | null, tenantId: string, workspaceId: string): AcquisitionSource {
+    if (!row || row.tenantId !== tenantId || row.workspaceId !== workspaceId || row.operationType !== "receive" || row.entryKind !== "single"
       || row.itemGroup.tenantId !== tenantId || row.itemGroup.workspaceId !== workspaceId || row.location.tenantId !== tenantId || row.location.workspaceId !== workspaceId
       || ![row.quantityDelta, row.onHandBefore, row.onHandAfter, row.maintenanceDelta, row.maintenanceQuantity, row.reservedQuantity].every(Number.isSafeInteger)
       || row.quantityDelta <= 0 || row.onHandBefore < 0 || row.onHandAfter !== row.onHandBefore + row.quantityDelta || row.maintenanceDelta !== 0
@@ -303,7 +410,7 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
       || !(row.createdAt instanceof Date) || !Number.isFinite(row.createdAt.getTime()) || !row.operationId || !row.idempotencyKey || !/^[a-f\d]{64}$/u.test(row.requestFingerprint) || row.sourceOrderId || row.sourceInspectionId || row.sourceDispositionId)
       throw new ConflictException("原数量接收流水不完整");
     const locations = this.contacts.getRequestLocationIds(); if (locations && !locations.includes(row.locationId)) throw new ForbiddenException("原接收地点不在当前范围");
-    return { type, id, scopeBasis: "original_receipt", assetId: null, assetNo: null, itemGroupId: row.itemGroupId, locationId: row.locationId,
+    return { type: "stock_receive", id: row.id, scopeBasis: "original_receipt", assetId: null, assetNo: null, itemGroupId: row.itemGroupId, locationId: row.locationId,
       recordedAt: row.createdAt.toISOString(), quantity: row.quantityDelta, operationId: row.operationId, label: row.itemGroup.name };
   }
   async options(tenantId: string, itemGroupId?: string, locationId?: string, sourceOffset = 0): Promise<Omit<AcquisitionOptions, "timeZone">> {

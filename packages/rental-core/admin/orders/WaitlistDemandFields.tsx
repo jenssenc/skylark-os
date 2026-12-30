@@ -47,6 +47,8 @@ export function delegatedDemand(values: DelegatedFields, zone: string, previous:
     throw new Error(t("请核对计价单位，按使用量计价时须填写正数用量"));
   const delivery = [fulfillmentMode, ...(previous?.alternativeLocations ?? []).map(place => place.fulfillmentMode)]
     .some(mode => mode === "delivery" || mode === "onsite_delivery");
+  const serviceIds = values.services?.map(row => row.serviceId).filter(Boolean) ?? [];
+  if (new Set(serviceIds).size !== serviceIds.length) throw new Error(t("同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。"));
   const services = values.services?.map(service => {
     const { scheduledStartAt: start, scheduledEndAt: end, serviceLocationId } = service;
     if (serviceLocationId && serviceLocationId !== fulfillmentLocationId) throw new Error(t("跨地点需求请由客户本人办理"));
@@ -72,6 +74,9 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone, 
   const mode = Form.useWatch("fulfillmentMode", form);
   const location = Form.useWatch("fulfillmentLocationId", form);
   const original = initial?.demand;
+  const selectedServices: DelegatedFields["services"] = Form.useWatch("services", { form, preserve: true });
+  const serviceIds = selectedServices?.map(row => row?.serviceId).filter(Boolean) ?? [];
+  const duplicateServices = new Set(serviceIds).size !== serviceIds.length;
   const required = [{ required: true }];
   const labels = (id: string) => items.find(option => option.value === id)?.label ?? id;
   return <>
@@ -128,10 +133,11 @@ export function WaitlistDemandFields({ items, places, addresses, initial, zone, 
       })}
       <Button disabled={fields.length >= 100} onClick={() => add(newLine())}>{t("添加必需品")}</Button>
     </>}</Form.List>
+    {duplicateServices && <Alert type="warning" title={t("同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。")} />}
     <Form.List name="services">{(fields, { add, remove }) => <>
       {fields.map(({ name, key }) => <ListSection key={key} title={t("增值服务") + " " + (name + 1)}>
         <Form.Item name={[name, "serviceId"]} label={t("增值服务")} rules={required}>
-          <Select disabled={!services.length} options={services.map(row => ({ label: row.name, value: row.id }))} />
+          <Select disabled={!services.length} options={services.map(row => ({ label: row.name + " · " + row.id, value: row.id }))} />
         </Form.Item>
         <Form.Item name={[name, "quantity"]} label={t("数量")} rules={required}><InputNumber min={1} max={100000} precision={0} /></Form.Item>
         <Form.Item name={[name, "serviceLocationId"]} label={t("服务地点")}>

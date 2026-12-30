@@ -9,6 +9,7 @@ import type { accountingSources, AccountingScope } from "./postgres-asset-accoun
 import { requestFingerprint } from "./postgres-idempotency";
 import { businessDateKey, businessInstantAt, isCalendarDateKey } from "./business-day";
 import { sumMoney } from "./money";
+import { accountingGapCodes, accountingRecordedGapCodes, firstAccountingGap } from "./asset-accounting-gaps";
 
 type Sources = Awaited<ReturnType<typeof accountingSources>>;
 export interface PeriodEvent {
@@ -40,29 +41,50 @@ const snapshotOf = (snapshot: AssetPeriodSnapshot | undefined, visible: boolean)
   return { ...snapshot, entries, amounts: periodTotals(entries, false),
     gaps: snapshot.gaps.filter(code => !code.startsWith("depreciation_")) };
 };
+
+/** 按当前可读的服务期核对最后已入账版本，资料完整性的变化独立于可办动作和金额分录数。 */
+export function periodAdjustmentPending(view: Pick<AssetPeriodView, "closed" | "adjusted" | "current" | "pendingAdjustment">,
+  serviceGaps: readonly string[] = view.current.gaps) {
+  const previous = view.adjusted ?? view.closed;
+  return !!view.closed && !!previous && (view.pendingAdjustment.length > 0
+    || !isDeepStrictEqual([...previous.gaps].sort(), [...serviceGaps].sort()));
+}
+
 export function statement(scope: AccountingScope, facts: Sources, events: PeriodEvent[], month: string, observedAt: string,
-  access: PeriodAccess): AssetPeriodView {
+  access: PeriodAccess, sourceGapBasis: "service" | "recorded" = "service"): AssetPeriodView {
+  return projectStatement(scope, facts, events, month, observedAt, access, sourceGapBasis).view;
+}
+
+/** 同次投影返回展示口径、当前可见服务期缺口及差异事实，HTTP 视图由 statement 读取。 */
+export function projectStatement(scope: AccountingScope, facts: Sources, events: PeriodEvent[], month: string, observedAt: string,
+  access: PeriodAccess, sourceGapBasis: "service" | "recorded" = "service"): { view: AssetPeriodView; adjustmentPending: boolean; serviceGaps: readonly string[] } {
   const { target, zone: timeZone } = scope;
   const { label, itemGroupId, locationId, unit, quantity, currency, activatedAt, exitedAt } = facts;
   const costs = facts.costs.map(row => ({ ...row }));
-  const revision = events.length, gaps = new Set(facts.gaps);
+  const revision = events.length;
   const payments = facts.inheritedPayments.concat(events.flatMap(row => paymentOf(row) ?? []));
   const startAt = periodInstant(month, timeZone), endAt = periodInstant(addAccountingMonths(month, 1), timeZone);
   const asOf = new Date(Math.min(Date.parse(endAt)-1, Date.parse(observedAt))).toISOString();
   const day = businessDateKey(asOf, timeZone);
   const cutoff = Date.parse(asOf);
-  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, gaps, cutoff)];
+  const serviceGaps = accountingGapCodes(facts, Date.parse(startAt), cutoff + 1, observedAt);
+  const gaps = sourceGapBasis === "recorded" ? accountingRecordedGapCodes(facts, month, observedAt) : serviceGaps;
+  const addGap = (code: string) => { gaps.add(code); serviceGaps.add(code); };
+  const cumulativeGaps = accountingGapCodes(facts, Number.NEGATIVE_INFINITY, cutoff + 1, observedAt);
+  const paymentGaps = new Set<string>();
+  const entries = [...facts.entries, ...paymentEntries(costs, payments, timeZone, paymentGaps, cutoff)];
+  for (const code of paymentGaps) { addGap(code); cumulativeGaps.add(code); }
   const policies = events.flatMap(row => row.policy ?? []);
   const valuation = access.depreciation ? managementDepreciation(policies, day, month, facts) : null;
   const depreciation = valuation?.depreciation ?? null;
   if (access.depreciation && !depreciation)
-    gaps.add(policies.some(row => row.startDate <= day) ? "depreciation_handover_changed" : "depreciation_missing");
+    addGap(policies.some(row => row.startDate <= day) ? "depreciation_handover_changed" : "depreciation_missing");
   if (depreciation) {
-    if (depreciation.disposedBookValue === null) gaps.add("depreciation_unvalued_exit");
+    if (depreciation.disposedBookValue === null) addGap("depreciation_unvalued_exit");
     const first = policies[0];
     const capital = first.sourceCapital ?? first.before;
     if (capital !== capitalAt(facts, first.startDate, timeZone) || capitalAt(facts, day, timeZone) !== capital)
-      gaps.add("depreciation_cost_changed");
+      addGap("depreciation_cost_changed");
     for (const slice of depreciation.schedule) {
       const policy = policies.find(item => item.revision === slice.revision)!;
       const at = new Date(businessInstantAt([slice.month+"-01",policy.startDate].sort()[1], 0, timeZone)).toISOString();
@@ -92,16 +114,18 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   const adjusted = snapshotOf(history.filter(row => row.input.action === "adjust").at(-1)?.snapshot, access.depreciation);
   const previous = adjusted ?? closed;
   const pendingAdjustment = previous ? periodDifference(previous.entries, current.entries) : [];
+  const visibleServiceGaps = [...serviceGaps].sort();
+  const adjustmentPending = periodAdjustmentPending({ closed, adjusted, current, pendingAdjustment }, visibleServiceGaps);
   const adjustments = events.flatMap(({ input, differences, revision, recordedAt }) => input.action === "adjust" && differences
     && (month === input.month || month === input.adjustmentMonth) ? [{ month: input.month, adjustmentMonth: input.adjustmentMonth,
       revision, recordedAt, entries: differences.filter(row => access.depreciation || row.source !== "depreciation") }] : []);
   const policy = activePolicy(events, month);
   const actions = access.actions.filter(action => {
-    if (gaps.has("lot_restructured") || gaps.has("lot_payment_unassigned") || gaps.has("lot_history_pending")) return false;
+    if (serviceGaps.has("lot_restructured") || serviceGaps.has("lot_payment_unassigned") || serviceGaps.has("lot_history_pending")) return false;
     if (action === "depreciation") return facts.owner === "tenant" && !!activatedAt && !exitedAt
-      && !gaps.has("depreciation_handover_changed") && !gaps.has("depreciation_cost_changed");
-    if (action === "close") return !closed && !!policy?.closeEnabled && endAt <= observedAt && (!gaps.size || policy.allowPartial);
-    if (action === "adjust") return !!closed && pendingAdjustment.length > 0 && !gaps.has("depreciation_handover_changed");
+      && !serviceGaps.has("depreciation_handover_changed") && !serviceGaps.has("depreciation_cost_changed");
+    if (action === "close") return !closed && !!policy?.closeEnabled && endAt <= observedAt && (!serviceGaps.size || policy.allowPartial);
+    if (action === "adjust") return adjustmentPending && !serviceGaps.has("depreciation_handover_changed");
     return true;
   });
   // 原件已按当前权限复核。历史快照中的旧来源若已不可见，不得借原版绕回旧权限。
@@ -112,15 +136,27 @@ export function statement(scope: AccountingScope, facts: Sources, events: Period
   }
   const cash = entries.filter(row => Date.parse(row.occurredAt) <= cutoff);
   const complete = costs.some(row => Date.parse(row.serviceFrom) <= cutoff)
-    && ![...gaps].some(gap => !gap.startsWith("depreciation_"));
+    && ![...cumulativeGaps].some(gap => !gap.startsWith("depreciation_"));
   const payback = assetPayback(cash, complete, timeZone);
+  const firstGap = firstAccountingGap(facts, cutoff + 1, observedAt);
+  if (!complete && Number.isFinite(firstGap)) {
+    // 后月缺口使当前累计待核，原起点之前已经可证的首次覆盖日仍保留。
+    const earlierGaps = accountingGapCodes(facts, Number.NEGATIVE_INFINITY, firstGap, observedAt);
+    paymentEntries(facts.costs.map(row => ({ ...row })), payments, timeZone, earlierGaps, firstGap - 1);
+    const earlierComplete = costs.some(row => Date.parse(row.serviceFrom) < firstGap)
+      && ![...earlierGaps].some(gap => !gap.startsWith("depreciation_"));
+    const earlier = assetPayback(cash.filter(row => Date.parse(row.occurredAt) < firstGap), earlierComplete, timeZone);
+    payback.firstCoveredAt = earlier.firstCoveredAt;
+  }
   const recorded = entries.filter(row => row.recordedMonth === month);
-  const previewToken = requestFingerprint({ scope, month, currency, revision, policy, actions, day, access,
-    sources: facts.revisions, entries, gaps: current.gaps, payback, pendingAdjustment, handovers, depreciation });
-  return { target, label, itemGroupId, locationId, unit, quantity, currency, month, timeZone, startAt, endAt, observedAt, activatedAt,
+  const previewToken = requestFingerprint({ scope, month, sourceGapBasis, currency, revision, policy, actions, day, access,
+    sources: facts.revisions, entries, gaps: current.gaps, serviceGaps: visibleServiceGaps,
+    payback, pendingAdjustment, adjustmentPending, handovers, depreciation });
+  const view: AssetPeriodView = { target, label, itemGroupId, locationId, unit, quantity, currency, month, timeZone, startAt, endAt, observedAt, activatedAt,
     exitedAt: exitedAt && Date.parse(exitedAt) <= cutoff ? exitedAt : null, handovers,
     previewToken, revision, allowedActions: actions, canExport: access.exportable, policy, costs, payments, depreciation, payback,
     closed, adjusted, current, adjustments, recorded, pendingAdjustment };
+  return { view, adjustmentPending, serviceGaps: visibleServiceGaps };
 }
 
 export function recordPeriod(scope: AccountingScope, facts: Sources, events: PeriodEvent[], view: AssetPeriodView,
@@ -169,7 +205,7 @@ export function recordPeriod(scope: AccountingScope, facts: Sources, events: Per
     }
     case "adjust": {
       const open = activePolicy(events, input.adjustmentMonth);
-      if (!view.closed || !view.pendingAdjustment.length || input.adjustmentMonth <= month || input.adjustmentMonth !== currentMonth
+      if (!periodAdjustmentPending(view) || input.adjustmentMonth <= month || input.adjustmentMonth !== currentMonth
         || isClosed(input.adjustmentMonth) || !open?.closeEnabled || !open.allowPartial && current.gaps.length)
         throw new ConflictException("差异须沿原结账版本登记到当前开放的调整期");
       row.snapshot = { ...current, version: row.revision };

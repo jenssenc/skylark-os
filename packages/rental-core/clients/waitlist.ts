@@ -1,7 +1,15 @@
-/** 正式候补 SDK。会话、工作区、未决操作保留由原宿主负责；写请求不在刷新后自动重投。 */
+/** 正式候补 SDK。会话、工作区、未决操作保留由原宿主负责；写请求不在刷新后自动重投。
+ * list/detail 的 lastMatch 供匹配状态、原因和原时点；lastObservation 只供原样缺件和它自己的原时点。
+ * 新字段缺省时不由旧缺件推断最新匹配状态；lastMatchState=unknown 时保留待核，不自动重查或通知。
+ * 后台 list/detail 可读取 noticeAssessment 的原通知依据；recheckNotBefore 仅是再核下限，原任务状态取 opportunity。
+ * 个人与员工端不返回该字段，缺省不表示未通知，SDK 不据此重发或自动创建机会。
+ * search/selection 的 candidate.pricePreview 仅为原试算；币种、应付、押金、预授权逐项读取，缺省不从 differences 解析。
+ * candidate.servicePreview 按原顺序保留实际服务数量、时段和地点；缺省不从 request.services 或 differences 补填，SDK 原样交给消费者。
+ * quote/order 仍只传原候选号或原报价号，不提交试算金额；原选择回读保留旧值，不用当前价格补齐。 */
 import type { WaitlistBatch, WaitlistCommand, WaitlistControl, WaitlistConversionPage, WaitlistConversionQuery, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation,
   WaitlistDetail, WaitlistListQuery, WaitlistMatch, WaitlistOrderInput, WaitlistOrderSource, WaitlistOriginal, WaitlistPage, WaitlistPeriod,
-  WaitlistPaging, WaitlistQuoteInput, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery, WaitlistStatistics } from "../src/waitlist";
+  WaitlistPaging, WaitlistQuoteInput, WaitlistQuoteSelection, WaitlistReceipt, WaitlistRegister, WaitlistRevise, WaitlistSearch, WaitlistStaffListQuery,
+  WaitlistStatistics, WaitlistInsightQuery, WaitlistInsight } from "@rental-os/rental-core";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
 
@@ -20,6 +28,7 @@ function common(call: Transport) {
 function personal(call: Transport) {
   return {
     ...common(call),
+    selection: (quoteId: string) => call<WaitlistQuoteSelection>("/quotes/" + id(quoteId) + "/selection"),
     list: (query: WaitlistListQuery = {}) => call<WaitlistPage>("/list", query),
     search: (input: WaitlistSearch) => call<WaitlistMatch>("/search", input),
     register: (input: WaitlistRegister) => call<WaitlistReceipt>("/register", input, input.operationId),
@@ -55,7 +64,7 @@ function employee(call: Transport) {
     control: (input: WaitlistControl & WaitlistDelegated) => call<WaitlistReceipt>("/control", input, input.operationId),
     preview: (locationId: string) => call<WaitlistBatch>("/preview", { locationId }),
     notify: (input: WaitlistCommand & { locationId: string; batchKey: string }) => call<WaitlistReceipt>("/notify", input, input.operationId),
-    insight: (period: WaitlistPeriod) => call<import("../src/waitlist").WaitlistInsight>("/insight", period),
+    insight: (query: WaitlistInsightQuery) => call<WaitlistInsight>("/insight", query),
     statistics: (period: WaitlistPeriod) => call<WaitlistStatistics>("/statistics", period)
   };
 }

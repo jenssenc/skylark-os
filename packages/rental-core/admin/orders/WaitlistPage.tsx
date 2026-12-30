@@ -1,5 +1,5 @@
 /** 候补目录与原意向。只读观察不能登记、发通知或替客户选择。 */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import dayjs from "dayjs";
@@ -12,6 +12,7 @@ import { OriginalQuote, useWaitlistClient } from "./WaitlistOrderSource";
 import { waitlistStatuses as status } from "./WaitlistInsightPanel";
 import { WaitlistDelegation } from "./WaitlistDelegation";
 import { WaitlistFulfillment } from "./WaitlistFulfillment";
+import { WaitlistNoticeAssessment } from "./WaitlistNoticeAssessment";
 import { generalMatchReasons, PoolRecoveryBasis } from "./WaitlistInventoryImpact";
 import { timeSpanParts } from "./orderListPresentation";
 import { RENTAL_PRICING_UNIT_LABELS, WAITLIST_STATUSES, type WaitlistIntent, type WaitlistStaffListQuery, type WaitlistStatus } from "@rental-os/rental-core";
@@ -21,16 +22,34 @@ import { detailFulfillmentLabels } from "./orderDetailPresentation";
 import { RENTAL_ORDER_PAGES } from "./pages";
 import { OrderMoney } from "./OrderDetailSummary";
 import { WaitlistBatchPanel, WaitlistNotices, WaitlistStatisticsPanel } from "./WaitlistOperations";
-import { waitlistMatchLabels as matches, waitlistReason } from "./waitlist-messages";
+import { waitlistMatchLabels as matches, waitlistOrderState, waitlistReason } from "./waitlist-messages";
 
 const actions: Record<string, string> = { register: "登记", revise: "修订", pause: "暂停", resume: "恢复", cancel: "取消",
   quote: "报价", order: "转单", expire: "到期", convert: "转单", notify: "通知" };
 const sources = { personal: "本人登记", delegated: "员工代办", system: "系统" };
-const quoteStages = { not_quoted: "本次修订尚未报价", unconsumed: "已报价，尚未用于下单", expired: "报价已过期", consumed: "报价已用于下单" };
+const quoteStages = { not_quoted: "本次修订尚未报价", unconsumed: "已报价，尚未用于下单", expired: "方案办理已截止", consumed: "报价已用于下单" };
 const keyOf = (wanted: string | null) => wanted && /^[A-Za-z0-9_.:-]{1,191}$/u.test(wanted) ? wanted : undefined;
+const waiting = (row: WaitlistIntent) => row.status === "active" && !row.orderId && row.orderState !== "unknown" && row.orderState !== "observed";
 function Badge({ value }: { value: WaitlistStatus }) {
   const { t } = useLocale();
   return <DataTableStatus variant="soft" tone={value === "converted" ? "success" : value === "active" ? "info" : "neutral"}>{t(status[value])}</DataTableStatus>;
+}
+
+function LatestMatch({ row, at, detailed = false }: { row: WaitlistIntent; at(value: string): string; detailed?: boolean }) {
+  const { t } = useLocale();
+  // 原样库存与整单匹配各有自己的原观察，缺整单依据时不能借库存状态代填。
+  const match = row.lastMatchState === "unknown" || row.lastMatchState === "not_observed" ? undefined : row.lastMatch;
+  if (!match) return <span>{t(row.lastMatchState === "not_observed" ? "尚无整单匹配记录" : "整单匹配状态待核")}</span>;
+  const complete = t(match.complete ? "本次匹配已查全" : "本次匹配未查全");
+  if (!detailed) return <DataTableText primary={t(matches[match.status])}
+    secondary={[at(match.observedAt), t("原观察修订") + " " + match.revision, complete].join(" · ")} />;
+  return <RecordFacts items={[
+    { key: "status", label: t("匹配状态"), value: t(matches[match.status]) },
+    { key: "at", label: t("观察时间"), value: at(match.observedAt) },
+    { key: "revision", label: t("原观察修订"), value: match.revision },
+    { key: "complete", label: t("核对范围"), value: complete },
+    { key: "reasons", label: t("原因"), value: match.reasons.map(reason => t(waitlistReason(reason))).join(" · ") || "—", wide: true }
+  ]} />;
 }
 
 export function RentalWaitlistPage() {
@@ -112,7 +131,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
   };
   const goods = (row: WaitlistIntent) => row.fields.demand.lines.map(line => product(line.itemGroupId) + " × " + line.quantity).join("、");
   const elapsed = (row: WaitlistIntent, readAt: number) => {
-    if (row.status !== "active" || row.orderId) return "—";
+    if (!waiting(row)) return "—";
     const minutes = (readAt - Date.parse(row.queuedAt)) / 60_000;
     if (!Number.isFinite(minutes) || minutes < 0 || readAt >= Date.parse(row.expiresAt)) return t("待核实");
     return timeSpanParts(minutes).map(part => part.value + " " + t(part.unit)).join(" ") || t("不足 1 分钟");
@@ -138,12 +157,33 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
       return item;
     } });
   const row = read.isSuccess && !read.isPlaceholderData && read.fetchStatus === "idle" ? read.data : undefined;
+  const [quoteNow, setQuoteNow] = useState(Date.now);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      clearTimeout(timer);
+      const now = Date.now();
+      setQuoteNow(now);
+      const remaining = Date.parse(row?.selectionExpiresAt ?? row?.quoteExpiresAt ?? "") - now;
+      if (row?.quoteStage === "unconsumed" && remaining > 0)
+        timer = setTimeout(check, Math.min(remaining, 2147483647));
+    };
+    check();
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => { clearTimeout(timer); window.removeEventListener("focus", check); document.removeEventListener("visibilitychange", check); };
+  }, [row]);
   const demand = row?.fields.demand, last = row?.lastObservation;
   const mayReadOrder = () => currentRead() && getSession().hasPermission("rental-os:order:view")
     && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
-  const orderId = row?.orderId && mayReadOrder() ? keyOf(row.orderId) : undefined;
-  const quoteStage = row?.quoteStage && mayReadOrder() ? quoteStages[row.quoteStage] : undefined;
-  const quoteId = quoteStage && row?.quoteExpiresAt && row.quoteId ? keyOf(row.quoteId) : undefined;
+  const orderId = row?.orderState !== "unknown" && row?.orderId && mayReadOrder() ? keyOf(row.orderId) : undefined;
+  let quoteStage = mayReadOrder() && row ? (row.quoteStage ? quoteStages[row.quoteStage] : "报价阶段待核实") : undefined;
+  const quoteEnd = Date.parse(row?.quoteExpiresAt ?? ""), deadline = Date.parse(row?.selectionExpiresAt ?? row?.quoteExpiresAt ?? "");
+  if (quoteStage && row?.orderState === "unknown") quoteStage = "报价阶段待核实";
+  else if (quoteStage && row?.quoteStage === "unconsumed")
+    quoteStage = !Number.isFinite(quoteEnd) || !Number.isFinite(deadline) || deadline > quoteEnd
+      ? "报价阶段待核实" : deadline <= quoteNow ? quoteStages.expired : quoteStages.unconsumed;
+  const quoteId = row?.orderState !== "unknown" && quoteStage && row?.quoteExpiresAt && row.quoteId ? keyOf(row.quoteId) : undefined;
   const delegated = <WaitlistDelegation scope={scope} client={client} row={row} detail={!!intentId} go={go} customerFilter={customerId}
     canManage={can("manage")}
     items={products.filter(item => item.status === "enabled").map(item => ({ label: item.name, value: item.id }))}
@@ -169,8 +209,9 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
             { key: "created", label: t("登记时间"), value: date(row, row.createdAt) },
             { key: "customer", label: t("客户编号"), value: row.customerId ?? "—" },
             { key: "source", label: t("来源"), value: t(sources[row.source]) }, { key: "rev", label: t("修订"), value: row.revision },
+            { key: "orderState", label: t("原单核对"), value: t(waitlistOrderState(row.orderState)) },
             { key: "queue", label: t("入队时间"), value: date(row, row.queuedAt) }, { key: "until", label: t("候补截止"), value: date(row, row.expiresAt) },
-            ...(row.status === "active" && !row.orderId ? [{ key: "elapsed", label: t("入队至读取"), value: elapsed(row, read.dataUpdatedAt) }] : []),
+            ...(waiting(row) ? [{ key: "elapsed", label: t("入队至读取"), value: elapsed(row, read.dataUpdatedAt) }] : []),
             { key: "zone", label: t("时区"), value: demand.timeZone },
             { key: "range", label: t("租期"), value: date(row, demand.startAt) + " — " + date(row, demand.endAt) },
             { key: "window", label: t("可接受起租范围"), value: date(row, demand.earliestStartAt ?? demand.startAt) + " — " + date(row, demand.latestStartAt ?? demand.startAt) },
@@ -183,10 +224,13 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
             ...(quoteId ? [{ key: "quote", label: t("报价单"), value: <>{quoteId} <Button type="link" aria-expanded={expandedQuote === quoteId}
               onClick={() => { if (mayReadOrder()) setExpandedQuote(expandedQuote === quoteId ? undefined : quoteId); }}>
               {t(expandedQuote === quoteId ? "收起原报价" : "查看原报价")}</Button></> }] : []),
-            ...(quoteStage && row.quoteExpiresAt ? [{ key: "quoteExpires", label: t("报价有效至"), value: date(row, row.quoteExpiresAt) }] : []),
+            ...(row.orderState !== "unknown" && quoteStage && row.quoteExpiresAt ? [{ key: "quoteExpires", label: t("报价有效至"), value: date(row, row.quoteExpiresAt) }] : []),
+            ...(row.orderState !== "unknown" && quoteStage && row.selectionExpiresAt ? [{ key: "selectionExpires", label: t("方案办理截止"), value: date(row, row.selectionExpiresAt) }] : []),
             ...(orderId ? [{ key: "order", label: t("关联订单"), wide: true, value: <>{compact && <div>{orderId}</div>}
               <Button onClick={() => { if (mayReadOrder()) navigation.openOrder(orderId); }}>{compact ? t("查看原订单") : orderId}</Button></> }] : [])
           ]} />
+          {row.orderState === "unknown" && <Alert type="warning" title={t("原单依据缺失或当前不可见，请核对原操作。")} />}
+          {row.orderState === "not_observed" && <p>{t("继续办理前，请沿原号核对已提交操作及原单结果。")}</p>}
           <Table rowKey="lineId" dataSource={demand.lines} pagination={false} scroll={{ x: "max-content" }}
             compactRow={compact ? line => <RecordFacts items={[
               { key: "item", label: t("商品"), value: product(line.itemGroupId) }, { key: "quantity", label: t("数量"), value: line.quantity },
@@ -215,8 +259,13 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
           scope={scope} product={product} place={place} allowed={mayReadOrder} compact={compact} />}
         {quoteId && quoteId === expandedQuote && <OriginalQuote row={row} scope={scope} allowed={mayReadOrder}
           date={value => date(row, value)} timeZone={demand.timeZone} product={product} place={place} />}
-        <ListSection title={t("最近匹配")}>
-          {last ? <><p>{[date(row, last.observedAt), t(matches[last.status]), ...generalMatchReasons(last).map(reason => t(waitlistReason(reason)))].join(" · ")}</p>
+        <ListSection title={t("最近整单匹配")}><LatestMatch row={row} at={value => date(row, value)} detailed /></ListSection>
+        <ListSection title={t("匹配后为何未通知")}>
+          <WaitlistNoticeAssessment row={row} at={value => date(row, value)} detailed compact={compact} />
+        </ListSection>
+        <ListSection title={t("最近原样库存观察")}>
+          {last ? <><p>{[date(row, last.observedAt), ...generalMatchReasons(last).map(reason => t(waitlistReason(reason)))].join(" · ")}</p>
+            {!last.shortages.length && <p className="muted">{t("本次原样观察未列缺件，当前整单可租性和资格仍须重新核对。")}</p>}
             {last.shortages.length > 0 && <Table rowKey={(shortage) => JSON.stringify([shortage.lineId, shortage.itemGroupId, shortage.reason])}
               dataSource={last.shortages} scroll={{ x: "max-content" }} pagination={false}
               compactRow={compact ? pool => <RecordFacts items={[
@@ -232,7 +281,7 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
                 { title: t("原因"), render: (_, line) => t(line.reason) },
                 { title: t("预计恢复依据"), render: (_, pool) => <PoolRecoveryBasis pool={pool} /> }
               ]} />}
-          </> : <p>{t("尚无观察记录")}</p>}
+          </> : <p>{t("尚无原样库存观察")}</p>}
         </ListSection>
         <ListSection title={t("通知履历")}><WaitlistNotices compact={compact} rows={row.opportunities} at={value => date(row, value)} /></ListSection>
         <ListSection title={t("修订履历")}><Table rowKey="revision" dataSource={row.history} pagination={false} scroll={{ x: "max-content" }}
@@ -274,10 +323,12 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
     </>}
     compactRow={compact ? row => <RecordFacts items={[
       { key: "goods", label: t("商品"), value: goods(row) }, { key: "status", label: t("候补状态"), value: <Badge value={row.status} /> },
+      { key: "orderState", label: t("原单核对"), value: t(waitlistOrderState(row.orderState)) },
       { key: "period", label: t("原候补租期"), value: date(row, row.fields.demand.startAt) + " — " + date(row, row.fields.demand.endAt) + " · " + row.fields.demand.timeZone, wide: true },
-      { key: "match", label: t("最近匹配"), value: row.lastObservation ? t(matches[row.lastObservation.status]) : t("尚无观察记录") },
+      { key: "match", label: t("最近整单匹配"), value: <LatestMatch row={row} at={value => date(row, value)} /> },
+      { key: "notice", label: t("通知依据"), value: <WaitlistNoticeAssessment row={row} at={value => date(row, value)} />, wide: true },
       { key: "queued", label: t("入队时间"), value: date(row, row.queuedAt) },
-      ...(row.status === "active" && !row.orderId ? [{ key: "elapsed", label: t("入队至读取"), value: elapsed(row, list.dataUpdatedAt) }] : []),
+      ...(waiting(row) ? [{ key: "elapsed", label: t("入队至读取"), value: elapsed(row, list.dataUpdatedAt) }] : []),
       { key: "place", label: t("取还地点"), value: where(row) }, { key: "expires", label: t("候补截止"), value: date(row, row.expiresAt) },
       { key: "id", label: t("候补编号"), value: row.intentId, wide: true },
       { key: "details", label: t("操作"), value: <Button onClick={() => open(row)}>{t("查看详情")}</Button> }
@@ -286,11 +337,12 @@ function Directory({ scope, intentId, customerId }: { scope: string; intentId?: 
       { title: t("候补清单"), render: (_, row) => <DataTableText primary={goods(row)} secondary={row.intentId} /> },
       { title: t("取还地点"), render: (_, row) => where(row) },
       { title: t("租期"), render: (_, row) => <DataTableText primary={date(row, row.fields.demand.startAt)} secondary={date(row, row.fields.demand.endAt) + " · " + row.fields.demand.timeZone} /> },
-      { title: t("候补状态"), render: (_, row) => <Badge value={row.status} /> },
+      { title: t("候补状态"), render: (_, row) => <DataTableText primary={<Badge value={row.status} />} secondary={t(waitlistOrderState(row.orderState))} /> },
       { title: t("入队时间"), render: (_, row) => <DataTableText primary={date(row, row.queuedAt)}
-        secondary={row.status === "active" && !row.orderId ? t("入队至读取") + " · " + elapsed(row, list.dataUpdatedAt) : undefined} /> },
+        secondary={waiting(row) ? t("入队至读取") + " · " + elapsed(row, list.dataUpdatedAt) : undefined} /> },
       { title: t("候补截止"), render: (_, row) => date(row, row.expiresAt) },
-      { title: t("最近匹配"), render: (_, row) => row.lastObservation ? t(matches[row.lastObservation.status]) : t("尚无观察记录") },
+      { title: t("最近整单匹配"), render: (_, row) => <LatestMatch row={row} at={value => date(row, value)} /> },
+      { title: t("通知依据"), render: (_, row) => <WaitlistNoticeAssessment row={row} at={value => date(row, value)} /> },
       { title: t("操作"), render: (_, row) => <Button onClick={() => open(row)}>{t("查看详情")}</Button> }
     ]} />;
   if (customerId) return <CorePage title={t("候补清单")} summary={t("客户编号") + " · " + customerId} actions={[

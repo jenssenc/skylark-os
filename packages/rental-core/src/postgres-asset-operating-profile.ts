@@ -214,9 +214,10 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       costRevision: cost.revision, recordedAt: cost.recordedAt, currency: cost.source.currency, amount: cost.source.amount,
       capital: allocation("capital"), expense: allocation("expense") };
   }
-  /** 批读原登记及有效接收关联；已关联成本仍逐份调用原确认读口，不以关联存在替代成本已确认。 */
+  /** 批读原登记及有效接收关联；原成本可由同事务批量确认读口提供，不以关联存在替代成本已确认。 */
   async acquisitionCosts(tx: Tx, tenantId: string, value: readonly string[],
-    confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>): Promise<Map<string, SerializedAcquisitionCost>> {
+    confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>,
+    confirmedMany?: (tx: Tx, claimIds: readonly string[]) => Promise<Map<string, ReceiptCostRecord | null>>): Promise<Map<string, SerializedAcquisitionCost>> {
     const ids = this.assetIds(tx, value), results = new Map<string, SerializedAcquisitionCost>();
     if (!ids.length) return results;
     const { workspaceId, current } = this.acquisitionScope(tx, tenantId, ids[0]);
@@ -250,6 +251,7 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
           throw new ServiceUnavailableException("原单件接收关联不唯一或数量不符");
       }
     }
+    const costs = confirmedMany ? await confirmedMany(tx, [...links.values()].flatMap(rows => rows.map(row => row.id))) : null;
     for (const assetId of ids) {
       const registration = registrations.get(assetId)!;
       if (registration.status !== "recorded") {
@@ -258,7 +260,10 @@ export class RentalAssetOperatingProfileRepository<Tx extends RentalCoreFactTran
       }
       const registrationId = registration.eventId, [link] = links.get(registrationId)!;
       if (!link) results.set(assetId, { assetId, registrationId, status: "unlinked" });
-      else results.set(assetId, this.acquisitionResult(assetId, registrationId, link, await confirmed(tx, link.id)));
+      else {
+        if (costs && !costs.has(link.id)) throw new ServiceUnavailableException("原确认成本批读结果不完整");
+        results.set(assetId, this.acquisitionResult(assetId, registrationId, link, costs ? costs.get(link.id)! : await confirmed(tx, link.id)));
+      }
     }
     await current();
     return results;

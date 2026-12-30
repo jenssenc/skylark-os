@@ -818,6 +818,22 @@ export class RentalCoreController {
   fixedCompositionAccounting(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingQuery) {
     return this.service.fixedCompositionAccounting(req.user.tenantId, id, query);
   }
+  @Get("fixed-compositions/:id/accounting/export")
+  fixedCompositionAccountingExport(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingExportQuery) {
+    return this.service.fixedCompositionAccountingExport(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/accounting/trend")
+  fixedCompositionAccountingTrend(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingTrendQuery) {
+    return this.service.fixedCompositionAccountingTrend(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/accounting/trend/export")
+  fixedCompositionAccountingTrendExport(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: import("./composition-accounting").CompositionAccountingTrendExportQuery) {
+    return this.service.fixedCompositionAccountingTrendExport(req.user.tenantId, id, query);
+  }
+  @Get("fixed-compositions/:id/utilization")
+  fixedCompositionUtilization(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Query() query: Record<string, unknown>) {
+    return this.service.fixedCompositionUtilization(req.user.tenantId, { ...query, compositionId: id });
+  }
   @Post("fixed-compositions/:id/commands/:action") commandFixedComposition(@Req() req: AuthenticatedRequest, @Param("id") id: string, @Param("action") action: CompositionAction, @Body() body: unknown) {
     return new RentalFixedCompositionApplication(this.service, this.idempotent).execute(req.user.tenantId, req.user.id, id, action, body);
   }

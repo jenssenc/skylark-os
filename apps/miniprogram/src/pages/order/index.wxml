@@ -51,14 +51,22 @@
         <view class="muted small mt-16">{{serviceName}} · 订单号 {{order.orderNo}}</view>
         <view wx:if="{{sourceAvailable}}" class="mt-16">
           <button class="btn btn--secondary" bindtap="onBookingSource" loading="{{sourceBusy}}" disabled="{{sourceBusy}}">核对找货来源</button>
-          <view wx:if="{{sourceText}}" class="small mt-8">{{sourceText}}</view>
+          <view wx:if="{{sourceText}}" class="small mt-8"><text selectable="true">{{sourceText}}</text></view>
           <view wx:if="{{sourceIntent && order.status === 'cancelled'}}" class="small mt-8">订单已取消，原候补保留转单记录。可回到原候补重新找货。</view>
           <button wx:if="{{sourceIntent}}" class="btn mt-8" bindtap="onOpenIntent">查看原候补</button>
+          <button wx:if="{{sourceRepeat && order.status === 'cancelled'}}" class="btn mt-8" bindtap="onRepeatSearch" disabled="{{sourceBusy}}">按原始清单重新找货</button>
         </view>
       </view>
     </view>
 
     <view class="section section--tight">
+      <view wx:if="{{cancelOperationKey || cancelReferenceError}}" class="card">
+        <view class="subtitle">{{cancelSubmitting ? cancelReading ? '正在核对原取消' : '正在提交取消' : '原取消结果待核'}}</view>
+        <text wx:if="{{cancelOperationKey}}" class="muted small cancel-reference mt-8" selectable="true">原操作号 · {{cancelOperationKey}}</text>
+        <view class="muted small mt-8">沿原取消收据核对办理结果，当前订单状态和退款记录分别读取。</view>
+        <view wx:if="{{cancelReferenceError && !showCancel}}" class="notice notice--warning mt-8">{{cancelReferenceError}}</view>
+        <button class="btn mt-16" bindtap="onReadCancellation" loading="{{cancelSubmitting}}" disabled="{{cancelLoading || cancelSubmitting}}">核对原取消收据</button>
+      </view>
       <view class="card">
         <view class="subtitle">租期</view>
         <view class="kv mt-8"><view class="kv__label">约定{{pickupActionLabel}}</view><view class="kv__value">{{startText}}</view></view>
@@ -205,6 +213,11 @@
 
     <sheet visible="{{showCancel}}" title="取消订单" closable="{{!cancelSubmitting}}" footer="{{true}}" bind:close="onCloseCancel">
       <view wx:if="{{cancelLoading}}" class="muted">正在计算取消费用…</view>
+      <block wx:elif="{{pendingCancelKey}}">
+        <view class="notice notice--warning">{{cancelSubmitting ? '本次操作进行中，请稍候。' : '原取消结果待核，请沿原收据继续核对。'}}</view>
+        <text wx:if="{{cancelOperationKey}}" class="muted small cancel-reference mt-8" selectable="true">原操作号 · {{cancelOperationKey}}</text>
+        <view wx:if="{{cancelReferenceError}}" class="notice notice--warning mt-8">{{cancelReferenceError}}</view>
+      </block>
       <block wx:elif="{{cancelPreview}}">
         <view class="kv"><view class="kv__label">当前租赁应付</view><view class="kv__value"><money-text amount="{{order.finalPayableAmount}}" currency="{{currency}}" size="small"></money-text></view></view>
         <view wx:if="{{funding}}" class="kv"><view class="kv__label">已付</view><view class="kv__value"><money-text amount="{{funding.rental.collected}}" currency="{{currency}}" size="small"></money-text></view></view>
@@ -212,7 +225,6 @@
         <view class="kv"><view class="kv__label">取消费（预估）</view><view class="kv__value danger-text"><money-text amount="{{cancelPreview.charge}}" currency="{{currency}}"></money-text></view></view>
         <view class="notice notice--neutral mt-8">取消后的最终应付、待补或待退金额由商户系统在确认时核算，并以取消后的资金记录为准；已发生的服务与履约成本可能不可退。押金与预授权按资金记录另行退还/释放。若规则或状态在确认前变化，会请你再次确认。</view>
         <view class="subtitle mt-24">取消原因</view>
-        <view wx:if="{{pendingCancelKey}}" class="notice notice--warning mt-8 mb-16">上一次确认的结果尚未明确，原因已锁定；再次确认会沿用同一凭证。</view>
         <view class="chips mt-8">
           <view class="chip {{cancelReason === item ? 'chip--active' : ''}} {{pendingCancelKey ? 'option--disabled' : ''}}" wx:for="{{cancelReasons}}" wx:key="*this" data-reason="{{item}}" hover-class="btn-hover" bindtap="onPickReason">{{item}}</view>
         </view>
@@ -220,7 +232,8 @@
       </block>
       <view wx:if="{{cancelError}}" class="notice notice--danger mt-16">{{cancelError}}</view>
       <view slot="footer">
-        <button class="btn btn--danger btn--cta btn--block" hover-class="btn-hover" bindtap="onConfirmCancel" disabled="{{cancelLoading || cancelSubmitting || !cancelPreview}}">{{cancelSubmitting ? '取消中…' : cancelPreview && cancelPreview.charge > 0 ? '确认取消（含取消费）' : '确认取消'}}</button>
+        <button wx:if="{{pendingCancelKey}}" class="btn btn--primary btn--cta btn--block" bindtap="onReadCancellation" disabled="{{cancelLoading || cancelSubmitting}}">{{cancelSubmitting ? cancelReading ? '核对中…' : '取消中…' : '核对原取消收据'}}</button>
+        <button wx:else class="btn btn--danger btn--cta btn--block" hover-class="btn-hover" bindtap="onConfirmCancel" disabled="{{cancelLoading || cancelSubmitting || !cancelPreview}}">{{cancelSubmitting ? '取消中…' : cancelPreview && cancelPreview.charge > 0 ? '确认取消（含取消费）' : '确认取消'}}</button>
       </view>
     </sheet>
 

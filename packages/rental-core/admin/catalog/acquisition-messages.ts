@@ -30,6 +30,8 @@ export const rentalAcquisitionMessages = {
   "关联采购退款": "Link purchase refund",
   "已追加采购退回关联": "Purchase return link recorded",
   "原接收份额": "Original receipt share",
+  "原接收份额数量": "Original receipt share quantity",
+  "关联登记时间": "Link recorded at",
   "根份额编号": "Root share ID",
   "同一交接与根份额已有以下退回记录，请仅填写本次追加数量。": "These returns already use this handover and root share. Enter only the additional quantity.",
   "已定位本次退回，汇总仍按原范围显示": "Showing the selected return. Totals cover the original scope.",

@@ -4,7 +4,9 @@ import { useQuery } from "@tanstack/react-query";
 import { QueryState, useCorePageHost } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, Button, DataTableStatus, DataTableText, ListSection, RecordDetailStack, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import type { WaitlistPeriod } from "@rental-os/rental-core";
+import type { WaitlistPeriod, WaitlistModelKey, WaitlistModelImpact } from "@rental-os/rental-core";
+import { downloadAccounting } from "../catalog/accounting-export";
+import { SelectedWaitlistPlan, WaitlistOperatingComparison, modelKey } from "./WaitlistOperatingComparison";
 import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
 import { RentAssetLink } from "./RentAssetShares";
 import { accountingGap } from "../catalog/asset-accounting-messages";
@@ -31,14 +33,18 @@ export function samePeriod(a: WaitlistPeriod, b: WaitlistPeriod) {
     && Date.parse(a.asOf) === Date.parse(b.asOf) && a.locationId === b.locationId && a.itemGroupId === b.itemGroupId;
 }
 
-export function WaitlistInsightPanel({ client, period, scope, items, places, open, tradeIntent, setOpen, openIntent }: {
+export function WaitlistInsightPanel({ client, period, scope, items, places, open, tradeIntent, setOpen, openIntent, monthToDate }: {
   client: WaitlistClient; period: WaitlistPeriod; scope: string; items: Options; places: Options;
+  monthToDate(from: string): void;
   open: boolean; tradeIntent: string | null; setOpen(value: boolean, tradeIntent?: string): void; openIntent(id: string): void;
 }) {
   const { getSession, runtime, navigation } = useRentalOrderContext();
   const { t, locale } = useLocale(), host = useCorePageHost();
   const { compact, toggle } = useCompactList();
   const tradeTitle = useRef<HTMLSpanElement>(null);
+  const demandTitle = useRef<HTMLSpanElement>(null);
+  const [compare, setCompare] = useState<WaitlistModelKey[]>([]);
+  const [impactSelection, setImpactSelection] = useState<{ snapshot: Insight; row: WaitlistModelImpact; kind: "all" | "waiting" | "quotes" }>();
   const activeSnapshot = useRef<Insight | undefined>(undefined);
   const [groupSelection, setGroupSelection] = useState<GroupSelection>();
   const canRead = () => {
@@ -51,15 +57,17 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
       && host.canAccess("rental", RENTAL_CATALOG_PAGES.period.permissions);
   };
   const check = () => { if (!canRead()) throw new DOMException(t("经营范围已变化"), "AbortError"); };
-  const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "insight", period], enabled: open && canRead(),
+  const request = { ...period, ...(compare.length ? { compare } : {}) };
+  const query = useQuery({ queryKey: ["rental-core", "waitlist", scope, "insight", request], enabled: open && canRead(),
     retry: false, gcTime: 0, refetchOnMount: "always", meta: { liveRefresh: false },
     queryFn: async ({ signal }) => {
       check();
-      const data = await client.insight(period);
+      const data = await client.insight(request);
       check();
       const intents = new Set(data.demands.map(row => row.intentId));
       const orders = data.trades.flatMap(row => row.orderId ? [row.orderId] : []);
       if (signal.aborted || !samePeriod(period, data.period) || !data.timeZone || intents.size !== data.demands.length
+        || (data.operating?.length ?? 0) !== compare.length || data.operating?.some((item,i) => modelKey(item) !== modelKey(compare[i]))
         || new Set(orders).size !== orders.length || new Set(data.trades.map(row => row.quoteId)).size !== data.trades.length
         || data.trades.some(row => !row.quoteId || !Object.hasOwn(planLabels, row.kind) || !Object.hasOwn(sources, row.source)
           || (row.source === "intent" ? !row.intentId || !intents.has(row.intentId) : !!row.intentId))) throw new Error(t("候补范围已变化"));
@@ -73,8 +81,20 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   // 只收窄同一份受权快照的报价表。缺件池和期间小计不参与整单成交的关联或计数。
   const selected = tradeIntent === null ? undefined : data?.demands.find(row => row.intentId === tradeIntent);
   const selectedGroup = tradeIntent === null && groupSelection?.snapshot === data ? groupSelection : undefined;
+  const selectedImpact = tradeIntent === null && impactSelection?.snapshot === data ? impactSelection : undefined;
+  const quoteFilter = selectedImpact?.kind === "quotes" ? new Set(selectedImpact.row.affectedQuoteIds) : null;
+  const demandFilter = selectedImpact && !quoteFilter ? new Set(selectedImpact.kind === "waiting"
+    ? selectedImpact.row.waitingIntentIds : selectedImpact.row.intentIds) : null;
+  const demandRows = demandFilter ? data?.demands.filter(row => demandFilter.has(row.intentId)) : data?.demands;
+  const selectImpact = (row: WaitlistModelImpact, kind: "all" | "waiting" | "quotes") => {
+    if (!data || !canRead() || activeSnapshot.current !== data || !data.models.includes(row)) return;
+    setGroupSelection(undefined);
+    setImpactSelection({ snapshot: data, row, kind });
+    setOpen(true);
+    (kind === "quotes" ? tradeTitle : demandTitle).current?.focus();
+  };
   const intentTrades = tradeIntent === null ? data?.trades : data?.trades.filter(row => selected && row.source === "intent" && row.intentId === selected.intentId);
-  const trades = selectedGroup ? intentTrades?.filter(row => row.source === selectedGroup.group.source
+  const trades = quoteFilter ? intentTrades?.filter(row => quoteFilter.has(row.quoteId)) : selectedGroup ? intentTrades?.filter(row => row.source === selectedGroup.group.source
     && row.currency === selectedGroup.group.currency && row.taxRate === selectedGroup.group.taxRate && row.orderId && row.ordered !== null
     && (selectedGroup.basis === "retained" ? !row.cancelled : knownMoney(row.attributedCash))) : intentTrades;
   const expectedOrders = selectedGroup?.basis === "retained" ? selectedGroup.group.retainedOrders : selectedGroup?.group.cashOrders;
@@ -83,6 +103,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   const showTrades = (id?: string) => {
     if (!canRead() || !data || activeSnapshot.current !== data || id && !data.demands.some(row => row.intentId === id)) return;
     setGroupSelection(undefined);
+    setImpactSelection(undefined);
     setOpen(true, id);
     tradeTitle.current?.focus();
   };
@@ -90,6 +111,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
     const inspect = (basis: GroupSelection["basis"]) => {
       if (!canRead() || !data || activeSnapshot.current !== data || !data.groups.includes(group)) return;
       setGroupSelection({ snapshot: data, group, basis });
+      setImpactSelection(undefined);
       setOpen(true);
       tradeTitle.current?.focus();
     };
@@ -112,6 +134,16 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   };
   const count = (value: number | null | undefined) => value != null && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString(locale) : missing;
   const product = (id: string) => items.find(row => row.value === id)?.label ?? id;
+  const place = (id: string) => places.find(row => row.value === id)?.label ?? id;
+  const selectedName = selectedImpact && product(selectedImpact.row.itemGroupId) + " · " + place(selectedImpact.row.locationId);
+  const canExport = () => canRead() && getSession().hasPermission("rental-core:asset:profit:export");
+  const exportAnalysis = async () => {
+    if (!canExport() || !data?.canExport || !data.previewToken || activeSnapshot.current !== data) throw new Error(t("经营范围已变化"));
+    const original = await client.insight({ ...request, exportVersion: data.previewToken });
+    if (!canExport() || data !== activeSnapshot.current || !original.canExport || !samePeriod(period, original.period)
+      || original.previewToken !== data.previewToken) throw new Error(t("经营范围已变化"));
+    downloadAccounting(original);
+  };
   const tax = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 6 });
   const amount = (value: number | null | undefined, currency: string) => knownMoney(value) ? <OrderMoney value={value} currency={currency} /> : missing;
   const intent = (id: string) => <>{compact && <div>{id}</div>}<Button type="link" onClick={() => {
@@ -161,13 +193,16 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
   </RecordDetailStack>;
   const assets = (trade: Trade) => {
     const { orderId, assetCash, currency } = trade;
-    if (!orderId || !canRead()) return null;
+    if (!canRead()) return null;
+    const plan = trade.plan && <SelectedWaitlistPlan plan={trade.plan} product={product} place={place} at={at} currency={currency} />;
+    if (!orderId) return plan;
     // 本单现金没有服务月维度。旧版缺字段或出现同一对象多行时，不能按租金份额推算，也不能重复列款。
     const cash = Array.isArray(assetCash) && assetCash.length && assetCash.every(row => typeof row?.assetId === "string" && row.assetId)
       && new Set(assetCash.map(row => row.assetId)).size === assetCash.length ? assetCash : undefined;
     const cashAmount = (value: number) => knownMoney(value) ? <OrderMoney value={value} currency={currency} /> : t("待核实");
     const periodLink = (row: Trade["assets"][number]) => <AssetPeriodLink subject={row} month={row.month} metric="rent" check={check} origin={{ orderId }} />;
     return <RecordDetailStack>
+      {plan}
       <p className="muted">{t("每个资产或批次在本单只列一次现金，跨月租金按服务月分列。")}</p>
       <ListSection title={t("按资产或批次核对现金") + " · " + currency}>
         {cash ? <Table rowKey="assetId" dataSource={cash} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
@@ -199,7 +234,10 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
       </ListSection>
     </RecordDetailStack>;
   };
-  return <ListSection title={t("联合核对")} extra={<>{toggle}<Button onClick={() => setOpen(false)}>{t("收起")}</Button></>}>
+  return <ListSection title={t("联合核对")} extra={<>{toggle}
+    {data?.canExport && canExport() && <ActionButton variant="secondary" label={t("导出联合经营明细")} onAction={exportAnalysis} />}
+    {!!compare.length && <Button onClick={() => setCompare([])}>{t("清除经营对比")}</Button>}
+    <Button onClick={() => setOpen(false)}>{t("收起")}</Button></>}>
     <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
       {data && <RecordDetailStack>
         <RecordFacts items={[
@@ -208,6 +246,13 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
           { key: "location", label: t("地点"), value: places.find(row => row.value === period.locationId)?.label ?? period.locationId ?? t("全部地点") },
           { key: "group", label: t("商品"), value: items.find(row => row.value === period.itemGroupId)?.label ?? period.itemGroupId ?? t("全部商品") }
         ]} />
+        {data.models && data.operating && <WaitlistOperatingComparison data={data} compact={compact} check={check} product={product} place={place} at={at}
+          change={key => {
+            if (!canRead() || activeSnapshot.current !== data) return;
+            setCompare(previous => previous.some(item => modelKey(item) === modelKey(key))
+              ? previous.filter(item => modelKey(item) !== modelKey(key)) : [...previous, key]);
+          }} monthToDate={() => { if (canRead() && activeSnapshot.current === data) monthToDate(data.businessMonthStart); }}
+          showQuotes={row => selectImpact(row, "quotes")} showIntents={(row, waiting) => selectImpact(row, waiting ? "waiting" : "all")} />}
         <ListSection title={t("按来源、币种与税率核对")}>
           <p>{t("未撤单成交额按原订单计。净现金仅汇总已核实归属的订单，含撤单后的实退。")}</p>
           <Table rowKey={row => JSON.stringify([row.source, row.currency, row.taxRate])} dataSource={data.groups} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
@@ -234,9 +279,11 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
             { title: t("操作"), render: (_, row) => groupActions(row) }
           ]} />
         </ListSection>
-        <ListSection title={t("整单需求与缺件恢复")}>
+        <ListSection title={<span ref={demandTitle} tabIndex={-1}>{t("整单需求与缺件恢复")}</span>}
+          extra={demandFilter && <Button onClick={() => setImpactSelection(undefined)}>{t("显示全部需求")}</Button>}>
+          {demandFilter && <p>{selectedName} · {t(selectedImpact?.kind === "waiting" ? "只看仍缺件" : "查看相关需求")}</p>}
           <p>{t("同一库存池的缺量只列一次。最近缺量取该池上次缺件记录，恢复时间取此后首次观察到原清单可满足的时点。")}</p>
-          <Table rowKey="intentId" dataSource={data.demands} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
+          <Table key={JSON.stringify([selectedName,selectedImpact?.kind])} rowKey="intentId" dataSource={demandRows ?? []} scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
             compactRow={compact ? row => <RecordFacts items={[...demandFacts(row),
               { key: "trades", label: t("成交关联"), value: related(row), wide: true }]} /> : undefined} columns={[
             { title: t("候补编号"), render: (_, row) => intent(row.intentId) },
@@ -252,7 +299,8 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
           ]} expandable={compact ? undefined : { expandedRowRender: impact }} />
         </ListSection>
         <ListSection title={<span ref={tradeTitle} tabIndex={-1}>{t("原报价、订单与经营归属")}</span>}
-          titlePlacement="above" extra={(tradeIntent !== null || selectedGroup) && <Button onClick={() => showTrades()}>{t("显示全部报价")}</Button>}>
+          titlePlacement="above" extra={(tradeIntent !== null || selectedGroup || quoteFilter) && <Button onClick={() => showTrades()}>{t("显示全部报价")}</Button>}>
+          {quoteFilter && <p>{selectedName} · {t("受影响报价")}</p>}
           {tradeIntent !== null && !selected && <Alert type="warning" title={t("当前核对范围内未找到这条候补，请重新选择。")} />}
           {selectedGroup && <RecordFacts items={[
             { key: "source", label: t("来源"), value: t(sources[selectedGroup.group.source]) },
@@ -299,7 +347,7 @@ export function WaitlistInsightPanel({ client, period, scope, items, places, ope
             { title: t("成交后撤单"), render: (_, row) => cancelled(row) },
             { title: t("原单归属净现金"), render: (_, row) => amount(row.attributedCash, row.currency) },
             { title: t("待核缺口"), render: (_, row) => gaps(row) }
-          ]} expandable={compact ? undefined : { rowExpandable: row => !!row.orderId,
+          ]} expandable={compact ? undefined : { rowExpandable: row => !!row.orderId || !!row.plan,
             defaultExpandedRowKeys: ordered ? [ordered.quoteId] : [], expandedRowRender: assets }} />
           {selected && ordered?.orderId && <WaitlistFulfillment client={client} intentId={selected.intentId} orderId={ordered.orderId}
             scope={scope} quoteId={ordered.quoteId} allowed={canRead} product={product} compact={compact}

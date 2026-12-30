@@ -158,7 +158,8 @@ function unresolved(controller: Type<unknown>, handlers: readonly Function[], re
 /** Only this bounded set has been traced through its current services. Additional
  * declarations must name actual controller functions and their reviewed boundary. */
 export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[] = Object.freeze([
-  ...reviewed(ClientWaitlistController, [personalWait.detail, personalWait.list, personalWait.original, personalWait.grants, personalWait.orderSource], "buffered-read",
+  ...reviewed(ClientWaitlistController, [personalWait.detail, personalWait.list, personalWait.original, personalWait.grants,
+    personalWait.orderSource, personalWait.selection], "buffered-read",
     "原本人签名、会员、空间及候补权益在读取事务复验；原号只回读本人记录，不执行历史动作"),
   ...reviewed(ClientWaitlistController, [personalWait.register, personalWait.revise, personalWait.control, personalWait.delegate,
     personalWait.revoke, personalWait.open, personalWait.search, personalWait.quote, personalWait.order], "transactional-write",
@@ -454,8 +455,8 @@ export const RENTAL_HTTP_REVIEWED_ACCESS: readonly RentalHttpAccessDeclaration[]
     "审批和交接分开，原库存事务复核权益、权属、占用及保证金，按原修订和操作号留交接与处置收款凭证"),
   ...reviewed(RentalCoreController, [core.operatingLots, core.operatingLot, core.operatingLotReceipt], "buffered-read",
     "经营批次沿当前权益、独立读取权和地点/本人范围；原收据仅本人原键，未知不重发"),
-  ...reviewed(RentalCoreController, [core.fixedCompositionAccounting], "buffered-read",
-    "同一快照逐版核组合、原成员和资产期间的独立权限，只汇总受权且成员数量和生效区间可核的份额"),
+  ...reviewed(RentalCoreController, [core.fixedCompositionAccounting, core.fixedCompositionAccountingExport, core.fixedCompositionAccountingTrend, core.fixedCompositionAccountingTrendExport, core.fixedCompositionUtilization], "buffered-read",
+    "同一快照逐版核组合、原成员与资产期间/历史利用率的独立权限，只汇总受权且成员数量和生效区间可核的份额，导出另核导出权与同版预览指纹，绝不平均推算整套可用率"),
   ...reviewed(RentalCoreController, [core.fixedCompositions, core.fixedComposition, core.fixedCompositionMember, core.fixedCompositionReceipt], "buffered-read",
     "固定组合与所有原成员分别核当前独立读权/权益/地点/本人；原键仅核本人结果，不增加停用善后许可"),
   ...reviewed(RentalCoreController, [core.commandFixedComposition], "transactional-write",

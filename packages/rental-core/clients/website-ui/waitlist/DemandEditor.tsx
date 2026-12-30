@@ -36,6 +36,8 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
   const [lines, setLines] = useState(() => draft.lines ?? [emptyLine()]);
   const [services, setServices] = useState(() => (draft.services ?? []).map(serviceRow));
   const serviceOptions = catalog.services.filter(item => item.enabled);
+  const serviceIds = services.map(row => row.serviceId).filter(Boolean);
+  const duplicateServices = new Set(serviceIds).size !== serviceIds.length;
   const [places, setPlaces] = useState<Partial<Place>[]>(() => [draft, ...draft.alternativeLocations ?? []]);
   const [sms, setSms] = useState(!!previous?.consent?.sms);
   const [error, setError] = useState("");
@@ -57,6 +59,9 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
     const value = (name: string) => String(form.get(name) ?? "");
     const time = (name: string, original?: string) => readTime(value(name), zone, original);
     setError("");
+    if (duplicateServices) return setError(en
+      ? "Each service ID can appear only once in a quote. Review its times and location, remove duplicate rows and use quantity for multiple units."
+      : "同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。");
     if (lines.some(line => !catalog.items.some(item => item.id === line.itemGroupId)
       || (line.pricingGroupId && !catalog.pricingGroups.some(group => group.enabled && group.id === line.pricingGroupId && group.memberItemGroupIds.includes(line.itemGroupId)))))
       return setError(en ? "A product or rental option changed. Review the item selection." : "商品或租赁选项已变化，请重新选择对应行。");
@@ -180,14 +185,20 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
         {en ? "Add another item" : "添加商品或必带附件"}</button>
       {(services.length > 0 || serviceOptions.length > 0) && <>
         <h3>{en ? "Required add-ons" : "随单增值服务"} · {zone}</h3>
+        {duplicateServices && <p role="alert">{en
+          ? "Each service ID can appear only once in a quote. Review its times and location, remove duplicate rows and use quantity for multiple units."
+          : "同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。"}</p>}
         {services.map(row => {
-          const edit = (patch: Partial<Service>) => setServices(rows => rows.map(item => item.key === row.key ? { ...item, ...patch } : item));
+          const edit = (patch: Partial<Service>) => {
+            onChange(); setError("");
+            setServices(rows => rows.map(item => item.key === row.key ? { ...item, ...patch } : item));
+          };
           return <section key={row.key} className="wait-item">
             <div className="wait-grid">
               <label>{en ? "Service" : "增值服务"}<select required value={row.serviceId} onChange={e => edit({ serviceId: e.target.value })}>
                 <option value="">—</option>
                 {row.serviceId && !serviceOptions.some(service => service.id === row.serviceId) && <option value={row.serviceId} disabled>{row.serviceId} · {en ? "Unavailable" : "暂不可用"}</option>}
-                {serviceOptions.map(option => <option value={option.id} key={option.id}>{option.name}</option>)}
+                {serviceOptions.map(option => <option value={option.id} key={option.id}>{option.name} · {option.id}</option>)}
               </select></label>
               <label>{en ? "Quantity" : "服务数量"}<input type="number" min={1} max={100000} step={1} required value={row.quantity || ""} onChange={e => edit({ quantity: Number(e.target.value) })} /></label>
               <label>{en ? "Service location" : "服务地点"}<select value={row.serviceLocationId ?? ""} onChange={e => edit({ serviceLocationId: e.target.value || undefined })}>
@@ -199,7 +210,7 @@ export function DemandEditor({ catalog, addresses, initial, detail, disabled, bu
               {clock(row.key + "-end", en ? "Service ends" : "服务结束", row.scheduledEndAt)}
             </div>
             <button type="button" className="button button-outline" onClick={() => {
-              onChange(); setServices(services.filter(item => item.key !== row.key));
+              onChange(); setError(""); setServices(services.filter(item => item.key !== row.key));
             }}>{en ? "Remove service" : "移除服务"}</button>
           </section>;
         })}

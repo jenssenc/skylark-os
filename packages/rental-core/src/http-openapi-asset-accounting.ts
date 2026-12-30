@@ -3,7 +3,7 @@ import { ASSET_ACCOUNTING_EXPORT, ASSET_ACCOUNTING_VIEW, ASSET_PERIOD_ACTIONS, A
   type AssetDepreciation, type AssetPeriodView, type AssetPeriodAmounts, type AssetPeriodEntry, type AssetPeriodHandover } from "./asset-accounting-period";
 import { ASSET_EXIT_TYPES } from "./asset-exit";
 import { ASSET_PROFILE_ID_PATTERN } from "./asset-operating-profile";
-import { ASSET_REPORT_BASES, type AssetReport, type AssetReportRow } from "./asset-accounting-report";
+import { ASSET_REPORT_BASES, ASSET_REPORT_TAX_BASES, type AssetReport, type AssetReportRow } from "./asset-accounting-report";
 import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { objectOf, type ContractOperation, type SchemaObject } from "./http-openapi-contract";
 
@@ -40,11 +40,15 @@ const reportFields = { kind,fromMonth: month,throughMonth: month,basis: en(...AS
 const required = ["kind","fromMonth","throughMonth","basis"];
 const reportParameters = Object.entries(reportFields).map(([name,schema]) => ({ name,in: "query" as const,schema,required: required.includes(name) }));
 const amounts = obj(Object.fromEntries(fields.map(key => [key,opt(amount)])));
-const breakdown = { currency: en(...RENTAL_CURRENCY_CODES),taxBasis: en("tax_included","unspecified","mixed"),amounts };
+const breakdown = { currency: en(...RENTAL_CURRENCY_CODES),taxBasis: en(...ASSET_REPORT_TAX_BASES),amounts };
 export const ASSET_PERIOD_SCHEMAS: Record<string,SchemaObject> = {
   AssetReport: obj({ filter: objectOf(reportFields,required,false),startAt: at,endAt: at,observedAt: at,timeZone,previewToken,canExport: flag,
     page: revision,pageSize: version,total: version,gaps: arr(obj({ code: str(200),count: revision })),
-    groups: arr(obj({ ...breakdown,targets: revision,periods: revision,incomplete: version })),
+    groups: arr(objectOf({ ...breakdown,targets: revision,periods: revision,incomplete: version,
+      amountPeriods: { ...objectOf(Object.fromEntries(fields.map(key => [key,version])),[],false),
+        description: "各可见指标参与合计的有值对象月数，零值计入，分母为 periods。完整性沿 incomplete 和 gaps 核对。" }
+    } satisfies Record<keyof AssetReport["groups"][number],SchemaObject>,
+    [...Object.keys(breakdown),"targets","periods","incomplete"],false)),
     rows: arr(obj({ ...breakdown,target,label: str(300),locationId: id,itemGroupId: id,month,version: opt(version),gaps: arr(str(200)),
       pending: version,observedAt: at } satisfies Record<keyof AssetReportRow,SchemaObject>))
   } satisfies Record<keyof AssetReport,SchemaObject>),

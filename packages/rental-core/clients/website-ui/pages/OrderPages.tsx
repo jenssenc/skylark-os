@@ -10,6 +10,7 @@ import { Calendar, Receipt, Store, Payment } from "../components/SiteIcon";
 import { MemberLayout } from "../components/MemberLayout";
 import { orderLoginPath, orderPath, PersonalWorkspace, usePersonalWorkspaceSwitch } from "../components/PersonalWorkspace";
 import { validId } from "../waitlist/entry";
+import { OrderProgress } from "../waitlist/OrderProgress";
 import { Breadcrumbs, PageHeading } from "../components/PageHeader";
 import { LoadingState, PageState } from "../components/PageState";
 import { useSite } from "../SiteContext";
@@ -355,7 +356,7 @@ export function OrdersPage() {
   );
 }
 
-function OrderSource({ orderId, workspaceCode }: { orderId: string; workspaceCode: string }) {
+function OrderSource({ orderId, workspaceCode, order }: { orderId: string; workspaceCode: string; order: ClientOrderView }) {
   const { href, language } = useSite();
   const en = language === "en";
   const [value, setValue] = useState<Awaited<ReturnType<typeof waitlistApi.orderSource>>>();
@@ -385,6 +386,12 @@ function OrderSource({ orderId, workspaceCode }: { orderId: string; workspaceCod
       <Link to={href("/account?" + new URLSearchParams({ section: "waitlist", intentId: value.intentId, service: workspaceCode, fromOrder: orderId }))}>
         {en ? "Waitlist revision " : "原候补修订 "}{value.revision}</Link>
       : (en ? "Instant search" : "当次找货")} · {en ? value.kind : ({ original: "原清单方案", reschedule: "改期方案", location: "其他履约地点", substitute: "替代型号" })[value.kind]} · {date(value.observedAt)}</p>}
+    {value && <OrderProgress source={value} order={order} at={date} />}
+    {order.status === "cancelled" && value?.source === "instant" && value.selection?.source === "instant"
+      && value.selection.stage === "consumed" && value.selection.orderId === orderId && !value.selection.associationPending && <Link className="button button-outline"
+        to={href("/account?" + new URLSearchParams({ section: "waitlist", view: "again", fromOrder: orderId, service: workspaceCode }))}>
+      {en ? "Find the originally requested items again" : "按原始清单重新找货"}
+    </Link>}
   </div>;
 }
 
@@ -628,7 +635,7 @@ function OrderDetail() {
             />
             {orderId && order.id === orderId && session?.customer.customerType === "personal" && currentWorkspace?.workspaceCode &&
               <OrderSource key={JSON.stringify([tenantCode, currentWorkspace.workspaceCode, session.customer.customerId, orderId, revision])}
-                orderId={orderId} workspaceCode={currentWorkspace.workspaceCode} />}
+                orderId={orderId} workspaceCode={currentWorkspace.workspaceCode} order={order} />}
             {remote &&
               orderId &&
               session?.customer.customerType === "personal" && (

@@ -45,6 +45,7 @@ const required = ["kind", "itemGroupId", "fromMonth", "throughMonth"];
 const version = { observedAt: instant, previewToken: { type: "string", pattern: "^[a-f0-9]{64}$" } };
 const summary = { ...period, unit: { type: "string" }, status, quantityMillis, utilizationPercent: { ...percent, maximum: 100 },
   overlap: { type: "boolean" }, issues: arrayOf(issue) } satisfies Record<keyof AssetTimeSummary, SchemaObject>;
+export const ASSET_TIME_SUMMARY_SCHEMA = complete(summary);
 const page = { ...integer, minimum: 1, maximum: 100000 };
 export const ASSET_TIME_REPORT_SCHEMA = complete({
   detail: { ...ASSET_UTILIZATION_SCHEMA, nullable: true },

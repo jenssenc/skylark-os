@@ -37,7 +37,7 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
     if (!current.current || !owner.current()) throw new DOMException("Customer session changed", "AbortError");
   };
   const state = restore(key);
-  const run = async (action?: PersonalAction, send?: (id: string) => Promise<WaitlistReceipt>) => {
+  const run = async (action?: PersonalAction, send?: (id: string) => Promise<WaitlistReceipt>, prepare?: () => Promise<boolean>) => {
     if (locked.current) return;
     locked.current = true;
     setBusy(true); setError("");
@@ -50,6 +50,13 @@ export function useWaitlistCommand(owner: Owner, en: boolean, onResult: (receipt
         const saved = restore(key);
         if (!lock || saved.blocked || saved.pending?.operationId !== state.pending?.operationId
           || saved.pending?.action !== state.pending?.action || (action && saved.pending)) throw new Error(failed);
+        // 同一浏览器的报价复核与建单共用原锁。复核失败时尚未分配新键，原待核引用保持原样。
+        if (action && prepare) {
+          if (!await prepare()) return;
+          assertCurrent();
+          const prepared = restore(key);
+          if (prepared.blocked || prepared.pending) throw new Error(failed);
+        }
         const ref = action ? { operationId: crypto.randomUUID(), action } : saved.pending;
         if (!ref) throw new Error(failed);
         const storage = websiteStorage(), encoded = JSON.stringify(ref);

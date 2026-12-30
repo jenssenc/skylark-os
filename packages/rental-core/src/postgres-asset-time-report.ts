@@ -46,7 +46,8 @@ function periods({ filter: { fromMonth, throughMonth }, observedAt }: Input, zon
 
 type Scope = Awaited<ReturnType<typeof utilizationContext>>;
 type Subject = { target: AssetUtilizationTarget; label: string };
-async function subjects(tx: RentalCoreFactTransaction, context: Scope, filter: AssetTimeFilter, startAt: string, endAt: string): Promise<Subject[]> {
+export async function timeSubjects(tx: RentalCoreFactTransaction, context: Scope,
+  filter: Pick<AssetTimeFilter, "kind" | "itemGroupId" | "locationId">, startAt: string, endAt: string): Promise<Subject[]> {
   const { scope: { tenantId, workspaceId, locations }, dataScope, identity } = context;
   const { itemGroupId, locationId, kind } = filter;
   const own = dataScope === "own", actor = identity.userId;
@@ -71,7 +72,8 @@ async function subjects(tx: RentalCoreFactTransaction, context: Scope, filter: A
     : { kind, assetId: id, ...(locationId ? { locationId } : {}) }, label }));
 }
 
-function summarize(rows: AssetTimeReportRow[], month: string | null, startAt: string, endAt: string): AssetTimeReport["groups"][number] {
+export function summarizeTime(rows: Pick<AssetTimeReportRow, "quantityMillis" | "unit" | "status" | "overlap" | "issues" | "target">[],
+  month: string | null, startAt: string, endAt: string): AssetTimeReport["groups"][number] {
   const sum = (key: keyof AssetUtilization["quantityMillis"]) => rows.reduce((n, row) => n + BigInt(row.quantityMillis[key]!), 0n);
   const totals = Object.fromEntries(ASSET_TIME_KINDS.map(key => [key, sum(key).toString()])) as AssetUtilization["quantityMillis"];
   totals.idle = rows.some(row => row.quantityMillis.idle === null) ? null : sum("idle").toString();
@@ -93,9 +95,9 @@ function groupRows(rows: AssetTimeReportRow[], windows: Window[], startAt: strin
     group.push(row);
     units.set(row.unit, group);
   }
-  return [...units.values()].flatMap(group => [summarize(group, null, startAt, endAt), ...windows.flatMap(window => {
+  return [...units.values()].flatMap(group => [summarizeTime(group, null, startAt, endAt), ...windows.flatMap(window => {
     const matching = group.filter(row => row.month === window.month);
-    return matching.length ? [summarize(matching, window.month, window.startAt, window.endAt)] : [];
+    return matching.length ? [summarizeTime(matching, window.month, window.startAt, window.endAt)] : [];
   })]);
 }
 
@@ -110,7 +112,7 @@ export async function readAssetTimeReport<Tx extends RentalCoreFactTransaction>(
   if (exporting && !canExport) throw new ForbiddenException("缺少经营时间导出权限");
   const timeZone = await getZone(tx), windows = periods(input, timeZone);
   const startAt = windows[0].startAt, endAt = windows[windows.length - 1].endAt;
-  const targets = await subjects(tx, context, filter, startAt, endAt);
+  const targets = await timeSubjects(tx, context, filter, startAt, endAt);
   if (targets.length * windows.length > 12_000) throw new ConflictException("一次最多核对一万二千个对象月，请缩小范围");
   const offset = (page - 1) * pageSize;
   const selected = input.detailRow ? offset + input.detailRow - 1 : -1;

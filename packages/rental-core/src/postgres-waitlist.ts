@@ -8,7 +8,7 @@ import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { WAITLIST_NOTIFY } from "./waitlist";
 import { waitKey, waitOrderProof, waitQuoteProof, waitSelectionBound, waitTradeStarted } from "./postgres-waitlist-order";
-import { waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
+import { assertWaitServiceLines, waitDeadline, waitDemandKey, waitItems, waitLocations } from "./waitlist-validation";
 import { readWaitPolicy } from "./waitlist-policy";
 import type { WaitlistCommand, WaitlistControl, WaitlistDelegate, WaitlistDelegated, WaitlistDelegation, WaitlistFields, WaitlistOrderInput, WaitlistQuoteInput,
   WaitlistIntent, WaitlistOriginal, WaitlistPaging, WaitlistReceipt, WaitlistRegister, WaitlistRejection, WaitlistRevise, WaitlistStatus } from "./waitlist";
@@ -23,7 +23,8 @@ export function effectiveStatus(row: WaitRow, now = new Date()) {
   return ["active", "paused"].includes(row.status) && row.expiresAt <= now ? "expired" : row.status;
 }
 export function requireActive(row: WaitRow, revision: number) {
-  if (row.revision !== revision || effectiveStatus(row) !== "active") throw new ConflictException("候补已变化或失效，请读取最新清单");
+  // 历史关联不齐时状态可能仍是 active。已记原单号也不能凭旧状态重新报价/成交。
+  if (row.orderId !== null || row.revision !== revision || effectiveStatus(row) !== "active") throw new ConflictException("候补已变化或失效，请读取最新清单");
 }
 export function viewIntent(row: WaitRow, staff = false, at = new Date()): WaitlistIntent {
   return { intentId: row.id, revision: row.revision, status: effectiveStatus(row, at), fields: row.fields, source: row.source,
@@ -34,10 +35,11 @@ export function viewIntent(row: WaitRow, staff = false, at = new Date()): Waitli
 function intentReceipt(row: WaitRow) {
   return { intentId: row.id, revision: row.revision, status: row.status, expiresAt: row.expiresAt.toISOString(), reserved: false as const };
 }
-// 原操作已绑定但意向尚未转化时，保留原修订给建单核对；不以超时、未见关联或换键放行。
-export const waitOrderBound = sql`EXISTS (SELECT 1 FROM rental_waitlist_selections linked
+// 意向自身的订单号和未补齐的原选择都阻止新办理。此处不核成交证明或当前订单读权，
+// 缺选择、缺收据、订单不可见或后来撤单均不能释放原资格；只沿原号核对关联。
+export const waitOrderBound = sql`(i."orderId" IS NOT NULL OR EXISTS (SELECT 1 FROM rental_waitlist_selections linked
   WHERE linked."tenantId"=i."tenantId" AND linked."workspaceId"=i."workspaceId" AND linked."intentId"=i.id
-    AND ${waitSelectionBound})`;
+    AND ${waitSelectionBound}))`;
 // 机会 p 只认原任务 l。外键保证同一空间，不足以证明渠道、业务事件和去重键也属于这次机会。
 export const waitNoticeSource = sql`l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
   AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available'
@@ -85,10 +87,10 @@ export async function saveWaitRevisions(tx: WaitTx, entries: readonly { row: Wai
       AND p.revision<s.revision AND p."dispatchedAt" IS NULL AND p.reason IS NULL`);
 }
 export async function expireWait(tx: WaitTx, row: WaitRow) {
-  if (row.status === "expired" || effectiveStatus(row) !== "expired") return;
-  const [expired] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents SET status='expired',"activeKey"=NULL,
+  if (row.orderId !== null || row.status === "expired" || effectiveStatus(row) !== "expired") return;
+  const [expired] = await tx.$queryRaw<WaitRow[]>(sql`UPDATE rental_waitlist_intents i SET status='expired',"activeKey"=NULL,
     revision=revision+1,"updatedAt"="expiresAt" WHERE "tenantId"=${row.tenantId} AND "workspaceId"=${row.workspaceId}
-    AND id=${row.id} AND revision=${row.revision} AND status IN ('active','paused') RETURNING *`);
+    AND id=${row.id} AND revision=${row.revision} AND status IN ('active','paused') AND NOT ${waitOrderBound} RETURNING i.*`);
   if (expired) await saveRevision(tx, expired, { source: "system", actorId: "waitlist.expiry", action: "expire", operationId: row.id });
 }
 interface Recorded extends WaitScope {
@@ -271,7 +273,7 @@ export class WaitStore {
       if (prev && "intentId" in input) {
         if (prev.customerId !== customerId) throw new NotFoundException("候补不存在");
         await this.access.delegate(tx, actor, customerId, waitLocations(prev.fields.demand), grant);
-        if (prev.orderBound && !prev.orderId) throw new ConflictException("原建单关联待核对，请先查看原操作结果");
+        if (prev.orderBound || prev.orderId !== null) throw new ConflictException("原建单已绑定，请先查看原操作结果");
         if (prev.revision !== input.expectedRevision || !["active", "paused"].includes(effectiveStatus(prev))
           || action === "resume" && prev.status !== "paused" || action === "pause" && prev.status !== "active")
           throw new ConflictException("原候补状态或修订已变化");
@@ -283,6 +285,9 @@ export class WaitStore {
       // 本人只撤回同意，不以原商品仍在售、地址仍有效或短信渠道仍在线为前提。
       const sameTerms = !!prev && action === "revise" && hash(prev.fields.demand) === hash(demand) && prev.fields.expiresAt === fields.expiresAt;
       const withdrawOnly = actor.client && sameTerms && prev?.fields.consent?.sms && !fields.consent?.sms;
+      // 已提交原号由 command 先行核回；这里只约束新登记、需求/联系修订和重新排队。
+      // 本人保留原需求只撤回同意、暂停和取消不重新要求旧需求仍可报价；改正后的新需求仍须逐项通过。
+      if (!withdrawOnly && ("fields" in input || action === "resume")) assertWaitServiceLines(demand);
       if (withdrawOnly) contactHash = null;
       else if ("fields" in input || action === "resume") {
         const contact = await this.access.demand(tx, actor, customerId, demand, grant);

@@ -11,11 +11,12 @@ import { ASSET_REPORT_BASES, assetReportFilter, periodMonth, type AssetPeriodAmo
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import type { RentalCatalogPageContext } from "./page-context";
-import { accountingGap, accountingMetrics, gapLabels, reportBases as bases, reportTaxes as taxes } from "./asset-accounting-messages";
+import { accountingGap, accountingMetrics, gapLabels, reportBases as bases, reportTaxLabel } from "./asset-accounting-messages";
 import { downloadAccounting } from "./accounting-export";
 
 type Patch = Record<string, string | undefined>;
 const capacityFailures = [
+  "一次最多核对一千个经营对象、一万二千个对象月，请缩小范围",
   "一次最多核对一百个经营对象，请按地点、型号或具体对象缩小范围",
   "一次最多核对一千个经营对象，请按地点、型号或具体对象缩小范围",
   "一次最多核对一千二百个对象月，请缩小范围",
@@ -38,6 +39,8 @@ type ReportProps = {
   protect<T>(request: () => Promise<T>): Promise<T>;
 };
 
+const reportGroupKey = (group: Pick<AssetReportRow, "currency" | "taxBasis">) => JSON.stringify([group.currency, group.taxBasis]);
+
 function matchesReport(data: AssetReport, filter: AssetReportFilter) {
   const actual = data.filter;
   return actual.kind === filter.kind && actual.fromMonth === filter.fromMonth && actual.throughMonth === filter.throughMonth
@@ -45,10 +48,27 @@ function matchesReport(data: AssetReport, filter: AssetReportFilter) {
     && actual.targetId === filter.targetId && actual.gap === filter.gap && isValidTimeZone(data.timeZone) && !!data.previewToken
     && Date.parse(data.startAt) < Date.parse(data.endAt) && Number.isFinite(Date.parse(data.observedAt))
     && new Set(data.rows.map(row => row.target.id + "/" + row.month)).size === data.rows.length
+    && new Set(data.groups.map(reportGroupKey)).size === data.groups.length
     && data.rows.every(row => row.target.kind === filter.kind && row.month >= filter.fromMonth && row.month <= filter.throughMonth
       && (!filter.targetId || row.target.id === filter.targetId) && (!filter.locationId || row.locationId === filter.locationId)
       && (!filter.itemGroupId || row.itemGroupId === filter.itemGroupId)
       && (!filter.gap || (filter.gap === "any" ? row.gaps.length > 0 : row.gaps.includes(filter.gap))));
+}
+
+function matchesReportPreview(preview: AssetReport, full: AssetReport) {
+  const rows = new Map(full.rows.map(row => [row.target.id + "/" + row.month, row]));
+  const sameRows = preview.rows.every(row => {
+    const original = rows.get(row.target.id + "/" + row.month);
+    return original && original.currency === row.currency && original.taxBasis === row.taxBasis && original.version === row.version;
+  });
+  const groups = new Map(full.groups.map(group => [reportGroupKey(group), group]));
+  return sameRows && preview.groups.length === full.groups.length && preview.groups.every(group => {
+    const original = groups.get(reportGroupKey(group));
+    return original && original.taxBasis === group.taxBasis && original.targets === group.targets && original.periods === group.periods
+      && original.incomplete === group.incomplete && (Object.keys(accountingMetrics) as Array<keyof AssetPeriodAmounts>)
+        .every(key => (original.amounts[key] ?? null) === (group.amounts[key] ?? null)
+          && (original.amountPeriods?.[key] ?? null) === (group.amountPeriods?.[key] ?? null));
+  });
 }
 
 function readScope(params: URLSearchParams, month: string) {
@@ -118,7 +138,8 @@ export function AssetAccountingReport({ context, month, params, change, navigate
       check();
       if (!canExport() || !full.canExport || !matchesReport(full, filter) || full.previewToken !== data.previewToken
         || full.timeZone !== data.timeZone || full.startAt !== data.startAt || full.endAt !== data.endAt
-        || full.total !== data.total || full.rows.length !== full.total) throw new Error(t("期间预览已变化，请重新核对"));
+        || full.total !== data.total || full.rows.length !== full.total || !matchesReportPreview(data, full))
+        throw new Error(t("期间预览已变化，请重新核对"));
       downloadAccounting(full);
     } catch (failure) {
       if (current.current === data) setExpired(data);
@@ -143,8 +164,14 @@ export function AssetAccountingReport({ context, month, params, change, navigate
   if (gap && gap !== "any") gapOptions.add(gap);
   const issues = (row: AssetReportRow) => row.gaps.length ? row.gaps.map(code => t(accountingGap(code))).join("、") : t("完整");
   const action = (row: AssetReportRow) => <Button onClick={() => open(row)}>{t("经营核对")}</Button>;
-  const pending = (row: AssetReportRow) => row.pending > 0
-    ? <Button type="link" onClick={() => open(row, "close")}>{t("待调差额")} · {row.pending}</Button> : "—";
+  const pending = (row: AssetReportRow) => {
+    const hasEntries = row.pending > 0;
+    // 缺口变化独立于金额分录数，按服务端标记进入原关期核对。
+    if (!hasEntries && !row.gaps.includes("adjustment_pending")) return "—";
+    return <Button type="link" onClick={() => open(row, "close")}>
+      {t(hasEntries ? "待调差额" : "核对缺口变化")}{hasEntries && " · " + row.pending}
+    </Button>;
+  };
   return <RecordDetailStack>
     <ListFilterBar>
       <Segmented value={kind} onChange={value => update({ kind: String(value), targetId: undefined,
@@ -199,7 +226,10 @@ export function AssetAccountingReport({ context, month, params, change, navigate
           { key: "product", label: t("当前型号"), value: itemGroupId ? product(itemGroupId) : t("全部型号") },
           { key: "gap", label: t("待核原因"), value: gap ? t(gap === "any" ? "仅看待核" : accountingGap(gap)) : t("全部完整度") }
         ]} />
-        {!!data.groups.length && <ReportGroups report={data} compact={compact} />}
+        {!!data.groups.length && <>
+          <p className="muted">{t("金额按有值对象月合计，核清情况请结合全组待核数和原件核对。")}</p>
+          <ReportGroups report={data} compact={compact} />
+        </>}
       </ListSection>
       {!!data.gaps.length && <ListSection title={t("按待核原因筛选前的对象月数")}>
         {data.gaps.map(item => <Button key={item.code} type="link" onClick={() => apply({ gap: item.code })}>
@@ -215,25 +245,25 @@ export function AssetAccountingReport({ context, month, params, change, navigate
         { key: "subject", label: t("经营对象"), value: row.label + " · " + row.target.id, wide: true },
         { key: "period", label: t("经营月份"), value: row.month + " · " + (row.version == null ? t("未关期") : t("版本") + " " + row.version) },
         { key: "place", label: t("当前地点"), value: place(row.locationId) + " · " + product(row.itemGroupId) },
-        { key: "tax", label: t("税口径"), value: row.currency + " · " + t(taxes[row.taxBasis]) },
+        { key: "tax", label: t("税口径"), value: row.currency + " · " + t(reportTaxLabel(row.taxBasis)) },
         { key: "observed", label: t("截至时点"), value: at(row.observedAt) },
         { key: "rent", label: t("归属租金"), value: detailAmount(row, "rent") },
         { key: "amount", label: t("经营贡献"), value: detailAmount(row, "contribution") },
         { key: "after", label: t("折旧后贡献"), value: detailAmount(row, "afterDepreciation") },
         { key: "cash", label: t("经营净现金贡献"), value: detailAmount(row, "netCash") },
         { key: "gaps", label: t("待核原因"), value: issues(row) },
-        { key: "pending", label: t("待调差额"), value: pending(row) }, { key: "open", label: t("操作"), value: action(row) }
+        { key: "pending", label: t("关期差异"), value: pending(row) }, { key: "open", label: t("操作"), value: action(row) }
       ]} /> : undefined}
       columns={[
         { title: t("经营对象"), render: (_, row) => <DataTableText primary={row.label} secondary={row.target.id} /> },
         { title: t("经营月份"), render: (_, row) => <DataTableText primary={row.month} secondary={row.version == null ? t("未关期") : t("版本") + " " + row.version} /> },
         { title: t("当前型号"), render: (_, row) => <DataTableText primary={product(row.itemGroupId)} secondary={place(row.locationId)} /> },
-        { title: t("税口径"), render: (_, row) => row.currency + " · " + t(taxes[row.taxBasis]) },
+        { title: t("税口径"), render: (_, row) => row.currency + " · " + t(reportTaxLabel(row.taxBasis)) },
         { title: t("归属租金"), render: (_, row) => detailAmount(row, "rent") },
         { title: t("经营贡献"), render: (_, row) => detailAmount(row, "contribution") },
         { title: t("折旧后贡献"), render: (_, row) => detailAmount(row, "afterDepreciation") },
         { title: t("经营净现金贡献"), render: (_, row) => detailAmount(row, "netCash") },
-        { title: t("待核原因"), render: (_, row) => issues(row) }, { title: t("待调差额"), render: (_, row) => pending(row) },
+        { title: t("待核原因"), render: (_, row) => issues(row) }, { title: t("关期差异"), render: (_, row) => pending(row) },
         { title: t("截至时点"), render: (_, row) => at(row.observedAt) }, { title: t("操作"), render: (_, row) => action(row) }
       ]} />}
   </RecordDetailStack>;
@@ -245,30 +275,39 @@ function money(amount: number | null, currency: string) {
 
 function ReportGroups({ report, compact }: { report: AssetReport; compact: boolean }) {
   const { t } = useLocale();
-  const details = (group: AssetReport["groups"][number]) => <RecordFacts items={Object.entries(accountingMetrics).map(([key, label]) => ({
-    key, label: t(label), value: money(group.amounts[key as keyof AssetPeriodAmounts], group.currency)
-  }))} />;
-  return <Table dataSource={report.groups} rowKey={group => group.currency + "/" + group.taxBasis} pagination={false}
+  // 覆盖数沿同版全筛选统计，旧结果缺省时保留待核。
+  const amount = (group: AssetReport["groups"][number], metric: keyof AssetPeriodAmounts) => <DataTableText
+    primary={money(group.amounts[metric], group.currency)}
+    secondary={<>{t("有值 {count} / 全组 {total} 对象月", { count: group.amountPeriods?.[metric] ?? t("待核实"), total: group.periods })}<br />
+      {t("全组待核 {count} 对象月", { count: group.incomplete })}</>} />;
+  const details = (group: AssetReport["groups"][number]) => <RecordFacts items={[
+    { key: "currency", label: t("币种"), value: group.currency },
+    { key: "tax", label: t("税口径"), value: t(reportTaxLabel(group.taxBasis)) },
+    ...Object.entries(accountingMetrics).map(([key, label]) => ({
+      key, label: t(label), value: amount(group, key as keyof AssetPeriodAmounts)
+    }))
+  ]} />;
+  return <Table dataSource={report.groups} rowKey={reportGroupKey} pagination={false}
     compactRow={compact ? group => <RecordDetailStack>
       <RecordFacts items={[
         { key: "currency", label: t("币种"), value: group.currency },
-        { key: "tax", label: t("税口径"), value: t(taxes[group.taxBasis]) },
+        { key: "tax", label: t("税口径"), value: t(reportTaxLabel(group.taxBasis)) },
         { key: "targets", label: t("对象数"), value: group.targets },
         { key: "periods", label: t("对象月数"), value: group.periods },
         { key: "incomplete", label: t("待核对象月数"), value: group.incomplete },
         ...(["rent", "contribution", "afterDepreciation", "netCash"] as const).map(key => ({
-          key, label: t(accountingMetrics[key]), value: money(group.amounts[key], group.currency)
+          key, label: t(accountingMetrics[key]), value: amount(group, key)
         }))
       ]} />
       <RecordDisclosure title={t("核对全部金额")}>{details(group)}</RecordDisclosure>
     </RecordDetailStack> : undefined}
     scroll={{ x: "max-content" }} columns={[
-      { title: t("币种"), dataIndex: "currency" }, { title: t("税口径"), render: (_, row) => t(taxes[row.taxBasis]) },
+      { title: t("币种"), dataIndex: "currency" }, { title: t("税口径"), render: (_, row) => t(reportTaxLabel(row.taxBasis)) },
       { title: t("对象数"), dataIndex: "targets" }, { title: t("对象月数"), dataIndex: "periods" },
       { title: t("待核对象月数"), dataIndex: "incomplete" },
-      { title: t("归属租金"), render: (_, group) => money(group.amounts.rent, group.currency) },
-      { title: t("经营贡献"), render: (_, group) => money(group.amounts.contribution, group.currency) },
-      { title: t("折旧后贡献"), render: (_, group) => money(group.amounts.afterDepreciation, group.currency) },
-      { title: t("经营净现金贡献"), render: (_, group) => money(group.amounts.netCash, group.currency) }
+      { title: t("归属租金"), render: (_, group) => amount(group, "rent") },
+      { title: t("经营贡献"), render: (_, group) => amount(group, "contribution") },
+      { title: t("折旧后贡献"), render: (_, group) => amount(group, "afterDepreciation") },
+      { title: t("经营净现金贡献"), render: (_, group) => amount(group, "netCash") }
     ]} expandable={compact ? undefined : { expandedRowRender: details }} />;
 }

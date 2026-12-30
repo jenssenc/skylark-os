@@ -14,6 +14,7 @@ import { rentalWorkOrderLocation } from "../work-orders/pages";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { exitTypes, taxes } from "./AssetExitEditor";
 import { canReversePayment, periodActions, type PeriodEdit } from "./AssetPeriodEditor";
+import { AssetPeriodGapChanges } from "./AssetPeriodGapChanges";
 import type { RentalCatalogPageContext } from "./page-context";
 import { assetExitLocation, rentalAssetLocation, RENTAL_CATALOG_PAGES } from "./pages";
 import { UtilizationPanel } from "./UtilizationPanel";
@@ -389,7 +390,7 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       { key: "returned", label: t("净回款"), value: money(payback.netReturned) },
       { key: "remaining", label: t("投入减净回款"), value: money(payback.remaining) },
       { key: "first", label: t("首次覆盖"), value: payback.firstCoveredAt
-        ? openMonth(payback.firstCoveredAt.slice(0, 7), "investment", payback.firstCoveredAt) : "—" }
+        ? openMonth(businessDateKey(payback.firstCoveredAt, view.timeZone).slice(0, 7), "investment", at(payback.firstCoveredAt)) : "—" }
     ]} /></ListSection>
     <ListSection title={t("本月回本相关流水")}>{fromExit !== null && tab === "investment" ? exitEntries(cashEvents) : entries(cashEvents)}</ListSection>
     <ListSection title={t("实际交接与处置回款")} extra={origin(assetExitLocation(), "资产退出", exitFilter)}>
@@ -510,20 +511,27 @@ export function AssetPeriodLedger({ context, view, can, check, open, disabled, t
       ]} /> : <p>{t("尚未配置关期规则")}</p>}
       {!closed && policy?.closeEnabled && (!current.gaps.length || policy.allowPartial) && act({ action: "close", view })}
     </ListSection>
-    <ListSection title={t("待调差额")} extra={<>{toggle}{view.pendingAdjustment.length > 0 && act({ action: "adjust", view })}</>}>{entries(view.pendingAdjustment)}</ListSection>
+    <ListSection title={t("待调差额")} extra={<>{toggle}{act({ action: "adjust", view })}</>}>
+      <AssetPeriodGapChanges view={view} reviewGap={reviewGap} />
+      {view.pendingAdjustment.length ? entries(view.pendingAdjustment) : <p className="muted">{t("未列示金额调整分录")}</p>}
+    </ListSection>
     <ListSection title={t("调整履历")}><Table dataSource={view.adjustments} rowKey="revision" scroll={{ x: "max-content" }} pagination={{ pageSize: 10 }}
       compactRow={compact ? row => <RecordDetailStack>
         <RecordFacts items={[
           { key: "month", label: t("归属月份"), value: openMonth(row.month, "adjusted") },
           { key: "adjustment", label: t("调整月份"), value: openMonth(row.adjustmentMonth, "close") },
-          { key: "revision", label: t("修订"), value: row.revision }, { key: "recorded", label: t("登记时间"), value: at(row.recordedAt) }
+          { key: "revision", label: t("修订"), value: row.revision }, { key: "recorded", label: t("登记时间"), value: at(row.recordedAt) },
+          { key: "entries", label: t("金额调整分录"), value: row.entries.length || t("未列示金额调整分录") }
         ]} />
-        <RecordDisclosure title={t("归属明细")}>{entries(row.entries)}</RecordDisclosure>
+        {row.entries.length ? <RecordDisclosure title={t("归属明细")}>{entries(row.entries)}</RecordDisclosure>
+          : <p className="muted">{t("无金额分录的调整仍保留原修订。缺口清单按对应关期或调整版核对。")}</p>}
       </RecordDetailStack> : undefined} columns={[
       { title: t("归属月份"), render: (_, row) => openMonth(row.month, "adjusted") },
       { title: t("调整月份"), render: (_, row) => openMonth(row.adjustmentMonth, "close") }, { title: t("修订"), dataIndex: "revision" },
-      { title: t("登记时间"), render: (_, row) => at(row.recordedAt) }
-    ]} expandable={compact ? undefined : { expandedRowRender: row => entries(row.entries) }} /></ListSection>
+      { title: t("登记时间"), render: (_, row) => at(row.recordedAt) },
+      { title: t("金额调整分录"), render: (_, row) => row.entries.length || t("未列示金额调整分录") }
+    ]} expandable={compact ? undefined : { expandedRowRender: row => row.entries.length ? entries(row.entries)
+      : <p className="muted">{t("无金额分录的调整仍保留原修订。缺口清单按对应关期或调整版核对。")}</p> }} /></ListSection>
   </RecordDetailStack>;
   return <>
     {handoverGaps.length > 0 && tab !== "preview" && <Alert type="warning" title={t("批次交接待核")}

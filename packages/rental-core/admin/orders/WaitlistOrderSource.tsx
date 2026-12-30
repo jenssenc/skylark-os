@@ -50,7 +50,7 @@ export function OriginalQuote({ row, scope, allowed, date, timeZone, product, pl
         || ((!fromReport || row.orderId) && (quote.consumedOrderId ?? undefined) !== row.orderId)
         || !quote.currency || !Array.isArray(request.lines) || !request.lines.length)
         throw new Error(t("原报价与候补不符，请刷新候补核对"));
-      return { number: quote.quoteNo || quote.id, currency: quote.currency, payable: quote.payableAmount,
+      return { number: quote.quoteNo || quote.id, expiresAt: quote.expiresAt, currency: quote.currency, payable: quote.payableAmount,
         deposit: quote.depositAmount, preAuth: quote.preAuthAmount, receivable: quote.receivableAmount,
         start: request.startAt, end: request.endAt, pickup: request.fulfillmentLocationId,
         back: request.returnLocationId ?? request.fulfillmentLocationId, mode: request.fulfillmentMode,
@@ -60,8 +60,9 @@ export function OriginalQuote({ row, scope, allowed, date, timeZone, product, pl
   if (!allowed() || !quoteId) return null;
   const value = query.isSuccess && !query.isPlaceholderData && query.fetchStatus === "idle" ? query.data : undefined;
   return <QueryState loading={query.isPending || query.isFetching} error={query.error} onRetry={() => query.refetch({ throwOnError: true })}>
-    {value && <ListSection title={value.number}>
+    {value && <ListSection title={t("原正式报价") + " · " + value.number}>
       <RecordFacts items={[
+        { key: "expiry", label: t("正式报价有效至"), value: date(value.expiresAt) + " · " + timeZone, wide: true },
         { key: "time", label: t("租期"), value: date(value.start) + " — " + date(value.end) + " · " + timeZone },
         { key: "locations", label: t("取还地点"), value: place(value.pickup) + " → " + place(value.back) },
         { key: "method", label: t("履约方式"), value: t(detailFulfillmentLabels[value.mode]) },

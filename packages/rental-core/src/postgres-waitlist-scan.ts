@@ -4,7 +4,6 @@ import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS } from "./allocation-policy";
 import { businessDateKey, businessInstantAt, isValidTimeZone } from "./business-day";
 import { postgresUtc } from "./postgres-utc";
-import { rentalDueJobIntervalMs } from "./postgres-due-jobs";
 import { RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { saveWaitRevisions, waitNoticeObservation, waitOrderBound, waitRevisionSnapshot, type WaitRow } from "./postgres-waitlist";
@@ -13,12 +12,19 @@ import { waitIntentSource, waitOrderProofs } from "./postgres-waitlist-order";
 import type { WaitAuthority, WaitScope, WaitTx } from "./waitlist-authority";
 import type { WaitlistCandidate } from "./waitlist";
 
+type WaitOrderPosition = { createdAt: Date; quoteId: string };
+type WaitOrderScan = { after: WaitOrderPosition; through: WaitOrderPosition };
+// 仅保存本应用的扫描位置，不保存授权或成交事实。每轮固定上界，新增行留待下一轮，
+// 避免不断追加的尾页使本轮跳过的忙锁/缺证行永远得不到回查；重启从头核原账即可。
+const waitOrderScans = new WeakMap<WaitAuthority, Map<string, WaitOrderScan>>();
+
 /** 正常交易与转化同提交。只修有完整旧来源、订单消费和原交易收据的投影；不从最新订单认领来源。 */
-async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
+async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previous?: WaitOrderScan; next?: WaitOrderScan }) {
   const { tenantId, workspaceId } = scope;
-  // 只按选择、意向和历史的缺口分页，不为已完成的历史订单展开每份候选 JSON。
-  // 锁定本页后按原键成批复核整份候选、报价、消费、原订单及收据。缺证只跳过，不据此改写。
-  const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string; quoteId: string }>>(sql`WITH candidates AS MATERIALIZED (
+  const previous = scan.previous;
+  // 每次实际执行续读最多 20 个原选择，不依赖全局时钟或候选总数取模。
+  // 先读取轻量页及续读位置，再 SKIP LOCKED：忙锁、缺证也算本页已探查，不能钉住后面的合法原单。
+  const page = await tx.$queryRaw<Array<WaitOrderPosition & { throughAt: Date; throughQuoteId: string }>>(sql`WITH candidates AS MATERIALIZED (
     SELECT s."quoteId",s."createdAt"
     FROM rental_waitlist_selections s
     ${waitIntentSource}
@@ -28,12 +34,21 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
       AND (s."orderId" IS NULL
         OR (i."orderId" IS NULL AND i.status='active' AND i.revision=s.revision)
         OR (i."orderId"=s."orderId" AND i.status='converted' AND i.revision=s.revision+1 AND h.revision IS NULL))
-    ), batch AS (
-      SELECT "quoteId" FROM candidates ORDER BY "createdAt","quoteId" LIMIT 20
-      OFFSET (SELECT (floor(extract(epoch FROM statement_timestamp()) * 1000 / ${rentalDueJobIntervalMs()}::numeric)::bigint
-        % GREATEST(1,(count(*)+19)/20))*20 FROM candidates)
-    ) SELECT s."customerId",s."orderOperationId" AS "operationId",s."quoteId" FROM rental_waitlist_selections s
-      JOIN batch b ON b."quoteId"=s."quoteId" WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
+    ), ceiling AS (${previous ? sql`SELECT ${postgresUtc(previous.through.createdAt)} AS "createdAt",${previous.through.quoteId}::text AS "quoteId"`
+      : sql`SELECT "createdAt","quoteId" FROM candidates ORDER BY "createdAt" DESC,"quoteId" DESC LIMIT 1`})
+    SELECT c."quoteId",c."createdAt",ceiling."createdAt" AS "throughAt",ceiling."quoteId" AS "throughQuoteId"
+      FROM candidates c CROSS JOIN ceiling
+      WHERE (c."createdAt",c."quoteId")<=(ceiling."createdAt",ceiling."quoteId")
+        ${previous ? sql`AND (c."createdAt",c."quoteId")>(${postgresUtc(previous.after.createdAt)},${previous.after.quoteId}::text)` : sql``}
+      ORDER BY c."createdAt",c."quoteId" LIMIT 20`);
+  const last = page.at(-1);
+  scan.next = last ? { after: { createdAt: last.createdAt,quoteId: last.quoteId },
+    through: { createdAt: last.throughAt,quoteId: last.throughQuoteId } } : undefined;
+  if (!page.length) return;
+  const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string; quoteId: string }>>(sql`
+    SELECT s."customerId",s."orderOperationId" AS "operationId",s."quoteId" FROM rental_waitlist_selections s
+      WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
+        AND s."quoteId" IN (${join(page.map(row => row.quoteId))})
       ORDER BY s."createdAt",s."quoteId" FOR UPDATE OF s SKIP LOCKED`);
   if (!pending.length) return;
   // 先按稳定顺序锁住本页意向。正在办理的行留至下一轮，不能把未锁到误当作即时找货。
@@ -60,7 +75,8 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope) {
     if (intentId && !row) continue;
     const history = byQuote.get(quoteId);
     const at = proof.convertedAt ?? history?.occurredAt ?? (row?.orderId ? row.updatedAt : createdAt);
-    if (at < createdAt || row && (row.customerId !== customerId || !revision || row.expiresAt <= at || (row.orderId
+    // 到期只约束原订单成立时点；已有合法原单的关联和历史可在到期后补齐。
+    if (at < createdAt || row && (row.customerId !== customerId || !revision || row.expiresAt <= createdAt || (row.orderId
       ? row.orderId !== orderId || row.status !== "converted" || row.revision !== revision+1 || row.updatedAt.getTime() !== at.getTime()
       : row.revision !== revision || row.status !== "active" || row.updatedAt > createdAt))) continue;
     if (history && (!row || !revision || !history.original || history.revision !== revision + 1 || history.occurredAt.getTime() !== at.getTime()
@@ -379,17 +395,22 @@ function interruptedSupply({ tenantId, workspaceId }: WaitScope) {
 
 export async function scanWaitlist(access: WaitAuthority, tenantId: string, workspaceId: string) {
   if (!hasRentalBusinessTenantFence()) throw new ForbiddenException("缺少当前作业准入");
+  let scans = waitOrderScans.get(access);
+  if (!scans) { scans = new Map(); waitOrderScans.set(access,scans); }
+  const key = JSON.stringify([tenantId,workspaceId]), previous = scans.get(key);
+  const scan: { previous?: WaitOrderScan; next?: WaitOrderScan } = { previous };
   try {
     await access.db.$transaction(async tx => {
       await lockRentalBusinessTenant(tx, tenantId);
       await access.entitlement(tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.waitlist);
-      await reconcileWaitOrders(tx, { tenantId, workspaceId });
+      await reconcileWaitOrders(tx, { tenantId, workspaceId },scan);
       const expired = await tx.$queryRaw<WaitRow[]>(sql`WITH due AS MATERIALIZED (
           SELECT i.id,i.revision FROM rental_waitlist_intents i WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
             AND status IN ('paused','active') AND "expiresAt"<=(statement_timestamp() AT TIME ZONE 'UTC')
             AND NOT ${waitOrderBound} ORDER BY "expiresAt",id LIMIT 50 FOR UPDATE OF i SKIP LOCKED)
         UPDATE rental_waitlist_intents i SET status='expired',"activeKey"=NULL,revision=i.revision+1,"updatedAt"=i."expiresAt"
         FROM due d WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i.id=d.id AND i.revision=d.revision
+          AND NOT ${waitOrderBound}
         RETURNING i.*`);
       await saveWaitRevisions(tx, expired.map(row => ({ row,
         event: { source: "system", actorId: "waitlist.expiry", action: "expire", operationId: row.id } })));
@@ -421,6 +442,12 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
           AND p.supply=swept.supply AND p."dispatchedAt" IS NULL AND p.reason IS NULL`);
       await lockRentalBusinessTenant(tx, tenantId);
     }, { isolationLevel: "ReadCommitted", timeout: 15000 });
+    // 只有原事务成功返回才发布进度。回滚或失联保持旧位置；迟到调用不能覆盖已经推进的扫描。
+    // 读完本轮上界后清除位置，下次从头复核忙锁/缺证行以及后来新增的选择。
+    if (scans.get(key) === previous) {
+      if (scan.next) scans.set(key,scan.next);
+      else scans.delete(key);
+    }
   } catch (error) {
     // 未选装空间没有待触发业务，其他准入或数据异常仍由原调度器记录。
     if (!(error instanceof ForbiddenException) || (error.getResponse() as { code?: string }).code !== "RENTAL_INDUSTRY_NOT_ENABLED") throw error;

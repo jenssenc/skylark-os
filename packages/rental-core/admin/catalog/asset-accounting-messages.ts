@@ -1,8 +1,15 @@
 import type { AdminMessages } from "@rental-os/platform-admin/locale";
-import type { AssetAccountingIssue, AssetPeriodAmounts } from "@rental-os/rental-core";
+import type { AssetAccountingIssue, AssetPeriodAmounts, AssetReportRow } from "@rental-os/rental-core";
 
 export const reportBases = { current: "实时预览", closed: "关期原版", adjusted: "含调整版", recorded: "按登记月" };
-export const reportTaxes = { tax_included: "含税", unspecified: "未指定", mixed: "混合税口径" };
+export const reportTaxes: Record<AssetReportRow["taxBasis"], string> = {
+  tax_included: "含税", tax_excluded: "未税", exempt: "免税", unspecified: "未指定", mixed: "混合税口径"
+};
+export function reportTaxLabel(value: unknown) {
+  if (value == null || value === "") return "未提供税口径";
+  if (typeof value === "string" && Object.hasOwn(reportTaxes, value)) return reportTaxes[value as keyof typeof reportTaxes];
+  return "税口径待核实";
+}
 export const accountingMetrics: Record<keyof AssetPeriodAmounts, string> = {
   rent: "归属租金", capital: "资本化成本", expense: "日常费用", depreciation: "管理折旧", impairment: "减值",
   received: "实收", refunded: "客户实退", voided: "核销冲销", capitalPaid: "资本实付", expensePaid: "经营实付",
@@ -23,7 +30,7 @@ export const lotHandoverGaps = {
 export const gapLabels: Record<string, string> = {
   ...accountingIssues,
   ...lotHandoverGaps,
-  not_closed: "未关期", adjustment_pending: "尚有待调差额",
+  not_closed: "未关期", adjustment_pending: "关期有待调整",
   order_changed_after_cutoff: "订单在截至时点后有变更", later_attribution: "归属登记晚于截至时点",
   ownership_missing: "缺少权属依据", activation_missing: "启用时间缺失", acquisition_pending: "取得成本待确认",
   acquisition_registration_missing: "缺少取得登记", acquisition_registration_conflict: "取得登记存在冲突",
@@ -38,6 +45,25 @@ export const gapLabels: Record<string, string> = {
 export const accountingGap = (code: string) => Object.hasOwn(gapLabels, code) ? gapLabels[code] : code;
 
 export const rentalAssetAccountingMessages: AdminMessages = {
+  "关期差异": "Close-period differences",
+  "核对缺口变化": "Review gap changes",
+  "关期有待调整": "A period adjustment is pending",
+  "比较基准": "Comparison baseline",
+  "金额调整分录": "Monetary adjustment entries",
+  "未列示金额调整分录": "No monetary adjustment entries listed",
+  "无金额分录的调整仍保留原修订。缺口清单按对应关期或调整版核对。": "Adjustments without monetary entries retain their original revision. Review gaps in the corresponding closed or adjusted snapshot.",
+  "上次含调整版": "Latest adjusted snapshot",
+  "比较版本截至时点": "Baseline as of",
+  "当前核对截至时点": "Current review as of",
+  "比较版本缺口": "Gaps in the baseline",
+  "当前可见缺口": "Currently visible gaps",
+  "本次新增缺口": "Newly listed gaps",
+  "本次不再列示的缺口": "Gaps no longer listed",
+  "未列示待核缺口": "No review gaps listed",
+  "本次无金额调整分录，仅核对缺口变化。": "There are no monetary adjustment entries. Review the changes to the listed gaps.",
+  "与比较版本的可见缺口一致。": "Visible gaps match the baseline.",
+  "缺口清单沿本次受权投影核对。调整追加到开放月份，关期原版继续保留。": "Review gaps within the currently authorized projection. Adjustments are appended to an open month and preserve the original closed snapshot.",
+  "将本次待调分录及可见缺口变化登记到开放月份，原关期版本继续保留。": "Record the pending entries and changes to visible gaps in an open month, preserving the original closed snapshot.",
   "原批次已拆并，仅供追溯": "This lot was split or merged. Its history is read-only.",
   "原实付逐批归属待核": "Allocation of the original payments to each lot needs review",
   "原折旧或已结期间待核": "Original depreciation or closed periods need review",
@@ -109,6 +135,9 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "经营对象目录": "Asset directory",
   "期间汇总": "Period report",
   "全筛选汇总": "Totals for all matching periods",
+  "金额按有值对象月合计，核清情况请结合全组待核数和原件核对。": "Totals use monthly records with a value. Review the group's outstanding checks and original records to assess completeness.",
+  "有值 {count} / 全组 {total} 对象月": "Value in {count} / {total} group monthly records",
+  "全组待核 {count} 对象月": "{count} monthly records in the group need review",
   "导出全部明细": "Export all matching rows",
   "起止月份": "Months, inclusive",
   "核对口径": "Reporting basis",
@@ -125,6 +154,10 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "待核对象月数": "Monthly records to review",
   "按待核原因筛选前的对象月数": "Monthly records by issue before filtering by reason",
   "混合税口径": "Mixed tax treatment",
+  "未提供税口径": "Tax treatment not provided",
+  "税口径待核实": "Tax treatment unverified",
+  "未税": "Tax excluded",
+  "未指定": "Unspecified",
   "未关期": "Open period",
   "尚有待调差额": "Outstanding adjustments",
   "本月尚未关期，暂无已结数据": "This month has no closing snapshot yet.",
@@ -137,6 +170,7 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "一次最多核对100个对象和1200个对象月，可按月份、地点、型号或对象编号缩小范围。": "Review up to 100 assets or lots and 1,200 monthly records at a time. Narrow the date range or filter by location, model or ID.",
   "一次最多核对一百个经营对象，请按地点、型号或具体对象缩小范围": "Review up to 100 operating targets at a time. Filter by location, model or target ID.",
   "一次最多核对一千个经营对象，请按地点、型号或具体对象缩小范围": "Review up to 1,000 operating targets at a time. Filter by location, model or target ID.",
+  "一次最多核对一千个经营对象、一万二千个对象月，请缩小范围": "Review up to 1,000 operating targets and 12,000 monthly records. Narrow the filters.",
   "可按月份、地点、型号或对象编号缩小范围后重新查询。": "Narrow the months, location, model or target ID and run the report again.",
   "投入减净回款": "Investment minus net returns",
   "本月回本相关流水": "Cash movements affecting payback this month",
@@ -158,6 +192,7 @@ export const rentalAssetAccountingMessages: AdminMessages = {
   "原单当前分录": "Current entry on the original order",
   "当前原单未匹配到该期间分录，请核对原版本和后续调整。": "The current order has no matching entry. Check the original period and subsequent adjustments.",
   "原核销冲销流水号": "Original allocation reversal ID",
+  "核销冲销时间": "Allocation reversed at",
   "折旧政策待登记": "Depreciation policy pending",
   "折旧成本依据已变化": "The depreciation cost basis changed",
   "交接与已确认期初净值不符，需复核": "Review the handovers against the confirmed opening book value.",

@@ -7,14 +7,19 @@ import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import type { RentalBusinessFactStore } from "./postgres-business-facts";
 import { assertQuoteReadAccess } from "./server-quote-access";
 import { assertPlaces, type WaitActor, type WaitTx } from "./waitlist-authority";
-import { waitLocations } from "./waitlist-validation";
-import { WaitStore, waitNoticeObservation, waitNoticeSource, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
+import { demandSchema, operation, waitDemandKey, waitLocations, waitServiceIdsUnique } from "./waitlist-validation";
+import { waitlistCandidateMatchesQuote } from "./waitlist-matching";
+import { readWaitPricePreview } from "./waitlist-price-preview";
+import { readWaitServicePreview } from "./waitlist-service-preview";
+import { waitOrderProgress } from "./postgres-waitlist-progress";
+import { effectiveStatus, WaitStore, waitNoticeObservation, waitNoticeSource, waitOrderBound, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
 import { listedWaitOrders, originalQuote, readableWaitQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource,
-  waitOrderProof, waitOrderTimeline, waitQuoteHasOtherOrder, type WaitConversionSelection } from "./postgres-waitlist-order";
+  waitKey, waitOrderProof, waitOrderTimeline, waitOtherSelectionBound, waitQuoteHasOtherOrder, waitSelectionDeadline, type WaitConversionSelection, type WaitListedOrder } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
 import { WAITLIST_ANALYZE, WAITLIST_NOTICE_REASONS, type WaitlistConversionPage, type WaitlistConversionQuery } from "./waitlist";
 import { readWaitConversions } from "./postgres-waitlist-conversions";
-import type { WaitlistDetail, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
+import { readWaitObservationViews, waitMatchObservationSource, waitOriginalObservationSource } from "./postgres-waitlist-observations";
+import type { WaitlistCandidate, WaitlistDetail, WaitlistNoticeAssessment, WaitlistQuoteSelection, WaitlistStaffListQuery, WaitlistOpportunity, WaitlistOrderSource, WaitlistPage, WaitlistPaging, WaitlistPeriod, WaitlistReceipt, WaitlistStatistics } from "./waitlist";
 
 export async function waitFilter(store: WaitStore, tx: WaitTx, actor: WaitActor, customerId?: string) {
   if (customerId) await store.access.visible(tx, actor, customerId, []);
@@ -37,6 +42,11 @@ interface Notice {
   id: string; revision: number; observedAt: Date; expiresAt: Date; reason: string | null; logId: string | null;
   dispatchedAt: Date | null; nextAttemptAt: Date | null; evidence: boolean; receiptQueryable: boolean;
   openedAt: Date | null; acceptedAt: Date | null; deliveredAt: Date | null; status: string | null;
+}
+class WaitlistSelectionIncomplete extends ConflictException {
+  constructor(operationId: string) {
+    super({ message: "原报价选择依据不完整，请按原操作号只读核对", state: "unknown", operationId, retryable: false });
+  }
 }
 // 受理时点取原发送结果，送达还要有原渠道回执。查询回执未知时可保留已核受理，不从打开反推送达。
 const noticeEvidence = sql`(
@@ -66,14 +76,14 @@ const noticeRows = sql`SELECT p.id,p.revision,p."intentId",COALESCE(o."observedA
   LEFT JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
   JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId" AND i."workspaceId"=p."workspaceId" AND i.id=p."intentId" AND i."customerId"=p."customerId"
   LEFT JOIN rental_notification_logs l ON ${waitNoticeSource}`;
-function noticeView(row: Notice, currentRevision: number): WaitlistOpportunity {
+function noticeView(row: Notice, currentRevision: number, at = new Date()): WaitlistOpportunity {
   if (!row.evidence) {
     return { opportunityId: row.id, revision: row.revision, observedAt: row.observedAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
       status: "unknown", reason: "invalid_source" };
   }
   // 机会关闭不覆盖已开始的运输事实。未派发的限频等待仍在原队列，撤权/超期拦截不算渠道失败。
   const invalid = row.reason !== null ? WAITLIST_NOTICE_REASONS.find(code => code === row.reason) ?? "notice_unavailable"
-    : row.revision !== currentRevision ? "intent_changed" : row.expiresAt <= new Date() ? "opportunity_expired" : undefined;
+    : row.revision !== currentRevision ? "intent_changed" : row.expiresAt <= at ? "opportunity_expired" : undefined;
   const deferred = row.status === "failed" && !!row.nextAttemptAt && !row.dispatchedAt;
   const status = !row.logId ? invalid ? "skipped" : "pending" : row.status === "delivered" ? "delivered"
     : row.status === "sent" || row.status === "delivery_pending" ? "accepted"
@@ -84,6 +94,87 @@ function noticeView(row: Notice, currentRevision: number): WaitlistOpportunity {
   return { opportunityId: row.id, revision: row.revision, status, observedAt: row.observedAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
     openedAt: row.openedAt?.toISOString(), acceptedAt: row.acceptedAt?.toISOString(), deliveredAt: row.deliveredAt?.toISOString(),
     reason: reason ?? (status === "failed" ? "channel_failed" : status === "unknown" ? "delivery_unknown" : undefined) };
+}
+type ObservationViews = Awaited<ReturnType<typeof readWaitObservationViews>>;
+function safeAssessmentOpportunity(notice: WaitlistOpportunity): WaitlistOpportunity {
+  // 后台候补查看权不开放通知配置、联系方式或派发人的权限细节。原任务管理仍由其原权限控制。
+  const reason = notice.reason;
+  return { ...notice, reason: reason === "authority_changed" || reason === "permission_unavailable"
+    || reason === "contact_changed" || reason === "contact_unavailable" || reason === "invalid_source" ? "notice_unavailable" : reason };
+}
+function storedNoticeAfter(value: string | null, observedAt: string) {
+  if (!value) return;
+  const at = new Date(value), observed = Date.parse(observedAt);
+  return Number.isFinite(at.getTime()) && at.toISOString() === value && at.getTime()>observed ? at : undefined;
+}
+/** 页内只查一次。只读本修订/供给的原任务与原预览，没有机会不等于从未发过，也不在查询时重算发送许可。 */
+async function readNoticeAssessments(tx: WaitTx, actor: WaitActor, rows: readonly WaitRow[], views: ObservationViews, at: Date) {
+  const result = new Map<string, WaitlistNoticeAssessment>();
+  const identity = getRequestIdentity();
+  if (!rows.length || actor.client || identity?.audience !== "operator" || identity.staffApi) return result;
+  const targets = rows.map(row => ({ id: row.id, customerId: row.customerId, revision: row.revision, supply: row.supply,
+    demandKey: row.demandKey, locationId: row.locationId, updatedAt: row.updatedAt.toISOString(),
+    snapshot: { status: row.status, fields: row.fields, queuedAt: row.queuedAt.toISOString(), expiresAt: row.expiresAt.toISOString() } }));
+  type Entry = Notice & { intentId: string; opportunityId: string | null; currentEvidence: boolean | null };
+  const notices = await tx.$queryRaw<Entry[]>(sql`SELECT t.id AS "intentId",n.id AS "opportunityId",n.revision,n."observedAt",n."expiresAt",
+      n.reason,n."logId",n."dispatchedAt",n."nextAttemptAt",n.evidence,n."receiptQueryable",n."openedAt",n."acceptedAt",n."deliveredAt",n.status,
+      c.revision IS NOT NULL AND c.snapshot->>'status'=t.snapshot->>'status' AND c.snapshot->'fields'=t.snapshot->'fields'
+        AND c.snapshot->>'queuedAt'=t.snapshot->>'queuedAt' AND c.snapshot->>'expiresAt'=t.snapshot->>'expiresAt'
+        AND to_char(c."occurredAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')=t."updatedAt" AS "currentEvidence"
+    FROM jsonb_to_recordset(CAST(${JSON.stringify(targets)} AS JSONB))
+      t(id text,"customerId" text,revision integer,supply integer,"demandKey" text,"locationId" text,"updatedAt" text,snapshot jsonb)
+    LEFT JOIN rental_waitlist_revisions c ON c."tenantId"=${actor.tenantId} AND c."workspaceId"=${actor.workspaceId}
+      AND c."intentId"=t.id AND c.revision=t.revision
+    LEFT JOIN LATERAL (${noticeRows} WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
+      AND p."intentId"=t.id AND p."customerId"=t."customerId" AND p.revision=t.revision AND p.supply=t.supply
+      AND p."demandKey"=t."demandKey" AND p."locationId"=t."locationId" LIMIT 1) n ON TRUE`);
+  const byIntent = new Map(notices.map(row => [row.intentId,row]));
+  for (const row of rows) {
+    const entry = byIntent.get(row.id), view = views.get(row.id), matched = view?.lastMatch;
+    const base = { revision: row.revision, asOf: at.toISOString() };
+    const opportunity = entry?.opportunityId ? safeAssessmentOpportunity(noticeView({ ...entry, id: entry.opportunityId },row.revision,at)) : undefined;
+    const originalTask = opportunity && !!entry?.logId;
+    // 任一运输阶段都沿原任务保持，不以新观察、到期或撤回推断原消息未发送。
+    const task = originalTask ? { opportunity } : {};
+    const unknown: WaitlistNoticeAssessment = { ...base,...task,state:"unknown" };
+    if (entry?.currentEvidence !== true || opportunity && entry.evidence !== true) { result.set(row.id,unknown); continue; }
+    if (effectiveStatus(row,at) !== "active" || row.fields.consent?.sms !== true) {
+      result.set(row.id,{ ...base,...task,state:opportunity?.status === "unknown" ? "unknown" : "recorded",source:"revision",recordedAt:row.updatedAt.toISOString(),
+        reason: effectiveStatus(row,at) !== "active" ? "intent_changed" : "not_consented" }); continue;
+    }
+    const evidence = view?.matchEvidence;
+    // 恢复但限频时尚未递增 supply，查到的可能是上一条已发机会。最新预览有独立依据，不能冒充本次已发送。
+    if (matched?.revision === row.revision && evidence?.source === "preview" && evidence.noticeAfter !== null && matched.status === "available") {
+      const after = storedNoticeAfter(evidence.noticeAfter,matched.observedAt);
+      if (!after || opportunity && opportunity.observedAt>=matched.observedAt) { result.set(row.id,unknown); continue; }
+      const ongoing = after>at;
+      result.set(row.id,{ ...base,state:ongoing ? "recorded" : "recheck_required",source:"observation",observedAt:matched.observedAt,
+        reason:"frequency_limited",recheckNotBefore:after<row.expiresAt ? after.toISOString() : undefined }); continue;
+    }
+    if (view?.lastMatchState === "unknown") { result.set(row.id,unknown); continue; }
+    if (originalTask) {
+      if (matched && matched.observedAt>opportunity.observedAt) {
+        const pending = row.available && (opportunity.status === "queued" || opportunity.status === "unknown");
+        result.set(row.id,{ ...base,...(pending ? task : {}),state:pending && opportunity.status === "unknown" ? "unknown" : "recheck_required",
+          source:"observation",observedAt:matched.observedAt }); continue;
+      }
+      const defer = entry.nextAttemptAt && entry.nextAttemptAt<entry.expiresAt && entry.nextAttemptAt>=entry.observedAt
+        && !entry.dispatchedAt && opportunity.status === "queued" ? entry.nextAttemptAt.toISOString() : undefined;
+      const expired = !entry.dispatchedAt && entry.expiresAt<=at;
+      result.set(row.id,{ ...base,opportunity,state:opportunity.status === "unknown" ? "unknown" : expired ? "recheck_required" : "recorded",source:"opportunity",
+        observedAt:opportunity.observedAt,reason:expired ? "opportunity_expired" : opportunity.reason,recheckNotBefore:defer }); continue;
+    }
+    if (!matched) { result.set(row.id,unknown); continue; }
+    if (matched.revision !== row.revision) {
+      result.set(row.id,{ ...base,state:"recheck_required",source:"observation",observedAt:matched.observedAt }); continue;
+    }
+    if (opportunity && opportunity.observedAt>=matched.observedAt) {
+      result.set(row.id,{ ...base,opportunity,state:entry.expiresAt<=at ? "recheck_required" : "recorded",source:"opportunity",
+        observedAt:opportunity.observedAt,reason:entry.expiresAt<=at ? "opportunity_expired" : opportunity.reason }); continue;
+    }
+    result.set(row.id,{ ...base,state:"recheck_required",source:"observation",observedAt:matched.observedAt });
+  }
+  return result;
 }
 /** 不在幂等收据内冻结运输状态。只认原批次本人确认的每个原任务，范围缩小后不返回残缺的成功清单。 */
 export async function batchReceipt(store: WaitStore, tx: WaitTx, actor: WaitActor, receipt: WaitlistReceipt): Promise<WaitlistReceipt> {
@@ -188,29 +279,118 @@ export class WaitRead {
   constructor(private readonly store: WaitStore, private readonly core: InsightCore,
     private readonly quotes: Pick<RentalBusinessFactStore<WaitTx>, "findQuote">) {}
 
-  private pageOrders(tx: WaitTx, actor: WaitActor, ids: string[]) {
-    return listedWaitOrders(tx, actor, actor.client || orderPermission() ? ids : [], orders => visibleOrders(tx, actor, orders));
+  private async pageOrders(tx: WaitTx, actor: WaitActor, rows: readonly (WaitRow & { orderBound: boolean })[]) {
+    const result = await listedWaitOrders(tx, actor, actor.client || orderPermission() ? rows.map(row => row.id) : [],
+      orders => visibleOrders(tx, actor, orders));
+    // 无原订单读权不开放订单号；候补自身的已有绑定仍须阻断“空订单号即未成交”的推断。
+    for (const row of rows) if (!result.has(row.id)) result.set(row.id,{ orderState:
+      row.orderBound || row.orderId !== null || row.status === "converted" ? "unknown" : "not_observed" });
+    return result;
+  }
+
+  /** 恢复本人已做的选择，不重新查货、不报价，也不把旧选择改成今天的匹配结果。 */
+  private async selectionIn(tx: WaitTx, actor: WaitActor, quoteId: string): Promise<WaitlistQuoteSelection> {
+    if (!actor.client) throw new ForbiddenException("报价选择只供本人读取");
+    const missing = () => new NotFoundException("未找到本人可核对的原报价选择");
+    const rows = await tx.$queryRaw<Array<{ intentId: string | null; revision: number | null; quoteOperationId: string;
+      orderOperationId: string | null; orderKey: string | null; candidate: WaitlistCandidate; demand: unknown; demandKey: string; intentExpiresAt: string | null;
+      valid: boolean; expired: boolean | null; selectionExpiresAt: Date | null; bound: boolean; sourceBound: boolean; sourceCurrent: boolean }>>(sql`SELECT s."intentId",s.revision,s."quoteOperationId",s."orderOperationId",s."orderKey",s.candidate,
+        v.id IS NOT NULL AND q.id IS NOT NULL AS valid,
+        CASE WHEN s."intentId" IS NULL THEN v.result->'demand' ELSE source_revision.snapshot#>'{fields,demand}' END AS demand,
+        source_revision.snapshot->>'expiresAt' AS "intentExpiresAt",v."demandKey",${waitSelectionDeadline} AS "selectionExpiresAt",
+        (${waitSelectionDeadline})<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired,
+        (s."orderKey" IS NOT NULL OR s."orderOperationId" IS NOT NULL OR s."orderRequest" IS NOT NULL OR s."orderId" IS NOT NULL
+          OR q."consumedAt" IS NOT NULL OR q."consumedOrderId" IS NOT NULL OR EXISTS (
+            SELECT 1 FROM rental_orders placed WHERE placed."tenantId"=s."tenantId" AND placed."workspaceId"=s."workspaceId"
+              AND placed."quoteId"=s."quoteId")) AS bound,
+        (${waitOtherSelectionBound} OR EXISTS (SELECT 1 FROM rental_waitlist_intents current_intent
+          WHERE current_intent."tenantId"=s."tenantId" AND current_intent."workspaceId"=s."workspaceId" AND current_intent.id=s."intentId"
+            AND current_intent."orderId" IS NOT NULL)) AS "sourceBound",
+        (s."intentId" IS NULL OR EXISTS (SELECT 1 FROM rental_waitlist_intents current_intent
+          WHERE current_intent."tenantId"=s."tenantId" AND current_intent."workspaceId"=s."workspaceId" AND current_intent.id=s."intentId"
+            AND current_intent."customerId"=s."customerId" AND current_intent.revision=s.revision AND current_intent.status='active'
+            AND current_intent."orderId" IS NULL)) AS "sourceCurrent"
+        ${waitConversionSource}
+        WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${actor.actorId}
+          AND s."quoteId"=${quoteId} LIMIT 2`);
+    if (!rows.length) throw missing();
+    if (rows.length !== 1) throw new WaitlistSelectionIncomplete(rows[0].quoteOperationId);
+    const row = rows[0], demand = demandSchema.safeParse(row.demand);
+    const incomplete = () => new WaitlistSelectionIncomplete(row.quoteOperationId);
+    if (!row.valid || row.expired === null || !row.selectionExpiresAt || !demand.success || waitDemandKey(demand.data) !== row.demandKey
+      || (row.intentId === null) !== (row.revision === null)) throw incomplete();
+    await this.store.access.visible(tx, actor, actor.actorId, waitLocations(demand.data));
+    // 同一原号核过真实收据、原请求、报价归属与当前读权，再投影原选择。
+    const original = await this.store.original(tx, actor, row.quoteOperationId);
+    const quote = await this.quotes.findQuote(actor.tenantId, quoteId, tx);
+    if (!quote || quote.request.customerId !== actor.actorId) throw missing();
+    assertQuoteReadAccess(quote);
+    if (original.state !== "committed" || original.action !== "quote" || original.quote?.quoteId !== quoteId) throw incomplete();
+    const input = { tenantId: actor.tenantId, workspaceId: actor.workspaceId, customerId: actor.actorId, demand: demand.data,
+      ...(row.intentId && row.revision && row.intentExpiresAt ? { intentId: row.intentId, revision: row.revision, expiresAt: row.intentExpiresAt } : {}) };
+    const candidate = row.candidate;
+    // 重复服务无法交给原报价继续办理。保留原号/原单的历史核对路径，选择只返回待核，不静默合并或择一。
+    if (!waitServiceIdsUnique(candidate.request.services) || !waitServiceIdsUnique(candidate.servicePreview)
+      || !waitServiceIdsUnique(quote.serviceSnapshots)) throw incomplete();
+    if (candidate.allocations !== undefined && (!Array.isArray(candidate.allocations) || candidate.allocations.some(part =>
+      !part || typeof part.lineId !== "string" || !part.lineId || typeof part.itemGroupId !== "string" || !part.itemGroupId
+      || !Number.isSafeInteger(part.quantity) || part.quantity <= 0))) throw incomplete();
+    // 原件版本由匹配器统一识别；新身份包含逐行份额，旧原件不补造缺失映射。
+    if (row.intentId && (!row.revision || !row.intentExpiresAt)
+      || !waitlistCandidateMatchesQuote(input, candidate, quote)) throw incomplete();
+    const pricePreview = readWaitPricePreview(candidate);
+    const servicePreview = readWaitServicePreview(candidate);
+    const source = row.intentId && row.revision ? { source: "intent" as const, intentId: row.intentId, revision: row.revision }
+      : { source: "instant" as const };
+    const orderOperation = operation.safeParse(row.orderOperationId);
+    const orderOperationId = orderOperation.success && row.orderKey === "waitlist:" + waitKey(actor, orderOperation.data)
+      ? orderOperation.data : undefined;
+    const proof = row.bound && orderOperationId ? await waitOrderProof(tx, actor, actor.actorId, orderOperationId) : undefined;
+    if (proof && (proof.quoteId !== quoteId || !(await visibleOrders(tx, actor, [proof.orderId])).has(proof.orderId))) throw missing();
+    return { ...source, quoteOperationId: row.quoteOperationId, ...(orderOperationId ? { orderOperationId } : {}),
+      quotedAt: quote.createdAt, selectionExpiresAt: row.selectionExpiresAt.toISOString(), demand: demand.data,
+      candidate: { candidateId: candidate.candidateId, kind: candidate.kind, observedAt: candidate.observedAt,
+        expiresAt: candidate.expiresAt, request: candidate.request, differences: candidate.differences, basis: candidate.basis,
+        ...(pricePreview === undefined ? {} : { pricePreview }),
+        ...(servicePreview === undefined ? {} : { servicePreview }),
+        ...(candidate.allocations === undefined ? {} : { allocations: candidate.allocations.map(({ lineId, itemGroupId, quantity }) => ({ lineId, itemGroupId, quantity })) }) },
+      // 原报价始终可核，但同源另一次成交、当前修订变化或绑定缺证不能再显示为可继续的未消费选择。
+      // 仅本选择的原证明可带订单号；同源判断只传布尔值，不认领或泄露另一笔订单。
+      quote: original.quote, stage: proof ? "consumed" : row.bound || row.sourceBound ? "unknown"
+        : row.expired ? "expired" : row.sourceCurrent === true ? "unconsumed" : "unknown",
+      ...(proof ? { orderId: proof.orderId, ...(!proof.observedReceipt.associationPending ? {} : { associationPending: true as const }) } : {}) };
+  }
+  selection(actor: WaitActor, quoteId: string): Promise<WaitlistQuoteSelection> {
+    if (!actor.client) throw new ForbiddenException("报价选择只供本人读取");
+    return this.store.access.run(actor, tx => this.selectionIn(tx, actor, quoteId), "RepeatableRead");
   }
 
   /** 客户看本人报价；后台沿原报价读权核定。员工端没有单独的报价详情读口，代办不授予该权限。 */
-  private async visibleQuote(tx: WaitTx, actor: WaitActor, row: WaitRow & { orderBound: boolean }, orderId?: string):
-    Promise<Pick<WaitlistDetail, "quoteId" | "quoteStage" | "quoteExpiresAt"> | undefined> {
+  private async visibleQuote(tx: WaitTx, actor: WaitActor, row: WaitRow & { orderBound: boolean }, order: WaitListedOrder | undefined):
+    Promise<Pick<WaitlistDetail, "quoteId" | "quoteStage" | "quoteExpiresAt" | "selectionExpiresAt"> | undefined> {
     const identity = getRequestIdentity();
     if (!actor.client && (identity?.audience !== "operator" || identity.staffApi || !orderPermission() || identity.dataScope === "own")) return;
+    if (!order || order.orderState === "unknown") return;
+    const orderId = order.orderId;
     if ((row.orderId || row.orderBound) && !orderId) return;
-    // 先定位最新选择，后验原观察和报价。缺证时不能退回较旧一笔，也不能显示为从未报价。
-    const [selection] = await tx.$queryRaw<Array<{ quoteId: string; quoteOperationId: string; valid: boolean; expired: boolean;
+    // 未转单先保留最近两份原选择，内连接不得丢掉缺证的新记录后退回旧价；同毫秒不能用编号选赢家。
+    // 已转单只沿 pageOrders 核实的原订单定位实际消费的报价，关联尚待补齐也不改按“最新”排序。
+    const selections = await tx.$queryRaw<Array<{ quoteId: string; quoteOperationId: string; createdAt: Date; valid: boolean; expired: boolean | null; selectionExpiresAt: Date | null;
       originalOperationKey: string | null; originalInputHash: string | null }>>(sql`
-      SELECT s."quoteId",s."quoteOperationId",q."originalOperationKey",q."originalInputHash",
+      SELECT s."quoteId",s."quoteOperationId",s."createdAt",q."originalOperationKey",q."originalInputHash",
         v.id IS NOT NULL AND q.id IS NOT NULL AND NOT ${waitQuoteHasOtherOrder()}
           AND ${orderId ? sql`o.id=${orderId} AND r."orderId"=${orderId}` : sql`s."orderKey" IS NULL AND q."consumedAt" IS NULL AND q."consumedOrderId" IS NULL`} AS valid,
-        q."expiresAt"<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired ${waitConversionSource}
+        ${waitSelectionDeadline} AS "selectionExpiresAt",(${waitSelectionDeadline})<=(clock_timestamp() AT TIME ZONE 'UTC') AS expired ${waitConversionSource}
       WHERE s."tenantId"=${actor.tenantId} AND s."workspaceId"=${actor.workspaceId} AND s."customerId"=${row.customerId}
-        AND s."intentId"=${row.id} AND ${orderId ? sql`s."orderKey" IS NOT NULL` : sql`s.revision=${row.revision}`}
-      ORDER BY s."createdAt" DESC,s."quoteId" LIMIT 1`);
+        AND s."intentId"=${row.id} AND ${orderId ? sql`q."consumedOrderId"=${orderId} AND o.id=${orderId} AND r."orderId"=${orderId}` : sql`s.revision=${row.revision}`}
+      ${orderId ? sql`` : sql`ORDER BY s."createdAt" DESC`} LIMIT 2`);
+    const [selection,next] = selections;
     if (!selection) return orderId ? undefined : { quoteStage: "not_quoted" };
+    // 不检查第二份后退选较旧报价；最新缺证和同毫秒歧义均省略整组字段，保持只读原号入口可用。
+    if (!Number.isFinite(selection.createdAt.getTime()) || (orderId ? selections.length !== 1
+      : next?.createdAt.getTime() === selection.createdAt.getTime())) return;
     const { originalOperationKey, originalInputHash, quoteOperationId } = selection;
-    if (!selection.valid || !originalOperationKey || !originalInputHash) return;
+    if (!selection.valid || selection.expired === null || !selection.selectionExpiresAt || !originalOperationKey || !originalInputHash) return;
     const quote = await this.quotes.findQuote(actor.tenantId, selection.quoteId, tx);
     if (!quote || quote.id !== selection.quoteId || quote.request.customerId !== row.customerId || quote.consumedOrderId !== orderId
       || !originalQuote({ originalOperationKey, originalInputHash, request: quote.request }, actor, row.customerId, quoteOperationId)) return;
@@ -221,16 +401,20 @@ export class WaitRead {
         quoteId: quote.id, quoteOperationId })) return;
     }
     catch (error) { if (error instanceof ForbiddenException) return; throw error; }
-    return { quoteId: quote.id, quoteExpiresAt: quote.expiresAt, quoteStage: orderId ? "consumed" : selection.expired ? "expired" : "unconsumed" };
+    // 原成交报价仍可随原单读取；未成交的显式重复服务不能被列表投影为继续办理入口。
+    if (!orderId && (!waitServiceIdsUnique(quote.request.services) || !waitServiceIdsUnique(quote.serviceSnapshots))) return;
+    return { quoteId: quote.id, quoteExpiresAt: quote.expiresAt, selectionExpiresAt: selection.selectionExpiresAt.toISOString(),
+      quoteStage: orderId ? "consumed" : selection.expired ? "expired" : "unconsumed" };
   }
-  insight(actor: WaitActor, period: WaitlistPeriod) {
+  insight(actor: WaitActor, query: import("./waitlist").WaitlistInsightQuery) {
+    const { compare, exportVersion, ...period } = query;
     if (actor.client || actor.permission !== WAITLIST_ANALYZE || !orderPermission()) throw new ForbiddenException("联合核对需要候补分析和原订单查看权限");
     if (period.locationId) assertPlaces(actor, [period.locationId]);
     return this.store.access.db.$transaction(async tx => {
       const check = await this.store.access.enter(tx, actor);
       const range = await cohort(this.store, tx, actor, period);
       const result = await rentalInsight(tx, actor, period, range, this.core,
-        () => conversionSources(tx, actor, range, "insight"), this.store.access.entitlement);
+        () => conversionSources(tx, actor, range, "insight"), this.store.access.entitlement, compare, exportVersion);
       await check();
       return result;
     }, { isolationLevel: "RepeatableRead", timeout: 20000 });
@@ -252,13 +436,24 @@ export class WaitRead {
       await this.store.access.visible(tx, actor, source.customerId, source.places);
       const proof = await waitOrderProof(tx, actor, source.customerId, source.operationId);
       if (proof?.orderId !== orderId) throw missing();
-      const result = { orderId, kind: source.kind, observedAt: source.observedAt.toISOString() };
+      let selection: WaitlistQuoteSelection | undefined;
+      if (actor.client) {
+        try { selection = await this.selectionIn(tx, actor, proof.quoteId); }
+        catch (error) {
+          // 旧原单仍有完整成交收据但缺少可重建的选择细节时保留原单定位；不以今天的候选补写历史。
+          // 身份、报价读权或基础设施异常仍正常拒绝，不能折成空成功。
+          if (!(error instanceof NotFoundException || error instanceof WaitlistSelectionIncomplete)) throw error;
+        }
+      }
+      const own = actor.client ? { ...(selection ? { selection } : { selectionUnavailable: true as const }),
+        progress: await waitOrderProgress(tx, actor, orderId) } : {};
+      const result = { orderId, kind: source.kind, observedAt: source.observedAt.toISOString(), ...own };
       if (!proof.intentId) return { ...result, source: "instant" as const };
       const row = await waitRow(tx, actor, proof.intentId);
       if (!proof.revision || row.customerId !== source.customerId || row.orderId && row.orderId !== orderId) throw missing();
       await this.store.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
       return { ...result, source: "intent" as const, intentId: proof.intentId, revision: proof.revision };
-    });
+    }, "RepeatableRead");
   }
   list(actor: WaitActor, q: WaitlistStaffListQuery): Promise<WaitlistPage> {
     const { page = 1, pageSize = 20 } = q;
@@ -272,19 +467,32 @@ export class WaitRead {
         ${q.itemGroupId ? sql`AND i.items @> CAST(${JSON.stringify([q.itemGroupId])} AS JSONB)` : sql``}
         ${q.from ? sql`AND i."endAt">${postgresUtc(new Date(q.from))}` : sql``} ${q.before ? sql`AND i."startAt"<${postgresUtc(new Date(q.before))}` : sql``}
         ${q.status ? sql`AND CASE WHEN i.status IN ('active','paused') AND i."expiresAt"<=${postgresUtc(at)} THEN 'expired' ELSE i.status END=${q.status}` : sql``}
-        ${q.reason ? sql`AND i.observation->>'status'=${q.reason}` : sql``}`;
-      const rows = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i WHERE ${where}
+        ${q.reason ? sql`AND latest_match.state='observed' AND latest_match.result->>'status'=${q.reason}` : sql``}`;
+      const inspected = sql`FROM rental_waitlist_intents i ${q.reason ? sql`LEFT JOIN LATERAL (${waitMatchObservationSource(actor,
+        { id: sql`i.id`, customerId: sql`i."customerId"`, revision: sql`i.revision`,
+          snapshot: sql`jsonb_build_object('fields',i.fields,'queuedAt',to_char(i."queuedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'expiresAt',to_char(i."expiresAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))` }, postgresUtc(at))}) latest_match ON TRUE` : sql``}`;
+      const rows = await tx.$queryRaw<Array<WaitRow & { orderBound: boolean }>>(sql`SELECT i.*,${waitOrderBound} AS "orderBound" ${inspected} WHERE ${where}
         ORDER BY i."queuedAt",i.id LIMIT ${pageSize} OFFSET ${(page - 1) * pageSize}`);
-      const [count] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT COUNT(*)::int AS total FROM rental_waitlist_intents i WHERE ${where}`);
-      const orders = await this.pageOrders(tx, actor, rows.map(row => row.id));
-      return { page, pageSize, total: count.total, items: rows.map(row => ({ ...viewIntent(row, !actor.client, at),
-        orderId: orders.get(row.id)?.orderId, associationPending: orders.get(row.id)?.associationPending })) };
+      const [count] = await tx.$queryRaw<{ total: number }[]>(sql`SELECT COUNT(*)::int AS total ${inspected} WHERE ${where}`);
+      const orders = await this.pageOrders(tx, actor, rows);
+      const observations = await readWaitObservationViews(tx, actor, rows, at);
+      const assessments = await readNoticeAssessments(tx,actor,rows,observations,at);
+      return { page, pageSize, total: count.total, items: rows.map(row => {
+        const observation = observations.get(row.id);
+        return { ...viewIntent({ ...row, observation: observation?.lastObservation ?? null }, !actor.client, at),
+          lastMatch: observation?.lastMatch, lastMatchState: observation?.lastMatchState ?? "unknown",
+          noticeAssessment: assessments.get(row.id),
+          orderId: orders.get(row.id)?.orderId, orderState: orders.get(row.id)?.orderState,
+          associationPending: orders.get(row.id)?.associationPending };
+      }) };
     }, "RepeatableRead");
   }
   detail(actor: WaitActor, id: string, { page = 1, pageSize = 20 }: WaitlistPaging = {}): Promise<WaitlistDetail> {
     return this.store.access.run(actor, async tx => {
       const row = await waitRow(tx, actor, id);
       await this.store.access.visible(tx, actor, row.customerId, waitLocations(row.fields.demand));
+      const at = new Date();
       const where = sql`"tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND "intentId"=${id}`;
       const history = await tx.$queryRaw<Array<Omit<WaitlistDetail["history"][number], "occurredAt" | "queuedAt"> & {
         occurredAt: Date; queuedAt: string | null }>>(sql`
@@ -295,9 +503,15 @@ export class WaitRead {
         WHERE p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId} AND p."intentId"=${id}
         ${actor.locations ? sql`AND r.snapshot->'places' <@ CAST(${JSON.stringify(actor.locations)} AS JSONB)` : sql``}
         ORDER BY p."observedAt" DESC,p.id LIMIT ${pageSize+1} OFFSET ${(page-1)*pageSize}`);
-      const order = row.orderBound ? (await this.pageOrders(tx, actor, [row.id])).get(row.id) : undefined;
-      return { ...viewIntent(row, !actor.client), ...await this.visibleQuote(tx, actor, row, order?.orderId),
-        orderId: order?.orderId, associationPending: order?.associationPending,
+      const order = (await this.pageOrders(tx, actor, [row])).get(row.id);
+      const observations = await readWaitObservationViews(tx, actor, [row], at);
+      const assessments = await readNoticeAssessments(tx,actor,[row],observations,at);
+      const observation = observations.get(row.id);
+      return { ...viewIntent({ ...row, observation: observation?.lastObservation ?? null }, !actor.client,at),
+        lastMatch: observation?.lastMatch, lastMatchState: observation?.lastMatchState ?? "unknown",
+        noticeAssessment: assessments.get(row.id),
+        ...await this.visibleQuote(tx, actor, row, order),
+        orderId: order?.orderId, orderState: order?.orderState, associationPending: order?.associationPending,
         page, pageSize, moreHistory: history.length > pageSize, moreOpportunities: notices.length > pageSize,
         history: history.slice(0,pageSize).map(h => {
           const queued = h.queuedAt && new Date(h.queuedAt);
@@ -305,7 +519,7 @@ export class WaitRead {
             ? h.queuedAt : undefined;
           return { ...h, occurredAt: h.occurredAt.toISOString(), queuedAt };
         }),
-        opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row.revision)) };
+        opportunities: notices.slice(0,pageSize).map(n => noticeView(n, row.revision,at)) };
     }, "RepeatableRead");
   }
   /** 原报价号只给同时拥有候补分析和原报价读权的后台。与资产经营联合视图分权，不能靠分析权限越过原单。 */
@@ -361,22 +575,27 @@ export class WaitRead {
       const totals = await conversionSources(tx, actor, range, "counts");
       const cancelledOrders = totals.filter(x => !x.instant && x.cancelled).length;
       const instantCancelledOrders = totals.filter(x => x.instant && x.cancelled).length;
-      // 仅联系偏好变更的修订可能还未复查；此时只取该修订明确保留的原时点摘要，不往前猜测另一份需求。
-      const shortages = await tx.$queryRaw<WaitlistStatistics["shortages"]>(sql`${base}
-        SELECT part->>'itemGroupId' AS "itemGroupId",COUNT(DISTINCT c.id)::int AS intents,
-          CASE WHEN bool_and(part->>'missingQuantity' IS NOT NULL) THEN SUM((part->>'missingQuantity')::bigint)::double precision END AS "missingQuantity"
-        FROM cohort c LEFT JOIN LATERAL (SELECT result FROM rental_waitlist_observations WHERE "tenantId"=${actor.tenantId}
-          AND "workspaceId"=${actor.workspaceId} AND "customerId"=c."customerId" AND "intentId"=c.id AND revision=c.revision AND "observedAt"<=${postgresUtc(at)}
-          ORDER BY "observedAt" DESC,id LIMIT 1) observation ON TRUE
-        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(observation.result, c.snapshot->'lastObservation')->'shortages') AS part
-        WHERE c.status='active' GROUP BY part->>'itemGroupId' ORDER BY intents DESC, "itemGroupId"`);
+      // 只取截止前有证据的原样观察。联系偏好修订按原清单和排队期核同源，不能用派发确认的空数组覆盖缺件。
+      const [stock] = await tx.$queryRaw<Array<{ shortages: WaitlistStatistics["shortages"]; shortagesUnobservedIntents: number }>>(sql`${base},
+        stock AS MATERIALIZED (SELECT c.id,observation.result FROM cohort c
+          LEFT JOIN LATERAL (${waitOriginalObservationSource(actor, { id: sql`c.id`, customerId: sql`c."customerId"`,
+          revision: sql`c.revision`, snapshot: sql`c.snapshot` }, postgresUtc(at))}) observation ON TRUE
+          WHERE c.status='active'), missing AS (
+          SELECT part->>'itemGroupId' AS "itemGroupId",COUNT(DISTINCT s.id)::int AS intents,
+            CASE WHEN bool_and(part->>'missingQuantity' IS NOT NULL) THEN SUM((part->>'missingQuantity')::numeric)::double precision END AS "missingQuantity",
+            MIN(s.result->>'observedAt') AS "observedFrom",MAX(s.result->>'observedAt') AS "observedThrough"
+          FROM stock s CROSS JOIN LATERAL jsonb_array_elements(s.result->'shortages') AS part GROUP BY part->>'itemGroupId')
+        SELECT COALESCE((SELECT jsonb_agg(m ORDER BY m.intents DESC,m."itemGroupId") FROM missing m),'[]'::jsonb) AS shortages,
+          (SELECT count(*)::int FROM stock WHERE result IS NULL) AS "shortagesUnobservedIntents"`);
+      const { shortages, shortagesUnobservedIntents } = stock;
       if (shortages.some(row => row.missingQuantity !== null && !Number.isSafeInteger(row.missingQuantity)))
         throw new ConflictException("缺件合计超出可精确显示范围，请收窄统计范围");
       const converted = totals.filter(x => !x.instant && x.orderId).length;
       if (converted + counts.active + counts.paused + counts.cancelled + counts.expired !== counts.registered)
         throw new ConflictException("候补修订和实际订单的转化记录尚未对齐，请先核对原单");
       const { opportunities, accepted, delivered, opened } = stages;
-      return { period, ...counts, opportunities, accepted, delivered, opened, converted, orders: converted, cancelledOrders, shortages, instantSearches: searches.n,
+      return { period, ...counts, opportunities, accepted, delivered, opened, converted, orders: converted, cancelledOrders,
+        shortages, shortagesUnobservedIntents, instantSearches: searches.n,
         quotes: totals.filter(x => !x.instant).length, instantQuotes: totals.filter(x => x.instant).length,
         instantOrders: totals.filter(x => x.instant && x.orderId).length, instantCancelledOrders,
         conversionRate: counts.registered ? converted / counts.registered : null };

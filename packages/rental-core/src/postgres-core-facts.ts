@@ -62,6 +62,7 @@ import { readAllocationPickupInput } from "./postgres-order-allocation-pickup";
 import { RentalOperatingLotRepository } from "./postgres-operating-lots";
 import { readAssetUtilizationBatch } from "./postgres-asset-utilization";
 import { parseTimeReport, readAssetTimeReport } from "./postgres-asset-time-report";
+import { readOperatingComparison } from "./postgres-operating-comparison";
 import { compositionUtilization } from "./postgres-asset-utilization-batch";
 import type { AssetUtilizationQuery, AssetUtilizationTarget, AssetUtilizationWindow } from "./asset-utilization";
 import type { CompositionMemberSource } from "./fixed-compositions";
@@ -361,6 +362,7 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   assetUtilization?: RentalCoreFactRepository<TTransaction>["assetUtilization"];
   assetUtilizationBatch?: RentalCoreFactRepository<TTransaction>["assetUtilizationBatch"];
   assetTimeReport?: RentalCoreFactRepository<TTransaction>["assetTimeReport"];
+  operatingComparison?: RentalCoreFactRepository<TTransaction>["operatingComparison"];
   fixedCompositionUtilization?: RentalCoreFactRepository<TTransaction>["fixedCompositionUtilization"];
   assetOperatingProfile?: RentalCoreFactRepository<TTransaction>["assetOperatingProfile"];
   operatingLot?: RentalCoreFactRepository<TTransaction>["operatingLot"];
@@ -368,6 +370,9 @@ export interface RentalCoreFactStore<TTransaction extends RentalCoreFactTransact
   purchaseReturnRepository?: RentalCoreFactRepository<TTransaction>["purchaseReturnRepository"];
   fixedComposition?: RentalCoreFactRepository<TTransaction>["fixedComposition"];
   fixedCompositionAccounting?: RentalCoreFactRepository<TTransaction>["fixedCompositionAccounting"];
+  fixedCompositionAccountingExport?: RentalCoreFactRepository<TTransaction>["fixedCompositionAccountingExport"];
+  fixedCompositionAccountingTrend?: RentalCoreFactRepository<TTransaction>["fixedCompositionAccountingTrend"];
+  fixedCompositionAccountingTrendExport?: RentalCoreFactRepository<TTransaction>["fixedCompositionAccountingTrendExport"];
   fixedCompositionReceiptRevision?: RentalCoreFactRepository<TTransaction>["fixedCompositionReceiptRevision"];
   fixedCompositions?: RentalCoreFactRepository<TTransaction>["fixedCompositions"];
   fixedCompositionMember?: RentalCoreFactRepository<TTransaction>["fixedCompositionMember"];
@@ -697,27 +702,95 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       return source;
     }); }
   fixedComposition(tenantId: string, id: string, allowMissing = false) { return this.compositionRepository().read(tenantId, id, allowMissing); }
-  fixedCompositionAccounting(tenantId: string, id: string, query: unknown, funding: ReadOrderFunding<TTransaction>) {
+  private compositionBasisLoader(tenantId: string, funding: ReadOrderFunding<TTransaction>) {
     const sources = this.assetAccountingSources(funding);
-    return this.compositionRepository().accounting(tenantId, id, query, tx => {
-      // 期间读取与组合修订共用同一个 RepeatableRead 事务。只保留该成员的原计租区间，避免二次查单。
+    return (tx: TTransaction): import("./postgres-composition-accounting").CompositionBasisLoader => {
+      // 批读与组合修订共用同一个 RepeatableRead 事务；operatingBasis 与按需 rentalHandovers 均沿原 tx 批量读取，不逐件查库。
       const snapshot: RentalCoreFactStorage<TTransaction> = { ...tx, $transaction: read => read(tx) };
-      return async (target, month, observeOrder) => {
-        if (target.kind === "asset") {
-          const { profile } = await sources.profiles.accountingSource(tx, tenantId, target.id, false);
-          if (profile.currency === null) return null;
-        }
+      return async (targets, observedAt, handoverWindow) => {
+        const basisByKey = new Map<string, import("./postgres-composition-accounting").CompositionMemberBasis | null>();
+        const orders = new Map<string, import("./asset-accounting").AssetAccounting>();
+        const handoversByKey = new Map<string, import("./postgres-asset-accounting-handovers").AccountingRentalHandovers>();
+        let handoverStatus: import("./composition-fulfillment").CompositionHandoverLoadStatus =
+          handoverWindow ? "loaded" : "not_requested";
+        const assetIds = [...new Set(targets.filter(target => target.kind === "asset").map(target => target.id))];
+        const lotIds = [...new Set(targets.filter(target => target.kind === "lot").map(target => target.id))];
         const periods = new RentalAssetAccountingRepository(snapshot, this.contacts, {
           ...sources,
           order: async (...args) => {
             const order = await sources.order(...args);
-            observeOrder(order);
+            orders.set(order.orderId, order);
             return order;
-          }
+          },
         });
-        return periods.read(tenantId, target, month, false);
+        for (let offset = 0; offset < assetIds.length; offset += 100) {
+          const chunk = assetIds.slice(offset, offset + 100);
+          const profiles = await sources.profiles.accountingSources(tx, tenantId, chunk);
+          const ready: string[] = [];
+          for (const id of chunk) {
+            const found = profiles.get(id);
+            if (!found || found.profile.currency === null) basisByKey.set(`asset:${id}`, null);
+            else ready.push(id);
+          }
+          if (ready.length) {
+            const loaded = await periods.operatingBasis(tx, tenantId, "asset", ready, observedAt);
+            for (const [id, basis] of loaded) basisByKey.set(`asset:${id}`, basis);
+          }
+        }
+        for (let offset = 0; offset < lotIds.length; offset += 100) {
+          const chunk = lotIds.slice(offset, offset + 100);
+          const loaded = await periods.operatingBasis(tx, tenantId, "lot", chunk, observedAt);
+          for (const [id, basis] of loaded) basisByKey.set(`lot:${id}`, basis);
+        }
+        // 按需批量读取 DEV-2 的原始出租交接凭据；若身份缺少原订单或资产读权，降级为受限状态而不阻断已授权经营核算。
+        if (handoverWindow) {
+          const hStart = Date.parse(handoverWindow.startAt);
+          const hEnd = Date.parse(handoverWindow.endAt);
+          const hAsOf = Date.parse(handoverWindow.asOf);
+          if (!Number.isFinite(hStart) || !Number.isFinite(hEnd) || !Number.isFinite(hAsOf) || hStart >= hEnd || hEnd > hAsOf) {
+            handoverStatus = "future_window";
+          } else {
+            try {
+              for (let offset = 0; offset < assetIds.length; offset += 100) {
+                const chunk = assetIds.slice(offset, offset + 100);
+                if (!chunk.length) continue;
+                const loaded = await periods.rentalHandovers(tx, tenantId, "asset", chunk, handoverWindow);
+                for (const [id, ho] of loaded) handoversByKey.set(`asset:${id}`, ho);
+              }
+              for (let offset = 0; offset < lotIds.length; offset += 100) {
+                const chunk = lotIds.slice(offset, offset + 100);
+                if (!chunk.length) continue;
+                const loaded = await periods.rentalHandovers(tx, tenantId, "lot", chunk, handoverWindow);
+                for (const [id, ho] of loaded) handoversByKey.set(`lot:${id}`, ho);
+              }
+            } catch (failure) {
+              if (failure instanceof ForbiddenException) {
+                handoverStatus = "forbidden";
+                handoversByKey.clear();
+              } else if (failure instanceof Error && failure.name === "UtilizationReadLimit") {
+                handoverStatus = "read_limit";
+                handoversByKey.clear();
+              } else {
+                throw failure;
+              }
+            }
+          }
+        }
+        return { basisByKey, orders, handoversByKey, handoverStatus };
       };
-    });
+    };
+  }
+  fixedCompositionAccounting(tenantId: string, id: string, query: unknown, funding: ReadOrderFunding<TTransaction>) {
+    return this.compositionRepository().accounting(tenantId, id, query, this.compositionBasisLoader(tenantId, funding));
+  }
+  fixedCompositionAccountingExport(tenantId: string, id: string, query: unknown, funding: ReadOrderFunding<TTransaction>) {
+    return this.compositionRepository().exportAccounting(tenantId, id, query, this.compositionBasisLoader(tenantId, funding));
+  }
+  fixedCompositionAccountingTrend(tenantId: string, id: string, query: unknown, funding: ReadOrderFunding<TTransaction>) {
+    return this.compositionRepository().accountingTrend(tenantId, id, query, this.compositionBasisLoader(tenantId, funding));
+  }
+  fixedCompositionAccountingTrendExport(tenantId: string, id: string, query: unknown, funding: ReadOrderFunding<TTransaction>) {
+    return this.compositionRepository().exportAccountingTrend(tenantId, id, query, this.compositionBasisLoader(tenantId, funding));
   }
   async fixedCompositionReceiptRevision(tenantId: string, id: string, allowMissing: boolean) { return (await this.compositionRepository().read(tenantId, id, allowMissing, true))?.record.revision ?? null; }
   fixedCompositions(tenantId: string, after?: string) { return this.compositionRepository().list(tenantId, after); }
@@ -903,6 +976,12 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
       });
     };
     return { member, periods };
+  }
+
+  operatingComparison(tx: TTransaction, tenantId: string, key: import("./waitlist").WaitlistModelKey,
+    window: AssetUtilizationWindow, zone: string, accounting: RentalAssetAccountingRepository<TTransaction>) {
+    return readOperatingComparison(tx, this.contacts, tenantId, key, window, zone, accounting,
+      () => requestRentalOrderVisibilityWhere(this.contacts), this.utilizationSources(tx, tenantId, window.asOf).periods);
   }
 
   assetTimeReport(tenantId: string, value: unknown, exporting: boolean, zone: (tx: TTransaction) => Promise<string>) {

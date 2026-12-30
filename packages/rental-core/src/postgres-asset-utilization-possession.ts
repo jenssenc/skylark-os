@@ -9,7 +9,10 @@ import { assetPossession, type CarrierPossessionEvent } from "./asset-possession
 import { readReservationTimeline, type AssetSiteChange, type UtilizationHistory } from "./asset-utilization-history";
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { postgresUtc } from "./postgres-utc";
-import type { RentalRuleConfig } from "./contracts";
+import type { RentalAllocationPickupReceipt, RentalRuleConfig } from "./contracts";
+import type { RentalAssetPossession } from "./asset-rental-lineage";
+import { requestFingerprint } from "./postgres-idempotency";
+import { accountingFactRevision, accountingFactRows, type AccountingFactObserver } from "./asset-accounting-fact-version";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import type { UtilizationExitAccess } from "./postgres-asset-utilization-exit";
 import type { LotPossessionMapping, LotPortion } from "./postgres-asset-utilization-lot";
@@ -50,13 +53,37 @@ interface AllocationRow {
   inspectedPickupAt: Date | null; returnInspected: boolean;
   reservedAt: Date | null; rule: RentalRuleConfig; exchangedInAt: Date | null; exchangedOutAt: Date | null;
   cancelledAt: Date | null; expiresAt: Date | null;
+  orderUpdatedAt?: Date; allocationCreatedAt?: Date; allocationUpdatedAt?: Date; receiptRecordedAt?: Date | null; basisVersion?: string;
 }
 
+/** 仅按需交给服务端经营联查。原领取与拆分份额分别列出，不携带客户、经办人或凭证附件。 */
+export interface RentalPossessionHandover {
+  orderId: string; orderLineId: string; allocationId: string; itemGroupId: string | null;
+  locationId: string; returnLocationId: string | null;
+  /** 本经营目标获证的份额；数量批次可以只占原拆行的一部分。 */
+  quantity: number;
+  /** 当前原分配或分次归还拆行的总量。 */
+  allocationQuantity: number;
+  /** 同源各拆行共用最初的 sourceAllocationId、quantity 和领取批号。 */
+  pickup: RentalAllocationPickupReceipt;
+  /** 客户占有终点；承运交寄与仓库实收分别列出。 */
+  returned: { kind: "return_receipt" | "carrier_handoff" | "return_disposition"; id: string; occurredAt: string; recordedAt: string | null } | null;
+  /** 原仓库处置的实际实收及登记时间。 */
+  received: { id: string; occurredAt: string; recordedAt: string | null } | null;
+  exchangeIn: { id: string; occurredAt: string; recordedAt: string } | null;
+  exchangeOut: { id: string; occurredAt: string; recordedAt: string } | null;
+  orderUpdatedAt: string | null; allocationCreatedAt: string | null; allocationUpdatedAt: string | null;
+  sourceCreatedAt: string | null; sourceUpdatedAt: string | null; version: string;
+}
+export type RentalPossessionObserver = (targetId: string, row: RentalPossessionHandover) => void;
+
 export interface Shipment {
+  basisVersion?: string;
   events: CarrierPossessionEvent[];
   dispatched?: { id: string; at: number };
   received?: number;
   conflict?: boolean;
+  registrations?: Map<string, string>;
 }
 
 function bounded<T>(rows: T[]) {
@@ -89,21 +116,33 @@ async function releasedAssignments(tx: RentalCoreFactTransaction, scope: Utiliza
 }
 
 /** 同一订单的多条分配共用原承运里程碑，跟踪号、地址和文件内容不进入经营结果。 */
-export async function carrierEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, orderIds: string[], asOf: number) {
+export async function carrierEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, orderIds: string[], asOf: number, detailed = false) {
   const ids = [...new Set(orderIds)];
   const byOrder = new Map<string, Shipment>();
   if (!ids.length) return byOrder;
   type Event = CarrierPossessionEvent["type"] | "outbound_dispatched" | "warehouse_received";
-  const events = await tx.$queryRaw<Array<{ id: string; orderId: string; type: Event; at: Date; proof: unknown }>>(sql`
+  const events = await tx.$queryRaw<Array<{ id: string; orderId: string; type: Event; at: Date; proof: unknown;
+    createdAt?: Date; basisVersion?: string }>>(sql`
     SELECT id,"orderId",type,"occurredAt" AS at,
       CASE WHEN octet_length("evidenceFileAssetIds"::text) <= 16384 THEN "evidenceFileAssetIds" END AS proof
+      ${detailed ? sql`,"createdAt",encode(sha256(convert_to(to_jsonb(rental_carrier_shipment_events)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
     FROM rental_carrier_shipment_events WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId}
       AND "orderId" IN (${join(ids)}) AND type IN ('outbound_dispatched','customer_signed','customer_handoff','warehouse_received')
       AND "createdAt"<=${postgresUtc(new Date(asOf))} AND "occurredAt"<=${postgresUtc(new Date(asOf))}
     ORDER BY "occurredAt", id LIMIT ${sourceLimit + 1}`);
   const evidence = z.array(assetProfileId).min(1).max(50);
+  const originals = new Map<string, typeof events>();
   for (const event of bounded(events)) {
+    if (detailed) {
+      const records = originals.get(event.orderId) ?? [];
+      records.push(event);
+      originals.set(event.orderId, records);
+    }
     const shipment: Shipment = byOrder.get(event.orderId) ?? { events: [] };
+    if (event.createdAt) {
+      shipment.registrations ??= new Map();
+      shipment.registrations.set(event.id, event.createdAt.toISOString());
+    }
     const verified = evidence.safeParse(decodePossessionJson(event.proof)).success;
     if (event.type === "outbound_dispatched") {
       if (shipment.dispatched || !verified) shipment.conflict = true;
@@ -114,6 +153,8 @@ export async function carrierEvidence(tx: RentalCoreFactTransaction, scope: Util
     } else shipment.events.push({ id: event.id, type: event.type, at: event.at.toISOString(), verified });
     byOrder.set(event.orderId, shipment);
   }
+  if (detailed) for (const [id, shipment] of byOrder)
+    shipment.basisVersion = accountingFactRevision(accountingFactRows(originals.get(id) ?? [], row => row.id));
   return byOrder;
 }
 
@@ -155,7 +196,7 @@ function requestedLines(rows: MappedLine[]) {
 }
 
 /** 一批成员共用订单可见性、交接和承运原件。批次按订单行取全所有拆分，单件按稳定实物编号分发。 */
-async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, subject: ReadSubject, asOf: number) {
+async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope, subject: ReadSubject, asOf: number, detailed = false) {
   const { tenantId, workspaceId } = scope;
   const serialized = "assets" in subject;
   const stocks = "stocks" in subject;
@@ -204,6 +245,12 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
       r.quantity AS "reservationQuantity",(r.status='released' AND r."releasedQuantity"=r.quantity
         AND l."inventoryMode"='quantity' AND l."itemGroupId"=a."itemGroupId" AND l."cancelledQuantity"=0) AS "fullyReleased",
       d.id AS "dispositionId",d."receivedAt",d."locationId" AS arrival,d."bufferUntil",d."returnBatchKey"
+      ${detailed ? sql`,o."updatedAt" AS "orderUpdatedAt",a."createdAt" AS "allocationCreatedAt",
+        a."updatedAt" AS "allocationUpdatedAt",d."createdAt" AS "receiptRecordedAt",
+        encode(sha256(convert_to(jsonb_build_object('allocation',to_jsonb(a),'reservation',to_jsonb(r),'return',to_jsonb(d),
+          'pickup',jsonb_build_object('id',pickup.id,'createdAt',pickup."createdAt"),
+          'inspection',jsonb_build_object('id',received.id,'createdAt',received."createdAt"),
+          'incoming',incoming.id,'outgoing',outgoing.id)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
     ${opening}
     LEFT JOIN rental_order_lines l ON l.id=a."orderLineId" AND l."orderId"=o.id
@@ -263,26 +310,43 @@ async function readEvidence(tx: RentalCoreFactTransaction, scope: UtilizationSou
     if (row.status !== "released" && row.fulfillmentMode === "carrier_shipping") carriers.push(row.orderId);
   }
   const released = await releasedAssignments(tx, scope, assetRows);
-  const carrier = await carrierEvidence(tx, scope, carriers, asOf);
+  const carrier = await carrierEvidence(tx, scope, carriers, asOf, detailed);
   const bound = new Map<string, Map<string, number>>();
+  type Hold = { assetId: string; orderId: string; at: Date | null; id?: string };
+  const holdFacts: Hold[] = [];
   if (assetRows.length) {
     // 同一订单可多次改配。只取本次命中的实物与原单配对，先去重，避免一条状态行被分配数放大。
     const pairs = assetRows.map(({ assetId, orderId }) => ({ assetId, orderId }));
-    const holds = await tx.$queryRaw<Array<{ assetId: string; orderId: string; at: Date | null }>>(sql`
+    const holds = await tx.$queryRaw<Hold[]>(sql`
       WITH requested AS (
         SELECT DISTINCT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS pair("assetId" text,"orderId" text)
       )
-      SELECT h."assetId",h."sourceId" AS "orderId",CASE WHEN count(*)=1 THEN min(h."createdAt") END AS at
+      SELECT h."assetId",h."sourceId" AS "orderId",${detailed ? sql`h.id,h."createdAt" AS at`
+        : sql`CASE WHEN count(*)=1 THEN min(h."createdAt") END AS at`}
       FROM requested r JOIN rental_asset_status_history h ON h."assetId"=r."assetId" AND h."sourceId"=r."orderId"
       WHERE h."tenantId"=${tenantId} AND h."workspaceId"=${workspaceId} AND h.source='order' AND h."toStatus"='reserved'
-        AND h."createdAt"<=${postgresUtc(new Date(asOf))} GROUP BY h."assetId",h."sourceId"`);
+        AND h."createdAt"<=${postgresUtc(new Date(asOf))}
+      ${detailed ? sql`ORDER BY h."assetId",h."sourceId",h.id LIMIT ${sourceLimit + 1}`
+        : sql`GROUP BY h."assetId",h."sourceId"`}`);
+    if (detailed) holdFacts.push(...bounded(holds));
     for (const hold of holds) {
       const times = bound.get(hold.assetId) ?? new Map<string, number>();
-      times.set(hold.orderId, hold.at?.getTime() ?? NaN);
+      times.set(hold.orderId, times.has(hold.orderId) ? NaN : hold.at?.getTime() ?? NaN);
       bound.set(hold.assetId, times);
     }
   }
-  return { groups, hidden, bound, releases: released, carrier };
+  return { groups, hidden, bound, releases: released, carrier, holdFacts };
+}
+
+function possessionSource(evidence: Evidence, key: string, targetId: string, observe: AccountingFactObserver) {
+  const rows = evidence.groups.get(key) ?? [];
+  const orders = [...new Set(rows.map(row => row.orderId))].sort();
+  observe(targetId, "possession:" + key, accountingFactRevision({
+    hidden: evidence.hidden.has(key), rows: accountingFactRows(rows, row => row.id),
+    holds: accountingFactRows(evidence.holdFacts.filter(row => row.assetId === key), row => row.id ?? row.orderId),
+    releases: accountingFactRows(rows.map(row => ({ id: row.id, at: evidence.releases.get(row.id) ?? null })), row => row.id),
+    carriers: orders.map(id => ({ id, version: evidence.carrier.get(id)?.basisVersion ?? null }))
+  }));
 }
 
 type Evidence = Awaited<ReturnType<typeof readEvidence>>;
@@ -299,7 +363,8 @@ export async function readStockPossessions(tx: RentalCoreFactTransaction, scope:
 }
 
 export async function readLotPossessions(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope,
-  mappings: Array<LotPossessionMapping & { history: UtilizationHistory; lot: UtilizationPool }>) {
+  mappings: Array<LotPossessionMapping & { history: UtilizationHistory; lot: UtilizationPool & { id?: string } }>,
+  observe?: RentalPossessionObserver, sources?: AccountingFactObserver) {
   type Mapping = (typeof mappings)[number];
   type Line = MappedLine & { targets: Map<Mapping, Map<string, LotPortion>> };
   const lines = new Map<string, Line>();
@@ -316,7 +381,7 @@ export async function readLotPossessions(tx: RentalCoreFactTransaction, scope: U
   // 同一原行只查一次完整领取链。型号、地点和期间上界逐行绑定，避免读到相邻库存池。
   async function consume(mappedLines: Line[]): Promise<void> {
     let evidence: Evidence;
-    try { evidence = await readEvidence(tx, scope, { mappedLines }, mappings[0].history.asOf); }
+    try { evidence = await readEvidence(tx, scope, { mappedLines }, mappings[0].history.asOf, !!observe || !!sources); }
     catch (error) {
       // 超量时只能沿完整费用行拆批，不能把一次领取的分次归还切断。
       if (!(error instanceof UtilizationReadLimit) || mappedLines.length <= 1) throw error;
@@ -326,6 +391,8 @@ export async function readLotPossessions(tx: RentalCoreFactTransaction, scope: U
       return;
     }
     for (const { orderLineId: id, targets } of mappedLines) {
+      if (sources) for (const mapping of targets.keys())
+        if (mapping.lot.id) possessionSource(evidence, id, mapping.lot.id, sources);
       if (evidence.hidden.has(id)) {
         for (const [mapping, portions] of targets) for (const part of portions.values())
           mapping.history.gap("scope_limited", Math.max(mapping.from, part.pickup), Math.min(mapping.until, part.returned));
@@ -333,7 +400,8 @@ export async function readLotPossessions(tx: RentalCoreFactTransaction, scope: U
       }
       const index = indexAllocations(evidence.groups.get(id) ?? []);
       for (const [mapping, portions] of targets) {
-        applyEvidence(index, evidence, mapping.history, [], undefined, { ...mapping, portions });
+        applyEvidence(index, evidence, mapping.history, [], undefined, { ...mapping, portions },
+          observe && mapping.lot.id ? row => observe(mapping.lot.id!, row) : undefined);
       }
     }
   }
@@ -342,11 +410,14 @@ export async function readLotPossessions(tx: RentalCoreFactTransaction, scope: U
 }
 
 export async function readAssetPossessions(tx: RentalCoreFactTransaction, scope: UtilizationSourceScope,
-  items: { assetId: string; history: UtilizationHistory; sites: AssetSiteChange[] }[]) {
-  const evidence = await readEvidence(tx, scope, { assets: items }, items[0].history.asOf);
+  items: { assetId: string; history: UtilizationHistory; sites: AssetSiteChange[] }[], observe?: RentalPossessionObserver,
+  sources?: AccountingFactObserver) {
+  const evidence = await readEvidence(tx, scope, { assets: items }, items[0].history.asOf, !!observe || !!sources);
   return items.map(({ assetId, history, sites }) => {
+    if (sources) possessionSource(evidence, assetId, assetId, sources);
     if (evidence.hidden.has(assetId)) history.gap("scope_limited");
-    return applyEvidence(indexAllocations(evidence.groups.get(assetId) ?? []), evidence, history, sites, assetId);
+    return applyEvidence(indexAllocations(evidence.groups.get(assetId) ?? []), evidence, history, sites, assetId, undefined,
+      observe ? row => observe(assetId, row) : undefined);
   });
 }
 
@@ -374,7 +445,8 @@ function indexAllocations(authorized: AllocationRow[]) {
 }
 
 function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, releases, carrier }: Evidence,
-  history: UtilizationHistory, sites: AssetSiteChange[], assetId?: string, mapping?: LotPossessionMapping) {
+  history: UtilizationHistory, sites: AssetSiteChange[], assetId?: string, mapping?: LotPossessionMapping,
+  observe?: (row: RentalPossessionHandover) => void) {
   const serialized = assetId !== undefined;
   const reservedAt = serialized ? bound.get(assetId) : undefined;
   const { byId, ambiguous, parsed, totals } = index;
@@ -549,11 +621,13 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
         continue;
       }
       // 计租区间可能晚于领取、早于归还。拆并后只保留本批次的原有效段，不把剩余时间转给后继。
+      if (observe && until > history.start) observe(handoverEvidence(row, source, meta, possession, shipment, portion.quantity));
       history.add("rented", row.id, row.locationId, start, Math.min(until, mapping.until), portion.quantity);
       continue;
     }
     if (until > history.start) history.rentalBasis.set(row.id, { itemGroupId: row.itemGroupId,
       at: row.exchangedInAt?.getTime() ?? row.orderedAt.getTime() });
+    if (observe && until > history.start) observe(handoverEvidence(row, source, meta, possession, shipment, row.quantity));
     history.add("rented", row.id, row.locationId, start, until, row.quantity);
     // 客户交回的收据能结束出租，但缺少对应的实收处置，后续地点和周转状态仍然待核。
     if (row.status === "returned" && !row.dispositionId) history.gap("return_missing", until, history.end, row.id);
@@ -574,4 +648,27 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     }
   }
   return { byReservation, reservationOrders, pickupOrders };
+}
+
+function handoverEvidence(row: AllocationRow, source: AllocationRow, meta: z.infer<typeof proof>,
+  possession: RentalAssetPossession, shipment: Shipment | undefined, quantity: number): RentalPossessionHandover {
+  const at = (value: Date | null | undefined) => value instanceof Date && Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  const pickup = { ...meta.pickupReceipt };
+  const exchangeIn = pickup.basis === "exchange" && row.exchangedInAt
+    ? { id: pickup.batchId, occurredAt: row.exchangedInAt.toISOString(), recordedAt: pickup.recordedAt } : null;
+  const exchangeOut = meta.exchangeId && meta.returnReceipt?.batchId === "exchange:" + meta.exchangeId && row.exchangedOutAt
+    ? { id: meta.exchangeId, occurredAt: row.exchangedOutAt.toISOString(), recordedAt: row.exchangedOutAt.toISOString() } : null;
+  let returned: RentalPossessionHandover["returned"] = null;
+  if (possession.status === "closed") {
+    const kind = !meta.returnReceipt && row.fulfillmentMode !== "carrier_shipping" ? "return_disposition" : possession.endSource.kind;
+    const recordedAt = kind === "carrier_handoff" ? shipment?.registrations?.get(possession.endSource.id) ?? null
+      : exchangeOut?.occurredAt ?? at(row.receiptRecordedAt);
+    returned = { kind, id: possession.endSource.id, occurredAt: possession.endAt, recordedAt };
+  }
+  const evidence = { orderId: row.orderId, orderLineId: row.orderLineId, allocationId: row.id, itemGroupId: row.itemGroupId,
+    locationId: row.locationId, returnLocationId: row.arrival, quantity, allocationQuantity: row.quantity, pickup, returned,
+    received: row.dispositionId && row.receivedAt ? { id: row.dispositionId, occurredAt: row.receivedAt.toISOString(), recordedAt: at(row.receiptRecordedAt) } : null,
+    exchangeIn, exchangeOut, orderUpdatedAt: at(row.orderUpdatedAt), allocationCreatedAt: at(row.allocationCreatedAt),
+    allocationUpdatedAt: at(row.allocationUpdatedAt), sourceCreatedAt: at(source.allocationCreatedAt), sourceUpdatedAt: at(source.allocationUpdatedAt) };
+  return { ...evidence, version: requestFingerprint(evidence) };
 }

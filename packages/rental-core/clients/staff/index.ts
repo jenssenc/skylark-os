@@ -8,6 +8,8 @@ export {
   type CreateStaffOfflinePaymentInput,
 } from "./orders";
 export { createRentalStaffAssetsApi } from "./assets";
+export { createRentalStaffAssetAccountingApi } from "./asset-accounting";
+export type { AssetPeriodTarget, AssetPeriodView, AssetTimeFilter, AssetTimeQuery, AssetTimeReport, AssetTimeReportRow, AssetTimeVersion, AssetUtilizationView } from "@rental-os/rental-core";
 export type * from "../../src/asset-exit";
 export { createRentalStaffWorkOrdersApi } from "./workOrders";
 export { createRentalStaffCustomersApi, matchCustomer } from "./customers";

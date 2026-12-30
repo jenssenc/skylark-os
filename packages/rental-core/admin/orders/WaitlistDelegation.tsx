@@ -14,7 +14,7 @@ import { delegatedActions, useWaitlistOperation, waitlistResponseStatus, type De
 import { planLabels, type WaitlistClient, type WaitlistDetail } from "./WaitlistOrderSource";
 import { generalMatchReasons, InventoryStatus, PoolRecoveryBasis } from "./WaitlistInventoryImpact";
 import { waitlistMatchLabels, waitlistReason } from "./waitlist-messages";
-import { detailFulfillmentLabels } from "./orderDetailPresentation";
+import { duplicateServiceIds, WaitlistComparison } from "./WaitlistComparison";
 import { delegatedDemand, inputLine, newLine, WaitlistDemandFields, type DelegatedFields, type PickOption } from "./WaitlistDemandFields";
 
 type Props = {
@@ -24,7 +24,8 @@ type Props = {
 };
 type Edit = { action: "register" } | { action: Exclude<DelegatedAction, "register"> | "search"; original: WaitlistDetail };
 // 订单可能先于候补转单修订落账，旧的等待状态不能继续用于代办。
-const active = (row: WaitlistDetail) => !row.orderId && !row.associationPending && (row.status === "active" || row.status === "paused");
+const active = (row: WaitlistDetail) => !row.orderId && !row.associationPending && row.orderState !== "unknown" && row.orderState !== "observed"
+  && (row.status === "active" || row.status === "paused");
 function singleLocation(row: WaitlistDetail) {
   const demand = row.fields.demand, id = demand.fulfillmentLocationId;
   return [demand, ...demand.alternativeLocations ?? []].every(place => place.fulfillmentLocationId === id && (!place.returnLocationId || place.returnLocationId === id))
@@ -109,6 +110,7 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
   const previous = row?.fields.demand ?? booking?.demand, editing = action === "register" || action === "revise";
   const [form] = Form.useForm<DelegatedFields>();
   const [result, setResult] = useState<Awaited<ReturnType<WaitlistClient["search"]>>>();
+  const [comparedDemand, setComparedDemand] = useState<WaitlistDemand>();
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState("");
   const attempt = useRef(0);
@@ -194,9 +196,10 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         setResult(undefined);
         setError("");
         const version = attempt.current;
+        if (duplicateServiceIds(edit.original.fields.demand.services).length) throw new Error(t("同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。"));
         const match = await client.search({ ...grant(values), intentId: edit.original.intentId, expectedRevision: edit.original.revision });
         check();
-        if (version === attempt.current) setResult(match);
+        if (version === attempt.current) { setComparedDemand(edit.original.fields.demand); setResult(match); }
         return;
       }
       if (!values.confirmed) throw new Error(t("请先确认委托和办理内容"));
@@ -226,9 +229,10 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
       await editor.validate();
       if (token !== attempt.current || !editor.isCurrent()) return;
       const values = form.getFieldsValue(true);
-      const match = await client.search({ ...grant(values), demand: fields(values).demand });
+      const demand = fields(values).demand;
+      const match = await client.search({ ...grant(values), demand });
       check();
-      if (token === attempt.current && editor.isCurrent()) setResult(match);
+      if (token === attempt.current && editor.isCurrent()) { setComparedDemand(demand); setResult(match); }
     } catch (failure) {
       if (token === attempt.current && editor.isCurrent()) handleError(failure, true);
       throw failure;
@@ -279,11 +283,16 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
         {!result.complete && <p>{t("尚未查全")}</p>}
         <p>{at(result.observedAt)} · {zone} · {t("查货不锁货，须客户本人重新报价并确认下单。")}</p>
         {generalMatchReasons(result).map(reason => <p key={reason}>{t(waitlistReason(reason))}</p>)}
-        {!!result.originalInventory?.length && <>
+        {!!comparedDemand?.lines.length && <>
           <strong>{t("原清单库存")}</strong>
-          {result.originalInventory.map(line => <p key={line.lineId}>{product(line.itemGroupId)} × {line.quantity} {line.unit ?? t("单位待核")} {" "}
-            <InventoryStatus status={line.status} /> · {t("需求行")} {line.lineId}
-          </p>)}
+          {comparedDemand.lines.map((line, index) => {
+            const rows = result.originalInventory?.filter(row => row.lineId === line.lineId) ?? [];
+            const observed = rows.length === 1 && rows[0].itemGroupId === line.itemGroupId && rows[0].quantity === line.quantity
+              ? rows[0] : undefined;
+            return <p key={line.lineId + ":" + index}>{product(line.itemGroupId)} × {line.quantity} {observed?.unit?.trim() || t("单位待核")} {" "}
+              <InventoryStatus status={observed?.status ?? "unknown"} /> · {t("需求行")} {index + 1} · {line.lineId}
+            </p>;
+          })}
           <p>{t("逐行状态只反映当时的库存。整单可租性和客户资格须在下单时重新核对。")}</p>
         </>}
         {result.shortages.map(pool => <section key={pool.itemGroupId}>
@@ -292,19 +301,22 @@ function Editor({ scope, edit, client, items, places, check, operation, close, c
           <div>{t("涉及需求行")} · {pool.lineIds?.length ? pool.lineIds.join(" · ") : t("待核实")}</div>
           <PoolRecoveryBasis pool={pool} />
         </section>)}
-        {result.candidates.map(({ request, kind, candidateId, differences, expiresAt, basis }) => <section key={candidateId}>
-          <strong>{t(planLabels[kind])} · {t("有效期至")} {at(expiresAt)}</strong>
+        {result.candidates.map(candidate => {
+          const { request, kind, candidateId, differences, basis } = candidate;
+          return <section key={candidateId}>
+          <strong>{t(planLabels[kind])}</strong>
+          {comparedDemand && <WaitlistComparison demand={comparedDemand} candidate={candidate}
+            product={id => product(id) ?? id} place={location} at={at} />}
           <p>{request.lines.map(line => [product(line.itemGroupId) + " × " + line.quantity,
             groups.find(group => group.id === line.pricingGroupId)?.name ?? line.pricingGroupId, line.usageQuantity,
             line.pricingUnit && t(RENTAL_PRICING_UNIT_LABELS[line.pricingUnit])]
             .filter(value => value != null).join(" ")).join("、")}</p>
-          <p>{at(request.startAt)} — {at(request.endAt)} · {t(detailFulfillmentLabels[request.fulfillmentMode])}
-            {" · " + location(request.fulfillmentLocationId) + " → " + location(request.returnLocationId ?? request.fulfillmentLocationId)}</p>
           {request.services?.map((service, i) => <p key={i}>{serviceOptions.find(item => item.id === service.serviceId)?.name ?? service.serviceId}
             {" × " + service.quantity}{service.serviceLocationId && " · " + location(service.serviceLocationId)}
             {service.scheduledStartAt && service.scheduledEndAt && " · " + at(service.scheduledStartAt) + " — " + at(service.scheduledEndAt)}</p>)}
-          <p>{[...differences, ...basis].map(text => t(text)).join(" · ")}</p>
-        </section>)}
+          <p>{differences.map(text => t(text)).join(" · ")}</p>
+          <p>{t("可租与兼容依据")} · {basis.map(text => t(text)).join(" · ")}</p>
+        </section>; })}
       </>} />}
       {!originalSearch && <>
         <Form.Item name="reason" label={t("办理原因")}><Input.TextArea maxLength={240} /></Form.Item>

@@ -12,6 +12,7 @@ import { themeBehavior } from "../../core/theme-behavior";
 import { formatBusinessDate, formatBusinessDateTime } from "../../core/time";
 import { ROUTES, buildUrl, confirmDialog, copyText, navigate, relaunch, toast } from "../../core/ui";
 import { assetPageScopeKey, canViewExits } from "../asset-ledger/exit-operation";
+import { canReadPeriod, canReadTime } from "../asset-ledger/accounting-record";
 
 /** 属性值展示：布尔转“是/否”，数值带上品类声明的单位；空值由调用方过滤掉。 */
 function attrText(field: { type: string; unit?: string }, raw: unknown): string {
@@ -57,6 +58,7 @@ Page({
     canManage: false,
     canLedger: false,
     canExit: false,
+    canAccounting: false,
     canWorkOrders: false,
     canScan: false,
     statusTarget: "",
@@ -80,7 +82,7 @@ Page({
     this.asset = undefined;
     this.setData({ view, title: "", categoryName: "", status: "", tone: "neutral", assetNo: "", serialNo: "", locationName: "", entryTime: "",
       images: [], imageCount: 0, imageLabel: "", albumLoop: false, fields: [], modelFields: [], orders: [], ordersMore: false, history: [],
-      canManage: false, canLedger: false, canExit: false, canWorkOrders: false, canScan: false, statusBusy: false,
+      canManage: false, canLedger: false, canExit: false, canAccounting: false, canWorkOrders: false, canScan: false, statusBusy: false,
       statusTarget: "", statusActionLabel: "", showBottomBar: false });
   },
   async load(force = false) {
@@ -146,6 +148,7 @@ Page({
         ordersMore: matched.length > 5,
         history: history.slice(0, 6).map((row) => ({ id: row.id, action: `${assetStatusLabel(row.fromStatus ?? "")} → ${assetStatusLabel(row.toStatus)}`, detail: row.reason, date: formatBusinessDateTime(row.createdAt, timeZone) })),
         canManage, canLedger: can("rental-core:asset:view", "rental-core:asset:manage"), canExit: canViewExits("asset"),
+        canAccounting: canReadPeriod("asset") || canReadTime("asset"),
         canWorkOrders: can("rental-core:maintenance:view"), canScan,
         statusTarget, statusActionLabel, showBottomBar: Boolean(statusTarget) || canScan
       });
@@ -169,6 +172,10 @@ Page({
   onExit() {
     if (this.currentAsset() && this.asset && canViewExits("asset"))
       navigate(buildUrl(ROUTES.assetLedger, { itemGroupId: this.asset.itemGroupId, assetId: this.asset.id, tab: "exits" }));
+  },
+  onAccounting() {
+    if (this.currentAsset() && this.asset && (canReadPeriod("asset") || canReadTime("asset")))
+      navigate(buildUrl(ROUTES.assetLedger, { itemGroupId: this.asset.itemGroupId, assetId: this.asset.id, tab: "accounting" }));
   },
   onWorkOrders() { if (this.currentAsset() && can("rental-core:maintenance:view")) navigate(ROUTES.workOrders); },
   onScan() { if (this.currentAsset() && this.data.canScan) navigate(ROUTES.scanner); },

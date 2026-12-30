@@ -15,6 +15,7 @@ import { listCleaningProgress } from "./postgres-work-order-cleaning";
 import { cleaningNamespace } from "./work-order-cleaning";
 import { postgresUtc } from "./postgres-utc";
 import { UtilizationReadLimit } from "./postgres-asset-utilization-batch";
+import { accountingFactRevision, accountingFactRows, type AccountingFactObserver } from "./asset-accounting-fact-version";
 
 const maxRows = 10000;
 function bounded<T>(rows: T[]) {
@@ -24,7 +25,7 @@ function bounded<T>(rows: T[]) {
 
 /** 批次取全部实际交接。地点库存核期初和窗内的退出流水，并补查已交接但窗后才登记的减量。 */
 async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: UtilizationSourceScope,
-  target: { lots: LotRead[] } | { stocks: StockRead[]; openings: Map<string, number> }) {
+  target: { lots: LotRead[] } | { stocks: StockRead[]; openings: Map<string, number> }, detailed = false) {
   const lots = "lots" in target;
   const through = postgresUtc(new Date((lots ? target.lots : target.stocks)[0].history.asOf));
   const selected = lots ? sql`JOIN (VALUES ${join(target.lots.map(({ lot, until }) => sql`(${lot.id}::text,${postgresUtc(new Date(until))})`))}
@@ -32,13 +33,16 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: Uti
     : sql`JOIN ${stockWindows(target.stocks, target.openings)} ON requested."itemGroupId"=l."itemGroupId" AND requested."locationId"=l."locationId"
         AND LEAST(d."handedOverAt",l."createdAt")<requested.hi AND GREATEST(d."handedOverAt",l."createdAt")>=requested.lo`;
   type Handover = UtilizationExitAccess & { lotId: string; id: string; at: Date; recordedAt: Date; postedAt: Date | null;
-    quantity: number; prior: unknown; remaining: unknown; itemGroupId: string; stockLocationId: string; verified: boolean };
+    quantity: number; prior: unknown; remaining: unknown; itemGroupId: string; stockLocationId: string; verified: boolean;
+    exitId?: string; basisVersion?: string };
   const rows = bounded(await tx.$queryRaw<Handover[]>(sql`
     SELECT d."lotId",d."stockLedgerEntryId" AS id,d."handedOverAt" AS at,d."recordedAt",l."createdAt" AS "postedAt",d.quantity,
       x.body#>'{source,exitedQuantity}' AS prior,x.body#>'{source,remainingQuantity}' AS remaining,
       x."createdBy",x."locationId",x."targetLocationId",l."itemGroupId",l."locationId" AS "stockLocationId",
       (x.id IS NOT NULL AND ${exitPhysicalEvidence("lot")} AND d."handedOverAt"<=d."recordedAt"
         AND l."createdAt"<=${through}) AS verified
+      ${detailed ? sql`,d."exitId",encode(sha256(convert_to(jsonb_build_object('exit',to_jsonb(x),
+        'handover',to_jsonb(d),'stock',to_jsonb(l))::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
     ${utilizationExitSource}
     LEFT JOIN rental_stock_ledger_entries l ON l."tenantId"=d."tenantId"
       AND l."workspaceId"=d."workspaceId" AND l.id=d."stockLedgerEntryId"
@@ -49,10 +53,12 @@ async function stockHandovers(tx: Tx, { tenantId, workspaceId, assertExit }: Uti
   return rows;
 }
 
-/** 按原批次键跨池合读。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
-export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readRentLot?: LotSourceReader) {
+/** 时间核算与按需出租交接共用原在册段。期初前的部分实交沿原余量核减，未知后段保留缺口。 */
+export async function readLotRegistered(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], observe?: AccountingFactObserver) {
+  const ending = new Map<string, { quantity: number; since: number }>();
+  if (!reads.length) return ending;
   const ids = reads.map(read => read.lot.id);
-  const exits = await stockHandovers(tx, scope, { lots: reads });
+  const exits = await stockHandovers(tx, scope, { lots: reads }, !!observe);
   const byLot = new Map<string, typeof exits>();
   for (const row of exits) {
     const rows = byLot.get(row.lotId) ?? [];
@@ -60,7 +66,9 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
     byLot.set(row.lotId, rows);
   }
   // 退出单标为已处置但交接行丢失，同样不能把完整批次算作仍在册。仅返回本次有权核对的批次键。
-  const missing = await tx.$queryRaw<{ id: string }[]>(sql`SELECT DISTINCT x."targetId" AS id FROM rental_asset_exits x
+  const missing = await tx.$queryRaw<Array<{ id: string; exitId?: string; basisVersion?: string }>>(sql`SELECT DISTINCT x."targetId" AS id
+    ${observe ? sql`,x.id AS "exitId",encode(sha256(convert_to(to_jsonb(x)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
+    FROM rental_asset_exits x
     WHERE x."tenantId"=${scope.tenantId} AND x."workspaceId"=${scope.workspaceId} AND x.kind='lot'
       AND x.status='disposed' AND x."targetId" IN (${join(ids)})
       AND (${originalAssetTime(sql`x.body#>>'{disposition,recordedAt}'`)}>${postgresUtc(new Date(reads[0].history.asOf))}) IS NOT TRUE
@@ -68,6 +76,10 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
         AND d."workspaceId"=x."workspaceId" AND d."lotId"=x."targetId" AND d."exitId"=x.id)`);
   const unlinked = new Set(missing.map(row => row.id));
   for (const { lot, history, until } of reads) {
+    observe?.(lot.id, "registration", accountingFactRevision({
+      exits: accountingFactRows(byLot.get(lot.id) ?? [], row => row.exitId ?? row.id),
+      missing: accountingFactRows(missing.filter(row => row.id === lot.id), row => row.exitId ?? row.id)
+    }));
     const activated = Date.parse(lot.effectiveFrom);
     let from = activated, quantity = lot.quantity, sourceId = lot.id, lastRecorded = -Infinity;
     if (unlinked.has(lot.id)) {
@@ -80,7 +92,9 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
       if (!exit.verified || exit.itemGroupId !== lot.itemGroupId || exit.stockLocationId !== lot.locationId
         || exit.prior !== lot.quantity - quantity || exit.remaining !== quantity || at < lastRecorded
         || at < from || at >= until || exit.quantity <= 0 || exit.quantity > quantity) {
-        history.gap("ledger_conflict", from, until, lot.id);
+        // 晚登记的失配原件若倒指较早交接，冲突必须覆盖该较早区间；前面的有据段仍可核对。
+        const uncertainFrom = Number.isFinite(at) ? Math.max(activated, Math.min(from, at)) : from;
+        history.gap("ledger_conflict", uncertainFrom, until, lot.id);
         quantity = 0;
         break;
       }
@@ -91,7 +105,17 @@ export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, 
       sourceId = exit.id;
     }
     history.add("registered", sourceId, lot.locationId, from, until, quantity);
-    if (!readRentLot) history.gap("scope_limited", activated, quantity ? until : from);
+    ending.set(lot.id, { quantity, since: from });
+  }
+  return ending;
+}
+
+/** 按原批次键跨池合读。各批自登记至各自期末核对退出，期初前的部分退出也须扣除。 */
+export async function readLotUtilization(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readRentLot?: LotSourceReader) {
+  const ending = await readLotRegistered(tx, scope, reads);
+  if (!readRentLot) for (const { lot, history, until } of reads) {
+    const state = ending.get(lot.id);
+    if (state) history.gap("scope_limited", Date.parse(lot.effectiveFrom), state.quantity ? until : state.since);
   }
   if (readRentLot) {
     const mappings = await readLotMappings(tx, scope, reads, readRentLot);

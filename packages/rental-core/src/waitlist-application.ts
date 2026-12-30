@@ -1,10 +1,9 @@
 /** 标准装配共用原认证、到期任务、报价、交易和通知；不创建独立队列或身份。 */
-import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { isDeepStrictEqual } from "node:util";
 import { CoreAccessError } from "@rental-os/core-host";
 import { MemberCoreAssignmentSchema } from "@rental-os/core-contracts";
 import { sqltag as sql } from "@prisma/client/runtime/library";
-import { postgresUtc } from "./postgres-utc";
 import type { RentalApplication } from "./application";
 import type { RentalBusinessFactContacts } from "./business-fact-storage";
 import { canonicalSmsRecipient } from "./business-runtime-ports";
@@ -16,7 +15,7 @@ import { effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./po
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged } from "./postgres-waitlist-scan";
 import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
-import { WaitTrade } from "./waitlist-trade";
+import { lockWaitSpecifications, matchInput, WaitTrade, waitSameCandidate } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
 import { WaitNotifications, waitEvent, waitFrequency, waitNoticeCandidate, waitNoticeEntry, waitPriceCurrent, waitSmsKeys,
@@ -44,7 +43,7 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
   const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.integrations);
   const scan = RENTAL_APPLICATION_JOB_DESCRIPTORS.find(job => job.id === "scan_waitlist");
   return {
-    store, read: new WaitRead(store, primary.core, foundation.businessFacts), trade: new WaitTrade(store, client.api, match), notifications,
+    store, read: new WaitRead(store, primary.core, foundation.businessFacts), trade: new WaitTrade(store, client.api, match, primary.core), notifications,
     original: (actor, key) => access.db.$transaction(async tx => {
       const check = await access.enter(tx, actor, true);
       const original = await store.original(tx, actor, key);
@@ -116,22 +115,36 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const row = await waitRow(tx, scope, entry.intentId, true);
         if (row.customerId !== entry.customerId) return "invalid_source";
         if (locations && waitLocations(row.fields.demand).some(place => !locations.includes(place))) return "authority_changed";
-        if (row.orderBound || row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
+        if (row.orderBound || row.orderId !== null || row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
           || !row.fields.consent?.sms || !row.checkedAt) return "intent_changed";
-        // available 标记连续供给轮次，不保证排队后仍可成交。本人或受托员工的较新观察
-        // 若已受限、未查清或只剩另一方案，不能用旧短信提示原方案仍有货。
-        if (row.observation?.status !== "available" || row.observation.observedAt < entry.result.observedAt) return "supply_changed";
-        // 已入队的旧记录可能同毫秒有多份结果，不能仅凭时间相同跳过来源复核。
-        const latest = await tx.$queryRaw<Array<{ result: WaitlistMatch }>>(sql`SELECT result FROM rental_waitlist_observations
-          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${row.customerId}
-            AND "intentId"=${row.id} AND revision=${row.revision} AND "demandKey"=${row.demandKey} AND "locationId"=${row.locationId}
-            AND "observedAt"=${postgresUtc(new Date(row.observation.observedAt))} LIMIT 2`);
-        if (latest.length !== 1 || latest[0].result.observedAt !== row.observation.observedAt
-          || previewSource(latest[0].result, template, policy) !== entry.previewSource) return "supply_changed";
-        if (!contact.phone) return "contact_unavailable";
         const variables = log.variables, candidate = waitNoticeCandidate(entry.result);
         if (!candidate || candidate.observedAt !== entry.result.observedAt || !variables
           || typeof variables !== "object" || Array.isArray(variables)) return "invalid_source";
+        const specifications = await lockWaitSpecifications(tx,primary.core,scope);
+        try {
+          // 只核原通知已选方案的规格；作业不调用客户报价，不改选或续期。
+          specifications(matchInput(row),candidate,Math.min(entry.expiresAt.getTime(),Date.parse(candidate.expiresAt)));
+        } catch (error) {
+          // 此处只有纯内容比较。明确规格变更退回确认；读库缺证/未知仍抛出并回滚原事务，保留待核任务。
+          if (error instanceof ConflictException) return "supply_changed";
+          throw error;
+        }
+        // available 标记连续供给轮次，不保证排队后仍可成交。较新观察必须仍能证明原方案，
+        // 不能换成另一方案；原方案的展示排序改变本身也不代表供给消失。
+        // 原样缺件摘要不随单方案确认推进。运输仍取最新真实查货/定向凭证，不能用保留的旧摘要放行。
+        const latest = await tx.$queryRaw<Array<{ result: WaitlistMatch; observedAt: Date }>>(sql`SELECT result,"observedAt" FROM rental_waitlist_observations
+          WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "customerId"=${row.customerId}
+            AND "intentId"=${row.id} AND revision=${row.revision} AND "demandKey"=${row.demandKey} AND "locationId"=${row.locationId}
+          ORDER BY "observedAt" DESC,id LIMIT 2`);
+        const currentObservation = latest[0];
+        if (!currentObservation || currentObservation.result.observedAt !== currentObservation.observedAt.toISOString()
+          || currentObservation.result.observedAt < entry.result.observedAt
+          || latest[1]?.observedAt.getTime() === currentObservation.observedAt.getTime()
+          || currentObservation.result.status !== "available" || !Array.isArray(currentObservation.result.candidates)
+          || !currentObservation.result.candidates.some(current =>
+            current.observedAt === currentObservation.result.observedAt && Date.parse(current.expiresAt)>Date.now()
+            && waitSameCandidate(candidate, current))) return "supply_changed";
+        if (!contact.phone) return "contact_unavailable";
         // 旧消息的纯定位入口仍可核验；不得借本次派发改写服务、清单、观察或截止。
         const service = variables.entry === waitNoticeEntry(id) ? undefined : contact.serviceCode;
         const expected = await waitSmsVariables(tx, scope, candidate, id, entry.expiresAt, service);

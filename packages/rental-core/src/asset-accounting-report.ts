@@ -2,6 +2,8 @@
 import { z } from "zod";
 import { periodMonth, type AssetPeriodAmounts, type AssetPeriodTarget } from "./asset-accounting-period";
 import { assetProfileId } from "./asset-operating-profile";
+import type { AssetReportTaxBasis } from "./asset-accounting-tax";
+export { ASSET_REPORT_TAX_BASES, type AssetReportTaxBasis } from "./asset-accounting-tax";
 
 export const ASSET_REPORT_BASES = ["current", "closed", "adjusted", "recorded"] as const;
 export const assetReportFilter = z.object({
@@ -13,7 +15,7 @@ export type AssetReportFilter = z.infer<typeof assetReportFilter>;
 export interface AssetReportQuery extends AssetReportFilter { page?: number; pageSize?: number }
 export interface AssetReportRow {
   target: AssetPeriodTarget; label: string; locationId: string; itemGroupId: string; month: string;
-  currency: string; taxBasis: "tax_included" | "unspecified" | "mixed"; version: number | null;
+  currency: string; taxBasis: AssetReportTaxBasis; version: number | null;
   amounts: AssetPeriodAmounts; gaps: string[]; pending: number; observedAt: string;
 }
 export interface AssetReport {
@@ -21,5 +23,7 @@ export interface AssetReport {
   previewToken: string; canExport: boolean; page: number; pageSize: number; total: number;
   rows: AssetReportRow[]; gaps: { code: string; count: number }[];
   groups: { currency: string; taxBasis: AssetReportRow["taxBasis"]; targets: number; periods: number;
-    incomplete: number; amounts: AssetPeriodAmounts }[];
+    incomplete: number; amounts: AssetPeriodAmounts;
+    /** 各可见指标参与合计的有值对象月数，零值计入，分母为 periods。完整性沿 incomplete 和 gaps 核对，旧结果可缺省。 */
+    amountPeriods?: Partial<Record<keyof AssetPeriodAmounts, number>> }[];
 }

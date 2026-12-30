@@ -1,7 +1,9 @@
 import { themeBehavior } from "../../core/theme-behavior";
 import { captureWaitlist, waitlist } from "../../api/waitlist";
+import { cancelledSearchDemand, orderSourceFacts } from "../waitlist/order-source";
 import type { EnterpriseExchangeApprovalView, ClientCatalogResponse, ClientFeeItemView, ClientFulfillmentView, ClientOrderView, RentalFundingBalance, RentalOrderExtension } from "@rental-os/shared";
-import { cancelOrder, fetchFeeItems, fetchFulfillment, fetchFunding, fetchOrder, listExtensions, previewCancellation, respondToFee, readBookingHostCapabilities } from "../../api/orders";
+import { cancelOrder, fetchFeeItems, fetchFulfillment, fetchFunding, fetchOrder, listExtensions, previewCancellation, readCancellationReceipt, respondToFee, readBookingHostCapabilities } from "../../api/orders";
+import { captureCancellation } from "./cancellation";
 import { fetchEnterpriseOrderExchangeApprovals } from "../../api/enterprise";
 import { enterpriseExchangeConfirmation } from "../../core/enterprise-exchange-confirmation";
 import { contractMissing } from "../../contracts/planned";
@@ -33,7 +35,7 @@ import { captureClientEntryActionContext, createClientEntryActionApi, type Clien
 /**
  * P08 订单详情 + P09 取消面板 + 取还指引（需求 §9.3、§10.1、§10.3）。
  * 页面由订单、资金、履约、续租四类事实组合出主/副状态与允许的入口；
- * 取消必须先取服务端预览，确认时带持久化幂等键；取消成功不等于退款成功。
+ * 取消先取服务端预览，确认时保留原键。结果未知只读原取消收据，退款另核原资金记录。
  */
 interface OrderData {
   view: ViewState;
@@ -41,6 +43,7 @@ interface OrderData {
   sourceBusy: boolean;
   sourceText: string;
   sourceIntent: string;
+  sourceRepeat: boolean;
   serviceName: string;
   order?: ClientOrderView | null;
   funding?: RentalFundingBalance | null;
@@ -75,10 +78,13 @@ interface OrderData {
   cancelReasons: string[];
   cancelLoading: boolean;
   cancelSubmitting: boolean;
+  cancelReading: boolean;
   cancelError: string;
   showGuide: boolean;
   servicePhone: string;
   pendingCancelKey: boolean;
+  cancelOperationKey: string;
+  cancelReferenceError: string;
   /** Own expense-request history only; never inspection consent or Core execution. */
   exchangeLoading: boolean;
   exchangeLoadError: string;
@@ -132,7 +138,7 @@ function initialOrderData(view: ViewState): OrderData {
     view,
     order: null, funding: null, fulfillment: null, presentation: null,
     serviceName: "",
-    sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "",
+    sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "", sourceRepeat: false,
     extensions: [],
     currency: "",
     timeZone: "Asia/Shanghai",
@@ -161,10 +167,13 @@ function initialOrderData(view: ViewState): OrderData {
     cancelReasons: CANCEL_REASONS,
     cancelLoading: false,
     cancelSubmitting: false,
+    cancelReading: false,
     cancelError: "",
     showGuide: false,
     servicePhone: "",
     pendingCancelKey: false,
+    cancelOperationKey: "",
+    cancelReferenceError: "",
     exchangeLoading: false,
     exchangeLoadError: "",
     exchangeRequests: [],
@@ -435,7 +444,7 @@ Page({
   },
 
   async load(): Promise<void> {
-    this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "" });
+    this.setData({ sourceAvailable: false, sourceBusy: false, sourceText: "", sourceIntent: "", sourceRepeat: false });
     this.withdrawEntryActions();
     const principal = principalVersion(), session = currentSession();
     if (!session) return this.withdrawOrder(blockedState("请登录后核对原订单", "", "去登录", "login"));
@@ -492,6 +501,7 @@ Page({
       this.serviceCode = service;
       const serviceCatalog = catalog?.tenantCode === latest.tenantCode && catalog.workspace.workspaceCode === service ? catalog : undefined;
       this.render(order, funding, fulfillment, extensions, fees, serviceCatalog);
+      this.refreshCancellationReference();
       this.setData({ sourceAvailable: latest.customer.customerType === "personal", serviceName: currentService()?.name || service });
       void this.loadExchangeProgress();
     } catch (error) {
@@ -514,7 +524,7 @@ Page({
     const current = () => session.current() && session.serviceCode === this.serviceCode && version === this.loadVersion
       && this.data.view.status === "ready" && this.data.sourceAvailable && this.data.order?.id === id;
     if (!current()) return;
-    this.setData({ sourceBusy: true, sourceText: "", sourceIntent: "" });
+    this.setData({ sourceBusy: true, sourceText: "", sourceIntent: "", sourceRepeat: false });
     try {
       const source = await waitlist.orderSource(id);
       if (!current()) return;
@@ -522,8 +532,9 @@ Page({
       if (source.orderId !== id || !kind || !Number.isFinite(Date.parse(source.observedAt))
         || !(source.source === "instant" || source.source === "intent" && source.revision > 0 && /^[a-zA-Z0-9_.:-]{1,191}$/.test(source.intentId)))
         throw new Error("来源待核");
-      this.setData({ sourceText: [source.source === "instant" ? "当次找货" : "候补修订 " + source.revision, kind, source.observedAt].join(" · "),
-        sourceIntent: source.source === "intent" ? source.intentId : "" });
+      this.setData({ sourceText: [source.source === "instant" ? "当次找货" : "候补修订 " + source.revision, kind, source.observedAt].join(" · ")
+          + "\n" + orderSourceFacts(source, this.data.order!, value => formatBusinessDateTime(value, this.data.timeZone)),
+        sourceIntent: source.source === "intent" ? source.intentId : "", sourceRepeat: !!cancelledSearchDemand(source, this.data.order!) });
     } catch { if (current()) this.setData({ sourceText: "暂未查到可核对的找货来源" }); }
     finally { if (current()) this.setData({ sourceBusy: false }); }
   },
@@ -531,6 +542,12 @@ Page({
   onOpenIntent() {
     if (this.currentOrder() && this.data.sourceIntent && this.data.sourceAvailable && currentSession()?.customer.customerType === "personal")
       navigate(buildUrl(ROUTES.waitlist, { intent: this.data.sourceIntent, service: this.serviceCode, fromOrder: this.orderId }));
+  },
+
+  onRepeatSearch() {
+    if (this.currentOrder() && this.data.sourceAvailable && this.data.sourceRepeat && !this.data.sourceBusy
+      && this.data.order?.status === "cancelled" && currentSession()?.customer.customerType === "personal")
+      navigate(buildUrl(ROUTES.waitlist, { view: "again", service: this.serviceCode, fromOrder: this.orderId }));
   },
 
   async loadExchangeProgress(): Promise<void> {
@@ -759,13 +776,23 @@ Page({
   },
 
   /* ---------- 取消 ---------- */
+  refreshCancellationReference() {
+    if (!this.currentOrder()) return;
+    try {
+      const operationKey = captureCancellation(this.orderId).pending() ?? "";
+      this.setData({ pendingCancelKey: !!operationKey, cancelOperationKey: operationKey, cancelReferenceError: "" });
+    } catch (error) {
+      this.setData({ pendingCancelKey: true, cancelReferenceError: describeError(error).message });
+    }
+  },
   async openCancel() {
     const version = contextVersion();
     if (!this.currentOrder(version)) return;
     const request = ++this.cancelPreviewVersion;
-    // 上一次确认结果未知：沿用原幂等键并锁定原因，不允许改内容换键重试。
-    const pending = pendingActionKey("order.cancel", this.orderId);
-    this.setData({ showCancel: true, cancelLoading: true, cancelError: "", cancelPreview: null, cancelReason: pending?.fingerprint ?? "", pendingCancelKey: Boolean(pending) });
+    this.refreshCancellationReference();
+    this.setData({ showCancel: true, cancelLoading: false, cancelError: "", cancelPreview: null, cancelReason: "" });
+    if (this.data.pendingCancelKey) return;
+    this.setData({ cancelLoading: true });
     const current = () => this.currentOrder(version) && this.data.showCancel && this.cancelPreviewVersion === request;
     try {
       const preview = await previewCancellation(this.orderId);
@@ -796,46 +823,64 @@ Page({
   async onConfirmCancel() {
     const version = contextVersion(), load = this.loadVersion;
     if (!this.currentOrder(version) || !this.data.showCancel || this.data.cancelLoading || this.data.cancelSubmitting || !this.data.cancelPreview) return;
-    const pending = pendingActionKey("order.cancel", this.orderId);
-    const reason = (pending?.fingerprint ?? this.data.cancelReason).trim();
+    this.refreshCancellationReference();
+    if (this.data.pendingCancelKey) return this.onReadCancellation();
+    const reason = this.data.cancelReason.trim();
     if (!reason) {
       this.setData({ cancelError: "请选择或填写取消原因" });
       return;
     }
-    if (this.data.pendingCancelKey !== !!pending || pending && pending.fingerprint !== this.data.cancelReason) {
-      this.setData({ cancelError: "原操作已变化，请重新核对取消费用。" });
-      return;
-    }
-    const key = pending?.key ?? actionKey("order.cancel", this.orderId, reason);
-    if (pendingActionKey("order.cancel", this.orderId)?.key !== key) {
-      this.setData({ cancelError: "无法保留取消凭证，请检查本机存储后重新核对。" });
-      return;
-    }
-    this.setData({ cancelSubmitting: true, cancelError: "", cancelReason: reason, pendingCancelKey: true });
+    const owner = captureCancellation(this.orderId);
+    let key: string | undefined;
+    this.setData({ cancelSubmitting: true, cancelReading: false, cancelError: "", cancelReason: reason });
     try {
+      key = owner.begin();
+      this.setData({ cancelOperationKey: key, pendingCancelKey: true });
       const result = await cancelOrder(this.orderId, reason, key);
-      if (!this.currentOrder(version, load) || pendingActionKey("order.cancel", this.orderId)?.key !== key) return;
-      if (result?.order?.id !== this.orderId) throw new ApiError("INVALID_RESPONSE", "取消结果与原订单不一致");
-      releaseActionKey("order.cancel", this.orderId);
-      this.setData({ showCancel: false, cancelSubmitting: false, pendingCancelKey: false });
-      toast(result.replayed ? "订单此前已取消" : "订单已取消；退款以资金状态为准", { duration: 3000 });
+      if (!this.currentOrder(version, load) || !owner.current()) return;
+      if (owner.pending() !== key || result?.order?.id !== this.orderId || result.order.status !== "cancelled")
+        throw new ApiError("INVALID_RESPONSE", "取消结果与原订单不一致");
+      owner.clear(key);
+      toast(result.replayed ? "订单此前已取消" : "订单已取消，退款以资金状态为准", { duration: 3000 });
+      this.withdrawOrder(loadingState());
       await this.load();
     } catch (error) {
-      if (!this.currentOrder(version, load) || pendingActionKey("order.cancel", this.orderId)?.key !== key) return;
+      if (!this.currentOrder(version, load) || !owner.current()) return;
       if (isApiError(error) && [401, 403].includes(error.status))
         return this.withdrawOrder(blockedState("订单操作权限已变化", "请重新核对原订单。", "重新核对", "retry"));
-      if (isApiError(error, "TIMEOUT") || isApiError(error, "NETWORK") || isApiError(error, "SERVER") || isApiError(error, "INVALID_RESPONSE")) {
-        this.setData({ cancelError: "取消结果未知：请刷新订单查看；如仍可取消，再次确认会使用同一凭证与原因，不会重复取消。", pendingCancelKey: true });
-      } else if (isApiError(error, "CONFLICT")) {
-        releaseActionKey("order.cancel", this.orderId);
-        this.setData({ cancelError: `${describeError(error).message} 请重新查看取消费用。`, pendingCancelKey: false });
-        void this.openCancel();
-      } else {
-        releaseActionKey("order.cancel", this.orderId);
-        this.setData({ cancelError: describeError(error).message, pendingCancelKey: false });
-      }
+      this.refreshCancellationReference();
+      this.setData({ cancelError: describeError(error).message + (key ? "。取消结果待核，请查询原取消收据。" : "") });
     } finally {
       if (this.currentOrder(version, load)) this.setData({ cancelSubmitting: false });
+    }
+  },
+
+  async onReadCancellation() {
+    const version = contextVersion(), load = this.loadVersion;
+    if (!this.currentOrder(version) || this.data.cancelLoading || this.data.cancelSubmitting) return;
+    const owner = captureCancellation(this.orderId);
+    this.setData({ cancelSubmitting: true, cancelReading: true, cancelError: "", cancelReferenceError: "" });
+    try {
+      const key = owner.pending();
+      if (!key) throw new Error("原取消引用暂不可核，请重新读取订单");
+      this.setData({ cancelOperationKey: key, pendingCancelKey: true });
+      const receipt = await readCancellationReceipt(this.orderId, key);
+      if (!this.currentOrder(version, load) || !owner.current()) return;
+      if (owner.pending() !== key || receipt.orderId !== this.orderId || receipt.operationKey !== key
+        || !["committed", "unknown"].includes(receipt.status)) throw new Error("原取消收据与本次操作不一致");
+      if (receipt.status === "unknown") throw new Error("尚未查到原取消的已提交收据，结果仍待核，请保留原号继续核对");
+      owner.clear(key);
+      toast("已核实原取消收据，退款以资金记录为准", { duration: 3000 });
+      this.withdrawOrder(loadingState());
+      await this.load();
+    } catch (error) {
+      if (!this.currentOrder(version, load) || !owner.current()) return;
+      if (isApiError(error) && [401, 403, 404].includes(error.status))
+        return this.withdrawOrder(blockedState("原取消当前不可读取", "请以原账号和所属服务重新核对，原操作引用继续保留。", "重新核对", "retry"));
+      this.refreshCancellationReference();
+      this.setData({ cancelError: describeError(error).message, cancelReferenceError: describeError(error).message });
+    } finally {
+      if (this.currentOrder(version, load)) this.setData({ cancelSubmitting: false, cancelReading: false });
     }
   },
 

@@ -10,6 +10,7 @@ import { confirmedRentSchema, LOT_RENT_METHOD, type LotRentPreview } from "./ord
 import { postgresUtc } from "./postgres-utc";
 import { UtilizationReadLimit } from "./postgres-asset-utilization-batch";
 import { originalAssetTime } from "./postgres-asset-control-time";
+import { accountingFactRevision, type AccountingFactObserver } from "./asset-accounting-fact-version";
 
 type Slice = LotRentPreview["assets"][number]["slices"][number];
 export type LotPortion = Pick<Slice, "quantity" | "pickupBatchId" | "returnId" | "returnKind"> & {
@@ -25,8 +26,9 @@ const limit = 10000;
 const overflow = () => new UtilizationReadLimit("经营批次的原交接");
 export type LotRead = { lot: OperatingLot; history: UtilizationHistory; until: number };
 type RentKey = { orderId: string; quoteLine: number; lotIds: string[] };
-type FrozenRent = Omit<RentKey, "lotIds"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown };
+type FrozenRent = Omit<RentKey, "lotIds"> & { originalLineId: string | null; lineQuantity: number | null; body: unknown; basisVersion?: string };
 export type LotSourceReader = (id: string) => Promise<OperatingLot>;
+export type LotSourceBatchReader = (ids: readonly string[]) => Promise<OperatingLot[]>;
 
 // 一次真实归还可以按量归到多个批次。各份必须指向相同的交接，原分配数量只核对一次。
 function allocationTotals(shares: LotRentPreview["assets"]) {
@@ -75,7 +77,8 @@ async function lotSourceIssue(shares: LotRentPreview["assets"], recorded: number
 }
 
 /** 一批不同库存池共享确认行索引。每条原费用行单独核型号、地点、币种和冻结单位，不能借用相邻行。 */
-export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readLot: LotSourceReader) {
+export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, reads: LotRead[], readLot: LotSourceReader, readLots?: LotSourceBatchReader,
+  observe?: AccountingFactObserver) {
   const { tenantId, workspaceId, locations } = scope;
   const { asOf } = reads[0].history;
   const targets = new Map(reads.map(read => [read.lot.id, { ...read, seen: new Set<string>(),
@@ -107,7 +110,10 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
   const restricted = new Set<string>();
   const keys = matches.filter(row => {
     if (visible.has(row.orderId)) return true;
-    for (const id of row.lotIds) restricted.add(id);
+    for (const id of row.lotIds) {
+      restricted.add(id);
+      observe?.(id, "mapping:" + JSON.stringify([row.orderId, row.quoteLine]), accountingFactRevision({ visible: false }));
+    }
     return false;
   });
   for (const id of restricted) {
@@ -131,6 +137,8 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
         jsonb_path_query_array(o."chargeLines", '$[*] ? (@.type == "rental")')->(r."quoteLine"-1)->>'originalOrderLineId'
       END AS "originalLineId", CASE WHEN q.id IS NOT NULL THEN l.quantity END AS "lineQuantity",
       CASE WHEN octet_length(r.body::text)<=262144 THEN r.body END AS body
+      ${observe ? sql`,encode(sha256(convert_to(jsonb_build_object('line',to_jsonb(l),
+        'inventory',q."inventoryBasis",'request',q.request)::text,'UTF8')),'hex') AS "basisVersion"` : sql``}
       FROM (VALUES ${join(lines)}) AS requested("orderId","quoteLine","itemGroupId",unit)
       JOIN rental_confirmed_rent r ON r."orderId"=requested."orderId" AND r."quoteLine"=requested."quoteLine"
       JOIN rental_orders o ON o."tenantId"=r."tenantId" AND o."workspaceId"=r."workspaceId" AND o.id=r."orderId"
@@ -155,6 +163,7 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
       if (!row || !order || record?.method !== LOT_RENT_METHOD || record.orderId !== order.id || record.quoteLine !== key.quoteLine
         || record.quoteId !== order.quoteId || record.currency !== order.currency || record.currency !== pool.currency) {
         for (const id of key.lotIds) {
+          observe?.(id, "mapping:" + JSON.stringify([key.orderId, key.quoteLine]), accountingFactRevision({ row: row ?? null, verified: false }));
           const target = targets.get(id)!;
           target.history.gap("source_conflict", target.from, target.until, id);
         }
@@ -169,7 +178,26 @@ export async function readLotMappings(tx: Tx, scope: UtilizationSourceScope, rea
       });
       if (!relevant.length) continue;
       const { totals, quantity } = allocationTotals(record.assets);
+      if (readLots) {
+        const missing = record.assets.map(part => part.lotId).filter(id => !sources.has(id));
+        if (missing.length) {
+          if (sources.size + missing.length > limit) throw overflow();
+          try {
+            const records = new Map((await readLots(missing)).map(lot => [lot.id, lot]));
+            for (const id of missing) sources.set(id, records.get(id) ?? null);
+          } catch (error) {
+            if (!(error instanceof ForbiddenException || error instanceof NotFoundException)) throw error;
+            for (const id of missing) sources.set(id, null);
+          }
+        }
+      }
       const issue = await lotSourceIssue(record.assets, recorded, pool, sources, readLot);
+      if (observe) {
+        const companions = [...new Set(record.assets.map(part => part.lotId))].sort()
+          .map(id => ({ id, source: sources.get(id) ?? null }));
+        const revision = accountingFactRevision({ row, issue: issue ?? null, companions });
+        for (const id of key.lotIds) observe(id, "mapping:" + JSON.stringify([key.orderId, key.quoteLine]), revision);
+      }
       for (const share of relevant) {
         const { lot, from, until, history, seen, portions } = targets.get(share.lotId)!;
         if (issue || record.orderLineId !== row.originalLineId || quantity !== row.lineQuantity) {

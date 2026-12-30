@@ -14,16 +14,13 @@ import { samePeriod, WaitlistInsightPanel } from "./WaitlistInsightPanel";
 import { WaitlistConversions } from "./WaitlistConversions";
 import type { WaitlistBatch, WaitlistOpportunity, WaitlistPeriod } from "@rental-os/rental-core";
 import { useWaitlistOperation } from "./useWaitlistOperation";
-import { waitlistReason } from "./waitlist-messages";
+import { waitlistNoticeStages, waitlistReason } from "./waitlist-messages";
 
 type Options = Array<{ value: string; label: string }>;
 type Props = { scope: string; client: WaitlistClient; places: Options };
 type BatchReceipt = Awaited<ReturnType<WaitlistClient["notify"]>>;
 type BatchNotice = NonNullable<BatchReceipt["notices"]>[number];
 type Notice = WaitlistOpportunity & Partial<Pick<BatchNotice, "intentId" | "notificationLogId" | "receiptQueryable">>;
-
-const stages = { pending: "待处理", queued: "已排队", accepted: "渠道已受理", delivered: "已送达", failed: "发送失败",
-  unknown: "结果待核", skipped: "已跳过" };
 
 export function WaitlistNotices({ rows, at, compact, open, queryReceipt }: {
   rows: Notice[]; at(value: string): string; compact: boolean; open?(id: string): void; queryReceipt?(row: Notice): Promise<void>;
@@ -40,7 +37,7 @@ export function WaitlistNotices({ rows, at, compact, open, queryReceipt }: {
     compactRow={compact ? entry => <RecordFacts items={[
       ...(open ? [{ key: "intent", label: t("候补编号"), value: intent(entry.intentId), wide: true }] : []),
       { key: "opportunity", label: t("机会编号"), value: entry.opportunityId, wide: true },
-      { key: "revision", label: t("修订"), value: entry.revision }, { key: "stage", label: t("状态"), value: t(stages[entry.status]) },
+      { key: "revision", label: t("修订"), value: entry.revision }, { key: "stage", label: t("状态"), value: t(waitlistNoticeStages[entry.status]) },
       { key: "observed", label: t("观察时间"), value: at(entry.observedAt) }, { key: "expiry", label: t("有效期至"), value: expiry(entry) },
       { key: "accepted", label: t("受理时间"), value: time(entry.acceptedAt) }, { key: "delivered", label: t("送达时间"), value: time(entry.deliveredAt) },
       { key: "opened", label: t("打开时间"), value: time(entry.openedAt) },
@@ -51,7 +48,7 @@ export function WaitlistNotices({ rows, at, compact, open, queryReceipt }: {
     ...(open ? [{ title: t("候补编号"), render: (_: unknown, row: Notice) => intent(row.intentId) }] : []),
     { title: t("机会编号"), dataIndex: "opportunityId" },
     { title: t("修订"), dataIndex: "revision" },
-    { title: t("状态"), render: (_, entry) => t(stages[entry.status]) },
+    { title: t("状态"), render: (_, entry) => t(waitlistNoticeStages[entry.status]) },
     { title: t("观察时间"), render: (_, entry) => at(entry.observedAt) },
     { title: t("有效期至"), render: (_, entry) => expiry(entry) },
     { title: t("受理时间"), render: (_, entry) => time(entry.acceptedAt) },
@@ -277,7 +274,8 @@ export function WaitlistStatisticsPanel({ client, scope, places, items, open }: 
     <p>{t("登记区间")} · {Intl.DateTimeFormat().resolvedOptions().timeZone} · {t("含起不含止")}</p>
     {valid && <WaitlistConversions key={JSON.stringify(period)} client={client} scope={scope} period={period} openIntent={open}
       product={id => items.find(row => row.value === id)?.label ?? id} place={id => places.find(row => row.value === id)?.label ?? id} />}
-    {valid && <WaitlistInsightPanel client={client} scope={scope} period={period} items={items} places={places}
+    {valid && <WaitlistInsightPanel key={JSON.stringify([scope,period])} client={client} scope={scope} period={period} items={items} places={places}
+      monthToDate={from => setPeriod({ ...period, from, before: period.asOf }, true)}
       open={params.get("insight") === "1"} tradeIntent={params.get("tradeIntent")}
       setOpen={(value, id) => setPeriod(period, value, id)} openIntent={open} />}
     {!valid ? <Alert type="warning" title={t("请核对登记区间与截至时点")} /> :

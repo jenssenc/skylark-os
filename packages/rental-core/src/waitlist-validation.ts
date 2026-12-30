@@ -25,6 +25,7 @@ const line = z.object({ lineId: waitId, itemGroupId: waitId, quantity, parentLin
 const service = z.object({ serviceId: waitId, quantity, scheduledStartAt: instant.optional(), scheduledEndAt: instant.optional(),
   serviceLocationId: waitId.optional() }).strict().refine(v => (!v.scheduledStartAt && !v.scheduledEndAt)
     || !!v.scheduledStartAt && !!v.scheduledEndAt && v.scheduledStartAt < v.scheduledEndAt);
+// 此结构同时读取历史原件。新办理的服务唯一性在原号回放之后单独核对，不能在这里封死旧意向善后。
 export const demandSchema = place.extend({ lines: z.array(line).min(1).max(100), startAt: instant, endAt: instant,
   earliestStartAt: instant.optional(), latestStartAt: instant.optional(),
   timeZone: z.string().trim().min(1).max(80).refine(zone => {
@@ -57,8 +58,14 @@ const delegated = { customerId: waitId, delegationId: waitId };
 const list = z.object({ status: z.enum(WAITLIST_STATUSES).optional(), locationId: waitId.optional(), itemGroupId: waitId.optional(),
   from: instant.optional(), before: instant.optional(), reason: z.enum(["available", "shortage", "unsupported", "restricted", "unavailable", "incomplete"]).optional(),
   page: z.number().int().min(1).max(100000).optional(), pageSize: z.number().int().min(1).max(100).optional() }).strict();
-const statistics = z.object({ from: instant, before: instant, asOf: instant, locationId: waitId.optional(), itemGroupId: waitId.optional() }).strict()
-  .refine(p => p.from < p.before && p.from <= p.asOf && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000 && Date.parse(p.asOf) <= Date.now());
+const period = z.object({ from: instant, before: instant, asOf: instant, locationId: waitId.optional(), itemGroupId: waitId.optional() }).strict();
+const withinPeriod = (p: z.output<typeof period>) => p.from < p.before && p.from <= p.asOf
+  && Date.parse(p.before) - Date.parse(p.from) <= 366 * 86400000 && Date.parse(p.asOf) <= Date.now();
+const statistics = period.refine(withinPeriod);
+const insight = period.extend({
+  compare: z.array(z.object({ locationId: waitId, itemGroupId: waitId }).strict()).min(1).max(100).optional(),
+  exportVersion: z.string().regex(/^[0-9a-f]{64}$/u).optional()
+}).refine(withinPeriod).refine(p => !p.compare || new Set(p.compare.map(key => JSON.stringify(key))).size === p.compare.length);
 export const waitInputs = {
   paging: z.object({ page: z.string().regex(/^[1-9][0-9]{0,5}$/).transform(Number).pipe(z.number().max(100000)).optional(),
     pageSize: z.string().regex(/^[1-9][0-9]{0,2}$/).transform(Number).pipe(z.number().max(100)).optional() }).strict(),
@@ -71,7 +78,7 @@ export const waitInputs = {
   order: z.object({ operationId: operation, confirmed: z.literal(true), quoteId: waitId, quoteOperationId: operation }).strict(),
   list, staffList: list.extend({ customerId: waitId.optional() }),
   preview: z.object({ locationId: waitId }).strict(), notify: command.extend({ locationId: waitId, batchKey: z.string().regex(/^[a-f0-9]{64}$/) }),
-  statistics,
+  statistics, insight,
   conversions: z.object({ period: statistics, page: list.shape.page, pageSize: list.shape.pageSize,
     source: z.enum(["instant", "intent"]).optional(), stage: z.enum(["quoted", "converted", "cancelled"]).optional(),
     intentId: waitId.optional() }).strict().refine(q => !(q.intentId && q.source === "instant"))
@@ -80,6 +87,22 @@ export function parseWait<S extends z.ZodTypeAny>(schema: S, value: unknown): z.
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new BadRequestException({ message: "候补条件无效", fields: parsed.error.issues.map(issue => issue.path.join(".")) });
   return parsed.data;
+}
+/** 与原报价相同：同一服务只认一行，时地不同也不能代客户合并或丢弃。字段缺省不补服务。 */
+export function waitServiceIdsUnique(services: readonly { serviceId: string }[] | undefined) {
+  if (services === undefined) return true;
+  if (!Array.isArray(services)) return false;
+  const seen = new Set<string>();
+  for (const service of services) {
+    if (!service || typeof service.serviceId !== "string" || !service.serviceId || seen.has(service.serviceId)) return false;
+    seen.add(service.serviceId);
+  }
+  return true;
+}
+/** 仅约束新需求/继续办理；历史结构解析、原号核对和停止提醒不得借此重新裁定旧操作。 */
+export function assertWaitServiceLines(demand: Pick<WaitlistDemand,"services">) {
+  if (!waitServiceIdsUnique(demand.services))
+    throw new BadRequestException("同一增值服务在一次报价中只能出现一行，请用数量表达多份");
 }
 export function waitDeadline({ demand, expiresAt }: WaitlistFields) {
   return new Date(Math.min(Date.parse(demand.latestStartAt ?? demand.startAt), expiresAt ? Date.parse(expiresAt) : Infinity));

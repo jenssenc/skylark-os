@@ -7,8 +7,19 @@ import type { RequestIdentity } from "@rental-os/platform-server/request-identit
 import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTransaction } from "./core-fact-storage";
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
-import { compositionAccountingQuery } from "./composition-accounting";
-import { readCompositionAccounting, type CompositionPeriodReader } from "./postgres-composition-accounting";
+import {
+  compositionAccountingExportQuery,
+  compositionAccountingQuery,
+  compositionAccountingTrendExportQuery,
+  compositionAccountingTrendQuery,
+} from "./composition-accounting";
+import {
+  exportCompositionAccounting,
+  exportCompositionAccountingTrend,
+  readCompositionAccounting,
+  readCompositionAccountingTrend,
+  type CompositionBasisLoader,
+} from "./postgres-composition-accounting";
 import { RENTAL_INDUSTRY_FEATURES, requireRentalIndustryEntitlement } from "./industry-entitlements";
 import { COMPOSITION_ACTIONS, COMPOSITION_READ_CODES, compositionActionSchema, compositionMemberPeak, CompositionMemberSourceSchema,
   FixedCompositionSchema, FixedCompositionEventSchema, type CompositionAction, type CompositionMemberRef, type CompositionMemberSource,
@@ -46,22 +57,27 @@ export class RentalFixedCompositionRepository<Tx extends RentalCoreFactTransacti
       WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND id=${id} ${lock?sql`FOR UPDATE`:sql``}`);
     if(rows.length>1)throw invalid();if(!rows.length)return null;const record=this.parse(rows[0]);scope.visible(record);return record;
   }
-  private async memberAccess(tx:Tx,tenantId:string,record:FixedComposition,lock=false){
-    for(const member of record.members){const source=await this.source(tx,tenantId,member.source.kind,member.source.id,false,lock);
-      if(source.id!==member.source.id||source.kind!==member.source.kind)throw invalid();}
+  private async memberAccess(tx:Tx,tenantId:string,record:FixedComposition,lock=false,checked?:Set<string>){
+    for(const member of record.members){
+      const key=`${member.source.kind}:${member.source.id}`;
+      if(checked?.has(key))continue;
+      const source=await this.source(tx,tenantId,member.source.kind,member.source.id,false,lock);
+      if(source.id!==member.source.id||source.kind!==member.source.kind)throw invalid();
+      checked?.add(key);
+    }
   }
   private async history(tx:Tx,scope:ReturnType<RentalFixedCompositionRepository<Tx>["scope"]>,record:FixedComposition,lock=false){
     const rows=await tx.$queryRaw<Array<{revision:number;body:unknown}>>(sql`SELECT revision,body FROM rental_fixed_composition_events
       WHERE "tenantId"=${scope.tenantId} AND "workspaceId"=${scope.workspaceId} AND "compositionId"=${record.id} ORDER BY revision LIMIT 201`);
     if(rows.length!==record.revision)throw invalid();
-    const events:FixedCompositionEvent[]=[];const expected:Interval[]=[];
+    const events:FixedCompositionEvent[]=[];const expected:Interval[]=[];const checkedMembers=new Set<string>();
     for(const [index,row] of rows.entries()){
       const result=FixedCompositionEventSchema.safeParse(decode(row.body));if(!result.success)throw invalid();const event=result.data,after=event.after;
       if(row.revision!==index+1||after.revision!==row.revision||after.id!==record.id||after.tenantId!==scope.tenantId||after.workspaceId!==scope.workspaceId
         ||after.createdBy!==record.createdBy||after.createdAt!==record.createdAt||index===0&&(event.action!=="register"||event.before!==null)
         ||index>0&&(!isDeepStrictEqual(event.before,events[index-1].after)||event.action==="register"||event.before?.status!=="active")
         ||(event.action==="close")!==(after.status==="closed"))throw invalid();
-      scope.visible(after);await this.memberAccess(tx,scope.tenantId,after,lock);
+      scope.visible(after);await this.memberAccess(tx,scope.tenantId,after,lock,checkedMembers);
       if(index>0){const before=event.before!;
         if(Date.parse(after.recordedAt)<Date.parse(before.recordedAt)||event.action==="revise"&&after.effectiveFrom!==after.recordedAt
           ||event.action==="close"&&(!isDeepStrictEqual(after.members,before.members)||after.effectiveFrom!==before.effectiveFrom||after.effectiveTo!==after.recordedAt))throw invalid();
@@ -86,8 +102,8 @@ export class RentalFixedCompositionRepository<Tx extends RentalCoreFactTransacti
     await scope.current();
     return true;
   }
-  /** 先核对完整修订链和原成员区间，再在同一快照读取当版各成员的独立经营期间。 */
-  accounting(tenantId: string, id: string, value: unknown, periods: (tx: Tx) => CompositionPeriodReader) {
+  /** 先核对完整修订链和原成员区间，再在同一快照一次批读当版各成员的经营来源并内存投影。 */
+  accounting(tenantId: string, id: string, value: unknown, loadBasis: (tx: Tx) => CompositionBasisLoader) {
     const query = compositionAccountingQuery.safeParse(value);
     if (!query.success) throw new BadRequestException("请指定固定组合成员版本、经营月份和查询口径");
     return this.store.$transaction(async tx => {
@@ -98,9 +114,60 @@ export class RentalFixedCompositionRepository<Tx extends RentalCoreFactTransacti
       if (!record) throw new NotFoundException("固定组合不在当前范围");
       const history = await this.history(tx, scope, record);
       const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity> | undefined;
-      const view = await readCompositionAccounting(tx, identity, history, query.data, periods(tx));
+      const view = await readCompositionAccounting(tx, identity, history, query.data, loadBasis(tx));
       await scope.current();
       return view;
+    }, { isolationLevel: "RepeatableRead" });
+  }
+  /** 同一 RepeatableRead 事务一次批读历史成员原来源，核对固定组合连续多月经营趋势、补录与关期，最多 24 个月。 */
+  accountingTrend(tenantId: string, id: string, value: unknown, loadBasis: (tx: Tx) => CompositionBasisLoader) {
+    const query = compositionAccountingTrendQuery.safeParse(value);
+    if (!query.success) throw new BadRequestException("请指定固定组合跨期起止月份（最多 24 个月）和查询口径");
+    return this.store.$transaction(async tx => {
+      const scope = this.scope(tx, tenantId);
+      await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+      await scope.current();
+      const record = await this.load(tx, scope, id);
+      if (!record) throw new NotFoundException("固定组合不在当前范围");
+      const history = await this.history(tx, scope, record);
+      const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity> | undefined;
+      const view = await readCompositionAccountingTrend(tx, identity, history, query.data, loadBasis(tx));
+      await scope.current();
+      return view;
+    }, { isolationLevel: "RepeatableRead" });
+  }
+  /** 同一 RepeatableRead 事务复核导出权限、筛选条件与预览版本指纹，不一致则拒绝静默导出。 */
+  exportAccounting(tenantId: string, id: string, value: unknown, loadBasis: (tx: Tx) => CompositionBasisLoader) {
+    const query = compositionAccountingExportQuery.safeParse(value);
+    if (!query.success) throw new BadRequestException("请核对固定组合导出范围、筛选条件、版本与预览指纹");
+    return this.store.$transaction(async tx => {
+      const scope = this.scope(tx, tenantId);
+      await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+      await scope.current();
+      const record = await this.load(tx, scope, id);
+      if (!record) throw new NotFoundException("固定组合不在当前范围");
+      const history = await this.history(tx, scope, record);
+      const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity> | undefined;
+      const exported = await exportCompositionAccounting(tx, identity, history, query.data, loadBasis(tx));
+      await scope.current();
+      return exported;
+    }, { isolationLevel: "RepeatableRead" });
+  }
+  /** 同一 RepeatableRead 事务复核跨期趋势导出权限、筛选条件与预览指纹，仅交付同版受权结果。 */
+  exportAccountingTrend(tenantId: string, id: string, value: unknown, loadBasis: (tx: Tx) => CompositionBasisLoader) {
+    const query = compositionAccountingTrendExportQuery.safeParse(value);
+    if (!query.success) throw new BadRequestException("请核对固定组合跨期导出范围、筛选条件与预览指纹");
+    return this.store.$transaction(async tx => {
+      const scope = this.scope(tx, tenantId);
+      await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+      await scope.current();
+      const record = await this.load(tx, scope, id);
+      if (!record) throw new NotFoundException("固定组合不在当前范围");
+      const history = await this.history(tx, scope, record);
+      const identity = this.contacts.getRequestIdentity() as Partial<RequestIdentity> | undefined;
+      const exported = await exportCompositionAccountingTrend(tx, identity, history, query.data, loadBasis(tx));
+      await scope.current();
+      return exported;
     }, { isolationLevel: "RepeatableRead" });
   }
   async read(tenantId:string,id:string,allowMissing=false,receiptOnly=false):Promise<Omit<FixedCompositionView,"timeZone">|null>{

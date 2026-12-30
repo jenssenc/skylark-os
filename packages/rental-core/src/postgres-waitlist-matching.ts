@@ -1,11 +1,13 @@
 /** 候补在原库存事务内核对连续租期和未释放份额。周转和交接只解释占用，原预占峰值仍须独立满足。 */
-import { ServiceUnavailableException } from "@nestjs/common";
+import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import { join, sqltag as sql } from "@prisma/client/runtime/library";
 import { ACTIVE_ASSIGNMENTS, allocationConflict, type AssignmentOccupancy } from "./allocation-policy";
 import { assetValidityError } from "./asset-validity";
 import { carrierBillableWindow, carrierShipmentInventoryMutationBlocked } from "./carrier-shipment";
 import { RENTAL_CARRIER_SHIPMENT_EVENT_TYPES, RentalAssetStatus, type RentalAsset, type RentalCarrierShipmentEventType,
-  type RentalOrder, type RentalRuleConfig } from "./contracts";
+  type RentalItemGroup, type RentalOrder, type RentalRuleConfig } from "./contracts";
+import { readRentalCategoryCode } from "./category-identity";
+import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { bufferedRentalPeriod, reservedRentalPeriod } from "./occupancy";
 import { postgresUtc } from "./postgres-utc";
@@ -22,6 +24,61 @@ type Assignment = {
   id: string; assetId: string; orderId: string; status: string; locationId: string | null; returnLocationId: string;
   startAt: Date | null; endAt: Date | null; fulfilled: boolean; carrier: boolean; rule: RentalRuleConfig;
 };
+
+/** 复核硬条件实际消费的目录版本。仅在本次原库存事务内复用已读行，原报价和当前权限仍逐份核。 */
+export function waitlistMatchingCatalog(tenantId: string, workspaceId: string, groups: ReadonlyMap<string, RentalItemGroup>) {
+  type Group = Pick<RentalItemGroup, "id" | "tenantId" | "categoryCode" | "inventoryMode" | "unit" | "status" | "attributes" | "updatedAt">
+    & { bundleComponents: Array<Pick<RentalItemGroup["bundleComponents"][number],
+      "itemGroupId" | "quantity" | "optional" | "substitutionGroup">> };
+  const projection = (group: Group) => {
+    if (!group.attributes || typeof group.attributes !== "object" || Array.isArray(group.attributes)
+      || !Array.isArray(group.bundleComponents)) throw new ServiceUnavailableException("候补匹配的型号属性或组成无法核实");
+    const { __itemGroupMedia, ...attributes } = group.attributes;
+    return { id: group.id, tenantId: group.tenantId, categoryCode: readRentalCategoryCode(group.categoryCode),
+      inventoryMode: group.inventoryMode.toLowerCase(), unit: group.unit, status: group.status, attributes, updatedAt: group.updatedAt,
+      bundleComponents: group.bundleComponents.map(part => ({ itemGroupId: part.itemGroupId, quantity: part.quantity,
+        optional: Boolean(part.optional), substitutionGroup: part.substitutionGroup ?? null }))
+        .sort((a, b) => a.itemGroupId < b.itemGroupId ? -1 : a.itemGroupId > b.itemGroupId ? 1 : 0) };
+  };
+  const hashes = new Map<string, string>();
+  const observed = new WeakMap<object, Map<string, string>>();
+  return async (tx: Pick<RentalCoreFactTransaction, "$queryRaw">, required: readonly string[]) => {
+    if (!required.length || new Set(required).size !== required.length)
+      throw new ServiceUnavailableException("候补匹配目录复核范围无效");
+    const current = observed.get(tx) ?? new Map<string, string>();
+    const pending: string[] = [];
+    for (const id of required) {
+      if (!hashes.has(id)) {
+        const group = groups.get(id);
+        if (!group || group.tenantId !== tenantId) throw new ConflictException("候补匹配的原型号已变化");
+        hashes.set(id, requestFingerprint(projection(group)));
+      }
+      const prior = current.get(id);
+      if (prior === undefined) pending.push(id);
+      else if (prior !== hashes.get(id)) throw new ConflictException("候补匹配的型号规格已变化，请重新查货");
+    }
+    // 替代方案及原套装来源可以超过单份报价的型号数。分批读全原依据，不能截掉原型号或其备选件。
+    for (let offset = 0; offset < pending.length; offset += 100) {
+      const batch = pending.slice(offset, offset + 100);
+      const rows = await tx.$queryRaw<Array<Omit<Group, "updatedAt"> & { updatedAt: Date }>>(sql`
+        SELECT g.id,g."tenantId",g."categoryCode",g."inventoryMode",g.unit,g.status,
+          g.attributes-'__itemGroupMedia' AS attributes,g."updatedAt",
+          coalesce(jsonb_agg(jsonb_build_object('itemGroupId',c."componentItemGroupId",'quantity',c.quantity,
+            'optional',c.optional,'substitutionGroup',c."substitutionGroup")) FILTER (WHERE c.id IS NOT NULL),'[]'::jsonb) AS "bundleComponents"
+        FROM rental_item_groups g LEFT JOIN rental_bundle_components c ON c."bundleItemGroupId"=g.id
+        WHERE g."tenantId"=${tenantId} AND g."workspaceId"=${workspaceId}
+          AND g.id IN (${join(batch)}) GROUP BY g.id ORDER BY g.id`);
+      if (rows.length !== batch.length || new Set(rows.map(row => row.id)).size !== rows.length)
+        throw new ConflictException("候补匹配的原型号来源已变化");
+      for (const row of rows) {
+        const hash = requestFingerprint(projection({ ...row, updatedAt: row.updatedAt.toISOString() }));
+        if (hash !== hashes.get(row.id)) throw new ConflictException("候补匹配的型号规格已变化，请重新查货");
+        current.set(row.id, hash);
+      }
+    }
+    observed.set(tx, current);
+  };
+}
 
 // 原预占和单件前后单只消费这两项冻结分钟数。历史未填写沿原规则按零，坏值不能吞掉占用。
 const occupancyRule = sql`jsonb_build_object('fulfillment',jsonb_build_object(
@@ -317,7 +374,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
       totals = windowCapacity(window, rows, attributes, occupancy, inTransit, equipmentGroups);
       counts.set(capacityKey, totals);
     }
-    const { confirmed, planned, qualified, eligibleUnits } = totals;
+    const { confirmed, planned, qualified, eligibleUnits, documentRejectedGroups } = totals;
     const review = window.reviewEquipment;
     let equipment: ReturnType<WaitlistEquipmentReview["verify"]> | undefined;
     if (review?.required.size && [...review.required].every(([id, quantity]) => (qualified.get(id) ?? 0) >= quantity)) {
@@ -326,7 +383,7 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
       equipment = review.verify(selected.map(({ id, itemGroupId }) => ({ id, itemGroupId,
         attributes: Object.fromEntries(Object.entries(attributes.get(id) ?? {}).filter(([key]) => fields.has(key))) })));
     }
-    return { confirmed, planned, qualified, equipment };
+    return { confirmed, planned, qualified, equipment, documentRejectedGroups };
   });
   return { capacity, additional, inTransit };
 }
@@ -335,6 +392,7 @@ function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes:
   occupancy: Map<string, AssignmentOccupancy[]>, inTransit: ReadonlySet<string>, equipmentGroups: ReadonlySet<string>) {
   const confirmed = new Map<string, number>(), planned = new Map<string, number>(), qualified = new Map<string, number>();
   const eligibleUnits = new Map<string, Asset[]>();
+  const documentRejectedGroups = new Set<string>();
   for (const asset of continuous) {
     const id = asset.itemGroupId;
     const values = attributes.get(asset.id);
@@ -343,7 +401,11 @@ function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes:
     if (asset.status === RentalAssetStatus.Rented || occupancy.get(asset.id)?.some(row =>
       row.status === "picked_up" || inTransit.has(row.orderId))) continue;
     confirmed.set(id, (confirmed.get(id) ?? 0) + 1);
-    if (!eligible) continue;
+    if (!eligible) {
+      // 只保留本次原证照裁定的拒绝来源，覆盖租期的筛选仍沿原资格计数。
+      documentRejectedGroups.add(id);
+      continue;
+    }
     qualified.set(id, (qualified.get(id) ?? 0) + 1);
     if (equipmentGroups.has(id)) {
       const units = eligibleUnits.get(id) ?? [];
@@ -351,5 +413,5 @@ function windowCapacity(window: WaitlistWindow, continuous: Asset[], attributes:
       eligibleUnits.set(id, units);
     }
   }
-  return { confirmed, planned, qualified, eligibleUnits };
+  return { confirmed, planned, qualified, eligibleUnits, documentRejectedGroups };
 }

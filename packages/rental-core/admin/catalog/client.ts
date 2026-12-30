@@ -6,7 +6,7 @@ import type {
   PurchaseReturnQuery, PurchaseReturnView, PurchaseReturnCommand, PurchaseReturnAction, PurchaseReturnReceipt,
   AssetReport, AssetReportFilter, AssetReportQuery,
   AssetTimeFilter, AssetTimeQuery, AssetTimeReport, AssetTimeVersion,
-  AssetUtilizationQuery, AssetUtilizationView,
+  AssetUtilizationQuery, AssetUtilizationView, CompositionUtilizationView,
   AssetExitKind, AssetExitSource, AssetExitList, AssetExitListQuery, AssetExitReadQuery, AssetExitView, AssetExitAction, AssetExitCommand, AssetExitReceipt,
   SerializedAcquisitionCost, OperatingLotCosts, ReceiptCostView, ReceiptCostCommand, ReceiptCostAction, ReceiptCostReceipt,
   AcquisitionCostBasis, AcquisitionList, AcquisitionView, AcquisitionOptions, AcquisitionAction, AcquisitionReceipt, AcquisitionCommand, SaveAcquisition, LinkAcquisition, VoidAcquisitionLink,
@@ -15,6 +15,9 @@ import type {
   OperatingLotView, OperatingLotList, LotAction, LotCommand, LotReceipt,
   FixedCompositionView, FixedCompositionList, CompositionAction, CompositionReceipt, CompositionMemberSource,
   RegisterComposition, ReviseComposition, CompositionAccountingQuery, CompositionAccountingView,
+  CompositionAccountingExportQuery, CompositionAccountingExport,
+  CompositionAccountingTrendQuery, CompositionAccountingTrendView,
+  CompositionAccountingTrendExportQuery, CompositionAccountingTrendExport,
   RentalStockReceivingSourcesQuery, RentalStockReceivingSourcesView,
   RentalAssetTransfer, RentalAssetTransferEvent, RentalAssetTransferReceipt, RentalAssetTransferOptions,
   DispatchRentalAssetTransferRequest, RentalAssetTransferCommand,
@@ -90,6 +93,14 @@ export function createRentalCatalogApi(
     fixedCompositions: (params: { after?: string } = {}, options?: ReadOptions) => request<FixedCompositionList>("/rental/v1/fixed-compositions", { params, ...options }),
     compositionAccounting: (id: string, params: CompositionAccountingQuery, options?: ReadOptions) =>
       request<CompositionAccountingView>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting", { params, ...options }),
+    exportCompositionAccounting: (id: string, params: CompositionAccountingExportQuery, options?: ReadOptions) =>
+      request<CompositionAccountingExport>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting/export", { params, ...options }),
+    compositionAccountingTrend: (id: string, params: CompositionAccountingTrendQuery, options?: ReadOptions) =>
+      request<CompositionAccountingTrendView>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting/trend", { params, ...options }),
+    exportCompositionAccountingTrend: (id: string, params: CompositionAccountingTrendExportQuery, options?: ReadOptions) =>
+      request<CompositionAccountingTrendExport>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/accounting/trend/export", { params, ...options }),
+    compositionUtilization: (id: string, params: { startAt: string; endAt: string }, options?: ReadOptions) =>
+      request<CompositionUtilizationView>("/rental/v1/fixed-compositions/" + encodeURIComponent(id) + "/utilization", { params, ...options }),
     fixedComposition: (id: string, options?: ReadOptions) => request<FixedCompositionView>(`/rental/v1/fixed-compositions/${encodeURIComponent(id)}`, options),
     fixedCompositionMember: (kind: "asset" | "lot", id: string, options?: ReadOptions) => request<CompositionMemberSource>(`/rental/v1/fixed-composition-members/${kind}/${encodeURIComponent(id)}`, options),
     fixedCompositionCommand: (id: string, action: CompositionAction, data: RegisterComposition | ReviseComposition | { operationId: string; expectedRevision: number; reason: string; confirmed: true }) => request<CompositionReceipt>(`/rental/v1/fixed-compositions/${encodeURIComponent(id)}/commands/${action}`, { method: "post", data }),

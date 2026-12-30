@@ -89,6 +89,8 @@ export function makeDraft(catalog: ClientCatalogResponse, initial: Partial<Waitl
 export type Draft = ReturnType<typeof makeDraft>;
 export function readFields(draft: Draft, catalog: ClientCatalogResponse): WaitlistFields {
   const { lines, places, clocks, zone, budget, currency, sms, hours, services } = draft;
+  const serviceIds = services.map(row => row.serviceId).filter(Boolean);
+  if (new Set(serviceIds).size !== serviceIds.length) throw new Error("同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。");
   const [startAt, endAt, earliestStartAt, latestStartAt, expiresAt] = clocks.map(clock => instant(clock, zone));
   if (!startAt || !endAt || Date.parse(startAt) >= Date.parse(endAt) || Date.parse(earliestStartAt ?? startAt) > Date.parse(startAt)
     || Date.parse(latestStartAt ?? startAt) < Date.parse(startAt) || Date.parse(latestStartAt ?? startAt) - Date.parse(earliestStartAt ?? startAt) > 90 * 86400000)

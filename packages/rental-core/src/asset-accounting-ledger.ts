@@ -77,10 +77,14 @@ export function paymentEntries(costs: AssetPeriodCost[], payments: Payment[], zo
   return all;
 }
 
-/** 原调节以有效的原资金分录为准。多件多笔时只有原件能逐笔证明的份额才给出现金日期。 */
-export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id: string, gaps: Set<string>) {
+/** 原调节以有效的原资金分录为准。cashGaps 仅接完整原单已核到本目标的现金缺口。 */
+export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id: string, gaps: Set<string>, cashGaps?: ReadonlySet<string>) {
   const entries: AssetPeriodEntry[] = [], zone = order.timeZone;
-  for (const issue of order.issues) if (issue !== "allocation_reversed") gaps.add(issue);
+  for (const issue of order.issues) {
+    if (issue === "allocation_reversed" || cashGaps && (issue === "cash_unassigned" || issue === "cash_timing_unknown")) continue;
+    gaps.add(issue);
+  }
+  for (const issue of cashGaps ?? []) gaps.add(issue);
   const sources = new Map(cash.sources.map(item => [item.id, item]));
   let found = false;
   for (const line of order.lines) {
@@ -91,8 +95,14 @@ export function orderEntries(order: AssetAccounting, cash: ConfirmedRentCash, id
     for (const slice of asset.months) entries.push(periodEntry(zone, "order", order.orderId, key, line.recordedAt, "rent", slice.amount,
       new Date(Math.max(Date.parse(line.feeStartAt), Date.parse(periodInstant(slice.month,zone)))).toISOString(), line.recordedAt, slice.month));
     if (line.reductionCode) continue;
-    if (!asset.cash) { if (!order.cash || order.cash.source.collected || order.cash.source.refunded) gaps.add("cash_unassigned"); continue; }
-    if (!asset.cashEntries) { gaps.add("cash_timing_unknown"); continue; }
+    if (!asset.cash) {
+      if (!cashGaps && (!order.cash || order.cash.source.collected || order.cash.source.refunded)) gaps.add("cash_unassigned");
+      continue;
+    }
+    if (!asset.cashEntries) {
+      if (!cashGaps) gaps.add("cash_timing_unknown");
+      continue;
+    }
     for (const part of asset.cashEntries) {
       const event = sources.get(part.eventId);
       if (!event || part.amount > event.amount) throw new ConflictException("逐件归属超出原收付");

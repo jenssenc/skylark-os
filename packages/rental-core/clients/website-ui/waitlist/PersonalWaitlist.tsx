@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { formatRentalMoney, type ClientDeliveryAddressView, type ClientOrderView, type RentalQuoteSnapshotV1 } from "@rental-os/shared";
 import type { PublicCatalogResponse, WaitlistCandidate, WaitlistDelegation, WaitlistDemand, WaitlistDetail, WaitlistMatch,
-  WaitlistNoticeReason, WaitlistPage, WaitlistReceipt, WaitlistSearch, WaitlistStatus } from "@rental-os/rental-core/clients/website";
+  WaitlistNoticeReason, WaitlistPage, WaitlistReceipt, WaitlistSearch, WaitlistStatus, WaitlistQuote, WaitlistQuoteSelection } from "@rental-os/rental-core/clients/website";
 import { useSite } from "../SiteContext";
 import { allocationStatusLabel, orderStatusLabel } from "../i18n";
 import { useAuth } from "../AuthContext";
@@ -12,6 +12,8 @@ import { AuthError, captureCustomerHostSession, sessionApi, waitlistApi } from "
 import { originalBookingModeLabel } from "../features/ai-native/booking-handoff";
 import { clientQuoteCatalogTimeZone } from "../features/ai-native/client-quote-time";
 import { DemandEditor, readTime, wallTime } from "./DemandEditor";
+import { candidateAllocationState, candidateServiceState, candidateServicesMatchQuote, duplicateServiceIds, CandidateComparison } from "./CandidateComparison";
+import { OrderProgress } from "./OrderProgress";
 import { productSeed, validId } from "./entry";
 import { useWaitlistCommand, type Owner } from "./useWaitlistCommand";
 import "./waitlist.css";
@@ -20,9 +22,25 @@ const states = { active: ["等待中", "Waiting"], paused: ["已暂停", "Paused
 const quoteStages = {
   not_quoted: ["本次修订尚未报价", "No quote for this revision yet"],
   unconsumed: ["已报价，尚未用于下单", "Quoted, no order placed with this quote"],
-  expired: ["报价已过期", "Quote expired"],
+  expired: ["方案办理已截止", "Selection deadline passed"],
   consumed: ["报价已用于下单", "Quote used for an order"]
 };
+const orderStates = {
+  observed: ["原单已核实", "Original order verified"], not_observed: ["本次未观察到可核原单", "No verifiable order observed in this read"],
+  unknown: ["原单状态待核", "Original order status unverified"]
+};
+function selectionDeadline(quoteExpiresAt?: string, selectionExpiresAt?: string) {
+  const quoteEnd = Date.parse(quoteExpiresAt ?? ""), deadline = selectionExpiresAt ?? quoteExpiresAt;
+  const end = Date.parse(deadline ?? "");
+  if (Number.isFinite(quoteEnd) && Number.isFinite(end) && end <= quoteEnd) return deadline;
+  return undefined;
+}
+function hasOrderResult(source: WaitlistQuoteSelection) {
+  return source.stage === "consumed" || source.stage === "unknown" || !!source.orderId || !!source.associationPending;
+}
+class SelectedOrderResult extends Error {
+  constructor(readonly selection: WaitlistQuoteSelection) { super("original_order_result"); }
+}
 const phases = { accepted: ["渠道已受理", "Accepted"], delivered: ["已送达", "Delivered"], pending: ["待处理", "Pending"], queued: ["已排队", "Queued"],
   failed: ["发送失败", "Failed"], skipped: ["已跳过", "Skipped"], unknown: ["结果待核", "Unconfirmed"] };
 const matches = { available: ["有可选方案", "Available options"], shortage: ["整单缺货", "Items out of stock"], unsupported: ["条件不支持", "Unsupported request"],
@@ -56,27 +74,43 @@ const noticeReasons: Record<WaitlistNoticeReason, [string, string]> = {
   delivery_unknown: ["送达结果待核", "Delivery pending verification"]
 };
 
-type Snapshot = { catalog?: PublicCatalogResponse; addresses: ClientDeliveryAddressView[]; page?: WaitlistPage; detail?: WaitlistDetail; grants?: WaitlistDelegation[] };
+type Snapshot = { catalog?: PublicCatalogResponse; addresses: ClientDeliveryAddressView[]; page?: WaitlistPage; detail?: WaitlistDetail;
+  grants?: WaitlistDelegation[]; repeatedOrder?: string; instant?: WaitlistQuoteSelection };
 type Observation = { source: WaitlistSearch; result: WaitlistMatch };
+
+function latestMatch(row: Pick<WaitlistDetail, "lastMatch" | "lastMatchState">, en: boolean, at: (value: string) => string) {
+  if (row.lastMatchState === "not_observed") return en ? "No full-request match recorded yet." : "尚无整单匹配记录。";
+  const value = row.lastMatchState === "unknown" ? undefined : row.lastMatch;
+  if (!value) return en ? "Full-request match status unverified." : "整单匹配状态待核。";
+  return [matches[value.status][en ? 1 : 0], at(value.observedAt), (en ? "Observed revision " : "原观察修订 ") + value.revision,
+    value.complete ? (en ? "This match was fully checked" : "本次匹配已查全") : (en ? "This match was partially checked" : "本次匹配未查全"),
+    ...value.reasons.map(reason => en ? stockReasons.get(reason) ?? reason : reason)].join(" · ");
+}
 
 /** 原单独立核权。展示本人可见的原行、逐笔履约和约定时间，实际时刻缺失时保留待核。 */
 function LinkedOrder({ owner, id, at }: { owner: Owner; id: string; at(value: string): string }) {
   const { language, t } = useSite(), en = language === "en";
-  const [order, setOrder] = useState<Pick<ClientOrderView, "orderNo" | "status" | "startAt" | "endAt" | "effectiveEndAt" | "lines" | "allocations"> | null>();
+  const [record, setOrder] = useState<{ order: Pick<ClientOrderView, "id" | "orderNo" | "status" | "startAt" | "endAt" | "effectiveEndAt" | "lines" | "allocations">;
+    source?: Awaited<ReturnType<typeof waitlistApi.orderSource>> } | null>();
   useEffect(() => {
     if (!owner.current()) return;
     let active = true;
     setOrder(undefined);
-    void sessionApi.order(id).then(value => {
+    void Promise.all([sessionApi.order(id), waitlistApi.orderSource(id).catch(error => {
+      if (error instanceof AuthError && [401, 403].includes(error.status)) throw error;
+      return undefined;
+    })]).then(([value, source]) => {
       if (!active || !owner.current()) return;
       if (value?.id !== id || !Array.isArray(value.lines) || !value.lines.length || !value.orderNo) throw new Error();
+      if (source && source.orderId !== id) throw new Error();
       const { orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations } = value;
-      setOrder({ orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations });
+      setOrder({ order: { id: value.id, orderNo, status, startAt, endAt, effectiveEndAt, lines, allocations }, source });
     }).catch(() => { if (active && owner.current()) setOrder(null); });
     return () => { active = false; };
   }, [owner.identity, id]);
-  if (order === undefined) return <p role="status">{en ? "Checking the order…" : "正在核对原订单…"}</p>;
-  if (!order) return <p role="status">{en ? "Check the latest status in My orders." : "暂时无法读取原单，请到我的订单核对最新状态。"}</p>;
+  if (record === undefined) return <p role="status">{en ? "Checking the order…" : "正在核对原订单…"}</p>;
+  if (!record) return <p role="status">{en ? "Check the latest status in My orders." : "暂时无法读取原单，请到我的订单核对最新状态。"}</p>;
+  const { order, source } = record;
   const lines = new Map(order.lines.map(line => [line.id, line]));
   const allocations = order.allocations;
   const verified = Array.isArray(allocations)
@@ -94,7 +128,7 @@ function LinkedOrder({ owner, id, at }: { owner: Owner; id: string; at(value: st
     </li>)}</ul> : <p>{verified
       ? (en ? "No fulfillment allocations yet." : "尚无履约分配。")
       : (en ? "Fulfillment records are pending verification." : "履约明细待核实。")}</p>}
-    <p>{en ? "Actual collection and return times are pending verification." : "实际领取与归还时刻待核实。"}</p>
+    <OrderProgress source={source} order={order} at={at} />
     {order.status === "cancelled" && <p role="status">{en ? "Order cancelled. Use Find these items again to submit a new request."
       : "订单已取消，原候补保留转单记录。仍有需要可按原清单重新找货。"}</p>}
   </div>;
@@ -112,32 +146,78 @@ async function readOwnQuote(owner: Owner, id: string, expiresAt: string, orderId
   return data;
 }
 
+async function readSelection(quoteId: string) {
+  try { return await waitlistApi.selection(quoteId); }
+  catch (error) {
+    if (error instanceof AuthError && error.status === 404) return undefined;
+    throw error;
+  }
+}
+
+/** 只恢复服务端已保存的选择和原收据，读取不产生新报价或新操作键。 */
+async function readQuoteReceipt(owner: Owner, source: WaitlistQuoteSelection) {
+  if (!owner.current() || source.stage !== "unconsumed" || source.orderId || source.associationPending
+    || !(Date.parse(source.selectionExpiresAt ?? source.quote.expiresAt) > Date.now())) throw new Error("quote_changed");
+  const result = await waitlistApi.original(source.quoteOperationId);
+  if (!owner.current() || result.state !== "committed" || result.action !== "quote" || result.operationId !== source.quoteOperationId
+    || (source.source === "intent" ? result.intentId !== source.intentId || result.revision !== source.revision : result.intentId !== undefined)
+    || result.orderId || result.associationPending || result.quote?.quoteId !== source.quote.quoteId) throw new Error("quote_changed");
+  return result;
+}
+
 /** 同空间的待核报价可从另一条候补恢复。确认只认原收据及其对应的有效修订。 */
 async function readSelectedQuote(owner: Owner, receipt: WaitlistReceipt, catalog?: PublicCatalogResponse) {
   const { quote, intentId, revision } = receipt;
   if (!owner.current() || receipt.action !== "quote" || !quote) throw new Error("quote_changed");
+  const source = await readSelection(quote.quoteId);
+  if (!owner.current()) throw new Error("quote_changed");
+  if (source && (source.quote.quoteId !== quote.quoteId || source.quoteOperationId !== receipt.operationId
+    || (intentId ? source.source !== "intent" || source.intentId !== intentId || source.revision !== revision : source.source !== "instant")))
+    throw new Error("quote_changed");
+  if (source && hasOrderResult(source)) throw new SelectedOrderResult(source);
+  if (source && candidateServiceState(source.demand, source.candidate) === "duplicate") throw new Error("duplicate_services");
+  if (source && candidateAllocationState(source.demand, source.candidate) === "conflict") throw new Error("allocation_conflict");
+  if (source && candidateServiceState(source.demand, source.candidate) === "conflict") throw new Error("service_conflict");
   let zone = catalog?.timeZone;
+  let selectionExpiresAt: string | undefined;
   if (intentId !== undefined) {
     if (!validId(intentId) || !Number.isSafeInteger(revision) || !revision) throw new Error("quote_changed");
     const source = await waitlistApi.detail(intentId, { page: 1, pageSize: 1 });
     if (!owner.current() || source.intentId !== intentId || source.revision !== revision || source.status !== "active"
-      || source.orderId || source.associationPending || source.quoteStage !== "unconsumed" || source.quoteId !== quote.quoteId
+      || source.orderId || source.associationPending || source.orderState === "unknown" || source.orderState === "observed"
+      || !["unconsumed", "expired"].includes(source.quoteStage ?? "") || source.quoteId !== quote.quoteId
       || !source.quoteExpiresAt || Date.parse(source.quoteExpiresAt) !== Date.parse(quote.expiresAt)) throw new Error("quote_changed");
+    if (duplicateServiceIds(source.fields.demand.services).length) throw new Error("duplicate_services");
     zone = source.fields.demand.timeZone;
-  } else if (!zone) {
-    zone = clientQuoteCatalogTimeZone(await sessionApi.catalog(), { tenantCode: owner.tenantCode, serviceCode: owner.workspaceCode });
+    selectionExpiresAt = source.selectionExpiresAt;
   }
-  if (!zone) throw new Error("quote_changed");
-  wallTime(quote.expiresAt, zone);
   const data = await readOwnQuote(owner, quote.quoteId, quote.expiresAt);
+  if (duplicateServiceIds(data.serviceSnapshots).length) throw new Error("duplicate_services");
+  if (!candidateServicesMatchQuote(source?.candidate, data.serviceSnapshots)) throw new Error("service_conflict");
   if (data.currency !== quote.currency || data.payableAmount !== quote.payableAmount || data.depositAmount !== quote.depositAmount
     || data.receivableAmount !== quote.receivableAmount || data.preAuthAmount !== quote.preAuthAmount) throw new Error("quote_changed");
-  return { data, zone };
+  if (!owner.current() || source && (source.quoteOperationId !== receipt.operationId || !["unconsumed", "expired"].includes(source.stage) || source.orderId || source.associationPending
+    || source.quote.quoteId !== quote.quoteId || source.quote.currency !== quote.currency || source.quote.payableAmount !== quote.payableAmount
+    || source.quote.depositAmount !== quote.depositAmount || source.quote.preAuthAmount !== quote.preAuthAmount
+    || source.quote.receivableAmount !== quote.receivableAmount || Date.parse(source.quote.expiresAt) !== Date.parse(quote.expiresAt)
+    || (intentId ? source.source !== "intent" || source.intentId !== intentId || source.revision !== revision : source.source !== "instant")))
+    throw new Error("quote_changed");
+  if (source?.selectionExpiresAt !== undefined) {
+    if (selectionExpiresAt !== undefined && Date.parse(selectionExpiresAt) !== Date.parse(source.selectionExpiresAt))
+      throw new Error("quote_changed");
+    selectionExpiresAt = source.selectionExpiresAt;
+  }
+  if (selectionExpiresAt !== undefined && (!Number.isFinite(Date.parse(selectionExpiresAt))
+    || Date.parse(selectionExpiresAt) > Date.parse(quote.expiresAt))) throw new Error("quote_changed");
+  if (source) zone = source.demand.timeZone;
+  else if (!zone) zone = clientQuoteCatalogTimeZone(await sessionApi.catalog(), { tenantCode: owner.tenantCode, serviceCode: owner.workspaceCode });
+  if (!zone || !owner.current()) throw new Error("quote_changed");
+  wallTime(quote.expiresAt, zone);
+  return { data, zone, source, selectionExpiresAt };
 }
 
 // 旧意向只提供商品和必要条件。新登记重新选择租期、地点、允许的替代和提醒同意。
-function repeatItems(detail: WaitlistDetail): Partial<WaitlistDemand> {
-  const { lines, services } = detail.fields.demand;
+function repeatItems({ lines, services }: WaitlistDemand): Partial<WaitlistDemand> {
   const ids = new Map(lines.map(line => [line.lineId, crypto.randomUUID()]));
   if (!lines.length || ids.size !== lines.length || lines.some(line => line.parentLineId && !ids.has(line.parentLineId)))
     throw new Error("Invalid waitlist lines");
@@ -191,9 +271,12 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
   const { currentWorkspace } = useAuth();
   const [params] = useSearchParams(), navigate = useNavigate(), location = useLocation();
   const intentId = params.get("intentId"), opportunity = params.get("opportunityId"), view = params.get("view");
+  const quotedId = params.get("quoteId");
+  const instantQuote = !intentId && view === "quote";
   const fromOrder = params.get("fromOrder");
+  const repeatingOrder = view === "again" && !intentId && !!fromOrder;
   const repeating = view === "again" && !!intentId;
-  const grants = !intentId && view === "grants", creating = repeating || (!intentId && view === "new"), editing = view === "edit" && !!intentId;
+  const grants = !intentId && view === "grants", creating = repeating || repeatingOrder || (!intentId && view === "new"), editing = view === "edit" && !!intentId;
   const status = Object.keys(states).find(value => value === params.get("status")) as WaitlistStatus | undefined;
   const page = Math.max(1, Math.min(100000, Number.parseInt(params.get("page") ?? "1", 10) || 1));
   const [revision, update] = useState(0), [snapshot, setSnapshot] = useState<Snapshot>();
@@ -203,7 +286,9 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
   const [renew, setRenew] = useState(false);
   const [selection, setSelection] = useState<Awaited<ReturnType<typeof readSelectedQuote>>>();
   const [confirmed, setConfirmed] = useState(false);
-  const [pastQuote, setPastQuote] = useState<RentalQuoteSnapshotV1>();
+  const [quoteExpired, setQuoteExpired] = useState(false);
+  const [pastQuote, setPastQuote] = useState<{ data: RentalQuoteSnapshotV1; source?: WaitlistQuoteSelection }>();
+  const [orderSelection, setOrderSelection] = useState<WaitlistQuoteSelection>();
   const [seed, setSeed] = useState<Partial<WaitlistDemand>>();
   const searchId = useRef(0);
   const route = (patch: Record<string, string | undefined> = {}) => {
@@ -212,12 +297,16 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     for (const [name, id] of Object.entries(patch)) if (id) query.set(name, id);
     return href("/account?" + query);
   };
-  const reset = () => { searchId.current++; setObservation(undefined); setReceipt(undefined); setSelection(undefined); setPastQuote(undefined); setConfirmed(false); setSearching(false); };
+  const reset = () => { searchId.current++; setObservation(undefined); setReceipt(undefined); setSelection(undefined); setPastQuote(undefined); setOrderSelection(undefined); setConfirmed(false); setSearching(false); };
   const denied = (status?: number) => { reset(); setSnapshot(undefined); setReading(false); setRenew(status === 401); };
   const reload = () => { command.clearError(); denied(); update(n => n + 1); };
+  const duplicateServiceError = en
+    ? "Each service ID can appear only once in a quote. Review its times and location, remove duplicate rows and use quantity for multiple units."
+    : "同一增值服务在一次报价中只能出现一行，请核对时段与地点，移除重复行并用数量表达多份。";
   const failure = (value: unknown) => {
     if (value instanceof AuthError && [401, 403].includes(value.status)) denied(value.status);
-    setError(value instanceof AuthError ? value.message : en ? "Unable to verify this request." : "暂时无法核对，请重试。");
+    setError(value instanceof Error && value.message === "duplicate_services" ? duplicateServiceError
+      : value instanceof AuthError ? value.message : en ? "Unable to verify this request." : "暂时无法核对，请重试。");
   };
   const command = useWaitlistCommand(owner, en, result => {
     reset(); setError("");
@@ -225,6 +314,8 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       if (result.associationPending) return setReceipt(result);
       return navigate(href(orderPath(result.orderId, owner.workspaceCode)));
     }
+    if (result.action === "quote" && result.quote && !result.intentId)
+      return navigate(route({ view: "quote", quoteId: result.quote.quoteId }), { replace: true });
     if (result.intentId && result.action !== "quote") return navigate(route({ intentId: result.intentId }), { replace: editing || creating,
       state: { duplicate: !!result.duplicate } });
     if (result.delegationId) { setSnapshot(undefined); update(n => n + 1); }
@@ -243,7 +334,11 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     setReading(true); setError("");
     async function read() {
       if (!current() || intentId && !validId(intentId) || fromOrder !== null &&
-        (!intentId || !validId(fromOrder) || params.getAll("fromOrder").length !== 1)) throw new Error(loadFailed);
+        (!intentId && !repeatingOrder || !validId(fromOrder) || params.getAll("fromOrder").length !== 1)
+        || repeatingOrder && (opportunity || params.has("item") || params.has("cart"))) throw new Error(loadFailed);
+      if ((quotedId !== null || instantQuote) && (!validId(quotedId) || params.getAll("quoteId").length !== 1
+        || intentId || opportunity || fromOrder || params.has("item") || params.has("cart") || !["quote", "new"].includes(view ?? "")))
+        throw new Error(loadFailed);
       // 停止发布只会让目录消失。本人原件、委托及撤回同意仍由各自读口和命令单独复核。
       const result = await Promise.all([sessionApi.catalog().catch(error => {
         if (error instanceof AuthError && error.status === 404 && !creating && !editing) return undefined;
@@ -254,62 +349,142 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
           return null;
         }) : null,
         intentId ? waitlistApi.detail(intentId, { page, pageSize: 10 }) : undefined,
-        !creating && !grants && !intentId ? waitlistApi.list({ page, pageSize: 12, status }) : undefined,
-        grants ? waitlistApi.delegations({ page, pageSize: 10 }) : undefined]);
+        !creating && !grants && !intentId && !instantQuote ? waitlistApi.list({ page, pageSize: 12, status }) : undefined,
+        grants ? waitlistApi.delegations({ page, pageSize: 10 }) : undefined,
+        repeatingOrder && fromOrder ? Promise.all([sessionApi.order(fromOrder), waitlistApi.orderSource(fromOrder)]) : undefined]);
       if (!current()) return;
-      const [catalog, address, detail, rows, delegations] = result;
+      const [catalog, address, detail, rows, delegations, original] = result;
       if (intentId && (detail?.intentId !== intentId || detail.page !== page || detail.pageSize !== 10)
         || rows && (rows.page !== page || rows.pageSize !== 12)) throw new Error(loadFailed);
       // 跨服务往返只使用重新授权的意向详情核对原单。链接里的编号不能生成关联。
-      if (fromOrder && detail?.orderId !== fromOrder) {
+      if (fromOrder && !repeatingOrder && detail?.orderId !== fromOrder) {
         setError(en ? "The original order could not be matched. Check My orders." : "暂时无法核对原订单与候补的关联，请返回我的订单核对。");
         return;
       }
       if (catalog) clientQuoteCatalogTimeZone(catalog, { tenantCode: owner.tenantCode, serviceCode: owner.workspaceCode });
       else if (creating || editing) throw new Error(loadFailed);
       const addresses: ClientDeliveryAddressView[] = Array.isArray(address?.items) ? address.items : [];
-      if (repeating) {
-        if (!detail || detail.associationPending || !["cancelled", "expired", "converted"].includes(detail.status)) throw new Error(loadFailed);
-        setSeed(repeatItems(detail));
+      if (quotedId) {
+        const source = await readSelection(quotedId);
+        if (!current()) return;
+        if (!source || source.source !== "instant" || source.quote.quoteId !== quotedId) throw new Error(loadFailed);
+        if (source.stage === "consumed" && validId(source.orderId)) {
+          navigate(href(orderPath(source.orderId, owner.workspaceCode)), { replace: true });
+          return;
+        }
+        if (creating) {
+          if (!catalog || !["unconsumed", "expired"].includes(source.stage) || source.orderId || source.associationPending || command.pending)
+            throw new Error(loadFailed);
+          setSeed(repeatItems(source.demand));
+          setSnapshot({ catalog, addresses, instant: source });
+          return;
+        }
+        setSnapshot({ catalog, addresses, instant: source });
+        if (hasOrderResult(source)) setOrderSelection(source);
+        if (!hasOrderResult(source) && source.stage === "unconsumed" && !command.pending) {
+          const original = await readQuoteReceipt(owner, source);
+          if (current()) setReceipt(original);
+        } else if (source.stage === "unknown" && source.orderOperationId) {
+          const original = await waitlistApi.original(source.orderOperationId);
+          if (!current()) return;
+          if (original.state === "committed" && original.action === "order" && original.operationId === source.orderOperationId
+            && validId(original.orderId)) navigate(href(orderPath(original.orderId, owner.workspaceCode)), { replace: true });
+        }
+        return;
+      }
+      if (repeatingOrder) {
+        const order = original?.[0], source = original?.[1], selected = source?.selection;
+        // 深链接只携带原单定位，重读的本人订单和原选择共同提供新清单依据。
+        if (!order || order.id !== fromOrder || order.status !== "cancelled" || !source || source.orderId !== order.id || source.source !== "instant"
+          || !selected || selected.source !== "instant" || selected.stage !== "consumed" || selected.orderId !== order.id || selected.associationPending
+          || !validId(selected.quote.quoteId)) throw new Error(loadFailed);
+        setSeed(repeatItems(selected.demand));
+      } else if (repeating) {
+        if (!detail || detail.associationPending || detail.orderState === "unknown" || !["cancelled", "expired", "converted"].includes(detail.status)) throw new Error(loadFailed);
+        setSeed(repeatItems(detail.fields.demand));
       } else if (creating && catalog) {
         const booking = location.state?.waitlistBooking;
         const initial = booking ? bookingSeed(booking, owner, catalog) : productSeed(params, catalog);
         if (booking && !initial) throw new Error(loadFailed);
         setSeed(initial);
       }
-      setSnapshot({ catalog, addresses, detail: repeating ? undefined : detail, page: rows, grants: delegations });
+      setSnapshot({ catalog, addresses, detail: repeating ? undefined : detail, page: rows, grants: delegations,
+        repeatedOrder: repeatingOrder ? original?.[0].id : undefined });
     }
     void read().catch(value => { if (current()) failure(value); }).finally(() => { if (current()) setReading(false); });
     return () => { stale = true; searchId.current++; };
   }, [revision, owner.identity]);
   const quote = receipt?.action === "quote" ? receipt.quote : undefined;
-  const directory = !quote && !intentId && !grants && !creating;
+  const detailQuote = snapshot?.detail;
+  const quoteDeadline = quote ? selectionDeadline(quote.expiresAt, selection?.selectionExpiresAt)
+    : selectionDeadline(detailQuote?.quoteExpiresAt, detailQuote?.selectionExpiresAt);
+  const directory = !quote && !intentId && !grants && !creating && !instantQuote;
   const original = selection?.data;
   const pendingOrder = receipt?.associationPending && receipt.operationId === command.pending?.operationId ? receipt.orderId : undefined;
   useEffect(() => {
+    if (!quoteDeadline) { setQuoteExpired(false); return; }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const checkDeadline = () => {
+      clearTimeout(timer);
+      const remaining = Date.parse(quoteDeadline) - Date.now();
+      const expired = !Number.isFinite(remaining) || remaining <= 0;
+      setQuoteExpired(expired);
+      if (expired) setConfirmed(false);
+      else timer = setTimeout(checkDeadline, Math.min(remaining, 2147483647));
+    };
+    checkDeadline();
+    document.addEventListener("visibilitychange", checkDeadline);
+    window.addEventListener("pageshow", checkDeadline);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", checkDeadline);
+      window.removeEventListener("pageshow", checkDeadline);
+    };
+  }, [quoteDeadline]);
+  useEffect(() => {
     if (!quote || !receipt || !owner.current()) return;
     let stale = false;
+    const generation = searchId.current;
     void readSelectedQuote(owner, receipt, snapshot?.catalog).then(result => {
-      if (!stale && owner.current()) setSelection(result);
+      if (!stale && generation === searchId.current && owner.current()) setSelection(result);
     }).catch(value => {
-      if (stale || !owner.current()) return;
+      if (stale || generation !== searchId.current || !owner.current()) return;
+      if (value instanceof SelectedOrderResult) {
+        setConfirmed(false); setSelection(undefined); setOrderSelection(value.selection);
+        return;
+      }
       if (value instanceof Error && value.message === "quote_changed")
         setError(en ? "The request or quote changed. Review the original items before searching again." : "候补或报价已变化，请回原清单核对后重新查货。");
+      else if (value instanceof Error && value.message === "allocation_conflict")
+        setError(en ? "Line allocations conflict with the original or quoted items. Check availability again." : "逐行拆配份额与原清单或报价清单不一致，请重新查货。");
+      else if (value instanceof Error && value.message === "service_conflict")
+        setError(en ? "Service arrangements conflict with the original request or quoted items. Check availability again." : "附加服务安排与原需求或报价清单不一致，请重新查货。");
       else failure(value);
     });
     return () => { stale = true; };
   }, [receipt]);
   const search = async (source: WaitlistSearch) => {
-    if (!owner.current() || command.busy || reading || searching || command.pending?.action === "order" || linkingOrder) return;
+    if (!owner.current() || command.busy || reading || searching || command.pending?.action === "order" || linkingOrder || orderSelection
+      || snapshot?.detail?.orderState === "unknown" || snapshot?.detail?.orderState === "observed") return;
     reset(); command.clearError(); setError(""); setSearching(true);
     const generation = searchId.current;
     try {
+      const demand = "demand" in source ? source.demand : snapshot?.detail?.fields.demand;
+      if (duplicateServiceIds(demand?.services).length) throw new Error("duplicate_services");
       const result = await waitlistApi.search(source);
       if (generation === searchId.current && owner.current()) setObservation({ source, result });
     } catch (e) { if (generation === searchId.current && owner.current()) failure(e); }
     finally { if (generation === searchId.current && owner.current()) setSearching(false); }
   };
   const choose = (candidate: WaitlistCandidate) => {
+    if (!owner.current() || disabled) return;
+    if (searchedDemand && candidateServiceState(searchedDemand, candidate) === "duplicate") return setError(duplicateServiceError);
+    if (!searchedDemand || candidateAllocationState(searchedDemand, candidate) === "conflict") {
+      setError(en ? "Line allocations conflict with the original or quoted items. Check availability again." : "逐行拆配份额与原清单或报价清单不一致，请重新查货。"); return;
+    }
+    if (candidateServiceState(searchedDemand, candidate) === "conflict") {
+      setError(en ? "Service arrangements conflict with the original request or quoted items. Check availability again." : "附加服务安排与原需求或报价清单不一致，请重新查货。"); return;
+    }
     if (!observation || !observation.result.candidates.includes(candidate) || !(Date.parse(candidate.expiresAt) > Date.now())) {
       setError(en ? "Check availability again." : "方案已失效，请重新查货。"); return;
     }
@@ -317,14 +492,24 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       observedAt: candidate.observedAt, confirmed: true, operationId }));
   };
   const catalog = snapshot?.catalog, detail = snapshot?.detail, rows = snapshot?.page;
-  const searchedLines = observation && ("demand" in observation.source ? observation.source.demand.lines : detail?.fields.demand.lines);
+  const searchedDemand = observation && ("demand" in observation.source ? observation.source.demand : detail?.fields.demand);
+  const searchedLines = searchedDemand?.lines;
   // 转单修订可晚于原建单收据。原操作待核期间不能将同一候补重新带入报价。
   const linkingOrder = detail?.associationPending || !!(pendingOrder && detail && receipt?.intentId === detail.intentId);
-  const enteredOrder = linkingOrder || !!detail?.orderId || detail?.quoteStage === "consumed";
+  const enteredOrder = linkingOrder || !!orderSelection || !!detail?.orderId || detail?.quoteStage === "consumed"
+    || detail?.orderState === "unknown" || detail?.orderState === "observed";
   const active = !enteredOrder && detail?.status === "active";
   const mutable = active || !enteredOrder && detail?.status === "paused";
-  const repeatable = detail && !linkingOrder && ["cancelled", "expired", "converted"].includes(detail.status);
-  const quoteStatus = detail?.quoteStage && quoteStages[detail.quoteStage]?.[index];
+  const repeatable = detail && !linkingOrder && !orderSelection && detail.orderState !== "unknown" && ["cancelled", "expired", "converted"].includes(detail.status);
+  const orderStateText = (state: WaitlistDetail["orderState"]) => state && orderStates[state]?.[index]
+    || (en ? "Order verification state not provided" : "未提供原单核对状态");
+  let quoteStatus = detail?.quoteStage && quoteStages[detail.quoteStage]?.[index] || (en ? "Quote status unverified" : "报价阶段待核实");
+  if (detail?.orderState === "unknown" || detail?.quoteStage === "unconsumed" && (!quoteDeadline || enteredOrder))
+    quoteStatus = en ? "Quote status unverified" : "报价阶段待核实";
+  else if (detail?.quoteStage === "unconsumed" && (quoteExpired || quoteDeadline && Date.parse(quoteDeadline) <= Date.now()))
+    quoteStatus = quoteStages.expired[index];
+  const canResumeQuote = !!(active && detail?.quoteStage === "unconsumed" && detail.quoteId && quoteDeadline
+    && !quoteExpired && Date.parse(quoteDeadline) > Date.now());
   const itemName = (id?: string) => catalog?.items.find(item => item.id === id)?.name ?? id;
   const reasonText = (reason: string) => en ? stockReasons.get(reason) ?? reason : reason;
   const generalReasons = ({ reasons, shortages }: NonNullable<WaitlistDetail["lastObservation"]>) => reasons
@@ -351,18 +536,118 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     catch { return en ? "Pending verification" : "待核实"; }
   };
   const open = (opportunityId: string) => void command.run("open", operationId => waitlistApi.open({ opportunityId, operationId, confirmed: true }));
-  const busy = command.busy || searching || reading, disabled = command.disabled || searching || reading;
-  // 详情只核对已有关联的原价单。只有本次选择的收据才能进入确认下单。
+  const busy = command.busy || searching || reading, disabled = command.disabled || searching || reading || !!orderSelection;
+  // 历史价单只读。继续办理须另取原报价收据，再按当前候补和正式选择复核。
   const inspectQuote = async () => {
-    if (!detail?.quoteId || !detail.quoteExpiresAt || !quoteStatus || busy || quote || !owner.current()) return;
+    if (!detail?.quoteId || detail.orderState === "unknown" || !detail.quoteExpiresAt || !quoteStatus || busy || quote || !owner.current()) return;
     const generation = ++searchId.current;
     setReading(true); setError(""); setPastQuote(undefined);
     try {
-      const value = await readOwnQuote(owner, detail.quoteId, detail.quoteExpiresAt, detail.orderId);
-      if (generation === searchId.current && owner.current()) setPastQuote(value);
+      const [value, source] = await Promise.all([readOwnQuote(owner, detail.quoteId, detail.quoteExpiresAt, detail.orderId), readSelection(detail.quoteId)]);
+      if (source && (source.quote.quoteId !== value.id || source.source !== "intent" || source.intentId !== detail.intentId
+        || source.orderId !== detail.orderId)) throw new Error("quote_changed");
+      if (generation === searchId.current && owner.current()) setPastQuote({ data: value, source });
     } catch (e) { if (generation === searchId.current && owner.current()) failure(e); }
     finally { if (generation === searchId.current) setReading(false); }
   };
+  const resumeQuote = async () => {
+    if (!detail || !canResumeQuote || !detail.quoteId || !quoteDeadline || Date.parse(quoteDeadline) <= Date.now()
+      || quote || disabled || !owner.current()) return;
+    const generation = ++searchId.current;
+    setReading(true); setError("");
+    try {
+      const source = await readSelection(detail.quoteId);
+      if (generation !== searchId.current || !owner.current()) return;
+      if (source && source.source === "intent" && source.intentId === detail.intentId && source.quote.quoteId === detail.quoteId && hasOrderResult(source)) {
+        setOrderSelection(source); setConfirmed(false); return;
+      }
+      if (!source || source.source !== "intent" || source.intentId !== detail.intentId || source.revision !== detail.revision
+        || source.stage !== "unconsumed" || source.orderId || source.associationPending || source.quote.quoteId !== detail.quoteId
+        || !(Date.parse(source.selectionExpiresAt ?? source.quote.expiresAt) > Date.now())) throw new Error("quote_changed");
+      const result = await readQuoteReceipt(owner, source);
+      if (generation !== searchId.current || !owner.current()) return;
+      reset(); setReading(false); setReceipt(result);
+    } catch (value) {
+      if (generation !== searchId.current || !owner.current()) return;
+      if (value instanceof Error && value.message === "quote_changed") setError(en
+        ? "The original selection is unavailable or has changed. Review the request and check availability again."
+        : "原选择已失效或暂不可核，请回原清单重新查货。");
+      else failure(value);
+    } finally { if (generation === searchId.current) setReading(false); }
+  };
+  const recheckOrder = async () => {
+    const source = orderSelection;
+    if (!source || busy || !owner.current()) return;
+    const generation = ++searchId.current;
+    setReading(true); setError("");
+    try {
+      const latest = await readSelection(source.quote.quoteId);
+      if (generation !== searchId.current || !owner.current()) return;
+      if (!latest || latest.quote.quoteId !== source.quote.quoteId || latest.quoteOperationId !== source.quoteOperationId
+        || latest.orderOperationId !== source.orderOperationId)
+        throw new Error("quote_changed");
+      setOrderSelection(latest);
+      if (!source.orderOperationId) return;
+      const result = await waitlistApi.original(source.orderOperationId);
+      if (generation !== searchId.current || !owner.current() || result.operationId !== source.orderOperationId) return;
+      if (result.state === "committed" && result.action === "order" && validId(result.orderId)) {
+        if (source.orderId && source.orderId !== result.orderId) throw new Error("quote_changed");
+        navigate(href(orderPath(result.orderId, owner.workspaceCode)));
+      }
+      else if (result.state === "rejected" && result.action === "order" && result.retryable === false && result.reason === "order_not_accepted") reload();
+    } catch (value) { if (generation === searchId.current && owner.current()) failure(value); }
+    finally { if (generation === searchId.current && owner.current()) setReading(false); }
+  };
+  const placeOrder = async () => {
+    if (!quote || !receipt || !confirmed || disabled || !owner.current()) return;
+    const generation = ++searchId.current;
+    setError("");
+    await command.run("order", operationId => waitlistApi.order({ operationId, confirmed: true,
+      quoteId: quote.quoteId, quoteOperationId: receipt.operationId }), async () => {
+      try {
+        const latest = await readSelectedQuote(owner, receipt, catalog);
+        if (generation !== searchId.current || !owner.current()) return false;
+        const deadline = selectionDeadline(quote.expiresAt, latest.selectionExpiresAt);
+        if (!deadline || Date.parse(deadline) <= Date.now()) {
+          setQuoteExpired(true); setConfirmed(false); return false;
+        }
+        if (Date.parse(deadline) !== Date.parse(quoteDeadline ?? "")) {
+          setSelection(latest); setConfirmed(false);
+          setError(en ? "The selection deadline changed. Review the original quote again." : "方案办理截止已变化，请重新核对原报价。"); return false;
+        }
+        const reviewed = selection?.source, current = latest.source;
+        if (JSON.stringify(reviewed && [reviewed.demand.services, reviewed.candidate.request.services, reviewed.candidate.servicePreview])
+          !== JSON.stringify(current && [current.demand.services, current.candidate.request.services, current.candidate.servicePreview])) {
+          setSelection(latest); setConfirmed(false);
+          setError(en ? "The service arrangements changed. Review the original quote again." : "附加服务安排已变化，请重新核对原报价。"); return false;
+        }
+        return true;
+      } catch (value) {
+        if (generation === searchId.current && owner.current()) {
+          setConfirmed(false); setSelection(undefined);
+          if (value instanceof SelectedOrderResult) setOrderSelection(value.selection);
+          else if (value instanceof Error && value.message === "allocation_conflict")
+            setError(en ? "Line allocations conflict with the original or quoted items. Check availability again." : "逐行拆配份额与原清单或报价清单不一致，请重新查货。");
+          else if (value instanceof Error && value.message === "service_conflict")
+            setError(en ? "Service arrangements conflict with the original request or quoted items. Check availability again." : "附加服务安排与原需求或报价清单不一致，请重新查货。");
+          else failure(value);
+        }
+        return false;
+      }
+    });
+  };
+  useEffect(() => {
+    const recheck = () => {
+      if (document.visibilityState === "hidden" || !owner.current() || busy || orderSelection) return;
+      if (receipt?.action === "quote") {
+        searchId.current++; setSelection(undefined); setConfirmed(false); setReceipt({ ...receipt });
+      } else if (!creating && !editing) reload();
+    };
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) recheck(); };
+    window.addEventListener("focus", recheck);
+    window.addEventListener("pageshow", restored);
+    return () => { window.removeEventListener("focus", recheck); window.removeEventListener("pageshow", restored); };
+  }, [receipt, busy, creating, editing, orderSelection]);
   const changeState = (action: "pause" | "resume" | "cancel") => {
     if (!mutable || !detail || action === "cancel" && !window.confirm(en ? "Cancel this request and its reminders?" : "取消这条候补和后续提醒？")) return;
     void command.run(action, operationId => waitlistApi.control({ action, intentId: detail.intentId, expectedRevision: detail.revision, confirmed: true, operationId }));
@@ -406,9 +691,13 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
     <p>{en ? "Total due incl. deposit" : "应收含押金"} · {formatRentalMoney(value.receivableAmount, value.currency)} {value.currency}</p>
     <p>{en ? "Preauthorization" : "预授权"} · {formatRentalMoney(value.preAuthAmount, value.currency)} {value.currency}</p>
   </div>;
+  const formalDifference = (value: WaitlistQuote) => value.comparedQuoteId && typeof value.difference === "number" && Number.isFinite(value.difference)
+    ? <p>{en ? "Change from quote " + value.comparedQuoteId : "较原报价 " + value.comparedQuoteId + " 的应付差额"} · {formatRentalMoney(value.difference, value.currency)} {value.currency}</p>
+    : <p>{en ? "A comparable payable difference was not provided. Review the formal charges."
+      : "未提供可比应付差价，请按本次正式费用核对。"}</p>;
   return <div className="personal-waitlist">
     <nav className="wait-actions">
-      {validId(fromOrder) && detail?.orderId === fromOrder && <Link className="button button-outline" to={href(orderPath(fromOrder, owner.workspaceCode))}>
+      {validId(fromOrder) && (detail?.orderId === fromOrder || snapshot?.repeatedOrder === fromOrder) && <Link className="button button-outline" to={href(orderPath(fromOrder, owner.workspaceCode))}>
         {en ? "Return to order" : "返回原订单"}</Link>}
       {fromOrder && !detail && !reading && error && <Link className="button button-outline" to={href("/orders")}>{en ? "My orders" : "我的订单"}</Link>}
       <Link className="button button-outline" to={route()}>{en ? "My requests" : "候补清单"}</Link>
@@ -466,14 +755,36 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         <strong>{row.fields.demand.lines.map(line => itemName(line.itemGroupId) + " × " + line.quantity).join(" · ")}</strong>
         <span>{states[row.status][index]} · {placeName(row.fields.demand.fulfillmentLocationId)} · {at(row.fields.demand.startAt, row.fields.demand.timeZone)} — {at(row.fields.demand.endAt, row.fields.demand.timeZone)} · {row.fields.demand.timeZone}</span>
         <small>{en ? "Wait until" : "候补截止"} {at(row.expiresAt, row.fields.demand.timeZone)}</small>
+        <small>{en ? "Original order verification" : "原单核对"} · {orderStateText(row.orderState)}</small>
+        <small>{en ? "Latest full-request match" : "最近整单匹配"} · {latestMatch(row, en, value => at(value, row.fields.demand.timeZone))}</small>
       </Link>)}
       <div className="wait-actions">{page > 1 && <Link to={route({ status, page: String(page - 1) })}>{en ? "Previous" : "上一页"}</Link>}
         {page * rows.pageSize < rows.total && <Link to={route({ status, page: String(page + 1) })}>{en ? "Next" : "下一页"}</Link>}</div>
     </>}
-    {!quote && snapshot && repeating && intentId && <section className="wait-item">
+    {instantQuote && !quote && snapshot?.instant && <section className="wait-item">
+      <h3>{en ? "Original search selection" : "当次找货原选择"}</h3>
+      <p role="status">{hasOrderResult(snapshot.instant)
+        ? (en ? "The order result is pending. Recheck the original operation before continuing." : "原建单结果待核，请先核对原操作。")
+        : (en ? "Review the original selection. A new search requires your confirmation." : "请核对原选择，重新找货需由本人确认。")}</p>
+      <CandidateComparison demand={snapshot.instant.demand} candidate={snapshot.instant.candidate} catalog={catalog} />
+      <h4>{en ? "Original formal quote" : "原正式报价"} · {snapshot.instant.quote.quoteId}</h4>
+      <p>{en ? "Formal quote expires" : "正式报价有效至"} · {at(snapshot.instant.quote.expiresAt, snapshot.instant.demand.timeZone)} · {snapshot.instant.demand.timeZone}</p>
+      {amounts(snapshot.instant.quote)}
+      {formalDifference(snapshot.instant.quote)}
+      {snapshot.instant.orderOperationId && <p>{en ? "Original order operation" : "原建单操作号"} · {snapshot.instant.orderOperationId}</p>}
+      <button type="button" className="button button-outline" disabled={busy} onClick={reload}>{en ? "Recheck original result" : "重新核对原结果"}</button>
+      {["unconsumed", "expired"].includes(snapshot.instant.stage) && !hasOrderResult(snapshot.instant) && !command.pending && <Link className="button button-dark"
+        to={route({ view: "new", quoteId: snapshot.instant.quote.quoteId })}>{en ? "Find the original items again" : "按原清单重新找货"}</Link>}
+    </section>}
+    {creating && validId(quotedId) && <section className="wait-item">
+      {snapshot?.instant && <p>{en ? "Items are restored from your original selection. Choose new dates, locations, alternatives and alert preferences."
+        : "已从本人原选择带回商品。请重新选择租期、地点、可接受的替代与提醒同意。"}</p>}
+      <Link to={route({ view: "quote", quoteId: quotedId })}>{en ? "Return to original selection" : "返回原选择"}</Link>
+    </section>}
+    {!quote && snapshot && (repeating || repeatingOrder) && <section className="wait-item">
       <h3>{en ? "Start a new request" : "按原清单重新找货"}</h3>
       <p>{en ? "Review the items, accessories and services. Choose new dates, locations, alternatives and alert preferences." : "请核对商品、必带附件和服务，重新选择租期、地点、可接受的替代与短信提醒。"}</p>
-      <Link to={route({ intentId })}>{en ? "Return to original request" : "返回原候补"} · {intentId}</Link>
+      {intentId && <Link to={route({ intentId })}>{en ? "Return to original request" : "返回原候补"} · {intentId}</Link>}
     </section>}
     {snapshot && catalog && (creating || editing && mutable) && <div hidden={!!quote}><DemandEditor catalog={catalog} addresses={snapshot.addresses} initial={seed}
       detail={editing ? detail : undefined} busy={busy} disabled={disabled} onChange={reset} onSearch={demand => void search({ demand })} onSave={fields => {
@@ -485,20 +796,32 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       <section className="wait-item">
         <h3>{states[detail.status][index]} · {en ? "Revision" : "修订"} {detail.revision}</h3>
         <p>{en ? "Request ID" : "候补编号"} · {detail.intentId}</p>
-        {validId(detail.orderId) && <LinkedOrder key={detail.orderId} owner={owner} id={detail.orderId} at={at} />}
+        <p>{en ? "Original order verification" : "原单核对"} · {orderStateText(detail.orderState)}</p>
+        {detail.orderState === "unknown" && <p role="status">{en ? "The original order evidence is incomplete or unavailable. Recheck the original operation."
+          : "原单依据缺失或当前不可见，请核对原操作。"}</p>}
+        {detail.orderState === "not_observed" && <p>{en ? "Before continuing, check submitted operations and original order results by their original references."
+          : "继续办理前，请沿原号核对已提交操作及原单结果。"}</p>}
+        {detail.orderState !== "unknown" && validId(detail.orderId) && <LinkedOrder key={detail.orderId} owner={owner} id={detail.orderId} at={at} />}
         {linkingOrder && !pendingOrder && <p role="status">{en ? "Order placed. The waitlist link is pending. Check your original order." : "订单已成立，候补关联待补齐，请核对原订单。"}</p>}
         {quoteStatus && !quote && !pendingOrder && <p>{en ? "Quote status" : "报价阶段"} · {quoteStatus}
-          {detail.quoteId && " · " + detail.quoteId}
-          {detail.quoteExpiresAt && " · " + (en ? "Valid until " : "有效至 ") + at(detail.quoteExpiresAt) + " · " + zone}</p>}
-        {quoteStatus && detail.quoteId && detail.quoteExpiresAt && !quote && !pendingOrder && <>
+          {detail.orderState !== "unknown" && detail.quoteId && " · " + detail.quoteId}
+          {detail.orderState !== "unknown" && detail.quoteExpiresAt && " · " + (en ? "Quote expires " : "报价有效至 ") + at(detail.quoteExpiresAt) + " · " + zone}</p>}
+        {detail.orderState !== "unknown" && detail.selectionExpiresAt && !quote && !pendingOrder && <p>{en ? "Selection deadline" : "方案办理截止"} · {at(detail.selectionExpiresAt)} · {zone}</p>}
+        {detail.orderState !== "unknown" && quoteStatus && detail.quoteId && detail.quoteExpiresAt && !quote && !pendingOrder && <>
           <button type="button" className="button button-outline" disabled={busy || reading}
             aria-expanded={!!pastQuote} onClick={() => pastQuote ? setPastQuote(undefined) : void inspectQuote()}>
             {pastQuote ? (en ? "Hide original quote" : "收起原报价") : (en ? "View original quote" : "查看原报价")}</button>
           {pastQuote && <div className="wait-item">
-            <h4>{en ? "Original quote" : "原报价"} · {pastQuote.quoteNo || pastQuote.id}</h4>
-            {plan(pastQuote.request)}{amounts(pastQuote)}
+            {pastQuote.source ? <CandidateComparison demand={pastQuote.source.demand} candidate={pastQuote.source.candidate} catalog={catalog} />
+              : <>{plan(pastQuote.data.request)}<p>{en ? "Original selection pending verification." : "原选择快照待核实。"}</p></>}
+            <h4>{en ? "Original formal quote" : "原正式报价"} · {pastQuote.data.quoteNo || pastQuote.data.id}</h4>
+            <p>{en ? "Formal quote expires" : "正式报价有效至"} · {at(pastQuote.data.expiresAt)} · {zone}</p>
+            {amounts(pastQuote.data)}
+            {pastQuote.source && formalDifference(pastQuote.source.quote)}
           </div>}
         </>}
+        {canResumeQuote && !quote && <button type="button"
+          className="button button-dark" disabled={disabled} onClick={resumeQuote}>{en ? "Continue reviewing this quote" : "继续核对本次报价"}</button>}
         {mutable && <p>{en ? "Waitlisting does not reserve stock. Availability is checked again at checkout." : "候补不锁库存，提交订单时会再次核对整单可用性。"}</p>}
         {plan(detail.fields.demand)}
         <p>{en ? "Registered request lines" : "登记清单行数"} · {detail.fields.demand.lines.length}</p>
@@ -519,7 +842,14 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         <p>{en ? "Queued" : "入队"} {at(detail.queuedAt)} · {en ? "Wait until" : "候补截止"} {at(detail.expiresAt)}</p>
         <p>{detail.fields.consent?.sms ? (en ? "SMS enabled" : "已同意短信提醒") : (en ? "SMS off" : "未开启短信提醒")}
           {detail.fields.consent?.intervalHours && " · " + detail.fields.consent.intervalHours + (en ? " h" : " 小时")}</p>
-        {detail.lastObservation && <p>{[matches[detail.lastObservation.status][index], at(detail.lastObservation.observedAt), ...generalReasons(detail.lastObservation)].join(" · ")}</p>}
+        <p>{en ? "Latest full-request match" : "最近整单匹配"} · {latestMatch(detail, en, at)}</p>
+        <h4>{en ? "Latest stock observation for the original items" : "最近原样库存观察"}</h4>
+        {detail.lastObservation ? <>
+          <p>{[at(detail.lastObservation.observedAt), ...generalReasons(detail.lastObservation)].join(" · ")}</p>
+          {!detail.lastObservation.shortages.length && <p>{en
+            ? "This original-stock observation lists no shortages. Full-request availability and eligibility still require a fresh check."
+            : "本次原样观察未列缺件，当前整单可租性和资格仍须重新核对。"}</p>}
+        </> : <p>{en ? "No stock observation for the original items yet." : "尚无原样库存观察。"}</p>}
         {detail.lastObservation?.shortages.map(pool => shortage(pool, detail.fields.demand.lines))}
         {catalog && active && !command.pending && <p>{en ? "Your request is still in the queue. Check all items again when an option expires or stock changes."
           : "原候补仍在排队。机会过期或库存变化后，可在这里重新核对整单。"}</p>}
@@ -536,7 +866,7 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
             <button className="button button-outline" disabled={disabled} onClick={() => changeState("cancel")}>{en ? "Cancel" : "取消候补"}</button></>}
           {catalog && repeatable && !disabled && <Link className="button button-outline" to={route({ intentId: detail.intentId, view: "again" })}>
             {en ? "Find these items again" : "按原清单重新找货"}</Link>}
-          {validId(detail.orderId) && detail.orderId !== pendingOrder && detail.orderId !== fromOrder && <Link className="button button-dark" to={href(orderPath(detail.orderId, owner.workspaceCode))}>{en ? "Order details" : "查看原订单"}</Link>}
+          {detail.orderState !== "unknown" && validId(detail.orderId) && detail.orderId !== pendingOrder && detail.orderId !== fromOrder && <Link className="button button-dark" to={href(orderPath(detail.orderId, owner.workspaceCode))}>{en ? "Order details" : "查看原订单"}</Link>}
           {linkingOrder && !pendingOrder && <button type="button" className="button button-outline" disabled={busy} onClick={reload}>{en ? "Refresh request" : "刷新候补"}</button>}
         </div>
       </section>
@@ -567,16 +897,16 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
       <h3>{matches[observation.result.status][index]} · {at(observation.result.observedAt)}</h3>
       {!observation.result.complete && <p>{en ? "Only some options were checked." : "部分方案尚未查全。"}</p>}
       {generalReasons(observation.result).map(reason => <p key={reason}>{reason}</p>)}
-      {!!observation.result.originalInventory?.length && <>
+      {!!searchedLines?.length && <>
         <h4>{en ? "Stock for your original items" : "原清单库存"}</h4>
-        {observation.result.originalInventory.map(line => {
-          const position = searchedLines?.findIndex(sourceLine => sourceLine.lineId === line.lineId
-            && sourceLine.itemGroupId === line.itemGroupId && sourceLine.quantity === line.quantity) ?? -1;
-          return <p key={line.lineId}>
-            {position < 0 ? (en ? "Original line pending verification" : "原行对应待核") + " · " + line.lineId
-              : (en ? "Line " + (position + 1) : "第 " + (position + 1) + " 行")}
-            {" · "}{itemName(line.itemGroupId)} × {line.quantity} {line.unit || (en ? "Unit pending" : "单位待核")}
-            {" · "}{position < 0 ? stockLabels.unknown[index] : stockLabels[line.status]?.[index] ?? stockLabels.unknown[index]}</p>;
+        {searchedLines.map((line, position) => {
+          const rows = observation.result.originalInventory?.filter(row => row.lineId === line.lineId) ?? [];
+          const observed = rows.length === 1 && rows[0].itemGroupId === line.itemGroupId && rows[0].quantity === line.quantity
+            ? rows[0] : undefined;
+          return <p key={line.lineId + ":" + position}>
+            {en ? "Line " + (position + 1) : "第 " + (position + 1) + " 行"}{" · "}{line.lineId}
+            {" · "}{itemName(line.itemGroupId)} × {line.quantity} {observed?.unit?.trim() || (en ? "Unit pending" : "单位待核")}
+            {" · "}{observed ? stockLabels[observed.status]?.[index] ?? stockLabels.unknown[index] : stockLabels.unknown[index]}</p>;
         })}
         <small>{en ? "Stock is checked at the time shown. We verify the full order and eligibility again at checkout."
           : "库存以本次查货时点为准。下单时还会核对整单可租性和租赁资格。"}</small>
@@ -586,34 +916,51 @@ function Personal({ owner, workspaces, onServices }: { owner: Owner; workspaces:
         : "本次查货未提供原清单逐行库存，已满足行仍待核实。"}</p>}
       {observation.result.shortages.map(pool => shortage(pool, searchedLines))}
       {observation.result.candidates.map(candidate => <article className="wait-item" key={candidate.candidateId}>
-        <h4>{types[candidate.kind][index]}</h4>{plan(candidate.request)}
-        {candidate.differences.map((text, i) => <p key={i}>{text}</p>)}
-        <small>{candidate.basis.join(" · ")} · {en ? "Valid until" : "方案有效至"} {at(candidate.expiresAt)}</small>
-        <button className="button button-dark" disabled={disabled || !(Date.parse(candidate.expiresAt) > Date.now())} onClick={() => choose(candidate)}>{en ? "Get a fresh quote" : "按此方案重新报价"}</button>
+        <h4>{types[candidate.kind][index]}</h4>
+        {searchedDemand ? <CandidateComparison demand={searchedDemand} candidate={candidate} catalog={catalog} /> : plan(candidate.request)}
+        <button className="button button-dark" disabled={disabled || !searchedDemand || candidateAllocationState(searchedDemand, candidate) === "conflict"
+          || ["conflict", "duplicate"].includes(candidateServiceState(searchedDemand, candidate))
+          || !(Date.parse(candidate.expiresAt) > Date.now())} onClick={() => choose(candidate)}>{en ? "Get a fresh quote" : "按此方案重新报价"}</button>
       </article>)}
     </section>}
-    {receipt && quote && <section className="wait-item" role="status">
+    {orderSelection && <section className="wait-item" role="status">
+      <h3>{orderSelection.stage === "consumed" && validId(orderSelection.orderId) ? (en ? "Order placed. Review the original order." : "订单已成立，请核对原订单。")
+        : (en ? "The original order result is pending." : "原建单结果待核。")}</h3>
+      {orderSelection.stage === "consumed" && validId(orderSelection.orderId) && <Link to={href(orderPath(orderSelection.orderId, owner.workspaceCode))}>
+        {en ? "View original order" : "查看原订单"} · {orderSelection.orderId}</Link>}
+      {orderSelection.associationPending && <p>{en ? "The waitlist link is pending." : "候补关联待补齐。"}</p>}
+      {orderSelection.orderOperationId && <p>{en ? "Original order operation" : "原建单操作号"} · {orderSelection.orderOperationId}</p>}
+      <button type="button" className="button button-outline" disabled={busy} onClick={() => void recheckOrder()}>
+        {en ? "Recheck original result" : "重新核对原结果"}</button>
+    </section>}
+    {receipt && quote && !orderSelection && <section className="wait-item" role="status">
       <h3>{en ? "Review quote" : "核对报价"} · {quote.quoteId}</h3>
       <p>{receipt.intentId ? (en ? "Waitlist request " : "候补编号 ") + receipt.intentId + (en ? " · Revision " : " · 修订 ") + receipt.revision
         : (en ? "Instant search" : "当次找货")}</p>
       {!original && !error && <p>{en ? "Checking the original quote…" : "正在核对原报价…"}</p>}
-      {original && plan(original.request)}
-      {original && <p>{en ? "Valid until" : "有效至"} {at(quote.expiresAt)} · {zone}</p>}
+      {original && (selection?.source ? <CandidateComparison demand={selection.source.demand} candidate={selection.source.candidate} catalog={catalog} />
+        : <>{plan(original.request)}<p>{en ? "Original selection pending verification." : "原选择快照待核实。"}</p></>)}
+      {original && <h4>{en ? "Formal quote" : "正式报价"}</h4>}
+      {original && <p>{en ? "Formal quote expires" : "正式报价有效至"} {at(quote.expiresAt)} · {zone}</p>}
+      {original && <p>{en ? "Selection deadline" : "方案办理截止"} · {selection?.selectionExpiresAt
+        ? at(selection.selectionExpiresAt) + " · " + zone
+        : (en ? "Unverified in this version. Eligibility is checked again when placing the order." : "本版本未提供，下单时仍须重新核对办理资格。")}</p>}
       {original && amounts(original)}
-      {original && quote.comparedQuoteId && quote.difference != null && Number.isFinite(quote.difference) && <p>
-        {en ? "Change from quote " + quote.comparedQuoteId : "较原报价 " + quote.comparedQuoteId + " 的应付差额"} · {formatRentalMoney(quote.difference, quote.currency)} {quote.currency}
-      </p>}
-      {original && (Date.parse(quote.expiresAt) > Date.now() ? <>
+      {original && formalDifference(quote)}
+      {original && (!quoteExpired && quoteDeadline && Date.parse(quoteDeadline) > Date.now() ? <>
         <label className="wait-check"><input type="checkbox" checked={confirmed} disabled={disabled} onChange={event => setConfirmed(event.target.checked)} />
           {en ? "I confirm these items, dates and current charges." : "我已确认本次商品、取还安排和最新费用。"}</label>
         <button className="button button-dark" disabled={disabled || !confirmed} onClick={() => {
-          if (!(Date.parse(quote.expiresAt) > Date.now())) {
-            setConfirmed(false); setError(en ? "Quote expired. Check again." : "报价已过期，请重新查货。"); return;
+          if (!(Date.parse(quoteDeadline) > Date.now())) {
+            setQuoteExpired(true); setConfirmed(false);
+            setError(en ? "The selection deadline has passed. Check availability again from the original items." : "方案办理已截止，请回原清单重新查货。"); return;
           }
-          void command.run("order", operationId => waitlistApi.order({ operationId, confirmed: true, quoteId: quote.quoteId, quoteOperationId: receipt.operationId }));
-        }}>{en ? "Confirm and place order" : "确认并下单"}</button></> : <p>{en ? "Quote expired. Check again." : "报价已过期，请重新查货。"}</p>)}
+          void placeOrder();
+        }}>{en ? "Confirm and place order" : "确认并下单"}</button></> : <p role="status">{en
+          ? "The selection deadline has passed. Check availability again from the original items." : "方案办理已截止，请回原清单重新查货。"}</p>)}
       <button className="button button-outline" disabled={busy} onClick={() => {
         if (validId(receipt.intentId)) navigate(route({ intentId: receipt.intentId }), { replace: true });
+        else if (instantQuote) navigate(route({ view: "new", quoteId: quote.quoteId }), { replace: true });
         else { reset(); setError(""); }
       }}>{en ? "Back to request" : "返回原清单"}</button>
     </section>}

@@ -32,6 +32,9 @@ export class ClientWaitlistController {
   @Get("orders/:orderId/source") orderSource(@Req() req: Request, @Param("orderId") id: string) {
     return this.app.read.orderSource(personal(req), parseWait(waitId, id));
   }
+  @Get("quotes/:quoteId/selection") selection(@Req() req: Request, @Param("quoteId") id: string) {
+    return this.app.read.selection(personal(req), parseWait(waitId, id));
+  }
   @Post("list") @HttpCode(200) list(@Req() req: Request, @Body() body: unknown) {
     return this.app.read.list(personal(req), parseWait(waitInputs.list, body));
   }
@@ -101,7 +104,7 @@ export class RentalWaitlistController {
     return this.app.notifications.notify(waitActor(undefined, WAITLIST_NOTIFY), command(req, parseWait(waitInputs.notify, body)));
   }
   @Post("insight") @HttpCode(200) insight(@Body() body: unknown) {
-    return this.app.read.insight(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.statistics, body));
+    return this.app.read.insight(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.insight, body));
   }
   @Post("conversions") @HttpCode(200) conversions(@Body() body: unknown) {
     return this.app.read.conversions(waitActor(undefined, WAITLIST_ANALYZE), parseWait(waitInputs.conversions, body));

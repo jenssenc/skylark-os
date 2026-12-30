@@ -7,6 +7,7 @@ import { assetPeriodCommand } from "./asset-accounting-period";
 import { assetMonth, costKey, type Payment } from "./asset-accounting-ledger";
 import { paymentOf, type PeriodEvent } from "./asset-accounting-statement";
 import { isValidTimeZone } from "./business-day";
+import { LOT_RENT_METHOD } from "./order-rent-confirmation";
 import { requestFingerprint } from "./postgres-idempotency";
 import { ReceiptCostRecord } from "./receipt-costs";
 import { lotPortionTotals, type OperatingLot, type OperatingLotEvent } from "./operating-lots";
@@ -57,14 +58,15 @@ function paymentSourceMatches(row: EventRow, scope: Scope) {
 }
 
 /** UNION 按批次去重。拆后再并时同一祖先只能读到一组原事件。 */
-async function periodHistory(tx: Tx, scope: Scope, ids: string[]) {
+export async function lotPeriodHistory(tx: Tx, scope: Scope, ids: string[]) {
   const { tenantId, workspaceId } = scope;
-  const rows = await tx.$queryRaw<EventRow[]>(sql`WITH RECURSIVE ancestors(id) AS (
+  const ancestors = sql`WITH RECURSIVE ancestors(id) AS (
       SELECT id::text FROM rental_operating_lots WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND id IN (${join(ids)})
       UNION
       SELECT p.id FROM ancestors a JOIN rental_operating_lots l ON l.id=a.id AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
         CROSS JOIN LATERAL jsonb_array_elements_text(l.body->'parentIds') p(id)
-    ) SELECT e.*, r.body->'after' AS "originalCost", c.body AS "currentCost"
+    )`;
+  const rows = await tx.$queryRaw<EventRow[]>(sql`${ancestors} SELECT e.*, r.body->'after' AS "originalCost", c.body AS "currentCost"
       FROM rental_asset_accounting_events e JOIN ancestors a ON e."targetId"=a.id
       LEFT JOIN rental_receipt_cost_events r ON e.action='spend' AND r."tenantId"=e."tenantId" AND r."workspaceId"=e."workspaceId"
         AND r.id=e.body#>>'{event,input,source,id}' AND r.revision::text=e.body#>>'{event,input,source,revision}'
@@ -102,7 +104,11 @@ async function periodHistory(tx: Tx, scope: Scope, ids: string[]) {
     events.push(event);
     history.set(row.targetId, events);
   }
-  return { history, unverified };
+  // 原租金仍归原批次。拆并根份额不足以证明出租时是哪几件，后继只能标待核，不能套用今天的成员。
+  const rented = await tx.$queryRaw<Array<{ id: string }>>(sql`${ancestors} SELECT a.id FROM ancestors a WHERE EXISTS (
+    SELECT 1 FROM rental_confirmed_rent r WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId}
+      AND r.body->>'method'=${LOT_RENT_METHOD} AND r.body->'assets' @> jsonb_build_array(jsonb_build_object('lotId',a.id)))`);
+  return { history, unverified, rented: new Set(rented.map(row => row.id)) };
 }
 
 function assertTransition(parents: Node[], children: Node[]) {
@@ -131,6 +137,7 @@ interface HandoverInput {
   lock: boolean;
   read(id: string): Promise<Node>;
   costs(lot: OperatingLot): Promise<OperatingLotCosts>;
+  periods?: Awaited<ReturnType<typeof lotPeriodHistory>>;
 }
 
 export async function lotHandover(tx: Tx, input: HandoverInput) {
@@ -138,8 +145,8 @@ export async function lotHandover(tx: Tx, input: HandoverInput) {
   const gaps = new Set<string>(), inheritedPayments: Payment[] = [], revisions: string[] = [];
   const result = { gaps, inheritedPayments, revisions };
   if (!target.parentIds.length) return result;
-  const { history: events, unverified } = await periodHistory(tx, target, proposed ? target.parentIds : [target.id]);
-  if (![...events].some(([id, rows]) => id !== target.id && rows.some(row => row.input.action !== "policy"))) return result;
+  const { history: events, unverified, rented } = input.periods ?? await lotPeriodHistory(tx, target, proposed ? target.parentIds : [target.id]);
+  if (!rented.size && ![...events].some(([id, rows]) => id !== target.id && rows.some(row => row.input.action !== "policy"))) return result;
   let zone = input.zone;
   if (proposed) {
     const settings = await tx.$queryRaw<{ zone: string }[]>(sql`SELECT settings #>> '{calendar,timeZone}' AS zone
@@ -181,6 +188,10 @@ export async function lotHandover(tx: Tx, input: HandoverInput) {
     }
     const distribution = new Map(children.map(row => [row.id, [] as LotPaymentShare[]]));
     for (const { lot } of parents) {
+      if (!proposed && rented.has(lot.id)) {
+        gaps.add("lot_history_pending");
+        revisions.push(requestFingerprint({ lotId: lot.id, source: "unassigned_historical_rent" }));
+      }
       const inherited = await inherit(lot);
       const own: LotPaymentShare[] = [];
       for (const event of events.get(lot.id) ?? []) {

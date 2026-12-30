@@ -1,19 +1,21 @@
-
+/** 现金归属沿原序列与原操作办理，窄屏和桌面消费同一份受权明细。 */
 import { useRef, useState } from "react";
 import { RENT_CASH_RECONCILE, rentCashTargetKey, type RentCashTarget, type ConfirmedRentCash, type RentCashCommand, type RentCashReceipt } from "@rental-os/rental-core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { Alert, Button, Input, Modal, RecordFacts, Select, Table } from "@rental-os/platform-admin/ui";
+import { Alert, Button, Input, Modal, RecordDetailStack, RecordDisclosure, RecordFacts, Select, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { RentAssetLink } from "./RentAssetShares";
 import { rentalOrderSessionIdentity, rentalOrderSessionScope, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 
 type Reference = { orderId: string; operationId: string; kind: RentCashCommand["kind"] };
 type Target = { kind: "allocate" } | { kind: "reverse"; allocationId: string };
+type CashSheet = NonNullable<ConfirmedRentCash["reconciliation"]>;
 
 export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }: {
   orderId: string; scopeKey: string; cash?: ConfirmedRentCash; refresh(): Promise<void>;
 }) {
   const context = useRentalOrderContext(), { session, runtime, references } = context, { t } = useLocale();
+  const { compact, toggle } = useCompactList();
   const canWrite = session.hasPermission(RENT_CASH_RECONCILE);
   const scope = rentalOrderSessionScope(session);
   const key = scope ? `rental:rent-cash:v1:${scope}:${orderId}` : "";
@@ -101,7 +103,26 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
     setEventId(undefined); setTargetKey(undefined); setAmount(""); setEvidence(""); setReason("");
     setDialog({ target, basis: cash });
   };
-  const money = (value?: number) => <OrderMoney value={value} currency={cash?.currency} />;
+  const money = (value?: number) => typeof value === "number" && Number.isFinite(value)
+    ? <OrderMoney value={value} currency={cash?.currency} /> : t("待核实");
+  const entryAction = (row: CashSheet["entries"][number]) => row.kind === "reverse" ? t("追加撤销")
+    : reversed.has(row.id) ? t("已撤销") : canWrite && sheet?.canReverse ? <Button
+      disabled={!available || busy || Boolean(pending?.pending || pending?.blocked)}
+      onClick={() => open({ kind: "reverse", allocationId: row.id })}>{t("撤销归属")}</Button> : null;
+  const assets = (row: CashSheet["lines"][number]) => <Table rowKey="assetId" dataSource={row.assets} pagination={false} scroll={{ x: "max-content" }}
+    compactRow={compact ? asset => <RecordFacts items={[
+      { key: "asset", label: t("资产或批次"), value: <RentAssetLink asset={asset} />, wide: true },
+      { key: "received", label: t("实收归属"), value: money(asset.collected) },
+      { key: "refunded", label: t("实退归属"), value: money(asset.refunded) },
+      { key: "voided", label: t("核销冲销归属"), value: money(asset.voided) },
+      { key: "net", label: t("净实收归属"), value: money(asset.net) }
+    ]} /> : undefined} columns={[
+      { title: t("资产或批次"), render: (_, asset) => <RentAssetLink asset={asset} /> },
+      { title: t("实收归属"), render: (_, asset) => money(asset.collected) },
+      { title: t("实退归属"), render: (_, asset) => money(asset.refunded) },
+      { title: t("核销冲销归属"), render: (_, asset) => money(asset.voided) },
+      { title: t("净实收归属"), render: (_, asset) => money(asset.net) }
+    ]} />;
   return <>
     {notice && <p role="status">{notice}</p>}
     {pending?.pending && <Button loading={busy} onClick={() => void run(true)}>{t("核对原资金归属操作")}</Button>}
@@ -113,22 +134,37 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
         disabled={!available || busy || Boolean(pending?.pending || pending?.blocked)}
         onClick={() => open({ kind: "allocate" })}>{t("登记现金归属")}</Button>}
       <p>{t("现金归属只采用已确认租金；服务费、保证金和未归属余额单独保留。")}</p>
-      <Table rowKey={rentCashTargetKey} dataSource={sheet.lines} pagination={{ pageSize: 10 }} scroll={{ x: 720 }} columns={[
+      <Table rowKey={rentCashTargetKey} dataSource={sheet.lines} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }} toolbarAction={toggle}
+        compactRow={compact ? row => <RecordDetailStack>
+          <RecordFacts items={[
+            { key: "target", label: t("租金来源"), value: targetLabel(row), wide: true },
+            { key: "amount", label: t("确认租金金额"), value: money(row.amount) },
+            { key: "received", label: t("实收归属"), value: money(row.collected) },
+            { key: "refunded", label: t("实退归属"), value: money(row.refunded) },
+            { key: "voided", label: t("核销冲销归属"), value: money(row.voided) }
+          ]} />
+          {row.assets.length > 0 && <RecordDisclosure title={t("归属明细")}>{assets(row)}</RecordDisclosure>}
+        </RecordDetailStack> : undefined} columns={[
         { title: t("租金来源"), render: (_, row) => targetLabel(row) },
         { title: t("确认租金金额"), render: (_, row) => money(row.amount) },
         { title: t("实收归属"), render: (_, row) => money(row.collected) },
         { title: t("实退归属"), render: (_, row) => money(row.refunded) },
         { title: t("核销冲销归属"), render: (_, row) => money(row.voided) }
-      ]} expandable={{ rowExpandable: row => row.assets.length > 0, expandedRowRender: row =>
-        <Table rowKey="assetId" dataSource={row.assets} pagination={false} scroll={{ x: 440 }} columns={[
-          { title: t("资产或批次"), render: (_, asset) => <RentAssetLink asset={asset} /> },
-          { title: t("实收归属"), render: (_, asset) => money(asset.collected) },
-          { title: t("实退归属"), render: (_, asset) => money(asset.refunded) },
-          { title: t("核销冲销归属"), render: (_, asset) => money(asset.voided) },
-          { title: t("净实收归属"), render: (_, asset) => money(asset.net) }
-        ]} /> }} />
+      ]} expandable={compact ? undefined : { rowExpandable: row => row.assets.length > 0, expandedRowRender: assets }} />
       {sheet.entries.length > 0 && <details><summary>{t("现金归属履历")}</summary>
-        <Table rowKey="id" dataSource={[...sheet.entries].reverse()} pagination={{ pageSize: 10 }} scroll={{ x: 900 }} columns={[
+        <Table rowKey="id" dataSource={[...sheet.entries].reverse()} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+          compactRow={compact ? row => <RecordFacts items={[
+            { key: "id", label: t("归属记录号"), value: row.id, wide: true },
+            { key: "event", label: t("原资金流水号"), value: row.origin?.allocationId ?? row.eventId, wide: true },
+            { key: "source", label: t("资金来源"), value: t(row.origin ? "企业本单核销" : "订单原资金") },
+            { key: "target", label: t("租金来源"), value: targetLabel(row), wide: true },
+            { key: "amount", label: t("金额"), value: money(row.amount) },
+            { key: "evidence", label: t("凭证依据"), value: row.kind === "allocate" ? row.evidence : row.allocationId, wide: true },
+            { key: "reason", label: t("确认原因"), value: row.reason, wide: true },
+            { key: "recorded", label: t("登记时间"), value: row.recordedAt, wide: true },
+            { key: "operation", label: t("原操作号"), value: row.operationId, wide: true },
+            { key: "actions", label: t("操作"), value: entryAction(row), wide: true }
+          ]} /> : undefined} columns={[
           { title: t("归属记录号"), dataIndex: "id" },
           { title: t("原资金流水号"), render: (_, row) => row.origin?.allocationId ?? row.eventId },
           { title: t("资金来源"), render: (_, row) => t(row.origin ? "企业本单核销" : "订单原资金") },
@@ -137,10 +173,8 @@ export function OrderRentCashReconciliation({ orderId, scopeKey, cash, refresh }
           { title: t("凭证依据"), render: (_, row) => row.kind === "allocate" ? row.evidence : row.allocationId },
           { title: t("确认原因"), dataIndex: "reason" },
           { title: t("时间"), dataIndex: "recordedAt" },
-          { title: t("操作"), render: (_, row) => row.kind === "reverse" ? t("追加撤销")
-            : reversed.has(row.id) ? t("已撤销") : canWrite && sheet.canReverse ? <Button
-              disabled={!available || busy || Boolean(pending?.pending || pending?.blocked)}
-              onClick={() => open({ kind: "reverse", allocationId: row.id })}>{t("撤销归属")}</Button> : null }
+          { title: t("原操作号"), dataIndex: "operationId" },
+          { title: t("操作"), render: (_, row) => entryAction(row) }
         ]} />
       </details>}
     </>}

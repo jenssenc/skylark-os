@@ -11,6 +11,7 @@ export const {
   fetchFunding,
   previewCancellation,
   cancelOrder,
+  readCancellationReceipt,
   listExtensions,
   previewExtension,
   applyExtension,

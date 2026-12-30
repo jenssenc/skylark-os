@@ -3,6 +3,9 @@ import { arrayOf, objectOf, clientOperation, ref, type SchemaObject, type Contra
 import { RENTAL_CURRENCY_CODES, RENTAL_PRICING_UNIT_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
 import { WAITLIST_NOTICE_REASONS, WAITLIST_STATUSES } from "./waitlist";
 import { waitlistPermission } from "./http-waitlist-policy";
+import { ASSET_TIME_SUMMARY_SCHEMA } from "./http-openapi-asset-utilization";
+import { ASSET_REPORT_TAX_BASES } from "./asset-accounting-report";
+import type { WaitlistCandidate, WaitlistModelImpact, WaitlistNoticeAssessment, WaitlistOperatingView, WaitlistAssetResult, WaitlistSalePlan } from "./waitlist";
 
 const text: SchemaObject = { type: "string" }, id = { ...text, minLength: 1, maxLength: 191, pattern: "^[A-Za-z0-9_.:-]+$" };
 const op = { ...text, pattern: "^[A-Za-z0-9_-]{1,128}$" }, at = { ...text, format: "date-time" };
@@ -19,7 +22,9 @@ const line = obj({ lineId: id, itemGroupId: id, quantity: { ...positive, maximum
 const service = obj({ serviceId: id, quantity: { ...positive, maximum: 100000 }, scheduledStartAt: at, scheduledEndAt: at, serviceLocationId: id }, ["serviceId","quantity"]);
 const demand = obj({ ...place, lines: { ...arrayOf(line), minItems: 1, maxItems: 100 }, startAt: at, endAt: at, timeZone: { ...text, minLength: 1, maxLength: 80 }, earliestStartAt: at,
   latestStartAt: at, alternativeLocations: { ...arrayOf(obj(place, ["fulfillmentLocationId","fulfillmentMode"])), maxItems: 8 }, deliveryAddressId: id,
-  services: { ...arrayOf(service), maxItems: 50 }, budget: obj({ amount: { ...number, minimum: 0, maximum: 9999999999.99, multipleOf: 0.01 }, currency: values(...RENTAL_CURRENCY_CODES) }) },
+  services: { ...arrayOf(service), maxItems: 50,
+    description:"新办理每个 serviceId 仅一行，多份用 quantity。时段或地点不同也不可重复，不自动合并或丢行；既有原号仍按原件核对，保留原需求仅撤回同意不要求重选服务。" },
+  budget: obj({ amount: { ...number, minimum: 0, maximum: 9999999999.99, multipleOf: 0.01 }, currency: values(...RENTAL_CURRENCY_CODES) }) },
   ["fulfillmentMode","fulfillmentLocationId","lines","startAt","endAt","timeZone"]);
 const fields = obj({ demand, expiresAt: at, consent: obj({ sms: bool, intervalHours: { ...positive, minimum: 24, maximum: 8760 } }, ["sms"]) }, ["demand"]);
 const base = { operationId: op, confirmed: { ...bool, enum: [true] } };
@@ -27,17 +32,61 @@ const target = { intentId: id, expectedRevision: positive }, employee = { custom
 const command = (data: Record<string, SchemaObject>) => obj({ ...base, ...data, reason: { ...text, maxLength: 240 } }, [...Object.keys(base), ...Object.keys(data)]);
 const search = (extra: Record<string, SchemaObject>) => ({ oneOf: [obj({ ...target,...extra }),obj({ demand,...extra })] });
 const filters = { locationId: id, itemGroupId: id, from: at, before: at };
-const list = { ...filters, status: state, reason: status, page: { ...positive, maximum: 100000 }, pageSize: { ...positive, maximum: 100 } };
+const list = { ...filters, status: state, reason: { ...status,
+  description: "按最近可核整单匹配状态在分页和计数前筛选；不取原样缺件状态。未知或缺证不回退到较早结果。" },
+  page: { ...positive, maximum: 100000 }, pageSize: { ...positive, maximum: 100 } };
 const period = obj({ ...filters, asOf: at }, ["from","before","asOf"]);
 const observation = { observedAt: at, status, reasons: arrayOf(text),
   shortages: arrayOf(obj({ lineId: id, lineIds: arrayOf(id), itemGroupId: id, missingQuantity: positive, reason: text,
     recoveryReasons: arrayOf(text) }, ["lineId","itemGroupId","reason"])) };
 const intent = { intentId: id, revision: positive, status: state, fields, createdAt: at, updatedAt: at, queuedAt: at, expiresAt: at,
   source: values("personal","delegated"), reserved: { ...bool, enum: [false] } };
-const summary = { ...intent, orderId: id, quoteId: id, customerId: id, lastObservation: obj(observation),
+const summary = { ...intent, orderId: id, quoteId: id, customerId: id,
+  orderState: { ...values("observed","not_observed","unknown"),readOnly:true,
+    description:"原单核验状态。observed 才提供当前可读的唯一原单；unknown 含异常绑定、缺原件或订单不可见，不表示无单且不能继续或重做，只核本人原号。not_observed 及旧版缺省均不证明未成交或授予重做资格。" },
+  lastObservation: { ...obj(observation), description: "最近可核原样库存及缺件，时间取原观察。未知和定向派发不清零、不续时，不表示最新整单匹配状态。" },
+  lastMatch: { ...obj({ revision: positive, observedAt: at, status, complete: bool, reasons: arrayOf(text) }),
+    description: "最近一次整单匹配的原结果，失败及未查全也保留。revision 和 observedAt 属于该次原观察，不含定向通知复核。旧版可缺省。" },
+  lastMatchState: { ...values("observed","not_observed","unknown"),
+    description: "整单观察原件状态。observed 可包含受限或查货失败；not_observed 表示本排队期无可用记录；unknown 表示同毫秒冲突或旧证据用途不明。旧版可缺省。" },
+  noticeAssessment: { ...ref("WaitlistNoticeAssessment"), readOnly: true,
+    description: "仅后台原候补及客户范围内返回的最近通知依据，个人与员工端缺省。不授发送权，缺省不表示未通知。" },
   associationPending: { ...bool, enum: [true], description: "已核到原订单，候补关联待补齐，原状态和修订尚不能用来重复下单。" } };
-const quote = obj({ quoteId: id, expiresAt: at, currency: values(...RENTAL_CURRENCY_CODES), payableAmount: number, depositAmount: number,
-  receivableAmount: number, preAuthAmount: number, difference: number, comparedQuoteId: id }, ["quoteId","expiresAt","currency","payableAmount","depositAmount","receivableAmount","preAuthAmount"]);
+const previewAmounts = {
+  currency:values(...RENTAL_CURRENCY_CODES),payableAmount:number,depositAmount:number,preAuthAmount:number
+} satisfies Record<keyof NonNullable<WaitlistCandidate["pricePreview"]>,SchemaObject>;
+const servicePreviewFields = { serviceId:id,quantity:{ ...positive,maximum:100000 },scheduledStartAt:at,scheduledEndAt:at,serviceLocationId:id
+} satisfies Record<keyof NonNullable<WaitlistCandidate["servicePreview"]>[number],SchemaObject>;
+const quote = obj({ quoteId: id, expiresAt: { ...at, description: "正式报价原有效期。候补办理仍受原方案和原意向修订的较早截止约束。" },
+  ...previewAmounts,receivableAmount: number,
+  difference: { ...number,readOnly:true,description:"服务端原应付可比差额，零差保留。缺少唯一、有效且同币同税依据时与比较号一并缺省，只列新报价；客户端不补算。" },
+  comparedQuoteId: { ...id,readOnly:true,description:"差额采用的原样正式报价号。历史原键只核所存报价号与差额，不按当前价格或新规则重新选价。" }
+}, ["quoteId","expiresAt","currency","payableAmount","depositAmount","receivableAmount","preAuthAmount"]);
+const candidate = obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
+  observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text),
+  allocations: { ...arrayOf(obj({ lineId: id, itemGroupId: id, quantity: positive })), readOnly: true,
+    description: "仅由服务端生成和保存的原行到选中型号数量。旧候选可缺省；不接受客户端据此改选方案。" },
+  servicePreview: { ...arrayOf(obj(servicePreviewFields)),maxItems:50,readOnly:true,
+    description:"原试算实际解析的服务安排，逐项按原顺序保留数量、UTC 时段和地点。正式选择须核对同份原报价快照；旧件缺省不从原请求或差异文案补填，客户端不得提交或覆盖。" },
+  pricePreview: { ...obj(previewAmounts),readOnly:true,
+    description:"该候选原试算的币种、应付、押金及预授权，各自独立；不是正式报价。旧候选可缺省，不从文案、预算或当前价格补齐，客户端不能提交金额。" }
+}, ["candidateId","kind","observedAt","expiresAt","request","differences","basis"]);
+const selectionExpiry = { ...at, readOnly: true,
+  description: "原方案、正式报价和原意向修订的最早办理截止。到点即过期；有效期内成立的历史原订单仍可核对，旧版可缺省。" };
+const chosen = { quoteOperationId: op, orderOperationId: op, quotedAt: at, selectionExpiresAt: selectionExpiry, demand, candidate, quote,
+  stage: { ...values("unconsumed","expired","consumed","unknown"),
+    description:"本原选择的核验状态。同源其他选择已绑定、当前修订不可办理或本次缺证时为 unknown，保留原报价但不显示另一订单或提供继续办理指向；unconsumed 也须在提交时复核。" },
+  orderId: id, associationPending: { ...bool, enum: [true] } };
+const chosenRequired = ["quoteOperationId","quotedAt","demand","candidate","quote","stage"];
+const choice = { oneOf: [obj({ ...chosen, source: values("instant") }, [...chosenRequired,"source"]),
+  obj({ ...chosen, source: values("intent"), intentId: id, revision: positive }, [...chosenRequired,"source","intentId","revision"])] };
+const progress = obj({ observedAt: at, orderNo: text, status: text, startAt: at, endAt: at, effectiveEndAt: at,
+  carrierRentalStartAt: at, carrierRentalDueAt: at, cancelledAt: at, completedAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
+  pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, quantity: positive, pickedUpAt: at, recordedAt: at })),
+  returns: arrayOf(obj({ allocationId: id, batchId: id, sourceAllocationId: id, orderLineId: id, quantity: positive, returnedAt: at })),
+  warehouseReceipts: arrayOf(obj({ receiptId: id, itemGroupId: id, quantity: positive, receivedAt: at })),
+  evidenceComplete: { ...bool, description: "只表示履约原件完整性，不表示订单已履约。旧原件缺失或超出有界读取时为 false；空数组不证明尚未取还。" } },
+  ["observedAt","orderNo","status","startAt","endAt","pickups","returns","warehouseReceipts","evidenceComplete"]);
 const notice = { opportunityId: id, revision: positive, observedAt: at, expiresAt: at, reason: values(...WAITLIST_NOTICE_REASONS), acceptedAt: at, deliveredAt: at, openedAt: at,
   status: values("pending","queued","accepted","delivered","failed","unknown","skipped") };
 const noticeFields = ["opportunityId","revision","observedAt","expiresAt","status"];
@@ -54,10 +103,44 @@ const control = { ...target, action: values("pause","resume","cancel") };
 const nullable = (shape: SchemaObject) => ({ ...shape, nullable: true });
 const inventoryLine = { lineId: id, itemGroupId: id, quantity: positive, unit: nullable(text), status: values("satisfied","blocked","unknown") };
 const grouped = { source: values("instant","intent"), currency: values(...RENTAL_CURRENCY_CODES), taxRate: number, quoted: number, ordered: nullable(number) };
-const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at };
+const origin = { orderId: id, kind: values("original","reschedule","location","substitute"), observedAt: at, selection: choice,
+  selectionUnavailable: { ...bool, enum: [true], description: "原成交可核，旧选择细节缺证；不能由当前匹配结果补造。" }, progress };
 const stage = values("quoted","converted","cancelled");
+const model = { itemGroupId: id, locationId: id };
+const version = { ...text, pattern: "^[a-f0-9]{64}$" };
+const modelImpact = obj({ ...model, intentIds: arrayOf(id), affectedIntentIds: arrayOf(id), waitingIntentIds: arrayOf(id),
+  affectedQuoteIds: arrayOf(id), registered: count, converted: count, conversionRate: nullable(number), active: count, paused: count,
+  expired: count, cancelled: count, waitingMissingQuantity: nullable(positive), inconclusive: count, recovered: count,
+  instantSearches: count, instantShortages: count, affectedOrders: count, cancelledOrders: count, cashOrders: count,
+  intentOrders: count, instantOrders: count, original: count, substitute: count, reschedule: count, location: count
+} satisfies Record<keyof WaitlistModelImpact,SchemaObject>);
+const modelAmounts = { currency: grouped.currency, taxBasis: values(...ASSET_REPORT_TAX_BASES), rent: nullable(number),
+  maintenance: nullable(number), expense: nullable(number), contribution: nullable(number), netCash: nullable(number), afterDepreciation: nullable(number) };
+const operatingAsset = obj({ ...modelAmounts, target: obj({ kind: values("asset","lot"), id }), label: text, gaps: arrayOf(text),
+  payback: nullable(obj({ status: values("incomplete","not_applicable","uncovered","covered","uncovered_again"),
+    firstCoveredAt: nullable({ ...text, format: "date" }), investment: nullable(number), netReturned: nullable(number), remaining: nullable(number) }))
+} satisfies Record<keyof WaitlistAssetResult,SchemaObject>);
+const operating = obj({ ...model, startAt: at, endAt: at, time: arrayOf(ASSET_TIME_SUMMARY_SCHEMA), gaps: arrayOf(text),
+  financeFromMonth: nullable(text), financeThroughMonth: nullable(text), assets: arrayOf(operatingAsset),
+  totals: arrayOf(obj({ ...modelAmounts, targets: count, incomplete: count, covered: count, uncovered: count, paybackPending: count }))
+} satisfies Record<keyof WaitlistOperatingView,SchemaObject>);
+const part = obj({ lineId: id, itemGroupId: id, quantity: positive });
+const salePlan = obj({ observedAt: at, sameQueue: bool, originalLocationId: id, locationId: id, returnLocationId: id,
+  originalStartAt: at, originalEndAt: at, startAt: at, endAt: at, requested: arrayOf(part),
+  selected: arrayOf(obj({ itemGroupId: id, quantity: positive })), allocations: nullable(arrayOf(part)), deposit: number
+} satisfies Record<keyof WaitlistSalePlan,SchemaObject>);
 export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
-  WaitlistOrderSource: { oneOf: [obj({ ...origin, source: values("instant") }), obj({ ...origin, source: values("intent"), intentId: id, revision: positive })] },
+  WaitlistNoticeAssessment: obj({ revision: positive, asOf: at, state: values("recorded","recheck_required","unknown"),
+    reason: { ...values(...WAITLIST_NOTICE_REASONS), description: "只解释原记录。frequency_limited 在原下限到期后仍保留原因，state 转 recheck_required，不代表当前仍限频或已可发送。" },
+    source: values("observation","revision","opportunity"),
+    observedAt: { ...at, description: "原匹配或派发凭证的观察时点，不以查询时间代填。" },
+    recordedAt: { ...at, description: "本修订的原落账时点，仅在依据来自修订时提供。" },
+    recheckNotBefore: { ...at, description: "原观察或任务记录的通知再核下限。到点仍须重新核完整方案、当前同意及政策，不续期、不自动发信。" },
+    opportunity: { ...obj(notice,noticeFields), description: "仅本修订、本轮次可核原机会的运输事实，queued/unknown 沿原任务核对，不能重发。" }
+  } satisfies Record<keyof WaitlistNoticeAssessment,SchemaObject>, ["revision","asOf","state"]),
+  WaitlistOrderSource: { oneOf: [obj({ ...origin, source: values("instant") }, ["orderId","kind","observedAt","source"]),
+    obj({ ...origin, source: values("intent"), intentId: id, revision: positive }, ["orderId","kind","observedAt","source","intentId","revision"])] },
+  WaitlistQuoteSelection: choice,
   WaitlistSearch: search({}), WaitlistStaffSearch: search(employee), WaitlistRegister: command({ fields }), WaitlistStaffRegister: command({ fields,...employee }),
   WaitlistRevise: command({ fields,...target }), WaitlistStaffRevise: command({ fields,...target,...employee }), WaitlistControl: command(control),
   WaitlistStaffControl: command({ ...control,...employee }), WaitlistDelegate: command({ employeeId: id, locationId: id, expiresAt: at }),
@@ -66,15 +149,14 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistQuoteInput: obj({ ...base, source: search({}), candidateId: id, observedAt: at }), WaitlistOrderInput: obj({ ...base, quoteId: id, quoteOperationId: op }),
   WaitlistList: obj(list, []), WaitlistStaffList: obj({ ...list, customerId: id }, []),
   WaitlistMatch: obj({ ...observation, complete: bool, originalInventory: arrayOf(obj(inventoryLine)),
-    candidates: arrayOf(obj({ candidateId: id, kind: values("original","reschedule","location","substitute"),
-    observedAt: at, expiresAt: at, request: ref("ClientQuoteRequest"), differences: arrayOf(text), basis: arrayOf(text) })) },
+    candidates: arrayOf(candidate) },
     [...Object.keys(observation),"complete","candidates"]),
   WaitlistReceipt: receipt, WaitlistOriginal: { oneOf: [receipt, obj(rejection("quote")), obj(rejection("order")),
     obj({ state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } })] },
   WaitlistPage: obj({ items: arrayOf(obj(summary,Object.keys(intent))), total: count, page: positive, pageSize: positive }),
   WaitlistDetail: obj({ ...summary, page: list.page, pageSize: list.pageSize, moreHistory: bool, moreOpportunities: bool,
-    quoteStage: { ...values("not_quoted","unconsumed","expired","consumed"), description: "本修订的最新正式报价或成交原报价。未返回不表示未报价。" },
-    quoteExpiresAt: at,
+    quoteStage: { ...values("not_quoted","unconsumed","expired","consumed"), description: "本修订可唯一确定的最新正式报价或原订单实际消费的报价。同毫秒歧义、无读权、缺原件或未成交服务行重复时报价字段整组缺省，不表示未报价，不提供继续办理指向。" },
+    quoteExpiresAt: { ...at, description: "正式报价原截止，与选择的办理截止分开。" }, selectionExpiresAt: selectionExpiry,
     history: arrayOf(obj({ revision: positive, action: text, occurredAt: at, source: values("personal","delegated","system"),
       queuedAt: { ...at, description: "本次修订保存的排队时点；原件缺失时省略。" } }, ["revision","action","occurredAt","source"])),
     opportunities: arrayOf(obj(notice, noticeFields)) },
@@ -84,10 +166,13 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
     retentionDays: positive, batchKey: text,
     entries: arrayOf(obj({ intentId: id, revision: positive, eligible: bool, reason: text }, ["intentId","revision","eligible"])) },
     ["locationId","limit","displayMinutes","intervalMinutes","intervalHours","batchKey","entries"]),
-  WaitlistInsight: obj({ period, timeZone: text,
+  WaitlistInsightQuery: obj({ ...filters, asOf: at, compare: { ...arrayOf(obj(model)), minItems: 1, maxItems: 100 },
+    exportVersion: version }, ["from","before","asOf"]),
+  WaitlistInsight: obj({ period, timeZone: text, models: arrayOf(modelImpact), operating: arrayOf(operating),
+    businessMonthStart: at, previewToken: version, canExport: bool,
     groups: arrayOf(obj({ ...grouped, quotes: count, orders: count, cancelled: count, cancelledAmount: nullable(number),
       retainedOrders: count, retainedAmount: nullable(number), cashOrders: count, attributedCash: nullable(number) })),
-    demands: arrayOf(obj({ intentId: id, status: state, revision: positive, requestedAt: at, lastCheckedAt: nullable(at),
+    demands: arrayOf(obj({ intentId: id, locationId: id, status: state, revision: positive, requestedAt: at, lastCheckedAt: nullable(at),
       missingAt: nullable(at), recoveredAt: nullable(at), expectedAt: nullable(at), lines: positive,
       inventoryAt: nullable(at), inventoryRevision: nullable(positive), inventoryComplete: nullable(bool),
       requestedLines: arrayOf(obj({ ...inventoryLine, parentLineId: id }, Object.keys(inventoryLine))),
@@ -96,7 +181,7 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
       shortages: arrayOf(obj({ lineId: id, itemGroupId: id, missingQuantity: positive, reason: text,
         firstMissingAt: at, lastMissingAt: at, lastMissingQuantity: nullable(positive), recoveredAt: nullable(at) },
       ["lineId","itemGroupId","reason","firstMissingAt","lastMissingAt","lastMissingQuantity","recoveredAt"])) })),
-    trades: arrayOf(obj({ ...grouped, intentId: nullable(id), quoteId: id, kind: origin.kind, orderId: nullable(id), cancelled: bool,
+    trades: arrayOf(obj({ ...grouped, intentId: nullable(id), quoteId: id, kind: origin.kind, plan: salePlan, orderId: nullable(id), cancelled: bool,
       gaps: arrayOf(text), assets: arrayOf(obj({ assetId: id, month: text, rent: number })),
       assetCash: nullable(arrayOf(obj({ assetId: id, collected: number, refunded: number, voided: number, net: number }))),
       attributedCash: nullable(number) })) }),
@@ -109,7 +194,13 @@ export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
   WaitlistStatistics: obj({ period, registered: count, converted: count, conversionRate: { ...number, nullable: true }, active: count, paused: count, cancelled: count,
     expired: count, cancelledOrders: count, opportunities: count, accepted: count, delivered: count, opened: count, quotes: count, orders: count,
     instantSearches: count, instantQuotes: count, instantOrders: count, instantCancelledOrders: count,
-    shortages: arrayOf(obj({ itemGroupId: id, intents: count, missingQuantity: { ...count, nullable: true } })) })
+    shortages: arrayOf(obj({ itemGroupId: id, intents: count, missingQuantity: { ...count, nullable: true },
+      observedFrom: { ...at, description: "本行合计采用的最早原样库存观察时间，非通知确认时间。" },
+      observedThrough: { ...at, description: "本行合计采用的最晚原样库存观察时间，不证明期间持续缺货。" }
+    }, ["itemGroupId","intents","missingQuantity"])),
+    shortagesUnobservedIntents: { ...count, description: "截止时无可核原样库存观察的有效意向数，缺量未知，不能按零处理。旧版可缺省。" }
+  }, ["period","registered","converted","conversionRate","active","paused","cancelled","expired","cancelledOrders",
+    "opportunities","accepted","delivered","opened","quotes","orders","instantSearches","instantQuotes","instantOrders","instantCancelledOrders","shortages"])
 };
 
 function route(personal: boolean, suffix: string, name: string, summary: string, body?: string, result = "Receipt"): ContractOperation {
@@ -125,6 +216,10 @@ function route(personal: boolean, suffix: string, name: string, summary: string,
     if (suffix === "quote" || suffix === "order") operation.errorResponses = {
       "422": { description: "原操作已明确拒绝，按同号回读裁定后回原清单选择。", schema: obj({ ...rejection(suffix), message: text }) },
       "409": { description: "交易或原操作依据冲突，只按原号核对；未确认结果不得重投。", schema: "RentalHttpErrorResponse" }
+    };
+    if (suffix === "quotes/{quoteId}/selection") operation.errorResponses = {
+      "409": { description: "原选择已存在但依据不完整，沿同一原报价操作号核对，不能当作未报价或换号重做。",
+        schema: obj({ message: text, state: values("unknown"), operationId: op, retryable: { ...bool, enum: [false] } }) }
     };
     return operation;
   }
@@ -145,6 +240,7 @@ function common(personal: boolean) {
 }
 export const WAITLIST_OPERATIONS: ContractOperation[] = [
   ...common(true), ...common(false),
+  route(true,"quotes/{quoteId}/selection","QuoteSelection","只读本人原清单、已选差异和正式报价，消费未明只核原号",undefined,"QuoteSelection"),
   route(true,"delegations","Delegations","本人候补委托及当前状态",undefined,"Delegations"),
   route(true,"delegate","Delegate","本人授权指定员工及地点代办","Delegate"),
   route(true,"revoke","Revoke","本人撤销候补委托","Revoke"),
@@ -153,7 +249,7 @@ export const WAITLIST_OPERATIONS: ContractOperation[] = [
   route(true,"order","Order","本人明确提交原报价并复核原建单结果","OrderInput"),
   route(false,"preview","Preview","按队列逐项核对当前供给与联系条件","Preview","Batch"),
   route(false,"notify","Notify","确认原预览批次并登记原通知任务，不表示送达","Notify"),
-  route(false,"insight","Insight","核对同范围的缺件、原样恢复、报价、成交与已归属资产经营金额","Period","Insight"),
+  route(false,"insight","Insight","按门店和型号核对缺货影响、选定方案、整单成交与资产经营，按原版复验导出","InsightQuery","Insight"),
   route(false,"conversions","Conversions","按登记期和截止时点核对原报价、成交、整单及部分取消（后台原报价与订单读权）","ConversionQuery","ConversionPage"),
   route(false,"statistics","Statistics","登记期及截至时点的需求、缺件与实际转单","Period","Statistics")
 ];

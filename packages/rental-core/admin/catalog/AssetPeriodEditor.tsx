@@ -12,6 +12,7 @@ import { businessDateBinding, businessInstantValid } from "../business-date";
 import { accountingGap, accountingMetrics } from "./asset-accounting-messages";
 import { OrderMoney } from "../orders/OrderDetailSummary";
 import { useOrderEditor } from "../orders/useOrderEditor";
+import { AssetPeriodGapChanges } from "./AssetPeriodGapChanges";
 
 export const periodActions: Record<AssetPeriodAction, string> = {
   policy: "设置关期规则", close: "确认关期", adjust: "登记跨期调整", depreciation: "登记折旧政策",
@@ -146,7 +147,8 @@ export function AssetPeriodEditor({ edit, disabled, onClose, submit, recovery }:
         </Form.Item>
       </>}
       {action === "adjust" && <>
-        <p>{t("仅将列出的待调差额登记到开放月份，原关期版本继续保留。")}</p>
+        <p>{t("将本次待调分录及可见缺口变化登记到开放月份，原关期版本继续保留。")}</p>
+        <AssetPeriodGapChanges view={view} />
         {view.pendingAdjustment.map(entry => <p key={JSON.stringify([entry.source, entry.sourceId, entry.key, entry.metric, entry.month])}>
           {t(accountingMetrics[entry.metric])} · {entry.sourceId} · {entry.month} · <OrderMoney value={entry.amount} currency={view.currency} />
         </p>)}

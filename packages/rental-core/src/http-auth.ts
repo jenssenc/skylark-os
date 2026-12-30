@@ -977,7 +977,9 @@ function requiredPermissions(method: string, path: string) {
     const action = ASSET_EXIT_ACTIONS.find(name => name === exitCommand[1]);
     return method === "POST" && action ? [ASSET_EXIT_WRITE_CODES[action]] : [UNMATCHED_ROUTE_PERMISSION];
   }
-  if (/^\/rental\/v1\/fixed-compositions\/[^/]+\/accounting$/u.test(path))
+  if (/^\/rental\/v1\/fixed-compositions\/[^/]+\/accounting(?:\/trend)?\/export$/u.test(path))
+    return method === "GET" ? [ASSET_ACCOUNTING_EXPORT] : [UNMATCHED_ROUTE_PERMISSION];
+  if (/^\/rental\/v1\/fixed-compositions\/[^/]+\/(?:accounting(?:\/trend)?|utilization)$/u.test(path))
     return method === "GET" ? [ASSET_ACCOUNTING_VIEW] : [UNMATCHED_ROUTE_PERMISSION];
   if (/^\/rental\/v1\/fixed-compositions(?:\/[^/]+(?:\/operations\/[^/]+)?)?$/u.test(path)
     || /^\/rental\/v1\/fixed-composition-members\/(?:asset|lot)\/[^/]+$/u.test(path)) return method === "GET" ? [...COMPOSITION_READ_CODES] : [UNMATCHED_ROUTE_PERMISSION];

@@ -1,8 +1,9 @@
 <page-meta page-style="{{themeStyle}}" root-class="{{themeClass}}"></page-meta>
 <view class="screen screen--flat {{themeClass}}"><nav-bar title="出入库记录"></nav-bar>
-  <view class="section" wx:if="{{canStock || canExit}}"><view class="chips ledger-tabs">
+  <view class="section" wx:if="{{canStock || canExit || canAccounting}}"><view class="chips ledger-tabs">
     <view wx:if="{{canStock}}" class="chip {{tab === 'all' ? 'chip--active' : ''}}" data-tab="all" bindtap="onTab">全部</view>
     <view wx:if="{{canExit}}" class="chip {{tab === 'exits' ? 'chip--active' : ''}}" data-tab="exits" bindtap="onTab">资产退出</view>
+    <view wx:if="{{canAccounting}}" class="chip {{tab === 'accounting' ? 'chip--active' : ''}}" data-tab="accounting" bindtap="onTab">资产经营</view>
     <block wx:if="{{canStock}}">
       <view class="chip {{tab === 'out' ? 'chip--active' : ''}}" data-tab="out" bindtap="onTab">出库</view>
       <view class="chip {{tab === 'in' ? 'chip--active' : ''}}" data-tab="in" bindtap="onTab">入库</view>
@@ -12,6 +13,7 @@
   </view></view>
   <state-view wx:if="{{view.status !== 'ready'}}" state="{{view.status}}" title="{{view.title}}" message="{{view.message}}" actionText="{{view.actionText}}" bind:action="onViewAction"></state-view>
   <asset-exits wx:elif="{{tab === 'exits' && canExit}}" id="asset-exits" asset-id="{{assetId}}" resume="{{exitResume}}" />
+  <asset-accounting wx:elif="{{tab === 'accounting' && canAccounting}}" id="asset-accounting" asset-id="{{assetId}}" item-group-id="{{itemGroupId}}" resume="{{accountingResume}}" bind:exit="onAccountingExit" />
   <view wx:else class="section section--tight ledger-list">
     <view class="ledger-entry" wx:for="{{rows}}" wx:key="id">
       <view class="ledger-entry__date">{{item.date}}<text>{{item.time}}</text></view>

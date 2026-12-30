@@ -2093,6 +2093,33 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
     }));
   }
+  fixedCompositionAccountingExport(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccountingExport || !funding) throw new ServiceUnavailableException("固定组合经营导出或资金来源未装配");
+    return this.factStore.fixedCompositionAccountingExport(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
+  fixedCompositionAccountingTrend(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccountingTrend || !funding) throw new ServiceUnavailableException("固定组合跨期趋势或资金来源未装配");
+    return this.factStore.fixedCompositionAccountingTrend(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
+  fixedCompositionAccountingTrendExport(tenantId: string, id: string, query: unknown) {
+    this.workspaceOf(tenantId);
+    const funding = this.funding;
+    if (!this.factStore.fixedCompositionAccountingTrendExport || !funding) throw new ServiceUnavailableException("固定组合跨期导出或资金来源未装配");
+    return this.factStore.fixedCompositionAccountingTrendExport(tenantId, id, query, async (tenant, workspace, order, tx, record) => ({
+      ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
+      corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
+    }));
+  }
   fixedCompositionReceiptRevision(tenantId: string, id: string, allowMissing: boolean) {
     this.workspaceOf(tenantId); if (!this.factStore.fixedCompositionReceiptRevision) throw new ServiceUnavailableException("固定组合原操作未装配");
     return this.factStore.fixedCompositionReceiptRevision(tenantId, id, allowMissing);
@@ -2192,6 +2219,15 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
       ...await funding.readOrderExplanationFacts(tenant, workspace, order, tx),
       corporate: await this.corporateRentCashSource(tenant, workspace, order, tx, record)
     }));
+  }
+  /** 仅在联合读取的原事务内比较。营业时区和资产范围均由本域重核。 */
+  async operatingComparison(tx: TTransaction, tenantId: string, key: import("./waitlist").WaitlistModelKey,
+    window: import("./asset-utilization").AssetUtilizationWindow, zone: string) {
+    if (!tx || !this.factStore.operatingComparison) throw new ServiceUnavailableException("缺少联合经营来源");
+    return this.utilizationRead(tenantId, [window], tx, window.asOf, async (_at, currentZone) => {
+      if (await currentZone(tx) !== zone) throw new ConflictException("经营时区已变化，请重新查询");
+      return this.factStore.operatingComparison!(tx, tenantId, key, window, zone, this.assetAccounting(tenantId));
+    });
   }
   assetReport(tenantId: string, query: unknown, exporting: boolean) {
     return this.assetAccounting(tenantId).report(tenantId,query,exporting);
@@ -2751,8 +2787,9 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         && (row.startAt > period.startAt || row.endAt < period.endAt));
       const physical = pending ? { ...snapshot, reservations: snapshot.reservations.map(row =>
         row.awaitingReturn ? { ...row, ...period } : row) } : snapshot;
-      const { confirmed, planned, qualified, equipment } = capacity;
+      const { confirmed, planned, qualified, equipment, documentRejectedGroups } = capacity;
       const inventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, qualified);
+      const documentDeficits = deficits.filter(row => documentRejectedGroups.has(row.itemGroupId));
       // 缺件池和实物逐行结论须取自同一次核算。证照不足可与另一行缺货并存，候选仍按具备证照的容量准入。
       let physicalInventory = inventory;
       if (!inventory.available && deficits.some(({ itemGroupId }) =>
@@ -2760,11 +2797,16 @@ export class RentalCoreService<TTransaction extends RentalCoreRuntimeTransaction
         deficits.length = 0;
         physicalInventory = this.computeAvailability({ itemGroups: groups }, physical, demand, deficits, confirmed);
       }
-      const documentRestricted = !inventory.available && physicalInventory.available;
+      // 证照原因取自原实物拒绝标记，再核同池原缺件裁定，筛出本单确受影响的行；公开只投影行号。
+      const physicalMissing = new Map(deficits.map(row => [row.itemGroupId, row.missingQuantity]));
+      const documentRestrictedLineIndexes = [...new Set(documentDeficits
+        .filter(row => (physicalMissing.get(row.itemGroupId) ?? 0) < row.missingQuantity)
+        .flatMap(row => row.indexes))];
+      const documentRestricted = documentRestrictedLineIndexes.length > 0 || !inventory.available && physicalInventory.available;
       const pendingReturn = !physicalInventory.available && (pending || deficits.some(({ itemGroupId }) =>
         (planned.get(itemGroupId) ?? 0) > (qualified.get(itemGroupId) ?? 0)))
         && this.computeAvailability({ itemGroups: groups }, snapshot, demand, undefined, planned).available;
-      return { inventory, physicalInventory, deficits, services, equipment, pendingReturn, documentRestricted };
+      return { inventory, physicalInventory, deficits, services, equipment, pendingReturn, documentRestricted, documentRestrictedLineIndexes };
     };
     return { required, window, basis, lines: request.lines, requirements, verifyQuote, verifyBooking, evaluate };
   }

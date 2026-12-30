@@ -1,5 +1,5 @@
 /** 联合经营只消费同一快照内的原查询、报价与已归属金额。缺件和整单分开，避免一张单按缺件数放大。 */
-import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { getRequestIdentity } from "@rental-os/platform-server/request-identity";
@@ -8,6 +8,11 @@ import { RENTAL_CURRENCY_CODES } from "./contracts";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
 import { sumMoney } from "./money";
 import { periodAuthority } from "./postgres-asset-accounting";
+import { periodInstant } from "./asset-depreciation";
+import { assetMonth } from "./asset-accounting-ledger";
+import { requestFingerprint } from "./postgres-idempotency";
+import { modelImpacts, modelKey, salePlans } from "./postgres-waitlist-impact";
+import type { WaitlistModelKey } from "./waitlist";
 import { postgresUtc } from "./postgres-utc";
 import type { WaitConversionSelection } from "./postgres-waitlist-order";
 import { WAITLIST_ANALYZE, WAITLIST_VIEW, type WaitlistInsight, type WaitlistPeriod } from "./waitlist";
@@ -16,7 +21,7 @@ import { waitId } from "./waitlist-validation";
 import type { RentalHttpApplications } from "./http-applications";
 import type { AssetAccounting } from "./asset-accounting";
 
-export type InsightCore = Pick<RentalHttpApplications["core"], "orderAssetAccounting">;
+export type InsightCore = Pick<RentalHttpApplications["core"], "orderAssetAccounting" | "operatingComparison">;
 type Range = { at: Date; base: ReturnType<typeof sql>; instant: ReturnType<typeof sql>; locations?: string };
 type Demand = WaitlistInsight["demands"][number];
 type Trade = WaitlistInsight["trades"][number];
@@ -76,7 +81,7 @@ function inventoryAtShortage(row: Snapshot) {
 
 async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }: Range): Promise<Demand[]> {
   // 同一排队期内只合并清单完全相同的观察。修改联系偏好、暂停和转单保留已观察的缺件。
-  type Entry = Pick<Demand,"intentId" | "revision" | "status"> & Snapshot & {
+  type Entry = Pick<Demand,"intentId" | "revision" | "status" | "locationId"> & Snapshot & {
     requestedAt: Date; lastCheckedAt: Date | null; missingAt: Date | null; recoveredAt: Date | null;
     shortages: Demand["shortages"] | null;
   };
@@ -120,6 +125,7 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
       ) || CASE WHEN first_part->>'missingQuantity' IS NOT NULL THEN jsonb_build_object('missingQuantity',first_part->'missingQuantity')
         ELSE '{}'::jsonb END ORDER BY first_at,pool) AS shortages FROM pools GROUP BY id
     ) SELECT c.id AS "intentId",c.status,c.revision,c."createdAt" AS "requestedAt",s.checked AS "lastCheckedAt",
+        c.snapshot#>>'{fields,demand,fulfillmentLocationId}' AS "locationId",
         s.missing AS "missingAt",s.recovered AS "recoveredAt",c.snapshot#>'{fields,demand,lines}' AS requested,
         l."observedAt" AS "inventoryAt",l.revision AS "inventoryRevision",l.original_at AS "observedAt",
         l.observed,l.parts,l.complete AS "inventoryComplete",h.shortages
@@ -127,11 +133,12 @@ async function readDemand(tx: WaitTx, actor: WaitActor, { base, at, locations }:
       ORDER BY c."createdAt" DESC,c.id`);
   if (rows.length > 1000) throw narrow();
   return rows.map(row => {
-    const { intentId, revision, status, shortages } = row;
+    const { intentId, revision, status, shortages, locationId } = row;
+    if (!waitId.safeParse(locationId).success || actor.locations && !actor.locations.includes(locationId)) throw cannotVerify();
     if (shortages?.some(pool => !pool.lineId || !pool.itemGroupId || !pool.reason
       || [pool.missingQuantity, pool.lastMissingQuantity].some(n => n != null && (!Number.isSafeInteger(n) || n < 1)))) throw cannotVerify();
     // 预约结束、预计修好和替代有货均不证明原清单届时能恢复。
-    return { intentId, revision, status, ...inventoryAtShortage(row), shortages: shortages ?? [],
+    return { intentId, revision, status, locationId, ...inventoryAtShortage(row), shortages: shortages ?? [],
       requestedAt: row.requestedAt.toISOString(), lastCheckedAt: iso(row.lastCheckedAt),
       missingAt: iso(row.missingAt), recoveredAt: iso(row.recoveredAt), expectedAt: null };
   });
@@ -197,15 +204,17 @@ function groupTrades(rows: Trade[]) {
 
 export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: WaitlistPeriod, range: Range,
   core: InsightCore, selections: () => Promise<readonly WaitConversionSelection[]>,
-  entitlement: RentalIndustryEntitlement<WaitTx>): Promise<WaitlistInsight> {
+  entitlement: RentalIndustryEntitlement<WaitTx>, compare: WaitlistModelKey[] = [], exportVersion?: string): Promise<WaitlistInsight> {
   const { tenantId, workspaceId } = actor;
   const current = async () => {
     if (actor.client || actor.permission !== WAITLIST_ANALYZE || waitActor(undefined, WAITLIST_VIEW).actorId !== actor.actorId)
       throw new ForbiddenException("联合核对需要原候补查看权限");
-    periodAuthority(getRequestIdentity(),tenantId,workspaceId,{ kind: "asset" });
+    const { access } = periodAuthority(getRequestIdentity(),tenantId,workspaceId,{ kind: "asset" });
+    if (exportVersion && !access.exportable) throw new ForbiddenException("缺少资产经营导出权限");
     await entitlement(tx,actor,RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    return access;
   };
-  await current();
+  const access = await current();
   const [setting] = await tx.$queryRaw<{ zone: string }[]>(sql`SELECT settings #>> '{calendar,timeZone}' AS zone FROM rental_tenant_business_settings
     WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}`);
   if (!setting?.zone || !isValidTimeZone(setting.zone)) throw new ConflictException("联合核对需要有效的营业时区");
@@ -219,12 +228,16 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     select: { id: true, quoteId: true, customerId: true, payableAmount: true, currency: true, taxRate: true, cancelledAt: true, updatedAt: true }
   })).map(row => [row.id, row]));
   const trades: Trade[] = [];
+  const plans = await salePlans(tx, actor, chosen, range.base);
   for (const item of chosen) {
     const { quoteId, currency, intentId, kind, orderId, customerId } = item;
     const taxRate = Number(item.taxRate);
     if (!RENTAL_CURRENCY_CODES.includes(currency) || !Number.isFinite(taxRate)
       || !["original","substitute","location","reschedule"].includes(kind)) throw cannotVerify();
-    const trade: Trade = { source: intentId ? "intent" : "instant", intentId, kind, quoteId, currency, taxRate, orderId,
+    const plan = plans.get(quoteId);
+    if (!plan || actor.locations && [plan.locationId, plan.originalLocationId, plan.returnLocationId].some(id => !actor.locations!.includes(id)))
+      throw cannotVerify();
+    const trade: Trade = { source: intentId ? "intent" : "instant", intentId, kind, quoteId, currency, taxRate, orderId, plan,
       quoted: sumMoney([Number(item.quoted)]), ordered: null, cancelled: false, gaps: [], assets: [], assetCash: null, attributedCash: null };
     trades.push(trade);
     if (!orderId) continue;
@@ -252,6 +265,22 @@ export async function rentalInsight(tx: WaitTx, actor: WaitActor, period: Waitli
     if (trade.attributedCash === null) gaps.add("cash_unverified");
     trade.gaps = [...gaps].sort();
   }
+  const models = await modelImpacts(tx, actor, range.instant, demands, trades, chosen);
+  const visible = new Set(models.map(modelKey));
+  const operating: WaitlistInsight["operating"] = [], versions: string[] = [];
+  const window = { startAt: period.from, endAt: period.before < period.asOf ? period.before : period.asOf, asOf: period.asOf };
+  if (compare.length && window.endAt <= window.startAt) throw new BadRequestException("经营区间须早于截至时点");
+  for (const key of compare) {
+    if (!visible.has(modelKey(key))) throw new ConflictException("所选门店和型号不在本次需求中，请重新核对");
+    const { result, version } = await core.operatingComparison(tx, tenantId, key, window, setting.zone);
+    operating.push(result);
+    versions.push(version);
+  }
+  const result = { period, timeZone: setting.zone, demands, trades, groups: groupTrades(trades), models, operating,
+    businessMonthStart: periodInstant(assetMonth(period.asOf, setting.zone), setting.zone), canExport: access.exportable };
+  const previewToken = requestFingerprint({ tenantId, workspaceId, actor: actor.actorId, locations: actor.locations,
+    dataScope: getRequestIdentity()?.dataScope, access, versions, result });
+  if (exportVersion && previewToken !== exportVersion) throw new ConflictException("联合经营来源或授权已变化，请重新核对");
   await current();
-  return { period, timeZone: setting.zone, demands, trades, groups: groupTrades(trades) };
+  return { ...result, previewToken };
 }

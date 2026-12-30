@@ -8,10 +8,10 @@ import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTrans
 import { lockRentalBusinessTenant } from "./postgres-business-fence";
 import { postgresUtc } from "./postgres-utc";
 import { RENTAL_CURRENCY_CODES, type RentalCurrency } from "./contracts";
-import { exitedQuantity, type AssetExitSubject } from "./postgres-asset-exit-facts";
+import { exitedQuantity, exitHandoverTotals, type AssetExitSubject } from "./postgres-asset-exit-facts";
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { inheritedLotCost, legacyLotRanges, type OperatingLotCosts, type OperatingLotCostRow } from "./operating-lot-costs";
-import { lotCostForRestructure, lotHandover } from "./postgres-operating-lot-handover";
+import { lotCostForRestructure, lotHandover, lotPeriodHistory } from "./postgres-operating-lot-handover";
 import type { ReceiptCostRecord } from "./receipt-costs";
 import { LOT_READ_CODES, LOT_ACTIONS, lotActionSchema, lotPortionTotals, OperatingLotSchema, OperatingLotEventSchema, OperatingLotRootSchema,
   OperatingLotSourceSchema, type OperatingLot, type OperatingLotSource, type OperatingLotEvent, type OperatingLotList,
@@ -29,6 +29,13 @@ type Row = { id: string; tenantId: string; workspaceId: string; itemGroupId: str
   quantity: number; effectiveFrom: Date; effectiveTo: Date | null; createdBy: string; body: unknown };
 type RootRow = { id: string; acquisitionId: string; claimId: string; quantity: number; body: unknown };
 type LotScope<Tx extends RentalCoreFactTransaction> = ReturnType<RentalOperatingLotRepository<Tx>["scope"]>;
+type LotRoot = z.infer<typeof OperatingLotRootSchema>;
+type LotHistoryRow = { revision: number; body: unknown };
+type LotCostBatch<Tx extends RentalCoreFactTransaction> = { tx: Tx; scope: LotScope<Tx>; lots: Map<string, OperatingLot>;
+  roots: Map<string, LotRoot[]>; allRoots: LotRoot[] };
+export interface OperatingLotAccountingSource {
+  source: AssetExitSubject["source"]; basis: OperatingLotCosts; inherited: Awaited<ReturnType<typeof lotHandover>>;
+}
 function verifyPortions(record: OperatingLot, portions: OperatingLot["portions"]) {
   if (!isDeepStrictEqual(portions, [...record.portions].sort((a,b) => a.rootId.localeCompare(b.rootId)))) throw invalid();
 }
@@ -129,9 +136,9 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await transition(children[0].parentIds, record.childIds);
     }
   }
-  private async history(tx: Tx, scope: ReturnType<RentalOperatingLotRepository<Tx>["scope"]>, record: OperatingLot) {
+  private async history(tx: Tx, scope: ReturnType<RentalOperatingLotRepository<Tx>["scope"]>, record: OperatingLot, prepared?: LotHistoryRow[]) {
     const { tenantId, workspaceId, id } = record;
-    const rows = await tx.$queryRaw<Array<{ revision: number; body: unknown }>>(sql`SELECT revision,body FROM rental_operating_lot_events
+    const rows = prepared ?? await tx.$queryRaw<LotHistoryRow[]>(sql`SELECT revision,body FROM rental_operating_lot_events
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "lotId"=${id} ORDER BY revision`);
     if (rows.length !== record.revision) throw invalid();
     const history = rows.map((row, index) => {
@@ -167,21 +174,26 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
       await scope.current(); return { record, roots: roots.map(({ claimOffset, ...publicRoot }) => publicRoot), history };
     }, { isolationLevel: "RepeatableRead" });
   }
-  async costs(tenantId: string, id: string, revision: number, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>, existingTx?: Tx): Promise<OperatingLotCosts> {
+  async costs(tenantId: string, id: string, revision: number, confirmed: (tx: Tx, claimId: string) => Promise<ReceiptCostRecord | null>,
+    existingTx?: Tx, batch?: LotCostBatch<Tx>): Promise<OperatingLotCosts> {
     if (!Number.isSafeInteger(revision) || revision < 1 || revision > 2) throw new BadRequestException("经营批次修订无效");
     const read = async (tx: Tx): Promise<OperatingLotCosts> => {
-      const scope = this.scope(tx, tenantId);
-      await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
-      await scope.current();
-      const lot = await this.load(tx, scope, id);
+      const scope = batch?.scope ?? this.scope(tx, tenantId);
+      if (batch && (batch.tx !== tx || scope.tenantId !== tenantId)) throw invalid();
+      if (!batch) {
+        await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+        await scope.current();
+      }
+      const lot = batch ? batch.lots.get(id) : await this.load(tx, scope, id);
       if (!lot) throw new NotFoundException("经营批次不在当前范围");
+      scope.visible(lot);
       if (lot.revision !== revision) throw new ConflictException("经营批次已变化，请重新准备");
-      const roots = await this.roots(tx, scope, lot);
-      await this.lineage(tx, scope, lot);
-      const loaded = new Map([[lot.id, lot]]);
+      const roots = batch ? batch.roots.get(id)! : await this.roots(tx, scope, lot);
+      await this.lineage(tx, scope, lot, batch ? { lots: batch.lots, roots } : undefined);
+      const loaded = batch?.lots ?? new Map([[lot.id, lot]]);
       const readLots = async (ids: string[]) => {
         const missing = ids.filter(key => !loaded.has(key));
-        if (missing.length) {
+        if (missing.length && !batch) {
           const rows = await tx.$queryRaw<Row[]>(sql`SELECT * FROM rental_operating_lots WHERE "tenantId"=${tenantId}
             AND "workspaceId"=${scope.workspaceId} AND id IN (${join(missing)})`);
           for (const row of rows) {
@@ -192,7 +204,12 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
             loaded.set(related.id, related);
           }
         }
-        return ids.map(key => { const value = loaded.get(key); if (!value) throw invalid(); return value; });
+        return ids.map(key => {
+          const value = loaded.get(key);
+          if (!value || value.locationId !== lot.locationId || value.currency !== lot.currency || value.unit !== lot.unit
+            || value.itemGroupId !== lot.itemGroupId || !isDeepStrictEqual(value.owner, lot.owner)) throw invalid();
+          return value;
+        });
       };
       const rows: OperatingLotCostRow[] = [];
       const claims = new Map<string, ReceiptCostRecord | null>();
@@ -210,7 +227,14 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
             || source.quantity !== claimQuantity || source.currency !== lot.currency || source.locationId !== lot.locationId
             || source.groupId !== lot.itemGroupId || source.unit !== lot.unit) throw invalid();
           let rootRanges;
-          if (root.claimOffset === undefined) {
+          if (root.claimOffset === undefined && batch) {
+            const siblings = batch.allRoots.filter(row => row.source.acquisitionId === acquisitionId && row.source.claimId === claimId);
+            const preceding = siblings.filter(row => row.claimOffset === undefined && (row.recordedAt < root.recordedAt
+              || row.recordedAt === root.recordedAt && row.id < root.id)).reduce((sum, row) => sum + row.quantity, 0);
+            const reserved = siblings.flatMap(row => row.claimOffset === undefined ? [] : [{ offset: row.claimOffset, quantity: row.quantity }])
+              .sort((a, b) => a.offset - b.offset);
+            rootRanges = legacyLotRanges(preceding, root.quantity, claimQuantity, reserved);
+          } else if (root.claimOffset === undefined) {
             // UUID breaks ties between legacy registrations with the same recorded instant.
             const totals = await tx.$queryRaw<Array<{ preceding: unknown }>>(sql`SELECT COALESCE(SUM(quantity),0) AS preceding
               FROM rental_operating_lot_roots WHERE "tenantId"=${tenantId} AND "workspaceId"=${scope.workspaceId}
@@ -234,7 +258,7 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
         }
         rows.push(row);
       }
-      await scope.current();
+      if (!batch) await scope.current();
       return { lotId: lot.id, lotRevision: lot.revision, currency: lot.currency, unit: lot.unit,
         effectiveFrom: lot.effectiveFrom, effectiveTo: lot.effectiveTo, method: "root_quantity_transition_v1", rows };
     };
@@ -355,18 +379,116 @@ export class RentalOperatingLotRepository<Tx extends RentalCoreFactTransaction> 
     const roots = await this.roots(tx, scope, record);
     await this.lineage(tx, scope, record);
     const count = await exitedQuantity(tx, tenantId, scope.workspaceId, "lot", id);
+    await scope.current();
+    return this.exitResult(record, roots, count);
+  }
+  private exitResult(record: OperatingLot, roots: LotRoot[], count: number): AssetExitSubject {
     const currency = RENTAL_CURRENCY_CODES.find(code => code === record.currency);
     if (count > record.quantity || !currency) throw invalid();
-    await scope.current();
     return { ended: record.effectiveTo !== null || count === record.quantity, restructuredAt: record.effectiveTo,
       ownershipKnown: record.owner.kind !== "unknown",
       portions: roots.map(root => ({ source: root.source, quantity: record.portions.find(part => part.rootId === root.id)!.quantity })),
-      source: { target: { kind: "lot", id, revision: record.revision, locationId: record.locationId }, label: record.label,
+      source: { target: { kind: "lot", id: record.id, revision: record.revision, locationId: record.locationId }, label: record.label,
         itemGroupId: record.itemGroupId, unit: record.unit, quantity: record.quantity, exitedQuantity: count,
         remainingQuantity: record.effectiveTo ? 0 : record.quantity - count, ownerKind: record.owner.kind, ownerName: record.owner.name,
         sourceReference: record.evidenceReference, acquisitionSources: [...new Set(roots.map(root => root.source.source))].sort(),
         currency: currency as RentalCurrency, effectiveFrom: record.effectiveFrom,
         requiresOwnerAuthorization: record.owner.kind === "external" || roots.some(root => ["entrusted", "leased"].includes(root.source.source)) } };
+  }
+  /** 同一经营快照批读整组祖先及相邻份额。成本、实付承接仍复用原算法，内存快照仅在本次 tx 内有效。 */
+  async accountingSources(tx: Tx, tenantId: string, value: readonly string[], zone: string,
+    confirmed: (tx: Tx, ids: readonly string[]) => Promise<Map<string, ReceiptCostRecord | null>>) {
+    const ids = [...new Set(value)], scope = this.scope(tx, tenantId), { workspaceId } = scope;
+    if (ids.some(id => !uuid.safeParse(id).success)) throw new BadRequestException("经营批次标识无效");
+    const result = new Map<string, OperatingLotAccountingSource>();
+    await scope.current();
+    if (!ids.length) return result;
+    await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, scope, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    const rows = await tx.$queryRaw<Row[]>(sql`WITH RECURSIVE ancestors(id) AS (
+      SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB))
+      UNION
+      SELECT p.id FROM ancestors a JOIN rental_operating_lots l ON l.id=a.id AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+        CROSS JOIN LATERAL jsonb_array_elements_text(l.body->'parentIds') p(id)
+    ), neighbors(id) AS (
+      SELECT id FROM ancestors UNION
+      SELECT p.id FROM ancestors a JOIN rental_operating_lots l ON l.id=a.id AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+        CROSS JOIN LATERAL jsonb_array_elements_text(l.body->'childIds') p(id)
+    ), required(id) AS (
+      SELECT id FROM neighbors UNION
+      SELECT p.id FROM neighbors n JOIN rental_operating_lots l ON l.id=n.id AND l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+        CROSS JOIN LATERAL jsonb_array_elements_text(l.body->'parentIds') p(id)
+    ) SELECT l.* FROM rental_operating_lots l JOIN required r ON r.id=l.id
+      WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}`);
+    const lots = new Map(rows.map(row => [row.id, this.parse(row)]));
+    for (const id of ids) {
+      const record = lots.get(id);
+      if (!record) throw new NotFoundException("经营批次不在当前范围");
+      scope.visible(record);
+    }
+    const keys = JSON.stringify([...lots.keys()]);
+    const parts = await tx.$queryRaw<Array<{ lotId: string; rootId: string; quantity: number }>>(sql`
+      SELECT "lotId","rootId",quantity FROM rental_operating_lot_portions WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND "lotId" IN (SELECT jsonb_array_elements_text(CAST(${keys} AS JSONB))) ORDER BY "lotId","rootId"`);
+    const rootRows = await tx.$queryRaw<RootRow[]>(sql`SELECT r.id,r."acquisitionId",r."claimId",r.quantity,r.body FROM rental_operating_lot_roots r
+      WHERE r."tenantId"=${tenantId} AND r."workspaceId"=${workspaceId} AND r."claimId" IN (
+        SELECT source."claimId" FROM rental_operating_lot_roots source JOIN rental_operating_lot_portions p
+          ON p."tenantId"=source."tenantId" AND p."workspaceId"=source."workspaceId" AND p."rootId"=source.id
+        WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId}
+          AND p."lotId" IN (SELECT jsonb_array_elements_text(CAST(${keys} AS JSONB))))`);
+    const rootMap = new Map(rootRows.map(row => [row.id, row]));
+    const roots = new Map<string, LotRoot[]>();
+    for (const lot of lots.values()) {
+      verifyPortions(lot, parts.filter(part => part.lotId === lot.id).map(({ rootId, quantity }) => ({ rootId, quantity })));
+      roots.set(lot.id, this.verifyRoots(scope, lot, lot.portions.map(part => {
+        const root = rootMap.get(part.rootId);
+        if (!root) throw invalid();
+        return root;
+      }).sort((a, b) => a.id.localeCompare(b.id))));
+    }
+    const allRoots = rootRows.map(row => {
+      const root = OperatingLotRootSchema.safeParse(decode(row.body));
+      if (!root.success || root.data.id !== row.id || root.data.quantity !== row.quantity || root.data.tenantId !== tenantId
+        || root.data.workspaceId !== workspaceId || root.data.source.claimId !== row.claimId || root.data.source.acquisitionId !== row.acquisitionId) throw invalid();
+      return root.data;
+    });
+    const ancestors = new Set(ids), queue = [...ids];
+    for (const id of queue) {
+      const lot = lots.get(id);
+      if (!lot) throw invalid();
+      for (const parent of lot.parentIds) if (!ancestors.has(parent)) { ancestors.add(parent); queue.push(parent); }
+    }
+    const receiptIds = [...new Set([...ancestors].flatMap(id => roots.get(id)!.map(root => root.source.claimId)))];
+    const receipts = await confirmed(tx, receiptIds);
+    const receipt = async (client: Tx, id: string) => {
+      if (client !== tx || !receipts.has(id)) throw invalid();
+      return receipts.get(id)!;
+    };
+    const batch: LotCostBatch<Tx> = { tx, scope, lots, roots, allRoots };
+    const bases = new Map<string, OperatingLotCosts>();
+    const costs = async (lot: OperatingLot) => {
+      if (!bases.has(lot.id)) bases.set(lot.id, await this.costs(tenantId, lot.id, lot.revision, receipt, tx, batch));
+      return bases.get(lot.id)!;
+    };
+    const events = await tx.$queryRaw<Array<LotHistoryRow & { lotId: string }>>(sql`SELECT "lotId",revision,body FROM rental_operating_lot_events
+      WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND "lotId" IN (SELECT jsonb_array_elements_text(CAST(${keys} AS JSONB))) ORDER BY "lotId",revision`);
+    const read = async (id: string) => {
+      const lot = lots.get(id);
+      if (!lot) throw invalid();
+      scope.visible(lot);
+      return { lot, history: await this.history(tx, scope, lot, events.filter(event => event.lotId === id)) };
+    };
+    const totals = await exitHandoverTotals(tx, tenantId, workspaceId, "lot", ids);
+    const periods = await lotPeriodHistory(tx, scope, ids);
+    for (const id of ids) {
+      const lot = lots.get(id)!, basis = await costs(lot);
+      const inherited = await lotHandover(tx, { target: lot, zone, lock: false, read, costs, periods });
+      if (lot.effectiveTo) inherited.gaps.add("lot_restructured");
+      const source = this.exitResult(lot, roots.get(id)!, totals.get(id)?.quantity ?? 0).source;
+      result.set(id, { source, basis, inherited });
+    }
+    await scope.current();
+    return result;
   }
   /** 不另开事务；固定组合须同时拥有批次读取权及该批次地点/本人范围。 */
   async compositionSource(tx:Tx,tenantId:string,id:string,active:boolean,lock=false):Promise<import("./fixed-compositions").CompositionMemberSource>{

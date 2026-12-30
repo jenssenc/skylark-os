@@ -5,9 +5,11 @@ import { isDeepStrictEqual } from "node:util";
 import type { RentalCoreFactTransaction } from "./core-fact-storage";
 import { lotPortionTotals, OperatingLotEventSchema, OperatingLotRootSchema, type OperatingLot, type OperatingLotEvent } from "./operating-lots";
 import type { UtilizationSourceScope } from "./postgres-asset-utilization-possession";
+import { accountingFactRevision, accountingFactRows, type AccountingFactObserver } from "./asset-accounting-fact-version";
 
 type Node = { lot: OperatingLot; created: OperatingLotEvent; closed?: OperatingLotEvent };
-type Evidence = { id: string; original: unknown; closure: unknown; root: unknown; linked: boolean };
+type Evidence = { id: string; original: unknown; closure: unknown; root: unknown; linked: boolean;
+  parents?: unknown; children?: unknown; basisVersion?: string };
 
 function decode(row: Evidence): Node | undefined {
   const created = OperatingLotEventSchema.safeParse(row.original).data;
@@ -62,7 +64,7 @@ function validTransition(node: Node, nodes: Map<string, Node>) {
 }
 
 export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenantId, workspaceId }: UtilizationSourceScope,
-  lots: OperatingLot[]) {
+  lots: OperatingLot[], observe?: AccountingFactObserver) {
   const ids = [...new Set(lots.flatMap(lot => [lot.id, ...lot.childIds]))];
   const limit = 10000;
   if (!ids.length) return new Set<string>();
@@ -91,20 +93,28 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
       SELECT id,"claimId",quantity,CASE WHEN body->'claimOffset' IS NULL THEN NULL
         WHEN jsonb_typeof(body->'claimOffset')='number' AND body->>'claimOffset' ~ '^[0-9]{1,7}$'
           THEN (body->>'claimOffset')::bigint ELSE -1 END AS lo
+        ${observe ? sql`,encode(sha256(convert_to(body::text,'UTF8')),'hex') AS "rootVersion"` : sql``}
       FROM rental_operating_lot_roots
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "claimId" IN (SELECT "claimId" FROM roots)
     ), registered AS (
       SELECT "claimId",sum(quantity) AS quantity,max(lo+quantity) AS upper_bound,
         bool_and(lo IS NULL OR lo>=coalesce(previous_end,0)) AS disjoint
+        ${observe ? sql`,jsonb_agg(jsonb_build_object('id',id,'quantity',quantity,'offset',lo,'revision',"rootVersion") ORDER BY id) AS basis` : sql``}
       FROM (SELECT *,lag(lo+quantity) OVER (PARTITION BY "claimId" ORDER BY lo,id) AS previous_end FROM portions) p
       GROUP BY "claimId"
     ), claimed AS (
-      SELECT "sourceId",sum(quantity) AS quantity FROM rental_asset_acquisition_claims
+      SELECT "sourceId",sum(quantity) AS quantity
+        ${observe ? sql`,jsonb_agg(to_jsonb(rental_asset_acquisition_claims) ORDER BY id) AS basis` : sql``}
+      FROM rental_asset_acquisition_claims
       WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND "sourceType"='stock_receive' AND status='active'
         AND "sourceId" IN (SELECT body#>>'{source,receiptId}' FROM roots)
       GROUP BY "sourceId"
     )
     SELECT l.id,e.body AS original,c.body AS closure,r.body AS root,
+      ${observe ? sql`l.body->'parentIds' AS parents,l.body->'childIds' AS children,
+        encode(sha256(convert_to(jsonb_build_object('lot',to_jsonb(l),'claim',to_jsonb(claim),
+          'receipt',to_jsonb(receipt),'document',to_jsonb(doc),'registered',to_jsonb(registered),
+          'claimed',to_jsonb(claimed))::text,'UTF8')),'hex') AS "basisVersion",` : sql``}
       (l.body=(coalesce(c.body,e.body)->'after') AND l.revision=coalesce(c.revision,e.revision)
         AND l.body @> jsonb_build_object('tenantId',l."tenantId",'workspaceId',l."workspaceId",'id',l.id,
           'itemGroupId',l."itemGroupId",'locationId',l."locationId",'recordedBy',l."createdBy",'quantity',l.quantity,
@@ -187,6 +197,29 @@ export async function verifiedLotHistory(tx: RentalCoreFactTransaction, { tenant
     pending.set(child, missing);
     if (!missing) verified.add(child);
   }
-  return new Set(lots.filter(lot => verified.has(lot.id) && isDeepStrictEqual(nodes.get(lot.id)?.lot, lot)
+  const result = new Set(lots.filter(lot => verified.has(lot.id) && isDeepStrictEqual(nodes.get(lot.id)?.lot, lot)
     && (!lot.childIds.length || lot.childIds.every(id => verified.has(id)))).map(lot => lot.id));
+  if (observe) {
+    const evidence = new Map(rows.map(row => [row.id, row]));
+    const versions = new Map(accountingFactRows(rows, row => row.id).map(row => [row.id, row.revisions]));
+    const links = (id: string, key: "parents" | "children") => {
+      const value = evidence.get(id)?.[key];
+      return Array.isArray(value) ? value.filter((id): id is string => typeof id === "string") : [];
+    };
+    for (const lot of lots) {
+      const ancestors = new Set<string>(), pending = [lot.id, ...lot.childIds];
+      while (pending.length) {
+        const id = pending.pop()!;
+        if (ancestors.has(id)) continue;
+        ancestors.add(id);
+        if (ancestors.size > limit) throw new ServiceUnavailableException("经营批次谱系超过核对上限");
+        pending.push(...links(id, "parents"));
+      }
+      const related = new Set([...ancestors].flatMap(id => [id, ...links(id, "children")]));
+      if (related.size > limit) throw new ServiceUnavailableException("经营批次谱系超过核对上限");
+      observe(lot.id, "lot_history", accountingFactRevision({ verified: result.has(lot.id),
+        sources: [...related].sort().map(id => ({ id, revisions: versions.get(id) ?? null })) }));
+    }
+  }
+  return result;
 }

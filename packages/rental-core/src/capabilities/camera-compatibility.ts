@@ -127,6 +127,32 @@ export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: R
     || row.relationType === "port_support");
 }
 
+/** 替换主件与替换附件沿同一适配方向核对；机身须作为配对目标。指定父行仍用 cameraAccessoryFits。 */
+export function cameraCompanionFits(config: RentalCapabilityConfig, selected: RentalCapabilityEquipmentLine,
+  companion: RentalCapabilityEquipmentLine, equipment: readonly RentalCapabilityEquipmentLine[]): boolean {
+  return selected.attributes.role === "body"
+    ? cameraAccessoryFits(config, companion, selected, equipment)
+    : cameraAccessoryFits(config, selected, companion, equipment);
+}
+
+/** 候补先核实际件数和父附件关系，再按等价型号交回原整单规则。规则点名的单件与改装属性分别保留。 */
+export function cameraEquipmentForReview(equipment: readonly RentalCapabilityEquipmentLine[], config: RentalCapabilityConfig) {
+  const explicit = new Set<string>();
+  for (const relation of relationsOf(config)) for (const ref of [relation.source, relation.target]) {
+    if (ref.kind === "asset" && ref.id) explicit.add(ref.id);
+  }
+  const groups = new Map<string, RentalCapabilityEquipmentLine>();
+  for (const line of equipment) {
+    const assetId = line.assetId && explicit.has(line.assetId) ? line.assetId : undefined;
+    const attributes = Object.entries(line.attributes).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const key = JSON.stringify([line.itemGroupId, assetId, attributes]);
+    const previous = groups.get(key);
+    if (previous) previous.quantity += line.quantity;
+    else groups.set(key, { ...line, assetId });
+  }
+  return [...groups.values()];
+}
+
 function related(
   relations: RentalCompatibilityRelation[],
   relationType: RentalCompatibilityRelation["relationType"],

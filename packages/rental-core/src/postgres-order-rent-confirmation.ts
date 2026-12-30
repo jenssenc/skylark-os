@@ -9,6 +9,8 @@ import type { RentalCoreFactContacts, RentalCoreFactStorage, RentalCoreFactTrans
 import { requireRentalIndustryEntitlement, RENTAL_INDUSTRY_FEATURES } from "./industry-entitlements";
 import { decodePossessionJson } from "./postgres-asset-possession";
 import { orderRentScope, readOriginalOrderRentBasis } from "./postgres-order-rent-basis";
+import type { OrderRentBasis } from "./order-rent-basis";
+import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
 import { confirmedRentSchema, RENTAL_REVENUE_CONFIRM, type ConfirmedRent, type ConfirmRentInput } from "./order-rent-confirmation";
 import { confirmedRentCash, RENT_CASH_FINANCE_READ, type OrderFundingCashSource } from "./confirmed-rent-cash";
 import { readRentCashBases } from "./postgres-rent-cash-basis";
@@ -48,7 +50,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
     return rows.map(row => {
       const parsed = confirmedRentSchema.safeParse(decodePossessionJson(row.body));
       if (!parsed.success || parsed.data.orderId !== orderId || parsed.data.quoteLine !== Number(row.quoteLine))
-        throw new ServiceUnavailableException("原确认分摊记录不能核对");
+        throw new RentConfirmationSourceInvalid(Number(row.quoteLine));
       return parsed.data;
     });
   }
@@ -134,7 +136,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
 
 
   async accounting(tenantId: string, orderId: string, timeZone: string, readFunding: ReadOrderFunding<Tx>, readOrder: ReadOrder<Tx>, existingTx?: Tx,
-    consume?: (cash: import("./confirmed-rent-cash").ConfirmedRentCash) => void) {
+    consume?: (cash: import("./confirmed-rent-cash").ConfirmedRentCash, original?: OrderRentBasis) => void) {
     const scope = orderRentScope(this.contacts, tenantId, orderId), { workspaceId } = scope;
     if (!RENT_CASH_FINANCE_READ.some(scope.has) || !(scope.has("rental-core:asset:view") || scope.has("rental-core:asset:manage")))
       throw scope.forbidden();
@@ -142,9 +144,18 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
       // 费用、资产和企业核销必须来自同一一致性视图。不能用部分可见行反算其他地点的金额。
       if (!existingTx) await this.lockOrder(tenantId, orderId, tx);
       const quote = await readOriginalOrderRentBasis(this.store, this.contacts, tenantId, orderId, this.orderWhere, this.assetWhere, tx);
-      const { originals, bases, complete } = await this.cashBases(tx, tenantId, workspaceId, orderId);
-      if (!complete || quote.assetAttributions.some(row => row.status === "pending" && row.reason === "asset_scope_unavailable"))
+      if (quote.assetAttributions.some(row => row.status === "pending" && row.reason === "asset_scope_unavailable"))
         throw scope.forbidden();
+      let sources: Awaited<ReturnType<typeof this.cashBases>>;
+      try {
+        sources = await this.cashBases(tx, tenantId, workspaceId, orderId);
+      } catch (error) {
+        if (!(error instanceof RentConfirmationSourceInvalid)) throw error;
+        scope.assertCurrent();
+        throw new RentConfirmationSourceInvalid(error.quoteLine, quote);
+      }
+      const { originals, bases, complete } = sources;
+      if (!complete) throw scope.forbidden();
       const order = await readOrder(tenantId, orderId, tx);
       if (!order || order.tenantId !== tenantId || order.id !== orderId || order.updatedAt !== quote.orderUpdatedAt
         || order.quoteId !== quote.quoteId || !hasOriginalRentalCurrency(order.currency, quote.currency))
@@ -164,7 +175,7 @@ export class RentalOrderRentConfirmationRepository<Tx extends RentalCoreFactTran
           AND rate.unit IN ('hour','day_24h','calendar_day','week','month','night','shift')`);
       scope.assertCurrent();
       const projection = projectOrderAccounting(order, quote, bases, cash, timeZone, new Set(duration.map(row => row.line)), originals);
-      consume?.(cash);
+      consume?.(cash, quote);
       return projection;
     };
     return existingTx ? read(existingTx) : this.store.$transaction(read, { isolationLevel: "RepeatableRead" });

@@ -95,6 +95,54 @@ export class RentalWorkOrderCostRepository<Tx extends RentalCoreFactTransaction>
     return ctx.record?.status === "confirmed" ? ctx.record : null;
   }
 
+  /** 报表按原工单批读，全体受益工单和资产仍须可见，不能仅凭本次目标份额开放结算凭证。 */
+  async accountingSources(tx: Tx, tenantId: string, value: readonly string[]) {
+    const ids = [...new Set(value)], result = new Map<string, WorkCostRecord | null>();
+    if (ids.some(id => !assetProfileId.safeParse(id).success)) throw new BadRequestException("工单标识无效");
+    if (!ids.length) return result;
+    const identity = structuredClone(this.contacts.getRequestIdentity()) as Partial<RequestIdentity> | undefined;
+    const workspaceId = this.contacts.getRequestWorkspaceId() ?? "";
+    const actor = assertWorkCostAuthority(identity, tenantId, workspaceId);
+    const locations = structuredClone(this.contacts.getRequestLocationIds()), scope = this.contacts.getRequestDataScope();
+    const current = async () => {
+      if (!isDeepStrictEqual(identity, this.contacts.getRequestIdentity()) || !isDeepStrictEqual(locations, this.contacts.getRequestLocationIds())
+        || scope !== this.contacts.getRequestDataScope() || await this.contacts.resolveWorkspaceId(tx, tenantId) !== workspaceId) throw forbidden();
+    };
+    await current();
+    await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    const orders = await tx.rentalWorkOrder.findMany({ where: { tenantId, workspaceId, id: { in: ids }, AND: [this.orderWhere()] },
+      select: { id: true, assetId: true, locationId: true } });
+    const byId = new Map(orders.map(row => [row.id, row]));
+    if (byId.size !== ids.length) throw forbidden();
+    const assets = [...new Set(orders.flatMap(row => row.assetId ?? []))];
+    if (assets.length) {
+      const visible = await tx.rentalAsset.findMany({ where: { tenantId, workspaceId, id: { in: assets },
+        AND: [await this.assetWhere(tx, tenantId, workspaceId)] }, select: { id: true } });
+      if (visible.length !== assets.length) throw forbidden();
+    }
+    const rows = await tx.$queryRaw<{ id: string; revision: number; status: string; body: unknown }[]>(sql`
+      SELECT id,revision,status,body FROM rental_work_order_costs WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
+        AND id IN (SELECT jsonb_array_elements_text(CAST(${JSON.stringify(ids)} AS JSONB)))`);
+    const records = new Map<string, WorkCostRecord>();
+    for (const row of rows) {
+      const parsed = WorkCostRecord.safeParse(decode(row.body)), order = byId.get(row.id);
+      if (!parsed.success || !order || records.has(row.id)) throw invalid();
+      const record = parsed.data;
+      if (record.id !== row.id || record.revision !== row.revision || record.status !== row.status
+        || record.tenantId !== tenantId || record.workspaceId !== workspaceId) throw invalid();
+      if (scope === "own" && record.createdBy !== actor || record.source.locationId !== order.locationId
+        || record.source.assetId !== order.assetId) throw forbidden();
+      records.set(row.id, record);
+    }
+    await this.verifyTargets(tx, tenantId, workspaceId, [...records.values()].flatMap(row => row.fields.distribution?.targets ?? []));
+    for (const id of ids) {
+      const record = records.get(id);
+      result.set(id, record?.status === "confirmed" ? record : null);
+    }
+    await current();
+    return result;
+  }
+
   async read(tenantId: string, id: string): Promise<WorkCostView> {
     return this.store.$transaction(async tx => {
       const ctx = await this.context(tx, tenantId, id, false);

@@ -1,10 +1,11 @@
+/** 只读复核订单经营与原现金。原件定位绑定当前订单、本人权限和已读快照。 */
 import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { RENTAL_REVENUE_VIEW, RENT_CASH_FINANCE_READ, type ConfirmedRentCash, type RentalOrder } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { QueryState } from "@rental-os/platform-admin/core";
 import { useLocale } from "@rental-os/platform-admin/locale";
-import { ActionButton, Button, ListSection, RecordFacts, Table } from "@rental-os/platform-admin/ui";
+import { ActionButton, Button, ListSection, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { OrderMoney } from "./OrderDetailSummary";
 import { OrderRentCashReconciliation } from "./OrderRentCashReconciliation";
@@ -19,12 +20,14 @@ const pending = {
   cash_exceeds_original: "原实收或实退超出可核对的原租金范围",
   cash_allocation_conflict: "逐件实收和实退无法勾稽"
 };
+type CashAsset = Extract<ConfirmedRentCash, { status: "attributed" }>["assets"][number];
 
 export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReason }: {
   order: RentalOrder; scopeKey: string; refreshOrder(): Promise<RentalOrder | undefined>;
   pendingReason(quoteLine: number, reason: string): string;
 }) {
-  const { api, session, getSession, runtime } = useRentalOrderContext(), { t } = useLocale();
+  const { api, session, getSession, runtime } = useRentalOrderContext(), { t, locale } = useLocale();
+  const { compact, toggle } = useCompactList();
   const [fundingSource, setFundingSource] = useState<{ cash: ConfirmedRentCash; source: ConfirmedRentCash["sources"][number] }>();
   const liveCash = useRef<ConfirmedRentCash | undefined>(undefined);
   const allowed = session.authenticated && session.sessionVerified && session.hasPermission(RENTAL_REVENUE_VIEW) && session.hasPermission("rental-os:order:view")
@@ -69,7 +72,13 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
     }}>{eventId}</Button>;
   };
   const selectedFunding = fundingSource && fundingSource.cash === cash ? fundingSource : undefined;
-  const money = (value: number) => <OrderMoney value={value} currency={cash?.currency} />;
+  const money = (value: number | null | undefined) => typeof value === "number" && Number.isFinite(value)
+    ? <OrderMoney value={value} currency={cash?.currency} /> : t("待核实");
+  const at = (value: string) => {
+    if (!Number.isFinite(Date.parse(value))) return t("待核实");
+    return snapshot?.timeZone ? new Date(value).toLocaleString(locale, { timeZone: snapshot.timeZone }) : value;
+  };
+  const showVoided = cash?.totals?.voided !== undefined || cash?.status === "attributed" && cash.assets.some(row => row.voided !== undefined);
   const refresh = async () => {
     const fresh = await refreshOrder();
     if (fresh?.id === order.id && fresh.updatedAt === order.updatedAt) {
@@ -83,7 +92,7 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
         {snapshot && <OrderAssetAccounting key={scopeKey + order.id} snapshot={snapshot} pendingReason={pendingReason} renderFundingSource={originalFunding} />}
       </QueryState>
     </ListSection>
-    <ListSection title={t("原租金实收与实退归属")}>
+    <ListSection title={t("原租金实收与实退归属")} extra={cash ? toggle : undefined}>
     <QueryState loading={accounting.isPending || accounting.isFetching || (separate && (query.isPending || query.isFetching))}
       error={separate ? query.error : null} onRetry={refresh}>
       {cash && <>
@@ -95,27 +104,51 @@ export function OrderRentCashPanel({ order, scopeKey, refreshOrder, pendingReaso
           ...(cash.totals.voided === undefined ? [] : [{ key: "voided", label: t("企业核销冲销"), value: money(cash.totals.voided) }]),
           { key: "net", label: t("订单净实收"), value: money(cash.totals.net) }
         ]} />}
-        {cash.status === "attributed" && <Table rowKey="assetId" dataSource={cash.assets} pagination={false} scroll={{ x: 520 }} columns={[
+        {cash.status === "attributed" && <Table<CashAsset> rowKey="assetId" dataSource={cash.assets} pagination={false} scroll={{ x: "max-content" }}
+          compactRow={compact ? row => <RecordFacts items={[
+            { key: "asset", label: t("资产或批次"), value: <RentAssetLink asset={row} />, wide: true },
+            { key: "received", label: t("实收归属"), value: money(row.collected) },
+            { key: "refunded", label: t("实退归属"), value: money(row.refunded) },
+            ...(showVoided ? [{ key: "voided", label: t("核销冲销归属"), value: money(row.voided) }] : []),
+            { key: "net", label: t("净实收归属"), value: money(row.net) }
+          ]} /> : undefined} columns={[
           { title: t("资产或批次"), render: (_, row) => <RentAssetLink asset={row} /> },
           { title: t("实收归属"), render: (_, row) => money(row.collected) },
           { title: t("实退归属"), render: (_, row) => money(row.refunded) },
+          ...(showVoided ? [{ title: t("核销冲销归属"), render: (_: unknown, row: CashAsset) => money(row.voided) }] : []),
           { title: t("净实收归属"), render: (_, row) => money(row.net) }
         ]} />}
         {cash.sources.length > 0 && <details><summary>{t("核对原实收实退流水")}</summary>
-          <Table rowKey="id" dataSource={cash.sources} pagination={{ pageSize: 10 }} scroll={{ x: 520 }} columns={[
+          <Table rowKey="id" dataSource={cash.sources} pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+            compactRow={compact ? row => <RecordFacts items={[
+              { key: "event", label: t("原资金流水号"), value: row.origin?.allocationId ?? originalFunding(row.id), wide: true },
+              { key: "source", label: t("资金来源"), value: t(row.origin ? "企业本单核销" : "订单原资金") },
+              { key: "action", label: t("实收 / 实退"), value: t(row.action === "refund" ? "实退" : "实收") },
+              { key: "amount", label: t("金额"), value: money(row.amount) },
+              { key: "at", label: t("时间"), value: at(row.at), wide: true },
+              ...(row.origin ? [
+                { key: "payment", label: t("原企业回款号"), value: row.origin.paymentId, wide: true },
+                { key: "paidAt", label: t("原回款时间"), value: at(row.origin.paymentAt), wide: true },
+                { key: "status", label: t("核销状态"), value: t(row.reversal ? "已冲销" : "有效") },
+                ...(row.reversal ? [{ key: "reversal", label: t("原核销冲销流水号"), value: row.reversal.id, wide: true },
+                  { key: "reversedAt", label: t("核销冲销时间"), value: at(row.reversal.at), wide: true }] : [])
+              ] : []),
+              ...(cash.reconciliation ? [{ key: "remaining", label: t("未归属金额"),
+                value: money(cash.reconciliation.events.find(event => event.id === row.id)?.remaining) }] : [])
+            ]} /> : undefined} columns={[
             { title: t("原资金流水号"), render: (_, row) => row.origin?.allocationId ?? originalFunding(row.id) },
             { title: t("资金来源"), render: (_, row) => t(row.origin ? "企业本单核销" : "订单原资金") },
             { title: t("原企业回款号"), render: (_, row) => row.origin?.paymentId ?? "—" },
-            { title: t("原回款时间"), render: (_, row) => row.origin?.paymentAt ?? "—" },
+            { title: t("原回款时间"), render: (_, row) => row.origin ? at(row.origin.paymentAt) : "—" },
             { title: t("核销状态"), render: (_, row) => row.origin ? row.reversal
-              ? <>{t("已冲销")} · {row.reversal.id} · {row.reversal.at}</> : t("有效") : "—" },
+              ? <>{t("已冲销")} · {row.reversal.id} · {at(row.reversal.at)}</> : t("有效") : "—" },
             { title: t("实收 / 实退"), render: (_, row) => t(row.action === "refund" ? "实退" : "实收") },
             { title: t("金额"), render: (_, row) => money(row.amount) },
             ...(cash.reconciliation ? [{ title: t("未归属金额"), render: (_: unknown, row: typeof cash.sources[number]) => {
               const source = cash.reconciliation?.events.find(event => event.id === row.id);
-              return source ? money(source.remaining) : null;
+              return money(source?.remaining);
             } }] : []),
-            { title: t("时间"), dataIndex: "at" }
+            { title: t("时间"), render: (_, row) => at(row.at) }
           ]} />
         </details>}
       </>}

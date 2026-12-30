@@ -18,15 +18,15 @@ type Props = {
 export function WaitlistFulfillment({ scope, client, intentId, orderId, quoteId, detail, allowed, product, place, compact }: Props) {
   const { api, getSession, navigation } = useRentalOrderContext();
   const { t, locale } = useLocale(), host = useCorePageHost();
-  const canRead = () => allowed() && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
+  const canRead = () => allowed() && detail?.orderState !== "unknown" && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
   const query = useQuery({ ...rentalRecordRead, meta: { liveRefresh: false },
-    queryKey: ["rental-core", "waitlist", scope, "fulfillment", intentId, orderId, quoteId, detail?.revision],
+    queryKey: ["rental-core", "waitlist", scope, "fulfillment", intentId, orderId, quoteId, detail?.revision, detail?.orderState],
     enabled: canRead(),
     queryFn: async ({ signal }) => {
       const changed = t("原订单与候补的关联已变化，请重新核对");
       if (!canRead()) throw new Error(changed);
       const request = detail ?? await client.detail(intentId, { page: 1, pageSize: 1 });
-      if (signal.aborted || !canRead() || request.intentId !== intentId || !request.customerId || request.orderId !== orderId
+      if (signal.aborted || !canRead() || request.orderState === "unknown" || request.intentId !== intentId || !request.customerId || request.orderId !== orderId
         || !isValidTimeZone(request.fields.demand.timeZone)) throw new Error(changed);
       const [order, source] = await Promise.all([api.order(orderId, { signal }), client.orderSource(orderId)]);
       const { tenant, currentWorkspaceId } = getSession();

@@ -5,6 +5,7 @@
     "nav-bar": "/components/nav-bar/index",
     "state-view": "/components/state-view/index",
     "status-tag": "/components/status-tag/index",
-    "asset-exits": "./exit-panel"
+    "asset-exits": "./exit-panel",
+    "asset-accounting": "./accounting-panel"
   }
 }

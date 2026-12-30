@@ -11,11 +11,18 @@ export function waitlistLoginParams(params: URLSearchParams, toLogin: boolean) {
   const service = params.get("service");
   if (params.getAll("service").length === 1 && validId(service)) target.set("service", service);
   const opportunity = params.get("opportunityId"), intent = params.get("intentId");
+  const quote = params.get("quoteId");
   if (validId(opportunity)) target.set("opportunityId", opportunity);
   else if (validId(intent)) {
     target.set("intentId", intent);
+    if (view === "again") target.set(keyForView, "again");
     const order = params.get("fromOrder");
     if (params.getAll("fromOrder").length === 1 && validId(order)) target.set("fromOrder", order);
+  } else if (["quote", "new"].includes(view ?? "") && params.getAll("quoteId").length === 1 && validId(quote)) {
+    target.set(keyForView, view!); target.set("quoteId", quote);
+  } else if (view === "again" && params.getAll("fromOrder").length === 1 && validId(params.get("fromOrder"))) {
+    target.set(keyForView, "again");
+    target.set("fromOrder", params.get("fromOrder")!);
   } else if (view === "new") {
     target.set(keyForView, "new");
     for (const key of ["item", "qty", "start", "end", "fulfillment", "pickup", "return"]) {

@@ -1,0 +1,231 @@
+/** 同一经营快照仅核一次原订单。缓存绑定原事务、读取端口和当前身份，写入或范围变化即失效。 */
+import { ConflictException, ForbiddenException, ServiceUnavailableException } from "@nestjs/common";
+import { sqltag as sql } from "@prisma/client/runtime/library";
+import { getRequestDataScope, getRequestIdentity, getRequestLocationIds } from "@rental-os/platform-server/request-identity";
+import type { RentalCoreFactTransaction } from "./core-fact-storage";
+import type { AccountingScope, AccountingSources } from "./postgres-asset-accounting-sources";
+import type { AssetAccounting } from "./asset-accounting";
+import type { OrderRentBasis } from "./order-rent-basis";
+import { RentConfirmationSourceInvalid } from "./asset-accounting-rent-source";
+import type { AssetPeriodEntry } from "./asset-accounting-period";
+import type { ConfirmedRentCash } from "./confirmed-rent-cash";
+import { orderEntries } from "./asset-accounting-ledger";
+import { requestFingerprint } from "./postgres-idempotency";
+import type { WorkCostRecord } from "./work-order-costs";
+import { accountingCashRecordedAt, accountingOrderCashGaps, type AccountingOrderCashGaps } from "./asset-accounting-order-cash";
+import type { AccountingGapSource } from "./asset-accounting-gaps";
+
+type Scope = Omit<AccountingScope, "target">;
+type OrderPortion = { entries: AssetPeriodEntry[]; gaps: Set<string>; gapSources: AccountingGapSource[] };
+export interface AccountingOrder {
+  projection: AssetAccounting;
+  /** 原读口已核的报价行与完整交接，可用于限定冻结行缺证的影响范围。 */
+  rentBasis?: OrderRentBasis;
+  funds: ConfirmedRentCash;
+  version: string;
+  recordedAt: string;
+  lines: Map<string, AssetAccounting["lines"]>;
+  sources: Map<string, ConfirmedRentCash["sources"][number]>;
+  portions: Map<string, OrderPortion>;
+  cashGaps: AccountingOrderCashGaps;
+}
+type Snapshot = { isolation: string; snapshot: string; writes: string; tracking: string };
+type Cache = { binding: string; stamp: Snapshot; orderReader: object; workReader: object;
+  orders: Map<string, Promise<AccountingOrder | RentConfirmationSourceInvalid>>; works: Map<string, WorkCostRecord | null> };
+const caches = new WeakMap<RentalCoreFactTransaction, WeakMap<object, Cache>>();
+const invalid = () => new ServiceUnavailableException("原订单、资金或经营快照不一致");
+
+function binding(scope: Scope) {
+  const { tenantId, workspaceId, actor, zone, own, locations } = scope;
+  return requestFingerprint({ tenantId, workspaceId, actor, zone, own, locations,
+    identity: getRequestIdentity(), requestLocations: getRequestLocationIds(), dataScope: getRequestDataScope() });
+}
+async function snapshot(tx: RentalCoreFactTransaction) {
+  const rows = await tx.$queryRaw<Snapshot[]>(sql`SELECT current_setting('transaction_isolation') AS isolation,current_setting('track_counts') AS tracking,
+    pg_current_snapshot()::text AS snapshot,
+    (SELECT coalesce(sum(n_tup_ins+n_tup_upd+n_tup_del),0)::text FROM pg_stat_xact_user_tables) AS writes`);
+  if (rows.length !== 1 || typeof rows[0].snapshot !== "string" || !/^\d+$/u.test(rows[0].writes)) throw invalid();
+  return rows[0];
+}
+
+/** 内置事务统计识别本事务自身写入。原企业账的行锁仍可保留，读已提交事务逐次重读。 */
+export async function accountingOrderBatch<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: Scope, deps: AccountingSources<Tx>) {
+  if (!tx || "$transaction" in tx) throw invalid();
+  const identity = binding(scope), before = await snapshot(tx);
+  let sessions = caches.get(tx);
+  if (!sessions) { sessions = new WeakMap(); caches.set(tx, sessions); }
+  const reusable = before.tracking === "on" && (before.isolation === "repeatable read" || before.isolation === "serializable");
+  let cached = reusable ? sessions.get(deps) : undefined;
+  if (!cached || cached.binding !== identity || cached.stamp.snapshot !== before.snapshot
+    || cached.stamp.writes !== before.writes || cached.stamp.isolation !== before.isolation
+    || cached.orderReader !== deps.order || cached.workReader !== deps.works) {
+    cached = { binding: identity, stamp: before, orderReader: deps.order, workReader: deps.works, orders: new Map(), works: new Map() };
+    if (reusable) sessions.set(deps, cached);
+    else sessions.delete(deps);
+  }
+  const cache = cached;
+  const outcomes = async (ids: readonly string[]) => {
+    const selected = [...new Set(ids)], missing = selected.filter(id => !cache.orders.has(id));
+    if (missing.length) {
+      const loading = readOrders(tx, scope, deps, missing);
+      for (const id of missing) cache.orders.set(id, loading.then(orders => orders.get(id)!));
+    }
+    const values = await Promise.all(selected.map(async id => {
+      const result = cache.orders.get(id)!;
+      try { return [id, await result] as const; }
+      catch (error) {
+        if (cache.orders.get(id) === result) cache.orders.delete(id);
+        throw error;
+      }
+    }));
+    return new Map(values);
+  };
+  return {
+    stableSnapshot: reusable,
+    async workCosts(ids: readonly string[]) {
+      const missing = ids.filter(id => !cache.works.has(id));
+      if (missing.length) {
+        const records = await deps.works.accountingSources(tx, scope.tenantId, missing);
+        for (const id of missing) {
+          if (!records.has(id)) throw invalid();
+          cache.works.set(id, records.get(id)!);
+        }
+      }
+      return new Map(ids.map(id => [id, cache.works.get(id)!]));
+    },
+    async readMany(ids: readonly string[]) {
+      const results = await outcomes(ids);
+      return new Map([...results].map(([id, result]) => {
+        if (result instanceof RentConfirmationSourceInvalid) throw result;
+        return [id, result] as const;
+      }));
+    },
+    /** 原财务缺证按专用结果交给实物交接读取，原金额读取继续沿 readMany 的拒绝。 */
+    handoverMany: outcomes,
+    async current() {
+      if (binding(scope) !== identity) { sessions.delete(deps); throw new ForbiddenException("经营原订单读取期间身份或范围已变化"); }
+      if (!reusable) return;
+      const after = await snapshot(tx);
+      if (after.isolation !== before.isolation || after.snapshot !== before.snapshot || after.writes !== before.writes || after.tracking !== before.tracking
+        || cache.orderReader !== deps.order || cache.workReader !== deps.works) {
+        sessions.delete(deps);
+        throw new ConflictException("经营读取期间原事务快照或写入已变化，请重新核对");
+      }
+    }
+  };
+}
+
+type OriginalOrder = { projection: AssetAccounting; funds: ConfirmedRentCash; rentBasis?: OrderRentBasis };
+async function readOrders<Tx extends RentalCoreFactTransaction>(tx: Tx, scope: Scope, deps: AccountingSources<Tx>, ids: readonly string[]) {
+  const originals = new Map<string, OriginalOrder>();
+  const unavailable = new Map<string, RentConfirmationSourceInvalid>();
+  for (const id of ids) {
+    let funds: ConfirmedRentCash | undefined, rentBasis: OrderRentBasis | undefined;
+    let projection: AssetAccounting;
+    try {
+      projection = await deps.order(tx, scope.tenantId, id, scope.zone, (cash, original) => {
+        funds = cash;
+        rentBasis = original;
+      });
+    } catch (error) {
+      if (!(error instanceof RentConfirmationSourceInvalid) || !error.original) throw error;
+      if (error.original.orderId !== id || !Number.isFinite(Date.parse(error.original.orderUpdatedAt))) throw invalid();
+      unavailable.set(id, error);
+      continue;
+    }
+    if (!funds || projection.orderId !== id || funds.orderId !== id || projection.orderUpdatedAt !== funds.orderUpdatedAt
+      || projection.currency !== funds.currency || projection.timeZone !== scope.zone) throw invalid();
+    if (rentBasis && (rentBasis.orderId !== id || rentBasis.orderUpdatedAt !== projection.orderUpdatedAt
+      || rentBasis.currency !== projection.currency)) throw invalid();
+    originals.set(id, { projection, funds, rentBasis });
+  }
+  // 完整原单先经原读口核权，再集合读取其原款登记时间。跨块复用同一份已核来源。
+  const recorded = await fundingRegistrations(tx, scope, originals);
+  const result = new Map<string, AccountingOrder | RentConfirmationSourceInvalid>(unavailable);
+  for (const [id, { projection, funds, rentBasis }] of originals) result.set(id, projectOrder(projection, funds, recorded.get(id)!, rentBasis));
+  return result;
+}
+
+async function fundingRegistrations(tx: RentalCoreFactTransaction, scope: Scope, originals: ReadonlyMap<string, OriginalOrder>) {
+  const result = new Map<string, Map<string, string | null>>(), sources = new Map<string, Map<string, ConfirmedRentCash["sources"][number]>>();
+  const requested: Array<{ orderId: string; id: string }> = [];
+  for (const [orderId, { funds }] of originals) {
+    result.set(orderId, new Map(funds.sources.map(event => [event.id, event.origin
+      && Date.parse(event.at) <= Date.parse(funds.observedAt) ? event.at : null])));
+    sources.set(orderId, new Map(funds.sources.map(event => [event.id, event])));
+    for (const event of funds.sources) if (!event.origin) requested.push({ orderId, id: event.id });
+  }
+  for (let offset = 0; offset < requested.length; offset += 2000) {
+    const batch = requested.slice(offset, offset + 2000);
+    const rows = await tx.$queryRaw<Array<{ orderId: string; id: string; action: string; amount: string; at: Date; recordedAt: Date }>>(sql`
+      SELECT f."orderId",f.id,f.action,f.amount::text AS amount,f.at,f."createdAt" AS "recordedAt"
+      FROM jsonb_to_recordset(CAST(${JSON.stringify(batch)} AS JSONB)) AS requested("orderId" text,id text)
+      JOIN rental_funding_events f ON f."tenantId"=${scope.tenantId} AND f."workspaceId"=${scope.workspaceId}
+        AND f."orderId"=requested."orderId" AND f.id=requested.id AND f.instrument='rental' ORDER BY f."orderId",f.id`);
+    for (const row of rows) {
+      const event = sources.get(row.orderId)?.get(row.id);
+      if (!event || event.action !== row.action || event.amount !== Number(row.amount)
+        || row.at.getTime() !== Date.parse(event.at) || !Number.isFinite(row.recordedAt.getTime())
+        || row.recordedAt.getTime() > Date.parse(originals.get(row.orderId)!.funds.observedAt)) continue;
+      result.get(row.orderId)!.set(row.id, row.recordedAt.toISOString());
+    }
+  }
+  return result;
+}
+
+function projectOrder(projection: AssetAccounting, funds: ConfirmedRentCash, recorded: ReadonlyMap<string, string | null>,
+  rentBasis?: OrderRentBasis): AccountingOrder {
+  const cashGaps = accountingOrderCashGaps(projection, funds, recorded);
+  const sourceEvents = new Map(funds.sources.map(row => [row.id, row]));
+  const lines = new Map<string, AssetAccounting["lines"]>();
+  for (const line of projection.lines) {
+    const seen = new Set<string>();
+    for (const asset of line.assets) {
+      // 原单件算法取同一行的首个匹配。仍由原交易验证份额身份，这里仅建立读取索引。
+      if (seen.has(asset.assetId)) continue;
+      seen.add(asset.assetId);
+      const rows = lines.get(asset.assetId) ?? [];
+      const cashEntries = asset.cashEntries?.flatMap(part => {
+        const recordedAt = accountingCashRecordedAt(part, sourceEvents.get(part.eventId), recorded);
+        return recordedAt ? [{ ...part, recordedAt }] : [];
+      }) ?? null;
+      const receiptKeys = new Set(cashEntries?.filter(part => part.metric === "received")
+        .map(part => JSON.stringify([part.eventId, part.allocationId, part.amount])));
+      // 原收款登记缺证时，不能只把依赖它的冲销投到期间。原总额与缺口仍由完整原单保留。
+      const verifiedCashEntries = cashEntries?.filter(part => !part.reversalId
+        || receiptKeys.has(JSON.stringify([part.eventId, part.allocationId, part.amount]))) ?? null;
+      rows.push({ ...line, assets: [{ ...asset, cashEntries: verifiedCashEntries }] });
+      lines.set(asset.assetId, rows);
+    }
+  }
+  const times = [projection.orderUpdatedAt, funds.orderUpdatedAt, ...projection.lines.map(row => row.recordedAt),
+    ...recorded.values(),
+    ...(funds.reconciliation?.entries.map(row => row.recordedAt) ?? []),
+    ...funds.sources.flatMap(row => [row.at, ...(row.reversal ? [row.reversal.at] : []), ...(row.origin ? [row.origin.paymentAt] : [])])];
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const time of times) latest = Math.max(latest, time === null ? NaN : Date.parse(time));
+  return { projection, funds, rentBasis, lines, recordedAt: Number.isFinite(latest) ? new Date(latest).toISOString() : "",
+    sources: sourceEvents, portions: new Map(), cashGaps,
+    version: requestFingerprint({ ...projection, observedAt: undefined, cashRevision: cashGaps.revision }) };
+}
+
+/** 哈希保留整单原文。逐对象只遍历本件原行和原款，仍调用原归属算法核日期、差额和冲销。 */
+export function accountingOrderPortion(order: AccountingOrder, id: string, gaps: Set<string>, sources: AccountingGapSource[]) {
+  let portion = order.portions.get(id);
+  if (!portion) {
+    const lines = order.lines.get(id) ?? [], sourceIds = new Set<string>();
+    for (const line of lines) for (const asset of line.assets) for (const row of asset.cashEntries ?? []) sourceIds.add(row.eventId);
+    const funds: ConfirmedRentCash = { ...order.funds, sources: [...sourceIds].flatMap(key => order.sources.get(key) ?? []) };
+    const issues = new Set<string>();
+    // 资金缺口已按完整原单核对。部分行投影不能继承其他目标的现金缺口或整单到账合计。
+    const cashGaps = new Set(order.cashGaps.global);
+    const gapSources = order.cashGaps.shared.concat(order.cashGaps.targets.get(id) ?? []);
+    for (const source of gapSources) cashGaps.add(source.code);
+    const entries = orderEntries({ ...order.projection, lines }, funds, id, issues, cashGaps);
+    portion = { entries, gaps: issues, gapSources };
+    order.portions.set(id, portion);
+  }
+  for (const code of portion.gaps) gaps.add(code);
+  sources.push(...portion.gapSources);
+  return portion.entries.map(entry => ({ ...entry }));
+}
