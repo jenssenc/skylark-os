@@ -1133,9 +1133,20 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
     const guide = { demand, groups, alternatives, guided, defaultUnit: pricing.defaultUnit, deadline: limit,
       enumerationComplete: !incomplete, componentQuantities: new Map<string, ReadonlyMap<string, number>>() };
     let failed = false, restricted = false, shortage = false;
-    const handleFailure = (error: unknown, plan?: WaitlistPlan): void => {
+    const handleFailure = (error: unknown, stage: "preview" | "supply", plan?: WaitlistPlan): void => {
       if (error instanceof CapabilityBlockedException && error.outcome.point === "quote_validation") {
         rejectWaitlistCapability(error.outcome.blockReasons, reportCompatibility);
+      } else if (stage === "supply" && error instanceof ConflictException && error.message.startsWith("订单提交资格校验未通过：")) {
+        // 原会员动作已明确拒绝。只说明租用人受限，不向外转发证件信息。
+        restricted = true;
+        reasons.add("部分方案未通过本次租用人提交资格核验");
+      } else if (stage === "supply" && (error instanceof ConflictException || error instanceof BadRequestException
+        || error instanceof NotFoundException)) {
+        // 试算后，同一事务还要核目录、能力、库存及服务原账。没有取得该方案的裁定，
+        // 其他方案的缺件也不能证明整单供给消失。批读失败拆回单读后才在此定性。
+        failed = true;
+        complete = false;
+        reasons.add("查货期间报价、履约或库存依据未能核实，请重新核对");
       } else if (error instanceof BadRequestException || error instanceof NotFoundException) {
         reasons.add("部分型号、地点、服务或租期不满足原报价条件");
       } else if (error instanceof ConflictException) {
@@ -1201,7 +1212,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           await verifyCatalog(tx, [...ids]);
           assertCurrent();
         } };
-      } catch (error) { handleFailure(error, plan); }
+      } catch (error) { handleFailure(error, "preview", plan); }
     };
     function accept({ plan, evidence, quote, servicePreview, specificationBasis }: PreparedPlan, supply: Awaited<ReturnType<MatchCore["readWaitlistSupply"]>>, remainingFrom: number) {
       if (!supply || !Array.isArray(supply.deficits)) throw new ServiceUnavailableException("候补查货缺少原库存裁定");
@@ -1386,7 +1397,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
           // 组合查货是只读操作。单份不适用或合读超限时拆回原读口，失权和连接错误不能当作缺货。
           if (!(error instanceof ConflictException || error instanceof BadRequestException
             || error instanceof NotFoundException || error instanceof ServiceUnavailableException)) {
-            handleFailure(error);
+            handleFailure(error, "supply");
             continue;
           }
         }
@@ -1397,7 +1408,7 @@ export function createWaitlistMatcher(core: MatchCore, business: MatchBusiness) 
         try {
           const supply = supplies ? supplies[index] : await core.readWaitlistSupply(tenantId, item.quote, item.verify, item.evidence.review);
           accept(item, supply, position);
-        } catch (error) { handleFailure(error, item.plan); }
+        } catch (error) { handleFailure(error, "supply", item.plan); }
       }
     }
     assertCurrent();

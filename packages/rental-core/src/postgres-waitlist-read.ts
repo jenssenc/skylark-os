@@ -12,7 +12,8 @@ import { waitlistCandidateMatchesQuote } from "./waitlist-matching";
 import { readWaitPricePreview } from "./waitlist-price-preview";
 import { readWaitServicePreview } from "./waitlist-service-preview";
 import { waitOrderProgress } from "./postgres-waitlist-progress";
-import { effectiveStatus, WaitStore, waitNoticeObservation, waitNoticeSource, waitOrderBound, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
+import { effectiveStatus, WaitStore, waitNoticeObservation, waitNoticeSource, waitNoticeTask, waitNoticeUnqueued,
+  waitReceiptQueryable, waitOrderBound, waitRow, viewIntent, type WaitRow } from "./postgres-waitlist";
 import { listedWaitOrders, originalQuote, readableWaitQuote, verifyWaitTradeKeys, waitConversionSource, waitIntentConverted, waitIntentSource,
   waitKey, waitOrderProof, waitOrderTimeline, waitOtherSelectionBound, waitQuoteHasOtherOrder, waitSelectionDeadline, type WaitConversionSelection, type WaitListedOrder } from "./postgres-waitlist-order";
 import { rentalInsight, type InsightCore } from "./postgres-rental-insight";
@@ -50,8 +51,7 @@ class WaitlistSelectionIncomplete extends ConflictException {
 }
 // 受理时点取原发送结果，送达还要有原渠道回执。查询回执未知时可保留已核受理，不从打开反推送达。
 const noticeEvidence = sql`(
-  (p."logId" IS NULL AND p."queuedAt" IS NULL AND p."dispatchedAt" IS NULL
-    AND p."acceptedAt" IS NULL AND p."deliveredAt" IS NULL AND p."openedAt" IS NULL)
+  ${waitNoticeUnqueued}
   OR (l.id IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."acceptedAt" IS NOT DISTINCT FROM l."sentAt"
     AND p."queuedAt">=o."observedAt" AND p."queuedAt"<p."expiresAt"
     AND (p."dispatchedAt" IS NULL OR p."dispatchedAt">=p."queuedAt" AND p."dispatchedAt"<p."expiresAt")
@@ -68,9 +68,7 @@ const noticeEvidence = sql`(
 const noticeRows = sql`SELECT p.id,p.revision,p."intentId",COALESCE(o."observedAt",p."observedAt") AS "observedAt",p."expiresAt",p.reason,p."logId",
   p."customerId",o.id AS "observationId",
   o.id IS NOT NULL AND ${noticeEvidence} AS evidence,
-  (l.status IN ('sent','delivery_pending','delivery_uncertain') AND l."sentAt" IS NOT NULL
-    AND l.provider IN ('aliyun_sms','tencent_sms') AND NULLIF(trim(l."providerMessageId"),'') IS NOT NULL
-    AND l."recipientEncrypted" IS NOT NULL) AS "receiptQueryable",
+  ${waitReceiptQueryable} IS TRUE AS "receiptQueryable",
   p."openedAt",p."acceptedAt",p."deliveredAt",p."dispatchedAt",l.status,l."nextAttemptAt",i.revision AS "currentRevision"
   FROM rental_waitlist_opportunities p
   JOIN rental_waitlist_revisions r USING ("tenantId","workspaceId","intentId",revision)
@@ -202,7 +200,8 @@ export async function batchReceipt(store: WaitStore, tx: WaitTx, actor: WaitActo
   const trace = identity?.audience === "operator" && !identity.staffApi
     && identity.permissions?.some(code => code === "*" || code === "system:integration:manage");
   // 名单与顺序取原入队清单；运输状态仍用当前可信任务，不能回放首次响应中的旧状态。
-  return { ...receipt, notices: source.items.map(item => {
+  return { ...receipt, notQueued: source.omitted?.map(({intentId,revision,opportunityId,reason}) => ({intentId,revision,opportunityId,reason})),
+    notices: source.items.map(item => {
     const row = byOpportunity.get(item.opportunityId);
     if (!row) throw missing();
     return { intentId: row.intentId, ...noticeView(row, row.currentRevision),
@@ -567,6 +566,8 @@ export class WaitRead {
       const [stages] = await tx.$queryRaw<(Pick<WaitlistStatistics,"opportunities"|"accepted"|"opened"|"delivered"> & { incomplete: boolean })[]>(sql`${base}
         SELECT COUNT(*)::int AS opportunities,COUNT(*) FILTER (WHERE p."acceptedAt"<=${postgresUtc(at)})::int AS accepted,
           COALESCE(bool_or(p."customerId"<>c."customerId" OR birth.sources<>1 OR
+            -- 入队关联残缺时，各运输时刻可能全空。按原任务创建时间揭示缺口，不倒推受理或污染更早的截止。
+            (p."queuedAt" IS NULL AND EXISTS (SELECT 1 ${waitNoticeTask} AND original."createdAt"<=${postgresUtc(at)})) OR
             (LEAST(p."queuedAt",p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt",l."sentAt")<=${postgresUtc(at)}
               AND (o.id IS NULL OR p.revision>c.revision OR o."observedAt">${postgresUtc(at)} OR ${noticeEvidence} IS NOT TRUE)) OR
             (LEAST(p."dispatchedAt",p."acceptedAt",p."deliveredAt",p."openedAt")<=${postgresUtc(at)} AND

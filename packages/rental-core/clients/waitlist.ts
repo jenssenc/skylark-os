@@ -3,6 +3,7 @@
  * 新字段缺省时不由旧缺件推断最新匹配状态；lastMatchState=unknown 时保留待核，不自动重查或通知。
  * 后台 list/detail 可读取 noticeAssessment 的原通知依据；recheckNotBefore 仅是再核下限，原任务状态取 opportunity。
  * 个人与员工端不返回该字段，缺省不表示未通知，SDK 不据此重发或自动创建机会。
+ * notify/original 的 notices 只列实际入队的原任务，notQueued 列该批确认时剔除的原预览项，旧收据可缺省。
  * search/selection 的 candidate.pricePreview 仅为原试算；币种、应付、押金、预授权逐项读取，缺省不从 differences 解析。
  * candidate.servicePreview 按原顺序保留实际服务数量、时段和地点；缺省不从 request.services 或 differences 补填，SDK 原样交给消费者。
  * quote/order 仍只传原候选号或原报价号，不提交试算金额；原选择回读保留旧值，不用当前价格补齐。 */

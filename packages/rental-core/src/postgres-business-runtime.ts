@@ -5,8 +5,10 @@ import { RentalNotificationDraftUnknownError, type RentalNotificationDraftInput,
 export { RentalNotificationDraftUnknownError } from "./notification-draft";
 export type { RentalNotificationDraftInput, RentalNotificationDraftOriginal, RentalNotificationDraftObservation } from "./notification-draft";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
+import { isPrismaKnownRequestError } from "@rental-os/platform-server/prisma-runtime";
 import { canManageWorkspaceWideNotifications } from "./workbench";
 import { canonicalSmsRecipient } from "./business-runtime-ports";
+import { waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { isNotificationDraftCacheLog, isVerifiedNotificationDraftCacheLog, readNotificationDraftCacheLog, stripNotificationDraftCacheBody } from "./notification-log-cache";
 import type { RentalBusinessRuntimeTransaction, RentalBusinessRuntimeStorage, RentalBusinessMemberships, RentalBusinessNotifications, RentalBusinessSecretBox, RentalBusinessCorporateSettlement } from "./business-runtime-ports";
@@ -5168,7 +5170,8 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     // 候补只认原任务、密文和 begin 持锁读到的模板。另一实例的缓存缺行不是可无限跳过的证据。
     const template = waitlist ? undefined : this.state(tenantId, context).notificationTemplates.find((item) => item.id === current.log.templateId);
     if (!waitlist && (!template || template.channel !== "sms")) return current.log;
-    if (waitlist && (force || recipient !== undefined)) throw new ForbiddenException("候补提醒不可指定收件人或强制派发");
+    if (waitlist && (!dispatchSignal || force || recipient !== undefined || getRequestIdentity()?.audience !== undefined))
+      throw new ForbiddenException("候补提醒只能由原到期作业沿已确认的任务派发");
     const sendAtRevision = waitlist && this.notificationRuntime?.sendNotificationSmsAtRevision?.bind(this.notificationRuntime);
     if (waitlist && !sendAtRevision) throw new ServiceUnavailableException("候补短信原出口复核未就绪");
     // 候补由 begin 核原密文、本人和限频指纹。不能在认领之前因一笔坏记录阻断整批，
@@ -5232,7 +5235,23 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     // 落入下面的重试分支。短事务结束后才调用供应商，不把外部请求放在持锁事务内。
     dispatchSignal?.throwIfAborted();
     if (versionedDispatch) {
-      current = await this.factStore.beginNotificationDispatch(tenantId, id, current.observation);
+      try {
+        current = await this.factStore.beginNotificationDispatch(tenantId, id, current.observation);
+      } catch (error) {
+        // 仅限第三方调用前、原短事务已被 PG 明确中止的锁冲突。沿同次认领版本释放，
+        // 不计发送次数或在本轮重投。提交失联、撤权和已落 uncertain 的任务不走这里。
+        const rolledBack = isPrismaKnownRequestError(error) && (error.code === "P2034"
+          || error.code === "P2010" && ["55P03", "40001", "40P01"].includes(String(error.meta?.code)));
+        if (!waitlist || !rolledBack || !current.observation || current.log.attempts !== 0
+          || !["queued","failed"].includes(current.log.status)) throw error;
+        const released = await this.factStore.updateNotificationDelivery(tenantId, id, {
+          observation: current.observation, releaseLease: true, nextAttemptAt: stamp()
+        });
+        if (released) return released;
+        const latest = await this.factStore.findNotificationDelivery(tenantId, id);
+        if (!latest) throw error;
+        return latest.log;
+      }
       observeConfirmed?.(current.log);
       if (waitlist && current.log.status !== "delivery_uncertain") return current.log;
     }
@@ -5331,10 +5350,24 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     }
   }
 
-  private async assertNotificationReceiptAccess(tenantId: string): Promise<void> {
+  private async assertNotificationReceiptAccess(tenantId: string, record: RentalNotificationDeliveryRecord): Promise<void> {
+    const { log, observation } = record;
+    const waitlist = log.businessObjectType === "waitlist" || log.eventCode === "waitlist.available";
     if (this.prisma) {
-      await this.prisma.$transaction(tx => lockRentalBusinessTenant(tx, tenantId), { isolationLevel: "ReadCommitted" });
-    } else if (this.hasAuthoritativeConfiguration()) {
+      await this.prisma.$transaction(async tx => {
+        await lockRentalBusinessTenant(tx, tenantId);
+        if (!waitlist) return;
+        // 通用通知管理页可直接用日志号查询。仍须核到同一原机会和版本，不能把已过查询期
+        // 或已由另一方核完的回执再交给服务商，更不能用查询失败覆盖已经受理的事实。
+        if (observation?.tenantId !== tenantId || observation.workspaceId !== getRequestWorkspaceId() || observation.id !== log.id)
+          throw new ForbiddenException("候补原通知记录不属于当前经营空间");
+        const [original] = await tx.$queryRaw<{ id: string }[]>(sql`SELECT l.id FROM rental_notification_logs l
+          JOIN rental_waitlist_opportunities p ON ${waitNoticeSource}
+          WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${observation.workspaceId} AND l.id=${log.id}
+            AND l.revision=${observation.revision} AND ${waitReceiptQueryable}`);
+        if (!original) throw new ConflictException("原通知已变化或不在可核回执范围，请刷新原记录");
+      }, { isolationLevel: "ReadCommitted" });
+    } else if (waitlist || this.hasAuthoritativeConfiguration()) {
       throw new ServiceUnavailableException("通知回执查询缺少原事务权威接点");
     }
   }
@@ -5379,7 +5412,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
     if (!current.recipientEncrypted || !this.secretBox) throw new ServiceUnavailableException("通知收件人密文不可用，无法查询回执");
     if (!this.notificationRuntime) throw new ServiceUnavailableException("短信平台运行组件未就绪");
     const decrypted = this.secretBox.decrypt(current.recipientEncrypted);
-    await this.assertNotificationReceiptAccess(tenantId);
+    await this.assertNotificationReceiptAccess(tenantId,current);
     let queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>;
     try {
       queried = await this.notificationRuntime.queryNotificationDelivery(
@@ -5459,7 +5492,7 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
       let queried: Awaited<ReturnType<RentalBusinessNotifications["queryNotificationDelivery"]>>;
       try {
         const decrypted = this.secretBox.decrypt(row.recipientEncrypted);
-        await this.assertNotificationReceiptAccess(tenantId);
+        await this.assertNotificationReceiptAccess(tenantId,row);
         waitlist?.throwIfAborted();
         queried = await this.notificationRuntime.queryNotificationDelivery(
           tenantId,
@@ -5507,7 +5540,10 @@ export class RentalBusinessService<TTransaction extends RentalBusinessRuntimeTra
 
   async retryDueNotifications(tenantId: string, context: BusinessContext, limit = 20, dispatchSignal?: AbortSignal) {
     dispatchSignal?.throwIfAborted();
-    const excludeWaitlist = !this.secretBox || typeof this.notificationRuntime?.sendNotificationSmsAtRevision !== "function"
+    // 通用人工 retry-due 不持有登记作业的生命周期，不能认领候补、占用其租约或挤掉普通短信。
+    // 信号仅区分调用路径；真正派发仍由原作业 fence、确认人和逐项事务复核裁定。
+    const excludeWaitlist = !dispatchSignal || getRequestIdentity()?.audience !== undefined
+      || !this.secretBox || typeof this.notificationRuntime?.sendNotificationSmsAtRevision !== "function"
       || typeof this.factStore.claimNotificationDeliveryForDispatch !== "function" || typeof this.factStore.beginNotificationDispatch !== "function";
     const due = await this.factStore.listDueNotificationDeliveries(tenantId, new Date().toISOString(), limit, excludeWaitlist);
     const results: RentalNotificationSendLogV1[] = [];

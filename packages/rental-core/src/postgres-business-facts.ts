@@ -2,6 +2,7 @@
  * 保存历史快照及原操作依据，复用调用方事务和金额精度；外部短信执行与批准由原服务负责。 */
 import { matchesRentalCategoryCode, rentalCategoryStorageCode } from "./category-identity";
 import { verifyWaitConsumption } from "./postgres-waitlist-order";
+import { waitNoticeSource, waitReceiptQueryable } from "./postgres-waitlist";
 import { postgresUtc } from "./postgres-utc";
 import { validateNewQuoteCapabilitySnapshot, validateQuotedCapabilityRequirements } from "./postgres-quote-capabilities";
 import { ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
@@ -1415,15 +1416,9 @@ export class RentalBusinessFactRepository<TTransaction extends RentalBusinessFac
     // 撤销同意或展示到期不能抹去已经发生的运输；这里没有任何新发送权。
     // 仅在原平台各渠道可查的时间窗内轮转，窗口外保留原结果，不能据此判成失败。
     const rows = await this.store.$queryRaw<Prisma.RentalNotificationLogGetPayload<object>[]>(sql`
-      SELECT l.* FROM rental_notification_logs l JOIN rental_waitlist_opportunities p
-        ON p."tenantId"=l."tenantId" AND p."workspaceId"=l."workspaceId" AND p."logId"=l.id AND p.id=l."businessObjectId"
-      WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l.channel='sms'
-        AND l."businessObjectType"='waitlist' AND l."eventCode"='waitlist.available' AND l."idempotencyKey"=l."eventCode"||':'||p.id
-        AND l.status IN ('sent','delivery_pending','delivery_uncertain') AND l."recipientEncrypted" IS NOT NULL
-        AND length(trim(l."providerMessageId"))>0 AND p."acceptedAt"=l."sentAt" AND p."dispatchedAt"<=p."acceptedAt"
-        AND p."queuedAt"<=p."dispatchedAt" AND p."dispatchedAt"<p."expiresAt" AND p."deliveredAt" IS NULL
-        AND l."sentAt"<=${postgresUtc(through)} AND l."sentAt">=(clock_timestamp() AT TIME ZONE 'UTC')-
-          CASE l.provider WHEN 'aliyun_sms' THEN interval '30 days' WHEN 'tencent_sms' THEN interval '7 days' END
+      SELECT l.* FROM rental_notification_logs l JOIN rental_waitlist_opportunities p ON ${waitNoticeSource}
+      WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId}
+        AND ${waitReceiptQueryable} AND l."sentAt"<=${postgresUtc(through)}
         ${after === undefined ? sql`` : sql`AND l.id>${after}`}
       ORDER BY l.id LIMIT ${take}`);
     return rows.map(row => this.notificationDelivery(row));

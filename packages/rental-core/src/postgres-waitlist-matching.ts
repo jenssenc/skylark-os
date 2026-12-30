@@ -353,7 +353,10 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
   const windows = [batch, ...batch.additional ?? []];
   // 同一件可能跨店归还后再借，须看这件的前后单，不能只读本店的订单。只取分配及原预占时窗，不投影客户资料。
   const assignments = assets.length ? await tx.$queryRaw<Assignment[]>(sql`
-    SELECT a.id,a."assetId",a."orderId",a.status,r."locationId",coalesce(o."returnLocationId",o."fulfillmentLocationId") AS "returnLocationId",
+    SELECT a.id,a."assetId",a."orderId",
+      -- 原归还入口将旧版锁定的换入件视为已交接，同样必须核到已履约的原预占。
+      CASE WHEN a.status='locked' AND nullif(a.metadata->>'exchangeId','') IS NOT NULL THEN 'picked_up' ELSE a.status END AS status,
+      r."locationId",coalesce(o."returnLocationId",o."fulfillmentLocationId") AS "returnLocationId",
       r."startAt",r."endAt",r.status='fulfilled' AS fulfilled,o."fulfillmentMode"='carrier_shipping' AS carrier,
       ${occupancyRule} AS rule
     FROM rental_allocations a JOIN rental_orders o ON o.id=a."orderId"
@@ -382,7 +385,6 @@ export async function readWaitlistCapacity(tx: Pick<RentalCoreFactTransaction, "
     if (!row.locationId || !row.returnLocationId || !row.startAt || !row.endAt || !(row.startAt < row.endAt)
       || row.status === "picked_up" && !row.fulfilled || assignments[index - 1]?.id === row.id)
       throw new ServiceUnavailableException("候补单件分配缺少唯一有效的原预占");
-    // 存量换入件仍可能留作 locked。原预占已履约时，同样须等待实物归还。
     checkBuffers(row.rule);
     const period = reservedRentalPeriod(row.startAt.toISOString(), row.endAt.toISOString(),
       row.fulfilled ? "FULFILLED" : "CONFIRMED", row.rule, now);

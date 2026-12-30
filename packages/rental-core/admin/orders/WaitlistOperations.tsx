@@ -12,7 +12,7 @@ import type { WaitlistClient } from "./WaitlistOrderSource";
 import { rentalOrderSessionIdentity, rentalRecordRead, useRentalOrderContext } from "./page-context";
 import { samePeriod, WaitlistInsightPanel } from "./WaitlistInsightPanel";
 import { WaitlistConversions } from "./WaitlistConversions";
-import type { WaitlistBatch, WaitlistOpportunity, WaitlistPeriod } from "@rental-os/rental-core";
+import { WAITLIST_OMISSION_REASONS, type WaitlistBatch, type WaitlistOpportunity, type WaitlistPeriod } from "@rental-os/rental-core";
 import { useWaitlistOperation } from "./useWaitlistOperation";
 import { waitlistNoticeStages, waitlistNoticeReason, waitlistReason } from "./waitlist-messages";
 
@@ -80,14 +80,20 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
   const recordedBatch = (original: Awaited<ReturnType<WaitlistClient["original"]>>, key: string, expected?: string) => {
     if (original.state !== "committed" || original.operationId !== key || original.action !== "notify" || !original.batchId
       || expected && original.batchId !== expected) throw new Error(t("通知批次原收据待核，请按原操作号重查"));
-    const { notices, opportunities } = original;
+    const { notices, opportunities, notQueued } = original;
+    const invalid = () => new Error(t("通知批次原收据待核，请按原操作号重查"));
     // 旧收据可缺数量或名单。已提供的字段必须自洽，缺省继续沿原号核对。
     if (opportunities !== undefined && (!Number.isSafeInteger(opportunities) || opportunities < 0)
       || notices !== undefined && (!Array.isArray(notices) || opportunities !== undefined && notices.length !== opportunities
-        || new Set(notices.map(row => row.opportunityId)).size !== notices.length
-        || notices.some(row => !row.opportunityId || !row.intentId || !Number.isSafeInteger(row.revision) || row.revision < 1
-          || !Object.hasOwn(waitlistNoticeStages, row.status) || !Number.isFinite(Date.parse(row.observedAt)) || !Number.isFinite(Date.parse(row.expiresAt)))))
-      throw new Error(t("通知批次原收据待核，请按原操作号重查"));
+        || notices.some(row => !row || !Object.hasOwn(waitlistNoticeStages, row.status)
+          || !Number.isFinite(Date.parse(row.observedAt)) || !Number.isFinite(Date.parse(row.expiresAt))))
+      || notQueued !== undefined && (!Array.isArray(notQueued) || !notices || opportunities === undefined
+        || notQueued.some(row => !row || !WAITLIST_OMISSION_REASONS.includes(row.reason)))) throw invalid();
+    // 确认入队与当时剔除的机会必须互斥。后续状态变化不能把原机会改记到另一份名单。
+    const items = [...(notices ?? []), ...(notQueued ?? [])];
+    if (items.some(row => !row.opportunityId || !row.intentId || !Number.isSafeInteger(row.revision) || row.revision < 1)
+      || new Set(items.map(row => row.opportunityId)).size !== items.length
+      || new Set(items.map(row => row.intentId)).size !== items.length) throw invalid();
     return original;
   };
   // 新提交和失联恢复都在解除原键前核对原收据的实际入队数及名单。
@@ -168,7 +174,10 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
           const original = await client.notify({ locationId: preview.locationId, batchKey: preview.batchKey, confirmed: true, operationId });
           check();
           const result = recordedBatch(original, operationId);
-          if (result.notices?.some(row => !preview.entries.some(entry => entry.eligible && entry.intentId === row.intentId && entry.revision === row.revision)))
+          const eligible = preview.entries.filter(entry => entry.eligible);
+          const resolved = [...(result.notices ?? []), ...(result.notQueued ?? [])];
+          if (result.notQueued !== undefined && resolved.length !== eligible.length
+            || resolved.some(row => !eligible.some(entry => entry.intentId === row.intentId && entry.revision === row.revision)))
             throw new Error(t("通知批次原收据待核，请按原操作号重查"));
           return result;
         }
@@ -202,11 +211,27 @@ export function WaitlistBatchPanel({ client, scope, places, open }: Props & { op
           : "原收据未提供完整入队数量或名单，请按原操作号重新核对。")} />
       <RecordFacts items={[
         { key: "operation", label: t("通知原操作号"), value: receipt.operationId, wide: true },
-        { key: "batch", label: t("原批次编号"), value: receipt.batchId, wide: true }
+        { key: "batch", label: t("原批次编号"), value: receipt.batchId, wide: true },
+        { key: "omitted", label: t("确认时未入队"), value: receipt.notQueued?.length ?? t("原收据未记录") }
       ]} />
       {receipt.notices && <ListSection title={t("原批次入队名单") + " · " + clock.resolvedOptions().timeZone} extra={toggle}>
         <WaitlistNotices compact={compact} rows={receipt.notices} at={value => clock.format(new Date(value))}
           open={id => { check(); open(id); }} queryReceipt={lookupBatch} />
+      </ListSection>}
+      {!!receipt.notQueued?.length && <ListSection title={t("确认时未入队")}>
+        <p>{t("这些候补在预览时符合条件，确认时未生成通知任务。原因以本批确认时为准。")}</p>
+        <Table dataSource={receipt.notQueued} rowKey="opportunityId" pagination={{ pageSize: 10 }} scroll={{ x: "max-content" }}
+          compactRow={compact ? row => <RecordFacts items={[
+            { key: "intent", label: t("候补编号"), value: row.intentId, wide: true },
+            { key: "opportunity", label: t("机会编号"), value: row.opportunityId, wide: true },
+            { key: "revision", label: t("修订"), value: row.revision },
+            { key: "reason", label: t("未入队原因"), value: t(waitlistReason(row.reason)), wide: true },
+            { key: "open", label: t("操作"), value: <Button onClick={() => { check(); open(row.intentId); }}>{t("候补详情")}</Button> }
+          ]} /> : undefined} columns={[
+            { title: t("候补编号"), render: (_, row) => <Button type="link" onClick={() => { check(); open(row.intentId); }}>{row.intentId}</Button> },
+            { title: t("修订"), dataIndex: "revision" }, { title: t("机会编号"), dataIndex: "opportunityId" },
+            { title: t("未入队原因"), render: (_, row) => t(waitlistReason(row.reason)) }
+          ]} />
       </ListSection>}
     </>}
     <ListFilterBar>

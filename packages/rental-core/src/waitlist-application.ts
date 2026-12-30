@@ -15,7 +15,7 @@ import { readRentalFulfillmentAdmission } from "./postgres-fulfillment-admission
 import { confirmedWaitDispatch, effectiveStatus, WaitStore, waitNoticeObservation, waitRow } from "./postgres-waitlist";
 import { batchReceipt, WaitRead } from "./postgres-waitlist-read";
 import { scanWaitlist, waitSupplyUnchanged, type WaitNoticeBasis } from "./postgres-waitlist-scan";
-import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitTx } from "./waitlist-authority";
+import { lockWaitApprover, WaitAuthority, waitCustomer, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
 import { lockWaitSpecifications, matchInput, WaitTrade, waitSameCandidate } from "./waitlist-trade";
 import { createWaitlistMatcher } from "./waitlist-matching";
 import { waitLocations } from "./waitlist-validation";
@@ -41,7 +41,38 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
   const access = new WaitAuthority(input.database, client.auth, customers.customerOperations, entitlement, input.secrets);
   const store = new WaitStore(access, foundation.idempotent);
   const match = createWaitlistMatcher(primary.core, primary.business);
-  const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.integrations);
+  // 预览并非库存或发送租约。原预览人失权后允许另一名获权人重新查货、封批；
+  // 不在持意向锁时反向等待他人的身份锁。真正派发仍锁定本次确认人的全部撤权依据。
+  async function approver(tx: WaitTx, { tenantId, workspaceId }: WaitScope, userId: string, customerId: string,
+    purpose: "preview" | "dispatch") {
+    const [assigned] = await tx.$queryRaw<{ state: string; revision: bigint; operationId: string }[]>(sql`
+      SELECT state,revision,operation_id AS "operationId" FROM platform_member_core_assignments
+      WHERE tenant_id=${tenantId} AND core_id=${RENTAL_CORE_ID} AND user_id=${userId}
+      ${purpose === "dispatch" ? sql`FOR SHARE NOWAIT` : sql``}`);
+    if (!assigned) return "revoked";
+    const assignment = MemberCoreAssignmentSchema.safeParse({ ...assigned, revision: Number(assigned.revision),
+      tenantId, coreId: RENTAL_CORE_ID, userId });
+    if (!assignment.success) return "unknown";
+    if (assignment.data.state !== "assigned") return "revoked";
+    if (purpose === "dispatch") await lockWaitApprover(tx, {tenantId,workspaceId}, userId);
+    const current = await input.authSource.resolveTrustedWorkspacePrincipal({ tenantId, workspaceId, userId }, tx);
+    const user = current?.user;
+    if (current?.workspaceValid !== true || current.workspaceId !== workspaceId
+      || !user?.isActive || user.id !== userId || user.tenantId !== tenantId || !user.locationScope || user.isSaasAdmin || user.mustChangePassword
+      || !user.dataScope || ![WAITLIST_VIEW, WAITLIST_NOTIFY, "rental-os:member:view", "system:integration:manage"].every(code => user.permissions.includes(code)
+        || user.permissions.includes("*"))) return "revoked";
+    const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope, tx);
+    const locations = permitted.mode === "selected" ? permitted.locationIds : undefined;
+    if (!canManageWorkspaceWideNotifications(user.dataScope, locations)) return "revoked";
+    try { await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,customerId,userId,user.dataScope,locations); }
+    catch (error) {
+      if (purpose === "preview" && (error instanceof ForbiddenException || error instanceof NotFoundException)) return "revoked";
+      throw error;
+    }
+    return { locations };
+  }
+  const notifications = new WaitNotifications(store, match, primary.core, primary.business, integrations.integrations,
+    async (tx, row, userId) => await approver(tx,row,userId,row.customerId,"preview") === "revoked");
   const scan = RENTAL_APPLICATION_JOB_DESCRIPTORS.find(job => job.id === "scan_waitlist");
   return {
     store, read: new WaitRead(store, primary.core, foundation.businessFacts), trade: new WaitTrade(store, client.api, match, primary.core), notifications,
@@ -95,24 +126,9 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
           channelRevision: smsRevision(sms.id, sms.provider, sms.updatedAt) };
         if (!entry.previewSource || entry.result.observedAt !== entry.observedAt.toISOString()
           || entry.previewSource !== previewSource(entry.result, template, policy)) return "notice_unavailable";
-        const userId = entry.approvedBy;
-        const [assigned] = await tx.$queryRaw<{ state: string; revision: bigint; operationId: string }[]>(sql`
-          SELECT state,revision,operation_id AS "operationId" FROM platform_member_core_assignments
-          WHERE tenant_id=${tenantId} AND core_id=${RENTAL_CORE_ID} AND user_id=${userId} FOR SHARE NOWAIT`);
-        const assignment = assigned && MemberCoreAssignmentSchema.safeParse({ ...assigned, revision: Number(assigned.revision),
-          tenantId, coreId: RENTAL_CORE_ID, userId });
-        if (!assignment?.success || assignment.data.state !== "assigned") return "authority_changed";
-        await lockWaitApprover(tx, scope, userId);
-        const current = await input.authSource.resolveTrustedWorkspacePrincipal({ ...scope, userId }, tx);
-        const user = current?.user;
-        if (current?.workspaceValid !== true || current.workspaceId !== workspaceId
-          || !user?.isActive || user.id !== userId || user.tenantId !== tenantId || !user.locationScope || user.isSaasAdmin || user.mustChangePassword
-          || !user.dataScope || ![WAITLIST_VIEW, WAITLIST_NOTIFY, "rental-os:member:view", "system:integration:manage"].every(code => user.permissions.includes(code)
-            || user.permissions.includes("*"))) return "authority_changed";
-        const permitted = await resolveUserBusinessLocationScope(user, workspaceId, user.locationScope, tx);
-        const locations = permitted.mode === "selected" ? permitted.locationIds : undefined;
-        if (!canManageWorkspaceWideNotifications(user.dataScope, locations)) return "authority_changed";
-        await customers.customerOperations.checkWaitlistDispatcher(tx,tenantId,workspaceId,entry.customerId,userId,user.dataScope,locations);
+        const authorized = await approver(tx,scope,entry.approvedBy,entry.customerId,"dispatch");
+        if (typeof authorized === "string") return "authority_changed";
+        const { locations } = authorized;
         const contact = await waitCustomer(tx, scope, entry.customerId);
         const row = await waitRow(tx, scope, entry.intentId, true);
         if (row.customerId !== entry.customerId) return "invalid_source";

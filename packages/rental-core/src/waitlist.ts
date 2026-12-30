@@ -118,6 +118,11 @@ export const WAITLIST_NOTICE_REASONS = [
   "authority_changed", "permission_unavailable", "channel_failed", "delivery_unknown"
 ] as const;
 export type WaitlistNoticeReason = typeof WAITLIST_NOTICE_REASONS[number];
+/** 本次确认时未入队的原预览项。没有发送任务，后续同一机会重新预览也不改写本批结果。 */
+export const WAITLIST_OMISSION_REASONS = ["intent_changed", "not_consented", "contact_changed", "contact_unavailable",
+  "frequency_limited", "opportunity_expired", "supply_lost", "supply_changed", "earlier_opportunity_pending", "notice_unavailable"] as const;
+export type WaitlistBatchOmission = { intentId: string; revision: number; opportunityId: string;
+  reason: typeof WAITLIST_OMISSION_REASONS[number] };
 export interface WaitlistOpportunity {
   opportunityId: string; revision: number; observedAt: string; expiresAt: string;
   status: "pending" | "queued" | "accepted" | "delivered" | "failed" | "unknown" | "skipped";
@@ -191,6 +196,8 @@ export interface WaitlistReceipt {
   /** 原订单已成功、候补关联尚未补齐。仅沿原单核对，不返回尚未落库的转单修订，不可重新下单。 */
   associationPending?: true;
   batchId?: string; opportunities?: number;
+  /** 与实际入队名单分列。旧收据缺省不等于没有跳过项；从未入队的项不能查询渠道回执。 */
+  notQueued?: WaitlistBatchOmission[];
   /** 批次提交只确认逐项入队；查同一原号时按当前授权回读各原任务的运输事实。 */
   notices?: Array<WaitlistOpportunity & { intentId: string;
     /** 仅原后台确认人可见。供原通知管理的回执查询定位，不授重发权，不返回渠道凭据。 */

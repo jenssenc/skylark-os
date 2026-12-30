@@ -102,9 +102,9 @@ export function cameraAccessoryNeedsUnit(config: RentalCapabilityConfig, accesso
     && (row.source.kind === "asset" || row.target.kind === "asset") && matchesAccessoryPair(row, accessory, parent, possible));
 }
 
-/** 候补的附件替换必须能正向证明与实际主件适配。不能把没有触发报价阻断当作存在适配依据。 */
-export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
-  parent: RentalCapabilityEquipmentLine, equipment?: readonly RentalCapabilityEquipmentLine[]): boolean {
+/** 候补配对沿用原规则。单件覆盖可能改变卡口，缺适配依据的边不能配货，也不能当作已证冲突。 */
+export function cameraAccessoryEvidence(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine, equipment?: readonly RentalCapabilityEquipmentLine[]): boolean | undefined {
   const relations = relationsOf(config);
   const matches = relations.filter(row => matchesAccessoryPair(row, accessory, parent, refMatches));
   if (matches.some(row => row.outcome !== "allow")) return false;
@@ -116,23 +116,43 @@ export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: R
   const body = parent.attributes, item = accessory.attributes;
   // 与原整单电池规则共用型号事实。另一行带了正确型号，不能替这块指定给父行的电池作证。
   if (item.role === "battery" && body.role === "body" && str(body.batteryModel))
-    return str(item.batteryModel) === body.batteryModel;
+    return str(item.batteryModel) ? item.batteryModel === body.batteryModel : undefined;
   if (matches.some(row => row.relationType === "model_fit")) return true;
   if (item.role === "lens" && body.role === "body") {
     const mount = str(body.assetMountOverride) ?? str(body.mount), format = str(body.sensorFormat), covers = str(item.coversFormat);
-    return !!mount && !!format && !!covers && FORMAT_RANK[covers] >= FORMAT_RANK[format]
-      && (item.mount === mount || matches.some(row => row.relationType === "mount_adapter"));
+    const knownFormat = format && covers && Object.hasOwn(FORMAT_RANK, format) && Object.hasOwn(FORMAT_RANK, covers);
+    if (knownFormat && FORMAT_RANK[covers] < FORMAT_RANK[format]) return false;
+    if (!mount) return undefined;
+    if (item.mount !== mount && !matches.some(row => row.relationType === "mount_adapter")) {
+      const pair = ([bodyMount, lensMount]: readonly [string, string]) => mount === bodyMount && item.mount === lensMount;
+      if (HARD_INCOMPATIBLE_MOUNTS.some(pair) || ADAPTABLE_MOUNTS.some(pair)) return false;
+      return undefined;
+    }
+    return knownFormat ? true : undefined;
   }
-  return matches.some(row => row.relationType === "battery_support" || row.relationType === "storage_support"
-    || row.relationType === "port_support");
+  if (matches.some(row => row.relationType === "battery_support" || row.relationType === "storage_support"
+    || row.relationType === "port_support")) return true;
+  // 散租同单的其他用途器材不能替指定配对提供待核依据。
+  return cameraAccessoryNeedsUnit(config, accessory, parent) ? undefined : false;
+}
+
+/** 只有已证适配才可入选。缺证与不适配均不授权。 */
+export function cameraAccessoryFits(config: RentalCapabilityConfig, accessory: RentalCapabilityEquipmentLine,
+  parent: RentalCapabilityEquipmentLine, equipment?: readonly RentalCapabilityEquipmentLine[]): boolean {
+  return cameraAccessoryEvidence(config, accessory, parent, equipment) === true;
 }
 
 /** 替换主件与替换附件沿同一适配方向核对；机身须作为配对目标。指定父行仍用 cameraAccessoryFits。 */
+export function cameraCompanionEvidence(config: RentalCapabilityConfig, selected: RentalCapabilityEquipmentLine,
+  companion: RentalCapabilityEquipmentLine, equipment: readonly RentalCapabilityEquipmentLine[]) {
+  return selected.attributes.role === "body"
+    ? cameraAccessoryEvidence(config, companion, selected, equipment)
+    : cameraAccessoryEvidence(config, selected, companion, equipment);
+}
+
 export function cameraCompanionFits(config: RentalCapabilityConfig, selected: RentalCapabilityEquipmentLine,
   companion: RentalCapabilityEquipmentLine, equipment: readonly RentalCapabilityEquipmentLine[]): boolean {
-  return selected.attributes.role === "body"
-    ? cameraAccessoryFits(config, companion, selected, equipment)
-    : cameraAccessoryFits(config, selected, companion, equipment);
+  return cameraCompanionEvidence(config, selected, companion, equipment) === true;
 }
 
 /** 候补先核实际件数和父附件关系，再按等价型号交回原整单规则。规则点名的单件与改装属性分别保留。 */

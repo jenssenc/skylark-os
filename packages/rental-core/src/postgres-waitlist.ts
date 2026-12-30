@@ -6,7 +6,7 @@ import { postgresUtc } from "./postgres-utc";
 import type { RentalIdempotentActionService } from "./postgres-idempotent-actions";
 import { requestFingerprint as hash } from "./postgres-idempotency";
 import { assertPlaces, waitActor, WaitAuthority, type WaitActor, type WaitScope, type WaitTx } from "./waitlist-authority";
-import { WAITLIST_NOTIFY } from "./waitlist";
+import { WAITLIST_NOTIFY, WAITLIST_OMISSION_REASONS, type WaitlistBatchOmission } from "./waitlist";
 import { waitEmployeeKey, waitKey, waitOrderProof, waitQuoteProof, waitSelectionBound, waitTradeStarted } from "./postgres-waitlist-order";
 import { assertWaitServiceLines, demandSchema, waitDeadline, waitDemandKey, waitInputs, waitItems, waitLocations } from "./waitlist-validation";
 import { readWaitPolicy } from "./waitlist-policy";
@@ -44,6 +44,23 @@ export const waitOrderBound = sql`(i."orderId" IS NOT NULL OR EXISTS (SELECT 1 F
 export const waitNoticeSource = sql`l."tenantId"=p."tenantId" AND l."workspaceId"=p."workspaceId" AND l.id=p."logId"
   AND l."businessObjectType"='waitlist' AND l."businessObjectId"=p.id AND l."eventCode"='waitlist.available'
   AND l.channel='sms' AND l."idempotencyKey"=l."eventCode"||':'||p.id`;
+// 日志关联缺失时，残存的批次、运输痕迹或原任务任一项都足以阻断重绑，但不能作为已发送的证明。
+// 反查走原通知的空间、幂等键唯一索引。首次插入任务后，同一事务内只校验原机会行尚未关联。
+export const waitNoticeUnlinked = sql`p."logId" IS NULL AND p."queuedAt" IS NULL AND p."approvedBy" IS NULL
+  AND p."batchId" IS NULL AND p."dispatchedAt" IS NULL AND p."acceptedAt" IS NULL AND p."deliveredAt" IS NULL AND p."openedAt" IS NULL`;
+export const waitNoticeTask = sql`FROM rental_notification_logs original
+  WHERE original."workspaceId"=p."workspaceId" AND original."tenantId"=p."tenantId"
+    AND original."idempotencyKey"='waitlist.available:'||p.id`;
+export const waitNoticeUnqueued = sql`(${waitNoticeUnlinked} AND NOT EXISTS (SELECT 1 ${waitNoticeTask}))`;
+// 管理端原批次和作业都只提示/选取仍在原平台查询期的受理记录。失去查询条件不改变运输事实。
+// 这里的时间来自同一条语句；作业还须按本轮固定上界续读。真正查询仍由原短信出口复核。
+export const waitReceiptQueryable = sql`(l.status IN ('sent','delivery_pending','delivery_uncertain')
+  AND length(trim(l."providerMessageId"))>0 AND l."recipientEncrypted" IS NOT NULL
+  AND p."acceptedAt"=l."sentAt" AND p."queuedAt"<=p."dispatchedAt" AND p."dispatchedAt"<=p."acceptedAt"
+  AND p."dispatchedAt"<p."expiresAt" AND p."deliveredAt" IS NULL
+  AND l."sentAt" BETWEEN (statement_timestamp() AT TIME ZONE 'UTC')-
+    CASE l.provider WHEN 'aliyun_sms' THEN interval '30 days' WHEN 'tencent_sms' THEN interval '7 days' END
+    AND (statement_timestamp() AT TIME ZONE 'UTC'))`;
 // 观察外键只保证同空间；预览必须来自本修订、本客户、同一供给的实际查货，入队后只认原确认人复查。
 export const waitNoticeObservation = sql`o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId" AND o.id=p."observationId"
   AND o."intentId"=p."intentId" AND o.revision=p.revision AND o."customerId"=p."customerId" AND o."demandKey"=p."demandKey"
@@ -62,6 +79,7 @@ export interface WaitNotifyItem {
 /** 原幂等收据内部关联，不进入公开收据或客户端合同。 */
 export interface WaitNotifyBinding {
   version: 1; confirmation: { locationId: string; batchKey: string; reason?: string }; items: WaitNotifyItem[];
+  omitted?: Array<WaitlistBatchOmission & { customerId: string; observationId: string }>;
 }
 export async function waitRow(tx: WaitTx, scope: WaitScope | WaitActor, id: string, write = false, expectedCustomer?: string) {
   // 个人读写一律在取锁前限定本人；代办请求的客户号只作额外收窄，不能替代委托和可见范围校验。
@@ -174,15 +192,47 @@ export class WaitStore {
     if (actor.client && await waitTradeStarted(tx, actor, operationId))
       throw new ConflictException("原交易关联待核对，请查询原操作");
   }
+  /** 同一未派发机会以后可重新查货。回放只认当次封存的观察和修订，不能用今天的跳过原因、
+   * 新名单或新任务解释旧批次。任何一项不可见时都不返回部分名单。 */
+  private async verifyOmissions(tx: WaitTx, actor: WaitActor, binding: WaitNotifyBinding, batchId: string, size: number) {
+    const omitted = binding.omitted;
+    if (omitted === undefined) return true; // 旧收据只保留入队项。
+    if (!Array.isArray(omitted) || omitted.length + binding.items.length !== size || omitted.some(item => !item
+      || !WAITLIST_OMISSION_REASONS.includes(item.reason) || !Number.isSafeInteger(item.revision) || item.revision < 1
+      || item.revision > 2147483647 || [item.intentId,item.opportunityId,item.customerId,item.observationId].some(id => typeof id !== "string" || !id))) return false;
+    if (!omitted.length) return true;
+    for (const field of ["intentId","opportunityId","observationId"] as const)
+      if (new Set([...binding.items,...omitted].map(item => item[field])).size !== size) return false;
+    const rows = await tx.$queryRaw<Array<{ customerId: string; places: string[]; currentPlaces: string[] }>>(sql`
+      SELECT i."customerId",r.snapshot->'places' AS places,i.places AS "currentPlaces"
+      FROM jsonb_to_recordset(${JSON.stringify(omitted)}::jsonb) AS x("intentId" text,"opportunityId" text,"customerId" text,"observationId" text,revision integer)
+      JOIN rental_waitlist_opportunities p ON p."tenantId"=${actor.tenantId} AND p."workspaceId"=${actor.workspaceId}
+        AND p.id=x."opportunityId" AND p."intentId"=x."intentId" AND p."customerId"=x."customerId"
+        AND p."batchId" IS DISTINCT FROM ${batchId} AND p."locationId"=${binding.confirmation.locationId}
+      JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId" AND i."workspaceId"=p."workspaceId"
+        AND i.id=x."intentId" AND i."customerId"=x."customerId"
+      JOIN rental_waitlist_revisions r ON r."tenantId"=p."tenantId" AND r."workspaceId"=p."workspaceId"
+        AND r."intentId"=x."intentId" AND r.revision=x.revision
+      JOIN rental_waitlist_observations o ON o."tenantId"=p."tenantId" AND o."workspaceId"=p."workspaceId"
+        AND o.id=x."observationId" AND o."intentId"=x."intentId" AND o.revision=x.revision AND o."customerId"=x."customerId"
+        AND o."locationId"=p."locationId" AND o."demandKey"=p."demandKey" AND o.source='preview' AND o."actorId"=${actor.actorId}
+        AND o.result->>'status'='available' AND o."observedAt">=p."observedAt" AND o.places=r.snapshot->'places'`);
+    if (rows.length !== omitted.length) return false;
+    for (const row of rows) {
+      if (![row.places,row.currentPlaces].every(ids=>Array.isArray(ids) && ids.length && ids.every(id=>typeof id === "string" && id))) return false;
+      await this.access.visible(tx,actor,row.customerId,[...new Set([...row.places,...row.currentPlaces])]);
+    }
+    return true;
+  }
   private async verifyNotification(tx: WaitTx, actor: WaitActor, record: Recorded, request?: unknown): Promise<WaitNotifyBinding | undefined> {
     const receipt = record.receipt;
     if (actor.client || receipt.state!=="committed" || receipt.action!=="notify" || !receipt.batchId
       || !Number.isSafeInteger(receipt.opportunities) || !receipt.opportunities || receipt.opportunities<1) return;
     const rows = await tx.$queryRaw<Array<Omit<WaitNotifyItem,"sourceHash"> & { locationId: string; demandKey: string; previewKey: string; immutableSource: unknown;
-      complete: boolean; observationAt: Date; expiresAt: Date;
+      complete: boolean; observationAt: Date; expiresAt: Date; previewSize: number;
       snapshot: { revision?: unknown; places?: unknown; fields?: { demand?: unknown } } | null; currentDemand: unknown }>>(sql`
       SELECT p.id AS "opportunityId",p."intentId",p."customerId",p.revision,p."observationId",p."logId",p."locationId",p."demandKey",p."previewKey",
-        ${waitNotifyImmutableSource} AS "immutableSource",o."observedAt" AS "observationAt",p."expiresAt",r.snapshot,i.fields->'demand' AS "currentDemand",
+        ${waitNotifyImmutableSource} AS "immutableSource",o."observedAt" AS "observationAt",p."expiresAt",p."previewSize",r.snapshot,i.fields->'demand' AS "currentDemand",
         (r.revision IS NOT NULL AND o.id IS NOT NULL AND l.id IS NOT NULL AND p."queuedAt" IS NOT NULL
           AND p."queuedAt">=o."observedAt" AND p."queuedAt"<p."expiresAt" AND p."previewBy"=p."approvedBy") AS complete
       FROM rental_waitlist_opportunities p JOIN rental_waitlist_intents i ON i."tenantId"=p."tenantId"
@@ -231,6 +281,7 @@ export class WaitStore {
     if (stored!==undefined) {
       const expected = new Map(stored.items.map(item => [item?.opportunityId,item]));
       if (expected.size!==items.length || items.some(item => hash(expected.get(item.opportunityId))!==hash(item))) return;
+      if (rows.some(row => row.previewSize!==rows[0].previewSize) || !await this.verifyOmissions(tx,actor,stored,receipt.batchId,rows[0].previewSize)) return;
       return stored;
     }
     const {locationId,batchKey,reason} = confirmation;

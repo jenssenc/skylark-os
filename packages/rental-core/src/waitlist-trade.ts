@@ -126,6 +126,10 @@ function lockedPoolLimits({ tenantId, workspaceId }: WaitScope, orderId: string)
       AND r.status='soft' AND r."releasedQuantity"=0 AND r.quantity>0 AND r."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC'))`;
 }
 const conflict = () => new ConflictException("原候选或报价依据已变化，请回原清单重新选择");
+// 只有原事务内的末次复核已经结束，且异常不是准入或明确的业务响应，才补读一次。
+function mayHaveCommitted(error: unknown) {
+  return !(error instanceof CoreAccessError) && (!(error instanceof HttpException) || error.getStatus() >= 500);
+}
 // 等锁、价格复核、落收据和最终复权均会耗时。只在新交易的原事务末尾核数据库时钟，
 // 已提交的历史原号不受今天的期限影响。
 async function assertTradeDeadline(tx: WaitTx, deadline: Date) {
@@ -154,13 +158,13 @@ export function waitSameCandidate(a: WaitlistCandidate, b: WaitlistCandidate) {
 export class WaitTrade {
   constructor(private readonly store: WaitStore, private readonly api: ClientApiService, readonly match: WaitMatcher,
     private readonly core: Pick<RentalHttpApplications["core"], "readBusinessContext">) {}
-  /** 原交易已经返回成功。这次只读无法核齐时不能改记未受理、换号报价/建单或重新排队。 */
+  /** 事务内拿到编号不证明提交成功。只认新事务中可见的同一原键和原件，缺证时不能改记拒绝或再次提交。 */
   private async originalAfterCommit(actor: WaitActor,
     request: { action: "quote"; input: WaitlistQuoteInput } | { action: "order"; input: WaitlistOrderInput },
     expectedId: string): Promise<WaitlistReceipt> {
     const { operationId } = request.input;
     const unknown = (cause?: unknown) => new ServiceUnavailableException({ state: "unknown", operationId, retryable: false,
-      message: "原业务已返回结果，候补原收据暂未核齐；请保留原操作号只读核对，禁止重新办理" }, { cause });
+      message: "原交易结果暂未核齐；请保留原操作号只读核对，禁止重新办理" }, { cause });
     try {
       const receipt = await this.store.access.run(actor, tx => this.store.original(tx, actor, operationId, request));
       if (receipt.state === "committed" && receipt.action === request.action && receipt.operationId === operationId
@@ -249,7 +253,8 @@ export class WaitTrade {
     const choice = await this.confirmChoice(original, candidate);
     const preparation = await this.api.prepareQuoteForOriginalOperation(actor.client, candidate.request);
     const reference = "waitlist:" + waitKey(actor, operationId);
-    const saved = await this.api.createQuoteForOriginalOperation(actor.client, candidate.request, reference, preparation, undefined,
+    let preparedQuoteId: string | undefined;
+    const expectedQuoteId = await this.api.createQuoteForOriginalOperation(actor.client, candidate.request, reference, preparation, undefined,
       async (tx, save) => {
         const check = await this.store.access.enter(tx, actor);
         const active = await this.source(tx, actor, source, undefined, true);
@@ -280,9 +285,13 @@ export class WaitTrade {
         specifications(original,candidate,deadline);
         await assertTradeDeadline(tx, new Date(Math.min(Date.parse(candidate.expiresAt), Date.parse(choice.expiresAt), Date.parse(expiresAt),
           original.expiresAt ? Date.parse(original.expiresAt) : Infinity)));
+        preparedQuoteId = id;
         return quote;
+      }).then(saved => saved.id, error => {
+        if (preparedQuoteId && mayHaveCommitted(error)) return preparedQuoteId;
+        throw error;
       });
-    return this.originalAfterCommit(actor, request, saved.id);
+    return this.originalAfterCommit(actor, request, expectedQuoteId);
   }
   private async orderChoice(actor: WaitActor, input: WaitlistOrderInput) {
     return this.store.access.run(actor, async tx => {
@@ -325,6 +334,7 @@ export class WaitTrade {
     if (previous === "quote_mismatch") return this.store.tradeRejected(actor, request, conflict());
     if (previous) return previous;
     let target: WaitlistTarget | undefined;
+    let preparedOrderId: string | undefined;
     let checked: { original: WaitlistMatchInput; candidate: WaitlistCandidate; observationId: string; expiresAt: number } | undefined;
     const submitted = await this.api.createOrder(actor.client, { quoteId }, { headers: { "idempotency-key": key } }, async () => {
       // 查货会另开库存读事务，必须在原订单取得任何锁之前结束。
@@ -378,9 +388,13 @@ export class WaitTrade {
           });
           await check();
           await assertTradeDeadline(tx, deadline);
+          preparedOrderId = orderId;
         } };
       }
     }).catch(error => {
+      // 提交应答、原单缓存或履约投影可能在参加者返回后失联。只沿原号再读一次，
+      // 不用事务内的编号直报成功；身份/权限、对象不可见和明确业务拒绝仍走原处理。
+      if (preparedOrderId && mayHaveCommitted(error)) return this.originalAfterCommit(actor, request, preparedOrderId);
       // 末件可能在查货和原库存提交之间被占走。冲突本身不是缺货证据，不能重排或换键再下单。
       // 只对仍是同一修订的持续意向复查；当次找货不增查询分母，原号回放不再次观察。
       const original = target;

@@ -1,11 +1,10 @@
 /** 需求硬条件只按客户可见的当前品类字段匹配。替代还要有原组合关系或已发布能力的正向依据。 */
 import { clientCategoryFields, clientItemAttributes } from "./category-client-projection";
-import { cameraAccessoryFits, cameraAccessoryNeedsUnit, cameraCompanionFits, cameraEquipmentForReview,
+import { cameraAccessoryEvidence, cameraAccessoryFits, cameraAccessoryNeedsUnit, cameraCompanionEvidence, cameraEquipmentForReview,
   CAMERA_COMPATIBILITY_RULESET_VERSION, evaluateCameraCompatibility } from "./capabilities/camera-compatibility";
 import { buildCapabilityEquipment } from "./equipment";
-import { RentalCategoryCode, RentalInventoryMode, type RentalBundleComponent, type RentalCapabilityConfig, type RentalCapabilityEquipmentLine,
-  type RentalCapabilityHookOutcome,
-  type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
+import { RentalCategoryCode, RentalInventoryMode, type RentalBundleComponent, type RentalCapability, type RentalCapabilityConfig,
+  type RentalCapabilityEquipmentLine, type RentalItemGroup, type RentalQuoteSnapshotV1 } from "./contracts";
 import type { RentalBusinessContext } from "./configuration-basis";
 import type { WaitlistPlan } from "./waitlist-matching";
 import type { WaitlistLine } from "./waitlist";
@@ -78,7 +77,7 @@ function rejectCameraCompatibility(codes: readonly string[], report?: Compatibil
 // 原试算的阻断在生成报价前抛出，警告随报价返回。两条路径只消费原判定代码，不透传原件详情。
 const missingCapabilityCodes = new Set(["required_capability_unavailable", "capability_implementation_version_missing",
   "capability_not_applicable_to_category", "capability_hook_failed"]);
-export function rejectWaitlistCapability(reasons: readonly Pick<RentalCapabilityHookOutcome["blockReasons"][number], "capability" | "code">[],
+export function rejectWaitlistCapability(reasons: readonly { capability: RentalCapability; code: string }[],
   report?: CompatibilityReporter) {
   const decisions = reasons.filter(reason => !missingCapabilityCodes.has(reason.code));
   if (!decisions.length) {
@@ -235,10 +234,9 @@ function fitsOverrides(part: Part, unit: Unit) {
 /** 父、附件行填的是各自总量。按适配边配足较少一侧，余下的每件也必须有适配对象。
  * 例如两套各有自己的镜头可分别配对，不能把唯一适配的那支同时分给两台机身。
  * 数量件沿行容量匹配，避免将成批电池展开成逐件节点。 */
-function coversPairs(children: Part[], family: Part[], fits: (child: Part, parent: Part) => boolean) {
+function coversPairs(children: Part[], columns: { parent: Part; links: boolean[] }[]) {
   // 额外镜头要配给套装中的机身，不能要求它也适配套内电池。每种被选套装都须有目标，
   // 命中的型号保留全部实物，避免仅一台改装机兼容时把其余机身从需量中删掉。
-  const columns = family.map(parent => ({ parent, links: children.map(child => fits(child, parent)) }));
   const targets = new Map<string, Set<string>>();
   for (const { parent, links } of columns) {
     if (!parent.bundleId) continue;
@@ -288,16 +286,22 @@ function coversPairs(children: Part[], family: Part[], fits: (child: Part, paren
   return true;
 }
 
-function verifiedPairs(parts: Part[], config: RentalCapabilityConfig, progress?: {
+function pairingResult(parts: Part[], config: RentalCapabilityConfig, progress?: {
   expected: readonly Part[]; remaining: ReadonlyMap<string, number>;
-}) {
+}): "verified" | "incompatible" | "unverified" {
   const families = new Map<string, Part[]>();
   const attachments = new Map<string, Part[]>();
-  const fits = (child: Part, parent: Part) => cameraAccessoryFits(config, child, parent, parts);
+  let result: "verified" | "unverified" = "verified";
   for (const part of parts) {
     // 独立替代行不能拿本行的另一件作兼容依据。
-    if (!progress && part.needsCompanion && !parts.some(other => other.lineId !== part.lineId
-      && cameraCompanionFits(config, part, other, parts))) return false;
+    if (!progress && part.needsCompanion) {
+      const proofs = parts.filter(other => other.lineId !== part.lineId)
+        .map(other => cameraCompanionEvidence(config, part, other, parts));
+      if (!proofs.includes(true)) {
+        if (!proofs.includes(undefined)) return "incompatible";
+        result = "unverified";
+      }
+    }
     const family = families.get(part.lineId);
     if (family) family.push(part);
     else families.set(part.lineId, [part]);
@@ -316,9 +320,20 @@ function verifiedPairs(parts: Part[], config: RentalCapabilityConfig, progress?:
     // 套装目标成员的选择依赖整单配对，沿完整器材上下文终核。
     if (progress && (progress.remaining.get(parentLineId) || parents?.some(parent => parent.bundleId)
       || progress.expected.some(part => part.parentLineId === parentLineId && progress.remaining.get(part.lineId)))) continue;
-    if (!parents || !coversPairs(children, parents, fits)) return false;
+    if (!parents) return "incompatible";
+    const missing: [number, number][] = [];
+    const columns = parents.map((parent, j) => ({ parent, links: children.map((child, i) => {
+      const evidence = cameraAccessoryEvidence(config, child, parent, parts);
+      if (evidence === undefined) missing.push([j, i]);
+      return evidence === true;
+    }) }));
+    if (coversPairs(children, columns)) continue;
+    // 只在缺证时再核一次数量上界，区分确定配不齐和证据不足。该上界永远不能放行。
+    for (const [j, i] of missing) columns[j].links[i] = true;
+    if (!missing.length || !coversPairs(children, columns)) return "incompatible";
+    result = "unverified";
   }
-  return true;
+  return result;
 }
 
 /** 只在本次已核实的连续可用实物中找一组见证。不同需求行可以互换同型号单件，同一行内只枚举组合。 */
@@ -367,9 +382,9 @@ function cameraReview(parts: Part[], quantityLines: RentalCapabilityEquipmentLin
       choices.push({ part, spare, pool });
     }
     const progress = { expected: parts, remaining: outstanding };
-    const paired = verifiedPairs(selected, config, progress);
+    const paired = pairingResult(selected, config, progress);
     if (Date.now() >= deadline) return "incomplete";
-    if (!paired) return "incompatible";
+    if (paired === "incompatible") return paired;
     // 先给指定改装规格的行选实物，宽松行不能把唯一合适的一件提前耗掉。
     choices.sort((a, b) => a.spare - b.spare);
     const slots = choices.flatMap(({ part, pool }) => Array.from({ length: part.quantity }, (_, index) =>
@@ -380,11 +395,12 @@ function cameraReview(parts: Part[], quantityLines: RentalCapabilityEquipmentLin
       if (attempts >= maxCombinations || Date.now() >= deadline) return "incomplete";
       if (position === slots.length) {
         attempts++;
-        if (!verifiedPairs(selected, config)) return "incompatible";
+        const pairing = pairingResult(selected, config);
+        if (pairing === "incompatible") return pairing;
         // 等价实物可以少枚举，配货规则仍逐件检查。合并同型号机身会跳过多机身目标核验。
         const findings = evaluateCameraCompatibility([...selected.slice(firstUnit), ...quantityLines], config);
         if (Date.now() >= deadline) return "incomplete";
-        if (!findings.length) return "verified";
+        if (!findings.length && pairing === "verified") return "verified";
         if (findings.every(row => unverifiedCameraCodes.has(row.code))) unverified = true;
         return "incompatible";
       }
@@ -394,9 +410,9 @@ function cameraReview(parts: Part[], quantityLines: RentalCapabilityEquipmentLin
         const unit = pool[index].at(-1);
         if (!unit) continue;
         const candidate = { ...part, quantity: 1, assetId: unit.id, attributes: { ...part.attributes, ...unit.attributes } };
-        // 父行还没配齐时，下一台可能才是这件附件的目标。只有父行已完整才可提前排除。
+        // 只有父行已齐且所有目标均已证冲突才提前排除。单个缺证配对不能盖过其余行的确定冲突。
         if (part.parentLineId && !outstanding.get(part.parentLineId) && !selected.some(row =>
-          row.lineId === part.parentLineId && cameraAccessoryFits(config, candidate, row, selected))) continue;
+          row.lineId === part.parentLineId && cameraAccessoryEvidence(config, candidate, row, selected) !== false)) continue;
         const left = outstanding.get(part.lineId)!;
         outstanding.set(part.lineId, left - 1);
         pool[index].pop();
@@ -404,8 +420,8 @@ function cameraReview(parts: Part[], quantityLines: RentalCapabilityEquipmentLin
         // 封闭父附件组已不足时，直接回溯到这些份额，保留名额给其他实物配对。
         // 完整向量仍在叶节点计数，并沿原整单规则终核。
         let result: EquipmentResult = "incompatible";
-        if (left !== 1 || position + 1 === slots.length || verifiedPairs(selected, config, progress))
-          result = search(position + 1, last ? 0 : index);
+        const prefix = left === 1 && position + 1 < slots.length ? pairingResult(selected, config, progress) : "verified";
+        if (prefix !== "incompatible") result = search(position + 1, last ? 0 : index);
         if (Date.now() >= deadline) return "incomplete";
         if (result !== "incompatible") return result;
         selected.pop();
@@ -567,8 +583,12 @@ export function compatibleWaitlistPlan(context: RentalBusinessContext, groups: M
   // 档案级未命中单件关系不能截断实物核验。纯数量清单也须复核拆配后的实际总量。
   if (!review) {
     const findings = evaluateCameraCompatibility([...quantityLines.values()], camera.config);
-    if (!verifiedPairs(parts, camera.config) || findings.length)
-      return rejectCameraCompatibility(findings.map(row => row.code), report);
+    const pairing = pairingResult(parts, camera.config);
+    if (pairing === "incompatible") {
+      report?.("incompatible", "所选器材无法按需量配齐指定的主件与附件");
+      return null;
+    }
+    if (pairing === "unverified" || findings.length) return rejectCameraCompatibility(findings.map(row => row.code), report);
   }
   // 缺口才展开相邻行。单件级适配尚待核实时保留搜索线索，后续备选仍须重新报价和核实实物。
   const companionLines = (lineId: string) => {

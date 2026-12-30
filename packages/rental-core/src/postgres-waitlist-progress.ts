@@ -24,10 +24,10 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
     orderNo: true, status: true, startAt: true, endAt: true, effectiveEndAt: true, fulfillmentMode: true, createdAt: true,
     actualRentalStartAt: true, carrierRentalDueAt: true, cancelledAt: true, cancellationReason: true, completedAt: true,
     allocations: { take: limit + 1, orderBy: { id: "asc" }, select: {
-      id: true, orderLineId: true, quantity: true, status: true, metadata: true,
+      id: true, orderLineId: true, itemGroupId: true, assetId: true, quantity: true, status: true, metadata: true,
       orderLine: { select: { orderId: true } } } },
     stockDispositions: { where: { tenantId, workspaceId }, take: limit + 1, orderBy: [{ receivedAt: "asc" }, { id: "asc" }],
-      select: { id: true, itemGroupId: true, quantity: true, receivedAt: true } }
+      select: { id: true, itemGroupId: true, assetId: true, quantity: true, receivedAt: true, returnBatchKey: true, dedupeKey: true } }
   } });
   if (!order) throw new NotFoundException("未找到本人原订单");
   const [clock] = await tx.$queryRaw<{ at: Date }[]>(sql`SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS at`);
@@ -44,6 +44,7 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
   const pickups = new Map<string, { hash: string; allocated: number; value: WaitlistOrderProgress["pickups"][number] }>();
   const conflicted = new Set<string>();
   const sources = new Map(order.allocations.slice(0, limit).map(allocation => [allocation.id, allocation]));
+  const warehouse = new Map(order.stockDispositions.slice(0, limit).map(row => [row.dedupeKey, row]));
   for (const allocation of order.allocations.slice(0, limit)) {
     const metadata = isObject(allocation.metadata) ? allocation.metadata : undefined;
     const pickup = allocationPickupReceiptSchema.safeParse(metadata?.pickupReceipt);
@@ -52,6 +53,9 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
     const originalPickup = allocationPickupReceiptSchema.safeParse(sourceMetadata?.pickupReceipt);
     const coherentPickup = pickup.success && !!source && source.orderLine.orderId === orderId
       && source.orderLineId === allocation.orderLineId && originalPickup.success && originalPickup.data.sourceAllocationId === source.id
+      && source.itemGroupId === allocation.itemGroupId && source.assetId === allocation.assetId
+      && (source.id === allocation.id || (!source.assetId && !!source.itemGroupId
+        && typeof sourceMetadata?.reservationId === "string" && sourceMetadata.reservationId === metadata?.reservationId))
       && requestFingerprint(pickup.data) === requestFingerprint(originalPickup.data);
     if (allocation.orderLine.orderId !== orderId || !Number.isSafeInteger(allocation.quantity) || allocation.quantity <= 0) {
       result.evidenceComplete = false;
@@ -68,25 +72,35 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
       result.evidenceComplete = false;
     }
     const receipt = returned.safeParse(metadata?.returnReceipt);
-    if (receipt.success && pickup.success && coherentPickup && ["returned", "released"].includes(allocation.status)
+    if (receipt.success && pickup.success && coherentPickup && allocation.status === "returned"
       && receipt.data.orderLineId === allocation.orderLineId
       && receipt.data.sourceAllocationId === pickup.data.sourceAllocationId && receipt.data.quantity === allocation.quantity
       && pickup.data.orderLineId === allocation.orderLineId && pickup.data.quantity >= allocation.quantity
       && Date.parse(pickup.data.pickedUpAt) >= order.createdAt.getTime()
       && Date.parse(pickup.data.recordedAt) <= cutoff && Date.parse(receipt.data.returnedAt) >= Date.parse(pickup.data.pickedUpAt)
       && Date.parse(receipt.data.returnedAt) <= cutoff) {
+      // 只把同批、同预占和同一拆分对应的仓库原件算入完整性。缺仓库原件仍可单列已核归还，
+      // 不从实收时间反推客户交接，也不能拿另一行相同数量的实收补齐。
+      const stock = typeof metadata?.reservationId === "string"
+        ? warehouse.get(`${receipt.data.batchId}:${metadata.reservationId}:${allocation.id}`) : undefined;
+      if (!stock || stock.returnBatchKey !== receipt.data.batchId || stock.itemGroupId !== allocation.itemGroupId
+        || stock.assetId !== allocation.assetId || stock.quantity !== allocation.quantity
+        || stock.receivedAt.getTime() < Date.parse(receipt.data.returnedAt)) result.evidenceComplete = false;
       result.returns.push({ allocationId: allocation.id, batchId: receipt.data.batchId, sourceAllocationId: receipt.data.sourceAllocationId,
         orderLineId: allocation.orderLineId, quantity: allocation.quantity, returnedAt: receipt.data.returnedAt });
-    } else if (metadata?.returnReceipt !== undefined || allocation.status === "returned") result.evidenceComplete = false;
+    } else if (metadata?.returnReceipt !== undefined || allocation.status === "returned"
+      || pickup.success && pickup.data.sourceAllocationId !== allocation.id) result.evidenceComplete = false;
   }
+  // 原领取数量 = 当前原分配余量 + 该分配拆出的全部归还量。少行或有界读取截断不能标为完整。
+  for (const { allocated, value } of pickups.values()) if (allocated !== value.quantity) result.evidenceComplete = false;
   result.pickups = [...pickups].filter(([key]) => !conflicted.has(key)).map(([, entry]) => entry.value)
-    .sort((a, b) => a.pickedUpAt.localeCompare(b.pickedUpAt) || a.orderLineId.localeCompare(b.orderLineId));
+    .sort((a, b) => Date.parse(a.pickedUpAt) - Date.parse(b.pickedUpAt) || a.orderLineId.localeCompare(b.orderLineId));
   result.returns = result.returns.filter(receipt => !conflicted.has(JSON.stringify([receipt.sourceAllocationId, receipt.orderLineId])))
-    .sort((a, b) => a.returnedAt.localeCompare(b.returnedAt) || a.allocationId.localeCompare(b.allocationId));
+    .sort((a, b) => Date.parse(a.returnedAt) - Date.parse(b.returnedAt) || a.allocationId.localeCompare(b.allocationId));
   // 仓库实收不是客户归还或结算完成；整单/分批实收均保留自己的原数量和时点。
   for (const receipt of order.stockDispositions.slice(0, limit)) {
     const receivedAt = instant(receipt.receivedAt);
-    if (!receivedAt || receipt.receivedAt.getTime() > cutoff || !Number.isSafeInteger(receipt.quantity) || receipt.quantity <= 0) {
+    if (!receivedAt || receipt.receivedAt < order.createdAt || receipt.receivedAt.getTime() > cutoff || !Number.isSafeInteger(receipt.quantity) || receipt.quantity <= 0) {
       result.evidenceComplete = false;
       continue;
     }

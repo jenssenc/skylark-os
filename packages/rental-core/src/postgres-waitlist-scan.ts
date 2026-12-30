@@ -18,12 +18,13 @@ import type { WaitlistCandidate } from "./waitlist";
 
 type WaitOrderPosition = { createdAt: Date; quoteId: string };
 type WaitOrderScan = { after: WaitOrderPosition; through: WaitOrderPosition };
+const orderPageSize = 20;
 // 仅保存本应用的扫描位置，不保存授权或成交事实。每轮固定上界，新增行留待下一轮，
 // 避免不断追加的尾页使本轮跳过的忙锁/缺证行永远得不到回查；重启从头核原账即可。
 const waitOrderScans = new WeakMap<WaitAuthority, Map<string, WaitOrderScan>>();
 
 /** 正常交易与转化同提交。只修有完整旧来源、订单消费和原交易收据的投影；不从最新订单认领来源。 */
-async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previous?: WaitOrderScan; next?: WaitOrderScan }) {
+async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previous?: WaitOrderScan; next?: WaitOrderScan }): Promise<boolean> {
   const { tenantId, workspaceId } = scope;
   const previous = scan.previous;
   // 每次实际执行续读最多 20 个原选择，不依赖全局时钟或候选总数取模。
@@ -44,17 +45,19 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
       FROM candidates c CROSS JOIN ceiling
       WHERE (c."createdAt",c."quoteId")<=(ceiling."createdAt",ceiling."quoteId")
         ${previous ? sql`AND (c."createdAt",c."quoteId")>(${postgresUtc(previous.after.createdAt)},${previous.after.quoteId}::text)` : sql``}
-      ORDER BY c."createdAt",c."quoteId" LIMIT 20`);
+      ORDER BY c."createdAt",c."quoteId" LIMIT ${orderPageSize}`);
   const last = page.at(-1);
-  scan.next = last ? { after: { createdAt: last.createdAt,quoteId: last.quoteId },
+  // 不足一页或已抵达上界就是末页。下一次作业直接回查忙锁或新选择，不空跑一个节拍。
+  scan.next = last && page.length === orderPageSize && last.quoteId !== last.throughQuoteId
+    ? { after: { createdAt: last.createdAt,quoteId: last.quoteId },
     through: { createdAt: last.throughAt,quoteId: last.throughQuoteId } } : undefined;
-  if (!page.length) return;
+  if (!page.length) return false;
   const pending = await tx.$queryRaw<Array<{ customerId: string; operationId: string; quoteId: string }>>(sql`
     SELECT s."customerId",s."orderOperationId" AS "operationId",s."quoteId" FROM rental_waitlist_selections s
       WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
         AND s."quoteId" IN (${join(page.map(row => row.quoteId))})
       ORDER BY s."createdAt",s."quoteId" FOR UPDATE OF s SKIP LOCKED`);
-  if (!pending.length) return;
+  if (!pending.length) return false;
   // 先按稳定顺序锁住本页意向。正在办理的行留至下一轮，不能把未锁到误当作即时找货。
   const states = await tx.$queryRaw<WaitRow[]>(sql`SELECT i.* FROM rental_waitlist_intents i
     WHERE i."tenantId"=${tenantId} AND i."workspaceId"=${workspaceId} AND i.id IN (
@@ -62,8 +65,8 @@ async function reconcileWaitOrders(tx: WaitTx, scope: WaitScope, scan: { previou
         AND s."quoteId" IN (${join(pending.map(row => row.quoteId))})) ORDER BY i.id FOR UPDATE OF i SKIP LOCKED`);
   const proofs = (await waitOrderProofs(tx, scope, pending)).filter(row => !row.linked
     && pending.some(p => p.quoteId === row.quoteId && p.customerId === row.customerId && p.operationId === row.orderOperationId));
-  if (!proofs.length) return;
-  await completeWaitOrderLinks(tx, scope, proofs, states);
+  if (proofs.length) await completeWaitOrderLinks(tx, scope, proofs, states);
+  return true; // 持有选择锁，即使暂缺原件，也先释放再扫库存。
 }
 
 type OrderLink = Pick<Awaited<ReturnType<typeof waitOrderProofs>>[number],
@@ -438,12 +441,19 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     SELECT id,"locationId",fields,available,supply,"startAt","endAt" FROM rental_waitlist_intents WHERE "tenantId"=${row.tenantId}
       AND "workspaceId"=${row.workspaceId} AND id=${row.id} AND revision=${row.revision} AND supply=${row.supply}
   ), ${requiredPools(row)}, watched AS (
-    SELECT q.*,(o.result->>'supplyRecordedAt')::timestamp AS since
+    SELECT q.*,recorded.since
     FROM required q JOIN rental_waitlist_opportunities p ON p."tenantId"=${row.tenantId}
       AND p."workspaceId"=${row.workspaceId} AND p."intentId"=q.id AND p.supply=q.supply AND p."demandKey"=${row.demandKey}
     JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+    -- 只认原预览在 PG 写入的 UTC 墙钟，不能接受相对日期、带偏移的文本或早于查货的时点。
+    -- 缺证的旧记录留给下一次实际库存观察，不让一次坏转换中止整批或复用早先的释放流水。
+    CROSS JOIN LATERAL (SELECT CASE WHEN o.result->>'supplyRecordedAt'
+        ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?$'
+        AND pg_input_is_valid(o.result->>'supplyRecordedAt','timestamp without time zone')
+      THEN (o.result->>'supplyRecordedAt')::timestamp END AS since) recorded
     -- 组成在本轮机会产生后换版时不能用今天的套装倒推过去缺货。
-    WHERE q."bundleUpdatedAt" IS NULL OR q."bundleUpdatedAt"<p."observedAt"
+    WHERE recorded.since>=o."observedAt" AND recorded.since<${postgresUtc(before)}
+      AND (q."bundleUpdatedAt" IS NULL OR q."bundleUpdatedAt"<p."observedAt")
   ), losses AS (
     SELECT l.id,l."createdAt",NULL::text[] AS reservations FROM watched q
     JOIN rental_item_groups m ON m."tenantId"=${row.tenantId} AND m."workspaceId"=${row.workspaceId} AND m.id=q.item
@@ -479,7 +489,7 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
     -- 原报价先固定消费判定时刻，再 prepareOrder 生成订单和预占，两个时刻都必须在本轮观察之后。
     JOIN rental_quotes price ON price."tenantId"=ord."tenantId" AND price."workspaceId"=ord."workspaceId" AND price.id=ord."quoteId"
       AND price."consumedOrderId"=ord.id AND price."consumedAt">q.since AND price."consumedAt"<=ord."createdAt"
-      AND price."consumedAt" BETWEEN price."createdAt" AND price."expiresAt"
+      AND price."consumedAt">=price."createdAt" AND price."consumedAt"<price."expiresAt"
     LEFT JOIN rental_waitlist_selections s ON s."tenantId"=ord."tenantId" AND s."workspaceId"=ord."workspaceId"
       AND s."quoteId"=price.id
     LEFT JOIN rental_order_idempotency_records receipt ON receipt."tenantId"=s."tenantId" AND receipt."workspaceId"=s."workspaceId"
@@ -494,7 +504,7 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
         AND s."convertedAt"<price."expiresAt" AND s."convertedAt"<LEAST(ord."cancelledAt",r."expiresAt",reduction.at)
         AND pool->>'item'=q.item AND pool->>'place'=q."locationId" AND pool->>'mode'=m."inventoryMode"::text
         AND pool->'quantity'=to_jsonb(r.quantity) AND jsonb_typeof(pool->'ceiling')='number'
-        THEN (pool->>'ceiling')::numeric END
+        AND (pool->>'ceiling') ~ '^[0-9]{1,19}$' THEN (pool->>'ceiling')::numeric END
       WHEN m."inventoryMode" IN ('quantity','consumable') AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
         THEN b."onHandQuantity"-b."maintenanceQuantity" END AS capacity) bound
     WHERE r.quantity>0 AND r."startAt"<r."endAt" AND ${blocksAllWindows}
@@ -563,11 +573,15 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
   if (!scans) { scans = new Map(); waitOrderScans.set(access,scans); }
   const key = JSON.stringify([tenantId,workspaceId]), previous = scans.get(key);
   const scan: { previous?: WaitOrderScan; next?: WaitOrderScan } = { previous };
-  try {
-    await access.db.$transaction(async tx => {
+  // 拿到原单选择锁时先独立提交关联，跨店库存巡检超时不能回滚已核实的修复。
+  // 原作业的命名锁仍覆盖两个阶段；每个事务均重新进入当前授权并在退出前复权。
+  const run = (includeOrders: boolean) => access.db.$transaction(async tx => {
       await lockRentalBusinessTenant(tx, tenantId);
       await access.entitlement(tx, { tenantId, workspaceId }, RENTAL_INDUSTRY_FEATURES.waitlist);
-      await reconcileWaitOrders(tx, { tenantId, workspaceId },scan);
+      if (includeOrders && await reconcileWaitOrders(tx, { tenantId, workspaceId },scan)) {
+        await lockRentalBusinessTenant(tx, tenantId);
+        return "supply_pending";
+      }
       const expired = await tx.$queryRaw<WaitRow[]>(sql`WITH due AS MATERIALIZED (
           SELECT i.id,i.revision FROM rental_waitlist_intents i WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId}
             AND status IN ('paused','active') AND "expiresAt"<=(statement_timestamp() AT TIME ZONE 'UTC')
@@ -610,13 +624,17 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         WHERE p."tenantId"=${tenantId} AND p."workspaceId"=${workspaceId} AND p."intentId"=swept.interrupted
           AND p.supply=swept.supply AND p."dispatchedAt" IS NULL AND p.reason IS NULL`);
       await lockRentalBusinessTenant(tx, tenantId);
+      return "done";
     }, { isolationLevel: "ReadCommitted", timeout: 15000 });
+  try {
+    const phase = await run(true);
     // 只有原事务成功返回才发布进度。回滚或失联保持旧位置；迟到调用不能覆盖已经推进的扫描。
     // 读完本轮上界后清除位置，下次从头复核忙锁/缺证行以及后来新增的选择。
     if (scans.get(key) === previous) {
       if (scan.next) scans.set(key,scan.next);
       else scans.delete(key);
     }
+    if (phase === "supply_pending") await run(false);
   } catch (error) {
     // 未选装空间没有待触发业务，其他准入或数据异常仍由原调度器记录。
     if (!(error instanceof ForbiddenException) || (error.getResponse() as { code?: string }).code !== "RENTAL_INDUSTRY_NOT_ENABLED") throw error;

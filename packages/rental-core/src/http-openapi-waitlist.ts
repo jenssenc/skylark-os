@@ -1,7 +1,7 @@
 /** 与原 Guard 的封闭方法表对齐。客户端不接受员工、租户、空间或授权状态；操作号同时绑定请求头和正文。 */
 import { arrayOf, objectOf, clientOperation, ref, type SchemaObject, type ContractOperation } from "./http-openapi-contract";
 import { RENTAL_CURRENCY_CODES, RENTAL_PRICING_UNIT_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
-import { WAITLIST_NOTICE_REASONS, WAITLIST_STATUSES } from "./waitlist";
+import { WAITLIST_NOTICE_REASONS, WAITLIST_OMISSION_REASONS, WAITLIST_STATUSES } from "./waitlist";
 import { waitlistPermission } from "./http-waitlist-policy";
 import { ASSET_TIME_SUMMARY_SCHEMA } from "./http-openapi-asset-utilization";
 import { ASSET_REPORT_TAX_BASES } from "./asset-accounting-report";
@@ -98,6 +98,8 @@ const receipt = obj({ state: values("committed"), operationId: op, action: value
   intentId: id, revision: positive, status: state, delegationId: id, quote, orderId: id, duplicate: bool, batchId: id, opportunities: count,
   expiresAt: at, reserved: intent.reserved,
   associationPending: { ...bool, enum: [true], description: "原订单已成功，候补关联待补齐。仅核原单，不可重新下单。" },
+  notQueued: { ...arrayOf(obj({ intentId: id, revision: positive, opportunityId: id, reason: values(...WAITLIST_OMISSION_REASONS) })),
+    readOnly: true, description: "本次确认时未入队的原预览项。独立于入队人数及其当前投递状态；旧收据缺省，不据此推断全部入队或允许重发。" },
   notices: arrayOf(obj({ ...notice, intentId: id, notificationLogId: id,
     receiptQueryable: { ...bool, description: "有原服务商回执依据，可沿原通知管理查询，不表示送达或允许重发。" } },
     [...noticeFields,"intentId"])) }, ["state","operationId","action"]);
