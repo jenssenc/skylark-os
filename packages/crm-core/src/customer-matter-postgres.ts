@@ -4,6 +4,8 @@ import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
 import type { PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { CRM_CORE_ID, CrmError } from "./contracts";
 import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema } from "./customer-matter-contracts";
+import { CrmMatterBusinessRecordSchema } from "./customer-matter-business-contracts";
+import { crmMatterBusinessContext, type CrmMatterBusinessReader } from "./customer-matter-business";
 import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit, type CrmMatterRequestReader } from "./customer-matter-service";
 import { PostgresCrmCustomerRepository } from "./customer-postgres";
 import { resolveCrmCustomerId } from "./customer-merge-location";
@@ -19,10 +21,11 @@ const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) :
 export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
   database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
   observeRequest?: CrmMatterRequestReader<Tx>;
+  business?: CrmMatterBusinessReader<Tx>;
   authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
   authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
-    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; businessLinksAvailable?: boolean; revalidate(): Promise<void> }>;
 }): CrmMatterExecution {
   return { run: (request, work) => input.database.$transaction(async tx => {
     const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
@@ -46,6 +49,28 @@ export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransact
     };
     const unit: CrmMatterUnit = {
       parentRevision: record.revision, archived: record.archived,
+      businessLinksAvailable: lease.businessLinksAvailable,
+      businessOptions: row => input.business?.options(tx, crmMatterBusinessContext(request.principal, row, record.revision))
+        ?? Promise.resolve({ status: "unavailable" as const }),
+      observeBusiness: (row, source) => input.business?.observe(tx, { ...crmMatterBusinessContext(request.principal, row, record.revision), source })
+        ?? Promise.resolve({ status: "unavailable" as const }),
+      async businessLink(matterId, linkId) {
+        if (!lease.businessLinksAvailable) return;
+        const [stored] = await tx.$queryRaw<Array<{ revision: bigint | number; value: unknown }>>`SELECT "matter_revision" AS revision,value
+          FROM "crm_matter_business_links" WHERE "tenant_id"=${tenantId} AND "matter_id"=${matterId} AND "link_id"=${linkId}`;
+        if (!stored) return;
+        const value = CrmMatterBusinessRecordSchema.parse(json(stored.value));
+        if (value.matterId !== matterId || value.linkId !== linkId || value.matterRevision !== Number(stored.revision))
+          throw new CrmError("state_conflict", "项目关联原件与本事项修订不符");
+        return value;
+      },
+      async saveBusinessLink(record) {
+        if (!lease.businessLinksAvailable) throw new CrmError("state_conflict", "关联数据版本尚未准备");
+        const value = CrmMatterBusinessRecordSchema.parse(record);
+        if (await tx.$executeRaw`INSERT INTO "crm_matter_business_links" ("tenant_id","matter_id","link_id","matter_revision",value)
+          VALUES (${tenantId},${value.matterId},${value.linkId},${value.matterRevision},CAST(${JSON.stringify(value)} AS JSONB))` !== 1)
+          throw new CrmError("state_conflict", "项目关联原件未保存");
+      },
       async read(id) {
         // 已结束且未交接的历史不随负责人变更自动授权。
         const [row] = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where} AND id=${id} AND "owner_id"=${userId} FOR UPDATE`);

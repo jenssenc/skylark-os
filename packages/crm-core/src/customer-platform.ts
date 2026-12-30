@@ -4,7 +4,7 @@ import { isCoreVersionSupported, MemberCoreAssignmentSchema, type CoreBinding } 
 import { PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_HANDOFF_DATA_VERSION, CrmError } from "./contracts";
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CRM_HANDOFF_DATA_VERSION, CRM_MATTER_BUSINESS_DATA_VERSION, CrmError } from "./contracts";
 import type { CrmCustomerAccess, CrmCustomerExecutionRequest, CrmCustomerProfileRead, CrmStoredCustomerReceipt } from "./customer-ports";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import type { CrmHistoryCategory } from "./customer-history-contracts";
@@ -153,6 +153,7 @@ export function createCrmCustomerAuthority<Tx extends PlatformCoreTransaction>(i
           leadContactPoints: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.21" }),
           leadRecordsAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.27" }),
           mattersAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION }),
+          businessLinksAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_BUSINESS_DATA_VERSION }),
           handoffRequestsAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_HANDOFF_DATA_VERSION }),
           customerMergesAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.33" }),
           customerArchivesAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.34" }),
@@ -166,14 +167,14 @@ export function createCrmCustomerAuthority<Tx extends PlatformCoreTransaction>(i
           handoffTenant: Boolean(request.customerHandoff && current.dataScope === "all" && current.permissions.includes("crm:customer:read-tenant")
             && current.permissions.includes("crm:opportunity:transfer-tenant")) };
       };
-      const { user, profileRead, opportunityFields, historyCategories: categories, opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, mattersAvailable, handoffRequestsAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant } = await verify(false);
+      const { user, profileRead, opportunityFields, historyCategories: categories, opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, mattersAvailable, businessLinksAvailable, handoffRequestsAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant } = await verify(false);
       return { tenantId: user.tenantId, userId: user.id, scope: "own", profileRead, opportunityFields, historyCategories: categories,
-        opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, mattersAvailable, handoffRequestsAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant, revalidate: async () => {
+        opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, mattersAvailable, businessLinksAvailable, handoffRequestsAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant, revalidate: async () => {
         const current = await verify(true);
         if (current.profileRead !== profileRead || JSON.stringify(current.opportunityFields) !== JSON.stringify(opportunityFields)
           || JSON.stringify(current.historyCategories) !== JSON.stringify(categories) || current.handoffTenant !== handoffTenant
           || current.opportunityProjections !== opportunityProjections || current.leadContactPoints !== leadContactPoints || current.leadRecordsAvailable !== leadRecordsAvailable
-          || current.mattersAvailable !== mattersAvailable || current.handoffRequestsAvailable !== handoffRequestsAvailable || current.customerMergesAvailable !== customerMergesAvailable || current.customerArchivesAvailable !== customerArchivesAvailable
+          || current.mattersAvailable !== mattersAvailable || current.businessLinksAvailable !== businessLinksAvailable || current.handoffRequestsAvailable !== handoffRequestsAvailable || current.customerMergesAvailable !== customerMergesAvailable || current.customerArchivesAvailable !== customerArchivesAvailable
           || current.outreachIntentsAvailable !== outreachIntentsAvailable || current.outreachDeliveryAvailable !== outreachDeliveryAvailable || current.outreachRunsAvailable !== outreachRunsAvailable || current.outreachRulesAvailable !== outreachRulesAvailable || current.outreachPendingFeedbackAvailable !== outreachPendingFeedbackAvailable || current.archiveTenant !== archiveTenant)
           throw new CrmError("denied", "CRM 可访问范围已变化");
       } };

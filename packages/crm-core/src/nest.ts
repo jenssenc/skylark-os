@@ -1621,6 +1621,34 @@ export class CrmController {
     if (!this.customerMatters) throw new ServiceUnavailableException("当前宿主未装配客户事项");
     return this.customerMatters;
   }
+  @Post(CRM_HTTP.customerMatterBusinessOptions.path) @HttpCode(200)
+  customerMatterBusinessOptions(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.customerMatterBusinessOptions.params.parse(params);
+      return this.matterRuntime().businessOptions(who, { objectType: "customer", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterBusinessOptions.path) @HttpCode(200)
+  leadMatterBusinessOptions(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.leadMatterBusinessOptions.params.parse(params);
+      return this.matterRuntime().businessOptions(who, { objectType: "lead", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.customerMatterBusinessEvidence.path) @HttpCode(200)
+  customerMatterBusinessEvidence(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.customerMatterBusinessEvidence.params.parse(params);
+      return this.matterRuntime().businessEvidence(who, { objectType: "customer", objectId }, matterId, body);
+    });
+  }
+  @Post(CRM_HTTP.leadMatterBusinessEvidence.path) @HttpCode(200)
+  leadMatterBusinessEvidence(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => {
+      const { objectId, matterId } = CRM_HTTP.leadMatterBusinessEvidence.params.parse(params);
+      return this.matterRuntime().businessEvidence(who, { objectType: "lead", objectId }, matterId, body);
+    });
+  }
   @Post(CRM_HTTP.customerMatterRequestEvidence.path) @HttpCode(200)
   customerMatterRequestEvidence(@Param() params: unknown, @Body() body: unknown) {
     return this.invoke(who => {

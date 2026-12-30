@@ -19,6 +19,7 @@ export * from "./timeline-service";
 export * from "./manual-activity-service";
 export * from "./customer-task-service";
 export * from "./customer-matter-service";
+export * from "./customer-matter-business";
 export * from "./customer-handoff-service";
 export * from "./lead-ports";
 export * from "./lead-service";
