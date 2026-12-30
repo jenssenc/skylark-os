@@ -64,6 +64,10 @@ export interface TaskDeliveryEvidenceSource {
   /** Reauthorize the original members and ledger reads on this Native. Return
    * null for unavailable facts; throw on revoked access or changed identity. */
   readOn(tx: Prisma.TransactionClient, context: Readonly<{ scopeId: string; task: AiTaskPlanObservationDraft['task'];
+    /** Server-only original dispatch coverage, never a grant. A single-member
+     * collaboration still has a version; only standalone Tasks use null. */
+    memberTaskIds?: readonly string[];
+    collaboration?: Readonly<{ id: string; revision: number; planRevision: number }> | null;
     resourceOriginRunId: string | null; access: Access; signal: AbortSignal }>): Promise<TaskDeliveryEvidence | null>;
 }
 export type TaskDeliveryObservation = ThreeAxisDeliveryVerificationReport & Readonly<{
@@ -235,6 +239,8 @@ async function originalFacts(tx: Prisma.TransactionClient, readOn: TaskDeliveryE
   if (signal.aborted) throw unavailable();
   const resourceOriginRunId = goal?.budgetCeiling.resourceOriginRunId ?? null;
   const raw = structuredClone(await readOn(tx, { scopeId, task: structuredClone(task), resourceOriginRunId,
+    memberTaskIds: [...members],
+    collaboration: group ? { id: group.id, revision: group.revision, planRevision: group.planRevision } : null,
     access: structuredClone(access), signal }));
   if (raw == null) return missingFacts('unavailable');
   if (raw.scopeId !== scopeId || raw.taskId !== taskId) throw new AiTaskRepositoryError('AI_ACCESS_DENIED');
