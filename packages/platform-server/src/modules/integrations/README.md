@@ -90,7 +90,7 @@ webhooks: {
 | [凭据保管](../../common/secret-box.ts)、[出站校验](../../common/outbound-url.ts) | 原 AES-GCM v1/v2 信封、历史密钥与稳定指纹，原 HTTPS／DNS／重定向限制 |
 | [连接测试](tenant-integration.connectivity.service.ts)、[支付探针](integration-probe.ts) | 先核配置与修订，再原子占用 30 秒窗口，供应商错误按原安全投影返回 |
 | [短信运行](tenant-integration.runtime.service.ts)、[投递结果](../../common/notification-delivery.ts) | 阿里云／腾讯云的原发送和原回执查询，unknown 保留原操作 |
-| [提供方运输](../../common/provider-http.ts)、[固定连接](../../common/pinned-http.ts) | 短信和 Webhook 共用固定连接，验证原域名，拒绝重定向和超限正文 |
+| [提供方运输](../../common/provider-http.ts)、[固定连接](../../common/pinned-http.ts) | 短信、支付、对象存储与 Webhook 共用固定连接，验证原域名，拒绝重定向和超限正文 |
 | [邮箱运行](tenant-email.runtime.service.ts)、[SMTP](smtp-transport.ts)、[IMAP](imap-reader.ts)、[安全邮件解析](inbound-mail-codec.ts) | `/integration-email`、`/integration-smtp`、`/integration-imap`、`/integration-inbound-mail`共用原加密连接、投递结果、只读收信和文本投影 |
 | [对象存储](object-storage.provider.service.ts)、[OSS V4](aliyun-oss-v4.ts) | 原 OSS／COS／S3 签名与受控 HTTP，连接测试使用随机对象 HEAD |
 | [支付运输](payment-provider-transport.ts)、[Stripe验签](stripe-signature.ts)、[回调限流](payment-webhook-rate-limit.ts) | 原RSA/HMAC签名、精确微信验签材料、受控请求、供应商错误分类和只读连接探针，业务资金及回调归属由实际Core裁定 |
@@ -141,7 +141,9 @@ IMAP 使用 `EXAMINE` 和 `BODY.PEEK`。超过 1 MB 的邮件只读取最多 64 
 
 `PaymentProviderTransport`提供原支付宝查询/关闭、微信签名请求与响应验证、Stripe live REST请求和连接探针。它的实例由所选宿主或业务应用持有，配置来自同一公共集成服务。业务创建请求携带所属Core已经裁定的金额、币种和原操作编号。
 
-微信按精确的证书序列号或公钥ID选择材料，校验原始请求/响应和时间戳。Stripe回调复用原HMAC、v1签名及时间容差。请求保留HTTPS/出站地址校验、重定向限制、超时和响应读取清理。
+支付宝预创建、查询、关闭、退款和单笔退款查询通过同一入口签发，时间按北京时间填写。[同步验签](alipay-response.ts)直接取原 JSON 业务节点验 RSA2，拒绝重复字段、错误节点与原交易不符的结果。微信按原证书序列号或公钥 ID 校验时间和报文，再核商户、应用、订单、币种及金额。Stripe 对原始回调字节验 HMAC，重复时间戳、超窗及非完整签名均无效。支付请求的 10 秒期限含地址解析、连接和正文，响应上限 256 KiB，异常不返回提供方原文。
+
+[Rental 支付与退款](../../../../rental-core/src/postgres-payment-runtime.ts)沿原支付单、退款单、回调事件和资金事务核收。支付宝退款申请的累计 `refund_fee` 与单笔查询的 `refund_amount` 分开核对。微信申请、查询和回调核原单号、交易号、退款号与两笔金额。Stripe 核原 Checkout、商户单号、币种、金额和真实模式。查询失败、缺原回执或结果不明时保留占用，只查原单。协议依据：[支付宝退款查询](https://opendocs.alipay.com/open/02ekft.md)、[退款流程](https://opendocs.alipay.com/open/01dcc0.md)、[微信单笔退款查询](https://pay.weixin.qq.com/doc/v3/merchant/4012810601)。
 
 微信 V3 通知的 `resource.ciphertext` 是密文与末尾16字节 GCM 标签一起 Base64 编码；解包沿这个原格式，AAD可缺省或为空。付款和退款仍先对原始报文验签，再由业务 Core 核金额、原操作和当前事实。[微信官方解密说明](https://pay.wechatpay.cn/doc/v3/merchant/4012071382)
 
