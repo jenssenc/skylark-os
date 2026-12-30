@@ -17,6 +17,7 @@ import type { AiTaskTransactionBoundary } from './task-transactions';
 
 type Tx = Prisma.TransactionClient;
 type Root = Prisma.AiCollaborationGetPayload<{}>;
+export type AiCollaborationPolicySource = Readonly<Pick<Root, 'templateId' | 'templateVersion' | 'policySnapshot' | 'policyHash'>>;
 const integer = (max: number) => z.number().int().min(1).max(max);
 const resources = z.object({ steps: integer(1000), calls: integer(256), active_ms: integer(86400000),
   output_bytes: integer(16777216) }).strict();
@@ -117,7 +118,7 @@ function validateLimits(policy: Omit<AiCollaborationPolicySnapshot, 'roles'> & {
 }
 
 /** 结清原账不再要求当前安装；仍校验原引用、完整政策指纹与保存时相同的额度约束。 */
-export function readAiCollaborationPolicySnapshot(root: Readonly<Root>): AiCollaborationPolicySnapshot {
+export function readAiCollaborationPolicySnapshot(root: AiCollaborationPolicySource): AiCollaborationPolicySnapshot {
   try {
     if (!aiCollaborationOriginalReference(root)) return readAiCollaborationOriginalPolicy(root);
     return validateInstalledPolicy(installedPolicy.parse(root.policySnapshot));
@@ -126,7 +127,7 @@ export function readAiCollaborationPolicySnapshot(root: Readonly<Root>): AiColla
 
 /** A live policy may stop work. It cannot replace a running root's policy or
  * turn an old limit into today's larger limit. */
-export function readAiCollaborationOriginalPolicy(root: Readonly<Root>) {
+export function readAiCollaborationOriginalPolicy(root: AiCollaborationPolicySource) {
   if (!root.policySnapshot || !root.policyHash || requestFingerprint(root.policySnapshot) !== root.policyHash) throw unavailable();
   try { return parseAiCollaborationPolicy(root.policySnapshot); } catch { throw unavailable(); }
 }
