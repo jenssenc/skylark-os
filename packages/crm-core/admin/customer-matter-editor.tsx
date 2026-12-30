@@ -6,12 +6,15 @@ import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
   crmMatterReferences, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
+import { MatterBusinessChoice } from "./customer-matter-business";
+import type { CrmMatterBusinessChoice } from "@rental-os/crm-core/contracts";
 import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
 
 export type MatterEdit = { parent: number } & ({ action: "create" } | { action: ChangeCrmMatter["action"]; row: CrmMatter });
 export type MatterCommand = ReturnType<typeof CreateCrmMattersSchema.parse> | ChangeCrmMatter;
 export const actions = {
+  business_link: ["关联或更正项目原单", "Link or correct project orders"], business_unlink: ["解除一项项目关联", "Release one project association"],
   create: ["登记客户事项", "Record requests"], promise: ["登记我方承诺", "Record our commitment"], reschedule: ["双方改约", "Change by agreement"],
   reply: ["登记实际答复", "Record an actual reply"], reply_confirmation: ["登记客户确认", "Record customer confirmation"],
   request_link: ["关联岗位原请求", "Link an original request"], request_release: ["独立解除一项等待", "Release one wait"],
@@ -52,6 +55,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   const [containerType, setContainerType] = useState(""), [containerId, setContainerId] = useState("");
   const [question, setQuestion] = useState(""), [recipientRole, setRecipientRole] = useState(""), [waitKind, setWaitKind] = useState("");
   const [requestDisposition, setRequestDisposition] = useState(""), [requiredResult, setRequiredResult] = useState(false);
+  const [businessSource, setBusinessSource] = useState<CrmMatterBusinessChoice>();
+  const [businessLinkId, setBusinessLinkId] = useState("");
   const [reviews, setReviews] = useState(() => (action === "resolve" && row ? crmMatterReferences(row) : [])
     .map(item => ({ ...item, disposition: "", reason: "" })));
   const changeReview = (index: number, input: { disposition?: string; reason?: string }) =>
@@ -76,6 +81,8 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
     if (action === "reply_confirmation" && (!activity || !row?.lastReply)) throw Error("Original confirmation activity required");
     if (action === "request_release" && !activity) throw Error("Original activity required");
     const fields = action === "promise" ? { commitment: commitment(item) }
+      : action === "business_link" ? { ...businessSource, reason, replaces: businessLinkId || undefined }
+      : action === "business_unlink" ? { linkId: businessLinkId, reason }
       : action === "request_link" ? { request: { source: { coreId: coreId.trim(), tenantId: tenant?.tenantId,
         objectType: objectType.trim(), objectId: sourceId.trim(), revision: sourceRevision.trim(),
         container: containerType.trim() || containerId.trim() ? { type: containerType.trim(), id: containerId.trim() } : undefined },
@@ -119,6 +126,16 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
   return <Modal open destroyOnHidden title={title} footer={null} maskClosable={false} closable={!busy} onCancel={() => { if (!busy) setDiscard(true); }}>
     <UnsavedChangesGuard dirty busy={busy} />
     <div className="crm-uxd-stack" onKeyDown={event => { if (event.key === "Enter") event.stopPropagation(); }}>
+      {(action === "business_link" || action === "business_unlink") && row && <>
+        {action === "business_link" && <MatterBusinessChoice scope={scope} row={row} parentRevision={edit.parent}
+          value={businessSource} onChange={setBusinessSource} disabled={locked} />}
+        {choose(action === "business_link" ? t("新增或更正哪项原关联", "Add or replace an association") : t("解除哪项原关联", "Association to release"),
+          businessLinkId, setBusinessLinkId, [...(action === "business_link" ? [["", t("新增一项", "Add a new association")]] : []),
+            ...(row.businessLinks ?? []).filter(link => !link.released).map(link => [link.id, link.id + " · " + link.reason])])}
+        {field(t("本次关联或更正依据", "Evidence for this association or correction"), reason, setReason)}
+        <p>{t("只更正本项关联及依赖它的依据。答复期限、其他项目与等待保持，旧批准不能用于新关联。",
+          "Only this association and its dependent evidence change. Reply deadlines, other projects and waits remain. Old approvals do not authorize the new association.")}</p>
+      </>}
       {row && <p>{row.request} · v{row.revision}</p>}
       {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
       {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
@@ -256,7 +273,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSu
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
       {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
-        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult} onAction={submit} />
+        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource} onAction={submit} />
           <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
     </div>
   </Modal>;
