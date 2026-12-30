@@ -17,6 +17,10 @@ function crmStructure() {
     return bytes.toString("utf8");
   });
   const tables = postgresStructureFromMigrations(migrations);
+  if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_reply_confirmations_shape")
+    || !tables.find(table => table.name === "crm_customer_matter_versions")?.checks.some(check => check.name === "crm_matter_version_reply_confirmations_shape")
+    || !tables.find(table => table.name === "crm_customer_matter_operations")?.checks.some(check => check.name === "crm_matter_operation_reply_confirmation_shape"))
+    throw new Error("CRM 固定迁移缺少历次答复确认及同次收据约束");
   if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_waiting_dispositions_shape")
     || !tables.find(table => table.name === "crm_customer_matter_versions")?.checks.some(check => check.name === "crm_matter_version_waiting_dispositions_shape")
     || ["crm_matter_operation_waiting_disposition_shape", "crm_matter_operation_request_followup_shape", "crm_matter_operation_outstanding_shape"]

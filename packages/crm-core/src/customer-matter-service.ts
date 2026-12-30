@@ -10,6 +10,7 @@ import { acceptCrmMatterContinuation, verifyCrmMatterContinuation } from "./cust
 import { verifyCrmMatterFulfillment, verifyCrmMatterProgress } from "./customer-matter-fulfillment";
 import { checkCrmMatterTaskReviews, verifyCrmMatterTaskReviews } from "./customer-matter-task-review";
 import { releaseCrmMatterWaiting, restoreCrmMatterWaiting, verifyCrmMatterWaiting } from "./customer-matter-waiting";
+import { confirmCrmMatterReply, readCrmMatterReply } from "./customer-matter-reply-confirmation";
 import { CrmMatterTaskEvidenceQuerySchema, CrmMatterTaskEvidenceSchema, type CrmMatterTaskObservation } from "./customer-matter-contracts";
 import { CrmError, CrmIdSchema } from "./contracts";
 import { ChangeCrmMatterSchema, CreateCrmMattersSchema, CrmMatterHistoryQuerySchema, CrmMatterPageSchema,
@@ -28,6 +29,7 @@ export type CrmMatterRequestReader<Tx> = (tx: Tx, request: Pick<CrmMatterRequest
 }) => Promise<CrmMatterRequestObservation>;
 export interface CrmMatterUnit {
   parentRevision: number; archived: boolean;
+  replyConfirmationsAvailable?: boolean;
   waitingDispositionsAvailable?: boolean;
   taskClosureAvailable?: boolean;
   commitmentEvidenceAvailable?: boolean;
@@ -99,10 +101,7 @@ function advance(current: CrmMatter, change: ChangeCrmMatter, by: string, now: s
       next.lastReply = { ...change.reply, id: change.operationId, revision: next.revision, recordedBy: by, recordedAt: now };
       break;
     case "reply_confirmation":
-      if (!current.lastReply || current.lastReply.id !== change.replyId || current.lastReply.confirmation)
-        throw new CrmError("revision_conflict", "请核对本条答复和已有客户确认");
-      recorded(change.at, now, current.lastReply.at);
-      next.lastReply = { ...current.lastReply, confirmation: { by, at: change.at, recordedAt: now, evidence: change.evidence, activity: change.activity } };
+      // 选中的答复可能早于 lastReply，须在原事务读历史并单独留确认，不能覆盖当前最新答复。
       break;
     case "request_link": {
       if (current.requests?.some(item => coreObjectKey(item.source) === coreObjectKey(change.request.source)))
@@ -269,13 +268,23 @@ export class CrmCustomerMatterService {
     const read = () => this.run(principal, scope, "read", async unit => {
       const current = await this.current(unit, id);
       const row = current.revision === query.revision ? current
-        : query.revision < Number.MAX_SAFE_INTEGER ? (await unit.history(id, query.revision + 1, 1))[0]?.matter : undefined;
-      if (!row?.lastReply || row.revision !== query.revision || row.lastReply.id !== query.replyId)
+        : query.revision < current.revision && query.revision < Number.MAX_SAFE_INTEGER ? (await unit.history(id, query.revision + 1, 1))[0]?.matter : undefined;
+      if (!row || row.revision !== query.revision)
         throw new CrmError("not_found", "未核到原答复修订");
+      const selected = await readCrmMatterReply(unit, row, query.replyId, query.replyRevision);
       let fulfillment;
-      try { fulfillment = await verifyCrmMatterProgress(unit, current, { kind: "progress", replyId: query.replyId, revision: row.lastReply.revision }, this.now().toISOString()); }
+      try { fulfillment = await verifyCrmMatterProgress(unit, current, { kind: "progress", replyId: query.replyId, revision: selected.reply.revision }, this.now().toISOString()); }
       catch { /* 依据失效只保留员工登记，不将待核来源推断为履约。 */ }
-      return { reply: row.lastReply, fulfillment };
+      let confirmationEvidence: CrmMatterReplyEvidence["confirmationEvidence"] = "unavailable";
+      if (selected.reply.confirmation) {
+        try {
+          await unit.checkActivity(selected.reply.confirmation.activity, selected.reply.confirmation.at);
+          confirmationEvidence = "verified";
+        } catch (error) {
+          if (error instanceof CrmError && error.code === "revision_conflict") confirmationEvidence = "changed";
+        }
+      }
+      return { ...selected, fulfillment, confirmationEvidence };
     });
     const { reply } = await read(), unavailable = { state: "unavailable" as const };
     let stages: Pick<CrmMatterReplyEvidence, "channelAccepted" | "delivered"> = reply.channel === "message"
@@ -288,6 +297,8 @@ export class CrmCustomerMatterService {
     const latest = await read();
     return CrmMatterReplyEvidenceSchema.parse({ replyId: reply.id, revision: query.revision,
       employeeRecord: { by: reply.recordedBy, at: reply.recordedAt }, ...stages,
+      replyRevision: latest.reply.revision, recipient: latest.reply.recipient, confirmation: latest.reply.confirmation,
+      confirmationRecord: latest.confirmationRecord, confirmationEvidence: latest.confirmationEvidence,
       fulfillment: latest.fulfillment,
       customerConfirmation: latest.reply.confirmation ? "employee_recorded" : "unavailable" });
   }
@@ -455,8 +466,6 @@ export class CrmCustomerMatterService {
         await unit.checkActivity(command.activity, command.at);
       if ("action" in command && command.action === "reply" && command.reply.activity)
         await unit.checkActivity(command.reply.activity, command.reply.at, command.reply.channel);
-      if ("action" in command && command.action === "reply_confirmation")
-        await unit.checkActivity(command.activity, command.at);
       if ("action" in command && command.action === "request_link" && command.request.source.tenantId !== principal.tenantId)
         throw new CrmError("denied", "不能关联其他租户的岗位请求");
       if ("action" in command && command.action === "request_release")
@@ -467,6 +476,7 @@ export class CrmCustomerMatterService {
       const at = this.now().toISOString();
       let matters: CrmMatter[], previousDeadline: CrmMatterVersion["previousDeadline"], continuation: CrmMatterContinuation | undefined;
       let waitingDisposition: CrmMatterReceipt["waitingDisposition"];
+      let replyConfirmation: CrmMatterReceipt["replyConfirmation"];
       if ("items" in command) {
         recorded(command.source.occurredAt, at);
         const source = { ...command.source, id: this.id(), recordedBy: actorId };
@@ -478,6 +488,8 @@ export class CrmCustomerMatterService {
       } else if (target) {
         const current = await this.current(unit, target);
         let next = advance(current, command, actorId, at);
+        if (command.action === "reply_confirmation")
+          replyConfirmation = await confirmCrmMatterReply(unit, current, next, command, actorId, at);
         if (command.action === "waiting_release") waitingDisposition = await releaseCrmMatterWaiting(unit, current, next,
           command.waiting, actorId, at, item => this.verifyRequestDisposition(unit, current, item, principal.tenantId));
         if (command.action === "settle" && command.outcome === "fulfilled") {
@@ -543,7 +555,7 @@ export class CrmCustomerMatterService {
       } else throw new CrmError("state_conflict", "事项操作与原对象不一致");
       const requestResult = "action" in command && ["request_release", "request_result", "request_resume"].includes(command.action) && "requestId" in command
         ? matters[0].requests?.find(item => item.id === command.requestId) : undefined;
-      const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, continuation, waitingDisposition,
+      const receipt = CrmMatterReceiptSchema.parse({ operationId, scope, action, at, continuation, waitingDisposition, replyConfirmation,
         requestFollowup: unit.waitingDispositionsAvailable && requestResult && "expectedRevision" in command
           ? { expectedRevision: command.expectedRevision, requestId: requestResult.id, source: requestResult.source, disposition: requestResult.disposition ?? null } : undefined,
         outstanding: waitingDisposition || unit.waitingDispositionsAvailable && requestResult
