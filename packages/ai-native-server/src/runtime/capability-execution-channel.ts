@@ -7,6 +7,7 @@ import { hasEffectivePermission } from '@rental-os/platform-server/permission-ma
 import { isAiExtensibleProposalTarget } from '@rental-os/platform-contracts';
 import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import type { AiTaskRunnerLease } from '@rental-os/platform-server/ai-runtime';
+import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { readCurrentAiTaskFirstEffectIn } from '../task-measured-effects';
 
 export type RuntimeCapabilityEffectLevel = 'read' | 'simulate' | 'draft' | 'commit';
@@ -61,6 +62,11 @@ export type RuntimeTenantConfigurationSnapshot = Readonly<{
 export type RuntimePrincipalSnapshot = Readonly<{
   tenantId: string;
   userId: string;
+  /** Original server authority's current actor/audience represented by this
+   * member in this scope. A delegated identity requires the original live
+   * relationship/policy check; never echo a Task or request to supply it.
+   * Missing evidence cannot bind formal commit/receipt authority. */
+  executionIdentity?: Readonly<Pick<AiExecutionContext, 'audience' | 'actor'>>;
   roleIds: readonly string[];
   effectivePermissions: readonly string[];
   workspaceId?: string;
@@ -754,6 +760,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
   type Selection = Awaited<ReturnType<typeof resolveCurrentProjection>>;
   const samePrincipal = (a: RuntimePrincipalSnapshot, b: RuntimePrincipalSnapshot) =>
     a.tenantId === b.tenantId && a.userId === b.userId && a.workspaceId === b.workspaceId
+    && computeCanonicalPayloadHash(a.executionIdentity ?? null) === computeCanonicalPayloadHash(b.executionIdentity ?? null)
     && a.businessScope?.kind === b.businessScope?.kind
     && (a.businessScope?.kind !== 'container' || b.businessScope?.kind === 'container'
       && a.businessScope.type === b.businessScope.type && a.businessScope.id === b.businessScope.id);
@@ -814,6 +821,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
   }
 
   type CommitExecutor<Input, Output> = (tx: CommitTx, args: Readonly<{ input: Input; idempotencyKey: string;
+    principal: RuntimePrincipalSnapshot;
     expectedRevision: string; projectionPolicy: string; signal?: AbortSignal }>) => Promise<Output>;
   async function executeCommit<Input, Output>(request: CommitPathExecutionRequest<Input>,
     executor: CommitExecutor<Input, Output>, currentTransaction?: CommitTx): Promise<CommitPathExecutionResult<Output>> {
@@ -869,7 +877,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           assertLive(signal);
           const current = await revalidate(selection, request.capability, tx);
           await verifyEvidence(current, request, tx, undefined, binding);
-          await revalidate(current, request.capability, tx);
+          const executing = await revalidate(current, request.capability, tx);
           assertLive(signal);
           if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
           const first = await requireCommitFirstEffectIn(tx, binding, descriptor);
@@ -879,6 +887,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           consumed.add(first.markerId); consumedCommitCallbacks.set(tx, consumed);
           started = true;
           const result = await executor(tx, {
+            principal: structuredClone(executing.principal),
             input: request.input,
             idempotencyKey: request.idempotencyKey,
             expectedRevision: request.expectedRevision,
@@ -1068,6 +1077,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         idempotencyKey: string;
         reconcileRead: RuntimeCapabilityRef;
         projectionPolicy: string;
+        principal: RuntimePrincipalSnapshot;
         signal?: AbortSignal;
       }>) => Promise<Output>,
       transaction?: CommitTx,
@@ -1095,6 +1105,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       }
       assertLive(signal);
       const output = await reader({
+        principal: structuredClone(principal),
         idempotencyKey: request.idempotencyKey,
         reconcileRead: structuredClone(commitDescriptor.reconcileRead),
         projectionPolicy: readDescriptor.projectionPolicy,

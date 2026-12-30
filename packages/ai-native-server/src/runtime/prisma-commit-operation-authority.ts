@@ -23,7 +23,7 @@ import { isAiTaskPlanVersion } from '@rental-os/platform-contracts/ai-goal-plan'
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '../task-transactions';
 import { CapabilityChannelError, requireOriginalCommitApprovalBinding, isOriginalCommitCallbackConsumed, type OriginalCommitApprovalBinding,
-  type OriginalReceiptObservation, type RuntimeCapabilityRef } from './capability-execution-channel';
+  type OriginalReceiptObservation, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './capability-execution-channel';
 import type {
   OriginalCommitOperationObservation,
   OriginalCommitOperationReference,
@@ -75,6 +75,12 @@ export interface PrismaOriginalCommitOperationPorts<Output> {
     operation: 'read_step_terminal' | 'transition_task',
     tx?: Prisma.TransactionClient,
   ) => Promise<AiExecutionContext>;
+  /** Original read-only server authority for a member representing a different
+   * actor/kind. Recheck the actual relationship/policy for this exact operation
+   * and Native; IDs, the supplied projection and a stored mandate alone are no
+   * proof. Absence denies that mapping, without borrowing write authority for reads. */
+  readonly assertPrincipalRelationship?: (context: AiExecutionContext, principal: RuntimePrincipalSnapshot,
+    operation: 'read_step_terminal' | 'transition_task', tx?: Prisma.TransactionClient, signal?: AbortSignal) => Promise<void>;
   readonly coreReceipts: CoreOriginalCommitReceiptPort<Output>;
   /** Optional held read participant. Receipt reads need no currentRun lease. */
   readonly readTransactions?: AiTaskTransactionBoundary<Prisma.TransactionClient>;
@@ -151,6 +157,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     mode: 'read_step_terminal' | 'transition_task',
     tx?: Prisma.TransactionClient,
     signal?: AbortSignal,
+    principal?: RuntimePrincipalSnapshot,
   ) => {
     if (!reference || [reference.tenantId, reference.taskId, reference.runId, reference.stepId,
       reference.idempotencyKey, reference.capability?.id, reference.capability?.version]
@@ -166,6 +173,19 @@ export function createPrismaOriginalCommitOperationSource<Output>(
     const access = aiTaskAccessFromContext(context, reference.taskId, wall);
     if (!access.scope.tenantId || access.scope.tenantId !== reference.tenantId) {
       throw new CapabilityChannelError('AI_ACCESS_DENIED', '原操作租户范围与当前执行主体不一致');
+    }
+    // Both authorities must describe the same current represented identity.
+    // Member IDs alone cannot identify a customer, purpose or delegated actor.
+    if (principal !== undefined && (!principal.executionIdentity
+      || principal.tenantId !== access.scope.tenantId
+      || (principal.workspaceId ?? null) !== access.scope.workspaceId
+      || principal.executionIdentity.audience !== context.audience
+      || requestFingerprint(principal.executionIdentity.actor) !== requestFingerprint(context.actor)))
+      throw new CapabilityChannelError('AI_ACCESS_DENIED', '通道当前主体、用途或范围与原任务权威不一致');
+    if (principal && (context.actor.kind !== 'user' || context.actor.userId !== principal.userId)) {
+      if (typeof ports.assertPrincipalRelationship !== 'function')
+        throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原服务端核实的当前代表关系');
+      await ports.assertPrincipalRelationship(structuredClone(context), structuredClone(principal), mode, tx, signal);
     }
     const taskQuery = {
       where: access.where,
@@ -319,15 +339,17 @@ export function createPrismaOriginalCommitOperationSource<Output>(
   };
 
   async function readSnapshot(reference: OriginalCommitOperationReference, signal?: AbortSignal,
-    native?: Prisma.TransactionClient, expectedReconcileRead?: RuntimeCapabilityRef): Promise<OriginalCommitOperationObservation<Output>> {
+    native?: Prisma.TransactionClient, expectedReconcileRead?: RuntimeCapabilityRef,
+    principal?: RuntimePrincipalSnapshot): Promise<OriginalCommitOperationObservation<Output>> {
     reference = structuredClone(reference);
+    principal = structuredClone(principal);
     const reconcileRead = requireReconcileCapability(reference.capability, structuredClone(expectedReconcileRead));
-    const before = await inspectSnapshot(native ?? ports.db, reference, 'read_step_terminal', native, signal);
+    const before = await inspectSnapshot(native ?? ports.db, reference, 'read_step_terminal', native, signal, principal);
     const coreObservation = structuredClone(
       native ? await ports.coreReceipts.readOriginalReceiptIn!(native, structuredClone(reference), signal)
         : await ports.coreReceipts.readOriginalReceipt(structuredClone(reference), signal),
     );
-    const after = await inspectSnapshot(native ?? ports.db, reference, 'read_step_terminal', native, signal);
+    const after = await inspectSnapshot(native ?? ports.db, reference, 'read_step_terminal', native, signal, principal);
     if (before.originalBindingHash !== after.originalBindingHash
       || requestFingerprint(requireReconcileCapability(reference.capability)) !== requestFingerprint(reconcileRead)) {
       throw new CapabilityChannelError('AI_REVISION_CONFLICT', '读取原操作期间原登记、批准消费或读取绑定已变化');
@@ -411,21 +433,21 @@ export function createPrismaOriginalCommitOperationSource<Output>(
 
   const source: OriginalCommitOperationSource<Output> = {
     assertReconcileRead,
-    async read(reference, signal, transaction, expectedReconcileRead) {
-      if (!transaction) return readSnapshot(reference, signal, undefined, expectedReconcileRead);
+    async read(reference, signal, transaction, expectedReconcileRead, principal) {
+      if (!transaction) return readSnapshot(reference, signal, undefined, expectedReconcileRead, principal);
       const readTransactions = ports.readTransactions ?? currentRun?.transactions;
       if (!isTransactionClient(transaction) || !readTransactions || !isStrictAiTaskTransactionBoundary(readTransactions)
         || typeof ports.coreReceipts.readOriginalReceiptIn !== 'function')
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少同一原 Native 的收据读口或任务参加者');
       return withRequiredHeldAiTaskTransaction(readTransactions, transaction, { kind: 'task_control', taskId: reference.taskId },
-        () => readSnapshot(reference, signal, transaction, expectedReconcileRead));
+        () => readSnapshot(reference, signal, transaction, expectedReconcileRead, principal));
     },
 
-    async assertCurrent(reference, observation, signal, transaction) {
+    async assertCurrent(reference, observation, signal, transaction, principal) {
       reference = structuredClone(reference); observation = structuredClone(observation);
       if (requestFingerprint(reference) !== requestFingerprint(observation.reference))
         throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作观察定位已变化');
-      const current = await source.read(reference, signal, transaction, observation.reconcileRead);
+      const current = await source.read(reference, signal, transaction, observation.reconcileRead, principal);
       if (current.originalBindingHash !== observation.originalBindingHash
         || requestFingerprint(current.reconcileRead) !== requestFingerprint(observation.reconcileRead)
         || observation.status === 'dispatchable' && current.status !== 'dispatchable'
@@ -434,11 +456,12 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作或当前原收据已变化');
     },
 
-    async assertDispatchableIn(tx, reference, observation, signal, checkpoints = [], approvalProof) {
+    async assertDispatchableIn(tx, reference, observation, signal, checkpoints = [], approvalProof, principal) {
       reference = structuredClone(reference); observation = structuredClone(observation);
       checkpoints = structuredClone(checkpoints);
       approvalProof = structuredClone(approvalProof);
-      if (observation.status !== 'dispatchable' || !isTransactionClient(tx)
+      principal = structuredClone(principal);
+      if (!principal || observation.status !== 'dispatchable' || !isTransactionClient(tx)
         || requestFingerprint(reference) !== requestFingerprint(observation.reference)
         || !currentRun || !isStrictAiTaskTransactionBoundary(currentRun.transactions)
         || !reference.actionId || typeof reference.expectedRevision !== 'string'
@@ -457,6 +480,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
           'transition_task',
           tx,
           signal,
+          principal,
         );
         if (
           task.status !== 'RUNNING' ||
