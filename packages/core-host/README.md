@@ -121,6 +121,8 @@ npm run build -w @rental-os/core-host
 
 事件包含原 `eventId`、租户/Core/操作键、`kind`、`itemKey`、安全 payload 与摘要、因果链和投递状态。唯一键为 `(tenantId, coreId, operationId, kind, itemKey)`：单项可取 `default` 或对象主键，批量/多 Mapping 扇出使用稳定对象或 `mappingId:stepId`，每项沿原键核对。payload 禁止凭据、完整文件正文和未授权跨租户数据，未知结果不能换键重做。
 
+`readOriginalItemsIn(reader, items, receiptReference)` 在原事务中一次核对同一租户、Core、操作及收据引用的全部投递项，按原清单顺序返回。由 Core 先核当前读权并从不可变的操作记录还原清单；逐项核对完整键、载荷摘要和因果链。缺项保持待核，多项、串项或改载拒绝。该读口只使用 `$queryRaw`，不补写事件。
+
 领取、dispatch 与失败变更保留原 worker/fencing/租期检查。目标已返回合法不可变 `deliveryReceipt` 时，`delivered` 核原完整键、`payloadHash`、因果链与收据引用，即使租期刚过也单调收敛到 delivered；重复相同收据只读返回，不同收据冲突。目标不可达保持 pending/unknown，不能显示为跨库已完成。[原生 PG 回归](test/postgres-outbox.test.cjs) · [平台宿主桥接](../platform-core-host/README.md#分池平台事实与短时执行租约)
 
 投递前已确认的拒绝保存为 `rejected`。原协作桥在读取平台事实、申请租约或最后复核时确认尚未调用目标，遇临时失联、版本冲突或租约过期，保留原事件为 `pending`，退避后按同一项目重新核权。缺原来源、原操作冲突或签发结果待核时只核原键。调度器收到本项目、同一持有者和代次的 `dispatching` 确认后才调用发送口；派发提交失应答或目标可能已执行时只核原收据。接收合法收据后，若并发领取使本地确认事务被数据库明确回滚，则沿同一收据重试一次本地写回。

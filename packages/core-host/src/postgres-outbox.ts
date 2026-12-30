@@ -169,7 +169,7 @@ function causality(value: unknown, eventId: string): PostgresCoreOutboxCausality
       || ids[0] !== original.rootEventId || ids.at(-1) !== original.causeEventId) return fail();
   return { ...original, eventIds: ids };
 }
-function statements(tx: CoreHostSqlTransaction, table: string) {
+function statements(tx: Pick<CoreHostSqlTransaction, "$queryRaw"> & Partial<Pick<CoreHostSqlTransaction, "$executeRaw">>, table: string) {
   const rewrite = (parts: TemplateStringsArray): TemplateStringsArray => {
     // Only the constructor's validated Core identifier replaces this constant;
     // every tenant/key/payload remains a prepared-statement parameter.
@@ -178,7 +178,10 @@ function statements(tx: CoreHostSqlTransaction, table: string) {
   };
   return {
     query<T>(parts: TemplateStringsArray, ...values: unknown[]): Promise<T> { return tx.$queryRaw<T>(rewrite(parts), ...values); },
-    execute(parts: TemplateStringsArray, ...values: unknown[]): Promise<number> { return tx.$executeRaw(rewrite(parts), ...values); }
+    execute(parts: TemplateStringsArray, ...values: unknown[]): Promise<number> {
+      if (!tx.$executeRaw) return fail();
+      return tx.$executeRaw(rewrite(parts), ...values);
+    }
   };
 }
 function native(tx: CoreHostSqlTransaction): void {
@@ -276,6 +279,31 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     return { event: same(recorded), duplicate: count === 0, commit: "not_observed" };
   }
   read(value: PostgresCoreOutboxKey): Promise<PostgresCoreOutboxEvent | null> { const key = this.key(value); return this.database.$transaction(tx => this.find(tx, key), OPTIONS); }
+
+  /** Read the complete immutable item set for one local receipt in its owning transaction.
+   * The Core supplies the original projection after checking the reader. Never repair a
+   * missing row from current mappings, including on a duplicate business request. */
+  async readOriginalItemsIn(reader: Pick<CoreHostSqlTransaction, "$queryRaw">,
+    values: readonly PostgresCoreOutboxInput[], receiptReference: string): Promise<PostgresCoreOutboxEvent[]> {
+    if (!reader || "$transaction" in reader || typeof reader.$queryRaw !== "function" || !Array.isArray(values) || !values.length) return fail();
+    const inputs = Array.from(values, value => this.input(value)), first = inputs[0];
+    const reference = text(receiptReference, 191), sql = statements(reader, this.table);
+    const rows = await sql.query<Record<string, unknown>[]>`SELECT * FROM __CORE_OUTBOX__
+      WHERE "tenantId"=${first.tenantId} AND "coreId"=${first.coreId} AND "operationId"=${first.operationId}
+      AND "operationReceiptReference"=${reference} LIMIT ${inputs.length + 1}`;
+    if (rows.length < inputs.length) return fail("unknown");
+    if (rows.length > inputs.length) return fail("conflict");
+    const remaining = new Map(rows.map(row => { const event = this.row(row); return [event.eventId, event]; }));
+    return inputs.map(input => {
+      const event = remaining.get(input.eventId);
+      if (!event || event.operationReceiptReference !== reference || event.payloadHash !== input.payloadHash
+        || Object.keys(this.key(input)).some(key => input[key as keyof PostgresCoreOutboxKey] !== event[key as keyof PostgresCoreOutboxKey])
+        || JSON.stringify(event.causalityChain) !== JSON.stringify(input.causalityChain)) return fail("conflict");
+      remaining.delete(input.eventId);
+      return event;
+    });
+  }
+
   private keys(tenantId: string, limit: number, unresolved: boolean): Promise<PostgresCoreOutboxKey[]> {
     text(tenantId, 191); if (integer(limit, 50) < 1) return fail();
     return this.database.$transaction(async tx => {

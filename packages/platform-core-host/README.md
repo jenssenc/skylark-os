@@ -248,6 +248,10 @@ SaaS 管理员沿原 operator 会话及 `system:tenant:manage` 权限，在“Co
 
 `createPlatformIsolatedCoreExecution` 在开启 Core 业务事务前签发默认 5 秒、至多 30 秒的 Ed25519 租约，并调用 `PlatformLocalLeaseVerifier.prepare`。Core 事务只执行本地验签、`clock_timestamp()` 有效期、主体 `authorityEpoch`、范围 `bindingRevision` 与原操作 `fencingToken` 水位检查，同时保存本 Core 业务、原 operations 收据与 Outbox。持有 Core 行锁和事务池连接期间不调用同步平台 RPC。撤权后的新请求无法取得租约；已签发的在途请求可在极短窗口内完成或进入 `unknown`，不承诺跨库行锁式即时线性化。[独立执行接点](src/platform-isolated-execution.ts) · [本地水位](src/platform-local-leases.ts)
 
+`outboxForOriginal(proof)` 返回单项时，沿用原租约项目键和 `eventId / delivery` 返回值。来源操作有多项投递时，以 `default` 取得来源业务租约，按原收据返回非空数组；每项有独立事件标识与稳定的非默认项目键。返回的 `items` 分别列出 `eventId、kind、itemKey、delivery`。目标各按本项核权。单项和批量的 `dispatching / unknown` 都显示待核，`pending / leased` 显示待投递。
+
+同笔业务审计已调用 `appendIn` 时复用已写项目；首次提交的任一项失败，整笔事务回滚。重复请求只读原清单。提交失应答后，使用 `createPlatformCoreOriginalReader` 核当前读权，在其回调内读取原操作并调用 [`readOriginalItemsIn`](../core-host/README.md#core-本地持久化-outbox)。不得根据当前映射重建项目或重新执行来源业务。
+
 平台租约与重放表由固定摘要的 [可选迁移材料](migrations/001-platform-bridge.sql) 提供，`readPlatformBridgeMigration` 和 `createPlatformBridgeDataPlan` 核原字节与物理结构。各 Core 使用 `postgresCoreLeaseWatermarkMigration(coreId)` 生成本 Core 的三张控制水位表，随其迁移和部署锁显式安装；这些表没有平台物理外键，标识符有界。请求期不自动建表，不在连接池中使用会话级状态。平台签名私钥只归平台，Core 仅持已配置的验证公钥；材料和水位缺失时拒绝执行。
 
 过期租约只在 `observeCoreLeaseOriginalForRenewal` 从可信 Core 原结果读口核实未落库、数据库确认过期且旧 writer 已受围栏约束后续签。平台释放事务再读取 Core 负观察，之后重新复权并 CAS 同一 `operationId`/`itemKey`/`requestSha256`，递增 `fencingToken`；不能使用另一项目的负证明。首次未 prepare 就过期也可沿同键恢复；已有收据、忙锁、缺表、恢复未就绪或不完整观察保持原结果核对，不把 TTL、空数组或断线作为重做许可。

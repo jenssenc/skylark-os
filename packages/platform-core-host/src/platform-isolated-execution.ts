@@ -14,13 +14,27 @@ export interface CoreLocalOperationProof<T> {
   /** The actual Core-owned immutable operation receipt, with its authorized safe projection. */
   receiptReference: string; receipt: T;
 }
-export function createPlatformIsolatedCoreExecution<Tx extends CoreHostSqlTransaction, Result>(input: {
+type LocalExecution<Tx extends CoreHostSqlTransaction, Result, Events> = {
   coreId: string; database: PostgresCoreOutboxDatabase<Tx>; bridge: PlatformExecutionBridge; outbox: PostgresCoreOutbox<Tx>;
   local: PlatformLocalLeaseVerifier<Tx>;
   readOriginalIn(tx: Tx, request: CoreExecutionLeaseRequest): Promise<CoreLocalOperationProof<Result> | undefined>;
-  outboxForOriginal(proof: CoreLocalOperationProof<Result>): PostgresCoreOutboxInput;
+  /** 从原业务收据还原完整清单，不从当前映射重新枚举。 */
+  outboxForOriginal(proof: CoreLocalOperationProof<Result>): Events;
   now?: () => number;
-}) {
+};
+type Delivery = { eventId: string; delivery: 'delivered' | 'unknown' | 'rejected' | 'pending' };
+type Item = Delivery & { kind: string; itemKey: string };
+type Executor<Tx, Result, Projection> = {
+  run(request: CoreExecutionLeaseRequest, work: (tx: Tx, lease: CoreExecutionLease) => Promise<void>):
+    Promise<{ state: 'committed'; receipt: Result; duplicate: boolean } & Projection>;
+};
+
+export function createPlatformIsolatedCoreExecution<Tx extends CoreHostSqlTransaction, Result>(
+  input: LocalExecution<Tx, Result, PostgresCoreOutboxInput>): Executor<Tx, Result, Delivery>;
+export function createPlatformIsolatedCoreExecution<Tx extends CoreHostSqlTransaction, Result>(
+  input: LocalExecution<Tx, Result, readonly PostgresCoreOutboxInput[]>): Executor<Tx, Result, { items: Item[] }>;
+export function createPlatformIsolatedCoreExecution<Tx extends CoreHostSqlTransaction, Result>(
+  input: LocalExecution<Tx, Result, PostgresCoreOutboxInput | readonly PostgresCoreOutboxInput[]>) {
   const now = input.now ?? Date.now;
   const alive = (lease: CoreExecutionLease) => {
     if (Date.parse(lease.issuedAt) > now() || Date.parse(lease.expiresAt) <= now())
@@ -48,19 +62,31 @@ export function createPlatformIsolatedCoreExecution<Tx extends CoreHostSqlTransa
           if (proof) original(parsed, proof);
           else { await work(tx, lease); proof = await input.readOriginalIn(tx, parsed); }
           proof = original(parsed, proof);
-          const event = input.outboxForOriginal(proof);
-          if (event.tenantId !== parsed.tenantId || event.coreId !== parsed.coreId || event.operationId !== parsed.operationId
-            || event.itemKey !== parsed.itemKey)
-            throw new PlatformBridgeError('operation_conflict', '本地Outbox不属于同一原Core操作');
-          const appended = await input.outbox.appendIn(tx, event);
-          if (appended.event.operationReceiptReference !== proof.receiptReference)
-            throw new PlatformBridgeError('operation_conflict', '本地Outbox与原业务收据引用不一致');
+          const { receiptReference, receipt } = proof;
+          const projection = input.outboxForOriginal(proof), batch = Array.isArray(projection);
+          const events: PostgresCoreOutboxInput[] = structuredClone(Array.isArray(projection) ? projection : [projection]);
+          // 来源的一笔业务使用自己的 default 租约。不得把单个项目的租约扩成整批；
+          // 各目标仍须按各自的映射、项目键和当前权限另取租约。
+          if (!events.length || batch && parsed.itemKey !== 'default'
+            || new Set(events.map(event => event.eventId)).size !== events.length
+            || new Set(events.map(event => JSON.stringify([event.kind, event.itemKey]))).size !== events.length
+            || events.some(event => event.tenantId !== parsed.tenantId || event.coreId !== parsed.coreId
+              || event.operationId !== parsed.operationId || (batch ? event.itemKey === 'default' : event.itemKey !== parsed.itemKey)))
+            throw new PlatformBridgeError('operation_conflict', '本地Outbox项目与原Core操作不一致');
+          // 同一事务中的业务审计可能已经追加部分或全部项目。旧收据则只核原账，绝不补发。
+          if (!duplicate) for (const event of events) {
+            const appended = await input.outbox.appendIn(tx, event);
+            if (appended.event.operationReceiptReference !== receiptReference)
+              throw new PlatformBridgeError('operation_conflict', '本地Outbox与原业务收据引用不一致');
+          }
+          const originalItems = await input.outbox.readOriginalItemsIn(tx, events, receiptReference);
+          // dispatching 已越过派发确认点，可能已调用目标。与原待核队列一致，只读原收据。
+          const items = originalItems.map(({ eventId, kind, itemKey, state }): Item => ({ eventId, kind, itemKey,
+            delivery: state === 'dispatching' ? 'unknown' : state === 'leased' ? 'pending' : state }));
           // Core locks/transaction pool connection never wait for a platform RPC.
           await input.local.checkIn(tx, parsed, lease); alive(lease);
-          return { receipt: proof.receipt, duplicate, eventId: appended.event.eventId,
-            delivery: appended.event.state === 'delivered' ? 'delivered' as const
-              : appended.event.state === 'unknown' ? 'unknown' as const
-                : appended.event.state === 'rejected' ? 'rejected' as const : 'pending' as const };
+          return batch ? { receipt, duplicate, items }
+            : { receipt, duplicate, eventId: items[0].eventId, delivery: items[0].delivery };
         } catch (error) { callbackFailed = true; callbackFailure = error; throw error; }
       }, { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 });
       return { state: 'committed' as const, ...result };
