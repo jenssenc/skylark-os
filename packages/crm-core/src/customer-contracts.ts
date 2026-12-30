@@ -27,6 +27,7 @@ const renewalTime = z.string().datetime({ precision: 3 });
  * 只显示原单确认、异常、签收的有限摘要。计数缺失表示覆盖不足。 */
 export const CrmTransportQuerySchema = z.object({ expectedRevision: CrmRevisionSchema, selection: renewalHash.optional() }).strict();
 const coverage = z.enum(["complete", "partial"]), transportTime = z.string().datetime();
+const evidenceCoverage = z.enum(["complete", "partial", "unavailable"]);
 const transportCount = z.number().int().nonnegative().safe().nullable();
 /** 仅投影原合同时间与项目修订。当前预估、整单实际到货和跨 Core 项目关系另需原业务依据。 */
 export const CrmTransportContractTimingSchema = z.object({
@@ -37,19 +38,27 @@ export const CrmTransportContractTimingSchema = z.object({
 export const CrmTransportChoiceSchema = z.object({ selection: renewalHash, internalNumber: z.string().trim().min(1).max(80),
   enterpriseId: z.string().uuid(), orderId: z.string().uuid(), orderRevision: CrmRevisionSchema, acceptedAt: transportTime,
   orderUpdatedAt: transportTime.optional(), contractTiming: CrmTransportContractTimingSchema.optional() }).strict();
-/** 风险数只来自每类至多五条已核权的原记录。零不能证明全合同无风险，旧提供方缺此观察时保持未知。 */
+/** 风险数只来自每类至多五条已核权的原记录。本类不可核时留空，旧提供方缺观察时保持未知。
+ * 两类覆盖分别核定，零不能证明全合同无风险。 */
 const observedCount = z.number().int().min(0).max(5);
-export const CrmTransportObservedWindowSchema = z.object({ openIncidents: observedCount, disputedDeliveries: observedCount }).strict();
+export const CrmTransportObservedWindowSchema = z.object({ openIncidents: observedCount.nullable(), disputedDeliveries: observedCount.nullable() }).strict();
 export const CrmTransportSummarySchema = z.object({ selection: renewalHash, enterpriseId: z.string().uuid(), orderId: z.string().uuid(),
   orderRevision: CrmRevisionSchema, orderUpdatedAt: transportTime, acceptedAt: transportTime, mappingRevision: CrmRevisionSchema,
-  incidentCoverage: coverage, openIncidents: transportCount, incidentState: z.enum(["open", "resolved"]).nullable(),
+  incidentCoverage: evidenceCoverage, openIncidents: transportCount, incidentState: z.enum(["open", "resolved"]).nullable(),
   incidentCategory: z.enum(["refusal", "shortage", "damage", "delay", "loss", "return", "other"]).nullable(),
   incidentOccurredAt: transportTime.nullable(), incidentResolvedAt: transportTime.nullable(),
-  deliveryCoverage: coverage, pendingDeliveries: transportCount, disputedDeliveries: transportCount,
+  deliveryCoverage: evidenceCoverage, pendingDeliveries: transportCount, disputedDeliveries: transportCount,
   deliveryState: z.enum(["offered", "proxy_pending_verify", "proxy_disputed", "confirmed", "cancelled"]).nullable(),
   signedAt: transportTime.nullable(), contractTiming: CrmTransportContractTimingSchema.optional(),
   observedWindow: CrmTransportObservedWindowSchema.optional()
-}).strict();
+}).strict().superRefine((value, context) => {
+  const incidentMissing = value.incidentCoverage === "unavailable", deliveryMissing = value.deliveryCoverage === "unavailable";
+  if (incidentMissing && [value.openIncidents, value.incidentState, value.incidentCategory, value.incidentOccurredAt, value.incidentResolvedAt].some(field => field !== null)
+    || deliveryMissing && [value.pendingDeliveries, value.disputedDeliveries, value.deliveryState, value.signedAt].some(field => field !== null)
+    || value.observedWindow && (incidentMissing !== (value.observedWindow.openIncidents === null)
+      || deliveryMissing !== (value.observedWindow.disputedDeliveries === null)))
+    context.addIssue({ code: z.ZodIssueCode.custom, message: "不可核实的原来源须撤下状态、时间与计数" });
+});
 export const CrmTransportReviewSchema = z.object({ customerId: CrmIdSchema, revision: CrmRevisionSchema, observedAt: renewalTime,
   coverage, contracts: z.array(CrmTransportChoiceSchema).max(10), selected: CrmTransportSummarySchema.nullable() }).strict();
 export type CrmTransportReview = z.infer<typeof CrmTransportReviewSchema>;

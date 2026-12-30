@@ -69,9 +69,11 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
           || (deliveryCoverage === "complete") !== (disputedDeliveries !== null)
           || (deliveryState === "confirmed") !== (signedAt !== null) || (incidentState === "resolved") !== (incidentResolvedAt !== null)
           || (incidentState === null) !== (incidentOccurredAt === null) || (incidentState === null) !== (incidentCategory === null)) throw unavailable();
+        if (incidentCoverage === "unavailable" && (source.fields.incidentId !== null || source.fields.incidentRevision !== null)
+          || deliveryCoverage === "unavailable" && (source.fields.deliveryId !== null || source.fields.deliveryRevision !== null)) throw unavailable();
         const window = summary.data.observedWindow;
-        if (window && (incidentState === null && window.openIncidents !== 0
-          || deliveryState === null && window.disputedDeliveries !== 0
+        if (window && (incidentCoverage !== "unavailable" && incidentState === null && window.openIncidents !== 0
+          || deliveryCoverage !== "unavailable" && deliveryState === null && window.disputedDeliveries !== 0
           || incidentState === "open" && window.openIncidents === 0
           || deliveryState === "proxy_disputed" && window.disputedDeliveries === 0
           || incidentCoverage === "complete" && window.openIncidents !== openIncidents

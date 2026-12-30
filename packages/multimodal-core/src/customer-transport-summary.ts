@@ -1,6 +1,7 @@
 /** 供成员列出已成交运输合同并逐份核对。原企业客户、订单和签收异常逐项核权，
  * 不投影联系人、运价、签名、凭证或内部处置详情。单批签收不代表合同履约完毕。 */
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
+import { ZodError } from "zod";
 import { MultimodalError } from "./contracts";
 import type { ExceptionsContext } from "./exceptions/ports";
 import type { Delivery, Incident } from "./exceptions/contracts";
@@ -23,17 +24,17 @@ const windowSize = 5;
 function confirmedSignature(delivery: Delivery) {
   const { signature, proxy, state } = delivery;
   if (state !== "confirmed") {
-    if (signature || delivery.movementId || delivery.actual.length) throw denied();
+    if (signature || delivery.movementId || delivery.actual.length) return undefined;
     return null;
   }
-  if (!signature || !delivery.actual.length || Date.parse(signature.signedAt) < Date.parse(delivery.occurredAt)) throw denied();
+  if (!signature || !delivery.actual.length || Date.parse(signature.signedAt) < Date.parse(delivery.occurredAt)) return undefined;
   if (signature.method === "customer_platform") {
-    if (proxy || signature.signerUserId !== delivery.customerUserId) throw denied();
+    if (proxy || signature.signerUserId !== delivery.customerUserId) return undefined;
   } else {
     const check = proxy?.verification;
     if (!proxy || !check || check.decision !== "verify" || !check.document || check.sourceRevision + 1 !== delivery.revision
       || check.authorityId !== signature.authorityId || check.authorityRevision !== signature.authorityRevision
-      || proxy.receiptFileId && check.document.fileId !== proxy.receiptFileId || signature.signedAt !== proxy.signedAt) throw denied();
+      || proxy.receiptFileId && check.document.fileId !== proxy.receiptFileId || signature.signedAt !== proxy.signedAt) return undefined;
   }
   return signature.signedAt;
 }
@@ -113,27 +114,38 @@ export async function customerTransportSummaryIn(service: TransportService,
   const incidents: Incident[] = [], deliveries: Delivery[] = [];
   let signedAt: string | null = null;
   const read = async (kind: "incident" | "delivery") => {
-    const { rows, total } = await store.exceptions.page({ orderId, kind, offset: 0, limit: windowSize }, undefined,
-      { userId: access.userId, enterpriseId });
-    if (!Number.isSafeInteger(total) || total < 0 || rows.length !== Math.min(total, windowSize)) throw denied();
+    let page;
+    try {
+      page = await store.exceptions.page({ orderId, kind, offset: 0, limit: windowSize }, undefined,
+        { userId: access.userId, enterpriseId });
+    } catch (error) {
+      // 仅本类原证据的缺版、缺项和解码失败可独立撤下。授权拒绝及数据库/事务错误不能降级。
+      if (error instanceof ZodError || error instanceof MultimodalError
+        && ["not_found", "state_conflict", "revision_conflict"].includes(error.code)) return "unavailable";
+      throw error;
+    }
+    const { rows, total } = page;
+    if (!Number.isSafeInteger(total) || total < 0 || rows.length !== Math.min(total, windowSize)) return "unavailable";
     for (const record of rows) {
       if (record.value.orderId !== orderId || record.kind !== kind) throw denied();
       await service.exceptions.assertReadIn(context, record, enterpriseId);
-      if (record.kind === "incident") incidents.push(record.value);
-      else if (record.kind === "delivery") {
-        const at = confirmedSignature(record.value);
-        if (!deliveries.length) signedAt = at;
-        deliveries.push(record.value);
-      }
     }
+    // 全类核权后才发布观察，避免较后记录缺证时保留半批计数或旧签收时间。
+    const ownIncidents = rows.flatMap(record => record.kind === "incident" ? [record.value] : []);
+    const ownDeliveries = rows.flatMap(record => record.kind === "delivery" ? [record.value] : []);
+    const signatures = ownDeliveries.map(confirmedSignature);
+    if (signatures.some(at => at === undefined)) return "unavailable";
+    incidents.push(...ownIncidents);
+    deliveries.push(...ownDeliveries);
+    if (ownDeliveries.length) signedAt = signatures[0] ?? null;
     return rows.length === total ? "complete" : "partial";
   };
   // 原分页按修订时间、原号倒序。已见风险取自逐条核权后的窗口，全量计数仍以完整覆盖为前提。
   const incidentCoverage = await read("incident"), deliveryCoverage = await read("delivery");
   const incident = incidents[0], delivery = deliveries[0];
-  const observedOpenIncidents = incidents.filter(item => item.state === "open").length;
+  const observedOpenIncidents = incidentCoverage === "unavailable" ? null : incidents.filter(item => item.state === "open").length;
   const observedPendingDeliveries = deliveries.filter(item => item.state === "offered" || item.state === "proxy_pending_verify").length;
-  const observedDisputedDeliveries = deliveries.filter(item => item.state === "proxy_disputed").length;
+  const observedDisputedDeliveries = deliveryCoverage === "unavailable" ? null : deliveries.filter(item => item.state === "proxy_disputed").length;
   const version = ({ id, revision }: Incident | Delivery) => ({ id, revision });
   return { entityKind, orderId, orderRevision: order.revision, orderUpdatedAt: order.updatedAt, acceptedAt,
     // 原合同与已接受报价的时间分别投影。它们不能冒充当前运输预估或整单实际到货。
@@ -146,6 +158,7 @@ export async function customerTransportSummaryIn(service: TransportService,
     deliveryCoverage, pendingDeliveries: deliveryCoverage === "complete" ? observedPendingDeliveries : null,
     disputedDeliveries: deliveryCoverage === "complete" ? observedDisputedDeliveries : null,
     deliveryId: delivery?.id ?? null, deliveryRevision: delivery?.revision ?? null, deliveryState: delivery?.state ?? null,
-    signedAt, recordsHash: requestFingerprint({ acceptance, incidents: incidents.map(version), deliveries: deliveries.map(version) })
+    signedAt, recordsHash: requestFingerprint({ acceptance, incidentCoverage, deliveryCoverage,
+      incidents: incidents.map(version), deliveries: deliveries.map(version) })
   } satisfies Record<typeof transportSummaryFields[number], string | number | null>;
 }

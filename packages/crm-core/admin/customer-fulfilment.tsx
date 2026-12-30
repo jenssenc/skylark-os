@@ -58,15 +58,19 @@ function TransportStatus({ summary: row }: { summary: Summary }) {
   return <div className="crm-followup-item">
     {priority && <strong role="status">{text("有未解决异常或签收争议，先找履约负责人核实，再决定是否回访。",
       "An incident or signature dispute is open. Check with the service owner before follow-up.")}</strong>}
-    {observed ? <p>{text("本次可读窗口已见未结异常 ", "Open incidents observed in this readable window ")}{observed.openIncidents}
-      {" · "}{text("签收争议 ", "Signature disputes observed ")}{observed.disputedDeliveries}</p>
+    {observed ? <p>{text("本次可读窗口已见未结异常 ", "Open incidents observed in this readable window ")}{observed.openIncidents ?? text("待核", "Unverified")}
+      {" · "}{text("签收争议 ", "Signature disputes observed ")}{observed.disputedDeliveries ?? text("待核", "Unverified")}</p>
       : <p>{text("当前读口未提供窗口风险观察，较早记录仍需回原服务核实。",
       "This reader does not provide window risk observations. Check earlier records in the original service.")}</p>}
-    {row.incidentCoverage === "partial" ? <p>{text("异常记录仅显示一部分，未结总数待核。", "Incident coverage is partial. The open count is unknown.")}</p>
+    {row.incidentCoverage === "unavailable" ? <p role="status">{text("异常原版本或证据暂不可核实，状态和数量待核。已获权签收仍可单独核对。",
+      "Incident versions or evidence cannot be verified. State and counts are unknown. Authorized delivery evidence remains independent.")}</p>
+      : row.incidentCoverage === "partial" ? <p>{text("异常记录仅显示一部分，未结总数待核。", "Incident coverage is partial. The open count is unknown.")}</p>
       : <p>{text("未解决异常 ", "Open incidents ")}{row.openIncidents}</p>}
     {row.incidentCategory && row.incidentOccurredAt && <p>{text("最近更新的异常", "Last updated incident")} · {issue[row.incidentCategory]}
       {" · "}{time(row.incidentOccurredAt, "UTC")} · UTC · {row.incidentResolvedAt ? text("已处理于 ", "Resolved ") + time(row.incidentResolvedAt, "UTC") + " · UTC" : text("待处理", "Open")}</p>}
-    {row.deliveryCoverage === "partial" ? <p>{text("签收记录仅显示一部分，待核与争议总数未知。", "Partial delivery records. Pending and dispute totals are unknown.")}</p>
+    {row.deliveryCoverage === "unavailable" ? <p role="status">{text("签收原版本或证据暂不可核实，状态和数量待核。已获权异常仍可单独核对。",
+      "Delivery versions or evidence cannot be verified. State and counts are unknown. Authorized incidents remain independent.")}</p>
+      : row.deliveryCoverage === "partial" ? <p>{text("签收记录仅显示一部分，待核与争议总数未知。", "Partial delivery records. Pending and dispute totals are unknown.")}</p>
       : <p>{text("待签收或核验 ", "Pending or under review ")}{row.pendingDeliveries} · {text("签收争议 ", "Disputed ")}{row.disputedDeliveries}</p>}
     {row.deliveryState && <p>{text("最近更新的签收记录", "Last updated delivery")} · {delivery[row.deliveryState]}{row.signedAt && " · " + time(row.signedAt, "UTC") + " · UTC"}</p>}
     <p className="crm-uxd-note">{text("窗口没有已见风险不证明全合同无风险。单批签收、原服务处理、投诉解决、客户认可与恢复成交分别核对，签收不能关闭投诉或证明业务恢复。",
