@@ -191,8 +191,6 @@ function prepareCoreProject(input: CoreScaffoldOptions) {
   const tablePrefix = `core_${coreId.replace(/-/g, "_")}`;
   const namespaces = { api: `/api/cores/${coreId}`, permission: `${coreId}:item:read`,
     schema: `${coreId}.`, migration: `core.${coreId}.items.initial`, table: `${tablePrefix}_items` };
-  if (`${tablePrefix}_operation_item`.length > 64)
-    return fail("namespace_invalid", "create", "coreId", "派生 PostgreSQL 表/约束名超过 63 字符，请缩短 Core ID（最多 44 字符）");
   checkConflicts(workspace, target, coreId, packageName);
   const materials = platformMaterials(workspace, platformSource);
   const files = templateFiles({ CORE_ID: coreId, PACKAGE_NAME: packageName, TABLE: namespaces.table, TABLE_PREFIX: tablePrefix,
@@ -201,6 +199,15 @@ function prepareCoreProject(input: CoreScaffoldOptions) {
     DEPENDENCIES: json(materials.dependencies).trim(), DEV_DEPENDENCIES: json(materials.devDependencies).trim() });
   const migration = files.get("migrations/001-items.sql");
   if (!migration) throw new Error("Core 模板缺少原迁移");
+  // 只检查本包受控模板的命名声明。PG 会截断过长的名称，不能只估算某一个后缀。
+  const names = new Set<string>();
+  for (const [, name] of migration.toString("utf8").matchAll(/(?:CREATE (?:UNIQUE )?(?:TABLE|INDEX)|CONSTRAINT)\s+"([^"]+)"/g)) {
+    if (Buffer.byteLength(name) > 63)
+      return fail("namespace_invalid", "create", "coreId", "派生 PostgreSQL 名称 " + name + " 超过 63 字节，请缩短 Core ID");
+    if (!name.startsWith(tablePrefix + "_") || names.has(name))
+      return fail("namespace_invalid", "migrations/001-items.sql", "coreId", "模板的表、索引或约束名重复或不在本 Core 范围");
+    names.add(name);
+  }
   const manifestFile = files.get("src/manifest.ts");
   if (!manifestFile) throw new Error("Core 模板缺少清单工厂");
   files.set("src/manifest.ts", Buffer.from(manifestFile.toString("utf8").replace("MIGRATION_SHA256", hash(migration))));
