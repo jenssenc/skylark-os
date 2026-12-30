@@ -12,6 +12,15 @@ type Transport<Tx extends PlatformCoreTransaction & AutomationIdentityTransactio
 const changed = () => new CrmError("revision_conflict", "客户或运输依据已变化，请重新选择合同");
 const unavailable = () => new ServiceUnavailableException("当前无法核实运输依据，请返回原业务核对");
 const observedFields = ["observedOpenIncidents", "observedDisputedDeliveries"] as const;
+function sourceRecords(fields: Readonly<Record<string, unknown>>, partyId: string) {
+  const keys = ["incidentId", "incidentRevision", "deliveryId", "deliveryRevision"] as const;
+  const present = keys.filter(key => Object.hasOwn(fields, key));
+  if (!present.length) return undefined;
+  if (present.length !== keys.length) throw unavailable();
+  const record = (id: unknown, revision: unknown) => id === null && revision === null ? null : { id, revision };
+  return { partyId, incident: record(fields.incidentId, fields.incidentRevision),
+    delivery: record(fields.deliveryId, fields.deliveryRevision) };
+}
 function observedWindow(fields: Readonly<Record<string, unknown>>) {
   const present = observedFields.filter(key => Object.hasOwn(fields, key));
   if (!present.length) return undefined;
@@ -63,7 +72,8 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
         const summary = CrmTransportSummarySchema.safeParse({ selection, enterpriseId, orderId, orderRevision, orderUpdatedAt,
           acceptedAt, mappingRevision: mapping.revision, incidentCoverage, openIncidents, incidentState, incidentCategory,
           incidentOccurredAt, incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt,
-          contractTiming: contractTiming(source.fields), observedWindow: observedWindow(source.fields) });
+          contractTiming: contractTiming(source.fields), observedWindow: observedWindow(source.fields),
+          sourceRecords: sourceRecords(source.fields, partyId) });
         if (!summary.success || (incidentCoverage === "complete") !== (openIncidents !== null)
           || (deliveryCoverage === "complete") !== (pendingDeliveries !== null)
           || (deliveryCoverage === "complete") !== (disputedDeliveries !== null)

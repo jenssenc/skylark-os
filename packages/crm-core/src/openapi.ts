@@ -47,7 +47,7 @@ function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
       : schema === CrmOutreachPendingSchema || schema === CrmLeadOutreachPendingSchema ? "linked状态必须包含原关联结果；pending状态不得包含关联结果"
       : schema === CrmDiscoveryFieldsSchema ? "查询必须包含名称且字段不得重复"
       : schema === CRM_HTTP.agentResearchFindings.response ? "已登记及已核步骤不得超出原计划，步骤序号唯一，待核待办数不得超过本行已读待办数"
-      : schema === CrmTransportSummarySchema ? "不可核类须撤下状态、时间与计数，对应窗口计数留空，另一类观察独立保留" : undefined;
+      : schema === CrmTransportSummarySchema ? "不可核类须撤下状态、时间与计数，对应窗口计数留空，原记录引用与本类已核状态一致，另一类观察独立保留" : undefined;
     if (!rule || schema._def.effect.type !== "refinement") throw new Error("CRM OpenAPI 存在未登记的运行时转换或校验");
     return { ...crmOpenApiSchema(schema.innerType()), "x-crm-runtime-validation": rule };
   }
