@@ -1,5 +1,6 @@
 /** Public exports for long-lived DelegationMandate governance and independent EventWakeupBridge. */
 export { runDelegatedReadOn } from './read-round';
+export { createDelegatedRunHost, type DelegatedRunPorts } from './delegated-run';
 export { createReadMandates, type ReadMandateOptions } from './read-mandates';
 export { delegationBudgetPeriod, delegationCalendar, delegationCatchUpDeadline, delegationEscalationDeadlines,
   type ReadMandatePolicy } from './mandate-policy';

@@ -485,7 +485,8 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     const noModel = usage.readWithoutModel === true && mandate.autonomyBoundary === 'read'
       && period.maxInputTokens === 0 && period.maxOutputTokens === 0
       && usage.periodInputTokensUsed === 0 && usage.periodOutputTokensUsed === 0;
-    if (!mandate.policy && !noModel) return { allowed: false, reason: 'policy_tightened' };
+    if (!mandate.policy && !noModel || usage.readWithoutModel === true && mandate.autonomyBoundary !== 'read')
+      return { allowed: false, reason: 'policy_tightened' };
     if (!noModel && (wakeupLimit.maxInputTokens <= 0 || wakeupLimit.maxOutputTokens <= 0)) {
       return { allowed: false, reason: 'budget_tokens_exhausted' };
     }
@@ -506,6 +507,20 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
       budgetPeriod: Object.freeze(budgetPeriod.data),
       wakeupLimit: Object.freeze(wakeupLimit)
     };
+  }
+
+  /** Worker re-entry is pinned to one active interval, including after a
+   * pause/resume. It cannot convert a legacy read mandate into a job grant. */
+  async function authorizeOriginalDispatchIn(tx: Tx, original: Readonly<AiDelegationMandateDraft>) {
+    const frozen = structuredClone(original);
+    if (!validateAiDelegationMandateDraft(frozen) || !frozen.policy || !frozen.target?.revision
+      || frozen.status !== 'active' || frozen.revokedAt !== null || frozen.pauseReason !== null
+      || frozen.autonomyBoundary === 'read' || frozen.target.tenantId !== frozen.tenantId
+      || frozen.target.coreId !== frozen.presetRef.coreId || new Set(frozen.allowedCapabilities.map(c =>
+        JSON.stringify([c.id, c.version]))).size !== frozen.allowedCapabilities.length) return null;
+    const result = await authorizeMandateDispatchIn(tx, { tenantId: frozen.tenantId, mandateId: frozen.mandateId });
+    return result.allowed && result.budgetPeriod && requestFingerprint(result.mandate) === requestFingerprint(frozen)
+      ? { ...result, budgetPeriod: result.budgetPeriod } : null;
   }
 
   /** Original-receipt reconciliation path: decoupled from new-dispatch permission
@@ -607,6 +622,7 @@ export function createDelegationMandateService<Tx>(ports: DelegationMandateServi
     transitionMandate,
     readOriginalOperation,
     authorizeMandateDispatchIn,
+    authorizeOriginalDispatchIn,
     authorizeMandateReceiptReadIn
   });
 }

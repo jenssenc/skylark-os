@@ -30,6 +30,7 @@
     "src/configuration/tenant-model-settings-transport.ts",
     "src/configuration/text-capability-evidence.reader.ts",
     "src/delegation.ts",
+    "src/delegation/delegated-run.ts",
     "src/delegation/delegation-mandate.service.ts",
     "src/delegation/event-wakeup-bridge.ts",
     "src/delegation/index.ts",

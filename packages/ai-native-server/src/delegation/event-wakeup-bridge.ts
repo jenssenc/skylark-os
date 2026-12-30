@@ -83,6 +83,7 @@ export interface EventWakeupRunDispatcher<Tx> {
     mandate: Readonly<AiDelegationMandateDraft>;
     /** Bind these limits to the round. Gateway and task reservations still apply. */
     wakeupLimit: Readonly<AiDelegationQuotaSliceDraft>;
+    budgetPeriod?: Readonly<{ start: string; end: string }>;
     wakeupId: string;
     dispatchKey: string;
     eventKeys: readonly string[];
@@ -96,7 +97,7 @@ export interface EventWakeupRunDispatcher<Tx> {
 
 export interface EventWakeupBridgePorts<Tx> {
   store: EventWakeupBridgeStore<Tx>;
-  mandates: DelegationMandateService<Tx>;
+  mandates: Pick<DelegationMandateService<Tx>, 'authorizeMandateDispatchIn' | 'authorizeMandateReceiptReadIn'>;
   dispatcher: EventWakeupRunDispatcher<Tx>;
   clock(): string;
 }
@@ -304,7 +305,7 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
               || await ports.store.verifyTriggerIn(tx, liveMandate, item) !== 'current') throw new Error('AI_WAKEUP_BATCH_MISMATCH');
             seen.add(item.eventKey);
           }
-        } else if (liveMandate.concurrency.coalesceWindowMs > 0) {
+        } else if (liveMandate.autonomyBoundary === 'read' && liveMandate.concurrency.coalesceWindowMs > 0) {
           const openBatch = await ports.store.findOpenCoalesceBatchIn(tx, envelope.tenantId, liveMandate.mandateId, ports.clock());
           if (openBatch && (openBatch.mandateId !== liveMandate.mandateId || !validId(openBatch.batchId)
             || openBatch.eventKeys.includes(envelope.eventKey) || !openBatch.eventKeys.every(validId)
@@ -431,10 +432,11 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
         const dispatched = await ports.dispatcher.dispatchWakeupRunIn(tx, {
           mandate: gate.mandate,
           wakeupLimit: gate.wakeupLimit,
+          ...(gate.budgetPeriod && { budgetPeriod: gate.budgetPeriod }),
           wakeupId,
           dispatchKey,
           eventKeys: [...eventKeys],
-          envelope,
+          envelope: structuredClone(envelope),
           nextCausalityChain
         });
 
@@ -474,6 +476,11 @@ export function createAiEventWakeupBridge<Tx>(ports: EventWakeupBridgePorts<Tx>)
             dispatchKey, status: 'coalesced', batchId: envelope.eventKey
           });
         }
+        // Enqueue and event registration can themselves wait on locks. Roll
+        // back this entire Native if the original authorization window closed.
+        const recordedAt = Date.parse(ports.clock());
+        if (!(recordedAt >= dispatchAt) || !withinPeriod(envelope, recordedAt)
+          || gate.budgetPeriod && !(recordedAt < Date.parse(gate.budgetPeriod.end))) throw Error('AI_WAKEUP_WINDOW_CLOSED');
         outcomes.push({
           disposition: 'dispatched',
           mandateId: liveMandate.mandateId,
