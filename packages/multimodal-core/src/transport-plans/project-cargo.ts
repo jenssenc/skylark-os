@@ -14,10 +14,15 @@ import { restructureProjectCargo } from "./project-batches";
 export class ProjectPlansCargo {
   constructor(readonly workflow: ProjectPlansWorkflow) {}
   async ledgerIn(context: PlansContext, projectId: string) {
+    return (await this.ledgerFactsIn(context, projectId)).ledger;
+  }
+  async ledgerFactsIn(context: PlansContext, projectId: string) {
     const project = await this.workflow.project(context, projectId), repository = context.store.transportPlans.projects;
     const positions = await repository.records(projectId, "position"), movements = await repository.records(projectId, "movement"),
       reservations = await repository.records(projectId, "reservation"), holds = await repository.records(projectId, "hold");
-    return ProjectCargoLedger.parse({ projectId, projectRevision: project.revision, balances: projectCargoBalances(project, positions, movements, reservations, holds), positions, reservations, holds });
+    const ledger = ProjectCargoLedger.parse({ projectId, projectRevision: project.revision,
+      balances: projectCargoBalances(project, positions, movements, reservations, holds), positions, reservations, holds });
+    return { ledger, movements };
   }
   private async save(context: PlansContext, records: ProjectPlanRecord[]) {
     for (const record of records) await context.store.transportPlans.projects.save(record, record.value.revision - 1);

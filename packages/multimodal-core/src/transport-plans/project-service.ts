@@ -1,17 +1,17 @@
-/** 项目普通入口和同事务权威；参与企业读取本合同/保管范围，完整共同视图限当前协调授权或监管读权。 */
+/** 共同计划和逐段结果按当前授权读取。协调方只能查询本方保管明细，跨企业交接按批次展示实收。 */
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { MultimodalError } from "../contracts";
-import { ProjectCargoView, ProjectPlansOverview } from "./project-contracts";
+import { ProjectCargoView, ProjectContractProgress, ProjectPlansOverview } from "./project-contracts";
 import type { PlansWorkflow } from "./context";
 import type { PlansContext } from "./ports";
 import { planDenied } from "./context";
-import { ProjectPlansWorkflow } from "./project-context";
+import { ProjectPlansWorkflow, visibleApproval, visibleProjectPlan } from "./project-context";
 import { ProjectPlansVersions } from "./project-plans";
 import { ProjectPlansCargo } from "./project-cargo";
 import { prepareProjectPlan } from "./project-preparation";
 import { planConflict } from "./rules";
 import { ProjectCargoExecutionTransactions } from "./project-execution";
-import { ProjectHandoverCargoTransactions } from "./project-handover";
+import { ProjectHandoverCargoTransactions, projectHandoverProgress } from "./project-handover";
 import { EnterpriseProjectPage, EnterpriseProjectSummary, ProjectDirectoryQuery } from "../orders/project-directory-contracts";
 import { effectiveOrderAllocations } from "../orders/contract-obligations";
 import { validateProjectPlan } from "./project-rules";
@@ -55,9 +55,11 @@ export class MultimodalProjectPlansService {
   }
   overview(principal: CorePrincipal, enterpriseId: string, projectId: string) {
     return this.read(principal, enterpriseId, async context => {
-      const { project, orders, coordinates } = await this.workflow.authority(context, enterpriseId, projectId, false, true), all = coordinates || context.access.supervisionRead && context.access.dataScope === "all";
+      const { project, orders, coordinates } = await this.workflow.authority(context, enterpriseId, projectId, false, true);
+      const supervision = context.access.supervisionRead && context.access.dataScope === "all", all = coordinates || supervision;
       const contracts = orders.filter(value => all || value.enterpriseId === enterpriseId), ids = new Set(contracts.map(value => value.id));
       const plans = await context.store.transportPlans.projects.records(projectId, "plan");
+      await this.workflow.assertCurrentRead(context, enterpriseId, project, coordinates);
       return ProjectPlansOverview.parse({ projectId, projectRevision: project.revision, mode: project.mode, visibility: all ? "coordination" : "contract",
         contracts: contracts.map(value => ({ orderId: value.id, number: value.internalNumber, scopeTitle: value.projectScope!.service.title, scopeId: value.projectScope!.scopeId,
           scopeRevision: value.projectScope!.scopeRevision, orderRevision: value.revision, quoteId: value.quoteId, quoteVersion: value.quoteVersion,
@@ -70,7 +72,8 @@ export class MultimodalProjectPlansService {
           return { id: value.id, revision: value.revision, version: value.version, state: value.state, contractBasisCurrent, segments: value.segments.filter(segment => segments.has(segment.id)),
             flows: value.flows.filter(flow => flows.has(flow.id)).map(({ id, title, segmentId, sources, cargo }) => ({ id, title, segmentId, cargo,
               originLines: sources.length ? [] : cargo.map(({ lineId, unit }) => ({ lineId, unit })) })),
-            bindings, approvals: value.approvals.filter(approval => ids.has(approval.orderId)) }; }) });
+            bindings, approvals: value.approvals.filter(approval => ids.has(approval.orderId))
+              .map(approval => supervision ? approval : visibleApproval(approval, enterpriseId)) }; }) });
     });
   }
   prepare(principal: CorePrincipal, enterpriseId: string, projectId: string) {
@@ -79,22 +82,27 @@ export class MultimodalProjectPlansService {
       const plans = await context.store.transportPlans.projects.records(projectId, "plan"), current = plans.filter(value => value.state === "confirmed");
       if (plans.some(value => value.state === "draft")) planConflict("已有共同计划草稿，请编辑原稿，不能另建后继");
       if (current.length > 1 || plans.length && current.length !== 1) planConflict("原共同计划没有唯一当前版本，须核原结果");
+      await this.workflow.assertCurrentRead(context, enterpriseId, project, true);
       return prepareProjectPlan(project, orders, current[0]);
     });
   }
   plan(principal: CorePrincipal, enterpriseId: string, id: string) {
     return this.read(principal, enterpriseId, async context => {
-      const plan = await this.workflow.get(context, "plan", id), { coordinates } = await this.workflow.authority(context, enterpriseId, plan.projectId, false, true);
-      if (!coordinates && !(context.access.supervisionRead && context.access.dataScope === "all")) planDenied("完整共同计划仅向当前协调方开放，承接方请读自己的计划范围"); return plan;
+      const plan = await this.workflow.get(context, "plan", id);
+      const { project, coordinates } = await this.workflow.authority(context, enterpriseId, plan.projectId, false, true);
+      const supervision = context.access.supervisionRead && context.access.dataScope === "all";
+      if (!coordinates && !supervision) planDenied("完整共同计划仅向当前协调方开放，承接方请读自己的计划范围");
+      await this.workflow.assertCurrentRead(context, enterpriseId, project, coordinates);
+      return supervision ? plan : visibleProjectPlan(plan, enterpriseId, project);
     });
   }
   private async cargoScopeIn(context: PlansContext, enterpriseId: string, projectId: string) {
-    const { orders, coordinates } = await this.workflow.authority(context, enterpriseId, projectId, false, true);
+    const { project, orders, coordinates } = await this.workflow.authority(context, enterpriseId, projectId, false, true);
     const contracts = new Set(orders.filter(value => value.enterpriseId === enterpriseId).map(value => value.id));
-    const all = coordinates || context.access.supervisionRead && context.access.dataScope === "all";
+    const supervision = context.access.supervisionRead && context.access.dataScope === "all";
     const visible = (position: { custodianEnterpriseId: string; contractId: string }) =>
-      all || position.custodianEnterpriseId === enterpriseId && contracts.has(position.contractId);
-    return { all, contracts, visible };
+      supervision || position.custodianEnterpriseId === enterpriseId && contracts.has(position.contractId);
+    return { project, orders, coordinates, supervision, contracts, visible };
   }
   async assertPositionReadIn(context: PlansContext, enterpriseId: string, positionId: string) {
     await this.workflow.original.enterprise(context, enterpriseId, "plans:read");
@@ -104,11 +112,44 @@ export class MultimodalProjectPlansService {
   }
   ledger(principal: CorePrincipal, enterpriseId: string, projectId: string) {
     return this.read(principal, enterpriseId, async context => {
-      const scope = await this.cargoScopeIn(context, enterpriseId, projectId), ledger = await this.cargo.ledgerIn(context, projectId);
-      if (scope.all) return ProjectCargoView.parse({ visibility: "coordination", ledger });
+      const scope = await this.cargoScopeIn(context, enterpriseId, projectId);
+      const { project, orders, coordinates, supervision } = scope;
+      const { ledger, movements } = await this.cargo.ledgerFactsIn(context, projectId);
+      if (ledger.projectRevision !== project.revision) planConflict("项目已变化，请重新读取货物账");
       const positions = ledger.positions.filter(scope.visible), ids = new Set(positions.map(value => value.id));
-      return ProjectCargoView.parse({ visibility: "contract", projectId, positions,
-        reservations: ledger.reservations.filter(value => value.executorEnterpriseId === enterpriseId && scope.contracts.has(value.contractId)), holds: ledger.holds.filter(value => ids.has(value.positionId)) });
+      const reservations = ledger.reservations.filter(value => supervision || value.executorEnterpriseId === enterpriseId && scope.contracts.has(value.contractId));
+      const holds = ledger.holds.filter(value => supervision || ids.has(value.positionId) && value.responsibleEnterpriseId === enterpriseId
+        && scope.contracts.has(value.contractId));
+      if (!coordinates && !supervision) {
+        await this.workflow.assertCurrentRead(context, enterpriseId, project, false);
+        return ProjectCargoView.parse({ visibility: "contract", projectId, positions, reservations, holds });
+      }
+
+      const readProgress = this.workflow.dependencies().progressIn;
+      const progress: ProjectContractProgress[] = [];
+      if (readProgress) {
+        for (const order of orders) {
+          const row = ProjectContractProgress.parse(await readProgress(context, projectId, order.id));
+          if (row.orderId !== order.id || row.orderRevision !== order.revision) planConflict("合同版本已变化，请重新读取履约进度");
+          progress.push(row);
+        }
+      }
+      const plans = await context.store.transportPlans.projects.records(projectId, "plan");
+      const active = plans.filter(value => value.state === "confirmed");
+      if (active.length > 1) planConflict("共同计划缺少唯一确认版");
+      let handovers: ReturnType<typeof projectHandoverProgress> | undefined;
+      if (active.length) {
+        // 合同调整与后继计划之间仍可读原项目账，不能把旧版份额当成当前待交量。
+        try {
+          validateProjectPlan(active[0], project, orders);
+          handovers = projectHandoverProgress(active[0], plans, movements);
+        } catch (error) {
+          if (!(error instanceof MultimodalError && error.code === "state_conflict")) throw error;
+        }
+      }
+      await this.workflow.assertCurrentRead(context, enterpriseId, project, coordinates);
+      return ProjectCargoView.parse({ visibility: "coordination", ledger: { ...ledger, positions, reservations, holds },
+        progress: readProgress ? progress : undefined, handovers });
     });
   }
 }

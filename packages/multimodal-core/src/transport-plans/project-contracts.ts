@@ -1,6 +1,7 @@
 /** 项目计划和货物使用原计划表；项目归属与真实合同/保管企业分开，历史单合同合同保持闭合。 */
 import { z } from "zod";
 import { Id, PlatformId } from "../enterprise-contracts";
+import { FulfillmentStatusSchema } from "../exceptions/contracts";
 import { TransportEvidence, TransportQuantity, TransportReference, TransportRevision } from "../transport-resources/contracts";
 import { CargoBalance, CargoBatchSchema, CargoHoldSchema, CargoLine, CargoMeasurement, CargoMovementSchema, CargoPositionSchema, CargoReservationSchema, PlanFlow, PlanSegment, RestructureCargo } from "./contracts";
 import { ProjectTransferSnapshot } from "./project-execution-contracts";
@@ -14,6 +15,12 @@ export const ProjectPlanSchema = z.object({ ...stamp, state: z.enum(["draft", "c
   bindings: z.array(ProjectPlanBinding).min(1).max(1000), approvals: z.array(ProjectPlanApproval).max(1000), evidence: TransportEvidence,
   confirmedAt: At.nullable() }).strict();
 export type ProjectPlan = z.infer<typeof ProjectPlanSchema>;
+// 保存版须保留签认依据。共同视图只共享对方确认的合同版本和时点。
+const ProjectApprovalView = ProjectPlanApproval.partial({ by: true, evidence: true });
+export const ProjectPlanView = ProjectPlanSchema.partial({ createdBy: true, updatedBy: true }).extend({
+  approvals: z.array(ProjectApprovalView).max(1000)
+}).strict();
+export type ProjectPlanView = z.infer<typeof ProjectPlanView>;
 export const SaveProjectPlan = z.object({ operationId: Id, projectId: Id, expectedProjectRevision: TransportRevision, id: Id.optional(), expectedRevision: expected,
   basePlanId: Id.nullable(), segments: ProjectPlanSchema.shape.segments, flows: ProjectPlanSchema.shape.flows, bindings: ProjectPlanSchema.shape.bindings, evidence: TransportEvidence }).strict();
 export const ConfirmProjectPlan = z.object({ operationId: Id, expectedRevision: TransportRevision, orderIds: z.array(Id).min(1).max(1000), evidence: TransportEvidence }).strict();
@@ -60,9 +67,18 @@ export const ProjectPlansOverview = z.object({ projectId: Id, projectRevision: T
       // 只投影当前可见批次的源头行；旧响应缺失时不能据此开放首接选择。
       title: PlanFlow.shape.title.optional(), cargo: PlanFlow.shape.cargo.optional(),
       originLines: z.array(CargoLine.pick({ lineId: true, unit: true })).optional()
-    }).strict()), bindings: z.array(ProjectPlanBinding), approvals: z.array(ProjectPlanApproval) }).strict()) }).strict();
+    }).strict()), bindings: z.array(ProjectPlanBinding), approvals: z.array(ProjectApprovalView) }).strict()) }).strict();
+export const ProjectContractProgress = FulfillmentStatusSchema.pick({ orderId: true, quantitySettled: true,
+  fulfillmentComplete: true, projectReleaseStatus: true, deliveryTerminationStatus: true })
+  .extend({ orderRevision: TransportRevision, observedAt: At }).strict();
+export type ProjectContractProgress = z.infer<typeof ProjectContractProgress>;
+const ProjectHandoverProgress = CargoLine.extend({ sourceOrderId: Id, receiverOrderId: Id, sourceFlowId: Id,
+  receiverFlowId: Id, received: TransportQuantity, pending: TransportQuantity }).strict();
+export type ProjectHandoverProgress = z.infer<typeof ProjectHandoverProgress>;
 export const ProjectCargoView = z.discriminatedUnion("visibility", [
-  z.object({ visibility: z.literal("coordination"), ledger: ProjectCargoLedger }).strict(),
+  z.object({ visibility: z.literal("coordination"), ledger: ProjectCargoLedger,
+    progress: z.array(ProjectContractProgress).optional(), handovers: z.object({ planId: Id, revision: TransportRevision,
+      lines: z.array(ProjectHandoverProgress) }).strict().optional() }).strict(),
   z.object({ visibility: z.literal("contract"), projectId: Id, positions: z.array(ProjectPositionSchema), reservations: z.array(ProjectReservationSchema), holds: z.array(ProjectHoldSchema) }).strict()
 ]);
 export const ProjectPlanPreparation = SaveProjectPlan.omit({ operationId: true, evidence: true }).extend({ title: z.string(), contractLabels: z.array(z.object({ orderId: Id, label: z.string() }).strict()) }).strict();

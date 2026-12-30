@@ -857,6 +857,17 @@ export class MultimodalService {
       }, enterpriseId, orderId),
       trunkFormation: { observeIn: (context, order) => this.orders.trunkFormation.observeIn(context, order) },
       projects: { orders: this.orders.projects, executionFacts: createProjectWaybillExecutionFacts(context => context.store as MultimodalRepository),
+        progressIn: async (context, projectId, orderId) => {
+          const { status, updatedAt } = await this.exceptions.fulfillmentObservationIn({ ...context,
+            store: context.store as MultimodalRepository, access: context.access as MultimodalAccess }, orderId);
+          const order = await context.store.orders.get("order", orderId);
+          if (status.projectId !== projectId || status.orderId !== orderId || order?.projectScope?.projectId !== projectId
+            || order.id !== orderId || order.tenantId !== context.access.tenantId)
+            throw new MultimodalError("state_conflict", "合同履约进度与原项目不一致");
+          const { quantitySettled, fulfillmentComplete, projectReleaseStatus, deliveryTerminationStatus } = status;
+          return { orderId, orderRevision: order.revision, observedAt: updatedAt, quantitySettled, fulfillmentComplete,
+            projectReleaseStatus, deliveryTerminationStatus };
+        },
         events: { appendIn: (context, event) => this.communications.appendIn({ store: context.store as MultimodalRepository, access: context.access as MultimodalAccess }, projectCommunicationEvent(event)) } },
       events: { appendIn: (context, event) => this.communications.appendIn({ store: context.store as MultimodalRepository, access: context.access as MultimodalAccess },
         CommunicationEvent.parse({ ...event, requesterUserId: null })) } }, clock);

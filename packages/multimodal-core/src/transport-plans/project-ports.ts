@@ -1,6 +1,6 @@
 /** 项目仓储仍由原计划仓储提供相同事务和原版本表；事件及执行观察缺失时不能提交依赖动作。 */
 import type { PlansContext } from "./ports";
-import type { ProjectPlan, ProjectPlanRecord, ProjectPlanRecordKind, ProjectPlanRecordOf, ProjectPlansReceipt } from "./project-contracts";
+import type { ProjectContractProgress, ProjectPlan, ProjectPlanRecord, ProjectPlanRecordKind, ProjectPlanRecordOf, ProjectPlansReceipt } from "./project-contracts";
 import type { OrdersProjects } from "../orders/projects";
 export interface StoredProjectPlansReceipt extends ProjectPlansReceipt { actorId: string; fingerprint: string }
 export interface ProjectPlansRepository {
@@ -14,6 +14,7 @@ export interface ProjectPlansRepository {
 }
 export interface ProjectPlansDependencies {
   orders: Pick<OrdersProjects, "contractScopeIn">;
+  progressIn?(context: PlansContext, projectId: string, orderId: string): Promise<ProjectContractProgress>;
   events: { appendIn(context: PlansContext, event: { tenantId: string; projectId: string; enterpriseId: string; operationId: string;
     type: "project_plan_confirmed"; record: ProjectPlansReceipt["records"][number]; occurredAt: string; evidence: string }): Promise<void> };
   executionFacts?: { planIn(context: PlansContext, plan: ProjectPlan): Promise<{ tenantId: string; projectId: string; planId: string; status: "known" | "not_connected"; executedSegmentIds: string[] }> };

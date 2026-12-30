@@ -2,15 +2,15 @@
 import type { CorePrincipal } from "@rental-os/core-contracts";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { MultimodalError } from "../contracts";
-import { ConfirmProjectPlan, ProjectPlanSchema, SaveProjectPlan, type ProjectPlan, type ProjectPlanRecord, type ProjectPlansReceipt } from "./project-contracts";
+import { ConfirmProjectPlan, ProjectPlanSchema, SaveProjectPlan, type ProjectPlan, type ProjectPlanRecord, type ProjectPlanView, type ProjectPlansReceipt } from "./project-contracts";
 import { expectPlanRevision } from "./context";
 import type { PlansContext } from "./ports";
 import { planConflict } from "./rules";
 import { validateProjectPlan } from "./project-rules";
 import { assertProjectFlowsPreserved } from "./project-continuation";
-import { projectPlansOperationFingerprint, type ProjectPlansWorkflow } from "./project-context";
+import { projectPlansOperationFingerprint, visibleProjectPlan, type ProjectPlansWorkflow } from "./project-context";
 export interface ProjectPlanConfirmationPreparation {
-  kind: "project"; visibility: "coordination" | "contract"; plan: ProjectPlan;
+  kind: "project"; visibility: "coordination" | "contract"; plan: ProjectPlanView;
   projectBasis: { id: string; revision: number; configurationRevision: number; mode: "SINGLE_LEAD" | "MULTI_DIRECT" };
   ownOrderIds: string[]; completeOnCommit: boolean; sourceHash: string;
 }
@@ -95,12 +95,13 @@ export class ProjectPlansVersions {
     const ownOrderIds = orders.filter(order => order.enterpriseId === enterpriseId).map(order => order.id).sort(), visible = new Set(coordinates ? orders.map(order => order.id) : ownOrderIds),
       bindings = previous.bindings.filter(binding => visible.has(binding.orderId)), flowIds = new Set(bindings.flatMap(binding => binding.flowIds)),
       segmentIds = new Set(previous.flows.filter(flow => flowIds.has(flow.id)).map(flow => flow.segmentId));
-    const plan = ProjectPlanSchema.parse({ ...previous, bindings, flows: previous.flows.filter(flow => flowIds.has(flow.id)), segments: previous.segments.filter(segment => segmentIds.has(segment.id)),
-      approvals: previous.approvals.filter(approval => visible.has(approval.orderId)) });
+    const plan = visibleProjectPlan({ ...previous, bindings, flows: previous.flows.filter(flow => flowIds.has(flow.id)), segments: previous.segments.filter(segment => segmentIds.has(segment.id)),
+      approvals: previous.approvals.filter(approval => visible.has(approval.orderId)) }, enterpriseId, project);
     const projectBasis = { id: project.id, revision: project.revision, configurationRevision: project.configurationRevision, mode: project.mode },
       orderBases = orders.map(order => ({ id: order.id, enterpriseId: order.enterpriseId, revision: order.revision, quoteId: order.quoteId, quoteVersion: order.quoteVersion, projectScope: order.projectScope }))
         .sort((a, b) => a.id.localeCompare(b.id));
     await workflow.original.enterprise(context, enterpriseId, "plans:confirm", true, true);
+    await workflow.assertCurrentRead(context, enterpriseId, project, coordinates);
     return { kind: "project", visibility: coordinates ? "coordination" : "contract", plan, projectBasis, ownOrderIds, completeOnCommit,
       sourceHash: requestFingerprint({ plan: previous, basePlan: current ?? null, projectBasis, orderBases }) };
   }

@@ -8,7 +8,7 @@ import { ProjectCargoExecutionTransactions } from "./project-execution";
 import type { ProjectExecutionScope } from "./project-execution-scope";
 import { assertProjectFlowsPreserved } from "./project-continuation";
 import type { CargoHold, CargoMovement } from "./contracts";
-import type { ProjectHold, ProjectMovement, ProjectPlanRecord, ProjectPosition } from "./project-contracts";
+import type { ProjectHandoverProgress, ProjectHold, ProjectMovement, ProjectPlan, ProjectPlanRecord, ProjectPosition } from "./project-contracts";
 import { ProjectTransferHandoverSchema, type ProjectTransferHandover } from "./project-handover-contracts";
 import type { ProjectTransferSnapshot } from "./project-execution-contracts";
 import { projectCargoBalances } from "./project-rules";
@@ -20,12 +20,51 @@ interface TransferScopes { handover: ProjectTransferHandover; source: ProjectExe
 
 export interface ProjectHandoverAmount { sourceFlowId: string; lineId: string; unit: ProjectPosition["unit"]; quantity: string }
 
+function receivedTransfers(movements: readonly (CargoMovement | ProjectMovement)[], projectId: string) {
+  const reversed = new Set(movements.map(value => value.reversedMovementId).filter(Boolean));
+  return movements.filter((value): value is ProjectMovement => "projectId" in value && value.projectId === projectId
+    && value.movementType === "handover" && !!value.projectTransfer && !value.reversedMovementId && !reversed.has(value.id));
+}
+
+/** 按确认版的前后批次逐行对照实收。待确认的冻结量仍属待交，更正已冲回的实收剔除。 */
+export function projectHandoverProgress(plan: ProjectPlan, plans: readonly ProjectPlan[], movements: readonly ProjectMovement[]) {
+  const orders = new Map(plan.bindings.flatMap(binding => binding.flowIds.map(id => [id, binding.orderId] as const)));
+  const lines = new Map<string, ProjectHandoverProgress>();
+  const key = (source: string, receiver: string, line: { lineId: string; unit: string }) =>
+    [source, receiver, line.lineId, line.unit].join(":");
+  for (const receiver of plan.flows) for (const source of receiver.sources) for (const line of source.cargo) {
+    const sourceOrderId = orders.get(source.flowId), receiverOrderId = orders.get(receiver.id);
+    const id = key(source.flowId, receiver.id, line);
+    if (!sourceOrderId || !receiverOrderId || lines.has(id)) planConflict("共同计划缺少唯一的交接份额");
+    lines.set(id, { ...line, sourceOrderId, receiverOrderId, sourceFlowId: source.flowId, receiverFlowId: receiver.id,
+      received: "0", pending: line.quantity });
+  }
+  const versions = new Map(plans.map(value => [value.id, value]));
+  for (const movement of receivedTransfers(movements, plan.projectId)) {
+    const { source, receiver } = movement.projectTransfer!;
+    for (const reference of [source, receiver]) {
+      const original = versions.get(reference.planId);
+      if (reference.projectId !== plan.projectId || !original || original.version !== reference.planVersion
+        || orders.get(reference.flowId) !== reference.orderId) planConflict("交接与原合同、计划批次不符");
+      if (original.id !== plan.id) {
+        if (original.state !== "superseded") planConflict("交接所用的前版计划待核");
+        assertProjectFlowsPreserved(original, plan, [reference.flowId]);
+      }
+    }
+    for (const item of movement.to) {
+      const line = lines.get(key(source.flowId, receiver.flowId, item));
+      if (!line || compare(decimal(item.quantity), decimal(line.pending)) > 0) planConflict("交接实收超出原计划货物行或单位不符");
+      line.received = quantity(add(decimal(line.received), decimal(item.quantity)));
+      line.pending = quantity(subtract(decimal(line.pending), decimal(item.quantity)));
+    }
+  }
+  return { planId: plan.id, revision: plan.revision, lines: [...lines.values()] };
+}
+
 /** 暂存和直接过驳共用同一前序份额及受托累计量。一个拟合批动作的各来源须一并核算。 */
 export function assertProjectHandoverCapacity(facts: { movements: readonly (CargoMovement | ProjectMovement)[]; holds: readonly (CargoHold | ProjectHold)[] },
   receiver: ProjectExecutionScope, proposed: readonly ProjectHandoverAmount[], excludingHandoverId?: string) {
-  const reversed = new Set(facts.movements.map(value => value.reversedMovementId).filter(Boolean));
-  const active = facts.movements.filter((value): value is ProjectMovement => "projectId" in value && value.projectId === receiver.project.id
-    && value.movementType === "handover" && !!value.projectTransfer && !value.reversedMovementId && !reversed.has(value.id));
+  const active = receivedTransfers(facts.movements, receiver.project.id);
   const pending = facts.holds.filter((value): value is ProjectHold => "projectId" in value && value.projectId === receiver.project.id
     && value.state === "frozen" && !!value.projectTransfer && value.sourceId !== excludingHandoverId);
   const sameTarget = (snapshot: ProjectTransferSnapshot) => snapshot.receiver.orderId === receiver.order.id && snapshot.receiver.flowId === receiver.flow.id;

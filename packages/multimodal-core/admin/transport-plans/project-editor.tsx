@@ -11,7 +11,7 @@ import { useCoreSession, useCorePageHost, Alert, Button, CorePage, Form, Input, 
 import { FormSection, Segmented } from "@rental-os/platform-admin/ui";
 import type { PlanFlow, PlanSegment } from "../../src/transport-plans/contracts";
 import { compare, decimal, exact } from "../../src/billing/decimal";
-import { ProjectPlanPreparation, ProjectPlanSchema, ProjectPlansOverview, ProjectPlansReceiptLookup, ProjectPlansReceiptSchema, SaveProjectPlan } from "../../src/transport-plans/project-contracts";
+import { ProjectPlanPreparation, ProjectPlanView, ProjectPlansOverview, ProjectPlansReceiptLookup, ProjectPlansReceiptSchema, SaveProjectPlan } from "../../src/transport-plans/project-contracts";
 import { useMultimodalOriginalOperation, transportOperationFailure } from "../transport-resources/operation";
 import { CargoLinesEditor, dateField, destination, noteField, permit, textField, usePlansNavigation } from "./shared";
 type Values = Record<string, unknown>;
@@ -128,8 +128,9 @@ function ProjectPlanEditor() {
       if (preparation.expectedProjectRevision !== overview.projectRevision || preparation.basePlanId !== null) throw new Error("原项目及首版计划来源已变化，请重读");
       return { overview, original: null, preparation };
     }
-    const original = ProjectPlanSchema.parse(await request(`${prefix}/project-plans/${recordId}`, { signal }));
-    if (original.projectId !== projectId || (editing ? original.state !== "draft" : original.state !== "confirmed")) throw new Error("原共同计划已变化");
+    const original = ProjectPlanView.parse(await request(`${prefix}/project-plans/${recordId}`, { signal }));
+    if (original.projectId !== projectId || !overview.plans.some(plan => plan.id === recordId && original.id === plan.id && original.revision === plan.revision)
+      || (editing ? original.state !== "draft" : original.state !== "confirmed")) throw new Error("原共同计划已变化");
     const preparation = editing ? null : ProjectPlanPreparation.parse(await request(`${prefix}/transport-projects/${projectId}/plan-preparation`, { signal }));
     if (preparation && (preparation.expectedProjectRevision !== overview.projectRevision || preparation.basePlanId !== original.id)) throw new Error("原项目及后继计划来源已变化，请重读");
     return { overview, original, preparation };

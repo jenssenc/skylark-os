@@ -9,7 +9,7 @@ import { MultimodalError } from "../../contracts";
 import { Id } from "../../enterprise-contracts";
 import { TransportRevision } from "../../transport-resources/contracts";
 import { TransportPlanSchema, type PlansReceipt } from "../../transport-plans/contracts";
-import { ProjectPlanSchema, type ProjectPlansReceipt } from "../../transport-plans/project-contracts";
+import { ProjectPlanView, type ProjectPlansReceipt } from "../../transport-plans/project-contracts";
 import type { PlansContext, PlansExecution } from "../../transport-plans/ports";
 import { MultimodalTransportPlansService } from "../../transport-plans/service";
 import type { MultimodalRepository } from "../../service";
@@ -20,7 +20,7 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const OriginalPlanConfirmation = z.object({ version: z.literal("multimodal-plan-confirm-1"), input: PlanConfirmInput,
   preview: z.discriminatedUnion("kind", [z.object({ kind: z.literal("legacy"), plan: TransportPlanSchema, basePlan: TransportPlanSchema.nullable(),
     contractBasis: z.object({ id: Id, enterpriseId: Id, revision: TransportRevision, quoteId: Id.nullable(), quoteVersion: TransportRevision.nullable() }).strict(), sourceHash: hash }).strict(),
-  z.object({ kind: z.literal("project"), visibility: z.enum(["coordination", "contract"]), plan: ProjectPlanSchema,
+  z.object({ kind: z.literal("project"), visibility: z.enum(["coordination", "contract"]), plan: ProjectPlanView,
     projectBasis: z.object({ id: Id, revision: TransportRevision, configurationRevision: TransportRevision, mode: z.enum(["SINGLE_LEAD", "MULTI_DIRECT"]) }).strict(),
     ownOrderIds: z.array(Id).max(1000), completeOnCommit: z.boolean(), sourceHash: hash }).strict()]) }).strict();
 export type OriginalPlanConfirmation = z.infer<typeof OriginalPlanConfirmation>;

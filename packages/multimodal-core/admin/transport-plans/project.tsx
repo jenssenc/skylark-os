@@ -356,11 +356,45 @@ function ProjectDispatch({ enterpriseId, overview, manage, canOffer, locked }: {
 }
 type PlanOverview = ReturnType<typeof ProjectPlansOverview.parse>;
 type CargoView = ReturnType<typeof ProjectCargoView.parse>;
-type ProjectBalances = Extract<CargoView, { visibility: "coordination" }>["ledger"]["balances"];
+type CoordinationCargo = Extract<CargoView, { visibility: "coordination" }>;
+type ProjectBalances = CoordinationCargo["ledger"]["balances"];
 const positiveQty = (value: string) => compare(decimal(value), exact(0n)) > 0;
 function cargoName(overview: PlanOverview, id: string, unit: string) {
   const names = new Set(overview.contracts.flatMap(c => c.cargo.filter(l => l.lineId === id && l.unit === unit).map(l => l.title)));
   return names.size === 1 ? [...names][0] : `货物行 ${id.slice(0, 8)}`;
+}
+
+function contractProgress(progress: NonNullable<CoordinationCargo["progress"]>[number] | undefined) {
+  if (!progress) return "履约待核";
+  let status = progress.quantitySettled ? "数量已核清，履约待核" : "尚未履约完成";
+  if (progress.projectReleaseStatus) status = progress.projectReleaseStatus === "cleared" ? "解除后运输已清" : "解除后运输待核";
+  else if (progress.deliveryTerminationStatus) status = progress.deliveryTerminationStatus === "transport_cleared" ? "终止交付后运输已清" : "终止交付后运输待核";
+  else if (progress.fulfillmentComplete) status = "本合同已履约";
+  return <DataTableText primary={status} secondary={"依据更新于 " + shortAt(progress.observedAt)} />;
+}
+
+function ProjectTransfers({ overview, view }: { overview: PlanOverview; view: CoordinationCargo }) {
+  const plan = overview.plans.find(value => value.state === "confirmed");
+  if (!plan || plan.segments.length < 2) return null;
+  const result = view.handovers;
+  if (!result || !plan.contractBasisCurrent || plan.id !== result.planId || plan.revision !== result.revision)
+    return <Alert type="warning" title="交接份额与当前计划版本待核，请重新读取项目" />;
+  const flows = new Map(plan.flows.map(flow => [flow.id, flow.title]));
+  const contracts = new Map(overview.contracts.map(contract => [contract.orderId, contract.number]));
+  return <ListSection title="计划批次交接">
+    <Table rowKey={row => [row.sourceFlowId, row.receiverFlowId, row.lineId, row.unit].join(":")} dataSource={result.lines}
+      pagination={result.lines.length > 10 ? { pageSize: 10 } : false} columns={[
+        { title: "交出批次 / 合同", key: "source", ...columnRole.primary(180), render: (_, row) =>
+          <DataTableText primary={flows.get(row.sourceFlowId) ?? <ShortCode value={row.sourceFlowId} />} secondary={contracts.get(row.sourceOrderId)} /> },
+        { title: "接收批次 / 合同", key: "receiver", ...columnRole.text(180), render: (_, row) =>
+          <DataTableText primary={flows.get(row.receiverFlowId) ?? <ShortCode value={row.receiverFlowId} />} secondary={contracts.get(row.receiverOrderId)} /> },
+        { title: "货物 / 单位", key: "item", ...columnRole.text(140), render: (_, row) =>
+          <DataTableText primary={cargoName(overview, row.lineId, row.unit)} secondary={unitName(row.unit)} /> },
+        { title: "约定交接", dataIndex: "quantity", ...columnRole.code(100) },
+        { title: "下段实收", dataIndex: "received", ...columnRole.code(100) },
+        { title: "待交", dataIndex: "pending", ...columnRole.code(100) }
+      ]} />
+  </ListSection>;
 }
 
 // 项目账已按原货物行去重。冻结和预留是位置内的限制，不能再加到未交付量。
@@ -445,12 +479,15 @@ function ProjectWorkspace({ enterpriseId, projectId }: { enterpriseId: string; p
   } });
   const prepared = useQuery({ queryKey: [...queryKey, "project-plan-preparation", enterpriseId, projectId], enabled: preparing, meta: { liveRefresh: false },
     queryFn: async ({ signal }) => ProjectPlanPreparation.parse(await request(`${prefix}/transport-projects/${projectId}/plan-preparation`, { signal })) });
-  const data = query.data, own = data?.contracts.filter(value => value.own) ?? [], activeOwn = own.filter(value => value.cargo.some(line => compare(decimal(line.quantity), exact(0n)) > 0)),
+  const data = query.error || query.isPlaceholderData ? undefined : query.data;
+  const own = data?.contracts.filter(value => value.own) ?? [], activeOwn = own.filter(value => value.cargo.some(line => compare(decimal(line.quantity), exact(0n)) > 0)),
     draft = data?.plans.find(value => value.state === "draft"), latest = data?.plans.find(value => value.state === "confirmed"), confirmed = latest?.contractBasisCurrent ? latest : undefined;
   const [lineFocus, focusLine] = useState<{ project: string; line: string }>();
   const differentScope = !!data && !!ledger.data && (data.visibility !== ledger.data.visibility || ledger.data.visibility === "coordination"
     && ledger.data.ledger.projectRevision !== data.projectRevision);
   const scoped = differentScope || query.error || ledger.error || query.isPlaceholderData || ledger.isPlaceholderData || !data ? undefined : ledger.data;
+  const coordination = scoped?.visibility === "coordination" && !query.isFetching && !ledger.isFetching ? scoped : undefined;
+  const progress = new Map(coordination?.progress?.map(row => [row.orderId, row] as const));
   const cargo = scoped?.visibility === "coordination" ? scoped.ledger : null, positions = cargo?.positions ?? (scoped?.visibility === "contract" ? scoped.positions : []),
     reservations = cargo?.reservations ?? (scoped?.visibility === "contract" ? scoped.reservations : []);
   const focus = lineFocus && lineFocus.project === projectId && cargo?.balances.some(line => line.lineId === lineFocus.line) ? lineFocus.line : undefined;
@@ -543,11 +580,16 @@ function ProjectWorkspace({ enterpriseId, projectId }: { enterpriseId: string; p
         <ListSection title="合同服务范围"><Table rowKey="orderId" dataSource={data.contracts} pagination={false} columns={[
           { title: "合同", dataIndex: "number" }, { title: "承接范围", dataIndex: "scopeTitle" },
           { title: "当前有效合同量", key: "cargo", render: (_, value) => value.cargo.map(line => `${line.title} ${line.quantity} ${unitName(line.unit)}`).join("；") },
-          { title: "合同与进度", key: "source", render: (_, value) => value.own && can("orders:read") ? <>
+          { title: "合同与进度", key: "source", render: (_, value) => {
+            const row = progress.get(value.orderId);
+            const status = data.visibility === "coordination" ? contractProgress(row?.orderRevision === value.orderRevision ? row : undefined) : null;
+            if (!value.own || !can("orders:read")) return status ?? "—";
+            return <>{status}
             {canDispatch && !query.isPlaceholderData && !operation.unknown && !operation.busy && !editor.dirty && <TransportAgentReference compact
               kind="record" id={value.orderId} revision={value.orderRevision} label={"运输合同 · " + value.number} skills={["freight-plan"]}
               facts={contractPlanFacts(data, value)} />}
-            <Button disabled={editor.dirty || operation.busy || operation.unknown} onClick={() => navigate("orders-detail", { enterpriseId, kind: "order", recordId: value.orderId })}>查看合同运单</Button></> : "—" },
+            <Button disabled={editor.dirty || operation.busy || operation.unknown} onClick={() => navigate("orders-detail", { enterpriseId, kind: "order", recordId: value.orderId })}>查看合同运单</Button></>;
+          } },
           { title: "办理主体", key: "own", render: (_, value) => value.own ? "本企业" : "由原企业确认" }
         ]} /></ListSection>
         {can("settlements:read") && !query.isPlaceholderData && !query.error && !query.isFetching &&
@@ -567,6 +609,7 @@ function ProjectWorkspace({ enterpriseId, projectId }: { enterpriseId: string; p
         {differentScope && <><Alert type="warning" title="项目版本或可见范围已变化，请重新读取计划和货物账" />
           <Button htmlType="button" disabled={query.isFetching || ledger.isFetching || operation.busy || editor.busy}
             onClick={() => { void query.refetch(); void ledger.refetch(); }}>重新读取计划和货物账</Button></>}
+        {coordination && data && <ProjectTransfers overview={data} view={coordination} />}
         {cargo && data && <ProjectQuantityReview overview={data} rows={cargo.balances} selected={focus}
           select={line => focusLine(line ? { project: projectId, line } : undefined)} />}
         {scoped && data && <ListSection title={focus ? "所选货物位置" : "当前可见货物位置"}><Table rowKey="id" dataSource={focus ? inStock.filter(item => item.lineId === focus) : inStock} pagination={{ pageSize: 10 }} columns={[

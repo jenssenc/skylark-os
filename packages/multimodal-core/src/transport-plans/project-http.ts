@@ -1,7 +1,7 @@
 /** 项目HTTP定义由中心注册，处理器只调用原服务；完整计划及卖方视图分开，不给协调方财务权限。 */
 import { z } from "zod";
 import type { CorePrincipal } from "@rental-os/core-contracts";
-import { ConfirmProjectPlan, ProjectCargoView, ProjectPlanPreparation, ProjectPlanSchema, ProjectPlansOverview, ProjectPlansReceiptSchema, ReceiveProjectCargo, ReserveProjectCargo, SaveProjectPlan, type ProjectPlansReceipt } from "./project-contracts";
+import { ConfirmProjectPlan, ProjectCargoView, ProjectPlanPreparation, ProjectPlanView, ProjectPlansOverview, ProjectPlansReceiptSchema, ReceiveProjectCargo, ReserveProjectCargo, SaveProjectPlan, type ProjectPlansReceipt } from "./project-contracts";
 import type { MultimodalProjectPlansService } from "./project-service";
 import { EndCargoReservation } from "./contracts";
 import { EnterpriseProjectPage, ProjectDirectoryQuery } from "../orders/project-directory-contracts";
@@ -11,7 +11,7 @@ type Write<Body extends z.ZodTypeAny> = Endpoint<typeof ProjectPlansReceiptSchem
 export type ProjectPlansHttp = {
   projectPlansPage: Endpoint<typeof EnterpriseProjectPage> & { params: typeof enterprise; query: typeof ProjectDirectoryQuery };
   projectPlansOverview: Endpoint<typeof ProjectPlansOverview> & { params: typeof owned };
-  projectPlansGet: Endpoint<typeof ProjectPlanSchema> & { params: typeof owned };
+  projectPlansGet: Endpoint<typeof ProjectPlanView> & { params: typeof owned };
   projectPlansLedger: Endpoint<typeof ProjectCargoView> & { params: typeof owned };
   projectPlansPrepare: Endpoint<typeof ProjectPlanPreparation> & { params: typeof owned };
   projectPlansSave: Write<typeof SaveProjectPlan>; projectPlansConfirm: Write<typeof ConfirmProjectPlan>;
@@ -23,7 +23,7 @@ const write = { method: "POST", purpose: "business", startsNewBusiness: true, re
 export const MULTIMODAL_PROJECT_PLANS_HTTP: ProjectPlansHttp = {
   projectPlansPage: { ...read, path: "enterprises/:enterpriseId/transport-projects", params: enterprise, query: ProjectDirectoryQuery, response: EnterpriseProjectPage, summary: "读取本企业当前获权协调或真实销售合同项目" },
   projectPlansOverview: { ...read, path: "enterprises/:enterpriseId/transport-projects/:id/plans", params: owned, response: ProjectPlansOverview, summary: "读取本企业项目计划及合同范围" },
-  projectPlansGet: { ...read, path: "enterprises/:enterpriseId/project-plans/:id", params: owned, response: ProjectPlanSchema, summary: "获权协调方读取完整共同计划" },
+  projectPlansGet: { ...read, path: "enterprises/:enterpriseId/project-plans/:id", params: owned, response: ProjectPlanView, summary: "获权协调方读取共同计划及分段确认状态" },
   projectPlansLedger: { ...read, path: "enterprises/:enterpriseId/transport-projects/:id/cargo", params: owned, response: ProjectCargoView, summary: "读取项目唯一数量账或本方保管范围" },
   projectPlansPrepare: { ...read, path: "enterprises/:enterpriseId/transport-projects/:id/plan-preparation", params: owned, response: ProjectPlanPreparation, summary: "按真实合同范围准备共同计划首稿" },
   projectPlansSave: { ...write, permission: "plans:manage", path: "enterprises/:enterpriseId/project-plans", params: enterprise, body: SaveProjectPlan, summary: "获授权协调方保存共同计划草稿" },
