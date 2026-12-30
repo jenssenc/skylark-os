@@ -381,7 +381,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
       return Object.freeze({
         ...basis,
         status: 'AI_RESULT_UNKNOWN' as const,
-        reason: coreObservation.reason || '业务 Core 原收据状态未决，禁止重复派发',
+        // Core diagnostics can contain object data; only a verified committed
+        // receipt may release its business body through this authority.
+        reason: '业务 Core 原收据状态未决，禁止重复派发',
       });
     }
 

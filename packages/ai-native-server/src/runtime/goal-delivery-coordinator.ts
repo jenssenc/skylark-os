@@ -289,6 +289,20 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
     || typeof ports.originalOperations.assertDispatchableIn !== 'function')
     throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '原操作及收据权威未接入，不能派发或以内存状态恢复');
 
+  const knownFailureCode = (error: unknown): CapabilityChannelError['code'] | undefined => {
+    // Host authority errors need not share this class. Preserve only established
+    // channel codes; neither arbitrary codes nor exception messages are public.
+    if (!error || typeof error !== 'object') return undefined;
+    try {
+      const code = (error as { code?: unknown }).code;
+      return ([
+        'AI_CAPABILITY_UNREGISTERED', 'AI_CAPABILITY_DISABLED', 'AI_ACCESS_DENIED', 'AI_CHANNEL_MISMATCH',
+        'AI_APPROVAL_REQUIRED', 'AI_APPROVAL_MISMATCH', 'AI_CHECKPOINT_UNSATISFIED', 'AI_IDEMPOTENCY_REQUIRED',
+        'AI_RECONCILE_UNAVAILABLE', 'AI_CONCURRENCY_EXCEEDED', 'AI_REVISION_CONFLICT',
+      ] as const).find(known => known === code);
+    } catch { return undefined; }
+  };
+
   const readOriginalWithPrincipal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) => {
     reference = structuredClone(reference);
     if (!reference || [reference.tenantId, reference.taskId, reference.runId, reference.stepId,
@@ -323,10 +337,24 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
       throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '通道核回的原收据读口不一致');
     await ports.originalOperations.assertPrincipalCurrent(reference, originalPrincipal, 'read_step_terminal', signal, transaction);
     ports.originalOperations.assertReconcileRead(reference.capability, result.reconcileRead);
-    return { observation: result.output, principal: originalPrincipal };
+    // An unresolved adapter result is not an authorized business projection.
+    // Publish only its original locator and a fixed reconciliation hint.
+    const observation = result.output.status === 'AI_RESULT_UNKNOWN' ? Object.freeze({
+      reference: structuredClone(reference), reconcileRead: structuredClone(result.output.reconcileRead),
+      ...(result.output.originalBindingHash === undefined ? {} : { originalBindingHash: result.output.originalBindingHash }),
+      status: 'AI_RESULT_UNKNOWN' as const, reason: '业务 Core 原收据状态未决，禁止重复派发',
+    }) : result.output;
+    return { observation, principal: originalPrincipal };
   };
-  const readOriginal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) =>
-    (await readOriginalWithPrincipal(reference, signal, transaction)).observation;
+  const readOriginal = async (reference: OriginalCommitOperationReference, signal?: AbortSignal, transaction?: object) => {
+    try { return (await readOriginalWithPrincipal(reference, signal, transaction)).observation; }
+    catch (error) {
+      // getKeyState is itself a public exit; do not expose an adapter's message
+      // or attach its original error/cause when current read authority fails.
+      throw new CapabilityChannelError(knownFailureCode(error) ?? 'AI_RECONCILE_UNAVAILABLE',
+        '原操作当前状态无法核实，须按原键继续核回');
+    }
+  };
 
   return Object.freeze({
     // Reconciliation changes only the original authority. There is no local
@@ -398,7 +426,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
         try { existing = await readOriginal(reference, params.signal, params.transaction); }
         catch (error) {
           hadFailure = true;
-          haltedReason = error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE';
+          haltedReason = knownFailureCode(error) ?? 'AI_RECONCILE_UNAVAILABLE';
           records.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey,
             status: 'rejected' as const, code: haltedReason, reason: '原操作当前状态无法核实，未派发新动作' }));
           continue;
@@ -413,7 +441,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
           hadUnknown = true;
           haltedReason = 'AI_UNKNOWN_RECONCILE_REQUIRED';
           records.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey,
-            status: 'AI_RESULT_UNKNOWN' as const, reconcileRead: existing.reconcileRead, reason: existing.reason }));
+            status: 'AI_RESULT_UNKNOWN' as const, reconcileRead: existing.reconcileRead,
+            reason: '业务 Core 原收据状态未决，禁止重复派发' }));
           unknownKeys.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey, reconcileRead: existing.reconcileRead }));
           continue;
         }
@@ -436,7 +465,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               idempotencyKey: step.idempotencyKey,
               status: 'rejected' as const,
               code: fenceCheck.code,
-              reason: fenceCheck.detail,
+              reason: '当前控制状态禁止新步骤派发；已在途操作可继续按原键核对',
             }));
             continue;
           }
@@ -456,7 +485,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
                 idempotencyKey: step.idempotencyKey,
                 status: 'rejected' as const,
                 code: freshness.code,
-                reason: freshness.detail,
+                reason: '旧批准与计划依据已失效，禁止执行提交',
               }));
               continue;
             }
@@ -513,7 +542,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               if (step.evidenceSnapshots?.length) {
                 const fresh = await transactionFence.assertEvidenceFreshForCommit({ tenantId: params.tenantId,
                   taskId: params.taskId, evidenceSnapshots: step.evidenceSnapshots });
-                if (!fresh.fresh) throw new CapabilityChannelError('AI_REVISION_CONFLICT', fresh.detail);
+                if (!fresh.fresh) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '旧批准与计划依据已失效，禁止执行提交');
               }
               // The fence/evidence reads above may outlive a delegation. This
               // last read reuses its original authority, never consumes C05 again.
@@ -559,7 +588,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               idempotencyKey: step.idempotencyKey,
               status: 'AI_RESULT_UNKNOWN' as const,
               reconcileRead: result.reconcileRead,
-              reason: result.reason,
+              reason: '原执行已进入但结果未能核实，须按原操作读取收据',
             }));
             unknownKeys.push(Object.freeze({
               stepId: step.stepId,
@@ -581,8 +610,8 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
             continue;
           }
           hadFailure = true;
-          const code = error instanceof CapabilityChannelError ? error.code : 'AI_COMMIT_FAILED';
-          const reason = error instanceof Error ? error.message : 'Core 动作执行失败';
+          const code = knownFailureCode(error) ?? 'AI_COMMIT_FAILED';
+          const reason = '原操作当前状态无法核实，未派发新动作';
           haltedReason = code;
           records.push(Object.freeze({
             stepId: step.stepId,
@@ -624,7 +653,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               candidates.push({ index, reference, principal });
             }
           } catch (error) {
-            withhold(index, error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE');
+            withhold(index, knownFailureCode(error) ?? 'AI_RECONCILE_UNAVAILABLE');
           }
         }
         if (candidates.length) {
@@ -654,7 +683,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
             }
           } catch (error) {
             for (const item of candidates) if (records[item.index].status === 'committed')
-              withhold(item.index, error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE');
+              withhold(item.index, knownFailureCode(error) ?? 'AI_RECONCILE_UNAVAILABLE');
           }
         }
         committedReceipts.length = 0;
