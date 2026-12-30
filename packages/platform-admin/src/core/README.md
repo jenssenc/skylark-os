@@ -285,6 +285,10 @@ import { Button } from "@rental-os/platform-admin/ui";
 
 宿主提供稳定的 `source.plans(taskId, signal)` 及可选 `source.verification(taskId, signal)`；返回值分别沿 `@rental-os/platform-contracts/ai-task-plan` 和 `/ai-goal-verification` 的公共合同。读口必须使用宿主同一认证运输与服务端当前权限，不能使用模型生成地址。未提供核验读口时不显示核验按钮，并明确表示尚不可用。Core 可用 `toolLabels` 提供自己的双语工具名称；工具标识未登记名称时只作安全文本显示。
 
+宿主可另提供 `source.delivery(taskId, signal)`，返回 [`/ai-task-delivery`](../../../platform-contracts/src/ai-task-delivery.ts) 的封闭只读投影。它包含同次读取的原 `verification`，其原合同不增加字段。显式核验时优先调用这一个能力，不再另读 `verification` 或 `plans`；旧宿主的读口与调用次数保持。临时故障仍只允许原有的当前计划重读，不退回旧核验结论。宿主须在服务端从同一份获权交付观察生成投影，当前成员、业务收据、Gateway 财务账、任务资源账及协作成员范围各沿原权威，不让后台重算或把根任务当作全体用量。
+
+`AgentTaskDeliverySummary` 复用原核验区，分别显示原目标范围内的业务结果、两账核对与成员覆盖。内部操作键、账目引用和自由文本理由不进入这个投影。缺账、成员未齐或原操作待核时不能标为全部核清。来源能力、身份或原任务水位变化即撤下旧结论；单独使用摘要的成果页仍由宿主管理相同的失效生命周期。
+
 `identity` 必须随 Core、容器、会话准入、读取政策和完整任务依据改变；`current` 实时复核这些原有边界，`onAccessDenied` 通知父级撤下受保护材料。已取得任务快照时传 `taskBasis`，按同一 Task、revision、cursor、状态和场景绑定响应；会话消费者再用 `beforeRead` 于前后核对准确 admission／轮次。公共会话检查不能代替这些 Core／对象校验。真实接法见 [Rental 薄适配](../../../rental-core/admin/task-center/TaskSavedPlans.tsx)，其他 Core 使用自己的原接口与授权。
 
 [读取生命周期](useAgentTaskPlan.ts)对计划与核验按公共合同和大小限制验证，并采用独立快照；身份、来源、任务依据改变、页面隐藏或卸载即中止读取并撤下正文。换任务同时重置历史 Run 与展开状态。`autoRead` 只在有效入口或页面重新可见时读取一次当前计划，不轮询、不核验写操作、不恢复执行；未启用时由用户显式读取。

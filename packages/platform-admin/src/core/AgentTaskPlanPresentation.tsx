@@ -9,6 +9,7 @@ import { aiTaskOriginalGoalSpec, type AiTaskPlanObservationDraft,
 import { aiPlanGraphOrder, type AiGoalPlanDraft, type AiGoalSpecDraft, type AiPlanNodeDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { isAiTaskGoalVerification, type AiTaskGoalVerificationDraft, type AiGoalCriterionVerificationDraft }
   from '@rental-os/platform-contracts/ai-goal-verification';
+import { isAiTaskDeliveryView, type AiTaskDeliveryViewDraft } from '@rental-os/platform-contracts/ai-task-delivery';
 import { useLocale } from '../app/locale';
 import { ActionButton } from '../components/ui';
 import styles from './AgentTaskPlan.module.css';
@@ -257,6 +258,54 @@ export function AgentGoalVerificationSummary({ report, includeCriteria = false }
     </li>)}</ul>}
   </section>;
 }
+/** Render one host projection; no ledger amounts, operation keys or new reads. */
+export function AgentTaskDeliverySummary({ report }: { report: AiTaskDeliveryViewDraft }) {
+  const { locale } = useLocale(), label = (zh: string, en: string) => locale === 'en-US' ? en : zh;
+  if (!isAiTaskDeliveryView(report, report?.verification?.plans?.task?.taskId)) return <p className={styles.help} role="status">
+    {label('交付与用量暂不可核实，请重新读取。', 'Delivery and usage cannot be verified. Read them again.')}</p>;
+  const facts: [string, string][] = [
+    [label('原业务结果', 'Original business result'), label(...deliveryBusinessLabels[report.businessCompletion])],
+    [label('用量核对', 'Usage reconciliation'), label(...deliveryAccountingLabels[report.accounting.status])],
+    [label('模型财务账', 'Model financial ledger'), label(...deliveryGatewayLabels[report.accounting.gateway])],
+    [label('任务资源账', 'Task resource ledger'), label(...deliveryResourceLabels[report.accounting.resources])],
+    [label('核对范围', 'Evidence coverage'), label(...deliveryCoverageLabels[report.coverage])],
+    [label('原操作核对', 'Original operations'), label(...deliveryOperationLabels[report.operations])],
+  ];
+  return <section className={styles.section} aria-label={label('交付与用量核对', 'Delivery and usage reconciliation')}>
+    <p className={styles.help} role="status">{label(...deliveryOverallLabels[report.overallStatus])}</p>
+    <dl className={styles.facts}>{facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
+  </section>;
+}
+const deliveryOverallLabels: Record<AiTaskDeliveryViewDraft['overallStatus'], [string, string]> = {
+  delivered_verified: ['本次交付与用量已核实。', 'Delivery and usage are verified for this goal.'],
+  partially_delivered_pending_verification: ['已有部分原结果，仍有交付或用量待核。', 'Some original results are available; delivery or usage still needs verification.'],
+  incomplete: ['本次交付尚未全部核实。', 'Delivery is not fully verified for this goal.'],
+};
+const deliveryBusinessLabels: Record<AiTaskDeliveryViewDraft['businessCompletion'], [string, string]> = {
+  complete: ['原业务收据已核实', 'Original business receipts verified'], partial: ['部分原业务收据已核实', 'Some original business receipts verified'],
+  pending_unknown: ['原业务结果待核', 'Original business outcome uncertain'], not_applicable: ['原目标未要求业务提交', 'No business commit required by the goal'],
+};
+const deliveryAccountingLabels: Record<AiTaskDeliveryViewDraft['accounting']['status'], [string, string]> = {
+  settled: ['范围内两账已核清', 'Both ledgers reconciled within scope'], pending: ['仍待核清', 'Reconciliation pending'],
+  unavailable: ['当前无法核实', 'Currently unverifiable'],
+};
+const deliveryGatewayLabels: Record<AiTaskDeliveryViewDraft['accounting']['gateway'], [string, string]> = {
+  settled: ['原结算已核实', 'Original settlement verified'], not_applicable_zero_calls: ['已核实无模型调用', 'Verified no model calls'],
+  pending_unknown: ['原结算待核', 'Original settlement uncertain'], unsettled: ['尚未结清', 'Unsettled'], unavailable: ['原账暂不可读', 'Original ledger unavailable'],
+};
+const deliveryResourceLabels: Record<AiTaskDeliveryViewDraft['accounting']['resources'], [string, string]> = {
+  recorded: ['原用量已核实', 'Original usage verified'], missing: ['原资源记录不齐', 'Original resource records incomplete'],
+  reserved: ['仍有原占用', 'Original reservations remain'], pending_unknown: ['原用量待核', 'Original usage uncertain'],
+};
+const deliveryCoverageLabels: Record<AiTaskDeliveryViewDraft['coverage'], [string, string]> = {
+  complete: ['全部原成员已覆盖', 'All original members covered'], incomplete: ['原成员或账目未覆盖完整', 'Original member or ledger coverage incomplete'],
+  unavailable: ['覆盖范围暂不可核实', 'Coverage unavailable'],
+};
+const deliveryOperationLabels: Record<AiTaskDeliveryViewDraft['operations'], [string, string]> = {
+  clear: ['原操作已核清', 'Original operations reconciled'], pending: ['仍有原操作待核', 'Original operations remain uncertain'],
+  unavailable: ['原操作暂不可核实', 'Original operations unavailable'],
+};
+
 const verificationLabels: Record<AiTaskGoalVerificationDraft['state'], [string, string]> = {
   observed: ['交付条件核验', 'Deliverable verification'], not_recorded: ['原任务未记录交付条件。', 'No deliverable criteria were recorded.'],
   requires_clarification: ['交付条件仍待明确，当前不能判定完成。', 'Deliverable criteria need clarification before completion can be assessed.'],

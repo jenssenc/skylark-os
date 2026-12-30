@@ -7,7 +7,7 @@ import { useLocale } from '../app/locale';
 import { useAgentTaskPlan, type AgentTaskPlanReadOptions, type AgentTaskPlanViewMode } from './useAgentTaskPlan';
 import { AgentArtifactView, type AgentArtifactRendererRegistration } from './AgentArtifactView';
 import { AgentRegisteredStructuredArtifactView } from './artifacts';
-import { AgentGoalCriteriaSummary, AgentGoalPlanSummary, AgentGoalVerificationSummary,
+import { AgentGoalCriteriaSummary, AgentGoalPlanSummary, AgentGoalVerificationSummary, AgentTaskDeliverySummary,
   AgentTaskPlanResultLink, agentTaskPlanStepReference, agentObservationText, agentTaskStepLabels,
   type AgentTaskPlanResultReference, type AgentTaskPlanResultActions } from './AgentTaskPlanPresentation';
 import styles from './AgentTaskPlan.module.css';
@@ -100,7 +100,8 @@ export function AgentTaskPlan({ toolLabels = noToolLabels, artifactRenderer, ver
       <ActionButton variant="secondary" label={result ? label('更新计划', 'Refresh plan') : label('读取计划', 'Read plan')}
         pendingLabel={label('正在读取', 'Reading')} successLabel={label('已读取', 'Read')}
         disabled={shown.busy} onAction={() => { intent.current++; return read(); }} />
-      {options.source.verification && <ActionButton variant="secondary" label={label('核验交付条件', 'Verify deliverable criteria')}
+      {(options.source.delivery || options.source.verification) && <ActionButton variant="secondary"
+        label={options.source.delivery ? label('核对交付与用量', 'Verify delivery and usage') : label('核验交付条件', 'Verify deliverable criteria')}
         pendingLabel={label('正在核对', 'Checking')} successLabel={label('已读取', 'Read')}
         disabled={shown.busy} onAction={() => { intent.current++; return read(true); }} />}
       {result && result.runs.length > 1 && <Select value={run?.runId} aria-label={label('查看运行', 'View run')}
@@ -117,7 +118,8 @@ export function AgentTaskPlan({ toolLabels = noToolLabels, artifactRenderer, ver
         'The current plan has no matching step revision for this result.')}</p>}
     {shown.verificationFailed && <Alert type="warning" title={label('交付条件暂未核实；下方是重新读取的当前计划，可再次核验。',
       'Deliverable verification failed. The current plan was read again; verification can be retried.')} />}
-    {!options.source.verification && <p className={styles.help}>{label('此任务暂未提供交付条件核验。', 'Deliverable verification is unavailable for this task.')}</p>}
+    {!options.source.delivery && !options.source.verification && <p className={styles.help}>{label('此任务暂未提供交付条件核验。', 'Deliverable verification is unavailable for this task.')}</p>}
+    {shown.delivery && <AgentTaskDeliverySummary report={shown.delivery} />}
     {shown.verification && (shown.verification.state === 'observed' && verificationArtifact?.registration.view === 'verification-summary'
       ? <AgentRegisteredStructuredArtifactView key={shown.verification.observedAt + locale}
           registration={verificationArtifact.registration}

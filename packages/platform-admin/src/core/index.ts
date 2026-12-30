@@ -32,6 +32,7 @@ export { OriginalTaskWorkspace, type AgentWorkspaceAttention } from '../features
 export type { AgentTaskPlanProps } from './AgentTaskPlan';
 export type { AgentTaskPlanSource } from './useAgentTaskPlan';
 export { AgentGoalVerificationSummary } from './AgentTaskPlanPresentation';
+export { AgentTaskDeliverySummary } from './AgentTaskPlanPresentation';
 export { AgentArtifactView } from './AgentArtifactView';
 export type { AgentArtifactViewProps, AgentArtifactRendererRegistration } from './AgentArtifactView';
 export {

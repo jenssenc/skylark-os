@@ -6,11 +6,15 @@ import type { AiTaskSnapshotDraft } from '@rental-os/platform-contracts/ai-task'
 import { AI_TASK_PLAN_OBSERVATION_LIMITS, isAiTaskPlanObservation, isAiTaskPlanRead,
   type AiTaskPlanObservationDraft } from '@rental-os/platform-contracts/ai-task-plan';
 import { isAiTaskGoalVerification, type AiTaskGoalVerificationDraft } from '@rental-os/platform-contracts/ai-goal-verification';
+import { isAiTaskDeliveryView, type AiTaskDeliveryViewDraft } from '@rental-os/platform-contracts/ai-task-delivery';
 import { isTransientRefreshError, useAdminRuntime, useAdminSession } from '../runtime';
 
 export interface AgentTaskPlanSource {
   plans(taskId: string, signal: AbortSignal): Promise<AiTaskPlanObservationDraft>;
   verification?(taskId: string, signal: AbortSignal): Promise<AiTaskGoalVerificationDraft>;
+  /** Optional current-authorized projection of the same verification read.
+   * When present it replaces verification(), without an additional request. */
+  delivery?(taskId: string, signal: AbortSignal): Promise<AiTaskDeliveryViewDraft>;
 }
 type TaskBasis = AiTaskPlanObservationDraft['task'] & { steps?: Readonly<AiTaskSnapshotDraft['steps']> };
 export interface AgentTaskPlanReadOptions {
@@ -71,12 +75,14 @@ export function useAgentTaskPlan(options: AgentTaskPlanReadOptions) {
   const runtime = useAdminRuntime(), session = useAdminSession(), epoch = runtime.currentSessionEpoch();
   const sessionKey = JSON.stringify([session.sessionVerified, session.tenant?.tenantId, session.user, epoch]);
   const taskKey = basisKey(taskBasis), key = JSON.stringify([identity, taskId, taskKey, sessionKey]);
-  const owner = useMemo(() => ({ key, runtime, source }), [key, runtime, source]);
+  const deliveryReader = source.delivery, verificationReader = source.verification;
+  const owner = useMemo(() => ({ key, runtime, source }), [key, runtime, source, deliveryReader, verificationReader]);
   const selectionKey = JSON.stringify([presentationIdentity, taskId, sessionKey]);
   const selectionOwner = useMemo(() => ({ key: selectionKey, runtime, source }), [selectionKey, runtime, source]);
   type View = { owner: typeof owner; result: AiTaskPlanObservationDraft | null; verification: AiTaskGoalVerificationDraft | null;
+    delivery: AiTaskDeliveryViewDraft | null;
     busy: boolean; error: boolean; verificationFailed: boolean };
-  const empty = (): View => ({ owner, result: null, verification: null, busy: false, error: false, verificationFailed: false });
+  const empty = (): View => ({ owner, result: null, verification: null, delivery: null, busy: false, error: false, verificationFailed: false });
   const [view, setView] = useState<View>(empty);
   type Selection = { owner: typeof selectionOwner; run: string; sections: string[]; mode: AgentTaskPlanViewMode };
   const emptySelection = (): Selection => ({ owner: selectionOwner, run: '', sections: [], mode: 'workflow' });
@@ -116,7 +122,7 @@ export function useAgentTaskPlan(options: AgentTaskPlanReadOptions) {
   }, [owner]);
   const read = async (verify = false) => {
     if (!mounted.current || flight.current || !permitted()) throw Error('AI_SCOPE_CHANGED');
-    if (verify && !source.verification) throw Error('AI_RESOURCE_UNAVAILABLE');
+    if (verify && !deliveryReader && !verificationReader) throw Error('AI_RESOURCE_UNAVAILABLE');
     const controller = new AbortController(), token = ++generation.current;
     const signal = AbortSignal.any([controller.signal, runtime.currentSessionSignal()]); flight.current = controller;
     setView({ ...empty(), busy: true });
@@ -127,16 +133,22 @@ export function useAgentTaskPlan(options: AgentTaskPlanReadOptions) {
       if (!isAiTaskPlanRead({ taskId })) throw Error('AI_RESOURCE_UNAVAILABLE');
       await scope.current.options.beforeRead?.(signal); check();
       let verification: AiTaskGoalVerificationDraft | null = null;
+      let delivery: AiTaskDeliveryViewDraft | null = null;
       if (verify) {
         try {
-          verification = structuredClone(await source.verification!(taskId, signal)); check();
+          if (deliveryReader) {
+            delivery = structuredClone(await deliveryReader.call(source, taskId, signal)); check();
+            if (!isAiTaskDeliveryView(delivery, taskId)) throw Error('AI_RESOURCE_UNAVAILABLE');
+            verification = delivery.verification;
+          } else verification = structuredClone(await verificationReader!.call(source, taskId, signal));
+          check();
           if (!isAiTaskGoalVerification(verification, taskId)) throw Error('AI_RESOURCE_UNAVAILABLE');
         } catch (error) {
           check();
           // Only a transient verification failure permits an independent fresh
           // plan read. Denial, invalid material and revision conflict retract all.
           if (accessDenied(error) || !isTransientRefreshError(error)) throw error;
-          verificationFailure = error; verification = null;
+          verificationFailure = error; verification = null; delivery = null;
         }
       }
       const result = verification?.plans ?? structuredClone(await source.plans(taskId, signal)); check();
@@ -147,7 +159,7 @@ export function useAgentTaskPlan(options: AgentTaskPlanReadOptions) {
       const latest = scope.current.options;
       await latest.beforeRead?.(signal); check();
       if (latest.afterRead) { await latest.afterRead(signal); check(); }
-      setView({ owner, result, verification, busy: false, error: false, verificationFailed: verificationFailure !== undefined });
+      setView({ owner, result, verification, delivery, busy: false, error: false, verificationFailed: verificationFailure !== undefined });
     } catch (error) {
       const reading = active();
       // A refusal still belongs to the same plan owner after closing the pane
