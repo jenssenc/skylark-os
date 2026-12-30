@@ -1,7 +1,7 @@
 /** 按原成员逐客户盘点。候选接收人只读取本人的最小待接手记录，切换身份即卸载。 */
 import { useState, type ComponentType } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { isCoreVersionSupported, resolveCorePageLocation, type CoreAdminContribution } from "@rental-os/core-contracts";
+import { corePageKey, isCoreVersionSupported, resolveCorePageLocation, type CoreAdminContribution } from "@rental-os/core-contracts";
 import { CorePage, useCorePageHost, useCoreRequest, useLocale } from "@rental-os/platform-admin/core";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { Alert, Button, Input, Select } from "@rental-os/platform-admin/ui";
@@ -9,8 +9,10 @@ import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_HANDOFF_DATA_VERSION, CrmHandoffInv
   CrmMemberIdSchema, type CrmHandoffInventoryQuery } from "@rental-os/crm-core/contracts";
 export function CrmHandoffInventoryPage() {
   const host = useCorePageHost(), { tenant, user } = useAdminSession();
+  const { locale } = useLocale();
   if (!tenant?.tenantId || !user?.id || !host.binding || !isCoreVersionSupported(host.binding.dataVersion,
-    { ...CRM_DATA_READABLE, minInclusive: CRM_HANDOFF_DATA_VERSION })) return <CorePage><p>当前数据版本不能盘点交接。</p></CorePage>;
+    { ...CRM_DATA_READABLE, minInclusive: CRM_HANDOFF_DATA_VERSION })) return <CorePage><p>{locale === "en-US"
+      ? "Handoff inventory is unavailable for this identity or data version." : "当前身份或数据版本不能盘点交接。"}</p></CorePage>;
   return <Inventory key={JSON.stringify([host.lifetimeKey, tenant.tenantId, user.id])} memberId={user.id} />;
 }
 function Inventory({ memberId }: { memberId: string }) {
@@ -21,10 +23,17 @@ function Inventory({ memberId }: { memberId: string }) {
   const page = useQuery({ queryKey: [...queryKey, "handoff-inventory", host.lifetimeKey, query, filter, after], retry: false, gcTime: 0,
     meta: { liveRefresh: false }, queryFn: async ({ signal }) => CrmHandoffInventorySchema.parse(await request("/customer-handoffs/query", {
       method: "post", data: { memberId: query, filter, after, limit: 20 }, signal, retryAuthentication: false })) });
-  function open(pageId: string, customerId: string, requestId?: string) {
+  type Target = "customer-handoff" | "customer-handoff-receive";
+  const canOpen = (pageId: Target) => {
+    const target = host.pages.get(corePageKey(CRM_CORE_ID, pageId));
+    return Boolean(target && host.canAccess(CRM_CORE_ID, target.definition.permissions));
+  };
+  function open(pageId: Target, customerId: string, requestId?: string) {
+    if (!canOpen(pageId)) return;
     const path = resolveCorePageLocation(host.pages, { coreId: CRM_CORE_ID, pageId, params: requestId ? { customerId, requestId } : { customerId } });
     if (path) host.navigate(path);
   }
+  const previewAllowed = canOpen("customer-handoff");
   const rows = page.isSuccess && !page.isFetching ? page.data.rows : [];
   return <CorePage summary={t("按原成员盘点，再逐客户办理。原账号撤权不等待资料交完。", "Inventory by source member, then process customers independently. Identity revocation does not wait for handoff.")}>
     <div className="crm-uxd-stack">
@@ -32,8 +41,9 @@ function Inventory({ memberId }: { memberId: string }) {
       <Input aria-label={t("盘点成员号", "Member ID")} value={member} onChange={event => setMember(event.target.value)} maxLength={191} />
       <Button onClick={() => { const value = CrmMemberIdSchema.safeParse(member); setInvalid(!value.success); if (value.success) { setAfter(undefined); setQuery(value.data); } }}>{t("盘点该成员", "Inspect member")}</Button>
       {invalid && <p role="alert">{t("请填写有效原成员号", "Enter a valid member ID")}</p>}
-      <Select value={filter} options={[["pending", t("待我接手", "Awaiting acceptance")], ["member", t("成员客户与未结责任", "Member customers and responsibilities")], ["attention", t("拒接或无人接手追办", "Refused or unassigned follow-up")]].map(([value, label]) => ({ value, label }))}
+      <Select value={filter} aria-label={t("交接盘点范围", "Handoff inventory scope")} options={[["pending", t("待我接手", "Awaiting acceptance")], ["member", t("成员客户与未结责任", "Member customers and responsibilities")], ["attention", t("拒接或无人接手追办", "Refused or unassigned follow-up")]].map(([value, label]) => ({ value, label }))}
         onChange={value => { setAfter(undefined); setFilter(value as CrmHandoffInventoryQuery["filter"]); }} />
+      {filter !== "pending" && !previewAllowed && <Alert type="info" title={t("当前身份不能进入交接预览，原责任继续保留。", "Handoff preview is unavailable for this identity. Original responsibilities remain.")} />}
       {page.isFetching && <p role="status">{t("正在按现权盘点…", "Checking current access…")}</p>}
       {page.isError && <Alert type="warning" title={t("当前盘点不可读，责任未改变", "Inventory unavailable. Responsibilities unchanged")}
         action={<Button onClick={() => void page.refetch()}>{t("重新读取", "Retry")}</Button>} />}
@@ -48,8 +58,9 @@ function Inventory({ memberId }: { memberId: string }) {
         <p>{t("未结事项", "Open requests")} {row.openCount} · {t("待接手", "Awaiting acceptance")} {row.awaitingCount} · {t("待追办", "Needs follow-up")} {row.attentionCount}</p>
         {row.promiseAt && <p>{t("最早答复期限", "Earliest reply deadline")} · {row.promiseAt}</p>}
         {row.nextAt && <p>{t("下一次检查", "Next check")} · {row.nextAt}</p>}
-        {row.handoffRequestId && <Button onClick={() => open("customer-handoff-receive", row.customerId, row.handoffRequestId)}>{t("核对原接手记录", "Review original handoff")}</Button>}
-        {filter !== "pending" && <Button onClick={() => open("customer-handoff", row.customerId)}>{t("逐项预览或登记追办", "Preview or record follow-up")}</Button>}
+        {row.handoffRequestId && <Button disabled={!canOpen("customer-handoff-receive")}
+          onClick={() => open("customer-handoff-receive", row.customerId, row.handoffRequestId)}>{t("核对原接手记录", "Review original handoff")}</Button>}
+        {filter !== "pending" && <Button disabled={!previewAllowed} onClick={() => open("customer-handoff", row.customerId)}>{t("逐项预览或登记追办", "Preview or record follow-up")}</Button>}
       </article>)}
       <div className="crm-uxd-toolbar">{page.isSuccess && !page.isFetching && page.data.next && <Button onClick={() => setAfter(page.data.next)}>{t("下一页客户", "Next customers")}</Button>}
         {after && <Button onClick={() => setAfter(undefined)}>{t("返回首批", "First page")}</Button>}
