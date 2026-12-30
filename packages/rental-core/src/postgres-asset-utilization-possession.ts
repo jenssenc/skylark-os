@@ -36,13 +36,12 @@ export interface UtilizationSourceScope {
 const sourceLimit = 10000;
 const assignment = z.object({
   reservationId: assetProfileId.optional(), locationId: assetProfileId.optional(),
-  assignedAt: z.string().datetime({ offset: true }).optional()
+  assignedAt: z.string().datetime({ offset: true }).optional(), exchangeId: assetProfileId.optional()
 });
 const proof = assignment.extend({
   pickupReceipt: allocationPickupReceiptSchema,
   returnReceipt: z.object({ batchId: z.string().min(1).max(191), returnedAt: z.string().datetime({ offset: true }),
-    quantity: z.number().int().positive(), sourceAllocationId: assetProfileId, orderLineId: assetProfileId }).optional(),
-  exchangeId: assetProfileId.optional()
+    quantity: z.number().int().positive(), sourceAllocationId: assetProfileId, orderLineId: assetProfileId }).optional()
 });
 interface AllocationRow {
   id: string; orderId: string; orderLineId: string; assetId: string | null; quantity: number; status: string; metadata: unknown;
@@ -553,8 +552,18 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
         history.gap("source_conflict", row.reservedAt?.getTime(), history.end, row.id);
         continue;
       }
-      outbound(history, row, shipment, sites);
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
+      // 旧换入件可保留 locked。已履约的实物缺领取原件，不能按待领取预占在计划期末恢复闲置。
+      // 数量池另按整份预占核实际领取和撤行，避免将关联分配再计一次。
+      if (row.status === "locked" && assigned?.exchangeId || row.reservationState === "FULFILLED" || row.reservationState === "RELEASED") {
+        if (serialized || row.reservationState !== "FULFILLED" && row.reservationState !== "RELEASED") {
+          const bound = from !== undefined && Number.isFinite(from) && from <= history.asOf
+            ? Math.max(from, row.reservedAt.getTime()) : row.reservedAt.getTime();
+          history.gap("pickup_missing", bound, history.end, row.id);
+        }
+        continue;
+      }
+      outbound(history, row, shipment, sites);
       if (serialized && cutoff !== undefined && from !== undefined && Number.isFinite(from)) {
         reservationOrders.add(row.orderId);
         readReservationTimeline(history, row.reservationId, row.locationId, row.quantity, earliest, row.endAt.getTime(),
@@ -614,7 +623,8 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
     if (serialized && row.reservedAt) {
       const assigned = !meta.assignedAt || meta.assignedAt === pickup.recordedAt && orderHold !== undefined
         ? orderHold : Date.parse(meta.assignedAt);
-      if (cutoff === undefined || assigned === undefined || !Number.isFinite(assigned))
+      const handedOver = row.reservationState === "FULFILLED" || row.reservationState === "RELEASED" && row.status === "returned";
+      if (!handedOver || cutoff === undefined || assigned === undefined || !Number.isFinite(assigned))
         missingReservation(history, row.id, earliest, row.endAt.getTime(), row.reservedAt.getTime(), start, row.rule);
       else {
         reservationOrders.add(row.orderId);

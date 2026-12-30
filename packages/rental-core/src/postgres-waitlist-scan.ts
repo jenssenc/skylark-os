@@ -175,6 +175,15 @@ export async function waitNoticeBasis(tx: WaitTx, scope: WaitScope, rows: readon
   return new Map<string,WaitNoticeBasis>(basis.map(entry => [entry.id,{ carrierDigest: entry.digest }]));
 }
 
+// 原任务已有定向查货凭据。定时补查或原接收凭证的普通修订不应清除它；真正的占用变化、
+// 硬缺口仍由补扫优先拦截，派发还要用原候选重新核对整段经营授权及实际供给摘要。
+const awaitingDispatch = sql`(i.available AND EXISTS (SELECT 1 FROM rental_waitlist_opportunities p
+  JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
+  WHERE p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId" AND p."intentId"=i.id
+    AND p."customerId"=i."customerId" AND p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey"
+    AND p."logId" IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
+    AND o."observedAt"=i."checkedAt" AND p."expiresAt">(statement_timestamp() AT TIME ZONE 'UTC')))`;
+
 /** 仅用变动使旧观察失效，不用变动推断恢复。递归 UNION 消除同池和循环，地点/组件始终在原空间。 */
 function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false) {
   // 补扫按意向租期定位；发送前不能把两笔订单之间的准备/周转空档当作安全间隔。
@@ -223,7 +232,7 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
       AND s."itemGroupId"=g.item AND d.places ? s."locationId" AND s."updatedAt">d."checkedAt")
     -- 接收补录、撤销关联和批次拆并可能只改变合作供给份额。按原件的 UTC 记录时点唤醒，
     -- 不按可追溯到过去的生效日期判断。派发复核另比原供给服务的实际摘要，不让纯财务修订撤回提醒。
-    ${beforeSend ? sql`` : sql`OR EXISTS (SELECT 1 FROM rental_operating_lots l
+    ${beforeSend ? sql`` : sql`OR (NOT d."awaitingDispatch" AND (EXISTS (SELECT 1 FROM rental_operating_lots l
       WHERE l."tenantId"=${tenantId} AND l."workspaceId"=${workspaceId} AND l."itemGroupId"=g.item AND d.places ? l."locationId"
         AND l.body->>'updatedAt'>to_char(d."checkedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
         AND (l.body#>>'{owner,kind}'='external' OR EXISTS (SELECT 1 FROM rental_partner_receipts pr
@@ -232,7 +241,7 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
         ON a."tenantId"=line."tenantId" AND a."workspaceId"=line."workspaceId" AND a.id=line."acquisitionId"
       WHERE line."tenantId"=${tenantId} AND line."workspaceId"=${workspaceId} AND line."itemGroupId"=g.item AND d.places ? line."locationId"
         AND a.body#>>'{fields,source}' IN ('entrusted','leased')
-        AND a.body->>'updatedAt'>to_char(d."checkedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`}
+        AND a.body->>'updatedAt'>to_char(d."checkedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))))`}
     -- 原库存、归还调拨、消耗与清洁均在同一事务更新余额及其显式 UTC updatedAt。
     -- 不再用旧流水的会话默认时间重复判变，避免非 UTC 会话把同一条记录当作未来八小时的持续变化。
     OR EXISTS (SELECT 1 FROM rental_stock_dispositions s WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId}
@@ -282,7 +291,7 @@ function supplyChanges({ tenantId, workspaceId }: WaitScope, beforeSend = false)
  * 事件只唤醒原整单匹配，不能由归还、清洁验收、调拨发出或签收自行签发提醒。 */
 export function waitPreviewChanges(scope: WaitScope, cutoff: ReturnType<typeof sql>) {
   return sql`due AS MATERIALIZED (
-    SELECT i.id,i.items,i.places,i.fields,i."startAt",i."endAt",i."checkedAt" FROM waiting w
+    SELECT i.id,i.items,i.places,i.fields,i."startAt",i."endAt",i."checkedAt",${awaitingDispatch} AS "awaitingDispatch" FROM waiting w
     JOIN rental_waitlist_intents i ON i.id=w.id AND i."tenantId"=${scope.tenantId} AND i."workspaceId"=${scope.workspaceId}
     WHERE NOT w.pending AND w."checkedAt">=${cutoff} AND i.revision=w.revision AND i."checkedAt"=w."checkedAt"
     ORDER BY i."sweptAt" NULLS FIRST,w."checkedAt",w."queuedAt",w.id LIMIT 50 FOR UPDATE OF i SKIP LOCKED),
@@ -528,7 +537,8 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         ? new Date(businessInstantAt(businessDateKey(calendar.at.toISOString(), calendar.zone), 0, calendar.zone)) : undefined;
       // 分段轮转，有限窗口内按组件、地点和租期读取原变动，未观察到恢复仍按固定间隔复查。
       await tx.$executeRaw(sql`WITH RECURSIVE due AS MATERIALIZED (
-        SELECT id,items,places,fields,"startAt","endAt","checkedAt",available,supply,"locationId" FROM rental_waitlist_intents i
+        SELECT id,items,places,fields,"startAt","endAt","checkedAt",available,supply,"locationId",${awaitingDispatch} AS "awaitingDispatch"
+        FROM rental_waitlist_intents i
         WHERE "tenantId"=${tenantId} AND "workspaceId"=${workspaceId} AND status='active' AND NOT ${waitOrderBound}
           AND "expiresAt">(clock_timestamp() AT TIME ZONE 'UTC') AND ("checkedAt" IS NOT NULL OR available)
           AND ("sweptAt" IS NULL OR "sweptAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '1 minute'
@@ -540,12 +550,7 @@ export async function scanWaitlist(access: WaitAuthority, tenantId: string, work
         -- 定时唤醒不是需求撤回。已入队的短时机会跨营业日时仍沿原观察发送前复核；
         -- 真实变动优先失效，不能用队列保留旧供给。其它意向仍按营业日及间隔补查。
         "checkedAt"=CASE WHEN loss.id IS NOT NULL OR d.id IN (SELECT id FROM changed) THEN NULL
-          WHEN i.available AND EXISTS (SELECT 1 FROM rental_waitlist_opportunities p
-            JOIN rental_waitlist_observations o ON ${waitNoticeObservation}
-            WHERE p."tenantId"=i."tenantId" AND p."workspaceId"=i."workspaceId" AND p."intentId"=i.id
-              AND p."customerId"=i."customerId" AND p.revision=i.revision AND p.supply=i.supply AND p."demandKey"=i."demandKey"
-              AND p."logId" IS NOT NULL AND p."queuedAt" IS NOT NULL AND p."dispatchedAt" IS NULL AND p.reason IS NULL
-              AND o."observedAt"=i."checkedAt" AND p."expiresAt">(clock_timestamp() AT TIME ZONE 'UTC')) THEN i."checkedAt"
+          WHEN d."awaitingDispatch" THEN i."checkedAt"
           WHEN d."checkedAt"<(clock_timestamp() AT TIME ZONE 'UTC')-INTERVAL '15 minutes'
           ${day ? sql`OR d."checkedAt"<${postgresUtc(day)}` : sql``}
           THEN NULL ELSE i."checkedAt" END FROM due d LEFT JOIN interrupted loss ON loss.id=d.id
