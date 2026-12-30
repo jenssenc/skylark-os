@@ -92,6 +92,23 @@ async function lockBatchLocation(tx: WaitTx, { tenantId, workspaceId }: WaitScop
     AND "workspaceId"=${workspaceId} AND id=${locationId} AND status='enabled' FOR NO KEY UPDATE`);
   if (!place) throw changed();
 }
+/** 调用者已锁地点和意向。仅撤下原批准范围中的一项；下一次必须复查整单，
+ * 不把定向失败记为整单缺货，也不改原队列、轮次、机会起点或截止。 */
+async function withdrawPreview(tx: WaitTx, actor: WaitActor, row: WaitRow, batchKey: string,
+  opportunityId: string, source: string, observed: Date) {
+  if (row.checkedAt && row.checkedAt > observed) throw changed();
+  const count = await tx.$executeRaw(sql`WITH closed AS (
+      UPDATE rental_waitlist_opportunities SET reason='supply_changed'
+      WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${actor.workspaceId} AND id=${opportunityId}
+        AND "intentId"=${row.id} AND revision=${row.revision} AND supply=${row.supply}
+        AND "previewKey"=${batchKey} AND "previewBy"=${actor.actorId} AND "previewSource"=${source}
+        AND "logId" IS NULL AND "queuedAt" IS NULL AND "dispatchedAt" IS NULL AND reason IS NULL
+      RETURNING "intentId")
+    UPDATE rental_waitlist_intents i SET "checkedAt"=NULL FROM closed
+    WHERE i."tenantId"=${actor.tenantId} AND i."workspaceId"=${actor.workspaceId} AND i.id=closed."intentId"
+      AND i.revision=${row.revision} AND i.supply=${row.supply} AND i.status='active' AND NOT ${waitOrderBound}`);
+  if (count !== 1) throw changed();
+}
 /** 补查轮转不改变同条件通知次序。逐项查货与封批之间另一个人也能预览，
  * 已有合格观察的前序机会不能因尚未封批而被越过。缺件、未同意、过期和已入队均不阻塞。 */
 function earlierWaitOpportunities({ tenantId, workspaceId }: WaitScope, locationId: string,
@@ -230,7 +247,8 @@ export class WaitNotifications {
         || row.contactHash !== this.store.access.contactKey(actor,row.customerId,row.phone)
         || !result || !candidate || row.previewSource !== previewSource(result,template,policy)
         || !await waitPriceCurrent(tx,actor,result) || !await waitFrequency(tx,row,policy)
-        || !await waitSupplyUnchanged(tx,row,candidate,result,this.store.access)) { valid = false; break; }
+        || !await waitSupplyUnchanged(tx,row,candidate,result,this.store.access)
+        || await waitRecordedLoss(tx,row,new Date())) { valid = false; break; }
       entries.push({intentId:row.id,revision:row.opportunityRevision,eligible:true});
     }
     if (valid) {
@@ -581,24 +599,29 @@ export class WaitNotifications {
         && Date.parse(current.expiresAt) > Date.now()) : undefined;
       const result: WaitlistMatch = candidate ? { ...matched, complete: false, candidates: [candidate], shortages: [] } : matched;
       if (!candidate || previewSource(result, template, policy) !== row.previewSource) {
+        const withdrawn = !!selected.allocations?.length && (result.status === "restricted" || result.status === "unsupported"
+          || result.status === "shortage");
         const recheck = await this.store.access.run(actor, async tx => {
           const receipt = await this.priorBatch(tx, actor, request);
           if (receipt) return { receipt };
-          const current = await waitRow(tx, actor, row.id);
+          if (withdrawn) await lockBatchLocation(tx,actor,locationId);
+          const current = await waitRow(tx, actor, row.id, withdrawn);
           if (current.customerId !== row.customerId) throw changed();
           await this.store.access.visible(tx, actor, current.customerId, waitLocations(current.fields.demand));
-          return { ended: current.orderBound || current.orderId !== null || current.revision !== row.revision
+          const ended = current.orderBound || current.orderId !== null || current.revision !== row.revision
             || effectiveStatus(current) !== "active" || !current.fields.consent?.sms || !current.available || current.supply!==row.supply
-            || row.opportunityExpiresAt.getTime()<=Date.now() };
+            || row.opportunityExpiresAt.getTime()<=Date.now();
+          if (ended || !withdrawn) return { ended };
+          // 即使本批无人入队，下次预览也不能反复交回已经明确失效的名单。
+          await withdrawPreview(tx,actor,current,batchKey,row.opportunityId,row.previewSource,new Date(result.observedAt));
+          return { ended: true };
         });
         if (recheck.receipt) return recheck.receipt;
         // 可能正是本人刚转单占走了原库存。以当前意向绑定为依据撤去该项，
         // 不能让已经不该发信的人把同批其他合法项一起变成“查货失败”。失权仍整批拒绝。
         if (recheck.ended) continue;
         // 定向结果不代表整单搜索。未知不封存、不写观察，也不关闭本轮供给或重置原机会期限。
-        if (result.status === "incomplete" || result.status === "unavailable" || !selected.allocations
-          || result.status === "available") throw new ServiceUnavailableException("原批次方案暂未核实，请保留原操作号核对");
-        throw changed();
+        throw new ServiceUnavailableException("原批次方案暂未核实，请保留原操作号核对");
       }
       verified.push({ row, result });
     }
@@ -678,7 +701,10 @@ export class WaitNotifications {
         const evidence = { ...result, priceSequence, ...supply.get(row.id), partnerDigest: row.previewMatch?.partnerDigest,
           approvalKey: waitKey(actor, operationId) };
         if (await waitRecordedLoss(tx, current, observed) || !await waitPriceCurrent(tx, actor, evidence)
-          || !await waitSupplyUnchanged(tx, current, candidate, evidence, this.store.access)) throw changed();
+          || !await waitSupplyUnchanged(tx, current, candidate, evidence, this.store.access)) {
+          await withdrawPreview(tx,actor,current,batchKey,op.id,row.previewSource,observed);
+          continue;
+        }
         const variables = await waitSmsVariables(tx, actor, candidate, op.id, expiresAt, contact.serviceCode);
         if (!variables || variables.observedAt !== result.observedAt) throw changed();
         if (expiresAt.getTime() <= Date.now()) continue;

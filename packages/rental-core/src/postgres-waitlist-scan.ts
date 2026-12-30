@@ -136,7 +136,7 @@ function relatedSupply({ tenantId, workspaceId }: WaitScope) {
 /** 交接可补录更早的发生时间。确认前与派发前比较同一组事实，不依赖录入会话的时区或取最新一条时间。 */
 const carrierBasis = sql`(SELECT encode(sha256(convert_to(jsonb_agg(jsonb_build_array(c."orderId",c."actualRentalStartAt",c.event,c.type,c."occurredAt")
   ORDER BY c."orderId",c.event)::text,'UTF8')),'hex') FROM crossings c WHERE c.id=d.id)`;
-// 只作变更检测，不据此增加一件可租库存。只看同池实际接收过的经营权，不让纯付款或结算改动撤回通知。
+// 经营权事件只作变更检测，纯付款或结算不自行撤回通知。
 const partnerChanges = sql`('activate','extend','receive','inspect','recall','return','terminate')`;
 /** 沿原供给服务核实际选中的取货池及必需成员。接收凭据、批次拆并、部分退出、授权窗口和召回
  * 都能改变整店可租数量而不改变挂牌库存。只保留本次变化检测所需的摘要，不把权属或供应商传给客户。 */

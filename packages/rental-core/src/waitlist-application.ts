@@ -117,8 +117,11 @@ export function createWaitlistApplication(input: Sources, entitlement: RentalInd
         const row = await waitRow(tx, scope, entry.intentId, true);
         if (row.customerId !== entry.customerId) return "invalid_source";
         if (locations && waitLocations(row.fields.demand).some(place => !locations.includes(place))) return "authority_changed";
-        if (row.orderBound || row.orderId !== null || row.revision !== entry.revision || effectiveStatus(row) !== "active" || !row.available || row.supply !== entry.supply
-          || !row.fields.consent?.sms || !row.checkedAt) return "intent_changed";
+        if (!row.fields.consent?.sms) return "not_consented";
+        if (row.orderBound || row.orderId !== null || row.revision !== entry.revision || effectiveStatus(row) !== "active") return "intent_changed";
+        if (!row.available || row.supply !== entry.supply) return "supply_lost";
+        // 补扫清除检查时点只表示原供给须再核实，不代表客户改过清单或整单已经缺货。
+        if (!row.checkedAt) return "supply_changed";
         const variables = log.variables, candidate = waitNoticeCandidate(entry.result);
         if (!candidate || candidate.observedAt !== entry.result.observedAt || !variables
           || typeof variables !== "object" || Array.isArray(variables)) return "invalid_source";
