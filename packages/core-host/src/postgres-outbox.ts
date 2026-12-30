@@ -47,6 +47,18 @@ export interface PostgresCoreOutboxKind<Tx extends CoreHostSqlTransaction> {
 export interface PostgresCoreOutboxDatabase<Tx extends CoreHostSqlTransaction> {
   $transaction<T>(work: (tx: Tx) => Promise<T>, options: { isolationLevel: "Serializable"; maxWait: 2500; timeout: 5000 }): Promise<T>;
 }
+export interface PostgresCoreOutboxBacklogAlert {
+  /** Lower bound, not a full count of a possibly very large queue. */
+  atLeast: number;
+  original: Readonly<PostgresCoreOutboxKey>;
+}
+export interface PostgresCoreOutboxOptions<Tx extends CoreHostSqlTransaction> {
+  coreId: string; kinds: readonly PostgresCoreOutboxKind<Tx>[]; leaseMs?: number; backoffMs?: number;
+  /** One host policy for all workers of this Core, applied independently to each tenant. */
+  tenantConcurrency?: number;
+  alertThreshold?: number;
+  onBacklog?(alert: Readonly<PostgresCoreOutboxBacklogAlert>): void | Promise<void>;
+}
 export type PostgresCoreOutboxPreflightFailure = { state: "pending" | "rejected" | "unknown"; code: string };
 export interface PostgresCoreOutboxDispatcherBridge<Lease> {
   /** Re-read CURRENT mapping, delegator, binding/version and source read rights
@@ -193,9 +205,10 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
   readonly coreId: string; readonly table: string;
   private readonly kinds: ReadonlyMap<string, PostgresCoreOutboxKind<Tx>>;
   private readonly leaseMs: number; private readonly backoffMs: number;
-  constructor(private readonly database: PostgresCoreOutboxDatabase<Tx>, options: {
-    coreId: string; kinds: readonly PostgresCoreOutboxKind<Tx>[]; leaseMs?: number; backoffMs?: number;
-  }) {
+  private readonly tenantConcurrency: number; private readonly alertThreshold: number;
+  private readonly onBacklog?: PostgresCoreOutboxOptions<Tx>["onBacklog"];
+  private readonly lastWarning = new Map<string, number>();
+  constructor(private readonly database: PostgresCoreOutboxDatabase<Tx>, options: PostgresCoreOutboxOptions<Tx>) {
     this.coreId = CoreIdSchema.parse(options.coreId); this.table = postgresCoreOutboxTable(this.coreId);
     if (!database || typeof database.$transaction !== "function" || !Array.isArray(options.kinds) || !options.kinds.length || options.kinds.length > 256) fail();
     const kinds = new Map<string, PostgresCoreOutboxKind<Tx>>();
@@ -208,12 +221,16 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     }
     this.kinds = kinds; this.leaseMs = options.leaseMs ?? 15000; this.backoffMs = options.backoffMs ?? 1000;
     if (integer(this.leaseMs, 60000) < 100 || integer(this.backoffMs, 60000) < 1) fail();
+    this.tenantConcurrency = integer(options.tenantConcurrency === undefined ? 5 : options.tenantConcurrency, 50);
+    this.alertThreshold = integer(options.alertThreshold === undefined ? 50 : options.alertThreshold, 100000);
+    this.onBacklog = options.onBacklog;
+    if (!this.tenantConcurrency || !this.alertThreshold || this.onBacklog !== undefined && typeof this.onBacklog !== "function") fail();
   }
-  private key(value: PostgresCoreOutboxKey): PostgresCoreOutboxKey {
+  private key(value: PostgresCoreOutboxKey, registered = true): PostgresCoreOutboxKey {
     const key = { eventId: CoreEventIdSchema.parse(value.eventId), tenantId: text(value.tenantId, 191),
       coreId: CoreIdSchema.parse(value.coreId), operationId: text(value.operationId, 191), kind: CoreEventNameSchema.parse(value.kind),
       itemKey: text(value.itemKey, 191) };
-    if (key.coreId !== this.coreId || !this.kinds.has(key.kind)) return fail(); return key;
+    if (key.coreId !== this.coreId || registered && !this.kinds.has(key.kind)) return fail(); return key;
   }
   private input(value: PostgresCoreOutboxInput): PostgresCoreOutboxInput {
     const source = plain(value), key = this.key(value);
@@ -304,29 +321,81 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     });
   }
 
-  private keys(tenantId: string, limit: number, unresolved: boolean): Promise<PostgresCoreOutboxKey[]> {
+  // A scan is advisory. The same predicate must be read INSIDE the Serializable
+  // claim transaction: different keys can otherwise take the same last slot.
+  private async capacity(sql: ReturnType<typeof statements>, tenantId: string, observation: boolean): Promise<number> {
+    const held = await sql.query<{ state: PostgresCoreOutboxState }[]>`SELECT "state" FROM __CORE_OUTBOX__
+      WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND "state" IN ('leased','dispatching','unknown')
+      AND "leaseUntil">statement_timestamp() LIMIT ${this.tenantConcurrency}`;
+    const free = this.tenantConcurrency - held.length;
+    if (!free || observation || this.tenantConcurrency === 1 || held.some(row => row.state === "unknown")) return free;
+    // Do not starve receipt readers behind new sends. An expired dispatch is
+    // already a lookup candidate; a deferred lookup doesn't occupy the slot.
+    const due = await sql.query<{ due: boolean }[]>`SELECT TRUE AS due FROM __CORE_OUTBOX__
+      WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND "state" IN ('unknown','dispatching')
+      AND "nextAttemptAt"<=statement_timestamp() AND ("leaseUntil"<=statement_timestamp() OR ("state"='unknown' AND "leaseUntil" IS NULL))
+      LIMIT 1`;
+    return due.length ? free - 1 : free;
+  }
+
+  private reportBacklog(tenantId: string, row: PostgresCoreOutboxKey | undefined): void {
+    // A bounded, process-local noise filter only. Never consult it for admission.
+    if (!row) { this.lastWarning.delete(tenantId); return; }
+    const now = performance.now(), last = this.lastWarning.get(tenantId);
+    if (last !== undefined && now - last < 60000) return;
+    const original = this.key(row, false);
+    if (original.tenantId !== tenantId) return fail("conflict");
+    this.lastWarning.delete(tenantId);
+    if (this.lastWarning.size >= 256) this.lastWarning.delete(this.lastWarning.keys().next().value!);
+    this.lastWarning.set(tenantId, now);
+    // Notify only after the read transaction has closed. A monitoring outage
+    // must neither hold a connection nor suppress recovery of original receipts.
+    const warn = () => process.emitWarning(
+      `Core ${this.coreId}: at least ${this.alertThreshold} unsettled items; event ${original.eventId}`,
+      { code: "CORE_OUTBOX_BACKLOG" });
+    const report = this.onBacklog;
+    if (!report) return warn();
+    try {
+      const alert = Object.freeze({ original: Object.freeze(original), atLeast: this.alertThreshold });
+      void Promise.resolve(report(alert)).catch(warn);
+    } catch { warn(); }
+  }
+
+  private async keys(tenantId: string, limit: number, unresolved: boolean): Promise<PostgresCoreOutboxKey[]> {
     text(tenantId, 191); if (integer(limit, 50) < 1) return fail();
-    return this.database.$transaction(async tx => {
+    const { backlog, keys } = await this.database.$transaction(async tx => {
       const sql = statements(tx, this.table);
+      // Include deferred items even when no key is eligible. Probe the threshold
+      // row in index order instead of counting every item during an outage.
+      const [backlog] = await sql.query<PostgresCoreOutboxKey[]>`SELECT "eventId","tenantId","coreId","operationId","kind","itemKey"
+        FROM __CORE_OUTBOX__ WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId}
+        AND "state" IN ('pending','leased','dispatching','unknown')
+        ORDER BY "state","nextAttemptAt","createdAt","eventId" LIMIT 1 OFFSET ${this.alertThreshold - 1}`;
+      const available = Math.min(limit, await this.capacity(sql, tenantId, unresolved));
+      if (!available) return { backlog, keys: [] };
       // Queue by eligibility, not age: even a slow polling cycle must pass
       // over earlier items that were just deferred. PG GREATEST ignores NULL.
       const rows = unresolved ? await sql.query<PostgresCoreOutboxKey[]>`SELECT "eventId","tenantId","coreId","operationId","kind","itemKey" FROM __CORE_OUTBOX__
         WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND "state" IN ('unknown','dispatching')
         AND "nextAttemptAt"<=statement_timestamp() AND ("leaseUntil"<=statement_timestamp() OR ("state"='unknown' AND "leaseUntil" IS NULL))
-        ORDER BY GREATEST("nextAttemptAt","leaseUntil"),"createdAt","eventId" LIMIT ${limit}`
+        ORDER BY GREATEST("nextAttemptAt","leaseUntil"),"createdAt","eventId" LIMIT ${available}`
         : await sql.query<PostgresCoreOutboxKey[]>`SELECT "eventId","tenantId","coreId","operationId","kind","itemKey" FROM __CORE_OUTBOX__
         WHERE "tenantId"=${tenantId} AND "coreId"=${this.coreId} AND (("state"='pending' AND "nextAttemptAt"<=statement_timestamp())
         OR ("state"='leased' AND "leaseUntil"<=statement_timestamp()))
-        ORDER BY GREATEST("nextAttemptAt","leaseUntil"),"createdAt","eventId" LIMIT ${limit}`;
-      return rows.map(row => this.key(row));
+        ORDER BY GREATEST("nextAttemptAt","leaseUntil"),"createdAt","eventId" LIMIT ${available}`;
+      return { backlog, keys: rows.map(row => this.key(row)) };
     }, OPTIONS);
+    this.reportBacklog(tenantId, backlog);
+    return keys;
   }
   ready(tenantId: string, limit = 20): Promise<PostgresCoreOutboxKey[]> { return this.keys(tenantId, limit, false); }
   unresolved(tenantId: string, limit = 20): Promise<PostgresCoreOutboxKey[]> { return this.keys(tenantId, limit, true); }
   claim(value: PostgresCoreOutboxKey, owner: string, observation = false): Promise<PostgresCoreOutboxEvent | null> {
     const key = this.key(value); text(owner, 128);
-    return this.database.$transaction(async tx => {
-      await this.find(tx, key, true); const sql = statements(tx, this.table);
+    const acquire = () => this.database.$transaction(async tx => {
+      if (!await this.find(tx, key, true)) return null;
+      const sql = statements(tx, this.table);
+      if (!await this.capacity(sql, key.tenantId, observation)) return null;
       const count = observation ? await sql.execute`UPDATE __CORE_OUTBOX__ SET "state"='unknown',"fencingToken"="fencingToken"+1,"leaseOwner"=${owner},
         "leaseUntil"=clock_timestamp()+${this.leaseMs}*INTERVAL '1 millisecond' WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
         AND "eventId"=${key.eventId} AND "operationId"=${key.operationId} AND "kind"=${key.kind} AND "itemKey"=${key.itemKey}
@@ -335,9 +404,18 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
         : await sql.execute`UPDATE __CORE_OUTBOX__ SET "state"='leased',"attempt"="attempt"+1,"fencingToken"="fencingToken"+1,"leaseOwner"=${owner},
         "leaseUntil"=clock_timestamp()+${this.leaseMs}*INTERVAL '1 millisecond',"lastErrorCode"=NULL WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
         AND "eventId"=${key.eventId} AND "operationId"=${key.operationId} AND "kind"=${key.kind} AND "itemKey"=${key.itemKey}
-        AND (("state"='pending' AND "nextAttemptAt"<=clock_timestamp()) OR ("state"='leased' AND "leaseUntil"<=clock_timestamp()))`;
+        AND (("state"='pending' AND "nextAttemptAt"<=statement_timestamp()) OR ("state"='leased' AND "leaseUntil"<=statement_timestamp()))`;
       return count === 1 ? this.find(tx, key) : null;
     }, OPTIONS);
+    // PostgreSQL can roll one contender back even on disjoint rows. Retry
+    // that local claim once, never a lost commit reply or a target operation.
+    return acquire().catch(error => {
+      if (!isSerializationRollback(error)) throw error;
+      return acquire().catch(retry => {
+        if (isSerializationRollback(retry)) return null;
+        throw retry;
+      });
+    });
   }
   startDispatch(event: PostgresCoreOutboxEvent): Promise<PostgresCoreOutboxEvent> { return this.change(event, "dispatching", null); }
   defer(event: PostgresCoreOutboxEvent, code: string): Promise<PostgresCoreOutboxEvent> { return this.change(event, "pending", errorCode(code)); }
@@ -383,7 +461,11 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     // fence alone. A long preflight outage must not delay the first lookup.
     const attempts = integer(event.attempt, 2147483647);
     const retries = state === "unknown" ? integer(event.fencingToken - attempts) : attempts;
-    const backoff = Math.min(60000, this.backoffMs * 2 ** Math.min(retries, 16));
+    // Spread simultaneous failures even at the ceiling. The original event
+    // and fence produce a stable delay for the same failed attempt.
+    const base = Math.min(48000, this.backoffMs * 2 ** Math.min(retries, 16));
+    const spread = Number.parseInt(hash(JSON.stringify([key.eventId, event.fencingToken, state])).slice(0, 8), 16);
+    const backoff = base + spread % (Math.floor(base / 4) + 1);
     return this.database.$transaction(async tx => {
       const sql = statements(tx, this.table), count = state === "dispatching"
         ? await sql.execute`UPDATE __CORE_OUTBOX__ SET "state"='dispatching' WHERE "tenantId"=${key.tenantId} AND "coreId"=${key.coreId}
@@ -401,9 +483,9 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     }, OPTIONS);
   }
 }
-export function createPostgresCoreOutbox<Tx extends CoreHostSqlTransaction>(options: {
-  coreId: string; database: PostgresCoreOutboxDatabase<Tx>; kinds: readonly PostgresCoreOutboxKind<Tx>[]; leaseMs?: number; backoffMs?: number;
-}): PostgresCoreOutbox<Tx> { return new PostgresCoreOutbox(options.database, options); }
+export function createPostgresCoreOutbox<Tx extends CoreHostSqlTransaction>(
+  options: PostgresCoreOutboxOptions<Tx> & { database: PostgresCoreOutboxDatabase<Tx> }
+): PostgresCoreOutbox<Tx> { return new PostgresCoreOutbox(options.database, options); }
 export function createPostgresCoreOutboxDispatcher<Tx extends CoreHostSqlTransaction, Lease>(outbox: PostgresCoreOutbox<Tx>, source: PostgresCoreOutboxDispatcherBridge<Lease>) {
   if (!source || [source.prepare, source.revalidate, source.send, source.readOriginal].some(method => typeof method !== "function")) return fail();
   const bridge = Object.freeze({ prepare: source.prepare.bind(source), revalidate: source.revalidate.bind(source), send: source.send.bind(source), readOriginal: source.readOriginal.bind(source) });
