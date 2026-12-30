@@ -6,7 +6,7 @@ import { Breadcrumb } from "antd";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { PlatformApplicationContext, type PlatformAgentDraftTarget } from "./application-context";
 import { matchRoutes, useLocation, useNavigate } from "react-router-dom";
-import { coreBreadcrumbEntries, coreNavigationEntries, corePageKey, corePageText, type CoreRegisteredPage, type CoreScopeReference } from "@rental-os/core-contracts";
+import { coreBreadcrumbEntries, coreNavigationEntries, coreOriginalReadPage, corePageKey, corePageText, type CoreRegisteredPage, type CoreScopeReference } from "@rental-os/core-contracts";
 import { BusinessShell } from "./components/BusinessShell";
 import { inspectSessionDrafts } from "./components/UnsavedChangesGuard";
 import { filterNavigationSections, NativeNavigation, type ShellNavigationSection } from "./components/animate-sidebar/NativeNavigation";
@@ -19,7 +19,7 @@ import { WorkspacePanel, WorkspacePanelToggle } from "./components/workspace/Wor
 import { Empty } from "./components/ui/Empty";
 import { AnimatedIcon, App, Button, Result, useFeedback } from "./components/ui";
 import { RightOutlined } from "./components/ui/icons";
-import { HeaderNotifications, type ShellNotifications } from "./features/notifications/HeaderNotifications";
+import { HeaderNotifications, shellInboxMessages, type ShellNotifications } from "./features/notifications/HeaderNotifications";
 import { RestProvider } from "./features/rest/RestProvider";
 import { WorkspaceUtilities } from "./components/workspace/WorkspaceUtilities";
 import { isTransientRefreshError, useAdminRuntime, useAdminSession } from "./runtime";
@@ -564,8 +564,11 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
     try { return readCoreNavigationPreference(window.sessionStorage, preferenceKey); }
     catch { return { paths: {} }; }
   });
+  // 独立读页保留同一业务的获权菜单，不因此授予切换空间或新办的权限。
+  const canOpenPage = (page: CoreRegisteredPage<CoreRouteComponent>) => pages.get(page.key) === page
+    && (page.definition.purpose === "original_read" ? cores.canReadPage(page) : cores.canAccess(page.coreId, page.definition.permissions));
   const selectedCoreId = registered
-    ? cores.canAccess(registered.coreId, registered.definition.permissions) ? registered.coreId : undefined
+    ? canOpenPage(registered) ? registered.coreId : undefined
     : permittedCoreIds.includes(preference.coreId ?? "") ? preference.coreId : permittedCoreIds[0];
   const selectedCore = cores.data?.cores.find(entry => entry.core.id === selectedCoreId)?.core;
   const selectedWorkspace = selectedCoreId ? coreWorkspaces?.[selectedCoreId] : undefined;
@@ -615,16 +618,25 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const composerBusiness = agent && preset && !demo && !conversationId && !taskId && !admissionKey
     && capabilitySource.isCurrent(preset) ? businessChoices.find(item => item.id === preset.coreId) : undefined;
   const composerWorkspace = composerBusiness?.workspaces?.options.find(option => option.id === composerBusiness.workspaces?.value);
-  const inboxEntries = useMemo(() => entries.filter(entry => pages.get(entry.key)?.definition.workEntry?.kind === "notifications"), [entries, pages]);
-  const notificationEntry = notifications.center && inboxEntries.find(entry => entry.coreId === notifications.center?.coreId
-    && pages.get(entry.key)?.definition.id === notifications.center?.pageId);
+  // 菜单保留原登记键，但停新后路径可能已指向独立读页。只让实际消息页承接原消息源。
+  const inboxEntries = useMemo(() => entries.flatMap(entry => {
+    const page = pages.get(entry.key);
+    if (page?.definition.workEntry?.kind !== "notifications") return [];
+    const target = page.path === entry.path ? page : coreOriginalReadPage(pages, page);
+    return target?.path === entry.path ? [target] : [];
+  }), [entries, pages]).filter(canOpenPage);
+  const notificationEntry = notifications.center && inboxEntries.find(entry => entry.definition.workEntry?.kind === "notifications"
+    && entry.coreId === notifications.center?.coreId && entry.definition.id === notifications.center?.pageId);
   const inboxEntry = notificationEntry || inboxEntries.find(entry => entry.coreId === selectedCoreId) || inboxEntries[0];
   const inboxPath = inboxEntry?.path ?? "/work?view=entries";
-  const platformInbox = !!application?.automationPage && canManageAutomation(session.user);
-  const inboxFallback = location.pathname === "/work" && search.get("view") === "entries" && !inboxEntry && platformInbox;
+  // 复用工作台的通知与审批。无菜单的工作入口仍按原页和当前成员授权过滤。
+  const canOpenEntries = () => Boolean(application?.automationPage && canManageAutomation(runtime.getSession().user))
+    || [...pages.values()].some(page => page.definition.workEntry && canOpenPage(page));
+  const platformInbox = !inboxEntry && canOpenEntries();
+  const inboxFallback = location.pathname === "/work" && search.get("view") === "entries" && platformInbox;
   const workbenchPath = agentAvailable ? "/agent" : "/work";
-  const unread = notificationEntry && !notifications.error && notifications.available !== false
-    ? new Set(notifications.messages.filter(item => item.folder === "Inbox" && !item.read && !item.demo).map(item => item.id)).size : 0;
+  const unread = notificationEntry && !notifications.error && !notifications.loading
+    ? shellInboxMessages(notifications).filter(item => !item.read && !item.demo).length : 0;
   const primarySections: ShellNavigationSection[] = [{ key: "tenant-start", label: t("常用"), routes: [
     { path: workbenchPath, label: t("首页"), icon: <AnimatedIcon name="house" /> },
     ...(inboxEntry || platformInbox ? [{ path: inboxPath, label: t("消息中心"), icon: <Bell size={18} strokeWidth={1.65} />,
@@ -702,7 +714,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
       routes: section.routes.filter(route => (prefix === "public" || route.path !== settingsPage?.path)
         && route.path !== "/settings/appearance" && route.path !== inboxEntry?.path
         && route.path !== workbenchPath && route.path !== automation?.path
-        && !(agentAvailable && (route.path === "/" || workbenchIntegrated && route.path === "/work"))) }))
+        && route.path !== "/" && !(workbenchIntegrated && route.path === "/work")) }))
       .filter(section => section.routes.length);
   const selectedPresentation = selectedCoreId ? businessPresentation?.[selectedCoreId] : undefined;
   const businessSections = [
@@ -958,9 +970,7 @@ function ShellContents({ children, brandName, brand, publicSections, pages = noP
   const selectPrimary = (path: string, onNavigate: (path: string) => void) => {
     if (path === workbenchPath && agentAvailable) { void navigateAgent(path, onNavigate); return; }
     if (!runtime.getSession().sessionVerified || runtime.currentSessionEpoch() !== epoch) return;
-    if (path === inboxPath && !inboxEntry && (!platformInbox || !canManageAutomation(runtime.getSession().user))) return;
-    const page = path === inboxEntry?.path ? pages.get(inboxEntry.key) : undefined;
-    if (path === inboxEntry?.path && (!page || !cores.canAccess(page.coreId, page.definition.permissions))) return;
+    if (path === inboxPath && !(inboxEntry ? canOpenPage(inboxEntry) : platformInbox && canOpenEntries())) return;
     onNavigate(path);
   };
   const notifyWorkspaceFailure = () => toast({ type: "error", title: t("切换空间失败") });

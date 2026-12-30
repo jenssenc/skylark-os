@@ -28,11 +28,16 @@ export interface ShellNotifications {
 }
 import type { ReactNode } from "react";
 
+/** 顶栏和侧栏先按同一消息的最后状态去重，再判断归档和已读。 */
+export function shellInboxMessages(inbox: ShellNotifications) {
+  return inbox.available === false ? [] : [...new Map(inbox.messages.map(item => [item.id, item])).values()]
+    .filter(item => item.folder === 'Inbox');
+}
+
 export function HeaderNotifications({ inbox, renderDetails }: { inbox: ShellNotifications; renderDetails?: (id: string) => ReactNode }) {
   const tr = useNotificationText(), { locale } = useLocale();
   const [open, setOpen] = useState(false);
-  const items = useMemo(() => inbox.available === false ? [] : [...new Map(inbox.messages.map(item => [item.id, item])).values()]
-    .filter(item => item.folder === 'Inbox').map(item => ({
+  const items = useMemo(() => shellInboxMessages(inbox).map(item => ({
     id: item.id, title: `${item.demo ? `${tr('Local AI demo')} · ` : ''}${item.title}`,
     description: item.description, read: item.read, pending: item.pending,
     time: formatNoticeTime(item.createdAt, locale), tone: item.priority === 'high' ? 'warning' as const : 'info' as const,
