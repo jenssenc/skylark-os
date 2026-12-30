@@ -28,6 +28,8 @@ import { crmCustomerTaskPages, crmLeadTaskPages } from "./customer-tasks";
 import { crmCustomerHistoryPages } from "./customer-history";
 import { crmTaskReminderPages } from "./task-reminders";
 import { crmCustomerHandoffPages } from "./customer-handoff";
+import { crmHandoffInventoryPages } from "./customer-handoff-inventory";
+import { crmHandoffReceivePages } from "./customer-handoff-receive";
 import { crmLeadPages } from "./leads";
 import { crmLeadContactPointPages } from "./lead-contact-points";
 import { crmLeadConversionPages } from "./lead-conversion";
@@ -301,6 +303,6 @@ export function createCrmAdmin({ renewalPolicy = false }: { renewalPolicy?: bool
     { id: "customer-opportunities", path: "/customers/:customerId/opportunities", title: { default: "客户商机", translations: { "en-US": "Customer opportunities" } },
       permissions: crmOpportunityPagePermissions, component: CrmOpportunitiesPage },
     crmContactPage(), ...crmContactPointPages(), ...crmTimelinePages(), ...crmManualActivityPages(), ...crmCustomerTaskPages(), ...crmLeadTaskPages(),
-    ...crmCustomerHistoryPages(), ...crmTaskReminderPages(), ...crmCustomerHandoffPages(), ...crmLeadPages(), ...crmLeadContactPointPages(), ...crmLeadConversionPages(), ...crmLeadAttachmentPages(), ...crmLeadRecordHistoryPages(), ...crmDuplicatePages(), ...crmImportPages(), ...crmExportPages(), ...crmCustomerMergePages(), ...crmAutomationPages(), ...crmAutomationExecutionPages(), ...crmOutreachPages(), ...crmLeadOutreachPages(), ...crmOutreachControlsPages(), ...crmOutreachTemplatePages(), ...crmOutreachRunPages(), ...crmOutreachRulePages(), ...crmOutreachFeedbackPages(), ...crmOutreachPendingPages(), ...crmAcquisitionPages(), ...crmAgentGoalPages(), ...crmSegmentPages(), ...crmMaintenancePages(), ...crmMaintenanceDatePages()
+    ...crmCustomerHistoryPages(), ...crmTaskReminderPages(), ...crmCustomerHandoffPages(), ...crmHandoffInventoryPages(), ...crmHandoffReceivePages(), ...crmLeadPages(), ...crmLeadContactPointPages(), ...crmLeadConversionPages(), ...crmLeadAttachmentPages(), ...crmLeadRecordHistoryPages(), ...crmDuplicatePages(), ...crmImportPages(), ...crmExportPages(), ...crmCustomerMergePages(), ...crmAutomationPages(), ...crmAutomationExecutionPages(), ...crmOutreachPages(), ...crmLeadOutreachPages(), ...crmOutreachControlsPages(), ...crmOutreachTemplatePages(), ...crmOutreachRunPages(), ...crmOutreachRulePages(), ...crmOutreachFeedbackPages(), ...crmOutreachPendingPages(), ...crmAcquisitionPages(), ...crmAgentGoalPages(), ...crmSegmentPages(), ...crmMaintenancePages(), ...crmMaintenanceDatePages()
   ] };
 }

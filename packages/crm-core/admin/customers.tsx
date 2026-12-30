@@ -79,6 +79,7 @@ export function CrmCustomersPage() {
   </DataTableStatus>;
   const details = (row: CrmCustomer) => <Button type="link" style={{ paddingInline: 0 }} onClick={() => navigate(row.id)}>{text("查看详情", "View")}</Button>;
   return <CorePage summary={text("当前获权的客户", "Customers you can access")} actions={[
+    { id: "handoff-inventory", kind: "navigate", label: text("待接手与交接盘点", "Handoff inventory"), permissions: permissions("read"), to: page("customer-handoff-inventory") },
     { id: "create", kind: "navigate", label: text("新建客户", "Create customer"), emphasis: "primary", permissions: permissions("create"), to: page("customer-create") },
     { id: "imports", kind: "navigate", label: text("导入批次", "Import batches"), permissions: [{ resource: "data", action: "import" }], to: page("imports") },
     ...(canExport ? [{ id: "export", kind: "open" as const, label: text("导出当前筛选", "Export applied filter"), permissions: crmExportPermissions,

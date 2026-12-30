@@ -34,7 +34,13 @@
 
 [线索转化](src/lead-conversion-postgres.ts)在本人线索和本人客户均可办理时，随转化预览列出待承接的事项、承诺及暂停。原业务提交时复核同一版本与去向，保留事项编号并追加主关联变更，已结且无暂停的事项仍留原线索。原转化结果中的事项号与修订可在客户侧重新核读。
 
-[客户交接](src/customer-handoff-service.ts)在原预览中列出未结事项及尚未解除的暂停，逐项核定修订、承诺期限和接收人。负责人改变时，原交接事务追加[事项修订](src/customer-matter-records.ts)，不改变承诺人和期限。已结且无暂停的旧事项不会因此开放给新负责人。归档前复核未结责任，线索作废、退回或变更归属时也要先核对去向。
+[客户交接](src/customer-handoff-service.ts)从客户列表或待办提醒进入[成员盘点与待接手](admin/customer-handoff-inventory.tsx)。本人只查自己的客户或定向候选记录，获权主管可按原成员逐客户核对，停用账号的历史责任仍保留。盘点不等于停用或转交账号。线索及其他 Core 的经办仍走各自原入口，不通过客户盘点授予资料权限。
+
+原预览列出未结事项、承诺、暂停和选定待办。`POST customers/:customerId/handoff/commit` 在当前版本只保存定向提议，返回 `offered` 及原 `handoffRequestId`，不立即改变归属。候选接收人从[原接手页](admin/customer-handoff-receive.tsx)读取最小责任，`POST customers/:customerId/handoff/receive` 明确接受或拒接。正式接受时重新核定双方当前资格、绑定、原客户、事项、商机与待办版本，按原事务写归属、最小商机投影、[事项修订](src/customer-matter-records.ts)和原收据。承诺人、原答复期限、等待和暂停保持。修订或资格变化须由现权发起人重新预览，新的提议使旧待接手版本失效。
+
+无人接手时可在原交接页登记追办人、下次检查和依据。拒接只留下原提议的决定及核对时间，不转移客户责任。旧账号失权立即生效，资料不能因此变成全员可见。未知结果保留原号，接收人从 `GET customers/:customerId/handoff/requests/:requestId/operations/:operationId` 查本人原收据，不代发起人办理。提议不开放完整客户、历史活动或联系点。
+
+[分组核对](admin/customer-handoff-groups.tsx)分别显示可改派责任、须重审工作、原发送最小结果和原岗位待办。触达须有当前读取权限，只投影原意图号、操作号和渠道状态，不传收件地址、正文或原批准，也不重新派发。渠道受理不等于送达。原服务跟进缺少原来源的处理结果时，该客户的对应交接方案仍受阻，其他客户和原号核对可继续。已结且无暂停的旧事项不会因此开放给新负责人。新接手流程要求 Core `0.20.0` 与 CRM 数据 `0.19.0`，新增迁移由宿主按正式数据准备独立核定，读取和构建不会执行迁移。
 
 **发送前核对营销暂停。** 登记时可选择服务争议或影响范围待核，后续通过原事项 `pause_marketing`、`release_marketing` 按版本保存依据。解除仅作用于当前事项，结案、实际答复与解除相互独立。发送方从 `@rental-os/crm-core/postgres` 调用 [readCrmMatterMarketingPause](src/customer-matter-marketing.ts)，传入原 ReadCommitted 事务和 `{ tenantId, ownerId, scope: { objectType, objectId }, dataVersion }`，字段来自已核权的发送意图、当前关系与绑定。先锁原客户或线索，再核对同一关系下的所有暂停。营销写入派发记录前必须拦下 `paused: true` 和查询失败，影响范围待核交人工。未暂停仍须逐次核对用途、联系许可、退订和频控。此读口不处理发送、不恢复旧委托或重发，客户主动咨询与必要服务通知沿原合法用途核定。
 

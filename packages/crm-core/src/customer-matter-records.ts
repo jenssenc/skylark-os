@@ -67,16 +67,20 @@ export async function lockCrmMatterResponsibilities(tx: CoreHostSqlTransaction, 
 
 export function crmMatterResponsibility(value: CrmMatter) {
   return { id: value.id, revision: value.revision, state: value.state, ...crmMatterDeadlines(value),
+    pendingRequests: value.requests?.filter(item => !item.disposition).length, replyRecordedAt: value.lastReply?.recordedAt,
+    handoffState: value.handoff?.state,
     marketingPaused: Boolean(value.marketingPause && !value.marketingPause.released) };
 }
 
 export async function moveCrmMatters(tx: CoreHostSqlTransaction, tenantId: string, matters: readonly CrmMatter[], input: {
-  scope: CrmMatterScope; ownerId: string; actorId: string; action: "transferred" | "merged" | "converted"; at: string; reason: string;
+  scope: CrmMatterScope; ownerId: string; actorId: string; action: "transferred" | "merged" | "converted"; at: string; reason: string; handoffOperationId?: string; nextCheckAt?: string;
 }) {
   const { scope, ownerId, actorId, action, at, reason } = input;
   for (const previous of matters) {
     if (previous.revision >= Number.MAX_SAFE_INTEGER) throw new CrmError("state_conflict", "事项版本无法继续递增");
-    const matter = { ...previous, scope, ownerId, revision: previous.revision + 1, updatedAt: at };
+    const matter: CrmMatter = { ...previous, scope, ownerId, revision: previous.revision + 1, updatedAt: at,
+      ...(input.handoffOperationId && input.nextCheckAt ? { checkAt: input.nextCheckAt, handoff: { state: "accepted", fromId: previous.ownerId, by: actorId,
+        at, reason, operationId: input.handoffOperationId, accepted: { by: actorId, at, nextAt: input.nextCheckAt, basis: reason } } } : {}) };
     await writeCrmMatterVersion(tx, tenantId, { matter, at, actorId, action, reason }, previous);
   }
 }

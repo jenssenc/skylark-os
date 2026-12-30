@@ -1539,6 +1539,26 @@ export class CrmController {
     if (!this.customerHandoff) throw new ServiceUnavailableException("当前宿主未装配客户交接");
     return this.customerHandoff;
   }
+  @Get(CRM_HTTP.customerHandoffReceiveReceipt.path)
+  customerHandoffReceiveReceipt(@Param() params: unknown) {
+    return this.invoke(who => { const { customerId, requestId, operationId } = CRM_HTTP.customerHandoffReceiveReceipt.params.parse(params);
+      return this.handoffRuntime().receiveReceipt(who, customerId, requestId, operationId); });
+  }
+  @Get(CRM_HTTP.customerHandoffPending.path)
+  customerHandoffPending(@Param() params: unknown) {
+    return this.invoke(who => { const { customerId, requestId } = CRM_HTTP.customerHandoffPending.params.parse(params);
+      return this.handoffRuntime().pending(who, customerId, requestId); });
+  }
+  @Post(CRM_HTTP.customerHandoffReceive.path) @HttpCode(200)
+  customerHandoffReceive(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => this.handoffRuntime().receive(who, CRM_HTTP.customerHandoffReceive.params.parse(params).customerId, body));
+  }
+  @Post(CRM_HTTP.customerHandoffInventory.path) @HttpCode(200)
+  customerHandoffInventory(@Body() body: unknown) { return this.invoke(who => this.handoffRuntime().inventory(who, body)); }
+  @Post(CRM_HTTP.customerHandoffAttention.path) @HttpCode(200)
+  customerHandoffAttention(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(who => this.handoffRuntime().attention(who, CRM_HTTP.customerHandoffAttention.params.parse(params).customerId, body));
+  }
   @Get(CRM_HTTP.customerHandoffScope.path)
   customerHandoffScope(@Param() params: unknown) {
     return this.invoke(who => this.handoffRuntime().scope(who, CRM_HTTP.customerHandoffScope.params.parse(params).customerId));

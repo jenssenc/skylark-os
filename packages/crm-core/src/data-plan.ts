@@ -21,6 +21,9 @@ function crmStructure() {
     throw new Error("CRM 固定迁移缺少实际答复的数据版本约束");
   if (!tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_requests_shape"))
     throw new Error("CRM 固定迁移缺少岗位请求的数据版本约束");
+  if (!tables.some(table => table.name === "crm_customer_handoff_requests")
+    || !tables.find(table => table.name === "crm_customer_matters")?.checks.some(check => check.name === "crm_matter_handoff_shape"))
+    throw new Error("CRM 固定迁移缺少候选接手及责任留版约束");
   // 设置三表只证明设置可用，不能据此授予事项写入或推断旧库已经升级。
   for (const name of ["crm_customer_matters", "crm_customer_matter_versions", "crm_customer_matter_operations"])
     if (!tables.some(table => table.name === name)) throw new Error("CRM 固定迁移缺少事项、修订或原操作表");

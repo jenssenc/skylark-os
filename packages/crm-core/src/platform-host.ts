@@ -365,7 +365,8 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
       leadRecordHistory: true }, "activity") });
   const customerHandoff = new CrmCustomerHandoffService(createPostgresCrmCustomerHandoffExecution({
     database: input.database, users: input.users, access, audit: input.audit,
-    authorize: (tx, request) => customerAuthority.authorize(tx, { ...request, action: "read", mutation: false, customerHandoff: true })
+    authorize: (tx, request) => customerAuthority.authorize(tx, { principal: request.principal, purpose: request.purpose,
+      action: "read", mutation: false, ...(request.receiving ? { customerHandoffReceiving: true } : request.inventory === "own" ? {} : { customerHandoff: true }) })
   }));
   const manualActivities = new CrmManualActivityService(createPostgresCrmManualActivityExecution({ database: input.database, audit: input.audit,
     authorize: (tx, request) => request.scope.objectType === "lead" ? leadAuthority.authorize(tx, {

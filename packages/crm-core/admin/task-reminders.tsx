@@ -25,7 +25,9 @@ function PendingTasks() {
     : { coreId: CRM_CORE_ID, pageId: "customer-opportunity", params: { customerId: row.customerId, opportunityId: row.parentId } };
   const canOpen = (row: CrmPendingTask) => host.canAccess(CRM_CORE_ID, row.kind === "customer" ? permissions
     : [...permissions, { resource: "opportunity", action: "read" }]);
-  return <CorePage actions={[{ id: "refresh", kind: "command", intent: "review", label: text("重新读取", "Reload"),
+  return <CorePage actions={[{ id: "handoff-inventory", kind: "navigate", label: text("待接手与交接盘点", "Handoff inventory"),
+    permissions: [{ resource: "customer", action: "read" }], to: { coreId: CRM_CORE_ID, pageId: "customer-handoff-inventory" } },
+    { id: "refresh", kind: "command", intent: "review", label: text("重新读取", "Reload"),
     disabled: query.isFetching, execute: async () => { await query.refetch(); } }]}>
     <QueryState loading={query.isPending} error={query.error} onRetry={() => query.refetch()} transitionKey={JSON.stringify(after)}>
       {!query.error && query.data && <>

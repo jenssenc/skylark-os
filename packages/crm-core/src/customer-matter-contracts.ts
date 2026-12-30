@@ -11,7 +11,9 @@ export const CrmMatterScopeSchema = z.object({ objectType: z.enum(["customer", "
 export type CrmMatterScope = z.infer<typeof CrmMatterScopeSchema>;
 // 交接和转化只携带版本、待办期限与暂停状态，不向其他岗位提供原话和答复正文。
 export const CrmMatterResponsibilitySchema = z.object({ id, revision, state: z.enum(["open", "resolved"]),
-  nextAt: instant.nullable(), promiseAt: instant.nullable(), marketingPaused: z.boolean() }).strict();
+  nextAt: instant.nullable(), promiseAt: instant.nullable(), marketingPaused: z.boolean(),
+  pendingRequests: z.number().int().nonnegative().optional(), replyRecordedAt: instant.optional(),
+  handoffState: z.enum(["awaiting", "accepted", "needs_attention"]).optional() }).strict();
 export const CrmMatterTransferSchema = z.object({ id, expectedRevision: revision }).strict();
 const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.string().max(128).regex(/^[a-zA-Z0-9_.-]+$/), revision }).strict();
 const waiting = z.array(z.enum(["customer", "internal", "business_result", "approval"])).min(1).max(4);
@@ -72,6 +74,9 @@ export const CrmMatterSchema = request.omit({ crmTask: true }).extend({ id, scop
   otherReferences: z.array(reference).optional(),
   lastReply: CrmMatterReplySchema.optional(),
   requests: z.array(CrmMatterRequestFollowupSchema).optional(),
+  handoff: z.object({ state: z.enum(["awaiting", "accepted", "needs_attention"]), fromId: member,
+    by: member, at: instant, operationId: id, reason: note, followupOwnerId: member.optional(),
+    accepted: z.object({ by: member, at: instant, nextAt: instant, basis: note }).strict().optional() }).strict().optional(),
   marketingPause: CrmMatterMarketingPauseSchema.optional(),
   resolution: observation.extend({ by: member, ...closure }).optional() });
 export type CrmMatter = z.infer<typeof CrmMatterSchema>;
@@ -105,7 +110,7 @@ export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
 const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing", "reply", "reply_confirmation", "request_link", "request_release", "request_result", "request_resume"]);
 export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
   previousDeadline: promise.pick({ dueAt: true, timeZone: true }).optional(),
-  action: z.union([action, z.enum(["transferred", "converted", "merged"])]), reason: note.optional(), agreement: note.optional() }).strict();
+  action: z.union([action, z.enum(["transferred", "converted", "merged", "handoff_attention"])]), reason: note.optional(), agreement: note.optional() }).strict();
 export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
 export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
   results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict();

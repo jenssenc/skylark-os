@@ -9,6 +9,7 @@ export type CrmCustomerProfileRead = "shared" | "tenant";
 export interface CrmCustomerAccess extends CrmAccess {
   readonly scope: "own";
   readonly mattersAvailable?: boolean;
+  readonly handoffRequestsAvailable?: boolean;
   readonly profileRead?: CrmCustomerProfileRead;
   readonly opportunityFields?: CrmOpportunityFieldAccess;
   readonly historyCategories?: CrmHistoryCategory[];
@@ -52,6 +53,8 @@ export interface CrmCustomerExecutionRequest {
   taskReminderInbox?: boolean;
   activityAttachment?: boolean;
   customerHandoff?: boolean;
+  /** 仅接手事务消费；对象范围仍由原定向提议及当前候选资格核定。 */
+  customerHandoffReceiving?: true;
   customerMatter?: true;
   customerArchive?: "archive" | "unarchive" | "history";
   leadRecordHistory?: boolean;

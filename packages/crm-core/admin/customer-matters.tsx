@@ -18,7 +18,7 @@ import { actions, dispositionNames, MatterEditor, matterTime, outcomeNames, wait
 type Labels = (...pair: readonly [string, string]) => string;
 const label = (t: Labels, pair: readonly [string, string]) => t(pair[0], pair[1]);
 const versionNames = { ...actions, created: actions.create, transferred: ["随客户交接", "Transferred"], converted: ["线索转化", "Converted"],
-  merged: ["客户合并", "Merged"] } as const;
+  merged: ["客户合并", "Merged"], handoff_attention: ["交接待追办", "Handoff follow-up"] } as const;
 function refusal(error: unknown) {
   const result = (error as { response?: { status?: number; data?: { code?: string } } })?.response;
   const code = result?.data?.code;
@@ -55,6 +55,12 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
       <p>{row.marketingPause.by} · {matterTime(row.marketingPause.at, row.timeZone)}</p>
       {row.marketingPause.released && <p>{t("解除依据", "Release evidence")} · {row.marketingPause.released.evidence} · {row.marketingPause.released.by}
         {" · "}{matterTime(row.marketingPause.released.at, row.timeZone)}</p>}
+    </>}
+    {row.handoff && <>
+      <p><strong>{row.handoff.state === "accepted" ? t("已按现权接手", "Accepted under current authority") : t("原交接仍待追办", "Handoff needs follow-up")}</strong>
+        {" · "}{row.handoff.reason} · {row.handoff.by} · {matterTime(row.handoff.at, row.timeZone)}</p>
+      {row.handoff.accepted && <p>{t("接手后的检查", "Check after acceptance")} · {matterTime(row.handoff.accepted.nextAt, row.timeZone)} · {row.handoff.accepted.basis}</p>}
+      {row.handoff.state === "needs_attention" && <p>{t("追办期限", "Follow-up deadline")} · {matterTime(row.checkAt, row.timeZone)} · {t("追办人", "Follow-up owner")} {row.handoff.followupOwnerId}</p>}
     </>}
     {row.blocker && <p>{t("当前阻碍", "Blocker")} · {row.blocker}</p>}
     {row.waitingFor?.length && <p>{row.waitingFor.map(item => label(t, waitingNames[item])).join(" · ")}</p>}
