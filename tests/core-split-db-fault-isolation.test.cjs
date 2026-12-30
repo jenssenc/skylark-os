@@ -16,6 +16,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
+const { generated, reconcileTables } = require("../scripts/ops/postgres-table-ownership.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const PG_CONTAINER = process.env.ZELO_PG_SPLIT_CONTAINER;
@@ -99,7 +100,16 @@ function installation() {
   }
   const bridgeSql = bytes("packages/platform-core-host", bridge.data.migrations);
   assert.deepEqual(bridgeSql, [readPlatformBridgeMigration().sql.toString("utf8")]);
-  const local = id => [postgresCoreOutboxMigration(id), postgresCoreLeaseWatermarkMigration(id), businessComponentsMigration(id)];
+  reconcileTables("platform-bridge", bridge.data.migrations[0].id, structure(bridgeSql));
+  const local = id => {
+    const generators = { postgresCoreOutboxMigration, postgresCoreLeaseWatermarkMigration, businessComponentsMigration };
+    assert.deepEqual(Object.keys(generated[id]).sort(), Object.keys(generators).sort(), id + " 本地生成来源不符");
+    return Object.entries(generators).map(([name, generate]) => {
+      const sql = generate(id);
+      reconcileTables(id, name, structure([sql]));
+      return sql;
+    });
+  };
   const mm = bytes("packages/multimodal-core", MULTIMODAL_MIGRATIONS);
   assert.ok(MULTIMODAL_MIGRATIONS.some(m => m.id === "multimodal.postgres.v2.business"), "多式联运业务增量漏装");
   assert.ok(ai.migrations.some(m => m.id === "ai-native.20261220000000-pg-collaboration"), "公共 AI 协作增量漏装");
@@ -111,18 +121,22 @@ function installation() {
   };
 }
 
-function applyMigrations(db, { base, optional }, baselineCount) {
+function structure(scripts) {
   const { postgresStructureFromMigrations } = require("@rental-os/platform-core-host/postgres-structure");
+  // 构件生成器的列内 CHECK 在 PG 目录中有自动命名；只转换解释器输入，实际安装始终用原 SQL。
+  return postgresStructureFromMigrations(scripts.map(sql => sql.replace(
+    /CREATE TABLE "(core_\w+_bc(?:_history)?)" \([^;]*? CHECK \("revision" >= 0\)/g,
+    (match, name) => match.replace(' CHECK (', `, CONSTRAINT "${name}_revision_check" CHECK (`))));
+}
+
+function applyMigrations(db, { base, optional }, baselineCount) {
   const tableNames = () => psql(db, "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'").split("\n").sort();
   const scripts = [...base, ...optional];
   for (const [index, sql] of scripts.entries()) {
     runPg(PSQL, ["-h", PG_HOST, "-p", PG_PORT, "-U", PG_USER, "-d", db, "-v", "ON_ERROR_STOP=1", "-q", "-f", "-"], { input: sql });
     if (index === 0) assert.equal(tableNames().length, baselineCount, `${db} 原基线表数变化`);
   }
-  // 构件生成器的列内 CHECK 在 PG 目录中有自动命名；只转换解释器输入，实际安装始终用原 SQL。
-  const expected = postgresStructureFromMigrations(scripts.map(sql => sql.replace(
-    /CREATE TABLE "(core_\w+_bc(?:_history)?)" \([^;]*? CHECK \("revision" >= 0\)/g,
-    (match, name) => match.replace(' CHECK (', `, CONSTRAINT "${name}_revision_check" CHECK (`))));
+  const expected = structure(scripts);
   const names = tableNames();
   assert.deepEqual(names, expected.map(t => t.name).sort(), `${db} 实际表与完整迁移不符`);
   return { names, expected };

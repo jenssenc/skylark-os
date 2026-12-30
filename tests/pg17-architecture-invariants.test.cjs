@@ -31,6 +31,7 @@ function walk(dir, filter, out = []) {
 // 固定字面量，未知形状、缺件或目录多出 SQL 都失败，不回退到同目录文件。
 const { createHash } = require("node:crypto");
 const { postgresMigrationStatements, postgresStructureFromMigrations } = require("../packages/platform-core-host/src/postgres-structure.ts");
+const { sources, reconcileTables } = require("../scripts/ops/postgres-table-ownership.cjs");
 const { MULTIMODAL_MIGRATIONS } = require("../packages/multimodal-core/src/migrations.ts");
 const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -99,7 +100,9 @@ function material(name, directory, entries, expectedTables, baseline = entries.l
     previous = order;
     return bytes.toString("utf8");
   });
-  return { name, scripts, expectedTables, baseline };
+  const ids = entries.map(entry => entry.id);
+  assert.deepEqual(ids.slice().sort(), Object.keys(sources[name] ?? {}).sort(), name + " 迁移与归属清单不符");
+  return { name, scripts, ids, expectedTables, baseline };
 }
 const extension = read("apps/rental-api/src/ai-data-schema.ts");
 const extensionFiles = literal(declaration(extension, "RENTAL_AI_EXTENSION_FILES"));
@@ -126,13 +129,27 @@ if (process.env.CI === "true") test.after(() => assert.deepEqual([...requiredChe
 
 // 沿宿主解释器核完整组合。历史混装、历史公共包和当前公共包有同名对象，不能合成一张全局表。
 function auditStructure(modules, baseline) {
-  const scripts = modules.flatMap(mod => baseline ? mod.scripts.slice(0, mod.baseline) : mod.scripts);
-  const statements = scripts.flatMap(postgresMigrationStatements);
+  const materials = modules.flatMap(mod => (baseline ? mod.scripts.slice(0, mod.baseline) : mod.scripts)
+    .map((script, i) => ({ source: mod.name, id: mod.ids[i], statements: postgresMigrationStatements(script) })));
+  const statements = materials.flatMap(m => m.statements);
   const structural = statements.filter(sql => !/^COMMENT ON COLUMN "[^"]+"\."[^"]+" IS '(?:''|[^'])*'$/u.test(sql))
     // 示例工单 003 使用 PG 小写裸标识符；仅在结构解释时补引号。
     .map(sql => sql.replace(/^ALTER TABLE (example_tickets) ADD COLUMN (category) /, 'ALTER TABLE "$1" ADD COLUMN "$2" '));
   const tables = postgresStructureFromMigrations([structural.join(";\n") + ";"]);
   const own = new Map(tables.map(table => [table.name, table]));
+  // 建表材料决定主责，归属键和外键查安装完后置约束的最终结构。
+  const checked = new Set();
+  for (const { source, id, statements } of materials) {
+    const created = statements.flatMap(sql => {
+      const name = /^CREATE\s+TABLE\s+"((?:""|[^"])+)"/i.exec(sql)?.[1].replaceAll('""', '"');
+      if (!name) return [];
+      assert.ok(own.has(name) && !checked.has(name), source + " 建表来源不唯一：" + name);
+      checked.add(name);
+      return [own.get(name)];
+    });
+    reconcileTables(source, id, created);
+  }
+  assert.deepEqual(checked, new Set(own.keys()), "有表未核归属");
   for (const sql of statements) {
     assert.doesNotMatch(sql, /\bpublic\s*\./i);
     for (const [, id] of sql.matchAll(/"((?:""|[^"])+)"/g)) {
@@ -164,6 +181,7 @@ test("§7.2 原 732 表、1,180 外键及全量增量、选装、后置迁移的
   assert.equal(totalTables, 732);
   assert.equal(totalFks, 1180);
   const byName = new Map(MODULES.map(mod => [mod.name, mod]));
+  assert.deepEqual([...byName.keys()].sort(), Object.keys(sources).sort(), "模块与表归属来源不符");
   for (const names of [
     ["platform", "rental-core", "ai-native-public", "rental-ai-ext"],
     ["platform", "rental-core", "rental-legacy-ai"], ["platform", "legacy-public"],
