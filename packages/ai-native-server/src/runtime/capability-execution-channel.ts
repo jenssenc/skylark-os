@@ -121,11 +121,28 @@ export type CapabilityCheckpointEvidence = Readonly<{
 export type CapabilityApprovalProof = Readonly<{
   approvalId: string;
   target: string;
-  targetVersion: number;
+  /** Original C05 targets use strings; numeric projections remain draft-only. */
+  targetVersion: string | number;
+  /** Canonical business input hash, distinct from the approved proposal hash. */
   payloadHash: string;
   status: 'approved';
   decidedBy: string;
   decidedAt: string;
+  /** All required for new commits, optional only for legacy draft projections. */
+  proposalId?: string;
+  proposalRevision?: number;
+  proposalPayloadHash?: string;
+  actionId?: string;
+  targetResourceId?: string;
+}>;
+
+export type OriginalCommitApprovalBinding = Readonly<{
+  approvalId: string;
+  proposalId: string;
+  proposalRevision: number;
+  proposalPayloadHash: string;
+  actionId: string;
+  target: Readonly<{ resourceType: string; resourceId: string; version: string }>;
 }>;
 
 export class CapabilityChannelError extends Error {
@@ -147,6 +164,30 @@ export class CapabilityChannelError extends Error {
     super(message);
     this.name = 'CapabilityChannelError';
   }
+}
+
+/** Shape/binding check only. The original C05 service must still read the
+ * decision, current authority and immutable action/input in the same Native.
+ * Never relabel the business input hash as the approved proposal's hash. */
+export function requireOriginalCommitApprovalBinding(proof: CapabilityApprovalProof | undefined, expected: Readonly<{
+  actionId: string; payloadHash: string; targetVersion: string;
+}>): OriginalCommitApprovalBinding {
+  if (!proof || proof.status !== 'approved')
+    throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '正式提交需要原审批决定');
+  const validId = (value: unknown): value is string => typeof value === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(value);
+  if (!validId(proof.approvalId) || !validId(proof.proposalId) || !validId(proof.actionId)
+    || !validId(proof.targetResourceId) || !validId(proof.targetVersion)
+    || !isAiExtensibleProposalTarget(proof.target)
+    || !Number.isSafeInteger(proof.proposalRevision) || proof.proposalRevision! < 1
+    || typeof proof.proposalPayloadHash !== 'string' || !/^[a-f0-9]{64}$/u.test(proof.proposalPayloadHash)
+    || proof.actionId !== expected.actionId || proof.targetVersion !== expected.targetVersion
+    || proof.payloadHash !== expected.payloadHash)
+    throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原提案、动作、目标或输入定位不完整或已变化');
+  return Object.freeze({ approvalId: proof.approvalId, proposalId: proof.proposalId,
+    proposalRevision: proof.proposalRevision!, proposalPayloadHash: proof.proposalPayloadHash,
+    actionId: proof.actionId, target: Object.freeze({ resourceType: proof.target,
+      resourceId: proof.targetResourceId, version: proof.targetVersion }) });
 }
 
 function refKey(ref: RuntimeCapabilityRef): string {
@@ -500,7 +541,7 @@ export type CommitPathExecutionRequest<Input> = Readonly<{
   input: Input;
   idempotencyKey: string;
   /** Revision of the approved target, independent of Step and PlanGraph. */
-  expectedRevision: number;
+  expectedRevision: string;
   commitStep: CommitStepBinding;
   satisfiedCheckpoints: readonly CapabilityCheckpointEvidence[];
   approvalProof?: CapabilityApprovalProof;
@@ -599,16 +640,17 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     configurationRevision: number;
     payloadHash: string;
     idempotencyKey?: string;
-    expectedRevision?: number;
+    expectedRevision?: number | string;
     approvalRequired: boolean;
     draftStep?: DraftStepBinding;
     commitStep?: CommitStepBinding;
+    originalApproval?: OriginalCommitApprovalBinding;
     approvalProof?: CapabilityApprovalProof;
     checkpoints: readonly CapabilityCheckpointEvidence[];
   }>, tx?: CommitTx): Promise<void>;
   /** 仅用于正式提交。草稿保存使用所属 Core 的原事务。 */
   withCommitTransaction?<T>(
-    context: Readonly<{ capability: RuntimeCapabilityRef; idempotencyKey: string; expectedRevision: number; commitStep: CommitStepBinding }>,
+    context: Readonly<{ capability: RuntimeCapabilityRef; idempotencyKey: string; expectedRevision: string; commitStep: CommitStepBinding }>,
     run: (tx: CommitTx) => Promise<T>,
   ): Promise<T>;
   /** 识别超时、断线、传输未知等不确定结果；命中后一律落 AI_RESULT_UNKNOWN 走原键 reconcile。 */
@@ -705,7 +747,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     if (signal?.aborted) throw new CapabilityChannelError('AI_ACCESS_DENIED', '请求已取消');
   }
   const uncertain = (error: unknown) => defaultUncertainCommitError(error) || ports.isUncertainCommitError?.(error) === true;
-  async function verifyEvidence(selection: Selection, request: FastPathExecutionRequest<unknown>, tx?: CommitTx,
+  async function verifyEvidence(selection: Selection, request: Omit<FastPathExecutionRequest<unknown>, 'expectedRevision'>
+    & Readonly<{ expectedRevision?: number | string }>, tx?: CommitTx,
     draftStep?: DraftStepBinding, commitStep?: CommitStepBinding) {
     const { descriptor, projection, principal, revision } = selection;
     const checkpoints = request.satisfiedCheckpoints ?? [];
@@ -721,11 +764,17 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     if (approvalRequired && !proof)
       throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '本次操作需要原审批决定');
     const payloadHash = computeCanonicalPayloadHash(request.input);
+    const originalApproval = commitStep && typeof request.expectedRevision === 'string'
+      ? requireOriginalCommitApprovalBinding(proof, { actionId: commitStep.actionId,
+        payloadHash, targetVersion: request.expectedRevision }) : undefined;
+    if (commitStep && !originalApproval)
+      throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '正式提交缺少原目标字符串版本');
     if (proof) {
       if (proof.status !== 'approved' || !proof.approvalId.trim() || !isAiExtensibleProposalTarget(proof.target)
         || proof.target.startsWith('core:') && !proof.target.startsWith(`core:${descriptor.coreId}:`)
         || descriptor.proposalTarget !== undefined && proof.target !== descriptor.proposalTarget
-        || !Number.isSafeInteger(proof.targetVersion) || proof.targetVersion < 1 || proof.payloadHash !== payloadHash)
+        || !originalApproval && (typeof proof.targetVersion !== 'number' || !Number.isSafeInteger(proof.targetVersion) || proof.targetVersion < 1)
+        || proof.payloadHash !== payloadHash)
         throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '审批决定与本次操作不符');
       if (request.expectedRevision !== undefined && proof.targetVersion !== request.expectedRevision)
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '审批版本与提交版本不一致');
@@ -735,6 +784,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
       payloadHash, expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
       approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}),
+      ...(originalApproval ? { originalApproval } : {}),
       ...(commitStep ? { commitStep } : {}) }), tx);
   }
 
@@ -877,7 +927,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       executor: (tx: CommitTx, args: Readonly<{
         input: Input;
         idempotencyKey: string;
-        expectedRevision: number;
+        expectedRevision: string;
         projectionPolicy: string;
         signal?: AbortSignal;
       }>) => Promise<Output>,
@@ -894,7 +944,8 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       if (!binding || binding.tenantId !== selection.principal.tenantId
         || [binding.taskId, binding.runId, binding.stepId, binding.actionId]
           .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
-        || [request.expectedRevision, binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1)
+        || typeof request.expectedRevision !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(request.expectedRevision)
+        || [binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1)
         || !isAiTaskPlanVersion(binding.planVersion) || binding.planVersion.taskId !== binding.taskId
         || binding.planVersion.runId !== binding.runId || binding.planVersion.planRevision !== binding.planRevision)
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交缺少当前租户的计划、步骤和目标版本');

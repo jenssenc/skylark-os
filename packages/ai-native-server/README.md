@@ -234,14 +234,17 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 | --- | --- |
 | `actionId` | 原 `AiStep.actionId`，由原任务、范围和计划的 `registrationRef` 登记，标识 AI 逻辑动作 |
 | `idempotencyKey` | Core 原业务操作键；批准消费以 `businessIdempotencyKey` 关联，不要求它与 `actionId` 相等，也不能临时换键 |
-| `expectedRevision` | 原批准所绑定的业务目标修订，与批准的 `targetVersion` 一致 |
+| `expectedRevision` | 原 C05 动作的 `target.version` 字符串，原样等于批准投影的 `targetVersion`；不转成 Step／Plan 的整数修订 |
 | `stepRevision` | 当前原 Step 的 CAS 修订 |
 | `planRevision` | 原生效 `PlanGraph` 的独立修订，同一业务修订可以有多次计划调整 |
 | `planVersion` | 原计划仓储 `resolveVersion` 的完整定位，分别保存发布时与当前 Task 修订、计划修订及原载荷摘要 |
+| `approvalProof` 的原提案定位 | `approvalId`、`proposalId`、`proposalRevision`、`actionId`、`targetResourceId` 与 `proposalPayloadHash`，均由原 C05 记录取得 |
 
 `CommitPathExecutionRequest.commitStep` 把租户、Task／Run／Step、`actionId` 和两个执行修订送入同一提交通道。当前 GoalSpec 的 commit 仍要求 `original_proposal_required`；能力声明为 `none` 不能取得执行权。服务端 `assertActionEvidence` 必须在传入的原事务内读取原决定，复核批准人当前资格、准确目标及版本、载荷摘要、时限、检查点与单次消费；请求里的批准摘要不构成授权。低风险持续委托须先有明确政策与逐笔证据，当前通道不据声明推定这类授权。
 
-Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准确 `lease`、同一所选数据库的 Native-aware `plans` 仓储和原 `transactions`。宿主在 Core 原业务事务开始时先进入同一个严格 Task 事务参加者。`assertDispatchableIn` 只接受已经持有的原 Native，按 Task → Run → Step 锁序重读状态，再以该事务将完整 `planVersion` 交回原仓储的 `resolveVersion` 核同；原 `resolve` 回填的当前 Task 修订不能冒充发布版本。随后核节点、工具、登记动作、前置步骤原结果、必经检查点和租约，不另造版本读取或另开事务，也不接纳库里他人的有效租约。Core 的 `assertNotCommittedInTransaction` 在同一事务锁定原业务操作，并核对登记动作、原输入摘要、目标修订与业务键，不能只查询收据是否为空。
+C05 `AiApprovalRecordDraft.payloadHash` 绑定整份原提案，对应消费投影的 `proposalPayloadHash`；投影已有的 `payloadHash` 仍只绑定本次规范业务输入，两者不得互相冒充。新提交须带齐原提案、所选动作及目标对象定位，原目标版本可以是 `object-v11`，与提案修订、Step 修订和计划修订分别核对。`requireOriginalCommitApprovalBinding` 仅校验投影完整性并向原服务传递 `OriginalCommitApprovalBinding`，不读取批准、更不授予执行权；`assertActionEvidence` 须复用原 C05 绑定核验，并从原输入／预览记录验证所选动作。旧数字目标投影保留草稿兼容与历史核对，不能发起新正式提交。
+
+Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准确 `lease`、同一所选数据库的 Native-aware `plans` 仓储和原 `transactions`。宿主在 Core 原业务事务开始时先进入同一个严格 Task 事务参加者。`assertDispatchableIn` 只接受已经持有的原 Native，按 Task → Run → Step 锁序重读状态，再以该事务将完整 `planVersion` 交回原仓储的 `resolveVersion` 核同；原 `resolve` 回填的当前 Task 修订不能冒充发布版本。随后核节点、工具、登记动作、前置步骤原结果、必经检查点和租约，不另造版本读取或另开事务，也不接纳库里他人的有效租约。Core 的 `assertNotCommittedInTransaction` 接收第四参数的原批准定位，在同一事务复用 `createPublicAiApprovalPersistence().attachEffect()` 的 `authorizeOn` 参加者，并锁定核对原业务操作、登记动作、原输入摘要、目标修订与业务键，不能只查询收据是否为空。
 
 派发器的 `fenceInTransaction(tx)` 必须把原 GUI 接管围栏和业务依据读口绑定到同一原事务。缺这个接点时保留获权的原结果核对，拒绝新写。执行前还会重新检查围栏与业务修订；Core 原业务写入、原批准唯一消费、收据及原任务计量由实际宿主沿原边界装配，异常须传出并整体回滚。公共协调器不替代这些参加者。
 

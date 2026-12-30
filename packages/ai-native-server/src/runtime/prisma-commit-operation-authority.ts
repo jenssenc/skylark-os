@@ -22,7 +22,8 @@ import { requestFingerprint } from '@rental-os/platform-contracts/request-finger
 import { isAiTaskPlanVersion } from '@rental-os/platform-contracts/ai-goal-plan';
 import { prismaRuntime } from '@rental-os/platform-server/prisma-runtime';
 import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction, type AiTaskTransactionBoundary } from '../task-transactions';
-import { CapabilityChannelError, type OriginalReceiptObservation, type RuntimeCapabilityRef } from './capability-execution-channel';
+import { CapabilityChannelError, requireOriginalCommitApprovalBinding, type OriginalCommitApprovalBinding,
+  type OriginalReceiptObservation, type RuntimeCapabilityRef } from './capability-execution-channel';
 import type {
   OriginalCommitOperationObservation,
   OriginalCommitOperationReference,
@@ -52,11 +53,13 @@ export interface CoreOriginalCommitReceiptPort<Output> {
   ): Promise<CoreOriginalCommitReceiptObservation<Output>>;
   /** Lock the original Core operation and verify its registered action, input
    * hash, approved target revision and business key on this same Native. An
-   * absent receipt alone is never permission to execute. */
+   * absent receipt alone is never permission to execute. Reuse the original
+   * C05 attachEffect/authorizeOn participant for the supplied approval binding. */
   assertNotCommittedInTransaction(
     tx: Prisma.TransactionClient,
     reference: OriginalCommitOperationReference,
     signal?: AbortSignal,
+    approval?: OriginalCommitApprovalBinding,
   ): Promise<void>;
 }
 
@@ -225,6 +228,9 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         status: true,
         actionFingerprint: true,
         businessIdempotencyKey: true,
+        approvalId: true,
+        proposalId: true,
+        proposalRevision: true,
       },
     });
     // AI registration identity and the Core business key have separate owners.
@@ -330,18 +336,21 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作或当前原收据已变化');
     },
 
-    async assertDispatchableIn(tx, reference, observation, signal, checkpoints = []) {
+    async assertDispatchableIn(tx, reference, observation, signal, checkpoints = [], approvalProof) {
       reference = structuredClone(reference); observation = structuredClone(observation);
       checkpoints = structuredClone(checkpoints);
+      approvalProof = structuredClone(approvalProof);
       if (observation.status !== 'dispatchable' || !isTransactionClient(tx)
         || requestFingerprint(reference) !== requestFingerprint(observation.reference)
         || !currentRun || !isStrictAiTaskTransactionBoundary(currentRun.transactions)
-        || !reference.actionId || !Number.isSafeInteger(reference.expectedRevision) || reference.expectedRevision! < 1
+        || !reference.actionId || typeof reference.expectedRevision !== 'string'
         || !Number.isSafeInteger(reference.stepRevision) || reference.stepRevision! < 1
         || !Number.isSafeInteger(reference.planRevision) || reference.planRevision! < 1
         || !isAiTaskPlanVersion(reference.planVersion) || reference.planVersion.planRevision !== reference.planRevision) {
         throw new CapabilityChannelError('AI_ACCESS_DENIED', '提交必须在真实数据库事务内针对可派发原步骤执行');
       }
+      const originalApproval = requireOriginalCommitApprovalBinding(approvalProof, { actionId: reference.actionId,
+        payloadHash: reference.payloadHash, targetVersion: reference.expectedRevision });
       return withRequiredHeldAiTaskTransaction(currentRun.transactions, tx, { kind: 'task', taskId: reference.taskId }, async () => {
         const { task, run, step, consumption, wall, access, context } = await inspectSnapshot(
           tx,
@@ -372,6 +381,10 @@ export function createPrismaOriginalCommitOperationSource<Output>(
         ) {
           throw new CapabilityChannelError('AI_REVISION_CONFLICT', '事务内复核发现步骤状态或批准消费已变化');
         }
+        if (consumption && (consumption.approvalId !== originalApproval.approvalId
+          || consumption.proposalId !== originalApproval.proposalId
+          || consumption.proposalRevision !== originalApproval.proposalRevision))
+          throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原动作的批准消费定位不一致');
         // A positive token in storage is not proof that this caller holds it.
         // Reuse the Runner's current-plan and lease checks on this transaction.
         const lease = currentRun?.lease;
@@ -416,7 +429,7 @@ export function createPrismaOriginalCommitOperationSource<Output>(
           if (!predecessor || predecessor.status !== 'SUCCEEDED' || !predecessor.resultRef)
             throw new CapabilityChannelError('AI_CHECKPOINT_UNSATISFIED', '原计划的前置步骤尚未取得原结果');
         }
-        await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal);
+        await ports.coreReceipts.assertNotCommittedInTransaction(tx, structuredClone(reference), signal, originalApproval);
         const current = await ports.resolveExecutionContext(reference.taskId, 'transition_task', tx);
         if (signal?.aborted || run.leaseExpiresAt.getTime() <= now().getTime()
           || goal.goal.deadline !== null && Date.parse(goal.goal.deadline) <= now().getTime())

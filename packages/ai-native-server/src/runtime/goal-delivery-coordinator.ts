@@ -5,6 +5,7 @@
 import {
   CapabilityChannelError,
   computeCanonicalPayloadHash,
+  requireOriginalCommitApprovalBinding,
   type CapabilityApprovalProof,
   type CapabilityCheckpointEvidence,
   type CommitPathExecutionRequest,
@@ -141,7 +142,7 @@ export type ApprovedCommitStep<Input> = Readonly<{
   idempotencyKey: string;
   /** Older requests may still observe the original outcome. New dispatch
    * needs independent revisions for the approved target, Step and plan. */
-  expectedRevision?: number;
+  expectedRevision?: number | string;
   stepRevision?: number;
   planRevision?: number;
   planVersion?: AiTaskPlanVersionDraft;
@@ -195,7 +196,7 @@ export interface CommitChannelAdapter {
     executor: (tx: object, args: Readonly<{
       input: Input;
       idempotencyKey: string;
-      expectedRevision: number;
+      expectedRevision: string;
       projectionPolicy: string;
       signal?: AbortSignal;
     }>) => Promise<Output>,
@@ -214,7 +215,7 @@ export type OriginalCommitOperationReference = Readonly<{
   capability: RuntimeCapabilityRef;
   idempotencyKey: string;
   payloadHash: string;
-  expectedRevision?: number;
+  expectedRevision?: number | string;
   stepRevision?: number;
   planRevision?: number;
   planVersion?: AiTaskPlanVersionDraft;
@@ -238,7 +239,7 @@ export interface OriginalCommitOperationSource<Output> {
   assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal): Promise<void>;
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
     observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
-    checkpoints?: readonly CapabilityCheckpointEvidence[]): Promise<void>;
+    checkpoints?: readonly CapabilityCheckpointEvidence[], approvalProof?: CapabilityApprovalProof): Promise<void>;
 }
 
 /** 创建受围栏与幂等收据保护的 Core 动作派发器（AGW-05.4）：
@@ -295,7 +296,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
         args: Readonly<{
           input: Input;
           idempotencyKey: string;
-          expectedRevision: number;
+          expectedRevision: string;
           projectionPolicy: string;
           signal?: AbortSignal;
         }>,
@@ -407,15 +408,13 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
           // 3. 经重型提交铁笼派发（审批、检查点、payloadHash、二次复权、事务边界）
           const { stepRevision, planRevision, planVersion, expectedRevision, actionId } = step;
           if (typeof actionId !== 'string' || !actionId.trim() || actionId.length > 191
-            || stepRevision === undefined || planRevision === undefined || expectedRevision === undefined
-            || [stepRevision, planRevision, expectedRevision].some(value => !Number.isSafeInteger(value) || value < 1)
+            || stepRevision === undefined || planRevision === undefined || typeof expectedRevision !== 'string'
+            || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,190}$/u.test(expectedRevision)
+            || [stepRevision, planRevision].some(value => !Number.isSafeInteger(value) || value < 1)
             || !isAiTaskPlanVersion(planVersion) || planVersion.taskId !== params.taskId
             || planVersion.runId !== params.runId || planVersion.planRevision !== planRevision)
             throw new CapabilityChannelError('AI_REVISION_CONFLICT', '缺少原计划、步骤或审批目标版本');
-          if (!step.approvalProof || step.approvalProof.status !== 'approved')
-            throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '正式提交需要原审批决定');
-          if (step.approvalProof.targetVersion !== expectedRevision || step.approvalProof.payloadHash !== reference.payloadHash)
-            throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准目标版本或内容已变化');
+          requireOriginalCommitApprovalBinding(step.approvalProof, { actionId, targetVersion: expectedRevision, payloadHash: reference.payloadHash });
           if (typeof ports.fenceInTransaction !== 'function')
             throw new CapabilityChannelError('AI_ACCESS_DENIED', '原事务内的接管与业务依据读口未接入');
           const result = await ports.channel.executeCommitPath(
@@ -438,7 +437,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               // The original operation authority locks and rechecks its own
               // Step/lease/key here; a prior read is never an execution grant.
               await ports.originalOperations.assertDispatchableIn(tx, structuredClone(reference), structuredClone(existing),
-                params.signal, structuredClone(step.satisfiedCheckpoints));
+                params.signal, structuredClone(step.satisfiedCheckpoints), structuredClone(step.approvalProof));
               const transactionFence = ports.fenceInTransaction!(tx);
               if (typeof transactionFence?.assertDispatchAllowed !== 'function'
                 || typeof transactionFence.assertEvidenceFreshForCommit !== 'function')
