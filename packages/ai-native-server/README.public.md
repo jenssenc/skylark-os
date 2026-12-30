@@ -108,7 +108,9 @@ const taskOutcome = createPublicAiTaskRunnerOutcomePort(transitions, tasks);
 
 `createPublicTaskObservation({ ..., planDb, verification: { db, sources } })` 要求数据库引用完全相同；`verification({ taskId }, signal)` 使用原计划和当前权限。需要原目标正文投影的 Core 可直接创建 reader，计划端口仍必须读取同一原库及受权原输入。来源返回值复用正式合同逐条件校验；已核实来源在交付前复读，临时失败仅撤下对应证明，权限拒绝、Task／计划或证据内容变化撤回整份结果。整次读取限制5秒，取消后停止后续读取；没有模型调用、任务转换、重派、批准或金融账结清。
 
-同库宿主可把 `/task-observation` 的 `createPublicTaskDeliveryEvidenceSource({ readAuthorityOn })` 交给 `verification.delivery`。该回调在传入的同一事务逐项核原任务、当前成员及账务读权；缺少协作成员、原版本或账目依据时不能宣称已核清。仅租户与平台原账适用，工作空间账务另需对应原来源。使用 `/task-delivery-presentation` 的 `createPublicTaskDeliveryView(reader).delivery({ taskId }, signal)` 一次取得可展示的业务与用量核对状态。原 `verification` 调用不读账。
+同库宿主可把 `/task-observation` 的 `createPublicTaskDeliveryEvidenceSource({ readAuthorityOn })` 交给 `verification.delivery`。该回调在传入的同一事务逐项核原任务、当前成员及账务读权；缺少协作成员、原版本或账目依据时不能宣称已核清。使用 `/task-delivery-presentation` 的 `createPublicTaskDeliveryView(reader).delivery({ taskId }, signal)` 一次取得可展示的业务与用量核对状态。原 `verification` 调用不读账。
+
+工作空间仅支持 `operator` 或 `staff` 成员本人的独立任务。回调须返回该空间当前获权的完整执行上下文。原准入、预算预占和 Gateway 回执必须属于同一租户、同一空间；不能借用租户账或其他空间的账。独立输入计数等额外预占缺少对应原凭证时保留待核。
 
 当前只接分析成果、原输入草稿和原 Core 提交证据；外部终态仍不可核实。该源码接点不自动装配 HTTP，也不表示其他 Core 业务已验收。实现见[公共核验读取器](https://github.com/JinPen-G/Zelo/blob/main/packages/ai-native-server/src/runtime/task-goal-verification.reader.ts)。
 

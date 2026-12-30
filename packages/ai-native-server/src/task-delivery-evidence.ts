@@ -3,13 +3,13 @@
  * checks. This source reauthorizes each member on that Native, verifies original
  * Gateway receipts and resource charges, and never prices, settles or dispatches. */
 import type { Prisma } from '@prisma/client';
-import { isGatewayConfig } from '@rental-os/platform-server/ai-gateway';
 import type { AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
 import { requestFingerprint as hash } from '@rental-os/platform-contracts/request-fingerprint';
 import type { TaskDeliveryEvidence, TaskDeliveryEvidenceSource } from './runtime/task-goal-verification.reader';
 import { readOriginalTaskResourceUsageOn } from './collaboration-resource-budget';
-import { readFinalGatewayUsage } from './runtime/task-unresolved-effects';
+import { originalGatewayReservationConfig, readFinalGatewayUsage } from './runtime/task-unresolved-effects';
 import { aiTaskAccessFromContext } from './runtime/task-owner-access';
+import { isAiStepExecutionContext } from './execution-context-validation';
 import { AiTaskRepositoryError } from './task-errors';
 
 type Tx = Prisma.TransactionClient;
@@ -56,9 +56,11 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
     const taskIds = [...ids].sort(), snapshots = new Map<string, Task>();
     const authorize = async (taskId: string) => {
       check();
-      const current = aiTaskAccessFromContext(await readAuthorityOn(tx, taskId, 'read_step_terminal'), taskId, clock());
+      const principal = await readAuthorityOn(tx, taskId, 'read_step_terminal');
+      const current = aiTaskAccessFromContext(principal, taskId, clock());
       check();
       if (current.bindingKey !== basis.access.bindingKey) throw denied();
+      if (current.scope.kind === 'WORKSPACE' && !isAiStepExecutionContext(principal)) throw denied();
       const task = await tx.aiTask.findFirst({ where: { ...current.where, scopeId: basis.scopeId }, select: taskSelect });
       check();
       if (!task || task.id !== taskId || task.archivedAt !== null || task.scopeId !== basis.scopeId || task.scopeKind !== current.scope.kind
@@ -85,9 +87,10 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
       check();
     };
     await authorize(basis.task.taskId);
-    // Workspace billing has a different original receipt contract. Do not
-    // infer financial settlement from an unsupported scope or missing adapter.
-    if (basis.access.scope.kind === 'WORKSPACE') return null;
+    // The workspace usage reader covers an operator/staff member's own Task.
+    // Neither a customer with the same ID nor a collaboration inherits it.
+    if (basis.access.scope.kind === 'WORKSPACE' && (basis.collaboration !== null || basis.access.actorKind !== 'USER'
+      || !['OPERATOR', 'STAFF'].includes(basis.access.audience))) return null;
     await membership();
     for (const taskId of taskIds) if (taskId !== basis.task.taskId) await authorize(taskId);
     const runs = await tx.aiRun.findMany({ where: { scopeId: basis.scopeId, taskId: { in: taskIds } }, select: runSelect,
@@ -123,13 +126,14 @@ export function createPublicTaskDeliveryEvidenceSource(input: {
 
 async function readGateway(tx: Tx, context: Omit<Context, 'signal'> & { memberTaskIds: string[] },
   tasks: ReadonlyMap<string, Task>, runs: Run[]): Promise<Gateway | null> {
-  const { scopeId, access, memberTaskIds: taskIds } = context, { kind: scopeKind, tenantId } = access.scope;
-  if (scopeKind !== 'TENANT' && scopeKind !== 'PLATFORM') return null;
+  const { scopeId, access, memberTaskIds: taskIds } = context, { kind: scopeKind, tenantId, workspaceId } = access.scope;
   const invocations = await tx.aiGatewayInvocation.findMany({ where: { scopeId, taskId: { in: taskIds } },
     orderBy: { id: 'asc' }, take: limits.invocations + 1 });
   const reservations = await tx.aiBudgetReservation.findMany({ where: { OR: [
     { runId: { in: runs.map(run => run.id) } }, { accountingReceipts: { some: { scopeId, taskId: { in: taskIds } } } }
   ] }, orderBy: { id: 'asc' }, take: limits.invocations + 1 });
+  // Separate input-counting reservations can share a Run with generation.
+  // They need their own original receipt; never drop extra rows to make a match.
   if (invocations.length > limits.invocations || reservations.length > limits.invocations
     || invocations.length !== reservations.length || new Set(invocations.map(row => row.callId)).size !== invocations.length
     || new Set(reservations.map(row => row.callId)).size !== reservations.length) return null;
@@ -138,30 +142,23 @@ async function readGateway(tx: Tx, context: Omit<Context, 'signal'> & { memberTa
   for (const invocation of invocations) {
     const row = byCall.get(invocation.callId), task = tasks.get(invocation.taskId), run = runs.find(run => run.id === invocation.runId);
     if (!row || !task || !run || invocation.scopeId !== scopeId || run.taskId !== task.id || invocation.actorId !== task.ownerId
-      || row.scopeId !== scopeId || row.scopeKind !== scopeKind || row.tenantId !== tenantId || row.workspaceId !== null
-      || row.runId !== run.id || row.stepId !== invocation.stepId || row.actionId !== invocation.actionId
-      || row.actorId !== invocation.actorId || row.requestId !== invocation.callId || row.idempotencyKey !== invocation.callId
-      || row.sceneCode !== invocation.sceneCode || invocation.sceneCode !== task.sceneCode
-      || !isGatewayConfig(invocation.configuration) || hash(invocation.configuration) !== invocation.configurationHash
-      || (scopeKind === 'TENANT' ? !('tenantId' in invocation.configuration) || invocation.configuration.tenantId !== tenantId
-        : 'tenantId' in invocation.configuration || invocation.configuration.configurationScope.kind !== 'platform')
-      || row.configurationHash !== invocation.configurationHash || row.configRevision !== invocation.configuration.configRevision
-      || row.priceVersion !== invocation.priceVersion) return null;
-    let state: 'settled' | 'released' | 'pending';
+      || invocation.sceneCode !== task.sceneCode) return null;
+    let proof: string | null = null;
     if (row.status === 'settled' || row.status === 'released') {
-      const final = await readFinalGatewayUsage(tx, invocation, scopeKind, tenantId, row);
+      const final = await readFinalGatewayUsage(tx, invocation, scopeKind, tenantId, row, workspaceId);
       if (!final || final.status !== row.status) return null;
-      state = final.status;
+      proof = final.proof;
     } else {
-      if (row.status !== 'reserved' && row.status !== 'pending_reconciliation'
+      if (!originalGatewayReservationConfig(invocation, row, access.scope)
+        || row.status !== 'reserved' && row.status !== 'pending_reconciliation'
         || row.status === 'reserved' && !['not_dispatched', 'dispatched'].includes(row.dispatchState)
         || row.status === 'pending_reconciliation' && row.dispatchState !== 'unknown'
         || row.actualTokens !== null || row.actualCalls !== null || row.actualMoney !== null) return null;
-      state = 'pending';
       if (row.status === 'pending_reconciliation') status = 'pending_unknown';
       else if (status !== 'pending_unknown') status = 'unsettled';
     }
-    evidence.push([invocation.id, invocation.callId, row.id, state]);
+    evidence.push([invocation.id, invocation.callId, invocation.registrationHash, invocation.configurationHash,
+      invocation.priceVersion, row.id, row.status, row.dispatchState, proof]);
   }
   // Zero is observed only after complete bounded reads of both registrations
   // and their original reservation associations. A missing match is not zero.

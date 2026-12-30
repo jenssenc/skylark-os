@@ -4,6 +4,7 @@
 import type { Prisma } from '@prisma/client';
 import { isGatewayConfig, modelUsageSchema } from '@rental-os/platform-server/ai-gateway';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import type { AiPersistenceScopeColumns } from './persistence-scope';
 const terminal = ['SUCCEEDED', 'PARTIALLY_SUCCEEDED', 'FAILED', 'CANCELLED'] as const;
 export async function aiTaskHasUnresolvedEffects(tx: Prisma.TransactionClient, scopeId: string, taskId: string,
   owner: { tenantId: string | null; workspaceId: string | null; kind?: 'TENANT' }): Promise<boolean> {
@@ -82,32 +83,43 @@ async function hasUnresolvedEffects(tx: Prisma.TransactionClient, scopeId: strin
       status: { in: ['reserved', 'unknown', 'pending_reconciliation'] } }, select: { id: true } })));
 }
 
-/** Verify the final Gateway receipt and ledger amount together. Reported tokens are
- * billing evidence, never a conversion of a call quota or a price estimate. */
+/** Pending and final reads must agree on the original call and its payer.
+ * This is a binding check only: no price calculation or new admission. */
+export function originalGatewayReservationConfig(source: Prisma.AiGatewayInvocationGetPayload<{}>,
+  row: Prisma.AiBudgetReservationGetPayload<{}>, scope: Pick<AiPersistenceScopeColumns, 'kind' | 'tenantId' | 'workspaceId'>) {
+  const { kind, tenantId, workspaceId } = scope, config = source.configuration;
+  if ((kind === 'PLATFORM' ? tenantId !== null : !tenantId) || (kind === 'WORKSPACE' ? !workspaceId : workspaceId !== null)
+    || row.scopeKind !== kind || row.scopeId !== source.scopeId || row.tenantId !== tenantId || row.workspaceId !== workspaceId
+    || row.actorId !== source.actorId || row.callId !== source.callId || row.requestId !== source.callId || row.idempotencyKey !== source.callId
+    || row.runId !== source.runId || row.stepId !== source.stepId || row.actionId !== source.actionId
+    || row.sceneCode !== source.sceneCode || row.priceVersion !== source.priceVersion
+    || !isGatewayConfig(config) || requestFingerprint(config) !== source.configurationHash
+    || row.configurationHash !== source.configurationHash || row.configRevision !== config.configRevision) return null;
+  if (kind === 'PLATFORM') return !('tenantId' in config) && config.configurationScope.kind === 'platform' ? config : null;
+  if (!('tenantId' in config) || config.tenantId !== tenantId
+    || config.configurationScope.kind === 'tenant' && config.configurationScope.tenantId !== tenantId) return null;
+  return config;
+}
+
+/** Verify the final Gateway receipt and ledger amount together. A workspace
+ * uses a tenant's model configuration, but its billing scope comes from the
+ * authorized Task, never from that configuration or the receipt being checked. */
 export async function readFinalGatewayUsage(tx: Prisma.TransactionClient, source: Prisma.AiGatewayInvocationGetPayload<{}>,
-  scopeKind: 'TENANT' | 'PLATFORM', tenantId: string | null, original?: Prisma.AiBudgetReservationGetPayload<{}>) {
+  scopeKind: 'TENANT' | 'PLATFORM' | 'WORKSPACE', tenantId: string | null, original?: Prisma.AiBudgetReservationGetPayload<{}>,
+  workspaceId: string | null = null) {
   const { scopeId, taskId } = source;
-  const tenant = scopeKind === 'TENANT';
-  if (tenant !== (tenantId !== null)) return null;
   const receipt = await tx.aiGatewayAccountingReceipt.findUnique({ where: { invocationId: source.id } });
   if (!receipt || receipt.invocationId !== source.id || receipt.scopeKind !== scopeKind || receipt.scopeId !== scopeId
-    || receipt.taskId !== taskId || receipt.tenantId !== tenantId || receipt.workspaceId !== null) return null;
+    || receipt.taskId !== taskId || receipt.tenantId !== tenantId || receipt.workspaceId !== workspaceId) return null;
   const reservation = original ?? await tx.aiBudgetReservation.findUnique({ where: { id: receipt.reservationId } });
+  if (!reservation || reservation.id !== receipt.reservationId) return null;
+  const config = originalGatewayReservationConfig(source, reservation, { kind: scopeKind, tenantId, workspaceId });
+  if (!config) return null;
   const admission = await tx.aiInvocationAdmission.findUnique({ where: { id: receipt.admissionId } });
-  if (!isGatewayConfig(source.configuration) || (tenant ? !('tenantId' in source.configuration) || source.configuration.tenantId !== tenantId
-    : 'tenantId' in source.configuration || source.configuration.configurationScope.kind !== 'platform')
-    || requestFingerprint(source.configuration) !== source.configurationHash
-    || !reservation || reservation.id !== receipt.reservationId || !admission || admission.id !== receipt.admissionId
-    || reservation.scopeKind !== scopeKind || reservation.scopeId !== scopeId
-    || reservation.tenantId !== tenantId || reservation.workspaceId !== null || admission.scopeKind !== scopeKind
-    || admission.tenantId !== tenantId || admission.workspaceId !== null || admission.callId !== source.callId
-    || admission.platformDedupKey !== (tenant ? null : source.callId) || reservation.callId !== source.callId
-    || reservation.requestId !== source.callId || reservation.idempotencyKey !== source.callId
-    || reservation.configurationHash !== source.configurationHash
-    || reservation.configRevision !== source.configuration.configRevision || admission.profileId !== source.configuration.configId
-    || reservation.runId !== source.runId || reservation.stepId !== source.stepId
-    || reservation.actionId !== source.actionId || admission.actorId !== source.actorId
-    || reservation.actorId !== source.actorId || receipt.dispatchToken !== admission.dispatchId
+  if (!admission || admission.id !== receipt.admissionId || admission.scopeKind !== scopeKind
+    || admission.tenantId !== tenantId || admission.workspaceId !== workspaceId || admission.callId !== source.callId
+    || admission.platformDedupKey !== (scopeKind === 'PLATFORM' ? source.callId : null) || admission.profileId !== config.configId
+    || admission.actorId !== source.actorId || !receipt.dispatchToken || receipt.dispatchToken !== admission.dispatchId
     || receipt.requestHash !== admission.requestHash || !['settled', 'released'].includes(reservation.status)
     || !['completed', 'cancelled', 'revoked'].includes(admission.status)
     || receipt.state === 'cancelled' && (reservation.status !== 'released' || reservation.dispatchState !== 'not_dispatched')
@@ -119,19 +131,22 @@ export async function readFinalGatewayUsage(tx: Prisma.TransactionClient, source
   const event = events[0];
   if (events.length !== 1 || event.scopeId !== scopeId || event.scopeKind !== scopeKind
     || event.tenantId !== tenantId || event.reservationId !== reservation.id || event.outputTokens !== null) return null;
+  // A second valid receipt with the same status is still a different observation.
+  const proof = requestFingerprint([receipt.id, admission.id, receipt.requestHash, receipt.dispatchToken,
+    receipt.usageHash, event.id, event.kind, event.evidenceHash]);
   if (receipt.state === 'cancelled') {
     if (event.kind !== 'release' || event.evidenceHash !== null || event.inputTokens !== null || event.calls !== null
       || event.moneyAmount !== null || event.moneyCurrency !== null || receipt.usageHash !== null
       || receipt.inputTokens !== null || receipt.outputTokens !== null || receipt.usageDetails !== null
       || reservation.actualMoney !== null || reservation.actualTokens !== null || reservation.actualCalls !== null) return null;
-    return { status: 'released' } as const;
+    return { status: 'released', proof } as const;
   }
   const usage = modelUsageSchema.safeParse({ inputTokens: Number(receipt.inputTokens), outputTokens: Number(receipt.outputTokens),
     ...(receipt.usageDetails != null ? { billingDetails: receipt.usageDetails } : {}) });
   if (!usage.success || requestFingerprint({ receiptId: receipt.id, invocationId: source.id, admissionId: receipt.admissionId,
     reservationId: receipt.reservationId, dispatchToken: receipt.dispatchToken, requestHash: receipt.requestHash,
     usage: usage.data }) !== receipt.usageHash || !['settle', 'reconcile'].includes(event.kind)
-    || reservation.priceVersion !== source.priceVersion || event.reason !== null) return null;
+    || event.reason !== null) return null;
   let quantity: object;
   if (reservation.unitKind === 'tokens') {
     if (reservation.actualTokens === null || reservation.actualTokens !== receipt.inputTokens! + receipt.outputTokens!
@@ -154,5 +169,5 @@ export async function readFinalGatewayUsage(tx: Prisma.TransactionClient, source
   // Compare the original stored quantity and settlement evidence. This
   // does not price usage again or mutate the financial ledger.
   if (event.evidenceHash !== requestFingerprint({ usageHash: receipt.usageHash, priceVersion: source.priceVersion, quantity })) return null;
-  return { status: 'settled', inputTokens: usage.data.inputTokens, outputTokens: usage.data.outputTokens } as const;
+  return { status: 'settled', proof, inputTokens: usage.data.inputTokens, outputTokens: usage.data.outputTokens } as const;
 }
