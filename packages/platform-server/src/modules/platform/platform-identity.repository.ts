@@ -13,6 +13,7 @@ import {
 import { hashPassword, verifyPassword } from "../../common/password";
 import { getRequestIdentity, type RequestIdentity } from "../../common/request-identity";
 import { PlatformPrincipalAuthority, type PlatformClientPrincipalAuthority } from "./platform-principal.authority";
+import { lockOperatorRoles } from "./platform-operator-roles";
 import type { PlatformAuthDataStore, PlatformAuthTransaction, StoredPlatformUser,
   StoredPlatformTenant, StoredPlatformRole, StoredPlatformRoleScope, StoredPlatformDataScope, StoredTenantStatus,
   PlatformAuthSessionExtension } from "./platform-auth-data-store";
@@ -59,6 +60,40 @@ const postgresDataScope = (value: string | null): StoredPlatformDataScope => {
 @Injectable()
 export class PlatformIdentityRepository {
   constructor(protected readonly prisma: PlatformAuthDataStore, private readonly sessionExtension?: PlatformAuthSessionExtension) {}
+
+  /** 原单次委托的会话事实，不签发请求身份或业务权限。调用方先由服务端原记录
+   * 定位会话，随后在同一事务锁定并复核委托、原任务和对象权限。 */
+  static bindOriginalOperatorSession(repository: PlatformIdentityRepository, database: object) {
+    if (!repository || !(#lockOriginalSession in repository) || repository.prisma !== database) throw invalidIdentity();
+    return repository.#lockOriginalSession.bind(repository);
+  }
+
+  async #lockOriginalSession(tx: PlatformAuthTransaction, source: Readonly<{
+    tenantId: string; userId: string; sessionId: string; workspaceId: string | null;
+  }>) {
+    const { tenantId, userId, sessionId, workspaceId } = source;
+    if (!tx || tx === this.prisma || "$transaction" in tx || !tenantId || !userId || !sessionId
+      || isPlatformClientSession(sessionId)) throw invalidIdentity();
+    // 保持原主体的租户、成员、会话、角色锁序。后台续办不能升级只读巡检的共享锁。
+    const tenant = await tx.$queryRaw<{ id: string }[]>
+      `SELECT "id" FROM "Tenant" WHERE "id" = ${tenantId} AND "status" = 'active' FOR UPDATE`;
+    if (tenant.length !== 1 || tenant[0].id !== tenantId) throw invalidIdentity();
+    const users = await tx.$queryRaw<{ roleId: string | null }[]>
+      `SELECT "roleId" FROM "User" WHERE "id" = ${userId} AND "tenantId" = ${tenantId} FOR UPDATE`;
+    if (users.length !== 1) throw invalidIdentity();
+    const sessions = await tx.$queryRaw<{ id: string }[]>
+      `SELECT "id" FROM auth_sessions WHERE "id" = ${sessionId} AND "userId" = ${userId} FOR UPDATE`;
+    if (sessions.length !== 1 || sessions[0].id !== sessionId
+      || !await lockOperatorRoles(tx, tenantId, userId, users[0].roleId)) throw invalidIdentity();
+    const revalidate = async () => {
+      const { user, session } = await this.readCurrentIdentityInPostgresTransaction(tx,
+        { tenantId, userId, sessionId, workspaceId, audience: "operator", now: new Date() });
+      if (!user || user.tenantId !== tenantId || user.id !== userId || user.isSaasAdmin || !user.isActive
+        || user.mustChangePassword || !session || !(session.expiresAt.getTime() > Date.now())) throw invalidIdentity();
+      return user;
+    };
+    return { user: await revalidate(), revalidate };
+  }
 
   private requireSessionExtension(id: string) {
     if (isFederatedAuthSession(id) && !this.sessionExtension) throw new UnauthorizedException("原联邦会话的受信参加者尚未装配");

@@ -1,9 +1,10 @@
-/** Bind public tenant Tasks to the same signed request and Native principal.
- * The host must register real scene/source, entitlement and publication gates. */
+/** 公共任务沿原签名请求或已登记的单次协作派发逐事务核权。
+ * 宿主必须复核原场景、来源、权益和发布范围。后台不继承请求授权。 */
 import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import type { PlatformAuthService, PlatformPrincipalAuthority } from '@rental-os/platform-server';
+import { PlatformIdentityRepository } from '@rental-os/platform-server/identity';
 import type { PlatformClientAuthService, PlatformClientPrincipalAuthority } from '@rental-os/platform-server/client-auth';
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
 import { AI_CONTRACT_DRAFT_VERSION, type AiExecutionContext } from '@rental-os/platform-contracts/ai-gateway';
@@ -13,6 +14,8 @@ import type { AiCollaborationMode, AiCollaborationNodeId } from '@rental-os/plat
 import type { AiGoalAssignmentDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import { AI_CRM_RENEWAL_TEMPLATE_V1, identifyAiCollaborationCreation, prepareAiCollaborationPlan,
   aiCollaborationCreationFingerprint, verifyAiCollaborationRootTask } from './collaboration-plan';
+import { aiCollaborationWorkerWakeup, bindPublicAiCollaborationDispatchAuthority, matchesAiCollaborationGrant,
+  createPublicAiCollaborationPersistence } from './collaboration-persistence';
 import { aiTaskAssignmentCreationKey, aiTaskCreationEvidenceSelect, aiTaskOriginalCreationFingerprint } from './runtime/task-creation-persistence.repository';
 import { captureAiRequestBinding } from './request-binding';
 import { isAiStepExecutionContext } from './execution-context-validation';
@@ -84,18 +87,43 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
     || typeof input.assertReference !== 'function' || typeof input.assertTaskAction !== 'function'
     || typeof input.assertDataAvailable !== 'function'
     || typeof input.creationPermission !== 'string' || !input.creationPermission) throw unavailable();
-  const { db, auth, principals, entryPermission, creationPermission } = input, clock = input.clock ?? (() => new Date());
+  const { auth, principals } = input, clock = input.clock ?? (() => new Date());
   return Object.freeze({ async bind(request: { headers: { authorization?: unknown } }, signal?: AbortSignal) {
     const header = bearer.safeParse(request?.headers?.authorization);
     if (!header.success || signal?.aborted) throw denied();
     const binding = captureAiRequestBinding(denied), identity = binding.identity;
-    const { tenantId, userId, accessSession } = identity, requestId = randomUUID();
+    const { tenantId, userId, accessSession } = identity;
     const active = () => {
       binding.assertCurrent();
       if (signal?.aborted || !tenantId || !userId || !accessSession || identity.isSaasAdmin !== false
         || identity.audience !== audience || identity.staffApi || identity.workspaceId !== undefined
         || accessSession.expiresAt <= clock().getTime() / 1000) throw denied();
     };
+    const authenticate = async () => {
+      const current = await auth.resolveAccessContext(header.data), session = current?.accessSession;
+      if (!current || !session || session.sessionId !== accessSession!.sessionId || session.expiresAt !== accessSession!.expiresAt
+        || session.workspaceId !== accessSession!.workspaceId) throw denied();
+      return current.tenantUser;
+    };
+    return bindAccount(input, audience, { tenantId, userId, accessSession, active, authenticate, close: binding.close,
+      lock: tx => principals.lock(tx, { tenantId: tenantId!, subjectId: userId!, audience }, tenantId!) }, clientPermissions);
+  } });
+}
+
+type AccountSource = Pick<ReturnType<typeof captureAiRequestBinding>['identity'], 'tenantId' | 'userId' | 'accessSession'> & {
+  active(): void;
+  close(): void;
+  authenticate(): Promise<SystemUserRow>;
+  lock(tx: Tx): Promise<{ revalidate(): Promise<SystemUserRow> }>;
+  observe?<T>(read: (tx: Tx) => Promise<T>): Promise<T>;
+};
+
+// 两种来源都在模块内部建立。调用方不能传入身份投影或跳过原动作政策。
+async function bindAccount<Audience extends 'operator' | 'client'>(
+  input: Omit<AccountAuthorityInput<Audience>, 'auth' | 'principals' | 'creationPermission'> & { creationPermission?: string },
+  audience: Audience, binding: AccountSource, clientPermissions?: ClientPermissions) {
+    const { tenantId, userId, accessSession, active } = binding, requestId = randomUUID();
+    const { db, entryPermission, creationPermission } = input, clock = input.clock ?? (() => new Date());
     const validUser = (user: SystemUserRow) => {
       if (user.tenantId !== tenantId || user.id !== userId || !user.isActive || user.isSaasAdmin || user.mustChangePassword) throw denied();
     };
@@ -118,11 +146,9 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
     };
     const authenticated = async () => {
       active();
-      const current = await auth.resolveAccessContext(header.data), session = current?.accessSession;
-      if (!current || !session || session.sessionId !== accessSession!.sessionId || session.expiresAt !== accessSession!.expiresAt
-        || session.workspaceId !== accessSession!.workspaceId) throw denied();
-      validUser(current.tenantUser);
-      return current.tenantUser;
+      const user = await binding.authenticate();
+      validUser(user);
+      return user;
     };
     const resolveRoot = async () => {
       const projected = await project(await authenticated());
@@ -150,11 +176,10 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
         return transaction ? createPublicTenantNativeTaskActionAuthority({ ...options, db: transaction })
           : createPublicTaskActionAuthority(options);
       };
-      const actions = actionsFor(db, identities);
       const lockPrincipal = async (tx: Tx) => {
         active();
         if (!tx || '$transaction' in tx) throw denied();
-        const lease = await principals.lock(tx, { tenantId: tenantId!, subjectId: userId!, audience }, tenantId!);
+        const lease = await binding.lock(tx);
         return { async resolve() {
           const projected = await project(await lease.revalidate(), tx, tx);
           // Client capability reads may await Core facts. Recheck the account
@@ -163,6 +188,14 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
           return current(projected);
         } };
       };
+      // 后台读取没有请求身份。同一次动作的多次身份读取在同一原生事务中复验，
+      // 不为每个检查点分别重开事务，也不把成员权限缓存到下一次动作。
+      const observe = binding.observe;
+      const actions = observe ? Object.freeze({ resolve: (taskId: string, operation: Action) => observe(async tx => {
+        await available(tx);
+        const principal = await lockPrincipal(tx);
+        return actionsFor(tx, principal, tx).resolve(taskId, operation);
+      }) }) : actionsFor(db, identities);
       const grants = new WeakMap<Tx, ReturnType<typeof actionsFor>>();
       const resourceScopes: AiTaskExecutionScopeSource = { async resolve(taskId, lease, purpose, tx) {
         active();
@@ -204,7 +237,7 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
           const verify = async (next: AiTaskTransactionReference) => {
             await available(tx);
             const principal = await nativeIdentity.resolve();
-            if (next.kind === 'creation' && !hasEffectivePermission(principal.access.permissions, creationPermission)) throw denied();
+            if (next.kind === 'creation' && (!creationPermission || !hasEffectivePermission(principal.access.permissions, creationPermission))) throw denied();
             if (next.kind === 'task') await nativeActions.resolve(next.taskId, 'claim_run');
             if (next.kind === 'task_control' && next.operation) await nativeActions.resolve(next.taskId, next.operation);
             if (next.kind === 'invocation' && next.tenantSubject && (next.tenantSubject.tenantId !== principal.scope.tenantId
@@ -368,5 +401,105 @@ function createAccountTaskAuthority<Audience extends 'operator' | 'client'>(inpu
         prepareCollaborationPlanOn, observeCollaborationGrantSourceOn, assertCurrent: active,
         measuredEffects, resourceScopes: Object.freeze(resourceScopes), close: binding.close });
     } catch (error) { binding.close(); throw error; }
+}
+
+type WorkerWakeup = z.infer<typeof aiCollaborationWorkerWakeup>;
+type WorkerInput = Pick<AccountAuthorityInput<'operator'>, 'entryPermission' | 'assertDataAvailable' | 'assertReference' | 'assertTaskAction'>
+  & Pick<Parameters<typeof createPublicAiCollaborationPersistence>[0], 'db' | 'transactions' | 'assertNodeInput'>
+  & { identity: PlatformIdentityRepository };
+type WorkerClaim = Awaited<ReturnType<ReturnType<typeof createPublicAiCollaborationPersistence>['claimDispatch']>>;
+
+/** 只让已登记的岗位在原派发内继续。每次唤醒重建当前主体，领取与每个 Native
+ * 均复查原会话和同一次委托。原成员续接、改稿、审批决定与原账恢复仍走各自入口。 */
+export function createPublicAiCollaborationWorker(input: WorkerInput) {
+  const { db, transactions, assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission } = input;
+  if (!isStrictAiTaskTransactionBoundary(transactions) || typeof db?.$transaction !== 'function'
+    || [assertDataAvailable, assertNodeInput, assertReference, assertTaskAction, entryPermission].some(port => typeof port !== 'function'))
+    throw unavailable();
+  const lockSession = PlatformIdentityRepository.bindOriginalOperatorSession(input.identity, db);
+  const options = { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 } as const;
+
+  async function locate(tx: Tx, job: WorkerWakeup) {
+    const { scopeId, tenantId, collaborationId, planRevision, nodeId, taskId, dispatchKey } = job;
+    const root = await tx.aiCollaboration.findUnique({ where: { scopeId_id: { scopeId, id: collaborationId } } });
+    if (!root || root.scopeId !== scopeId || root.scopeKind !== 'TENANT' || root.id !== collaborationId
+      || root.rootTaskId !== collaborationId || root.cancelRequestedAt || !root.activeGrantId || root.planRevision !== planRevision
+      || root.templateId !== AI_CRM_RENEWAL_TEMPLATE_V1.id || root.templateVersion !== AI_CRM_RENEWAL_TEMPLATE_V1.version
+      || !(root.expiresAt.getTime() > Date.now())) throw denied();
+    const scope = await tx.aiScope.findFirst({ where: { id: scopeId, kind: 'TENANT', tenantId, workspaceId: null }, select: { id: true } });
+    const dispatch = await tx.aiCollaborationDispatch.findUnique({ where: {
+      scopeId_collaborationId_nodeId: { scopeId, collaborationId, nodeId }
+    } });
+    if (!scope || !dispatch || dispatch.taskId !== taskId || dispatch.dispatchKey !== dispatchKey
+      || dispatch.grantId !== root.activeGrantId) throw denied();
+    const grant = await tx.aiCollaborationGrant.findUnique({ where: { id: root.activeGrantId } });
+    if (!grant || !matchesAiCollaborationGrant(root, grant) || !grant.sourceSessionId
+      || !(grant.expiresAt.getTime() > Date.now())) throw denied();
+    return { tenantId, userId: root.ownerId, sessionId: grant.sourceSessionId, workspaceId: grant.sourceSessionWorkspaceId,
+      grantId: grant.id, expiresAt: grant.expiresAt.getTime(), fingerprint: grant.fingerprint };
+  }
+
+  return Object.freeze({ async run<T>(value: WorkerWakeup, consume: (work: Readonly<{
+    claim: WorkerClaim; transaction: AiTaskTransactionAuthority<Tx>;
+    actions: { resolve(taskId: string, operation: Action): Promise<AiExecutionContext> };
+    actionOn(tx: Tx, operation: Action): Promise<AiExecutionContext>;
+  }>) => Promise<T>, signal?: AbortSignal) {
+    const parsed = aiCollaborationWorkerWakeup.safeParse(value);
+    if (!parsed.success || typeof consume !== 'function' || signal?.aborted) throw denied();
+    const job = parsed.data, { tenantId, taskId, dispatchKey, collaborationId, nodeId, planRevision,
+      expectedRevision, expectedFence, holderId, leaseExpiresAt } = job;
+    const source = await db.$transaction(async tx => {
+      await assertDataAvailable(tx);
+      return locate(tx, job);
+    }, options);
+    const { userId, sessionId, workspaceId, expiresAt } = source;
+    let open = true;
+    const active = () => {
+      if (!open || signal?.aborted || Date.now() >= expiresAt || Date.now() >= job.leaseExpiresAt.getTime()) throw denied();
+    };
+    const sourceKey = requestFingerprint(source);
+    const verifySource = async (tx: Tx) => {
+      if (requestFingerprint(await locate(tx, job)) !== sourceKey) throw denied();
+      active();
+    };
+    const lock = async (tx: Tx) => {
+      active();
+      const lease = await lockSession(tx, source);
+      // 启动时的查询只定位。锁住原主体后再查，禁止在续接或改稿后沿用旧派发。
+      await verifySource(tx);
+      return lease;
+    };
+    const authority = await bindAccount({ db, entryPermission, assertDataAvailable,
+      async assertTaskAction(reader, context, id, operation, tx) {
+        if (id !== job.collaborationId && id !== taskId) throw denied();
+        await assertTaskAction(reader, context, id, operation, tx);
+      }, async assertReference(tx, context, reference) {
+        await assertReference(tx, context, reference);
+        await verifySource(tx);
+      } }, 'operator', {
+      tenantId, userId, accessSession: { sessionId, workspaceId, expiresAt: expiresAt / 1000 },
+      active, lock, close() { open = false; },
+      authenticate: () => db.$transaction(async tx => (await lock(tx)).user, options),
+      observe: read => db.$transaction(read, options)
+    });
+    try {
+      const collaboration = createPublicAiCollaborationPersistence({ db, transactions, authority, assertDataAvailable, assertNodeInput });
+      const claim = await collaboration.claimDispatch({ collaborationId, nodeId, planRevision,
+        expectedRevision, expectedFence, holderId, leaseExpiresAt, newWorkOnly: true });
+      if (claim.purpose !== 'new_work' || claim.taskId !== taskId || claim.dispatchKey !== dispatchKey) throw denied();
+      if (claim.replayed) return { status: 'already_claimed' as const, taskId, fence: claim.fence };
+      const transaction = bindPublicAiCollaborationDispatchAuthority({ original: authority, collaboration, claim });
+      const actionOn = (tx: Tx, operation: Action) => {
+        if (!['claim_run', 'release_run', 'read_metadata', 'read_step_terminal', 'transition_task'].includes(operation)) throw denied();
+        return authority.actionOn(tx, taskId, operation);
+      };
+      const actions = Object.freeze({ async resolve(id: string, operation: Action) {
+        if (id !== taskId) throw denied();
+        return transactions.withAiTaskTransactionAuthority(transaction, () => db.$transaction(tx =>
+          transactions.withAiTaskTransaction(tx, { kind: 'task_control', taskId }, () => actionOn(tx, operation)), options));
+      } });
+      active();
+      return await consume(Object.freeze({ claim, transaction, actions, actionOn }));
+    } finally { authority.close(); }
   } });
 }

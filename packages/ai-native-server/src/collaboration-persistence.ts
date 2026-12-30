@@ -61,7 +61,12 @@ const originalRun = z.object({ participantTaskId: id, participantRevision: uint,
 const interruptedStop = mutation.extend({ settle: originalRun.extend({ stepId: id.nullable(), runRevision: uint }) });
 const expiredStop = mutation.extend({ taskRevision: uint, expiresAt: z.string().datetime({ precision: 3 }) });
 const dispatchClaim = mutation.extend({ nodeId: z.string().min(1).max(64), planRevision: uint, reconcile: originalRun.optional(),
+  newWorkOnly: z.literal(true).optional(),
   expectedFence: fence.refine(value => BigInt(value) < 9223372036854775807n), holderId: key, leaseExpiresAt: z.date() }).strict();
+/** 单次协作作业只定位已登记的原派发，不携带成员、会话或恢复权限。 */
+export const aiCollaborationWorkerWakeup = dispatchClaim.omit({ reconcile: true, newWorkOnly: true }).extend({
+  scopeId: id, tenantId: key, taskId: id, dispatchKey: key,
+}).strict();
 const approvedVersion = z.object({ proposalId: id, proposalRevision: uint, reviewedPayloadHash: nodeInput.shape.inputHash }).strict();
 const interruptedApproval = mutation.extend({ taskRevision: uint, runId: id, runRevision: uint, approval: approvedVersion });
 const dispatchLease = z.object({ collaborationId: id, nodeId: z.string().min(1).max(64), taskId: id, reconcile: originalRun.optional(),
@@ -87,14 +92,17 @@ const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.Inp
 
 // An expired session binding can be replaced after authentication. An explicitly
 // revoked grant or a grant from another assignment cannot be renewed.
+export function matchesAiCollaborationGrant(row: Collaboration, grant: Prisma.AiCollaborationGrantGetPayload<{}>) {
+  return !!row.activeGrantId && !row.cancelRequestedAt && grant.id === row.activeGrantId && grant.scopeId === row.scopeId
+    && grant.collaborationId === row.id && grant.actorId === row.ownerId && grant.confirmedInputHash === row.confirmedInputHash
+    && grant.policyRevision === row.policyRevision && grant.purpose === 'crm_customer_renewal'
+    && !grant.revokedAt && grant.expiresAt <= row.expiresAt;
+}
+
 async function attachedGrant(tx: Tx, row: Collaboration) {
   if (!row.activeGrantId || row.cancelRequestedAt) return null;
   const grant = await tx.aiCollaborationGrant.findUnique({ where: { id: row.activeGrantId } });
-  if (!grant || grant.id !== row.activeGrantId || grant.scopeId !== row.scopeId || grant.collaborationId !== row.id
-    || grant.actorId !== row.ownerId || grant.confirmedInputHash !== row.confirmedInputHash
-    || grant.policyRevision !== row.policyRevision || grant.purpose !== 'crm_customer_renewal'
-    || grant.revokedAt || grant.expiresAt > row.expiresAt) return null;
-  return grant;
+  return grant && matchesAiCollaborationGrant(row, grant) ? grant : null;
 }
 
 /** Only a hint for the authenticated owner of an already authorized Task. The
@@ -241,6 +249,13 @@ export function createPublicAiCollaborationPersistence(input: {
     if (source.creationFingerprint !== row.creationFingerprint || source.sourceSessionId !== grant.sourceSessionId
       || source.sourceSessionWorkspaceId !== grant.sourceSessionWorkspaceId
       || source.actorId !== row.ownerId || source.actionPolicyRevision !== grant.actionPolicyRevision) throw denied();
+    // 初次登记把收窄后的期限写入扁平摘要；显式续接保留原 source 层。
+    // 复验使用实际签发期限，不能把当前请求或刷新后的会话期限替换进去。
+    const issued = { ...source, expiresAt: grant.expiresAt.toISOString() };
+    const fingerprint = grant.id === row.id ? requestFingerprint({ ...issued, policyRevision: row.policyRevision })
+      : requestFingerprint({ source: issued, policyRevision: row.policyRevision });
+    if (grant.fingerprint !== fingerprint || grant.id !== row.id
+      && grant.id !== requestFingerprint([row.scopeId, row.id, grant.operationKey]).slice(0, 36)) throw denied();
     if (purpose === 'work') {
       const fence = await createPrismaGuiFenceStore({ db: tx, clock }).get(source.tenantId, row.id);
       if (fence && (fence.controlState !== 'active' || fence.activeOwnerSubjectId !== row.ownerId)) throw denied();
@@ -645,7 +660,7 @@ export function createPublicAiCollaborationPersistence(input: {
       if (!node || node.dispatchKey !== original.dispatchKey) throw conflict();
       await verifyDispatchInput(tx, row, node, original);
       if (await tx.aiRun.findFirst({ where: { scopeId: row.scopeId, taskId: original.taskId,
-        leaseOwnerId: { not: lease.holderId }, NOT: { leaseOwnerId: null } }, select: { id: true } })) throw conflict();
+        AND: [{ leaseOwnerId: { not: null } }, { leaseOwnerId: { not: lease.holderId } }] }, select: { id: true } })) throw conflict();
     } else {
       // Recovery custody does not permit ordinary model/business invocation.
       // The original Task policy must independently admit this read/release.
@@ -950,6 +965,8 @@ export function createPublicAiCollaborationPersistence(input: {
         }
         const purpose = expected ? 'new_work' as const : row.cancelRequestedAt || row.expiresAt <= clock()
           ? 'original_only' as const : await dispatchPurpose(tx, row, original.taskId);
+        // 后台新工作不替原成员取得核账租约，也不能借重复唤醒让在途持有者失效。
+        if (command.newWorkOnly && purpose !== 'new_work') throw conflict();
         let pendingCancellation = false;
         if (command.reconcile) {
           // 核对必须命中所见的原运行和最后一步。已请求停止的未启动步骤仅允许核账结束。
@@ -1000,7 +1017,11 @@ export function createPublicAiCollaborationPersistence(input: {
         // Same CAS retry only reads its custody. Purpose is derived anew; it
         // can become original_only, never revive an already started task.
         if (original.fence === nextFence && original.holderId === command.holderId
-          && original.leaseExpiresAt.getTime() === until.getTime()) return receipt(true);
+          && original.leaseExpiresAt.getTime() === until.getTime()) {
+          // 失应答可按原围栏查回，不能把相同持有者当作新版计划的领取凭据。
+          if (purpose === 'new_work' && (row.planRevision !== command.planRevision || original.grantId !== grantId)) throw conflict();
+          return receipt(true);
+        }
         if (row.revision !== command.expectedRevision || row.planRevision !== command.planRevision
           || original.fence !== BigInt(command.expectedFence)
           || original.holderId !== command.holderId && original.leaseExpiresAt > now) throw conflict();
