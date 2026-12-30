@@ -40,7 +40,8 @@ export interface TaskRunPlanAuthority {
   /** Authorizes a bounded preparation interval without authorizing execution. */
   authorizePreparation?(definition: AiTaskPreparationDefinition, lease: AiTaskRunnerLease, tx?: Tx): Promise<z.infer<typeof planProofSchema>>;
   /** Original same-store producer only; new metadata cannot be supplied by a
-   * model or backfilled onto an existing immutable plan. */
+   * model or backfilled onto an existing immutable plan. Inputs and returned
+   * metadata are detached snapshots; this hook cannot rewrite the Run or lease. */
   prepareGoalPlan?(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>): Promise<AiGoalPlanDraft | undefined>;
   /** Required whenever goalPlan is present, including before each new action.
    * Original receipt-only reconciliation does not require today's new-work policy. */
@@ -671,7 +672,7 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
     publishInputs?: (tx: Tx, scopeId: string) => Promise<void>) {
     let plan = aiTaskRunPlanSchema.parse(structuredClone(value)); lease = structuredClone(lease);
     if (this.planAuthority.prepareGoalPlan) {
-      const goalPlan = await this.planAuthority.prepareGoalPlan(plan, lease);
+      const goalPlan = structuredClone(await this.planAuthority.prepareGoalPlan(structuredClone(plan), structuredClone(lease)));
       if (plan.goalPlan && requestFingerprint(plan.goalPlan) !== requestFingerprint(goalPlan ?? null)) throw conflict();
       if (goalPlan) plan = aiTaskRunPlanSchema.parse({ ...plan, goalPlan });
     }
