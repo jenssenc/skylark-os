@@ -232,7 +232,13 @@ export class TaskPersistenceRepository {
         { isolationLevel: prismaRuntime.TransactionIsolationLevel.Serializable, maxWait: 2500, timeout: 5000 });
     }, strict);
     if (result.count !== 1) throw new AiTaskRepositoryError("AI_REVISION_CONFLICT");
-    if (strict) await this.verifyControlDelivery(input.taskId, operation, access.bindingKey);
+    if (strict) {
+      await this.verifyControlDelivery(input.taskId, operation, access.bindingKey);
+      // COMMIT or final authority reads can outlast a successful claim. Its
+      // original generation may already be durable; never deliver a stale
+      // holder, infer rollback, or claim again on the caller's behalf.
+      if (!(expiresAt > this.clock())) throw new AiTaskRunnerError('AI_RESULT_UNKNOWN', 'original Run claim expired before delivery');
+    }
     // Derived only from matched CAS values: no second read can accidentally return another holder's lease.
     return { taskId: input.taskId, runId: input.runId, holderId: input.holderId, revision: input.expectedRunRevision + 1, fencingToken: (fence + 1n).toString(), expiresAt: expiresAt.toISOString() };
   }
