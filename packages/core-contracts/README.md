@@ -70,6 +70,8 @@ export const agentDirectory = defineCoreAgentDirectory({
 
 `@rental-os/core-contracts/ai` 的 [CoreAiContribution](src/ai.ts) 描述版本化能力、固定工具引用、业务权限与范围、刚性检查点、工作模板、结构化成果及提案目标。它与开发期源码扫描索引分别使用。Core 在清单声明 `entries.ai` 后，宿主还须将可信代码导出的贡献显式传给 [registerCoreServers](src/server.ts) 的 `ai` 字段。装配检查准确版本、所属命名空间、清单权限、范围和恢复路径；失败不发布部分目录。旧宿主省略 `ai` 时保持原服务注册行为，不自动启用业务执行。
 
+低风险委托只允许在准确版本的 `commit` 能力中显式声明 `delegatedLowRisk: true`，并保留原幂等规则和独立只读收据。该声明参与模板摘要，不能用企业配置补发。省略时沿原批准路径，`approvalPolicy: "none"` 本身不允许后台办理。只读、试算、草稿和强制逐笔批准的动作不能这样声明。模板或企业要求批准时仍须逐笔批准；条件审批须有本次无需批准的有效判定。执行仍按原任务、委托、政策、范围及预算逐笔核权。
+
 标准模板给出允许工具、模型策略、资源上限、强制范围及审批。企业仅可修改 `configurable` 指定项目，并且只能收紧：工具和模型取子集、资源不超过原上限、强制范围和审批不可移除。保留写入能力时必须保留其原结果读取能力。`resolveCoreAiPreset` 返回的 `executionGranted: false` 明确表示这些只是限制，身份、对象/字段/用途、批准、模型可用性和资源账仍须服务端重新核验。策略名称与资源键由宿主映射到原正式登记，不能拿一段声明替代执行者。
 
 企业配置绑定 `coreId/presetId/templateVersion`，请求含 `expectedRevision`、唯一 `operationId`、启停、原成员/角色 ID 与限制，租户只从原会话取得。版本使用原配置表有符号整数范围，保留不可变操作收据的版本空间。模板内容或 Core 实现版本变化需发布新模板版本，旧对话与旧操作不能静默换绑。停用、未知结果读取和业务执行权限是不同接点。

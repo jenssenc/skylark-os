@@ -88,12 +88,16 @@ export const CoreAiCapabilitySchema = z.object({
   projectionPolicy: localId,
   preconditions: unique(localId, 64),
   approvalPolicy: z.enum(["none", "policy_conditional", "mandatory_proposal"]),
+  /** 仅声明本版本可按低风险委托办理。缺省与 none 都不授予自动执行权。 */
+  delegatedLowRisk: z.literal(true).optional(),
   /** 所有写入沿原幂等键及原结果读取恢复，不从这里创建第二份执行账。 */
   idempotencyPolicy: localId.optional(),
   reconcileRead: CoreAiCapabilityReferenceSchema.optional(),
 }).strict().superRefine((capability, context) => {
   if (["draft", "commit"].includes(capability.effectLevel) && (!capability.idempotencyPolicy || !capability.reconcileRead))
     context.addIssue({ code: "custom", path: ["reconcileRead"], message: "持久化动作必须声明原幂等规则及原结果读取能力" });
+  if (capability.delegatedLowRisk && (capability.effectLevel !== "commit" || capability.approvalPolicy === "mandatory_proposal"))
+    context.addIssue({ code: "custom", path: ["delegatedLowRisk"], message: "仅非强制逐笔审批的正式提交可声明低风险委托" });
 });
 export type CoreAiCapability = z.infer<typeof CoreAiCapabilitySchema>;
 
