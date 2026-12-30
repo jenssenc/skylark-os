@@ -37,6 +37,8 @@ export function usePartnerOperation(context: PartnerContext) {
     if (!action) return true;
     const required = PARTNER_WRITE_CODES[action];
     if (!has(required)) return false;
+    if (["draft", "activate", "extend", "receive", "inspect"].includes(action)
+      && !has("rental-core:catalog:view") && !has("rental-core:catalog:manage")) return false;
     switch (required) {
       case PARTNER_RECEIVE: return has("rental-core:asset:manage");
       case PARTNER_ACCOUNT: return seeAccount() && has("rental-os:finance:manage");

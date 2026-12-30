@@ -553,14 +553,14 @@ function applyEvidence(index: ReturnType<typeof indexAllocations>, { bound, rele
         continue;
       }
       const from = assigned?.assignedAt ? Date.parse(assigned.assignedAt) : orderHold;
-      // 旧换入件可保留 locked。已履约的实物缺领取原件，不能按待领取预占在计划期末恢复闲置。
       // 数量池另按整份预占核实际领取和撤行，避免将关联分配再计一次。
-      if (row.status === "locked" && assigned?.exchangeId || row.reservationState === "FULFILLED" || row.reservationState === "RELEASED") {
-        if (serialized || row.reservationState !== "FULFILLED" && row.reservationState !== "RELEASED") {
-          const bound = from !== undefined && Number.isFinite(from) && from <= history.asOf
-            ? Math.max(from, row.reservedAt.getTime()) : row.reservedAt.getTime();
-          history.gap("pickup_missing", bound, history.end, row.id);
-        }
+      const fulfilled = row.reservationState === "FULFILLED" || row.reservationState === "RELEASED";
+      if (fulfilled && !serialized) continue;
+      // 旧换入件可保留 locked。已履约的实物缺领取原件，不能按待领取预占在计划期末恢复闲置。
+      if (fulfilled || row.status === "locked" && assigned?.exchangeId) {
+        const bound = from !== undefined && Number.isFinite(from) && from <= history.asOf
+          ? Math.max(from, row.reservedAt.getTime()) : row.reservedAt.getTime();
+        history.gap("pickup_missing", bound, history.end, row.id);
         continue;
       }
       outbound(history, row, shipment, sites);

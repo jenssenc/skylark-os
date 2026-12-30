@@ -384,6 +384,37 @@ function requiredPools(scope: WaitScope) {
 const blocksAllWindows = sql`(m."inventoryMode"='consumable'
   OR (r."startAt"<q."firstEnd" AND r."endAt">q."lastStart"))`;
 
+// 原建单后、下一次查货前可以只撤掉一行。订单仍然有效，不能靠 cancelledAt 判定这一段占用。
+// 只认同一预占从零释放到本次数量的前后像和原成功收据。套装撤的是整行，释放的是各自成员数。
+// 不取别人的金额和联系信息，也不把交接、换货或普通归还的累计释放量解释为撤行。
+function partialRelease(before: Date) {
+  return sql`SELECT c."appliedAt" AS at FROM rental_order_changes c
+    JOIN rental_order_idempotency_records ack ON ack."tenantId"=c."tenantId" AND ack."workspaceId"=c."workspaceId"
+      AND ack."orderId"=c."orderId" AND ack.action='order.change.partial-cancel' AND ack.status='succeeded'
+      AND ack."idempotencyKey"=c."idempotencyKey" AND ack.response#>>'{order,id}'=ord.id
+      AND ack.response#>>'{order,customerId}'=ord."customerId" AND ack.response#>>'{order,quoteId}'=ord."quoteId"
+      AND ack.response#>>'{change,id}'=c.id AND ack.response#>>'{change,orderId}'=c."orderId"
+      AND ack.response#>>'{change,type}'=c.type AND ack.response#>>'{change,status}'=c.status
+      AND ack.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
+      AND ack.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      AND ack.response#>'{change,request,items}'=c.request->'items' AND ack.response#>'{change,diff,items}'=c.diff->'items'
+      AND ack.response#>'{change,beforeSnapshot,reservations}'=c."beforeSnapshot"->'reservations'
+      AND ack.response#>'{change,afterSnapshot,reservations}'=c."afterSnapshot"->'reservations'
+    WHERE c."tenantId"=ord."tenantId" AND c."workspaceId"=ord."workspaceId" AND c."orderId"=ord.id
+      AND c.type='partial_line_cancel' AND c.status='applied' AND c."appliedAt">s."convertedAt"
+      AND c."appliedAt"<${postgresUtc(before)} AND (ord."cancelledAt" IS NULL OR c."appliedAt"<=ord."cancelledAt")
+      AND c.request->'customerConfirmed'='true'::jsonb AND c.request->'items'=c.diff->'items'
+      AND c.diff->'items' @> jsonb_build_array(jsonb_build_object('lineId',line.id,'quantity',line."cancelledQuantity"))
+      AND line."cancelledQuantity" BETWEEN 1 AND line.quantity AND r."releasedQuantity" BETWEEN 1 AND r.quantity
+      AND CASE WHEN line."inventoryMode"='bundle' THEN line."cancelledQuantity"=line.quantity AND r."releasedQuantity"=r.quantity
+        ELSE r."releasedQuantity"=line."cancelledQuantity" END
+      AND c."beforeSnapshot"->'reservations' @> jsonb_build_array(jsonb_build_object(
+        'id',r.id,'quantity',r.quantity,'releasedQuantity',0,'status','confirmed'))
+      AND c."afterSnapshot"->'reservations' @> jsonb_build_array(jsonb_build_object(
+        'id',r.id,'quantity',r.quantity,'releasedQuantity',r."releasedQuantity",
+        'status',CASE WHEN r."releasedQuantity"=r.quantity THEN 'released' ELSE 'confirmed' END))`;
+}
+
 // 两次查货间跌破需求又恢复，须能定位到本轮机会落账后的原件。
 // 缺少落账时钟的旧观察只接受实际查货结果，不从刷新时间推断中断。
 export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
@@ -428,7 +459,7 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
       AND b."locationId"=r."locationId" AND b."itemGroupId"=r."itemGroupId" AND b."updatedAt"<r."createdAt"
     JOIN rental_orders ord ON ord."tenantId"=r."tenantId" AND ord."workspaceId"=r."workspaceId" AND ord.id=r."orderId"
       AND ord."createdAt"=r."createdAt" AND ord."fulfillmentLocationId"=r."locationId" AND ord."startAt"=r."startAt" AND ord."endAt"=r."endAt"
-    JOIN rental_order_lines line ON line."orderId"=ord.id AND line.id=r."orderLineId" AND line."cancelledQuantity"=0
+    JOIN rental_order_lines line ON line."orderId"=ord.id AND line.id=r."orderLineId"
     -- 原报价先固定消费判定时刻，再 prepareOrder 生成订单和预占，两个时刻都必须在本轮观察之后。
     JOIN rental_quotes price ON price."tenantId"=ord."tenantId" AND price."workspaceId"=ord."workspaceId" AND price.id=ord."quoteId"
       AND price."consumedOrderId"=ord.id AND price."consumedAt">q.since AND price."consumedAt"<=ord."createdAt"
@@ -439,16 +470,18 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
       AND receipt.action='rental.order.create' AND receipt."idempotencyKey"=s."orderKey" AND receipt.status='succeeded'
       AND receipt."orderId"=ord.id AND receipt.response->>'orderId'=ord.id AND receipt."requestHash"=s."orderRequest"->>'fingerprint'
     CROSS JOIN LATERAL (SELECT s."orderRequest"->'poolLimits'->r.id AS pool) evidence
+    LEFT JOIN LATERAL (SELECT max(ch.at) AS at FROM (${partialRelease(before)}) ch HAVING count(*)=1) reduction
+      ON line."cancelledQuantity">0 AND r."releasedQuantity">0 AND s."orderRequest" ? 'poolLimits'
     CROSS JOIN LATERAL (SELECT CASE
       WHEN s."orderRequest" ? 'poolLimits' THEN CASE WHEN receipt.id IS NOT NULL AND s."orderId"=ord.id AND s."customerId"=ord."customerId"
         AND s."convertedAt" BETWEEN ord."createdAt" AND ${postgresUtc(before)}
-        AND s."convertedAt"<price."expiresAt" AND s."convertedAt"<LEAST(ord."cancelledAt",r."expiresAt")
+        AND s."convertedAt"<price."expiresAt" AND s."convertedAt"<LEAST(ord."cancelledAt",r."expiresAt",reduction.at)
         AND pool->>'item'=q.item AND pool->>'place'=q."locationId" AND pool->>'mode'=m."inventoryMode"::text
         AND pool->'quantity'=to_jsonb(r.quantity) AND jsonb_typeof(pool->'ceiling')='number'
         THEN (pool->>'ceiling')::numeric END
       WHEN m."inventoryMode" IN ('quantity','consumable') AND b."maintenanceQuantity" BETWEEN 0 AND b."onHandQuantity"
         THEN b."onHandQuantity"-b."maintenanceQuantity" END AS capacity) bound
-    WHERE r.quantity>0 AND r."releasedQuantity"=0 AND r."startAt"<r."endAt" AND ${blocksAllWindows}
+    WHERE r.quantity>0 AND r."startAt"<r."endAt" AND ${blocksAllWindows}
       AND ((line."itemGroupId"=q.item AND line."inventoryMode"=m."inventoryMode" AND line.quantity=r.quantity)
         -- 套装预占指向成员而订单行指向父型号。只认当时原报价固定的必需成员与对应实物数量。
         OR (line."inventoryMode"='bundle' AND line.quantity>0 AND r.quantity%NULLIF(line.quantity,0)=0
@@ -458,9 +491,10 @@ export async function waitRecordedLoss(tx: WaitTx, row: WaitRow, before: Date) {
               'bundleComponents',jsonb_build_array(jsonb_build_object('itemGroupId',q.item,'optional',false,
                 'quantity',r.quantity/NULLIF(line.quantity,0))))))))
       AND (r."expiresAt" IS NULL OR r."expiresAt">r."createdAt")
-      AND (r.status='cancelled' AND ord.status IN ('cancelled','no_show') AND ord."cancelledAt">r."createdAt" AND ord."cancelledAt"<${postgresUtc(before)}
-        OR r.status='soft' AND r."expiresAt"<${postgresUtc(before)})
-    -- 同单同池各原行在同一建单锁内预占且尚未释放，才可相加。无快照旧件仍按单条窄证据判定。
+      AND (reduction.at IS NOT NULL OR line."cancelledQuantity"=0 AND r."releasedQuantity"=0 AND (
+        r.status='cancelled' AND ord.status IN ('cancelled','no_show') AND ord."cancelledAt">r."createdAt" AND ord."cancelledAt"<${postgresUtc(before)}
+        OR r.status='soft' AND r."expiresAt"<${postgresUtc(before)}))
+    -- 只加同一建单锁内同时成立、此后各自有释放凭据的原预占。无快照旧件仍按单条窄证据判定。
     GROUP BY r."orderId",r."createdAt",q.item,q.quantity,CASE WHEN s."orderRequest" ? 'poolLimits' THEN NULL ELSE r.id END
     HAVING count(*)=count(DISTINCT r."orderLineId") AND count(*)=count(bound.capacity)
       AND min(bound.capacity)=max(bound.capacity) AND min(bound.capacity)>=GREATEST(q.quantity,sum(r.quantity))

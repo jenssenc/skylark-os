@@ -440,8 +440,11 @@ export async function readStockUtilization(tx: Tx, scope: UtilizationSourceScope
     if (conflict) history.gap("source_conflict", pickup.start, history.end, row.id);
     // 预占缺证不代表已履约的份额在计划归还后空闲。实际领取不全时，准备段与交接后的缺口都要保留。
     const missingPickup = kept > 0 && (row.status === "FULFILLED" || row.status === "RELEASED") && pickup?.quantity !== kept;
-    if (missingPickup) history.gap("pickup_missing",
-      pickup?.start ?? order.actualRentalStartAt?.getTime() ?? Math.max(start, created), history.end, row.id);
+    if (missingPickup) {
+      // 换入件的预占晚于原单起租，缺口不能倒推到换货前的其他实物。
+      const earliest = Math.max(created, pickup?.start ?? order.actualRentalStartAt?.getTime() ?? start);
+      history.gap("pickup_missing", earliest, history.end, row.id);
+    }
     if (until === undefined || missingChange || missingPickup || conflict || !pickup && row.releasedQuantity > cancelled) {
       missingReservation(history, row.id, start, row.endAt.getTime(), created, until ?? through, rule);
     } else if (kept) {
