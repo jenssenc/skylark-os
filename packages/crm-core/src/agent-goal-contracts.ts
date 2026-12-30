@@ -1,6 +1,7 @@
 /** CRM目标与候选计划是业务草稿，不是公共Task、批准或已执行结果。 */
 import { z } from "zod";
 import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
+import { CrmCustomerNameSchema } from "./customer-contracts";
 import { CrmAiResearchToolCodeSchema, CRM_AI_RESEARCH_TOOL_VERSION } from "./ai-research-contracts";
 import { CrmAiResearchSelectionSchema } from "./ai-research-contracts";
 import { CrmAcquisitionTargetSchema } from "./acquisition-contracts";
@@ -56,7 +57,15 @@ export type CrmAgentGoal = z.infer<typeof CrmAgentGoalSchema>;
 export const CrmAgentGoalMissingSchema = z.enum([...CrmAgentGoalInputCodeSchema.options, "plan_steps"]);
 export const CrmAgentGoalInputRequestSchema = z.object({ key: hash, code: CrmAgentGoalInputCodeSchema, expectedRevision: CrmRevisionSchema,
   question: text(240), state: z.literal("draft_needs_input") }).strict();
+/** 只在当前目标详情内返回本次核对的最小依据，不进入目标快照、版本定位或原任务收据。 */
+export const CrmResearchSubjectViewSchema = CrmAgentSubjectSchema.pick({ objectType: true, id: true, expectedRevision: true }).extend({
+  name: CrmCustomerNameSchema, observedAt: at, nextContactAt: z.string().datetime().nullable(),
+  pendingSelected: z.number().int().min(0).max(10), firstSelectedDue: z.string().datetime().nullable(),
+  lastSelectedActivity: z.string().datetime().nullable()
+});
+export type CrmResearchSubjectView = z.infer<typeof CrmResearchSubjectViewSchema>;
 export const CrmAgentGoalReadSchema = z.object({ goal: CrmAgentGoalSchema, missing: z.array(CrmAgentGoalMissingSchema).max(13),
+  subjects: z.array(CrmResearchSubjectViewSchema).max(20).optional(),
   inputRequest: CrmAgentGoalInputRequestSchema.nullable(), planning: z.literal("unavailable"), execution: z.literal("unavailable") }).strict();
 const reason = text(240), command = z.object({ operationId: CrmIdSchema, expectedRevision: CrmRevisionSchema, reason }).strict();
 export const CreateCrmAgentGoalSchema = z.object({ operationId: CrmIdSchema, definition: CrmAgentGoalDefinitionSchema }).strict();

@@ -1,4 +1,6 @@
 import { crmPlatformData } from "./platform-data-port";
+import { assertCrmMarketingAllowed } from "./customer-matter-marketing";
+import type { CrmMatterScope } from "./customer-matter-contracts";
 /** CRM有限触达的原元数据和租约。领取不授客户读权，业务变更仍同事务写版本、原收据及审计。 */
 import { empty, sqltag as sql } from "@prisma/client/runtime/library";
 import type { CoreHostSqlTransaction } from "@rental-os/core-host/postgres";
@@ -23,6 +25,9 @@ export type CrmOutreachRunAudit = { tenantId: string; actorId: string; runId: st
 export class PostgresCrmOutreachRuns<Tx extends CoreHostSqlTransaction> {
   constructor(private readonly tx: Tx, readonly tenantId: string,
     private readonly audit: (value: CrmOutreachRunAudit) => Promise<void>, private readonly executor: "operator" | "outreach_worker" | "service_feedback" = "operator") {}
+  assertMarketingAllowed(ownerId: string, scope: CrmMatterScope, purpose: Parameters<typeof assertCrmMarketingAllowed>[4]) {
+    return assertCrmMarketingAllowed(this.tx, this.tenantId, ownerId, scope, purpose);
+  }
   private decode(row: RunRow) {
     const value = CrmOutreachRunSchema.parse(json(row.value));
     if (row.tenantId !== this.tenantId || value.id !== row.id || value.customerId !== row.customerId || value.contactId !== (row.contactId ?? undefined)

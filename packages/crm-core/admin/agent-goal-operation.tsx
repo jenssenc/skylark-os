@@ -22,8 +22,8 @@ export function useAgentGoalOperation(goalId?: string) {
   const active = useRef(false); useLayoutEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   useEffect(() => { const change = (event: StorageEvent) => { if (event.key === null || event.key === key) setJournal(readJournal()); };
     window.addEventListener("storage", change); return () => window.removeEventListener("storage", change); }, [key]);
-  const can = (action: "read" | "manage") => !denied && Boolean(session.user?.id) && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action }])
-    && (action !== "manage" || session.user?.permissions?.includes("crm:agent:manage") === true);
+  const can = (action: "read" | "manage" | "run") => !denied && Boolean(session.user?.id) && host.canAccess(CRM_CORE_ID, [{ resource: "agent", action }])
+    && (action === "read" || session.user?.permissions?.includes("crm:agent:" + action) === true);
   const locked = busy || Boolean(journal.pending || journal.blocked || confirmed);
   const run = async <T,>(work: () => Promise<T>) => {
     if (!navigator.locks) throw Error(text("当前浏览器无法安全保存，请使用支持的浏览器", "Safe submission is unavailable in this browser"));

@@ -80,6 +80,7 @@ export class CrmLeadOutreachRunService<Tx extends PlatformCoreTransaction> {
       if (Date.parse(command.firstAt) < at.getTime()
         || Date.parse(command.firstAt) + (command.occurrences - 1) * command.intervalHours * 3600000 >= Date.parse(authorization.definition.expiresAt))
         throw new CrmError("state_conflict", "排期须在当前时刻及原授权期限内，不能补发积压");
+      await store.assertMarketingAllowed(principal.subjectId, { objectType: "lead", objectId: leadId }, authorization.definition.purpose);
       const key = requestFingerprint([principal.tenantId, "crm.outreach.original-period", "lead", leadId, authorization.definition.purpose, command.firstAt]);
       await store.assertProductionOwner(key, principal.subjectId);
       if (await store.productionLead(key)) throw new CrmError("state_conflict", "同一线索、目的和原期间已有序列，只能核原结果");
@@ -117,7 +118,11 @@ export class CrmLeadOutreachRunService<Tx extends PlatformCoreTransaction> {
       const run = this.own((await store.readLead(id))?.value, principal, leadId);
       if (run.revision !== command.expectedRevision) throw new CrmError("revision_conflict", "原序列已变化，请重读");
       const changes = await controlCrmOutreachRun({ run, action, firstAt: command.firstAt, now: this.now(), delegationHash: lease.hash,
-        step: () => store.step(run.id, run.confirmed + 1), template: () => this.templates(tx).read(principal, leadId, run.authorizationId, {}),
+        step: () => store.step(run.id, run.confirmed + 1), template: async () => {
+          const detail = await this.templates(tx).read(principal, leadId, run.authorizationId, {});
+          await store.assertMarketingAllowed(run.ownerId, { objectType: "lead", objectId: leadId }, detail.authorization.definition.purpose);
+          return detail;
+        },
         intent: async step => {
           // 原模板读口沿同一线索/联系点权，不用run读取权代替意图权。
           const execution = createPostgresCrmLeadOutreachTemplates({ database: { $transaction: work => work(tx) }, audit: this.input.audit,

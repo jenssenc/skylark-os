@@ -1,0 +1,48 @@
+/** 本人工作与客户详情共用的短期观察。各来源独立核对，不保留过期或失败前的数据。 */
+import type { ReactNode } from "react";
+import { useQuery } from "@tanstack/react-query";
+import type { z } from "zod";
+import { ORIGINAL_TASK_DETAIL_READ_WINDOW_MS, useCorePageHost, useCoreRequest, useLocale, useOriginalTaskReadExpiry } from "@rental-os/platform-admin/core";
+import { Button, QueryState } from "@rental-os/platform-admin/ui";
+
+export const visible = () => !document.hidden && navigator.onLine;
+export function subscribe(refresh: () => void) {
+  document.addEventListener("visibilitychange", refresh);
+  window.addEventListener("online", refresh);
+  window.addEventListener("offline", refresh);
+  return () => {
+    document.removeEventListener("visibilitychange", refresh);
+    window.removeEventListener("online", refresh);
+    window.removeEventListener("offline", refresh);
+  };
+}
+export function useLabels() {
+  const { locale } = useLocale();
+  return { text: (zh: string, en: string) => locale === "en-US" ? en : zh,
+    time: (iso: string) => new Date(iso).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) };
+}
+
+export function Reading<T>({ title, path, body, schema, children, filters, scope, matches, unavailable }: {
+  scope?: string; matches?(data: T): boolean; unavailable?: ReactNode;
+  title: string; path: string; body: object; schema: z.ZodType<T>; children(data: T): ReactNode; filters?: ReactNode;
+}) {
+  const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), { text } = useLabels();
+  const query = useQuery({ queryKey: [...queryKey, "briefing", host.lifetimeKey, scope, path, body], retry: false, gcTime: 0,
+    refetchOnMount: "always", refetchOnWindowFocus: "always", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
+      const deadline = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
+      const data = schema.parse(await request(path, { method: "post", data: body, signal, retryAuthentication: false }));
+      if ((matches && !matches(data)) || signal.aborted || !visible() || performance.now() >= deadline) throw new Error("CRM observation expired");
+      return { data, deadline };
+    } });
+  const deadline = query.data?.deadline ?? Infinity;
+  const reload = () => query.refetch();
+  useOriginalTaskReadExpiry(deadline, () => { if (visible() && query.isSuccess && !query.isFetching) void reload(); });
+  return <section className="crm-uxd-card" aria-label={title}>
+    <div className="crm-followup-head"><h2 className="crm-uxd-card-title">{title}</h2>
+      <Button onClick={reload} disabled={query.isFetching}>{text("重新核对", "Recheck")}</Button></div>
+    {filters}
+    {query.error && unavailable ? unavailable : <QueryState loading={query.isFetching} error={query.error} onRetry={reload}>
+      {query.isSuccess && !query.isFetching && performance.now() < deadline && children(query.data.data)}
+    </QueryState>}
+  </section>;
+}

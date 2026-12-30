@@ -127,7 +127,7 @@ export function withMultimodalCustomerLink<Tx extends PlatformCoreTransaction & 
   const definition: CollaborationDefinition = { id: "multimodal.customer-link", version: 1, title: "物流企业客户关联",
     mode: "mapping_only", steps: [], source: { ...projection, fields: [...projection.fields] },
     target: { coreId: crm.coreId, implementationVersion: crm.implementationVersion, objectType: crm.objectType,
-      fields: ["name", "kind", "lifecycle"] } };
+      lookup: "customers", fields: ["name", "kind"] } };
   const registry = registerCoreCollaborations({ manifests, events: input.automation.events, actions: input.automation.actions,
     definitions: [...original?.registry.entries ?? [], definition] });
   const objects = [...original?.objects ?? []];

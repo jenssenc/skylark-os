@@ -1,5 +1,14 @@
 # CRM API 宿主
 
+<a id="crm-readonly-research"></a>
+### 只读研究
+
+[显式 AI 组合](src/crm-collaboration-ai.ts)在已有公共 AI 协作数据、当前成员、原任务与密钥服务可用时接入[只读研究](../../packages/crm-ai-adapters/src/research.ts)。`CRM_READONLY_RESEARCH_LIMITS` 只由宿主提供，JSON 对象包含毫秒数 `maxTotalMs`（1～100000）、`maxStepMs`（不超过总时长）和输出字节数 `maxOutputBytes`（1～16777216）。首个租约 120 秒，保留原准备和结算时间。缺失或无效限额关闭新工作，保留获权的历史查询。未选装公共 AI 和密钥服务时不接入此运行器。普通 CRM 和 CRM 与多式联运的独立组合没有此执行能力，手工核对仍可使用。
+
+### 已核明的单企业主档关联
+
+服务端可通过 `CRM_SINGLE_OPERATOR_BINDINGS` 传入 JSON 数组。每个租户唯一一项，包含 `tenantId`、CRM 原 `bindingId` 和正整数 `revision`、固定 `scope` 值 `single_operator`，可列 `rentalWorkspaceIds` 和一个 `multimodalEnterpriseId`。只允许登记已核明全部 CRM 存量客户归属、所有列入范围均代表同一经营企业的绑定。不得按用户、同名或首个空间推断。绑定修订变化须先复核，缺失、重复或非法配置关闭相应主档关联，其他入口不依赖此项。配置只限制来源，双方当前角色与对象授权仍须有效。未支持同租户多家经营企业共用绑定。
+
 当前 PG17 宿主保留固定 `f44b26d6754d1096882dde7209b57cf302bfe49d` 多 Core 装配，并纳入 CRM 收口 `ef1ca69935c900fb6fda6a5ebfb4231b47623a5e` 的 `0.16.0` 业务。迁移沿 [CRM PG17 基线](../../packages/crm-core/README.md)，不采用后续未收口检查点。
 
 [公共事实适配](src/crm-platform-data.ts)供给 Core [事务窄端口](../../packages/crm-core/src/platform-data-port.ts)。默认 L1 来源复用原 Native、Auth 数据、成员分配和自动化/协作账；`createCrmPlatformData(factory)` 可由宿主注入固定版本的 `PlatformFactBridge`，独立平台池或远程来源登记 `createCrmPlatformFactHandlers` 的固定处理器。桥接只传 fact 与普通 JSON 参数，原执行游标和 ID 片段先在宿主解码，不远传 SQL 或函数。
@@ -88,6 +97,8 @@ npm run prepare:multimodal -w @rental-os/crm-api -- '<固定底座发行JSON>' '
 两种含 CRM 和多式联运的组合都可向 CRM 提供[原合同读口](src/multimodal-customer-link.ts) `transportReads`。调用方在原短事务内以当前成员身份调用 `readOn(tx, principal, { customerId, expectedRevision, enterpriseId, partyId, orderId })`。服务核对 CRM 客户修订、唯一有效映射、已核经营企业、双方主体类型及[原合同履约摘要](../../packages/multimodal-core/src/customer-transport-summary.ts)。点查只覆盖指定合同，`mappingCoverage` 固定为 `partial`。后续消费前以 `revalidateOn(tx, principal, original)` 复核同一份观察，依据或权限变化须重新读取。缺少具备经营范围校验的 CRM 成员读口或多式联运参加者时不提供此能力，未配置相符的 `CRM_SINGLE_OPERATOR_BINDINGS` 时拒绝查询。此入口不登记新 HTTP、模型工具或办理动作。
 
 同版多式联运参加者还提供 `transportReads.listOn(tx, principal, { customerId, expectedRevision })`。客户页无需事先知道承运企业、货主和内部订单号。服务先读取当前可核的客户映射，再按原企业、货主和成交凭据返回最多十份运输合同。`coverage` 只描述本次关系范围内的合同。来源有歧义、权限不足、原版本或收据不齐、关系或合同超过窗口时，返回 `partial` 或拒绝读取，不提供被隐藏的定位和数量。没有可核来源的空列表也标 `partial`。选择后仍须在原事务中按当前成员重查列表、点查合同并复核。旧版缺 `listOn` 时不提供候选。
+
+[CRM 详情适配](src/crm-transport.ts)在两种含 MM 和 CRM 的宿主使用同一协议。只有同时提供授权合同列表和点查的版本才开放读取。`POST customers/:customerId/transport-review` 以客户修订读取最多十份合同，点选后重取原名单、校验选项和原单，再返回最小状态。浏览器不能指定企业或货主来扩大范围。履约内容不含签字人、联系方式、货价和凭证。没有列表读口的旧组合同样不能点查。
 
 ## 可选 Rental 服务协作
 

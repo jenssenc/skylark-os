@@ -7,6 +7,7 @@ import type { AutomationCoreParticipants, AutomationEventHandoff, createPlatform
 import type { PlatformPrincipal } from "@rental-os/platform-contracts";
 import type { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import type { CollaborationMemberReads, CollaborationCoreParticipants } from "@rental-os/platform-server/collaboration";
+import type { createCrmTransportReads } from "./multimodal-customer-link";
 import type { ServiceHttpOperation } from "@rental-os/platform-server/service-identities";
 import type { WebhookConnector } from "@rental-os/platform-server/external-webhooks";
 import type { RentalHostCoreContext, RentalHostCoreSetup } from "@rental-os/rental-api/additional-cores";
@@ -21,6 +22,7 @@ export interface CrmBinding {
 }
 type RenewalObservation = Awaited<ReturnType<CollaborationMemberReads<Tx>["readTargetOn"]>> & { hash: string };
 export interface CrmHostConnection {
+  attachTransport?(reads: NonNullable<ReturnType<typeof createCrmTransportReads<Tx>>>): void;
   renewalWatch?: { onApplicationBootstrap(): void; onModuleDestroy(): Promise<void> };
   /** Original member-read capability, never a cross-Core execution permit. */
   renewalReads?: {

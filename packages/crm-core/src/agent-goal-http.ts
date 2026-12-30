@@ -20,6 +20,7 @@ import { CrmRenewalPreparationSchema, CrmRenewalPreparationReviewSchema, CrmRene
   CrmRenewalMandateCreationLookupSchema, CrmRenewalMandateTransitionSchema, CrmRenewalMandateOutcomeSchema,
   CrmRenewalWakeupReceiptSchema, CrmRenewalWakeupQuerySchema, CrmRenewalWakeupPageSchema } from "./agent-task-contracts";
 import { CrmIdSchema } from "./contract-values";
+import { CrmAgentResearchTaskRequestSchema, CrmResearchReceiptSchema, CrmResearchFindingsSchema } from "./agent-task-contracts";
 import { CreateCrmAgentGoalSchema, SaveCrmAgentGoalSchema, SaveCrmAgentPlanSchema, ArchiveCrmAgentGoalSchema, CrmAgentGoalReadSchema,
   CrmAgentGoalReceiptSchema, CrmAgentGoalReceiptLookupSchema, CrmAgentGoalQuerySchema, CrmAgentGoalPageSchema,
   CrmAgentGoalHistoryQuerySchema, CrmAgentGoalHistorySchema, AnswerCrmAgentGoalSchema,
@@ -133,6 +134,12 @@ export const CRM_AGENT_GOAL_HTTP = {
   renewalWakeupReceipt: { ...read, method: "GET", path: "agent/mandates/:mandateId/wakeups/:eventKey", purpose: "original_receipt",
     params: z.object({ mandateId, eventKey: mandateId }).strict(), response: CrmRenewalWakeupReceiptSchema,
     summary: "按本人委托和原事件核对巡检任务、运行与结果" },
+  agentResearchStart: { ...read, permission: "run", method: "POST", path: "agent/research/start", startsNewBusiness: true,
+    body: CrmAgentResearchTaskRequestSchema, response: CrmResearchReceiptSchema, summary: "按本人明确确认的原计划进行一次只读研究，同版只回查" },
+  agentResearchReceipt: { ...participant, path: "agent/research/receipt", body: CrmAgentResearchTaskRequestSchema,
+    response: CrmResearchReceiptSchema, summary: "按原目标和计划版本查询原研究任务状态，不启动或重派" },
+  agentResearchFindings: { ...read, method: "POST", path: "agent/research/findings", body: CrmAgentResearchTaskRequestSchema,
+    response: CrmResearchFindingsSchema, summary: "按原运行和当前资料权限核对选定研究结果，不执行新工作" },
   agentGoalOptions: { ...read, method: "GET", path: "agent/goal-options", response: CrmAgentGoalOptionsSchema, summary: "读取宿主登记来源规格，不授连接或知识执行权" },
   agentGoalLocators: { ...read, method: "POST", path: "agent/goals/locators/query", body: CrmAgentGoalQuerySchema,
     response: CrmAgentGoalLocatorPageSchema, summary: "定位本人目标最小修订，不释放失效来源正文" },

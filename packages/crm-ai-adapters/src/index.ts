@@ -4,4 +4,5 @@ export { createCrmRenewalAiParticipant, prepareCrmRenewalAiAction, CRM_RENEWAL_A
 export { createCrmRenewalSources } from './renewal-sources';
 export { createCrmRenewalFollowup } from './renewal-followup';
 export { createCrmRenewalHistory } from './renewal-history';
+export { createCrmReadOnlyResearch } from './research';
 export { createCrmRenewalInputParticipant, CrmRenewalSourceManifestSchema, type CrmRenewalSourceManifest } from './renewal-inputs';

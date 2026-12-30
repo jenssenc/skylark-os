@@ -16,8 +16,9 @@ import { CollaborationObjects } from "./objects";
 import { COLLABORATION_HISTORY_PAGE_SIZE, COLLABORATION_MAPPING_PAGE_SIZE, PostgresCollaborationStore } from "./store";
 
 function candidateId(actor: AutomationActor, definition: CollaborationDefinition,
-  pair: { source: CollaborationObjectObservation; target: CollaborationObjectObservation }) {
-  return requestFingerprint({ actor, definition, source: pair.source, target: pair.target });
+  pair: { source: CollaborationObjectObservation; target: CollaborationObjectObservation }, current?: CollaborationMapping | null) {
+  return requestFingerprint({ actor, definition, source: pair.source, target: pair.target,
+    ...(current ? { existing: { id: current.id, revision: current.revision } } : {}) });
 }
 
 export class CollaborationMappings<Tx extends AutomationTransaction> {
@@ -40,14 +41,21 @@ export class CollaborationMappings<Tx extends AutomationTransaction> {
     const definition = this.definition(definitionId, definitionVersion);
     const references = { source: { ...query.source, revision: query.source.revision ?? "current" },
       target: { ...query.target, revision: query.target.revision ?? "current" } };
-    return this.run((tx, store, actor) => this.objects.withPair(tx, definition, actor, references, "business", "read", async pair => {
-      if (query.source.revision && query.source.revision !== pair.source.reference.revision
-        || query.target.revision && query.target.revision !== pair.target.reference.revision) throw new ConflictException("所选对象已变化");
-      const active = await store.bySource({ definitionId, definitionVersion, source: pair.source.reference, activeOnly: true });
-      if (active.length) throw new ConflictException("请在原关联中核对来源状态");
-      return CollaborationCandidateSchema.parse({ candidateId: candidateId(actor, definition, pair), status: "unverified_candidate",
-        definitionId, definitionVersion, ...pair, observedAt: this.clock().toISOString() });
-    }, true));
+    return this.run(async (tx, store, actor) => {
+      const prior = query.existing ? await store.mapping(query.existing.id) : null;
+      if (query.existing && (definition.mode !== "mapping_only" || !prior || prior.definitionId !== definitionId
+        || prior.definitionVersion !== definitionVersion || prior.revision !== query.existing.revision
+        || coreObjectKey(prior.source) !== coreObjectKey(references.source))) throw new ConflictException("请重新核对原关联");
+      const inspect = () => this.objects.withPair(tx, definition, actor, references, "business", "read", async pair => {
+        if (query.source.revision && query.source.revision !== pair.source.reference.revision
+          || query.target.revision && query.target.revision !== pair.target.reference.revision) throw new ConflictException("所选对象已变化");
+        const active = await store.bySource({ definitionId, definitionVersion, source: pair.source.reference, activeOnly: true });
+        if (active.some(row => row.id !== prior?.id)) throw new ConflictException("请在原关联中核对来源状态");
+        return CollaborationCandidateSchema.parse({ candidateId: candidateId(actor, definition, pair, prior), status: "unverified_candidate",
+          definitionId, definitionVersion, ...pair, observedAt: this.clock().toISOString() });
+      }, true);
+      return prior ? this.objects.withPair(tx, definition, actor, prior, "business", "read", inspect) : inspect();
+    });
   }
   save(input: unknown): Promise<CollaborationMapping> {
     const command = SaveCollaborationMappingSchema.parse(input), definition = this.definition(command.definitionId, command.definitionVersion);
@@ -61,13 +69,16 @@ export class CollaborationMappings<Tx extends AutomationTransaction> {
       let writing = false;
       try {
         const current = command.id ? await store.mapping(command.id) : null;
+        if (definition.mode === "mapping_only" ? !(command.id ? command.correctionId : command.candidateId) : !!command.correctionId)
+          throw new ConflictException("须按当前协作类型核对双方资料后确认");
         if (command.id && !current) throw new NotFoundException("原关联不存在");
         if (current && (current.revision !== command.expectedRevision || current.definitionId !== command.definitionId
           || current.definitionVersion !== command.definitionVersion || coreObjectKey(current.source) !== coreObjectKey(command.source)))
           throw new ConflictException("来源、协作版本或原修订变化，不能覆盖已有关系");
         const save = () => this.objects.withPair(transaction, definition, actor, command, "business", "link", async pair => {
           // 先查原收据，再在同一租户和对象锁下比对成员看到的依据。并行窗口不得建立第二条有效关系。
-          if (command.candidateId && command.candidateId !== candidateId(actor, definition, pair))
+          const proof = command.candidateId ?? command.correctionId;
+          if (proof && proof !== candidateId(actor, definition, pair, current))
             throw new ConflictException("候选依据或来源关系已变化");
           // 账户关联只能有一个有效目标。手工录入、重新启用和改指也必须在原锁内核对。
           if (command.candidateId || definition.mode === "mapping_only" && command.active) {
@@ -82,7 +93,7 @@ export class CollaborationMappings<Tx extends AutomationTransaction> {
           writing = true;
           await store.save(mapping, command.expectedRevision, { operationId: command.operationId, actorId: actor.userId, fingerprint });
           return mapping;
-        }, !!command.candidateId);
+        }, !!(command.candidateId || command.correctionId));
         // 修正必须同时有权处置旧关系；不能借新目标覆盖当前无权的旧对象。
         return await (current ? this.objects.withPair(transaction, definition, actor, current, "business", "read", observations =>
           this.objects.withPair(transaction, definition, actor,

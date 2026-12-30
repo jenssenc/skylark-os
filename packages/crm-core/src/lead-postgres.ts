@@ -17,6 +17,7 @@ import type { CrmLeadAccess, CrmLeadExecution, CrmLeadRequest, CrmLeadUnit } fro
 import type { CrmLeadConversionParticipant } from "./lead-conversion-service";
 import { createPostgresCrmLeadTaskUnit } from "./lead-task-postgres";
 import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
+import { requireCrmMattersSettled } from "./customer-matter-records";
 import { requireCrmLeadArchiveDependencies, type CrmPendingRecordUploads } from "./record-archive-dependencies";
 
 const json = (value: unknown) => typeof value === "string" ? JSON.parse(value) : value;
@@ -101,6 +102,8 @@ export function createPostgresCrmLeadExecution<Tx extends PlatformCoreTransactio
       archivesAvailable: Boolean(input.pendingRecordUploads && access.leadArchivesAvailable),
       async archiveDependencies(id, now) {
         if (!["archive", "unarchive"].includes(request.action)) throw new CrmError("denied", "当前动作没有归档依赖观察用途");
+        if (request.action === "archive" && access.mattersAvailable)
+          await requireCrmMattersSettled(tx, tenantId, { objectType: "lead", objectId: id });
         await requireCrmLeadArchiveDependencies(tx, tenantId, id, now, input.pendingRecordUploads);
         if (access.leadOutreachAvailable) await requireCrmLeadOutreachSettled(tx, tenantId, id, Boolean(access.leadOutreachDeliveryAvailable), Boolean(access.leadOutreachFeedbackAvailable), Boolean(access.leadOutreachTemplatesAvailable), Boolean(access.leadOutreachRunsAvailable));
         archiveObservations.add(id);
@@ -212,6 +215,8 @@ export function createPostgresCrmLeadExecution<Tx extends PlatformCoreTransactio
         if (value.tenantId !== tenantId || value.id !== previous.id || value.revision !== previous.revision + 1
           || value.createdAt !== previous.createdAt || value.createdBy !== previous.createdBy || previous.archived || previous.state === "converted" || value.historyOwnerId)
           throw new CrmError("state_conflict", "线索变更不符合原对象及修订");
+        if (access.mattersAvailable && (value.ownerId !== previous.ownerId || value.state !== previous.state && ["invalid", "converted"].includes(value.state)))
+          await requireCrmMattersSettled(tx, tenantId, { objectType: "lead", objectId: previous.id });
         if (access.leadOutreachAvailable && (value.ownerId !== previous.ownerId
           || value.state !== previous.state && ["invalid", "converted"].includes(value.state)))
           await requireCrmLeadOutreachSettled(tx, tenantId, previous.id, Boolean(access.leadOutreachDeliveryAvailable), Boolean(access.leadOutreachFeedbackAvailable), Boolean(access.leadOutreachTemplatesAvailable), Boolean(access.leadOutreachRunsAvailable));

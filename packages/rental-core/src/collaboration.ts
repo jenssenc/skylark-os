@@ -20,6 +20,8 @@ import { RENTAL_DATA_READABLE } from "./data";
 import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { resolveUserBusinessLocationScope } from "./business-location-scope";
 import { memberProjectionKey } from "./application-member-authority";
+import { createRentalCustomerObject, RENTAL_CUSTOMER_PROJECTION_V1 } from "./customer-collaboration";
+export { RENTAL_CUSTOMER_PROJECTION_V1 } from "./customer-collaboration";
 import { rentalOrderDueAt } from "./carrier-shipment";
 import type { RentalReceiptCommitted } from "./postgres-idempotency";
 import { createRentalCompletionServices, lockRentalServiceMember } from "./collaboration-services";
@@ -122,7 +124,7 @@ export function createRentalServiceCompletion(input: {
     return withAutomationDelegate(tx, input.identities, actor, tenantUser => withWorkspaceMember(tx, actor, tenantUser, workspaceId, purpose, work));
   }
   async function withWorkspaceMember<T>(tx: Tx, actor: Member, tenantUser: SystemUserRow, workspaceId: string,
-    purpose: AutomationObservationPurpose, work: (user: SystemUserRow) => Promise<T>): Promise<T> {
+    purpose: AutomationObservationPurpose, work: (user: SystemUserRow) => Promise<T>, object: "order" | "profile" = "order"): Promise<T> {
       await core(tx, actor, tenantUser, purpose);
       const members = await tx.$queryRaw<Array<{ roleId: string | null }>>`SELECT "roleId" FROM workspace_members
         WHERE "tenantId"=${actor.tenantId} AND "workspaceId"=${workspaceId} AND "userId"=${actor.userId} FOR UPDATE`;
@@ -137,13 +139,16 @@ export function createRentalServiceCompletion(input: {
         for (const row of permissions) await tx.$queryRaw`SELECT id FROM "Permission" WHERE id=${row.permissionId} FOR UPDATE`;
       }
       const current = await input.workspacePrincipals.resolveTrustedWorkspacePrincipal({ ...actor, workspaceId }, tx);
-      if (!current || !current.workspaceValid || !allowed(current.user, "rental-os:order:view")) throw new ForbiddenException("当前空间订单不可读");
+      if (!current || !current.workspaceValid || current.workspaceId !== workspaceId || current.user.id !== actor.userId
+        || current.user.tenantId !== actor.tenantId || !current.user.isActive || current.user.mustChangePassword || current.user.isSaasAdmin
+        || object === "order" && !allowed(current.user, "rental-os:order:view")) throw new ForbiddenException("当前空间对象不可读");
       const binding = await input.access.binding(tx, { tenantId: actor.tenantId, coreId: RENTAL_CORE_ID,
         container: { type: RENTAL_WORKSPACE_CONTAINER_TYPE, id: workspaceId } });
       if (!binding || !isCoreVersionSupported(binding.dataVersion, RENTAL_DATA_READABLE)) throw new ForbiddenException("原Rental绑定数据不可读");
       const fingerprint = memberProjectionKey(current.user), result = await work(current.user);
       const after = await input.workspacePrincipals.resolveTrustedWorkspacePrincipal({ ...actor, workspaceId }, tx);
-      if (!after || memberProjectionKey(after.user) !== fingerprint) throw new ForbiddenException("当前空间角色或范围已变化");
+      if (!after?.workspaceValid || after.workspaceId !== workspaceId || memberProjectionKey(after.user) !== fingerprint)
+        throw new ForbiddenException("当前空间角色或范围已变化");
       return result;
   }
   const withOrder = async <T>(tx: Tx, tenantId: string, user: SystemUserRow, reference: CollaborationReference,
@@ -204,6 +209,19 @@ export function createRentalServiceCompletion(input: {
     }
   });
   const memberObject = memberReader(input.tenantPrincipals);
+  const customerObject = createRentalCustomerObject((tx, actor, workspaceId, purpose, work) =>
+    withAutomationDelegate(tx, input.identities, actor, tenant => withWorkspaceMember(tx, actor, tenant, workspaceId, purpose,
+      workspace => work(tenant, workspace), "profile")));
+  const customerRelation = {
+    definition: { ...RENTAL_CUSTOMER_PROJECTION_V1, fields: [...RENTAL_CUSTOMER_PROJECTION_V1.fields] }, object: customerObject,
+    async assertAccess(tx: Tx, actor: AutomationActor, purpose: AutomationObservationPurpose) {
+      await withAutomationDelegate(tx, input.identities, actor, async tenantUser => {
+        await core(tx, actor, tenantUser, purpose);
+        const codes = rentalCorePermissionCodes({ tenantUser, audience: "operator" });
+        if (!["member:view", "member:manage", "corporate:view", "corporate:manage"].some(code => codes.includes(RENTAL_CORE_ID + ":" + code))) throw new ForbiddenException("当前成员不可核对客户主档");
+      });
+    }
+  };
   async function completion(tx: Tx, tenantId: string, value: CoreEventEnvelope) {
     if (value.tenantId !== tenantId || value.coreId !== RENTAL_CORE_ID) throw new ForbiddenException("原完成事件不属于当前范围");
     const rows = await tx.$queryRaw<Array<{ receiptReference: string | null }>>`SELECT "receiptReference" FROM automation_events
@@ -265,15 +283,14 @@ export function createRentalServiceCompletion(input: {
     if (!tx || !identity?.tenantId || identity.userId !== id || identity.audience !== "operator" || !workspaceId)
       throw new ForbiddenException("协作管理需要原运营会话当前经营空间");
     const actor: AutomationActor = { tenantId: identity.tenantId, userId: id, audience: "operator" };
-    return withWorkspace(tx, actor, workspaceId, "original_receipt", async workspaceUser => {
-      const tenantUser = await input.identities.findUserByIdInPostgresTransaction(id, tx);
-      if (!tenantUser) throw new ForbiddenException("当前原租户成员不可用");
+    return withAutomationDelegate(tx, input.identities, actor, tenantUser => withWorkspaceMember(tx, actor, tenantUser,
+      workspaceId, "original_receipt", async workspaceUser => {
       // 只补当前真实空间投影的正式目录码；原行业动作仍核原码及该对象空间。
       return { ...tenantUser, permissions: [...new Set([...tenantUser.permissions,
         ...rentalCorePermissionCodes({ tenantUser, workspaceUser, workspaceId, audience: "operator" })])] };
-    });
+    }, "profile"));
   } });
-  return { manifest: input.manifest, events, authority, definition, object, memberObject, memberReader, services,
+  return { manifest: input.manifest, events, authority, definition, object, memberObject, memberReader, services, customerRelation,
     trigger: { coreId: RENTAL_CORE_ID, type: "order.settled", version: 1 }, committed, confirm, principals,
     assertAccess: (tx: Tx, actor: AutomationActor, purpose: AutomationObservationPurpose) =>
       withAutomationDelegate(tx, input.identities, actor, user => core(tx, actor, user, purpose)),

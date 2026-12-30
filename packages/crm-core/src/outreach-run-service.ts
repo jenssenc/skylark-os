@@ -25,6 +25,7 @@ import { ScheduleCrmOutreachSchema, ControlCrmOutreachRunSchema, CrmOutreachRunS
   type CrmOutreachRun, type CrmOutreachRunStep, type CrmOutreachRunReceipt, type CrmOutreachRunNoticeSchema } from "./outreach-run-contracts";
 import type { z } from "zod";
 import { commitCrmOutreachSchedule } from "./outreach-run-schedule";
+import { CrmMarketingPaused } from "./customer-matter-marketing";
 import { createPostgresCrmLeadOutreachTemplates } from "./lead-outreach-template-postgres";
 import { CrmLeadOutreachTemplateService } from "./lead-outreach-template-service";
 import { createPostgresCrmLeadOutreachDelivery } from "./lead-outreach-delivery-postgres";
@@ -136,7 +137,11 @@ export class CrmOutreachRunService<Tx extends PlatformCoreTransaction> {
       const run=this.own((await store.read(id))?.value,principal,scope);
       if(run.revision!==command.expectedRevision) throw new CrmError("revision_conflict","原持续委托已变化，请重读");
       const change=await controlCrmOutreachRun({run,action,firstAt:command.firstAt,now:this.now(),delegationHash:lease.hash,
-        step:()=>store.step(run.id,run.confirmed+1),template:()=>this.templates(tx).read(principal,customerId,run.authorizationId,{contactId:scope.contactId}),
+        step:()=>store.step(run.id,run.confirmed+1), template: async () => {
+          const detail = await this.templates(tx).read(principal, customerId, run.authorizationId, { contactId: scope.contactId });
+          await store.assertMarketingAllowed(run.ownerId, { objectType: "customer", objectId: customerId }, detail.authorization.definition.purpose);
+          return detail;
+        },
         intent:step=>this.intent(tx,principal,run,step.intentId,false),delivery:step=>this.delivery(tx,run,step),saveStep:step=>store.saveStep(step)});
       const next=this.changed(run,change);await store.updateAny(run,next);
       await tx.$executeRaw`UPDATE "crm_outreach_runs" SET "lease_token"=NULL,"lease_until"=NULL WHERE "tenant_id"=${principal.tenantId} AND id=${run.id}`;
@@ -201,6 +206,8 @@ export class CrmOutreachRunService<Tx extends PlatformCoreTransaction> {
           ||detail.eligibility!=="eligible"&&!(step&&detail.eligibility==="quota_exhausted")) {
           await store.updateAny(run,this.changed(run,{state:"stopped",notice:detail.eligibility==="expired"?"expired":"authorization_changed",nextAt:null}));return;
         }
+        // 在占用模板次数、生成待审批内容前，按原关系核实当前营销限制。已派发的步骤优先核原结果。
+        await store.assertMarketingAllowed(run.ownerId, { objectType, objectId }, detail.authorization.definition.purpose);
         if(!step) {
           const operationId=crmOutreachRunOperationId(claim.tenantId,run.id,run.confirmed+1,"prepare");
           const command={operationId,expectedRevision:run.publishedRevision,definitionHash:run.definitionHash};
@@ -262,7 +269,9 @@ export class CrmOutreachRunService<Tx extends PlatformCoreTransaction> {
         await this.settle(claim);
       }
     } catch(error) {
-      if(error instanceof ServiceUnavailableException) await this.defer(claim,"channel_unavailable");
+      if (error instanceof CrmMarketingPaused) {
+        if (!await this.settle(claim)) await this.progress(claim, { state: "paused", notice: "matter_paused", nextAt: null });
+      } else if(error instanceof ServiceUnavailableException) await this.defer(claim,"channel_unavailable");
       else if(error instanceof ForbiddenException||error instanceof CrmError&&["denied","not_found"].includes(error.code)) await this.finish(claim,"delegation_changed");
       else if(error instanceof CrmError&&error.code==="state_conflict") {
         // 先核已存在围栏。即使COMMIT失应答，时钟/租约和异常本身都不能授权第二次运输。

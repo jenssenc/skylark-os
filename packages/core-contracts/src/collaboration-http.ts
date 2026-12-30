@@ -27,6 +27,6 @@ export const COLLABORATION_REQUESTS = {
 } as const;
 export function collaborationOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
   if (schema === SaveCollaborationMappingSchema) return { ...automationOpenApiSchema(SaveCollaborationMappingSchema.innerType()),
-    "x-runtime-validation": "新关联expectedRevision=0且不含id；修正必须id和expectedRevision>0；候选须为新建且启用，双方投影与未关联状态当场复核" };
+    "x-runtime-validation": "新关联expectedRevision=0且不含id，修正必须id和expectedRevision>0。仅关联定义新建须启用并给出candidateId，修正以existing核对原版本并给出correctionId。保存时重核双方当前投影与有效关系" };
   return automationOpenApiSchema(schema);
 }

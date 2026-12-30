@@ -1,0 +1,142 @@
+/** 仅登记发生过的事实。草稿只在本次页面保留，原话复用一次，分项选择是否有明确承诺。 */
+import { useState } from "react";
+import { Alert, Button, Input, Modal, Select } from "@rental-os/platform-admin/ui";
+import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
+import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
+  type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
+import { MatterTaskChoice } from "./customer-matter-tasks";
+import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
+import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
+
+export type MatterEdit = { parent: number } & ({ action: "create" } | { action: ChangeCrmMatter["action"]; row: CrmMatter });
+export type MatterCommand = ReturnType<typeof CreateCrmMattersSchema.parse> | ChangeCrmMatter;
+export const actions = {
+  create: ["登记客户事项", "Record requests"], promise: ["登记我方承诺", "Record our commitment"], reschedule: ["双方改约", "Change by agreement"],
+  settle: ["登记承诺结果", "Record outcome"], progress: ["更新进度", "Update progress"], correct: ["更正事项", "Correct request"],
+  pause_marketing: ["暂停相关营销", "Pause marketing"], release_marketing: ["解除本项营销暂停", "Release this hold"],
+  resolve: ["登记解决依据", "Record resolution"], reopen: ["重新处理", "Reopen"]
+} as const;
+export const outcomeNames = { fulfilled: ["已实际答复", "Replied"], withdrawn: ["客户撤回", "Withdrawn by customer"], unfulfilled: ["未履行", "Not fulfilled"] } as const;
+export function matterTime(at: string, zone: string) { return taskWallTime(at, zone).replace("T", " ").replace(/:00[.]000$/, "").replace(/[.]000$/, "") + " · " + zone; }
+const blank = () => ({ request: "", expected: "", requestedBy: "", checkAt: "", promised: false, reply: "", evidence: "", dueAt: "",
+  kind: "", reference: "", revision: "", pause: "", pauseReason: "" });
+type Item = ReturnType<typeof blank> & { crmTask?: CrmMatterTask };
+export function MatterEditor({ edit, scope, busy, issue, disabled, onClose, onSubmit }: {
+  edit: MatterEdit; scope: CrmMatterScope; busy: boolean; issue?: string; disabled: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
+}) {
+  const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
+  const row = edit.action === "create" ? undefined : edit.row, action = edit.action;
+  const [zone, setZone] = useState(() => (action === "reschedule" || action === "settle" ? row?.commitment?.timeZone : undefined) ?? row?.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const [activity, setActivity] = useState<ActivityChoice>();
+  const [items, setItems] = useState<Item[]>(() => [{ ...blank(), request: row?.request ?? "", expected: row?.expected ?? "",
+    checkAt: row ? taskWallTime(row.checkAt, row.timeZone) : "" }]);
+  const [at, setAt] = useState(""), [channel, setChannel] = useState(""), [words, setWords] = useState("");
+  const [reason, setReason] = useState(""), [basis, setBasis] = useState(""), [outcome, setOutcome] = useState("");
+  const [blocker, setBlocker] = useState(row?.blocker ?? ""), [invalid, setInvalid] = useState(false), [discard, setDiscard] = useState(false);
+  const locked = busy || disabled;
+  const update = (index: number, patch: Partial<Item>) => setItems(list => list.map((v, i) => i === index ? { ...v, ...patch } : v));
+  function command(): MatterCommand {
+    const timeZone = CrmTimeZoneSchema.parse(zone.trim());
+    const time = (value: string, prior?: string) => taskTimeFromZone(value, timeZone, prior);
+    const link = activity && { scope, id: activity.id, revision: activity.revision };
+    const commitment = (item: Item) => ({ reply: item.reply, evidence: item.evidence, dueAt: time(item.dueAt), timeZone });
+    const reference = (item: Item) => item.kind ? { kind: item.kind, reference: item.reference, revision: Number(item.revision) } : undefined;
+    const original = { operationId: crypto.randomUUID(), expectedParentRevision: edit.parent, expectedRevision: row?.revision };
+    if (action === "create") return CreateCrmMattersSchema.parse({ operationId: original.operationId, expectedParentRevision: edit.parent,
+      source: { channel: activity?.kind ?? channel, occurredAt: activity?.occurredAt ?? time(at), words, activity: link },
+      items: items.map(item => ({ request: item.request, expected: item.expected,
+        requestedBy: item.requestedBy ? time(item.requestedBy) : undefined, timeZone, checkAt: time(item.checkAt), reference: reference(item), crmTask: item.crmTask,
+        marketingPause: item.pause ? { basis: item.pause, reason: item.pauseReason } : undefined,
+        commitment: item.promised ? commitment(item) : undefined })) });
+    const item = items[0];
+    const fields = action === "promise" ? { commitment: commitment(item) }
+      : action === "reschedule" ? { reason, agreement: basis, dueAt: time(item.dueAt), timeZone }
+      : action === "settle" ? { outcome, evidence: basis, at: activity?.occurredAt ?? time(at), activity: link }
+      : action === "pause_marketing" ? { marketingPause: { basis: item.pause, reason: item.pauseReason } }
+      : action === "release_marketing" ? { evidence: basis }
+      : action === "resolve" ? { evidence: basis, at: time(at) }
+      : action === "correct" ? { request: item.request, expected: item.expected, reason }
+      : action === "progress" ? { reason, checkAt: time(item.checkAt, row?.checkAt), blocker: blocker.trim() || undefined, reference: reference(item), crmTask: item.crmTask }
+      : { reason, checkAt: time(item.checkAt, row?.checkAt) };
+    return ChangeCrmMatterSchema.parse({ ...original, action, ...fields });
+  }
+  function submit() {
+    if (locked) return;
+    let input: MatterCommand;
+    try { input = command(); } catch { setInvalid(true); return; }
+    setInvalid(false);
+    void onSubmit(input);
+  }
+  const field = (label: string, value: string, set: (v: string) => void, type: "time" | "note" | "text" = "note", max = 500) =>
+    <label className="crm-uxd-field"><span>{label}</span>{type === "note" ? <Input.TextArea rows={2} maxLength={max} disabled={locked} value={value}
+      onChange={event => set(event.target.value)} /> : <Input type={type === "time" ? "datetime-local" : "text"} step={type === "time" ? "0.001" : undefined}
+      maxLength={max} disabled={locked} value={value} onChange={event => set(event.target.value)} />}</label>;
+  const choose = (label: string, value: string, set: (v: string) => void, options: string[][]) => <label className="crm-uxd-field"><span>{label}</span>
+    <Select aria-label={label} disabled={locked} value={value || undefined} onChange={set} options={options.map(([key, name]) => ({ value: key, label: name }))} /></label>;
+  const title = actions[action][locale === "en-US" ? 1 : 0];
+  return <Modal open destroyOnHidden title={title} footer={null} maskClosable={false} closable={!busy} onCancel={() => { if (!busy) setDiscard(true); }}>
+    <UnsavedChangesGuard dirty busy={busy} />
+    <div className="crm-uxd-stack" onKeyDown={event => { if (event.key === "Enter") event.stopPropagation(); }}>
+      {row && <p>{row.request} · v{row.revision}</p>}
+      {row?.commitment && !row.commitment.settlement && <p>{row.commitment.reply} · {matterTime(row.commitment.dueAt, row.commitment.timeZone)}</p>}
+      {!["correct", "pause_marketing", "release_marketing"].includes(action) && (row && action !== "reschedule" ? <p>{t("办理时区", "Time zone")} · {zone}</p>
+        : field(t("当地时区（IANA）", "Local time zone (IANA)"), zone, setZone, "text", 80))}
+      {(action === "create" || action === "settle") && <MatterActivityChoice scope={scope} value={activity} disabled={locked} onChange={setActivity} />}
+      {action === "create" && <>
+        {!activity && choose(t("沟通来源", "Source"), channel, setChannel, [["call", t("电话", "Call")], ["meeting", t("面谈", "Meeting")], ["message", t("消息", "Message")]])}
+        {field(t("客户原话", "Customer's words"), words, setWords, "note", 1000)}
+      </>}
+      {!activity && ["create", "settle", "resolve"].includes(action) && field(t("实际发生时间", "Occurred at"), at, setAt, "time")}
+      {items.map((item, index) => <div key={index} className="crm-uxd-stack">
+        {action === "create" && <div className="crm-uxd-row-actions"><strong>{t("事项", "Request")} {index + 1}</strong>
+          {items.length > 1 && <Button disabled={locked} onClick={() => setItems(items.filter((_, i) => i !== index))}>{t("移除此项", "Remove")}</Button>}</div>}
+        {(action === "create" || action === "correct") && <>
+          {field(t("客户要求", "Request"), item.request, request => update(index, { request }), "text", 240)}
+          {field(t("期望结果", "Expected result"), item.expected, expected => update(index, { expected }))}
+        </>}
+        {action === "create" && field(t("客户期望期限（可选）", "Requested by (optional)"), item.requestedBy, requestedBy => update(index, { requestedBy }), "time")}
+        {["create", "progress", "reopen"].includes(action) && field(t("下次检查", "Next check"), item.checkAt, checkAt => update(index, { checkAt }), "time")}
+        {(action === "create" || action === "progress") && <>
+          <MatterTaskChoice scope={scope} value={item.crmTask} disabled={locked} onChange={crmTask => update(index, { crmTask })} />
+          {choose(t("另记原任务或单据编号（待核实）", "Record an unverified reference"), item.kind || "none", kind => update(index, { kind: kind === "none" ? "" : kind }),
+            [["none", t("不添加", "None")], ["task", t("原任务", "Task")], ["document", t("原单据", "Document")]])}
+          {item.kind && <>{field(t("原编号", "Original ID"), item.reference, reference => update(index, { reference }), "text", 128)}
+            {field(t("原修订", "Original revision"), item.revision, revision => update(index, { revision }), "text", 16)}</>}
+        </>}
+        {(action === "create" || action === "pause_marketing") && <>
+          {choose(t("相关营销", "Marketing"), item.pause || (action === "create" ? "none" : ""), value => update(index, { pause: value === "none" ? "" : value }), [
+            ...(action === "create" ? [["none", t("本项不新增暂停", "No new hold")]] : []),
+            ["dispute", t("服务争议未清，暂停营销", "Pause for a service dispute")],
+            ["uncertain", t("影响范围待核，暂停营销", "Pause pending scope review")]])}
+          {item.pause && field(t("暂停依据", "Reason for hold"), item.pauseReason, pauseReason => update(index, { pauseReason }))}
+        </>}
+        {action === "create" && choose(t("答复责任", "Response"), item.promised ? "yes" : "no", value => update(index, { promised: value === "yes" }),
+          [["no", t("仅记录客户请求", "Request only")], ["yes", t("本人已明确答应回复", "I committed to reply")]])}
+        {(item.promised || action === "promise") && <>
+          {field(t("本人答应回复什么", "Promised reply"), item.reply, reply => update(index, { reply }))}
+          {field(t("明确承诺的依据", "Evidence of commitment"), item.evidence, evidence => update(index, { evidence }))}
+        </>}
+        {(item.promised || action === "promise" || action === "reschedule") && field(t("约定答复期限", "Agreed deadline"), item.dueAt, dueAt => update(index, { dueAt }), "time")}
+      </div>)}
+      {action === "create" && items.length < 10 && <Button disabled={locked} onClick={() => setItems([...items, blank()])}>{t("从这次沟通再拆一项", "Add another request from this conversation")}</Button>}
+      {action === "progress" && field(t("当前阻碍（可选）", "Blocker (optional)"), blocker, setBlocker)}
+      {["progress", "correct", "reopen", "reschedule"].includes(action) && field(action === "progress" ? t("最新进展", "Update") : t("原因", "Reason"), reason, setReason)}
+      {action === "settle" && choose(t("承诺结果", "Outcome"), outcome, setOutcome, Object.entries(outcomeNames).map(([k, labels]) => [k, labels[locale === "en-US" ? 1 : 0]]))}
+      {action === "reschedule" && field(t("客户同意改约的依据", "Evidence of consent"), basis, setBasis)}
+      {action === "settle" && field(t("实际答复或处置依据", "Reply or evidence"), basis, setBasis)}
+      {action === "release_marketing" && <>
+        <p>{row?.marketingPause?.reason}</p>
+        <p>{t("仅解除本事项的限制。其他事项、退订及联系许可仍需核对，不会自动补发。", "Only this hold is released. Other holds, opt-outs and permissions still apply. No messages are resent.")}</p>
+        {field(t("争议已清或不再影响营销的核实依据", "Evidence that the dispute is cleared or no longer affects marketing"), basis, setBasis)}
+      </>}
+      {action === "resolve" && row?.marketingPause && !row.marketingPause.released &&
+        <p>{t("结案后仍保留本项营销暂停，核实后可单独解除。", "This hold stays in effect after resolution until explicitly released.")}</p>}
+      {action === "resolve" && field(t("解决依据（涉及原单须先核实原结果）", "Resolution evidence (verify the original result first)"), basis, setBasis)}
+      <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
+      {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
+      {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
+        : <div className="crm-uxd-row-actions"><Button type="primary" loading={busy} disabled={locked} onClick={submit}>{title}</Button>
+          <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
+    </div>
+  </Modal>;
+}

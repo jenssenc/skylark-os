@@ -66,6 +66,7 @@ import type { CrmAttachmentScope } from "./attachment-contracts";
 import type { CrmAttachmentPermission, CrmFileAssetReader } from "./attachment-runtime";
 export { createCrmAttachmentRuntime, type CrmFileAssetVerificationPort } from "./attachment-runtime";
 import { createCrmTimelineAuthority } from "./timeline-platform";
+import { createCrmOperatingScope } from "./customer-operating-scope";
 import { createPostgresCrmTimelineExecution } from "./timeline-postgres";
 import { CrmTimelineService } from "./timeline-service";
 import type { AutomationIdentityReader } from "@rental-os/platform-server/automation";
@@ -77,6 +78,8 @@ import { createCrmOutreachAutomation } from "./outreach-automation";
 export { createCrmAutomation } from "./automation";
 import { CrmManualActivityService } from "./manual-activity-service";
 import { createPostgresCrmManualActivityExecution, lockCrmManualActivityAttachment } from "./manual-activity-postgres";
+import { CrmCustomerMatterService } from "./customer-matter-service";
+import { createPostgresCrmMatterExecution } from "./customer-matter-postgres";
 import { CrmCustomerTaskService } from "./customer-task-service";
 import { CrmCustomerHistoryService } from "./customer-history-service";
 import { createPostgresCrmCustomerHistory } from "./customer-history-postgres";
@@ -149,6 +152,7 @@ export interface CrmPlatformHost<Tx extends PlatformCoreTransaction> {
   customerArchives: CrmCustomerArchiveService;
   opportunities: CrmOpportunityService;
   manualActivities: CrmManualActivityService;
+  customerMatters: CrmCustomerMatterService;
   customerTasks: CrmCustomerTaskService;
   customerHistory: CrmCustomerHistoryService;
   customerHandoff: CrmCustomerHandoffService;
@@ -187,6 +191,8 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   /** 公共文件模型提供最多501条原在途主关联；归档沿CRM真实关系检查，不读签名或提供者。 */
   pendingRecordUploads?: CrmPendingRecordUploads<Tx>;
   timelineParticipants?: Parameters<typeof createCrmTimelineAuthority<Tx>>[0]["participants"];
+  /** 仅由受管宿主传入已核准的单企业归属。不得从浏览器身份、来源容器或首个命中项推断。 */
+  singleOperatorBindings?: unknown;
   verifyRenewalOn?(tx: Tx, principal: CorePrincipal, customerId: string, check: CrmRenewalCheck): Promise<void>;
   reminderWorkerConfigured?: boolean;
   outreachChannel?: CrmOutreachChannel<Tx>;
@@ -338,7 +344,8 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
   const agentGoalAuthority = createCrmAgentGoalAuthority({ principals, access });
   // 目标的普通范围读取只需Agent读权；实际工具执行仍由aiResearch另核显式run，不相互借权。
   const goalResearch = createPostgresCrmAiResearch({ authorizeAgent: (tx, principal) => agentGoalAuthority.human(tx, principal, "read"),
-    authorizeCustomer: (tx, request, resource) => customerAuthority.authorize(tx, request, resource), authorizeLead: leadAuthority.authorize });
+    authorizeCustomer: (tx, request, resource) => customerAuthority.authorize(tx, request, resource,
+      resource === "customer" ? ["crm:customer-field-name:read"] : []), authorizeLead: leadAuthority.authorize });
   const agentGoals = new CrmAgentGoalService({ database: input.database, authority: agentGoalAuthority, research: goalResearch, audit: input.audit,
     boundary: createCrmAgentGoalBoundary({ principals, users: input.users, access, sources: input.acquisitionDiscoverySources }) });
   const leadOutreachDelivery = new CrmLeadOutreachDeliveryService(createPostgresCrmLeadOutreachDelivery({ database: input.database, audit: input.audit,
@@ -374,6 +381,19 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
       action: request.action === "history" ? "read" : "update", mutation: request.action !== "history", purpose: request.purpose, customerArchive: request.action }),
     audit: customerAuthority.audit
   }));
+  const customerMatters = new CrmCustomerMatterService(createPostgresCrmMatterExecution({ database: input.database, audit: input.audit,
+    authorizeActivity: (tx, { principal, scope }) => scope.objectType === "lead"
+      ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", activity: { action: "read" } })
+      : customerAuthority.authorize(tx, { principal, action: "read", purpose: "business", mutation: false }, "activity"),
+    authorizeTasks: (tx, { principal, scope }) => scope.objectType === "lead"
+      ? leadAuthority.authorize(tx, { principal, action: "read", purpose: "business", task: { action: "read" } })
+      : customerAuthority.authorize(tx, { principal, action: "read", purpose: "business", mutation: false }, "task"),
+    authorize: (tx, { principal, action, purpose, scope }) => scope.objectType === "lead"
+      ? leadAuthority.authorize(tx, { principal, action, purpose })
+      : customerAuthority.authorize(tx, { principal, action, purpose, mutation: action === "update", customerMatter: true },
+        // 清单只指定主关联类型，会额外读取客户名称。单件核对使用明确对象，不返回名称。
+        "customer", "objectId" in scope ? [] : ["crm:customer-field-name:read"])
+  }));
   const customerTasks = new CrmCustomerTaskService(createPostgresCrmCustomerTaskExecution({ database: input.database, audit: input.audit,
     verifyRenewalOn: input.verifyRenewalOn,
     authorize: (tx, request) => customerAuthority.authorize(tx, {
@@ -397,7 +417,8 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
       operationId: result.operationId, revision: result.revision, fingerprint, state: result.action
     })
   }));
-  const timelineAuthority = createCrmTimelineAuthority({ principals, users: input.users, access, audit: input.audit, participants: input.timelineParticipants });
+  const timelineAuthority = createCrmTimelineAuthority({ principals, users: input.users, access, audit: input.audit,
+    operatingScope: createCrmOperatingScope(input.singleOperatorBindings), participants: input.timelineParticipants });
   const timeline = new CrmTimelineService(createPostgresCrmTimelineExecution(input.database, timelineAuthority.authority));
   const customerHistory = new CrmCustomerHistoryService(createPostgresCrmCustomerHistory({ database: input.database,
     authorize: async (tx, principal) => {
@@ -503,7 +524,7 @@ export function composeCrmPlatformHost<Tx extends PlatformCoreTransaction>(input
     manifest: input.automationManifest, workerState: input.automationWorkerState }) : undefined;
   acquisitionDiscovery = new CrmAcquisitionDiscoveryService({ database: input.database, authorization: acquisitionAuthority, acquisition,
     audit: input.audit, sources: input.acquisitionDiscoverySources, workerState: input.acquisitionDiscoveryWorkerState });
-  return { aiResearch, agentGoals, automation, outreachAutomation, segmentAutomation, segments: segmentAutomation?.service, maintenance: automation?.maintenance, outreachRules: outreachAutomation?.rules, automationRules: automation?.rules, automationExecutions: automation?.executions, outreach, leadOutreach, leadOutreachDelivery, leadOutreachTemplates, outreachDelivery, outreachTemplates, outreachRuns, leadOutreachRuns, outreachFeedback, acquisition, acquisitionDiscovery, service: new CrmSettingsService(execution), customers, leads, leadContactPoints, leadConversion, leadTasks, leadRecordHistory, duplicates, importBatches, importExecution, exportJobs, customerMerges, customerArchives, opportunities, manualActivities, customerTasks, customerHistory,
+  return { aiResearch, agentGoals, automation, outreachAutomation, segmentAutomation, segments: segmentAutomation?.service, maintenance: automation?.maintenance, outreachRules: outreachAutomation?.rules, automationRules: automation?.rules, automationExecutions: automation?.executions, outreach, leadOutreach, leadOutreachDelivery, leadOutreachTemplates, outreachDelivery, outreachTemplates, outreachRuns, leadOutreachRuns, outreachFeedback, acquisition, acquisitionDiscovery, service: new CrmSettingsService(execution), customers, leads, leadContactPoints, leadConversion, leadTasks, leadRecordHistory, duplicates, importBatches, importExecution, exportJobs, customerMerges, customerArchives, opportunities, manualActivities, customerMatters, customerTasks, customerHistory,
     reminderGeneration, reminderInbox, customerAccess, customerHandoff, contacts, contactPoints, timeline, collaborationObjects: timelineAuthority.objects,
     async authorizeAttachment(tx, principal, scope, action) {
       if (scope.objectType === "activity") {

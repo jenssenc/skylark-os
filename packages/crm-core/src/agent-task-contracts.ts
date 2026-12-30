@@ -23,6 +23,7 @@ import { CrmCustomerNameSchema, CrmCustomerSchema, CrmRenewalCheckSchema, CrmRen
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
 import { CRM_AI_RESEARCH_SCENE, CRM_FOLLOWUP_PRESET, CRM_FOLLOWUP_TOOL } from "./ai-research-contracts";
+import { CrmResearchSubjectViewSchema } from "./agent-goal-contracts";
 
 export const CrmAgentResearchTaskRequestSchema = z.object({ goalId: CrmIdSchema,
   expectedRevision: CrmRevisionSchema.max(4294967295), expectedPlanVersion: CrmRevisionSchema.max(4294967295) }).strict();
@@ -42,6 +43,36 @@ export const CrmAgentResearchTaskLinkSchema = z.object({ goalId: CrmIdSchema, go
   planVersion: CrmRevisionSchema.max(4294967295), creationKey: z.string().regex(/^crm\.research\.[a-f0-9]{64}$(?![\s\S])/),
   taskId: z.string().uuid(), runId: z.string().uuid() }).strict();
 export type CrmAgentResearchTaskLink = z.infer<typeof CrmAgentResearchTaskLinkSchema>;
+
+/** 原研究只按本人、目标修订和计划版本定位。HTTP 不接收租约、工具参数或调用方提供的任务号。 */
+export const CrmResearchReceiptSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unavailable") }).strict(),
+  z.object({ state: z.literal("unknown") }).strict(),
+  z.object({ state: z.literal("not_observed") }).strict(),
+  z.object({ state: z.literal("observed"), original: CrmAgentResearchTaskRequestSchema,
+    taskId: z.string().uuid(), runId: z.string().uuid(), revision: CrmRevisionSchema, status: z.enum(AI_TASK_STATUSES_DRAFT) }).strict()
+]);
+export type CrmResearchReceipt = z.infer<typeof CrmResearchReceiptSchema>;
+
+/** 正文单独按业务资格核验。未执行、未核实及失效来源均不以空的客户清单表示。 */
+export const CrmResearchFindingsSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unavailable") }).strict(),
+  z.object({ state: z.literal("unknown") }).strict(),
+  z.object({ state: z.literal("verified"), original: CrmAgentResearchTaskRequestSchema,
+    taskId: z.string().uuid(), runId: z.string().uuid(), revision: CrmRevisionSchema, checkedAt: z.string().datetime({ precision: 3 }),
+    planned: z.number().int().min(1).max(32), registered: z.number().int().min(0).max(32),
+    failed: z.number().int().min(0).max(32),
+    rows: z.array(CrmResearchSubjectViewSchema.extend({ sequence: z.number().int().min(1).max(32),
+      activityCount: z.number().int().min(0).max(10), taskCount: z.number().int().min(0).max(10),
+      contactCount: z.number().int().min(0).max(10) }).strict()).max(32)
+  }).strict()
+]).superRefine((value, ctx) => {
+  if (value.state === "verified" && (value.registered > value.planned || value.rows.length + value.failed > value.registered
+    || value.rows.some(row => row.sequence > value.registered || row.pendingSelected > row.taskCount)
+    || new Set(value.rows.map(row => row.sequence)).size !== value.rows.length))
+    ctx.addIssue({ code: "custom", message: "研究步骤和已核范围不一致" });
+});
+export type CrmResearchFindings = z.infer<typeof CrmResearchFindingsSchema>;
 
 /** 原工作台只返回本人任务、计划角色和已核对的最小收据。正文需单独核对全部来源。 */
 export const CRM_RENEWAL_SCENE = Object.freeze({ code: "crm-customer-renewal", version: "1" });

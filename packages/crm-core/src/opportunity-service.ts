@@ -13,7 +13,7 @@ import {
   type CrmOpportunityRecord, type CrmOpportunityAccessFields, type CrmOpportunityReceipt, type CrmOpportunityStageEvent,
   type CrmOpportunityCloseRecord, type CrmOpportunityStakeholder,
   ChangeCrmOpportunityStakeholderSchema, CrmOpportunityStakeholdersSchema,
-  CrmOpportunityBoardQuerySchema, CrmOpportunityBoardSchema
+  CrmOpportunityBoardQuerySchema, CrmOpportunityBoardSchema, CrmOpportunityDueQuerySchema, CrmOpportunityDuePageSchema
 } from "./opportunity-contracts";
 import { CreateCrmOpportunityTaskSchema, ChangeCrmOpportunityTaskSchema, CrmOpportunityTaskSchema, CrmOpportunityTaskListQuerySchema,
   CRM_MAX_PENDING_OPPORTUNITY_TASKS, type CrmOpportunityTask, type CrmOpportunityTaskPlanItem } from "./opportunity-task-contracts";
@@ -66,6 +66,10 @@ export interface CrmOpportunityUnit {
   saveOriginal(original: CrmStoredOpportunityReceipt): Promise<void>;
 }
 export interface CrmOpportunityBoardUnit {
+  timeZone?(): Promise<string>;
+  dueRows?(through: string, after: z.infer<typeof CrmOpportunityDueQuerySchema>["after"], limit: number): Promise<Array<{
+    customerName: string; opportunity: CrmOpportunityRecord;
+  }>>;
   fields: CrmOpportunityFieldAccess;
   currentVersion(): Promise<number>;
   pipeline(version: number): Promise<CrmPipeline | undefined>;
@@ -156,6 +160,38 @@ function planCurrentTasks(tasks: CrmOpportunityTask[], plan: CrmOpportunityTaskP
 export class CrmOpportunityService {
   constructor(private readonly execution: CrmOpportunityExecution, private readonly clock: () => Date = () => new Date(),
     private readonly id: () => string = randomUUID) {}
+
+  due(principal: CorePrincipal, input: unknown) {
+    const { after, limit } = CrmOpportunityDueQuerySchema.parse(input);
+    checkDate(after?.expectedCloseDate);
+    if (principal.audience !== "operator") throw new CrmError("denied", "销售工作只接受租户后台身份");
+    if (!this.execution.board) throw new CrmError("not_initialized", "当前宿主尚未装配销售看板");
+    return this.execution.board({ principal, action: "read", mutation: false, purpose: "business", opportunityLifecycle: "board" }, async unit => {
+      if (!unit.timeZone || !unit.dueRows) throw new CrmError("not_initialized", "当前宿主尚未装配近期商机");
+      const timeZone = await unit.timeZone(), asOf = this.clock(), today = tenantDate(asOf, timeZone);
+      // 日期是客户经理使用的日历日。跨夏令时的一周不一定包含 168 个小时。
+      const end = new Date(today + "T00:00:00Z");
+      end.setUTCDate(end.getUTCDate() + 6);
+      const through = end.toISOString().slice(0, 10);
+      const found = await unit.dueRows(through, after, limit + 1);
+      const pipelines = new Map<number, CrmPipeline>();
+      const rows = [];
+      for (const { opportunity: item, customerName } of found) {
+        const { id, title, revision, customerId, expectedCloseDate, pipelineVersion, stageId } = item;
+        checkDate(expectedCloseDate);
+        if (item.ownerId !== principal.subjectId || item.status !== "open" || !expectedCloseDate || expectedCloseDate > through)
+          throw new CrmError("state_conflict", "商机预计成交日或负责人已变化");
+        const pipeline = pipelines.get(pipelineVersion) ?? await unit.pipeline(pipelineVersion);
+        const stage = pipeline?.stages.find(candidate => candidate.id === stageId);
+        if (!pipeline || pipeline.version !== pipelineVersion || !stage) throw new CrmError("state_conflict", "商机原流程阶段不可用");
+        pipelines.set(pipelineVersion, pipeline);
+        rows.push({ opportunityId: id, customerId, customerName, title, revision, pipelineVersion, stageName: stage.name, expectedCloseDate });
+      }
+      const last = rows[limit - 1];
+      return CrmOpportunityDuePageSchema.parse({ asOf: asOf.toISOString(), today, through, timeZone, rows: rows.slice(0, limit),
+        next: rows.length > limit ? { expectedCloseDate: last.expectedCloseDate, opportunityId: last.opportunityId } : undefined });
+    });
+  }
 
   board(principal: CorePrincipal, input: unknown) {
     const query = CrmOpportunityBoardQuerySchema.parse(input);

@@ -7,6 +7,7 @@ import { CrmOutreachControlsSchema, CrmOutreachDeliverySchema, type CrmOutreachC
 import { crmDefaultOutreachControls } from "./outreach-delivery-service";
 import { CrmLeadOutreachDeliverySchema, type CrmLeadOutreachDelivery } from "./lead-outreach-delivery-contracts";
 import type { CrmOutreachTransportSnapshot } from "./outreach-dispatch";
+import { assertCrmMarketingAllowed } from "./customer-matter-marketing";
 
 export interface CrmOutreachDeliveryAudit { actorId: string; targetId: string; operationId: string; revision: number; fingerprint: string; state: string }
 export type CrmOutreachDeliveryRow = { tenantId: string; intentId: string; customerId: string; contactId: string | null; ownerId: string; operationId: string;
@@ -61,6 +62,9 @@ export async function reserveCrmOutreachDispatch<Tx extends CoreHostSqlTransacti
     || controls.settings.paused || !controls.revision || value.controlsRevision !== controls.revision || value.contentHash !== requestFingerprint(snapshot)
     || value.dispatchKey !== requestFingerprint([tenantId, "crm.outreach", value.intentId]) || value.messageId !== `${value.dispatchKey}@crm.invalid`)
     throw new CrmError("state_conflict", "当前派发不符合原主关联、固定内容或频控修订");
+  // 手动、审批及排期共用最后一次核定，目的来自已批准的固定快照。已有派发的收据与核对不走新占用。
+  await assertCrmMarketingAllowed(tx, tenantId, value.ownerId, "leadId" in value
+    ? { objectType: "lead", objectId: value.leadId } : { objectType: "customer", objectId: value.customerId }, snapshot.purpose);
   const now = new Date(value.fencedAt), since = new Date(now.getTime() - 24 * 3600000);
   // 同一个查询跨客户、线索、规则和负责人计数；未决围栏/unknown一直占用，确认受理按原发生时间进入滚动窗口。
   const [count] = await tx.$queryRaw<Array<{ tenantCount: bigint | number; destinationCount: bigint | number | null }>>`SELECT COUNT(*)::int AS "tenantCount",

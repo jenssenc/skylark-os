@@ -11,7 +11,7 @@ export function createCrmWorkSources(): readonly CoreWorkSource[] {
       const result = CrmPendingTaskPageSchema.parse(await request("/tasks/mine/query", { method: "post", data, signal }));
       return { items: result.rows.map((item): CoreWorkItem => ({ id: `${item.kind}:${item.parentId}:${item.taskId}`, title: item.title,
         description: `${locale === "en-US" ? "Due" : "截止"} ${new Date(item.dueAt).toLocaleString(locale)}`,
-        to: item.kind === "customer" ? { coreId: CRM_CORE_ID, pageId: "customer-tasks", params: { customerId: item.customerId } }
+        to: item.kind === "customer" ? { coreId: CRM_CORE_ID, pageId: "customer-task-record", params: { customerId: item.customerId, taskId: item.taskId } }
           : { coreId: CRM_CORE_ID, pageId: "customer-opportunity", params: { customerId: item.customerId, opportunityId: item.parentId } } })),
         hasMore: !!result.next, nextCursor: result.next ? JSON.stringify(result.next) : undefined };
     }

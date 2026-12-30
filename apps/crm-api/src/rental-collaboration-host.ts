@@ -190,6 +190,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
       if (crm && multimodal.customerTransportForOrder) transportReads = createCrmTransportReads<Tx>({
         relations, access, principals: crm.principals, audit: createPlatformCoreAudit<Tx>(), forOrder: multimodal.customerTransportForOrder });
     }
+    if (transportReads) connection?.attachTransport?.(transportReads);
     collaboration = createPlatformCollaboration<Tx>({ database: input.database, principals: source.principals, automation, cores: relations });
     // 默认worker关闭，用户沿原受权advance推进；不建立第二计时器或后台管理员。
     const federation = input.federation ? createPlatformFederation({ database: input.database, authentication: host.rental.authSource,

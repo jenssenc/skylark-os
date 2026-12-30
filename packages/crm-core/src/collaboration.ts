@@ -26,7 +26,7 @@ import type { ServicePrincipal } from "@rental-os/core-contracts/service-identit
 import { createCrmCollaborationServices } from "./collaboration-services";
 export { CrmServiceRecordedReadSchema } from "./collaboration-services";
 export { createCrmMemberCustomerReader, CRM_MEMBER_CUSTOMER_PROJECTION_V1 } from "./customer-collaboration";
-export { createCrmRenewalMappingReader, projectCrmRenewalReview, selectCrmRenewalOrders } from "./renewal-reads";
+export { createCrmRenewalMappingReader, createCrmReturnWindow, projectCrmRenewalReview, selectCrmRenewalOrders } from "./renewal-reads";
 export { createCrmRenewalTaskParticipant, type CrmRenewalTaskApproval } from "./renewal-task";
 export { createCrmAgentGoalAuthority } from "./agent-goal-platform";
 
@@ -34,6 +34,10 @@ export interface CrmServiceSourceParticipant<Tx extends PlatformCoreTransaction>
   manifest: CoreManifest; events: CoreEventRegistry; authority: AutomationEventCommitAuthority<Tx>;
   trigger: CollaborationDefinition["steps"][number]["trigger"];
   definition: CollaborationDefinition["source"]; object: CollaborationObjectParticipant<Tx>;
+  customerRelation?: {
+    definition: CollaborationDefinition["source"]; object: CollaborationObjectParticipant<Tx>;
+    assertAccess(transaction: Tx, actor: AutomationActor, purpose: AutomationObservationPurpose): Promise<void>;
+  };
   assertAccess(transaction: Tx, actor: AutomationActor, purpose: AutomationObservationPurpose): Promise<void>;
   eventFields: AutomationCoreParticipants<Tx>["eventFields"];
   /** 原来源必须同时确认本事件、原业务收据和当前对象/字段可读范围。 */
@@ -85,8 +89,17 @@ export function createCrmServiceCollaboration<Tx extends PlatformCoreTransaction
     steps: [ { id: "record-service", title: "登记服务记录", trigger: source.trigger, action: { coreId: CRM_CORE_ID, id: actionIds["activity.recordService"], version: 1 } },
       { id: "follow-up", title: "建立后续跟进", trigger: { coreId: CRM_CORE_ID, type: "service.recorded", version: 1 },
         action: { coreId: CRM_CORE_ID, id: actionIds["task.createFollowUp"], version: 1 } } ] };
-  const registry = registerCoreCollaborations({ manifests: [source.manifest, input.manifest], events, actions, definitions: [definition] });
-  const objects = new CollaborationObjects([source.object, input.object]), runs = new CollaborationRuns(registry, objects);
+  const relation = source.customerRelation;
+  const account: CollaborationDefinition | undefined = relation && { id: source.manifest.id + ".customer-relation", version: 1,
+    title: "关联原客户主档与 CRM 客户（不触发任务）", mode: "mapping_only", source: relation.definition,
+    target: { ...definition.target, lookup: "customers", fields: ["name", "kind"] }, steps: [] };
+  if (relation && (relation.definition.coreId !== source.manifest.id || relation.definition.implementationVersion !== source.manifest.version
+    || relation.definition.objectType !== relation.object.objectType || relation.object.coreId !== relation.definition.coreId
+    || relation.object.implementationVersion !== relation.definition.implementationVersion)) throw new Error("crm_account_source_invalid");
+  const registry = registerCoreCollaborations({ manifests: [source.manifest, input.manifest], events, actions,
+    definitions: account ? [definition, account] : [definition] });
+  const registeredObjects = [source.object, input.object, ...(relation ? [relation.object] : [])];
+  const objects = new CollaborationObjects(registeredObjects), runs = new CollaborationRuns(registry, objects);
   const active = new WeakMap<Tx, { invocation: AutomationActionInvocation; action: Action; run: CollaborationRun; executing: boolean }>();
   const store = (tx: Tx, tenantId: string) => new PostgresCrmTimelineStore(tx, tenantId, async () => { throw new Error("crm_receipt_read_only"); });
   const denied = (error: unknown): never => {
@@ -271,8 +284,14 @@ export function createCrmServiceCollaboration<Tx extends PlatformCoreTransaction
       if (run?.mapping) await objects.withPair(tx, definition, actor, { source: run.source, target: run.mapping.target }, purpose, "read", async () => undefined);
     }
   };
-  const collaboration: CollaborationCoreParticipants<Tx> = { registry, objects: [source.object, input.object],
+  const collaboration: CollaborationCoreParticipants<Tx> = { registry, objects: registeredObjects,
     async assertDefinition(tx, user, selected, purpose) {
+      if (relation && account && requestFingerprint(selected) === requestFingerprint(account)) {
+        const actor: AutomationActor = { tenantId: user.tenantId, userId: user.id, audience: "operator" };
+        await relation.assertAccess(tx, actor, purpose);
+        await context(tx, actor, "read", purpose, async () => undefined);
+        return;
+      }
       if (requestFingerprint(selected) !== requestFingerprint(definition)) throw new ForbiddenException("协作声明与固定装配不同");
       await assertAccess(tx, { tenantId: user.tenantId, userId: user.id, audience: "operator" }, purpose);
     } };
@@ -296,7 +315,7 @@ export function createCrmServiceCollaboration<Tx extends PlatformCoreTransaction
       });
     }
   }) : undefined;
-  return { cores, collaboration, timelineParticipants, definition, services,
+  return { cores, collaboration, timelineParticipants, definition, services, account,
     /** 静态配置建议仍由当前操作者沿原规则API保存/发布，不在启动时自动获权或启用。 */
     ruleDefinitions(options: { title: string; delayDays: number; limits: AutomationRuleDefinition["limits"] }): AutomationRuleDefinition[] {
       if (!Number.isInteger(options.delayDays) || options.delayDays < 1 || options.delayDays > 30) throw new Error("crm_followup_days_invalid");

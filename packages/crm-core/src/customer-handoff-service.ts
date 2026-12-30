@@ -57,6 +57,9 @@ export class CrmCustomerHandoffService {
     if (opportunityPlan.size !== state.opportunities.length || plan.opportunities.length !== state.opportunities.length
       || taskPlan.size !== state.customerTasks.length + state.opportunityTasks.length || taskPlan.size !== plan.tasks.length)
       throw new CrmError("revision_conflict", "须逐项确认所有当前商机及未完待办");
+    const matters = state.scope.matters ?? [], expected = new Map(plan.matters?.map(row => [row.id, row.expectedRevision]));
+    if (expected.size !== (plan.matters?.length ?? 0) || expected.size !== matters.length || matters.some(row => expected.get(row.id) !== row.revision))
+      throw new CrmError("revision_conflict", "请核对全部未结事项、承诺与营销暂停，再重新预览交接");
     if (customer.ownerId !== plan.customerOwnerId && state.scope.serviceHandoffRequired)
       throw new CrmError("state_conflict", "存在原服务跟进待办，请先通过其获权来源完成交接或处置");
     const requirements = new Map<string, Set<string>>();
@@ -124,6 +127,7 @@ export class CrmCustomerHandoffService {
       const receipt = CrmCustomerHandoffReceiptSchema.parse({ operationId, customerId, revision: plan.expectedRevision + 1,
         action: "handed_over", at: this.clock().toISOString(),
         opportunityCount: resolved.state.opportunities.filter(row => plan.opportunities.find(choice => choice.opportunityId === row.id)!.ownerId !== row.ownerId).length,
+        ...(resolved.state.scope.matters ? { matterCount: resolved.state.customer.ownerId === plan.customerOwnerId ? 0 : resolved.state.scope.matters.length } : {}),
         taskCount: plan.tasks.filter(choice => choice.decision !== "retain").length });
       await unit.commit(resolved.state, plan, resolved.members, receipt, fingerprint);
       return receipt;

@@ -6,6 +6,12 @@
   min-width: 0;
 }
 
+.crm-briefing-filter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--space-2);
+}
+
 .crm-customer-identity {
   display: flex;
   align-items: center;

@@ -30,7 +30,7 @@ export function createCrmAiResearchAuthority<Tx extends PlatformCoreTransaction>
   return {
     authorizeAgent: (tx: Tx, principal: CorePrincipal) => authorizeCrmAgent(input.principals, tx, principal),
     authorizeCustomer: (tx: Tx, request: CrmCustomerExecutionRequest, resource: "customer" | "contact" | "activity" | "task") =>
-      input.customer.authorize(tx, request, resource),
+      input.customer.authorize(tx, request, resource, resource === "customer" ? ["crm:customer-field-name:read"] : []),
     authorizeLead: input.lead.authorize
   };
 }

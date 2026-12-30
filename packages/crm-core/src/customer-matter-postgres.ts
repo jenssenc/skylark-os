@@ -1,0 +1,227 @@
+/** 主关联行锁贯穿原版本核对、事项写入和审计。仅原收据可定位已并入客户，仍须重核当前本人权限。 */
+import { empty, join, sqltag as sql } from "@prisma/client/runtime/library";
+import type { CoreHostSqlClient } from "@rental-os/core-host/postgres";
+import type { PlatformCoreBusinessAudit, PlatformCoreTransaction } from "@rental-os/platform-core-host";
+import { CRM_CORE_ID, CrmError } from "./contracts";
+import { CrmMatterReceiptSchema, CrmMatterSummarySchema, CrmMatterVersionSchema } from "./customer-matter-contracts";
+import { type CrmMatterExecution, type CrmMatterRequest, type CrmMatterUnit } from "./customer-matter-service";
+import { PostgresCrmCustomerRepository } from "./customer-postgres";
+import { resolveCrmCustomerId } from "./customer-merge-location";
+import { readCrmCustomerTaskContext } from "./customer-task-postgres";
+import { readCrmManualActivityContext } from "./manual-activity-postgres";
+import { PostgresCrmLeadTasks } from "./lead-task-postgres";
+import { lockCrmLeadParent } from "./lead-postgres";
+import { CrmLeadConversionResultSchema } from "./lead-conversion-contracts";
+import { activeMarketingPause, columns, decode, outstandingMatter, parent, utc, writeCrmMatterVersion, type Row } from "./customer-matter-records";
+
+const json = (input: unknown) => typeof input === "string" ? JSON.parse(input) : input;
+
+export function createPostgresCrmMatterExecution<Tx extends PlatformCoreTransaction>(input: {
+  database: CoreHostSqlClient<Tx>; audit: PlatformCoreBusinessAudit<Tx>;
+  authorizeTasks(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+  authorizeActivity?(tx: Tx, request: CrmMatterRequest): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+  authorize(tx: Tx, request: CrmMatterRequest | { principal: CrmMatterRequest["principal"]; action: "read"; purpose: "business";
+    scope: Pick<CrmMatterRequest["scope"], "objectType"> }): Promise<{ tenantId: string; userId: string; mattersAvailable?: boolean; revalidate(): Promise<void> }>;
+}): CrmMatterExecution {
+  return { run: (request, work) => input.database.$transaction(async tx => {
+    const lease = await input.authorize(tx, request), { tenantId, userId } = lease;
+    if (!lease.mattersAvailable || tenantId !== request.principal.tenantId || userId !== request.principal.subjectId)
+      throw new CrmError("denied", "当前成员或绑定版本不能办理客户事项");
+    const mutation = request.action === "update", { objectType, objectId } = request.scope;
+    const current = objectType === "customer" && request.purpose === "original_receipt" ? await resolveCrmCustomerId(tx, tenantId, objectId) : objectId;
+    if (!current) throw new CrmError("not_found", "无法定位当前主关联");
+    const scope = { objectType, objectId: current };
+    const customers = new PostgresCrmCustomerRepository(tx, tenantId, async () => { throw Error("Matter cannot update customer"); });
+    const record = objectType === "lead" ? await lockCrmLeadParent(tx, tenantId, userId, current, mutation)
+      : await customers.customer(current, userId);
+    let targetLease: { revalidate(): Promise<void> } | undefined, taskLease: typeof targetLease, activityLease: typeof targetLease;
+    if (!record || record.tenantId !== tenantId || record.id !== current || record.ownerId !== userId || mutation && record.archived)
+      throw new CrmError("not_found", "当前主关联不可用或不允许更新");
+    const where = sql`"tenant_id"=${tenantId} AND ${parent(scope)}`;
+    const checked = (row: Row) => {
+      const value = decode(row, scope);
+      if (value.ownerId !== userId) throw new CrmError("state_conflict", "尚有未确认的事项责任，请核对原交接");
+      return value;
+    };
+    const unit: CrmMatterUnit = {
+      parentRevision: record.revision, archived: record.archived,
+      async read(id) {
+        // 已结束且未交接的历史不随负责人变更自动授权。
+        const [row] = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where} AND id=${id} AND "owner_id"=${userId} FOR UPDATE`);
+        return row && checked(row);
+      },
+      async list({ state, after, limit }) {
+        const cursor = !after ? empty : after.nextAt === null ? sql`AND id>${after.id}`
+          : sql`AND ("next_at",id)>(${utc(after.nextAt)},${after.id})`;
+        const rows = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where}
+          AND "owner_id"=${userId} AND state=${state} ${cursor} ORDER BY "next_at",id LIMIT ${limit + 1}`);
+        return rows.map(checked);
+      },
+      async summary(asOf) {
+        // next_at 取检查与承诺的较早者。单计到期检查时只比较合同内固定毫秒精度的 UTC 时间。
+        const [stats] = await tx.$queryRaw<Array<{ openCount: number; checksDue: number; promiseCount: number;
+          overduePromises: number; marketingPauseCount: number; nextAt: Date | null; other: number }>>(sql`SELECT
+          (COUNT(*) FILTER (WHERE state='open'))::int AS "openCount",
+          (COUNT(*) FILTER (WHERE ${activeMarketingPause}))::int AS "marketingPauseCount",
+          (COUNT(*) FILTER (WHERE "owner_id"<>${userId}))::int AS other, MIN("next_at") AS "nextAt",
+          (COUNT(*) FILTER (WHERE state='open' AND (value->>'checkAt') COLLATE "C"<=${asOf}))::int AS "checksDue", COUNT("promise_at")::int AS "promiseCount",
+          (COUNT(*) FILTER (WHERE "promise_at"<${utc(asOf)}))::int AS "overduePromises"
+          FROM "crm_customer_matters" WHERE ${where} AND ${outstandingMatter}`);
+        if (!stats || stats.other !== 0) throw new CrmError("state_conflict", "请先核对事项交接范围");
+        let nextPromise;
+        if (stats.promiseCount) {
+          const [row] = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE ${where}
+            AND state='open' AND "promise_at" IS NOT NULL ORDER BY "promise_at",id LIMIT 1`);
+          const first = row && checked(row), promise = first?.commitment;
+          if (!promise || promise.settlement) throw new CrmError("state_conflict", "未找到当前承诺原件");
+          nextPromise = { id: first.id, revision: first.revision, ownerId: first.ownerId, reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
+        }
+        return CrmMatterSummarySchema.parse({ asOf, openCount: stats.openCount, checksDue: stats.checksDue, promiseCount: stats.promiseCount,
+          overduePromises: stats.overduePromises, marketingPauseCount: stats.marketingPauseCount,
+          nextAt: stats.nextAt?.toISOString() ?? null, nextPromise });
+      },
+      async history(id, before, limit) {
+        const rows = await tx.$queryRaw<Array<{ revision: bigint | number; value: unknown }>>(sql`SELECT revision,value FROM "crm_customer_matter_versions"
+          WHERE "tenant_id"=${tenantId} AND "matter_id"=${id} ${before === undefined ? empty : sql`AND revision<${before}`} ORDER BY revision DESC LIMIT ${limit}`);
+        return rows.map(row => {
+          const version = CrmMatterVersionSchema.parse(json(row.value));
+          if (version.matter.id !== id || version.matter.revision !== Number(row.revision)) throw new CrmError("state_conflict", "事项历史与原修订不符");
+          return version;
+        });
+      },
+      async checkActivity(reference, occurredAt, channel) {
+        if (!mutation || reference.scope.objectType !== objectType || reference.scope.objectId !== current)
+          throw new CrmError("state_conflict", "只能引用本次客户或线索的销售活动");
+        const access = await input.authorizeActivity?.(tx, request);
+        if (!access?.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId)
+          throw new CrmError("denied", "当前不能引用销售活动");
+        activityLease = access;
+        const activity = await readCrmManualActivityContext(tx, tenantId, scope, reference.id);
+        if (!activity || activity.revoked || activity.revision !== reference.revision || activity.occurredAt !== occurredAt
+          || channel !== undefined && activity.kind !== channel)
+          throw new CrmError("revision_conflict", "原活动已变化或与本次沟通不符，请核对原记录");
+      },
+      async checkTasks(references) {
+        if (!mutation || references.some(ref => ref.scope.objectType !== objectType || ref.scope.objectId !== current))
+          throw new CrmError("state_conflict", "只能引用本次客户或线索的待办");
+        const access = await input.authorizeTasks(tx, request);
+        if (!access.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId)
+          throw new CrmError("denied", "当前待办读取资格已变化");
+        taskLease = access;
+        const tasks = "conversionId" in record ? new PostgresCrmLeadTasks(tx, tenantId, current, userId, async () => record,
+          async () => { throw new CrmError("denied", "引用待办不能改变待办"); }) : undefined;
+        // 一次分项可复用同一待办。锁定原版本，待办正文、处理结果与提醒均不复制到事项。
+        const observed = new Map<string, number>();
+        for (const reference of [...references].sort((a, b) => a.id.localeCompare(b.id))) {
+          if (!observed.has(reference.id)) {
+            const task = await (tasks ? tasks.read(reference.id) : readCrmCustomerTaskContext(tx, tenantId, current, userId, reference.id));
+            if (!task || task.assigneeId !== userId || task.state !== "pending")
+              throw new CrmError("revision_conflict", "待办归属或状态已变化，请重新核对");
+            observed.set(task.id, task.revision);
+          }
+          if (observed.get(reference.id) !== reference.revision) throw new CrmError("revision_conflict", "待办已变化，请重新核对");
+        }
+      },
+      async write(version) { await writeCrmMatterVersion(tx, tenantId, version); },
+      async locate(receipt) {
+        if (request.purpose !== "original_receipt" || receipt.scope.objectType !== objectType) return;
+        if (receipt.scope.objectId !== objectId && (objectType !== "customer" || objectId !== current
+          || await resolveCrmCustomerId(tx, tenantId, receipt.scope.objectId) !== current)) return;
+        const ids = receipt.results.map(item => item.id);
+        const found = async (owner: typeof scope, selected: string[]) => {
+          const rows = await tx.$queryRaw<Row[]>(sql`SELECT ${columns} FROM "crm_customer_matters" WHERE "tenant_id"=${tenantId}
+            AND "owner_id"=${userId} AND ${parent(owner)} AND id IN (${join(selected)}) ORDER BY id FOR UPDATE`);
+          return new Set(rows.map(row => {
+            const item = decode(row, owner), original = receipt.results.find(result => result.id === item.id);
+            if (!original || item.revision < original.revision) throw new CrmError("state_conflict", "当前事项早于原操作修订");
+            return item.id;
+          }));
+        };
+        const local = await found(scope, ids);
+        if (local.size === ids.length) return current === receipt.scope.objectId ? {} : { destination: { customerId: current, matterIds: ids } };
+        // 仅原线索转化允许一份收据分属两处。须核对原映射，并独立锁定当前有权的最终客户。
+        if (!("conversionId" in record) || record.state !== "converted" || !record.conversionId) return;
+        const [mapped] = await tx.$queryRaw<Array<{ customerId: string; result: unknown }>>`SELECT "customer_id" AS "customerId",value->'result' AS result
+          FROM "crm_lead_conversions" WHERE "tenant_id"=${tenantId} AND "lead_id"=${objectId} AND id=${record.conversionId}`;
+        if (!mapped) return;
+        const mapping = CrmLeadConversionResultSchema.parse(json(mapped.result)), moved = ids.filter(id => !local.has(id));
+        if (mapping.conversionId !== record.conversionId || mapping.customerId !== mapped.customerId || mapping.leadId !== objectId
+          || moved.some(id => !mapping.matters?.some(item => item.id === id))) return;
+        const target = await resolveCrmCustomerId(tx, tenantId, mapping.customerId);
+        if (!target) return;
+        const destination = { objectType: "customer" as const, objectId: target };
+        const access = await input.authorize(tx, { ...request, scope: destination });
+        targetLease = access;
+        if (!access.mattersAvailable || access.tenantId !== tenantId || access.userId !== userId) throw new CrmError("denied", "当前客户读取资格已变化");
+        const customer = await customers.customer(target, userId);
+        if (!customer || customer.id !== target || customer.ownerId !== userId || customer.tenantId !== tenantId
+          || (await found(destination, moved)).size !== moved.length) return;
+        return { destination: { customerId: target, matterIds: moved } };
+      },
+      async original(operationId) {
+        const [row] = await tx.$queryRaw<Array<{ matterId: string; fingerprint: string; result: unknown }>>`SELECT "matter_id" AS "matterId",fingerprint,result
+          FROM "crm_customer_matter_operations" WHERE "tenant_id"=${tenantId} AND "actor_id"=${userId} AND "operation_id"=${operationId}`;
+        if (!row) return;
+        const receipt = CrmMatterReceiptSchema.parse(json(row.result));
+        if (receipt.operationId !== operationId || receipt.results[0].id !== row.matterId
+          || new Set(receipt.results.map(item => item.id)).size !== receipt.results.length)
+          throw new CrmError("operation_conflict", "事项收据与原操作不一致");
+        // 一次登记的分项可分别转化、合并。整批核对提交时的原版本，不用当前内容替代当时的依据。
+        const versions = await tx.$queryRaw<Array<{ id: string }>>(sql`SELECT v."matter_id" AS id
+          FROM "crm_customer_matter_versions" v JOIN (VALUES ${join(receipt.results.map(result => sql`(${result.id}, ${result.revision}::bigint)`))})
+            AS r(id,revision) ON r.id=v."matter_id" AND r.revision=v.revision
+          WHERE v."tenant_id"=${tenantId} AND v.value->>'actorId'=${userId} AND v.value->>'at'=${receipt.at}
+            AND v.value->>'action'=${receipt.action} AND v.value#>>'{matter,id}'=v."matter_id" AND v.value#>>'{matter,revision}'=v.revision::text
+            AND v.value#>>'{matter,scope,objectType}'=${receipt.scope.objectType} AND v.value#>>'{matter,scope,objectId}'=${receipt.scope.objectId}`);
+        if (versions.length !== receipt.results.length) throw new CrmError("operation_conflict", "尚未核齐原操作对应的全部事项修订");
+        return { fingerprint: row.fingerprint, receipt };
+      },
+      async save(receipt, fingerprint) {
+        const { operationId, action, results } = receipt;
+        const count = await tx.$executeRaw`INSERT INTO "crm_customer_matter_operations" ("tenant_id","actor_id","operation_id","matter_id",fingerprint,result)
+          VALUES (${tenantId},${userId},${operationId},${results[0].id},${fingerprint},CAST(${JSON.stringify(receipt)} AS JSONB)) ON CONFLICT DO NOTHING`;
+        if (count !== 1) throw new CrmError("operation_conflict", "操作号已使用，请核对原收据");
+        await input.audit.recordCoreBusinessReceipt(tx, { tenantId, userId, coreId: CRM_CORE_ID, targetType: "crm-customer-matter",
+          targetId: results[0].id, operationId, revision: results[0].revision, fingerprint, state: action });
+      }
+    };
+    const result = await work(unit);
+    await taskLease?.revalidate();
+    await activityLease?.revalidate();
+    await targetLease?.revalidate();
+    await lease.revalidate();
+    return result;
+  }, { isolationLevel: "ReadCommitted" }),
+    // 两个入口分别按主关联核权。先查唯一当前责任人，再分页，转化后原线索不继续提醒。
+    promises: (principal, { filter, after, limit }, asOf, objectType) => input.database.$transaction(async tx => {
+      const lease = await input.authorize(tx, { principal, action: "read", purpose: "business", scope: { objectType } });
+      const { tenantId, userId } = lease;
+      if (!lease.mattersAvailable || tenantId !== principal.tenantId || userId !== principal.subjectId)
+        throw new CrmError("denied", "当前成员或数据版本不能查询本人承诺");
+      const customer = objectType === "customer";
+      const found = await tx.$queryRaw<Array<Row & { parentId: string; parentName: string }>>(sql`
+        SELECT m.id, m."customer_id" AS "customerId", m."lead_id" AS "leadId", m."owner_id" AS "ownerId", m.state,
+          m.revision, m."next_at" AS "nextAt", m."promise_at" AS "promiseAt", m.value, c.id AS "parentId", c.name AS "parentName"
+        FROM "crm_customer_matters" m INNER JOIN ${customer ? sql`"crm_customers"` : sql`"crm_leads"`} c
+          ON c."tenant_id"=m."tenant_id" AND c.id=${customer ? sql`m."customer_id"` : sql`m."lead_id"`}
+        WHERE m."tenant_id"=${tenantId} AND m."owner_id"=${userId} AND m.state='open' AND m."promise_at" IS NOT NULL
+          AND c."owner_id"=${userId} AND c.archived=FALSE
+          AND ${customer ? sql`c.value->'mergedIntoId' IS NULL` : sql`c.state IN ('new','following') AND c.value->>'state'=c.state`}
+          AND c.value->>'tenantId'=c."tenant_id" AND c.value->>'id'=c.id AND c.value->>'ownerId'=c."owner_id"
+          AND c.value->>'archived'='false' AND c.value->>'name'=c.name
+          ${filter === "overdue" ? sql`AND m."promise_at"<${utc(asOf)}` : empty}
+          ${after ? sql`AND (m."promise_at",m.id)>(${utc(after.dueAt)},${after.id})` : empty}
+        ORDER BY m."promise_at",m.id LIMIT ${limit + 1}`);
+      const result = found.map(row => {
+        const matter = decode(row, { objectType, objectId: row.parentId }), promise = matter.commitment;
+        if (!promise || promise.settlement || matter.state !== "open" || matter.ownerId !== userId)
+          throw new CrmError("state_conflict", "承诺状态和事项不一致，请核对原记录");
+        const owner = customer ? { customerId: row.parentId, customerName: row.parentName } : { leadId: row.parentId, leadName: row.parentName };
+        return { id: matter.id, revision: matter.revision, ...owner,
+          reply: promise.reply, dueAt: promise.dueAt, timeZone: promise.timeZone };
+      });
+      await lease.revalidate();
+      return result;
+    }, { isolationLevel: "ReadCommitted" })
+  };
+}

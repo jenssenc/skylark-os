@@ -19,13 +19,22 @@ export const prepareCrmAiHost: PrepareCrmHost = (lock, handoff) => prepareCrmHos
     return { contribution: agent.createCrmRenewalContribution(manifest, "review"), authorize };
   }
   const contribution = agent.createCrmRenewalContribution(manifest, "followup");
-  const { createCrmRenewalHistory }: typeof import("@rental-os/crm-ai-adapters") = require("@rental-os/crm-ai-adapters");
+  const { createCrmRenewalHistory, createCrmReadOnlyResearch }: typeof import("@rental-os/crm-ai-adapters") = require("@rental-os/crm-ai-adapters");
+  let limits: unknown;
+  try { limits = JSON.parse(process.env.CRM_READONLY_RESEARCH_LIMITS || "null"); }
+  catch { limits = undefined; }
+  const researchTasks = host.aiResearch && host.agentGoals && typeof agent.createCrmAgentResearchTaskSource === "function"
+    && typeof createCrmReadOnlyResearch === "function"
+    ? (cipher: Parameters<typeof createCrmReadOnlyResearch>[0]["cipher"]) => createCrmReadOnlyResearch({ db: context.database, cipher,
+      auth: history.auth, assertDataAvailable: history.assertDataAvailable,
+      principals: host.principals, audit: context.audit, goals: host.agentGoals, research: host.aiResearch, limits })
+    : undefined;
   const collaboration: typeof import("@rental-os/crm-core/collaboration") = require("@rental-os/crm-core/collaboration");
   const rental: typeof import("@rental-os/rental-core/collaboration") = require("@rental-os/rental-core/collaboration");
   const access = new PlatformCoreAccess(context.term, context.deployment, context.deploymentForTransaction);
   const watchConfiguration = history.readWatchConfiguration;
   const platformData = createCrmPlatformData<Parameters<typeof authorize>[0]>();
-  return { contribution, authorize, tasks(mapping, cipher, source, definition) {
+  return { contribution, authorize, researchTasks, tasks(mapping, cipher, source, definition) {
     return createCrmRenewalHistory({ db: context.database, auth: history.auth, assertDataAvailable: history.assertDataAvailable,
       mapping, cipher, subscriptions: history.subscriptions, workspacePrincipal: history.workspacePrincipal,
       taskMembers: {

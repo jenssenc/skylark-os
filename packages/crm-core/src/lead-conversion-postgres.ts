@@ -36,6 +36,8 @@ import { recordCrmLeadTask } from "./lead-task-service";
 import { CRM_MAX_PENDING_OPPORTUNITY_TASKS } from "./opportunity-task-contracts";
 import { readCrmFrozenAttachment, type CrmFileAssetReader } from "./attachment-runtime";
 import { createPostgresCrmLeadRecordSource, saveCrmLeadRecordTransfer } from "./lead-record-postgres";
+import type { CrmMatter } from "./customer-matter-contracts";
+import { crmMatterResponsibility, lockCrmMatterResponsibilities, moveCrmMatters } from "./customer-matter-records";
 import { crmLeadRecordMapping, type CrmLeadRecordPreview, type CrmLeadRecordTransfer } from "./lead-record-contracts";
 
 const json = (value: unknown): unknown => typeof value === "string" ? JSON.parse(value) : value;
@@ -112,7 +114,7 @@ export function createPostgresCrmLeadConversionParticipant<Tx extends PlatformCo
     return point;
   };
   let plan: { leadId: string; selection: CrmLeadConversionSelection; customer?: CrmCustomer; contact?: CrmContactRecord;
-    points: PointPlan[]; tasks: CrmLeadTask[]; records: CrmLeadRecordPreview[] } | undefined;
+    points: PointPlan[]; matters: CrmMatter[]; tasks: CrmLeadTask[]; records: CrmLeadRecordPreview[] } | undefined;
   const recordSource = (leadId: string) => createPostgresCrmLeadRecordSource(tx, tenantId, leadId, input.attachmentAssets
     ? (scope, fileId) => readCrmFrozenAttachment(tx, input.attachmentAssets!(tx), principal, scope, fileId) : undefined);
   const authorizeRecords = async (kind: "activity" | "attachment", handoff: boolean) => {
@@ -277,10 +279,22 @@ export function createPostgresCrmLeadConversionParticipant<Tx extends PlatformCo
       }
       const points = await sourcePoints(lead, selection, customer, existingContact);
       const records = await sourceRecords(lead, selection);
-      plan = { leadId: lead.id, selection, customer, contact: existingContact, points, tasks: pending, records };
+      const matters = input.access.mattersAvailable
+        ? await lockCrmMatterResponsibilities(tx, tenantId, { objectType: "lead", objectId: lead.id }, userId) : [];
+      if (matters.length) {
+        const target = await authority(tx, { ...command("update"), customerMatter: true });
+        const origin = await input.leadAuthority.authorize(tx, { principal, action: "update", purpose: "business" });
+        sourceLeases.add(origin);
+        if (!target.mattersAvailable || !origin.mattersAvailable || target.userId !== userId || target.tenantId !== tenantId
+          || origin.userId !== userId || origin.tenantId !== tenantId)
+          throw new CrmError("denied", "线索事项须由同时获权的本人客户承接");
+      }
+      plan = { leadId: lead.id, selection, customer, contact: existingContact, points, tasks: pending, records, matters };
       return { fingerprint: requestFingerprint([lead, selection, settings, customer ?? null, existingContact ?? null, identity ?? null,
-          pipelineSnapshot ?? null, points.map(point => [point.source, point.target ?? null, [...point.held].sort()]), pending, records]),
-        projection: { kind: selection.kind, customer: customer ? { kind: "existing", id: customer.id, name: customer.name, revision: customer.revision }
+          pipelineSnapshot ?? null, points.map(point => [point.source, point.target ?? null, [...point.held].sort()]), pending, records,
+          ...(matters.length ? [matters] : [])]),
+        projection: { ...(matters.length ? { matters: matters.map(crmMatterResponsibility) } : {}),
+          kind: selection.kind, customer: customer ? { kind: "existing", id: customer.id, name: customer.name, revision: customer.revision }
           : { kind: "create", name: selection.customer.kind === "create" ? selection.customer.fields.name : "" },
           contact: existingContact ? { kind: "existing", id: existingContact.relation.id, displayName: existingContact.relation.displayName }
             : selection.contact.kind === "create" ? { kind: "create", displayName: selection.contact.fields.displayName } : { kind: "none" },
@@ -366,8 +380,12 @@ export function createPostgresCrmLeadConversionParticipant<Tx extends PlatformCo
         taskResults.push({ sourceTaskId: original.id, sourceRevision: original.revision, resultRevision: task.revision, action: entry.action,
           ...(destination ? { destination } : {}) });
       }
+      if (plan.matters.length) await moveCrmMatters(tx, tenantId, plan.matters, {
+        scope: { objectType: "customer", objectId: customer.id }, actorId: userId, ownerId: userId, at: new Date().toISOString(),
+        action: "converted", reason: "未结责任随原线索转化至本人客户" });
       return { operationId, action: "converted", leadId: lead.id, conversionId, customerId: customer.id, partyId: customer.partyId,
         contactId, opportunityId, taskId, points: pointResults, tasks: taskResults,
+        ...(plan.matters.length ? { matters: plan.matters.map(({ id, revision }) => ({ id, sourceRevision: revision, revision: revision + 1 })) } : {}),
         recordHandoffs: plan.records.filter(row => row.action === "customer").map(row => crmLeadRecordMapping(row.record)) };
     },
     async savePreview(preview) {

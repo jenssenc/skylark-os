@@ -4,7 +4,7 @@ import { isCoreVersionSupported, MemberCoreAssignmentSchema, type CoreBinding } 
 import { PlatformCoreAccess, type PlatformCoreBusinessAudit, type PlatformCoreTransaction } from "@rental-os/platform-core-host";
 import { PlatformPrincipalAuthority } from "@rental-os/platform-server/principal";
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
-import { CRM_CORE_ID, CRM_DATA_READABLE, CrmError } from "./contracts";
+import { CRM_CORE_ID, CRM_DATA_READABLE, CRM_MATTER_DATA_VERSION, CrmError } from "./contracts";
 import type { CrmCustomerAccess, CrmCustomerExecutionRequest, CrmCustomerProfileRead, CrmStoredCustomerReceipt } from "./customer-ports";
 import type { SystemUserRow } from "@rental-os/platform-contracts";
 import type { CrmHistoryCategory } from "./customer-history-contracts";
@@ -108,7 +108,7 @@ export function createCrmCustomerAuthority<Tx extends PlatformCoreTransaction>(i
           // 已有客户/商机的活动和待办是存量跟进，HTTP 同样登记为普通业务。
           if (request.action === "create" && resource !== "activity" && resource !== "task" && lifecycle !== "task-create")
             await input.access.requireNewBusiness(transaction, user.tenantId);
-        } else if (resource !== "customer" || request.customerHandoff) {
+        } else if (resource !== "customer" || request.customerHandoff || request.customerMatter) {
           // 原收据在业务停用时仍可查，当前成员分配已撤回时立即拒绝。
           const rows = await crmPlatformData(transaction).readCrmMemberAssignment2<Array<{ state: string; revision: bigint | number; operationId: string }>>([user.tenantId, CRM_CORE_ID, user.id]);
           const assignment = rows[0] && MemberCoreAssignmentSchema.parse({ ...rows[0], revision: Number(rows[0].revision),
@@ -149,6 +149,7 @@ export function createCrmCustomerAuthority<Tx extends PlatformCoreTransaction>(i
           opportunityProjections: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.19" }),
           leadContactPoints: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.21" }),
           leadRecordsAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.27" }),
+          mattersAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: CRM_MATTER_DATA_VERSION }),
           customerMergesAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.33" }),
           customerArchivesAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.34" }),
           outreachIntentsAvailable: isCoreVersionSupported(binding.dataVersion, { ...CRM_DATA_READABLE, minInclusive: "0.1.37" }),
@@ -161,14 +162,14 @@ export function createCrmCustomerAuthority<Tx extends PlatformCoreTransaction>(i
           handoffTenant: Boolean(request.customerHandoff && current.dataScope === "all" && current.permissions.includes("crm:customer:read-tenant")
             && current.permissions.includes("crm:opportunity:transfer-tenant")) };
       };
-      const { user, profileRead, opportunityFields, historyCategories: categories, opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant } = await verify(false);
+      const { user, profileRead, opportunityFields, historyCategories: categories, opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, mattersAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant } = await verify(false);
       return { tenantId: user.tenantId, userId: user.id, scope: "own", profileRead, opportunityFields, historyCategories: categories,
-        opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant, revalidate: async () => {
+        opportunityProjections, handoffTenant, leadContactPoints, leadRecordsAvailable, mattersAvailable, customerMergesAvailable, customerArchivesAvailable, outreachIntentsAvailable, outreachDeliveryAvailable, outreachRunsAvailable, outreachRulesAvailable, outreachPendingFeedbackAvailable, archiveTenant, revalidate: async () => {
         const current = await verify(true);
         if (current.profileRead !== profileRead || JSON.stringify(current.opportunityFields) !== JSON.stringify(opportunityFields)
           || JSON.stringify(current.historyCategories) !== JSON.stringify(categories) || current.handoffTenant !== handoffTenant
           || current.opportunityProjections !== opportunityProjections || current.leadContactPoints !== leadContactPoints || current.leadRecordsAvailable !== leadRecordsAvailable
-          || current.customerMergesAvailable !== customerMergesAvailable || current.customerArchivesAvailable !== customerArchivesAvailable
+          || current.mattersAvailable !== mattersAvailable || current.customerMergesAvailable !== customerMergesAvailable || current.customerArchivesAvailable !== customerArchivesAvailable
           || current.outreachIntentsAvailable !== outreachIntentsAvailable || current.outreachDeliveryAvailable !== outreachDeliveryAvailable || current.outreachRunsAvailable !== outreachRunsAvailable || current.outreachRulesAvailable !== outreachRulesAvailable || current.outreachPendingFeedbackAvailable !== outreachPendingFeedbackAvailable || current.archiveTenant !== archiveTenant)
           throw new CrmError("denied", "CRM 可访问范围已变化");
       } };

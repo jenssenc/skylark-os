@@ -29,6 +29,7 @@ const pageIds=(scope:Scope)=>"leadId" in scope?{templates:"lead-outreach-templat
 const states={running:["待执行","Queued"],waiting_approval:["待逐次审核","Awaiting review"],paused:["已暂停","Paused"],completed:["有限排期已结束","Schedule finished"],
   stopped:["已终止","Stopped"],failed:["确定未受理","Not accepted"],requires_review:["待核对原结果","Original result needs review"]} as const;
 const notices={none:["—","—"],awaiting_approval:["请先审核当前原意图","Review the current original intent"],channel_unavailable:["实际通道不可用","Channel unavailable"],
+  matter_paused:["客户事项暂停了营销，请先核实原事项，解除后再确认排期","Marketing is on hold. Review the request, clear the hold and confirm a new schedule."],
   quiet_or_limited:["安静时段或共享额度暂不允许派发","Quiet hours or shared limits defer dispatch"],tenant_paused:["租户已停发，需明确继续","Tenant paused; explicit resumption required"],
   authorization_changed:["原授权或关系已变化","Authorization or relationship changed"],eligibility_changed:["原联系资格或内容已失效","Original eligibility or content no longer valid"],
   delegation_changed:["原成员、准入或执行资格已变化","Delegation, admission or execution eligibility changed"],interaction_recorded:["已有新手工沟通","A new manual interaction was recorded"],

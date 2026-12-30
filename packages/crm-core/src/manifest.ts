@@ -31,10 +31,11 @@ import { CRM_AI_RESEARCH_PERMISSIONS } from "./ai-research-contracts";
 import { CRM_AGENT_GOAL_PERMISSIONS } from "./agent-goal-contracts";
 // PG17 从核定完整结构开始一条新链；原 56 份迁移保留在固定来源提交。
 export const CRM_MIGRATIONS = [
-  { id: "crm.pg17-initial", file: "migrations/001-crm-pg17.sql", sha256: "e603698efb9cd71bf6da0d1f4ca822acee8233827049a67f329eacdb712b42a0" }
+  { id: "crm.pg17-initial", file: "migrations/001-crm-pg17.sql", sha256: "e603698efb9cd71bf6da0d1f4ca822acee8233827049a67f329eacdb712b42a0" },
+  { id: "crm.customer-matters", file: "migrations/002-customer-matters.sql", sha256: "f0daf1aa46da7e6e106419bff8301b2abacab15432e8e51172b799bb6b1d7477" }
 ];
 const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native", "agent-task-contracts", "agent-task-native", "agent-goal-boundary", "agent-goal-contracts", "agent-goal-platform", "agent-goal-postgres", "agent-goal-service", "agent-goal-http", "contracts", "contract-values", "ports", "service", "server", "manifest", "http", "nest", "openapi", "postgres", "platform-host", "package", "metadata",
-  "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform",
+  "ai", "ai-research-contracts", "ai-research-input", "ai-research-postgres", "ai-research-native", "ai-research-platform", "agent-findings-native",
   "maintenance-contracts", "maintenance-platform", "maintenance-evaluation", "maintenance-postgres", "maintenance-service", "maintenance-http", "maintenance-automation", "maintenance-definition",
   "maintenance-actions", "maintenance-effect-postgres", "maintenance-action-observation",
   "maintenance-date-merge", "maintenance-merge-origin",
@@ -76,10 +77,11 @@ const modules = ["agent-step-native", "agent-run-contracts", "agent-run-native",
   "attachment-contracts", "attachment-http", "attachment-runtime",
   "timeline-contracts", "timeline-service", "timeline-postgres", "timeline-platform", "timeline-http", "manual-activity-contracts", "manual-activity-service", "manual-activity-postgres", "manual-activity-http",
   "customer-task-contracts", "customer-task-service", "customer-task-postgres", "customer-task-http",
+  "customer-matter-contracts", "customer-matter-service", "customer-matter-postgres", "customer-matter-marketing", "customer-matter-records", "customer-matter-http",
   "task-reminder-schedule", "task-reminder-postgres", "task-reminder-contracts", "task-reminder-http",
   "customer-history-contracts", "customer-history-service", "customer-history-postgres", "customer-history-http",
   "lead-conversion-contracts", "lead-conversion-service", "lead-conversion-postgres", "lead-conversion-http", "data-plan", "platform-data-port", "collaboration", "collaboration-services",
-  "customer-collaboration", "renewal-reads", "renewal-task", "renewal-artifacts"];
+  "customer-collaboration", "customer-operating-scope", "renewal-reads", "renewal-task", "renewal-artifacts"];
 export function createCrmManifest(source: CoreManifest["source"]): CoreManifest {
   return CoreManifestSchema.parse({
     manifestVersion: 1, id: CRM_CORE_ID, name: "销售 CRM", description: "独立销售 CRM Core：客户、企业联系人与原服务跟进",
@@ -96,10 +98,12 @@ export function createCrmManifest(source: CoreManifest["source"]): CoreManifest 
     data: { version: CRM_DATA_VERSION, readable: CRM_DATA_READABLE, migrations: CRM_MIGRATIONS },
     requires: [],
     assets: ["package.json", "admin/agent-preview.ts", "admin/work-sources.ts", "admin/agent-goal-boundary.tsx", "admin/agent-goals.tsx", "admin/agent-goal-operation.tsx", "admin/maintenance-takeover.tsx", "admin/maintenance.tsx", "admin/maintenance-dates.tsx", "admin/maintenance-operation.tsx", "admin/segments.tsx", "admin/acquisition.tsx", "admin/lead-outreach.tsx", "admin/outreach-feedback-pending.tsx", "admin/outreach-feedback.tsx", "admin/outreach-rules.tsx", "admin/outreach-runs.tsx", "admin/outreach-templates.tsx", "admin/outreach-controls.tsx", "admin/outreach.tsx", "admin/automation.tsx", "admin/automation-executions.tsx", "admin/customer-archive.tsx", "admin/customer-merge.tsx", "admin/exports.tsx", "admin/imports.tsx", "admin/duplicates.tsx", "admin/customers.tsx", "admin/leads.tsx", "admin/lead-operation.tsx", "admin/lead-contact-points.tsx", "admin/lead-conversion.tsx", "admin/lead-attachments.tsx", "admin/customer-access.tsx", "admin/customer-handoff.tsx", "admin/contacts.tsx", "admin/contact-points.tsx",
+      "admin/record-reading.tsx", "admin/customer-fulfilment.tsx", "admin/customer-matter-activity.tsx",
+      "admin/promise-inbox.tsx", "admin/customer-matters.tsx", "admin/customer-matter-editor.tsx", "admin/customer-matter-tasks.tsx",
       "admin/timeline.tsx", "admin/customer-history.tsx", "admin/lead-record-history.tsx", "admin/record-operation.ts", "admin/manual-activities.tsx", "admin/customer-tasks.tsx",
       "admin/renewal-review.tsx", "admin/renewal-conversations.tsx", "admin/renewal-task-record.tsx", "admin/renewal-sharing.tsx", "admin/renewal-comparison.tsx",
       "admin/renewal-plan.tsx", "admin/renewal-policy.tsx", "admin/renewal-work.ts", "admin/renewal-mandates.ts",
-      "admin/task-reminders.tsx", "admin/task-schedule-time.ts", "admin/activity-attachments.tsx",
+      "admin/briefing.tsx", "admin/task-reminders.tsx", "admin/task-schedule-time.ts", "admin/activity-attachments.tsx",
       "admin/pipeline-settings.tsx", "admin/opportunities.tsx", "admin/opportunity-resolution.tsx", "admin/opportunity-evidence.tsx", "admin/opportunity-tasks.tsx", "admin/opportunity-migration.tsx", "admin/opportunity-stakeholders.tsx", "admin/opportunity-board.tsx", "admin/opportunity-board.css", ...modules.map(name => `dist/${name}.js`),
       ...["index", ...modules].map(name => `dist/${name}.d.ts`)]
   });

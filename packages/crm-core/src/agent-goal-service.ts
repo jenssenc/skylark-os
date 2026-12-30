@@ -12,7 +12,8 @@ import type { createCrmAgentGoalAuthority } from "./agent-goal-platform";
 import type { CrmAiResearchReader } from "./ai-research-postgres";
 import type { createCrmAgentGoalBoundary } from "./agent-goal-boundary";
 import { CrmAgentResearchTaskRequestSchema } from "./agent-task-contracts";
-import { CRM_AI_RESEARCH_TOOL_VERSION } from "./ai-research-contracts";
+import type { CrmResearchSubjectView } from "./agent-goal-contracts";
+import { CRM_AI_RESEARCH_TOOL_VERSION, type CrmAiResearchContext } from "./ai-research-contracts";
 import { CrmAgentGoalDefinitionSchema, CrmAgentGoalSchema, CrmAgentGoalReadSchema, CrmAgentGoalReceiptSchema, CrmAgentGoalReceiptLookupSchema,
   CrmAgentGoalPageSchema, CrmAgentGoalQuerySchema, CrmAgentGoalHistoryQuerySchema, CrmAgentGoalHistorySchema, CreateCrmAgentGoalSchema,
   SaveCrmAgentGoalSchema, SaveCrmAgentPlanSchema, ArchiveCrmAgentGoalSchema, CrmAgentPlanDraftSchema, type CrmAgentGoal, type CrmAgentGoalDefinition,
@@ -31,7 +32,7 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
     audit: PlatformCoreBusinessAudit<Tx>; clock?: () => Date }) {}
   private now() { const value = (this.input.clock ?? (() => new Date()))(); if (!Number.isFinite(value.getTime())) throw new CrmError("state_conflict", "目标时钟不可核定"); return value; }
   private run<T>(who: CorePrincipal, action: "read" | "manage", purpose: "business" | "original_receipt",
-    work: (tx: Tx, store: PostgresCrmAgentGoals, context: { boundaryAvailable: boolean }) => Promise<T>) {
+    work: (tx: Tx, store: PostgresCrmAgentGoals, context: { boundaryAvailable: boolean; researchLinks: boolean }) => Promise<T>) {
     return this.input.database.$transaction(async tx => {
       try {
         const lease = await this.input.authority.human(tx, who, action, purpose);
@@ -43,7 +44,8 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
       }
     }, { isolationLevel: "ReadCommitted", timeout: 5000 });
   }
-  private async sources(tx: Tx, who: CorePrincipal, definition: CrmAgentGoalDefinition) {
+  private async sources(tx: Tx, who: CorePrincipal, definition: CrmAgentGoalDefinition, views?: CrmResearchSubjectView[],
+    evidence?: CrmAiResearchContext[]) {
     if (definition.boundary || definition.subjects.some(subject => subject.contacts || subject.activities || subject.tasks)) {
       const lease = await this.input.authority.human(tx, who, "read", "business", "0.13.0");
       if (definition.boundary) {
@@ -52,10 +54,20 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
       }
       await lease.revalidate();
     }
-    for (const subject of [...definition.subjects].sort((a, b) => (a.objectType + a.id).localeCompare(b.objectType + b.id)))
-      await this.input.research.readOn(tx, who, subject.objectType === "customer" ? "crm.customer.context.read" : "crm.lead.context.read",
+    for (const subject of [...definition.subjects].sort((a, b) => (a.objectType + a.id).localeCompare(b.objectType + b.id))) {
+      const observed = await this.input.research.readOn(tx, who, subject.objectType === "customer" ? "crm.customer.context.read" : "crm.lead.context.read",
         { [subject.objectType === "customer" ? "customerId" : "leadId"]: subject.id, expectedRevision: subject.expectedRevision,
           ...(subject.objectType === "customer" ? { contacts: subject.contacts } : {}), activities: subject.activities, tasks: subject.tasks });
+      evidence?.push(observed);
+      if (!views) continue;
+      const { profile } = observed;
+      const pending = [...observed.tasks, ...observed.leadTasks].filter(row => row.fields.state === "pending");
+      views.push({ objectType: subject.objectType, id: subject.id, expectedRevision: subject.expectedRevision,
+        name: profile.fields.name, observedAt: profile.source.observedAt, pendingSelected: pending.length,
+        nextContactAt: profile.kind === "lead" ? profile.fields.nextContactAt : null,
+        firstSelectedDue: pending.flatMap(row => row.fields.dueAt ? [row.fields.dueAt] : []).sort()[0] ?? null,
+        lastSelectedActivity: observed.activities.map(row => row.fields.occurredAt).sort().at(-1) ?? null });
+    }
   }
   private definition(raw: unknown) {
     const value = CrmAgentGoalDefinitionSchema.parse(raw);
@@ -112,10 +124,10 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
       code, expectedRevision: goal.revision, question: questions[code], state: "draft_needs_input" } : null;
     return CrmAgentGoalReadSchema.parse({ goal, missing, inputRequest, planning: "unavailable", execution: "unavailable" });
   }
-  private async own(tx: Tx, store: PostgresCrmAgentGoals, who: CorePrincipal, id: string) {
+  private async own(tx: Tx, store: PostgresCrmAgentGoals, who: CorePrincipal, id: string, views?: CrmResearchSubjectView[]) {
     CrmIdSchema.parse(id); const value = await store.read(id); if (!value) throw new CrmError("not_found", "目标不在本人范围");
     this.definition(value.definition); if (value.plan) this.plans(value.definition, value.plan.steps);
-    await this.sources(tx, who, value.definition); return value;
+    await this.sources(tx, who, value.definition, views); return value;
   }
   private plans(definition: CrmAgentGoalDefinition, steps: CrmAgentPlanStep[]) {
     if (steps.length > (definition.limits.steps ?? 0) || new Set(steps.map(step => step.id)).size !== steps.length)
@@ -201,14 +213,20 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
   }
   archive(who: CorePrincipal, id: string, raw: unknown) {
     const command = ArchiveCrmAgentGoalSchema.parse(raw), fingerprint = this.fingerprint(who, "archive", id, command);
-    return this.run(who, "manage", "business", async (tx, store) => {
+    return this.run(who, "manage", "business", async (tx, store, context) => {
       const original = await store.original(command.operationId, fingerprint); if (original) return original;
       const current = await store.read(CrmIdSchema.parse(id)); if (!current) throw new CrmError("not_found", "目标不在本人范围");
-      this.revision(current, command.expectedRevision); return this.save(tx, store, current, { ...current, state: "archived", revision: current.revision + 1,
+      this.revision(current, command.expectedRevision);
+      if (context.researchLinks && await store.hasResearch(id)) throw new CrmError("state_conflict", "目标已有研究任务，不能按未执行草稿归档");
+      return this.save(tx, store, current, { ...current, state: "archived", revision: current.revision + 1,
         updatedAt: this.now().toISOString() }, command.operationId, fingerprint, "archived", who);
     });
   }
-  read(who: CorePrincipal, id: string) { return this.run(who, "read", "business", async (tx, store) => this.view(await this.own(tx, store, who, id))); }
+  read(who: CorePrincipal, id: string) { return this.run(who, "read", "business", async (tx, store) => {
+    const subjects: CrmResearchSubjectView[] = [];
+    const goal = await this.own(tx, store, who, id, subjects);
+    return CrmAgentGoalReadSchema.parse({ ...this.view(goal), subjects });
+  }); }
   options(who: CorePrincipal) { return this.run(who, "read", "business", async (_tx, _store, context) => CrmAgentGoalOptionsSchema.parse({
     sources: this.input.boundary?.descriptors() ?? [], boundaryEditing: context.boundaryAvailable && this.input.boundary ? "ready" : "unavailable",
     sourceConnection: "not_authorized_by_goal", knowledge: "unavailable" })); }
@@ -290,5 +308,19 @@ export class CrmAgentGoalService<Tx extends PlatformCoreTransaction> {
     const source = await this.researchSourceOn(tx, who, raw, purpose, "0.15.0");
     return { ...source.request, inputHash: source.inputHash, expiresAt: source.original.definition.deadline!,
       steps: source.original.plan!.steps, limits: source.original.definition.limits };
+  }
+  /** 只为已存在的本人运行重读原版本的完整依赖。原计划到期不授权重做，也不妨碍获权人核对结果。 */
+  async researchEvidenceOn(tx: Tx, who: CorePrincipal, raw: unknown) {
+    const lease = await this.input.authority.human(tx, who, "read", "business", "0.15.0");
+    const source = await this.researchSourceOn(tx, who, raw, "original_receipt", "0.15.0");
+    const { definition, plan } = source.original;
+    if (definition.boundary?.scope.kind !== "selected" || definition.limits.outboundMessages !== 0
+      || definition.limits.sourceQueries !== 0 || !plan?.steps.length || !definition.deadline)
+      throw new CrmError("denied", "只读结果须对应原选定计划");
+    const views: CrmResearchSubjectView[] = [], evidence: CrmAiResearchContext[] = [];
+    await this.sources(tx, who, definition, views, evidence);
+    await lease.revalidate();
+    return { ...source.request, inputHash: source.inputHash, expiresAt: definition.deadline,
+      steps: plan.steps, limits: definition.limits, views, evidence };
   }
 }

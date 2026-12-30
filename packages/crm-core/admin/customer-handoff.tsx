@@ -80,6 +80,7 @@ function Handoff({ customerId, tenantId, userId }: { customerId: string; tenantI
   const plan = (): CrmCustomerHandoffPlan => {
     if (!draft || !scope.data || scope.error || scope.isFetching) throw Error("CRM handoff scope unavailable");
     return CrmCustomerHandoffPlanSchema.parse({ expectedRevision: scope.data.customer.revision, customerOwnerId: draft.customerOwnerId, reason: draft.reason,
+      ...(scope.data.matters ? { matters: scope.data.matters.map(row => ({ id: row.id, expectedRevision: row.revision })) } : {}),
       opportunities: scope.data.opportunities.map(row => ({ opportunityId: row.id, expectedRevision: row.revision, ownerId: draft.opportunityOwners[row.id] })),
       tasks: scope.data.tasks.map(row => {
         const value = draft.tasks[`${row.kind}:${row.id}`];
@@ -144,7 +145,7 @@ function Handoff({ customerId, tenantId, userId }: { customerId: string; tenantI
       <p>{journal.pending.operationId}</p><ActionButton label={text("核对原交接", "Check original handoff")} disabled={busy} onAction={reconcile} />
     </>} />}
     {failure && <Alert type="error" title={text("方案未确认，请核对接收资格、对象修订和待办处置；未知结果需核对原操作。", "Check recipient access, object revisions and task decisions. Reconcile any unknown result.")} />}
-    {confirmed && <Alert type="success" title={text("交接已确认", "Handoff confirmed")} description={`${confirmed.operationId} · ${text("商机", "Opportunities")} ${confirmed.opportunityCount} · ${text("待办", "Tasks")} ${confirmed.taskCount}`} />}
+    {confirmed && <Alert type="success" title={text("交接已确认", "Handoff confirmed")} description={`${confirmed.operationId} · ${text("商机", "Opportunities")} ${confirmed.opportunityCount} · ${text("待办", "Tasks")} ${confirmed.taskCount}${confirmed.matterCount === undefined ? "" : " · " + text("交接事项", "Requests transferred") + " " + confirmed.matterCount}`} />}
     {!journal.pending && !journal.blocked && !confirmed && <QueryState loading={scope.isPending} error={scope.error} onRetry={async () => { await scope.refetch(); }}>
       {scope.data && !scope.error && draft && <div className="crm-uxd-stack">
         <section className="crm-uxd-hero" aria-label={text("交接客户", "Handoff customer")}>
@@ -177,6 +178,15 @@ function Handoff({ customerId, tenantId, userId }: { customerId: string; tenantI
                 {candidates.data?.next && <Button size="small" disabled={locked} onClick={() => setAfter(candidates.data?.next)}>{text("下一批成员", "More members")}</Button>}
                 {after && <Button size="small" disabled={locked} onClick={() => setAfter(undefined)}>{text("首批成员", "First members")}</Button>}
               </div>}
+              {scope.data.matters?.length ? <ListSection title={text("随客户交接的事项与承诺", "Responsibilities following the customer")}>
+                <p>{text("核对每一项及接收人。承诺期限与暂停状态不变，已结束且无暂停的历史不转交。", "Review each request and recipient. Deadlines and holds stay in force. Closed history without a hold stays behind.")}</p>
+                {scope.data.matters.map(row => <div key={row.id} className="crm-followup-item">
+                  <strong>{row.id} · v{row.revision} → {choices.get(draft.customerOwnerId) ?? draft.customerOwnerId}</strong>
+                  {row.nextAt && <p>{text("下次核对", "Next review")} · <time dateTime={row.nextAt}>{row.nextAt}</time></p>}
+                  {row.promiseAt && <p>{text("待答复承诺", "Reply due")} · <time dateTime={row.promiseAt}>{row.promiseAt}</time></p>}
+                  {row.marketingPaused && <p>{text("保留营销暂停", "Keep marketing on hold")}</p>}
+                </div>)}
+              </ListSection> : null}
               <ListSection title={text("商机管理归属", "Opportunity ownership")}>
                 <Table rowKey="id" size="small" pagination={false} scroll={{ x: "max-content" }} dataSource={scope.data.opportunities} columns={[
                   { title: text("商机", "Opportunity"), render: (_: unknown, row: CrmCustomerHandoffScope["opportunities"][number]) => <DataTableText primary={row.title}
@@ -252,6 +262,7 @@ function Handoff({ customerId, tenantId, userId }: { customerId: string; tenantI
             {preview && <section className="crm-uxd-card" aria-label={text("交接预览确认", "Confirmed preview")}>
               <h3 className="crm-uxd-card-title">{text("交接预览已核定", "Preview verified")}</h3>
               <p className="crm-uxd-note">{text("接收资格已核定", "Recipients validated")}：{preview.members.map(row => row.displayName).join("、")}</p>
+              {preview.scope.matters && <p>{text("事项及承诺随客户负责人办理", "Requests and commitments follow the customer owner")} · {preview.scope.matters.length} → {choices.get(preview.plan.customerOwnerId) ?? preview.plan.customerOwnerId}</p>}
               <p className="crm-uxd-note">{text("仅保留商机投影", "Limited opportunity projections")}：{preview.projectedOpportunities.map(id => preview.scope.opportunities.find(row => row.id === id)!.title).join("、") || text("无", "None")}</p>
               <ConfirmAction label={text("确认交接", "Confirm handoff")} prompt={text("按此预览交接全部选定对象？当前负责人可能立即失去相应读取权。", "Apply this plan? Current owners may immediately lose access.")}
                 disabled={locked || scope.isFetching} onConfirm={commit} />

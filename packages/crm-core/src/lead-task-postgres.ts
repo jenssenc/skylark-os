@@ -35,6 +35,7 @@ export class PostgresCrmLeadTasks implements CrmLeadTaskUnit {
     const cursor = query.after;
     const rows = await this.tx.$queryRaw<Row[]>(sql`SELECT id,"assignee_id" AS "assigneeId",state,revision,"due_at" AS "dueAt",value
       FROM "crm_lead_tasks" WHERE "tenant_id"=${this.tenantId} AND "lead_id"=${this.leadId} AND (state<>'pending' OR "assignee_id"=${this.userId})
+      ${query.taskId ? sql`AND id=${query.taskId}` : empty}
       ${query.state === "all" ? empty : sql`AND state=${query.state}`}
       ${query.dueBefore ? sql`AND "due_at"<(CAST(${new Date(query.dueBefore)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')` : empty}
       ${cursor ? sql`AND ("due_at">(CAST(${new Date(cursor.dueAt)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') OR ("due_at"=(CAST(${new Date(cursor.dueAt)} AS TIMESTAMPTZ) AT TIME ZONE 'UTC') AND id>${cursor.id}))` : empty}

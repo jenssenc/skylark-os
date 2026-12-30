@@ -13,6 +13,7 @@ import { CrmError } from "./contracts";
 import type { CrmAgentGoalService } from "./agent-goal-service";
 import type { CrmAiResearchReader } from "./ai-research-postgres";
 import { createCrmAgentResearchRunPreparation } from "./agent-run-native";
+import { readCrmResearchFindingsOn } from "./agent-findings-native";
 import { CrmAgentResearchRunLimitsSchema, prepareCrmAgentResearchRun, CRM_AGENT_RESEARCH_ORIGINAL_READ_EXPIRES_AT,
   type CrmAgentResearchRunLimits } from "./agent-run-contracts";
 import { CRM_AI_RESEARCH_SCENE } from "./ai-research-contracts";
@@ -30,7 +31,7 @@ const principal = (context: Context): CorePrincipal => {
 };
 
 export function createCrmAgentResearchTaskSource(input: { db: Database; transactions: AiTaskTransactionBoundary<Tx>;
-  goals: Pick<CrmAgentGoalService<Tx>, "researchTaskSourceOn"> & Partial<Pick<CrmAgentGoalService<Tx>, "researchRunSourceOn">>;
+  goals: Pick<CrmAgentGoalService<Tx>, "researchTaskSourceOn"> & Partial<Pick<CrmAgentGoalService<Tx>, "researchRunSourceOn" | "researchEvidenceOn">>;
   audit: PlatformCoreBusinessAudit<Tx>; clock?: () => Date;
   /** 只有同一完整公共AI Client及实际研究/主体参加者才能选装原Run准备。 */
   runPreparation?: { db: PrismaClient; principals: Pick<PlatformPrincipalAuthority<Tx>, "current">;
@@ -104,7 +105,8 @@ export function createCrmAgentResearchTaskSource(input: { db: Database; transact
       throw denied();
     },
     async assertTaskAction(_reader: unknown, context: Context, taskId: string, operation: AiTaskRepositoryOperation, tx?: Tx) {
-      const originalRead = operation === "read_metadata" || selectedRun && ["read_step_terminal", "release_run"].includes(operation);
+      const originalRead = operation === "read_metadata" || operation === "read_step_terminal" && Boolean(selectedRun || goals.researchEvidenceOn)
+        || selectedRun && operation === "release_run";
       const work = selectedRun && ["claim_run", "transition_task"].includes(operation);
       if (!originalRead && !work || operation === "release_run" && !("access" in context && context.access.permissions.includes("crm:agent:run"))) throw denied();
       const read = async (transaction: Tx) => {
@@ -215,6 +217,22 @@ export function createCrmAgentResearchTaskSource(input: { db: Database; transact
         const link = await originalLink(request);
         if (receipt.task.taskId !== link.taskId || receipt.task.runId !== link.runId) throw denied();
         return { ...receipt, link, execution };
+      }, async findings(raw: unknown) {
+        const evidence = goals.researchEvidenceOn;
+        if (!evidence) throw denied();
+        const { request } = await commandFor(raw), link = await originalLink(request);
+        const observed = await persistence.readRunResults({ taskId: link.taskId, runId: link.runId, limit: 32 });
+        authority.assertCurrent();
+        return db.$transaction(async tx => {
+          const context = await authority.principalOn(tx), key = await taskOn(tx, context, link.taskId);
+          if (key.link.runId !== link.runId || requestFingerprint(key.request) !== requestFingerprint(request)) throw denied();
+          await authority.readActionOn(tx, link.taskId, "read_step_terminal");
+          const who = principal(context), source = await evidence.call(goals, tx, who, request);
+          if (key.inputHash !== source.inputHash) throw denied();
+          const result = await readCrmResearchFindingsOn(tx, context, key, observed, source, now);
+          await authority.readActionOn(tx, link.taskId, "read_step_terminal");
+          authority.assertCurrent(); return result;
+        }, { isolationLevel: "ReadCommitted", maxWait: 2500, timeout: 10000 });
       }, ...(runPreparation ? { runPreparation } : {}) });
     }
   });

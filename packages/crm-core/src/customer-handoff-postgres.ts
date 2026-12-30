@@ -7,6 +7,8 @@ import type { AutomationIdentityReader } from "@rental-os/platform-server/automa
 import { hasEffectivePermission } from "@rental-os/platform-server/permission-match";
 import { requestFingerprint } from "@rental-os/platform-contracts/request-fingerprint";
 import { CRM_CORE_ID, CrmError, CrmRevisionSchema } from "./contracts";
+import type { CrmMatter } from "./customer-matter-contracts";
+import { crmMatterResponsibility, lockCrmMatterResponsibilities, moveCrmMatters } from "./customer-matter-records";
 import { CrmCustomerSchema } from "./customer-contracts";
 import { CrmOpportunityRecordSchema, CrmOpportunityStakeholderSchema } from "./opportunity-contracts";
 import { CrmContactSchema } from "./contact-contracts";
@@ -38,6 +40,7 @@ export function createPostgresCrmCustomerHandoffExecution<Tx extends PlatformCor
     if (lease.tenantId !== principal.tenantId || lease.userId !== principal.subjectId) throw new CrmError("denied", "交接主体不一致");
     const tenantId = lease.tenantId, actorId = lease.userId;
     let state: CrmHandoffState | undefined;
+    let matters: CrmMatter[] = [];
     const members = new Map<string, { permissions: Set<string>; member: CrmHandoffMember }>();
     const member = async (id: string, permissions: readonly string[]) => {
       const user = await lockCrmServiceMember(tx, input.users, { tenantId, userId: id });
@@ -136,7 +139,10 @@ export function createPostgresCrmCustomerHandoffExecution<Tx extends PlatformCor
           (SELECT COUNT(*)::int FROM "crm_contact_points" WHERE "tenant_id"=${tenantId} AND "customer_id"=${customerId}) AS points,
           (SELECT COUNT(*)::int FROM "crm_followup_tasks" WHERE "tenant_id"=${tenantId} AND "customer_id"=${customerId} AND state='pending') AS "serviceTasks"`;
       if (!counts) throw new CrmError("state_conflict", "客户关联交接观察不完整");
+      if (lease.mattersAvailable) matters = await lockCrmMatterResponsibilities(tx, tenantId,
+        { objectType: "customer", objectId: customerId }, customer.ownerId);
       const scope = CrmCustomerHandoffScopeSchema.parse({ customer: { id: customer.id, name: customer.name, ownerId: customer.ownerId, revision: customer.revision },
+        ...(matters.length ? { matters: matters.map(crmMatterResponsibility) } : {}),
         opportunities: scopeOpportunities,
         tasks: [...customerTasks.map(task => ({ kind: "customer", id: task.id, title: task.title, assigneeId: task.assigneeId, revision: task.revision, dueAt: task.dueAt })),
           ...opportunityTasks.map(task => ({ kind: "opportunity", id: task.id, opportunityId: task.opportunityId,
@@ -183,7 +189,7 @@ export function createPostgresCrmCustomerHandoffExecution<Tx extends PlatformCor
         return { actorId: row.actorId, fingerprint: row.fingerprint, receipt };
       },
       async commit(state, plan, acceptedMembers, receipt, fingerprint) {
-        const changes: Array<{ kind: "customer" | "opportunity" | "customer-task" | "opportunity-task"; id: string; revision: number;
+        const changes: Array<{ kind: "customer" | "matter" | "opportunity" | "customer-task" | "opportunity-task"; id: string; revision: number;
           decision: string; previousOwnerId: string; ownerId: string; reason: string }> = [];
         const customer = CrmCustomerSchema.parse({ ...state.customer, ownerId: plan.customerOwnerId, revision: receipt.revision,
           updatedBy: actorId, updatedAt: receipt.at });
@@ -192,6 +198,12 @@ export function createPostgresCrmCustomerHandoffExecution<Tx extends PlatformCor
         if (changed !== 1) throw new CrmError("revision_conflict", "客户在交接提交前已变化");
         changes.push({ kind: "customer", id: customerId, revision: customer.revision, decision: "transferred",
           previousOwnerId: state.customer.ownerId, ownerId: customer.ownerId, reason: plan.reason });
+        if (customer.ownerId !== state.customer.ownerId && matters.length) {
+          await moveCrmMatters(tx, tenantId, matters, { scope: { objectType: "customer", objectId: customerId },
+            actorId, ownerId: customer.ownerId, at: receipt.at, action: "transferred", reason: plan.reason });
+          for (const matter of matters) changes.push({ kind: "matter", id: matter.id, revision: matter.revision + 1, decision: "transferred",
+            previousOwnerId: matter.ownerId, ownerId: customer.ownerId, reason: plan.reason });
+        }
         for (const opportunity of state.opportunities) {
           const choice = plan.opportunities.find(row => row.opportunityId === opportunity.id)!;
           if (opportunity.ownerId !== choice.ownerId) {

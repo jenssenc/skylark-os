@@ -1,15 +1,13 @@
 /** CRM 自有业务合同。公共身份/绑定来自 Core 合同；这里不定义账号、订单或支付事实。 */
 import { z } from "zod";
-import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
-export { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema } from "./contract-values";
+import { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema, CrmTimeZoneSchema } from "./contract-values";
+export { CrmIdSchema, CrmMemberIdSchema, CrmRevisionSchema, CrmTimeZoneSchema } from "./contract-values";
 
 export const CRM_CORE_ID = "crm";
 export const CRM_CORE_VERSION = "0.17.0";
-export const CRM_DATA_VERSION = "0.15.0";
-export const CRM_DATA_READABLE = Object.freeze({ minInclusive: "0.1.0", maxExclusive: "0.16.0" });
-export const CrmTimeZoneSchema = z.string().min(1).max(80).refine(value => {
-  try { new Intl.DateTimeFormat("en", { timeZone: value }); return true; } catch { return false; }
-}, "须使用有效的 IANA 时区");
+export const CRM_MATTER_DATA_VERSION = "0.16.0";
+export const CRM_DATA_VERSION = CRM_MATTER_DATA_VERSION;
+export const CRM_DATA_READABLE = Object.freeze({ minInclusive: "0.1.0", maxExclusive: "0.17.0" });
 // CRM 首版录入币种；不表示支付渠道支持，默认币种不会改写历史金额或触发换汇。
 export const CrmCurrencySchema = z.enum(["CNY", "HKD", "USD", "EUR", "JPY", "GBP", "SGD", "AUD", "CAD", "TWD"]);
 export const CrmSettingsInputSchema = z.object({ timeZone: CrmTimeZoneSchema, defaultCurrency: CrmCurrencySchema }).strict();
@@ -90,6 +88,7 @@ export * from "./contact-point-contracts";
 export * from "./attachment-contracts";
 export * from "./customer-access-contracts";
 export * from "./manual-activity-contracts";
+export * from "./customer-matter-contracts";
 export * from "./customer-task-contracts";
 export * from "./customer-history-contracts";
 export * from "./task-reminder-contracts";

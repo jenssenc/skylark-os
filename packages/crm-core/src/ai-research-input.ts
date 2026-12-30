@@ -8,6 +8,7 @@ export function prepareCrmAiResearchInput(toolCode: CrmAiResearchToolCode, input
   const payload = toolCode === "crm.customer.context.read" ? CrmAiCustomerResearchInputSchema.parse(input)
     : CrmAiLeadResearchInputSchema.parse(input);
   const permissions = ["crm:agent:read", "crm:agent:run", toolCode === "crm.customer.context.read" ? "crm:customer:read" : "crm:lead:read",
+    ...(toolCode === "crm.customer.context.read" ? ["crm:customer-field-name:read"] : []),
     ...("contacts" in payload && payload.contacts.length ? ["crm:contact:read"] : []),
     ...(payload.activities.length ? ["crm:activity:read"] : []), ...(payload.tasks.length ? ["crm:task:read"] : [])];
   return { toolCode, toolVersion: CRM_AI_RESEARCH_TOOL_VERSION, payload, permissions,

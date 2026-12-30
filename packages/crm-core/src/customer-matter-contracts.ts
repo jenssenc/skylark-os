@@ -1,0 +1,96 @@
+/** 客户原话、员工明确作出的答复承诺、实际答复与解决依据分开记录。引用不授予原任务或单据权限。 */
+import { z } from "zod";
+import { CrmCustomerNameSchema } from "./customer-contracts";
+import { CrmIdSchema as id, CrmMemberIdSchema as member, CrmRevisionSchema as revision,
+  CrmTaskReminderTimeSchema as instant, CrmTimeZoneSchema as zone } from "./contract-values";
+
+const text = (limit: number) => z.string().trim().min(1).max(limit).regex(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/);
+const note = text(500);
+export const CrmMatterScopeSchema = z.object({ objectType: z.enum(["customer", "lead"]), objectId: id }).strict();
+export type CrmMatterScope = z.infer<typeof CrmMatterScopeSchema>;
+// 交接和转化只携带版本、待办期限与暂停状态，不向其他岗位提供原话和答复正文。
+export const CrmMatterResponsibilitySchema = z.object({ id, revision, state: z.enum(["open", "resolved"]),
+  nextAt: instant.nullable(), promiseAt: instant.nullable(), marketingPaused: z.boolean() }).strict();
+export const CrmMatterTransferSchema = z.object({ id, expectedRevision: revision }).strict();
+const reference = z.object({ kind: z.enum(["task", "document"]), reference: z.string().max(128).regex(/^[a-zA-Z0-9_.-]+$/), revision }).strict();
+const origin = z.object({ scope: CrmMatterScopeSchema, id, revision }).strict();
+export const CrmMatterTaskSchema = origin;
+export type CrmMatterTask = z.infer<typeof CrmMatterTaskSchema>;
+export const CrmMatterActivitySchema = origin;
+export type CrmMatterActivity = z.infer<typeof CrmMatterActivitySchema>;
+const source = z.object({ channel: z.enum(["call", "meeting", "message", "communication"]), occurredAt: instant,
+  words: text(1000), activity: CrmMatterActivitySchema.optional() }).strict();
+const promise = z.object({ reply: note, evidence: note, dueAt: instant, timeZone: zone }).strict();
+const observation = z.object({ at: instant, evidence: note }).strict();
+const pause = z.object({ basis: z.enum(["dispute", "uncertain"]), reason: note }).strict();
+export const CrmMatterMarketingPauseSchema = pause.extend({ at: instant, by: member, released: observation.extend({ by: member }).optional() });
+const settlement = observation.extend({ outcome: z.enum(["fulfilled", "withdrawn", "unfulfilled"]), by: member,
+  activity: CrmMatterActivitySchema.optional() });
+const commitment = promise.extend({ madeBy: member, originalDueAt: instant, originalTimeZone: zone, recordedAt: instant,
+  settlement: settlement.optional() });
+const request = z.object({ request: text(240), expected: note, requestedBy: instant.optional(), timeZone: zone,
+  checkAt: instant, reference: reference.optional(), crmTask: CrmMatterTaskSchema.optional() }).strict();
+export const CrmMatterSchema = request.omit({ crmTask: true }).extend({ id, scope: CrmMatterScopeSchema, ownerId: member, revision,
+  crmTasks: z.array(CrmMatterTaskSchema).optional(),
+  source: source.extend({ id, recordedBy: member }), createdAt: instant, updatedAt: instant,
+  state: z.enum(["open", "resolved"]), blocker: note.optional(), commitment: commitment.optional(),
+  marketingPause: CrmMatterMarketingPauseSchema.optional(),
+  resolution: observation.extend({ by: member }).optional() });
+export type CrmMatter = z.infer<typeof CrmMatterSchema>;
+export const CreateCrmMattersSchema = z.object({ operationId: id, expectedParentRevision: revision, source,
+  items: z.array(request.extend({ commitment: promise.optional(), marketingPause: pause.optional() })).min(1).max(10) }).strict();
+const change = z.object({ operationId: id, expectedRevision: revision, expectedParentRevision: revision }).strict();
+export const ChangeCrmMatterSchema = z.discriminatedUnion("action", [
+  change.extend({ action: z.literal("promise"), commitment: promise }),
+  change.extend({ action: z.literal("reschedule"), dueAt: instant, timeZone: zone, reason: note, agreement: note }),
+  change.extend({ action: z.literal("settle"), ...settlement.omit({ by: true }).shape }),
+  change.extend({ action: z.literal("progress"), reason: note, checkAt: instant, blocker: note.optional(), reference: reference.optional(), crmTask: CrmMatterTaskSchema.optional() }),
+  change.extend({ action: z.literal("correct"), request: request.shape.request, expected: note, reason: note }),
+  change.extend({ action: z.literal("pause_marketing"), marketingPause: pause }),
+  change.extend({ action: z.literal("release_marketing"), evidence: note }),
+  change.extend({ action: z.literal("resolve"), at: instant, evidence: note }),
+  change.extend({ action: z.literal("reopen"), checkAt: instant, reason: note })
+]);
+export type ChangeCrmMatter = z.infer<typeof ChangeCrmMatterSchema>;
+const action = z.enum(["created", "promise", "reschedule", "settle", "progress", "correct", "resolve", "reopen", "pause_marketing", "release_marketing"]);
+export const CrmMatterVersionSchema = z.object({ matter: CrmMatterSchema, actorId: member, at: instant,
+  previousDeadline: promise.pick({ dueAt: true, timeZone: true }).optional(),
+  action: z.union([action, z.enum(["transferred", "converted", "merged"])]), reason: note.optional(), agreement: note.optional() }).strict();
+export type CrmMatterVersion = z.infer<typeof CrmMatterVersionSchema>;
+export const CrmMatterReceiptSchema = z.object({ operationId: id, scope: CrmMatterScopeSchema, action, at: instant,
+  results: z.array(z.object({ id, revision }).strict()).min(1).max(10) }).strict();
+export type CrmMatterReceipt = z.infer<typeof CrmMatterReceiptSchema>;
+// 原收据保持提交时的主关联。一次登记可有部分已结事项留在线索，另一些随转化来到客户。
+export const CrmMatterDestinationSchema = z.object({ customerId: id, matterIds: z.array(id).min(1).max(10) }).strict();
+export type CrmMatterDestination = z.infer<typeof CrmMatterDestinationSchema>;
+export const CrmMatterLookupSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("recorded"), receipt: CrmMatterReceiptSchema, destination: CrmMatterDestinationSchema.optional() }).strict(),
+  z.object({ status: z.literal("unavailable") }).strict()
+]);
+export const CrmMatterQuerySchema = z.object({ state: z.enum(["open", "resolved"]), limit: z.number().int().min(1).max(50),
+  after: z.object({ nextAt: instant.nullable(), id }).strict().optional() }).strict();
+export type CrmMatterQuery = z.infer<typeof CrmMatterQuerySchema>;
+export const CrmMatterSummarySchema = z.object({ asOf: instant, openCount: z.number().int().nonnegative(),
+  marketingPauseCount: z.number().int().nonnegative().optional(),
+  promiseCount: z.number().int().nonnegative(), overduePromises: z.number().int().nonnegative(),
+  checksDue: z.number().int().nonnegative(), nextAt: instant.nullable(),
+  nextPromise: z.object({ id, revision, ownerId: member, reply: note, dueAt: instant, timeZone: zone }).strict().optional() }).strict();
+export type CrmMatterSummary = z.infer<typeof CrmMatterSummarySchema>;
+export const CrmMatterPageSchema = z.object({ rows: z.array(CrmMatterSchema).max(50), summary: CrmMatterSummarySchema,
+  next: CrmMatterQuerySchema.shape.after, parentRevision: revision, archived: z.boolean() }).strict();
+// 同一承诺只有一个当前期限。翻页只接收定位字段，主体、负责人和核对时间均由服务端取得。
+const promiseCursor = z.object({ dueAt: instant, id }).strict();
+export const CrmPromiseInboxQuerySchema = z.object({ filter: z.enum(["pending", "overdue"]),
+  limit: z.number().int().min(1).max(50), after: promiseCursor.optional() }).strict();
+export type CrmPromiseInboxQuery = z.infer<typeof CrmPromiseInboxQuerySchema>;
+export const CrmPromiseInboxRowSchema = promiseCursor.extend({ customerId: id, customerName: CrmCustomerNameSchema,
+  revision, reply: note, timeZone: zone });
+export type CrmPromiseInboxRow = z.infer<typeof CrmPromiseInboxRowSchema>;
+export const CrmPromiseInboxPageSchema = z.object({ asOf: instant, rows: z.array(CrmPromiseInboxRowSchema).max(50),
+  next: promiseCursor.optional() }).strict();
+export const CrmLeadPromiseInboxRowSchema = CrmPromiseInboxRowSchema.omit({ customerId: true, customerName: true })
+  .extend({ leadId: id, leadName: CrmCustomerNameSchema });
+export type CrmLeadPromiseInboxRow = z.infer<typeof CrmLeadPromiseInboxRowSchema>;
+export const CrmLeadPromiseInboxPageSchema = CrmPromiseInboxPageSchema.extend({ rows: z.array(CrmLeadPromiseInboxRowSchema).max(50) });
+export const CrmMatterHistoryQuerySchema = z.object({ before: revision.optional(), limit: z.number().int().min(1).max(50) }).strict();
+export const CrmMatterHistorySchema = z.object({ entries: z.array(CrmMatterVersionSchema).max(50), next: revision.optional() }).strict();
