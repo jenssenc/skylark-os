@@ -113,7 +113,7 @@ npm run dev                    # Web: http://127.0.0.1:5175 | API: http://127.0.
 
 [Rental](apps/rental-admin/src/main.tsx) 和[组合 Web 宿主](apps/crm-admin/src/rental-collaboration-main.tsx)通过[公共登录入口](packages/platform-admin/src/application.tsx)延后加载业务模块。首次访问首页、工作台或显式登录地址时，先核验会话，按需登录，再加载业务路由。租户短别名、其他深链和桌面桥接直接加载完整路由。
 
-[同仓准备器](scripts/dev-workspace.cjs)在普通开发收据中记录各组编译输入和产物摘要。处理器和内存充足时，首次准备可在依次生成三个宿主 Client 的同时编译平台合同和 Core 合同。其余编译组和已有收据的复用检查均等待三个 Client 就绪。CRM 和多式联运均需编译公共 AI 声明，普通宿主仍不启用选装 AI 运行入口。首次准备或旧收据无摘要时全量编译。后续启动和监听重建会复核源码、配置与依赖锁、Node 与 TypeScript、所选 Prisma Client 以及实际产物。某组失配时重编该组及下游。例如只改 CRM 服务端源码时，会重编 CRM 和组合 API，仍核全部选中包、迁移和部署锁。日志单列 Client 和输入核对的耗时，这段时间包含在编译与核对总耗时内。打包单独计时。固定发行和选装 AI 候选仍按各自流程独立构建。
+[同仓准备器](scripts/dev-workspace.cjs)在普通开发收据中记录各组编译输入和产物摘要。处理器和内存充足时，首次准备可在依次生成三个宿主 Client 的同时编译平台合同和 Core 合同。其余编译组和已有收据的复用检查均等待三个 Client 就绪。CRM 和多式联运均需编译公共 AI 声明，普通宿主仍不启用选装 AI 运行入口。首次准备或旧收据无摘要时全量编译。后续启动和监听重建会复核源码、配置与依赖锁、Node 与 TypeScript、所选 Prisma Client 以及实际产物。某组失配时重编该组及下游。例如只改 CRM 服务端源码时，会重编 CRM 和组合 API。各组只核实际使用的配置继承链；选装配置和客户端 Markdown 仍进入完整源码快照与监听，不触发普通编译失效，其余客户端材料只影响原生客户端组。摘要核对逐件读取文件，打包仍独立保留字节快照。每次仍核全部选中包、迁移和部署锁。日志单列 Client 和输入核对的耗时，这段时间包含在编译与核对总耗时内。打包单独计时。固定发行和选装 AI 候选仍按各自流程独立构建。
 
 完成同仓 `npm run dev:prepare` 后，`npm run test:payment-provider-currency`、`npm run test:tenant-integration-default`、`npm run test:integration-connectivity` 和 `npm run test:saas-subscription` 分别核对收单币种、原商户与文件依赖、离线探针和订阅。
 

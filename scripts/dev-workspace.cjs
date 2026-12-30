@@ -68,16 +68,21 @@ function dependencies(publicAi = false) {
   }
   for (const name of ['typescript', 'prisma', 'vite']) ordinary(require.resolve(name + '/package.json', { paths: [root] }));
 }
-function walk(directory, filter = () => true, prefix = '') {
-  const files = new Map();
+function* walkFiles(directory, filter = () => true, prefix = '') {
   for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
     const relative = prefix + item.name, absolute = path.join(directory, item.name);
     if (item.isSymbolicLink()) throw Error('开发材料不能经过链接：' + absolute);
     if (!filter(relative, item.isDirectory())) continue;
-    if (item.isDirectory()) for (const [name, bytes] of walk(absolute, filter, relative + '/')) files.set(name, bytes);
-    else if (item.isFile()) files.set(relative, fs.readFileSync(absolute));
+    if (item.isDirectory()) yield* walkFiles(absolute, filter, relative + '/');
+    else if (item.isFile()) yield [relative, absolute];
   }
-  return files;
+}
+function walk(directory, filter, prefix) {
+  return new Map(Array.from(walkFiles(directory, filter, prefix), ([name, file]) => [name, fs.readFileSync(file)]));
+}
+// 摘要只保留路径和哈希；打包需要的不可变字节快照仍由 walk 单独读取。
+function* fileDigests(directory, filter) {
+  for (const [name, file] of walkFiles(directory, filter)) yield [name, hash(fs.readFileSync(file))];
 }
 function write(file, bytes) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -218,7 +223,7 @@ const sourcePreparationFiles = [
   'scripts/package-rental-host.cjs', 'scripts/rental-platform-build.cjs',
 ];
 
-/** 准备、打包与监听核同一批编译输入和生产工具；派生的 dist/Client/锁不进入摘要。 */
+/** 准备、打包与监听核完整输入和生产工具，编译再按消费范围取值；派生的 dist/Client/锁不进入摘要。 */
 function sourceBuildInputs(selection) {
   const groups = buildGroups(selection);
   const inputs = [...new Set(Object.values(groups).flatMap(group => group.stages).map(([directory]) => directory))].flatMap(directory => [
@@ -231,9 +236,9 @@ function sourceBuildInputs(selection) {
   const snapshot = () => new Map(inputs.map(input => {
     const source = path.join(root, input);
     if (!fs.existsSync(source)) return [input, 'missing'];
-    const files = fs.statSync(source).isDirectory() ? walk(source) : new Map([['', fs.readFileSync(source)]]);
+    const files = fs.statSync(source).isDirectory() ? fileDigests(source) : [['', hash(fs.readFileSync(source))]];
     return [input, hash([...files].sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, bytes]) => name + '\0' + hash(bytes)).join('\n'))];
+      .map(([name, sha]) => name + '\0' + sha).join('\n'))];
   }));
   const signature = (values = snapshot()) => hash(JSON.stringify([...values]));
   return { inputs, signature, snapshot, groups };
@@ -243,10 +248,10 @@ function sourceBuildInputs(selection) {
 function sourceSnapshotSha256() {
   const sourceFiles = new Map();
   for (const directory of json(path.join(root, 'package.json')).workspaces) {
-    for (const [name, bytes] of walk(path.join(root, directory), name =>
+    for (const [name, sha] of fileDigests(path.join(root, directory), name =>
       !/(^|\/)(?:node_modules|dist[^/]*|generated|output|prisma-development[^/]*|\.git)(\/|$)/.test(name)
       && !/(^|\/)(?:core\.manifest\.json|CORE_GUIDE\.md|openapi\.json|\.env[^/]*|tsconfig\.tsbuildinfo)$/.test(name)))
-      sourceFiles.set(directory + '/' + name, hash(bytes));
+      sourceFiles.set(directory + '/' + name, sha);
   }
   for (const file of ['package.json', 'package-lock.json', 'tsconfig.base.json', ...sourcePreparationFiles])
     sourceFiles.set(file, hash(fs.readFileSync(path.join(root, file))));
@@ -304,7 +309,30 @@ function compileCollaboration(args) {
 
 // 摘要只用于本树开发编译。对照真实字节，不能把已有 dist、时间戳或上次锁当作编译成功。
 function compilationInputs(selection, groups, sources) {
-  const common = [...sources].filter(([file]) => !file.endsWith(path.sep + 'src'));
+  const ts = require('typescript');
+  const configurations = Object.fromEntries(Object.entries(groups).map(([name, { stages }]) => {
+    const files = new Map();
+    for (const [directory, config = 'tsconfig.json'] of stages) {
+      const parsed = ts.getParsedCommandLineOfConfigFile(path.join(root, directory, config), {}, { ...ts.sys,
+        readFile(file) {
+          const relative = path.relative(root, ordinary(file));
+          if (!sources.has(relative)) throw Error('编译配置未纳入源码快照与监听：' + relative);
+          files.set(relative, sources.get(relative));
+          return ts.sys.readFile(file);
+        },
+        onUnRecoverableConfigFileDiagnostic(diagnostic) { throw Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n')); },
+      });
+      if (!parsed || parsed.errors.length) throw Error('无法核定普通编译配置：' + path.join(directory, config));
+    }
+    return [name, [...files]];
+  }));
+  const clientSources = 'packages/rental-core/clients';
+  // 所有配置与客户端资产仍进入完整快照和监听；编译只消费本组配置链。
+  // 原生客户端保守核其余全部材料，Markdown 说明只参与打包，不让 README 触发重编。
+  const nativeSources = hash(JSON.stringify([...fileDigests(path.join(root, clientSources), (name, isDirectory) => isDirectory || !name.endsWith('.md'))]
+    .sort(([a], [b]) => a.localeCompare(b))));
+  const common = [...sources].filter(([file]) => !file.endsWith(path.sep + 'src') && file !== clientSources
+    && !/^tsconfig.*\.json$/.test(path.basename(file)));
   const compiler = ordinary(require.resolve('typescript'));
   const installed = path.join(root, 'node_modules/.package-lock.json');
   const clients = ['apps/platform-api/generated/client', 'apps/rental-api/generated/client', 'apps/rental-api/generated/client-ai'];
@@ -312,7 +340,8 @@ function compilationInputs(selection, groups, sources) {
     common, hash(fs.readFileSync(compiler)), fs.existsSync(installed) && hash(fs.readFileSync(installed)),
     clients.map(directory => directoryDigest(directory))]));
   return Object.fromEntries(Object.entries(groups).map(([name, { stages }]) => [name, hash(JSON.stringify([
-    environment, stages.map(([directory]) => sources.get(path.join(directory, 'src'))),
+    environment, stages.map(([directory]) => sources.get(path.join(directory, 'src'))), configurations[name],
+    stages.some(([, config]) => config === 'tsconfig.native-clients.json') ? nativeSources : null,
   ]))]));
 }
 
@@ -321,10 +350,10 @@ function directoryDigest(directory) {
   if (!fs.existsSync(target)) return null;
   if (path.relative(target, ordinary(target))) throw Error('编译目录不能经过链接：' + directory);
   // 两份接口资料由打包工厂重新生成，仍由原包逐字节核对。
-  const files = walk(target, name => directory !== 'packages/rental-core/dist'
-    || !['http-openapi.json', 'http-openapi-portable.json'].includes(name));
-  if (!files.size) return null;
-  return hash(JSON.stringify([...files].map(([name, bytes]) => [name, hash(bytes)]).sort(([a], [b]) => a.localeCompare(b))));
+  const files = [...fileDigests(target, name => directory !== 'packages/rental-core/dist'
+    || !['http-openapi.json', 'http-openapi-portable.json'].includes(name))];
+  if (!files.length) return null;
+  return hash(JSON.stringify(files.sort(([a], [b]) => a.localeCompare(b))));
 }
 
 function groupOutput(stages) {
@@ -439,8 +468,8 @@ function preparePackages(expectedBuildInputSha256, compiledSha256) {
   const rentalRoot = path.join(root, 'packages/rental-core');
   for (const file of ['dist/http-openapi.json', 'dist/http-openapi-portable.json'])
     generated(path.join(rentalRoot, file), rentalHostReleaseOpenApi(file));
-  const files = walk(rentalRoot, relative => /^(?:dist\/|dist-clients\/|src\/|admin\/|clients\/|prisma\/|(?:dist|dist-clients|src|admin|clients|prisma)$|package\.json$|README\.md$|LICENSE$)/u.test(relative));
-  const rental = createRentalManifest({ source, assets: [...files.keys()].filter(name => !['README.md', 'LICENSE'].includes(name)),
+  const files = Array.from(walkFiles(rentalRoot, relative => /^(?:dist\/|dist-clients\/|src\/|admin\/|clients\/|prisma\/|(?:dist|dist-clients|src|admin|clients|prisma)$|package\.json$|README\.md$|LICENSE$)/u.test(relative)), ([name]) => name);
+  const rental = createRentalManifest({ source, assets: files.filter(name => !['README.md', 'LICENSE'].includes(name)),
     contributions: { openapi: 'dist/http-openapi-portable.json' } });
   const additional = [];
   for (const id of selection.coreOrder) {
