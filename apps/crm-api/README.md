@@ -85,6 +85,8 @@ API通过[所选参加者装配](src/automation-participants.ts)登记同一锁�
 
 ## CRM 与多式联运
 
+[关联业务条件观察](src/crm-business-availability.ts)复用当前宿主正式成员目录和 CRM 原客户读取，按人工归还核对、合同名单及履约核对分别检查实际绑定函数。单 CRM 与 CRM＋MM 由同一 [assembly](src/assembly.ts)注入，不导入 Rental。租赁与三方组合由同一原绑定接入 `host.core.session`，租赁部分消费原经营空间权限投影。缺少本用途角色权限时不透露装配情况，停用及未知准入分别显示未启用或待核。观察只表示接线状态，不读取来源对象或返回业务空集合，原依赖继续独立逐对象授权。
+
 仅安装 CRM 和多式联运时，使用两份完整固定包、同一公共 Client 和一份部署锁。两包均须声明租户范围。组合入口沿 [CRM 宿主](src/assembly.ts) 和 [受控选择器](src/companion.ts) 装配 [多式联运](src/multimodal-package.ts)，不加载 Rental、旧 AI 入口或租赁数据库 Client。启动和权限登记会核对包摘要、完整清单、服务入口和运行版本。选中但缺包、锁与实际安装不符或缺少必要参加者时拒绝启动。
 
 在依赖已准备的宿主中先构建并制备材料。

@@ -11,6 +11,7 @@ import { CrmOutreachControlsInputSchema } from "./outreach-delivery-contracts";
 import { CrmOutreachPendingSchema } from "./outreach-feedback-pending-contracts";
 import { CrmLeadOutreachPendingSchema } from "./lead-outreach-feedback-contracts";
 import { CrmDiscoveryFieldsSchema } from "./acquisition-discovery-contracts";
+import { CrmTransportSummarySchema } from "./customer-contracts";
 
 /** 公共转换器故意拒绝 Effects；只显式记录 CRM 已知校验，不静默丢掉未来的新约束。 */
 function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
@@ -44,7 +45,9 @@ function crmOpenApiSchema(schema: z.ZodTypeAny): Record<string, unknown> {
       : schema === CrmDuplicateQuerySchema ? "名称或至少一个联系方式必填；联系值沿原联系点规范化规则验证"
       : schema === CrmOutreachControlsInputSchema ? "已启用安静时段的开始与结束分钟不得相同；跨午夜按原CRM时区解释"
       : schema === CrmOutreachPendingSchema || schema === CrmLeadOutreachPendingSchema ? "linked状态必须包含原关联结果；pending状态不得包含关联结果"
-      : schema === CrmDiscoveryFieldsSchema ? "查询必须包含名称且字段不得重复" : undefined;
+      : schema === CrmDiscoveryFieldsSchema ? "查询必须包含名称且字段不得重复"
+      : schema === CRM_HTTP.agentResearchFindings.response ? "已登记及已核步骤不得超出原计划，步骤序号唯一，待核待办数不得超过本行已读待办数"
+      : schema === CrmTransportSummarySchema ? "不可核类须撤下状态、时间与计数，对应窗口计数留空，另一类观察独立保留" : undefined;
     if (!rule || schema._def.effect.type !== "refinement") throw new Error("CRM OpenAPI 存在未登记的运行时转换或校验");
     return { ...crmOpenApiSchema(schema.innerType()), "x-crm-runtime-validation": rule };
   }
@@ -98,10 +101,14 @@ export function createCrmOpenApi(): CoreOpenApiContribution {
   schemas["crm.Error"] = coreOpenApiSchema(CrmErrorBodySchema);
   for (const [action, definition] of Object.entries(CRM_HTTP)) {
     const name = `crm.${action}`, parameters: unknown[] = [];
+    const convert = (schema: z.ZodTypeAny, part: "Request" | "Response") => {
+      try { return crmOpenApiSchema(schema); }
+      catch (cause) { throw new Error(`CRM OpenAPI ${name}.${part} 无法生成`, { cause }); }
+    };
     const path = `/api/${CRM_HTTP_BASE}/${definition.path.replace(/:([a-zA-Z]+)/g, "{$1}")}`;
     const binary = "binaryResponse" in definition;
     if ("response" in definition) schemas[`${name}.Response`] = { type: "object", required: ["data", "requestId"], properties: {
-      data: crmOpenApiSchema(definition.response), requestId: { type: "string" }
+      data: convert(definition.response, "Response"), requestId: { type: "string" }
     } };
     const operation: Record<string, unknown> = {
       operationId: `crm.${crmHttpActionId(action as keyof typeof CRM_HTTP)}`, summary: definition.summary, security: [{ bearerAuth: [] }],
@@ -122,7 +129,7 @@ export function createCrmOpenApi(): CoreOpenApiContribution {
       }
     };
     if ("body" in definition) {
-      schemas[`${name}.Request`] = crmOpenApiSchema(definition.body);
+      schemas[`${name}.Request`] = convert(definition.body, "Request");
       operation.requestBody = { required: true, content: json(`${name}.Request`) };
     }
     if ("params" in definition) {

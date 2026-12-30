@@ -33,6 +33,7 @@ import { createPlatformCollaboration, createCollaborationRetention } from "@rent
 import type { CrmCompanion } from "./companion";
 import { createCrmTransportReads, withMultimodalCustomerLink } from "./multimodal-customer-link";
 import { createCustomerTransportReview } from "./crm-transport";
+import { createCustomerBusinessAvailability } from "./crm-business-availability";
 import { composeSelectedAutomationParticipants } from "./automation-participants";
 import { createCrmCoreRemovalSource, type CrmAgentRemovalReader } from "./core-removal";
 
@@ -181,7 +182,10 @@ export function composeCrmApplication(database: PlatformDatabaseClient, input: C
   const exports = createCrmExportRuntime<PublicDatabaseTransaction>({ jobs: crm.exportJobs, files, ...(fileAssets ? { fileAssets } : {}) });
   const transportReview = transportReads && createCustomerTransportReview<PublicDatabaseTransaction>(transportReads,
     work => database.$transaction(work, { isolationLevel: "ReadCommitted" }));
-  return { crm: { ...crm, attachments, imports, exports, transportReview }, companion, clientHttp, collaboration, transportReads,
+  const businessAvailability = createCustomerBusinessAvailability({ customers: crm.customers, session: application.session, deployment,
+    assembled: () => ({ rental_returns: false, transport_contracts: typeof transportReview === "function" && typeof transportReads?.listOn === "function",
+      transport_fulfilment: typeof transportReview === "function" && typeof transportReads?.readOn === "function" }) });
+  return { crm: { ...crm, attachments, imports, exports, transportReview, businessAvailability }, companion, clientHttp, collaboration, transportReads,
     automation, outreachWorker, acquisitionDiscoveryWorker, application, packages: composePlatformCorePackageAssembly<PublicDatabaseTransaction>({
     ...packageOptions, database: dependencies.database, users: dependencies.users, catalogue,
     audit: createPlatformCorePackageAudit<PublicDatabaseTransaction>()

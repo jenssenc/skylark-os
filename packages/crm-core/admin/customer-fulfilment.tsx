@@ -8,6 +8,7 @@ import { CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterPageSchema,
   CrmRenewalReviewSchema, CrmTransportReviewSchema, type CrmCustomer, type CrmTransportReview } from "@rental-os/crm-core/contracts";
 import { Reading, useLabels, subscribe, visible } from "./record-reading";
 import { CustomerRentalFollowup } from "./rental-followup";
+import { LinkedBusiness, canReviewLinkedBusiness } from "./business-availability";
 
 type Source = { customer: CrmCustomer; scope: string };
 type Summary = NonNullable<CrmTransportReview["selected"]>;
@@ -90,6 +91,7 @@ function ContractSelection({ contracts, selection, onLost }: { contracts: readon
 }
 function Transport({ customer, scope }: Source) {
   const { text, time } = useLabels(), [selection, setSelection] = useState<string>();
+  const cores = useCoreSession(), fulfilment = canReviewLinkedBusiness(cores.data, "transport_fulfilment");
   const [listVersion, setListVersion] = useState(0), [failed, setFailed] = useState(false);
   const reset = useCallback(() => { setSelection(undefined); setListVersion(value => value + 1); }, []);
   const forget = useCallback(() => { setSelection(undefined); setFailed(true); }, []);
@@ -111,33 +113,38 @@ function Transport({ customer, scope }: Source) {
         <ContractSelection contracts={data.contracts} selection={selection} onLost={forget} />
         <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
           : text("已关联且有权查看的确认合同", "Linked and accessible confirmed contracts")}</p>
-        {!data.contracts.length && <p>{text("本次未读到可核对的合同，不能据此判断客户已停止发运。", "No contract was available. Shipping activity remains unknown.")}</p>}
+        {!data.contracts.length && <p>{data.coverage === "complete"
+          ? text("本次已核对的获权合同集合为空，不能据此判断客户全部业务或已停止发运。", "The authorized contract set checked in this read is empty. This does not cover all business or establish a shipping halt.")
+          : text("本次未读到可核对的合同，覆盖仍待核，不能据此判断客户已停止发运。", "No contract was available. Coverage and shipping activity remain unverified.")}</p>}
         <p className="crm-uxd-note">{text("当前名单没有可比期间和全部发运覆盖，销售沉默不能证明客户停运或成交恢复。",
           "This list does not cover comparable periods or all shipments. Sales silence does not establish a shipping halt or resumed trade.")}</p>
         {data.contracts.map(row => <article className="crm-followup-item" key={row.selection}>
           <div className="crm-followup-head"><strong>{row.internalNumber} · v{row.orderRevision}</strong>
-            <Button onClick={() => { if (visible()) { setFailed(false); setSelection(value => value === row.selection ? undefined : row.selection); } }}>
-              {selection === row.selection ? text("收起履约", "Hide fulfilment") : text("核对履约", "Review fulfilment")}</Button></div>
+            {fulfilment && <Button onClick={() => { if (visible() && cores.isCurrent("multimodal")) { setFailed(false); setSelection(value => value === row.selection ? undefined : row.selection); } }}>
+              {selection === row.selection ? text("收起履约", "Hide fulfilment") : text("核对履约", "Review fulfilment")}</Button>}
+          </div>
           <span>{text("客户确认合同", "Contract accepted")} · {time(row.acceptedAt, "UTC")} · UTC</span>
           <ContractTiming row={row} />
           <TransportLinks source={row} />
-          {selection === row.selection && <Reading key={row.selection} title={text("所选合同履约", "Selected contract fulfilment")}
-            scope={JSON.stringify([scope, listVersion])} path={"/customers/" + customer.id + "/transport-review"}
-            body={{ expectedRevision: customer.revision, selection }} schema={CrmTransportReviewSchema}
-            onUnavailable={invalidate}
-            matches={detail => detail.customerId === customer.id && detail.revision === customer.revision
-              && detail.selected?.selection === row.selection && detail.selected.enterpriseId === row.enterpriseId
-              && detail.selected.orderId === row.orderId && detail.selected.orderRevision === row.orderRevision
-              && detail.selected.acceptedAt === row.acceptedAt && detail.contracts.filter(item => item.selection === row.selection
-                && item.enterpriseId === row.enterpriseId && item.orderId === row.orderId && item.orderRevision === row.orderRevision
-                && item.acceptedAt === row.acceptedAt).length === 1}
-            unavailable={<p role="status">{text("履约依据暂不可核实或读权已变化。合同名单仍单独核权，请返回原单或重新选择。",
-              "Fulfilment is unavailable or access has changed. The contract list is checked separately. Open the original order or choose again.")}</p>}>
-            {detail => detail.selected && <>
-              <p>{text("履约观察时间", "Fulfilment observed")} · {time(detail.observedAt, "UTC")} · UTC</p>
-              <TransportStatus summary={detail.selected} />
-            </>}
-          </Reading>}
+          {fulfilment && selection === row.selection && <LinkedBusiness customer={customer} use="transport_fulfilment" scope={scope}>
+            {availability => <Reading key={row.selection} title={text("所选合同履约", "Selected contract fulfilment")}
+              scope={JSON.stringify([availability, listVersion])} path={"/customers/" + customer.id + "/transport-review"}
+              body={{ expectedRevision: customer.revision, selection }} schema={CrmTransportReviewSchema}
+              onUnavailable={invalidate}
+              matches={detail => detail.customerId === customer.id && detail.revision === customer.revision
+                && detail.selected?.selection === row.selection && detail.selected.enterpriseId === row.enterpriseId
+                && detail.selected.orderId === row.orderId && detail.selected.orderRevision === row.orderRevision
+                && detail.selected.acceptedAt === row.acceptedAt && detail.contracts.filter(item => item.selection === row.selection
+                  && item.enterpriseId === row.enterpriseId && item.orderId === row.orderId && item.orderRevision === row.orderRevision
+                  && item.acceptedAt === row.acceptedAt).length === 1}
+              unavailable={<p role="status">{text("履约依据暂不可核实或读权已变化。合同名单仍单独核权，请返回原单或重新选择。",
+                "Fulfilment is unavailable or access has changed. The contract list is checked separately. Open the original order or choose again.")}</p>}>
+              {detail => detail.selected && <>
+                <p>{text("履约观察时间", "Fulfilment observed")} · {time(detail.observedAt, "UTC")} · UTC</p>
+                <TransportStatus summary={detail.selected} />
+              </>}
+            </Reading>}
+          </LinkedBusiness>}
         </article>)}
       </>}
     </Reading>
@@ -152,7 +159,9 @@ function Rental({ customer, scope }: Source) {
     {data => <>
       <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.mappingCoverage === "partial" ? text("仅部分关联可核实", "Partial link coverage")
         : text("已明确关联的可读订单", "Explicitly linked readable orders")}</p>
-      {!data.orders.length && <p>{text("本次没有可核对的关联订单。", "No linked orders available for this review.")}</p>}
+      {!data.orders.length && <p>{data.mappingCoverage === "complete"
+        ? text("本次已核对的显式关联集合为空，不代表没有其他订单或预订。", "The explicit link set checked in this read is empty. Other orders or bookings remain unknown.")
+        : text("本次没有可核对的关联订单，关联覆盖仍待核。", "No linked orders were available. Link coverage remains unverified.")}</p>}
       {data.orders.map(row => <article className="crm-followup-item" key={row.hash}>
         <strong>{row.returnDue?.state === "pending" ? (row.returnDue.at < data.observedAt ? text("已过应还时间", "Past due") : text("应还时间", "Due")) + " · " + time(row.returnDue.at, "UTC") + " · UTC"
           : row.returnDue?.state === "not_pending" ? text("此单当前不在待还范围", "Return not pending") : text("应还时间待核实", "Return date unverified")}</strong>
@@ -169,21 +178,27 @@ function Rental({ customer, scope }: Source) {
 export function CustomerFulfilment({ customer, matterCheck = false }: { customer: CrmCustomer; matterCheck?: boolean }) {
   const cores = useCoreSession(), host = useCorePageHost(), { text } = useLabels();
   const active = useSyncExternalStore(subscribe, visible, () => false), [expanded, setExpanded] = useState(matterCheck);
-  const rental = cores.canAccess("rental", []), transport = cores.canAccess("multimodal", []);
-  if (!active || cores.error || !cores.data || !rental && !transport) return null;
+  const rental = canReviewLinkedBusiness(cores.data, "rental_returns"), transport = canReviewLinkedBusiness(cores.data, "transport_contracts");
+  if (!active) return null;
   const scope = (coreId: string) => JSON.stringify([host.lifetimeKey, customer.tenantId, customer.id, customer.revision,
-    cores.data?.subjectId, cores.data?.cores.find(entry => entry.core.id === coreId)]);
+    cores.data?.subjectId, cores.data?.cores.find(entry => entry.core.id === "crm"), cores.data?.cores.find(entry => entry.core.id === coreId)]);
   const rentalKey = scope("rental"), transportKey = scope("multimodal");
   return <section className="crm-uxd-stack">
     <div className="crm-followup-head"><h3 className="crm-uxd-card-title">{text("关联业务", "Linked business")}</h3>
       <Button aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? text("收起", "Collapse") : text("核对履约", "Review fulfilment")}</Button></div>
     {expanded && <>
       {!matterCheck && <MatterChoices customer={customer} scope={JSON.stringify([rentalKey, transportKey])} />}
+      <p className="crm-uxd-note">{text("关联业务按当前角色、人工只读用途和本宿主实际接线分别核对。未显示或暂不可核的来源不表示没有业务，原事项、答复期限与手工工作仍可继续。",
+        "Linked business is checked by current role, manual read purpose and actual host assembly. Hidden or unavailable sources do not establish an absence of business. Original requests, reply commitments and manual work remain available.")}</p>
       {rental && transport && <p className="crm-uxd-note">{text("这里只核对同一客户的业务。是否属于同一项目、能否更改时间，需查双方原单。",
         "These records share a customer. Verify project links and any schedule changes in the original orders.")}</p>}
-      {transport && <Transport key={transportKey} customer={customer} scope={transportKey} />}
-      {rental && <>
-        <Rental key={rentalKey} customer={customer} scope={rentalKey} />
+      {transport && <LinkedBusiness key={transportKey} customer={customer} use="transport_contracts" scope={transportKey}>
+        {availability => <Transport customer={customer} scope={availability} />}
+      </LinkedBusiness>}
+      {rental && <LinkedBusiness key={rentalKey} customer={customer} use="rental_returns" scope={rentalKey}>
+        {availability => <Rental customer={customer} scope={availability} />}
+      </LinkedBusiness>}
+      {rental && !cores.error && cores.isCurrent("rental") && <>
         <CustomerRentalFollowup key={"followup:" + rentalKey} customer={customer} scope={rentalKey} />
       </>}
     </>}

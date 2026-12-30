@@ -1,6 +1,6 @@
 /** CRM 只在部署锁选中时加载。共享宿主用公共参加者接线，不读取未安装 CRM 的声明或实现。 */
 import type { DynamicModule, FactoryProvider, ModuleMetadata } from "@nestjs/common";
-import type { CoreDeploymentLock, CoreServerContribution, coreOpenApiSchema } from "@rental-os/core-contracts";
+import type { CoreDeploymentLock, CoreServerContribution, CoreSessionContext, coreOpenApiSchema } from "@rental-os/core-contracts";
 import type { AutomationRuleDefinition } from "@rental-os/core-contracts/automation";
 import type { CoreServiceIdentityAuthority } from "@rental-os/core-contracts/service-identities";
 import type { AutomationCoreParticipants, AutomationEventHandoff, createPlatformAutomation } from "@rental-os/platform-server/automation";
@@ -48,6 +48,7 @@ export interface CrmHostSelection {
     database: RentalHostCoreContext["database"];
     identities: RentalHostCoreContext["users"];
     source: ReturnType<typeof createRentalServiceCompletion>;
+    session?(): Promise<CoreSessionContext>;
   }, aiCipher?: import("@rental-os/platform-server").SecretBox): CrmHostConnection;
   openapi: NonNullable<Parameters<typeof createRentalHostOpenApi>[2]>[number];
   serviceOpenapi: { coreId: "crm"; operation: "service.recorded"; schema: ReturnType<typeof coreOpenApiSchema> };

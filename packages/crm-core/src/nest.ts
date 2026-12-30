@@ -123,6 +123,8 @@ export interface CrmHttpApplication { service: CrmSettingsService; customers: Cr
       eventKey: string): Promise<z.infer<typeof CRM_HTTP.renewalWakeupReceipt.response>>;
   };
   returnWindow?(principal: CorePrincipal, query: z.infer<typeof CRM_HTTP.returnWindow.body>): Promise<z.infer<typeof CRM_HTTP.returnWindow.response>>;
+  businessAvailability?(principal: CorePrincipal, customerId: string, query: z.infer<typeof CRM_HTTP.customerBusinessAvailability.body>):
+    Promise<z.infer<typeof CRM_HTTP.customerBusinessAvailability.response>>;
   transportReview?(principal: CorePrincipal, customerId: string, query: z.infer<typeof CRM_HTTP.customerTransportReview.body>):
     Promise<z.infer<typeof CRM_HTTP.customerTransportReview.response>>;
   renewalReview?(principal: CorePrincipal, customerId: string, query: z.infer<typeof CRM_HTTP.customerRenewalReview.body>): Promise<CrmRenewalReview>;
@@ -171,6 +173,7 @@ const customerAccessToken = Symbol("crm.customerAccess");
 const renewalReviewToken = Symbol("crm.renewalReview");
 const returnWindowToken = Symbol("crm.returnWindow");
 const transportReviewToken = Symbol("crm.transportReview");
+const businessAvailabilityToken = Symbol("crm.businessAvailability");
 const renewalTasksToken = Symbol("crm.renewalTasks");
 const researchTasksToken = Symbol("crm.researchTasks");
 const reminderInboxToken = Symbol("crm.reminderInbox");
@@ -233,7 +236,8 @@ export class CrmController {
     @Inject(returnWindowToken) private readonly readReturns: CrmHttpApplication["returnWindow"] | null = null,
     @Inject(CrmCustomerMatterService) private readonly customerMatters: CrmCustomerMatterService | null = null,
     @Inject(researchTasksToken) private readonly researchTasks: CrmHttpApplication["researchTasks"] | null = null,
-    @Inject(transportReviewToken) private readonly readTransport: CrmHttpApplication["transportReview"] | null = null) {}
+    @Inject(transportReviewToken) private readonly readTransport: CrmHttpApplication["transportReview"] | null = null,
+    @Inject(businessAvailabilityToken) private readonly businessAvailability: CrmHttpApplication["businessAvailability"] | null = null) {}
   private renewalRuntime() {
     if (!this.renewalTasks) throw new ServiceUnavailableException("当前宿主未装配续租任务");
     return this.renewalTasks;
@@ -1963,6 +1967,18 @@ export class CrmController {
       return this.readReturns(who, CRM_HTTP.returnWindow.body.parse(body));
     });
   }
+  @Post(CRM_HTTP.customerBusinessAvailability.path) @HttpCode(200)
+  customerBusinessAvailability(@Param() params: unknown, @Body() body: unknown) {
+    return this.invoke(async who => {
+      if (who.audience !== "operator") throw new CrmError("denied", "仅限获权成员核对关联业务");
+      if (!this.businessAvailability) throw new ServiceUnavailableException("当前宿主未提供关联业务接线观察，仍可沿原手工业务办理");
+      const route = CRM_HTTP.customerBusinessAvailability, { customerId } = route.params.parse(params), query = route.body.parse(body);
+      const result = route.response.parse(await this.businessAvailability(who, customerId, query));
+      if (result.tenantId !== who.tenantId || result.subjectId !== who.subjectId || result.customerId !== customerId
+        || result.revision !== query.expectedRevision || result.use !== query.use) throw new ServiceUnavailableException("关联业务观察已变化，请重新核对");
+      return result;
+    });
+  }
   @Post(CRM_HTTP.customerTransportReview.path) @HttpCode(200)
   customerTransportReview(@Param() params: unknown, @Body() body: unknown) {
     return this.invoke(async who => {
@@ -2275,6 +2291,7 @@ export class CrmHttpModule {
       { provide: renewalReviewToken, useValue: null },
       { provide: returnWindowToken, useValue: null },
       { provide: transportReviewToken, useValue: null },
+      { provide: businessAvailabilityToken, useValue: null },
       { provide: researchTasksToken, useValue: null },
       { provide: renewalTasksToken, useValue: null }
     ] };
@@ -2324,6 +2341,7 @@ export class CrmHttpModule {
       { provide: renewalReviewToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.renewalReview ?? null },
       { provide: returnWindowToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.returnWindow ?? null },
       { provide: transportReviewToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.transportReview ?? null },
+      { provide: businessAvailabilityToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.businessAvailability ?? null },
       { provide: researchTasksToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.researchTasks ?? null },
       { provide: renewalTasksToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.renewalTasks ?? null },
       { provide: reminderInboxToken, inject: [applicationToken], useFactory: (app: CrmHttpApplication) => app.reminderInbox ?? null },

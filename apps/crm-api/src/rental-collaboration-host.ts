@@ -158,7 +158,7 @@ export function createRentalCrmCollaborationHost<Binding>(driver: RentalCrmHostD
       workspacePrincipals: host.rental.authSource, access: new PlatformCoreAccess(host.coreReadSources.term, host.catalogue.availability,
         tx => host.coreReadSources.catalogueForTransaction(tx).availability), handoff: requireHandoff });
     const connection = crmSetup && crmBinding?.coreId === "crm" ? crmSetup.connect(crmBinding, {
-      database: input.database, identities: host.rental.authSource, source
+      database: input.database, identities: host.rental.authSource, source, session: host.core.session
     }, driver.prepareCrm ? host.rental.secrets : undefined) : undefined;
     const rentalAutomation = connection?.cores ?? createRentalAutomationParticipants(source);
     const retention = createCollaborationRetention<Tx>();

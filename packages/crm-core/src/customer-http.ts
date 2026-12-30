@@ -1,10 +1,14 @@
 /** 客户HTTP合同与政策同源。列表查询通过POST读取以保持严格数值schema；不创建业务。 */
 import { z } from "zod";
-import { CrmReturnWindowQuerySchema, CrmReturnWindowSchema, CrmTransportQuerySchema, CrmTransportReviewSchema } from "./customer-contracts";
+import { CrmReturnWindowQuerySchema, CrmReturnWindowSchema, CrmTransportQuerySchema, CrmTransportReviewSchema,
+  CrmLinkedBusinessAvailabilityQuerySchema, CrmLinkedBusinessAvailabilitySchema } from "./customer-contracts";
 import { CrmIdSchema, CrmRenewalQuerySchema, CrmRenewalReviewSchema } from "./contracts";
 import { CreateCrmCustomerSchema, CrmCustomerOptionsSchema, CrmCustomerPageSchema, CrmCustomerQuerySchema, CrmCustomerReceiptLookupSchema,
   CrmCustomerReceiptSchema, CrmCustomerSchema, UpdateCrmCustomerSchema } from "./customer-contracts";
 export const CRM_CUSTOMER_HTTP = {
+  customerBusinessAvailability: { method: "POST", path: "customers/:customerId/business-availability", resource: "customer", permission: "read",
+    purpose: "business", startsNewBusiness: false, summary: "按当前成员与人工只读用途核对宿主关联业务接线，不授予对象读权",
+    params: z.object({ customerId: CrmIdSchema }).strict(), body: CrmLinkedBusinessAvailabilityQuerySchema, response: CrmLinkedBusinessAvailabilitySchema },
   customerTransportReview: { method: "POST", path: "customers/:customerId/transport-review", resource: "customer", permission: "read",
     purpose: "business", startsNewBusiness: false, summary: "选择本企业已确认的运输合同并按原权限核对异常与签收",
     params: z.object({ customerId: CrmIdSchema }).strict(), body: CrmTransportQuerySchema, response: CrmTransportReviewSchema },

@@ -1,5 +1,6 @@
 import { createCrmPlatformData } from "./crm-platform-data";
 import { createCustomerTransportReview } from "./crm-transport";
+import { createCustomerBusinessAvailability } from "./crm-business-availability";
 /** 已选 CRM 的固定包、唯一绑定和原协作参加者。未选择时不加载；不另造业务服务或自动发布规则。 */
 import { PlatformCoreAccess } from "@rental-os/platform-core-host";
 import * as rentalCollaboration from "@rental-os/rental-core/collaboration";
@@ -25,6 +26,7 @@ class BoundCrmHost implements CrmBinding {
   renewalReview?: CrmHttpApplication["renewalReview"];
   returnWindow?: CrmHttpApplication["returnWindow"];
   transportReview?: CrmHttpApplication["transportReview"];
+  businessAvailability?: CrmHttpApplication["businessAvailability"];
   renewalTasks?: RenewalTasks;
   researchTasks?: CrmHttpApplication["researchTasks"];
   constructor(readonly host: CrmPlatformHost<Tx>) {}
@@ -93,8 +95,13 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
   };
   return { setup,
     connect(binding, input, aiCipher) {
-      if (!handoff || !bound || binding !== bound || connection) throw new Error("CRM协作须连接同宿主唯一原绑定");
+      if (!handoff || !bound || !memberContext || binding !== bound || connection) throw new Error("CRM协作须连接同宿主唯一原绑定");
       const connected = bound;
+      if (input.session) connected.businessAvailability = createCustomerBusinessAvailability({
+        customers: connected.host.customers, session: input.session, deployment: memberContext.deployment, assembled: () => ({
+          rental_returns: typeof connected.renewalReview === "function",
+          transport_contracts: typeof connected.transportReview === "function",
+          transport_fulfilment: typeof connected.transportReview === "function" }) });
       connection = collaboration.createCrmServiceCollaboration<Tx>({ ...input, manifest: fixed.manifest, handoff,
         object: bound.host.collaborationObjects, timeline: bound.host.timeline, serviceReads: bound.host.serviceReads });
       if (!connection.services) throw new Error("固定CRM组合缺少显式服务事实读口");
@@ -177,7 +184,8 @@ export function prepareCrmHost(lock: Parameters<PrepareCrmHost>[0], handoff: Par
         const binding = options.useFactory(host);
         if (!(binding instanceof BoundCrmHost)) throw new Error("CRM HTTP缺少由同一适配器创建的原绑定");
         return { ...binding.host, renewalReview: binding.renewalReview, renewalTasks: binding.renewalTasks,
-          returnWindow: binding.returnWindow, researchTasks: binding.researchTasks, transportReview: binding.transportReview };
+          returnWindow: binding.returnWindow, researchTasks: binding.researchTasks, transportReview: binding.transportReview,
+          businessAvailability: binding.businessAvailability };
       } });
     }
   };

@@ -23,6 +23,17 @@ export type CrmCustomer = z.infer<typeof CrmCustomerSchema>;
 // 续租准备只接受原版本和用户明确勾选的来源。日期字段由用户指定，不推定续租资格或应还日。
 const renewalHash = z.string().regex(/^[a-f0-9]{64}$(?![\s\S])/);
 const renewalTime = z.string().datetime({ precision: 3 });
+/** 仅声明关联资料的人工只读用途与最低角色条件。宿主核真实接线，原业务仍逐对象核权。 */
+export const CRM_LINKED_BUSINESS_READS = {
+  rental_returns: { coreId: "rental", permissions: ["rental:order:view"] },
+  transport_contracts: { coreId: "multimodal", permissions: ["multimodal:enterprise:read", "multimodal:parties:read", "multimodal:orders:read"] },
+  transport_fulfilment: { coreId: "multimodal", permissions: ["multimodal:enterprise:read", "multimodal:parties:read", "multimodal:orders:read", "multimodal:exceptions:read"] }
+} as const;
+export const CrmLinkedBusinessUseSchema = z.enum(["rental_returns", "transport_contracts", "transport_fulfilment"]);
+export const CrmLinkedBusinessAvailabilityQuerySchema = z.object({ expectedRevision: CrmRevisionSchema, use: CrmLinkedBusinessUseSchema }).strict();
+export const CrmLinkedBusinessAvailabilitySchema = z.object({ tenantId: CrmIdSchema, subjectId: CrmMemberIdSchema,
+  customerId: CrmIdSchema, revision: CrmRevisionSchema, use: CrmLinkedBusinessUseSchema,
+  state: z.enum(["available", "not_enabled", "not_assembled", "unavailable", "hidden"]), observationHash: renewalHash }).strict();
 /** 选择键只定位本次可见合同，不能据此推导企业关系或取得运输读权。
  * 只显示原单确认、异常、签收的有限摘要。计数缺失表示覆盖不足。 */
 export const CrmTransportQuerySchema = z.object({ expectedRevision: CrmRevisionSchema, selection: renewalHash.optional() }).strict();
