@@ -2,6 +2,7 @@
  * executors own real tool calls; models use the same Gateway and its original
  * dispatch records. Nothing here registers HTTP or starts a provider. */
 import type { Prisma } from '@prisma/client';
+import type { AiTaskRunnerStepPlan } from '@rental-os/platform-server/ai-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
 import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftReceipt, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './runtime/capability-execution-channel';
@@ -40,6 +41,7 @@ export interface TaskApprovedCommitPort {
     & { expectedRevision: string; approvalProof: NonNullable<ApprovedCommitStep<unknown>['approvalProof']> }>;
   coreReceipts: CoreOriginalCommitReceiptPort<Prisma.InputJsonValue>;
   /** Read the persisted original business locator under current read rights.
+   * Required for new commits; omission keeps old authorized reads available.
    * Never reuse readInputIn's work/approval authority or derive a new key. */
   readReferenceIn?(transaction: Prisma.TransactionClient, step: TaskOriginalResultBinding): Promise<OriginalCommitOperationReference>;
 }
@@ -69,14 +71,38 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
 }) {
   if (!isStrictAiTaskTransactionBoundary(input?.transactions) || typeof input.actions?.resolve !== 'function'
     || typeof input.execution?.authorize !== 'function' || typeof input.tools?.resolve !== 'function'
+    || typeof input.planAuthority?.authorize !== 'function' || typeof input.planAuthority.authorizePreparation !== 'function'
     || input.invocations && typeof input.dispatchEvidence?.readDispatch !== 'function')
     throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-  const { db, scopes, transactions, planAuthority, controlResourceOrigin, monotonic, dispatchEvidence } = input;
+  const { db, scopes, transactions, controlResourceOrigin, monotonic, dispatchEvidence } = input;
+  let commits: TaskCommitExecution | undefined;
+  const declaredCommitTools = new Set((input.capabilities?.registeredCapabilities ?? [])
+    .filter(item => item.coreId === input.capabilities!.preset.coreId && item.effectLevel === 'commit')
+    .map(item => JSON.stringify([item.tool.code, item.tool.version])));
+  const assertCommitAdmission = (steps: readonly AiTaskRunnerStepPlan[]) => {
+    for (const step of steps) {
+      const selected = commits?.forTool(step.toolCode, step.toolVersion);
+      if (!selected && declaredCommitTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
+        throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    }
+  };
+  const originalAuthority = input.planAuthority;
+  const authorize = originalAuthority.authorize.bind(originalAuthority),
+    authorizePreparation = originalAuthority.authorizePreparation.bind(originalAuthority);
+  // The Runner reserves time/step charges before entering the effect adapter.
+  // Apply assembly admission at the original work/preparation proof, while
+  // accounting and historical receipt reads keep their original-only route.
+  const planAuthority: Resources['planAuthority'] = { ...originalAuthority,
+    async authorize(...args) { assertCommitAdmission(args[0].steps); return authorize(...args); },
+    async authorizePreparation(...args) { assertCommitAdmission(args[0].steps); return authorizePreparation(...args); },
+    prepareGoalPlan: originalAuthority.prepareGoalPlan?.bind(originalAuthority),
+    authorizeGoalPlan: originalAuthority.authorizeGoalPlan?.bind(originalAuthority),
+    authorizeReplan: originalAuthority.authorizeReplan?.bind(originalAuthority) };
   const wall = input.wall ?? (() => new Date());
   const tasks = new TaskPersistenceRepository(db, input.actions, wall, transactions);
   const evidence = new TaskRunEvidenceRepository(db, scopes, planAuthority, wall, monotonic,
     dispatchEvidence, controlResourceOrigin, transactions, true);
-  const { plans, resources } = createPublicAiTaskRunnerResources({ ...input, wall, tasks, bindEffectEvidence(observe) {
+  const { plans, resources } = createPublicAiTaskRunnerResources({ ...input, planAuthority, wall, tasks, bindEffectEvidence(observe) {
     evidence.bindToolActivityObserver(observe);
     return evidence;
   } });
@@ -86,7 +112,6 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
     resolveExecutionContext: TaskApprovedCommitConfiguration['resolveExecutionContext'];
     fence: TaskApprovedCommitConfiguration['fence'];
   }>();
-  let commits: TaskCommitExecution | undefined;
   if (input.commits) {
     const configured = input.commits;
     if (!channel || !Array.isArray(configured.ports) || !configured.ports.length || configured.ports.length > 64)
@@ -124,16 +149,9 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
               readOriginalReceiptIn: receipts.readOriginalReceiptIn.bind(receipts),
               assertNotCommittedInTransaction: receipts.assertNotCommittedInTransaction.bind(receipts) } });
       }
-      if (!ready || typeof port.readInputIn !== 'function' || typeof receipts?.resolveReconcileRead !== 'function'
-        || typeof receipts.readOriginalReceipt !== 'function' || typeof receipts.readOriginalReceiptIn !== 'function'
-        || typeof receipts.assertNotCommittedInTransaction !== 'function') continue;
-      const originalRead = receipts.resolveReconcileRead(capability);
-      if (!originalRead || originalRead.id !== descriptor.reconcileRead.id || originalRead.version !== descriptor.reconcileRead.version) continue;
-      selected.set(key, { capability, readInputIn: port.readInputIn.bind(port), coreReceipts: {
-        resolveReconcileRead: receipts.resolveReconcileRead.bind(receipts),
-        readOriginalReceipt: receipts.readOriginalReceipt.bind(receipts),
-        readOriginalReceiptIn: receipts.readOriginalReceiptIn.bind(receipts),
-        assertNotCommittedInTransaction: receipts.assertNotCommittedInTransaction.bind(receipts) } });
+      const originalRead = originalCommitReads.get(JSON.stringify([capability.id, capability.version]));
+      if (!ready || !originalRead || typeof port.readInputIn !== 'function') continue;
+      selected.set(key, { capability, readInputIn: port.readInputIn.bind(port), coreReceipts: originalRead.coreReceipts });
     }
     commits = {
       forTool(code, version) {
