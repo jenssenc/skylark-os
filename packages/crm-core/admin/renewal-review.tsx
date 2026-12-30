@@ -795,7 +795,7 @@ function CustomerSelection(props: AgentPreparationProps) {
       <MappingCandidate definitionId="rental.service-followup" definitionVersion={1}
         source={{ coreId: "rental", workSourceId: "orders", objectType: "order" }}
         target={{ coreId: CRM_CORE_ID, objectType: "customer", objectId: customer.id, revision: String(customer.revision) }}
-        fieldLabels={{ source: { status: text("订单状态", "Order status"), completedAt: text("结算时间", "Settled") },
+        fieldLabels={{ source: { status: text("订单状态", "Order status"), completedAt: text("服务完成时间", "Service completed") },
           target: { name: text("客户名称", "Customer"), kind: text("客户类型", "Type"), lifecycle: text("经营阶段", "Lifecycle") } }}
         current={current} onRecorded={() => {
           // 原范围随映射版本失效，必须重新读取后由本人选择本次订单。

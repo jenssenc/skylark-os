@@ -7,6 +7,7 @@ import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterPageSchema,
   CrmRenewalReviewSchema, CrmTransportReviewSchema, type CrmCustomer, type CrmTransportReview } from "@rental-os/crm-core/contracts";
 import { Reading, useLabels, subscribe, visible } from "./record-reading";
+import { CustomerRentalFollowup } from "./rental-followup";
 
 type Source = { customer: CrmCustomer; scope: string };
 type Summary = NonNullable<CrmTransportReview["selected"]>;
@@ -153,7 +154,10 @@ export function CustomerFulfilment({ customer, matterCheck = false }: { customer
       {rental && transport && <p className="crm-uxd-note">{text("这里只核对同一客户的业务。是否属于同一项目、能否更改时间，需查双方原单。",
         "These records share a customer. Verify project links and any schedule changes in the original orders.")}</p>}
       {transport && <Transport key={transportKey} customer={customer} scope={transportKey} />}
-      {rental && <Rental key={rentalKey} customer={customer} scope={rentalKey} />}
+      {rental && <>
+        <Rental key={rentalKey} customer={customer} scope={rentalKey} />
+        <CustomerRentalFollowup key={"followup:" + rentalKey} customer={customer} scope={rentalKey} />
+      </>}
     </>}
   </section>;
 }
