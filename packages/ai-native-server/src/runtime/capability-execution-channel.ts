@@ -630,6 +630,13 @@ export type DraftStepBinding = Omit<CommitStepBinding, 'planVersion' | 'lease'> 
   checkpoints: readonly string[];
 }>;
 
+/** A legacy Run may lack a GoalSpec. Its exact tool and input still belong
+ * to the registered Step; never invent a PlanGraph revision or an approval. */
+export type FastStepBinding = Omit<DraftStepBinding, 'planRevision'> & Readonly<{
+  planRevision: number | null;
+  audience: AiExecutionContext['audience'];
+}>;
+
 /** Business operation and Step identifiers need not be identical. A Core
  * resolves the business key and the base revision from its frozen input. */
 export type DraftSaveBasis = Readonly<{
@@ -662,6 +669,10 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
   readCurrentTenantConfig(tx?: CommitTx): Promise<RuntimeTenantConfigurationSnapshot | null>;
   readCurrentPrincipal(tx?: CommitTx): Promise<RuntimePrincipalSnapshot>;
   readHostReadiness(tx?: CommitTx): Promise<RuntimeHostReadiness>;
+  /** Required for guarded Runner reads. Resolve the original input and its
+   * proofs under current object/field rights. No write or second dispatch. */
+  readFastInput?(step: FastStepBinding, principal: RuntimePrincipalSnapshot, signal?: AbortSignal):
+    Promise<Omit<FastPathExecutionRequest<unknown>, 'capability' | 'signal'>>;
   /** Read the original decision and checkpoint records using current authority.
    * For conditional policies the owner also evaluates whether approval applies.
    * Throws on missing, revoked, stale or mismatched evidence. */
@@ -674,6 +685,7 @@ export interface CapabilityExecutionPorts<CommitTx extends object = object> {
     idempotencyKey?: string;
     expectedRevision?: number | string;
     approvalRequired: boolean;
+    fastStep?: FastStepBinding;
     draftStep?: DraftStepBinding;
     commitStep?: CommitStepBinding;
     originalApproval?: OriginalCommitApprovalBinding;
@@ -783,12 +795,14 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
   const uncertain = (error: unknown) => defaultUncertainCommitError(error) || ports.isUncertainCommitError?.(error) === true;
   async function verifyEvidence(selection: Selection, request: Omit<FastPathExecutionRequest<unknown>, 'expectedRevision'>
     & Readonly<{ expectedRevision?: number | string }>, tx?: CommitTx,
-    draftStep?: DraftStepBinding, commitStep?: CommitStepBinding) {
+    binding: { draftStep?: DraftStepBinding; commitStep?: CommitStepBinding; fastStep?: FastStepBinding } = {}) {
+    const { draftStep, commitStep, fastStep } = binding;
     const { descriptor, projection, principal, revision } = selection;
     const checkpoints = request.satisfiedCheckpoints ?? [];
     const proof = request.approvalProof;
-    const approvalRequired = projection.approvalRequired || draftStep?.approvalRequired === true;
-    const required = draftStep ? [...descriptor.preconditions, ...draftStep.checkpoints] : descriptor.preconditions;
+    const step = draftStep ?? fastStep;
+    const approvalRequired = projection.approvalRequired || step?.approvalRequired === true;
+    const required = step ? [...descriptor.preconditions, ...step.checkpoints] : descriptor.preconditions;
     if (!required.length && !approvalRequired
       && descriptor.approvalPolicy === 'none' && !proof && !checkpoints.length) return;
     const ids = new Set(checkpoints.map(item => item.checkpointId));
@@ -820,6 +834,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
     await ports.assertActionEvidence(structuredClone({ descriptor, principal, preset, configurationRevision: revision,
       payloadHash, expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey,
       approvalRequired, approvalProof: proof, checkpoints, ...(draftStep ? { draftStep } : {}),
+      ...(fastStep ? { fastStep } : {}),
       ...(originalApproval ? { originalApproval } : {}),
       ...(firstEffect ? { firstEffect } : {}),
       ...(commitStep ? { commitStep } : {}) }), tx);
@@ -881,7 +896,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
           if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
           assertLive(signal);
           const current = await revalidate(selection, request.capability, tx);
-          await verifyEvidence(current, request, tx, undefined, binding);
+          await verifyEvidence(current, request, tx, { commitStep: binding });
           const executing = await revalidate(current, request.capability, tx);
           assertLive(signal);
           if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
@@ -951,12 +966,25 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       return structuredClone(projection);
     },
 
+    /** Only exact installed registrations participate. Never infer a read from
+     * tool naming, operation alone, or another version of the same tool. */
+    fastForTool(code: string, version: string) {
+      const candidate = registeredCapabilities.find(item => item.coreId === preset.coreId
+        && item.tool.code === code && item.tool.version === version
+        && (item.effectLevel === 'read' || item.effectLevel === 'simulate'));
+      if (!candidate) return undefined;
+      const { id, version: capabilityVersion, coreId, effectLevel } = findDescriptor(candidate);
+      return { id, version: capabilityVersion, coreId, effectLevel };
+    },
+
     async executeFastPath<Input, Output>(
       request: FastPathExecutionRequest<Input>,
       executor: (args: Readonly<{ input: Input; projectionPolicy: string; idempotencyKey?: string; expectedRevision?: number; signal?: AbortSignal }>) => Promise<Output>,
+      measured?: { step: FastStepBinding; assertCurrent(): Promise<void> },
     ): Promise<FastPathExecutionResult<Output>> {
       const { signal, ...data } = request;
       assertLive(signal);
+      const fastStep = measured && structuredClone(measured.step);
       request = { ...structuredClone(data), signal };
       const selection = await resolveCurrentProjection(request.capability);
       const { descriptor, projection } = selection;
@@ -975,7 +1003,25 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
 
       activeFastPathCount += 1;
       try {
-        await verifyEvidence(selection, request);
+        const { principal } = selection;
+        if (fastStep && (fastStep.capability.id !== descriptor.id || fastStep.capability.version !== descriptor.version
+          || principal.tenantId !== fastStep.tenantId || (principal.workspaceId ?? null) !== fastStep.workspaceId
+          || principal.userId !== fastStep.userId || principal.executionIdentity?.audience !== fastStep.audience
+          || principal.executionIdentity.actor.kind !== 'user' || principal.executionIdentity.actor.userId !== fastStep.userId))
+          throw new CapabilityChannelError('AI_ACCESS_DENIED', '原任务与当前查询主体或范围不符');
+        if (fastStep && (fastStep.approvalRequired || projection.approvalRequired || descriptor.approvalPolicy !== 'none'
+          || fastStep.checkpoints.length || descriptor.preconditions.length)) {
+          if (!ports.readFastInput || !ports.assertActionEvidence)
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原查询输入或检查依据');
+          assertLive(signal);
+          const source = structuredClone(await ports.readFastInput(structuredClone(fastStep), structuredClone(principal), signal));
+          assertLive(signal);
+          if (source?.input === undefined) throw new CapabilityChannelError('AI_ACCESS_DENIED', '缺少原查询输入');
+          await verifyEvidence(selection, { ...source, capability: request.capability }, undefined, { fastStep });
+        } else await verifyEvidence(selection, request);
+        // The original task or its data scope may change during a proof read.
+        // Recheck them before the last capability observation and on delivery.
+        if (measured) await measured.assertCurrent();
         await revalidate(selection, request.capability);
         assertLive(signal);
         const output = await executor({
@@ -987,6 +1033,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
         });
         // Reads may have waited on another service. A lost grant prevents
         // delivery. Never dispatch the operation again on a delivery failure.
+        if (measured) await measured.assertCurrent();
         await revalidate(selection, request.capability);
         assertLive(signal);
         return Object.freeze({
@@ -1061,7 +1108,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       }
       if (previous.state !== 'not_found')
         throw new CapabilityChannelError('AI_RECONCILE_UNAVAILABLE', '草稿结果待核，只能按原键查询');
-      await verifyEvidence(selection, { ...source, capability }, tx, step);
+      await verifyEvidence(selection, { ...source, capability }, tx, { draftStep: step });
       await revalidate(selection, capability, tx);
       assertLive(signal);
       const saved = receiptOf(await save({ ...basis }));

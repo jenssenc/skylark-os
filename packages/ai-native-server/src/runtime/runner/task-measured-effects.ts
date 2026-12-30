@@ -1,6 +1,6 @@
-/** Execute exact registered effects under the original meter. Explicit draft
- * and approved-commit bindings share its Native; ordinary tools keep their
- * existing route. Recovery never calls a writer or supplies a fresh lease. */
+/** Execute exact registered effects under the original meter. Declared reads
+ * use the fast path outside the write Native; drafts and commits share it.
+ * Recovery never calls a writer or supplies a fresh lease. */
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { CapabilityChannelError, type createCapabilityExecutionCoordinator, type DraftSaveBasis, type OriginalReceiptObservation, type RuntimeCapabilityRef } from '../capability-execution-channel';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
@@ -74,7 +74,8 @@ export interface TaskRegisteredExecutor<Answer = TaskInputAnswer> {
     commitWithResult?: true;
     /** Must call the current-authorized business application/Gateway, never a
      * provider SDK or caller-selected HTTP/SQL/terminal. No default executor. */
-    execute(input: { taskId: string; runId: string; stepId: string; actionId: string; inputRef: string; fingerprint: string; lease: AiTaskRunnerLease; draft?: DraftSaveBasis; commit?: TaskCommitBasis; clarifications?: readonly TaskInputContext<Answer>[] },
+    execute(input: { taskId: string; runId: string; stepId: string; actionId: string; inputRef: string; fingerprint: string; lease: AiTaskRunnerLease;
+      projectionPolicy?: string; draft?: DraftSaveBasis; commit?: TaskCommitBasis; clarifications?: readonly TaskInputContext<Answer>[] },
       signal: AbortSignal, transaction?: Prisma.TransactionClient): Promise<AiTaskRunnerObservedResult>;
   } | null>;
 }
@@ -87,7 +88,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
   private readonly nativeReads?: NativeEffectBinding & { actionOn: ReturnType<typeof consumePublicTenantEffectAuthority> };
   constructor(private readonly db: Pick<PrismaClient, 'aiTask' | 'aiStep'>,
     private readonly tasks: Pick<TaskPersistenceRepository, 'resolveAccess'>,
-    private readonly evidence: Pick<TaskRunEvidenceRepository, 'capture' | 'recoverResult' | 'assertExecutable'>,
+    private readonly evidence: Pick<TaskRunEvidenceRepository, 'capture' | 'recoverResult' | 'assertExecutable' | 'resolve'>,
     private readonly tools: TaskRegisteredExecutor<Answer>,
     private readonly executionAuthorization: AiTaskExecutionAuthorization,
     private readonly inputs: TaskInputReader<Answer> | undefined, private readonly wall: () => Date,
@@ -128,7 +129,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     const access = native ? aiTaskAccessFromContext(await this.nativeReads!.actionOn(native, lease.taskId), lease.taskId, this.wall())
       : structuredClone(await this.tasks.resolveAccess(lease.taskId, recovery && this.originalRecovery ? 'read_step_terminal' : 'transition_task'));
     const reader = native ?? this.db;
-    const task = await reader.aiTask.findFirst({ where: access.where, select: { scopeId: true } });
+    const task = await reader.aiTask.findFirst({ where: access.where, select: { scopeId: true, revision: true } });
     if (!task) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
     const actionId = aiStepActionId(access.scope, lease.taskId, plan.registrationRef);
     const step = await reader.aiStep.findFirst({ where: { scopeId: task.scopeId, taskId: lease.taskId, runId: lease.runId,
@@ -137,7 +138,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     if (step.scopeId !== task.scopeId || step.taskId !== lease.taskId || step.runId !== lease.runId
       || step.actionId !== actionId || step.toolCode !== plan.toolCode || step.toolVersion !== plan.toolVersion || !step.inputRef)
       throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
-    return { step, lease, plan, access };
+    return { step, lease, plan, access, taskRevision: task.revision };
   }
   execute(plan: AiTaskRunnerStepPlan, signal: AbortSignal, lease?: AiTaskRunnerLease) {
     return this.runEffect(plan, signal, lease);
@@ -166,6 +167,14 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
     // Capture the validated registered method before persistence/policy awaits.
     // A shared registry object's later mutation must not swap the executable.
     const execute = tool.execute.bind(tool), phase = tool.phase, commitWithResult = tool.commitWithResult;
+    const fast = this.channel?.fastForTool(binding.plan.toolCode, binding.plan.toolVersion);
+    if (fast) {
+      // A known refusal must not claim the original start marker. This snapshot
+      // never authorizes dispatch: the channel checks again within capture.
+      if (binding.plan.operation !== 'readonly' || binding.step.effect !== 'NONE' || commitWithResult || phase || continuation || prepare
+        || !this.channel || !(await this.channel.inspectReadiness(fast)).flags.executable)
+        throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    }
     const draftCapability = this.channel?.draftForTool(binding.plan.toolCode, binding.plan.toolVersion);
     const commitCapability = this.commits?.forTool(binding.plan.toolCode, binding.plan.toolVersion);
     if ((draftCapability || commitCapability) && !commitWithResult || draftCapability && commitCapability)
@@ -192,7 +201,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
       if (!!transaction !== !!commitWithResult) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
       const clarifications = this.inputs ? structuredClone(await this.inputs.readForStep(binding.lease, binding.plan.registrationRef)) : undefined;
       if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
-      await this.observed('execution_read', useNative, async () => {
+      const assertCurrent = () => this.observed('execution_read', useNative, async () => {
         const read = async (tx?: Prisma.TransactionClient) => {
           const context = structuredClone(useNative && tx ? await this.nativeReads!.actionOn(tx, binding.lease.taskId)
             : await this.executionAuthorization.authorize(binding.lease.taskId, tx));
@@ -205,6 +214,7 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
         if (useNative) await this.observation(binding.lease, read);
         else await read(transaction);
       });
+      await assertCurrent();
       if (signal.aborted) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
       const invocation = { taskId: binding.lease.taskId, runId: binding.lease.runId, stepId: binding.step.id,
         actionId: binding.step.actionId, inputRef, fingerprint: binding.step.requestFingerprint,
@@ -218,6 +228,34 @@ export class TaskMeasuredEffects<Answer = TaskInputAnswer> implements AiTaskRunn
           throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
         return this.commits.executeIn(transaction, commit, guiFence, signal,
           basis => execute({ ...invocation, commit: basis }, signal, transaction));
+      }
+      if (fast) {
+        const { access, lease, step } = binding;
+        if (transaction || draft || !this.channel || access.actorKind !== 'USER' || !access.scope.tenantId)
+          throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+        const plan = await this.evidence.resolve({ taskId: lease.taskId, revision: binding.taskRevision,
+          status: 'running', cancelRequestedAt: null }, lease, false);
+        const original = plan.steps[step.sequence - 1], goal = plan.goalPlan;
+        const node = goal?.graph.nodes.find(item => item.id === goal.graph.executionNodeIds[step.sequence - 1]);
+        if (!original || original.registrationRef !== binding.plan.registrationRef || original.operation !== 'readonly'
+          || original.toolCode !== step.toolCode || original.toolVersion !== step.toolVersion
+          || goal && (node?.disposition !== 'planned' || goal.goal.frozenScope.tenantId !== access.scope.tenantId
+            || goal.goal.frozenScope.workspaceId !== access.scope.workspaceId))
+          throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+        const capability = { id: fast.id, version: fast.version };
+        try {
+          const fastStep = { tenantId: access.scope.tenantId, workspaceId: access.scope.workspaceId, userId: access.actorId,
+            audience: access.audience.toLowerCase() as AiExecutionContext['audience'], capability, taskId: lease.taskId,
+            runId: lease.runId, stepId: step.id, stepRevision: step.revision, actionId: step.actionId,
+            inputRef, fingerprint: step.requestFingerprint, planRevision: goal?.graph.planRevision ?? null,
+            approvalRequired: node?.approval === 'original_proposal_required', checkpoints: node?.checkpoints ?? [] };
+          const result = await this.channel.executeFastPath({ capability, input: invocation, signal },
+            ({ projectionPolicy }) => execute({ ...invocation, projectionPolicy }, signal), { assertCurrent, step: fastStep });
+          return result.output;
+        } catch (error) {
+          if (!(error instanceof CapabilityChannelError)) throw error;
+          throw new AiTaskExecutionBudgetError(error.code === 'AI_CONCURRENCY_EXCEEDED' ? 'AI_RESOURCE_UNAVAILABLE' : 'AI_ACCESS_DENIED');
+        }
       }
       if (!draft && !draftCapability) return execute(invocation, signal, transaction);
       const { access } = binding;

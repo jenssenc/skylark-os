@@ -2,7 +2,7 @@
  * executors own real tool calls; models use the same Gateway and its original
  * dispatch records. Nothing here registers HTTP or starts a provider. */
 import type { Prisma } from '@prisma/client';
-import type { AiTaskRunnerStepPlan } from '@rental-os/platform-server/ai-runtime';
+import type { AiTaskRunnerPlan, AiTaskRunnerStepPlan } from '@rental-os/platform-server/ai-runtime';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { isStrictAiTaskTransactionBoundary } from './task-transactions';
 import { createCapabilityExecutionCoordinator, type CapabilityExecutionPorts, type DraftExecutionPort, type DraftReceipt, type RuntimeCapabilityRef, type RuntimePrincipalSnapshot } from './runtime/capability-execution-channel';
@@ -60,7 +60,10 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   actions: AiTaskRepositoryAuthority;
   execution: AiTaskExecutionAuthorization;
   tools: TaskRegisteredExecutor<Answer>;
-  /** Bind the original registered tool to its declared effect and receipt. */
+  /** Exact registered read/simulate tools must use readonly. The original
+   * executor enforces object/field access and the supplied projectionPolicy.
+   * For checkpoints or approval provide readFastInput and assertActionEvidence;
+   * neither may execute the tool. Unregistered tools retain their own route. */
   capabilities?: CapabilityExecutionPorts<Prisma.TransactionClient>;
   /** Explicit formal-commit selection. Missing original input, C05, Core
    * receipts or same-Native control/read authority never becomes an executor. */
@@ -114,6 +117,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const channel = configuredChannel && createCapabilityExecutionCoordinator({
     registeredCapabilities: configuredChannel.registeredCapabilities, preset: configuredChannel.preset, drafts: installedDrafts,
     ...readers,
+    readFastInput: configuredChannel.readFastInput?.bind(configuredChannel),
     assertActionEvidence: configuredChannel.assertActionEvidence?.bind(configuredChannel),
     withCommitTransaction: configuredChannel.withCommitTransaction?.bind(configuredChannel),
     isUncertainCommitError: configuredChannel.isUncertainCommitError?.bind(configuredChannel),
@@ -125,10 +129,25 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   const declaredTools = new Set((input.capabilities?.registeredCapabilities ?? [])
     .filter(item => item.coreId === input.capabilities!.preset.coreId)
     .map(item => JSON.stringify([item.tool.code, item.tool.version])));
-  const assertEffectAdmission = (steps: readonly AiTaskRunnerStepPlan[]) => {
-    for (const step of steps) {
+  const capabilityKey = (item: RuntimeCapabilityRef) => JSON.stringify([item.id, item.version]);
+  const declaredReads = new Set((configuredChannel?.registeredCapabilities ?? [])
+    .filter(item => item.coreId === configuredChannel!.preset.coreId && (item.effectLevel === 'read' || item.effectLevel === 'simulate'))
+    .map(capabilityKey));
+  const assertEffectAdmission = (steps: readonly AiTaskRunnerStepPlan[], goal?: AiTaskRunnerPlan['goalPlan']) => {
+    const graph = goal?.graph;
+    const nodes = graph && new Map(graph.nodes.map(node => [node.id, node]));
+    for (const [index, step] of steps.entries()) {
       if ((!readPrincipal || !readTenant || !readHost) && declaredTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
         throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+      // Match in both directions: a plan cannot relabel a registered read or
+      // point that capability at an ordinary tool to bypass its restrictions.
+      const fast = channel?.fastForTool(step.toolCode, step.toolVersion);
+      const node = graph && nodes?.get(graph.executionNodeIds[index]);
+      if (fast || node && declaredReads.has(capabilityKey(node.capability))) {
+        if (!fast || step.operation !== 'readonly' || graph && (!node || node.capability.coreId !== fast.coreId
+          || node.capability.id !== fast.id || node.capability.version !== fast.version || node.effectLevel !== fast.effectLevel))
+          throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+      }
       channel?.draftForTool(step.toolCode, step.toolVersion);
       const selected = commits?.forTool(step.toolCode, step.toolVersion);
       if (!selected && declaredCommitTools.has(JSON.stringify([step.toolCode, step.toolVersion])))
@@ -142,7 +161,7 @@ export function createPublicAiTaskMeasuredRunnerPorts<Answer = TaskInputAnswer>(
   // Apply assembly admission at the original work/preparation proof, while
   // accounting and historical receipt reads keep their original-only route.
   const planAuthority: Resources['planAuthority'] = { ...originalAuthority,
-    async authorize(...args) { assertEffectAdmission(args[0].steps); return authorize(...args); },
+    async authorize(...args) { assertEffectAdmission(args[0].steps, args[0].goalPlan); return authorize(...args); },
     async authorizePreparation(...args) { assertEffectAdmission(args[0].steps); return authorizePreparation(...args); },
     prepareGoalPlan: originalAuthority.prepareGoalPlan?.bind(originalAuthority),
     authorizeGoalPlan: originalAuthority.authorizeGoalPlan?.bind(originalAuthority),
