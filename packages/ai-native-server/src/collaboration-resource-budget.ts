@@ -4,6 +4,7 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
 import { savedPlanResourcePolicy } from './runtime/runner/persisted-plan-resource-policy.source';
+import { aiTaskHasUnresolvedEffects } from './runtime/task-unresolved-effects';
 import { aiTaskRunPlanSchema } from './runtime/runner/task-run-plan.repository';
 import { taskPreparationDefinitionSchema } from './runtime/runner/task-run-preparation.ports';
 import { AI_COLLABORATION_ROLES, type AiCollaborationRole } from '@rental-os/platform-contracts/ai-collaboration';
@@ -110,6 +111,25 @@ export async function isStoppedRunAccountedOn(tx: Tx, root: Root, taskId: string
   const rows = await readCountersOn(tx, root, [taskId]);
   const usage = rows && summarize(rows, limits);
   return !!usage && usage.every(row => !row.pending && !row.reserved);
+}
+
+/** 调度和来源均先按原计划核派发与输入。仅明确失败且双账可核的可选节点能标缺项；
+ * 只读原事实，不释放占用，不把已提交的效果或旧 Run 的失败当成可省略的输入。 */
+export async function isAccountedOptionalFailureOn(tx: Tx, root: Readonly<Root>,
+  parent: { required: boolean; role: string }, receiver: { role: string },
+  limits: { enabled: boolean; allowOptionalFailure: boolean; resources: Readonly<Record<AiTaskExecutionResource, number>> },
+  task: { id: string; status: string; cancelRequestedAt: Date | null; scope: { tenantId: string | null; workspaceId: string | null } }) {
+  if (parent.required || parent.role === receiver.role || !limits?.enabled || !limits.allowOptionalFailure
+    || task.id === root.rootTaskId || task.status !== 'FAILED' || task.cancelRequestedAt !== null
+    || !task.scope.tenantId || task.scope.workspaceId !== null) return false;
+  const key = { scopeId: root.scopeId, taskId: task.id };
+  const last = await tx.aiRun.findFirst({ where: key, orderBy: { sequence: 'desc' },
+    select: { actorKind: true, actorId: true, status: true, endedAt: true } });
+  if (!last || last.actorKind !== 'USER' || last.actorId !== root.ownerId || last.status !== 'FAILED' || !last.endedAt
+    || await tx.aiStep.findFirst({ where: { ...key, OR: [{ effect: { not: 'NONE' } },
+      { status: { notIn: ['FAILED', 'CANCELLED'] } }] }, select: { id: true } })
+    || await aiTaskHasUnresolvedEffects(tx, root.scopeId, task.id, { kind: 'TENANT', ...task.scope })) return false;
+  return isStoppedRunAccountedOn(tx, root, task.id, limits.resources);
 }
 
 type Counter = { taskId: string; resource: AiTaskExecutionResource; consumed: bigint; reserved: bigint; pending: bigint };

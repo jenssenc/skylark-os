@@ -34,7 +34,7 @@ import { aiTaskHasUnresolvedEffects, aiTaskHasUnsettledExecution, canSettlePendi
 import { createGuiTakeoverFenceCoordinator, createPrismaGuiFenceStore, type GuiBusinessObjectFingerprint } from './runtime/gui-takeover-fence';
 import { parseAiCollaborationPolicy, parseInstalledAiCollaborationPolicy, readAiCollaborationPolicySnapshot,
   assertAiCollaborationPolicyPlan, collaborationQueueDeadline } from './collaboration-policy';
-import { isStoppedRunAccountedOn } from './collaboration-resource-budget';
+import { isAccountedOptionalFailureOn, isStoppedRunAccountedOn } from './collaboration-resource-budget';
 import { isStrictAiTaskTransactionBoundary, withRequiredHeldAiTaskTransaction,
   type AiTaskTransactionBoundary, type AiTaskTransactionReference } from './task-transactions';
 
@@ -562,26 +562,29 @@ function persistence<Plan extends AiCollaborationStoredPlan>(input: PersistenceI
     if (!node.dependsOn.length) return;
     const where = { scopeId: row.scopeId, collaborationId: row.id, nodeId: { in: [...node.dependsOn] } };
     const assigned = await tx.aiCollaborationDispatch.findMany({ where, include: { task: { select: {
-      ...rootTaskEvidence, status: true, archivedAt: true, audience: true, ownerKind: true, scopeKind: true,
+      ...rootTaskEvidence, status: true, archivedAt: true, cancelRequestedAt: true, audience: true, ownerKind: true, scopeKind: true,
       sceneCode: true, sceneVersion: true, scope: { select: { tenantId: true, workspaceId: true } }
     } } } });
-    const sources = await tx.aiCollaborationPlanNode.findMany({ where: { ...where, planRevision: row.planRevision } });
+    const inputs = await tx.aiCollaborationPlanNode.findMany({ where: { ...where, planRevision: row.planRevision } });
     const completed = await tx.aiRun.findMany({ where: { scopeId: row.scopeId, taskId: { in: assigned.map(item => item.taskId) },
       actorKind: 'USER', actorId: row.ownerId, status: 'SUCCEEDED', endedAt: { not: null } },
       distinct: ['taskId'], select: { taskId: true } });
     for (const id of node.dependsOn) {
       const parent = plan.nodes.find(item => item.nodeId === id);
       const dispatch = assigned.find(item => item.nodeId === id);
-      const source = sources.find(item => item.nodeId === id);
+      const source = inputs.find(item => item.nodeId === id);
       if (!parent || !dispatch || !source || source.taskKey !== parent.taskKey || source.dispatchKey !== parent.dispatchKey
         || dispatch.dispatchKey !== parent.dispatchKey || dispatch.planRevision > row.planRevision
         || dispatch.inputHash !== source.inputHash || dispatch.inputRevision !== source.inputRevision) throw conflict();
       const task = dispatch.task;
-      if (task.id !== dispatch.taskId || task.status !== 'SUCCEEDED' || task.archivedAt || task.ownerKind !== 'USER'
+      if (task.id !== dispatch.taskId || task.archivedAt || task.ownerKind !== 'USER'
         || task.audience !== 'OPERATOR' || task.scopeKind !== row.scopeKind || task.sceneCode !== row.templateId
         || task.sceneVersion !== String(row.templateVersion)) throw conflict();
       assertTaskInput(row, parent, source, task);
-      if (!completed.some(run => run.taskId === task.id)
+      // 只有已装模板的来源清单能逐项绑定缺项。首期 CRM 原输入要求每个专业岗位交付。
+      if (sources && 'template' in policy && task.status === 'FAILED'
+        && await isAccountedOptionalFailureOn(tx, row, parent, node, policy.roles[parent.role], task)) continue;
+      if (task.status !== 'SUCCEEDED' || !completed.some(run => run.taskId === task.id)
         || await aiTaskHasUnresolvedEffects(tx, row.scopeId, task.id, { kind: 'TENANT',
           tenantId: task.scope.tenantId, workspaceId: task.scope.workspaceId })
         || !await isStoppedRunAccountedOn(tx, row, task.id, policy.resources.total)) throw conflict();

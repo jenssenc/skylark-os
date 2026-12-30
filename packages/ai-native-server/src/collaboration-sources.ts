@@ -16,6 +16,7 @@ import { AI_COLLABORATION_V2_LIMITS as limits, assertAiCollaborationTemplate, in
   verifyAiCollaborationPlanHistory, type AiCollaborationBinding, type AiInstalledCollaborationNode as Node,
   type AiInstalledCollaborationPlan as Plan } from './collaboration-plan';
 import { assertAiCollaborationPolicyPlan, readAiCollaborationPolicySnapshot, readClientCollaborationSourceLimits } from './collaboration-policy';
+import { isAccountedOptionalFailureOn } from './collaboration-resource-budget';
 import type { AiTaskResultSourceAuthority } from './runtime/runner/ai-task-result.repository';
 import type { AiTenantModelSourceAuthority } from './public-tenant-gateway';
 import type { PublicAccountTaskAuthority } from './public-tenant-task-authority';
@@ -141,7 +142,8 @@ async function historyOn(tx: Tx, scopeId: string, collaborationId: string, bindi
     rootTask: { select: rootTask },
     plans: { orderBy: { revision: 'asc' }, take: limits.revisions + 1, select: { revision: true, content: true, contentHash: true,
       nodes: { take: limits.nodes + 1, select: { ...selection, taskKey: true } } } },
-    dispatches: { take: limits.nodes + 1, select: { ...selection, planRevision: true, taskId: true, task: { select: rootTask } } },
+    dispatches: { take: limits.nodes + 1, select: { ...selection, planRevision: true, taskId: true,
+      task: { select: { ...rootTask, status: true, cancelRequestedAt: true } } } },
   } });
   if (!root || root.id !== collaborationId || root.scopeId !== scopeId || !root.rootTask.scope.tenantId) throw denied();
   assertAiCollaborationTemplate(root, binding);
@@ -312,13 +314,24 @@ export function createInstalledAiCollaborationSources(ports: AiCollaborationSour
       };
       await checkClient();
       const parents = new Map(manifest.parents.map(item => [item.nodeId, item]));
-      if (parents.size !== manifest.parents.length || parents.size !== node.dependsOn.length
-        || node.dependsOn.some(id => !parents.has(id))) throw denied();
+      if (parents.size !== manifest.parents.length || manifest.parents.some(link => !node.dependsOn.includes(link.nodeId))) throw denied();
       const definition = selected.template.nodes.find(slot => slot.id === node.role)!;
       const baseline = version.content as unknown as Plan;
-      const missing = definition.dependsOn.filter(name => !baseline.nodes.some(item => item.role === name));
-      if (hash([...manifest.missing].sort()) !== hash(missing.sort())
-        || missing.some(name => selected.template.nodes.find(slot => slot.id === name)?.required)) throw denied();
+      const missing = new Set(definition.dependsOn.filter(name => !baseline.nodes.some(item => item.role === name)));
+      // 未选岗位按模板判断。已选但无成果的依赖须在本次输入冻结前派发，并有原失败及结清依据。
+      // 缺项不构造空的交接成果，也不授权读取失败任务的正文。
+      for (const id of node.dependsOn) {
+        if (parents.has(id)) continue;
+        const history = await graph();
+        const upstream = history.plan.nodes.find(item => item.nodeId === id);
+        const sent = history.root.dispatches.find(item => item.nodeId === id);
+        if (!upstream || !sent || sent.planRevision >= manifest.planRevision) throw denied();
+        authorize(await authority.readActionOn(tx, sent.taskId, 'read_metadata'));
+        if (!await isAccountedOptionalFailureOn(tx, root, upstream, node, roleLimits[upstream.role], sent.task)) throw denied();
+        missing.add(upstream.role);
+      }
+      if (hash([...manifest.missing].sort()) !== hash([...missing].sort())
+        || [...missing].some(name => selected.template.nodes.find(slot => slot.id === name)?.required !== false)) throw denied();
       for (const source of manifest.sources) {
         const capability = role.role.capabilities.find(c => c.digest === source.capabilityDigest && c.effectLevel === 'read');
         if (!capability || source.object.coreId !== role.reference.coreId || source.object.tenantId !== tenantId
@@ -335,7 +348,7 @@ export function createInstalledAiCollaborationSources(ports: AiCollaborationSour
         const history = await graph();
         const upstream = history.plan.nodes.find(item => item.nodeId === link.nodeId);
         const sent = history.root.dispatches.find(item => item.nodeId === link.nodeId);
-        if (!upstream || !sent || sent.taskId !== link.taskId || sent.inputHash !== link.inputHash
+        if (!upstream || !sent || sent.task.status !== 'SUCCEEDED' || sent.taskId !== link.taskId || sent.inputHash !== link.inputHash
           || sent.planRevision >= manifest.planRevision || hash(outputOf(roles.get(upstream.role)!)) !== hash(link.output)) throw denied();
         const previous = await visit(upstream, sent, { taskId: link.taskId, resultId: link.resultId, contentHash: link.contentHash });
         const handoffKey = hash(['ai-collaboration-handoff-v1', scopeId, collaborationId, link,
