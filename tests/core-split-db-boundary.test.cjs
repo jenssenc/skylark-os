@@ -1,7 +1,7 @@
 /**
  * PG v1.3 §7.4 / §7.5.2 Core 分库边界门禁与独立来源 fail-closed 回归。
  * 1. 静态门禁：扫描四大独立 L2/L3 候选 Core（crm / multimodal / example-tickets / example-records）全部源码，
- *    断言针对平台 75 张基础表的原始 SQL 直查为 0、针对平台 75 个 Prisma 委托的 Core 内直调为 0。
+ *    核原 75 表基线、当前平台完整迁移和 Prisma 模型，阻止 Core 直查平台表或直用平台委托。
  * 2. 行为验证：使用不含平台表委托的纯 Core 事务（访问 tx.fileAsset / tx.tenantIntegrationConfig / automation_events 即抛错），
  *    证明四个窄端口（readEvent / fileAssets / readFileAssetIn / PaymentConfigurationAccess & TenantIntegrationReadPort）
  *    可在独立来源下闭环工作，并在跨租户、版本漂移或来源故障时严格 fail closed。
@@ -13,6 +13,8 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 
 const ROOT = path.resolve(__dirname, "..");
+let checkedPlatformTables = false;
+if (process.env.CI === "true") test.after(() => assert.ok(checkedPlatformTables, "平台表与委托边界检查未完成"));
 
 function walkTsFiles(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -23,20 +25,28 @@ function walkTsFiles(dir, out = []) {
   return out;
 }
 
-test("§7.5.2 静态门禁：四大独立 Core 源码对 75 张平台表 SQL 与 Prisma 委托直查均为 0", () => {
-  const migrationSql = fs.readFileSync(
-    path.join(ROOT, "apps/platform-api/prisma/migrations/20261219000000_pg_public_foundation/migration.sql"),
-    "utf8"
-  );
-  const platformTables = [...migrationSql.matchAll(/CREATE TABLE "([^"]+)"/g)].map(m => m[1]);
-  assert.equal(platformTables.length, 75, `预期平台基础表为 75 张，实际 ${platformTables.length}`);
+test("§7.5.2 静态门禁：四大独立 Core 对平台原基线及完整发行 SQL 与 Prisma 委托直查均为 0", () => {
+  const { createPublicPlatformDataPlan } = require("@rental-os/platform-api/data-plan");
+  const { postgresStructureFromMigrations } = require("@rental-os/platform-core-host/postgres-structure");
+  const { data } = createPublicPlatformDataPlan();
+  const migrations = data.migrations.map(({ file, sha256 }) => {
+    const bytes = fs.readFileSync(path.join(ROOT, "apps/platform-api", file));
+    assert.equal(createHash("sha256").update(bytes).digest("hex"), sha256, file);
+    return bytes.toString("utf8");
+  });
+  const baseline = postgresStructureFromMigrations(migrations.slice(0, 1));
+  assert.equal(baseline.length, 75, "平台首份迁移必须仍包含 75 张原表");
+  const platformTables = postgresStructureFromMigrations(migrations).map(table => table.name);
 
   const platformSchema = fs.readFileSync(path.join(ROOT, "apps/platform-api/prisma/schema.prisma"), "utf8");
-  const models = [...platformSchema.matchAll(/^model\s+([A-Za-z0-9_]+)\s*\{/gm)].map(m => m[1]);
-  assert.equal(models.length, 75, `预期平台 Prisma 模型为 75 个，实际 ${models.length}`);
-  const delegates = models.map(m => m[0].toLowerCase() + m.slice(1));
-
-  const sqlPlatformRe = new RegExp(`(?:FROM|JOIN|INTO|UPDATE)\\s+"?(?:${platformTables.join("|")})"?\\b`, "i");
+  const { prismaDatamodel } = require("./fixtures/ai-native/prisma-offline.cjs");
+  const models = prismaDatamodel(platformSchema).models.map(({ name, dbName }) => ({ name, table: dbName ?? name }));
+  const original = new Set(baseline.map(table => table.name));
+  assert.equal(models.filter(model => original.has(model.table)).length, 75, "原基线 Prisma 模型不完整");
+  assert.deepEqual(models.map(model => model.table).sort(), [...platformTables].sort(), "当前平台迁移与 Prisma 物理表名不一致");
+  const delegates = models.map(({ name }) => name[0].toLowerCase() + name.slice(1));
+  const escaped = platformTables.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const sqlPlatformRe = new RegExp(`\\b(?:FROM|JOIN|INTO|UPDATE)\\s+"?(?:${escaped.join("|")})\\b`, "i");
   const delegateRe = new RegExp(`\\b(?:tx|transaction|prisma|db|client|native)\\.(?:${delegates.join("|")})\\b`);
 
   const cores = [
@@ -61,6 +71,7 @@ test("§7.5.2 静态门禁：四大独立 Core 源码对 75 张平台表 SQL 与
     }
   }
   assert.deepEqual(violations, [], `检测到 Core 源码直查平台表或平台 Prisma 委托:\n${violations.join("\n")}`);
+  checkedPlatformTables = true;
 });
 
 test("平台侧受控只读辅助入口在缺平台委托事务下严格 fail closed", async () => {

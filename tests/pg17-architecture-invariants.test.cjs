@@ -1,7 +1,7 @@
 /**
  * PG v1.4 数据库架构不变量与反回归总门禁（§3.6、§7.2、§7.3）。
  * 覆盖：
- * 1. 全仓 10 模块 PG 17 基线：732 表 / 1,180 外键 100% 前导覆盖索引 / 0 超 63B 标识符 / 0 硬编码 public.；
+ * 1. 保留 PG 17 原 732 表 / 1,180 外键基线，核完整发行及选装材料的前导索引、标识符和 public.；
  * 2. 四大独立 Core（CRM/MM/Tickets/Records）零跨平台物理外键；
  * 3. v1.4 §7.2.1 L1 专属双边桥接精确外键台账（rental-core 107、ai-extension 1+9+16、rental-legacy-ai 5+16、平台 0 反向外键）；
  * 4. PgBouncer 事务池友好与反 2PC 门禁（零会话级建议锁、零 PREPARE TRANSACTION、零 TEMP TABLE、零运行期 SET search_path）；
@@ -27,125 +27,153 @@ function walk(dir, filter, out = []) {
   return out;
 }
 
+// 源码导出作业在 npm ci 之前运行。纯数据直接取原出口；带宿主依赖的声明只读
+// 固定字面量，未知形状、缺件或目录多出 SQL 都失败，不回退到同目录文件。
+const { createHash } = require("node:crypto");
+const { postgresMigrationStatements, postgresStructureFromMigrations } = require("../packages/platform-core-host/src/postgres-structure.ts");
+const { MULTIMODAL_MIGRATIONS } = require("../packages/multimodal-core/src/migrations.ts");
+const read = file => fs.readFileSync(path.join(ROOT, file), "utf8");
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+function literal(text) {
+  // 只接受 JSON 材料和清单中使用的无引号字段名。
+  return JSON.parse(text.replace(/([{,]\s*)([A-Za-z][A-Za-z0-9]*)\s*:/g, '$1"$2":').replace(/,\s*([}\]])/g, "$1"));
+}
+function declaration(source, name) {
+  const match = new RegExp(`^ *(?:export )?const ${name}\\s*=\\s*([^;]+);`, "m").exec(source);
+  assert.ok(match, `缺少清单声明：${name}`);
+  return match[1].trim().replace(/\s+as const$/, "");
+}
+function platformMigrations() {
+  const source = read("apps/platform-api/src/platform-data.ts");
+  return literal(declaration(source, "migrations")).map(({ id, name, sha256 }) => ({
+    id, name, file: `prisma/migrations/${name}/migration.sql`, sha256
+  }));
+}
+function aiMigrations(legacy) {
+  const source = read(`packages/${legacy ? "rental-legacy-ai-data" : "ai-native-data"}/src/public-data.ts`);
+  const assets = literal(declaration(source, "PUBLIC_AI_DATA_FILES").replace("...BASELINE_PG_PUBLIC_AI_DATA_FILES,", ""));
+  if (!legacy) assets.unshift(...literal(declaration(source, "BASELINE_PG_PUBLIC_AI_DATA_FILES")));
+  const names = legacy ? ["migration"] : declaration(source, "migrations").split(":").at(-1).trim().slice(1, -1).split(",").map(s => s.trim());
+  const entries = names.map(name => literal(declaration(source, name).replace(/\.\.\.PUBLIC_AI_DATA_FILES\[(\d+)\]/g,
+    (_, i) => JSON.stringify(assets[i]).slice(1, -1))));
+  assert.deepEqual(entries.map(({ file, sha256 }) => ({ file, sha256 })), assets.filter(asset => asset.file.endsWith(".sql")));
+  return entries;
+}
+
+function ticketMigrations() {
+  const source = read("packages/example-tickets-core/src/manifest.ts");
+  const list = source.match(/migrations:\s*(\[[\s\S]*?\])\s*\},\s*requires:/)?.[1];
+  assert.ok(list, "缺少工单 Core 选装迁移");
+  return literal(list.replace(/\.\.\.\(options\.mcp \? \[(\w+)\] : \[\]\)/, "$1")
+    .replace(/\bTICKETS_\w+_MIGRATION\b/g, name => declaration(source, name).replace(/^Object\.freeze\((.*)\)$/s, "$1")));
+}
+function mcpMigrations() {
+  const entries = literal(declaration(read("packages/mcp-server/src/data-capability.ts"), "migrations").replaceAll("'", '"'));
+  assert.deepEqual(entries.map(({ file, sha256, requires }) => ({ file, sha256, requires })),
+    JSON.parse(read("packages/mcp-server/data-contribution.json")).sql);
+  return entries;
+}
+function bridgeMigration() {
+  const source = read("packages/platform-core-host/src/platform-bridge-data.ts");
+  const sql = source.match(/const migrationSql = `([^`]*)`;/)?.[1];
+  const sha256 = declaration(source, "migrationSha256").slice(1, -1);
+  assert.equal(digest(sql), sha256, "平台桥接内置材料与原文摘要不符");
+  const [, id, file] = source.match(/return \{ id: '([^']+)', file: '([^']+)', sha256: migrationSha256, sql: bytes \}/) ?? [];
+  return { id, file, sha256 };
+}
+
+const declared = new Set();
+function material(name, directory, entries, expectedTables, baseline = entries.length) {
+  assert.ok(entries.length && entries.length >= baseline, `${name} 迁移缺失`);
+  const files = new Set();
+  let previous = "";
+  const scripts = entries.map(({ id, name: ledger, file, sha256, requires = [] }) => {
+    const rel = `${directory}/${file}`;
+    const order = ledger ?? id;
+    assert.ok(id && order > previous && requires.every(dep => files.has(dep)), `${rel} 顺序或依赖错误`);
+    assert.ok(!declared.has(rel) && path.posix.normalize(rel) === rel && file.endsWith(".sql"), `${rel} 路径无效或重复`);
+    const bytes = fs.readFileSync(path.join(ROOT, rel));
+    assert.equal(digest(bytes), sha256, `迁移原文摘要不符：${rel}`);
+    files.add(file);
+    declared.add(rel);
+    previous = order;
+    return bytes.toString("utf8");
+  });
+  return { name, scripts, expectedTables, baseline };
+}
+const extension = read("apps/rental-api/src/ai-data-schema.ts");
+const extensionFiles = literal(declaration(extension, "RENTAL_AI_EXTENSION_FILES"));
+const extensionMigration = literal(declaration(extension, "RENTAL_AI_EXTENSION_MIGRATION")
+  .replace(/\.\.\.RENTAL_AI_EXTENSION_FILES\[(\d+)\]/, (_, i) => JSON.stringify(extensionFiles[i]).slice(1, -1)));
+
 const MODULES = [
-  { name: "platform", files: ["apps/platform-api/prisma/migrations/20261219000000_pg_public_foundation/migration.sql"], expectedTables: 75 },
-  { name: "ai-native-public", files: ["packages/ai-native-data/prisma-public/20261219000000-pg-initial.sql"], expectedTables: 75 },
-  { name: "rental-core", files: ["packages/rental-core/prisma/migrations/20261219000000_pg_rental_initial/migration.sql"], expectedTables: 159 },
-  { name: "rental-ai-ext", files: ["apps/rental-api/prisma/ai-extension/20261219000000-pg-initial.sql"], expectedTables: 12 },
-  { name: "rental-legacy-ai", files: ["packages/rental-legacy-ai-data/prisma/migrations/20261219000000_pg_ai_legacy_initial/migration.sql"], expectedTables: 86 },
-  { name: "crm-core", files: ["packages/crm-core/migrations/001-crm-pg17.sql"], expectedTables: 120 },
-  { name: "multimodal-core", files: ["packages/multimodal-core/migrations/001-postgres-baseline.sql"], expectedTables: 161 },
-  { name: "example-tickets", files: [
-    "packages/example-tickets-core/migrations/001-tickets.sql",
-    "packages/example-tickets-core/migrations/002-tenant-mcp.sql",
-    "packages/example-tickets-core/migrations/003-ticket-category.sql"
-  ], expectedTables: 8 },
-  { name: "example-records", files: [
-    "packages/example-records-core/migrations/001-items.sql",
-    "packages/example-records-core/migrations/002-business-components.sql"
-  ], expectedTables: 6 },
-  { name: "mcp-server", files: [
-    "packages/mcp-server/postgres-oauth-schema.sql",
-    "packages/mcp-server/postgres-read-budget-schema.sql",
-    "packages/mcp-server/postgres-catalog-goal-schema.sql",
-    "packages/mcp-server/postgres-catalog-goal-intent-schema.sql",
-    "packages/mcp-server/postgres-catalog-goal-adoption-schema.sql"
-  ], expectedTables: 30 }
+  material("platform", "apps/platform-api", platformMigrations(), 75, 1),
+  material("ai-native-public", "packages/ai-native-data", aiMigrations(false), 75, 1),
+  material("rental-core", "packages/rental-core", literal(declaration(read("packages/rental-core/src/data.ts"), "RENTAL_DATA_MIGRATIONS")), 159, 1),
+  material("rental-ai-ext", "apps/rental-api", [extensionMigration], 12),
+  material("rental-legacy-ai", "packages/rental-legacy-ai-data", literal(declaration(read("packages/rental-legacy-ai-data/src/artifacts.ts"), "AI_NATIVE_DATA_MIGRATIONS")), 86, 1),
+  material("crm-core", "packages/crm-core", literal(declaration(read("packages/crm-core/src/manifest.ts"), "CRM_MIGRATIONS")), 120, 1),
+  material("multimodal-core", "packages/multimodal-core", MULTIMODAL_MIGRATIONS, 161, 1),
+  material("example-tickets", "packages/example-tickets-core", ticketMigrations(), 8, 3),
+  material("example-records", "packages/example-records-core", literal(declaration(read("packages/example-records-core/src/manifest.ts"), "MIGRATIONS")), 6, 2),
+  material("mcp-server", "packages/mcp-server", mcpMigrations(), 30, 5),
+  material("platform-bridge", "packages/platform-core-host", [bridgeMigration()], 0, 0),
+  material("legacy-public", "packages/rental-legacy-ai-data", aiMigrations(true), 0, 0)
 ];
+const readModuleSql = mod => mod.scripts.join("\n");
+const requiredChecks = new Set(["迁移清单", "跨库外键", "生成 SQL"]);
+if (process.env.CI === "true") test.after(() => assert.deepEqual([...requiredChecks], [], "存在未完成的迁移检查"));
 
-function findSqlFiles(relDir) {
-  return walk(path.join(ROOT, relDir), f => f.endsWith(".sql")).sort();
+// 沿宿主解释器核完整组合。历史混装、历史公共包和当前公共包有同名对象，不能合成一张全局表。
+function auditStructure(modules, baseline) {
+  const scripts = modules.flatMap(mod => baseline ? mod.scripts.slice(0, mod.baseline) : mod.scripts);
+  const statements = scripts.flatMap(postgresMigrationStatements);
+  const structural = statements.filter(sql => !/^COMMENT ON COLUMN "[^"]+"\."[^"]+" IS '(?:''|[^'])*'$/u.test(sql))
+    // 示例工单 003 使用 PG 小写裸标识符；仅在结构解释时补引号。
+    .map(sql => sql.replace(/^ALTER TABLE (example_tickets) ADD COLUMN (category) /, 'ALTER TABLE "$1" ADD COLUMN "$2" '));
+  const tables = postgresStructureFromMigrations([structural.join(";\n") + ";"]);
+  const own = new Map(tables.map(table => [table.name, table]));
+  for (const sql of statements) {
+    assert.doesNotMatch(sql, /\bpublic\s*\./i);
+    for (const [, id] of sql.matchAll(/"((?:""|[^"])+)"/g)) {
+      assert.ok(Buffer.byteLength(id.replaceAll('""', '"')) <= 63, `标识符超长：${id}`);
+    }
+  }
+  for (const table of tables) {
+    for (const fk of table.foreignKeys) {
+      const target = own.get(fk.targetTable);
+      assert.ok(target, `外键目标不属于所选组合：${table.name}.${fk.name}`);
+      assert.ok(table.indexes.some(ix => fk.columns.every((c, i) => ix.columns[i] === c)), `外键缺前导索引：${table.name}.${fk.name}`);
+    }
+  }
+  return tables;
 }
 
-function readModuleSql(mod) {
-  // 允许 ai-native-public 目录名按真实文件解析
-  return mod.files.map(rel => {
-    const abs = path.join(ROOT, rel);
-    if (fs.existsSync(abs)) return fs.readFileSync(abs, "utf8");
-    const parent = path.dirname(path.dirname(abs));
-    const found = findSqlFiles(path.relative(ROOT, parent));
-    assert.ok(found.length > 0, `未找到迁移 SQL: ${rel}`);
-    return found.map(f => fs.readFileSync(f, "utf8")).join("\n");
-  }).join("\n");
-}
-
-function parseCols(raw) {
-  return raw.split(",").map(part => part.trim().replace(/^"|"$/g, "").split(/\s+/)[0].replace(/^"|"$/g, ""));
-}
-
-test("§7.2 静态总审：10 模块 732 表、1,180 外键 100% 覆盖索引、0 超 63B 标识符、0 public. 前缀", () => {
-  let totalTables = 0;
-  let totalFks = 0;
-  const over63 = [];
-  const missingFkIdx = [];
-  const publicDotHits = [];
-  // 跨模块全局表注册（覆盖 rental-core / rental-ai-ext 对 platform / ai-native-public 表的 L1 ALTER TABLE 扩展）
-  const globalTables = new Map();
-  const deferredAlters = [];
-
+test("§7.2 原 732 表、1,180 外键及全量增量、选装、后置迁移的结构与索引", () => {
+  const actual = ["apps", "packages"].flatMap(dir => walk(path.join(ROOT, dir), file => /\.sql$/i.test(file)))
+    .map(file => path.relative(ROOT, file).split(path.sep).join("/"));
+  assert.deepEqual(actual.sort(), [...declared].sort(), "实际 SQL 与已审迁移清单必须双向一致");
+  let totalTables = 0, totalFks = 0;
   for (const mod of MODULES) {
-    const sql = readModuleSql(mod);
-    let modTableCount = 0;
-    const tableRe = /CREATE TABLE(?:\s+IF NOT EXISTS)?\s+"([^"]+)"\s*\(([\s\S]*?)\n\);/g;
-    let m;
-    while ((m = tableRe.exec(sql))) {
-      modTableCount++;
-      const tableName = m[1];
-      const body = m[2];
-      if (Buffer.byteLength(tableName, "utf8") > 63) over63.push(`${mod.name}:table:${tableName}`);
-      const entry = globalTables.get(tableName) || { owner: mod.name, indexes: [], fks: [] };
-      for (const pk of body.matchAll(/PRIMARY KEY\s*\(([^)]+)\)/g)) entry.indexes.push(parseCols(pk[1]));
-      for (const uq of body.matchAll(/UNIQUE\s*\(([^)]+)\)/g)) entry.indexes.push(parseCols(uq[1]));
-      for (const fk of body.matchAll(/FOREIGN KEY\s*\(([^)]+)\)\s*REFERENCES\s+"([^"]+)"/g)) {
-        entry.fks.push({ mod: mod.name, cols: parseCols(fk[1]), ref: fk[2] });
-      }
-      for (const cn of body.matchAll(/CONSTRAINT\s+"([^"]+)"/g)) {
-        if (Buffer.byteLength(cn[1], "utf8") > 63) over63.push(`${mod.name}:constraint:${cn[1]}`);
-      }
-      globalTables.set(tableName, entry);
-    }
-    for (const idx of sql.matchAll(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF NOT EXISTS\s+)?"([^"]+)"\s+ON\s+"([^"]+)"(?:\s+USING\s+\w+)?\s*\(([^)]+)\)/g)) {
-      if (Buffer.byteLength(idx[1], "utf8") > 63) over63.push(`${mod.name}:index:${idx[1]}`);
-      deferredAlters.push({ type: "idx", table: idx[2], cols: parseCols(idx[3]) });
-    }
-    for (const alterFk of sql.matchAll(/ALTER TABLE\s+"([^"]+)"\s+ADD CONSTRAINT\s+"([^"]+)"\s+FOREIGN KEY\s*\(([^)]+)\)\s*REFERENCES\s+"([^"]+)"/g)) {
-      if (Buffer.byteLength(alterFk[2], "utf8") > 63) over63.push(`${mod.name}:fk:${alterFk[2]}`);
-      deferredAlters.push({ type: "fk", mod: mod.name, table: alterFk[1], cols: parseCols(alterFk[3]), ref: alterFk[4] });
-    }
-    for (const alterCon of sql.matchAll(/ALTER TABLE\s+"[^"]+"\s+ADD CONSTRAINT\s+"([^"]+)"/g)) {
-      if (Buffer.byteLength(alterCon[1], "utf8") > 63) over63.push(`${mod.name}:alterCon:${alterCon[1]}`);
-    }
-    for (const ty of sql.matchAll(/CREATE TYPE\s+"([^"]+)"/g)) {
-      if (Buffer.byteLength(ty[1], "utf8") > 63) over63.push(`${mod.name}:type:${ty[1]}`);
-    }
-
-    assert.equal(modTableCount, mod.expectedTables, `${mod.name} 表数应为 ${mod.expectedTables}，实际 ${modTableCount}`);
-    totalTables += modTableCount;
-
-    const uncommented = sql.replace(/--.*$/gm, "");
-    if (/\bpublic\."/i.test(uncommented)) publicDotHits.push(mod.name);
+    const original = mod.scripts.slice(0, mod.baseline).flatMap(postgresMigrationStatements).join("\n");
+    const tables = original.match(/\bCREATE\s+TABLE\b/gi)?.length ?? 0;
+    assert.equal(tables, mod.expectedTables, `${mod.name} 原基线表数变化`);
+    totalTables += tables;
+    totalFks += original.match(/\bREFERENCES\s+"/gi)?.length ?? 0;
   }
-
-  for (const op of deferredAlters) {
-    const entry = globalTables.get(op.table);
-    assert.ok(entry, `未找到 ALTER/INDEX 目标表: ${op.table}`);
-    if (op.type === "idx") entry.indexes.push(op.cols);
-    else entry.fks.push({ mod: op.mod, cols: op.cols, ref: op.ref });
-  }
-
-  for (const [tableName, info] of globalTables) {
-    for (const fk of info.fks) {
-      totalFks++;
-      const covered = info.indexes.some(ix => fk.cols.every((c, i) => ix[i] === c));
-      if (!covered) missingFkIdx.push(`${fk.mod}:${tableName}(${fk.cols.join(",")})->${fk.ref}`);
-    }
-  }
-
   assert.equal(totalTables, 732);
   assert.equal(totalFks, 1180);
-  assert.deepEqual(over63, []);
-  assert.deepEqual(missingFkIdx, []);
-  assert.deepEqual(publicDotHits, []);
+  const byName = new Map(MODULES.map(mod => [mod.name, mod]));
+  for (const names of [
+    ["platform", "rental-core", "ai-native-public", "rental-ai-ext"],
+    ["platform", "rental-core", "rental-legacy-ai"], ["platform", "legacy-public"],
+    ["crm-core"], ["multimodal-core"], ["example-tickets"], ["example-records"], ["mcp-server"], ["platform-bridge"]
+  ]) {
+    const group = names.map(name => byName.get(name));
+    if (group.every(mod => mod.baseline)) auditStructure(group, true);
+    auditStructure(group, false);
+  }
+  requiredChecks.delete("迁移清单");
 });
 
 test("§7.2.1 精确跨库物理外键台账：四大独立 Core 为 0，L1 双边桥接与平台零反向外键严丝合缝", () => {
@@ -185,6 +213,7 @@ test("§7.2.1 精确跨库物理外键台账：四大独立 Core 为 0，L1 双�
   assert.equal(legRefs.filter(r => legOwn.has(r)).length, 107);
   assert.equal(legRefs.filter(r => platTables.has(r)).length, 5);
   assert.equal(legRefs.filter(r => rentalTables.has(r)).length, 16);
+  requiredChecks.delete("跨库外键");
 });
 
 test("§7.2.6 PgBouncer 事务池友好与反 2PC 门禁 + PG 17 SQL 缺陷反回归", () => {
@@ -193,9 +222,22 @@ test("§7.2.6 PgBouncer 事务池友好与反 2PC 门禁 + PG 17 SQL 缺陷反�
     ...walk(path.join(ROOT, "packages"), f => /\.(?:ts|mts)$/.test(f))
   ];
   const violations = [];
+  // 与分库演练中调用的原生成器配对；新增 DDL 来源必须显式进入核验。
+  const generated = new Map([
+    ["packages/core-host/src/postgres-outbox.ts", "postgresCoreOutboxMigration"],
+    ["packages/platform-core-host/src/platform-local-leases.ts", "postgresCoreLeaseWatermarkMigration"],
+    ["packages/platform-server/src/modules/business-components/postgres.ts", "businessComponentsMigration"],
+    ["packages/platform-core-host/src/platform-bridge-data.ts", "readPlatformBridgeMigration"]
+  ]);
   for (const file of srcFiles) {
-    const rel = path.relative(ROOT, file);
-    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    const rel = path.relative(ROOT, file).split(path.sep).join("/");
+    const source = fs.readFileSync(file, "utf8");
+    if (rel.includes("/src/") && /\b(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|TYPE|INDEX)|ALTER\s+TABLE|DROP\s+TABLE)\s+["$\w]/i.test(source)) {
+      const entry = generated.get(rel);
+      assert.ok(entry && source.includes(`export function ${entry}(`), `发现未经核验的生成 SQL：${rel}`);
+      generated.delete(rel);
+    }
+    const lines = source.split(/\r?\n/);
     lines.forEach((line, idx) => {
       if (/^\s*(\/\/|\*|\/\*)/.test(line)) return;
       if (/\bpg_(?:try_)?advisory_(?:un)?lock\s*\(/i.test(line)) violations.push(`[SESSION_LOCK] ${rel}:${idx + 1}`);
@@ -213,6 +255,7 @@ test("§7.2.6 PgBouncer 事务池友好与反 2PC 门禁 + PG 17 SQL 缺陷反�
   }
   assert.deepEqual(violations, [], `检测到 PgBouncer/PG17 反模式:\n${violations.join("\n")}`);
 
+  assert.deepEqual([...generated.keys()], [], "生成 SQL 来源缺失");
   // 所有迁移 SQL 也禁止 CAST(... AS CHAR)
   const sqlViolations = [];
   for (const mod of MODULES) {
@@ -220,6 +263,7 @@ test("§7.2.6 PgBouncer 事务池友好与反 2PC 门禁 + PG 17 SQL 缺陷反�
     if (/CAST\s*\([^)]+\s+AS\s+CHAR\s*\)/i.test(sql)) sqlViolations.push(`${mod.name}: CAST(... AS CHAR)`);
   }
   assert.deepEqual(sqlViolations, []);
+  requiredChecks.delete("生成 SQL");
 });
 
 test("§3.6 非豁免零 MySQL 门禁与全量 scripts/config 语法零错误", () => {
