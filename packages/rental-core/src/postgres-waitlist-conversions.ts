@@ -6,7 +6,7 @@ import { RENTAL_PENDING_PAYMENT_TIMEOUT_REASON } from "./postgres-core-runtime";
 import { requestFingerprint } from "./postgres-idempotency";
 import { postgresUtc } from "./postgres-utc";
 import { assertQuoteReadAccess } from "./server-quote-access";
-import type { WaitActor, WaitTx } from "./waitlist-authority";
+import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
 import type { WaitlistConversion, WaitlistConversionPage, WaitlistConversionQuery } from "./waitlist";
 import { waitId } from "./waitlist-validation";
 
@@ -99,11 +99,38 @@ export async function readWaitReductions(tx: WaitTx, actor: WaitActor, ids: stri
 function stage(link: Link) {
   return link.cancelled ? "cancelled" : link.orderId ? "converted" : "quoted";
 }
+/** 只读调用方已核原单及截止内的撤单。单笔可自带操作键，不能猜键，也不能用取消文案代替原收据。
+ * 先按单取至多两份原记录，再核内容。不先过滤坏收据，也不让重复收据放大整页成交行。 */
+export async function readWaitCancellations(tx: WaitTx, { tenantId, workspaceId }: WaitScope,
+  orders: readonly { orderId: string; customerId: string; cancelledAt: Date }[]) {
+  const result = new Map<string, NonNullable<WaitlistConversion["cancellation"]>>();
+  if (!orders.length) return result;
+  const originals = orders.map(({ orderId, customerId, cancelledAt }) => ({ orderId, customerId,
+    cancelledAt: cancelledAt.toISOString(), expected: requestFingerprint({ orderId, reason: RENTAL_PENDING_PAYMENT_TIMEOUT_REASON }) }));
+  const rows = await tx.$queryRaw<Array<{ id: string; timeout: boolean; receipts: number; valid: boolean | null }>>(sql`
+    SELECT o.id,o."cancellationReason"=${RENTAL_PENDING_PAYMENT_TIMEOUT_REASON} AS timeout,
+      count(r.present)::integer AS receipts,bool_and(r.valid) AS valid
+    FROM jsonb_to_recordset(CAST(${JSON.stringify(originals)} AS JSONB)) AS k("orderId" text,"customerId" text,"cancelledAt" text,expected text)
+    JOIN rental_orders o ON o."tenantId"=${tenantId} AND o."workspaceId"=${workspaceId} AND o.id=k."orderId"
+      AND o."customerId"=k."customerId" AND o.status IN ('cancelled','no_show') AND o."cancelledAt">=o."createdAt"
+      AND to_char(o."cancelledAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')=k."cancelledAt"
+    LEFT JOIN LATERAL (
+      SELECT TRUE AS present,r.status='succeeded' AND r."requestHash"=k.expected AND r.response->>'id'=o.id
+        AND r.response->>'tenantId'=o."tenantId" AND r.response->>'customerId'=k."customerId" AND r.response->>'quoteId'=o."quoteId"
+        AND r.response->>'status'='cancelled' AND o.status='cancelled' AND r.response->>'cancelledAt'=k."cancelledAt"
+        AND r.response->>'cancellationReason'=o."cancellationReason" AS valid
+      FROM rental_order_idempotency_records r WHERE r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
+        AND r."orderId"=o.id AND r.action='order.expire_pending' LIMIT 2
+    ) r ON TRUE GROUP BY o.id,o."cancellationReason"`);
+  for (const row of rows) result.set(row.id, row.timeout && row.receipts === 1 && row.valid ? "payment_timeout"
+    : row.timeout || row.receipts ? "unknown" : "cancelled");
+  return result;
+}
 type Entry = Parameters<typeof assertQuoteReadAccess>[0] & {
   quoteId: string; customerId: string; revision: number | null; kind: WaitlistConversion["kind"];
   quoteExpiresAt: Date; consumedOrderId: string | null;
   observedAt: Date; quotedAt: Date; orderCreatedAt: Date | null; convertedAt: Date | null; orderId: string | null;
-  cancelledAt: Date | null; timeout: boolean; timeoutHash: string | null; timeoutAt: string | null;
+  cancelledAt: Date | null;
 }
 
 export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: WaitlistConversionQuery,
@@ -115,24 +142,20 @@ export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: W
   const slice = selected.slice((page - 1) * pageSize, page * pageSize);
   if (!slice.length) return data;
   const cutoff = new Date(period.asOf);
-  // 作业、手动单笔与批量超时共用动作，但手动操作键可能不同。不能用自由文本或猜测键判定超时。
   const rows = await tx.$queryRaw<Entry[]>(sql`SELECT s."quoteId",s."customerId",s.revision,s.candidate->>'kind' AS kind,
       q."tenantId",q."sourceSnapshot",q.request,q."serviceSnapshots",q."expiresAt" AS "quoteExpiresAt",q."consumedOrderId",
-      v."observedAt",s."createdAt" AS "quotedAt",o.id AS "orderId",o."createdAt" AS "orderCreatedAt",s."convertedAt",o."cancelledAt",
-      o."cancellationReason"=${RENTAL_PENDING_PAYMENT_TIMEOUT_REASON} AS timeout,
-      r."requestHash" AS "timeoutHash",r.response->>'cancelledAt' AS "timeoutAt"
+      v."observedAt",s."createdAt" AS "quotedAt",o.id AS "orderId",o."createdAt" AS "orderCreatedAt",s."convertedAt",o."cancelledAt"
     FROM rental_waitlist_selections s JOIN rental_waitlist_observations v ON v."tenantId"=s."tenantId"
       AND v."workspaceId"=s."workspaceId" AND v.id=s."observationId"
     JOIN rental_quotes q ON q."tenantId"=s."tenantId" AND q."workspaceId"=s."workspaceId" AND q.id=s."quoteId"
       AND q."createdAt"=s."createdAt" AND jsonb_typeof(q."serviceSnapshots")='array'
     LEFT JOIN rental_orders o ON o."tenantId"=s."tenantId" AND o."workspaceId"=s."workspaceId"
       AND o.id=s."orderId" AND s."convertedAt"<=${postgresUtc(cutoff)}
-    LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=o."tenantId" AND r."workspaceId"=o."workspaceId"
-      AND r."orderId"=o.id AND r.action='order.expire_pending' AND r.status='succeeded' AND r.response->>'id'=o.id
-      AND o."cancelledAt"<=${postgresUtc(cutoff)}
     WHERE s."tenantId"=${tenantId} AND s."workspaceId"=${workspaceId} AND s."quoteId" IN (${join(slice.map(row => row.quoteId))})`);
   const byQuote = new Map(rows.map(row => [row.quoteId, row]));
   if (rows.length !== slice.length || byQuote.size !== rows.length) throw changed();
+  const cancellations = await readWaitCancellations(tx, actor, rows.flatMap(({ orderId, customerId, cancelledAt }) =>
+    orderId && cancelledAt && cancelledAt <= cutoff ? [{ orderId, customerId, cancelledAt }] : []));
   const changes = await readWaitReductions(tx, actor, slice.flatMap(link => link.orderId ? [link.orderId] : []), cutoff);
   if (!changes) throw changed();
   for (const link of slice) {
@@ -160,9 +183,7 @@ export async function readWaitConversions(tx: WaitTx, actor: WaitActor, query: W
       if (link.cancelled) {
         if (!row.cancelledAt || row.cancelledAt < row.orderCreatedAt || row.cancelledAt > cutoff) throw changed();
         item.cancelledAt = row.cancelledAt.toISOString();
-        const timeout = row.timeout && row.timeoutAt === item.cancelledAt && row.timeoutHash === requestFingerprint({
-          orderId: row.orderId, reason: RENTAL_PENDING_PAYMENT_TIMEOUT_REASON });
-        item.cancellation = timeout ? "payment_timeout" : row.timeout || row.timeoutHash ? "unknown" : "cancelled";
+        item.cancellation = cancellations.get(row.orderId) ?? "unknown";
       }
     }
     data.items.push(item);

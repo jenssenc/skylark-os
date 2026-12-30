@@ -9,7 +9,7 @@ import { RENTAL_REVENUE_CONFIRM } from "./order-rent-confirmation";
 import { ACQUISITION_READ_CODES } from "./asset-acquisitions";
 import { LOT_READ_CODES } from "./operating-lots";
 import { WAITLIST_ANALYZE, WAITLIST_MANAGE, WAITLIST_NOTIFY, WAITLIST_VIEW } from "./waitlist";
-import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "./recurring-rental";
+import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_VIEW } from "./recurring-rental";
 import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIEW } from "./preventive-maintenance";
 import { COMPOSITION_READ_CODES } from "./fixed-compositions";
 import { ASSET_TRANSFER_READ_CODES } from "./asset-transfers";
@@ -31,6 +31,7 @@ const legacyModules: PermissionModule[] = [
         { code: CYCLE_MANAGE, name: "周期协议拟约", description: "按正式报价试算、拟约和撤回草稿，不代客户确认" },
         { code: CYCLE_BILL, name: "周期账单出账", description: "关联原单租金及明确服务期，不重复创建应收" },
         { code: CYCLE_RECONCILE, name: "周期账款核销", description: "按受权的原单收退款流水分配，不发起扣款" },
+        { code: CYCLE_CONTACT, name: "周期账单跟进", description: "仅核对已逾期账单和登记人工沟通，不代表通知发送、扣款或核销" },
         { code: "rental-core:catalog:manage", name: "通用商品目录管理" },
         { code: "rental-core:asset:view", name: "通用资产库存查看" },
         { code: "rental-core:asset:manage", name: "通用资产库存管理" },

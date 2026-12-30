@@ -2,7 +2,7 @@
 import type { ClientCreateQuoteRequest } from "./client-contracts";
 import type { WaitlistModelAnalysis, WaitlistSalePlan, WaitlistTradeGroup } from "./waitlist-operating-insight";
 export type * from "./waitlist-operating-insight";
-import type { RentalCurrency, RentalFulfillmentMode, RentalPricingUnit, RentalQuoteServiceSnapshot, RentalWaitlistPolicy } from "./contracts";
+import type { RentalCurrency, RentalFulfillmentMode, RentalPricingUnit, RentalQuoteServiceSnapshot, RentalServiceExecutionStatus, RentalWaitlistPolicy } from "./contracts";
 
 export const WAITLIST_VIEW = "rental-core:waitlist:view";
 export const WAITLIST_MANAGE = "rental-core:waitlist:manage";
@@ -82,16 +82,31 @@ export type WaitlistQuoteSelection = {
   selectionExpiresAt?: string;
   stage: "unconsumed" | "expired" | "consumed" | "unknown"; orderId?: string; associationPending?: true;
 } & ({ source: "instant" } | { source: "intent"; intentId: string; revision: number });
+/** 只列最初报价上的每次服务。原预留不证明履约，后续续租、换货新增的同名服务不得冲抵本次。 */
+export interface RentalOriginalServiceProgress {
+  evidenceComplete: boolean;
+  items: Array<{
+    occurrenceId: string; serviceId: string; serviceLocationId: string; scheduledStartAt: string; scheduledEndAt: string;
+    quotedQuantity: number; quantity: number; executionStatus: RentalServiceExecutionStatus;
+    /** 取货前有原变更和释放凭据的部分核减。整项取消或执行后终止由 executionStatus 表达。 */
+    reductions: Array<{ sequence: number; appliedAt: string; quantity: number }>;
+    executedQuantity: number; segments: Array<{ quantity: number; actualEndAt: string }>;
+  }>;
+}
 /** 只取原履约凭据。计划归还、检查登记、实物到店和原归还时间各守原含义，缺原件不互相代填。 */
 export interface WaitlistOrderProgress {
   observedAt: string; orderNo: string; status: string; startAt: string; endAt: string;
   effectiveEndAt?: string; carrierRentalStartAt?: string; carrierRentalDueAt?: string;
   cancelledAt?: string; completedAt?: string; cancellation?: "payment_timeout" | "cancelled" | "unknown";
-  pickups: Array<{ batchId: string; sourceAllocationId: string; orderLineId: string; quantity: number; pickedUpAt: string; recordedAt: string }>;
-  returns: Array<{ allocationId: string; batchId: string; sourceAllocationId: string; orderLineId: string; quantity: number; returnedAt: string }>;
-  warehouseReceipts: Array<{ receiptId: string; itemGroupId: string; quantity: number; receivedAt: string }>;
+  /** itemGroupId 是领取或归还时的实际分配型号。旧件缺省，不以当前订单行的套装或替代型号补填。 */
+  pickups: Array<{ batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number; pickedUpAt: string; recordedAt: string }>;
+  returns: Array<{ allocationId: string; batchId: string; sourceAllocationId: string; orderLineId: string; itemGroupId?: string; quantity: number; returnedAt: string }>;
+  /** 实收商品为本批实际组成件或换出件，未必等于订单行现有商品。只有原预占和分配唯一一致才附关联。 */
+  warehouseReceipts: Array<{ receiptId: string; itemGroupId: string; quantity: number; receivedAt: string;
+    allocation?: { orderLineId: string; allocationId: string } }>;
   /** 本人原单已生效的撤行。空列表表示已核无撤行，缺省表示旧版或原件待核。 */
   reductions?: WaitlistConversion["reductions"];
+  originalServices?: RentalOriginalServiceProgress;
   /** 只说明履约凭据是否完整，不能代替订单状态。超限或旧分配缺凭据时为 false；空数组不证明未取还。 */
   evidenceComplete: boolean;
 }

@@ -1,6 +1,6 @@
 /** 与原 Guard 的封闭方法表对齐。客户端不接受员工、租户、空间或授权状态；操作号同时绑定请求头和正文。 */
 import { arrayOf, objectOf, clientOperation, ref, type SchemaObject, type ContractOperation } from "./http-openapi-contract";
-import { RENTAL_CURRENCY_CODES, RENTAL_PRICING_UNIT_CODES, RENTAL_FULFILLMENT_MODES } from "./contracts";
+import { RENTAL_CURRENCY_CODES, RENTAL_PRICING_UNIT_CODES, RENTAL_FULFILLMENT_MODES, RENTAL_SERVICE_EXECUTION_STATUSES } from "./contracts";
 import { WAITLIST_NOTICE_REASONS, WAITLIST_OMISSION_REASONS, WAITLIST_STATUSES } from "./waitlist";
 import { waitlistPermission } from "./http-waitlist-policy";
 import { ASSET_TIME_SUMMARY_SCHEMA } from "./http-openapi-asset-utilization";
@@ -85,9 +85,15 @@ const reductions = arrayOf(obj({ sequence: positive, appliedAt: at, items: array
   itemGroupId: id, originalQuantity: positive }, ["lineId","quantity"])) }));
 const progress = obj({ observedAt: at, orderNo: text, status: text, startAt: at, endAt: at, effectiveEndAt: at,
   carrierRentalStartAt: at, carrierRentalDueAt: at, cancelledAt: at, completedAt: at, cancellation: values("payment_timeout","cancelled","unknown"),
-  pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, quantity: positive, pickedUpAt: at, recordedAt: at })),
-  returns: arrayOf(obj({ allocationId: id, batchId: id, sourceAllocationId: id, orderLineId: id, quantity: positive, returnedAt: at })),
-  warehouseReceipts: arrayOf(obj({ receiptId: id, itemGroupId: id, quantity: positive, receivedAt: at })),
+  pickups: arrayOf(obj({ batchId: id, sourceAllocationId: id, orderLineId: id, itemGroupId: id, quantity: positive, pickedUpAt: at, recordedAt: at },
+    ["batchId","sourceAllocationId","orderLineId","quantity","pickedUpAt","recordedAt"])),
+  returns: arrayOf(obj({ allocationId: id, batchId: { ...text, minLength: 1, maxLength: 191, description: "原归还批次，可含业务文本。" },
+    sourceAllocationId: id, orderLineId: id, itemGroupId: id, quantity: positive, returnedAt: at },
+    ["allocationId","batchId","sourceAllocationId","orderLineId","quantity","returnedAt"])),
+  warehouseReceipts: arrayOf(obj({ receiptId: id, itemGroupId: id, quantity: positive, receivedAt: at,
+    allocation: { ...obj({ orderLineId: id, allocationId: id }), description: "仅同一原预占和分配可核时返回。组成件或换出件按实收商品号，不套用现订单行的型号。" }
+  }, ["receiptId", "itemGroupId", "quantity", "receivedAt"])),
+  originalServices: ref("RentalOriginalServiceProgress"),
   reductions: { ...reductions, description: "本人原单部分取消。仅按已生效变更和收据列明，缺省时不可推断为未撤行。" },
   evidenceComplete: { ...bool, description: "只表示履约原件完整性，不表示订单已履约。旧原件缺失或超出有界读取时为 false；空数组不证明尚未取还。" } },
   ["observedAt","orderNo","status","startAt","endAt","pickups","returns","warehouseReceipts","evidenceComplete"]);
@@ -148,6 +154,11 @@ const salePlan = obj({ observedAt: at, sameQueue: bool, originalLocationId: id, 
   selected: arrayOf(obj({ itemGroupId: id, quantity: positive })), allocations: nullable(arrayOf(part)), deposit: number
 } satisfies Record<keyof WaitlistSalePlan,SchemaObject>);
 export const WAITLIST_SCHEMAS: Record<string, SchemaObject> = {
+  RentalOriginalServiceProgress: obj({ evidenceComplete: { ...bool, description: "仅指原报价服务。缺证不得视为未履约，后续追加的同名服务不列入。" },
+    items: arrayOf(obj({ occurrenceId: text, serviceId: id, serviceLocationId: id, scheduledStartAt: at, scheduledEndAt: at,
+      quotedQuantity: positive, quantity: positive, executionStatus: values(...RENTAL_SERVICE_EXECUTION_STATUSES),
+      reductions: arrayOf(obj({ sequence: positive, appliedAt: at, quantity: positive })),
+      executedQuantity: count, segments: arrayOf(obj({ quantity: positive, actualEndAt: at })) })) }),
   WaitlistNoticeAssessment: obj({ revision: positive, asOf: at, state: values("recorded","recheck_required","unknown"),
     reason: { ...values(...WAITLIST_NOTICE_REASONS), description: "只解释原记录。frequency_limited 在原下限到期后仍保留原因，state 转 recheck_required，不代表当前仍限频或已可发送。" },
     source: values("observation","revision","opportunity"),

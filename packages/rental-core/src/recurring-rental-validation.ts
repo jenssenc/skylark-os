@@ -19,14 +19,25 @@ const terms = z.object({
 const version = z.object({ operationId: cycleOperation, agreementId: cycleId, revision: z.number().int().min(1).max(2147483647), planHash: cycleHash }).strict();
 const renewal = version.omit({operationId:true}).extend({ newEndAt: z.string().datetime({offset:true})
   .refine(value=>Number.isFinite(Date.parse(value))).transform(value=>new Date(value).toISOString()) });
+const instant=z.string().datetime({offset:true}).refine(value=>Number.isFinite(Date.parse(value)));
+const bills=z.object({dueFrom:instant.optional(),dueBefore:instant.optional(),agreementId:cycleId.optional(),locationId:cycleId.optional(),
+  collection:z.enum(["unknown","unpaid","partial","settled","excess"]).optional(),overdue:z.boolean().optional(),
+  after:z.object({dueAt:instant,billId:cycleId}).strict().optional()}).strict();
+function validRange(query:{dueFrom?:string;dueBefore?:string}) {
+  return !query.dueFrom || !query.dueBefore || Date.parse(query.dueFrom)<Date.parse(query.dueBefore);
+}
 export const cycleInputs = {
   terms,
+  bills:bills.refine(validRange),
+  staffBills:bills.extend({customerId:cycleId.optional()}).refine(validRange),
   draft: z.object({ operationId: cycleOperation, terms, planHash: cycleHash }).strict(),
   withdraw: version.extend({ reason: z.string().trim().min(1).max(500) }),
   confirm: version.extend({ acceptTerms: z.literal(true), acceptWholePeriod: z.literal(true).optional() }),
   renewal,
   renew: renewal.extend({operationId:cycleOperation,previewHash:cycleHash,acceptTerms:z.literal(true),acceptWholePeriod:z.literal(true).optional()}),
   issue: version.extend({ sequence: z.number().int().min(1).max(366) }),
+  contact: version.extend({billId:cycleId,reminderId:cycleHash,channel:z.enum(["phone","in_person"]),
+    outcome:z.enum(["reached","unanswered","disputed"])}).refine(c=>c.channel!=="in_person" || c.outcome!=="unanswered"),
   allocate: version.extend({ billId: cycleId, sourceId: cycleId, sourceHash: cycleHash,
     amount: z.number().positive().max(9999999999.99).multipleOf(0.01) }),
   list: z.object({ page: z.number().int().min(1).max(100000).optional(), pageSize: z.number().int().min(1).max(100).optional(),

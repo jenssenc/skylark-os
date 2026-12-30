@@ -4,6 +4,7 @@ import type { RentalCycleAgreement, RentalCycleAllocateInput, RentalCycleConfirm
   RentalCycleTerms, RentalCycleWithdrawInput, RentalCycleRenewalQuery, RentalCycleRenewalInput, RentalCycleRenewalPreview } from "../src/recurring-rental";
 import type { RentalMiniProgramClientPorts } from "./miniprogram/ports";
 import type { RentalStaffClientPorts } from "./staff/ports";
+import type { RentalCycleBillPage, RentalCycleBillQuery, RentalStaffCycleBillQuery, RentalCycleContactInput } from "../src/recurring-rental";
 
 type Call = <T>(path: string, body?: object, operationId?: string) => Promise<T>;
 function common(call: Call) {
@@ -14,7 +15,8 @@ function common(call: Call) {
   };
 }
 function personal(call: Call) {
-  return { ...common(call), confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
+  return { ...common(call), bills: (input: RentalCycleBillQuery={})=>call<RentalCycleBillPage>("/bills",input),
+    confirm: (input: RentalCycleConfirmInput) => call<RentalCycleReceipt>("/confirm", input, input.operationId),
     renewal: (query: RentalCycleRenewalQuery) => call<RentalCycleRenewalPreview>("/renewal", query),
     renew: (input: RentalCycleRenewalInput) => call<RentalCycleReceipt>("/renew", input, input.operationId) };
 }
@@ -31,10 +33,12 @@ export function createRentalStaffCycleApi({ request }: RentalStaffClientPorts) {
     { method: data ? "POST" : "GET", data, idempotencyKey, replayAfterRefresh: false });
   return {
     ...common(call),
+    bills: (input: RentalStaffCycleBillQuery={})=>call<RentalCycleBillPage>("/bills",input),
     preview: (terms: RentalCycleTerms) => call<RentalCyclePlan>("/preview", terms),
     draft: (input: RentalCycleDraftInput) => call<RentalCycleReceipt>("/draft", input, input.operationId),
     withdraw: (input: RentalCycleWithdrawInput) => call<RentalCycleReceipt>("/withdraw", input, input.operationId),
     issue: (input: RentalCycleIssueInput) => call<RentalCycleReceipt>("/issue", input, input.operationId),
+    contact: (input: RentalCycleContactInput) => call<RentalCycleReceipt>("/contact", input, input.operationId),
     allocate: (input: RentalCycleAllocateInput) => call<RentalCycleReceipt>("/allocate", input, input.operationId)
   };
 }

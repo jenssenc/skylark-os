@@ -7,7 +7,7 @@ import { useLocale } from "@rental-os/platform-admin/locale";
 import { ActionButton, Alert, App, Form, Input, ListSection, RecordDetailStack, SaveButton, Select } from "@rental-os/platform-admin/ui";
 import type { RentalCyclePlan, RentalCycleReceipt, RentalCycleTerms } from "@rental-os/rental-core";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
-import { CyclePlan } from "./CyclePlan";
+import { cycleDeadline, CyclePlan, useCycleExpired } from "./CyclePlan";
 import { cycleCadences, cyclePricing } from "./cycle-messages";
 import { useOrderEditor } from "./useOrderEditor";
 import { cycleId, type useCycleOperation } from "./useCycleOperation";
@@ -29,16 +29,17 @@ export function CycleDraftForm({ operation, scope, quoteId, onComplete }: {
   const [preview, setPreview] = useState<RentalCyclePlan>(), [reading, setReading] = useState(false);
   const generation = useRef(0), live = useRef<RentalCyclePlan | undefined>(undefined);
   const locked = operation.busy || !!operation.pending;
+  const expired = useCycleExpired(preview);
   const editor = useOrderEditor({ form, identity: scope, disabled: locked || operation.blocked || !operation.allowed("draft"),
     onError: error => message.error(error instanceof Error ? t(error.message) : t("请核对办理内容")),
     onSave: async values => {
       const plan = live.current;
-      if (!plan || formSnapshotFingerprint(termsFor(values)) !== formSnapshotFingerprint(plan.terms) || !(Date.parse(plan.expiresAt) > Date.now()))
+      if (!plan || formSnapshotFingerprint(termsFor(values)) !== formSnapshotFingerprint(plan.terms) || !(cycleDeadline(plan) > Date.now()))
         throw new Error(t("条款或原报价已变化，请重新试算周期。"));
       const operationId = crypto.randomUUID();
       const result = await operation.run({ reference: { action: "draft", operationId, planHash: plan.planHash },
         check: () => {
-          if (live.current !== plan || !(Date.parse(plan.expiresAt) > Date.now())) throw new Error(t("条款或原报价已变化，请重新试算周期。"));
+          if (live.current !== plan || !(cycleDeadline(plan) > Date.now())) throw new Error(t("条款或原报价已变化，请重新试算周期。"));
         }, send: () => operation.api.draft({ operationId, terms: plan.terms, planHash: plan.planHash }) });
       editor.markClean();
       onComplete(result);
@@ -52,7 +53,7 @@ export function CycleDraftForm({ operation, scope, quoteId, onComplete }: {
       const result = await operation.protect(() => operation.api.preview(terms));
       if (!editor.isCurrent() || request !== generation.current) return;
       if (formSnapshotFingerprint(result.terms) !== formSnapshotFingerprint(terms) || !/^[a-f0-9]{64}$/u.test(result.planHash)
-        || !isValidTimeZone(result.timeZone) || !(Date.parse(result.expiresAt) > Date.now())
+        || !isValidTimeZone(result.timeZone) || !(cycleDeadline(result) > Date.now())
         || !(Date.parse(result.startAt) < Date.parse(result.endAt)) || !Array.isArray(result.periods) || !result.periods.length)
         throw new Error(t("条款或原报价已变化，请重新试算周期。"));
       live.current = result; setPreview(result);
@@ -86,9 +87,10 @@ export function CycleDraftForm({ operation, scope, quoteId, onComplete }: {
         <Form.Item name="termination" label={t("终止约定")} rules={[{ required: true, whitespace: true }]}><Input.TextArea maxLength={2000} autoSize={{ minRows: 2 }} /></Form.Item>
         <ActionButton label={t("试算周期")} variant="secondary" pending={reading} disabled={locked} onAction={readPreview} />
         <SaveButton label={t("保存协议草稿")} form={saveForm} onSave={editor.submit} onActionError={editor.onActionError}
-          pending={editor.busy} disabled={!preview || reading || locked || operation.blocked} />
+          pending={editor.busy} disabled={!preview || expired || reading || locked || operation.blocked} />
       </Form>
     </ListSection>
+    {expired && <Alert type="warning" title={t("已到起租时间或报价已过期，请重新报价。")}/>}
     {preview && <CyclePlan plan={preview} />}
   </RecordDetailStack>;
 }

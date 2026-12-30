@@ -1,18 +1,21 @@
 /** 协议草稿只冻结条款和已核报价。本人确认参加原建单事务；周期出账只引用原单，不创建第二份债权。 */
-import { ConflictException, ForbiddenException } from "@nestjs/common";
+import { ConflictException, ForbiddenException, HttpException, ServiceUnavailableException } from "@nestjs/common";
+import { CoreAccessError } from "@rental-os/core-host";
 import { randomUUID } from "node:crypto";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { postgresUtc } from "./postgres-utc";
 import type { RentalIndustryEntitlement } from "./industry-entitlements";
 import { cycleClock, cycleQuote, type CycleSources, type CycleTx } from "./postgres-recurring-source";
 import { CycleAccess, cycleAllowed, cyclePermit, type CycleActor } from "./recurring-rental-access";
-import { cycleBillView, cycleBilling } from "./postgres-recurring-billing";
+import { cycleBillView, cycleBilling, cycleReminders, cycleSettlement, type CycleBilling } from "./postgres-recurring-billing";
+import type { RentalCycleBillPage, RentalStaffCycleBillQuery } from "./recurring-rental";
 import { prepareCycleRenewal } from "./postgres-recurring-renewal";
+import { cycleProgress } from "./postgres-recurring-progress";
 import type { RentalCycleRenewalInput, RentalCycleRenewalQuery } from "./recurring-rental";
 import { sumMoney } from "./money";
 import { CycleStore, cycleKey, cycleConflict, checkCyclePlan, cycleSummary, type AgreementRow } from "./postgres-recurring-rental";
 import { partnerCycleSupply } from "./postgres-partner-supply";
-import { CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleAllocateInput, type RentalCycleAgreement, type RentalCycleConfirmInput,
+import { CYCLE_BILL, CYCLE_CONTACT, CYCLE_MANAGE, CYCLE_RECONCILE, type RentalCycleContactInput, type RentalCycleAllocateInput, type RentalCycleAgreement, type RentalCycleConfirmInput,
   type RentalCycleDraftInput, type RentalCycleIssueInput, type RentalCycleListQuery, type RentalCycleOriginal,
   type RentalCyclePage, type RentalCycleReceipt, type RentalCycleTerms, type RentalCycleWithdrawInput } from "./recurring-rental";
 
@@ -43,6 +46,48 @@ export class RecurringRentalApplication {
       return { page,pageSize,total:Number(count.total),items:rows.map(row => { checkCyclePlan(actor,row); return cycleSummary(row); }) };
     });
   }
+  bills(actor:CycleActor,input:RentalStaffCycleBillQuery):Promise<RentalCycleBillPage> {
+    if (actor.client ? input.customerId!==undefined : !cycleAllowed(actor,"rental-os:finance:view"))
+      throw new ForbiddenException("周期账单仅供本人或当前财务可见范围核对");
+    return this.access.run(actor,async tx=>{
+      const at=await cycleClock(tx), {after,dueFrom,dueBefore,locationId,agreementId,customerId}=input;
+      // 先按账单日索引读有界区间，再按同一快照的原资金做状态筛选。不能把未核销或回包未知当欠费。
+      const limit=12;
+      const candidates=await tx.$queryRaw<Array<{agreementId:string;billId:string;dueAt:Date;sequence:number}>>(sql`
+        SELECT b."agreementId",b.id AS "billId",b."dueAt",b.sequence FROM rental_cycle_bills b
+        JOIN rental_cycle_agreements a ON a."tenantId"=b."tenantId" AND a."workspaceId"=b."workspaceId" AND a.id=b."agreementId"
+        WHERE ${this.access.scope(actor)}
+          ${agreementId?sql`AND a.id=${agreementId}`:sql``}
+          ${customerId?sql`AND a."customerId"=${customerId}`:sql``}
+          ${locationId?sql`AND a."locationId"=${locationId}`:sql``}
+          ${dueFrom?sql`AND b."dueAt">=${postgresUtc(new Date(dueFrom))}`:sql``}
+          ${dueBefore?sql`AND b."dueAt"<${postgresUtc(new Date(dueBefore))}`:sql``}
+          ${after?sql`AND (b."dueAt",b.id)>(${postgresUtc(new Date(after.dueAt))},${after.billId})`:sql``}
+        ORDER BY b."dueAt",b.id LIMIT ${limit+1}`);
+      const checked=new Map<string,{agreement:AgreementRow;state:CycleBilling}>();
+      const page:RentalCycleBillPage={observedAt:at.toISOString(),items:[]};
+      for (const key of candidates.slice(0,limit)) {
+        let entry=checked.get(key.agreementId);
+        if (!entry) {
+          const agreement=await this.store.get(tx,actor,key.agreementId);
+          entry={agreement,state:await cycleBilling(tx,this.store,actor,agreement,false)};
+          checked.set(key.agreementId,entry);
+        }
+        const {agreement,state}=entry, bill=state.issued[key.sequence-1];
+        if (!bill || bill.id!==key.billId || bill.dueAt.getTime()!==key.dueAt.getTime()) throw cycleConflict();
+        const {allocations:_,...view}=cycleBillView(state,bill,at,cycleAllowed(actor,CYCLE_CONTACT));
+        if (input.collection!==undefined && input.collection!==view.collection || input.overdue!==undefined && input.overdue!==view.overdue) continue;
+        page.items.push({...view,agreementId:agreement.id,revision:agreement.revision,planHash:agreement.planHash,
+          orderId:state.orderId,locationId:agreement.locationId,currency:bill.currency,startAt:bill.startAt.toISOString(),
+          endAt:bill.endAt.toISOString(),review:state.review});
+      }
+      if (candidates.length>limit) {
+        const last=candidates[limit-1];
+        page.next={dueAt:last.dueAt.toISOString(),billId:last.billId};
+      }
+      return page;
+    });
+  }
   private async previewIn(tx: CycleTx, actor: CycleActor, terms: RentalCycleTerms) {
     cyclePermit(actor,CYCLE_MANAGE);
     const source = await cycleQuote(this.sources,tx,actor,terms,true);
@@ -59,15 +104,22 @@ export class RecurringRentalApplication {
       if (prior) return prior;
       const {plan,places,customerId,quoteHash} = await this.previewIn(tx,actor,input.terms);
       if (plan.planHash !== input.planHash) throw cycleConflict();
+      // 拟约不留库存、不消费报价。只在这次短事务内与原报价消费互斥；已授权试算不持这把锁。
+      const [locked]=await tx.$queryRaw<{id:string}[]>(sql`SELECT id FROM rental_quotes WHERE "tenantId"=${tenantId}
+        AND "workspaceId"=${workspaceId} AND id=${plan.terms.quoteId} AND "consumedAt" IS NULL AND "consumedOrderId" IS NULL FOR SHARE`);
       const at = await cycleClock(tx), id = randomUUID();
+      const deadline = Math.min(Date.parse(plan.expiresAt),Date.parse(plan.startAt));
+      if (!locked || !(at.getTime()<deadline)) throw cycleConflict();
       if (await tx.$executeRaw(sql`INSERT INTO rental_cycle_agreements ("tenantId","workspaceId",id,"customerId","locationId","quoteId",
         "liveQuoteId","createdBy","createdAt","updatedAt",revision,status,"planHash",plan,"quoteHash",places)
         VALUES (${tenantId},${workspaceId},${id},${customerId},${plan.locationId},${plan.terms.quoteId},${plan.terms.quoteId},${actor.userId},
           ${postgresUtc(at)},${postgresUtc(at)},1,'draft',${plan.planHash},CAST(${JSON.stringify(plan)} AS JSONB),${quoteHash},
           CAST(${JSON.stringify(places)} AS JSONB)) ON CONFLICT ("tenantId","workspaceId","liveQuoteId") DO NOTHING`) !== 1)
         throw new ConflictException("该报价已有关联协议，请核对原协议或原操作号");
-      return this.store.record(tx,actor,request,{ state:"committed",action:"draft",agreementId:id,revision:1,
+      const receipt=await this.store.record(tx,actor,request,{ state:"committed",action:"draft",agreementId:id,revision:1,
         operationId:input.operationId,planHash:plan.planHash,occurredAt:at.toISOString() },{ plan,quoteHash },async () => {});
+      if (receipt.agreementId!==id || (await cycleClock(tx)).getTime()>=deadline) throw cycleConflict();
+      return receipt;
     });
   }
   withdraw(actor: CycleActor, input: RentalCycleWithdrawInput) {
@@ -89,7 +141,7 @@ export class RecurringRentalApplication {
   }
   async confirm(actor: CycleActor, input: RentalCycleConfirmInput): Promise<RentalCycleReceipt> {
     if (!actor.client || input.acceptTerms !== true) throw new ForbiddenException("须由当前客户本人明确确认协议");
-    const { tenantId,workspaceId,userId } = actor, { agreementId,operationId } = input;
+    const { tenantId,workspaceId,userId,client } = actor, { agreementId,operationId } = input;
     const request = { action:"confirm",input }, orderKey = cycleKey(actor,operationId);
     const pending = await this.access.run(actor, async tx => {
       const prior = await this.previous(tx,actor,operationId,request);
@@ -102,7 +154,8 @@ export class RecurringRentalApplication {
     });
     if (pending.prior) return pending.prior;
     const { quoteId } = pending;
-    const result = await this.sources.client.api.createOrder(actor.client,{quoteId},{headers:{"idempotency-key":orderKey}},undefined,{
+    let expectedId: string | undefined;
+    const submit = () => this.sources.client.api.createOrder(client,{quoteId},{headers:{"idempotency-key":orderKey}},undefined,{
       begin: async (tx,binding) => {
         if (binding.tenantId !== tenantId || binding.workspaceId !== workspaceId || binding.idempotencyKey !== orderKey
           || binding.request.quoteId !== quoteId || binding.request.customerId !== userId || binding.request.customerType !== "personal"
@@ -110,11 +163,11 @@ export class RecurringRentalApplication {
         const check = await this.access.enter(tx,actor);
         const row = await this.store.get(tx,actor,agreementId,input);
         if (row.status !== "draft" || row.quoteId !== quoteId) throw cycleConflict();
-        const source = await cycleQuote(this.sources,tx,actor,row.plan.terms,true);
+        const source = await cycleQuote(this.sources,tx,actor,row.plan.terms,true,row.plan);
         if (source.plan.planHash !== input.planHash || source.customerId !== userId) throw cycleConflict();
         return { revalidate: async () => {
           // 原预占、券、资格、容量与建单幂等已写入同一未提交事务。只接收本次原键，不按最新订单猜测。
-          const created = await cycleQuote(this.sources,tx,actor,row.plan.terms,false);
+          const created = await cycleQuote(this.sources,tx,actor,row.plan.terms,false,row.plan);
           const orderId = created.consumedOrderId;
           if (!orderId || created.quoteHash !== row.quoteHash || created.plan.planHash !== row.planHash || !created.consumedAt)
             throw cycleConflict();
@@ -138,13 +191,31 @@ export class RecurringRentalApplication {
               AND (clock_timestamp() AT TIME ZONE 'UTC')<${postgresUtc(deadline)}`) !== 1) throw cycleConflict();
           });
           await check();
+          if ((await cycleClock(tx))>=deadline) throw cycleConflict();
+          expectedId=orderId;
         } };
       }
     });
-    const receipt = await this.original(actor,operationId);
-    if (receipt.state !== "committed" || receipt.action !== "confirm" || receipt.orderId !== result.order.id
-      || receipt.agreementId !== input.agreementId || receipt.planHash !== input.planHash) throw cycleConflict();
-    return receipt;
+    // 原事务提交后还有本人订单投影、快照同步。此时丢回复只在新事务核原号，不能重调建单。
+    const denied = (error:unknown) => error instanceof HttpException && [401,403].includes(error.getStatus())
+      || error instanceof CoreAccessError && error.code==="denied";
+    const unknown = () => new ServiceUnavailableException({state:"unknown",operationId,retryable:false,
+      message:"协议确认结果尚未核齐，请保留原操作号只读核对"});
+    const result=await submit().catch((error:unknown) => {
+      if (!expectedId || denied(error)) throw error;
+      return undefined;
+    });
+    if (result && expectedId && expectedId!==result.order.id) throw unknown();
+    expectedId ??=result?.order.id;
+    if (!expectedId) throw unknown();
+    try {
+      const receipt=await this.access.run(actor,tx=>this.store.original(tx,actor,operationId,request),true);
+      if (receipt?.state==="committed" && receipt.action==="confirm" && receipt.orderId===expectedId
+        && receipt.agreementId===agreementId && receipt.planHash===input.planHash && receipt.revision===input.revision+1) return receipt;
+    } catch (error) {
+      if (denied(error)) throw error;
+    }
+    throw unknown();
   }
   private async prepareRenewal(tx:CycleTx,actor:CycleActor,input:RentalCycleRenewalQuery) {
     if (!actor.client) throw new ForbiddenException("请由本人办理续约");
@@ -198,16 +269,21 @@ export class RecurringRentalApplication {
       if (financial) view.funding=state.funding;
       view.confirmedAt=row.confirmedAt?.toISOString(); view.orderStatus=state.orderStatus;
       view.renewals=state.renewals;
+      view.progress=await cycleProgress(tx,actor,row,state,at,financial);
       if (financial || state.review==="original_changed" || state.review==="original_cancelled") view.review=state.review;
       if (cycleAllowed(actor,CYCLE_RECONCILE)) view.sources=[...state.sources.values()];
+      const mayContact=cycleAllowed(actor,CYCLE_CONTACT);
+      if (mayContact) view.contacts=[...state.contacts.values()];
       view.bills=state.issued.map(b=>{
-        const bill=cycleBillView(state,b,at);
+        const bill=cycleBillView(state,b,at,mayContact);
         if (financial) return bill;
         return {...bill,allocations:[],collected:null,refunded:null,unpaid:null,overdue:null,collection:"unknown" as const};
       });
+      if (financial) view.settlement=cycleSettlement(state,view.bills,at);
       const next=state.periods[state.issued.length];
       if (next && Date.parse(next.issueAt)<=at.getTime() && cycleAllowed(actor,CYCLE_BILL)
         && state.review!=="original_changed" && state.review!=="original_cancelled") view.nextIssue=next.sequence;
+      view.reminders=cycleReminders(state,view);
       return view;
     });
   }
@@ -233,6 +309,25 @@ export class RecurringRentalApplication {
         });
     },false,true);
   }
+  contact(actor:CycleActor,input:RentalCycleContactInput) {
+    cyclePermit(actor,CYCLE_CONTACT);
+    const request={action:"contact",input};
+    return this.access.run(actor,async tx=>{
+      const prior=await this.previous(tx,actor,input.operationId,request);
+      if (prior) return prior;
+      // 原协议锁串行不同操作号；原订单锁内重取资金和待入账事实。只记已发生的沟通，不触发发送。
+      const row=await this.store.get(tx,actor,input.agreementId,input);
+      const state=await cycleBilling(tx,this.store,actor,row,true);
+      const bill=state.issued.find(b=>b.id===input.billId);
+      if (!bill) throw cycleConflict();
+      const at=await cycleClock(tx), current=cycleBillView(state,bill,at,true);
+      if (!current.contactReminderId || current.contactReminderId!==input.reminderId || !current.overdue || !current.unpaid)
+        throw new ConflictException("本期欠款、跟进记录或收款依据已变化，请核对原账单");
+      return this.store.record(tx,actor,request,{state:"committed",action:"contact",agreementId:row.id,revision:row.revision+1,
+        planHash:row.planHash,operationId:input.operationId,orderId:state.orderId,billId:bill.id,sequence:bill.sequence,occurredAt:at.toISOString()},
+        {input,unpaidAtContact:current.unpaid},async()=>{});
+    },false,true);
+  }
   allocate(actor:CycleActor,input:RentalCycleAllocateInput) {
     cyclePermit(actor,CYCLE_RECONCILE);
     const request={action:"allocate",input}, {tenantId,workspaceId}=actor;
@@ -249,6 +344,9 @@ export class RecurringRentalApplication {
       if (current.allocations.some(a=>a.sourceId===source.sourceId) || current.collected===null || current.refunded===null)
         throw cycleConflict();
       const net=sumMoney([current.collected,-current.refunded]);
+      if (source.kind==="refund" && (!source.paymentSourceId ||
+        (state.appliedPayments.get(bill.id)?.get(source.paymentSourceId) ?? 0)<input.amount))
+        throw new ConflictException("退款必须对应本期已核销的同一笔原收款，且不得超过其剩余分配额");
       if ((source.kind==="payment" ? sumMoney([current.amount,-net]) : net)<input.amount)
         throw new ConflictException("分配金额超过本期剩余租金或已收金额");
       const id=randomUUID(), revision=row.revision+1;

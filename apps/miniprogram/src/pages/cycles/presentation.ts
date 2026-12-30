@@ -1,5 +1,6 @@
 /** 周期方案和账单的只读展示，不汇总、不补算原金额。 */
 import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/miniprogram";
+import { cycleQuoteText } from "@rental-os/rental-core/clients/miniprogram";
 import { formatMoney } from "../../core/money";
 import { formatBusinessDateTime, zoneSupported } from "../../core/time";
 export const cycleStatuses = { draft: "协议草稿", active: "协议已生效", withdrawn: "协议已撤回" };
@@ -29,6 +30,7 @@ export function presentRenewal(row: RentalCycleRenewalPreview, zone: string) {
 }
 export function presentCycle(view: RentalCycleAgreement) {
   const { plan } = view, money = (value: unknown) => cycleMoney(value, view.currency);
+  const pricing = cycleQuoteText(plan, money);
   const at = (value: string) => cycleAt(value, plan.timeZone);
   return { title: cycleStatuses[view.status], facts: ["协议编号 " + view.agreementId, "原协议修订 " + view.revision,
     "核对时点 " + at(view.observedAt), "营业时区 " + plan.timeZone, "原报价 " + plan.quoteNo + " · " + view.quoteId,
@@ -42,7 +44,7 @@ export function presentCycle(view: RentalCycleAgreement) {
       { label: "原优惠券扣减", value: money(plan.coupon) }, { label: "原会员扣减", value: money(plan.membership) },
       { label: "周期计划租金", value: money(plan.rent) }, { label: "原报价应付", value: money(plan.payable) },
       { label: "押金", value: money(plan.deposit) }, { label: "预授权", value: money(plan.preauthorization) }],
-    items: plan.lines.map(row => ({ key: String(row.quoteLine), text: "原报价行索引 " + row.quoteLine + " · " + row.itemGroupId + " · 数量 " + row.quantity })),
+    items: pricing.lines, pricing: pricing.summary,
     periods: periods(plan.periods, view.currency, plan.timeZone),
     renewalNote: view.status !== "active" ? "" : !view.renewals ? "续约记录待核，请核对原订单。" : view.renewals.length ? "" : "截至核对时点暂无续约申请。",
     renewals: (view.renewals ?? []).map(row => ({ ...presentRenewal(row, plan.timeZone), id: row.extensionId,

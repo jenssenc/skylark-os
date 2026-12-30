@@ -10,7 +10,7 @@ import { ActionButton, Alert, Button, DataTableStatus, DataTableText, Input, Lis
 import type { RentalCycleAgreement, RentalCycleListQuery, RentalCycleReceipt } from "@rental-os/rental-core";
 import { availableCycleSources, CycleActionEditor, type CycleEdit } from "./CycleActionEditor";
 import { CycleDraftForm } from "./CycleDraftForm";
-import { CyclePlan, CycleRenewals, cycleTime } from "./CyclePlan";
+import { CyclePlan, CycleRenewals, cycleTime, useCycleExpired } from "./CyclePlan";
 import { detailStatusLabels } from "./orderDetailPresentation";
 import { cycleCollections, cycleReviews, cycleStatuses } from "./cycle-messages";
 import { OrderMoney } from "./OrderDetailSummary";
@@ -162,6 +162,7 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
   const money = (value: number | null | undefined) => value == null ? t("待核实") : <OrderMoney value={value} currency={view.currency} />;
   const order = view.orderId && cycleId(view.orderId) ? rentalOrderLocation(view.orderId) : undefined;
   const mayReadOrder = order && host.canAccess("rental", RENTAL_ORDER_PAGES.orderDetail.permissions);
+  const expired = useCycleExpired(view.status === "draft" ? view.plan : undefined);
   return <RecordDetailStack>
     <ListSection title={t(cycleStatuses[view.status])} extra={<ActionButton label={t("刷新")} variant="secondary" disabled={disabled} onAction={reload} />}>
       <RecordFacts items={[
@@ -174,7 +175,8 @@ function AgreementDetails({ view, operation, current, disabled, open, reload }: 
         ...(view.orderStatus ? [{ key: "orderStatus", label: t("原订单当前状态"), value: t(detailStatusLabels[view.orderStatus as keyof typeof detailStatusLabels] ?? "待核实") }] : []),
         ...(view.confirmedAt ? [{ key: "confirmed", label: t("客户确认时间"), value: at(view.confirmedAt) }] : [])
       ]} />
-      {view.status === "draft" && <p>{t("等待客户本人确认条款与原报价。")}</p>}
+      {view.status === "draft" && (expired ? <Alert type="warning" title={t("已到起租时间或报价已过期，请重新报价。")} />
+        : <p>{t("等待客户本人确认条款与原报价。")}</p>)}
       {view.review && <Alert type="warning" title={t(cycleReviews[view.review])} />}
       {view.status === "draft" && operation.allowed("withdraw") && <Button disabled={disabled} onClick={() => open("withdraw")}>{t("撤回协议草稿")}</Button>}
       {view.nextIssue && operation.allowed("issue") && <Button disabled={disabled} onClick={() => open("issue")}>{t("登记本期出账")} · {view.nextIssue}</Button>}

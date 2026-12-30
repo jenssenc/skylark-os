@@ -1,5 +1,7 @@
 /** 本人周期方案与账单只展示服务端原值，押金、租金及实收各自列示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod, RentalCycleRenewalPreview } from "@rental-os/rental-core/clients/website";
+import { cycleQuoteBreakdown } from "@rental-os/rental-core/clients/website";
+import { originalBookingUnitLabel } from "../features/ai-native/booking-handoff";
 import { useSite } from "../SiteContext";
 import { knownMoney } from "../data/money";
 import { wallTime } from "../waitlist/DemandEditor";
@@ -57,6 +59,7 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
   const money = (amount: unknown) => knownMoney(amount, view.currency) ?? missing;
   const at = (value: string) => cycleDate(value, plan.timeZone, en);
   const pair = (label: string, value: string | number) => <p>{label} · {value}</p>;
+  const basis = cycleQuoteBreakdown(plan);
   return <>
     <section className="wait-item">
       <h3>{statuses[view.status]?.[index] ?? missing} · {view.agreementId}</h3>
@@ -89,7 +92,38 @@ export function CycleDetails({ view }: { view: RentalCycleAgreement }) {
       {view.orderStatus && pair(en ? "Original order status" : "原订单状态", orderStatusLabel(view.orderStatus, t))}
     </section>
     <section className="wait-item"><h3>{en ? "Original items" : "原周期商品"}</h3>
-      {plan.lines.map(line => <p key={line.quoteLine}>{en ? "Quote line index" : "原报价行索引"} {line.quoteLine} · {line.itemGroupId} · {line.quantity}</p>)}
+      {plan.lines.map(line => {
+        const rate = basis?.byLine.get(line.quoteLine);
+        return <div key={line.quoteLine}>
+          <p>{en ? "Quote line" : "报价行"} {line.quoteLine} · {line.itemGroupId} · {en ? "Quantity" : "数量"} {line.quantity}</p>
+          {rate && <p>{money(rate.baseAmount)} / {originalBookingUnitLabel(rate.unit, en)} · {en ? "Minimum units" : "最低计费单位数"} {rate.minimumUnits}
+            {rate.hourGranularityMinutes && <> · {en ? "Billing increment (minutes)" : "计费步长（分钟）"} {rate.hourGranularityMinutes}</>}
+            {" · "}{en ? "Line rent before discounts" : "原行租金"} {money(rate.gross)}</p>}
+        </div>;
+      })}
+    </section>
+    <section className="wait-item"><h3>{en ? "Pricing and discounts" : "计价与优惠依据"}</h3>
+      <p>{plan.terms.pricing === "installments"
+        ? (en ? "The periods split the original net rent. Discounts apply once." : "各期分配同一笔原净租金，优惠只扣一次。")
+        : (en ? "This quote covers this period only. The next period needs a new quote." : "本次只承诺当前报价覆盖的租期，下一期须另核报价。")}</p>
+      {!basis ? <p role="status">{en ? "Pricing details need verification. Review the original quote." : "原计价明细待核，请查看原报价。"}</p> : <>
+        {pair(en ? "Quoted pricing plan version" : "原计价方案版本", basis.pricingPlanVersion)}
+        {basis.groups.map(group => <details key={group.quoteLines[0]}>
+          <summary>{en ? "Quote lines" : "报价行"} {group.quoteLines.join(en ? ", " : "、")} · {en ? "Net rent" : "组内净租金"} {money(group.net)}</summary>
+          <div className="wait-grid">
+            {pair(en ? "Original rent" : "原租金", money(group.gross))}
+            {pair(en ? "Marketing reduction" : "原营销扣减", money(group.marketing))}
+            {pair(en ? "Membership reduction" : "原会员扣减", money(group.membership))}
+            {pair(en ? "Coupon reduction" : "原优惠券扣减", money(group.coupon))}
+          </div>
+        </details>)}
+        <div className="wait-grid">
+          {pair(en ? "Service fees" : "服务费", money(basis.service))}
+          {pair(en ? "Fulfillment fees" : "履约费", money(basis.fulfillment))}
+          {pair(en ? "Discounts on other charges" : "非租金扣减", money(basis.nonRentDiscount))}
+          {pair(en ? "Other charges payable" : "非租金应付", money(basis.nonRentPayable))}
+        </div>
+      </>}
     </section>
     <section className="wait-item"><h3>{en ? "Original period schedule" : "原账期计划"}</h3>
       <Periods rows={plan.periods} currency={view.currency} zone={plan.timeZone} />

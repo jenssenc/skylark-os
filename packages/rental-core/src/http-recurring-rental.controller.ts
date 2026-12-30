@@ -28,6 +28,9 @@ export class ClientCyclesController {
   @Post("list") @HttpCode(200) list(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.list(personal(req),readCycleInput(cycleInputs.list,input));
   }
+  @Post("bills") @HttpCode(200) bills(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.bills(personal(req),readCycleInput(cycleInputs.bills,input));
+  }
   @Post("confirm") @HttpCode(200) confirm(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.confirm(personal(req),command(req,readCycleInput(cycleInputs.confirm,input)));
   }
@@ -50,6 +53,9 @@ export class RentalCyclesController {
   @Post("list") @HttpCode(200) list(@Body() input:unknown) {
     return this.cycles.list(cycleActor(),readCycleInput(cycleInputs.list,input));
   }
+  @Post("bills") @HttpCode(200) bills(@Body() input:unknown) {
+    return this.cycles.bills(cycleActor(),readCycleInput(cycleInputs.staffBills,input));
+  }
   @Post("preview") @HttpCode(200) preview(@Body() input:unknown) {
     return this.cycles.preview(cycleActor(),readCycleInput(cycleInputs.terms,input));
   }
@@ -64,5 +70,8 @@ export class RentalCyclesController {
   }
   @Post("allocate") @HttpCode(200) allocate(@Req() req:Request,@Body() input:unknown) {
     return this.cycles.allocate(cycleActor(),command(req,readCycleInput(cycleInputs.allocate,input)));
+  }
+  @Post("contact") @HttpCode(200) contact(@Req() req:Request,@Body() input:unknown) {
+    return this.cycles.contact(cycleActor(),command(req,readCycleInput(cycleInputs.contact,input)));
   }
 }

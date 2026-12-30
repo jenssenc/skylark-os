@@ -2,6 +2,7 @@
 export { createRentalStaffMiniProgramWaitlistApi as createRentalStaffWaitlistApi } from "../waitlist";
 export type * from "../../src/waitlist";
 export { createRentalStaffCycleApi } from "../recurring-rental";
+export { cycleQuoteBreakdown, cycleQuoteText } from "../cycle-pricing";
 export type * from "../../src/recurring-rental";
 export { canArrangePreventive, createRentalStaffPreventiveApi, matchesPreventiveWork, preventiveArrangementTarget,
   preventiveProjectComplete } from "../preventive-maintenance";

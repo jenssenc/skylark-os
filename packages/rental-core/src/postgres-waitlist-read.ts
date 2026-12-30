@@ -465,7 +465,7 @@ export class WaitRead {
         }
       }
       const own = actor.client ? { ...(selection ? { selection } : { selectionUnavailable: true as const }),
-        progress: await waitOrderProgress(tx, actor, orderId) } : {};
+        progress: await waitOrderProgress(tx, actor, orderId, proof.key) } : {};
       const result = { orderId, kind: source.kind, observedAt: source.observedAt.toISOString(),
         ...(proof.observedReceipt.associationPending ? { associationPending: true as const } : {}), ...own };
       if (!proof.intentId) return { ...result, source: "instant" as const };

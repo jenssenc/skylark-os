@@ -1,10 +1,35 @@
 /** 只展示原周期试算。区间、账期、优惠和各类金额都由原报价及服务端提供。 */
+import { useEffect, useState } from "react";
 import { useLocale } from "@rental-os/platform-admin/locale";
 import { Alert, DataTableText, ListSection, RecordDetailStack, RecordDisclosure, RecordFacts, Table, useCompactList } from "@rental-os/platform-admin/ui";
-import type { RentalCycleAgreement, RentalCyclePlan } from "@rental-os/rental-core";
+import { RENTAL_PRICING_UNIT_LABELS, type RentalCycleAgreement, type RentalCyclePlan } from "@rental-os/rental-core";
+import { cycleQuoteBreakdown } from "@rental-os/rental-core/clients/staff";
 import { isValidTimeZone } from "@rental-os/rental-core/business-day";
 import { OrderMoney } from "./OrderDetailSummary";
 import { cycleCadences, cyclePricing, cycleRenewalStates } from "./cycle-messages";
+
+// 草稿只能在报价和起租两个期限之前办理。保留过时的方案供核对，不再沿它提交。
+export function cycleDeadline(plan: RentalCyclePlan) {
+  return Math.min(Date.parse(plan.expiresAt), Date.parse(plan.startAt));
+}
+
+export function useCycleExpired(plan?: RentalCyclePlan) {
+  const deadline = plan && cycleDeadline(plan);
+  const [, refresh] = useState(0);
+  const expired = deadline !== undefined && !(deadline > Date.now());
+  useEffect(() => {
+    if (deadline === undefined || expired) return;
+    let timer: number;
+    const check = () => {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) timer = window.setTimeout(check, Math.min(remaining, 2147483647));
+      else refresh(n => n + 1);
+    };
+    check();
+    return () => window.clearTimeout(timer);
+  }, [deadline, expired]);
+  return expired;
+}
 
 export function cycleTime(value: string, timeZone: string, locale: string) {
   if (!Number.isFinite(Date.parse(value)) || !isValidTimeZone(timeZone)) return;
@@ -14,7 +39,15 @@ export function cycleTime(value: string, timeZone: string, locale: string) {
 export function CyclePlan({ plan }: { plan: RentalCyclePlan }) {
   const { t, locale } = useLocale(), { compact, toggle } = useCompactList();
   const at = (value: string) => cycleTime(value, plan.timeZone, locale) ?? t("待核实");
-  const money = (value: number | null | undefined) => value == null ? t("待核实") : <OrderMoney value={value} currency={plan.currency} />;
+  const money = (value?: number | null) => value == null || !Number.isFinite(value) ? t("待核实") : <OrderMoney value={value} currency={plan.currency} />;
+  const basis = cycleQuoteBreakdown(plan);
+  const rateFor = (line: number) => {
+    const rate = basis?.byLine.get(line);
+    if (!rate) return t("待核实");
+    const step = rate.hourGranularityMinutes ? " · " + t("计费步长（分钟）") + " " + rate.hourGranularityMinutes : "";
+    return <DataTableText primary={<>{money(rate.baseAmount)} / {t(RENTAL_PRICING_UNIT_LABELS[rate.unit])}</>}
+      secondary={t("最低计费单位数") + " " + rate.minimumUnits + step} />;
+  };
   return <RecordDetailStack>
     {plan.terms.proration === "whole_period" && <Alert type="warning" title={t("不足整期也按整期收费，须由客户明确确认。")} />}
     <ListSection title={t("原周期方案")}>
@@ -47,11 +80,36 @@ export function CyclePlan({ plan }: { plan: RentalCyclePlan }) {
     <ListSection title={t("周期商品")} extra={toggle}>
       <Table rowKey="quoteLine" dataSource={plan.lines} pagination={false} scroll={{ x: "max-content" }} compactRow={compact ? row => <RecordFacts items={[
         { key: "index", label: t("原报价行索引"), value: row.quoteLine }, { key: "quantity", label: t("数量"), value: row.quantity },
-        { key: "id", label: t("型号编号"), value: row.itemGroupId, wide: true }
+        { key: "id", label: t("型号编号"), value: row.itemGroupId, wide: true },
+        { key: "rate", label: t("原报价费率"), value: rateFor(row.quoteLine) },
+        { key: "gross", label: t("原行租金"), value: money(basis?.byLine.get(row.quoteLine)?.gross) }
       ]} /> : undefined} columns={[
         { title: t("原报价行索引"), dataIndex: "quoteLine" },
-        { title: t("型号编号"), dataIndex: "itemGroupId" }, { title: t("数量"), dataIndex: "quantity" }
+        { title: t("型号编号"), dataIndex: "itemGroupId" }, { title: t("数量"), dataIndex: "quantity" },
+        { title: t("原报价费率"), render: (_, row) => rateFor(row.quoteLine) },
+        { title: t("原行租金"), render: (_, row) => money(basis?.byLine.get(row.quoteLine)?.gross) }
       ]} />
+    </ListSection>
+    <ListSection title={t("计价与优惠依据")}>
+      <p>{t(plan.terms.pricing === "installments" ? "各期分配同一笔原净租金，优惠只扣一次。" : "本次只承诺当前报价覆盖的租期，下一期须另核报价。")}</p>
+      {!basis ? <Alert type="warning" title={t("原计价明细待核，请查看原报价。")} /> : <>
+        <RecordFacts items={[
+          { key: "version", label: t("原计价方案版本"), value: basis.pricingPlanVersion, wide: true },
+          { key: "service", label: t("服务费"), value: money(basis.service) },
+          { key: "fulfillment", label: t("履约费"), value: money(basis.fulfillment) },
+          { key: "otherDiscount", label: t("非租金扣减"), value: money(basis.nonRentDiscount) },
+          { key: "otherPayable", label: t("非租金应付"), value: money(basis.nonRentPayable) }
+        ]} />
+        {basis.groups.map(group => <RecordDisclosure key={group.quoteLines[0]} title={t("原报价行索引") + " · " + group.quoteLines.join(", ")}>
+          <RecordFacts items={[
+            { key: "gross", label: t("原租金"), value: money(group.gross) },
+            { key: "marketing", label: t("原营销扣减"), value: money(group.marketing) },
+            { key: "membership", label: t("原会员扣减"), value: money(group.membership) },
+            { key: "coupon", label: t("原优惠券扣减"), value: money(group.coupon) },
+            { key: "net", label: t("组内净租金"), value: money(group.net) }
+          ]} />
+        </RecordDisclosure>)}
+      </>}
     </ListSection>
     <CyclePeriods title={t("原账期计划")} plan={plan} />
   </RecordDetailStack>;

@@ -6,7 +6,7 @@ import { requestRentalOrderVisibilityWhere } from "./postgres-core-facts";
 import { hasRentalBusinessTenantFence, lockRentalBusinessTenant } from "./postgres-business-fence";
 import { requestFingerprint } from "./postgres-idempotency";
 import { RENTAL_INDUSTRY_FEATURES, type RentalIndustryEntitlement } from "./industry-entitlements";
-import { CYCLE_VIEW, CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE } from "./recurring-rental";
+import { CYCLE_VIEW, CYCLE_BILL, CYCLE_MANAGE, CYCLE_RECONCILE, CYCLE_CONTACT } from "./recurring-rental";
 import type { ClientRequestContext } from "./client-context";
 import type { CycleScope, CycleSources, CycleTx } from "./postgres-recurring-source";
 
@@ -36,6 +36,7 @@ export function cycleActor(client?: ClientRequestContext): CycleActor {
 export function cycleAllowed(actor: CycleActor, permission: string) {
   const required = [CYCLE_VIEW, permission, "rental-os:order:view", "rental-os:member:view"];
   if (permission === CYCLE_MANAGE) required.push("rental-os:order:operate");
+  if (permission === CYCLE_CONTACT) required.push("rental-os:finance:view", "rental-os:order:operate");
   if (permission === CYCLE_BILL || permission === CYCLE_RECONCILE) required.push("rental-os:finance:view", "rental-os:order:settle");
   if (permission === CYCLE_RECONCILE) required.push("rental-os:finance:reconcile");
   return !actor.client && required.every(code => actor.permissions.includes(code) || actor.permissions.includes("*"));

@@ -1,5 +1,6 @@
 /** 员工按当前地点核对原周期协议、账单与原单。本人确认保留在客户侧，财务字段按原投影展示。 */
 import type { RentalCycleAgreement, RentalCyclePeriod } from "@rental-os/rental-core/clients/staff";
+import { cycleQuoteText } from "@rental-os/rental-core/clients/staff";
 import { canReadCycles, cycles } from "../../api/cycles";
 import { contextEvents, currentLocation, loadContext } from "../../core/context";
 import { describeError } from "../../core/errors";
@@ -77,6 +78,7 @@ Page({
   },
   present(view: RentalCycleAgreement) {
     const { plan } = view, money = (value: number | null) => accountingMoney(value, view.currency), at = (value: string) => accountingTime(value, plan.timeZone);
+    const pricing = cycleQuoteText(plan, money);
     const periods = (rows: RentalCyclePeriod[], currency: string) => rows.map(row => ({ key: String(row.sequence),
       title: "期次 " + row.sequence + " · " + accountingMoney(row.amount, currency),
       text: ["服务区间 " + at(row.startAt) + " 至 " + at(row.endAt), "原周期区间 " + at(row.periodStartAt) + " 至 " + at(row.periodEndAt),
@@ -92,7 +94,7 @@ Page({
         plan.terms.proration === "whole_period" ? "不足整期按整期收费，须客户明确确认" : "按原周期实际天数折算",
         "责任约定 " + plan.terms.liability, "终止约定 " + plan.terms.termination,
         "周期计划租金 " + money(plan.rent), "原报价应付 " + money(plan.payable), "押金 " + money(plan.deposit), "预授权 " + money(plan.preauthorization)].join("\n"),
-      items: plan.lines.map(row => "原报价行索引 " + row.quoteLine + " · " + row.itemGroupId + " · 数量 " + row.quantity).join("\n"),
+      items: [...pricing.lines.map(row => row.text), pricing.summary].join("\n\n"),
       funding: view.funding && can("rental-os:finance:view") ? ["原单累计实收 " + money(view.funding.collected), "原单累计实退 " + money(view.funding.refunded),
         "原单未付 " + money(view.funding.due), "原单持有押金 " + money(view.funding.depositHeld), "原单持有预授权 " + money(view.funding.preauthorizationHeld),
         view.funding.pending && "原资金尚待核对"].filter(Boolean).join("\n") : "",

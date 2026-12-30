@@ -14,6 +14,7 @@
         <view wx:for="{{detail.amounts}}" wx:key="label" class="fact"><view>{{item.label}}</view><view>{{item.value}}</view></view>
         <view wx:if="{{detail.review}}" class="note">{{detail.review}}</view></view>
       <view class="card"><view class="subtitle">原周期商品</view><view wx:for="{{detail.items}}" wx:key="key" class="entry"><text selectable="true">{{item.text}}</text></view></view>
+      <view class="card"><view class="subtitle">计价与优惠依据</view><text selectable="true">{{detail.pricing}}</text></view>
       <view class="card"><view class="subtitle">原账期计划</view><view wx:for="{{detail.periods}}" wx:key="key" class="entry"><view class="strong">{{item.title}}</view><text selectable="true">{{item.text}}</text></view></view>
       <view wx:if="{{detail.funding}}" class="card"><view class="subtitle">原单资金</view><text selectable="true">{{detail.funding}}</text></view>
       <view class="card"><view class="subtitle">原周期账单</view><view wx:if="{{!detail.bills.length}}" class="note">本次未返回已出账记录。</view>

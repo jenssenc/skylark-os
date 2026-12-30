@@ -38,7 +38,7 @@ export async function prepareCycleRenewal(tx:CycleTx, sources:CycleSources, acto
       || order.serviceSnapshots?.length || priced.pricingSnapshot.chargeLines.some(line=>line.code==="prior-balance")
       : priced.rentalAmount!==priced.payableAmount)) throw changed();
   const supply=await partnerCycleSupply(tx,{tenantId,workspaceId},orderId,new Date(order.startAt),new Date(request.newEndAt),entitlement);
-  const periods=rentalCyclePeriods(plan.terms,from,request.newEndAt,plan.timeZone,priced.payableAmount,plan.startAt)
+  const periods=rentalCyclePeriods(plan.terms,from,request.newEndAt,plan.timeZone,priced.payableAmount,plan.startAt,priced.rateSnapshot)
     .map(p=>({...p,sequence:count+p.sequence}));
   if (plan.terms.proration==="whole_period" && periods[0].periodStartAt!==from)
     throw new ConflictException("原末期已按整期收费，请先核对原费用，不能重复按同一整期续租");

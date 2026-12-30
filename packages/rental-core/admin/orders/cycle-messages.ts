@@ -10,6 +10,18 @@ export const cycleReviews = { original_changed: "原订单已变化，请先核�
   funding_pending: "原资金尚待核对", allocation_pending: "原款存在待分配份额" };
 export const cycleRenewalStates = { pending_payment: "待补款，尚未生效", effective: "续约已生效", cancelled: "续约已取消", expired: "续约已过期" };
 export const rentalCycleMessages: AdminMessages = {
+  "原报价费率": "Quoted rate",
+  "计费步长（分钟）": "Billing increment (minutes)",
+  "最低计费单位数": "Minimum billable units",
+  "原行租金": "Line rent before discounts",
+  "计价与优惠依据": "Pricing and discounts",
+  "各期分配同一笔原净租金，优惠只扣一次。": "The periods split the original net rent. Discounts apply once.",
+  "本次只承诺当前报价覆盖的租期，下一期须另核报价。": "This quote covers this period only. The next period needs a new quote.",
+  "原计价明细待核，请查看原报价。": "Pricing details need verification. Review the original quote.",
+  "原计价方案版本": "Quoted pricing plan version",
+  "非租金扣减": "Discounts on other charges",
+  "非租金应付": "Other charges payable",
+  "组内净租金": "Net rent for these lines",
   "周期续约申请": "Recurring rental renewal requests",
   "续约记录待核，请核对原订单。": "Renewal history is unverified. Review the original order.",
   "截至核对时点暂无续约申请。": "No renewal requests as of this reading.",
@@ -131,6 +143,7 @@ export const rentalCycleMessages: AdminMessages = {
   "待分配收款": "Unallocated payments",
   "待分配退款": "Unallocated refunds",
   "等待客户本人确认条款与原报价。": "Awaiting the customer’s confirmation of the terms and original quote.",
+  "已到起租时间或报价已过期，请重新报价。": "The rental has reached its start time or the quote has expired. Request a new quote.",
   "当前周期原件不可用，请重新读取。": "The recurring agreement evidence is unavailable. Read it again.",
   "请核对周期目录筛选与页码": "Review the recurring agreement filters and page number",
   "原操作已完成，最新原件读取失败，请重新读取。": "The original operation completed. Reading the latest evidence failed. Read it again.",

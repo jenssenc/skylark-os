@@ -4,42 +4,286 @@ import { ForbiddenException, NotFoundException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { z } from "zod";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
-import { RENTAL_PENDING_PAYMENT_TIMEOUT_REASON } from "./postgres-core-runtime";
+import { returnBatchKey } from "./postgres-asset-possession";
 import { requestFingerprint } from "./postgres-idempotency";
-import { readWaitReductions } from "./postgres-waitlist-conversions";
+import { readWaitCancellations, readWaitReductions } from "./postgres-waitlist-conversions";
+import { RENTAL_SERVICE_EXECUTION_STATUSES } from "./contracts";
+import { occurrenceIdOf, serviceReservationKey } from "./service-occurrence";
 import { waitId } from "./waitlist-validation";
-import type { WaitActor, WaitTx } from "./waitlist-authority";
-import type { WaitlistOrderProgress } from "./waitlist";
+import type { WaitActor, WaitScope, WaitTx } from "./waitlist-authority";
+import type { RentalOriginalServiceProgress, WaitlistOrderProgress } from "./waitlist";
 
-const returned = z.object({ batchId: waitId, returnedAt: z.string().datetime({ offset: true }),
+// 归还批次可为业务原文，属于实收去重键的一部分，不按系统 ID 裁剪或重写。
+const returned = z.object({ batchId: returnBatchKey, returnedAt: z.string().datetime({ offset: true }),
   sourceAllocationId: waitId, orderLineId: waitId, quantity: z.number().int().positive().safe() }).strict();
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const instant = (value: Date | null) => value && Number.isFinite(value.getTime()) ? value.toISOString() : undefined;
 const limit = 400;
 
-export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: string): Promise<WaitlistOrderProgress> {
+const positive = z.number().int().positive().safe();
+const at = z.string().datetime({ offset: true }).refine(value => Number.isFinite(Date.parse(value)));
+const service = z.object({ workspaceId: waitId, serviceId: waitId, serviceLocationId: waitId,
+  serviceVersion: z.string().min(1), termsVersion: z.string().min(1), quantity: positive,
+  scheduledStartAt: at, scheduledEndAt: at, requiresCapacity: z.boolean(), capacityQuantity: positive });
+const occurrence = service.extend({ occurrenceId: z.string().min(1), origin: z.literal("order"), reservationKey: z.string().optional(),
+  executionStatus: z.enum(RENTAL_SERVICE_EXECUTION_STATUSES), executedQuantity: z.number().int().nonnegative().safe(),
+  cancelledQuantity: positive.optional(), actualStartAt: at.optional(), actualEndAt: at.optional(),
+  executionSegments: z.array(z.object({ quantity: positive, actualStartAt: at.optional(), actualEndAt: at })).max(limit) });
+
+function validExecution(row: z.output<typeof occurrence>, createdAt: number, cutoff: number) {
+  const { executionStatus: status, executedQuantity: done, executionSegments: segments } = row;
+  const start = row.actualStartAt ? Date.parse(row.actualStartAt) : undefined;
+  const end = row.actualEndAt ? Date.parse(row.actualEndAt) : undefined;
+  if (start !== undefined && (start < createdAt || start > cutoff)
+    || end !== undefined && (end < (start ?? createdAt) || end > cutoff)
+    || done > row.quantity || (done === row.quantity) !== (status === "completed")
+    || (status === "not_started" || status === "no_show") && (start !== undefined || done > 0)
+    || (status === "in_progress" || done > 0) && start === undefined
+    || (status === "not_started" || status === "in_progress") !== (end === undefined)) return false;
+  let total = 0;
+  for (const segment of segments) {
+    const from = segment.actualStartAt ? Date.parse(segment.actualStartAt) : start;
+    const through = Date.parse(segment.actualEndAt);
+    if (from === undefined || from < (start ?? createdAt) || through < from || through > (end ?? cutoff)) return false;
+    total += segment.quantity;
+  }
+  return total === done && (status !== "completed" || segments.at(-1)?.actualEndAt === row.actualEndAt);
+}
+
+type OriginalOccurrence = z.output<typeof occurrence>;
+type ServiceReduction = { sequence: number; appliedAt: string; quantity: number };
+/** 预留状态不推定已执行。开始后失败即使没有完成份数也会耗用容量；未开始则沿原释放/超时处理。 */
+function reservationMatches(row: OriginalOccurrence, reserve: {
+  status: string; usedAt: Date | null; releasedAt: Date | null; confirmedAt: Date | null; expiresAt: Date | null;
+  releaseReason: string | null;
+}, cutoff: number, originalExpiry: Date | undefined) {
+  const { status, usedAt, releasedAt, confirmedAt, expiresAt } = reserve;
+  if (confirmedAt && confirmedAt.getTime() > cutoff) return false;
+  if (row.executionStatus === "in_progress") return status === "confirmed" && !!confirmedAt && !usedAt && !releasedAt;
+  if (row.executionStatus === "not_started" && (status === "reserved" || status === "confirmed"))
+    return (status === "confirmed") === !!confirmedAt && !usedAt && !releasedAt;
+  if (row.executedQuantity > 0 || row.executionStatus === "failed" && row.actualStartAt) {
+    return status === "used" && !!confirmedAt && !releasedAt && !!row.actualEndAt && usedAt?.getTime() === Date.parse(row.actualEndAt);
+  }
+  if (usedAt || !releasedAt || releasedAt.getTime() > cutoff) return false;
+  if (status === "expired") {
+    // releaseExpired 清空 expiresAt，之后整单取消不会再释放这条预留。核对原超时释放，
+    // 不能拿后来的撤单时间或今天的保留分钟数倒填软预留期限。
+    const deadline = expiresAt ?? originalExpiry;
+    return !confirmedAt && !row.actualStartAt && !row.executedQuantity && reserve.releaseReason === "reservation_timeout"
+      && !!deadline && deadline < releasedAt && (!originalExpiry || deadline.getTime() === originalExpiry.getTime())
+      && (row.executionStatus === "not_started" || !!row.actualEndAt && releasedAt.getTime() <= Date.parse(row.actualEndAt));
+  }
+  return status === "released" && !!row.actualEndAt && releasedAt.getTime() === Date.parse(row.actualEndAt);
+}
+/** 取货前核减只取原变更和同号成功收据。整项取消保留终态和原数量，不是一次部分减量。 */
+async function serviceReductions(tx: WaitTx, { tenantId, workspaceId }: WaitScope, orderId: string, quoteId: string, customerId: string,
+  rows: OriginalOccurrence[], createdAt: Date, cutoff: number) {
+  const result = new Map<string, ServiceReduction[]>();
+  const reduced = new Map(rows.filter(row => row.cancelledQuantity).map(row => [row.occurrenceId,row]));
+  if (!reduced.size) return result;
+  const changes = await tx.$queryRaw<Array<{sequence: number; appliedAt: Date | null; valid: boolean | null;
+    items: unknown; before: unknown; after: unknown}>>(sql`
+    SELECT c.sequence,c."appliedAt",c.request->'serviceItems' AS items,
+      c."beforeSnapshot"->'serviceSnapshots' AS before,c."afterSnapshot"->'serviceSnapshots' AS after,
+      c.request->'customerConfirmed'='true'::jsonb AND c.request->>'type'=c.type AND c."requestedAt"<=c."appliedAt"
+      AND r.response#>>'{order,id}'=c."orderId" AND r.response#>>'{order,tenantId}'=c."tenantId"
+      AND r.response#>>'{order,customerId}'=${customerId} AND r.response#>'{change,diff}'=c.diff
+      AND r.response#>>'{order,quoteId}'=${quoteId} AND r.response#>>'{change,id}'=c.id
+      AND r.response#>>'{change,tenantId}'=c."tenantId" AND r.response#>>'{change,workspaceId}'=c."workspaceId"
+      AND r.response#>>'{change,orderId}'=c."orderId" AND r.response#>>'{change,idempotencyKey}'=c."idempotencyKey"
+      AND r.response#>>'{change,type}'=c.type AND r.response#>>'{change,status}'=c.status
+      AND r.response#>'{change,sequence}'=to_jsonb(c.sequence) AND r.response#>'{change,request}'=c.request
+      AND r.response#>'{change,beforeSnapshot}'=c."beforeSnapshot" AND r.response#>'{change,afterSnapshot}'=c."afterSnapshot"
+      AND r.response#>>'{change,appliedAt}'=to_char(c."appliedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS valid
+    FROM rental_order_changes c LEFT JOIN rental_order_idempotency_records r ON r."tenantId"=c."tenantId" AND r."workspaceId"=c."workspaceId"
+      AND r."orderId"=c."orderId" AND r."idempotencyKey"=c."idempotencyKey" AND r.action='order.change.partial-cancel' AND r.status='succeeded'
+    WHERE c."tenantId"=${tenantId} AND c."workspaceId"=${workspaceId} AND c."orderId"=${orderId}
+      AND c.status='applied' AND c.type='service_cancel' ORDER BY c.sequence LIMIT ${limit+1}`);
+  if (changes.length > limit) return result;
+  const applied = new Map<string,number>();
+  const items = z.array(z.object({ occurrenceId:z.string().min(1), quantity:positive })).min(1).max(limit);
+  const quantity = items.element.extend({serviceId:waitId, cancelledQuantity:positive.optional(), reservationKey:z.string().optional(),
+    executionStatus:z.enum(RENTAL_SERVICE_EXECUTION_STATUSES)});
+  const quantities = z.array(quantity).min(1).max(limit);
+  for (const change of changes) {
+    const selections = items.safeParse(change.items).data;
+    const before = quantities.safeParse(change.before).data, after = quantities.safeParse(change.after).data;
+    if (!change.valid || !Number.isSafeInteger(change.sequence) || change.sequence < 1
+      || !change.appliedAt || change.appliedAt < createdAt || change.appliedAt.getTime()>cutoff
+      || !selections || !before || !after || before.length!==selections.length || after.length!==selections.length
+      || new Set(selections.map(item => item.occurrenceId)).size!==selections.length) return;
+    // 前快照按选择顺序，后快照按订单顺序。只能按原发生项对读，不能按数组下标或同名服务拼接。
+    const prior = new Map(before.map(row => [row.occurrenceId,row])), next = new Map(after.map(row => [row.occurrenceId,row]));
+    if (prior.size !== selections.length || next.size !== selections.length) return;
+    for (const item of selections) {
+      const id = item.occurrenceId, row = reduced.get(id);
+      const from = prior.get(id), to = next.get(id);
+      if (!from || !to) return;
+      if (!row) continue;
+      const previous = applied.get(id) ?? 0;
+      if ([from,to].some(s => s.serviceId!==row.serviceId || s.reservationKey!==row.reservationKey)
+        || from.executionStatus!=="not_started" || (from.cancelledQuantity ?? 0)!==previous
+        || from.quantity+previous!==row.quantity+(row.cancelledQuantity ?? 0)) return;
+      if (item.quantity===from.quantity && to.executionStatus==="cancelled" && row.executionStatus==="cancelled"
+        && to.quantity===from.quantity && to.cancelledQuantity===from.cancelledQuantity) continue;
+      if (to.executionStatus!=="not_started" || to.quantity+item.quantity!==from.quantity
+        || to.cancelledQuantity!==previous+item.quantity) return;
+      applied.set(id,previous+item.quantity);
+      const history = result.get(id) ?? [];
+      history.push({ sequence:change.sequence, appliedAt:change.appliedAt.toISOString(), quantity:item.quantity });
+      result.set(id,history);
+    }
+  }
+  for (const [id,row] of reduced) if (applied.get(id)!==row.cancelledQuantity) result.delete(id);
+  return result;
+}
+
+/** 按首次建单的真实序号、版本和预留键一一对读。缺老快照、重复发生项和无执行段的完成状态均待核。 */
+async function originalServices(tx: WaitTx, { tenantId, workspaceId }: WaitScope, customerId: string, orderId: string, orderKey: string,
+  order: { quoteId: string; serviceSnapshots: unknown; createdAt: Date }, cutoff: number): Promise<RentalOriginalServiceProgress> {
+  const result: RentalOriginalServiceProgress = { items: [], evidenceComplete: false };
+  const quote = await tx.rentalQuote.findFirst({ where: { tenantId, workspaceId, id: order.quoteId, consumedOrderId: orderId },
+    select: { serviceSnapshots: true } });
+  const basis = z.array(service).max(50).safeParse(quote?.serviceSnapshots);
+  if (!basis.success || !orderKey) return result;
+  const snapshots = order.serviceSnapshots ?? [];
+  if (!Array.isArray(snapshots) || snapshots.length > limit) return result;
+  const ids = new Set<string>();
+  for (const item of snapshots) {
+    if (!isObject(item) || typeof item.occurrenceId !== "string" || !item.occurrenceId || ids.has(item.occurrenceId)
+      || (item.origin !== "order" && item.origin !== "extension" && item.origin !== "exchange")) return result;
+    ids.add(item.occurrenceId);
+  }
+  const initial = snapshots.filter(item => item.origin === "order");
+  const rows = z.array(occurrence).max(50).safeParse(initial);
+  if (!rows.success || rows.data.length !== basis.data.length) return result;
+  const reductions = await serviceReductions(tx,{tenantId,workspaceId},orderId,order.quoteId,customerId,rows.data,order.createdAt,cutoff);
+  const keys = basis.data.filter(item => item.requiresCapacity).map(item => serviceReservationKey(orderKey, item));
+  if (new Set(keys).size !== keys.length) return result;
+  const reservations = keys.length ? await tx.rentalServiceReservation.findMany({
+    where: { tenantId, workspaceId, orderId, idempotencyKey: { in: keys } },
+    select: { id: true, idempotencyKey: true, serviceId: true, capacityId: true, quantity: true, status: true,
+      // 有预留历史的窗口不允许换服务、地点或时段。只取其固定身份，不以今天的启停和余额判历史履约。
+      capacity: { select: { serviceId: true, locationId: true, windowStart: true, windowEnd: true } },
+      usedAt: true, releasedAt: true, confirmedAt: true, expiresAt: true, releaseReason: true }
+  }) : [];
+  // 与 reserveForOrder 共用首次建单各实物预占中最早的截止。只有已过期的服务需要这份旁证，
+  // 整单只读一次；不使用后来换货的新增预占，也不把纯服务单的默认时长当作历史凭据。
+  const initialExpiry = reservations.some(r => r.status === "expired") ? await tx.rentalReservation.findFirst({
+    where: { tenantId, workspaceId, orderId, createdAt: order.createdAt, status: { in: ["SOFT", "CANCELLED"] }, expiresAt: { not: null } },
+    orderBy: { expiresAt: "asc" }, select: { expiresAt: true }
+  }) : null;
+  const originalExpiry = initialExpiry?.expiresAt && initialExpiry.expiresAt > order.createdAt ? initialExpiry.expiresAt : undefined;
+  const holders = new Map(reservations.map(r => [r.idempotencyKey, r]));
+  // 每次取货前减量释放旧预留的一部分，幂等键带原预留号和独立流水号。按多重集核对，
+  // 同毫秒、同数量也须一笔变更对应一笔释放；执行后终止的无后缀流水另核。
+  const earlyReleases = rows.data.some(row => row.requiresCapacity && row.cancelledQuantity)
+    ? await tx.rentalServiceReservation.findMany({ where: { tenantId,workspaceId,orderId,status:"released",
+        releaseReason:"order_change_service_partial_cancel", idempotencyKey:{startsWith:"partial-release:"} },
+      select: { idempotencyKey:true,serviceId:true,capacityId:true,quantity:true,releasedAt:true },take:limit+1 }) : [];
+  // 已部分执行后终止，原预留缩量转为 used；只认同一发生项在这次终止中释放的余量。
+  // 取货前的减量有独立原单变更，不能混入这次释放或借用另一时段的同名服务。
+  const splitKeys = rows.data.flatMap(row => {
+    const reserve = row.reservationKey && holders.get(row.reservationKey);
+    return reserve && reserve.status === "used" && row.executedQuantity > 0 && row.executedQuantity < row.quantity
+      ? ["partial-release:" + reserve.id] : [];
+  });
+  const releases = splitKeys.length ? await tx.rentalServiceReservation.findMany({
+    where: { tenantId, workspaceId, orderId, idempotencyKey: { in: splitKeys }, status: "released" },
+    select: { idempotencyKey: true, serviceId: true, capacityId: true, quantity: true, releasedAt: true }
+  }) : [];
+  const released = new Map(releases.map(r => [r.idempotencyKey,r]));
+  result.evidenceComplete = true;
+  for (const [index, source] of basis.data.entries()) {
+    const row = rows.data[index];
+    const { serviceId, serviceLocationId, scheduledStartAt, scheduledEndAt } = source;
+    const { occurrenceId, quantity, executionStatus, executedQuantity, executionSegments } = row;
+    const key = source.requiresCapacity ? serviceReservationKey(orderKey, source) : undefined;
+    const reserve = key && holders.get(key);
+    const terminal = executionStatus !== "not_started" && executionStatus !== "in_progress";
+    const split = reserve && released.get("partial-release:" + reserve.id);
+    const history = reductions?.get(occurrenceId);
+    if (row.cancelledQuantity && !history) { result.evidenceComplete = false; continue; }
+    if (history && reserve) {
+      const prefix = "partial-release:" + reserve.id + ":";
+      const actual = earlyReleases.filter(r => r.idempotencyKey.startsWith(prefix) && r.idempotencyKey.length>prefix.length);
+      if (earlyReleases.length>limit || actual.length!==history.length
+        || actual.some(r => r.serviceId!==serviceId || r.capacityId!==reserve.capacityId || !r.releasedAt)
+        || requestFingerprint(actual.map(r => [r.releasedAt?.toISOString(),r.quantity]).sort())
+          !== requestFingerprint(history.map(r => [r.appliedAt,r.quantity]).sort())) {
+        result.evidenceComplete = false; continue;
+      }
+    }
+    if (source.workspaceId !== workspaceId || row.workspaceId !== workspaceId || row.serviceId !== serviceId
+      || row.serviceVersion !== source.serviceVersion || row.termsVersion !== source.termsVersion
+      || row.serviceLocationId !== serviceLocationId || row.scheduledStartAt !== scheduledStartAt || row.scheduledEndAt !== scheduledEndAt
+      || Date.parse(scheduledStartAt) >= Date.parse(scheduledEndAt) || occurrenceId !== occurrenceIdOf("order", orderId, serviceId, index)
+      || quantity + (row.cancelledQuantity ?? 0) !== source.quantity || row.requiresCapacity !== source.requiresCapacity
+      || row.reservationKey !== key || key && (!reserve || reserve.serviceId !== serviceId
+        || reserve.capacity.serviceId !== serviceId || reserve.capacity.locationId !== serviceLocationId
+        || reserve.capacity.windowStart.getTime() > Date.parse(scheduledStartAt)
+        || reserve.capacity.windowEnd.getTime() < Date.parse(scheduledEndAt)
+        || row.capacityQuantity + (row.cancelledQuantity ?? 0) !== source.capacityQuantity
+        || reserve.quantity !== (terminal && executedQuantity > 0 ? executedQuantity : row.capacityQuantity)
+        || !reservationMatches(row,reserve,cutoff,originalExpiry)
+        || terminal && executedQuantity > 0 && executedQuantity < quantity && (!split || split.serviceId !== serviceId
+          || split.capacityId !== reserve.capacityId || split.releasedAt?.getTime() !== reserve.usedAt?.getTime()
+          || reserve.quantity + split.quantity !== row.capacityQuantity))
+      || !validExecution(row, order.createdAt.getTime(), cutoff)) {
+      result.evidenceComplete = false;
+      continue;
+    }
+    result.items.push({ occurrenceId, serviceId, serviceLocationId, scheduledStartAt, scheduledEndAt,
+      quotedQuantity: source.quantity, quantity, executionStatus, executedQuantity, reductions: history ?? [],
+      segments: executionSegments.map(({ quantity, actualEndAt }) => ({ quantity, actualEndAt })) });
+  }
+  return result;
+}
+
+export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: string, orderKey: string): Promise<WaitlistOrderProgress> {
   if (!actor.client) throw new ForbiddenException("原单履约仅供本人读取");
-  const { tenantId, workspaceId, actorId: customerId } = actor;
+  const result = await orderHandovers(tx, actor, actor.actorId, orderId, orderKey);
+  // 成交数量和已生效的撤行分别核对，后续归还不能代替原撤行记录。
+  const changes = await readWaitReductions(tx, actor, [orderId], new Date(result.observedAt));
+  if (changes) result.reductions = changes.get(orderId) ?? [];
+  else result.evidenceComplete = false;
+  if (result.cancelledAt) {
+    const cancellations = await readWaitCancellations(tx, actor, [{ orderId, customerId: actor.actorId, cancelledAt: new Date(result.cancelledAt) }]);
+    result.cancellation = cancellations.get(orderId) ?? "unknown";
+  }
+  return result;
+}
+
+/** 只在候补本人或周期协议已核客户、订单和范围后，在同一读快照内调用。没有任何写入或跨域授权。 */
+export async function orderHandovers(tx:WaitTx,{ tenantId, workspaceId }:WaitScope,customerId:string,orderId:string,
+  orderKey:string, observedAt?:Date):Promise<WaitlistOrderProgress> {
   const order = await tx.rentalOrder.findFirst({ where: { id: orderId, tenantId, workspaceId, customerId }, select: {
     orderNo: true, status: true, startAt: true, endAt: true, effectiveEndAt: true, fulfillmentMode: true, createdAt: true,
-    actualRentalStartAt: true, carrierRentalDueAt: true, cancelledAt: true, cancellationReason: true, completedAt: true,
+    quoteId: true, serviceSnapshots: true,
+    actualRentalStartAt: true, carrierRentalDueAt: true, cancelledAt: true, completedAt: true,
     allocations: { take: limit + 1, orderBy: { id: "asc" }, select: {
       id: true, orderLineId: true, itemGroupId: true, assetId: true, quantity: true, status: true, metadata: true,
-      orderLine: { select: { orderId: true } } } },
+      orderLine: { select: { orderId: true } }, itemGroup: { select: { tenantId: true, workspaceId: true } } } },
+    reservations: { where: { tenantId, workspaceId, releasedQuantity: { gt: 0 } }, take: limit + 1, orderBy: { id: "asc" },
+      select: { id: true, orderLineId: true, itemGroupId: true, quantity: true, releasedQuantity: true } },
     stockDispositions: { where: { tenantId, workspaceId }, take: limit + 1, orderBy: [{ receivedAt: "asc" }, { id: "asc" }],
-      select: { id: true, itemGroupId: true, assetId: true, quantity: true, receivedAt: true, returnBatchKey: true, dedupeKey: true } }
+      select: { id: true, itemGroupId: true, assetId: true, quantity: true, receivedAt: true, createdAt: true, returnBatchKey: true, dedupeKey: true } }
   } });
   if (!order) throw new NotFoundException("未找到本人原订单");
-  const [clock] = await tx.$queryRaw<{ at: Date }[]>(sql`SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS at`);
+  const clock = observedAt ? {at:observedAt} : (await tx.$queryRaw<{ at: Date }[]>(sql`SELECT date_trunc('milliseconds',clock_timestamp() AT TIME ZONE 'UTC') AS at`))[0];
   if (!clock?.at || !Number.isFinite(clock.at.getTime())) throw new NotFoundException("原订单观察时点不可用");
   const cutoff = clock.at.getTime();
-  const result: WaitlistOrderProgress = { observedAt: clock.at.toISOString(), orderNo: order.orderNo, status: order.status,
+  const bounded = order.allocations.length <= limit && order.stockDispositions.length <= limit && order.reservations.length <= limit;
+  // 与原订单详情使用同一业务状态；Prisma 枚举名不是客户端用来核对快照的状态值。
+  const result: WaitlistOrderProgress = { observedAt: clock.at.toISOString(), orderNo: order.orderNo, status: order.status.toLowerCase(),
+    originalServices: await originalServices(tx, { tenantId, workspaceId }, customerId, orderId, orderKey, order, cutoff),
     startAt: order.startAt.toISOString(), endAt: order.endAt.toISOString(), effectiveEndAt: instant(order.effectiveEndAt),
     ...(order.fulfillmentMode === "carrier_shipping" ? { carrierRentalStartAt: instant(order.actualRentalStartAt),
       carrierRentalDueAt: instant(order.carrierRentalDueAt) } : {}),
     cancelledAt: instant(order.cancelledAt), completedAt: instant(order.completedAt),
     pickups: [], returns: [], warehouseReceipts: [],
-    evidenceComplete: order.allocations.length > 0 && order.allocations.length <= limit && order.stockDispositions.length <= limit };
+    evidenceComplete: bounded && order.allocations.length > 0 };
   // 分批拆分继承同一领取凭据，只列一次原领取。归还凭据则精确绑定本批拆出的数量。
   const pickups = new Map<string, { hash: string; allocated: number; value: WaitlistOrderProgress["pickups"][number] }>();
   const conflicted = new Set<string>();
@@ -52,6 +296,8 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
     const sourceMetadata = source && isObject(source.metadata) ? source.metadata : undefined;
     const originalPickup = allocationPickupReceiptSchema.safeParse(sourceMetadata?.pickupReceipt);
     const coherentPickup = pickup.success && !!source && source.orderLine.orderId === orderId
+      && (source.status === "picked_up" || source.status === "returned")
+      && (allocation.status === "picked_up" || allocation.status === "returned")
       && source.orderLineId === allocation.orderLineId && originalPickup.success && originalPickup.data.sourceAllocationId === source.id
       && source.itemGroupId === allocation.itemGroupId && source.assetId === allocation.assetId
       && (source.id === allocation.id || (!source.assetId && !!source.itemGroupId
@@ -61,18 +307,24 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
       result.evidenceComplete = false;
       continue;
     }
+    // 同一订单行可以先后分配不同型号。只跟随领取凭据与拆分共同指向的原分配，不查询当前商品名称。
+    const item = allocation.itemGroup?.tenantId === tenantId && allocation.itemGroup.workspaceId === workspaceId
+      && allocation.itemGroupId && waitId.safeParse(allocation.itemGroupId).data === allocation.itemGroupId
+      ? { itemGroupId: allocation.itemGroupId } : {};
     if (pickup.success && coherentPickup && pickup.data.orderLineId === allocation.orderLineId && pickup.data.quantity >= allocation.quantity
       && Date.parse(pickup.data.pickedUpAt) >= order.createdAt.getTime() && Date.parse(pickup.data.recordedAt) <= cutoff) {
       const { batchId, sourceAllocationId, orderLineId, quantity, pickedUpAt, recordedAt } = pickup.data;
       const key = JSON.stringify([sourceAllocationId, orderLineId]), digest = requestFingerprint(pickup.data);
       const previous = pickups.get(key), allocated = (previous?.allocated ?? 0) + allocation.quantity;
       if (previous && previous.hash !== digest || allocated > quantity) { conflicted.add(key); result.evidenceComplete = false; }
-      else pickups.set(key, { hash: digest, allocated, value: { batchId, sourceAllocationId, orderLineId, quantity, pickedUpAt, recordedAt } });
+      else pickups.set(key, { hash: digest, allocated, value: { batchId, sourceAllocationId, orderLineId, ...item, quantity, pickedUpAt, recordedAt } });
     } else if (metadata?.pickupReceipt !== undefined || ["picked_up", "returned", "consumed"].includes(allocation.status)) {
       result.evidenceComplete = false;
     }
     const receipt = returned.safeParse(metadata?.returnReceipt);
+    const exchangeOut = receipt.success && receipt.data.batchId.startsWith("exchange:");
     if (receipt.success && pickup.success && coherentPickup && allocation.status === "returned"
+      && (!exchangeOut || typeof metadata?.exchangeId === "string" && receipt.data.batchId === "exchange:" + metadata.exchangeId)
       && receipt.data.orderLineId === allocation.orderLineId
       && receipt.data.sourceAllocationId === pickup.data.sourceAllocationId && receipt.data.quantity === allocation.quantity
       && pickup.data.orderLineId === allocation.orderLineId && pickup.data.quantity >= allocation.quantity
@@ -87,7 +339,7 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
         || stock.assetId !== allocation.assetId || stock.quantity !== allocation.quantity
         || stock.receivedAt.getTime() < Date.parse(receipt.data.returnedAt)) result.evidenceComplete = false;
       result.returns.push({ allocationId: allocation.id, batchId: receipt.data.batchId, sourceAllocationId: receipt.data.sourceAllocationId,
-        orderLineId: allocation.orderLineId, quantity: allocation.quantity, returnedAt: receipt.data.returnedAt });
+        orderLineId: allocation.orderLineId, ...item, quantity: allocation.quantity, returnedAt: receipt.data.returnedAt });
     } else if (metadata?.returnReceipt !== undefined || allocation.status === "returned"
       || pickup.success && pickup.data.sourceAllocationId !== allocation.id) result.evidenceComplete = false;
   }
@@ -97,28 +349,54 @@ export async function waitOrderProgress(tx: WaitTx, actor: WaitActor, orderId: s
     .sort((a, b) => Date.parse(a.pickedUpAt) - Date.parse(b.pickedUpAt) || a.orderLineId.localeCompare(b.orderLineId));
   result.returns = result.returns.filter(receipt => !conflicted.has(JSON.stringify([receipt.sourceAllocationId, receipt.orderLineId])))
     .sort((a, b) => Date.parse(a.returnedAt) - Date.parse(b.returnedAt) || a.allocationId.localeCompare(b.allocationId));
+  // 按 recordReturnDispositions 的原键反查，批号可带冒号。不同拆分或两次换机即使同型号、同数量也不能互认。
+  const reservations = new Map(order.reservations.map(r => [r.id, r]));
+  const byPart = new Map<string, typeof order.allocations[number] | null>();
+  const quantityByReservation = new Map<string, number>();
+  if (bounded) {
+    for (const part of order.allocations) {
+      if (part.status !== "returned" || part.orderLine.orderId !== orderId || !isObject(part.metadata)
+        || typeof part.metadata.reservationId !== "string") continue;
+      const r = reservations.get(part.metadata.reservationId);
+      if (!r || r.orderLineId !== part.orderLineId || r.itemGroupId !== part.itemGroupId || r.releasedQuantity > r.quantity
+        || !Number.isSafeInteger(part.quantity) || part.quantity <= 0) continue;
+      const suffix = r.id + ":" + part.id;
+      byPart.set(suffix, byPart.has(suffix) ? null : part);
+      quantityByReservation.set(r.id, (quantityByReservation.get(r.id) ?? 0) + part.quantity);
+    }
+  }
+  const suffixOf = (receipt: typeof order.stockDispositions[number]) => {
+    const prefix = receipt.returnBatchKey + ":";
+    return receipt.dedupeKey.startsWith(prefix) ? receipt.dedupeKey.slice(prefix.length) : "";
+  };
+  const seen = new Set<string>();
+  for (const stock of order.stockDispositions) {
+    const suffix = suffixOf(stock);
+    if (seen.has(suffix)) byPart.delete(suffix);
+    seen.add(suffix);
+  }
+  const byReturn = new Map(result.returns.map(row => [row.allocationId, row]));
   // 仓库实收不是客户归还或结算完成；整单/分批实收均保留自己的原数量和时点。
   for (const receipt of order.stockDispositions.slice(0, limit)) {
     const receivedAt = instant(receipt.receivedAt);
-    if (!receivedAt || receipt.receivedAt < order.createdAt || receipt.receivedAt.getTime() > cutoff || !Number.isSafeInteger(receipt.quantity) || receipt.quantity <= 0) {
+    if (!receivedAt || receipt.receivedAt < order.createdAt || receipt.receivedAt > receipt.createdAt || receipt.createdAt.getTime() > cutoff
+      || !Number.isSafeInteger(receipt.quantity) || receipt.quantity <= 0) {
       result.evidenceComplete = false;
       continue;
     }
-    result.warehouseReceipts.push({ receiptId: receipt.id, itemGroupId: receipt.itemGroupId, quantity: receipt.quantity, receivedAt });
-  }
-  // 客户原订单展示的是成交数量。撤行另按生效顺序列出，不能从后续实收、整单取消或最新价格推算。
-  const changes = await readWaitReductions(tx, actor, [orderId], clock.at);
-  if (changes) result.reductions = changes.get(orderId) ?? [];
-  else result.evidenceComplete = false;
-  if (order.cancelledAt) {
-    const original = await tx.rentalOrderIdempotencyRecord.findMany({ where: { tenantId, workspaceId, orderId,
-      action: "order.expire_pending", status: "succeeded" }, select: { requestHash: true, response: true }, take: 2 });
-    const proof = original[0], response = proof && isObject(proof.response) ? proof.response : undefined;
-    const timeout = order.cancellationReason === RENTAL_PENDING_PAYMENT_TIMEOUT_REASON && original.length === 1
-      && response?.id === orderId && response.cancelledAt === result.cancelledAt
-      && proof.requestHash === requestFingerprint({ orderId, reason: RENTAL_PENDING_PAYMENT_TIMEOUT_REASON });
-    result.cancellation = timeout ? "payment_timeout" : original.length || order.cancellationReason === RENTAL_PENDING_PAYMENT_TIMEOUT_REASON
-      ? "unknown" : "cancelled";
+    const part = byPart.get(suffixOf(receipt));
+    const metadata = part && isObject(part.metadata) ? part.metadata : undefined;
+    const r = typeof metadata?.reservationId === "string" && reservations.get(metadata.reservationId);
+    const handover = part && byReturn.get(part.id);
+    // 取货前撤行也会释放预占，不能据此虚增实收量。逐份原处置才是数量凭据，累计不得超过已释放量。
+    const linked = part && r && (quantityByReservation.get(r.id) ?? Infinity) <= r.releasedQuantity
+      && part.itemGroupId === receipt.itemGroupId && part.assetId === receipt.assetId && part.quantity === receipt.quantity
+      && (handover ? handover.batchId === receipt.returnBatchKey && Date.parse(handover.returnedAt) <= receipt.receivedAt.getTime()
+        : !receipt.returnBatchKey.startsWith("exchange:") && metadata?.returnReceipt === undefined
+          && (order.status === "SETTLING" || order.status === "COMPLETED"));
+    if (!linked) result.evidenceComplete = false;
+    result.warehouseReceipts.push({ receiptId: receipt.id, itemGroupId: receipt.itemGroupId, quantity: receipt.quantity, receivedAt,
+      ...(linked ? { allocation: { orderLineId: part.orderLineId, allocationId: part.id } } : {}) });
   }
   return result;
 }
