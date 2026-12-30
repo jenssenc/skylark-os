@@ -19,18 +19,20 @@ export function subscribe(refresh: () => void) {
 export function useLabels() {
   const { locale } = useLocale();
   return { text: (zh: string, en: string) => locale === "en-US" ? en : zh,
-    time: (iso: string) => new Date(iso).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" }) };
+    time: (iso: string, timeZone?: string) => new Date(iso).toLocaleString(locale, { dateStyle: "medium",
+      timeStyle: timeZone ? "long" : "short", ...(timeZone ? { timeZone } : {}) }) };
 }
 
-export function Reading<T>({ title, path, body, schema, children, filters, scope, matches, unavailable }: {
+export function Reading<T>({ title, path, body, method = "post", schema, children, filters, scope, matches, unavailable }: {
   scope?: string; matches?(data: T): boolean; unavailable?: ReactNode;
-  title: string; path: string; body: object; schema: z.ZodType<T>; children(data: T): ReactNode; filters?: ReactNode;
+  title: string; path: string; body?: object; method?: "post" | "get";
+  schema: z.ZodType<T>; children(data: T): ReactNode; filters?: ReactNode;
 }) {
   const host = useCorePageHost(), { request, queryKey } = useCoreRequest(), { text } = useLabels();
-  const query = useQuery({ queryKey: [...queryKey, "briefing", host.lifetimeKey, scope, path, body], retry: false, gcTime: 0,
+  const query = useQuery({ queryKey: [...queryKey, "briefing", host.lifetimeKey, scope, method, path, body], retry: false, gcTime: 0,
     refetchOnMount: "always", refetchOnWindowFocus: "always", meta: { liveRefresh: false }, queryFn: async ({ signal }) => {
       const deadline = performance.now() + ORIGINAL_TASK_DETAIL_READ_WINDOW_MS;
-      const data = schema.parse(await request(path, { method: "post", data: body, signal, retryAuthentication: false }));
+      const data = schema.parse(await request(path, { method, ...(method === "post" ? { data: body } : {}), signal, retryAuthentication: false }));
       if ((matches && !matches(data)) || signal.aborted || !visible() || performance.now() >= deadline) throw new Error("CRM observation expired");
       return { data, deadline };
     } });

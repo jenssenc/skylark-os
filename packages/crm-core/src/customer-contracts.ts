@@ -28,8 +28,15 @@ const renewalTime = z.string().datetime({ precision: 3 });
 export const CrmTransportQuerySchema = z.object({ expectedRevision: CrmRevisionSchema, selection: renewalHash.optional() }).strict();
 const coverage = z.enum(["complete", "partial"]), transportTime = z.string().datetime();
 const transportCount = z.number().int().nonnegative().safe().nullable();
+/** 仅投影原合同时间与项目修订。当前预估、整单实际到货和跨 Core 项目关系另需原业务依据。 */
+export const CrmTransportContractTimingSchema = z.object({
+  project: z.object({ id: z.string().uuid(), configurationRevision: CrmRevisionSchema, scopeId: z.string().uuid(),
+    scopeRevision: CrmRevisionSchema, segmentId: z.string().uuid().nullable(), fromAt: transportTime, untilAt: transportTime }).strict().nullable(),
+  requestedArrivalAt: transportTime.nullable(), promisedArrivalAt: transportTime.nullable()
+}).strict();
 export const CrmTransportChoiceSchema = z.object({ selection: renewalHash, internalNumber: z.string().trim().min(1).max(80),
-  enterpriseId: z.string().uuid(), orderId: z.string().uuid(), orderRevision: CrmRevisionSchema, acceptedAt: transportTime }).strict();
+  enterpriseId: z.string().uuid(), orderId: z.string().uuid(), orderRevision: CrmRevisionSchema, acceptedAt: transportTime,
+  orderUpdatedAt: transportTime.optional(), contractTiming: CrmTransportContractTimingSchema.optional() }).strict();
 export const CrmTransportSummarySchema = z.object({ selection: renewalHash, enterpriseId: z.string().uuid(), orderId: z.string().uuid(),
   orderRevision: CrmRevisionSchema, orderUpdatedAt: transportTime, acceptedAt: transportTime, mappingRevision: CrmRevisionSchema,
   incidentCoverage: coverage, openIncidents: transportCount, incidentState: z.enum(["open", "resolved"]).nullable(),
@@ -37,7 +44,7 @@ export const CrmTransportSummarySchema = z.object({ selection: renewalHash, ente
   incidentOccurredAt: transportTime.nullable(), incidentResolvedAt: transportTime.nullable(),
   deliveryCoverage: coverage, pendingDeliveries: transportCount, disputedDeliveries: transportCount,
   deliveryState: z.enum(["offered", "proxy_pending_verify", "proxy_disputed", "confirmed", "cancelled"]).nullable(),
-  signedAt: transportTime.nullable()
+  signedAt: transportTime.nullable(), contractTiming: CrmTransportContractTimingSchema.optional()
 }).strict();
 export const CrmTransportReviewSchema = z.object({ customerId: CrmIdSchema, revision: CrmRevisionSchema, observedAt: renewalTime,
   coverage, contracts: z.array(CrmTransportChoiceSchema).max(10), selected: CrmTransportSummarySchema.nullable() }).strict();

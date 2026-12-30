@@ -9,7 +9,7 @@ import "./crm-admin.css";
 import { isTransientRefreshError, useAdminSession } from "@rental-os/platform-admin/runtime";
 import { CrmExportPreparation, crmExportPermissions, useCrmExportAccess } from "./exports";
 import { CustomerMatters, CrmCustomerMatterPage } from "./customer-matters";
-import { CustomerFulfilment } from "./customer-fulfilment";
+import { CustomerFulfilment, CrmMatterFulfilmentPage } from "./customer-fulfilment";
 import { useRecordOperation, type RecordOperation } from "./record-operation";
 import { contactPointPermissions } from "./contact-points";
 import { customerAccessPermissions } from "./customer-access";
@@ -524,6 +524,8 @@ export function crmCustomerPages(): CoreAdminContribution<ComponentType>["pages"
     { id: "customers", path: "/customers", title: { default: "客户", translations: { "en-US": "Customers" } }, menu: { order: 20 }, permissions: permissions("read"), component: CrmCustomersPage },
     { id: "customer-create", path: "/customers/new", title: { default: "新建客户", translations: { "en-US": "Create customer" } }, permissions: [...permissions("read"), ...permissions("create")], component: CrmCustomerEditorPage },
     { id: "customer-matter", path: "/customers/:customerId/matters/:matterId/:revision", title: { default: "客户事项", translations: { "en-US": "Customer request" } }, permissions: permissions("read"), component: CrmCustomerMatterPage },
+    { id: "customer-fulfilment", path: "/customers/:customerId/fulfilment/:matterId/:revision", parent: "customer-detail",
+      title: { default: "事项项目与时间核对", translations: { "en-US": "Request project and timing" } }, permissions: permissions("read"), component: CrmMatterFulfilmentPage },
     { id: "customer-detail", path: "/customers/:customerId", title: { default: "客户资料", translations: { "en-US": "Customer details" } }, permissions: permissions("read"), component: CrmCustomerEditorPage }
   ];
 }

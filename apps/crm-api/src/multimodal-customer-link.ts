@@ -16,7 +16,8 @@ import { hasEffectivePermission } from "@rental-os/platform-server/permission-ma
 
 type ContractWindow = {
   coverage: "complete" | "partial";
-  rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string }[];
+  rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string;
+    orderUpdatedAt?: string; contractFields?: Readonly<Record<string, string | number | null>> }[];
 };
 export type CustomerTransportForOrder<Tx> = {
   (orderId: string): { memberObject: CollaborationObjectParticipant<Tx>; projection: CollaborationMemberProjection };
@@ -71,13 +72,16 @@ export function createCrmTransportReads<Tx extends PlatformCoreTransaction & Aut
     const sources = observed.sources.map(match => match.source);
     const page = await listIn(tx, principal, sources);
     if (page.rows.length > 10 || new Set(page.rows.map(row => row.orderId)).size !== page.rows.length) throw denied();
-    const rows = page.rows.map(({ enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt }) => {
+    const rows = page.rows.map(row => {
+      const { enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt } = row;
       const match = observed.sources.find(({ source }) => source.reference.container?.id === enterpriseId && source.reference.objectId === partyId);
       if (!match
         || !orderId || !Number.isSafeInteger(orderRevision) || orderRevision < 1 || !internalNumber || !Number.isFinite(Date.parse(acceptedAt)))
         throw denied();
       // 选择键也固定原映射修订。停用再启用同一关系，旧选项仍须重新确认。
-      return { enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt, relationHash: transportRelationHash(match) };
+      return { enterpriseId, partyId, orderId, orderRevision, internalNumber, acceptedAt,
+        ...(row.orderUpdatedAt === undefined ? {} : { orderUpdatedAt: row.orderUpdatedAt }),
+        ...(row.contractFields === undefined ? {} : { contractFields: row.contractFields }), relationHash: transportRelationHash(match) };
     });
     // 释放候选前重读整组，连未返回合同的关系也要核对，防止改绑、撤权后沿用旧覆盖。
     if (!isDeepStrictEqual(observed, await reads.readTargetOn(tx, principal, target))) throw denied();

@@ -11,7 +11,9 @@ export const transportSummaryFields = Object.freeze([
   "entityKind", "orderId", "orderRevision", "orderUpdatedAt", "acceptedAt",
   "incidentCoverage", "openIncidents", "incidentId", "incidentRevision", "incidentState", "incidentCategory",
   "incidentOccurredAt", "incidentResolvedAt", "deliveryCoverage", "pendingDeliveries", "disputedDeliveries",
-  "deliveryId", "deliveryRevision", "deliveryState", "signedAt", "recordsHash"
+  "deliveryId", "deliveryRevision", "deliveryState", "signedAt", "recordsHash",
+  "projectId", "projectConfigurationRevision", "projectScopeId", "projectScopeRevision", "segmentId",
+  "projectScopeFromAt", "projectScopeUntilAt", "requestedArrivalAt", "promisedArrivalAt"
 ] as const);
 
 const denied = () => new MultimodalError("denied", "原客户运输合同或履约依据不可用");
@@ -52,12 +54,23 @@ async function confirmedOrderIn(service: TransportService, context: ExceptionsCo
     || acceptance.confirmed.acceptedAt !== order.acceptedAt) throw denied();
   return { order, acceptance, acceptedAt: acceptance.confirmed.acceptedAt };
 }
+function originalContractFields(order: Awaited<ReturnType<typeof confirmedOrderIn>>["order"]) {
+  const project = order.projectScope;
+  // 两条读路共用原合同字段，合同读权不依赖异常读权。
+  return { projectId: project?.projectId ?? null, projectConfigurationRevision: project?.configurationRevision ?? null,
+    projectScopeId: project?.scopeId ?? null, projectScopeRevision: project?.scopeRevision ?? null,
+    segmentId: project?.service.segmentId ?? null, projectScopeFromAt: project?.service.fromAt ?? null,
+    projectScopeUntilAt: project?.service.untilAt ?? null,
+    requestedArrivalAt: order.payload.kind === "transport" ? order.payload.requestedArrivalAt : null,
+    promisedArrivalAt: order.acceptedQuote?.promisedArrivalAt ?? null };
+}
 
 export async function customerTransportListIn(service: TransportService, context: ExceptionsContext,
   parties: ReadonlyMap<string, ReadonlySet<string>>) {
   const { access, store } = context;
   if (!parties.size || !access.orderPermissions.includes("orders:read")) throw denied();
-  const rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string; acceptedAt: string }[] = [];
+  const rows: { enterpriseId: string; partyId: string; orderId: string; orderRevision: number; internalNumber: string;
+    acceptedAt: string; orderUpdatedAt: string; contractFields: ReturnType<typeof originalContractFields> }[] = [];
   let remaining = 10, complete = true;
   for (const [enterpriseId, ids] of parties) {
     if (!remaining) { complete = false; break; }
@@ -73,7 +86,7 @@ export async function customerTransportListIn(service: TransportService, context
       try {
         const { order, acceptedAt } = await confirmedOrderIn(service, context, row, enterpriseId, row.value.customerId);
         rows.push({ enterpriseId, partyId: order.customerId, orderId: order.id, orderRevision: order.revision,
-          internalNumber: order.internalNumber, acceptedAt });
+          internalNumber: order.internalNumber, acceptedAt, orderUpdatedAt: order.updatedAt, contractFields: originalContractFields(order) });
       } catch (error) {
         if (!(error instanceof MultimodalError)) throw error;
         complete = false;
@@ -118,6 +131,8 @@ export async function customerTransportSummaryIn(service: TransportService,
   const incident = incidents[0], delivery = deliveries[0];
   const version = ({ id, revision }: Incident | Delivery) => ({ id, revision });
   return { entityKind, orderId, orderRevision: order.revision, orderUpdatedAt: order.updatedAt, acceptedAt,
+    // 原合同与已接受报价的时间分别投影。它们不能冒充当前运输预估或整单实际到货。
+    ...originalContractFields(order),
     incidentCoverage, openIncidents: incidentCoverage === "complete" ? incidents.filter(item => item.state === "open").length : null,
     incidentId: incident?.id ?? null, incidentRevision: incident?.revision ?? null, incidentState: incident?.state ?? null,
     incidentCategory: incident?.category ?? null, incidentOccurredAt: incident?.occurredAt ?? null,

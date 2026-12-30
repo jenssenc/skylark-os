@@ -102,6 +102,8 @@ npm run prepare:multimodal -w @rental-os/crm-api -- '<固定底座发行JSON>' '
 
 合同名单只核双方档案、原合同、成交凭据及项目范围，返回的企业和合同定位用于已登记的原单入口。异常与签收在选择后另核原权限。详情读取失败或撤权时只撤下该履约分区，仍有权的合同名单保留并独立刷新。新合同定位字段须与同一固定候选的 CRM HTTP 合同和后台一起装配。
 
+同版原合同名单和点查读口还可提供 `contractTiming`。合同时间不依赖异常或签收权限，宿主只投影已核合同中的项目配置、范围、区段及修订、客户要求到货和已接受报价的约定到货。旧参加者完全没有这些字段时保留原摘要，部分提供或结构不符时拒绝交付。此投影不提供当前运输预估、整单实际到货或事项与 Rental 设备的关联，不能据此合并项目或计算跨来源时间差。
+
 ## 可选 Rental 服务协作
 
 [rental-collaboration.ts](src/rental-collaboration.ts)是普通协作入口，[共享宿主](src/rental-collaboration-host.ts)沿 Rental 唯一 Auth/Guard/Client 和绑定事务实例装配实际选择的 Core。当前支持 Rental＋CRM、Rental＋多式联运及三 Core 组合；默认单 CRM 不导入 Rental。CRM 与多式联运分别通过[CRM 选择器](src/crm-host-selection.ts)和[多式联运选择器](src/multimodal-host-selection.ts)加载，未选中时不读取其实现或登记其 HTTP。显式安装同源 `@rental-os/rental-api`、`@rental-os/rental-core` 后使用：

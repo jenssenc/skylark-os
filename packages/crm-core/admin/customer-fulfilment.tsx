@@ -1,13 +1,33 @@
-/** 从当前客户分别核对已关联业务。每条来源独立刷新、撤下和回到原单，不按客户合并项目。 */
+/** 从当前客户或原事项分别核对业务与时间。每条来源独立刷新和撤下，
+ * 同一项目、批次或区段及设备的正式关系未核明前，不拼单、不计算跨来源时间差。 */
 import { useState, useSyncExternalStore } from "react";
 import { corePageKey, resolveCorePageLocation } from "@rental-os/core-contracts";
-import { Button, useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
-import { CrmRenewalReviewSchema, CrmTransportReviewSchema, type CrmCustomer, type CrmTransportReview } from "@rental-os/crm-core/contracts";
+import { Alert, Button, CorePage, useCorePageHost, useCoreSession } from "@rental-os/platform-admin/core";
+import { useAdminSession } from "@rental-os/platform-admin/runtime";
+import { CrmCustomerSchema, CrmIdSchema, CrmRevisionSchema, CrmMatterPageSchema,
+  CrmRenewalReviewSchema, CrmTransportReviewSchema, type CrmCustomer, type CrmTransportReview } from "@rental-os/crm-core/contracts";
 import { Reading, useLabels, subscribe, visible } from "./record-reading";
 
 type Source = { customer: CrmCustomer; scope: string };
 type Summary = NonNullable<CrmTransportReview["selected"]>;
 type Contract = CrmTransportReview["contracts"][number];
+function ContractTiming({ row }: { row: Pick<Summary, "orderRevision" | "contractTiming"> & { orderUpdatedAt?: string } }) {
+  const { text, time } = useLabels(), timing = row.contractTiming;
+  if (!timing) return <p role="status">{text("当前运输读口未提供合同时间和项目修订，请从原合同核实。",
+    "This transport reader does not provide contract timing or project revisions. Check the original contract.")}</p>;
+  const project = timing.project;
+  return <>
+    <p>{text("合同修订", "Contract revision")} · v{row.orderRevision}{row.orderUpdatedAt && " · " + time(row.orderUpdatedAt, "UTC") + " · UTC"}</p>
+    {project ? <p>{text("原运输项目与范围", "Original transport project and scope")} · {project.id} v{project.configurationRevision}
+      {" · "}{project.scopeId} v{project.scopeRevision}{project.segmentId && " · " + text("区段 ", "Segment ") + project.segmentId}
+      <br />{text("原范围约定时间", "Original scope schedule")} · {time(project.fromAt, "UTC")} — {time(project.untilAt, "UTC")} · UTC</p>
+      : <p>{text("原合同未提供项目及区段依据。", "The contract does not provide project or segment evidence.")}</p>}
+    <p>{text("客户要求到货", "Customer requested arrival")} · {timing.requestedArrivalAt ? time(timing.requestedArrivalAt, "UTC") + " · UTC" : text("未提供", "Not provided")}</p>
+    <p>{text("已接受报价的约定到货", "Accepted quote arrival commitment")} · {timing.promisedArrivalAt ? time(timing.promisedArrivalAt, "UTC") + " · UTC" : text("未提供", "Not provided")}</p>
+    <p className="crm-uxd-note">{text("以上为原需求和合同约定。当前 CRM 读口尚未装配运输预估，可回原合同另行核对。批次签收不代表整单实际到货。来源未提供业务时区，统一按 UTC 显示。",
+      "These are source requirements and contract commitments. A current arrival estimate is not connected to CRM. Review it in the source business. A signature covers its batch. The business time zone is not provided, so source times are shown in UTC.")}</p>
+  </>;
+}
 function TransportLinks({ source, details = false }: { source: Pick<Contract, "enterpriseId" | "orderId">; details?: boolean }) {
   const { text } = useLabels(), host = useCorePageHost(), cores = useCoreSession();
   const { enterpriseId, orderId } = source;
@@ -22,6 +42,7 @@ function TransportLinks({ source, details = false }: { source: Pick<Contract, "e
   return <div className="crm-uxd-row-actions">
     {details ? link("exceptions-order", { enterpriseId, orderId, side: "owner" }, text("核对签收与异常", "Review deliveries and incidents"))
       : link("orders-detail", { enterpriseId, kind: "order", recordId: orderId }, text("查看运输合同", "View contract"))}
+    {!details && link("plan-eta-create", { enterpriseId, orderId }, text("按原合同核对预计到达", "Review arrival estimate in the source business"))}
   </div>;
 }
 function TransportStatus({ summary: row }: { summary: Summary }) {
@@ -37,10 +58,10 @@ function TransportStatus({ summary: row }: { summary: Summary }) {
     {row.incidentCoverage === "partial" ? <p>{text("异常记录仅显示一部分，未结总数待核。", "Incident coverage is partial. The open count is unknown.")}</p>
       : <p>{text("未解决异常 ", "Open incidents ")}{row.openIncidents}</p>}
     {row.incidentCategory && row.incidentOccurredAt && <p>{text("最近更新的异常", "Last updated incident")} · {issue[row.incidentCategory]}
-      {" · "}{time(row.incidentOccurredAt)} · {row.incidentResolvedAt ? text("已处理于 ", "Resolved ") + time(row.incidentResolvedAt) : text("待处理", "Open")}</p>}
+      {" · "}{time(row.incidentOccurredAt, "UTC")} · UTC · {row.incidentResolvedAt ? text("已处理于 ", "Resolved ") + time(row.incidentResolvedAt, "UTC") + " · UTC" : text("待处理", "Open")}</p>}
     {row.deliveryCoverage === "partial" ? <p>{text("签收记录仅显示一部分，待核与争议总数未知。", "Partial delivery records. Pending and dispute totals are unknown.")}</p>
       : <p>{text("待签收或核验 ", "Pending or under review ")}{row.pendingDeliveries} · {text("签收争议 ", "Disputed ")}{row.disputedDeliveries}</p>}
-    {row.deliveryState && <p>{text("最近更新的签收记录", "Last updated delivery")} · {delivery[row.deliveryState]}{row.signedAt && " · " + time(row.signedAt)}</p>}
+    {row.deliveryState && <p>{text("最近更新的签收记录", "Last updated delivery")} · {delivery[row.deliveryState]}{row.signedAt && " · " + time(row.signedAt, "UTC") + " · UTC"}</p>}
     <p className="crm-uxd-note">{text("单批签收只对应这一批。客户是否认可处理结果，请查原沟通。",
       "A signature covers one delivery. Check the conversation for customer acceptance of the resolution.")}</p>
     <TransportLinks source={row} details />
@@ -53,7 +74,7 @@ function Transport({ customer, scope }: Source) {
     matches={data => data.customerId === customer.id && data.revision === customer.revision && data.selected === null}
     unavailable={<p role="status">{text("无法核实当前合同。请检查客户关联、合同版本和运输读权。", "Check the customer link, contract revision and transport access.")}</p>}>
     {data => <>
-      <p className="crm-uxd-note">{time(data.observedAt)} · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
+      <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.coverage === "partial" ? text("仅部分可核实合同", "Partial contract coverage")
         : text("已关联且有权查看的确认合同", "Linked and accessible confirmed contracts")}</p>
       {!data.contracts.length && <p>{text("本次未读到可核对的合同，不能据此判断客户已停止发运。", "No contract was available. Shipping activity remains unknown.")}</p>}
       {selection && !data.contracts.some(row => row.selection === selection) && <p role="status">
@@ -62,7 +83,8 @@ function Transport({ customer, scope }: Source) {
         <div className="crm-followup-head"><strong>{row.internalNumber} · v{row.orderRevision}</strong>
           <Button onClick={() => setSelection(value => value === row.selection ? undefined : row.selection)}>
             {selection === row.selection ? text("收起履约", "Hide fulfilment") : text("核对履约", "Review fulfilment")}</Button></div>
-        <span>{text("客户确认合同", "Contract accepted")} · {time(row.acceptedAt)}</span>
+        <span>{text("客户确认合同", "Contract accepted")} · {time(row.acceptedAt, "UTC")} · UTC</span>
+        <ContractTiming row={row} />
         <TransportLinks source={row} />
         {selection === row.selection && <Reading key={row.selection} title={text("所选合同履约", "Selected contract fulfilment")}
           scope={scope} path={"/customers/" + customer.id + "/transport-review"}
@@ -75,7 +97,10 @@ function Transport({ customer, scope }: Source) {
               && item.acceptedAt === row.acceptedAt).length === 1}
           unavailable={<p role="status">{text("履约依据暂不可核实或读权已变化。合同名单仍单独核权，请返回原单或重新选择。",
             "Fulfilment is unavailable or access has changed. The contract list is checked separately. Open the original order or choose again.")}</p>}>
-          {detail => detail.selected && <TransportStatus summary={detail.selected} />}
+          {detail => detail.selected && <>
+            <p>{text("履约观察时间", "Fulfilment observed")} · {time(detail.observedAt, "UTC")} · UTC</p>
+            <TransportStatus summary={detail.selected} />
+          </>}
         </Reading>}
       </article>)}
     </>}
@@ -88,21 +113,25 @@ function Rental({ customer, scope }: Source) {
     matches={data => data.customerId === customer.id && data.revision === customer.revision}
     unavailable={<p role="status">{text("暂时无法读取租赁依据，请检查客户关联、租赁空间和订单读权。", "Check the customer link, rental workspace and order access.")}</p>}>
     {data => <>
-      <p className="crm-uxd-note">{time(data.observedAt)} · {data.mappingCoverage === "partial" ? text("仅部分关联可核实", "Partial link coverage")
+      <p className="crm-uxd-note">{text("观察时间", "Observed")} · {time(data.observedAt, "UTC")} · UTC · {data.mappingCoverage === "partial" ? text("仅部分关联可核实", "Partial link coverage")
         : text("已明确关联的可读订单", "Explicitly linked readable orders")}</p>
       {!data.orders.length && <p>{text("本次没有可核对的关联订单。", "No linked orders available for this review.")}</p>}
       {data.orders.map(row => <article className="crm-followup-item" key={row.hash}>
-        <strong>{row.returnDue?.state === "pending" ? (row.returnDue.at < data.observedAt ? text("已过应还时间", "Past due") : text("应还时间", "Due")) + " · " + time(row.returnDue.at)
+        <strong>{row.returnDue?.state === "pending" ? (row.returnDue.at < data.observedAt ? text("已过应还时间", "Past due") : text("应还时间", "Due")) + " · " + time(row.returnDue.at, "UTC") + " · UTC"
           : row.returnDue?.state === "not_pending" ? text("此单当前不在待还范围", "Return not pending") : text("应还时间待核实", "Return date unverified")}</strong>
         <p>{text("空间", "Workspace")} {row.workspaceId} · {text("订单", "Order")} {row.orderId}</p>
-        {row.completedAt && <p>{text("订单完成时间", "Order completed")} · {time(row.completedAt)}</p>}
+        <p>{text("原订单修订时间", "Order revision time")} · {time(row.revision, "UTC")} · UTC · {text("映射修订", "Mapping revision")} v{row.mappingRevision}</p>
+        {row.actualRentalStartAt && <p>{text("实际起租时间", "Actual rental start")} · {time(row.actualRentalStartAt, "UTC")} · UTC</p>}
+        {row.completedAt && <p>{text("订单完成时间", "Order completed")} · {time(row.completedAt, "UTC")} · UTC</p>}
+        <p className="crm-uxd-note">{text("当前读口未提供设备及搬厂项目关联，不能据此判断可续租或设备可用。来源未提供业务时区，按 UTC 显示。",
+          "Equipment and relocation project links are not provided. Renewal eligibility and equipment availability remain unverified. Source times are shown in UTC.")}</p>
       </article>)}
     </>}
   </Reading>;
 }
-export function CustomerFulfilment({ customer }: { customer: CrmCustomer }) {
+export function CustomerFulfilment({ customer, matterCheck = false }: { customer: CrmCustomer; matterCheck?: boolean }) {
   const cores = useCoreSession(), host = useCorePageHost(), { text } = useLabels();
-  const active = useSyncExternalStore(subscribe, visible, () => false), [expanded, setExpanded] = useState(false);
+  const active = useSyncExternalStore(subscribe, visible, () => false), [expanded, setExpanded] = useState(matterCheck);
   const rental = cores.canAccess("rental", []), transport = cores.canAccess("multimodal", []);
   if (!active || cores.error || !cores.data || !rental && !transport) return null;
   const scope = (coreId: string) => JSON.stringify([host.lifetimeKey, customer.tenantId, customer.id, customer.revision,
@@ -112,10 +141,81 @@ export function CustomerFulfilment({ customer }: { customer: CrmCustomer }) {
     <div className="crm-followup-head"><h3 className="crm-uxd-card-title">{text("关联业务", "Linked business")}</h3>
       <Button aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>{expanded ? text("收起", "Collapse") : text("核对履约", "Review fulfilment")}</Button></div>
     {expanded && <>
+      {!matterCheck && <MatterChoices customer={customer} scope={JSON.stringify([rentalKey, transportKey])} />}
       {rental && transport && <p className="crm-uxd-note">{text("这里只核对同一客户的业务。是否属于同一项目、能否更改时间，需查双方原单。",
         "These records share a customer. Verify project links and any schedule changes in the original orders.")}</p>}
       {transport && <Transport key={transportKey} customer={customer} scope={transportKey} />}
       {rental && <Rental key={rentalKey} customer={customer} scope={rentalKey} />}
     </>}
   </section>;
+}
+
+function MatterChoices({ customer, scope }: Source) {
+  const host = useCorePageHost(), { text, time } = useLabels();
+  const page = host.pages.get(corePageKey("crm", "customer-fulfilment"));
+  if (!page || !host.canAccess("crm", page.definition.permissions)) return null;
+  return <Reading title={text("按原事项核对", "Review by original request")} scope={scope}
+    path={"/customers/" + customer.id + "/matters/query"} body={{ state: "open", limit: 10 }} schema={CrmMatterPageSchema}
+    matches={data => data.parentRevision === customer.revision && !data.archived
+      && data.rows.every(row => row.scope.objectType === "customer" && row.scope.objectId === customer.id && row.state === "open")}
+    unavailable={<p role="status">{text("原事项暂不可读，行业原单仍分别核权。", "Requests are unavailable. Business sources are checked independently.")}</p>}>
+    {data => <>
+      {!data.rows.length && <p>{text("本次未读到开放事项，请先回原沟通核对。", "No open request was read. Check the original conversation.")}</p>}
+      {data.rows.map(row => <article className="crm-followup-item" key={row.id}>
+        <strong>{row.request}</strong>
+        <p>{text("事项修订", "Request revision")} · v{row.revision}</p>
+        {row.commitment && !row.commitment.settlement && <p>{text("约定答复期限", "Reply commitment")} · {time(row.commitment.dueAt, row.commitment.timeZone)} · {row.commitment.timeZone}</p>}
+        <Button onClick={() => { if (visible() && host.canAccess("crm", page.definition.permissions))
+          host.navigate(resolveCorePageLocation(host.pages, { coreId: "crm", pageId: page.definition.id,
+            params: { customerId: customer.id, matterId: row.id, revision: String(row.revision) } })); }}>
+          {text("核对项目与时间", "Review project and timing")}
+        </Button>
+      </article>)}
+      {data.next && <p>{text("这里只显示当前十项，可从原事项列表继续核对其余项目。", "This window contains ten requests. Use the original request list for the rest.")}</p>}
+    </>}
+  </Reading>;
+}
+
+/** 项目依据只消费原事项及行业读口。通用单据编号不能证明同一项目或设备关系。 */
+export function CrmMatterFulfilmentPage() {
+  const host = useCorePageHost(), { tenant, user } = useAdminSession(), { text, time } = useLabels();
+  const active = useSyncExternalStore(subscribe, visible, () => false);
+  const customerId = CrmIdSchema.safeParse(host.params?.customerId), matterId = CrmIdSchema.safeParse(host.params?.matterId);
+  const revision = CrmRevisionSchema.safeParse(Number(host.params?.revision));
+  if (!customerId.success || !matterId.success || !revision.success || String(revision.data) !== host.params?.revision)
+    return <CorePage><Alert type="warning" title={text("原事项定位无效", "Invalid original request location")} /></CorePage>;
+  const params = { customerId: customerId.data, matterId: matterId.data, revision: String(revision.data) };
+  const scope = JSON.stringify([host.lifetimeKey, tenant?.tenantId, user?.id, params]);
+  return <CorePage actions={[
+    { id: "matter", kind: "navigate", label: text("返回原事项", "Original request"), to: { coreId: "crm", pageId: "customer-matter", params } },
+    { id: "customer", kind: "navigate", label: text("客户资料", "Customer details"), to: { coreId: "crm", pageId: "customer-detail", params: { customerId: customerId.data } } }
+  ]}>
+    {active && user?.id && tenant?.tenantId && <Reading title={text("当前客户", "Current customer")} method="get" scope={scope}
+      path={"/customers/" + customerId.data} schema={CrmCustomerSchema}
+      matches={row => row.id === customerId.data && row.tenantId === tenant.tenantId && row.ownerId === user.id && !row.archived && !row.mergedIntoId}
+      unavailable={<p role="status">{text("客户归属或读权已变化，请回原事项核对。", "Customer ownership or access changed. Return to the original request.")}</p>}>
+      {customer => <>
+        <p>{customer.name} · v{customer.revision}</p>
+        <Reading title={text("原事项及答复期限", "Original request and reply commitment")} method="get" scope={scope}
+          path={"/customers/" + customer.id + "/matters/records/" + matterId.data} schema={CrmMatterPageSchema}
+          matches={data => data.parentRevision === customer.revision && !data.archived && data.rows.length === 1
+            && data.rows[0].id === matterId.data && data.rows[0].revision === revision.data
+            && data.rows[0].scope.objectType === "customer" && data.rows[0].scope.objectId === customer.id}
+          unavailable={<p role="status">{text("原事项或修订已变化，项目和时间判断待核。行业来源仍分别读取，请返回原事项。",
+            "The request or revision changed. Project and timing conclusions are unavailable. Business sources remain independent.")}</p>}>
+          {data => { const matter = data.rows[0], promise = matter.commitment; return <>
+            <strong>{matter.request} · v{matter.revision}</strong><p>{matter.expected}</p>
+            <p>{text("事项更新时间", "Request updated")} · {time(matter.updatedAt, matter.timeZone)} · {matter.timeZone}</p>
+            {promise && <p>{text("原答复承诺", "Original reply commitment")} · {promise.reply} · {time(promise.dueAt, promise.timeZone)} · {promise.timeZone}
+              {promise.settlement && " · " + text("答复结果已登记，请回原事项核对", "A reply result is recorded. Review the original request")}</p>}
+            {matter.reference && <p>{text("原通用单据引用", "Original document reference")} · {matter.reference.reference} v{matter.reference.revision}</p>}
+            <Alert type="warning" title={text("同一项目与设备关系待核", "Project and equipment relationship unverified")}
+              description={text("当前事项读口尚未提供项目、货物批次或区段、租赁订单与设备之间的正式关联依据。仅同一客户或通用单据编号不能拼单，本页不计算时间差、不登记交办或修改原交易。",
+                "The request reader does not provide a verified link between the project, cargo batch or segment, rental order and equipment. A shared customer or document number is insufficient. This page does not compare times, assign work or change transactions.")} />
+          </>; }}
+        </Reading>
+        <CustomerFulfilment customer={customer} matterCheck />
+      </>}
+    </Reading>}
+  </CorePage>;
 }

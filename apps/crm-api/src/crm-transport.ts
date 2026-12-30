@@ -11,6 +11,18 @@ import type { createCrmTransportReads } from "./multimodal-customer-link";
 type Transport<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction> = NonNullable<ReturnType<typeof createCrmTransportReads<Tx>>>;
 const changed = () => new CrmError("revision_conflict", "客户或运输依据已变化，请重新选择合同");
 const unavailable = () => new ServiceUnavailableException("当前无法核实运输依据，请返回原业务核对");
+const timingFields = ["projectId", "projectConfigurationRevision", "projectScopeId", "projectScopeRevision", "segmentId",
+  "projectScopeFromAt", "projectScopeUntilAt", "requestedArrivalAt", "promisedArrivalAt"] as const;
+function contractTiming(fields: Readonly<Record<string, unknown>>) {
+  const present = timingFields.filter(key => Object.hasOwn(fields, key));
+  if (!present.length) return undefined;
+  if (present.length !== timingFields.length || fields.projectId === null
+    && timingFields.slice(1, 7).some(key => fields[key] !== null)) throw unavailable();
+  return { requestedArrivalAt: fields.requestedArrivalAt, promisedArrivalAt: fields.promisedArrivalAt,
+    project: fields.projectId === null ? null : { id: fields.projectId, configurationRevision: fields.projectConfigurationRevision,
+      scopeId: fields.projectScopeId, scopeRevision: fields.projectScopeRevision, segmentId: fields.segmentId,
+      fromAt: fields.projectScopeFromAt, untilAt: fields.projectScopeUntilAt } };
+}
 
 export function createCustomerTransportReview<Tx extends PlatformCoreTransaction & AutomationIdentityTransaction>(
   reads: Transport<Tx>, transaction: <T>(read: (tx: Tx) => Promise<T>) => Promise<T>
@@ -25,7 +37,9 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
       if (page.rows.length > 10 || new Set(page.rows.map(row => row.orderId)).size !== page.rows.length) throw unavailable();
       const contracts = page.rows.map(row => ({ enterpriseId: row.enterpriseId, orderId: row.orderId,
         internalNumber: row.internalNumber, orderRevision: row.orderRevision,
-        acceptedAt: row.acceptedAt, selection: requestFingerprint({ principal, query, row }) }));
+        acceptedAt: row.acceptedAt, orderUpdatedAt: row.orderUpdatedAt,
+        contractTiming: row.contractFields === undefined ? undefined : contractTiming(row.contractFields),
+        selection: requestFingerprint({ principal, query, row }) }));
       let selected = null;
       if (selection) {
         const row = page.rows[contracts.findIndex(value => value.selection === selection)];
@@ -41,7 +55,8 @@ export function createCustomerTransportReview<Tx extends PlatformCoreTransaction
           incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt } = source.fields;
         const summary = CrmTransportSummarySchema.safeParse({ selection, enterpriseId, orderId, orderRevision, orderUpdatedAt,
           acceptedAt, mappingRevision: mapping.revision, incidentCoverage, openIncidents, incidentState, incidentCategory,
-          incidentOccurredAt, incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt });
+          incidentOccurredAt, incidentResolvedAt, deliveryCoverage, pendingDeliveries, disputedDeliveries, deliveryState, signedAt,
+          contractTiming: contractTiming(source.fields) });
         if (!summary.success || (incidentCoverage === "complete") !== (openIncidents !== null)
           || (deliveryCoverage === "complete") !== (pendingDeliveries !== null)
           || (deliveryCoverage === "complete") !== (disputedDeliveries !== null)
