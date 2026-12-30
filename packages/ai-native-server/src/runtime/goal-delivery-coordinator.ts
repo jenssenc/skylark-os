@@ -12,6 +12,7 @@ import {
   type RuntimeCapabilityRef,
 } from './capability-execution-channel';
 import { requestFingerprint } from '@rental-os/platform-contracts/request-fingerprint';
+import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 import type { GuiBusinessObjectFingerprint, GuiTakeoverFenceCoordinator } from './gui-takeover-fence';
 
 // ---------------------------------------------------------------------------
@@ -133,6 +134,8 @@ export function evaluateFactClarificationGate(input: {
 
 export type ApprovedCommitStep<Input> = Readonly<{
   stepId: string;
+  /** Required for new work; older references may only read original receipts. */
+  actionId?: string;
   capability: RuntimeCapabilityRef;
   input: Input;
   idempotencyKey: string;
@@ -141,6 +144,7 @@ export type ApprovedCommitStep<Input> = Readonly<{
   expectedRevision?: number;
   stepRevision?: number;
   planRevision?: number;
+  planVersion?: AiTaskPlanVersionDraft;
   satisfiedCheckpoints: readonly CapabilityCheckpointEvidence[];
   approvalProof?: CapabilityApprovalProof;
   evidenceSnapshots?: readonly Pick<GuiBusinessObjectFingerprint, 'coreId' | 'resourceType' | 'resourceId' | 'revision' | 'stateHash'>[];
@@ -191,7 +195,7 @@ export interface CommitChannelAdapter {
     executor: (tx: object, args: Readonly<{
       input: Input;
       idempotencyKey: string;
-      expectedRevision?: number;
+      expectedRevision: number;
       projectionPolicy: string;
       signal?: AbortSignal;
     }>) => Promise<Output>,
@@ -205,12 +209,15 @@ export type OriginalCommitOperationReference = Readonly<{
   taskId: string;
   runId: string;
   stepId: string;
+  /** AiStep.actionId, independently bound to the Core-owned idempotencyKey. */
+  actionId?: string;
   capability: RuntimeCapabilityRef;
   idempotencyKey: string;
   payloadHash: string;
   expectedRevision?: number;
   stepRevision?: number;
   planRevision?: number;
+  planVersion?: AiTaskPlanVersionDraft;
 }>;
 
 export type OriginalCommitOperationObservation<Output> = Readonly<{
@@ -230,7 +237,8 @@ export interface OriginalCommitOperationSource<Output> {
   read(reference: OriginalCommitOperationReference, signal?: AbortSignal): Promise<OriginalCommitOperationObservation<Output>>;
   assertCurrent(reference: OriginalCommitOperationReference, observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal): Promise<void>;
   assertDispatchableIn(tx: object, reference: OriginalCommitOperationReference,
-    observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal): Promise<void>;
+    observation: OriginalCommitOperationObservation<Output>, signal?: AbortSignal,
+    checkpoints?: readonly CapabilityCheckpointEvidence[]): Promise<void>;
 }
 
 /** 创建受围栏与幂等收据保护的 Core 动作派发器（AGW-05.4）：
@@ -241,6 +249,9 @@ export interface OriginalCommitOperationSource<Output> {
 export function createApprovedCommitDispatcher<Output = unknown>(ports: {
   channel: CommitChannelAdapter;
   fence: GuiTakeoverFenceCoordinator;
+  /** Bind the original fence reader to the very same Core transaction.
+   * Without it historical receipts remain readable, but new dispatch is closed. */
+  fenceInTransaction?: (tx: object) => Pick<GuiTakeoverFenceCoordinator, 'assertDispatchAllowed' | 'assertEvidenceFreshForCommit'>;
   originalOperations: OriginalCommitOperationSource<Output>;
 }) {
   if (typeof ports.originalOperations?.read !== 'function'
@@ -284,7 +295,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
         args: Readonly<{
           input: Input;
           idempotencyKey: string;
-          expectedRevision?: number;
+          expectedRevision: number;
           projectionPolicy: string;
           signal?: AbortSignal;
         }>,
@@ -315,109 +326,98 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
           continue;
         }
 
-        // 1. 核对服务端接管/暂停/取消围栏（含 fencingToken CAS）
-        const fenceCheck = await ports.fence.assertDispatchAllowed({
-          tenantId: params.tenantId,
-          taskId: params.taskId,
-          expectedFencingToken: params.expectedFencingToken,
-        });
-        if (!fenceCheck.allowed) {
-          haltedByFence = true;
-          haltedReason = `fence_blocked:${fenceCheck.code}`;
-          records.push(Object.freeze({
-            stepId: step.stepId,
-            idempotencyKey: step.idempotencyKey,
-            status: 'rejected' as const,
-            code: fenceCheck.code,
-            reason: fenceCheck.detail,
-          }));
-          continue;
-        }
-
-        // 1b. 核对 GUI 人工修改导致的业务对象新鲜度（若有绑定证据快照）
-        if (step.evidenceSnapshots && step.evidenceSnapshots.length > 0) {
-          const freshness = await ports.fence.assertEvidenceFreshForCommit({
-            tenantId: params.tenantId,
-            taskId: params.taskId,
-            evidenceSnapshots: step.evidenceSnapshots,
-          });
-          if (!freshness.fresh) {
-            haltedByFence = true;
-            haltedReason = freshness.code;
-            records.push(Object.freeze({
-              stepId: step.stepId,
-              idempotencyKey: step.idempotencyKey,
-              status: 'rejected' as const,
-              code: freshness.code,
-              reason: freshness.detail,
-            }));
-            continue;
-          }
-        }
-
-        // 2. 核对原幂等键状态：已成功复用原收据，unknown 强制先对账
+        // Reconciliation has its own current read authority. A stopped task,
+        // stale proposal or changed business object must not hide its old receipt.
         const reference: OriginalCommitOperationReference = {
           tenantId: params.tenantId, taskId: params.taskId, runId: params.runId,
           stepId: step.stepId, capability: step.capability, idempotencyKey: step.idempotencyKey,
           payloadHash: computeCanonicalPayloadHash(step.input),
+          ...(step.actionId === undefined ? {} : { actionId: step.actionId }),
           ...(step.expectedRevision === undefined ? {} : { expectedRevision: step.expectedRevision }),
           ...(step.stepRevision === undefined ? {} : { stepRevision: step.stepRevision }),
           ...(step.planRevision === undefined ? {} : { planRevision: step.planRevision }),
+          ...(step.planVersion === undefined ? {} : { planVersion: step.planVersion }),
         };
         let existing: OriginalCommitOperationObservation<Output>;
         try { existing = await readOriginal(reference, params.signal); }
-        catch {
+        catch (error) {
           hadFailure = true;
-          haltedReason = 'AI_RECONCILE_UNAVAILABLE';
+          haltedReason = error instanceof CapabilityChannelError ? error.code : 'AI_RECONCILE_UNAVAILABLE';
           records.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey,
             status: 'rejected' as const, code: haltedReason, reason: '原操作当前状态无法核实，未派发新动作' }));
           continue;
         }
         if (existing.status === 'committed') {
-          records.push(Object.freeze({
-            stepId: step.stepId,
-            idempotencyKey: step.idempotencyKey,
-            status: 'committed' as const,
-            reconcileRead: existing.reconcileRead,
-            output: existing.output,
-            reusedExistingReceipt: true,
-          }));
-          committedReceipts.push(Object.freeze({
-            stepId: step.stepId,
-            idempotencyKey: step.idempotencyKey,
-            output: existing.output,
-          }));
+          records.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey,
+            status: 'committed' as const, reconcileRead: existing.reconcileRead, output: existing.output, reusedExistingReceipt: true }));
+          committedReceipts.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey, output: existing.output }));
           continue;
         }
         if (existing.status === 'AI_RESULT_UNKNOWN') {
           hadUnknown = true;
           haltedReason = 'AI_UNKNOWN_RECONCILE_REQUIRED';
-          records.push(Object.freeze({
-            stepId: step.stepId,
-            idempotencyKey: step.idempotencyKey,
-            status: 'AI_RESULT_UNKNOWN' as const,
-            reconcileRead: existing.reconcileRead,
-            reason: '该原幂等键仍处于 AI_RESULT_UNKNOWN，禁止重复派发或换键重做，请先完成原键核对',
-          }));
-          unknownKeys.push(Object.freeze({
-            stepId: step.stepId,
-            idempotencyKey: step.idempotencyKey,
-            reconcileRead: existing.reconcileRead,
-          }));
+          records.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey,
+            status: 'AI_RESULT_UNKNOWN' as const, reconcileRead: existing.reconcileRead, reason: existing.reason }));
+          unknownKeys.push(Object.freeze({ stepId: step.stepId, idempotencyKey: step.idempotencyKey, reconcileRead: existing.reconcileRead }));
           continue;
         }
 
-        // 3. 经重型提交铁笼派发（审批、检查点、payloadHash、二次复权、事务边界）
         let executionEntered = false;
         try {
-          const { stepRevision, planRevision, expectedRevision } = step;
-          if (stepRevision === undefined || planRevision === undefined || expectedRevision === undefined
-            || [stepRevision, planRevision, expectedRevision].some(value => !Number.isSafeInteger(value) || value < 1))
+          // Only new dispatch is gated by current takeover and business freshness.
+          const fenceCheck = await ports.fence.assertDispatchAllowed({
+            tenantId: params.tenantId,
+            taskId: params.taskId,
+            expectedFencingToken: params.expectedFencingToken,
+          });
+          if (!fenceCheck.allowed) {
+            haltedByFence = true;
+            haltedReason = `fence_blocked:${fenceCheck.code}`;
+            records.push(Object.freeze({
+              stepId: step.stepId,
+              idempotencyKey: step.idempotencyKey,
+              status: 'rejected' as const,
+              code: fenceCheck.code,
+              reason: fenceCheck.detail,
+            }));
+            continue;
+          }
+
+          // 1b. 核对 GUI 人工修改导致的业务对象新鲜度（若有绑定证据快照）
+          if (step.evidenceSnapshots && step.evidenceSnapshots.length > 0) {
+            const freshness = await ports.fence.assertEvidenceFreshForCommit({
+              tenantId: params.tenantId,
+              taskId: params.taskId,
+              evidenceSnapshots: step.evidenceSnapshots,
+            });
+            if (!freshness.fresh) {
+              haltedByFence = true;
+              haltedReason = freshness.code;
+              records.push(Object.freeze({
+                stepId: step.stepId,
+                idempotencyKey: step.idempotencyKey,
+                status: 'rejected' as const,
+                code: freshness.code,
+                reason: freshness.detail,
+              }));
+              continue;
+            }
+          }
+
+          // 3. 经重型提交铁笼派发（审批、检查点、payloadHash、二次复权、事务边界）
+          const { stepRevision, planRevision, planVersion, expectedRevision, actionId } = step;
+          if (typeof actionId !== 'string' || !actionId.trim() || actionId.length > 191
+            || stepRevision === undefined || planRevision === undefined || expectedRevision === undefined
+            || [stepRevision, planRevision, expectedRevision].some(value => !Number.isSafeInteger(value) || value < 1)
+            || !isAiTaskPlanVersion(planVersion) || planVersion.taskId !== params.taskId
+            || planVersion.runId !== params.runId || planVersion.planRevision !== planRevision)
             throw new CapabilityChannelError('AI_REVISION_CONFLICT', '缺少原计划、步骤或审批目标版本');
           if (!step.approvalProof || step.approvalProof.status !== 'approved')
             throw new CapabilityChannelError('AI_APPROVAL_REQUIRED', '正式提交需要原审批决定');
           if (step.approvalProof.targetVersion !== expectedRevision || step.approvalProof.payloadHash !== reference.payloadHash)
             throw new CapabilityChannelError('AI_APPROVAL_MISMATCH', '原批准目标版本或内容已变化');
+          if (typeof ports.fenceInTransaction !== 'function')
+            throw new CapabilityChannelError('AI_ACCESS_DENIED', '原事务内的接管与业务依据读口未接入');
           const result = await ports.channel.executeCommitPath(
             {
               capability: step.capability,
@@ -425,7 +425,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
               idempotencyKey: step.idempotencyKey,
               expectedRevision,
               commitStep: { tenantId: params.tenantId, taskId: params.taskId, runId: params.runId,
-                stepId: step.stepId, stepRevision, planRevision },
+                stepId: step.stepId, actionId, stepRevision, planRevision, planVersion },
               satisfiedCheckpoints: step.satisfiedCheckpoints,
               approvalProof: step.approvalProof,
               signal: params.signal,
@@ -437,8 +437,13 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
                 throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交事务中的原操作载荷已变化');
               // The original operation authority locks and rechecks its own
               // Step/lease/key here; a prior read is never an execution grant.
-              await ports.originalOperations.assertDispatchableIn(tx, structuredClone(reference), structuredClone(existing), params.signal);
-              const liveFence = await ports.fence.assertDispatchAllowed({
+              await ports.originalOperations.assertDispatchableIn(tx, structuredClone(reference), structuredClone(existing),
+                params.signal, structuredClone(step.satisfiedCheckpoints));
+              const transactionFence = ports.fenceInTransaction!(tx);
+              if (typeof transactionFence?.assertDispatchAllowed !== 'function'
+                || typeof transactionFence.assertEvidenceFreshForCommit !== 'function')
+                throw new CapabilityChannelError('AI_ACCESS_DENIED', '原事务接管围栏不可用');
+              const liveFence = await transactionFence.assertDispatchAllowed({
                 tenantId: params.tenantId,
                 taskId: params.taskId,
                 expectedFencingToken: params.expectedFencingToken,
@@ -447,7 +452,7 @@ export function createApprovedCommitDispatcher<Output = unknown>(ports: {
                 throw new CapabilityChannelError('AI_ACCESS_DENIED', `执行瞬间被接管围栏阻断: ${liveFence.code}`);
               }
               if (step.evidenceSnapshots?.length) {
-                const fresh = await ports.fence.assertEvidenceFreshForCommit({ tenantId: params.tenantId,
+                const fresh = await transactionFence.assertEvidenceFreshForCommit({ tenantId: params.tenantId,
                   taskId: params.taskId, evidenceSnapshots: step.evidenceSnapshots });
                 if (!fresh.fresh) throw new CapabilityChannelError('AI_REVISION_CONFLICT', fresh.detail);
               }

@@ -224,9 +224,30 @@ Runner 原有可选 `diagnostic` 同时观察准备计量的原单时钟样本�
 
 `createPublicAiTaskPersistence({ resultSources })` 对续租协作正文新增强制来源门禁，原单项/批次读取均在交付前复核服务器完整输入依赖，模型删除引用不减少权限。缺少参加者、版本不支持或来源撤权拒绝正文，unknown保留无正文状态；其他场景保持原读取。见[原结果读取器](src/runtime/runner/ai-task-result.repository.ts)。来源清单持久化与真实Core/知识参加者仍须装配，不能用恒真回调代替。
 
-原动作批次协调由正式 `runtime/goal-delivery-coordinator` 出口提供。`createApprovedCommitDispatcher` 必须装配 `originalOperations`，从原 Core 的既有操作、Task／Run／Step 与收据权威读取当前状态；定位同时绑定租户、原运行、步骤、能力版本、载荷摘要和原幂等键。没有原来源时拒绝构造，不保存内存执行账，也不提供本地 `recordReconciledOutcome` 改写 unknown 的入口。
+### 正式提交、原批准与原收据
 
-原来源的 `assertCurrent` 负责当前读权与准确收据复核；`assertDispatchableIn` 必须使用提交通道传入的同一原事务，锁定并检查原步骤／租约／操作，幂等动作与原收据仍由 Core 原子提交。空查询、TTL 或超时不能证明未派发。提交返回值须再次与当前原收据核同；已进入执行器后的异常、收据失配或复读失败保留 unknown 和原核对口，停止后续步骤。GUI 围栏与业务依据在事务内执行前再次检查。该接点不自动装配宿主或登记业务能力，真实 Core 参加者和原 Runner 的生产配对仍须明确提供。
+正式 `runtime/goal-delivery-coordinator` 出口提供 `createApprovedCommitDispatcher` 与 `createPrismaOriginalCommitOperationSource`。派发器必须装配 `originalOperations`，从原 Core、Task／Run／Step 与原批准消费读取状态。定位绑定租户、原运行、原步骤、能力版本、规范载荷摘要和原业务键。没有原来源时拒绝构造，不保存第二份执行账，也不提供把 unknown 改成可重试的本地入口。
+
+新提交分别携带以下原定位，各自从所属权威取得：
+
+| 字段 | 所属权威与含义 |
+| --- | --- |
+| `actionId` | 原 `AiStep.actionId`，由原任务、范围和计划的 `registrationRef` 登记，标识 AI 逻辑动作 |
+| `idempotencyKey` | Core 原业务操作键；批准消费以 `businessIdempotencyKey` 关联，不要求它与 `actionId` 相等，也不能临时换键 |
+| `expectedRevision` | 原批准所绑定的业务目标修订，与批准的 `targetVersion` 一致 |
+| `stepRevision` | 当前原 Step 的 CAS 修订 |
+| `planRevision` | 原生效 `PlanGraph` 的独立修订，同一业务修订可以有多次计划调整 |
+| `planVersion` | 原计划仓储 `resolveVersion` 的完整定位，分别保存发布时与当前 Task 修订、计划修订及原载荷摘要 |
+
+`CommitPathExecutionRequest.commitStep` 把租户、Task／Run／Step、`actionId` 和两个执行修订送入同一提交通道。当前 GoalSpec 的 commit 仍要求 `original_proposal_required`；能力声明为 `none` 不能取得执行权。服务端 `assertActionEvidence` 必须在传入的原事务内读取原决定，复核批准人当前资格、准确目标及版本、载荷摘要、时限、检查点与单次消费；请求里的批准摘要不构成授权。低风险持续委托须先有明确政策与逐笔证据，当前通道不据声明推定这类授权。
+
+Prisma 原来源的新写装配须提供 `currentRun`：原 Runner 持有的准确 `lease`、同一所选数据库的 Native-aware `plans` 仓储和原 `transactions`。宿主在 Core 原业务事务开始时先进入同一个严格 Task 事务参加者。`assertDispatchableIn` 只接受已经持有的原 Native，按 Task → Run → Step 锁序重读状态，再以该事务将完整 `planVersion` 交回原仓储的 `resolveVersion` 核同；原 `resolve` 回填的当前 Task 修订不能冒充发布版本。随后核节点、工具、登记动作、前置步骤原结果、必经检查点和租约，不另造版本读取或另开事务，也不接纳库里他人的有效租约。Core 的 `assertNotCommittedInTransaction` 在同一事务锁定原业务操作，并核对登记动作、原输入摘要、目标修订与业务键，不能只查询收据是否为空。
+
+派发器的 `fenceInTransaction(tx)` 必须把原 GUI 接管围栏和业务依据读口绑定到同一原事务。缺这个接点时保留获权的原结果核对，拒绝新写。执行前还会重新检查围栏与业务修订；Core 原业务写入、原批准唯一消费、收据及原任务计量由实际宿主沿原边界装配，异常须传出并整体回滚。公共协调器不替代这些参加者。
+
+原来源的 `read`／`assertCurrent` 先按当前独立读权核回准确 Core 收据，因此批准过期、计划换版、暂停或接管后，仍可核对原操作。旧定位缺少新派发字段时只可读取已有结果，不能据此新写。原批准消费把 `actionId`、原动作指纹与业务键分别核同；`RESERVED`、`UNKNOWN`、`COMMITTED` 或原 Step 已有可能副作用而 Core 未能给出准确收据时保持 unknown。空查询、TTL 和租约过期均不证明可再执行。提交返回值须再次与当前原收据核同；进入执行器后的异常、收据失配或复读失败保留原键并停止后续步骤。
+
+这些接点不自动装配宿主、计量或业务能力。实际 Core、原 Runner 与同事务参加者仍须配对验证；公共源码、类型和离线输入核验不代表真实宿主已接通或业务验收通过。
 
 - [approval-persistence](src/approval-persistence.ts) 和 [runtime/public-approval-persistence](src/runtime/public-approval-persistence.ts) 复用原提案版本、批准、单次消费、CAS 与原收据。宿主提供原对象权限和同事务业务参加者。
 - [knowledge-persistence](src/knowledge-persistence.ts) 保留原知识版本、索引、来源 ACL、记忆与撤回规则。源文件及读取权威由宿主显式注入。

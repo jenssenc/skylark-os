@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { hasEffectivePermission } from '@rental-os/platform-server/permission-match';
 import { isAiExtensibleProposalTarget } from '@rental-os/platform-contracts';
+import { isAiTaskPlanVersion, type AiTaskPlanVersionDraft } from '@rental-os/platform-contracts/ai-goal-plan';
 
 export type RuntimeCapabilityEffectLevel = 'read' | 'simulate' | 'draft' | 'commit';
 export type RuntimeCapabilityApprovalPolicy = 'none' | 'policy_conditional' | 'mandatory_proposal';
@@ -487,8 +488,11 @@ export type CommitStepBinding = Readonly<{
   taskId: string;
   runId: string;
   stepId: string;
+  /** Original AI registration identity; never the Core business operation key. */
+  actionId: string;
   stepRevision: number;
   planRevision: number;
+  planVersion: AiTaskPlanVersionDraft;
 }>;
 
 export type CommitPathExecutionRequest<Input> = Readonly<{
@@ -543,10 +547,9 @@ export type OriginalReceiptObservation<Output> =
 
 /** The measured Runner supplies this from its held Task, original Step and
  * current PlanGraph. The caller cannot substitute another tool or revision. */
-export type DraftStepBinding = CommitStepBinding & Readonly<{
+export type DraftStepBinding = Omit<CommitStepBinding, 'planVersion'> & Readonly<{
   userId: string;
   workspaceId: string | null;
-  actionId: string;
   inputRef: string;
   fingerprint: string;
   capability: RuntimeCapabilityRef;
@@ -874,7 +877,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       executor: (tx: CommitTx, args: Readonly<{
         input: Input;
         idempotencyKey: string;
-        expectedRevision?: number;
+        expectedRevision: number;
         projectionPolicy: string;
         signal?: AbortSignal;
       }>) => Promise<Output>,
@@ -889,8 +892,11 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
       }
       const binding = request.commitStep;
       if (!binding || binding.tenantId !== selection.principal.tenantId
-        || [binding.taskId, binding.runId, binding.stepId].some(value => typeof value !== 'string' || !value.trim())
-        || [request.expectedRevision, binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1))
+        || [binding.taskId, binding.runId, binding.stepId, binding.actionId]
+          .some(value => typeof value !== 'string' || !value.trim() || value.length > 191)
+        || [request.expectedRevision, binding.stepRevision, binding.planRevision].some(value => !Number.isSafeInteger(value) || value < 1)
+        || !isAiTaskPlanVersion(binding.planVersion) || binding.planVersion.taskId !== binding.taskId
+        || binding.planVersion.runId !== binding.runId || binding.planVersion.planRevision !== binding.planRevision)
         throw new CapabilityChannelError('AI_REVISION_CONFLICT', '提交缺少当前租户的计划、步骤和目标版本');
       if (!request.idempotencyKey || !request.idempotencyKey.trim()) {
         throw new CapabilityChannelError('AI_IDEMPOTENCY_REQUIRED', 'commit 写入必须携带不可变幂等键');
@@ -924,6 +930,7 @@ export function createCapabilityExecutionCoordinator<CommitTx extends object = o
             assertLive(signal);
             const current = await revalidate(selection, request.capability, tx);
             await verifyEvidence(current, request, tx, undefined, binding);
+            await revalidate(current, request.capability, tx);
             assertLive(signal);
             if (started) throw new CapabilityChannelError('AI_REVISION_CONFLICT', '原操作已派发，请先核对原收据');
             started = true;
