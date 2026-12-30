@@ -48,7 +48,8 @@ export interface TaskRunPlanAuthority {
   authorizeGoalPlan?(plan: Readonly<AiTaskRunnerPlan>, lease: Readonly<AiTaskRunnerLease>, tx?: Tx): Promise<void>;
   /** Current facts, checkpoints and approval scope for the exact successor.
    * Step progress and cumulative usage are read by the repository, never by a model.
-   * A receipt may satisfy a new dependency only after its Core verifies it here. */
+   * A receipt may satisfy a new dependency only after its Core verifies it here.
+   * Returned catalogue and collections are snapshotted before further I/O. */
   authorizeReplan?(previous: Readonly<AiTaskRunnerPlan>, proposed: Readonly<AiTaskRunnerPlan>,
     lease: Readonly<AiTaskRunnerLease>, tx: Tx): Promise<Pick<PartialReplanInput,
       'catalogue' | 'attestedCheckpoints' | 'revalidatedApprovalGates'> & { verifiedReceipts?: ReadonlyMap<string, string> }>;
@@ -577,7 +578,13 @@ export class TaskRunPlanRepository<Database extends Db = Db> {
       || plan.goalPlan.graph.parentPlanRevision !== previous.goalPlan.graph.planRevision
       || run.resourceOriginRunId !== plan.goalPlan.goal.budgetCeiling.resourceOriginRunId
       || typeof this.planAuthority.authorizeReplan !== 'function') throw conflict();
-    const facts = await this.planAuthority.authorizeReplan(structuredClone(previous), structuredClone(plan), structuredClone(lease), tx);
+    const returned = await this.planAuthority.authorizeReplan(structuredClone(previous), structuredClone(plan), structuredClone(lease), tx);
+    const facts = {
+      catalogue: structuredClone(returned.catalogue),
+      verifiedReceipts: returned.verifiedReceipts && new Map(returned.verifiedReceipts),
+      attestedCheckpoints: returned.attestedCheckpoints && new Set(returned.attestedCheckpoints),
+      revalidatedApprovalGates: returned.revalidatedApprovalGates && new Set(returned.revalidatedApprovalGates)
+    };
     const observations = await this.originalNodeStatuses(tx, scopeId, previous.goalPlan, facts.verifiedReceipts, scope);
     // The original ledger reader validates plans with this module's schema.
     // Load it after schema initialization rather than creating an import cycle.
