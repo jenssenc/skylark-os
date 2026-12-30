@@ -119,7 +119,11 @@ npm run build -w @rental-os/core-host
 
 `@rental-os/core-host/postgres-outbox` 的 `createPostgresCoreOutbox` 在宿主原 Core 事务中追加受控事件。业务表、`<core>_operations` 原收据与 `<core>_outbox` 同一次本地提交；平台 OperationLog 和公共事件是异步目标。`postgresCoreOutboxMigration(coreId)` 提供固定有界标识符的显式迁移材料，不在请求期间建表，也不使用跨库两阶段提交。[实现](src/postgres-outbox.ts)
 
-事件包含原 `eventId`、租户/Core/操作键、`kind`、`itemKey`、安全 payload 与摘要、因果链和投递状态。唯一键为 `(tenantId, coreId, operationId, kind, itemKey)`：单项可取 `default` 或对象主键，批量/多 Mapping 扇出使用稳定对象或 `mappingId:stepId`，每项沿原键核对。payload 禁止凭据、完整文件正文和未授权跨租户数据，未知结果不能换键重做。
+来源在原事务中为每个投递项生成并保存一个 [`eventId`](../core-contracts/src/events.ts)，同一 Outbox 表内跨租户唯一。长度 1～128，首位为小写 ASCII 字母或数字，其余还允许 `_.:-`。平台自动化事件另按 `(tenantId, id)` 定位，不能把租户内业务编号直接当成 Outbox 事件号。重复交接、恢复与因果链都取原号。
+
+业务唯一键为 `(tenantId, coreId, operationId, kind, itemKey)`。租户、操作、项目和收据引用沿[执行标识合同](../core-contracts/src/reference.ts)取 1～191 个 UTF-16 码元，区分大小写，拒绝控制字符和孤立代理项。不同租户可有同号操作。单项可取 `default` 或对象主键，扇出按稳定项目逐项核对；组合键必须整体满足上限，不截断、不换键。通用对象和绑定仍可到 200，事件信封的对象编号上限为 191，进入具体 Core 还须满足该业务原合同。payload 禁止凭据、完整文件正文和未授权跨租户数据。
+
+`parsePostgresCoreOutboxDeliveryReceipt(event, value)` 供目标提交前和来源核回时共用。收据只含原事件号、业务五列键、`payloadHash`、`receiptReference` 和 `committedAt`。核定后返回独立值；不匹配不能确认投递，未知结果只查原收据。
 
 `readOriginalItemsIn(reader, items, receiptReference)` 在原事务中一次核对同一租户、Core、操作及收据引用的全部投递项，按原清单顺序返回。由 Core 先核当前读权并从不可变的操作记录还原清单；逐项核对完整键、载荷摘要和因果链。缺项保持待核，多项、串项或改载拒绝。该读口只使用 `$queryRaw`，不补写事件。
 

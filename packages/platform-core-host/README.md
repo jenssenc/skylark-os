@@ -256,6 +256,6 @@ SaaS 管理员沿原 operator 会话及 `system:tenant:manage` 权限，在“Co
 
 过期租约只在 `observeCoreLeaseOriginalForRenewal` 从可信 Core 原结果读口核实未落库、数据库确认过期且旧 writer 已受围栏约束后续签。平台释放事务再读取 Core 负观察，之后重新复权并 CAS 同一 `operationId`/`itemKey`/`requestSha256`，递增 `fencingToken`；不能使用另一项目的负证明。首次未 prepare 就过期也可沿同键恢复；已有收据、忙锁、缺表、恢复未就绪或不完整观察保持原结果核对，不把 TTL、空数组或断线作为重做许可。
 
-协作目标在 Core 事务前重新读取当前 Mapping 与委托人权限；事件中的旧映射只定位。租约绑定当前来源摘要、`eventId` 与 `stepId`，目标事务本地检查后读取或保存原收据。原收据必须匹配来源 Outbox 的完整键，包含 `itemKey`；上下文在持锁前后保持同一摘要。源 Core 本地提交仍显示待投递，目标断线或结果不明只核原操作。[协作桥接](src/platform-collaboration-bridge.ts) · [原收据读取](src/platform-original-receipt.ts)
+协作目标在 Core 事务前重新读取当前 Mapping 与委托人权限；事件中的旧映射只定位。租约绑定当前来源摘要、原 Outbox 的 `eventId` 与 `stepId`。目标在事务内按[来源收据合同](../core-host/README.md#core-本地持久化-outbox)核定原键、字段集、载荷摘要、引用与提交时间，最后复核本地租约并返回已核定的值。上下文在持锁前后保持同一摘要。源 Core 本地提交仍显示待投递，目标断线或结果不明只核原操作。[协作桥接](src/platform-collaboration-bridge.ts) · [原收据读取](src/platform-original-receipt.ts)
 
 [协议回归](test/platform-bridge.test.cjs)、[主体原权威回归](test/platform-bridge-authorities.test.cjs)、[本地租约回归](test/platform-local-leases.test.cjs)、[本地租约 PG 实证](test/platform-local-leases.postgres.cjs)、[协作回归](test/platform-collaboration-bridge.test.cjs) 与 [原生桥接实证](test/platform-bridge-postgres.test.cjs) 分别核不同层次；明确 metadata fixture 不代表生产外部环境。以上接点提供宿主分池能力，具体 Core 仍须完成全部原事实、移除、恢复与外部副作用检查后才能声明 L2/L3 运行就绪；Rental 及其 AI 双边迁移保持 L1 支持。

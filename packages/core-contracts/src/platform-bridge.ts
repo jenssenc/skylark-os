@@ -4,12 +4,12 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { CoreIdSchema } from "./manifest";
 import { CoreScopeReferenceSchema } from "./lifecycle";
-import { CoreObjectReferenceSchema } from "./reference";
+import { CoreExecutionIdentifierSchema as identifier, CoreObjectReferenceSchema } from "./reference";
+import { CoreEventIdSchema } from "./events";
 
 export const PLATFORM_BRIDGE_PROTOCOL = "zelo-platform-bridge-1" as const;
 export type PlatformBridgeValue = null | boolean | number | string
   | readonly PlatformBridgeValue[] | { readonly [key: string]: PlatformBridgeValue };
-const identifier = z.string().min(1).max(191).regex(/^[^\u0000-\u001f\u007f]+$(?![\s\S])/u);
 const factId = z.string().min(1).max(128).regex(/^[a-z0-9][a-zA-Z0-9_.:-]*$(?![\s\S])/u);
 const digest = z.string().regex(/^[a-f0-9]{64}$(?![\s\S])/u);
 const timestamp = z.string().datetime({ precision: 3 });
@@ -104,7 +104,7 @@ export const CoreExecutionLeaseRequestSchema = z.object({
   targetVersion: identifier, payloadHash: digest, scope: CoreScopeReferenceSchema, startsNewBusiness: z.boolean(),
   object: CoreObjectReferenceSchema.optional(),
   /** Original credential/connection/execution locators; the authority re-reads the originals, never trusts this as permission. */
-  authorityReference: z.object({ executionId: identifier.optional(), ruleId: identifier.optional(), eventId: identifier.optional(),
+  authorityReference: z.object({ executionId: identifier.optional(), ruleId: identifier.optional(), eventId: CoreEventIdSchema.optional(),
     stepId: identifier.optional(), mandateId: identifier.optional(), requestId: identifier.optional(), connectionId: identifier.optional(),
     credentialId: identifier.optional(), version: identifier.optional(), sourceKey: identifier.optional(), proofId: identifier.optional() }).strict().optional()
 }).strict().superRefine((value, context) => {

@@ -2,6 +2,10 @@
 import { z } from "zod";
 import { CoreIdSchema } from "./manifest";
 
+/** 租约、原操作读取和 Outbox 共用的原值。禁止截断、折叠大小写或把孤立代理项转成替换字符。
+ * 仅限执行链；已登记的对象、绑定和各 Core 业务编号仍用各自的合同。 */
+export const CoreExecutionIdentifierSchema = z.string().min(1).max(191).regex(/^[^\u0000-\u001f\u007f\ud800-\udfff]+$(?![\s\S])/u);
+
 const id = z.string().min(1).max(200);
 export const CoreObjectReferenceSchema = z.object({
   coreId: CoreIdSchema,

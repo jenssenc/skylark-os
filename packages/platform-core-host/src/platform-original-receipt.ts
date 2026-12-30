@@ -1,6 +1,7 @@
 /** 原 Core 操作核对独立于新业务准入和执行租约。只开放当前本人及原读权，缺记录不表示可重做。
  * 平台只核当前身份/权限；记录及拥有者由 Core 原仓储核定，本地读取事务在数据库层禁止写入。 */
 import { z } from 'zod';
+import { CoreExecutionIdentifierSchema as identifier, CoreIdSchema } from '@rental-os/core-contracts';
 import { PlatformBridgeError, assertPlatformFactObservation, type PlatformFactRequest,
   type PlatformFactBridge } from '@rental-os/core-contracts/platform-bridge';
 import type { CoreHostSqlClient, CoreHostSqlTransaction } from '@rental-os/core-host/postgres';
@@ -8,8 +9,7 @@ import type { RegisteredPlatformBridgeFact } from './platform-bridge-data';
 import type { PlatformCoreTransaction } from './ports';
 
 const fact = 'platform.original.authority';
-const reference = z.object({ tenantId: z.string().min(1).max(191), subjectId: z.string().min(1).max(191),
-  coreId: z.string().min(1).max(64), operationId: z.string().min(1).max(191) }).strict();
+const reference = z.object({ tenantId: identifier, subjectId: identifier, coreId: CoreIdSchema, operationId: identifier }).strict();
 export function createPlatformOriginalReceiptFact<Tx extends PlatformCoreTransaction>(input: {
   coreId: string; targetVersion: string; permissionCodes: readonly string[];
 }): RegisteredPlatformBridgeFact<Tx> {

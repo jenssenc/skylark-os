@@ -6,7 +6,7 @@
  * has its own immutable key. A confirmed target receipt converges regardless
  * of an expired worker lease; all other state changes retain fencing CAS. */
 import { createHash } from "node:crypto";
-import { CoreIdSchema } from "@rental-os/core-contracts";
+import { CoreExecutionIdentifierSchema, CoreIdSchema } from "@rental-os/core-contracts";
 import { CoreEventFieldSchema, CoreEventNameSchema, CoreEventIdSchema, CoreEventEnvelopeSchema,
   assertCoreEventFields, parseCoreEventValues, type CoreEventField, type CoreEventValue } from "@rental-os/core-contracts/events";
 import type { CoreHostSqlTransaction } from "./postgres";
@@ -94,6 +94,15 @@ function text(value: unknown, max: number): string {
   if (typeof value !== "string" || !value.length || value.length > max || /[\x00-\x1f\x7f]/u.test(value)) return fail();
   return value;
 }
+function executionId(value: unknown): string {
+  const parsed = CoreExecutionIdentifierSchema.safeParse(value);
+  return parsed.success ? parsed.data : fail();
+}
+function outboxKey(value: PostgresCoreOutboxKey | Record<string, unknown>): PostgresCoreOutboxKey {
+  return { eventId: CoreEventIdSchema.parse(value.eventId), tenantId: executionId(value.tenantId),
+    coreId: CoreIdSchema.parse(value.coreId), operationId: executionId(value.operationId), kind: CoreEventNameSchema.parse(value.kind),
+    itemKey: executionId(value.itemKey) };
+}
 function plain(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return fail();
   for (const key of Reflect.ownKeys(value)) {
@@ -111,6 +120,18 @@ function time(value: unknown): string {
   const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
   if (!date || !Number.isFinite(date.getTime())) return fail();
   return date.toISOString();
+}
+/** Both the target transaction and source reconciliation must accept the same immutable receipt.
+ * Return only validated scalar values so a later lease check cannot change the accepted proof. */
+export function parsePostgresCoreOutboxDeliveryReceipt(event: Readonly<PostgresCoreOutboxInput>, value: unknown): PostgresCoreOutboxDeliveryReceipt {
+  const source = plain(value), key = outboxKey(source);
+  const fields = [...Object.keys(key), "payloadHash", "receiptReference", "committedAt"];
+  if (Object.keys(source).length !== fields.length || fields.some(name => !Object.hasOwn(source, name))
+    || typeof source.payloadHash !== "string" || !/^[a-f0-9]{64}$/u.test(source.payloadHash) || source.payloadHash !== event.payloadHash
+    || Object.keys(key).some(name => key[name as keyof PostgresCoreOutboxKey] !== event[name as keyof PostgresCoreOutboxKey]))
+    return fail("conflict");
+  const receiptReference = executionId(source.receiptReference); if (/https?:\/\/|Bearer\s/iu.test(receiptReference)) return fail();
+  return { ...key, payloadHash: event.payloadHash, receiptReference, committedAt: time(source.committedAt) };
 }
 const identifier = (value: string) => value.length <= 63 ? value : value.slice(0, 46) + "_" + hash(value).slice(0, 16);
 const quote = (value: string) => '"' + value + '"';
@@ -227,9 +248,7 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     if (!this.tenantConcurrency || !this.alertThreshold || this.onBacklog !== undefined && typeof this.onBacklog !== "function") fail();
   }
   private key(value: PostgresCoreOutboxKey, registered = true): PostgresCoreOutboxKey {
-    const key = { eventId: CoreEventIdSchema.parse(value.eventId), tenantId: text(value.tenantId, 191),
-      coreId: CoreIdSchema.parse(value.coreId), operationId: text(value.operationId, 191), kind: CoreEventNameSchema.parse(value.kind),
-      itemKey: text(value.itemKey, 191) };
+    const key = outboxKey(value);
     if (key.coreId !== this.coreId || registered && !this.kinds.has(key.kind)) return fail(); return key;
   }
   private input(value: PostgresCoreOutboxInput): PostgresCoreOutboxInput {
@@ -246,14 +265,6 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     if (!/^[a-f0-9]{64}$/u.test(value.payloadHash) || value.payloadHash !== payloadHash) return fail();
     return { ...key, payloadHash, payload, causalityChain: causality(value.causalityChain, key.eventId) };
   }
-  private deliveryReceipt(event: PostgresCoreOutboxInput, value: unknown): PostgresCoreOutboxDeliveryReceipt {
-    const source = plain(value), key = this.key(source as unknown as PostgresCoreOutboxKey);
-    if (Object.keys(source).some(name => !["eventId", "tenantId", "coreId", "operationId", "kind", "itemKey", "payloadHash", "receiptReference", "committedAt"].includes(name))
-      || Object.keys(key).some(name => key[name as keyof PostgresCoreOutboxKey] !== event[name as keyof PostgresCoreOutboxKey])
-      || source.payloadHash !== event.payloadHash) return fail("conflict");
-    const receiptReference = text(source.receiptReference, 191); if (/https?:\/\/|Bearer\s/iu.test(receiptReference)) return fail();
-    return { ...key, payloadHash: event.payloadHash, receiptReference, committedAt: time(source.committedAt) };
-  }
   private row(value: Record<string, unknown>): PostgresCoreOutboxEvent {
     const input = this.input({ eventId: value.eventId, tenantId: value.tenantId, coreId: value.coreId, operationId: value.operationId,
       kind: value.kind, itemKey: value.itemKey, payloadHash: value.payloadHash, payload: value.payload, causalityChain: value.causalityChain } as PostgresCoreOutboxInput);
@@ -262,7 +273,8 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
       nextAttemptAt: time(value.nextAttemptAt), createdAt: time(value.createdAt),
       leaseOwner: value.leaseOwner === null ? null : text(value.leaseOwner, 128), leaseUntil: value.leaseUntil === null ? null : time(value.leaseUntil),
       deliveredAt: value.deliveredAt === null ? null : time(value.deliveredAt), lastErrorCode: value.lastErrorCode === null ? null : errorCode(text(value.lastErrorCode, 64)),
-      operationReceiptReference: text(value.operationReceiptReference, 191), deliveryReceipt: value.deliveryReceipt === null ? null : this.deliveryReceipt(input, value.deliveryReceipt) };
+      operationReceiptReference: executionId(value.operationReceiptReference),
+      deliveryReceipt: value.deliveryReceipt === null ? null : parsePostgresCoreOutboxDeliveryReceipt(input, value.deliveryReceipt) };
   }
   private async find(tx: Tx, key: PostgresCoreOutboxKey, lock = false): Promise<PostgresCoreOutboxEvent | null> {
     // Structural TypeScript inputs can carry payload/metadata. Compare only
@@ -284,7 +296,7 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     };
     if (existing) return { event: same(existing), duplicate: true, commit: "not_observed" };
     const proof = await this.kinds.get(event.kind)!.confirmIn(tx, structuredClone(event)); if (!proof) return fail();
-    const reference = text(proof.receiptReference, 191), original = this.input({ eventId: proof.eventId, tenantId: proof.tenantId, coreId: proof.coreId,
+    const reference = executionId(proof.receiptReference), original = this.input({ eventId: proof.eventId, tenantId: proof.tenantId, coreId: proof.coreId,
       operationId: proof.operationId, kind: proof.kind, itemKey: proof.itemKey, payloadHash: proof.payloadHash, payload: proof.payload, causalityChain: proof.causalityChain });
     if (Object.keys(this.key(event)).some(name => original[name as keyof PostgresCoreOutboxKey] !== event[name as keyof PostgresCoreOutboxKey])
       || original.payloadHash !== event.payloadHash || JSON.stringify(original.causalityChain) !== JSON.stringify(event.causalityChain)
@@ -304,7 +316,7 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
     values: readonly PostgresCoreOutboxInput[], receiptReference: string): Promise<PostgresCoreOutboxEvent[]> {
     if (!reader || "$transaction" in reader || typeof reader.$queryRaw !== "function" || !Array.isArray(values) || !values.length) return fail();
     const inputs = Array.from(values, value => this.input(value)), first = inputs[0];
-    const reference = text(receiptReference, 191), sql = statements(reader, this.table);
+    const reference = executionId(receiptReference), sql = statements(reader, this.table);
     const rows = await sql.query<Record<string, unknown>[]>`SELECT * FROM __CORE_OUTBOX__
       WHERE "tenantId"=${first.tenantId} AND "coreId"=${first.coreId} AND "operationId"=${first.operationId}
       AND "operationReceiptReference"=${reference} LIMIT ${inputs.length + 1}`;
@@ -362,7 +374,7 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
   }
 
   private async keys(tenantId: string, limit: number, unresolved: boolean): Promise<PostgresCoreOutboxKey[]> {
-    text(tenantId, 191); if (integer(limit, 50) < 1) return fail();
+    executionId(tenantId); if (integer(limit, 50) < 1) return fail();
     const { backlog, keys } = await this.database.$transaction(async tx => {
       const sql = statements(tx, this.table);
       // Include deferred items even when no key is eligible. Probe the threshold
@@ -423,7 +435,7 @@ export class PostgresCoreOutbox<Tx extends CoreHostSqlTransaction> {
   unknown(event: PostgresCoreOutboxEvent, code: string): Promise<PostgresCoreOutboxEvent> { return this.change(event, "unknown", errorCode(code)); }
   delivered(event: PostgresCoreOutboxEvent, value: PostgresCoreOutboxDeliveryReceipt): Promise<PostgresCoreOutboxEvent> {
     const key = this.key(event), original = this.input({ ...key, payload: event.payload, payloadHash: event.payloadHash, causalityChain: event.causalityChain });
-    const receipt = this.deliveryReceipt(original, value);
+    const receipt = parsePostgresCoreOutboxDeliveryReceipt(original, value);
     const persist = () => this.database.$transaction(async tx => {
       const current = await this.find(tx, key, true); if (!current) return fail("unavailable");
       if (current.payloadHash !== original.payloadHash || JSON.stringify(current.causalityChain) !== JSON.stringify(original.causalityChain)) return fail("conflict");

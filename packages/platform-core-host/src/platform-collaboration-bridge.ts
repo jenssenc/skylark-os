@@ -15,8 +15,8 @@ import { PostgresCollaborationStore } from '@rental-os/platform-server/collabora
 import type { AutomationTransaction } from '@rental-os/platform-server/automation';
 import type { PlatformCoreTransaction } from './ports';
 import type { RegisteredPlatformBridgeFact } from './platform-bridge-data';
-import type { PostgresCoreOutboxDatabase, PostgresCoreOutboxEvent, PostgresCoreOutboxDeliveryReceipt,
-  PostgresCoreOutboxDispatcherBridge } from '@rental-os/core-host/postgres-outbox';
+import { parsePostgresCoreOutboxDeliveryReceipt, type PostgresCoreOutboxDatabase, type PostgresCoreOutboxEvent,
+  type PostgresCoreOutboxDeliveryReceipt, type PostgresCoreOutboxDispatcherBridge } from '@rental-os/core-host/postgres-outbox';
 import type { CoreHostSqlTransaction } from '@rental-os/core-host/postgres';
 
 const fact = 'platform.collaboration.current';
@@ -94,6 +94,11 @@ function knownRefusalBeforeSend(error: unknown) {
   throw error;
 }
 
+function checkedReceipt(event: Readonly<PostgresCoreOutboxEvent>, receipt: unknown): PostgresCoreOutboxDeliveryReceipt {
+  try { return parsePostgresCoreOutboxDeliveryReceipt(event, receipt); }
+  catch { throw new PlatformBridgeError('unknown', '目标原收据尚未核定'); }
+}
+
 export function createPlatformCollaborationOutboxBridge(input: {
   locate(event: Readonly<PostgresCoreOutboxEvent>): PlatformCollaborationLocator;
   bridgeForEvent(event: Readonly<PostgresCoreOutboxEvent>): PlatformExecutionBridge;
@@ -153,7 +158,7 @@ export function createPlatformCollaborationOutboxBridge(input: {
     },
     async readOriginal(event, signal) {
       const receipt = await input.target.readOriginal(event, input.bridgeForEvent(event), signal);
-      return receipt ? { state: 'recorded', receipt } : { state: 'not_observed' };
+      return receipt === undefined ? { state: 'not_observed' } : { state: 'recorded', receipt: checkedReceipt(event, receipt) };
     }
   };
 }
@@ -207,14 +212,12 @@ export function createPlatformCollaborationTarget<Tx extends CoreHostSqlTransact
         if (boundContext(event, context) !== contextSha256) throw new PlatformBridgeError('version_conflict', '目标提交材料在持锁前变化');
         await input.local.checkIn(tx, context.leaseRequest, context.lease);
         let receipt = await input.readOriginalIn(tx, event, context.stepId);
-        if (!receipt) { await input.writeIn(tx, event, context); receipt = await input.readOriginalIn(tx, event, context.stepId); }
-        if (!receipt || receipt.eventId !== event.eventId || receipt.operationId !== event.operationId
-          || receipt.tenantId !== event.tenantId || receipt.coreId !== event.coreId || receipt.kind !== event.kind
-          || receipt.itemKey !== event.itemKey || receipt.payloadHash !== event.payloadHash || !receipt.receiptReference)
-          throw new PlatformBridgeError('unknown', '目标原收据尚未核定');
+        if (receipt === undefined) { await input.writeIn(tx, event, context); receipt = await input.readOriginalIn(tx, event, context.stepId); }
+        // 事务提交前按来源落账的同一合同取值；最后一次异步核租约不能把回调持有的对象带出事务。
+        const verified = checkedReceipt(event, receipt);
         if (boundContext(event, context) !== contextSha256) throw new PlatformBridgeError('version_conflict', '目标提交材料在事务内变化');
         await input.local.checkIn(tx, context.leaseRequest, context.lease);
-        return receipt;
+        return verified;
       }, { isolationLevel: 'Serializable', maxWait: 2500, timeout: 5000 });
     } };
 }
