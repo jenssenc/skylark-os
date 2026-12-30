@@ -137,13 +137,19 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
   const result = useQuery({ queryKey: [...queryKey, "work-source", source.id, query, offset, cursor, locale],
     queryFn: async ({ signal }) => {
       const combined = AbortSignal.any([signal, runtime.currentSessionSignal()]);
+      // 来源可能在分页前筛选，也可能只是在探测备用入口。只记本次读取的范围限制，不推算漏项。
+      let limitedTargets = false;
       const value = await source.load({ request: coreWorkReader(source, request, combined, current), signal: combined,
-        query, offset, cursor, limit, locale, canOpen: to => href(to) !== null });
+        query, offset, cursor, limit, locale, canOpen: to => {
+          const allowed = href(to) !== null;
+          if (!allowed) limitedTargets = true;
+          return allowed;
+        } });
       if (combined.aborted || !current()) throw new DOMException("原工作查询已失效", "AbortError");
       const checked = validateCoreWorkResult(value, limit);
       if (source.pagination === "cursor" && checked.hasMore && (!checked.nextCursor || checked.nextCursor === cursor))
         throw new Error("工作来源没有提供后续游标");
-      return checked;
+      return { ...checked, limitedTargets };
     }, retry: false, gcTime: 0, meta: { liveRefresh: false } });
   const busy = result.isPending || result.isFetching;
   // 离开本页、原查询重读或失权时，上一批候选依据同步失效。已发出的保存仍沿原键核对。
@@ -158,12 +164,17 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
   const observed = !result.error && current() ? result.data : undefined;
   const rows = observed?.items.filter(item => href(item.to)) ?? [];
   const text = (zh: string, en: string) => locale === "en-US" ? en : zh;
-  const partial = !!observed && rows.length !== observed.items.length;
-  const taskNotice = !observed ? text("请重新核对当前业务范围", "Check the current business scope again")
-    : partial && !rows.length ? text("本页待办暂时无法打开", "The pending items on this page cannot be opened right now")
-    : partial ? text("部分待办暂时无法打开", "Some pending items cannot be opened right now")
-    : !rows.length && observed.hasMore ? text("本页暂无可显示的待办，请查看后续记录", "No pending items to show on this page. Check the next page.")
-    : undefined;
+  let taskNotice: string | undefined;
+  if (!observed) taskNotice = text("请重新核对当前业务范围", "Check the current business scope again");
+  else if (rows.length !== observed.items.length) {
+    taskNotice = rows.length ? text("部分待办暂时无法打开", "Some pending items cannot be opened right now")
+      : text("本页待办暂时无法打开", "The pending items on this page cannot be opened right now");
+  } else if (!rows.length && observed.hasMore) {
+    taskNotice = text("本页暂无可显示的待办，请查看后续记录", "No pending items to show on this page. Check the next page.");
+  } else if (observed.limitedTargets) {
+    taskNotice = rows.length ? text("仅显示当前可打开的待办", "Only pending items you can open are shown")
+      : text("本页没有可打开的待办，当前查看范围有限", "No pending items can be opened on this page. Access is limited.");
+  }
   const emptyTasks = taskNotice ?? (offset ? text("本页没有待处理事项", "No pending work on this page")
     : text("当前范围没有待处理事项", "No pending work in this scope"));
   if (presentation !== "table") {
@@ -177,7 +188,7 @@ function WorkResults({ source, query, presentation, sourceTitle, expectedContain
           <button type="button" className="home-source-name" disabled={busy} onClick={() => {
             if (current()) host.navigate("/work?view=tasks");
           }}>{sourceTitle}</button>}
-          {rows.length > 0 && !partial && <small>{rows.length}{observed?.hasMore ? "+" : ""}</small>}
+          {rows.length > 0 && !taskNotice && <small>{rows.length}{observed?.hasMore ? "+" : ""}</small>}
         </h2>
         <button className="home-reload" type="button" aria-label={text("刷新", "Refresh") + " " + sourceTitle} disabled={busy}
           onClick={() => void result.refetch()}><RefreshCw size={14} /></button>
