@@ -110,6 +110,27 @@ export class RentalAssetAcquisitionRepository<Tx extends RentalCoreFactTransacti
     await this.visible(tx, scope, parsed.data);
     return event;
   }
+  /** 养护只引用已确认采购行。当前凭证与指定修订分别核原地点、本人和关联实物，金额仍由原成本入口负责。 */
+  async preventivePurchase(tx: Tx, tenantId: string, id: string, revision: number, mode: "read" | "record" | "void") {
+    const scope = this.scope(tx, tenantId);
+    await requireRentalIndustryEntitlement(this.contacts.industryEntitlement, tx,
+      { tenantId, workspaceId: scope.workspaceId }, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+    const current = await this.load(tx, tenantId, scope.workspaceId, id, mode !== "read");
+    if (!current) throw new NotFoundException("取得凭证不在当前范围");
+    await this.visible(tx, scope, current);
+    const { after } = await this.visibleDocumentRevision(tx, scope, current, revision);
+    await scope.current();
+    if (after.status !== "confirmed" || after.fields.source !== "purchased" || current.revision === revision && !isDeepStrictEqual(after, current))
+      throw new ConflictException("养护原采购修订缺少确认依据");
+    // 采购更正后必须能解除旧引用，仍须同时有当前和原修订的读取权。
+    if (mode === "void") return [];
+    if (mode === "record" && current.revision !== revision || current.status !== "confirmed" || current.fields.source !== "purchased"
+      || current.fields.supplierName !== after.fields.supplierName || current.fields.sourceReference !== after.fields.sourceReference)
+      throw new ConflictException("请按已确认的采购凭证和原修订核对材料");
+    return after.fields.lines.filter(line => current.fields.lines.some(row => row.id === line.id && row.itemGroupId === line.itemGroupId
+      && row.unit === line.unit && row.quantity === line.quantity && row.locationId === line.locationId))
+      .map(({ id, itemGroupId, locationId, quantity, unit }) => ({ id, itemGroupId, locationId, quantity, unit }));
+  }
   /** 只供文件参加者复用调用方事务；original_result仅放行原操作观察/冻结归档，不能返回凭证正文。 */
   async fileReference(tenantId: string, id: string, tx: Tx, purpose: "ordinary" | "original_result", revision?: number) {
     const scope = this.scope(tx, tenantId);

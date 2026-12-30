@@ -1,5 +1,5 @@
 /** 未归集缺口沿原领取和工单业务时点取证，同池证据在一批目标内共享。 */
-import { ServiceUnavailableException } from "@nestjs/common";
+import { ConflictException, ServiceUnavailableException } from "@nestjs/common";
 import { sqltag as sql } from "@prisma/client/runtime/library";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -8,6 +8,7 @@ import type { AccountingScope } from "./postgres-asset-accounting-sources";
 import { accountingGapSource, type AccountingGapEvidence, type AccountingGapSource } from "./asset-accounting-gaps";
 import { allocationPickupReceiptSchema } from "./allocation-pickup-evidence";
 import { WorkCostSource } from "./work-order-costs";
+import { lotWorkOrigins, type LotWorkOrigin } from "./postgres-asset-lot-work";
 import { LOT_RENT_METHOD } from "./order-rent-confirmation";
 import { requestFingerprint } from "./postgres-idempotency";
 import { decodePossessionJson } from "./postgres-asset-possession";
@@ -251,8 +252,9 @@ export async function orderDeliveryGapEvidence(tx: RentalCoreFactTransaction, sc
   return result;
 }
 
-/** 数量池只产生原件缺口；每批一次抽取全部时段，批次生效和终止边界由期间投影取交集。 */
-export async function poolGapSources(tx: RentalCoreFactTransaction, scope: Scope, value: readonly GapPool[], includeWork = true) {
+/** 同池未映射的原件只列缺口。已核实的养护工单只交给对应批次，不能在其他批次继续列为未归属。 */
+export async function poolGapSources(tx: RentalCoreFactTransaction, scope: Scope, value: readonly GapPool[],
+  workByLot: Map<string, LotWorkOrigin[]> | false) {
   const pools = [...new Map(value.map(pool => [gapPoolKey(pool), pool])).values()];
   const result = new Map<string, AccountingGapSource[]>();
   if (!pools.length) return result;
@@ -262,7 +264,18 @@ export async function poolGapSources(tx: RentalCoreFactTransaction, scope: Scope
     if (!pool) throw new ServiceUnavailableException("缺口来源超出原数量池范围");
     pool.orders.push(value);
   }
-  for (const row of includeWork ? await readWorks(tx, scope, { pools }) : []) {
+  const works = workByLot ? await readWorks(tx, scope, { pools }) : [];
+  const origins = await lotWorkOrigins(tx, scope, works);
+  for (const row of works) {
+    const origin = origins.get(row.id);
+    if (origin) {
+      const linked = workByLot && workByLot.get(origin.lotId);
+      if (linked) {
+        if (linked.length >= 500) throw new ConflictException("工单数量超出本次完整核对上限");
+        linked.push(origin);
+      }
+      continue;
+    }
     const pool = evidence.get(gapPoolKey(row));
     if (!pool) throw new ServiceUnavailableException("养护来源超出原数量池范围");
     pool.works.push(workEvidence(row));

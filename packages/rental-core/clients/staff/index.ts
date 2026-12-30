@@ -7,6 +7,8 @@ export { canArrangePreventive, createRentalStaffPreventiveApi, matchesPreventive
   preventiveProjectComplete } from "../preventive-maintenance";
 export type * from "../../src/preventive-maintenance";
 export type * from "../../src/preventive-execution";
+export type * from "../../src/preventive-materials";
+export { materialOptions, type PartChoice } from "./preventive-material-options";
 export {
   createRentalStaffOrdersApi,
   type RentalOrderInternalNote,

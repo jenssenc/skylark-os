@@ -12,6 +12,7 @@ export * from "./partner-client";
 export * from "./asset-operating-profile";
 export * from "./preventive-maintenance";
 export * from "./preventive-execution";
+export * from "./preventive-materials";
 export * from "./asset-rental-lineage";
 export * from "./asset-utilization";
 export * from "./asset-time-report";

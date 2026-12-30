@@ -6,6 +6,8 @@ import { ActionButton, Alert, Button, DatePicker, Form, FormSection, Input, Reco
 import type { PreventiveResult, PreventiveWorkView } from "@rental-os/rental-core";
 import { matchesPreventiveWork, preventiveProjectComplete } from "@rental-os/rental-core/clients/staff";
 import { businessDateBinding, businessInstantValid } from "../business-date";
+import { businessDateKey } from "@rental-os/rental-core/business-day";
+import { AssetPeriodLink } from "../catalog/AssetPeriodLink";
 import { rentalRecordRead } from "../orders/page-context";
 import { PreventiveProjectFacts, usePreventiveTime } from "./PreventiveFacts";
 import { PreventiveDecision, type DecisionFields, type DecisionProps } from "./PreventiveDecision";
@@ -83,7 +85,10 @@ export function PreventiveReview({ operation, workOrderId, openWork, openPlan, o
   const submissionHash = result.submissionHash;
   return <RecordDetailStack>
     <RecordFacts items={[
-      { key: "number", label: "工单编号", value: <Button type="link" onClick={openWork}>{original.workNo}</Button> },
+      { key: "number", label: "工单编号", value: <><Button type="link" onClick={openWork}>{original.workNo}</Button>
+        {original.status === "completed" && original.reviewedAt && (lot || original.assetId) &&
+          <AssetPeriodLink payments assetId={lot ? "lot:" + lot.lotId : original.assetId!}
+            month={businessDateKey(original.startedAt ?? original.reviewedAt, projects[0].zone).slice(0, 7)} check={() => operation.check()} />}</> },
       { key: "status", label: "工单进度", value: t(WORK_ORDER_STATUS_LABELS[original.status].label) },
       ...(lot ? [{ key: "lot", label: "经营批次编号", value: lot.lotId, wide: true },
         { key: "assigned", label: "工单数量", value: original.quantity + " " + lot.unit },

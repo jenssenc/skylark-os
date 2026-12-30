@@ -65,12 +65,38 @@ const resultFields = { ...cycle, decision: values("passed", "failed", "not_perfo
   evidence: list(obj({ requirement: bounded(120), attachment: id }), 32) };
 const result = obj({ ...resultFields, quantity: { ...positive, description: "批次通过时填写本次实际验收数量" } }, Object.keys(resultFields));
 const executionRef = { operationId, action: values("arrange", "review") };
+const materialFiles = { ...list(id, 32), uniqueItems: true };
+const materialDetail = { cycleId: nullable(token), fileIds: materialFiles };
+const part = { ...materialDetail, itemGroupId: id, unit: bounded(191), quantity: positive };
+const provider = { providerId: id, providerName: bounded(200), task: bounded(500) };
+const entries = [
+  obj({ kind: values("consume"), ...part, ledgerEntryId: id }),
+  obj({ kind: values("purchase"), ...part, acquisitionId: uuid, revision: positive, lineId: uuid }),
+  obj({ kind: values("outsource"), ...materialDetail, ...provider, authorizationReference: bounded(191) }),
+  obj({ kind: values("evidence"), ...materialDetail, fileIds: { ...materialFiles, minItems: 1 }, purpose: bounded(120) }),
+  obj({ kind: values("void"), targetRevision: positive })
+];
+const materialRow = obj({ revision: positive, recordedAt: time, recordedBy: id, voidedByRevision: nullable(positive),
+  state: values("verified", "source_changed", "evidence_missing", "scope_limited"), reason: nullable(bounded(500)),
+  entry: { oneOf: [...entries, { type: "object", nullable: true, enum: [null] }] } });
+const materialRef = { operationId, workOrderId: id };
 const template = obj({ id, code: text, name: text, version: text,
   fields: arrayOf(obj({ code: id, label: text, unit: text, type: text, usageMetric: bool }, ["code", "label", "type"])) });
 const defaults = obj({ version: positive, fleet: obj({ maintenance: obj({ thresholdMileage: number, thresholdMonths: number,
   advanceKm: number, advanceDays: number }), cleaning: obj({ thresholdCount: number, thresholdDays: number, advanceCount: number, advanceDays: number }) }) });
 
 export const PREVENTIVE_SCHEMAS: Record<string, SchemaObject> = {
+  PreventiveMaterialsQuery: obj({ workOrderId: id, beforeRevision: positive }, ["workOrderId"]),
+  PreventiveMaterialsView: obj({ workOrderId: id, workOrderUpdatedAt: time, revision: count, rows: list(materialRow, 50),
+    nextBeforeRevision: nullable(positive), cost: { oneOf: [obj({ status: values("confirmed"), workOrderId: id, revision: positive }),
+      obj({ status: values("unconfirmed", "restricted") })] } }),
+  PreventiveMaterialCommand: obj({ ...execution, workOrderId: id, workOrderUpdatedAt: time,
+    expectedRevision: { ...count, maximum: 2147483646 }, entry: { oneOf: entries } }),
+  PreventiveMaterialReceipt: { oneOf: [obj({ status: values("unknown") }),
+    obj({ ...materialRef, status: values("committed"), revision: positive }),
+    obj({ ...materialRef, status: values("rejected"), expectedRevision: count, message: bounded(500) })] },
+  PreventiveTaskQuery: obj({ workOrderId: id, revision: positive, providerId: id }),
+  PreventiveTaskProjection: obj({ ...provider, revision: positive, recordedAt: time }),
   PreventiveOptions: obj({ ...context, templates: arrayOf(template), vehicleDefaults: nullable(defaults) }),
   PreventivePlan: plan, PreventiveListInput: obj({ locationId: id, after: uuid }, ["locationId"]),
   PreventiveAssetQuery: obj({ assetId: id, locationId: id, after: uuid }, ["assetId", "locationId"]),
@@ -111,10 +137,14 @@ function endpoint(suffix: string, name: string, summary: string, response: strin
   if (!permission) throw new Error("养护路径未登记权限");
   return { path: "/api" + path, method, tag: "RentalCore", operationId: "rentalPreventive" + name, summary,
     responseSchema: "Preventive" + response, requestSchema: body && "Preventive" + body, permissions: [permission],
-    parameters: body && (response === "Receipt" || response === "ExecutionReceipt") ? [{ name: "Idempotency-Key", in: "header", required: true,
+    parameters: body && response.endsWith("Receipt") ? [{ name: "Idempotency-Key", in: "header", required: true,
       schema: operationId, description: "须与原操作号一致" }] : [] };
 }
 export const PREVENTIVE_OPERATIONS: ContractOperation[] = [
+  endpoint("materials", "Materials", "按原工单读取用料、委托、凭证与已确认成本引用", "MaterialsView", "MaterialsQuery"),
+  endpoint("materials/record", "RecordMaterial", "登记或撤销原工单材料引用，人工委托另核安排权", "MaterialReceipt", "MaterialCommand"),
+  endpoint("materials/operations/{operationId}", "MaterialOriginal", "按本人原号核对工单材料结果", "MaterialReceipt"),
+  endpoint("materials/task", "ProviderTask", "由内部获权人员核对该服务商的指定委托任务", "TaskProjection", "TaskQuery"),
   endpoint("options/{locationId}", "Options", "读取当前地点的检查项目、营业时区与可采用参数", "Options"),
   endpoint("plans/{planId}", "Detail", "读取养护计划与生效项目的到期依据", "View"),
   endpoint("plans/{planId}/versions/{revision}", "Version", "按原修订读取养护版本", "View"),

@@ -101,6 +101,14 @@ async function recover(tx: Tx, actor: PreventiveActor, services: PreventiveServi
       // 旧收据按原修订关联的实际放行量回显。后续重排或整批办结不会改变当次结果。
       if (move.event.result?.quantity) receipt.acceptedNow = move.event.result.quantity;
       if (move.event.result && move.progress.remainingQuantity) return saved;
+    } else {
+      // 返工或取消后重排不发生库存变动，回执仍须与该次动作之前最后一笔已核余额完全一致。
+      let prior;
+      for (const entry of task.lotMoves!.values()) {
+        if (entry.event.revision >= cycle.revision) break;
+        prior = entry.progress;
+      }
+      if (!isDeepStrictEqual(prior, receipt.lotProgress)) return;
     }
   } else if (receipt.lotProgress || receipt.acceptedNow !== undefined || saved.lotMove) return;
   const events = await tx.$queryRaw<{ cycleId: string; revision: number; controlId: string | null; action: string;

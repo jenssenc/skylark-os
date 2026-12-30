@@ -49,6 +49,7 @@ export async function lotTrails(tx: Reader, { tenantId, workspaceId }: Scope, id
         AND l."locationId"=c."locationId" AND l."itemGroupId"=c.observation#>>'{target,itemGroupId}' AND c."targetId"=l."batchNo"
         AND r.response->>'lotId'=c."targetId" AND r.response->>'locationId'=c."locationId"
         AND r.response#>>'{receipt,action}'=CASE WHEN l."maintenanceDelta">0 THEN 'arrange' ELSE 'review' END
+        AND (r.response#>'{receipt,acceptedNow}' IS NULL OR r.response#>'{receipt,acceptedNow}'=r.response#>'{lotMove,event,result,quantity}')
         AND r.response#>'{receipt,lotProgress}'=r.response#>'{lotMove,progress}' AND r.response#>>'{receipt,status}'='committed'
         AND r.response#>>'{receipt,workOrderId}'=r.response#>>'{lotMove,event,workOrderId}'
         AND r.response#>>'{receipt,operationId}'=r.response#>>'{lotMove,event,operationId}'
@@ -58,6 +59,7 @@ export async function lotTrails(tx: Reader, { tenantId, workspaceId }: Scope, id
           WHERE a."tenantId"=l."tenantId" AND a."workspaceId"=l."workspaceId" AND a."cycleId"=c."cycleId" AND a.action='arrange'
             AND w."assetId" IS NULL AND w."orderId" IS NULL AND w."dispositionId" IS NULL AND w."itemGroupId"=l."itemGroupId"
             AND w."locationId"=l."locationId" AND w.id=r.response#>>'{receipt,workOrderId}'
+            AND (r.response#>'{lotMove,progress,remainingQuantity}'<>'0'::jsonb OR w.status='completed')
             AND (l."maintenanceDelta"<0 OR a.body=r.response#>'{lotMove,event}' AND w.quantity=l."maintenanceDelta"))
         AND (r.response#>'{lotMove,progress,remainingQuantity}'<>'0'::jsonb OR EXISTS (
           SELECT 1 FROM rental_preventive_actions done WHERE done."tenantId"=c."tenantId" AND done."workspaceId"=c."workspaceId"

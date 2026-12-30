@@ -191,6 +191,10 @@ function originalLot(row: LotOrigin & { cycleId: string; targetId: string }) {
   return due;
 }
 
+function retainedPortions(due: PreventiveDue) {
+  return (due.portions ?? []).filter(item => item.phase !== "due" && item.phase !== "overdue");
+}
+
 type Completion = LotOrigin & { generation: number; targetId: string; projectId: string; workOrderId: string; cycleId: string;
   revision: number; recordedAt: Date; body: { cycleId: string; workOrderId: string; revision: number;
     result: { cycleId: string; decision: string }; baseline: PreventiveBaseline }; digest: string };
@@ -211,7 +215,16 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
       AND c."targetId" IN (${join(targetIds)})
       AND c."projectId" IN (SELECT jsonb_array_elements_text(${JSON.stringify(projectIds)}::jsonb))
     ORDER BY c."targetId",c."projectId",c.generation DESC`);
-  const trails = await lotTrails(tx, actor, rows.filter(row => row.kind === "lot").map(row => row.cycleId));
+  // 先到期的份额可能已走过多轮，后到期的仍指向更早的验收。原号要跨周期按当下的工单范围复核。
+  const originalLots = new Map<string, PreventiveDue>(), ids = new Set<string>();
+  for (const row of rows) {
+    if (row.kind !== "lot") continue;
+    const due = originalLot(row);
+    originalLots.set(row.cycleId, due);
+    ids.add(row.cycleId);
+    for (const part of retainedPortions(due)) ids.add(part.baseline.source.id);
+  }
+  const trails = await lotTrails(tx, actor, [...ids]);
   const visible = await visibleWork(tx, actor, workWhere, [...rows.map(row => row.workOrderId),
     ...[...trails.values()].flatMap(trail => [...trail.moves.values()].map(move => move.event.workOrderId))]);
   for (const row of rows) {
@@ -222,13 +235,23 @@ export async function acceptedBaselines(tx: Tx, actor: PreventiveActor, planId: 
       || baseline.source.revision !== row.revision || baseline.at !== row.recordedAt.toISOString() || !Array.isArray(baseline.readings)) throw broken();
     const work = visible.get(row.workOrderId);
     if (row.kind === "lot") {
-      const due = originalLot(row), trail = trails.get(row.cycleId);
+      const due = originalLots.get(row.cycleId)!, trail = trails.get(row.cycleId);
       if (!trail || trail.progress.remainingQuantity || !isDeepStrictEqual(trail.moves.get(row.revision)?.event, row.body)) throw broken();
       // 本次只为到期的份额建单。其余按上次实际通过日期继续，不能将末次通过日覆盖到整批。
-      const kept = due.portions?.filter(item => item.phase !== "due" && item.phase !== "overdue") ?? [];
+      const kept = retainedPortions(due);
       const portions = [...kept.map(({ quantity, baseline }) => ({ quantity, baseline })), ...trail.portions];
       if (portions.reduce((sum, part) => sum + part.quantity, 0) !== due.target.quantity) throw broken();
-      const allowed = [...trail.moves.values()].every(move => visible.get(move.event.workOrderId)?.assetId === null);
+      let allowed = [...trail.moves.values()].every(move => visible.get(move.event.workOrderId)?.assetId === null);
+      const seen = new Set<string>();
+      for (const part of kept) {
+        const { source } = part.baseline, previous = trails.get(source.id);
+        const move = previous?.moves.get(source.revision);
+        if (source.type !== "acceptance" || !previous || previous.progress.remainingQuantity || !move || seen.has(move.ledgerId)
+          || move.progress.lotId !== row.targetId || move.progress.unit !== due.target.unit || move.event.result?.quantity !== part.quantity
+          || !isDeepStrictEqual(move.event.baseline, part.baseline)) throw broken();
+        seen.add(move.ledgerId);
+        if (visible.get(move.event.workOrderId)?.assetId !== null) allowed = false;
+      }
       result.set(JSON.stringify([row.targetId, row.projectId]), { generation: row.generation,
         baseline: allowed ? portions[0].baseline : null, workOrderId: allowed ? row.workOrderId : null,
         ...(allowed && { portions }) });
@@ -296,10 +319,11 @@ export async function markPending(tx: Tx, actor: PreventiveActor, planId: string
           for (const revision of trail.moves.keys()) item.executionRevision = Math.max(item.executionRevision, revision);
           if (trail.portions.length) {
             const original = originalLot(row);
-            const kept = original.portions?.filter(item => item.phase !== "due" && item.phase !== "overdue") ?? [];
+            const kept = retainedPortions(original);
             const previous = original.portions?.filter(item => item.phase === "due" || item.phase === "overdue");
             const portions: LotBaseline[] = [...kept, ...trail.portions];
-            if (!previous || previous.length === 1) portions.push({ quantity: trail.progress.remainingQuantity, baseline: original.baseline! });
+            if (!previous || previous.length === 1) portions.push({ quantity: trail.progress.remainingQuantity,
+              baseline: previous?.[0].baseline ?? original.baseline! });
             else item.gaps.push("partial_quantity");
             partials.set(row.cycleId, portions);
           }

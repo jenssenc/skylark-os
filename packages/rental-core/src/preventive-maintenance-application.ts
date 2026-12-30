@@ -21,6 +21,9 @@ import { preventiveHistory } from "./postgres-preventive-history";
 import { lotProgress, type LotBaseline } from "./postgres-preventive-lot";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
 import { executePreventive, originalExecution } from "./preventive-execution-application";
+import { preventiveMaterialCommand, preventiveMaterialsQuery, preventiveTaskQuery, type PreventiveMaterialCommand,
+  type PreventiveMaterialsQuery, type PreventiveTaskQuery } from "./preventive-materials";
+import { materialOriginal, readMaterials, readProviderTask, recordMaterial } from "./postgres-preventive-materials";
 import { readPreventiveWork, taskPlan, verifyPendingTask } from "./postgres-preventive-work";
 import { acceptedBaselines, appendPlan, assetPlans, authorizedPlan, listPlans, lostPlan, markPending, openDue, planVersions, priorPending } from "./postgres-preventive-plans";
 
@@ -282,6 +285,23 @@ export class PreventiveMaintenanceApplication {
   work(id: string) {
     const workOrderId = readPreventive(assetProfileId, id);
     return this.run(PREVENTIVE_VIEW, async (tx, actor) => (await readPreventiveWork(tx, actor, this.services, workOrderId)).view);
+  }
+  materials(input: PreventiveMaterialsQuery) {
+    const query = readPreventive(preventiveMaterialsQuery, input);
+    return this.run(PREVENTIVE_VIEW, (tx, actor) => readMaterials(tx, actor, this.services, query));
+  }
+  recordMaterial(input: PreventiveMaterialCommand) {
+    const request = readPreventive(preventiveMaterialCommand, input);
+    return this.run("rental-core:maintenance:manage", (tx, actor) =>
+      recordMaterial(tx, actor, this.services, request, () => preventiveClock(tx)), "execution");
+  }
+  materialOriginal(input: string) {
+    const id = readPreventive(preventiveOperation, input);
+    return this.run(PREVENTIVE_VIEW, (tx, actor) => materialOriginal(tx, actor, this.services, id), "original");
+  }
+  providerTask(input: PreventiveTaskQuery) {
+    const query = readPreventive(preventiveTaskQuery, input);
+    return this.run(PREVENTIVE_ARRANGE, (tx, actor) => readProviderTask(tx, actor, this.services, query));
   }
   executionOriginal(input: string) {
     const id = readPreventive(preventiveOperation, input);

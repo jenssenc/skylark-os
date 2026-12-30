@@ -16,6 +16,7 @@ import { PreventiveDraft } from "./PreventiveDraft";
 import { PreventiveObservations, PreventiveVersionFacts } from "./PreventiveFacts";
 import { canArrange, PreventiveArrange, PreventivePublish } from "./PreventiveDecision";
 import { PreventiveReview } from "./PreventiveReview";
+import { PreventiveMaterials } from "./PreventiveMaterials";
 import { planIdValid, usePreventiveOperation, type PreventiveContext, type PreventiveOperation, type PreventiveResultRecord } from "./usePreventiveOperation";
 
 type Destination = { planId?: string; workId?: string; assetId?: string; revision?: number; action?: string; cycle?: string };
@@ -214,7 +215,8 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
   }, [completed, canRead]);
   if (!canRead) return <CorePage title={t("预防性养护")}><Alert type="warning" title={t("养护计划或原工单读取受限")} /></CorePage>;
   if (completed) return <CorePage title={t("预防性养护")}><Button onClick={() => open(completed.target, completed.recovery)}>{t("查看详情")}</Button></CorePage>;
-  const title = workId ? "养护项目与验收" : planId ? "养护计划详情" : action === "new" ? "新建养护计划" : "预防性养护";
+  const materials = workId && action === "materials";
+  const title = materials ? "用料与外协" : workId ? "养护项目与验收" : planId ? "养护计划详情" : action === "new" ? "新建养护计划" : "预防性养护";
   const due = view?.preview?.rows.find(item => item.cycleId === params.get("cycle"));
   const unavailable = <Alert type="warning" title={t("当前修订不可办理，请重新读取原计划。")} />;
   const planPanel = (data: PreventiveView) => {
@@ -226,6 +228,8 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
     return unavailable;
   };
   return <CorePage title={t(title)} actions={[
+    ...(workId && !materials && assetProfileId.safeParse(workId).success ? [{ id: "materials", kind: "open" as const, slot: "tools" as const,
+      label: t("用料与外协"), open: () => open({ workId, action: "materials" }) }] : []),
     ...(planId && (action || revision) ? [{ id: "latest", kind: "open" as const, slot: "navigation" as const, label: t("返回最新修订"), open: () => open({ planId }) }] : []),
     ...(planId || workId || action ? [{ id: "directory", kind: "open" as const, slot: "navigation" as const, label: t("计划目录"), open: () => open({}) }] : [])
   ]}>
@@ -233,7 +237,9 @@ function Workspace({ context, planId, workId }: { context: PreventiveContext; pl
       {operation.blocked && <Alert type="warning" title={t("无法可靠保存原操作")} />}
       {operation.pending && <Alert type="warning" title={t("办理结果待核，请查询原操作")} description={[t(pmActions[operation.pending.action]), operation.pending.operationId].join(" · ")}
         action={<ActionButton label={t("核对原操作")} variant="secondary" pending={operation.busy} onAction={async () => { await complete(await operation.run(), true); }} />} />}
-      {workId ? assetProfileId.safeParse(workId).success ? <PreventiveReview operation={operation} workOrderId={workId} onComplete={complete} openWork={openWork}
+      {workId ? assetProfileId.safeParse(workId).success ? materials ? <PreventiveMaterials operation={operation} workId={workId} openWork={openWork}
+        openProjects={() => open({ workId })} openOriginal={id => open({ workId: id, action: "materials" }, true)} />
+        : <PreventiveReview operation={operation} workOrderId={workId} onComplete={complete} openWork={openWork}
         openAsset={host.canAccess("rental", RENTAL_CATALOG_PAGES.assetDetail.permissions) ? assetId => open({ assetId }) : undefined}
         openPlan={(planId, revision) => open({ planId, revision })} /> : unavailable
         : planId ? !validId ? unavailable : view ? planPanel(view) : <Alert type={detail.isError ? "error" : "info"}

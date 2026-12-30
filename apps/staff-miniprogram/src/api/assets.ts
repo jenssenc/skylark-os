@@ -11,6 +11,7 @@ export const {
   saveAsset,
   listStockBalances,
   listStockLedger,
+  listAcquisitions,
   assetExitSource,
   assetExits,
   assetExit,

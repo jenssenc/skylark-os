@@ -27,7 +27,7 @@ interface Cycle {
 }
 export interface PreventiveTask extends Cycle { project: PreventiveProject; version: PreventiveVersion }
 
-async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]; readOnly?: boolean } | { workOrderId: string }) {
+async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]; readOnly?: boolean } | { workOrderId: string; allowOrdinary?: boolean }) {
   const { tenantId, workspaceId } = actor;
   const forWork = "workOrderId" in query;
   const rows = await tx.$queryRaw<Cycle[]>(sql`SELECT c."planId",c."planRevision",c."projectId",c."cycleId",c."targetId",
@@ -41,6 +41,7 @@ async function loadCycles(tx: Tx, actor: PreventiveActor, query: { ids: string[]
       AND c."cycleId" IN (${forWork ? sql`SELECT "cycleId" FROM rental_preventive_actions WHERE "tenantId"=${tenantId}
         AND "workspaceId"=${workspaceId} AND "workOrderId"=${query.workOrderId}` : join(query.ids)})
     ORDER BY c."cycleId" LIMIT 33 ${forWork || query.readOnly ? sql`` : sql`FOR UPDATE OF c`}`);
+  if (!rows.length && forWork && query.allowOrdinary) return rows;
   if (!rows.length || rows.length > 32 || !forWork && rows.length !== query.ids.length) throw lostPlan();
   for (const row of rows) {
     actor.site(row.locationId);
@@ -115,6 +116,7 @@ export async function automaticSource(tx: Tx, actor: PreventiveActor, services: 
 export function verifyPendingTask(task: PreventiveTask, due?: PreventiveDue) {
   if (!due || due.cycleId !== task.cycleId || due.pendingRevision !== task.planRevision || !["due", "overdue"].includes(due.phase)
     || due.target.itemGroupId !== task.observation.target.itemGroupId || due.target.unit !== task.observation.target.unit
+    || task.kind === "lot" && !isDeepStrictEqual(due.lotProgress, task.lotProgress ?? lotProgress(task.observation))
     || !isDeepStrictEqual(due.baseline, task.observation.baseline)) throw lostPlan();
 }
 
@@ -189,18 +191,37 @@ export async function arrangeTasks(tx: Tx, actor: PreventiveActor, services: Pre
   return { tasks, workOrderId, controlId };
 }
 
+/** 领料和验收共同核原周期、分批放行与取消重排。普通工单只有在没有养护周期时才可省略项目。 */
+export async function workCycles(tx: Tx, actor: PreventiveActor,
+  work: Pick<Prisma.RentalWorkOrderGetPayload<{}>, "id" | "locationId" | "itemGroupId" | "assetId" | "quantity" | "status" | "orderId" | "dispositionId">,
+  allowOrdinary: boolean) {
+  const tasks = await loadCycles(tx, actor, { workOrderId: work.id, allowOrdinary });
+  if (!tasks.length) return tasks;
+  if (work.orderId || work.dispositionId || work.assetId && work.quantity !== 1) throw lostPlan();
+  const { controlId, lotProgress: progress } = tasks[0];
+  if (progress) {
+    // 重排工单只接回取消时余量。旧工单按自己的通过量和当时余量闭合，不借用下一张工单的验收。
+    let handled = 0;
+    for (const { event } of tasks[0].lotMoves!.values()) {
+      if (event.workOrderId === work.id && event.result) handled += event.result.quantity!;
+    }
+    if (work.assetId !== null || work.quantity !== progress.remainingQuantity + handled
+      || (work.status === "completed") !== (progress.remainingQuantity === 0)) throw lostPlan();
+  }
+  if (tasks.some(task => task.targetId !== (progress?.lotId ?? work.assetId) || task.locationId !== work.locationId
+    || task.observation.target.itemGroupId !== work.itemGroupId || task.controlId !== controlId || !task.event)) throw lostPlan();
+  return tasks;
+}
+
 export async function readPreventiveWork(tx: Tx, actor: PreventiveActor, services: PreventiveServices, workOrderId: string) {
   const { tenantId, workspaceId } = actor;
   const source = services.foundation.coreFacts.preventiveSources(tx, tenantId, workspaceId);
   const work = await tx.rentalWorkOrder.findFirst({ where: { tenantId, workspaceId, id: workOrderId, AND: [source.workWhere()] } });
   if (!work || work.orderId || work.dispositionId || work.assetId && work.quantity !== 1) throw new NotFoundException("原工单不在养护范围");
   if (work.assetId) await preventiveAccess(services, tx, actor, { locationId: work.locationId, target: { kind: "asset", assetId: work.assetId } });
-  const tasks = await resolveProjects(tx, actor, services, await loadCycles(tx, actor, { workOrderId }), false);
-  const controlId = tasks[0].controlId;
-  const progress = tasks[0].lotProgress;
-  if (progress && (work.assetId !== null || work.quantity > progress.quantity || work.quantity < progress.remainingQuantity)) throw lostPlan();
-  if (tasks.some(task => task.targetId !== (progress?.lotId ?? work.assetId) || task.project.workType !== work.type || task.locationId !== work.locationId
-    || task.observation.target.itemGroupId !== work.itemGroupId || task.controlId !== controlId || !task.event)) throw lostPlan();
+  const tasks = await resolveProjects(tx, actor, services, await workCycles(tx, actor, work, false), false);
+  if (tasks.some(task => task.project.workType !== work.type)) throw lostPlan();
+  const { controlId, lotProgress: progress } = tasks[0];
   if (controlId) {
     if (!work.assetId) throw lostPlan();
     const linked = await readAssetControls(tx, tenantId, workspaceId, [work.assetId], work.status === "pending_review");

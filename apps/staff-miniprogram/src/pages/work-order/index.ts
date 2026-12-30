@@ -24,7 +24,7 @@ const initial = () => ({
   itemName: "", assetNo: "", assetSerialNo: "", imagePath: "", photos: [] as Array<{ id: string; path: string }>,
   evidenceToUpload: [] as Array<{ id: string; path: string; size: number; fileName: string; mimeType: string; assetId?: string }>,
   locationId: "", locationName: "", quantity: 0, progressStep: 0, showProgress: true, progressLabels: ["待处理", "处理中", "待验收", "已完成"],
-  canClaim: false, canStart: false, canSubmit: false, canReview: false, canPreventive: false, busy: false, error: "",
+  canClaim: false, canStart: false, canSubmit: false, canReview: false, canPreventive: false, canMaterials: false, busy: false, error: "",
   history: [] as Array<{ id: string; action: string; detail: string; createdAt: string }>
 });
 Page({
@@ -113,6 +113,8 @@ Page({
         canStart: workOrder.status === "pending" && mine && can("rental-core:maintenance:manage"),
         canSubmit: workOrder.status === "in_progress" && mine && can("rental-core:maintenance:manage"),
         canReview: workOrder.status === "pending_review" && !workOrder.preventiveReview && can("rental-core:maintenance:review"),
+        canMaterials: canReadMaintenance() && !!(workOrder.assetId || workOrder.dispositionId || workOrder.preventiveReview
+          && can("rental-core:asset:batch:view", "rental-core:asset:batch:manage")),
         canPreventive: (workOrder.preventiveReview ?? !!workOrder.assetId) && !workOrder.dispositionId && !workOrder.orderId
           && (!!workOrder.assetId || can("rental-core:asset:batch:view", "rental-core:asset:batch:manage")) && canReadMaintenance(),
         history: history.map(row => ({ id: row.id, action: row.action, detail: row.detail, createdAt: formatBusinessDateTime(row.createdAt, timeZone) })) });
@@ -223,6 +225,10 @@ Page({
   onOrder() {
     if (this.current() && !this.data.busy && this.data.orderId && this.data.orderId === this.workOrder?.orderId && can("rental-os:order:view"))
       navigate(buildUrl(ROUTES.order, { id: this.data.orderId }));
+  },
+  onMaterials() {
+    if (this.current() && this.data.canMaterials && !this.data.busy && canReadMaintenance())
+      navigate(buildUrl(ROUTES.workMaterials, { id: this.data.id }));
   },
   onPreventive() {
     if (!this.current() || !this.workOrder || this.data.busy || !this.data.canPreventive || !canReadMaintenance()) return;

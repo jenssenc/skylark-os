@@ -20,6 +20,7 @@ import { sumMoney } from "./money";
 import { requestFingerprint } from "./postgres-idempotency";
 import { accountingSourcesChangedAfter, type AccountingSourceChange, type AccountingSourceReference } from "./postgres-asset-accounting-cutoff";
 import { accountingLinks } from "./postgres-asset-accounting-links";
+import type { LotWorkOrigin } from "./postgres-asset-lot-work";
 import { accountingOrderBatch, accountingOrderPortion, type AccountingOrder } from "./postgres-asset-accounting-orders";
 import { rentCashTargetKey } from "./rent-cash-reconciliation";
 import { accountingGapSource, type AccountingGapEvidence, type AccountingGapSource } from "./asset-accounting-gaps";
@@ -46,7 +47,7 @@ type PreparedSources<Tx extends RentalCoreFactTransaction> = {
   single: Awaited<ReturnType<RentalAssetOperatingProfileRepository<Tx>["accountingSource"]>> | null;
   lot: OperatingLotAccountingSource | null;
   acquisition?: SerializedAcquisitionCost; receipts: Map<string, ReceiptCostRecord | null>;
-  works: Array<{ id: string; cost?: WorkCostRecord | null }>;
+  works: Array<{ id: string; cost?: WorkCostRecord | null; origin?: LotWorkOrigin }>;
   orders: AccountingOrder[];
   deliveries: Map<string, AccountingGapEvidence[]>;
   exits: Awaited<ReturnType<typeof readExitHandovers>>; gapSources: AccountingGapSource[];
@@ -107,20 +108,6 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       if (!cost || row.currency !== currency) throw invalid();
       add("receipt", cost, cost.fields, row.capital, row.expense, "unspecified");
     }
-    // 分摊给另一件的工单也须按原工单及全体目标复核，不能只查本件名下的维修。
-    const workRows: PreparedSources<Tx>["works"] = prepared?.works ?? linked!.works.get(id)!.map(id => ({ id }));
-    const pending: string[] = [];
-    for (const work of workRows) {
-      const cost = prepared ? work.cost : await deps.works.accountingSource(tx, tenantId, work.id);
-      if (!cost) { gaps.add("work_cost_pending"); pending.push(work.id); continue; }
-      const share = cost.shares?.find(item => item.assetId === id);
-      if (cost.fields.currency !== currency || (cost.shares ? !share : cost.source.assetId !== id)) throw invalid();
-      const amount = (key: "capital" | "expense") => share?.[key] ?? cost.fields.classification.allocations.find(row=>row.classification===key)?.amount ?? 0;
-      add("work_order", cost, cost.fields.classification, amount("capital"), amount("expense"),
-        cost.fields.lines.every(line=>line.includedTax !== null) ? "tax_included" : "unspecified");
-    }
-    if (!prepared) gapSources.push(accountingGapSource("work_cost_pending",
-      [...(await pendingWorkGapEvidence(tx, scope, pending)).values()], zone));
   } else if (lot) {
     const basis = prepared ? prepared.lot!.basis : await deps.lots.costs(tenantId, id, lot.target.revision, receipt, tx);
     lotCostBasis = { ...basis, rows: basis.rows.map(row => ({ ...row })) };
@@ -135,11 +122,32 @@ export async function accountingSources<Tx extends RentalCoreFactTransaction>(tx
       if (!cost || portion.capital === null || portion.expense === null) { gaps.add("acquisition_pending"); continue; }
       add("receipt", cost, cost.fields, portion.capital, portion.expense, "unspecified");
     }
-    // 只提示同期同池仍有未映射交接，绝不将其金额或订单身份计到该批次。
-    if (!prepared) gapSources.push(...(await lotSourceGaps(tx, scope,
-      [{ id, location: locationId, group: itemGroupId }])).get(id)!);
-    for (const source of gapSources) if (source.evidence.length) gaps.add(source.code);
   }
+  const directLot = !prepared && lot ? (await lotSourceLinks(tx, scope,
+    [{ id, location: locationId, group: itemGroupId }])).get(id) : undefined;
+  const workRows: PreparedSources<Tx>["works"] = prepared?.works ?? directLot?.works ?? linked!.works.get(id)!.map(id => ({ id }));
+  const pending: string[] = [];
+  // 单件接受原分摊，批次只接受本工单明确核定的原批次。两者逐笔沿用同一成本授权、分类及实付。
+  for (const work of workRows) {
+    const cost = prepared ? work.cost : await deps.works.accountingSource(tx, tenantId, work.id);
+    if (work.origin) revisions.push(work.origin.version);
+    if (!cost) { gaps.add("work_cost_pending"); pending.push(work.id); continue; }
+    const share = cost.shares?.find(item => item.assetId === id);
+    if (cost.id !== work.id || cost.fields.currency !== currency) throw invalid();
+    if (lot) {
+      if (work.origin?.lotId !== id || work.origin.sourceHash !== requestFingerprint(cost.source)
+        || cost.source.itemGroupId !== itemGroupId || cost.source.locationId !== locationId || cost.shares) throw invalid();
+    } else if (cost.shares ? !share : cost.source.assetId !== id) throw invalid();
+    const amount = (key: "capital" | "expense") => share?.[key] ?? cost.fields.classification.allocations.find(row=>row.classification===key)?.amount ?? 0;
+    add("work_order", cost, cost.fields.classification, amount("capital"), amount("expense"),
+      cost.fields.lines.every(line=>line.includedTax !== null) ? "tax_included" : "unspecified");
+  }
+  if (!prepared) {
+    if (directLot) gapSources.push(...directLot.gaps);
+    if (single || pending.length) gapSources.push(accountingGapSource("work_cost_pending",
+      [...(await pendingWorkGapEvidence(tx, scope, pending)).values()], zone));
+  }
+  if (lot) for (const source of gapSources) if (source.evidence.length) gaps.add(source.code);
   const reader = prepared ? null : await accountingOrderBatch(tx, scope, deps);
   const projected = prepared ? prepared.orders : [...(await reader!.readMany(linked!.orders.get(id)!)).values()];
   const deliveries = prepared?.deliveries ?? (single && projected.length
@@ -231,30 +239,29 @@ export async function accountingSourcesByTarget<Tx extends RentalCoreFactTransac
     ? await deps.lots.accountingSources(tx, tenantId, targets, zone, confirmed) : new Map();
   const reader = await accountingOrderBatch(tx, scope, deps);
   const links = await accountingLinks(tx, scope, kind, targets);
-  const workIds = [...new Set([...links.works.values()].flat())];
+  const lotLinks = kind === "lot" ? await lotSourceLinks(tx, scope, targets.map(id => {
+    const lot = lots.get(id);
+    if (!lot) throw invalid();
+    return { id, location: lot.source.target.locationId, group: lot.source.itemGroupId };
+  })) : undefined;
+  const workIds = [...new Set(targets.flatMap(id => lotLinks ? lotLinks.get(id)!.works.map(row => row.id) : links.works.get(id)!))];
   const works = await reader.workCosts(workIds);
   const pendingWorks = await pendingWorkGapEvidence(tx, scope, workIds.filter(id => !works.get(id)));
   const prepared = new Map<string, PreparedSources<Tx>>();
   for (const id of targets) {
     if (kind === "asset" && (!singles.has(id) || !acquisitions.has(id)) || kind === "lot" && !lots.has(id)) throw invalid();
-    prepared.set(id, { single: singles.get(id) ?? null, lot: lots.get(id) ?? null, acquisition: acquisitions.get(id), receipts,
-      works: links.works.get(id)!.map(id => {
-        if (!works.has(id)) throw invalid();
-        return { id, cost: works.get(id)! };
-      }), orders: [], deliveries: new Map(), exits: [], gapSources: kind === "asset" ? [accountingGapSource("work_cost_pending",
-        links.works.get(id)!.filter(id => !works.get(id)).map(id => pendingWorks.get(id)!), zone)] : [] });
-  }
-  if (kind === "lot") {
-    const requests = targets.map(id => {
-      const { source } = lots.get(id)!;
-      return { id, location: source.target.locationId, group: source.itemGroupId };
-    });
-    const missing = await lotSourceGaps(tx, scope, requests);
-    for (const [id, gaps] of missing) {
-      const item = prepared.get(id);
-      if (!item) throw invalid();
-      item.gapSources = gaps;
+    const lotLink = lotLinks?.get(id);
+    const selected: PreparedSources<Tx>["works"] = lotLink?.works ?? links.works.get(id)!.map(id => ({ id }));
+    const gapSources = [...(lotLink?.gaps ?? [])];
+    const pending: AccountingGapEvidence[] = [];
+    for (const work of selected) {
+      if (!works.has(work.id)) throw invalid();
+      work.cost = works.get(work.id)!;
+      if (!work.cost) pending.push(pendingWorks.get(work.id)!);
     }
+    if (kind === "asset" || pending.length) gapSources.push(accountingGapSource("work_cost_pending", pending, zone));
+    prepared.set(id, { single: singles.get(id) ?? null, lot: lots.get(id) ?? null, acquisition: acquisitions.get(id), receipts,
+      works: selected, orders: [], deliveries: new Map(), exits: [], gapSources });
   }
   const orders = await reader.readMany([...new Set([...links.orders.values()].flat())]);
   const deliveries = kind === "asset" ? await orderDeliveryGapEvidence(tx, scope,
@@ -303,12 +310,13 @@ export async function accountingSourcesByTarget<Tx extends RentalCoreFactTransac
 }
 
 /** 数量池的交接和养护若缺少逐批映射，只提示来源缺口，不把同型号费用任意分给某一批次。 */
-async function lotSourceGaps(tx: RentalCoreFactTransaction, scope: Pick<AccountingScope, "tenantId" | "workspaceId" | "zone">,
+async function lotSourceLinks(tx: RentalCoreFactTransaction, scope: Pick<AccountingScope, "tenantId" | "workspaceId" | "zone">,
   requests: Array<{ id: string; location: string; group: string }>) {
-  const pools = await poolGapSources(tx, scope, requests);
+  const byLot = new Map(requests.map(({ id }) => [id, [] as LotWorkOrigin[]]));
+  const pools = await poolGapSources(tx, scope, requests, byLot);
   return new Map(requests.map(row => {
     const sources = pools.get(gapPoolKey(row));
     if (!sources) throw invalid();
-    return [row.id, sources];
+    return [row.id, { gaps: sources, works: byLot.get(row.id)!.map(origin => ({ id: origin.id, origin })) }];
   }));
 }

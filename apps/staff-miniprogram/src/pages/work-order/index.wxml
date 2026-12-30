@@ -3,6 +3,9 @@
   <nav-bar title="待处理工单"></nav-bar>
   <state-view wx:if="{{view.status !== 'ready'}}" state="{{view.status}}" title="{{view.title}}" message="{{view.message}}" actionText="{{view.actionText}}" bind:action="onViewAction"></state-view>
   <block wx:else>
+    <view wx:if="{{canMaterials}}" class="section section--tight">
+      <button class="btn btn--outline btn--block" disabled="{{busy}}" bindtap="onMaterials">用料与外协</button>
+    </view>
     <view wx:if="{{canPreventive}}" class="section section--tight">
       <view class="card"><view class="muted">预防养护按本次提交逐项验收，原工单处理和证据上传仍在本页办理。</view>
         <button class="btn btn--outline btn--block" disabled="{{busy}}" bindtap="onPreventive">核对养护项目与验收</button>

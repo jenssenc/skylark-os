@@ -59,16 +59,23 @@ export async function enterPreventive(services: PreventiveServices, tx: Tx, acto
   actor.current();
 }
 
+export async function preventiveLotAccess(services: PreventiveServices, tx: Tx, actor: PreventiveActor,
+  locationId: string, lotId: string, original: boolean) {
+  actor.site(locationId);
+  if (!LOT_READ_CODES.some(actor.allowed)) throw new ForbiddenException("缺少原批次读取权限");
+  if (!original) await services.entitlement(tx, actor, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
+  const lot = await services.foundation.coreFacts.preventiveSources(tx, actor.tenantId, actor.workspaceId).lot(lotId);
+  if (lot.locationId !== locationId) throw new NotFoundException("养护批次与地点不符");
+  return lot;
+}
+
 export async function preventiveAccess(services: PreventiveServices, tx: Tx, actor: PreventiveActor,
   plan: Pick<PreventivePlan, "target" | "locationId">, original = false) {
   const { tenantId, workspaceId } = actor, { target, locationId } = plan;
   actor.site(locationId);
   const source = services.foundation.coreFacts.preventiveSources(tx, tenantId, workspaceId);
   if (target.kind === "lot") {
-    if (!LOT_READ_CODES.some(actor.allowed)) throw new ForbiddenException("缺少原批次读取权限");
-    if (!original) await services.entitlement(tx, actor, RENTAL_INDUSTRY_FEATURES.assetLifecycle);
-    const lot = await source.lot(target.lotId);
-    if (lot.locationId !== locationId) throw new NotFoundException("养护批次与地点不符");
+    const lot = await preventiveLotAccess(services, tx, actor, locationId, target.lotId, original);
     return { ...source, lot: async (id: string) => {
       if (id !== lot.id) throw new NotFoundException("养护批次与原件不符");
       return lot;

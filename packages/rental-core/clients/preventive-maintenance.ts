@@ -3,6 +3,8 @@ import type { PreventiveAssetQuery, PreventiveAssetSchedule, PreventiveCommand, 
   PreventiveLotProgress, PreventivePlan, PreventivePreviewInput, PreventiveReceipt, PreventiveView } from "../src/preventive-maintenance";
 import type { RentalStaffClientPorts } from "./staff/ports";
 import type { PreventiveExecution, PreventiveExecutionReceipt, PreventiveWorkView } from "../src/preventive-execution";
+import type { PreventiveMaterialCommand, PreventiveMaterialReceipt, PreventiveMaterialsQuery, PreventiveMaterialsView,
+  PreventiveTaskProjection, PreventiveTaskQuery } from "../src/preventive-materials";
 
 const base = "/rental/v1/preventive";
 
@@ -59,6 +61,12 @@ export function createRentalStaffPreventiveApi({ request }: RentalStaffClientPor
       { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
     original: (id: string) => request<PreventiveReceipt>(base + "/operations/" + encodeURIComponent(id), { replayAfterRefresh: false }),
     work: (id: string) => request<PreventiveWorkView>(base + "/work/" + encodeURIComponent(id)),
+    materials: (data: PreventiveMaterialsQuery) => request<PreventiveMaterialsView>(base + "/materials", { method: "POST", data }),
+    recordMaterial: (data: PreventiveMaterialCommand) => request<PreventiveMaterialReceipt>(base + "/materials/record",
+      { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
+    materialOriginal: (id: string) => request<PreventiveMaterialReceipt>(base + "/materials/operations/" + encodeURIComponent(id),
+      { replayAfterRefresh: false }),
+    providerTask: (data: PreventiveTaskQuery) => request<PreventiveTaskProjection>(base + "/materials/task", { method: "POST", data }),
     execute: (data: PreventiveExecution) => request<PreventiveExecutionReceipt>(base + "/" + encodeURIComponent(data.action),
       { method: "POST", data, idempotencyKey: data.operationId, replayAfterRefresh: false }),
     executionOriginal,

@@ -3,10 +3,13 @@ import { PREVENTIVE_ARRANGE, PREVENTIVE_EDIT, PREVENTIVE_PUBLISH, PREVENTIVE_VIE
 
 export function preventivePermission(method: string, path: string) {
   const verb = method.toUpperCase();
-  if (verb === "GET" && /^\/rental\/v1\/preventive\/(?:(?:options|work|operations|executions)\/[^/]+|plans\/[^/]+(?:\/versions\/[^/]+)?)$/u.test(path))
+  if (verb === "GET" && /^\/rental\/v1\/preventive\/(?:(?:options|work|operations|executions|materials\/operations)\/[^/]+|plans\/[^/]+(?:\/versions\/[^/]+)?)$/u.test(path))
     return PREVENTIVE_VIEW;
   if (verb !== "POST") return;
   switch (path) {
+    case "/rental/v1/preventive/materials/record": return "rental-core:maintenance:manage";
+    case "/rental/v1/preventive/materials/task": return PREVENTIVE_ARRANGE;
+    case "/rental/v1/preventive/materials":
     case "/rental/v1/preventive/list":
     case "/rental/v1/preventive/asset-schedule":
     case "/rental/v1/preventive/preview": return PREVENTIVE_VIEW;

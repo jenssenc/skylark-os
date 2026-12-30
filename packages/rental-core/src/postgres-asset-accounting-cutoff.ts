@@ -132,7 +132,12 @@ export async function accountingSourceChanges(tx: RentalCoreFactTransaction,
       SELECT r.id,w.id FROM scoped_works w JOIN requested r ON w."itemGroupId"=r."groupId" AND w."locationId"=r."locationId"
         AND w."updatedAt">=(r."startAt"::timestamptz AT TIME ZONE 'UTC')
         AND (r."endAt" IS NULL OR w."createdAt"<(r."endAt"::timestamptz AT TIME ZONE 'UTC'))
-        WHERE ${kind}='lot' AND w."assetId" IS NULL
+        -- 已明确到批的工单由 workIds 逐笔核对。同池其他批次晚确认的费用不能改写本批截止版本。
+        WHERE ${kind}='lot' AND w."assetId" IS NULL AND NOT EXISTS (
+          SELECT 1 FROM rental_preventive_actions pa JOIN rental_preventive_cycles pc ON pc."tenantId"=pa."tenantId"
+            AND pc."workspaceId"=pa."workspaceId" AND pc."cycleId"=pa."cycleId" AND pc.kind='lot'
+          WHERE pa."tenantId"=${tenantId} AND pa."workspaceId"=${workspaceId} AND pa."workOrderId"=w.id
+            AND pa.action='arrange' AND pc."targetId"<>r.id)
     ), work_events AS MATERIALIZED (
       SELECT e.body#>'{before,shares}' AS before,e.body#>'{after,shares}' AS after,
         ${originalAssetTime(sql`e.body#>>'{after,recordedAt}'`)} AS "recordedAt" FROM rental_work_order_cost_events e

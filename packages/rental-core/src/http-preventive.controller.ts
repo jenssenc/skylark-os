@@ -5,6 +5,7 @@ import { rentalHttpIdempotencyKey } from "./http-context";
 import { preventiveCommand, type PreventiveCommand, type PreventiveListInput, type PreventivePreviewInput } from "./preventive-maintenance";
 import { readPreventive } from "./preventive-maintenance-application";
 import { preventiveExecution, type PreventiveExecution } from "./preventive-execution";
+import { preventiveMaterialCommand, type PreventiveMaterialsQuery, type PreventiveTaskQuery } from "./preventive-materials";
 import type { PreventiveAssetQuery } from "./preventive-maintenance";
 
 type Request = { headers?: Record<string, unknown> };
@@ -20,6 +21,14 @@ export class RentalPreventiveController {
   }
   @Get("operations/:operationId") original(@Param("operationId") id: string) { return this.app.original(id); }
   @Get("work/:workOrderId") work(@Param("workOrderId") id: string) { return this.app.work(id); }
+  @Post("materials") @HttpCode(200) materials(@Body() query: PreventiveMaterialsQuery) { return this.app.materials(query); }
+  @Post("materials/task") @HttpCode(200) providerTask(@Body() query: PreventiveTaskQuery) { return this.app.providerTask(query); }
+  @Get("materials/operations/:operationId") materialOriginal(@Param("operationId") id: string) { return this.app.materialOriginal(id); }
+  @Post("materials/record") @HttpCode(200) recordMaterial(@Req() req: Request, @Body() body: unknown) {
+    const command = readPreventive(preventiveMaterialCommand, body);
+    if (rentalHttpIdempotencyKey(req) !== command.operationId) throw new BadRequestException("养护材料原键与请求不一致");
+    return this.app.recordMaterial(command);
+  }
   @Get("executions/:operationId") executionOriginal(@Param("operationId") id: string) { return this.app.executionOriginal(id); }
   @Post("list") @HttpCode(200) list(@Body() query: PreventiveListInput) { return this.app.list(query); }
   @Post("preview") @HttpCode(200) preview(@Body() body: PreventivePreviewInput) { return this.app.preview(body); }

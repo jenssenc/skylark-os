@@ -682,6 +682,9 @@ export class RentalCoreFactRepository<TTransaction extends RentalCoreFactTransac
   preventiveSources(tx: TTransaction, tenantId: string, workspaceId: string) {
     return {
       workWhere: () => this.workOrderVisibilityWhere(),
+      purchase: (id: string, revision: number, mode: "read" | "record" | "void") =>
+        this.acquisitionRepository().preventivePurchase(tx, tenantId, id, revision, mode),
+      confirmedCost: (id: string) => this.workOrderCosts().accountingSource(tx, tenantId, id),
       assetWhere: (id?: string) => this.assetVisibilityWhere(tx, tenantId, workspaceId, id),
       orderWhere: () => requestRentalOrderVisibilityWhere(this.contacts),
       lot: (id: string) => this.lotRepository().rentSource(tx, tenantId, id, false, false)

@@ -64,6 +64,11 @@ export const RENTAL_DATA_MIGRATIONS = [{
   file: "prisma/migrations/20261230050000_rental_transport/migration.sql",
   name: "20261230050000_rental_transport",
   sha256: "757de1328de1085c479174b6672f9aa413a9ddfdb6abeac89b9370914bfbd3ff"
+}, {
+  id: "rental.20261231010000-preventive-materials",
+  file: "prisma/migrations/20261231010000_rental_preventive_materials/migration.sql",
+  name: "20261231010000_rental_preventive_materials",
+  sha256: "f6de0de8e521aa4b6ddd10129275a46af6b1e109a4897847b582b66784cc10bd"
 }] as const;
 
 export interface RentalMigrationArtifact {

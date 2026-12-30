@@ -39,9 +39,11 @@ function periodLots({ tenantId, workspaceId, zone }: Scope, { fromMonth, through
     : sql`a."effectiveFrom" < ${postgresUtc(end)} AND (a."effectiveTo" IS NULL OR a."effectiveTo" > ${postgresUtc(start)})`;
   const first = basis === "recorded" ? sql`c.body->>'recordedAt'` : sql`c.body#>>'{fields,serviceFrom}'`;
   const last = basis === "recorded" ? first : sql`c.body#>>'{fields,serviceTo}'`;
-  const costs = sql`CASE WHEN pg_input_is_valid(${first}, 'timestamp with time zone')
-                   AND pg_input_is_valid(${last}, 'timestamp with time zone')
-              THEN (${first})::timestamptz < ${end} AND (${last})::timestamptz >= ${start} ELSE true END`;
+  const workFirst = basis === "recorded" ? first : sql`c.body#>>'{fields,classification,serviceFrom}'`;
+  const workLast = basis === "recorded" ? first : sql`c.body#>>'{fields,classification,serviceTo}'`;
+  const overlaps = (lo: typeof first, hi: typeof last) => sql`CASE WHEN pg_input_is_valid(${lo}, 'timestamp with time zone')
+                   AND pg_input_is_valid(${hi}, 'timestamp with time zone')
+              THEN (${lo})::timestamptz < ${end} AND (${hi})::timestamptz >= ${start} ELSE true END`;
   return sql`AND ((${interval}) OR a.id IN (
       SELECT member.body->>'lotId' FROM rental_confirmed_rent r
         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'assets')='array' THEN r.body->'assets' END) member(body)
@@ -55,7 +57,13 @@ function periodLots({ tenantId, workspaceId, zone }: Scope, { fromMonth, through
         ON root."tenantId"=p."tenantId" AND root."workspaceId"=p."workspaceId" AND root.id=p."rootId"
       JOIN rental_receipt_costs c ON c."tenantId"=root."tenantId" AND c."workspaceId"=root."workspaceId" AND c.id=root."claimId"
       WHERE p."tenantId"=a."tenantId" AND p."workspaceId"=a."workspaceId" AND p."lotId"=a.id AND c.status='confirmed'
-        AND (p."rootId"=a.id OR a."effectiveFrom"<${postgresUtc(end)}) AND (${costs})
+        AND (p."rootId"=a.id OR a."effectiveFrom"<${postgresUtc(end)}) AND (${overlaps(first, last)})
+    ) OR EXISTS (
+      SELECT 1 FROM rental_preventive_cycles pc JOIN rental_preventive_actions pa ON pa."tenantId"=pc."tenantId"
+        AND pa."workspaceId"=pc."workspaceId" AND pa."cycleId"=pc."cycleId" AND pa.action='arrange'
+      JOIN rental_work_order_costs c ON c."tenantId"=pa."tenantId" AND c."workspaceId"=pa."workspaceId" AND c.id=pa."workOrderId"
+      WHERE pc."tenantId"=a."tenantId" AND pc."workspaceId"=a."workspaceId" AND pc.kind='lot' AND pc."targetId"=a.id
+        AND (${overlaps(workFirst, workLast)})
     ))`;
 }
 

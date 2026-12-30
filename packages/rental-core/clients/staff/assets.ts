@@ -76,8 +76,13 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
     return request<RentalStockBalance[]>("/rental/v1/stock-balances");
   }
 
-  function listStockLedger(filters: { itemGroupId?: string; locationId?: string; batchNo?: string; limit?: number } = {}): Promise<RentalStockLedgerEntry[]> {
-    return request<RentalStockLedgerEntry[]>("/rental/v1/stock-ledger", { query: { itemGroupId: filters.itemGroupId, locationId: filters.locationId, batchNo: filters.batchNo, limit: filters.limit } });
+  function listStockLedger(filters: { itemGroupId?: string; locationId?: string; batchNo?: string; sourceDocumentNo?: string; limit?: number } = {}): Promise<RentalStockLedgerEntry[]> {
+    return request<RentalStockLedgerEntry[]>("/rental/v1/stock-ledger", { query: { itemGroupId: filters.itemGroupId, locationId: filters.locationId,
+      batchNo: filters.batchNo, sourceDocumentNo: filters.sourceDocumentNo, limit: filters.limit } });
+  }
+
+  function listAcquisitions(offset = 0) {
+    return request<import("../../src/asset-acquisitions").AcquisitionList>("/rental/v1/asset-acquisitions", { query: { offset } });
   }
 
   const exitPath = (id: string) => "/rental/v1/asset-exits/" + encodeURIComponent(id);
@@ -111,7 +116,7 @@ export function createRentalStaffAssetsApi({ request, contextVersion, staleConte
       && !view.cash?.some(row => Date.parse(row.recordedAt) > Date.parse(view.observedAt)));
   }
   return {
-    listAssets, invalidateAssets, getAsset, assetStatusHistory, saveAsset, listStockBalances, listStockLedger,
+    listAssets, invalidateAssets, getAsset, assetStatusHistory, saveAsset, listStockBalances, listStockLedger, listAcquisitions,
     assetExitSource: (kind: AssetExitKind, id: string) => exitRequest<AssetExitSource>(
       "/rental/v1/asset-exit-sources/" + encodeURIComponent(kind) + "/" + encodeURIComponent(id), {},
       source => source.target?.kind === kind && source.target.id === id),

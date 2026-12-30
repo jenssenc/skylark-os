@@ -572,11 +572,13 @@ export function MaintenanceWorkOrdersPage({
     && (!!row.assetId || host.canAccess("rental", [{ resource: "asset.batch", action: "view" }])
       || host.canAccess("rental", [{ resource: "asset.batch", action: "manage" }]))
     && host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.work.id)) && canReadPlan();
-  function checkProjects(row: RentalWorkOrder) {
-    if (!activePage.current || !canCheckProjects(row) || saving || workOrders.isError || workOrders.isFetching
+  const canCheckMaterials = (row: RentalWorkOrder) => canCheckProjects(row) || !!(row.assetId || row.dispositionId)
+    && host.pages.has(corePageKey("rental", PREVENTIVE_PAGES.work.id)) && canReadPlan();
+  function checkProjects(row: RentalWorkOrder, materials = false) {
+    if (!activePage.current || !(materials ? canCheckMaterials(row) : canCheckProjects(row)) || saving || workOrders.isError || workOrders.isFetching
       || !workOrders.data?.includes(row)) return;
     const path = resolveCorePageLocation(host.pages, { coreId: "rental", pageId: PREVENTIVE_PAGES.work.id, params: { workId: row.id } });
-    host.navigate(path + "?" + new URLSearchParams({ locationId: row.locationId }));
+    host.navigate(path + "?" + new URLSearchParams({ locationId: row.locationId, ...(materials && { action: "materials" }) }));
   }
   function rowActions(row: RentalWorkOrder) {
     const actions: DataTableRowAction[] = [];
@@ -619,6 +621,10 @@ export function MaintenanceWorkOrdersPage({
     }
   });
   if (activeWorkOrder) {
+    if (canCheckMaterials(activeWorkOrder)) detailActions.push({
+      id: "preventive-materials", kind: "open", slot: "tools", label: t("用料与外协"), disabled: detailDisabled,
+      open: () => checkProjects(activeWorkOrder, true)
+    });
     if (canCheckProjects(activeWorkOrder)) detailActions.push({
       id: "preventive-work", kind: "open", slot: "tools", label: t("核对养护项目"), disabled: detailDisabled,
       open: () => checkProjects(activeWorkOrder)
