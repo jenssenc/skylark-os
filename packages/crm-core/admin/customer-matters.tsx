@@ -14,6 +14,7 @@ import { MatterTaskLink } from "./customer-matter-tasks";
 import { MatterActivityEvidence } from "./customer-matter-activity";
 import { MatterReplyEvidence } from "./customer-matter-replies";
 import { MatterReplyConfirmationRecord } from "./customer-matter-reply-confirmation";
+import { MatterReopening } from "./customer-matter-reopening";
 import { MatterRequests } from "./customer-matter-requests";
 import { MatterBusinessLinks } from "./customer-matter-business";
 import { MatterContinuations } from "./customer-matter-continuation";
@@ -120,7 +121,7 @@ function Facts({ row, asOf, t, current }: { row: CrmMatter; asOf: string; t: Lab
         {" · "}{review.observed.receiving.state} · {review.observed.receiving.assigneeId}</>}{" · "}{review.reason}</p>)}
   </>;
 }
-function Revision({ version, t, current }: { version: CrmMatterVersion; t: Labels; current: CrmMatterScope }) {
+function Revision({ version, t, current, onAccessLost }: { version: CrmMatterVersion; t: Labels; current: CrmMatterScope; onAccessLost(): void }) {
   const { matter, action, actorId, at, reason, agreement } = version;
   return <article className="crm-followup-item">
     <strong>v{matter.revision} · {label(t, versionNames[action])} · {actorId}</strong>
@@ -130,6 +131,8 @@ function Revision({ version, t, current }: { version: CrmMatterVersion; t: Label
     {version.previousDeadline && <p>{t("本次改约前", "Previous deadline")} · {matterTime(version.previousDeadline.dueAt, version.previousDeadline.timeZone)}</p>}
     {reason && <p>{reason}</p>}{agreement && <p>{t("客户同意依据", "Agreement")} · {agreement}</p>}
     <Facts row={matter} asOf={at} t={t} current={current} />
+    {action === "reopen" && <MatterReopening row={matter} scope={current} expanded onAccessLost={onAccessLost}
+      renderVersion={closure => <Revision version={closure} t={t} current={current} onAccessLost={onAccessLost} />} />}
   </article>;
 }
 
@@ -480,6 +483,8 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
           <strong>{row.request} · v{row.revision} · {row.state === "open" ? t("未结", "Open") : t("已解决", "Resolved")}</strong>
           <span>{row.id} · {t("负责人", "Owner")} {row.ownerId === userId ? t("本人", "Me") : row.ownerId}</span>
           <Facts row={row} asOf={summary.asOf} t={t} current={scope} />
+          <MatterReopening row={row} scope={scope} onAccessLost={forget}
+            renderVersion={version => <Revision version={version} t={t} current={scope} onAccessLost={forget} />} />
           {row.crmTasks?.map(task => <MatterTaskLink key={task.scope.objectType + task.id} task={task} current={scope} />)}
           <div className="crm-uxd-row-actions"><Button onClick={() => select(selected === row.id ? undefined : row.id)}>{t("来源与历史", "Source and history")}</Button>
             {!focus && <Button disabled={busy || !originalPage(row.scope, row.id, row.revision)} onClick={() => openOriginal(row.scope, row.id, row.revision)}>
@@ -512,7 +517,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
             {history.data.entries.slice(0, 1).map(({ matter: row }) => <p key={row.source.id}>{t("原沟通", "Source")} · {row.source.channel === "meeting" ? t("面谈", "Meeting")
               : row.source.channel === "call" ? t("电话", "Call") : row.source.channel === "communication" ? t("沟通", "Communication") : t("消息", "Message")}
               {" · "}{row.source.recordedBy} · {row.source.id} · {matterTime(row.source.occurredAt, row.timeZone)} · {row.source.words}</p>)}
-            {history.data.entries.map(version => <Revision key={version.matter.revision} version={version} t={t} current={scope} />)}
+            {history.data.entries.map(version => <Revision key={version.matter.revision} version={version} t={t} current={scope} onAccessLost={forget} />)}
             {history.data.next && <Button onClick={() => { setPinned(undefined); setBefore(history.data.next); }}>{t("更早的修订", "Earlier revisions")}</Button>}
           </>}
       </section>}
@@ -523,6 +528,7 @@ function MatterPanel({ scope, userId, journalKey, writable, focus, redirect }: {
       <Button onClick={() => void reconcile(originalId)} disabled={busy || !originalId.trim()}>{t("按号查收据", "Find receipt")}</Button>
     </div>}
     {edit && !denied && <MatterEditor edit={edit} scope={scope} busy={busy} disabled={!canEdit} commitmentsAvailable={commitmentsAvailable}
+      renderVersion={version => <Revision version={version} t={t} current={scope} onAccessLost={forget} />} onAccessLost={forget}
       issue={!busy && journal.pending ? t("另有操作待核。关闭编辑后按原编号核对。", "Another operation needs review. Close the editor to check it.") : issue}
       onClose={() => { setEdit(undefined); if (stale) void refresh(); }} onSubmit={save} />}
   </section>;

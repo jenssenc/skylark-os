@@ -1,10 +1,10 @@
 /** 仅登记发生过的事实。草稿只在本次页面保留，原话复用一次，分项选择是否有明确承诺。 */
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useAdminSession } from "@rental-os/platform-admin/runtime";
 import { ActionButton, Alert, Button, Checkbox, Input, Modal, Select } from "@rental-os/platform-admin/ui";
 import { UnsavedChangesGuard, useLocale } from "@rental-os/platform-admin/core";
 import { CreateCrmMattersSchema, ChangeCrmMatterSchema, CrmTimeZoneSchema, type CrmMatter, type ChangeCrmMatter,
-  crmMatterReferences, crmMatterRequestPending, type CrmMatterScope, type CrmMatterTask } from "@rental-os/crm-core/contracts";
+  crmMatterReferences, crmMatterRequestPending, type CrmMatterScope, type CrmMatterTask, type CrmMatterVersion } from "@rental-os/crm-core/contracts";
 import { MatterTaskChoice } from "./customer-matter-tasks";
 import { MatterTaskReview } from "./customer-matter-task-review";
 import { MatterWaitingFields, waitingNames } from "./customer-matter-waiting";
@@ -13,6 +13,8 @@ import { MatterBusinessChoice } from "./customer-matter-business";
 import { MatterContinuationChoice } from "./customer-matter-continuation";
 import { MatterFulfillmentChoice } from "./customer-matter-fulfillment";
 import { MatterReplyConfirmationFields, type MatterReplyConfirmationInput } from "./customer-matter-reply-confirmation";
+import { MatterReopening } from "./customer-matter-reopening";
+import { matterReopenReviewed, type MatterReopenReview } from "./matter-reopening-history";
 import type { CrmMatterBusinessChoice } from "@rental-os/crm-core/contracts";
 import { MatterActivityChoice, type ActivityChoice } from "./customer-matter-activity";
 import { taskTimeFromZone, taskWallTime } from "./task-schedule-time";
@@ -39,8 +41,9 @@ export function matterTime(at: string, zone: string) { return taskWallTime(at, z
 const blank = () => ({ request: "", expected: "", requestedBy: "", checkAt: "", promised: false, commitmentKind: "", reply: "", evidence: "", dueAt: "",
   kind: "", reference: "", revision: "", pause: "", pauseReason: "" });
 type Item = ReturnType<typeof blank> & { crmTask?: CrmMatterTask };
-export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAvailable, onClose, onSubmit }: {
+export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAvailable, renderVersion, onAccessLost, onClose, onSubmit }: {
   edit: MatterEdit; scope: CrmMatterScope; busy: boolean; issue?: string; disabled: boolean; commitmentsAvailable: boolean; onClose(): void; onSubmit(command: MatterCommand): Promise<void>;
+  renderVersion(version: CrmMatterVersion): ReactNode; onAccessLost(): void;
 }) {
   const { locale } = useLocale(), t = (cn: string, en: string) => locale === "en-US" ? en : cn;
   const row = edit.action === "create" ? undefined : edit.row, action = edit.action;
@@ -57,6 +60,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
   const [waitingInput, setWaitingInput] = useState<import("@rental-os/crm-core/contracts").CrmMatterWaitingInput>();
   const [taskReviews, setTaskReviews] = useState<import("@rental-os/crm-core/contracts").CrmMatterTaskReview[]>();
   const [replyConfirmation, setReplyConfirmation] = useState<MatterReplyConfirmationInput>();
+  const [reopenReview, setReopenReview] = useState<MatterReopenReview>();
   const [recipient, setRecipient] = useState(""), [replySummary, setReplySummary] = useState("");
   const [intentId, setIntentId] = useState(""), [contactId, setContactId] = useState("");
   const [fulfillmentKind, setFulfillmentKind] = useState(row?.commitment?.kind ?? "");
@@ -74,6 +78,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
   const changeReview = (index: number, input: { disposition?: string; reason?: string }) =>
     setReviews(list => list.map((item, i) => index === i ? { ...item, ...input } : item));
   const awaitingResult = reviews.some(item => item.disposition === "waiting");
+  const reopeningReady = Boolean(row && matterReopenReviewed(reopenReview, row, reason));
   const locked = busy || disabled;
   const update = (index: number, patch: Partial<Item>) => setItems(list => list.map((v, i) => i === index ? { ...v, ...patch } : v));
   function command(): MatterCommand {
@@ -91,6 +96,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
         commitment: item.promised ? commitment(item) : undefined })) });
     const item = items[0];
     if (action === "reply_confirmation" && !replyConfirmation) throw Error("Original reply and confirmation activity required");
+    if (action === "reopen" && !reopeningReady) throw Error("Review original closure and objection before reopening");
     if (action === "request_release" && !activity) throw Error("Original activity required");
     const fields = action === "promise" ? { commitment: commitment(item) }
       : action === "business_link" ? { ...businessSource, reason, replaces: businessLinkId || undefined }
@@ -126,7 +132,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
   }
   async function submit() {
     if (locked || awaitingResult || action === "resolve" && row?.crmTasks?.length && !taskReviews || action === "waiting_release" && !waitingInput
-      || action === "reply_confirmation" && !replyConfirmation) throw Error("Matter action unavailable");
+      || action === "reply_confirmation" && !replyConfirmation || action === "reopen" && !reopeningReady) throw Error("Matter action unavailable");
     let input: MatterCommand;
     try { input = command(); } catch { setInvalid(true); throw Error("Matter input invalid"); }
     setInvalid(false);
@@ -267,7 +273,10 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
           {(row?.waitingFor?.length || row?.requests?.some(crmMatterRequestPending)) && <p>{t("只改检查时间或清空本次选择均保留原等待。岗位原请求沿分项核原结果、撤回或独立解决，不能整组解除。",
             "Changing the check time or clearing this selection keeps existing waits. Review each original team request separately for its result, withdrawal or independent resolution.")}</p>}
       </>}
-      {["progress", "correct", "reopen", "reschedule"].includes(action) && field(action === "progress" ? t("最新进展", "Update") : t("原因", "Reason"), reason, setReason)}
+      {["progress", "correct", "reopen", "reschedule"].includes(action) && field(action === "progress" ? t("最新进展", "Update")
+        : action === "reopen" ? t("本次异议原因", "Reason for this objection") : t("原因", "Reason"), reason, setReason)}
+      {action === "reopen" && row && <MatterReopening row={row} scope={scope} renderVersion={renderVersion} onAccessLost={onAccessLost}
+        review={{ reason, disabled: locked, onChange: setReopenReview }} />}
       {action === "settle" && choose(t("承诺结果", "Outcome"), outcome, value => { setOutcome(value); setFulfillment(undefined); }, Object.entries(outcomeNames).map(([k, labels]) => [k, labels[locale === "en-US" ? 1 : 0]]))}
       {action === "settle" && outcome === "fulfilled" && row && <>
         {!row.commitment?.kind && <>
@@ -308,7 +317,7 @@ export function MatterEditor({ edit, scope, busy, issue, disabled, commitmentsAv
       <p>{t("只登记所列事实，不发送消息、不改变原单。答复进度后仍需单独核实问题是否解决。", "This only records facts. It sends no messages and changes no orders. Verify resolution separately.")}</p>
       {(invalid || issue) && <Alert type="warning" title={issue || t("请核对必填内容、时区、日期或原引用", "Check required fields, time zone, dates and references")} />}
       {discard ? <div className="crm-uxd-row-actions"><Button onClick={onClose}>{t("放弃填写", "Discard")}</Button><Button onClick={() => setDiscard(false)}>{t("继续编辑", "Keep editing")}</Button></div>
-        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews || action === "waiting_release" && !waitingInput || action === "reply_confirmation" && !replyConfirmation} onAction={submit} />
+        : <div className="crm-uxd-row-actions"><ActionButton label={title} intent="save" pending={busy} disabled={locked || awaitingResult || action === "business_link" && !businessSource || action === "resolve" && Boolean(row?.crmTasks?.length) && !taskReviews || action === "waiting_release" && !waitingInput || action === "reply_confirmation" && !replyConfirmation || action === "reopen" && !reopeningReady} onAction={submit} />
           <Button disabled={busy} onClick={() => setDiscard(true)}>{t("取消", "Cancel")}</Button></div>}
     </div>
   </Modal>;
