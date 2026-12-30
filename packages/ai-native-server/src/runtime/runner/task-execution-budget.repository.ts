@@ -5,6 +5,7 @@ import { requestFingerprint } from '@rental-os/platform-contracts/request-finger
 import { consumeOriginalTaskRunEvidenceObservation } from './task-run-evidence.repository';
 import { consumeAiCollaborationResourceBudget, type AiCollaborationResourceParticipant } from '../../collaboration-resource-budget';
 import { AI_CRM_RENEWAL_TEMPLATE_V1 } from '../../collaboration-plan';
+import { originalTaskReservationPolicy } from './persisted-plan-resource-policy.source';
 import {
   AiTaskExecutionBudgetError, AiTaskExecutionPreReservationLimitError, isRecoveryTimeLease, type AiTaskExecutionBudgetPort, type AiTaskExecutionBudgetSnapshot,
   type AiTaskExecutionChargeEvidence, type AiTaskExecutionChargeReceipt, type AiTaskExecutionChargeRequest,
@@ -68,6 +69,7 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
   private collaboration?: AiCollaborationResourceParticipant;
   private readObservation?: Readonly<AiTaskExecutionReadObservation>;
   private readOriginalEvidence?: ReturnType<typeof consumeOriginalTaskRunEvidenceObservation>;
+  private readonly reservationPolicy: ReturnType<typeof originalTaskReservationPolicy>;
   constructor(private readonly db: Db, private readonly scopes: AiTaskExecutionScopeSource,
     private readonly policies: AiTaskExecutionPolicySource,
     private readonly evidenceSource: AiTaskExecutionEvidenceSource | undefined, private readonly clock: () => Date,
@@ -76,6 +78,7 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
       || (evidenceSource !== undefined && typeof evidenceSource.read !== 'function')) {
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     }
+    this.reservationPolicy = nativeScope ? originalTaskReservationPolicy(policies) : undefined;
   }
 
   /** Only a same-database factory token may join the original ledger. */
@@ -207,6 +210,28 @@ export class TaskExecutionBudgetRepository implements AiTaskExecutionBudgetPort 
       || Object.entries(resources).some(([name, spec]) => BigInt(row[spec.max] as bigint) !== policy.limits[name as AiTaskExecutionResource])) throw new AiTaskExecutionBudgetError('AI_REVISION_CONFLICT');
     return { scopeId: String(row.scopeId), taskId: String(row.taskId), revision: Number(row.revision), policy: structuredClone(policy),
       reserved: copyCounters(row, 'reserved'), consumed: copyCounters(row, 'consumed') };
+  }
+
+  /** Admission only, after the original locks and original-key lookup. Keep
+   * root fingerprints/replays intact, but a new charge must fit today's saved
+   * working version and all cumulative occupancy, including UNKNOWN holds. */
+  private async reservationLimited(tx: Tx, scopeId: string, taskId: string, lease: AiTaskExecutionLease,
+    budget: Record<string, unknown>, policy: AiTaskExecutionPolicy, amounts: Partial<AiTaskExecutionCounters>, step: boolean) {
+    const current = await this.reservationPolicy?.(taskId, structuredClone(lease), scopeId, tx, step);
+    let limits = policy.limits;
+    if (current) {
+      validatePolicy(current.policy);
+      this.snapshot(budget, current.policy);
+      limits = current.limits;
+    }
+    const names = Object.keys(current ? resources : amounts) as AiTaskExecutionResource[];
+    for (const name of names) {
+      const spec = resources[name], reserved = budget[spec.reserved], consumed = budget[spec.consumed], ceiling = limits[name];
+      if (!counter(reserved) || !counter(consumed)) throw new AiTaskExecutionBudgetError('AI_STORAGE_UNAVAILABLE');
+      if (!positive(ceiling) || ceiling > policy.limits[name]) throw new AiTaskExecutionBudgetError('AI_REVISION_CONFLICT');
+      if (reserved + consumed + (amounts[name] ?? 0n) > ceiling) return true;
+    }
+    return false;
   }
 
   private chargeReceipt(row: Record<string, unknown>): AiTaskExecutionChargeReceipt {
@@ -383,9 +408,14 @@ const originalWork = async () => {
       }
       if (action !== 'reserve') throw new AiTaskExecutionBudgetError('AI_RESULT_UNKNOWN');
       const spec = resources[input.resource];
-      const currentReserved = BigInt((budget as Record<string, unknown>)[spec.reserved] as bigint);
-      const currentConsumed = BigInt((budget as Record<string, unknown>)[spec.consumed] as bigint);
-      if (action === 'reserve' && currentReserved + currentConsumed + input.amount > BigInt((budget as Record<string, unknown>)[spec.max] as bigint)) throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
+      // The original recovery meter may only observe/settle its old Run. It
+      // retains root-time admission and must never require today's work plan.
+      const limited = recoveryTime
+        ? BigInt((budget as Record<string, unknown>)[spec.reserved] as bigint) + BigInt((budget as Record<string, unknown>)[spec.consumed] as bigint)
+          + input.amount > BigInt((budget as Record<string, unknown>)[spec.max] as bigint)
+        : await this.reservationLimited(tx, scopeId, input.taskId, input.lease, budget as unknown as Record<string, unknown>, policy,
+          { [input.resource]: input.amount }, input.target.kind === 'step');
+      if (limited) throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
       if (this.collaboration && !await this.collaboration.permits(tx, scopeId, input.taskId, { [input.resource]: input.amount }))
         throw new AiTaskExecutionBudgetError('AI_RUN_LIMIT');
       const data = { scopeId, taskId: input.taskId, chargeId: input.chargeId, runId: input.lease.runId,
@@ -690,10 +720,9 @@ return this.transactions.withAiTaskTransaction(tx, { kind: 'task', taskId: first
       if (existing.length !== 0 && existing.length !== inputs.length) throw new AiTaskExecutionBudgetError('AI_RESULT_UNKNOWN');
       const replayed = existing.length === inputs.length;
       const charges = [...existing];
-      const limited = !replayed && (inputs.some(input => {
-        const spec = resources[input.resource], row = budget as unknown as Record<string, unknown>;
-        return BigInt(row[spec.reserved] as bigint) + BigInt(row[spec.consumed] as bigint) + input.amount > BigInt(row[spec.max] as bigint);
-      }) || Boolean(this.collaboration && !await this.collaboration.permits(tx, scopeId, first.taskId,
+      const limited = !replayed && (await this.reservationLimited(tx, scopeId, first.taskId, first.lease,
+        budget as unknown as Record<string, unknown>, policy, Object.fromEntries(inputs.map(input => [input.resource, input.amount])), true)
+        || Boolean(this.collaboration && !await this.collaboration.permits(tx, scopeId, first.taskId,
         Object.fromEntries(inputs.map(input => [input.resource, input.amount])))));
       if (!replayed && !limited) {
         const update: Record<string, unknown> = { revision: { increment: 1 } };

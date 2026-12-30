@@ -6,6 +6,16 @@ import { requestFingerprint } from '@rental-os/platform-contracts/request-finger
 import { consumeOriginalTaskRunPlanObservation, consumeOriginalTaskRunAccountingObservation, type TaskRunPlanRepository } from './task-run-plan.repository';
 import type { AiTaskRunnerPlan, AiTaskRunnerTaskMetadata } from '@rental-os/platform-server/ai-runtime';
 
+type ReservationPolicyReader = (taskId: string, lease: AiTaskExecutionLease, scopeId: string,
+  transaction: Prisma.TransactionClient, step: boolean) => Promise<{ policy: AiTaskExecutionPolicy; limits: AiTaskExecutionPolicy['limits'] }>;
+const reservationPolicies = new WeakMap<object, ReservationPolicyReader>();
+
+/** Original source custody only. A request field or a lookalike method cannot
+ * supply working limits to the ledger's locked reservation path. */
+export function originalTaskReservationPolicy(source: AiTaskExecutionPolicySource): ReservationPolicyReader | undefined {
+  return reservationPolicies.get(source);
+}
+
 /** Preparation, execution and historical reads use the same immutable resource origin.
  * Lease changes and ordinary task revisions never renew the limits. */
 export function savedPlanResourcePolicy(taskId: string, plan: Pick<AiTaskRunnerPlan, 'runId' | 'steps' | 'limits'>): AiTaskExecutionPolicy {
@@ -26,7 +36,7 @@ export class PersistedPlanResourcePolicySource implements AiTaskExecutionPolicyS
   private readonly accountingPlan?: ReturnType<typeof consumeOriginalTaskRunAccountingObservation>;
   constructor(private readonly tasks: Pick<TaskPersistenceRepository, 'readMetadata'>,
     private readonly plans: Pick<TaskRunPlanRepository, 'resolve'> & Partial<Pick<TaskRunPlanRepository, 'resourceOrigin' | 'withRunObservation'>>,
-    private readonly preparation?: import('./task-run-preparation.ports').AiTaskPreparationPolicySource,
+    private readonly preparation?: Pick<import('./prisma-task-run-preparation').PrismaTaskRunPreparation, 'resourcePolicy'>,
     /** Only the strict resource factory supplies these original participants. */
     private readonly native?: {
       metadata(taskId: string, transaction: Prisma.TransactionClient): ReturnType<TaskPersistenceRepository['readMetadata']>;
@@ -43,6 +53,34 @@ export class PersistedPlanResourcePolicySource implements AiTaskExecutionPolicyS
       throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
     if (native?.planObservation) this.workPlan = consumeOriginalTaskRunPlanObservation(native.planObservation, plans);
     if (native?.accountingPlanObservation) this.accountingPlan = consumeOriginalTaskRunAccountingObservation(native.accountingPlanObservation, plans);
+    reservationPolicies.set(this, this.reservationIn.bind(this));
+  }
+
+  /** Called after the original Task -> Run -> budget locks. Read the current
+   * saved version and its root in this Native; never turn a tighter successor
+   * into a new ledger identity. Preparations keep their original policy path. */
+  private async reservationIn(taskId: string, presented: AiTaskExecutionLease, scopeId: string,
+    transaction: Prisma.TransactionClient, step: boolean) {
+    const lease = { ...structuredClone(presented), expiresAt: '' };
+    if (!transaction || '$transaction' in transaction || lease.taskId !== taskId) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    const saved = await transaction.aiTaskRunPlan.findUnique({ where: { scopeId_taskId_runId: { scopeId, taskId, runId: lease.runId } } });
+    if (!saved) {
+      if (step) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+      const prepared = this.native ? await this.native.preparation(taskId, lease, false, transaction)
+        : await this.preparation?.resourcePolicy(taskId, lease, false, transaction);
+      if (!prepared) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+      return { policy: prepared, limits: prepared.limits };
+    }
+    const task = await transaction.aiTask.findFirst({ where: { scopeId, id: taskId } });
+    if (!task || task.cancelRequestedAt !== null) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    const current = structuredClone(await this.plans.resolve({ taskId, revision: task.revision,
+      status: task.status.toLowerCase() as AiTaskRunnerTaskMetadata['status'], cancelRequestedAt: null }, lease, false, false, transaction));
+    if (current.taskId !== taskId || current.runId !== lease.runId) throw new AiTaskExecutionBudgetError('AI_ACCESS_DENIED');
+    if (!this.plans.resourceOrigin) throw new AiTaskExecutionBudgetError('AI_RESOURCE_UNAVAILABLE');
+    const origin = await this.plans.resourceOrigin(current, lease, false, transaction);
+    if (origin.taskId !== taskId || Object.entries(origin.limits).some(([name, ceiling]) => current.limits[name as keyof typeof current.limits] > ceiling))
+      throw new AiTaskExecutionBudgetError('AI_REVISION_CONFLICT');
+    return { policy: savedPlanResourcePolicy(taskId, origin), limits: savedPlanResourcePolicy(taskId, current).limits };
   }
 
   async resolve(taskId: string, presented: AiTaskExecutionLease) {
